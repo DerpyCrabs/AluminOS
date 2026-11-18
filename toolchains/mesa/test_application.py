@@ -50,10 +50,10 @@ VkResult aluminos_window_v1_surface_owner(uint64_t token,struct aluminos_wsi_win
  surface_refs++; /* The bridge receives one owned temporary lease. */
  *out=(struct aluminos_wsi_window){.owner=(void*)43,.retain=retain,.release=drop_window,.snapshot=snapshot};return VK_SUCCESS;
 }
-VkResult aluminos_nvk_surface_create(VkPhysicalDevice p,const struct aluminos_wsi_window *w,const VkAllocationCallbacks *a,VkSurfaceKHR *out){
+VkResult aluminos_wsi_create_device_surface(VkPhysicalDevice p,const struct aluminos_wsi_window *w,const VkAllocationCallbacks *a,VkSurfaceKHR *out){
  assert(p==(VkPhysicalDevice)(uintptr_t)8);return aluminos_wsi_surface_create((VkInstance)(uintptr_t)7,w,(VkExtent2D){100,100},a,out);
 }
-VkBool32 aluminos_nvk_presentation_support(VkInstance i,VkPhysicalDevice p,uint32_t family){
+VkBool32 aluminos_wsi_presentation_support(VkInstance i,VkPhysicalDevice p,uint32_t family){
  return i==(VkInstance)(uintptr_t)7 && p==(VkPhysicalDevice)(uintptr_t)8 && family==0;
 }
 PFN_vkVoidFunction aluminos_nvk_instance_proc(VkInstance i,const char *name){
@@ -62,8 +62,8 @@ PFN_vkVoidFunction aluminos_nvk_instance_proc(VkInstance i,const char *name){
  return !strcmp(name,"vkCreateDevice")?driver_function:NULL;
 }
 int main(void){
- PFN_vkGetInstanceProcAddr proc=(void*)aluminos_window_v1_vulkan_proc(NULL,"vkGetInstanceProcAddr");
- assert(proc==(PFN_vkGetInstanceProcAddr)aluminos_window_v1_vulkan_proc);
+ PFN_vkGetInstanceProcAddr proc=(void*)aluminos_nvk_application_proc(NULL,"vkGetInstanceProcAddr");
+ assert(proc==(PFN_vkGetInstanceProcAddr)aluminos_nvk_application_proc);
  PFN_vkCreateInstance create=(void*)proc(NULL,"vkCreateInstance");
  VkInstanceCreateInfo info={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};VkInstance instance=(void*)99;
  admission=VK_ERROR_DEVICE_LOST;assert(create(&info,NULL,&instance)==VK_ERROR_DEVICE_LOST && !instance && !leases && !created);
@@ -74,17 +74,17 @@ int main(void){
  assert(proc((VkInstance)(uintptr_t)7,"vkCreateDevice")==driver_function);
  assert(!proc(NULL,NULL));
  VkSurfaceKHR surface=(VkSurfaceKHR)(uintptr_t)99;instance=(VkInstance)(uintptr_t)7;
- assert(aluminos_window_v1_vulkan_surface(999,instance,NULL,&surface)==VK_ERROR_SURFACE_LOST_KHR && !surface && !enumerations);
+ assert(aluminos_nvk_application_surface(999,instance,NULL,&surface)==VK_ERROR_SURFACE_LOST_KHR && !surface && !enumerations);
  enumeration=VK_INCOMPLETE;
- assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_ERROR_INITIALIZATION_FAILED && !surface && !surface_refs);
+ assert(aluminos_nvk_application_surface(123,instance,NULL,&surface)==VK_ERROR_INITIALIZATION_FAILED && !surface && !surface_refs);
  enumeration=VK_ERROR_DEVICE_LOST;
- assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_ERROR_DEVICE_LOST && !surface && !surface_refs);
+ assert(aluminos_nvk_application_surface(123,instance,NULL,&surface)==VK_ERROR_DEVICE_LOST && !surface && !surface_refs);
  enumeration=VK_SUCCESS;
  VkAllocationCallbacks custom={.pfnAllocation=custom_alloc,.pfnFree=custom_free};
- assert(aluminos_window_v1_vulkan_surface(123,instance,&custom,&surface)==VK_SUCCESS && surface && surface_refs==1);
- assert(aluminos_window_v1_vulkan_support(instance,(VkPhysicalDevice)(uintptr_t)8,0));
- assert(!aluminos_window_v1_vulkan_support(instance,(VkPhysicalDevice)(uintptr_t)8,1));
- assert(!aluminos_window_v1_vulkan_support(NULL,(VkPhysicalDevice)(uintptr_t)8,0));
+ assert(aluminos_nvk_application_surface(123,instance,&custom,&surface)==VK_SUCCESS && surface && surface_refs==1);
+ assert(aluminos_nvk_application_support(instance,(VkPhysicalDevice)(uintptr_t)8,0));
+ assert(!aluminos_nvk_application_support(instance,(VkPhysicalDevice)(uintptr_t)8,1));
+ assert(!aluminos_nvk_application_support(NULL,(VkPhysicalDevice)(uintptr_t)8,0));
  aluminos_wsi_surface_destroy(instance,surface);assert(!surface_refs);
  aluminos_nvk_finish(NULL);
 }

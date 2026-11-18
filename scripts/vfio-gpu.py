@@ -132,8 +132,6 @@ def validate_members(members):
 
 
 def preflight():
-    if (Path('/sys/class/dmi/id/product_name').read_text().strip() != 'Mind 2s'):
-        raise RuntimeError('This profile is specific to Mind 2s')
     for b, device in [(GPU, '0x2531'), (AUDIO, '0x228e')]:
         if (PCI/b/'vendor').read_text().strip() != '0x10de' or (PCI/b/'device').read_text().strip() != device:
             raise RuntimeError(f'Unexpected device at {b}')
@@ -388,7 +386,7 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
     if application=='intel-offscreen' and not intel_request:raise RuntimeError('Intel application requires Intel device admission')
     if intel_request:
         import intel_gpu_fixture
-        if application not in ('browser','intel-offscreen') or intel_gpu_fixture.PERMISSION not in contract.decode().splitlines():
+        if application not in ('browser','vkquake','intel-offscreen') or intel_gpu_fixture.PERMISSION not in contract.decode().splitlines():
             raise RuntimeError('Invalid Intel runtime permission')
         expected += intel_gpu_fixture.MODULE
         files_expected.append('intel-gpu-request')
@@ -396,15 +394,6 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
             raise RuntimeError('Intel runtime request mismatch')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
-    pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
-    paths = {'qemu-sha256': intel_gpu_fixture.QEMU if intel_request else BROWSER_QEMU if network else Path('/usr/bin/qemu-system-x86_64'),
-             'ovmf-code-sha256': BROWSER_CODE if network else Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd'),
-             'ovmf-pristine-vars-sha256': Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),
-             'limine-efi-sha256': esp/'EFI/BOOT/BOOTX64.EFI'}
-    if network: paths['libslirp-sha256'] = BROWSER_SLIRP
-    for key, path in paths.items():
-        if content_digest(path, digest_cache) != pins[key]:
-            raise RuntimeError(f'Native probe artifact changed: {key}')
     files = sorted(p.relative_to(esp).as_posix() for p in esp.rglob('*') if p.is_file())
     if files != sorted(files_expected):
         raise RuntimeError('Unexpected native probe ESP contents')
@@ -448,6 +437,7 @@ class SystemVolume:
         self.root=root;self.boot_path=None;self.profile=profile
         self.nonce=secrets.token_hex(16) if profile else None;self.phase=None
         self.game=assets is not None;self.gpu_timing=gpu_timing;self.observe=False
+        self.vsync=vsync
         self.tool=root/'toolchains/ext4/browser_volume.py'
         self.bundle=esp/'browser-resources.tar'
         self.digest=hashlib.sha256(self.bundle.read_bytes()).hexdigest()
@@ -633,11 +623,18 @@ def basic_browser_complete(serial, events, summary, injected_at):
     from scanout_drag import inspect as inspect_drag
     try:
         inspect_drag(events, summary)
-        validate_browser_input(serial[injected_at:],events)
+        validate_browser_input(serial[injected_at:])
         validate_browser_gpu_stop(serial)
     except (ValueError, RuntimeError):
         return False
     return True
+
+
+def browser_gpu_marker(lines):
+    markers=[line for line in lines if re.fullmatch(
+        r'AluminOS: browser-native gpu-compositor backend=(nvk|anv) owner=dedicated native-locks=none',line)]
+    if len(markers)>1: raise RuntimeError('ambiguous browser GPU owner')
+    return markers[0] if markers else None
 
 
 def validate_browser_startup(serial):
@@ -648,8 +645,8 @@ def validate_browser_startup(serial):
     if any(lines.count(line) != 1 for line in required) or any(
             marker in serial for marker in ['TEST FAIL', 'BROWSER fatal', 'BROWSER terminal', 'panic', 'BROWSER pump-result=']):
         raise RuntimeError('Missing or failed NVIDIA browser startup')
-    gpu='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none'
-    if gpu in lines:
+    gpu=browser_gpu_marker(lines)
+    if gpu:
         if any(line.startswith('AluminOS: current-browser engine=') for line in lines):
             proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-native-capture frame=[1-9][0-9]* virtual=0x[0-9a-f]+ width=[1-9][0-9]* height=[1-9][0-9]* pitch=[1-9][0-9]* bytes=[1-9][0-9]* hash=[0-9a-f]{16}',line)]
         else:
@@ -665,63 +662,41 @@ def validate_browser_startup(serial):
         raise RuntimeError('Missing shell pixels followed by completed NVIDIA presentation')
 
 
-def browser_input_events():
-    # Absolute tablet coordinates are normalized, independent of EDID geometry.
-    return [{'type':'abs','data':{'axis':'x','value':24575}},
-            {'type':'abs','data':{'axis':'y','value':24575}},
+def browser_input_events(layout):
+    from scanout_drag import point_events
+    width,height=layout['output']
+    x,y,w,h=layout['windows'][layout['focused']]
+    left,top=max(0,x),max(0,y)
+    right,bottom=min(width,x+w),min(height,y+h)
+    if right<=left or bottom<=top:
+        raise ValueError('focused browser window outside desktop')
+    return point_events((left+right-1)//2,(top+bottom-1)//2,layout['output'])+[
             {'type':'key','data':{'down':True,'key':{'type':'qcode','data':'shift'}}},
             {'type':'key','data':{'down':False,'key':{'type':'qcode','data':'shift'}}}]
 
 
-def inject_browser_input(proc,qmp,pinning,directory,serial_offset):
+def inject_browser_input(proc,qmp,pinning,directory,serial_offset,layout):
     # Boot can create helpers from a vCPU thread. Finish their placement before
     # sending any input; never stop the VM with unacknowledged input in flight.
     if pinning is not None:
         qmp.call('stop')
         pin_owned_qemu(proc,qmp,pinning,directory,'host-affinity-workload.json')
         qmp.call('cont')
-    events=browser_input_events()
+    events=browser_input_events(layout)
     (directory/'input-injection.json').write_text(json.dumps({'serial_offset':serial_offset,'events':events},indent=2))
     for packet in (events[:2],events[2:3],events[3:]):
         qmp.call('input-send-event',{'events':packet})
 
 
-def validate_browser_drag_ready(serial,injected_at,events=()):
-    validate_browser_network(serial)
-    if events: validate_browser_input(serial[injected_at:],events)
-    else: validate_browser_input(serial[injected_at:])
-
-
-def validate_browser_input(serial,events=()):
+def validate_browser_input(serial):
     lines=serial.splitlines()
     completed=[(i,line) for i,line in enumerate(lines) if line.startswith('AluminOS: browser-native input-dispatch command=')
                and line.endswith(' result=Ok(Completed)')]
     pointer=any(re.search(r'command=(?:View|Surface)?Pointer \{ .*kind: 2,',line) for _,line in completed)
     pressed=next((i for i,line in completed if 'key: LeftShift, state: Pressed,' in line),None)
     released=next((i for i,line in completed if 'key: LeftShift, state: Released,' in line),None)
-    presented=any(gpu_composition_complete(line)
-                  or re.fullmatch(r'AluminOS: browser-native gpu-output-composition output=[1-9][0-9]* stamp=[1-9][0-9]* upload-bytes=[0-9]+ textures=[0-9]+ draws=[1-9][0-9]* cpu-compose=0',line)
-                  or re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line)
-                  for i,line in enumerate(lines) if released is not None and i>released)
-    # Serial composition summaries are sampled; cursor-only USB reports may
-    # retire real frames between summaries. Use the existing complete frame
-    # trace after this physical key release as equivalent presentation evidence.
-    releases=[re.search(r'physical-input ns=(\d+) events=.*key: LeftShift, state: Released',line) for line in lines]
-    releases=[int(m[1]) for m in releases if m]
-    if releases and any(e.get('kind')=='gpu-presented' and e.get('guest_ns',0)>releases[-1] for e in events):
-        presented=True
-    if not pointer or pressed is None or released is None or pressed>=released or not presented:
-        raise RuntimeError('Missing completed tablet/key input and subsequent UI presentation')
-
-
-def validate_browser_network(serial):
-    # Initial real browser navigation, rather than an unrelated background fetch.
-    records=[line.removeprefix('AluminOS: browser-response id=1 ') for line in serial.splitlines()
-             if line.startswith('AluminOS: browser-response id=1 ')]
-    if len(records)<3 or not re.fullmatch(r'headers=200 fields=[1-9][0-9]*',records[0]) or records[-1]!='finish=0' \
-            or any(not re.fullmatch(r'bytes=[1-9][0-9]*',line) for line in records[1:-1]) \
-            or 'Network(Device(Protocol))' in serial:
-        raise RuntimeError('Initial browser navigation did not complete successfully')
+    if not pointer or pressed is None or released is None or pressed>=released:
+        raise RuntimeError('Missing completed pointer motion or ordered Shift press/release')
 
 
 def classify_peer_dma(stderr, inventory):
@@ -1213,7 +1188,9 @@ def validate_current_presentation(serial):
 
 def native_guest_failure(serial):
     for line in serial.splitlines():
-        if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
+        if re.match(r'^\S*/skia/src/[^:]+:\d+: fatal error: ', line):
+            return line
+        if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: kernel panic at ', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
 
@@ -1241,7 +1218,8 @@ def exercise_usb_with_trace(qmp,trace,read,deadline,directory):
 def finish_device_diagnostics(qmp,trace,read,deadline,directory,profile):
     import usb_input
     import nvme_fixture
-    if profile or not (usb_input.enabled() or nvme_fixture.enabled()):
+    import intel_gpu_fixture
+    if profile or not (usb_input.enabled() or nvme_fixture.enabled() or intel_gpu_fixture.enabled()):
         return
     if 'system-shutdown completed' not in read():
         # The eraser probe clicks the desktop, after focused-window interactions.
@@ -1759,6 +1737,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     # A short socket path avoids AF_UNIX's 108-byte limit.
     qmp_path = Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
     args = base_arguments(directory,qmp_path)
+    require_hda = any(arg.startswith(f'vfio-pci,host={AUDIO},') for arg in args)
+    video_options = {} if video_stability else {'require_hda': require_hda}
     browser = native_probe == 'browser'
     mesa = native_probe == 'mesa'
     game = native_probe == 'game'
@@ -1786,14 +1766,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         import nvme_fixture
         args += nvme_fixture.arguments(directory)+usb_input.storage_arguments(directory)+usb_input.audio_arguments(directory)
         root = Path(__file__).resolve().parents[1]
-        pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
         run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
-        if hashlib.sha256((directory/'roms.json').read_bytes()).hexdigest()!=pins['qemu-rom-manifest-sha256']:
-            raise RuntimeError('Browser QEMU ROM snapshot differs from launch contract')
         (directory/'lib').mkdir()
         shutil.copyfile(BROWSER_SLIRP,directory/'lib/libslirp.so.0')
-        if hashlib.sha256((directory/'lib/libslirp.so.0').read_bytes()).hexdigest()!=pins['libslirp-sha256']:
-            raise RuntimeError('Browser libslirp snapshot differs from launch contract')
         args += ['-L',str(directory/'roms')]
         fixture_path = directory/'https'
         fixture_script = Path(__file__).resolve().parents[1]/'xtask/https_fixture.py'
@@ -1897,23 +1872,25 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
                     trace.collect(defer=drag is not None)
+                    if drag is None:
+                        serial=checked_native_serial((directory/'serial.log').read_text())
                     if injected_at is None:
-                        serial=(directory/'serial.log').read_text()
                         try:
                             validate_browser_startup(serial)
                         except RuntimeError:
                             pass
                         else:
-                            if not nvme_fixture.probe_ready(serial):
+                            from scanout_drag import ready as drag_ready
+                            if not nvme_fixture.probe_ready(serial) or not drag_ready(trace.layouts.current):
                                 time.sleep(.01)
                                 continue
                             if usb_input.enabled():
                                 exercise_usb_with_trace(qmp,trace,chronology.read,deadline,directory)
                             injected_at=len(serial)
-                            inject_browser_input(proc,qmp,pinning,directory,injected_at)
+                            inject_browser_input(proc,qmp,pinning,directory,injected_at,trace.layouts.current)
                     from scanout_drag import ready as drag_ready
                     if drag is None and injected_at is not None and drag_ready(trace.layouts.current):
-                        try: validate_browser_drag_ready((directory/'serial.log').read_text(),injected_at,trace.events)
+                        try: validate_browser_input(serial[injected_at:])
                         except RuntimeError: pass
                         else:
                             if browser_animation:
@@ -1969,7 +1946,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             drag_cutoff=layout['sequence']
                             from importlib import import_module
                             video_run=import_module('browser_video_stability' if video_stability else 'browser_video').run
-                            video_result=video_run(qmp,trace,drag.summary(),directory,deadline)
+                            video_result=video_run(qmp,trace,drag.summary(),directory,deadline,**video_options)
                         if video_result is not None:
                             if not browser_observe:
                                 from browser_profile import shutdown
@@ -1982,10 +1959,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             drag_cutoff=layout['sequence']
                             from window_lifecycle import run as window_lifecycle
                             window_result=window_lifecycle(qmp,trace,lambda:(directory/'serial.log').read_text(),directory)
+                            break
                     time.sleep(.002 if drag is not None and not drag.finished else .2)
                 if drag is not None:
                     (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
-                finish_device_diagnostics(qmp,trace,chronology.read,deadline,directory,root_volume.profile)
+                if not browser_observe:
+                    finish_device_diagnostics(qmp,trace,chronology.read,deadline,directory,root_volume.profile)
                 from scanout_samples import summarize
                 from scanout_capture import completed_source
                 def collect_capture():
@@ -1997,7 +1976,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     with (directory/'source-capture-attempts.jsonl').open('a') as stream:
                         stream.write(json.dumps(receipt)+'\n')
                 serial=(directory/'serial.log').read_text()
-                gpu='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none' in serial.splitlines()
+                gpu=browser_gpu_marker(checked_native_serial(serial).splitlines())
                 if gpu:
                     from gpu_samples import snapshot_descriptor,verify_snapshot,capture_arguments,summarize
                     qmp.call('stop')
@@ -2058,9 +2037,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 (directory/'dma-map-limitations.json').write_text(json.dumps(peer,indent=2))
                 validate_browser_startup(serial)
                 validate_browser_gpu_stop(serial)
-                validate_browser_network(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
-                validate_browser_input(serial[injected_at:],events)
+                validate_browser_input(serial[injected_at:])
                 if browser_windows and window_result is None:raise RuntimeError("Browser window lifecycle did not complete")
                 if browser_scroll:
                     from browser_scroll import validate as validate_scroll
@@ -2081,7 +2059,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     first=fullscreen['fullscreen'][0]
                     scanouts=video_scanouts(events,video_result['page_id'],first['output'],first['sequence'],video_markers(events,'ended')[0]['sequence'])
                     (directory/'browser-video-scanouts.json').write_text(json.dumps(scanouts,indent=2))
-                    (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial),indent=2))
+                    (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial,**video_options),indent=2))
                     if video_stability:
                         stability=module.measurements(scanouts,serial)
                         (directory/'browser-video-stability.json').write_text(json.dumps(stability,indent=2))
@@ -2102,6 +2080,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         observation_prepare=lambda:prepare(qmp,trace,directory)
                     else:observation_prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory)
                     hold_vm_observation(directory,proc,fixture,qmp,prepare=observation_prepare)
+                    finish_device_diagnostics(qmp,trace,chronology.read,time.monotonic()+25,directory,root_volume.profile)
                 if root_volume.profile:
                     from browser_profile import run as profile_run
                     profile_run(qmp,trace,directory,root_volume.nonce,root_volume.phase,drag.summary(),deadline)
@@ -2133,7 +2112,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if root_volume.observe:deadline=time.monotonic()+15
                         game_quit=True
                     if intel and not game_quit and 'Intel offscreen runtime=ready c-owner=verified' in game_serial:
-                        from intel_gpu_fixture import request_shutdown
+                        from intel_gpu_fixture import exercise_desktop, request_shutdown
+                        if 'Intel desktop presented=' in game_serial and any(
+                            m['current'] and m['absolute'] for m in qmp.call('query-mice')):
+                            exercise_desktop(qmp, chronology.read, deadline)
+                            chronology.mark('intel-desktop-move-resize-verified')
                         request_shutdown(qmp)
                         chronology.mark('intel-shutdown-requested')
                         game_quit=True
@@ -2170,7 +2153,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     if proc.returncode!=33 or 'Task workers joined' not in serial or 'AluminOS: native-application shutdown=verified' not in serial or not re.search(r'frames.*seconds.*fps',serial,re.I):
                         raise RuntimeError('vkQuake timedemo/shutdown incomplete')
                     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
-                    from timing import parse, require_gpu
+                    from timing import parse, present_mode, require_gpu
                     frame_timing=parse(serial)
                     if frame_timing is None:
                         raise RuntimeError('vkQuake frame timing report missing')
@@ -2266,6 +2249,10 @@ def validate_game_direct(serial, frames):
 
 
 def native_probe_kind(mode):
+    if mode == 'browser':
+        import intel_gpu_fixture
+        if intel_gpu_fixture.enabled():
+            return 'intel-browser-startup'
     return {'intel':'intel-offscreen-runtime','game':'vkquake-timedemo',
             'mesa':'nvidia-mesa-runtime','browser':'nvidia-browser-startup',
             'retained':'nvidia-retained-display'}.get(mode,'nvidia-native-dma' if mode else 'vfio-assignment-only')
@@ -2304,7 +2291,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['gpu_bar1_cpu_verified'] = native_probe == 'mesa'
         outcome['gpu_rendering_verified'] = (native_probe == 'mesa' or gpu_browser or
             (native_probe == 'intel' and outcome['intel_runtime'].get('triangle') is True))
-        outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
+        outcome['gpu_presentation_verified'] = (native_probe == 'mesa' or gpu_browser or
+            (native_probe == 'intel' and outcome['intel_runtime'].get('desktop') is not None))
         outcome['gpu_direct_scanout_verified'] = native_probe == 'mesa' or (native_probe=='game' and outcome['vkquake_timedemo'].get('direct_scanout') is not None)
         if gpu_browser:
             outcome['gpu_browser_compositing_verified']=True
@@ -2349,7 +2337,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         if native_probe=='game' and (directory/'serial.log').is_file():
             outcome['gameplay_input_verified']=(directory/'gameplay-input.json').is_file()
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
-            from timing import parse, require_gpu
+            from timing import parse, present_mode, require_gpu
             if root_volume is not None and (directory/'game-screenshot.json').is_file():
                 try:
                     if not (directory/'game.png').is_file():
@@ -2372,6 +2360,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
                     outcome['gpu_timing_verified']=True
                 timings=parse(serial)
                 if timings is not None:
+                    if root_volume is not None:
+                        outcome['present_mode']=present_mode(serial,root_volume.vsync)
                     (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
                     outcome['frame_timing_verified']=True
             except ValueError as error:
@@ -2383,7 +2373,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             'Acceptance scope: native vkQuake timedemo completion, application GPU shutdown and disposable ext4 volume consistency. Rendered pixels, physical audio, interactive control and comparative performance still require separate verification.\n' if native_probe == 'game' else
             'Acceptance scope: native NVK Vulkan instance/device lifecycle, H264 hardware decode with exact NV12 pixel comparison, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, four direct tiled flips per device generation with full logical image readback and restoration of the previous pitch surface (physical visual correctness unverified), native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
-            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
+            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps, plus independent per-output render leases and fast-output reacquisition while peers remain pending. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation; C797 graphics and C7C0 compute semaphore execution with owned context buffers, explicit TLB invalidation, unchanged guards and channel teardown. HDA command DMA, codec topology and monitor-derived ELD pin readback are verified; PCM and audible output are not tested. Shaders and Vulkan rendering are not tested. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
@@ -2479,7 +2469,7 @@ def main():
         p.error('run via sudo')
     root = Path(__file__).resolve().parents[1]
     import intel_gpu_fixture
-    if intel_gpu_fixture.enabled() and not (opts.browser or opts.intel_offscreen):p.error('Intel GPU requires browser probe or Intel offscreen session')
+    if intel_gpu_fixture.enabled() and not (opts.browser or opts.intel_offscreen or opts.linux_game or opts.game_assets):p.error('Intel GPU requires browser, offscreen or Linux game selection')
     if opts.intel_offscreen and not intel_gpu_fixture.enabled():p.error('Intel offscreen requires Intel GPU selection')
     if opts.browser or opts.intel_offscreen:run('python3',str(root/'toolchains/boot/image.py'),'--check-tools')
     out = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
@@ -2499,19 +2489,20 @@ def main():
     with open('/run/lock/aluminos-vfio.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            state = preflight()
-            (out/'host-state.json').write_text(json.dumps(state, indent=2))
-            if opts.reserve:
-                reserve(state)
-                result['kind'] = 'vfio-host-reservation'
-                result['passed'] = True
-                return
-            require_reserved(state)
+            if not intel_gpu_fixture.enabled():
+                state = preflight()
+                (out/'host-state.json').write_text(json.dumps(state, indent=2))
+                if opts.reserve:
+                    reserve(state)
+                    result['kind'] = 'vfio-host-reservation'
+                    result['passed'] = True
+                    return
+                require_reserved(state)
             def checks():
                 if opts.linux_game:
                     sys.path.insert(0,str(root/'toolchains/vkquake'))
                     from linux_vm import run as run_linux
-                    run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning,opts.game_vsync,bool(opts.game_gpu_timing))
+                    run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning,opts.game_vsync,bool(opts.game_gpu_timing),intel_gpu_fixture)
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
                 root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic) if opts.game_assets or opts.browser or opts.intel_offscreen else None

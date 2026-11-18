@@ -11,6 +11,7 @@ pub const POLICIES:usize=ADS_HEADER;
 pub const SYSTEM_INFO:usize=POLICIES+96;
 pub const PRIVATE:usize=0x6000; // includes reserved engine-usage backing
 pub const GOLDEN_RCS:u64=0x0720_0000;
+pub const VCS_GOLDEN_BYTES: usize = 2 * 4096;
 pub const GOLDEN_BYTES:usize=14*4096;
 
 #[derive(Debug,PartialEq,Eq)]
@@ -58,19 +59,29 @@ pub fn initialize_ads(bytes:&mut[u8],base:u64,private:u32,doorbells:u32)->Result
 /// its first execution. Automatic engine reset remains disabled; this is not
 /// a completed reset/recovery register set or a license to submit work.
 pub fn admit_rcs(bytes:&mut[u8],base:u64,private:u32,golden:u64)->Result<(),Error>{
+    admit_engine(bytes, base, private, LOG_BASE, golden, 0, GOLDEN_BYTES)
+}
+
+pub fn admit_vcs0(bytes: &mut [u8], base: u64, private: u32, log: u64, golden: u64) -> Result<(), Error> {
+    admit_engine(bytes, base, private, log, golden, 1, VCS_GOLDEN_BYTES)
+}
+
+fn admit_engine(bytes: &mut [u8], base: u64, private: u32, log: u64,
+    golden: u64, class: usize, context_bytes: usize) -> Result<(), Error> {
     if bytes.len()!=ads_bytes(private)?{return Err(Error::Size);}
-    let ads=span(base,bytes.len())?;let state=span(golden,GOLDEN_BYTES)?;
-    let log=span(LOG_BASE,LOG_BYTES)?;
+    let ads=span(base,bytes.len())?;let state=span(golden,context_bytes)?;
+    let log=span(log,LOG_BYTES)?;
     if [ads,log].iter().any(|r|r.start<state.end && state.start<r.end){return Err(Error::Overlap);}
     let read=|at|u32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
     if read(POLICIES+76)!=1 || read(4104)!=(base+SYSTEM_INFO as u64) as u32 {
         return Err(Error::Identity);
     }
-    bytes[SYSTEM_INFO]=0; // render class, logical instance 0 -> physical 0
-    bytes[SYSTEM_INFO+512..SYSTEM_INFO+516].copy_from_slice(&1u32.to_le_bytes());
-    bytes[4116..4120].copy_from_slice(&(golden as u32).to_le_bytes());
-    let engine_bytes=(GOLDEN_BYTES-4096-96*4) as u32;
-    bytes[4180..4184].copy_from_slice(&engine_bytes.to_le_bytes());
+    bytes[SYSTEM_INFO + 32 * class]=0; // logical instance 0 -> physical 0
+    let slot = 4 * class;
+    bytes[SYSTEM_INFO+512+slot..SYSTEM_INFO+516+slot].copy_from_slice(&1u32.to_le_bytes());
+    bytes[4116+slot..4120+slot].copy_from_slice(&(golden as u32).to_le_bytes());
+    let engine_bytes=(context_bytes-4096-96*4) as u32;
+    bytes[4180+slot..4184+slot].copy_from_slice(&engine_bytes.to_le_bytes());
     Ok(())
 }
 

@@ -98,7 +98,8 @@ RefPtr<NativeSkiaBackend> NativeSkiaBackend::create(aluminos_skia_context const&
     if (!native.instance_proc || !native.device_proc)
         return nullptr;
     auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(native.instance_proc(native.instance, "vkGetPhysicalDeviceMemoryProperties"));
-    if (!properties)
+    auto device_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(native.instance_proc(native.instance, "vkGetPhysicalDeviceProperties"));
+    if (!properties || !device_properties)
         return nullptr;
     VkPhysicalDeviceMemoryProperties heaps {};
     properties(native.physical, &heaps);
@@ -109,11 +110,13 @@ RefPtr<NativeSkiaBackend> NativeSkiaBackend::create(aluminos_skia_context const&
     backend.fDevice = native.device;
     backend.fQueue = native.queue;
     backend.fGraphicsQueueIndex = 0;
-    backend.fMaxAPIVersion = VK_API_VERSION_1_1;
+    VkPhysicalDeviceProperties physical {};
+    device_properties(native.physical, &physical);
+    backend.fMaxAPIVersion = physical.apiVersion < VK_API_VERSION_1_1 ? physical.apiVersion : VK_API_VERSION_1_1;
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES };
     ycbcr.samplerYcbcrConversion = native.sampler_ycbcr;
     VkPhysicalDeviceFeatures2 features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-    features.pNext = &ycbcr;
+    features.pNext = native.sampler_ycbcr ? &ycbcr : nullptr;
     backend.fDeviceFeatures2 = &features;
     backend.fMemoryAllocator = allocator;
     backend.fGetProc = [native](char const* name, VkInstance instance, VkDevice device) {

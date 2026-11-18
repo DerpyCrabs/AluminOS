@@ -1,6 +1,6 @@
 AluminOS trusted launch v3
 board=qemu-virt-8.2
-qemu-sha256=0b9c361c274b92b8ae3f4183900e7c9cc3a73150415be057bfad57abd1f7e446
+qemu-sha256=cbef2c4ef32068461348c1dccc5c1066b7199db5d0ddb344be2f481ae44b4e8f
 libslirp-sha256=8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e
 memory=512MiB
 cpus=4

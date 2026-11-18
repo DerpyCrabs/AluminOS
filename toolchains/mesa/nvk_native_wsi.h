@@ -43,7 +43,9 @@ VkResult aluminos_wsi_surface_present_modes(VkInstance, VkSurfaceKHR, uint32_t *
 VkResult aluminos_wsi_surface_extent(VkInstance, VkSurfaceKHR, VkExtent2D *);
 VkResult aluminos_wsi_surface_connect(VkInstance, VkSurfaceKHR, VkDevice,
    const VkSwapchainCreateInfoKHR *, struct aluminos_wsi_consumer *);
-/* NVK binding supplies the physical image limit and originating instance. */
-VkResult aluminos_nvk_surface_create(VkPhysicalDevice, const struct aluminos_wsi_window *,
+/* The physical device supplies the physical image limit and originating instance. */
+VkResult aluminos_wsi_create_device_surface(VkPhysicalDevice, const struct aluminos_wsi_window *,
    const VkAllocationCallbacks *, VkSurfaceKHR *);
-VkBool32 aluminos_nvk_presentation_support(VkInstance, VkPhysicalDevice, uint32_t family);
+VkBool32 aluminos_wsi_presentation_support(VkInstance, VkPhysicalDevice, uint32_t family);
+VkResult aluminos_wsi_application_surface(PFN_vkGetInstanceProcAddr, uint64_t token, VkInstance,
+   const VkAllocationCallbacks *, VkSurfaceKHR *);

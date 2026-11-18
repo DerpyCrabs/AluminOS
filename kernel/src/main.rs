@@ -189,6 +189,8 @@ mod intel_memory;
 mod shutdown_chord;
 #[cfg(feature="test-vkquake")]
 mod intel_application;
+#[cfg(feature="test-vkquake")]
+mod intel_scene;
 mod intel_guc_firmware;
 mod intel_guc_boot;
 mod intel_guc_mmio;
@@ -534,8 +536,40 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     let shared_range = acpi.shared_firmware_pages().map(|p|
         aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(p.physical_start()), p.byte_length())
             .expect("shared firmware page range"));
+    #[cfg(not(all(target_arch="x86_64",not(feature="test-memory"))))]
+    let dma_wc: Option<aluminos_memory::PhysRange> = None;
+    #[cfg(all(target_arch="x86_64",not(feature="test-memory")))]
+    let dma_wc = launch.as_ref().and_then(boot_launch::Verified::intel_gpu).map(|_| {
+        const BYTES: usize = 16 * 4096;
+        // Reserve a prefix of ordinary available RAM before building the HHDM.
+        // The media CTB, LRC, HWSP, fence and ring fit in sixteen pages.
+        let entry = memory.entries().iter().filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE
+            && e.base >= 0x100000 && e.length > BYTES as u64 && e.base < (1 << 40) - BYTES as u64)
+            .max_by_key(|e| e.length).expect("media DMA control RAM");
+        let range=aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(entry.base),BYTES as u64).unwrap();
+        // SAFETY: the sole boot CPU owns these unused pages; remove any WB
+        // cache lines before switching to the new root's only mapping (WC).
+        unsafe {
+            let base = entry.base.checked_add(hhdm).expect("DMA boot RAM address") as *mut u8;
+            base.write_bytes(0,BYTES);
+            arch::dma::clean_owned_pages(core::slice::from_raw_parts_mut(base,BYTES))
+        }.expect("DMA cache transition");
+        range
+    });
+    let inputs=inputs.flat_map(|(start,len,kind)| {
+        if let Some(range)=dma_wc.filter(|r|r.start().get()==start) {
+            let size=range.end().get()-start;
+            [Some((start,size,aluminos_memory::boot::RegionKind::Reserved)),Some((start+size,len-size,kind))]
+        } else { [Some((start,len,kind)),None] }
+    }).flatten();
     let mut manifest = boot_memory::prepare_with_shared_firmware(owned_image, sections, hhdm, inputs, shared_range)
         .expect("invalid retained boot map");
+    if let Some(range)=dma_wc {
+        let ordinary=boot_memory::hhdm_ram_mapping(range,hhdm).unwrap();
+        manifest.insert(aluminos_memory::Mapping::new(ordinary.virtual_range(),range,
+            aluminos_memory::Permissions::ReadWrite,aluminos_memory::MemoryKind::DmaWriteCombining).unwrap())
+            .expect("exclusive DMA control mapping");
+    }
     let display_boot = if DISPLAY_CASE && !cfg!(feature="test-gpu") {
         match boot_display::discover(&FRAMEBUFFER, hhdm, memory.entries()) {
             Ok(display) => {
@@ -672,7 +706,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // USABLE RAM has no other allocator or references. The sole CPU has
         // interrupts masked and the image-backed heap is initialized above.
         let resources = alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
-            frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries())
+            frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries(),dma_wc)
         }.expect("physical frame ownership")));
         let (frames, active) = resources.split();
         // HEAP.init above authenticated and initialized the retained image arena.
@@ -1074,7 +1108,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             #[cfg(all(feature="test-browser",feature="test-vkquake"))]
             if launch.as_ref().expect("launch proof").application()==application::Application::IntelOffscreen {
                 unsafe {cxx_guest::run(host,frames,cxx_image,
-                    cxx_guest::Graphics::Intel(namespace.intel.take().expect("selected Intel owner")),
+                    cxx_guest::Graphics::IntelOffscreen(namespace.intel.take().expect("selected Intel owner")),
                     system_root,smp_prepared,namespace.inputs.take().expect("system input"),
                     core::mem::take(&mut namespace.nvme))}
             }
@@ -1083,7 +1117,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // One boot ELF and one native ABI. The session request chooses
                 // its initial application after the same device admission.
                 unsafe {cxx_guest::run(host,frames,cxx_image,
-                    namespace.nvidia_display.take().expect("system GPU").into(),
+                    match namespace.intel.take(){Some(gpu)=>cxx_guest::Graphics::Intel(gpu),None=>namespace.nvidia_display.take().expect("system GPU").into()},
                     system_root,smp_prepared,
                     namespace.inputs.take().expect("system input"),core::mem::take(&mut namespace.nvme))}
             }
@@ -1106,9 +1140,19 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                         .and_then(|pages| total.checked_add(pages))
                 }).expect("classified physical page count");
                 #[cfg(feature="test-browser-nvidia")]
-                let mut gpu=alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
-                #[cfg(feature="test-browser-nvidia")]
-                gpu.install_audio(|| browser_guest::audio_thread_identity().and_then(|(id,engine)| (!engine).then_some(id)),browser_guest::audio_record).expect("NVIDIA audio owner");
+                let nvidia_device=|mut gpu:alloc::boxed::Box<nvidia_probe::RetainedDisplay>| {
+                    gpu.install_audio(|| browser_guest::audio_thread_identity().and_then(|(id,engine)| (!engine).then_some(id)),browser_guest::audio_record).expect("NVIDIA audio owner");
+                    gpu
+                };
+                #[cfg(feature="test-browser-mesa")]
+                let gpu=if let Some(intel)=namespace.intel.take() {
+                    let mode=intel_application::discover_display(&intel).expect("Intel HDMI EDID timing");
+                    browser_gpu::Device::Intel(alloc::boxed::Box::new(intel),frames,mode)
+                } else {
+                    browser_gpu::Device::Nvidia(nvidia_device(alloc::boxed::Box::new(namespace.nvidia_display.take().expect("selected NVIDIA display"))))
+                };
+                #[cfg(all(feature="test-browser-nvidia",not(feature="test-browser-mesa")))]
+                let gpu=nvidia_device(alloc::boxed::Box::new(namespace.nvidia_display.take().expect("selected NVIDIA display")));
                 #[cfg(feature="test-browser-mesa")]
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>={
                     let (width,height)=browser_gpu::output_layout(&gpu).expect("native output layout").extent();

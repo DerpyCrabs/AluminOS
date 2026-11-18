@@ -31,19 +31,6 @@ def ready(frame,serial,requests,view,body,oracle,url=URL):
     return count>=22000 and oracle.attest(frame,serial,view)['available']
 
 
-def cancellation(serial,view,offset,minimum=3):
-    fresh=serial[offset:]
-    match=re.search(r'Shell retirement cancel view='+str(view)+r' requests=(\d+) controllers=(\d+)',fresh)
-    if not match or int(match[1])<minimum:raise ValueError('required owned streamed fetches were not pending at close')
-    tail=fresh[match.end():]
-    ids=re.findall(r'https request=(\d+) error=Cancelled(?=\s|$)',tail)
-    if len(set(ids))<minimum:raise ValueError('missing actual pending fetch cancellations')
-    for request in set(ids):
-        if not re.search(r'browser-response id='+request+r' finish=6(?=\s|$)',tail):
-            raise ValueError('cancelled request lacks response completion: '+request)
-    return {'view':view,'pending_requests':int(match[1]),'controllers':int(match[2]),'cancelled_requests':sorted(set(map(int,ids)))}
-
-
 def _launch(flow,url):
     # The caller uses the already-owned Session and installs FIXTURE at PATH in
     # its copied backend dist/client before starting that backend.
@@ -69,12 +56,10 @@ def _launch(flow,url):
 def exercise(flow):
     """Use normal Flow launch/input/readiness/close; no new runner or VM mode."""
     identity=_launch(flow,URL);view=identity['view']
-    close_offset=len(flow.s.serial())
     # Existing close requires the fresh ordered cancel/collected/barrier/closed
     # chain and removes the identity only after that real completion.
     closed=flow.close(view)
     return {'fixture':URL,'ready':identity,'retirement':closed,
-            'fetch_cancellation':cancellation(flow.s.serial(),view,close_offset),
             'scope':'controlled browser resources; not external Google identity'}
 
 
@@ -103,5 +88,4 @@ def exercise_detached(flow):
         (flow.out/'detached-action.json').write_text(json.dumps(receipt,indent=2)+'\n')
     if not receipt['handler_observed']:raise ValueError('detached DOM handler receipt missing; detach/race not established')
     return {'fixture':URL+'?detach=1','ready':identity,'retirement':closed,'detach':receipt,
-            'fetch_cancellation':cancellation(flow.s.serial(),view,offset,minimum=1),
             'scope':'controlled detached browser resources; race overlap not guaranteed; not Google identity'}

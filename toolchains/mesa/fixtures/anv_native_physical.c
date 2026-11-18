@@ -9,11 +9,11 @@
 typedef int VkResult;
 enum { VK_SUCCESS, VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_OUT_OF_HOST_MEMORY,
        VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE, INTEL_KMD_TYPE_ALUMINOS,
-       ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16, VK_API_VERSION_1_0 };
+       ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16, VK_API_VERSION_1_1 };
 enum { VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1,
        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4,
        VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 8, VK_QUEUE_GRAPHICS_BIT = 1,
-       VK_QUEUE_COMPUTE_BIT = 2, VK_QUEUE_TRANSFER_BIT = 4, INTEL_ENGINE_CLASS_RENDER = 0 };
+       VK_QUEUE_COMPUTE_BIT = 2, VK_QUEUE_TRANSFER_BIT = 4, VK_QUEUE_VIDEO_DECODE_BIT_KHR = 32, INTEL_ENGINE_CLASS_VIDEO = 2, INTEL_ENGINE_CLASS_RENDER = 0 };
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 struct list_head { struct list_head *next, *prev; };
 static void list_addtail(struct list_head *node, struct list_head *head)
@@ -23,13 +23,15 @@ struct intel_device_info {
    int kmd_type, verx10; uint64_t gtt_size; bool no_jay;
    struct {struct {int mem; struct {uint64_t size, free;} mappable;} sram;} mem;
 };
-struct anv_instance { struct vk_instance vk; void *native_owner; struct intel_device_info native_info; };
+struct anv_instance { struct vk_instance vk; void *native_owner; struct intel_device_info native_info; bool native_vcs_ready; };
 struct vk_properties { unsigned apiVersion; };
 struct vk_sync_type { int unused; };
 struct vk_physical_device {
    struct list_head link; const struct vk_sync_type **supported_sync_types;
    const void *pipeline_cache_import_ops; struct vk_properties properties;
-   unsigned supported_features, supported_extensions;
+   struct {bool synchronization2, timelineSemaphore, samplerYcbcrConversion;} supported_features;
+   struct {bool KHR_swapchain, KHR_video_queue, KHR_video_decode_queue, KHR_video_decode_h264,
+                KHR_synchronization2, KHR_timeline_semaphore;} supported_extensions;
 };
 struct vk_physical_device_dispatch_table { int initialized; };
 struct anv_memory_heap { uint64_t size; unsigned flags; };
@@ -48,7 +50,7 @@ struct anv_physical_device {
    struct {unsigned heap_count, type_count, default_buffer_mem_types, dynamic_visible_mem_types;
            struct anv_memory_heap heaps[1]; struct anv_memory_type types[2]; int *heaps_budget;} memory;
    const struct vk_sync_type *sync_types[2];
-   struct {unsigned family_count; struct anv_queue_family families[1];} queue;
+   struct {unsigned family_count; struct anv_queue_family families[2];} queue;
    struct compiler *compiler; struct isl_device isl_dev;
 };
 static const int anv_physical_device_entrypoints;
@@ -101,19 +103,20 @@ static void gfx125_init_instructions(struct anv_physical_device *d) { (void)d; g
 #undef free
 int main(void)
 {
-   for (failure = 0; failure < 10; failure++) {
+   for (failure = 0; failure <= 10; failure++) {
       allocations = live = bases = drircs = layouts = properties = generations = 0;
       struct anv_instance instance = {.native_owner = &failure, .native_info = {
          .kmd_type = INTEL_KMD_TYPE_ALUMINOS, .verx10 = 125, .gtt_size = 1ull << 48,
          .mem.sram.mappable = {.size = 1ull << 30, .free = 1ull << 29},
       }};
+      instance.native_vcs_ready = failure == 10;
       struct list_head *head = &instance.vk.physical_devices.list;
       head->next = head->prev = head;
       if (failure == 7) instance.native_owner = NULL;
       if (failure == 8) instance.native_info.kmd_type = -1;
       if (failure == 9) instance.native_info.verx10 = 200;
       VkResult result = aluminos_anv_enumerate(&instance.vk);
-      if (failure) {
+      if (failure && failure != 10) {
          assert(result != VK_SUCCESS && head->next == head && head->prev == head);
          assert(!live && !bases && !drircs && !properties && !generations);
          if (failure >= 7) assert(!allocations);
@@ -126,9 +129,16 @@ int main(void)
       assert(d->memory.type_count == 2 && d->memory.types[0].propertyFlags == 15);
       assert(!d->memory.types[0].dynamic_visible && d->memory.types[1].dynamic_visible);
       assert(d->memory.default_buffer_mem_types == 1 && d->memory.dynamic_visible_mem_types == 2);
-      assert(d->queue.family_count == 1 && d->queue.families[0].queueCount == 1 && d->queue.families[0].queueFlags == 7);
+      assert(d->vk.supported_extensions.KHR_swapchain);
+      assert(d->queue.family_count == (instance.native_vcs_ready ? 2u : 1u) && d->queue.families[0].queueCount == 1 && d->queue.families[0].queueFlags == 7);
+      if (instance.native_vcs_ready) {
+         assert(d->queue.families[1].queueFlags == VK_QUEUE_VIDEO_DECODE_BIT_KHR);
+         assert(d->queue.families[1].engine_class == INTEL_ENGINE_CLASS_VIDEO);
+      }
       assert(d->vk.supported_sync_types[0] == &aluminos_nvk_sync_type && !d->vk.supported_sync_types[1]);
-      assert(d->vk.properties.apiVersion == VK_API_VERSION_1_0 && !d->vk.supported_features && !d->vk.supported_extensions);
+      assert(d->vk.supported_extensions.KHR_video_decode_h264 == instance.native_vcs_ready);
+      assert(d->vk.supported_features.samplerYcbcrConversion == instance.native_vcs_ready);
+      assert(d->vk.properties.apiVersion == VK_API_VERSION_1_1);
       assert(!d->uses_relocs && d->rt_change_needs_flush && d->isl_dev.requires_padding && !d->has_scratch_page);
       head->next = head->prev = head; /* Mesa instance unlinks before destroy. */
       anv_physical_device_destroy(&d->vk);

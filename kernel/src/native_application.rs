@@ -14,7 +14,12 @@ impl ScreenClaim {
  }
  fn release(&mut self){assert!(self.users>0);self.users-=1;if self.users==0{self.window=0;self.device=0;}}
 }
-struct Screen {index:u32,mode:Output,claim:spin::Mutex<ScreenClaim>}
+enum Presenter { Nvidia, Intel(*mut c_void) }
+struct GameScanout { output:*mut c_void, dispatch:*mut c_void, display:spin::Mutex<crate::intel_memory::BrowserScanout> }
+struct Screen {
+ index:u32,mode:Output,claim:spin::Mutex<ScreenClaim>,
+ presenter:Presenter,immediate_present:bool,
+}
 impl Screen {
  fn claimed(&self)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().users!=0)}
  fn acquire(&self,window:u64,device:usize)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().acquire(window,device))}
@@ -27,8 +32,12 @@ impl Window {
  fn output(&self)->Arc<Screen>{crate::arch::runtime::with_local_interrupts_masked(||self.screen.lock().clone())}
  fn set_output(&self,o:Arc<Screen>){crate::arch::runtime::with_local_interrupts_masked(||*self.screen.lock()=o);}
 }
-struct State {gpu:Option<Box<RetainedDisplay>>,owner:*mut c_void,
- info:crate::nvidia_gsp_init::RenderInfo,leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,next:u64,
+enum Graphics {
+ Nvidia{gpu:Box<RetainedDisplay>,owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo},
+ Intel{gpu:crate::intel_application::GraphicsOwner,scanout:Box<GameScanout>},
+}
+struct State {gpu:Option<Graphics>,provider:&'static Provider,
+ leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,next:u64,
  inputs:alloc::vec::Vec<crate::input_device::NativeInput>,usb_services:Vec<crate::usb_service::Running>,events:VecDeque<Input>,position:[f32;2],visible:Option<u64>}
 static STATE:AtomicPtr<State>=AtomicPtr::new(core::ptr::null_mut());
 // Immutable identity is separate from the exclusively borrowed UI state.
@@ -52,7 +61,7 @@ unsafe extern "C" {
  fn aluminos_nvk_application_surface(id:u64,instance:*mut c_void,allocator:*const c_void,out:*mut u64)->i32;
  fn aluminos_nvk_application_support(instance:*mut c_void,physical:*mut c_void,family:u32)->u32;
 }
-static WINDOW_PROVIDER:Provider=Provider{
+const WINDOW_PROVIDER:Provider=Provider{
  output:window_output,create:window_create,geometry:window_geometry,fullscreen:window_fullscreen,
  visible:window_visible,title:window_title,relative:window_relative,destroy:window_destroy,poll:window_poll,
  vulkan_proc:aluminos_nvk_application_proc,vulkan_surface:aluminos_nvk_application_surface,vulkan_support:aluminos_nvk_application_support,
@@ -72,9 +81,32 @@ pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:alloc::vec::Vec<crate::i
  gpu.install_audio(||Some(current()),|args|crate::application_runtime::output(alloc::format!("AluminOS: HDA {args}\n").as_bytes())).expect("application audio");
  let mut screens=Vec::new();let mut x=0i32;
  for i in 0..gpu.render_output_count(){let surface=gpu.render_output_surface(i).unwrap();let (_,_,timing)=gpu.render_output_mode(i).unwrap();
-  screens.push(Arc::new(Screen{index:i as u32,mode:Output{geometry:Geometry{x,y:0,width:surface.width,height:surface.height},refresh:timing.refresh_millihz().unwrap()},claim:spin::Mutex::new(ScreenClaim::default())}));x=x.checked_add(surface.width as i32).unwrap();}
+  screens.push(Arc::new(Screen{index:i as u32,presenter:Presenter::Nvidia,immediate_present:true,mode:Output{geometry:Geometry{x,y:0,width:surface.width,height:surface.height},refresh:timing.refresh_millihz().unwrap()},claim:spin::Mutex::new(ScreenClaim::default())}));x=x.checked_add(surface.width as i32).unwrap();}
  let info=gpu.render_info().expect("application GPU identity");
  let owner=unsafe{aluminos_nvk_owner_create((&mut *gpu as *mut RetainedDisplay).cast(),&Operations::native())};assert!(!owner.is_null());
+ install(Graphics::Nvidia{gpu,owner,info},&WINDOW_PROVIDER,screens,inputs,frames);
+}
+unsafe extern "C" {
+ fn aluminos_anv_application_proc(instance:*mut c_void,name:*const c_char)->Proc;
+ fn aluminos_anv_application_surface(id:u64,instance:*mut c_void,allocator:*const c_void,out:*mut u64)->i32;
+ fn aluminos_anv_output_create(scanout:*const c_void)->*mut c_void;
+ fn aluminos_anv_output_destroy(output:*mut c_void);
+ fn aluminos_anv_wsi_presenter(display:*const c_void,device:*mut c_void,index:u32,info:*const c_void,out:*mut Consumer)->i32;
+}
+static INTEL_PROVIDER:Provider=Provider{vulkan_proc:aluminos_anv_application_proc,vulkan_surface:aluminos_anv_application_surface,..WINDOW_PROVIDER};
+pub(crate) fn start_intel(gpu:Box<crate::intel_memory::Retained>,inputs:Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
+ let display=crate::intel_application::discover_display(&gpu).expect("Intel application HDMI mode");
+ let timing=display.0;
+ let (gpu,scanout)=crate::intel_application::GraphicsOwner::new(gpu,frames,display,true);
+ let mode=Output{geometry:Geometry{x:0,y:0,width:timing.width,height:timing.height},refresh:timing.refresh_millihz().unwrap()};
+ let mut scanout=Box::new(GameScanout{output:core::ptr::null_mut(),dispatch:gpu.dispatch(),display:spin::Mutex::new(scanout)});
+ scanout.output=unsafe{aluminos_anv_output_create(core::ptr::from_ref(&*scanout).cast())};
+ assert!(!scanout.output.is_null(),"Intel output worker");
+ let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Intel(scanout.output),immediate_present:true});
+ crate::native_usb_audio::install(||Some(current()));
+ install(Graphics::Intel{gpu,scanout},&INTEL_PROVIDER,alloc::vec![screen],inputs,frames);
+}
+fn install(gpu:Graphics,provider:&'static Provider,screens:Vec<Arc<Screen>>,inputs:Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
  assert!(UI_OWNER.get().is_none(),"native application already installed");
  UI_OWNER.call_once(current);
  let (inputs,usb_services)=crate::arch::runtime::with_local_interrupts_masked(||{
@@ -87,29 +119,62 @@ pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:alloc::vec::Vec<crate::i
   }else{proxies.push(device);}}
   (proxies,running)
  });
- let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,usb_services,events:VecDeque::new(),position:[0.0;2],visible:None});
+ let s=Box::new(State{gpu:Some(gpu),provider,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,usb_services,events:VecDeque::new(),position:[0.0;2],visible:None});
  assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
- assert!(crate::native_window::install(&WINDOW_PROVIDER));
- crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=virtio audio=hda\n");
+ assert!(crate::native_window::install(provider));
+ crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=ready\n");
 }
 pub(crate) fn stop(){
  if STATE.load(Ordering::Acquire).is_null(){return;}
  let s=state();if s.gpu.is_none(){return;}
  assert_eq!(s.leases.load(Ordering::Acquire),0,"application Vulkan instances still alive");
  assert!(s.screens.iter().all(|o|!o.claimed()),"application swapchains still alive");
- assert!(crate::native_window::uninstall(&WINDOW_PROVIDER));
+ assert!(crate::native_window::uninstall(s.provider));
  loop {
   let service=crate::arch::runtime::with_local_interrupts_masked(||s.usb_services.pop());
   let Some(service)=service else{break;};service.stop().expect("application USB join");
  }
- unsafe{aluminos_nvk_owner_destroy(s.owner)};s.owner=core::ptr::null_mut();
- s.gpu.take().unwrap().shutdown().expect("application GPU shutdown");
+ match s.gpu.take().unwrap(){
+  Graphics::Nvidia{gpu,owner,..}=>{unsafe{aluminos_nvk_owner_destroy(owner)};gpu.shutdown().expect("application GPU shutdown");}
+  Graphics::Intel{gpu,scanout}=>{unsafe{aluminos_anv_output_destroy(scanout.output)};gpu.finish(scanout.display.into_inner().stop()).expect("Intel application shutdown");}
+ }
  crate::application_runtime::output(b"AluminOS: native-application shutdown=verified\n");
 }
 unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leases.fetch_sub(1,Ordering::AcqRel),1);}
 #[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_gpu_acquire(out:*mut ApplicationGpu)->i32 {
- let s=state();if s.gpu.is_none() || s.leases.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return -3;}
- unsafe{out.write(ApplicationGpu{owner:s.owner,ops:*aluminos_nvk_owner_callbacks(),info:s.info,release:release_gpu});}0
+ let s=state();let Some(Graphics::Nvidia{owner,info,..})=s.gpu.as_ref() else{return -3;};if s.leases.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return -3;}
+ unsafe{out.write(ApplicationGpu{owner:*owner,ops:*aluminos_nvk_owner_callbacks(),info:*info,release:release_gpu});}0
+}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_application_create(info:*const c_void,allocator:*const c_void,out:*mut *mut c_void)->i32 {
+ unsafe{out.write(core::ptr::null_mut());}
+ let Some(Graphics::Intel{gpu,..})=state().gpu.as_ref() else{return -3;};
+ unsafe{gpu.create_instance(info,allocator,out)}
+}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_scanout_image(context:*const GameScanout,address:u64,install:bool)->i32 {
+ let scanout=unsafe{&*context};
+ let result=unsafe{crate::intel_memory::owner::on_home(scanout.dispatch,|p|{
+     let provider=&mut *p.cast::<crate::intel_memory::owner::Provider<'_>>();
+     match provider.scanout_mapping(address,install) {
+         Ok(())=>0,Err(e)=>e,
+     }
+ })};
+ match result {0=>0,2=>-2,_=>-4}
+}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,immediate:bool)->i32 {
+ let scanout=unsafe{&*context};
+ let result=unsafe{crate::intel_memory::owner::on_home(scanout.dispatch,|p|{
+     let provider=&*p.cast::<crate::intel_memory::owner::Provider<'_>>();
+     let mut display=scanout.display.lock();
+     let result=if address==0 {
+         let slot=display.back_slot();
+         display.flip(slot,false)
+     } else {
+         let Some(base)=provider.scanout_address(address) else {return 1;};
+         display.flip_tile4(base,immediate)
+     };
+     if result.is_ok(){0}else{4}
+ })};
+ if result==0 {0}else{-4}
 }
 unsafe extern "C" fn window_output(index:u32,out:*mut Output)->i32 {let s=state();let Some(screen)=s.screens.get(index as usize)else{return 0;};unsafe{out.write(screen.mode)};1}
 unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {
@@ -151,7 +216,10 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
  let screen=w.output();let g=w.bounds();if g.width!=screen.mode.geometry.width || g.height!=screen.mode.geometry.height{return -3;}
  if !screen.acquire(w.id,d as usize){return -1000000001;}
  let index=screen.index;
- let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr())};
+ let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{match screen.presenter {
+  Presenter::Nvidia=>aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr()),
+  Presenter::Intel(context)=>aluminos_anv_wsi_presenter(context.cast(),d,index,info,inner.as_mut_ptr()),
+ }};
  if result!=0{screen.release();return result;}
  let inner=unsafe{inner.assume_init()};
  let create_image=inner.create_image.map(|_|create_image as unsafe extern "C" fn(*mut c_void,*const c_void,*mut u64,*mut u64)->i32);
@@ -164,7 +232,8 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
  let Some(w)=window(state(),id)else{return -1000000000;};
  // Transfer one strong reference to the C bridge. It releases this temporary
  // lease after the surface acquires its own reference, including error paths.
- unsafe{out.write(SurfaceOwner{owner:Arc::into_raw(w).cast_mut().cast(),retain,release,snapshot,connect,immediate_present:1})};0
+ let immediate_present=u32::from(w.output().immediate_present);
+ unsafe{out.write(SurfaceOwner{owner:Arc::into_raw(w).cast_mut().cast(),retain,release,snapshot,connect,immediate_present})};0
 }
 fn scancode(key:Key)->u32 {match key {
  Key::Us(c)=>match c.to_ascii_lowercase(){'a'..='z'=>4+c.to_ascii_lowercase() as u32-'a' as u32,'1'..='9'=>30+c as u32-'1' as u32,'0'=>39,' '=>44,'-'=>45,'='=>46,'['=>47,']'=>48,'\\'=>49,';'=>51,'\''=>52,'`'=>53,','=>54,'.'=>55,'/'=>56,_=>0},

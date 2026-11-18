@@ -22,11 +22,13 @@ class NativeOpen(unittest.TestCase):
 
     def test_actual_binding_resolves_path_before_typed_launch(self):
         source=Path(os.environ.get('ALUMINOS_OPEN_BINDINGS_SOURCE',ROOT/'personality/derp-desktop/Bindings.cpp')).read_text()
-        start=source.index('static Optional<u64> source_document(')
+        start=source.index('static Optional<Web::HTML::CrossProcessId> source_document(')
         end=source.index('static JS::ThrowCompletionOr<JS::Value> root(',start)
         (ROOT/'target').mkdir(exist_ok=True)
         directory=Path(tempfile.mkdtemp(dir=ROOT/'target',prefix='native-open-binding-'))
-        (directory/'native-open.inc').write_text(source[start:end])
+        helper=(ROOT/'personality/derp-desktop/ScriptValues.h').read_text()
+        identity=helper[helper.index('inline Optional<Web::HTML::CrossProcessId> source_document('):].split('\n}',1)[0]+'\n}\n'
+        (directory/'native-open.inc').write_text(identity+source[start:end])
         binary=directory/'test'
         with (directory/'compile.log').open('w') as log:
             subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-O0','-Wall','-Wextra','-Werror',

@@ -18,6 +18,18 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 DEVICE='0000:00:02.0'
 PCI=Path('/sys/bus/pci/devices')/DEVICE
+HOLD=Path('/run/aluminos-intel-hold.json')
+
+def held_directory():
+    if not HOLD.exists():return None
+    receipt=json.loads(HOLD.read_text())
+    directory=Path(receipt['directory']).resolve()
+    if receipt.get('device')!=DEVICE or not directory.is_relative_to(ROOT/'target/xtask/logs'):
+        raise ValueError('invalid Intel hold receipt')
+    state=json.loads((directory/'host-before.json').read_text())
+    if state.get('device')!=DEVICE or not (state.get('retain_vfio') or state.get('release_pending')):
+        raise ValueError('incomplete Intel hold receipt')
+    return directory
 
 def run(*args,**kwargs):
     return subprocess.run(list(map(str,args)),check=True,**kwargs)
@@ -77,7 +89,7 @@ def image_prepare(directory):
             for line in result.stdout.splitlines():
                 match=re.search(r'(?:=>\s+)?(/\S+)\s+\(',line)
                 if match:copy(Path(match[1]))
-        for name in ('bash','mount','modprobe','sleep','sync','cat','mkdir','dmesg','poweroff','env'):
+        for name in ('bash','mount','modprobe','sleep','sync','cat','mkdir','dmesg','poweroff','env','timeout'):
             binary(Path(shutil.which(name) or '/missing'))
         (root/'usr/bin/sh').symlink_to('bash')
         binary(probe);shutil.copyfile(probe,root/'usr/bin/gpu-probe');(root/'usr/bin/gpu-probe').chmod(0o755)
@@ -100,6 +112,33 @@ mount -t tmpfs tmpfs /tmp
 export XDG_RUNTIME_DIR=/run VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json
 modprobe i915
 sleep 2
+mount -t debugfs debugfs /sys/kernel/debug
+for connector in /sys/class/drm/card*-*; do
+    [ -f "$connector/status" ] || continue
+    echo "IGD CONNECTOR ${connector##*/} status=$(cat "$connector/status") enabled=$(cat "$connector/enabled")"
+    cat "$connector/modes"
+done
+for card in /sys/kernel/debug/dri/[0-9]*; do
+    case ${card##*/} in *[!0-9]*) continue ;; esac
+    [ -e "/sys/class/drm/card${card##*/}" ] || continue
+    for report in state i915_display_info i915_power_domain_info i915_ddb_info; do
+        [ -r "$card/$report" ] || continue
+        echo "IGD DISPLAY $report"
+        cat "$card/$report"
+    done
+    /usr/bin/gpu-probe --display-registers "/sys/class/drm/card${card##*/}/device/resource0"
+    crc="$card/crtc-0/crc"
+    if [ -w "$crc/control" ]; then
+        for source in plane1 pipe; do
+            if echo "$source" > "$crc/control"; then
+                echo "IGD CRC source=$source"
+                timeout 2 bash -c 'cat "$1" | { for i in 1 2 3; do IFS= read -r sample || exit 1; echo "$sample"; done; }' sh "$crc/data"
+                echo "IGD CRC read-status=$?"
+                echo none > "$crc/control"
+            fi
+        done
+    fi
+done
 dmesg
 /usr/bin/gpu-probe
 status=$?
@@ -133,15 +172,30 @@ def validate_dma(state):
     if state['default_domain'] not in ('identity','DMA','DMA-FQ') or state['noiommu']!='disabled' or state['unsafe_interrupts']!='N' or not state['iommu']:
         raise ValueError('unsafe or missing IOMMU: '+str(state))
 
-def inspect():
+def check_live_identity(device):
+    # sysfs vendor/device attributes survive a failed FLR. Read the actual
+    # configuration header before granting a new VM ownership.
+    with (device/'config').open('rb', buffering=0) as config:
+        identity = config.read(4)
+    if identity != bytes.fromhex('8680517d'):
+        raise ValueError(f'Intel PCI configuration unavailable or mismatched: {identity.hex()}')
+
+def inspect(*, releasing=False):
+    held=held_directory()
+    if held and json.loads((held/'host-before.json').read_text()).get('release_pending'):
+        raise ValueError('Intel release pending; retry explicit release before launching a VM')
     group=PCI/'iommu_group'
+    if not releasing:check_live_identity(PCI)
     state=dict(device=DEVICE,vendor=(PCI/'vendor').read_text().strip(),id=(PCI/'device').read_text().strip(),
                group=str(group.resolve()),members=sorted(p.name for p in (group/'devices').iterdir()),driver=driver(),
                reset=(PCI/'reset_method').read_text().split(),override=(PCI/'driver_override').read_text().strip(),gdm=active('gdm.service'))
-    if state['vendor']!='0x8086' or state['id']!='0x7d51' or state['members']!=[DEVICE] or 'flr' not in state['reset'] or state['driver']!='i915':
+    expected='vfio-pci' if held else 'i915'
+    if state['vendor']!='0x8086' or state['id']!='0x7d51' or state['members']!=[DEVICE] or 'flr' not in state['reset'] or state['driver']!=expected:
         raise ValueError('unexpected host IGD ownership/isolation: '+str(state))
     if (PCI/'sriov_numvfs').read_text().strip()!='0':raise ValueError('active virtual functions')
-    if state['override'] not in ('','(null)'):raise ValueError('existing driver override')
+    if state['override'] not in (('vfio-pci',) if held else ('','(null)')):raise ValueError('existing driver override')
+    if held and state['gdm']:raise ValueError('display manager active during Intel hold')
+    state['retain_vfio']=bool(held)
     if subprocess.run(['pgrep','-x','qemu-system-x86'],stdout=subprocess.DEVNULL).returncode==0:raise ValueError('another QEMU exists')
     # This is the host driver's DEFAULT domain, not the domain VFIO attaches.
     # Intel graphics may use identity on the host; VFIO's type1 container still
@@ -172,6 +226,12 @@ def recover(directory):
                     if not stat.exists():break
                     time.sleep(.05)
                 if stat.exists():os.kill(owner['pid'],signal.SIGKILL)
+        if state.get('retain_vfio') and (not state.get('capture_hold') or HOLD.exists()):
+            # A held session returns to VFIO, not to a Linux graphics owner.
+            # QEMU still performs its ordinary device reset on open/close.
+            if driver()!='vfio-pci':raise RuntimeError('lost retained Intel VFIO ownership')
+            write_json(directory/'host-retained.json',dict(driver=driver(),success=True))
+            return
         if driver()=='vfio-pci':syswrite(PCI/'driver/unbind',DEVICE)
         syswrite(PCI/'driver_override','\n')
         if driver() is None:syswrite(Path('/sys/bus/pci/drivers_probe'),DEVICE)
@@ -203,11 +263,12 @@ def assigned(directory, maximum_seconds):
     run('systemd-run','--unit',unit,f'--on-active={maximum_seconds+120}s',sys.executable,Path(__file__).resolve(),'--recover',directory)
     outcome=dict(success=False)
     try:
-        if state['gdm']:run('systemctl','stop','gdm.service',timeout=30)
-        run('modprobe','vfio-pci')
-        syswrite(PCI/'driver_override','vfio-pci')
-        syswrite(PCI/'driver/unbind',DEVICE)
-        syswrite(Path('/sys/bus/pci/drivers_probe'),DEVICE)
+        if not state.get('retain_vfio'):
+            if state['gdm']:run('systemctl','stop','gdm.service',timeout=30)
+            run('modprobe','vfio-pci')
+            syswrite(PCI/'driver_override','vfio-pci')
+            syswrite(PCI/'driver/unbind',DEVICE)
+            syswrite(Path('/sys/bus/pci/drivers_probe'),DEVICE)
         if driver()!='vfio-pci':raise ValueError('IGD did not bind VFIO')
         yield
         outcome['success']=True
@@ -232,7 +293,7 @@ def cycle(directory,image,seconds,number,submission='guc'):
     args=['/usr/bin/qemu-system-x86_64','-machine','q35,accel=kvm','-cpu','host','-smp','4','-m','4096','-nodefaults','-display','none','-monitor','none',
           '-serial','file:'+str(out/'serial.log'),'-kernel',image['kernel'],'-append','root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1'+submission_arguments(submission),
           '-drive',f'file={disk},if=none,id=root,format=raw','-device','virtio-blk-pci,drive=root,addr=04.0',
-          '-device',f'vfio-pci,host={DEVICE},addr=02.0,x-igd-opregion=off,rombar=0','-no-reboot']
+          '-device',f'vfio-pci,host={DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=off,rombar=0,ats=off','-no-reboot']
     write_json(out/'command.json',args)
     result=dict(success=False,scope='Linux headless Intel Vulkan buffer fill/readback; no AluminOS driver or physical display qualification')
     try:
@@ -260,12 +321,55 @@ def cycle(directory,image,seconds,number,submission='guc'):
     finally:write_json(out/'outcome.json',result)
     return result
 
+def hold_device(directory):
+    existing=held_directory()
+    if existing:
+        inspect()
+        return dict(success=True,held=True,original=str(existing))
+    with assigned(directory,30):
+        state=json.loads((directory/'host-before.json').read_text())
+        state['retain_vfio']=True
+        state['capture_hold']=True
+        # Commit retention only after binding succeeds. The independent guard
+        # reads this same target state if the coordinator is lost afterwards.
+        write_json(directory/'host-before.json',state)
+        try:write_json(HOLD,dict(device=DEVICE,directory=str(directory)))
+        except BaseException:
+            state['retain_vfio']=False
+            write_json(directory/'host-before.json',state)
+            raise
+    return dict(success=True,held=True,original=str(directory))
+
+def release_device():
+    directory=held_directory()
+    if directory is None:raise ValueError('no retained Intel ownership')
+    state=json.loads((directory/'host-before.json').read_text())
+    if not state.get('release_pending'):
+        inspect(releasing=True) # Reject a live VM or ownership changes before touching the host.
+    elif subprocess.run(['pgrep','-x','qemu-system-x86'],stdout=subprocess.DEVNULL).returncode==0:
+        raise ValueError('another QEMU exists')
+    state['retain_vfio']=False
+    state['release_pending']=True
+    write_json(directory/'host-before.json',state)
+    recover(directory) # Keep receipt on failure so explicit release can retry.
+    HOLD.unlink()
+    return dict(success=True,held=False,original=str(directory))
+
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--prepare',action='store_true');parser.add_argument('--submission',choices=('guc','execlists'),default='guc');parser.add_argument('--recover',type=Path);parser.add_argument('--timeout',type=int,default=60);opts=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--prepare',action='store_true');parser.add_argument('--submission',choices=('guc','execlists'),default='guc');parser.add_argument('--recover',type=Path);parser.add_argument('--timeout',type=int,default=60)
+    actions=parser.add_mutually_exclusive_group();actions.add_argument('--hold',action='store_true');actions.add_argument('--release',action='store_true');opts=parser.parse_args()
     if opts.recover:recover(opts.recover);return
     if not 10<=opts.timeout<=120:raise ValueError('timeout must be 10..120 seconds per cycle')
     directory=ROOT/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}';directory.mkdir(parents=True)
     print('Invocation: '+str(directory),flush=True)
+    if opts.hold or opts.release:
+        if os.geteuid()!=0:raise ValueError('Intel ownership requires root')
+        with open('/run/lock/aluminos-vfio.lock','w') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            result=hold_device(directory) if opts.hold else release_device()
+            write_json(directory/'outcome.json',result)
+            print(json.dumps(result),flush=True)
+        return
     image=image_prepare(directory)
     if opts.prepare:return
     if os.geteuid()!=0:raise ValueError('hardware test requires root')

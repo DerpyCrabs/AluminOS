@@ -6,9 +6,6 @@ from target_anv_device import body
 def adapt_image_lifecycle(text):
     text = replace_once(text, '#include "anv_private.h"',
                         '#include "anv_private.h"\n#include "anv_native_device.h"')
-    text = body(text, 'static VkResult\nadd_video_buffers(',
-                'static VkResult\nadd_primary_surface(',
-                '   return VK_ERROR_FEATURE_NOT_PRESENT;')
     text = remove_span(text, 'static void\nanv_image_finish_sparse_bindings(',
                        'bool\nanv_image_view_formats_incomplete(')
     text = replace_once(text, '   vk_image_init(&device->vk, &image->vk, pCreateInfo);',

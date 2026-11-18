@@ -8,7 +8,7 @@
 
 void aluminos_nvk_swapchain_image_destroy(VkDevice device, VkImage image, VkDeviceMemory memory)
 {
-   struct vk_device_dispatch_table *vk=&nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk=&vk_device_from_handle(device)->dispatch_table;
    if (image) vk->DestroyImage(device,image,NULL);
    if (memory) vk->FreeMemory(device,memory,NULL);
 }
@@ -16,14 +16,26 @@ void aluminos_nvk_swapchain_image_destroy(VkDevice device, VkImage image, VkDevi
 static VkResult image_create(VkDevice device, const VkImageCreateInfo *info, bool scanout,
                              VkImage *out_image, VkDeviceMemory *out_memory)
 {
-   *out_image=VK_NULL_HANDLE; *out_memory=VK_NULL_HANDLE;
-   struct nvk_device *dev=nvk_device_from_handle(device);
-   struct nvk_physical_device *physical=nvk_device_physical_mut(dev);
-   struct vk_device_dispatch_table *vk=&dev->vk.dispatch_table;
    VkImage image=VK_NULL_HANDLE;
+   *out_image=VK_NULL_HANDLE;
+   *out_memory=VK_NULL_HANDLE;
+   VkResult result=vk_device_from_handle(device)->dispatch_table.CreateImage(device,info,NULL,&image);
+   if (result!=VK_SUCCESS) return result;
+   result=aluminos_wsi_bind_image_memory(device,image,scanout,out_memory);
+   if (result==VK_SUCCESS) *out_image=image;
+   else aluminos_nvk_swapchain_image_destroy(device,image,VK_NULL_HANDLE);
+   return result;
+}
+
+VkResult aluminos_wsi_bind_image_memory(VkDevice device,VkImage image,bool scanout,VkDeviceMemory *out_memory)
+{
+   struct vk_device *dev=vk_device_from_handle(device);
+   struct vk_device_dispatch_table *vk=&dev->dispatch_table;
+   VkPhysicalDeviceMemoryProperties memory_properties;
+   dev->physical->dispatch_table.GetPhysicalDeviceMemoryProperties(
+      vk_physical_device_to_handle(dev->physical), &memory_properties);
    VkDeviceMemory memory=VK_NULL_HANDLE;
-   VkResult result=vk->CreateImage(device,info,NULL,&image);
-   if (result != VK_SUCCESS) return result;
+   VkResult result;
    VkMemoryRequirements requirements;
    if (scanout) {
       VkMemoryDedicatedRequirements dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
@@ -34,8 +46,8 @@ static VkResult image_create(VkDevice device, const VkImageCreateInfo *info, boo
       requirements=query.memoryRequirements;
    } else vk->GetImageMemoryRequirements(device,image,&requirements);
    uint32_t type=UINT32_MAX;
-   for (uint32_t i=0;i<physical->mem_type_count;i++) {
-      VkMemoryPropertyFlags flags=physical->mem_types[i].propertyFlags;
+   for (uint32_t i=0;i<memory_properties.memoryTypeCount;i++) {
+      VkMemoryPropertyFlags flags=memory_properties.memoryTypes[i].propertyFlags;
       if (!(requirements.memoryTypeBits & (1u<<i)) || !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
       if (type==UINT32_MAX) type=i;
       if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {type=i; break;}
@@ -48,10 +60,10 @@ static VkResult image_create(VkDevice device, const VkImageCreateInfo *info, boo
    if (result != VK_SUCCESS) goto fail;
    result=vk->BindImageMemory(device,image,memory,0);
    if (result != VK_SUCCESS) goto fail;
-   *out_image=image; *out_memory=memory;
+   *out_memory=memory;
    return VK_SUCCESS;
 fail:
-   aluminos_nvk_swapchain_image_destroy(device,image,memory);
+   if (memory) vk->FreeMemory(device,memory,NULL);
    return result;
 }
 

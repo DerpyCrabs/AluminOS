@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_swapchain.h"
-#include "nvk_device.h"
-#include "nvk_physical_device.h"
+#include "vk_device.h"
+#include "vk_alloc.h"
+#include "vk_physical_device.h"
 #include "nvk_entrypoints.h"
 #include "vk_instance.h"
 #include "vk_queue.h"
@@ -46,7 +47,7 @@ static VkResult poll_image(void *context,uint64_t receipt)
 }
 static VkResult signal_acquire(void *context,VkSemaphore sem,VkFence fence)
 {
-   struct vk_device *device=&nvk_device_from_handle(((struct native_swapchain *)context)->device)->vk;
+   struct vk_device *device=vk_device_from_handle(((struct native_swapchain *)context)->device);
    VkResult result;
    if (sem) {
       struct vk_semaphore *semaphore=vk_semaphore_from_handle(sem);
@@ -67,18 +68,18 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_CreateSwapchainKHR(VkDevice device,const VkSw
    const VkAllocationCallbacks *allocator,VkSwapchainKHR *output)
 {
    *output=VK_NULL_HANDLE;
-   struct nvk_device *dev=nvk_device_from_handle(device);
+   struct vk_device *dev=vk_device_from_handle(device);
    if (info->oldSwapchain) {
       struct native_swapchain *old=swapchain(info->oldSwapchain);
       if (old->device!=device) return VK_ERROR_INITIALIZATION_FAILED;
       mtx_lock(&old->mutex); aluminos_wsi_chain_retire(old->chain); mtx_unlock(&old->mutex);
    }
-   const VkAllocationCallbacks *alloc=allocator ? allocator : &dev->vk.alloc;
+   const VkAllocationCallbacks *alloc=allocator ? allocator : &dev->alloc;
    struct native_swapchain *s=vk_zalloc(alloc,sizeof(*s),8,VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
    s->device=device; s->allocator=*alloc;
    if (mtx_init(&s->mutex,mtx_plain)!=thrd_success) {vk_free(alloc,s); return VK_ERROR_OUT_OF_HOST_MEMORY;}
-   VkInstance instance=vk_instance_to_handle(nvk_device_physical_mut(dev)->vk.instance);
+   VkInstance instance=vk_instance_to_handle(dev->physical->instance);
    VkResult result=aluminos_wsi_surface_connect(instance,info->surface,device,info,&s->consumer);
    if (result!=VK_SUCCESS) goto fail;
    if (!s->consumer.context || !s->consumer.submit || !s->consumer.poll || !s->consumer.disconnect) {
@@ -109,7 +110,7 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
    struct native_swapchain *s=swapchain(handle);
    if (s->device!=device) return;
    if(s->consumer.prepare_destroy && s->consumer.prepare_destroy(s->consumer.context)!=VK_SUCCESS) {
-      vk_device_set_lost(&nvk_device_from_handle(device)->vk,"direct scanout teardown failed");return;
+      vk_device_set_lost(vk_device_from_handle(device),"direct scanout teardown failed");return;
    }
    uint64_t deadline=monotonic_ns()+UINT64_C(2000000000);
    for (;;) {
@@ -119,7 +120,7 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
       mtx_unlock(&s->mutex);
       if (result==VK_SUCCESS) break;
       if (result!=VK_NOT_READY) {
-         vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native presentation retirement failed");
+         vk_device_set_lost(vk_device_from_handle(device),"native presentation retirement failed");
          /* GPU reader retirement is unknown. Preserve backing, never free it
           * underneath an active engine. Device recovery must quiesce it. */
          return;
@@ -127,12 +128,12 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
       uint64_t now=monotonic_ns();
       if (!receipt || !s->consumer.wait_retired || now>=deadline ||
           s->consumer.wait_retired(s->consumer.context,receipt,deadline-now)<0) {
-         vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native retirement notification failed");
+         vk_device_set_lost(vk_device_from_handle(device),"native retirement notification failed");
          return;
       }
    }
    if(s->consumer.disconnect(s->consumer.context)!=VK_SUCCESS) {
-      vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native output claim remains quarantined");return;
+      vk_device_set_lost(vk_device_from_handle(device),"native output claim remains quarantined");return;
    }
    mtx_destroy(&s->mutex);
    VkAllocationCallbacks alloc=s->allocator; vk_free(&alloc,s);
@@ -161,7 +162,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImageKHR(VkDevice device,VkSwapcha
    uint64_t start=monotonic_ns(),deadline=UINT64_MAX;
    if (timeout<UINT64_MAX-start) deadline=start+timeout;
    for (;;) {
-      if (vk_device_is_lost(&nvk_device_from_handle(device)->vk)) return VK_ERROR_DEVICE_LOST;
+      if (vk_device_is_lost(vk_device_from_handle(device))) return VK_ERROR_DEVICE_LOST;
       mtx_lock(&s->mutex);
       VkResult result=aluminos_wsi_chain_acquire(s->chain,semaphore,fence,index);
       uint64_t wait_receipt=result==VK_NOT_READY?aluminos_wsi_chain_wait_target(s->chain):0;
@@ -211,3 +212,11 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
    }
    return overall;
 }
+
+/* Both Mesa entrypoint tables dispatch to the same native window implementation. */
+extern __typeof__(nvk_CreateSwapchainKHR) anv_CreateSwapchainKHR __attribute__((alias("nvk_CreateSwapchainKHR")));
+extern __typeof__(nvk_DestroySwapchainKHR) anv_DestroySwapchainKHR __attribute__((alias("nvk_DestroySwapchainKHR")));
+extern __typeof__(nvk_GetSwapchainImagesKHR) anv_GetSwapchainImagesKHR __attribute__((alias("nvk_GetSwapchainImagesKHR")));
+extern __typeof__(nvk_AcquireNextImageKHR) anv_AcquireNextImageKHR __attribute__((alias("nvk_AcquireNextImageKHR")));
+extern __typeof__(nvk_AcquireNextImage2KHR) anv_AcquireNextImage2KHR __attribute__((alias("nvk_AcquireNextImage2KHR")));
+extern __typeof__(nvk_QueuePresentKHR) anv_QueuePresentKHR __attribute__((alias("nvk_QueuePresentKHR")));

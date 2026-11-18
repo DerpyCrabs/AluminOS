@@ -165,6 +165,16 @@ impl HdmiPll {
     }
 }
 
+/// Candidates are in monitor preference order. Only select a mode that the
+/// retained surface, line-time register and PHY can all drive.
+pub fn select_mode(modes: impl IntoIterator<Item = Timing>) -> Option<(Timing, Timings, HdmiPll)> {
+    modes.into_iter().find_map(|mode| {
+        let timings = Timings::new(mode).ok()?;
+        if !timings.fits_scanout() || timings.line_time().is_none() { return None; }
+        Some((mode, timings, HdmiPll::for_timing(mode)?))
+    })
+}
+
 // First linear XRGB8888 surface for the qualified HDMI panel. The boot GGTT
 // installer validates its full interval against every retained GuC allocation.
 pub const SCANOUT_GGTT: u32 = 0x0800_0000;

@@ -95,6 +95,21 @@ pub trait TableBus {
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstallError<E> { Layout(Error), Io(E) }
 
+/// Replace one validated GGTT range. The caller owns its virtual address and
+/// keeps all backing alive until both GuCs acknowledge the invalidation.
+pub fn write_range<B:TableBus>(bus:&mut B, geometry:Geometry, mapping:Mapping,
+    scratch:Option<u64>) -> Result<(),InstallError<B::Fault>> {
+    validate(geometry,core::slice::from_ref(&mapping)).map_err(InstallError::Layout)?;
+    let first=geometry.entry_offset(mapping.gpu).map_err(InstallError::Layout)?;
+    for page in 0..mapping.bytes/PAGE {
+        let dma=scratch.unwrap_or(mapping.dma+page*PAGE);
+        let pte=system_pte(dma,mapping.pat).map_err(InstallError::Layout)?;
+        bus.write_pte(first+page*8,pte).map_err(InstallError::Io)?;
+    }
+    bus.publish();
+    Ok(())
+}
+
 /// Replace inherited translations before starting engines. The caller holds the
 /// reset function, forcewake, PAT configuration and all admitted DMA buffers,
 /// including a dedicated zeroed scratch page. Bus mastering for aperture access

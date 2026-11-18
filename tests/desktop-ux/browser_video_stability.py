@@ -63,7 +63,7 @@ def run(qmp,trace,interaction,directory,deadline):
 
 
 def validate_hardware(serial):
-    frames=[int(v) for v in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)]
+    frames=[int(v) for v in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=(?:vulkan|nvk) upload=0$',serial,re.M)]
     if frames!=[10800]:raise ValueError('continuous playback recreated decoder or lost decoded frames')
     audio=re.findall(r'^AluminOS: AUDIO HDA closed submitted=(\d+) nonzero=(\d+) played=(\d+) rate=48000 stopped=true healthy=true$',serial,re.M)
     if len(audio)!=1 or int(audio[0][0])<8640000 or int(audio[0][2])<8640000 or int(audio[0][1])<8640000:

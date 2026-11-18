@@ -80,7 +80,7 @@ fn main() {
             ("target-build/src/vulkan/util", "vulkan_util"),
             ("target-compiler-rust", "compiler_rust_helpers"),
         ] {
-            let whole = ["nvk", "vulkan_lite_runtime", "vulkan_runtime", "vulkan_instance", "vulkan_util"].contains(&library);
+            let whole = ["nvk", "anv_native_frontend", "vulkan_lite_runtime", "vulkan_runtime", "vulkan_instance", "vulkan_util"].contains(&library);
             let directory = work.join(if whole { "target-dispatch" } else { directory });
             let archive = directory.join(format!("lib{library}.a"));
             assert!(archive.is_file(), "missing native compiler archive: {}", archive.display());

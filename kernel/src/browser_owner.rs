@@ -171,14 +171,17 @@ impl BrowserOwner {
         #[cfg(feature="test-browser-mesa")]
         let output_timing = {
             let device=inputs.gpu.as_ref().unwrap_or_else(||(hooks.fatal)());
-            (0..device.render_output_count()).map(|index| {
-                let (display,head,mode)=device.render_output_mode(index).unwrap_or_else(|_|(hooks.fatal)());
+            (0..device.output_count()).map(|index| {
+                let (display,head,mode)=device.output_mode(index).unwrap_or_else(|_|(hooks.fatal)());
                 let rate=mode.refresh_millihz().filter(|rate|*rate!=0).unwrap_or_else(||(hooks.fatal)());
                 ((u64::from(display)<<32)|u64::from(head),rate)
             }).collect()
         };
         #[cfg(feature="test-browser-mesa")]
-        let display_irq=aluminos_display::Display::wake_source(inputs.gpu.as_deref().unwrap_or_else(||(hooks.fatal)()));
+        let display_irq=match inputs.gpu.as_ref().unwrap_or_else(||(hooks.fatal)()) {
+            crate::browser_gpu::Device::Nvidia(device)=>aluminos_display::Display::wake_source(&**device),
+            crate::browser_gpu::Device::Intel(..)=>None,
+        };
         #[cfg(feature="test-browser-mesa")]
         let gpu=crate::browser_gpu::Backend::new(inputs.gpu.take().unwrap_or_else(||(hooks.fatal)()),host);
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
@@ -524,7 +527,7 @@ impl BrowserOwner {
                             #[cfg(feature="test-input-latency")]
                             crate::browser_guest::latency_record(format_args!("physical-input ns={stamp} events={events:?}"));
                             #[cfg(not(feature="test-input-latency"))]
-                            crate::browser_guest::native_failure(format_args!("physical-input ns={stamp} events={events:?}"));
+                            crate::application_runtime::record(format_args!("physical-input ns={stamp} events={events:?}"));
                         }
                     }
                 }
@@ -765,7 +768,7 @@ impl BrowserOwner {
                 }
                 #[cfg(feature="test-browser-google")]
                 if crate::browser_diagnostics::verbose_diagnostics() && !matches!(result,Ok(crate::browser_input::Dispatch::Busy)) {
-                    crate::browser_guest::native_failure(format_args!("input-dispatch command={command:?} result={result:?}"));
+                    crate::application_runtime::record(format_args!("input-dispatch command={command:?} result={result:?}"));
                 }
                 result
             },
@@ -1384,10 +1387,10 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
     #[cfg(feature="test-browser-mesa")]
     {
         crate::browser_guest::mesa_compiler_enter();
-        owner.with_gpu(|gpu|gpu.start()).unwrap_or_else(|error|{crate::browser_guest::native_failure(format_args!("gpu-compositor-create error={error}"));owner.die()});
+        let driver=owner.with_gpu(|gpu|gpu.start()).unwrap_or_else(|error|{crate::browser_guest::native_failure(format_args!("gpu-compositor-create error={error}"));owner.die()});
         #[cfg(feature="test-browser-skia")]
         {unsafe extern "C" {fn aluminos_gpu_renderer_start();} unsafe {aluminos_gpu_renderer_start();}}
-        crate::browser_guest::native_failure(format_args!("gpu-compositor backend=nvk owner=dedicated native-locks=none"));
+        crate::browser_guest::native_failure(format_args!("gpu-compositor backend={driver} owner=dedicated native-locks=none"));
     }
 }
 #[cfg(feature="test-browser-shell")]

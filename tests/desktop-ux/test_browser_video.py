@@ -6,11 +6,13 @@ from browser_video import MARKS,NAMES,MIN_FRAMES,FIXTURE,validate,validate_recor
 
 class VideoTests(unittest.TestCase):
     def test_hardware_requires_full_native_output_and_close(self):
-        line=f'AluminOS: VIDEO native-decoder closed frames={MIN_FRAMES} backend=nvk upload=0'
+        line=f'AluminOS: VIDEO native-decoder closed frames={MIN_FRAMES} backend=vulkan upload=0'
         audio='\nAluminOS: AUDIO HDA closed submitted=384000 nonzero=192000 played=384000 rate=48000 stopped=true healthy=true'
+        self.assertFalse(validate_hardware(line,require_hda=False)["hda_verified"])
+        with self.assertRaises(ValueError):validate_hardware(line)
         line+=audio
         self.assertEqual(validate_hardware(line)['closed_decoder_frames'],[MIN_FRAMES])
-        for bad in ('',line.replace(str(MIN_FRAMES),str(MIN_FRAMES-1)),line.replace(str(MIN_FRAMES),str(FIXTURE['frames'])),line.replace('nvk','software'),line.replace('upload=0','upload=1'),line.replace('nonzero=192000','nonzero=0'),line.replace('played=384000','played=1'),line.replace('stopped=true','stopped=false'),line.replace('healthy=true','healthy=false'),line+audio.replace('healthy=true','healthy=false')):
+        for bad in ('',line.replace(str(MIN_FRAMES),str(MIN_FRAMES-1)),line.replace(str(MIN_FRAMES),str(FIXTURE['frames'])),line.replace('vulkan','software'),line.replace('upload=0','upload=1'),line.replace('nonzero=192000','nonzero=0'),line.replace('played=384000','played=1'),line.replace('stopped=true','stopped=false'),line.replace('healthy=true','healthy=false'),line+audio.replace('healthy=true','healthy=false')):
             with self.assertRaises(ValueError):validate_hardware(bad)
     def test_fullscreen_requires_completed_output_geometry_and_restore(self):
         rows=[]

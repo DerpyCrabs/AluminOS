@@ -54,39 +54,80 @@ pub fn build_with_zero(arena:&mut[u8],dma:u64,mappings:&[Mapping],zero:Option<Ze
         }
     }
     arena.fill(0);let mut used=1;
+    let mut shared_zero_table=None;
     if let Some(zero)=zero {
-        for offset in (0..zero.bytes).step_by(PAGE){
-            // PAT[3] is the admitted coherent WB mapping. No write bit: an
-            // accidental GPU store cannot corrupt all unallocated batch pages.
-            leaf(arena,dma,&mut used,zero.gpu+offset,zero.page_dma|0x19)?;
+        let end=zero.gpu+zero.bytes;
+        let mut gpu=zero.gpu;
+        while gpu<end {
+            let directory=directory_start(arena,dma,&mut used,gpu)?;
+            let first=((gpu>>12)&511) as usize;
+            let count=(512-first).min(((end-gpu)/4096) as usize);
+            let table=if count==512 {
+                if let Some(table)=shared_zero_table {
+                    table
+                } else {
+                    let table=allocate_table(arena,&mut used)?;
+                    shared_zero_table=Some(table);
+                    for entry in 0..512 {put(arena,table*512+entry,zero.page_dma|0x19);}
+                    table
+                }
+            } else {
+                let table=allocate_table(arena,&mut used)?;
+                for entry in first..first+count {put(arena,table*512+entry,zero.page_dma|0x19);}
+                table
+            };
+            put(arena,directory+((gpu>>21)&511) as usize,dma+table as u64*4096|3);
+            gpu+=count as u64*4096;
         }
     }
     for m in mappings {
         let pat=((m.pat as u64&1)<<3)|((m.pat as u64&2)<<3)|((m.pat as u64&4)<<5);
-        for offset in (0..m.bytes).step_by(PAGE){
-            leaf(arena,dma,&mut used,m.gpu+offset,(m.dma+offset)|pat|1|if m.writable{2}else{0})?;
+        let mut offset=0;
+        while offset<m.bytes {
+            let gpu=m.gpu+offset;
+            let directory=directory_start(arena,dma,&mut used,gpu)?;
+            let slot=directory+((gpu>>21)&511) as usize;
+            let mut table=child_table(arena,dma,&mut used,slot)?;
+            if Some(table)==shared_zero_table {
+                let private=allocate_table(arena,&mut used)?;
+                arena.copy_within(table*PAGE..(table+1)*PAGE,private*PAGE);
+                put(arena,slot,dma+private as u64*4096|3);
+                table=private;
+            }
+            let first=((gpu>>12)&511) as usize;
+            let count=(512-first).min(((m.bytes-offset)/4096) as usize);
+            for entry in first..first+count {
+                put(arena,table*512+entry,(m.dma+offset)|pat|1|if m.writable{2}else{0});
+                offset+=4096;
+            }
         }
     }
     Ok(used)
 }
-fn leaf(arena:&mut[u8],dma:u64,used:&mut usize,gpu:u64,value:u64)->Result<(),Error>{
+fn allocate_table(arena:&mut[u8],used:&mut usize)->Result<usize,Error>{
+    if *used>=arena.len()/PAGE{return Err(Error::Capacity);}
+    let table=*used;
+    *used+=1;
+    Ok(table)
+}
+fn child_table(arena:&mut[u8],dma:u64,used:&mut usize,slot:usize)->Result<usize,Error>{
+    let entry=word(arena,slot);
+    if entry!=0{return Ok(((entry&!4095)-dma) as usize/PAGE);}
+    let table=allocate_table(arena,used)?;
+    put(arena,slot,dma+table as u64*4096|3);
+    Ok(table)
+}
+fn directory_start(arena:&mut[u8],dma:u64,used:&mut usize,gpu:u64)->Result<usize,Error>{
     let mut table=0;
-    for shift in [39,30,21]{
-        let index=table*512+((gpu>>shift)&511) as usize;
-        let entry=word(arena,index);
-        table=if entry==0 {
-            if *used>=arena.len()/PAGE{return Err(Error::Capacity);}
-            put(arena,index,dma+*used as u64*4096|3);
-            *used+=1;*used-1
-        }else{((entry&!4095)-dma) as usize/PAGE};
+    for shift in [39,30] {
+        table=child_table(arena,dma,used,table*512+((gpu>>shift)&511) as usize)?;
     }
-    put(arena,table*512+((gpu>>12)&511) as usize,value);
-    Ok(())
+    Ok(table*512)
 }
 
 /// Serialized owner protocol for replacing a retired context's address space.
 /// Implementations retain both old and new payload backing, acknowledge context
-/// disable, clean the entire table allocation, and await heavy TLB invalidation.
+/// disable, clean every reachable table page, and await heavy TLB invalidation.
 /// Success leaves the context disabled; only the queue owner may resume it.
 pub trait UpdateIo {
     type Error;
@@ -109,12 +150,12 @@ impl Updates {
         mappings:&[Mapping],zero:Option<ZeroRange>)
         ->Result<(I::Disabled,I::Invalidated),UpdateError<I::Error>> {
         if self.lost{return Err(UpdateError::Lost);}
-        build_with_zero(staging,dma,mappings,zero).map_err(UpdateError::Build)?;
+        let pages=build_with_zero(staging,dma,mappings,zero).map_err(UpdateError::Build)?;
         // Set before the first possible hardware side effect. Neither a failed
         // publish nor a missing acknowledgment permits retry or reclamation.
         self.lost=true;
         let disabled=io.disable().map_err(UpdateError::Io)?;
-        io.publish(staging).map_err(UpdateError::Io)?;
+        io.publish(&staging[..pages*PAGE]).map_err(UpdateError::Io)?;
         let invalidated=io.invalidate().map_err(UpdateError::Io)?;
         self.lost=false;
         Ok((disabled,invalidated))

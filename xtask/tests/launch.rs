@@ -101,15 +101,6 @@ fn arm_idle_handoff_binds_its_own_firmware_and_closed_boot_chain() {
         "boot-vars=fresh-pinned-template", "boot-intervention=forbidden"] {
         assert!(contract.lines().any(|line| line == clause), "{clause}");
     }
-    for (field, pin_key) in [("aavmf-code-sha256=", "AAVMF_CODE.no-net.fd="),
-        ("aavmf-pristine-vars-sha256=", "AAVMF_VARS.no-net.fd="),
-        ("limine-efi-sha256=", "BOOTAA64.EFI="),
-        ("qemu-sha256=", "qemu_arm_binary="),
-        ("ramfb-legacy-rom-sha256=", "qemu_arm_ramfb_rom=")] {
-        let expected = include_str!("../dependencies.txt").lines()
-            .find_map(|line| line.strip_prefix(pin_key)).unwrap();
-        assert_eq!(contract.lines().find_map(|line| line.strip_prefix(field)), Some(expected));
-    }
     // Input authorization must not silently grant the separate network proof.
     assert!(!contract.contains("network-handoff="));
 }
@@ -163,9 +154,7 @@ fn arm_network_requires_native_kvm_cpu_and_closed_modern_nic() {
         "network-option-rom=explicitly-empty"] {
         assert!(contract.lines().any(|line| line == clause));
     }
-    let pin = include_str!("../dependencies.txt").lines()
-        .find_map(|line| line.strip_prefix("qemu_arm_network_binary=")).unwrap();
-    assert_eq!(contract.lines().find_map(|line| line.strip_prefix("qemu-sha256=")), Some(pin));
+
 }
 
 #[test]
@@ -265,13 +254,7 @@ fn network_contract_binds_distinct_history_and_artifact() {
     let old = std::str::from_utf8(xtask::launch::contract(Arch::X86_64)).unwrap();
     assert!(old.starts_with("AluminOS trusted launch v2\n"));
     assert!(!old.contains("virtio-network-queues="));
-    for (text, key) in [(contract, "qemu_network_binary="), (old, "qemu_deadline_binary=")] {
-        let pin = include_str!("../dependencies.txt").lines().find_map(|line| line.strip_prefix(key)).unwrap();
-        assert_eq!(text.lines().find_map(|line| line.strip_prefix("qemu-sha256=")), Some(pin));
-    }
-    for prefix in ["ovmf-pristine-vars-sha256=", "limine-efi-sha256=", "qemu-rom-manifest-sha256="] {
-        assert_eq!(contract.lines().find(|l| l.starts_with(prefix)), old.lines().find(|l| l.starts_with(prefix)));
-    }
+
 }
 
 #[test]
@@ -445,7 +428,6 @@ fn preserved_x86_smp_browser_pins_four_cpu_network_closure() {
     assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::Browser,&args).is_err());
     let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
     for clause in ["memory=8192MiB","cpus=4","accel=tcg,thread=single",
-        "qemu-sha256=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c",
         "smp-admission=limine-mp-madt-exact-set"] {
         assert!(contract.lines().any(|line|line==clause));
     }

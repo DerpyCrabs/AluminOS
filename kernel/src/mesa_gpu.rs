@@ -373,9 +373,8 @@ pub(crate) use scene::SceneRenderer;
 #[cfg(feature="test-mesa-nvidia")]
 pub(crate) use scene::qualify as qualify_desktop;
 #[cfg(feature="test-browser-mesa")]
-pub(crate) use scene::OwnedRenderer;
+pub(crate) use scene::{OwnedRenderer,Presented};
 
-#[cfg(feature="test-browser-skia")]
 pub(crate) use scene::PublishedGpuImage;
 
 unsafe extern "C" fn allocate_tiled(owner:*mut c_void,bytes:u64,alignment:u64,kind:u8,tile_mode:u16,out:*mut Memory)->i32 {

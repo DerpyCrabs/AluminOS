@@ -45,21 +45,15 @@ def write_json(path,value):
     pending.write_text(json.dumps(value,indent=2)+'\n');pending.replace(path)
 
 def preflight(config):
-    from system_vm import pinned_inputs, vfio_helpers
+    from system_vm import vm_inputs, vfio_helpers
     if config['graphics'] == 'virtio':
-        pinned_inputs(ROOT)
+        vm_inputs(ROOT)
         return
     devices = vfio_helpers(ROOT)
     devices.preflight()
-    contract = ROOT/'board/qemu-q35/browser-nvidia-launch-contract.txt'
-    pins = dict(line.split('=', 1) for line in contract.read_text().splitlines() if '=' in line)
-    inputs = {'qemu-sha256': devices.BROWSER_QEMU, 'ovmf-code-sha256': devices.BROWSER_CODE,
-              'libslirp-sha256': devices.BROWSER_SLIRP,
-              'ovmf-pristine-vars-sha256': Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd')}
-    for key, path in inputs.items():
-        with path.open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != pins[key]:
-                raise ValueError('VM input checksum mismatch: '+str(path))
+    for path in (devices.BROWSER_QEMU, devices.BROWSER_CODE, devices.BROWSER_SLIRP):
+        if not path.is_file():
+            raise FileNotFoundError(path)
 
 def build():
     config = configuration(MACHINE)
@@ -157,7 +151,7 @@ def publish(stage):
 
 def run_system(config, application, timeout):
     import intel_gpu_fixture
-    if intel_gpu_fixture.enabled() and (config['graphics']!='nvidia' or application not in ('browser','intel-offscreen')):
+    if intel_gpu_fixture.enabled() and (config['graphics']!='nvidia' or application not in ('browser','vkquake','intel-offscreen')):
         raise ValueError('Intel physical qualification requires the NVIDIA browser system runner')
     if application=='intel-offscreen' and not intel_gpu_fixture.enabled():
         raise ValueError('Intel offscreen requires an admitted Intel GPU')

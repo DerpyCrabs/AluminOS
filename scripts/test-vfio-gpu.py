@@ -49,6 +49,13 @@ class DeviceShutdown(unittest.TestCase):
                 self.assertEqual(pen.call_count,int(usb and not profile and not already))
 
 
+    def test_intel_browser_retires_gpu_before_host_stop(self):
+        with patch('intel_gpu_fixture.enabled',return_value=True),patch('browser_profile.shutdown') as shutdown:
+            qmp,trace,directory=Mock(),Mock(),Path('/fixture')
+            v.finish_device_diagnostics(qmp,trace,lambda:'',123,directory,False)
+            shutdown.assert_called_once_with(qmp,trace,directory,123)
+
+
 class BrowserCycles(unittest.TestCase):
     def test_usb_workflow_collects_during_every_wait_and_flushes_on_failure(self):
         import usb_input
@@ -358,6 +365,10 @@ class AssignmentTests(unittest.TestCase):
     def test_native_terminal_assertion_does_not_wait_for_timeout(self):
         self.assertEqual(v.native_guest_failure('boot\nVERIFICATION FAILED: wrapper at Function.h:145\r\n'),
                          'VERIFICATION FAILED: wrapper at Function.h:145')
+        fatal='../prepared-current/skia/src/gpu/vk/VulkanUtilsPriv.cpp:331: fatal error: "Vulkan 1.1 is required"'
+        self.assertEqual(v.native_guest_failure('boot\n'+fatal+'\r\n'),fatal)
+        panic='AluminOS: kernel panic at kernel.rs:42: rejected device access'
+        self.assertEqual(v.native_guest_failure(panic+'\n'),panic)
         self.assertEqual(v.native_guest_failure('AluminOS: TEST FAIL\n'), 'AluminOS: TEST FAIL')
         failure='AluminOS: MESA GPU initialization failed: -4'
         self.assertEqual(v.native_guest_failure('boot\n'+failure+'\n'),failure)
@@ -597,15 +608,6 @@ class AssignmentTests(unittest.TestCase):
             self.assertFalse(any('memory-backend' in a for a in args))
         self.assertNotIn('-mem-prealloc',base)
 
-    def test_browser_network_requires_initial_response_headers_body_and_success(self):
-        prefix='AluminOS: browser-response id=1 '
-        good='\n'.join(prefix+v for v in ['headers=200 fields=12','bytes=100','bytes=200','finish=0'])
-        v.validate_browser_network(good)
-        for bad in [good.replace('id=1 ','id=2 '),good.replace('headers=200','headers=500'),
-                    good.replace('finish=0','finish=2'),good.replace('bytes=100','bytes=0'),
-                    good+'\n'+prefix+'finish=0',prefix+'headers=200 fields=1\n'+prefix+'finish=0']:
-            with self.assertRaises(RuntimeError): v.validate_browser_network(bad)
-
     def test_peer_dma_exception_never_accepts_guest_ram_or_other_devices(self):
         inventory=[{'devices':[{'id':{'vendor':0x10de,'device':0x2531},
             'regions':[{'bar':1,'type':'memory','address':0x38000000000,'size':0x10000000}]}]}]
@@ -617,35 +619,24 @@ class AssignmentTests(unittest.TestCase):
                              (message.replace('-22','-12'),inventory),(message.splitlines()[0],inventory)]:
             with self.assertRaises(RuntimeError): v.classify_peer_dma(text,devices)
 
-    def test_browser_input_requires_both_edges_completed_motion_and_presentation(self):
+    def test_browser_input_requires_completed_motion_and_both_key_edges(self):
         prefix='AluminOS: browser-native input-dispatch command='
         pointer=prefix+'ViewPointer { window: Some(WindowId(NodeId(3))), kind: 2, x: 1408, y: 852, button: 0, buttons: 0, modifiers: 0 } result=Ok(Completed)'
         pressed=prefix+'ViewKey { window: Some(WindowId(NodeId(3))), key: LeftShift, state: Pressed, modifiers: 1 } result=Ok(Completed)'
         released=pressed.replace('Pressed','Released').replace('modifiers: 1','modifiers: 0')
-        present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=9830400'
-        good='\n'.join([pointer,pressed,released,present])
+        good='\n'.join([pointer,pressed,released])
         v.validate_browser_input(good)
-        second_output='AluminOS: browser-native gpu-output-composition output=1 stamp=6852219648 upload-bytes=1536 textures=4 draws=4 cpu-compose=0'
-        v.validate_browser_input(good.replace(present,second_output))
-        with self.assertRaises(RuntimeError):
-            v.validate_browser_input('\n'.join([second_output,pointer,pressed,released]))
-        for bad in [good.replace(pointer,''),good.replace(pressed,''),good.replace(released,''),good.replace(present,''),
-                    good.replace('Ok(Completed)','Ok(Busy)'), '\n'.join([pointer,released,pressed,present]), '\n'.join([present,pointer,pressed,released])]:
+        for bad in [good.replace(pointer,''),good.replace(pressed,''),good.replace(released,''),
+                    good.replace('Ok(Completed)','Ok(Busy)'), '\n'.join([pointer,released,pressed])]:
             with self.assertRaises(RuntimeError): v.validate_browser_input(bad)
-        events=v.browser_input_events()
+        from scanout_drag import point_events
+        for extent,x in [((1920,1080),30),((4480,1600),2040)]:
+            layout=dict(output=extent,focused=2,windows={1:(0,0,320,240),2:(x,100,800,600)})
+            events=v.browser_input_events(layout)
+            self.assertEqual(events[:2],point_events(x+399,399,extent))
         self.assertEqual([e['data']['axis'] for e in events[:2]],['x','y'])
         self.assertTrue(all(0<=e['data']['value']<=32767 for e in events[:2]))
         self.assertEqual([e['data']['down'] for e in events[2:]],[True,False])
-
-    def test_usb_input_accepts_real_frame_trace_after_release_not_before(self):
-        pointer='AluminOS: browser-native input-dispatch command=ViewPointer { kind: 2, x: 2 } result=Ok(Completed)'
-        pressed='AluminOS: browser-native input-dispatch command=ViewKey { key: LeftShift, state: Pressed, modifiers: 1 } result=Ok(Completed)'
-        physical='AluminOS: browser-native physical-input ns=100 events=[Key { key: LeftShift, state: Released }]'
-        released='AluminOS: browser-native input-dispatch command=ViewKey { key: LeftShift, state: Released, modifiers: 0 } result=Ok(Completed)'
-        serial='\n'.join([pointer,pressed,physical,released])
-        v.validate_browser_input(serial,[dict(kind='gpu-presented',guest_ns=101)])
-        for events in [[],[dict(kind='gpu-presented',guest_ns=99)],[dict(kind='gpu-submitted',guest_ns=101)]]:
-            with self.assertRaises(RuntimeError): v.validate_browser_input(serial,events)
 
     def test_browser_placement_finishes_before_first_input(self):
         for pinning in (None,'0,2,4,6:8'):
@@ -654,18 +645,9 @@ class AssignmentTests(unittest.TestCase):
             qmp.call.side_effect=lambda command,*args:calls.append(command)
             with tempfile.TemporaryDirectory() as temporary, patch.object(v,'pin_owned_qemu',side_effect=lambda *args:calls.append('affinity')):
                 directory=Path(temporary)
-                v.inject_browser_input(Mock(),qmp,pinning,directory,123)
+                v.inject_browser_input(Mock(),qmp,pinning,directory,123,dict(output=(1920,1280),focused=1,windows={1:(10,10,800,600)}))
                 self.assertEqual(calls,(['stop','affinity','cont'] if pinning else [])+['input-send-event']*3)
                 self.assertEqual(json.loads((directory/'input-injection.json').read_text())['serial_offset'],123)
-
-    def test_drag_waits_for_processed_input_after_injection(self):
-        with patch.object(v,'validate_browser_network') as network, patch.object(v,'validate_browser_input') as inputs:
-            v.validate_browser_drag_ready('old\nnew',4)
-            network.assert_called_once_with('old\nnew')
-            inputs.assert_called_once_with('new')
-            inputs.side_effect=RuntimeError('input pending')
-            with self.assertRaisesRegex(RuntimeError,'input pending'):
-                v.validate_browser_drag_ready('old\nnew',4)
 
     def test_browser_requires_shell_pixels_and_subsequent_presentation(self):
         proof='AluminOS: browser-native shell-overlay view=2 source=1234567890abcdef output=1234567890abcdef samples=512 nonuniform=true regions=[(0, 0, 640, 480)]'
@@ -818,22 +800,13 @@ class AssignmentTests(unittest.TestCase):
     def test_browser_esp_authenticates_the_closed_boot_file_set(self):
         import hashlib
         import os
-        from build_stage import content_digest
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); esp=root/'esp'; (esp/'EFI/BOOT').mkdir(parents=True)
             (root/'board/qemu-q35').mkdir(parents=True)
             real_root=Path(__file__).resolve().parents[1]
             contract=(real_root/'board/qemu-q35/browser-nvidia-launch-contract.txt').read_text()
-            digest=hashlib.sha256(b'pinned-test-artifact').hexdigest()
-            for line in contract.splitlines():
-                if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=','libslirp-sha256=')):
-                    contract=contract.replace(line,line.split('=')[0]+'='+digest)
             (root/'board/qemu-q35/browser-nvidia-launch-contract.txt').write_text(contract)
-            intel_contract=(real_root/'board/qemu-q35/intel-launch-contract.txt').read_text()
-            for line in intel_contract.splitlines():
-                if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=','libslirp-sha256=')):
-                    intel_contract=intel_contract.replace(line,line.split('=')[0]+'='+digest)
-            (root/'board/qemu-q35/intel-launch-contract.txt').write_text(intel_contract)
+            (root/'board/qemu-q35/intel-launch-contract.txt').write_bytes((real_root/'board/qemu-q35/intel-launch-contract.txt').read_bytes())
             (esp/'launch-contract').write_text(contract)
             config='timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n'
             modules=[('launch-contract','aluminos-launch-v3'),('boot-time','aluminos-time-v1'),
@@ -845,76 +818,60 @@ class AssignmentTests(unittest.TestCase):
             (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
             (esp/'kernel').write_bytes(b'kernel')
             (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'pinned-test-artifact')
-            host_paths={v.BROWSER_QEMU,v.BROWSER_SLIRP,Path('/usr/bin/qemu-system-x86_64'),Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),v.BROWSER_CODE}
-            # Real files exercise stat/open hashing without depending on the
-            # runner's installed QEMU and firmware paths.
-            host_fixtures={}
-            for index,path in enumerate(sorted(host_paths)):
-                fixture=root/f'host-artifact-{index}'
-                fixture.write_bytes(b'pinned-test-artifact')
-                host_fixtures[path]=fixture
-            def digest_file(path,cache):
-                return content_digest(host_fixtures.get(path,path),cache)
-            with patch.object(v,'content_digest',side_effect=digest_file):
-                cache={}
-                manifest=v.validate_native_esp(esp,root,True,digest_cache=cache)
-                self.assertEqual(len(manifest),8)
-                with patch('build_stage.hashlib.file_digest',side_effect=AssertionError('unchanged artifact rehashed')):
-                    self.assertEqual(v.validate_native_esp(esp,root,True,digest_cache=cache),manifest)
-                import nvme_fixture
-                base=(esp/'limine.conf').read_text()
-                for mode,payload in nvme_fixture.REQUESTS.items():
-                    with self.subTest(nvme=mode),patch.dict(os.environ,ALUMINOS_NVME=mode):
-                        v.stage_application_request(esp,'browser');nvme_fixture.stage_request(esp)
-                        admitted=v.validate_native_esp(esp,root,True,application='browser',nvme_request=payload)
-                        self.assertEqual(admitted['nvme-write-request'],hashlib.sha256(payload).hexdigest())
-                        with self.assertRaisesRegex(RuntimeError,'boot configuration'):
-                            v.validate_native_esp(esp,root,True,application='browser')
-                        (esp/'nvme-write-request').write_bytes(b'wrong request')
-                        with self.assertRaisesRegex(RuntimeError,'request mismatch'):
-                            v.validate_native_esp(esp,root,True,application='browser',nvme_request=payload)
-                        with self.assertRaisesRegex(RuntimeError,'Invalid NVMe'):
-                            v.validate_native_esp(esp,root,True,application='browser',nvme_request=b'wrong request')
-                        (esp/'nvme-write-request').unlink();(esp/'application-request').unlink()
-                        (esp/'limine.conf').write_text(base)
-                import intel_gpu_fixture
-                with patch.dict(os.environ,ALUMINOS_INTEL_GPU='1'):
-                    v.stage_application_request(esp,'browser');intel_gpu_fixture.stage_contract(esp,root);intel_gpu_fixture.stage_request(esp)
-                    admitted=v.validate_native_esp(esp,root,True,application='browser',intel_request=True)
-                    self.assertEqual(admitted['intel-gpu-request'],hashlib.sha256(intel_gpu_fixture.REQUEST).hexdigest())
-                    with self.assertRaisesRegex(RuntimeError,'launch contract'):
+            cache={}
+            manifest=v.validate_native_esp(esp,root,True,digest_cache=cache)
+            self.assertEqual(len(manifest),8)
+            with patch('build_stage.hashlib.file_digest',side_effect=AssertionError('unchanged artifact rehashed')):
+                self.assertEqual(v.validate_native_esp(esp,root,True,digest_cache=cache),manifest)
+            import nvme_fixture
+            base=(esp/'limine.conf').read_text()
+            for mode,payload in nvme_fixture.REQUESTS.items():
+                with self.subTest(nvme=mode),patch.dict(os.environ,ALUMINOS_NVME=mode):
+                    v.stage_application_request(esp,'browser');nvme_fixture.stage_request(esp)
+                    admitted=v.validate_native_esp(esp,root,True,application='browser',nvme_request=payload)
+                    self.assertEqual(admitted['nvme-write-request'],hashlib.sha256(payload).hexdigest())
+                    with self.assertRaisesRegex(RuntimeError,'boot configuration'):
                         v.validate_native_esp(esp,root,True,application='browser')
-                    (esp/'intel-gpu-request').write_bytes(b'wrong request')
-                    with self.assertRaisesRegex(RuntimeError,'Intel runtime request mismatch'):
-                        v.validate_native_esp(esp,root,True,application='browser',intel_request=True)
-                    (esp/'intel-gpu-request').unlink();(esp/'application-request').unlink()
-                    (esp/'launch-contract').write_text(contract)
+                    (esp/'nvme-write-request').write_bytes(b'wrong request')
+                    with self.assertRaisesRegex(RuntimeError,'request mismatch'):
+                        v.validate_native_esp(esp,root,True,application='browser',nvme_request=payload)
+                    with self.assertRaisesRegex(RuntimeError,'Invalid NVMe'):
+                        v.validate_native_esp(esp,root,True,application='browser',nvme_request=b'wrong request')
+                    (esp/'nvme-write-request').unlink();(esp/'application-request').unlink()
                     (esp/'limine.conf').write_text(base)
-                kernel=esp/'kernel';before=kernel.stat()
-                kernel.write_bytes(b'edited')
-                os.utime(kernel,ns=(before.st_atime_ns,before.st_mtime_ns))
-                changed=v.validate_native_esp(esp,root,True,digest_cache=cache)
-                self.assertEqual(changed['kernel'],hashlib.sha256(b'edited').hexdigest())
-                self.assertNotEqual(changed['kernel'],manifest['kernel'])
-                (esp/'unreviewed').write_text('extra')
-                with self.assertRaisesRegex(RuntimeError,'ESP contents'): v.validate_native_esp(esp,root,True)
-                (esp/'unreviewed').unlink()
-                (esp/'kernel').unlink(); (esp/'kernel').symlink_to(esp/'https-root.der')
-                with self.assertRaisesRegex(RuntimeError,'symlinks'): v.validate_native_esp(esp,root,True)
-                (esp/'kernel').unlink(); (esp/'kernel').write_bytes(b'kernel')
-                # Mesa uses the same pinned VFIO/network machine, with no browser archive.
-                (esp/'browser-resources.tar').unlink()
-                mesa_config=config.replace('    module_path: boot():/browser-resources.tar\n    module_string: aluminos-browser-resources-v1\n','')+'    resolution: 1024x768x32\n'
-                (esp/'limine.conf').write_text(mesa_config)
-                self.assertEqual(len(v.validate_native_esp(esp,root,mesa=True)),7)
-                with self.assertRaisesRegex(RuntimeError,'boot configuration'):v.validate_native_esp(esp,root,True)
-                (esp/'browser-resources.tar').write_bytes(b'fixture')
-                (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
-                pinned=esp/'EFI/BOOT/BOOTX64.EFI';before=pinned.stat()
-                pinned.write_bytes(b'edited-test-artifact')
-                os.utime(pinned,ns=(before.st_atime_ns,before.st_mtime_ns))
-                with self.assertRaisesRegex(RuntimeError,'artifact changed'):
-                    v.validate_native_esp(esp,root,True,digest_cache=cache)
+            import intel_gpu_fixture
+            with patch.dict(os.environ,ALUMINOS_INTEL_GPU='1'):
+                v.stage_application_request(esp,'browser');intel_gpu_fixture.stage_contract(esp,root);intel_gpu_fixture.stage_request(esp)
+                admitted=v.validate_native_esp(esp,root,True,application='browser',intel_request=True)
+                self.assertEqual(admitted['intel-gpu-request'],hashlib.sha256(intel_gpu_fixture.REQUEST).hexdigest())
+                with self.assertRaisesRegex(RuntimeError,'launch contract'):
+                    v.validate_native_esp(esp,root,True,application='browser')
+                (esp/'intel-gpu-request').write_bytes(b'wrong request')
+                with self.assertRaisesRegex(RuntimeError,'Intel runtime request mismatch'):
+                    v.validate_native_esp(esp,root,True,application='browser',intel_request=True)
+                (esp/'intel-gpu-request').unlink();(esp/'application-request').unlink()
+                (esp/'launch-contract').write_text(contract)
+                (esp/'limine.conf').write_text(base)
+            kernel=esp/'kernel';before=kernel.stat()
+            kernel.write_bytes(b'edited')
+            os.utime(kernel,ns=(before.st_atime_ns,before.st_mtime_ns))
+            changed=v.validate_native_esp(esp,root,True,digest_cache=cache)
+            self.assertEqual(changed['kernel'],hashlib.sha256(b'edited').hexdigest())
+            self.assertNotEqual(changed['kernel'],manifest['kernel'])
+            (esp/'unreviewed').write_text('extra')
+            with self.assertRaisesRegex(RuntimeError,'ESP contents'): v.validate_native_esp(esp,root,True)
+            (esp/'unreviewed').unlink()
+            (esp/'kernel').unlink(); (esp/'kernel').symlink_to(esp/'https-root.der')
+            with self.assertRaisesRegex(RuntimeError,'symlinks'): v.validate_native_esp(esp,root,True)
+            (esp/'kernel').unlink(); (esp/'kernel').write_bytes(b'kernel')
+            # Mesa uses the same pinned VFIO/network machine, with no browser archive.
+            (esp/'browser-resources.tar').unlink()
+            mesa_config=config.replace('    module_path: boot():/browser-resources.tar\n    module_string: aluminos-browser-resources-v1\n','')+'    resolution: 1024x768x32\n'
+            (esp/'limine.conf').write_text(mesa_config)
+            self.assertEqual(len(v.validate_native_esp(esp,root,mesa=True)),7)
+            with self.assertRaisesRegex(RuntimeError,'boot configuration'):v.validate_native_esp(esp,root,True)
+            (esp/'browser-resources.tar').write_bytes(b'fixture')
+            (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
 
     def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
         gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout'

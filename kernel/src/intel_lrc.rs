@@ -7,6 +7,7 @@ pub const HARDWARE_BYTES:usize=14*4096;
 pub const INDIRECT:usize=HARDWARE_BYTES;
 pub const PER_CONTEXT:usize=INDIRECT+4096;
 pub const BYTES:usize=PER_CONTEXT+4096;
+pub const VCS_BYTES: usize = 2 * 4096;
 pub const GGTT:u64=0x0700_0000;
 pub const RING_GGTT:u64=0x0710_0000;
 pub const RING_BYTES:usize=4096;
@@ -15,8 +16,14 @@ pub enum Error{Size,Address,Ring,Overlap,Identity}
 /// GuC 70 single-context registration payload. Work-queue fields belong only
 /// to multi-LRC contexts and remain zero. This action does not schedule it.
 pub fn registration(id:u32,lrca:u32)->Result<[u32;11],Error>{
+    engine_registration(id, lrca, 0)
+}
+pub fn vcs_registration(id:u32,lrca:u32)->Result<[u32;11],Error>{
+    engine_registration(id, lrca, 1)
+}
+fn engine_registration(id:u32,lrca:u32,class:u32)->Result<[u32;11],Error>{
     if id>=65535 || lrca&4095!=0x11d || lrca&!4095==0{return Err(Error::Identity);}
-    Ok([1,id,0,1,0,0,0,0,0,lrca,0])
+    Ok([1,id,class,1,0,0,0,0,0,lrca,0])
 }
 fn span(base:u64,bytes:usize)->Result<core::ops::Range<u64>,Error>{
     let end=base.checked_add(bytes as u64).ok_or(Error::Address)?;
@@ -27,8 +34,18 @@ fn span(base:u64,bytes:usize)->Result<core::ops::Range<u64>,Error>{
 /// an owned DMA PML4 address. Ring starts empty; no hardware command is issued.
 pub fn initialize(image:&mut[u8],ggtt:u64,ring:u64,ring_bytes:usize,pml4:u64,
     arch:u16,release:u8)->Result<u32,Error>{
-    if image.len()!=BYTES{return Err(Error::Size);}
     if arch!=12 || release!=74{return Err(Error::Identity);}
+    if image.len()!=BYTES{return Err(Error::Size);}
+    initialize_registers(image, ggtt, ring, ring_bytes, pml4, false)
+}
+
+pub fn initialize_vcs0(image: &mut [u8], ggtt: u64, ring: u64, pml4: u64) -> Result<u32, Error> {
+    if image.len() != VCS_BYTES { return Err(Error::Size); }
+    initialize_registers(image, ggtt, ring, RING_BYTES, pml4, true)
+}
+
+fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize,
+    pml4: u64, vcs: bool) -> Result<u32, Error> {
     if ring_bytes<4096 || ring_bytes>512*4096 || ring_bytes%4096!=0{return Err(Error::Ring);}
     let context=span(ggtt,image.len())?;let commands=span(ring,ring_bytes)?;
     if context.start<commands.end && commands.start<context.end{return Err(Error::Overlap);}
@@ -36,22 +53,26 @@ pub fn initialize(image:&mut[u8],ggtt:u64,ring:u64,ring_bytes:usize,pml4:u64,
     image.fill(0);
     let regs=&mut image[4096..8192];
     let put=|regs:&mut[u8],at:usize,value:u32|regs[at*4..at*4+4].copy_from_slice(&value.to_le_bytes());
+    let engine_base = if vcs { 0x1c0000 } else { 0x2000 };
     let mut group=|at:usize,posted:bool,offsets:&[u32]|{
         put(regs,at,(0x22<<23)|(1<<19)|if posted{1<<12}else{0}|(2*offsets.len() as u32-1));
-        for (i,offset) in offsets.iter().enumerate(){put(regs,at+1+i*2,0x2000+offset);}
+        for (i,offset) in offsets.iter().enumerate(){put(regs,at+1+i*2,engine_base+offset);}
     };
     group(1,true,&[0x244,0x034,0x030,0x038,0x03c,0x168,0x140,0x110,
         0x1c0,0x1c4,0x1c8,0x180,0x2b4,0x120,0x124]);
     group(0x21,true,&[0x3a8,0x28c,0x288,0x284,0x280,0x27c,0x278,0x274,0x270]);
+    if !vcs {
     group(0x36,true,&[0x5a8,0x5ac]);
     group(0x41,false,&[0x0c8]);
-    put(regs,0x44,(0x0a<<23)|1); // initial restore batch end
+    }
+    put(regs,if vcs {0x34} else {0x44},(0x0a<<23)|1); // initial restore batch end
     put(regs,3,0x0009_0009); // masked inhibit synchronous switch + first restore
     put(regs,9,ring as u32);
     put(regs,11,(ring_bytes as u32-4096)|1);
     put(regs,0x31,(pml4>>32) as u32);
     put(regs,0x33,pml4 as u32);
     put(regs,0x71,1<<24); // masked clear STOP_RING
+    if vcs { return Ok(ggtt as u32 | 0x11d); }
     let indirect=ggtt as u32+INDIRECT as u32;
     put(regs,0x13,(ggtt as u32+PER_CONTEXT as u32)|5); // force + valid
     put(regs,0x15,indirect|2); // two 64-byte cache lines
@@ -129,6 +150,20 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;34],Error>{
 
     Ok(words)
 }
+/// VCS fetches the batch through its process page table. On return,
+/// Drain XCS before the separate post-sync write, then permit arbitration.
+/// Each 64-byte packet fits wholly inside the page-sized ring at wrap.
+pub fn vcs_batch_commands(batch: u64, fence: u64, value: u32) -> Result<[u32; 16], Error> {
+    if batch == 0 || batch & 7 != 0 || batch >= 1 << 48 ||
+       fence == 0 || fence & 7 != 0 || fence >= 1 << 32 {
+        return Err(Error::Address);
+    }
+    Ok([0x04000001, (0x31 << 23) | (1 << 8) | 1, batch as u32, (batch >> 32) as u32,
+        (0x26 << 23) | 2, 0, 0, 0,
+        (0x26 << 23) | (1 << 14) | 2, fence as u32 | 4, 0, value,
+        0x02 << 23, 0x04000001, 0x05 << 23, 0])
+}
+
 /// A diagnostic batch used to prove PPGTT instruction fetch and return to
 /// the ring. The CPU stores this immediate in command memory, not its target.
 pub fn store_batch(address:u64,value:u32)->Result<[u32;5],Error>{

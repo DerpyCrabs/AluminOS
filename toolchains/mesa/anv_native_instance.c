@@ -1,6 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "anv_private.h"
 #include "anv_native.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include "util/cnd_monotonic.h"
+#include "util/timespec.h"
+#include "util/os_time.h"
+#include "nvk_native_composite.h"
+#include "skia_native_context.h"
+#include "nvk_native_scene_image.h"
+#include "native_instance_proc.h"
+#include "nvk_native_swapchain.h"
+#include "native_video_qualification.h"
 
 _Static_assert(sizeof(struct aluminos_intel_device_snapshot) == 64, "snapshot ABI");
 _Static_assert(offsetof(struct aluminos_intel_device_snapshot, timestamp_frequency) == 24, "clock ABI");
@@ -8,7 +19,7 @@ _Static_assert(offsetof(struct aluminos_intel_device_snapshot, hwconfig) == 48, 
 
 VkResult
 aluminos_anv_create_instance(struct aluminos_anv_owner *owner,
-                             const struct aluminos_intel_device_snapshot *snapshot,
+                             const struct aluminos_intel_device_snapshot *snapshot, bool worker_access,
                              const VkInstanceCreateInfo *create_info,
                              const VkAllocationCallbacks *allocator,
                              VkInstance *output)
@@ -30,6 +41,8 @@ aluminos_anv_create_instance(struct aluminos_anv_owner *owner,
    struct anv_instance *instance = anv_instance_from_handle(handle);
    instance->native_owner = owner;
    instance->native_info = info;
+   instance->native_vcs_ready = snapshot->vcs_ready;
+   instance->native_worker_access = worker_access;
    *output = handle;
    return VK_SUCCESS;
 }
@@ -41,22 +54,57 @@ aluminos_anv_release_instance_owner(struct aluminos_anv_owner *owner)
       aluminos_anv_owner_mark_lost(owner);
 }
 
-/* Exercise public dispatch, the actual graphics queue and GPU readback. */
-int
-aluminos_anv_probe_instance(struct aluminos_anv_owner *owner,
-                           const struct aluminos_intel_device_snapshot *snapshot)
+struct anv_publication {
+   struct aluminos_anv_session *session;
+   struct aluminos_nvk_published_image image;
+   VkImageView view;
+   VkDescriptorSet descriptor;
+};
+struct aluminos_anv_session {
+   VkInstance instance;
+   VkPhysicalDevice physical;
+   VkDevice device;
+   VkQueue queue, video_queue;
+   VkPhysicalDeviceMemoryProperties memory;
+   struct aluminos_nvk_compositor compositor;
+   VkBuffer readback;
+   VkDeviceMemory readback_memory;
+   void *mapped;
+   VkCommandPool pool;
+   VkCommandBuffer command;
+   VkFence fence;
+};
+
+bool aluminos_anv_probe_h264(struct aluminos_anv_session *session)
 {
+   if (!session || !session->video_queue) return false;
+   PFN_vkGetDeviceProcAddr lookup = (PFN_vkGetDeviceProcAddr)anv_GetInstanceProcAddr(session->instance, "vkGetDeviceProcAddr");
+   if (!lookup || !lookup(session->device, "vkCmdDecodeVideoKHR") ||
+       !lookup(session->device, "vkCreateVideoSessionKHR"))
+      return false;
+   return qualify_h264_frame(&anv_device_from_handle(session->device)->vk.dispatch_table,
+      session->physical,session->device,session->queue,session->video_queue,0,1,&session->memory,
+      anv_GetPhysicalDeviceVideoCapabilitiesKHR,anv_GetPhysicalDeviceFormatProperties2,NULL,NULL);
+}
+
+VkResult
+aluminos_anv_session_open(struct aluminos_anv_owner *owner,
+                         const struct aluminos_intel_device_snapshot *snapshot,
+                         struct aluminos_anv_session **output)
+{
+   if (!output) return VK_ERROR_INITIALIZATION_FAILED;
+   *output = NULL;
    VkInstance instance = VK_NULL_HANDLE;
    const VkApplicationInfo application = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "AluminOS Intel offscreen",
-      .apiVersion = VK_API_VERSION_1_0,
+      .apiVersion = VK_API_VERSION_1_1,
    };
    const VkInstanceCreateInfo create = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pApplicationInfo = &application,
    };
-   VkResult result = aluminos_anv_create_instance(owner, snapshot, &create, NULL, &instance);
+   VkResult result = aluminos_anv_create_instance(owner, snapshot, false, &create, NULL, &instance);
    if (result != VK_SUCCESS) return result;
    PFN_vkEnumeratePhysicalDevices enumerate = (void *)anv_GetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
    PFN_vkGetPhysicalDeviceProperties properties = (void *)anv_GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties");
@@ -75,26 +123,42 @@ aluminos_anv_probe_instance(struct aluminos_anv_owner *owner,
    if (result != VK_SUCCESS) goto done;
    VkPhysicalDeviceProperties props;
    VkPhysicalDeviceMemoryProperties mem;
-   VkQueueFamilyProperties queue;
+   VkQueueFamilyProperties queue[2];
    properties(physical, &props);
    memory(physical, &mem);
    queues(physical, &count, NULL);
-   if (count != 1) { result = VK_ERROR_INITIALIZATION_FAILED; goto done; }
-   queues(physical, &count, &queue);
+   if (count != (snapshot->vcs_ready ? 2u : 1u)) { result = VK_ERROR_INITIALIZATION_FAILED; goto done; }
+   queues(physical, &count, queue);
    if (props.vendorID != 0x8086 || props.deviceID != snapshot->pci_id ||
-       props.apiVersion != VK_API_VERSION_1_0 || mem.memoryHeapCount != 1 ||
-       mem.memoryHeaps[0].size != snapshot->memory_size || queue.queueCount != 1 ||
-       !(queue.queueFlags & VK_QUEUE_GRAPHICS_BIT))
+       props.apiVersion != VK_API_VERSION_1_1 || mem.memoryHeapCount != 1 ||
+       mem.memoryHeaps[0].size != snapshot->memory_size || queue[0].queueCount != 1 ||
+       !(queue[0].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+       (count == 2 && !(queue[1].queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)))
       result = VK_ERROR_INITIALIZATION_FAILED;
    if (result == VK_SUCCESS) {
       const float priority = 0.5f;
-      const VkDeviceQueueCreateInfo queue_info = {
+      VkDeviceQueueCreateInfo queue_info[2] = {{
          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority,
+      }};
+      queue_info[1] = queue_info[0];
+      queue_info[1].queueFamilyIndex = 1;
+      const char *video_extensions[] = {
+         VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+         VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+         VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
       };
+      VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr = {
+         .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, .samplerYcbcrConversion=VK_TRUE};
+      VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+         .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .pNext=&ycbcr, .timelineSemaphore=VK_TRUE};
+      VkPhysicalDeviceSynchronization2Features sync = {
+         .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .pNext=&timeline, .synchronization2=VK_TRUE};
       const VkDeviceCreateInfo device_info = {
+         .enabledExtensionCount = snapshot->vcs_ready ? ARRAY_SIZE(video_extensions) : 0,
+         .ppEnabledExtensionNames = video_extensions, .pNext = snapshot->vcs_ready ? &sync : NULL,
          .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info,
+         .queueCreateInfoCount = count, .pQueueCreateInfos = queue_info,
       };
       PFN_vkCreateDevice create_device = (void *)anv_GetInstanceProcAddr(instance, "vkCreateDevice");
       PFN_vkGetDeviceProcAddr device_proc = (void *)anv_GetInstanceProcAddr(instance, "vkGetDeviceProcAddr");
@@ -102,6 +166,18 @@ aluminos_anv_probe_instance(struct aluminos_anv_owner *owner,
       VkDevice device = VK_NULL_HANDLE;
       result = create_device(physical, &device_info, NULL, &device);
       if (result != VK_SUCCESS) goto done;
+      const char *const required[] = {
+         "vkBindBufferMemory2", "vkBindImageMemory2", "vkGetBufferMemoryRequirements2",
+         "vkGetImageMemoryRequirements2", "vkGetDeviceQueue2",
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(required); i++) {
+         if (!device_proc(device, required[i])) {
+            fprintf(stderr, "ANV missing core command %s\n", required[i]);
+            anv_DestroyDevice(device, NULL);
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto done;
+         }
+      }
       PFN_vkGetDeviceQueue get_queue = (void *)device_proc(device, "vkGetDeviceQueue");
       PFN_vkDeviceWaitIdle wait_idle = (void *)device_proc(device, "vkDeviceWaitIdle");
       if (!get_queue || !wait_idle) {
@@ -109,10 +185,17 @@ aluminos_anv_probe_instance(struct aluminos_anv_owner *owner,
       } else {
          VkQueue queue_handle = VK_NULL_HANDLE;
          get_queue(device, 0, 0, &queue_handle);
-         result = queue_handle ? wait_idle(device) : VK_ERROR_INITIALIZATION_FAILED;
-         for (unsigned generation = 0; result == VK_SUCCESS && generation < 2; generation++) {
-            if (!aluminos_anv_render_qualification(device, queue_handle, &mem, generation))
-               result = VK_ERROR_INITIALIZATION_FAILED;
+         VkQueue video = VK_NULL_HANDLE;
+         if (snapshot->vcs_ready) get_queue(device, 1, 0, &video);
+         result = queue_handle && (!snapshot->vcs_ready || video) ? wait_idle(device) : VK_ERROR_INITIALIZATION_FAILED;
+         if (result == VK_SUCCESS) {
+            struct aluminos_anv_session *session = malloc(sizeof(*session));
+            if (session) {
+               *session = (struct aluminos_anv_session){.instance=instance, .physical=physical, .device=device, .queue=queue_handle, .video_queue=video, .memory=mem};
+               *output = session;
+               return VK_SUCCESS;
+            }
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
          }
       }
       anv_DestroyDevice(device, NULL);
@@ -120,4 +203,560 @@ aluminos_anv_probe_instance(struct aluminos_anv_owner *owner,
  done:
    anv_DestroyInstance(instance, NULL);
    return result;
+}
+
+static void release_readback(struct aluminos_anv_session *session)
+{
+   VkDevice device = session->device;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
+   if (session->fence) vk->DestroyFence(device, session->fence, NULL);
+   if (session->pool) vk->DestroyCommandPool(device, session->pool, NULL);
+   if (session->mapped) vk->UnmapMemory(device, session->readback_memory);
+   if (session->readback) vk->DestroyBuffer(device, session->readback, NULL);
+   if (session->readback_memory) vk->FreeMemory(device, session->readback_memory, NULL);
+}
+
+void
+aluminos_anv_session_close(struct aluminos_anv_session *session)
+{
+   VkDevice device = session->device;
+   release_readback(session);
+   if (session->compositor.pass)
+      aluminos_nvk_compositor_destroy(session->device, &session->compositor);
+   anv_DestroyDevice(session->device, NULL);
+   anv_DestroyInstance(session->instance, NULL);
+   free(session);
+}
+
+int
+aluminos_anv_session_probe_frame(struct aluminos_anv_session *session,
+                                uint8_t *pixels, size_t capacity)
+{
+   for (unsigned generation = 0; generation < 2; generation++) {
+      if (!aluminos_anv_render_qualification(session->device, session->queue,
+                                            &session->memory, generation,
+                                            generation == 1 ? pixels : NULL, capacity))
+         return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult create_transfer_commands(struct aluminos_anv_session *session)
+{
+   VkDevice device=session->device;
+   struct vk_device_dispatch_table *vk=&vk_device_from_handle(device)->dispatch_table;
+   VkResult result;
+   VkCommandPoolCreateInfo pool = {.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex=0};
+   result = vk->CreateCommandPool(device, &pool, NULL, &session->pool);
+   if (result != VK_SUCCESS) return result;
+   VkCommandBufferAllocateInfo cmd = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool=session->pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1};
+   result = vk->AllocateCommandBuffers(device, &cmd, &session->command);
+   if (result != VK_SUCCESS) return result;
+   VkFenceCreateInfo fence = {.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   return vk->CreateFence(device, &fence, NULL, &session->fence);
+}
+
+static VkResult create_readback(struct aluminos_anv_session *session, uint32_t width, uint32_t height)
+{
+   VkResult result;
+   VkDevice device = session->device;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
+   VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
+   VkBufferCreateInfo buffer = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size=bytes, .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+   result = vk->CreateBuffer(device, &buffer, NULL, &session->readback);
+   if (result != VK_SUCCESS) return result;
+   VkMemoryRequirements requirements;
+   vk->GetBufferMemoryRequirements(device, session->readback, &requirements);
+   const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t index = 0;
+   while (index < session->memory.memoryTypeCount &&
+          (!(requirements.memoryTypeBits & (1u << index)) ||
+           (session->memory.memoryTypes[index].propertyFlags & flags) != flags)) index++;
+   if (index == session->memory.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkMemoryAllocateInfo allocation = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize=requirements.size, .memoryTypeIndex=index};
+   result = vk->AllocateMemory(device, &allocation, NULL, &session->readback_memory);
+   if (result != VK_SUCCESS) return result;
+   result = vk->BindBufferMemory(device, session->readback, session->readback_memory, 0);
+   if (result != VK_SUCCESS) return result;
+   result = vk->MapMemory(device, session->readback_memory, 0, bytes, 0, &session->mapped);
+   if (result != VK_SUCCESS) return result;
+   return create_transfer_commands(session);
+}
+
+VkResult
+aluminos_anv_session_create_compositor(struct aluminos_anv_session *session,
+                                      uint32_t width, uint32_t height)
+{
+   if (session->compositor.pass)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult result = aluminos_nvk_compositor_create(session->device, &session->memory,
+                                         width, height, VK_FORMAT_B8G8R8A8_UNORM,
+                                         64, &session->compositor);
+   if (result != VK_SUCCESS) return result;
+   return create_readback(session,width,height);
+}
+
+VkResult
+aluminos_anv_application_surface(uint64_t token, VkInstance instance,
+                                const VkAllocationCallbacks *allocator, VkSurfaceKHR *output)
+{
+   return aluminos_wsi_application_surface(anv_GetInstanceProcAddr, token, instance, allocator, output);
+}
+
+static PFN_vkVoidFunction VKAPI_CALL
+anv_skia_instance_proc(VkInstance instance, const char *name)
+{
+   return native_instance_proc(anv_GetInstanceProcAddr, instance, name);
+}
+
+VkResult
+aluminos_anv_session_skia_context(struct aluminos_anv_session *session,
+                                 struct aluminos_skia_context *out)
+{
+   if (!session || !out || !session->fence)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   const struct aluminos_nvk_target *target = &session->compositor.target;
+   PFN_vkGetDeviceProcAddr device_proc =
+      (PFN_vkGetDeviceProcAddr)anv_GetInstanceProcAddr(session->instance, "vkGetDeviceProcAddr");
+   if (!device_proc)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *out = (struct aluminos_skia_context) {
+      .instance = session->instance, .physical = session->physical,
+      .device = session->device, .queue = session->queue,
+      .instance_proc = anv_skia_instance_proc, .device_proc = device_proc,
+      .width = target->width, .height = target->height, .format = session->compositor.format,
+      .video_queue = session->video_queue,
+      .sampler_ycbcr = session->video_queue != VK_NULL_HANDLE,
+      .video_queue_family = session->video_queue ? 1 : VK_QUEUE_FAMILY_IGNORED,
+   };
+   return VK_SUCCESS;
+}
+
+VkResult
+aluminos_anv_session_import(struct aluminos_anv_session *s,
+                           const struct aluminos_nvk_published_image *image,
+                           struct anv_publication **out)
+{
+   if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+   *out = NULL;
+   if (!s || !s->fence || !image || !image->image || !image->owner ||
+       !image->poll_ready || !image->release)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   struct anv_image *source = anv_image_from_handle(image->image);
+   if (source->vk.base.device != vk_device_from_handle(s->device) ||
+       source->vk.image_type != VK_IMAGE_TYPE_2D || source->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       source->vk.extent.width != image->width || source->vk.extent.height != image->height ||
+       source->vk.format != image->format || !(source->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+       (image->format != VK_FORMAT_R8G8B8A8_UNORM && image->format != VK_FORMAT_B8G8R8A8_UNORM))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   VkResult result = image->poll_ready(image->owner);
+   if (result != VK_SUCCESS) return result;
+   struct anv_publication *p = calloc(1, sizeof(*p));
+   if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct vk_device_dispatch_table *vk = &source->vk.base.device->dispatch_table;
+   VkImageViewCreateInfo info = {.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image=image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=image->format,
+      .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+   result = vk->CreateImageView(s->device, &info, NULL, &p->view);
+   if (result == VK_SUCCESS) {
+      struct aluminos_nvk_texture texture = {.view=p->view, .layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      result = aluminos_nvk_compositor_bind(s->device, &s->compositor, &texture, &p->descriptor);
+   }
+   if (result != VK_SUCCESS) {
+      if (p->view) vk->DestroyImageView(s->device, p->view, NULL);
+      free(p);
+      return result;
+   }
+   p->session = s;
+   p->image = *image;
+   *out = p;
+   return VK_SUCCESS;
+}
+
+VkResult
+aluminos_anv_session_release(struct aluminos_anv_session *s, struct anv_publication *p)
+{
+   if (!p || p->session != s) return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult result = aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->descriptor);
+   if (result != VK_SUCCESS) return result;
+   vk_device_from_handle(s->device)->dispatch_table.DestroyImageView(s->device, p->view, NULL);
+   p->image.release(p->image.owner);
+   free(p);
+   return VK_SUCCESS;
+}
+
+struct desktop_draw {
+   uint32_t x, y, width, height, source_x, source_y, source_width, source_height;
+   float color[4];
+   const void *pixels;
+   size_t bytes, stride;
+   uint32_t format;
+   struct anv_publication *publication;
+};
+
+static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,VkExtent2D extent)
+{
+   VkDevice device=s->device;
+   struct vk_device_dispatch_table *vk=&vk_device_from_handle(device)->dispatch_table;
+   VkCommandBuffer cmd=s->command;
+   VkBufferImageCopy region = {.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+      .imageExtent={extent.width,extent.height,1}};
+   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->readback, 1, &region);
+   VkMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+   vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                          0, 1, &barrier, 0, NULL, 0, NULL);
+   VkResult result=vk->EndCommandBuffer(cmd);
+   if(result!=VK_SUCCESS)return result;
+   result=vk->ResetFences(device,1,&s->fence);
+   if(result!=VK_SUCCESS)return result;
+   VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&cmd};
+   result=vk->QueueSubmit(s->queue,1,&submit,s->fence);
+   if(result!=VK_SUCCESS)return result;
+   result = vk->WaitForFences(device, 1, &s->fence, VK_TRUE, UINT64_C(2000000000));
+   /* An unretired submission still owns its resources. The runtime quarantines
+    * the session on failure and never presents or submits another frame. */
+   return result;
+}
+
+VkResult
+aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_draw *scene,
+                          uint32_t count, uint8_t *output, size_t capacity)
+{
+   const struct aluminos_nvk_target *target = &s->compositor.target;
+   const size_t bytes = (size_t)target->width * target->height * 4;
+   if (!output || capacity != bytes || !s->fence || !count || !scene)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   struct aluminos_nvk_texture *textures = calloc(count, sizeof(*textures));
+   struct aluminos_nvk_draw *draws = calloc(count, sizeof(*draws));
+   VkDevice device = s->device;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
+   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!textures || !draws) goto done;
+#define TRY(call) do { result = (call); if (result != VK_SUCCESS) { \
+   fprintf(stderr, "ANV desktop %s returned %d\n", #call, result); goto done; } } while (0)
+   VkCommandBuffer cmd = s->command;
+   TRY(vk->ResetCommandBuffer(cmd, 0));
+   VkCommandBufferBeginInfo begin = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+   TRY(vk->BeginCommandBuffer(cmd, &begin));
+   for (uint32_t i = 0; i < count; i++) {
+      const struct desktop_draw *d = &scene[i];
+      draws[i] = (struct aluminos_nvk_draw){.x=d->x, .y=d->y, .width=d->width,
+         .height=d->height, .source_x=d->source_x, .source_y=d->source_y,
+         .source_width=d->source_width, .source_height=d->source_height};
+      memcpy(draws[i].color, d->color, sizeof(d->color));
+      if (d->publication) {
+         const struct anv_publication *p = d->publication;
+         if (p->session != s || d->pixels) { result = VK_ERROR_INITIALIZATION_FAILED; goto done; }
+         draws[i].source_width = p->image.width;
+         draws[i].source_height = p->image.height;
+         draws[i].texture = p->descriptor;
+         continue;
+      }
+      if (!d->pixels) continue;
+      TRY(aluminos_nvk_texture_create(device, &s->memory, d->source_width, d->source_height,
+                                      d->format, &textures[i]));
+      struct aluminos_nvk_texture_rect rect = {0, 0, d->source_width, d->source_height};
+      uint64_t copied;
+      TRY(aluminos_nvk_texture_upload(device, cmd, &textures[i], d->pixels,
+                                      d->bytes, d->stride, &rect, 1, &copied));
+      TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &textures[i], &draws[i].texture));
+   }
+   TRY(aluminos_nvk_compositor_record(device, cmd, &s->compositor, draws, count));
+   result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height});
+   if(result!=VK_SUCCESS)return result;
+   memcpy(output, s->mapped, bytes);
+done:
+   for (uint32_t i = 0; i < count; i++) {
+      if (draws && draws[i].texture && !scene[i].publication)
+         aluminos_nvk_compositor_unbind(device, &s->compositor, draws[i].texture);
+      if (textures && textures[i].image)
+         aluminos_nvk_texture_destroy(device, &textures[i]);
+   }
+   free(draws);
+   free(textures);
+   return result;
+#undef TRY
+}
+
+extern VkResult aluminos_anv_application_create(const VkInstanceCreateInfo *,const VkAllocationCallbacks *,VkInstance *);
+extern VkResult aluminos_anv_flip_image(const void *,uint64_t,bool);
+extern VkResult aluminos_anv_scanout_image(const void *,uint64_t,bool);
+
+PFN_vkVoidFunction aluminos_anv_application_proc(VkInstance instance,const char *name)
+{
+   if (!name) return NULL;
+   if (!strcmp(name,"vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)aluminos_anv_application_proc;
+   if (!strcmp(name,"vkCreateInstance")) return (PFN_vkVoidFunction)aluminos_anv_application_create;
+   return native_instance_proc(anv_GetInstanceProcAddr,instance,name);
+}
+
+struct anv_present_job {
+   struct anv_present_job *next, *image_next;
+   VkImage image;
+   struct anv_presenter *owner;
+   VkFence fence;
+   uint64_t address, receipt;
+   bool queued;
+};
+
+struct anv_output {
+   const void *scanout;
+   mtx_t mutex;
+   struct u_cnd_monotonic changed;
+   thrd_t worker;
+   struct anv_present_job *pending,*tail;
+   struct anv_presenter *current;
+   uint64_t current_receipt;
+   bool stopping, lost;
+};
+
+struct anv_presenter {
+   VkDevice device;
+   VkQueue queue;
+   struct anv_output *output;
+   struct anv_present_job *images;
+   bool immediate;
+   uint64_t submitted, completed;
+};
+
+static int output_worker(void *context)
+{
+   struct anv_output *o=context;
+   mtx_lock(&o->mutex);
+   while (!o->stopping && !o->lost) {
+      struct anv_present_job *job=o->pending;
+      if (!job) {
+         if (u_cnd_monotonic_wait(&o->changed,&o->mutex)!=thrd_success) o->lost=true;
+         continue;
+      }
+      mtx_unlock(&o->mutex);
+      struct anv_presenter *p=job->owner;
+      VkDevice device=p->device;
+      VkResult r=vk_device_from_handle(device)->dispatch_table.WaitForFences(
+         device,1,&job->fence,VK_TRUE,UINT64_C(2000000000));
+      if (r==VK_SUCCESS) r=aluminos_anv_flip_image(o->scanout,job->address,p->immediate);
+      mtx_lock(&o->mutex);
+      if (r==VK_SUCCESS) {
+         if (o->current) o->current->completed=o->current_receipt;
+         o->current=p;
+         o->current_receipt=job->receipt;
+         o->pending=job->next;
+         if (!o->pending) o->tail=NULL;
+         job->queued=false;
+      } else o->lost=true;
+      u_cnd_monotonic_broadcast(&o->changed);
+   }
+   u_cnd_monotonic_broadcast(&o->changed);
+   mtx_unlock(&o->mutex);
+   return 0;
+}
+
+void *aluminos_anv_output_create(const void *scanout)
+{
+   struct anv_output *o=calloc(1,sizeof(*o));
+   if (!o) return NULL;
+   o->scanout=scanout;
+   if (mtx_init(&o->mutex,mtx_plain)!=thrd_success) goto fail_mutex;
+   if (u_cnd_monotonic_init(&o->changed)!=thrd_success) goto fail_condition;
+   if (thrd_create(&o->worker,output_worker,o)!=thrd_success) goto fail_thread;
+   return o;
+fail_thread:
+   u_cnd_monotonic_destroy(&o->changed);
+fail_condition:
+   mtx_destroy(&o->mutex);
+fail_mutex:
+   free(o);
+   return NULL;
+}
+
+void aluminos_anv_output_destroy(void *context)
+{
+   struct anv_output *o=context;
+   mtx_lock(&o->mutex);
+   assert(!o->pending && !o->current);
+   o->stopping=true;
+   u_cnd_monotonic_broadcast(&o->changed);
+   mtx_unlock(&o->mutex);
+   thrd_join(o->worker,NULL);
+   u_cnd_monotonic_destroy(&o->changed);
+   mtx_destroy(&o->mutex);
+   free(o);
+}
+
+static VkResult submit_present(struct anv_presenter *p,struct anv_present_job *job,VkQueue queue,VkImage image,uint64_t *receipt)
+{
+   if(p->output->lost || p->submitted==UINT64_MAX)return VK_ERROR_DEVICE_LOST;
+   if(queue!=p->queue)return VK_ERROR_INITIALIZATION_FAILED;
+   struct vk_device_dispatch_table *vk=&vk_device_from_handle(p->device)->dispatch_table;
+   const struct anv_image *allocation=anv_image_from_handle(image);
+   const struct anv_surface *surface=&allocation->planes[0].primary_surface;
+   const struct anv_address address=allocation->bindings[surface->memory_range.binding].address;
+   VkResult result=vk->ResetFences(p->device,1,&job->fence);
+   VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   if (result==VK_SUCCESS) result=vk->QueueSubmit(queue,1,&submit,job->fence);
+   if (result!=VK_SUCCESS) {p->output->lost=true;return result;}
+   job->address=intel_48b_address(anv_address_physical(address));
+   job->receipt=++p->submitted;
+   job->queued=true;
+   job->next=NULL;
+   if (p->output->tail) p->output->tail->next=job;
+   else p->output->pending=job;
+   p->output->tail=job;
+   *receipt=job->receipt;
+   return VK_SUCCESS;
+}
+
+static VkResult present_image(void *ctx,VkQueue queue,VkImage image,uint64_t *receipt)
+{
+   struct anv_presenter *p=ctx;
+   struct anv_output *o=p->output;
+   mtx_lock(&o->mutex);
+   struct anv_present_job *job=p->images;
+   while (job && job->image!=image) job=job->image_next;
+   VkResult r=!job || job->queued ? VK_ERROR_INITIALIZATION_FAILED :
+      submit_present(p,job,queue,image,receipt);
+   u_cnd_monotonic_broadcast(&o->changed);
+   mtx_unlock(&o->mutex);
+   return r;
+}
+
+static VkResult present_wait(void *ctx,uint64_t receipt,uint64_t timeout)
+{
+   struct anv_presenter *p=ctx;
+   struct anv_output *o=p->output;
+   mtx_lock(&o->mutex);
+   if (!o->lost && receipt>p->completed && timeout) {
+      struct timespec deadline;
+      timespec_from_nsec(&deadline,os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(2000000000))));
+      while (!o->lost && receipt>p->completed) {
+         int r=u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline);
+         if (r==thrd_timedout) break;
+         if (r!=thrd_success) o->lost=true;
+      }
+   }
+   VkResult r=o->lost ? VK_ERROR_DEVICE_LOST : receipt<=p->completed ? VK_SUCCESS : VK_NOT_READY;
+   mtx_unlock(&o->mutex);
+   return r;
+}
+
+static VkResult present_poll(void *ctx,uint64_t receipt)
+{
+   return present_wait(ctx,receipt,0);
+}
+static VkResult present_disconnect(void *ctx)
+{
+   struct anv_presenter *p=ctx;
+   if(present_poll(p,p->submitted)!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
+   if (p->images) return VK_ERROR_DEVICE_LOST;
+   free(p);
+   return VK_SUCCESS;
+}
+static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
+{
+   struct anv_presenter *p=ctx;
+   struct anv_device *device=anv_device_from_handle(p->device);
+   struct anv_image *allocation=vk_object_zalloc(&device->vk,NULL,sizeof(*allocation),VK_OBJECT_TYPE_IMAGE);
+   if (!allocation) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct anv_image_create_info create={.vk_info=info,.isl_tiling_flags=ISL_TILING_4_BIT,
+      .isl_extra_usage_flags=ISL_SURF_USAGE_DISPLAY_BIT};
+   VkResult r=anv_image_init(device,allocation,&create);
+   if (r!=VK_SUCCESS) {
+      vk_object_free(&device->vk,NULL,allocation);
+      return r;
+   }
+   VkImage handle=anv_image_to_handle(allocation);
+   const struct anv_image_plane *plane=&allocation->planes[0];
+   if (plane->primary_surface.isl.tiling!=ISL_TILING_4 || plane->aux_usage!=ISL_AUX_USAGE_NONE ||
+       plane->primary_surface.memory_range.offset || plane->primary_surface.isl.row_pitch_B!=info->extent.width*4u) {
+      anv_DestroyImage(p->device,handle,NULL);
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   r=aluminos_wsi_bind_image_memory(p->device,handle,false,memory);
+   if (r==VK_SUCCESS) {
+      const struct anv_image_binding *binding=&allocation->bindings[plane->primary_surface.memory_range.binding];
+      struct anv_present_job *job=calloc(1,sizeof(*job));
+      VkFenceCreateInfo fence={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+      r=job ? device->vk.dispatch_table.CreateFence(p->device,&fence,NULL,&job->fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (r==VK_SUCCESS)
+         r=aluminos_anv_scanout_image(p->output->scanout,intel_48b_address(anv_address_physical(binding->address)),true);
+      if (r!=VK_SUCCESS) {
+         if (job && job->fence) device->vk.dispatch_table.DestroyFence(p->device,job->fence,NULL);
+         free(job);
+         aluminos_nvk_swapchain_image_destroy(p->device,handle,*memory);
+         *memory=VK_NULL_HANDLE;
+         return r;
+      }
+      job->owner=p;
+      job->image=handle;
+      job->image_next=p->images;
+      p->images=job;
+      *image=handle;
+   } else anv_DestroyImage(p->device,handle,NULL);
+   return r;
+}
+
+static void destroy_present_image(void *ctx,VkImage image,VkDeviceMemory memory)
+{
+   struct anv_presenter *p=ctx;
+   struct anv_image *allocation=anv_image_from_handle(image);
+   const struct anv_surface *surface=&allocation->planes[0].primary_surface;
+   const struct anv_address address=allocation->bindings[surface->memory_range.binding].address;
+   if (aluminos_anv_scanout_image(p->output->scanout,intel_48b_address(anv_address_physical(address)),false)!=VK_SUCCESS) {
+      vk_device_set_lost(vk_device_from_handle(p->device),"Intel scanout GGTT retirement failed");
+      return;
+   }
+   struct anv_present_job **link=&p->images;
+   while (*link && (*link)->image!=image) link=&(*link)->image_next;
+   assert(*link && !(*link)->queued);
+   struct anv_present_job *job=*link;
+   *link=job->image_next;
+   vk_device_from_handle(p->device)->dispatch_table.DestroyFence(p->device,job->fence,NULL);
+   free(job);
+   aluminos_nvk_swapchain_image_destroy(p->device,image,memory);
+}
+
+static VkResult retire_present_images(void *ctx)
+{
+   struct anv_presenter *p=ctx;
+   struct anv_output *o=p->output;
+   struct timespec deadline;
+   timespec_from_nsec(&deadline,os_time_get_absolute_timeout(UINT64_C(2000000000)));
+   mtx_lock(&o->mutex);
+   while (o->pending && !o->lost) {
+      if (u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline)!=thrd_success && o->pending)
+         o->lost=true;
+   }
+   if (!o->lost && o->current==p) {
+      if (aluminos_anv_flip_image(o->scanout,0,false)!=VK_SUCCESS) o->lost=true;
+      else {
+         p->completed=o->current_receipt;
+         o->current=NULL;
+      }
+   }
+   u_cnd_monotonic_broadcast(&o->changed);
+   VkResult result=o->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+   mtx_unlock(&o->mutex);
+   return result;
+}
+VkResult aluminos_anv_wsi_presenter(const void *scanout,VkDevice device,uint32_t index,const VkSwapchainCreateInfoKHR *info,
+                                    struct aluminos_wsi_consumer *out)
+{
+   if(!scanout || index || info->imageFormat!=VK_FORMAT_B8G8R8A8_UNORM)return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   struct anv_presenter *p=calloc(1,sizeof(*p));
+   if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
+   p->output=(struct anv_output *)scanout;
+   p->immediate=info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR;
+   p->device=device;
+   struct vk_device *dev=vk_device_from_handle(device);
+   dev->dispatch_table.GetDeviceQueue(device,0,0,&p->queue);
+   if (!p->queue) { free(p);return VK_ERROR_INITIALIZATION_FAILED; }
+   *out=(struct aluminos_wsi_consumer){.context=p,.submit=present_image,.poll=present_poll,.disconnect=present_disconnect,.wait_retired=present_wait,
+      .create_image=create_present_image,.destroy_image=destroy_present_image,.prepare_destroy=retire_present_images};
+   return VK_SUCCESS;
 }

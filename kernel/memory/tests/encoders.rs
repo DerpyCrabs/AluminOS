@@ -508,6 +508,13 @@ fn x86_wc_device_uses_distinct_tagged_pat5_and_arm_rejects_it() {
     // The software tag may only accompany PAT5 and an NX leaf.
     assert!(format.decode(3, raw & !(1 << 63), format.root_context(0)).is_err());
     assert!(format.decode(3, (raw & !((1 << 7) | (1 << 3))) | (1 << 9), format.root_context(0)).is_err());
+    let dma = format.encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::DmaWriteCombining).unwrap();
+    assert!(matches!(format.decode(3, dma, format.root_context(0)).unwrap(),
+        Decoded::Leaf { kind: K::DmaWriteCombining, .. }));
+    assert_ne!(dma, raw);
+    for malformed in [dma | (1 << 9), dma & !(1 << 63), dma & !(1 << 7)] {
+        assert!(format.decode(3, malformed, format.root_context(0)).is_err());
+    }
     let normal = format.encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::Normal).unwrap();
     assert!(format.decode(3, normal | (1 << 9), format.root_context(0)).is_err());
     let fb = x86::Format::new_with_framebuffer(snapshot).unwrap();

@@ -52,10 +52,11 @@ static VkResult connect(void *p,VkDevice device,const VkSwapchainCreateInfoKHR *
 }
 int main(void) {
    struct vk_instance instance={0};
-   struct nvk_device device={.vk={.alloc={.pfnAllocation=allocate,.pfnFree=deallocate},.dispatch_table={.QueueSubmit=submit}},.physical={{&instance}}};
+   struct vk_physical_device physical={.instance=&instance};
+   struct vk_device device={.physical=&physical,.alloc={.pfnAllocation=allocate,.pfnFree=deallocate},.dispatch_table={.QueueSubmit=submit}};
    VkDevice d=(VkDevice)&device;
-   struct vk_queue queue={.base={&device.vk}};VkQueue q=(VkQueue)&queue;
-   struct vk_semaphore semaphore={.base={&device.vk},.type=VK_SEMAPHORE_TYPE_BINARY};
+   struct vk_queue queue={.base={&device}};VkQueue q=(VkQueue)&queue;
+   struct vk_semaphore semaphore={.base={&device},.type=VK_SEMAPHORE_TYPE_BINARY};
    VkSemaphore sem=(VkSemaphore)(uintptr_t)&semaphore;
    struct owner owners[2]={{.owned=true,.wait_result=VK_NOT_READY},{0}};VkSurfaceKHR surfaces[2];VkSwapchainKHR chains[2];uint32_t indices[2];
    for(unsigned i=0;i<2;i++) {
@@ -94,25 +95,25 @@ int main(void) {
    index=99;
    assert(nvk_AcquireNextImageKHR(d,chains[1],0,sem,VK_NULL_HANDLE,&index)==VK_NOT_READY && index==99);
    assert(nvk_AcquireNextImageKHR(d,chains[1],UINT64_MAX,sem,VK_NULL_HANDLE,&index)==VK_ERROR_FEATURE_NOT_PRESENT && index==99);
-   assert(!owners[1].waits && !device.vk.lost);
+   assert(!owners[1].waits && !device.lost);
    submit_result=VK_ERROR_DEVICE_LOST;
    assert(nvk_QueuePresentKHR(q,&present)==VK_ERROR_DEVICE_LOST && results[0]==VK_ERROR_DEVICE_LOST && owners[0].submitted==1);
    /* Missing or failed retirement notification must quarantine the complete
     * chain. A later successful notification retires the exact pending receipt. */
    unsigned live_images=images,live_allocations=allocations;
    nvk_DestroySwapchainKHR(d,chains[1],NULL);
-   assert(device.vk.lost && images==live_images && allocations==live_allocations && connections==2);
+   assert(device.lost && images==live_images && allocations==live_allocations && connections==2);
    assert(owners[1].leases && !owners[1].completed && !owners[1].waits);
    swapchain(chains[1])->consumer.wait_retired=wait_retired;
    owners[1].wait_result=VK_ERROR_DEVICE_LOST;
-   device.vk.lost=false;
+   device.lost=false;
    nvk_DestroySwapchainKHR(d,chains[1],NULL);
-   assert(device.vk.lost && images==live_images && allocations==live_allocations && connections==2);
+   assert(device.lost && images==live_images && allocations==live_allocations && connections==2);
    assert(owners[1].leases && !owners[1].completed && owners[1].waits==1 && owners[1].last_wait_receipt==1);
-   device.vk.lost=false;
+   device.lost=false;
    owners[1].wait_result=VK_SUCCESS;
    nvk_DestroySwapchainKHR(d,chains[1],NULL);
-   assert(!device.vk.lost && owners[1].completed==1 && owners[1].waits==2 && owners[1].last_wait_receipt==1);
+   assert(!device.lost && owners[1].completed==1 && owners[1].waits==2 && owners[1].last_wait_receipt==1);
    assert(images==live_images-2 && allocations<live_allocations && connections==1);
    aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[1]);assert(!owners[1].leases);
    owners[0].completed=owners[0].submitted;

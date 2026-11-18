@@ -14,6 +14,14 @@ REQUIRED = {
     'nvk_CreateVideoSessionKHR', 'vk_common_CreateVideoSessionParametersKHR',
     'nvk_GetPhysicalDeviceVideoCapabilitiesKHR', 'nvk_CmdDecodeVideoKHR',
     'nvk_video_cmd_decode_video_khr',
+    'anv_DestroySurfaceKHR', 'anv_GetPhysicalDeviceSurfaceSupportKHR',
+    'anv_GetPhysicalDeviceSurfaceCapabilitiesKHR', 'anv_GetPhysicalDeviceSurfaceFormatsKHR',
+    'anv_GetPhysicalDeviceSurfacePresentModesKHR', 'anv_CreateSwapchainKHR', 'anv_DestroySwapchainKHR',
+    'anv_GetSwapchainImagesKHR', 'anv_AcquireNextImageKHR', 'anv_AcquireNextImage2KHR', 'anv_QueuePresentKHR',
+    'anv_CreateEvent', 'anv_DestroyEvent', 'anv_GetEventStatus', 'anv_SetEvent', 'anv_ResetEvent',
+    'gfx125_CreateQueryPool', 'gfx125_DestroyQueryPool', 'gfx125_GetQueryPoolResults',
+    'gfx125_CmdResetQueryPool', 'anv_CreateBufferView', 'anv_DestroyBufferView',
+    'anv_CreateSampler', 'anv_DestroySampler',
 }
 
 

@@ -8,10 +8,17 @@ pub(crate) fn clean_owned_pages(bytes:&mut [u8])->Result<(),Error> {
     let line=((features.ebx>>8)&0xff) as usize*8;
     let range=crate::dma::clean_range(bytes.as_mut_ptr() as usize,bytes.len(),line)?;
     publish();
-    for address in range.step_by(line) {
-        // SAFETY: supported CLFLUSH, exclusively owned mapped WB pages; the
-        // checked full-page range contains each entire affected cache line.
-        unsafe {core::arch::asm!("clflush [{}]",in(reg) address,options(nostack,preserves_flags));}
+    // Independent cache lines can be flushed in parallel. The final MFENCE
+    // completes the entire batch before the device can observe publication.
+    if core::arch::x86_64::__cpuid(0).eax >= 7 &&
+        core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 23) != 0 {
+        for address in range.step_by(line) {
+            unsafe { core::arch::asm!("clflushopt [{}]", in(reg) address, options(nostack, preserves_flags)); }
+        }
+    } else {
+        for address in range.step_by(line) {
+            unsafe { core::arch::asm!("clflush [{}]", in(reg) address, options(nostack, preserves_flags)); }
+        }
     }
     publish();
     Ok(())

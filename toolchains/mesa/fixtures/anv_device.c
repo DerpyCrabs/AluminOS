@@ -49,7 +49,7 @@ int main(void)
       case 0:bad.sType=999;break;
       case 1:bad.flags=1;break;
       case 2:bad.queueCreateInfoCount=0;break;
-      case 3:bad.queueCreateInfoCount=2;break;
+      case 3:bad.queueCreateInfoCount=3;break;
       case 4:bad.pQueueCreateInfos=NULL;break;
       case 5:bad_queue.sType=999;break;
       case 6:bad_queue.flags=1;break;
@@ -57,11 +57,18 @@ int main(void)
       case 8:bad_queue.queueCount=0;break;
       case 9:bad_queue.queueCount=2;break;
       case 10:bad_queue.pQueuePriorities=NULL;break;
-      case 11:bad_queue.queueFamilyIndex=1;break;
+      case 11:bad_queue.queueFamilyIndex=2;break;
       }
       assert(!aluminos_anv_device_create_info_valid(&bad));
       assert(aluminos_anv_device_acquire(&device,&bad,1)==VK_ERROR_INITIALIZATION_FAILED);
    }
+   VkDeviceQueueCreateInfo families[2] = {queue, queue};
+   VkDeviceCreateInfo both = info;
+   both.queueCreateInfoCount = 2;
+   both.pQueueCreateInfos = families;
+   assert(!aluminos_anv_device_create_info_valid(&both));
+   families[1].queueFamilyIndex = 1;
+   assert(aluminos_anv_device_create_info_valid(&both));
    assert(!claims);
    for(unsigned i=0;i<5;i++) {
       priority=(float[]){NAN,INFINITY,-INFINITY,-0.01f,1.01f}[i];

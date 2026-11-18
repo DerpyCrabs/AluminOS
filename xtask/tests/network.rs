@@ -36,8 +36,11 @@ fn network_identity_and_nonce_evidence() {
     assert!(ImageCase::Cxx.uses_display());
     assert!(ImageCase::Cxx.uses_network());
     let path = std::path::Path::new("/fixture");
-    assert_eq!(xtask::qemu_args_for_case(xtask::Arch::X86_64, path, path, path, ImageCase::Network),
-        xtask::qemu_args_for_case(xtask::Arch::X86_64, path, path, path, ImageCase::Cxx));
+    let mut expected = xtask::qemu_args_for_case(xtask::Arch::X86_64, path, path, path, ImageCase::Network);
+    let memory = expected.iter().position(|arg| arg == "-m").unwrap() + 1;
+    assert_eq!(expected[memory], "512M");
+    expected[memory] = "1024M".into(); // The C++ runtime reserves larger thread stacks.
+    assert_eq!(xtask::qemu_args_for_case(xtask::Arch::X86_64, path, path, path, ImageCase::Cxx), expected);
     let nonce = "0123456789abcdef0123456789abcdef";
     let serial = format!("AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce={nonce}\nAluminOS: DISPLAY ready width=1024 height=768\nAluminOS: TEST PASS\n");
     let server = format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\n");

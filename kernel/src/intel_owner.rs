@@ -21,23 +21,27 @@ pub struct Operations{
     pub unbind:unsafe extern "C" fn(*mut c_void,u64,u64,u64)->i32,
     pub execute:unsafe extern "C" fn(*mut c_void,u64,u64,u64,*mut Completion)->i32,
     pub zero_range:unsafe extern "C" fn(*mut c_void,u64,u64,bool)->i32,
+    pub execute_video:unsafe extern "C" fn(*mut c_void,u64,u64,u64,*mut Completion)->i32,
 }
 const _:()={
     assert!(core::mem::size_of::<Allocation>()==24);
     assert!(core::mem::offset_of!(Allocation,cpu)==16);
     assert!(core::mem::size_of::<Completion>()==16);
     assert!(core::mem::offset_of!(Completion,irq_identity)==8);
-    assert!(core::mem::size_of::<Operations>()==48);
+    assert!(core::mem::size_of::<Operations>()==56);
     assert!(core::mem::offset_of!(Operations,zero_range)==40);
 };
-pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range};
-struct Record{token:u64,buffer:Buffer,address:Option<u64>}
+pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video};
+struct Record{token:u64,buffer:Buffer,address:Option<u64>,scanout:Option<u32>}
 pub struct Provider<'a>{
     memory:&'a mut Memory,
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     route:Option<crate::pci_device::MsiRoute>,
-    records:Vec<Record>,next_token:u64,
+    #[cfg(feature="native-smp")]
+    interrupts:Option<crate::completion_event::Registration>,
+    wake:Option<gt::RenderWake>,records:Vec<Record>,next_token:u64,
+    ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
     pub error:Option<Error>,
@@ -54,11 +58,26 @@ impl<'a> Provider<'a>{
         let mut zero=memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)?;
         zero.as_bytes_mut().fill(0);
         let route=device.enable_msi(memory.domain)?;
-        Ok(Self{memory,device,host,route:Some(route),records:Vec::new(),next_token:1,
+        Ok(Self{memory,device,host,route:Some(route),
+            #[cfg(feature="native-smp")] interrupts:None,
+            wake:None,records:Vec::new(),next_token:1,
+            ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
             disabled,lost:false,error:None})
     }
-    fn fail(&mut self,error:Error)->i32{self.lost=true;self.memory.executed=false;self.error=Some(error);LOST}
+    #[cfg(feature="native-smp")]
+    pub fn enable_irq_wait(&mut self)->Result<(),Error>{
+        let route=self.route.as_ref().ok_or(Error::Io(HostError::Denied))?;
+        let home=crate::arch::runtime::current_cpu_index().ok_or(Error::Io(HostError::Denied))?;
+        self.interrupts=Some(crate::completion_event::Registration::new(home,route.binding.source())
+            .ok_or(Error::Io(HostError::NoMemory))?);
+        Ok(())
+    }
+    pub fn allocation_count(&self)->usize {self.records.len()}
+    pub fn allocated_bytes(&self)->u64 {self.records.iter().map(|r|r.buffer.len() as u64).sum()}
+    fn fail(&mut self,error:Error)->i32{
+        crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?}\n").as_bytes());
+        self.lost=true;self.memory.executed=false;self.error=Some(error);LOST}
     fn mappings(&self,change:Option<(u64,Option<u64>)>)->Result<Vec<crate::intel_ppgtt::Mapping>,i32>{
         let mut mappings=Vec::new();mappings.try_reserve(self.records.len()).map_err(|_|NOMEM)?;
         for record in &self.records{
@@ -68,17 +87,66 @@ impl<'a> Provider<'a>{
         }
         Ok(mappings)
     }
+    pub fn scanout_address(&self,address:u64)->Option<u32> {
+        self.records.iter().find(|r|r.address==Some(address))?.scanout
+    }
+    /// Stable GGTT address for a dedicated ANV scanout allocation. Slots above
+    /// the boot mappings permit old and replacement swapchains to coexist.
+    pub fn scanout_mapping(&mut self,address:u64,install:bool)->Result<(),i32> {
+        const SLOT:u32=16<<20;
+        if self.lost {return Err(LOST);}
+        let index=self.records.iter().position(|r|r.address==Some(address)).ok_or(INVALID)?;
+        let record=&self.records[index];
+        let bytes=record.buffer.len() as u64;
+        if bytes<display_timing::SCANOUT_BYTES as u64 || bytes>u64::from(SLOT) {return Err(INVALID);}
+        let base=if install {
+            if record.scanout.is_some(){return Err(BUSY);}
+            (16..32).map(|i|i*SLOT).find(|base|self.records.iter().all(|r|r.scanout!=Some(*base))).ok_or(NOMEM)?
+        } else {record.scanout.ok_or(INVALID)?};
+        let mapping=ggtt::Mapping{gpu:u64::from(base),dma:record.buffer.address().get(),bytes,pat:2};
+        let memory=&mut self.memory;
+        let scratch=(!install).then(||memory.scratch.address().get());
+        let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
+        let result=(||{
+            if install && self.wake.is_none(){ self.wake=Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?); }
+            ggtt::write_range(&mut bus,memory.geometry,mapping,scratch).map_err(|e|match e{
+                ggtt::InstallError::Layout(_)=>Error::Io(HostError::Denied),
+                ggtt::InstallError::Io(f)=>Error::Wake(gt::Error::Io(f)),
+            })?;
+            let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+            let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+            gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
+                let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut memory.ct,registers:regs};
+                Ok(queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::GuC,&mut io,&mut self.ct_send,&mut self.ct_recv,&mut out))
+            }).map_err(Error::Wake)?.map_err(Error::Ct)?;
+            if let Some(queue)=memory.media_queue.as_mut(){
+                gt::with_forcewake(&mut MediaRegisters(&mut bus),|regs|{
+                    let mut io=CtIo{notify:crate::intel_guc_mmio::MEDIA_NOTIFY,memory:&mut memory.media_ct,registers:regs.0};
+                    Ok(queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::GuC,&mut io,&mut self.ct_send,&mut self.ct_recv,&mut out))
+                }).map_err(Error::Wake)?.map_err(Error::Ct)?;
+            }
+            Ok(())
+        })();
+        if let Err(e)=result{return Err(self.fail(e));}
+        self.records[index].scanout=install.then_some(base);
+        if !install && self.records.iter().all(|r|r.scanout.is_none()) {
+            if let Some(wake)=self.wake.take() {
+                if let Err(e)=wake.release(&mut bus){return Err(self.fail(Error::Wake(e)));}
+            }
+        }
+        Ok(())
+    }
     fn update(&mut self,mappings:&[crate::intel_ppgtt::Mapping],zero:Option<crate::intel_ppgtt::ZeroRange>)->i32{
         let result=(||{
             let memory=&mut self.memory;
             let registers=self.device.bar_window(0,0,65536)?;
             let mut bus=Registers{device:self.device,window:Some(registers),base:0,pending_reads:0,host:self.host};
-            let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
-            let mut send=alloc::vec![0;ct_setup::H2G_BYTES/4];let mut recv=alloc::vec![0;ct_setup::G2H_BYTES/4];
             let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+            disable_vcs(memory, &mut bus, &mut self.ct_send, &mut self.ct_recv, &mut out)?;
+            let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
             let root=memory.ppgtt.address().get();
             let mut io=PpgttIo{tables:&mut memory.ppgtt,ct:&mut memory.ct,queue,registers:&mut bus,
-                send:&mut send,recv:&mut recv,out:&mut out,already_disabled:self.disabled};
+                send:&mut self.ct_send,recv:&mut self.ct_recv,out:&mut out,wake:self.wake.as_ref(),already_disabled:self.disabled};
             Ok(memory.ppgtt_updates.replace(&mut io,memory.ppgtt_staging.as_bytes_mut(),root,mappings,zero))
         })();
         match result{
@@ -93,6 +161,12 @@ impl<'a> Provider<'a>{
         }
     }
     fn cleanup_irq(&mut self)->Result<(),Error>{
+        if let Some(wake)=self.wake.take(){
+            let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
+            wake.release(&mut bus).map_err(Error::Wake)?;
+        }
+        #[cfg(feature="native-smp")]
+        drop(self.interrupts.take());
         if let Some(route)=self.route.take(){
             let masked=(||{
                 let registers=self.device.bar_window(0,0,65536)?;
@@ -132,7 +206,7 @@ unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,out:*mut Allocation)
     let mut cpu=match p.memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1){Ok(cpu)=>cpu,Err(_)=>return INVALID};
     cpu.as_bytes_mut().fill(0);let pointer=cpu.as_bytes_mut().as_mut_ptr();
     let token=p.next_token;p.next_token=p.next_token.checked_add(1).unwrap_or(0);
-    p.records.push(Record{token,buffer:cpu.publish(),address:None});
+    p.records.push(Record{token,buffer:cpu.publish(),address:None,scanout:None});
     unsafe{out.write(Allocation{token,size:bytes,cpu:pointer});}OK
 }
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
@@ -159,6 +233,7 @@ unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     let Some(index)=p.records.iter().position(|r|r.token==token)else{return INVALID;};
+    if p.records[index].scanout.is_some(){return BUSY;}
     if p.records[index].address!=Some(address) || bytes!=p.records[index].buffer.len() as u64{return INVALID;}
     let mappings=match p.mappings(Some((token,None))){Ok(m)=>m,Err(e)=>return e};
     let result=p.update(&mappings,p.zero);
@@ -180,6 +255,12 @@ unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,instal
     let result=p.update(&mappings,zero);if result==OK{p.zero=zero;}result
 }
 unsafe extern "C" fn execute(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32{
+    unsafe { execute_engine(context,address,bytes,sequence,out,false) }
+}
+unsafe extern "C" fn execute_video(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32 {
+    unsafe { execute_engine(context,address,bytes,sequence,out,true) }
+}
+unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion,video:bool)->i32 {
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     if address==0 || address%8!=0 || sequence==0 || sequence<=p.client_sequence || bytes==0 || bytes%4!=0{return INVALID;}
@@ -187,18 +268,27 @@ unsafe extern "C" fn execute(context:*mut c_void,address:u64,bytes:u64,sequence:
         address>=gpu && address-gpu<r.buffer.len() as u64 && bytes<=r.buffer.len() as u64-(address-gpu))){return INVALID;}
     let Some(hardware_sequence)=p.base_sequence.checked_add(sequence)else{return p.fail(Error::Io(HostError::Denied));};
     p.client_sequence=sequence;
+    // All admitted batch resources use coherent PAT[3]. This publication
+    // barrier orders CPU writes to every resource before the engine kick.
+    crate::arch::dma::before_doorbell();
+    if video {
+        return match execute_vcs(p.memory,p.device,p.host,address) {
+            Ok(()) => { unsafe { out.write(Completion{sequence,irq_identity:0}); } OK }
+            Err(e) => p.fail(e),
+        };
+    }
     let result=(||{
         let memory=&mut p.memory;
-        let registers=p.device.bar_window(0,0,65536)?;
-        let mut bus=Registers{device:p.device,window:Some(registers),base:0,pending_reads:0,host:p.host};
-        let mut send=alloc::vec![0;ct_setup::H2G_BYTES/4];let mut recv=alloc::vec![0;ct_setup::G2H_BYTES/4];
+        let mut bus=Registers{device:p.device,window:None,base:0,pending_reads:0,host:p.host};
         let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
-        for record in &p.records{record.buffer.before_doorbell();}
         let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+        #[cfg(feature="native-smp")]
+        let irq_event=p.interrupts.as_ref().map(|registration|registration.interrupt_event());
         let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
             fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,registers:&mut bus,
-            route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut send,recv:&mut recv,out:&mut out,
-            first:false,resume:p.disabled};
+            route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
+            #[cfg(feature="native-smp")] irq_event:irq_event.as_deref(),
+            wake:p.wake.as_ref(),first:false,resume:p.disabled};
         memory.rcs_queue.execute(&mut io,address,0x07400000,hardware_sequence).map_err(|error|match error{
             crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})
     })();
@@ -289,3 +379,55 @@ pub fn qualify(memory:&mut Memory,device:&'static crate::pci_device::Device<'sta
     check!(25,(ops.zero_range)(context,BASE,BYTES,false),OK);
     provider.finish()
 }
+
+/// Serialize application workers' physical callbacks on the PCI device home.
+/// The C dispatcher parks each caller until its stack-owned request completes.
+pub struct Home(*mut c_void);
+unsafe extern "C" {
+    fn aluminos_nvk_dispatch_create(context:*mut c_void)->*mut c_void;
+    fn aluminos_nvk_dispatch_call(dispatch:*mut c_void,invoke:unsafe extern "C" fn(*mut c_void,*mut c_void)->i32,argument:*mut c_void)->i32;
+    fn aluminos_nvk_dispatch_destroy(dispatch:*mut c_void);
+    fn aluminos_nvk_dispatch_finish()->bool;
+}
+
+impl Home {
+    pub fn new(provider:&mut Provider<'_>)->Self {
+        let dispatch=unsafe{aluminos_nvk_dispatch_create(core::ptr::from_mut(provider).cast())};
+        assert!(!dispatch.is_null(),"Intel GPU home dispatcher");
+        Self(dispatch)
+    }
+    pub fn context(&self)->*mut c_void {self.0}
+    pub fn finish(self) {
+        unsafe{aluminos_nvk_dispatch_destroy(self.0);}
+        assert!(unsafe{aluminos_nvk_dispatch_finish()},"Intel GPU home retirement");
+    }
+}
+
+pub(crate) unsafe fn on_home<F:FnOnce(*mut c_void)->i32>(dispatch:*mut c_void,call:F)->i32 {
+    unsafe extern "C" fn invoke<F:FnOnce(*mut c_void)->i32>(provider:*mut c_void,arg:*mut c_void)->i32 {
+        // The dispatcher invokes exactly once and joins before returning.
+        unsafe{(*arg.cast::<Option<F>>()).take().expect("pending device call")(provider)}
+    }
+    let mut request=Some(call);
+    let result=unsafe{aluminos_nvk_dispatch_call(dispatch,invoke::<F>,core::ptr::from_mut(&mut request).cast())};
+    if result<0 {LOST} else {result}
+}
+
+macro_rules! home_operations {
+    ($($name:ident($($arg:ident:$ty:ty),*)),*)=>{
+        pub mod home {
+            use super::*;
+            $(unsafe extern "C" fn $name(dispatch:*mut c_void,$($arg:$ty),*)->i32 {
+                unsafe{on_home(dispatch,|p|super::$name(p,$($arg),*))}
+            })*
+            pub const OPERATIONS:Operations=Operations{$($name),*};
+        }
+    };
+}
+home_operations!(
+    allocate(bytes:u64,out:*mut Allocation),release(token:u64),
+    bind(token:u64,address:u64,bytes:u64,pat:u8),unbind(token:u64,address:u64,bytes:u64),
+    execute(address:u64,bytes:u64,sequence:u64,out:*mut Completion),
+    zero_range(address:u64,bytes:u64,install:bool),
+    execute_video(address:u64,bytes:u64,sequence:u64,out:*mut Completion)
+);

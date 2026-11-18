@@ -1,6 +1,6 @@
 AluminOS trusted launch v3
 board=qemu-q35-intel
-qemu-sha256=c43e631d642ba63a5af8f02a555fc679c30d38bdda8d4cd08897c3ca1dfa233a
+qemu-sha256=41a7232553657abc89db4cb4e567892560ac7edc93f80bb9f3f448e8cbc353da
 memory=8192MiB
 cpus=4
 cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce

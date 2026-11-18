@@ -15,6 +15,7 @@ struct aluminos_intel_device_snapshot {
    uint64_t timestamp_frequency, memory_size, memory_available;
    const uint32_t *hwconfig;
    uint32_t hwconfig_bytes;
+   bool vcs_ready;
 };
 bool aluminos_intel_device_info(const struct aluminos_intel_device_snapshot *,
                                 struct intel_device_info *);

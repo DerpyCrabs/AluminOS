@@ -18,7 +18,7 @@ def digest(path):
 
 
 def prepare(work, invocation):
-    from nvk_compression import configuration,launch_environment,marker
+    from nvk_compression import configuration,marker
     compression=configuration(os.environ.get('ALUMINOS_VKQUAKE_LINUX_COMPRESSION','1'))
     build = json.loads((work/'build.json').read_text())
     if not build['passed']: raise ValueError('Linux build is incomplete')
@@ -74,7 +74,8 @@ def prepare(work, invocation):
         for stem in ('libEGL.so','libEGL_mesa.so','libGLdispatch.so','libGLX.so','libGLX_mesa.so','libGL.so','libgallium-',
                      'libX11.so','libXext.so','libXcursor.so','libXi.so','libXfixes.so','libXrandr.so','libXss.so'):
             for source in Path('/usr/lib').glob(stem+'*'):binary(source)
-        binary(Path('/usr/lib/dri/nouveau_dri.so'))
+        for driver in ('nouveau', 'iris'):
+            binary(Path('/usr/lib/dri')/(driver+'_dri.so'))
         for source in Path('/usr/lib/gbm').glob('*.so*'):binary(source)
         for tree in ('/usr/share/X11/xkb','/usr/share/glvnd/egl_vendor.d','/usr/share/libinput'):
             for source in Path(tree).rglob('*'):
@@ -90,7 +91,7 @@ def prepare(work, invocation):
         for name in ('passwd','group'):
             (root/'etc'/name).write_text('root:x:0:0:root:/root:/bin/sh\n' if name=='passwd' else 'root:x:0:\n')
         (root/'etc/nsswitch.conf').write_text('passwd: files\ngroup: files\n')
-        for module in ('nouveau','snd_hda_intel','snd_hda_codec_hdmi','virtio_input','evdev'):
+        for module in ('nouveau','i915','snd_hda_intel','snd_hda_codec_hdmi','virtio_input','evdev'):
             for line in subprocess.check_output(['modprobe','--show-depends',module],text=True).splitlines():
                 if line.startswith('insmod '):copy(Path(line.split()[1]))
         for source in modules.glob('modules.*'):
@@ -102,6 +103,11 @@ def prepare(work, invocation):
                 source=Path('/usr/lib/firmware')/(name+suffix)
                 if source.is_file():copy(source);break
             else:raise ValueError('missing GPU firmware: '+name)
+        for name in subprocess.check_output(['modinfo','i915','-F','firmware'],text=True).splitlines():
+            if not name.startswith('i915/mtl_'):continue
+            for suffix in ('','.zst','.xz'):
+                source=Path('/usr/lib/firmware')/(name+suffix)
+                if source.is_file():copy(source);break
         assets=Path(os.environ.get('ALUMINOS_VKQUAKE_ASSETS',ROOT/'target/vkquake-port/id1'))
         for name in ('pak0.pak','pak1.pak'):
             matches=[p for p in assets.iterdir() if p.name.lower()==name]
@@ -109,8 +115,11 @@ def prepare(work, invocation):
             source=matches[0]
             shutil.copyfile(source,root/'opt/quake/id1'/name)
             inputs['game/'+name]=digest(source)
-        icds=list((prefix/'share/vulkan/icd.d').glob('*nouveau*.json'))
-        if len(icds)!=1:raise ValueError('expected one native NVK ICD')
+        icds = {}
+        for driver in ('nouveau', 'intel'):
+            paths = list((prefix/'share/vulkan/icd.d').glob(driver+'_icd*.json'))
+            if len(paths)!=1: raise ValueError(f'expected one {driver} ICD, found {paths}')
+            icds[driver] = paths[0]
         init='''#!/bin/sh
 export PATH=/usr/bin
 mount -t proc proc /proc
@@ -120,7 +129,15 @@ mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
 mkdir -p /run/udev /run/sdl
 /usr/lib/systemd/systemd-udevd --daemon
-modprobe nouveau atomic=1
+for device in /sys/bus/pci/devices/*; do
+    case "$(cat "$device/class")" in 0x03*) ;; *) continue;; esac
+    vendor=$(cat "$device/vendor")
+    case "$vendor" in
+        0x8086) modprobe i915 || exit 1; export VK_DRIVER_FILES="INTEL_ICD"; break;;
+        0x10de) modprobe nouveau atomic=1 || exit 1; export VK_DRIVER_FILES="NOUVEAU_ICD"; break;;
+    esac
+done
+[ -n "$VK_DRIVER_FILES" ] || exit 1
 modprobe snd_hda_intel
 modprobe virtio_input
 modprobe evdev
@@ -130,15 +147,15 @@ export SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=alsa XDG_RUNTIME_DIR=/run/sdl
 export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE=plughw:0,3
 for device in /sys/class/drm/card[0-9]*; do
     case "$device" in *-*) continue;; esac
-    if [ "$(cat "$device/device/vendor" 2>/dev/null)" = 0x10de ]; then
+    if [ "$(cat "$device/device/vendor" 2>/dev/null)" = "$vendor" ]; then
         export SDL_KMSDRM_DEVICE_INDEX="${device##*card}"
     fi
 done
-'''+f'export LD_LIBRARY_PATH={prefix}/lib\nexport VK_DRIVER_FILES={icds[0]}\n'+'''
+'''+f'export LD_LIBRARY_PATH={prefix}/lib\n'+'''
 export DISPLAY=:0
 cat > /etc/xorg.conf <<EOF
 Section "Device"
-    Identifier "A2000"
+    Identifier "Game GPU"
     Driver "modesetting"
     Option "kmsdev" "/dev/dri/card${SDL_KMSDRM_DEVICE_INDEX}"
     Option "AccelMethod" "glamor"
@@ -184,12 +201,18 @@ for connector in /sys/class/drm/card*-*/status; do
     cat "$connector"
 done
 mapfile -t benchmark_args < /etc/quake-benchmark.args || exit 1
-'''+"echo '"+marker(compression)+"'\n"+launch_environment(compression)+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake "${benchmark_args[@]}"
+# The benchmark and printk share ttyS0. Keep kernel records in the ring
+# while the game emits timing rows, then retain them on the guest disk.
+dmesg --console-off || exit 1
+'''+"if [ \"$vendor\" = 0x10de ]; then\n echo '"+marker(compression)+"'\n export NVK_DEBUG='"+compression['nvk_debug']+"'\nfi\n"+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake "${benchmark_args[@]}"
 status=$?
+dmesg > /var/log/quake-kernel.log
+dmesg --console-on
 sync
 echo "Linux vkQuake comparison: exited status=$status"
 while :; do sleep 1; done
 '''
+        init = init.replace('INTEL_ICD',str(icds['intel'])).replace('NOUVEAU_ICD',str(icds['nouveau']))
         (root/'init').write_text(init);(root/'init').chmod(0o755)
         disk=output/'root.raw'
         with os.fdopen(os.open(disk,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'wb') as stream:stream.truncate(1024**3)

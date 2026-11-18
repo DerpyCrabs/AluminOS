@@ -15,6 +15,12 @@ struct Operations {
 impl Handle {
     pub(crate) fn new(event:Arc<Event>)->Self {Self {owner:Arc::into_raw(event).cast_mut().cast(),ops:&OPS}}
 }
+#[unsafe(no_mangle)]
+extern "C" fn aluminos_completion_event_create(out:&mut Handle)->bool {
+    let Some(event)=Event::new() else {return false;};
+    *out=Handle::new(event);
+    true
+}
 static OPS:Operations=Operations {retain,release,snapshot,wait,notify};
 unsafe extern "C" fn retain(owner:*mut c_void) {
     // SAFETY: C holds an existing strong lease while acquiring another.

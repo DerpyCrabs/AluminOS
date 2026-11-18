@@ -108,7 +108,7 @@ def main():
     run(['cmake','--build',sdl_build,'--parallel','4'])
     run(['cmake','--install',sdl_build])
     for component, options in (
-        ('mesa',['-Dvulkan-drivers=nouveau','-Dgallium-drivers=','-Dplatforms=x11,wayland',
+        ('mesa',['-Dvulkan-drivers=nouveau,intel','-Dgallium-drivers=','-Dplatforms=x11,wayland',
                  '-Dllvm=enabled','-Dglx=disabled','-Degl=disabled','-Dgbm=disabled','-Dbuild-tests=false']),
         ('vkquake',['-Duse_sdl3=enabled','-Duse_vulkan_loader=enabled','-Ddo_userdirs=enabled'])):
         if component == 'mesa':

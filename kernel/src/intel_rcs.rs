@@ -25,6 +25,10 @@ pub trait Io {
     fn acknowledge(&mut self)->Result<u32,Self::Error>;
     fn now_ns(&mut self)->u64;
     fn relax(&mut self);
+    /// Wake on a change to the sampled IRQ count, bounded by the submission
+    /// deadline. Bootstrap callers can only poll until the scheduler is ready.
+    fn wait_irq(&mut self,_baseline:u64,_deadline:u64){self.relax();}
+
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum Failure {
@@ -75,7 +79,8 @@ impl Queue {
                 self.tail=tail as usize;self.sequence=sequence;self.lost=false;
                 return Ok(Receipt{sequence,identity,tail,scheduled});
             }
-            io.relax();
+            if irqs==0 {io.wait_irq(baseline,start_time.saturating_add(TIMEOUT_NS));}
+            else {io.relax();}
         }
         Err(Error::Protocol(Failure::Timeout{fence,irqs}))
     }

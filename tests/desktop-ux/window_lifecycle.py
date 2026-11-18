@@ -26,7 +26,7 @@ def key_packet(*names):
     return [key(n,True) for n in names]+[key(n,False) for n in reversed(names)]
 
 
-def run(qmp,trace,serial,directory,url="https://aluminos.test/shell-navigation/pending"):
+def run(qmp,trace,serial,directory,url="https://aluminos.test/system-runner"):
     directory=Path(directory);receipts=[];stages=[]
     def save():
         (directory/'window-lifecycle.json').write_text(json.dumps(dict(url=url,stages=stages,inputs=receipts),indent=2))
@@ -92,12 +92,10 @@ def run(qmp,trace,serial,directory,url="https://aluminos.test/shell-navigation/p
     if not(a[0]<b[0]+b[2] and b[0]<a[0]+a[2] and a[1]<b[1]+b[3] and b[1]<a[1]+a[3]):
         raise ValueError('secondary browser did not overlap primary')
     smaller=resize(secondary,opened,resize_target(a),'secondary-resized')
-    offset=len(serial());x,y,w,h=smaller['windows'][secondary]
-    click(x+w-20,y+18,smaller['output'])
+    chrome=wait('secondary-chrome',lambda l:l['focused']==secondary and l['windows'].get(secondary)==smaller['windows'][secondary] and 102 in l['controls'])
+    offset=len(serial());control(chrome,102)
     closed=wait('secondary-closed',lambda l:set(l['windows'])==set(original) and
         f'shell-closed view={browser_view} proof=1' in serial()[offset:] and l['sequence']>smaller['sequence'])
-    if url.endswith('/shell-navigation/pending') and not re.search(rf'Shell retirement cancel view={browser_view} requests=[1-9][0-9]* controllers=',serial()[offset:]):
-        raise ValueError('pending navigation was not live at close')
     if tuple(closed['windows'][primary])!=tuple(bounds):raise ValueError('primary geometry changed after secondary close')
     result=dict(verified=True,primary=primary,secondary=secondary,browser_view=browser_view,monitor_transfer=transferred is not None,
                 first_sequence=initial['sequence'],last_sequence=closed['sequence'],

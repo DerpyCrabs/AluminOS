@@ -4,17 +4,46 @@ use alloc::boxed::Box;
 use aluminos_acpi::host::{Host,HostError,Width};
 use crate::{dma,intel_ggtt as ggtt,intel_gt as gt};
 use crate::intel_guc_boot as boot;
+use crate::intel_display_timing as display_timing;
 use crate::intel_guc_ct_setup as ct_setup;
 use crate::intel_guc_upload::Bus;
 
+const MEDIA_ADS: u64 = 0x0a00_0000;
+const MEDIA_GOLDEN: u64 = 0x0e01_0000;
+const VCS_BATCH_OFFSET: usize = 192;
+const VCS_RESULT_OFFSET: usize = 128;
+const VCS_RESULT: u32 = 0x76637301;
+const FENCE_GGTT: u32 = 0x07400000;
+const VCS_FENCE: u64 = 0x0e05_0000;
+const VCS_HWSP: u64 = 0x0e04_0000;
+const VCS_CONTEXT: u64 = 0x0e02_0000;
+const VCS_RING: u64 = 0x0e03_0000;
+const MEDIA_CT: u64 = 0x0e00_0000;
+const MEDIA_LOG: u64 = 0x0d00_0000;
+
 pub struct Memory {
     pub domain: &'static dma::Domain<'static,'static>,
+    scanout: Option<Scanout>,
     pub scratch: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub firmware: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub signature: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub ads: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub log: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub parameters:[u32;14],
+    media_ads: dma::DeviceBuffer<'static,'static,'static,'static>,
+    media_golden: dma::DeviceBuffer<'static,'static,'static,'static>,
+    vcs_fence: dma::DeviceBuffer<'static,'static,'static,'static>,
+    vcs_hwsp: dma::DeviceBuffer<'static,'static,'static,'static>,
+    vcs_context: dma::DeviceBuffer<'static,'static,'static,'static>,
+    vcs_ring: dma::DeviceBuffer<'static,'static,'static,'static>,
+    vcs_lrca: u32,
+    vcs_tail: usize,
+    vcs_sequence: u32,
+    vcs_scheduled: bool,
+    pub(super) media_queue: Option<crate::intel_guc_ct::Queue>,
+    media_ct: dma::DeviceBuffer<'static,'static,'static,'static>,
+    media_log: dma::DeviceBuffer<'static,'static,'static,'static>,
+    media_parameters: [u32;14],
     pub hwconfig:dma::DeviceBuffer<'static,'static,'static,'static>,
     pub hwconfig_copy:Option<alloc::vec::Vec<u8>>,
     pub topology:Option<crate::intel_topology::Topology>,
@@ -55,6 +84,14 @@ pub enum Error {
     Hwconfig(crate::intel_hwconfig::Error),
     CtSetup(ct_setup::Error<crate::intel_guc_mmio::Error<Fault>>),
     Ct(crate::intel_guc_ct::Error<Fault>),
+    MediaControl { operation: &'static str, sequence: u32, descriptors: [u32; 6], error: crate::intel_guc_ct::Error<Fault> },
+    MediaBatch { result: u32 },
+    MediaReceipt { observed: u32 },
+    MediaStall { sequence:u32, batch:u64, tail:usize, saved_tail:u32, scheduled:bool,
+        h2g_head:Result<u32,dma::Error>, h2g_tail:Result<u32,dma::Error>,
+        progress:Result<[u32;6],gt::Error<Fault>>, cause:Box<Error> },
+    MediaRegistration(crate::intel_guc_transport::Reply),
+
     Topology(crate::intel_topology::Error),
     Ppgtt(crate::intel_ppgtt::Error),
     Lrc(crate::intel_lrc::Error),
@@ -103,6 +140,16 @@ impl Bus for Registers<'_> {
     fn now_ns(&mut self)->u64{self.host.now_ns()}
     fn relax(&mut self){core::hint::spin_loop();}
 }
+struct MediaRegisters<'a,'b>(&'a mut Registers<'b>);
+impl Bus for MediaRegisters<'_, '_> {
+    type Fault = Fault;
+    fn read(&mut self, r:u32)->Result<u32,Fault>{self.0.read(gt::Tile::Media.register(r))}
+    fn write(&mut self, r:u32, value:u32)->Result<(),Fault>{self.0.write(gt::Tile::Media.register(r),value)}
+    fn now_ns(&mut self)->u64{self.0.now_ns()}
+    fn publish(&mut self){Bus::publish(self.0)}
+    fn relax(&mut self){self.0.relax()}
+}
+
 impl ggtt::TableBus for Registers<'_> {
     type Fault=Fault;
     fn write_pte(&mut self,offset:u64,value:u64)->Result<(),Fault>{
@@ -146,6 +193,10 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             let pages=frames.allocate(count,1).map_err(|_|HostError::NoMemory)?;
             domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)
         };
+        let allocate_media_control=|count:u64|->Result<dma::CpuBuffer<'static,'static,'static,'static>,Error>{
+            let pages=frames.allocate_wc(count).map_err(|_|HostError::NoMemory)?;
+            domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)
+        };
         let allocate=|bytes:&[u8]|->Result<dma::DeviceBuffer<'static,'static,'static,'static>,Error>{
             let count=bytes.len().max(1).div_ceil(4096) as u64;
             let mut cpu=allocate_cpu(count)?;
@@ -156,6 +207,12 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         let bytes=crate::intel_guc_firmware::pinned();
         let image=crate::intel_guc_firmware::inspect(bytes).map_err(Error::Firmware)?;
         let scratch=allocate(&[])?;
+        let allocate_surface = |horizontal| {
+            let mut surface = allocate_cpu(display_timing::SCANOUT_BYTES.div_ceil(4096) as u64)?;
+            display_timing::initialize_scanout(surface.as_bytes_mut(), horizontal);
+            surface.publish_nonsnooping().map_err(Error::Mapping)
+        };
+        let scanout = [allocate_surface(false)?, allocate_surface(true)?];
         let firmware=allocate(&bytes[image.upload])?;
         let signature=allocate(&bytes[image.signature])?;
         let (doorbells,gmd)={
@@ -172,6 +229,23 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         boot::initialize_ads(cpu.as_bytes_mut(),boot::ADS_BASE,image.private_bytes,doorbells).map_err(Error::Boot)?;
         boot::admit_rcs(cpu.as_bytes_mut(),boot::ADS_BASE,image.private_bytes,boot::GOLDEN_RCS).map_err(Error::Boot)?;
         let ads=cpu.publish_nonsnooping().map_err(Error::Mapping)?;
+        let media_doorbells = {
+            let mut bus = Registers { device, window: None, base: 0, pending_reads: 0, host };
+            gt::with_forcewake(&mut MediaRegisters(&mut bus), |bus| {
+                Ok(((bus.read(0xd08).map_err(gt::Error::Io)? >> 16) & 255) + 1)
+            }).map_err(Error::Wake)?
+        };
+        let mut cpu = allocate_cpu((size / 4096) as u64)?;
+        boot::initialize_ads(cpu.as_bytes_mut(), MEDIA_ADS, image.private_bytes, media_doorbells).map_err(Error::Boot)?;
+        boot::admit_vcs0(cpu.as_bytes_mut(), MEDIA_ADS, image.private_bytes, MEDIA_LOG, MEDIA_GOLDEN).map_err(Error::Boot)?;
+        let media_ads = cpu.publish_nonsnooping().map_err(Error::Mapping)?;
+        let mut cpu = allocate_cpu((boot::LOG_BYTES / 4096) as u64)?;
+        cpu.as_bytes_mut().fill(0);
+        let media_log = cpu.publish_nonsnooping().map_err(Error::Mapping)?;
+        let mut cpu = allocate_cpu((boot::VCS_GOLDEN_BYTES / 4096) as u64)?;
+        cpu.as_bytes_mut().fill(0);
+        let media_golden = cpu.publish_nonsnooping().map_err(Error::Mapping)?;
+        let media_parameters = boot::parameters(MEDIA_ADS, size, MEDIA_LOG, 0x7d51, 3).map_err(Error::Boot)?;
         let mut cpu=allocate_cpu((boot::GOLDEN_BYTES/4096) as u64)?;
         cpu.as_bytes_mut().fill(0);
         let golden=cpu.publish_nonsnooping().map_err(Error::Mapping)?;
@@ -186,6 +260,9 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         // MTL's coherent cache level is PAT[3]. GuC CTB uses WB CPU memory
         // with GPU snooping, not cache-line invalidations of live descriptors.
         let ct=cpu.publish();
+        let mut cpu = allocate_media_control((ct_setup::BYTES / 4096) as u64)?;
+        cpu.as_bytes_mut().fill(0);
+        let media_ct = cpu.publish();
         let mut cpu=allocate_cpu(1)?;
         cpu.as_bytes_mut().fill(0);
         let completion=cpu.publish();
@@ -203,6 +280,11 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
                 let offset=index*64+word*4;
                 cpu.as_bytes_mut()[offset..offset+4].copy_from_slice(&value.to_le_bytes());
             }
+        }
+        let media_batch = crate::intel_lrc::store_batch(0x100000 + VCS_RESULT_OFFSET as u64, VCS_RESULT)
+            .map_err(Error::Lrc)?;
+        for (slot, word) in cpu.as_bytes_mut()[VCS_BATCH_OFFSET..].chunks_exact_mut(4).zip(media_batch) {
+            slot.copy_from_slice(&word.to_le_bytes());
         }
         let batch=cpu.publish();
         // Space for ANV's 8-GiB zero heap plus disjoint BO page tables.
@@ -227,10 +309,21 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             crate::intel_lrc::RING_GGTT,crate::intel_lrc::RING_BYTES,root,
             (gmd>>22) as u16,((gmd>>14)&255) as u8).map_err(Error::Lrc)?;
         let context=cpu.publish_nonsnooping().map_err(Error::Mapping)?;
+        let mut cpu = allocate_media_control(1)?;
+        cpu.as_bytes_mut().fill(0);
+        let vcs_ring = cpu.publish();
+        let mut cpu = allocate_media_control(1)?;
+        cpu.as_bytes_mut().fill(0);
+        let vcs_hwsp = cpu.publish();
+        let vcs_fence = allocate_media_control(1)?.publish();
+        let mut cpu = allocate_media_control((crate::intel_lrc::VCS_BYTES / 4096) as u64)?;
+        let vcs_lrca = crate::intel_lrc::initialize_vcs0(cpu.as_bytes_mut(), VCS_CONTEXT, VCS_RING, root)
+            .map_err(Error::Lrc)?;
+        let vcs_context = cpu.publish();
         let parameters=boot::parameters(boot::ADS_BASE,size,boot::LOG_BASE,
             (device.config_read(0,Width::U32)?>>16) as u16,
             device.config_read(8,Width::U32)? as u8).map_err(Error::Boot)?;
-        Ok(Memory{domain,scratch,firmware,signature,ads,log,parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
+        Ok(Memory{domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
             frames,ppgtt_staging,ppgtt,completion,alternate,fence,context,ring,batch,lrca,golden,hwsp,ppgtt_updates:crate::intel_ppgtt::Updates::default(),rcs_queue:crate::intel_rcs::Queue::default(),rcs_attempted:false,rcs_registered:false,scheduled:false,executed:false,retirement_attempted:false,owner_disabled:None,ct,ct_started:false,ct_queue:None,ggtt_pending_reads:0,geometry})
     };
     let mut memory=run()?;
@@ -251,12 +344,23 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         // Match i915's pci_set_master-before-GGTT-population ordering, through
         // our authenticated domain rather than raw PCI configuration writes.
         memory.domain.enable_bus_master().map_err(|e|gt::Error::Io(Fault::BusMaster(e)))?;
+        let scanout=memory.scanout.as_ref().expect("boot scanout");
         let mappings=[
-            ggtt::Mapping{gpu:0x07400000,dma:memory.fence.address().get(),bytes:4096,pat:3},
+            ggtt::Mapping{gpu:u64::from(display_timing::SCANOUT_GGTT),dma:scanout[0].address().get(),bytes:scanout[0].len() as u64,pat:2},
+            ggtt::Mapping{gpu:u64::from(display_timing::SECOND_SCANOUT_GGTT),dma:scanout[1].address().get(),bytes:scanout[1].len() as u64,pat:2},
+            ggtt::Mapping{gpu:u64::from(FENCE_GGTT),dma:memory.fence.address().get(),bytes:4096,pat:3},
             ggtt::Mapping{gpu:0x07300000,dma:memory.hwsp.address().get(),bytes:4096,pat:3},
             ggtt::Mapping{gpu:0x0200_0000,dma:memory.firmware.address().get(),bytes:memory.firmware.len() as u64,pat:2},
             ggtt::Mapping{gpu:0x0210_0000,dma:memory.signature.address().get(),bytes:memory.signature.len() as u64,pat:2},
             ggtt::Mapping{gpu:boot::ADS_BASE,dma:memory.ads.address().get(),bytes:memory.ads.len() as u64,pat:2},
+            ggtt::Mapping{gpu:MEDIA_ADS,dma:memory.media_ads.address().get(),bytes:memory.media_ads.len() as u64,pat:2},
+            ggtt::Mapping{gpu:MEDIA_GOLDEN,dma:memory.media_golden.address().get(),bytes:memory.media_golden.len() as u64,pat:2},
+            ggtt::Mapping{gpu:VCS_FENCE,dma:memory.vcs_fence.address().get(),bytes:4096,pat:2},
+            ggtt::Mapping{gpu:VCS_HWSP,dma:memory.vcs_hwsp.address().get(),bytes:4096,pat:2},
+            ggtt::Mapping{gpu:VCS_CONTEXT,dma:memory.vcs_context.address().get(),bytes:memory.vcs_context.len() as u64,pat:2},
+            ggtt::Mapping{gpu:VCS_RING,dma:memory.vcs_ring.address().get(),bytes:memory.vcs_ring.len() as u64,pat:2},
+            ggtt::Mapping{gpu:MEDIA_CT,dma:memory.media_ct.address().get(),bytes:memory.media_ct.len() as u64,pat:2},
+            ggtt::Mapping{gpu:MEDIA_LOG,dma:memory.media_log.address().get(),bytes:memory.media_log.len() as u64,pat:2},
             ggtt::Mapping{gpu:boot::LOG_BASE,dma:memory.log.address().get(),bytes:memory.log.len() as u64,pat:2},
             ggtt::Mapping{gpu:crate::intel_hwconfig::GGTT,dma:memory.hwconfig.address().get(),bytes:memory.hwconfig.len() as u64,pat:2},
             ggtt::Mapping{gpu:ct_setup::GGTT,dma:memory.ct.address().get(),bytes:memory.ct.len() as u64,pat:3},
@@ -312,6 +416,174 @@ pub fn boot(memory:&Memory,device:&'static crate::pci_device::Device<'static>,
         Ok(())
     }).map_err(Error::Wake)?;
     uploaded.ok_or(Error::Io(HostError::Denied))?.map_err(Error::Upload)
+}
+
+/// GT1 shares the GGTT and immutable firmware with GT0. Its ADS, firmware
+/// private area, scratch parameters and log remain exclusively owned by GT1.
+pub fn boot_media(memory:&mut Memory, device:&'static crate::pci_device::Device<'static>,
+    host:&'static crate::acpi_host::BootstrapHost)->Result<u32,Error>{
+    if !memory.domain.belongs_to(device) || device.config_read(4,Width::U16)? & 7 != 6 {
+        return Err(Error::Io(HostError::Denied));
+    }
+    let mut registers = Registers{device,window:None,base:0,pending_reads:0,host};
+    let status = gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| {
+        gt::program_pat(bus)?;
+        let size = bus.read(0xc050).map_err(gt::Error::Io)?;
+        let offset = bus.read(0xc340).map_err(gt::Error::Io)?;
+        if size != 0xd0001 || offset != 0x104003 {
+            return Err(gt::Error::Io(Fault::Wopcm{size,offset}));
+        }
+        let status = bus.read(0xc000).map_err(gt::Error::Io)?;
+        let dma = bus.read(0xc314).map_err(gt::Error::Io)?;
+        if status & 1 == 0 || dma & 1 != 0 {
+            return Err(gt::Error::Io(Fault::BootState{status,dma}));
+        }
+        bus.write(0xcee8,1).map_err(gt::Error::Io)?;
+        bus.write(0xc180,0).map_err(gt::Error::Io)?;
+        for (i, value) in memory.media_parameters.iter().enumerate() {
+            bus.write(0xc184 + 4*i as u32,*value).map_err(gt::Error::Io)?;
+        }
+        memory.media_ads.before_doorbell();
+        memory.media_log.before_doorbell();
+        Ok(crate::intel_guc_upload::transfer(bus, crate::intel_guc_firmware::pinned(),
+            crate::intel_guc_upload::Location{code:0x0200_0000,signature:0x0210_0000,wopcm_bytes:0xd0000}))
+    }).map_err(Error::Wake)?.map_err(Error::Upload)?;
+    memory.media_ct.before_doorbell();
+    gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| {
+        Ok(ct_setup::enable(MEDIA_CT, memory.media_ct.len(),
+            |words| crate::intel_guc_mmio::media_request(bus, words)))
+    }).map_err(Error::Wake)?.map_err(Error::CtSetup)?;
+    memory.vcs_hwsp.before_doorbell();
+    gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| gt::start_vcs0(bus, VCS_HWSP))
+        .map_err(Error::Wake)?;
+    drop(registers);
+    memory.media_queue = Some(crate::intel_guc_ct::Queue::registered());
+    for _ in 0..2 {
+        execute_vcs(memory, device, host, 0x101000 + VCS_BATCH_OFFSET as u64)?;
+        // SAFETY: the retired batch wrote this aligned word in the coherent completion page.
+        let result = unsafe { memory.completion.read_u32(VCS_RESULT_OFFSET) }.map_err(Error::Mapping)?;
+        if result != VCS_RESULT { return Err(Error::MediaBatch { result }); }
+    }
+    // The ADS reserves a golden context before the first dispatch. Once the
+    // initial VCS workload has switched out, publish its actual saved state.
+    let mut registers = Registers { device, window: None, base: 0, pending_reads: 0, host };
+    let mut send = alloc::vec![0; ct_setup::H2G_BYTES / 4];
+    let mut recv = alloc::vec![0; ct_setup::G2H_BYTES / 4];
+    let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+    disable_vcs(memory, &mut registers, &mut send, &mut recv, &mut out)?;
+    let mut state = alloc::vec![0; crate::intel_lrc::VCS_BYTES];
+    // SAFETY: disable completion returns context ownership. The media GuC
+    // has no other registered contexts or pending submissions.
+    unsafe {
+        memory.vcs_context.read_owned_payload(0, &mut state).map_err(Error::Mapping)?;
+        memory.media_golden.write_owned_nonsnooping(0, &state).map_err(Error::Mapping)?;
+    }
+    Ok(status)
+}
+
+// The caller owns the batch mapping through retirement. A failed submission
+// consumes the queue until reset, retaining all uncertain device backing.
+fn execute_vcs(memory: &mut Memory, device: &'static crate::pci_device::Device<'static>,
+    host: &'static crate::acpi_host::BootstrapHost, batch: u64) -> Result<(), Error> {
+    if !memory.domain.belongs_to(device) { return Err(Error::Io(HostError::Denied)); }
+    let sequence = memory.vcs_sequence.checked_add(1).ok_or(Error::Io(HostError::Denied))?;
+    let commands = crate::intel_lrc::vcs_batch_commands(batch,
+        VCS_FENCE, sequence).map_err(Error::Lrc)?;
+    let mut queue = memory.media_queue.take().ok_or(Error::Io(HostError::Denied))?;
+    for (index, value) in commands.iter().enumerate() {
+        // SAFETY: the preceding fence completed; these ring slots are outside the preceding packet.
+        let offset = (memory.vcs_tail + index * 4) % memory.vcs_ring.len();
+        unsafe { memory.vcs_ring.write_u32(offset,*value) }.map_err(Error::Mapping)?;
+    }
+    memory.vcs_ring.before_doorbell();
+    let tail = (memory.vcs_tail + commands.len() * 4) % memory.vcs_ring.len();
+    let mut registers = Registers { device, window: None, base: 0, pending_reads: 0, host };
+    let mut send = alloc::vec![0; ct_setup::H2G_BYTES / 4];
+    let mut recv = alloc::vec![0; ct_setup::G2H_BYTES / 4];
+    let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+    // Page-table replacement disables VCS before publishing any PTE. A
+    // continuously scheduled context therefore still uses the same mappings.
+    if !memory.vcs_scheduled {
+        let exchange = gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| {
+            let mut io = CtIo { memory: &mut memory.media_ct, registers: bus.0, notify: crate::intel_guc_mmio::MEDIA_NOTIFY };
+            Ok(queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::Engines,&mut io, &mut send, &mut recv, &mut out))
+        }).map_err(Error::Wake)?;
+        exchange.map_err(|error| media_control_error(&memory.media_ct, "invalidate", sequence, error))?;
+    }
+    let registration = crate::intel_lrc::vcs_registration(1, memory.vcs_lrca).map_err(Error::Lrc)?;
+    let submitted = gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| gt::with_vcs_wake(bus, |bus| {
+        let mut io = CtIo { memory: &mut memory.media_ct, registers: bus.0, notify: crate::intel_guc_mmio::MEDIA_NOTIFY };
+        Ok((|| {
+            if memory.vcs_sequence == 0 {
+                let reply = queue.request(&mut io, 0x4502, &registration, &mut send, &mut recv, &mut out)
+                    .map_err(|error| media_control_error(io.memory, "register", sequence, error))?;
+                if reply.kind != crate::intel_guc_transport::ReplyKind::Success || reply.data != 0 || reply.words != 2 {
+                    return Err(Error::MediaRegistration(reply));
+                }
+            }
+            // SAFETY: the CPU publishes the GuC context tail after writing the ring.
+            unsafe { memory.vcs_context.write_u32(4096 + 7 * 4,tail as u32) }.map_err(Error::Mapping)?;
+            memory.vcs_context.before_doorbell();
+            if !memory.vcs_scheduled {
+                queue.schedule(&mut io, 1, &mut send, &mut recv, &mut out)
+                    .map_err(|error| media_control_error(io.memory, "enable", sequence, error))?;
+            } else {
+                queue.submit(&mut io, 1, &mut send)
+                    .map_err(|error| media_control_error(io.memory, "submit", sequence, error))?;
+            }
+            let start = host.now_ns();
+            loop {
+                // SAFETY: VCS0 exclusively writes this aligned word on the retained WC fence page.
+                let observed = unsafe { memory.vcs_fence.read_u32(0) }.map_err(Error::Mapping)?;
+                if observed == sequence { break Ok(()); }
+                if host.now_ns().saturating_sub(start) >= 1_000_000_000 {
+                    break Err(Error::MediaReceipt { observed });
+                }
+                core::hint::spin_loop();
+            }
+        })())
+    })).map_err(Error::Wake)?;
+    if let Err(error) = submitted {
+        let progress = gt::with_forcewake(&mut MediaRegisters(&mut registers), gt::vcs_progress);
+        // SAFETY: the aligned context and CT fields remain mapped through failure.
+        let saved_tail = unsafe { memory.vcs_context.read_u32(4096 + 7 * 4) }.map_err(Error::Mapping)?;
+        let h2g_head = unsafe { memory.media_ct.read_u32(ct_setup::H2G_DESCRIPTOR) };
+        let h2g_tail = unsafe { memory.media_ct.read_u32(ct_setup::H2G_DESCRIPTOR + 4) };
+        return Err(Error::MediaStall { sequence, batch, tail, saved_tail, scheduled: memory.vcs_scheduled,
+            h2g_head, h2g_tail, progress, cause: Box::new(error) });
+    }
+    memory.vcs_tail = tail;
+    memory.vcs_sequence = sequence;
+    memory.vcs_scheduled = true;
+    memory.media_queue = Some(queue);
+    Ok(())
+}
+
+fn disable_vcs(memory: &mut Memory, registers: &mut Registers, send: &mut [u32], recv: &mut [u32],
+    out: &mut [u32]) -> Result<(), Error> {
+    if !memory.vcs_scheduled { return Ok(()); }
+    let queue = memory.media_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+    gt::with_forcewake(&mut MediaRegisters(registers), |bus| {
+        let mut io = CtIo { memory: &mut memory.media_ct, registers: bus.0, notify: crate::intel_guc_mmio::MEDIA_NOTIFY };
+        Ok(queue.disable(&mut io, 1, send, recv, out))
+    }).map_err(Error::Wake)?.map_err(|error| media_control_error(&memory.media_ct,
+        "disable", memory.vcs_sequence, error))?;
+    memory.vcs_scheduled = false;
+    Ok(())
+}
+
+fn media_control_error(ct: &dma::DeviceBuffer<'_, '_, '_, '_>, operation: &'static str,
+    sequence: u32, error: crate::intel_guc_ct::Error<Fault>) -> Error {
+    let mut descriptors = [0; 6];
+    for (index, value) in descriptors.iter_mut().enumerate() {
+        let base = if index < 3 { ct_setup::H2G_DESCRIPTOR } else { ct_setup::G2H_DESCRIPTOR };
+        // SAFETY: both coherent descriptors stay mapped until device reset.
+        *value = match unsafe { ct.read_u32(base + index % 3 * 4) } {
+            Ok(word) => word,
+            Err(fault) => return Error::Mapping(fault),
+        };
+    }
+    Error::MediaControl { operation, sequence, descriptors, error }
 }
 
 /// GET_HWCONFIG with zero destination/size returns the required byte count;
@@ -377,7 +649,7 @@ pub fn enable_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'s
     Ok(())
 }
 
-struct CtIo<'a,'r>{memory:&'a mut dma::DeviceBuffer<'static,'static,'static,'static>,registers:&'a mut Registers<'r>}
+struct CtIo<'a,'r>{notify:u32,memory:&'a mut dma::DeviceBuffer<'static,'static,'static,'static>,registers:&'a mut Registers<'r>}
 impl crate::intel_guc_ct::Io for CtIo<'_,'_>{
     type Error=Fault;
     fn read(&mut self,offset:usize)->Result<u32,Fault>{
@@ -391,7 +663,7 @@ impl crate::intel_guc_ct::Io for CtIo<'_,'_>{
         unsafe{self.memory.write_u32(offset,value)}.map_err(Fault::Dma)
     }
     fn publish(&mut self){crate::arch::dma::publish();}
-    fn notify(&mut self)->Result<(),Fault>{self.memory.before_doorbell();self.registers.write(0x1901f0,1)}
+    fn notify(&mut self)->Result<(),Fault>{self.memory.before_doorbell();self.registers.write(self.notify,1)}
     fn now_ns(&mut self)->u64{self.registers.now_ns()}
     fn relax(&mut self){core::hint::spin_loop();}
 }
@@ -404,7 +676,7 @@ struct PpgttIo<'a,'r>{
     queue:&'a mut crate::intel_guc_ct::Queue,
     registers:&'a mut Registers<'r>,
     send:&'a mut [u32],recv:&'a mut [u32],out:&'a mut [u32],
-    already_disabled:bool,
+    wake:Option<&'a gt::RenderWake>,already_disabled:bool,
 }
 impl crate::intel_ppgtt::UpdateIo for PpgttIo<'_,'_>{
     type Error=Error;
@@ -413,24 +685,24 @@ impl crate::intel_ppgtt::UpdateIo for PpgttIo<'_,'_>{
     fn disable(&mut self)->Result<Self::Disabled,Error>{
         if self.already_disabled{return Ok(None);}
         let mut result=None;
-        gt::with_forcewake(self.registers,|registers|{
-            let mut io=CtIo{memory:self.ct,registers};
+        gt::RenderWake::with(self.wake,self.registers,|registers|{
+            let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
             result=Some(self.queue.disable(&mut io,1,self.send,self.recv,self.out));
             Ok(())
         }).map_err(Error::Wake)?;
         result.ok_or(Error::Io(HostError::Denied))?.map(Some).map_err(Error::Ct)
     }
     fn publish(&mut self,tables:&[u8])->Result<(),Error>{
-        if tables.len()!=self.tables.len(){return Err(Error::Io(HostError::Denied));}
+        if tables.len()>self.tables.len(){return Err(Error::Io(HostError::Denied));}
         // SAFETY: Updates invokes this only after acknowledged context disable;
         // the sole context retired and no concurrent submitter owns the queue.
-        unsafe{self.tables.write_owned_nonsnooping(0,tables)}.map_err(Error::Mapping)
+        unsafe{self.tables.write_owned_table_pages(tables)}.map_err(Error::Mapping)
     }
     fn invalidate(&mut self)->Result<Self::Invalidated,Error>{
         let mut result=None;
-        gt::with_forcewake(self.registers,|registers|{
-            let mut io=CtIo{memory:self.ct,registers};
-            result=Some(self.queue.invalidate_engines(&mut io,self.send,self.recv,self.out));
+        gt::RenderWake::with(self.wake,self.registers,|registers|{
+            let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
+            result=Some(self.queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::Engines,&mut io,self.send,self.recv,self.out));
             Ok(())
         }).map_err(Error::Wake)?;
         result.ok_or(Error::Io(HostError::Denied))?.map_err(Error::Ct)
@@ -466,7 +738,7 @@ fn request_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'stat
     let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
     let mut result=None;
     gt::with_forcewake(&mut bus,|bus|{
-        let mut io=CtIo{memory:&mut memory.ct,registers:bus};
+        let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut memory.ct,registers:bus};
         result=Some(queue.request(&mut io,action,payload,&mut send,&mut recv,&mut out));
         Ok(())
     }).map_err(Error::Wake)?;
@@ -501,22 +773,25 @@ struct RcsIo<'a,'r>{
     queue:&'a mut crate::intel_guc_ct::Queue,
     registers:&'a mut Registers<'r>,route:&'a crate::pci_device::MsiRoute,
     send:&'a mut [u32],recv:&'a mut [u32],out:&'a mut [u32],
-    first:bool,resume:bool,
+    #[cfg(feature="native-smp")]
+    irq_event:Option<&'a crate::completion_event::Event>,
+    wake:Option<&'a gt::RenderWake>,first:bool,resume:bool,
 }
 impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     type Error=Error;
     type Scheduled=Option<crate::intel_guc_transport::Reply>;
     fn publish(&mut self,packet:&crate::intel_rcs::Packet)->Result<(),Error>{
-        for at in packet.padding.clone().step_by(4){
-            // SAFETY: queue reserves only free slots, retaining the preceding
-            // packet in full even after its payload fence has completed.
-            unsafe{self.ring.write_u32(at,0)}.map_err(Error::Mapping)?;
+        // The queue reserved this entire packet before publishing the tail.
+        // Neither the GuC nor the engine can read the new words yet.
+        unsafe {
+            if !packet.padding.is_empty() {
+                self.ring.fill_owned_payload(packet.padding.start,packet.padding.len(),0)
+                    .map_err(Error::Mapping)?;
+            }
+            let bytes=core::slice::from_raw_parts(packet.words.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(&packet.words));
+            self.ring.write_owned_payload(packet.start,bytes).map_err(Error::Mapping)?;
         }
-        for (word,value) in packet.words.iter().enumerate(){
-            // SAFETY: same exclusive reservation; packet never straddles wrap.
-            unsafe{self.ring.write_u32(packet.start+word*4,*value)}.map_err(Error::Mapping)?;
-        }
-        self.ring.before_doorbell();
         crate::intel_irq::arm(self.registers).map_err(Error::Irq)?;
         // SAFETY: CPU-owned GuC tail field, written after ring publication.
         unsafe{self.context.write_u32(4096+7*4,packet.tail)}.map_err(Error::Mapping)?;
@@ -525,9 +800,9 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     }
     fn kick(&mut self)->Result<Self::Scheduled,Error>{
         let mut result=None;
-        gt::with_forcewake(self.registers,|registers|{
+        gt::RenderWake::with(self.wake,self.registers,|registers|{
             if self.first{self.hwsp.before_doorbell();gt::start_rcs(registers,0x07300000)?;}
-            let mut io=CtIo{memory:self.ct,registers};
+            let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
             result=Some(if self.resume {
                 self.queue.schedule(&mut io,1,self.send,self.recv,self.out).map(Some)
             }else{self.queue.submit(&mut io,1,self.send).map(|()|None)});
@@ -545,6 +820,13 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     }
     fn now_ns(&mut self)->u64{self.registers.now_ns()}
     fn relax(&mut self){core::hint::spin_loop();}
+    #[cfg(feature="native-smp")]
+    fn wait_irq(&mut self,baseline:u64,deadline:u64){
+        if let Some(event)=self.irq_event {
+            let observed=event.snapshot();
+            if self.route.binding.count()==baseline {event.wait(observed,deadline);}
+        } else {self.relax();}
+    }
 }
 
 /// Diagnostic payloads exercise the arbitrary-batch queue for the ANV backend.
@@ -571,7 +853,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 let root=memory.ppgtt.address().get();
                 let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
                 let mut updater=PpgttIo{tables:&mut memory.ppgtt,ct:&mut memory.ct,
-                    queue,registers:&mut bus,send:&mut send,recv:&mut recv,out:&mut out,already_disabled:false};
+                    queue,registers:&mut bus,send:&mut send,recv:&mut recv,out:&mut out,wake:None,already_disabled:false};
                 let (disable_reply,invalidated)=memory.ppgtt_updates.replace(&mut updater,
                     memory.ppgtt_staging.as_bytes_mut(),root,&[
                         crate::intel_ppgtt::Mapping{gpu:0x100000,dma:target.get(),bytes:4096,writable:true,pat:3},
@@ -588,7 +870,8 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,send:&mut send,recv:&mut recv,out:&mut out,
-                first:index==0,resume:true};
+                #[cfg(feature="native-smp")] irq_event:None,
+                wake:None,first:index==0,resume:true};
             let value=0x51c0ffee+index as u64;
             let result=memory.rcs_queue.execute(&mut io,0x101000+index as u64*64,0x07400000,value);
             let completed=match result {
@@ -623,7 +906,8 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,send:&mut send,recv:&mut recv,out:&mut out,
-                first:false,resume:false};
+                #[cfg(feature="native-smp")] irq_event:None,
+                wake:None,first:false,resume:false};
             let sequence=(1u64<<32)+index+1;
             let receipt=memory.rcs_queue.execute(&mut io,0x101080,0x07400000,sequence)
                 .map_err(|error|match error {
@@ -689,7 +973,7 @@ pub fn retire_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<'
     let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
     let mut result=None;
     gt::with_forcewake(&mut bus,|bus|{
-        let mut io=CtIo{memory:&mut memory.ct,registers:bus};
+        let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut memory.ct,registers:bus};
         result=Some((||{
             let disabled=match memory.owner_disabled.take(){Some(reply)=>reply,None=>queue.disable(&mut io,1,&mut send,&mut recv,&mut out)?};
             let retired=queue.deregister(&mut io,1,&mut send,&mut recv,&mut out)?;
@@ -698,6 +982,14 @@ pub fn retire_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<'
         Ok(())
     }).map_err(Error::Wake)?;
     let replies=result.ok_or(Error::Io(HostError::Denied))?.map_err(Error::Ct)?;
+    if memory.vcs_sequence != 0 {
+        disable_vcs(memory, &mut bus, &mut send, &mut recv, &mut out)?;
+        let mut queue = memory.media_queue.take().ok_or(Error::Io(HostError::Denied))?;
+        gt::with_forcewake(&mut MediaRegisters(&mut bus), |registers| {
+            let mut io = CtIo { memory: &mut memory.media_ct, registers: registers.0, notify: crate::intel_guc_mmio::MEDIA_NOTIFY };
+            Ok(queue.deregister(&mut io, 1, &mut send, &mut recv, &mut out))
+        }).map_err(Error::Wake)?.map_err(Error::Ct)?;
+    }
     memory.rcs_registered=false;
     Ok(replies)
 }
@@ -707,3 +999,224 @@ pub mod owner;
 
 /// Selected hardware retained across boot into the ordinary native runtime.
 pub struct Retained{pub memory:Memory,pub device:&'static crate::pci_device::Device<'static>,pub host:&'static crate::acpi_host::BootstrapHost}
+
+/// MTL's PCH GMBUS lies in the always-on display domain. Only the existing
+/// exclusive PCI owner may access it; this does not grant scanout DMA or PHY
+/// authority. No GT forcewake request substitutes for a display power lease.
+pub fn read_display_edid_block(gpu:&Retained,pin:u8,block:u8)
+    -> Result<[u8;128],crate::intel_gmbus::Error<Fault>> {
+    if !gpu.memory.domain.belongs_to(gpu.device) {
+        return Err(crate::intel_gmbus::Error::Io(Fault::from(HostError::Denied)));
+    }
+    let mut bus=Registers{device:gpu.device,window:None,base:0,pending_reads:0,host:gpu.host};
+    crate::intel_gmbus::read_block(&mut bus,pin,block)
+}
+
+type Scanout = [dma::DeviceBuffer<'static,'static,'static,'static>; 2];
+
+pub struct Display {
+    surfaces: Scanout,
+    device: &'static crate::pci_device::Device<'static>,
+    host: &'static crate::acpi_host::BootstrapHost,
+}
+
+impl Retained {
+    pub fn take_display(&mut self) -> Option<Display> {
+        if !self.memory.domain.belongs_to(self.device) { return None; }
+        Some(Display { surfaces:self.memory.scanout.take()?, device:self.device, host:self.host })
+    }
+
+    pub fn return_display(&mut self, display:Display) {
+        assert!(self.memory.scanout.replace(display.surfaces).is_none());
+    }
+}
+
+/// Display state retained between browser compositor submissions. Each operation
+/// borrows BAR0 only for the duration of its register transaction.
+pub struct BrowserScanout {
+    output:Display,
+    power:crate::intel_display_power::Power,
+    clock:crate::intel_display_power::CoreClock,
+    dbuf:crate::intel_display_power::Dbuf,
+    phy:Option<crate::intel_c10_bus::PhyState>,
+    back:usize,
+}
+
+impl Display {
+    fn registers(&self)->Registers<'static> {
+        Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host}
+    }
+
+    pub fn start_browser(mut self,timings:display_timing::Timings,pll:&display_timing::HdmiPll)->BrowserScanout {
+        assert!(timings.fits_scanout(),"Intel browser scanout extent");
+        let mut bus=self.registers();
+        let power=crate::intel_display_power::Power::acquire(&mut bus).expect("Intel display power");
+        let clock=crate::intel_display_power::CoreClock::acquire(&mut bus,&power).expect("Intel display clock");
+        power.program_pipe_a(&mut bus,timings).expect("Intel pipe timing");
+        let dbuf=power.stage_dbuf(&mut bus).expect("Intel display buffer");
+        power.stage_primary_surface(&mut bus,timings).expect("Intel primary surface");
+        // The plane is disabled here. Discard the boot qualification pattern
+        // before the output is enabled for the first browser frame.
+        let black=alloc::vec![0;display_timing::SCANOUT_BYTES];
+        unsafe {self.surfaces[0].write_owned_nonsnooping(0,&black)}.expect("clear Intel output");
+        let mut phy=crate::intel_c10_bus::Phy::new(&mut bus,&power).expect("Intel HDMI PHY");
+        phy.ready().expect("Intel PHY ready");
+        phy.program_hdmi(pll).expect("Intel HDMI PLL");
+        pll.verify(&phy.snapshot().expect("Intel PLL snapshot")).expect("Intel PLL readback");
+        phy.start_hdmi_clock(pll).expect("Intel HDMI clock");
+        phy.route_transcoder_a_clock().expect("Intel HDMI clock route");
+        phy.start_transcoder(timings).expect("Intel HDMI transcoder");
+        phy.enable_d2d().expect("Intel display link");
+        phy.set_hdmi_signal_levels().expect("Intel HDMI levels");
+        phy.enable_hdmi_port().expect("Intel HDMI output");
+        phy.arm_primary(timings).expect("Intel HDMI primary latch");
+        let phy=Some(phy.suspend());
+        BrowserScanout{output:self,power,clock,dbuf,phy,back:1}
+    }
+}
+
+impl BrowserScanout {
+    pub fn back_slot(&self)->usize {self.back}
+
+    pub fn present(&mut self,frame:&[u8],immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::Error;
+        if frame.len()!=display_timing::SCANOUT_BYTES {return Err(Error::Address);}
+        unsafe {self.output.surfaces[self.back].write_scanout(frame)}
+            .map_err(|e|Error::Io(Fault::Dma(e)))?;
+        self.flip(self.back,immediate)
+    }
+    pub fn flip(&mut self,slot:usize,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::Error;
+        if slot!=self.back {return Err(Error::Active);}
+        let mut bus=self.output.registers();
+        let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
+        let result=phy.flip_primary([display_timing::SCANOUT_GGTT,display_timing::SECOND_SCANOUT_GGTT][self.back],immediate);
+        self.phy=Some(phy.suspend());
+        if result.is_ok() { self.back^=1; }
+        result
+    }
+    pub fn flip_tile4(&mut self,base:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        let mut bus=self.output.registers();
+        let mut phy=self.phy.take().ok_or(crate::intel_c10_bus::Error::Active)?.resume(&mut bus,&self.power);
+        let result=phy.flip_surface(base,crate::intel_c10_bus::PlaneLayout::Tile4,display_timing::SCANOUT_PITCH as u32,immediate);
+        self.phy=Some(phy.suspend());
+        result
+    }
+    pub fn stop(mut self)->Display {
+        let mut bus=self.output.registers();
+        self.phy.take().expect("Intel scanout retirement").resume(&mut bus,&self.power)
+            .disable().expect("Intel HDMI retirement");
+        self.power.retire_dbuf(&mut bus,self.dbuf).expect("Intel DBUF retirement");
+        self.clock.restore(&mut bus).expect("Intel clock retirement");
+        self.power.release(&mut bus).expect("Intel display power release");
+        self.output
+    }
+}
+
+pub fn qualify_display_power(output:&mut Display, timings:crate::intel_display_timing::Timings, image:&crate::intel_display_timing::HdmiPll, pixels:&[u8],
+    session: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), crate::intel_c10_bus::Error<Fault>>) -> Result<(), crate::intel_c10_bus::Error<Fault>>)
+    ->Result<([u32;3],[(u32,u32);11]),crate::intel_display_power::Error<Fault>> {
+    use crate::intel_display_power::{self as display,Error};
+    let mut bus=Registers{device:output.device,window:None,base:0,pending_reads:0,host:output.host};
+    let mut before=[0;3];
+    for (out,register) in before.iter_mut().zip([0x45504,0x45404,0x42000]) {
+        *out=bus.read(register).map_err(Error::Io)?;
+    }
+    let owner=display::Power::acquire(&mut bus)?;
+    let result=display::snapshot(&mut bus);
+    // Read the PHY through its own message protocol while the display lease is
+    // held. Opening internal register access does not enable the PLL or port.
+    let (locked, programmed) = display::with_core_clock(&mut bus, &owner, |bus, power| {
+        power.program_pipe_a(bus, timings)?;
+        let dbuf = power.stage_dbuf(bus)?;
+        if timings.fits_scanout() {
+            power.stage_primary_surface(bus,timings)?;
+            let mut frame = alloc::vec![0; display_timing::SCANOUT_BYTES];
+            display_timing::expand_anv_frame(pixels, &mut frame);
+            // Plane A is disabled and neither scanout allocation is bound to
+            // the render engine. The second surface has never been armed.
+            unsafe { output.surfaces[1].write_owned_nonsnooping(0, &frame) }
+                .map_err(|error| Error::Io(Fault::Dma(error)))?;
+            crate::application_runtime::output(b"AluminOS: Intel primary surface 1920x1280 pitch=7680 ggtt=08000000 staged=true\n");
+        }
+        crate::application_runtime::output(b"AluminOS: Intel pipe A timing readback=verified\n");
+        crate::application_runtime::output(b"AluminOS: Intel DBUF slices=4 joined=true primary blocks=4051\n");
+        let phy_result = (|| {
+            let mut phy = crate::intel_c10_bus::Phy::new(bus, power)?;
+            phy.ready()?;
+            let snapshot = (|| {
+                phy.program_hdmi(image)?;
+                let values = phy.snapshot()?;
+                image.verify(&values).map_err(|(address, expected, observed)|
+                    crate::intel_c10_bus::Error::<Fault>::Readback { address, expected, observed })?;
+                let ack = phy.start_hdmi_clock(image)?;
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel HDMI PLL clock-khz={} ack={ack:x}\n", image.clock_khz
+                ).as_bytes());
+                phy.route_transcoder_a_clock()?;
+                let pipe = phy.start_transcoder(timings)?;
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel transcoder A enabled status={pipe:x}\n"
+                ).as_bytes());
+                let link = phy.enable_d2d()?;
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel HDMI D2D enabled port-buf-ctl1={link:x}\n"
+                ).as_bytes());
+                phy.set_hdmi_signal_levels()?;
+                crate::application_runtime::output(b"AluminOS: Intel HDMI signal levels verified transmitters=4 swing=62\n");
+                let active = phy.enable_hdmi_port()?;
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel HDMI port B active status={active:x} lanes=4\n"
+                ).as_bytes());
+                let (first,last,crc) = phy.present_primary(timings)?;
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel primary surface live=08000000 flips=2 second-live=09000000 source=anv-readback frame-first={first} frame-last={last} plane-pipe-crc={crc:x?}\n"
+                ).as_bytes());
+                // The diagnostic returned to slot zero and observed the next
+                // frame boundary. Alternate only after the new surface latches.
+                let mut back = 1usize;
+                // BAR0 permits one CPU window at a time. ANV needs it for
+                // page-table updates and RCS submissions between flips.
+                phy.idle_bus().window.take();
+                session(&mut |frame| {
+                    if frame.len() != display_timing::SCANOUT_BYTES {
+                        return Err(crate::intel_c10_bus::Error::Address);
+                    }
+                    // This serialized owner holds the inactive allocation.
+                    unsafe {output.surfaces[back].write_scanout(frame)}
+                        .map_err(|e| crate::intel_c10_bus::Error::Io(Fault::Dma(e)))?;
+                    phy.flip_primary([display_timing::SCANOUT_GGTT, display_timing::SECOND_SCANOUT_GGTT][back],false)?;
+                    phy.idle_bus().window.take();
+                    back ^= 1;
+                    Ok(())
+                })?;
+                Ok::<_,crate::intel_c10_bus::Error<Fault>>(values)
+            })();
+            if let Ok(values) = &snapshot {
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel C10 PHY B ready pll-cmn-tx={values:x?}\n"
+                ).as_bytes());
+            }
+            if let Err(ref error) = snapshot {
+                crate::application_runtime::output(alloc::format!(
+                    "AluminOS: Intel C10 PHY B snapshot error={error:?}\n"
+                ).as_bytes());
+            }
+            phy.disable()?;
+            snapshot
+        })();
+        let message = match phy_result {
+            Ok(values) => alloc::format!(
+                "AluminOS: Intel C10 PHY B pll-cmn-tx={values:x?} access=restored\n"
+            ),
+            Err(error) => alloc::format!("AluminOS: Intel C10 PHY B error={error:?}\n"),
+        };
+        crate::application_runtime::output(message.as_bytes());
+        power.retire_dbuf(bus, dbuf)?;
+        Ok::<(),Error<Fault>>(())
+    })?;
+    crate::application_runtime::output(alloc::format!("AluminOS: Intel CDCLK frequency-khz=172800 locked={locked:x} bypass=restored\n").as_bytes());
+    let release=owner.release(&mut bus);
+    release?;programmed?;let snapshot=result?;
+    Ok((before,snapshot))
+}

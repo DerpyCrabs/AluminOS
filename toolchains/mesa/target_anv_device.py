@@ -37,7 +37,7 @@ def adapt_device(text):
                         '      result = VK_ERROR_FEATURE_NOT_PRESENT;')
     # Validate indices/counts before upstream indexes queue.families[].
     text = replace_once(text, '   anv_wait_for_attach();',
-                        '   if (!aluminos_anv_device_create_info_valid(pCreateInfo))\n      return VK_ERROR_INITIALIZATION_FAILED;')
+                        '   if (!aluminos_anv_device_create_info_valid(pCreateInfo))\n      return VK_ERROR_INITIALIZATION_FAILED;\n   for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)\n      if (pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex >= anv_physical_device_from_handle(physicalDevice)->queue.family_count)\n         return VK_ERROR_INITIALIZATION_FAILED;')
     text = remove_span(text, '   /* XXX(chadv): Can we dup() physicalDevice->fd here? */',
                        '   uint32_t num_queues = 0;')
     text = replace_once(text, '   uint32_t num_queues = 0;',
@@ -46,6 +46,12 @@ def adapt_device(text):
     text = replace_once(text, '   vk_device_dispatch_table_from_entrypoints(&dispatch_table,\n      &wsi_device_entrypoints, false);\n', '')
     text = replace_once(text, '   intel_virtio_unref_fd(device->fd);\n', '')
     text = text.replace('   close(device->fd);\n', '')
+    anchor = '   result = anv_device_setup_context_or_vm(device, pCreateInfo, num_queues);'
+    text = replace_once(text, anchor,
+                        '   if (physical_device->instance->native_worker_access) {\n'
+                        '      vk_device_enable_threaded_submit(&device->vk);\n'
+                        '      device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;\n'
+                        '   }\n' + anchor)
     # The owner retains the single VM; unlike Linux VM destruction, release
     # does not implicitly remove mappings. Remove the null reservation first.
     anchor = '   anv_device_finish_vma_heaps(device);'
@@ -83,7 +89,7 @@ def adapt_queue(text):
                         '#include "anv_private.h"\n#include "anv_native_device.h"')
     text = body(text, 'static VkResult\nanv_create_engine(',
                 'static void\nanv_destroy_engine(',
-                '   if (pCreateInfo->queueFamilyIndex || pCreateInfo->queueCount != 1 || pCreateInfo->flags)\n'
+                '   if (pCreateInfo->queueFamilyIndex >= device->physical->queue.family_count || pCreateInfo->queueCount != 1 || pCreateInfo->flags)\n'
                 '      return VK_ERROR_INITIALIZATION_FAILED;\n'
                 '   /* Registration belongs to the exclusive native owner. */\n'
                 '   return aluminos_anv_device_check_status(&device->vk);')

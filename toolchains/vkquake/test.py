@@ -57,7 +57,7 @@ class GameContract(unittest.TestCase):
             validate=Mock(side_effect=RuntimeError('admission sentinel'))
             vfio=SimpleNamespace(__file__=str(root/'scripts/vfio-gpu.py'),validate_native_esp=validate)
             with self.assertRaisesRegex(RuntimeError,'admission sentinel'):
-                run(vfio,selector,esp,root/'cycle',30,None,0,False)
+                run(vfio,selector,esp,root/'cycle',30,None,0,False,SimpleNamespace(enabled=lambda:False))
             validate.assert_called_once_with(esp,root,browser=True)
             outcome=json.loads((root/'cycle/outcome.json').read_text())
             self.assertFalse(outcome['success'])

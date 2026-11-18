@@ -19,6 +19,11 @@ struct aluminos_nvk_completion_event {
    void (*wait)(void *, uint64_t observed, uint64_t deadline);
    void (*notify)(void *);
 };
+struct aluminos_completion_event_handle {
+   void *owner;
+   const struct aluminos_nvk_completion_event *ops;
+};
+bool aluminos_completion_event_create(struct aluminos_completion_event_handle *);
 VkResult aluminos_nvk_sync_defer_event(struct vk_sync *, uint64_t, void *,
    aluminos_nvk_completion_poll, uint64_t, void *,
    const struct aluminos_nvk_completion_event *);

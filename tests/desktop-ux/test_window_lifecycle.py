@@ -33,7 +33,7 @@ class LifecycleEvidenceTests(unittest.TestCase):
               layout(30,{1:base if restore else small},controls),
               layout(40,{1:base},{**controls,1:(40,378,247,39)}),
               layout(50,{1:base,4:other},controls,4),layout(60,{1:base,4:other_small},controls,4),
-              layout(70,{1:base},controls)]
+              layout(65,{1:base,4:other_small},{**controls,102:(713,73,38,34)},4),layout(70,{1:base},controls)]
         if multiple:
             rows[3:3]=[layout(35,{1:(1952,72,1856,1152)},controls),layout(37,{1:base},controls)]
             for row in rows:row['output']=(4480,1600)
@@ -47,7 +47,7 @@ class LifecycleEvidenceTests(unittest.TestCase):
             def call(self,name,args):calls.append((name,args))
         def serial():
             text='AluminOS: browser-native shell-created id=2 view=4\n' if trace.index>=4+2*int(multiple) else ''
-            if trace.index>=6+2*int(multiple) and close_proof:text+='Shell retirement cancel view=4 requests=1 controllers=0\nAluminOS: browser-native shell-closed view=4 proof=1\n'
+            if trace.index>=7+2*int(multiple) and close_proof:text+='AluminOS: browser-native shell-closed view=4 proof=1\n'
             if multiple:text='AluminOS: browser-native gpu-output index=0 x=0 y=0 width=1920 height=1280\nAluminOS: browser-native gpu-output index=1 x=1920 y=0 width=2560 height=1600\n'+text
             return text
         parent=Path(__file__).resolve().parents[2]/'target/window-lifecycle-tests';parent.mkdir(parents=True,exist_ok=True)

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_composite.h"
-#include "nvk_device.h"
+#include "vk_device.h"
 #include "nvk_native_triangle.h"
 #include <string.h>
 static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice device,
@@ -22,7 +22,7 @@ static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice devic
 
 void aluminos_nvk_target_destroy(VkDevice device, struct aluminos_nvk_target *t)
 {
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    if (t->framebuffer) vk->DestroyFramebuffer(device,t->framebuffer,NULL);
    if (t->view) vk->DestroyImageView(device,t->view,NULL);
    if (t->image) vk->DestroyImage(device,t->image,NULL);
@@ -33,7 +33,7 @@ VkResult aluminos_nvk_target_create(VkDevice device, const VkPhysicalDeviceMemor
    const struct aluminos_nvk_compositor *c, uint32_t width, uint32_t height, struct aluminos_nvk_target *out)
 {
    if (!width || !height || width > 8192 || height > 8192 || !c->pass) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    struct aluminos_nvk_target t = {.width=width,.height=height};
    VkFormat format=c->format;VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
@@ -63,7 +63,7 @@ fail:
 
 void aluminos_nvk_compositor_destroy(VkDevice device, struct aluminos_nvk_compositor *c)
 {
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    if (c->descriptors) vk->DestroyDescriptorPool(device, c->descriptors, NULL);
    for (unsigned i = 0; i < 2; i++) if (c->pipelines[i]) vk->DestroyPipeline(device, c->pipelines[i], NULL);
    if (c->layout) vk->DestroyPipelineLayout(device, c->layout, NULL);
@@ -79,7 +79,7 @@ VkResult aluminos_nvk_compositor_create(VkDevice device, const VkPhysicalDeviceM
 {
    if (!width || !height || width > 8192 || height > 8192 || !textures ||
        (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    struct aluminos_nvk_compositor c = { .format = format };
    VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
@@ -167,7 +167,7 @@ fail:
 VkResult aluminos_nvk_compositor_bind(VkDevice device, struct aluminos_nvk_compositor *c,
    const struct aluminos_nvk_texture *texture, VkDescriptorSet *out)
 {
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    VkDescriptorSetAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
       .descriptorPool = c->descriptors, .descriptorSetCount = 1, .pSetLayouts = &c->set_layout };
    VkDescriptorSet set;
@@ -183,7 +183,7 @@ VkResult aluminos_nvk_compositor_bind(VkDevice device, struct aluminos_nvk_compo
 
 VkResult aluminos_nvk_compositor_unbind(VkDevice device, struct aluminos_nvk_compositor *c, VkDescriptorSet set)
 {
-   return nvk_device_from_handle(device)->vk.dispatch_table.FreeDescriptorSets(device, c->descriptors, 1, &set);
+   return vk_device_from_handle(device)->dispatch_table.FreeDescriptorSets(device, c->descriptors, 1, &set);
 }
 
 VkResult aluminos_nvk_compositor_record(VkDevice device, VkCommandBuffer cmd,
@@ -209,7 +209,7 @@ VkResult aluminos_nvk_compositor_record_target(VkDevice device, VkCommandBuffer 
          for (unsigned k = 0; k < 3; k++) if (!(d->color[k] >= 0 && d->color[k] <= d->color[3])) return VK_ERROR_UNKNOWN;
       }
    }
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    VkClearValue clear = { .color = { .float32 = {0, 0, 0, 0} } };
    VkRenderPassBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
       .renderPass = c->pass, .framebuffer = t->framebuffer, .renderArea = { .extent = {t->width, t->height} },

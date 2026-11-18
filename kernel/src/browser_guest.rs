@@ -417,7 +417,7 @@ struct Boot {
     device: NativeNet, inputs:alloc::vec::Vec<crate::input_device::NativeInput>, route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
     physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
-    #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
+    #[cfg(feature="test-browser-mesa")] gpu:crate::browser_gpu::Device,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] running:arch::smp::Running,
 }
@@ -540,12 +540,12 @@ fn setup(boot: Boot) -> Started {
     #[cfg(feature="test-browser-mesa")]
     for (index,rect) in desktop.output_layout().outputs().iter().enumerate() {
         native_failure(format_args!("gpu-output index={index} x={} y={} width={} height={}",rect.x,rect.y,rect.width,rect.height));
-        let (display,head,mode)=require(gpu.render_output_mode(index));
+        let (display,head,mode)=require(gpu.output_mode(index));
         native_failure(format_args!("gpu-output-mode index={index} display={display:#x} head={head} width={} height={} refresh-millihz={} pixel-clock-hz={} htotal={} vtotal={}",
             mode.width,mode.height,require(mode.refresh_millihz().ok_or("display refresh")),mode.pixel_clock_hz,mode.htotal,mode.vtotal));
     }
     #[cfg(feature="test-browser-mesa")]
-    let (initial_width,initial_height)={let mode=require(gpu.render_scanout_surface());(mode.width,mode.height)};
+    let (initial_width,initial_height)={let output=desktop.output_layout().outputs()[0];(output.width,output.height)};
     #[cfg(not(feature="test-browser-mesa"))]
     let (initial_width,initial_height)=(desktop_width,desktop_height);
     let window = require(desktop.add_window(if cfg!(feature="test-browser-scanout") { aluminos_scene::Rect {x:0,y:0,width:1024,height:768} }
@@ -802,7 +802,7 @@ pub unsafe fn run(
     #[cfg(feature="native-smp")] nvme:Vec<crate::nvme_device::NativeNvme>,
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
-    #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
+    #[cfg(feature="test-browser-mesa")] gpu:crate::browser_gpu::Device,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] smp_prepared:arch::smp::Prepared,
 ) -> ! {

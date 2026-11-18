@@ -15,7 +15,7 @@
 #include <vector>
 using u64=uint64_t;using i64=int64_t;using std::move;using namespace std::literals;
 using StringView=std::string_view;
-struct String {std::string value;String()=default;String(std::string v):value(move(v)){}String(StringView v):value(v){}auto const& bytes()const{return value;}bool is_empty()const{return value.empty();}operator StringView()const{return value;}};
+struct String {std::string value;String()=default;String(std::string v):value(move(v)){}String(StringView v):value(v){}auto const& bytes()const{return value;}String to_utf8()const{return *this;}bool is_empty()const{return value.empty();}operator StringView()const{return value;}};
 template<class T>struct Optional:std::optional<T>{using std::optional<T>::optional;T release_value(){return move(this->value());}bool operator!=(T const& other)const{return !this->has_value()||this->value()!=other;}};
 namespace GC {template<class T>using Ref=T*;template<class T>T* make_root(T* p){return p;}}
 namespace JS {
@@ -26,14 +26,14 @@ struct Value {
     bool is_object()const{return std::holds_alternative<Object*>(data);}bool is_boolean()const{return std::holds_alternative<bool>(data);}bool is_string()const{return std::holds_alternative<String>(data);}bool is_undefined()const{return std::holds_alternative<std::monostate>(data);}
     bool as_bool()const{return std::get<bool>(data);}bool to_boolean()const{return is_boolean()?as_bool():!is_undefined();}Object& as_object()const{return *std::get<Object*>(data);}
     struct StringResult;
-    auto to_string(VM&)const;
+    auto to_utf16_string(VM&)const;
 };
 template<class T>struct ThrowCompletionOr {
     std::variant<T,Error> data;
     ThrowCompletionOr(T value):data(move(value)){}ThrowCompletionOr(Error error):data(move(error)){}
     bool is_error()const{return std::holds_alternative<Error>(data);}Error release_error(){return std::get<Error>(data);}T release_value(){return move(std::get<T>(data));}
 };
-auto Value::to_string(VM&)const {return is_string()?ThrowCompletionOr<String>(std::get<String>(data)):ThrowCompletionOr<String>(Error{"not a string"});}
+auto Value::to_utf16_string(VM&)const {return is_string()?ThrowCompletionOr<String>(std::get<String>(data)):ThrowCompletionOr<String>(Error{"not a string"});}
 inline Value js_undefined(){return {};}
 constexpr int default_attributes=0;
 std::vector<Object*> allocated;
@@ -47,7 +47,7 @@ struct Object {
 struct VM {
     Object* global=nullptr;Realm realm;std::vector<Value> arguments;
     struct {std::string then="then";} names;
-    Object& get_global_object(){return *global;}Realm* current_realm(){return &realm;}Value argument(size_t i){return i<arguments.size()?arguments[i]:Value{};}
+    Object& global_object(){return *global;}Realm* current_realm(){return &realm;}Value argument(size_t i){return i<arguments.size()?arguments[i]:Value{};}
     template<class T>ThrowCompletionOr<Value> throw_completion(StringView message){return Error{std::string(message)};}
 };
 struct PrimitiveString {static Value create(VM&,StringView value){return String(value);}static Value create(VM&,String const& value){return value;}};
@@ -75,7 +75,37 @@ struct JSONObject {static ThrowCompletionOr<Optional<String>> stringify_impl(VM&
 #define TRY(expr) ({auto r=(expr);if(r.is_error())return r.release_error();r.release_value();})
 template<class T>bool is(JS::Object& object){return dynamic_cast<T*>(&object);}
 template<class T>T& as(JS::Object& object){return static_cast<T&>(object);}
-namespace Web {struct Client {u64 view=3;u64 id(){return view;}};struct Page {Client owner;Client& client(){return owner;}};struct Document {bool active=true;u64 identity=40;Page host;bool is_fully_active(){return active;}Page& page(){return host;}u64 unique_id(){return identity;}};namespace HTML {struct Window:JS::Object {Document document;Document& associated_document(){return document;}};}}
+namespace GC {
+template<class T> struct Ptr {
+    T* value;
+    T* ptr() const { return value; }
+    T* operator->() const { return value; }
+    explicit operator bool() const { return value; }
+};
+}
+namespace Web::HTML { using CrossProcessId = u64; }
+namespace Web::DOM {
+struct Document {
+    bool active=true;
+    u64 identity=40;
+    bool is_fully_active() const { return active; }
+    Web::HTML::CrossProcessId id() const { return identity; }
+};
+}
+namespace Web::HTML {
+struct Window : JS::Object {
+    DOM::Document document;
+    DOM::Document& associated_document() { return document; }
+};
+}
+namespace Web::Bindings {
+Web::HTML::Window* window_from_global_object(JS::Object& global) { return dynamic_cast<Web::HTML::Window*>(&global); }
+}
+namespace AluminOSShell {
+Web::DOM::Document* bound=nullptr;
+GC::Ptr<Web::DOM::Document> active_document(u64 view) { return {view==3 ? bound : nullptr}; }
+}
+JS::Value js_string(JS::VM&, StringView text) { return String(text); }
 std::string key(StringView text){return std::string(text);}
 struct Target {String path;bool directory;String media_type;bool reader;};
 struct Result {bool failure=false;bool is_error()const{return failure;}};
@@ -91,7 +121,7 @@ JS::Value promise(JS::VM& vm,bool success){auto* p=JS::Promise::create(vm);p->re
 struct Test {
     Web::HTML::Window window;JS::VM vm;JS::Promise* response=nullptr;JS::Promise* json=nullptr;
     unsigned requests=0,json_calls=0;JS::Value options,completion;std::string route;
-    Test(){backend=Host{};vm.global=&window;window.fields["fetch"]=JS::NativeFunction::create(vm.realm,[this](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{requests++;route=std::get<String>(vm.argument(0).data).value;options=vm.argument(1);response=JS::Promise::create(vm);return JS::Value(response);},2);}
+    Test(){backend=Host{};vm.global=&window;AluminOSShell::bound=&window.document;window.fields["fetch"]=JS::NativeFunction::create(vm.realm,[this](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{requests++;route=std::get<String>(vm.argument(0).data).value;options=vm.argument(1);response=JS::Promise::create(vm);return JS::Value(response);},2);}
     JS::Value start(std::string path,bool reader=false){vm.arguments={String(move(path)),reader};auto r=open(3,vm);assert(!r.is_error());completion=r.release_value();return completion;}
     bool resolved(){return dynamic_cast<JS::Promise*>(&completion.as_object())->state==JS::Promise::State::Resolved;}
     bool rejected(){return dynamic_cast<JS::Promise*>(&completion.as_object())->state==JS::Promise::State::Rejected;}

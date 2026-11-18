@@ -195,7 +195,7 @@ ErrorOr<NonnullRefPtr<NativeVideoSurface>> NativeVideoFramePool::snapshot(AVFram
     barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barriers[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     VkDependencyInfo dependency { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
     dependency.imageMemoryBarrierCount = 2; dependency.pImageMemoryBarriers = barriers;
-    VK(CmdPipelineBarrier2)(command, &dependency);
+    VK(CmdPipelineBarrier2KHR)(command, &dependency);
     VkImageCopy regions[2] {};
     for (unsigned plane = 0; plane < 2; ++plane) {
         auto aspect = plane ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT;
@@ -208,7 +208,7 @@ ErrorOr<NonnullRefPtr<NativeVideoSurface>> NativeVideoFramePool::snapshot(AVFram
     barriers[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT; barriers[0].dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barriers[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     barriers[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT; barriers[1].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-    VK(CmdPipelineBarrier2)(command, &dependency);
+    VK(CmdPipelineBarrier2KHR)(command, &dependency);
     if (VK(EndCommandBuffer)(command) != VK_SUCCESS) return Error::from_errno(EIO);
     VkSemaphoreSubmitInfo wait { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
     wait.semaphore = source.sem[0]; wait.value = source.sem_value[0]; wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -219,7 +219,7 @@ ErrorOr<NonnullRefPtr<NativeVideoSurface>> NativeVideoFramePool::snapshot(AVFram
     submit.signalSemaphoreInfoCount = 1; submit.pSignalSemaphoreInfos = &signal;
     submit.commandBufferInfoCount = 1; submit.pCommandBufferInfos = &commands;
     if (VK(ResetFences)(m_native.device, 1, &slot.fence) != VK_SUCCESS
-        || VK(QueueSubmit2)(m_native.queue, 1, &submit, slot.fence) != VK_SUCCESS) return Error::from_errno(EIO);
+        || VK(QueueSubmit2KHR)(m_native.queue, 1, &submit, slot.fence) != VK_SUCCESS) return Error::from_errno(EIO);
     source.sem_value[0] = signal.value;
     slot.source = frame; frame = nullptr;
     slot.held = true; slot.initialized = true;

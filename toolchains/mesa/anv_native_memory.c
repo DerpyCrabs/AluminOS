@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 #include "anv_native_memory.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 _Static_assert(sizeof(enum anv_native_status)==4,"native status ABI");
 _Static_assert(sizeof(struct anv_native_allocation)==24 && offsetof(struct anv_native_allocation,cpu)==16,"native allocation ABI");
 _Static_assert(sizeof(struct anv_native_completion)==16 && offsetof(struct anv_native_completion,irq_identity)==8,"native completion ABI");
-_Static_assert(sizeof(struct anv_native_memory_ops)==48 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
+_Static_assert(sizeof(struct anv_native_memory_ops)==56 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
 
 struct allocation {
    struct allocation *next;
@@ -23,7 +24,8 @@ struct aluminos_anv_owner {
    uint32_t next_handle;
    uint64_t next_sequence;
    uint64_t zero_address, zero_size;
-   bool lost, claimed, device_claimed;
+   bool claimed;
+   _Atomic enum anv_native_status device_status;
 };
 static struct allocation *
 find(struct aluminos_anv_owner *owner, uint32_t handle)
@@ -36,7 +38,7 @@ static enum anv_native_status
 finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
 {
    if (status == ANV_NATIVE_LOST || (unsigned)status > ANV_NATIVE_LOST) {
-      owner->lost = true;
+      owner->device_status = ANV_NATIVE_LOST;
       status = ANV_NATIVE_LOST;
    }
    pthread_mutex_unlock(&owner->mutex);
@@ -47,7 +49,7 @@ enter(struct aluminos_anv_owner *owner)
 {
    if (!owner) return ANV_NATIVE_INVALID;
    if (pthread_mutex_lock(&owner->mutex)) return ANV_NATIVE_LOST;
-   if (owner->lost) return finish(owner, ANV_NATIVE_LOST);
+   if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
    return ANV_NATIVE_OK;
 }
 struct aluminos_anv_owner *
@@ -60,6 +62,7 @@ aluminos_anv_owner_create(void *context, const struct anv_native_memory_ops *ops
    if (pthread_mutex_init(&owner->mutex, NULL)) { free(owner); return NULL; }
    owner->context = context;
    owner->ops = *ops;
+   atomic_init(&owner->device_status, ANV_NATIVE_INVALID);
    owner->next_handle = 1;
    owner->next_sequence = 1;
    return owner;
@@ -91,7 +94,7 @@ aluminos_anv_owner_unclaim(struct aluminos_anv_owner *owner)
    enum anv_native_status status = enter(owner);
    if (status != ANV_NATIVE_OK) return status;
    if (!owner->claimed) return finish(owner, ANV_NATIVE_INVALID);
-   if (owner->allocations || owner->zero_size || owner->device_claimed) return finish(owner, ANV_NATIVE_BUSY);
+   if (owner->allocations || owner->zero_size || owner->device_status == ANV_NATIVE_OK) return finish(owner, ANV_NATIVE_BUSY);
    owner->claimed = false;
    return finish(owner, ANV_NATIVE_OK);
 }
@@ -101,9 +104,9 @@ aluminos_anv_owner_device_claim(struct aluminos_anv_owner *owner)
    enum anv_native_status status = enter(owner);
    if (status != ANV_NATIVE_OK) return status;
    if (!owner->claimed) return finish(owner, ANV_NATIVE_INVALID);
-   if (owner->device_claimed || owner->allocations || owner->zero_size)
+   if (owner->device_status == ANV_NATIVE_OK || owner->allocations || owner->zero_size)
       return finish(owner, ANV_NATIVE_BUSY);
-   owner->device_claimed = true;
+   owner->device_status = ANV_NATIVE_OK;
    return finish(owner, ANV_NATIVE_OK);
 }
 enum anv_native_status
@@ -111,17 +114,17 @@ aluminos_anv_owner_device_unclaim(struct aluminos_anv_owner *owner)
 {
    enum anv_native_status status = enter(owner);
    if (status != ANV_NATIVE_OK) return status;
-   if (!owner->device_claimed) return finish(owner, ANV_NATIVE_INVALID);
+   if (owner->device_status != ANV_NATIVE_OK) return finish(owner, ANV_NATIVE_INVALID);
    if (owner->allocations || owner->zero_size) return finish(owner, ANV_NATIVE_BUSY);
-   owner->device_claimed = false;
+   owner->device_status = ANV_NATIVE_INVALID;
    return finish(owner, ANV_NATIVE_OK);
 }
 enum anv_native_status
 aluminos_anv_owner_device_status(struct aluminos_anv_owner *owner)
 {
-   enum anv_native_status status = enter(owner);
-   if (status != ANV_NATIVE_OK) return status;
-   return finish(owner, owner->device_claimed ? ANV_NATIVE_OK : ANV_NATIVE_INVALID);
+   /* Observing device loss must not wait for an unrelated executing batch.
+    * The VkDevice holds the owner reference for the duration of this query. */
+   return owner ? atomic_load_explicit(&owner->device_status,memory_order_acquire) : ANV_NATIVE_INVALID;
 }
 enum anv_native_status
 aluminos_anv_owner_mark_lost(struct aluminos_anv_owner *owner)
@@ -259,8 +262,8 @@ aluminos_anv_memory_zero_range(struct aluminos_anv_owner *owner, uint64_t addres
    return finish(owner, status);
 }
 
-enum anv_native_status
-aluminos_anv_execute(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size)
+static enum anv_native_status
+execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size, bool video)
 {
    uint64_t raw = address & ((UINT64_C(1) << 48) - 1);
    uint64_t canonical = raw | ((raw & (UINT64_C(1) << 47)) ? UINT64_C(0xffff000000000000) : 0);
@@ -269,7 +272,8 @@ aluminos_anv_execute(struct aluminos_anv_owner *owner, uint64_t address, uint64_
       return ANV_NATIVE_INVALID;
    enum anv_native_status status = enter(owner);
    if (status != ANV_NATIVE_OK) return status;
-   if (!owner->claimed || !owner->ops.execute)
+   __typeof__(owner->ops.execute) submit = video ? owner->ops.execute_video : owner->ops.execute;
+   if (!owner->claimed || !submit)
       return finish(owner, ANV_NATIVE_INVALID);
    struct allocation *a;
    for (a = owner->allocations; a; a = a->next)
@@ -279,12 +283,24 @@ aluminos_anv_execute(struct aluminos_anv_owner *owner, uint64_t address, uint64_
    if (!owner->next_sequence) return finish(owner, ANV_NATIVE_LOST);
    uint64_t sequence = owner->next_sequence++;
    struct anv_native_completion completion = {0};
-   status = owner->ops.execute(owner->context, raw, size, sequence, &completion);
+   status = submit(owner->context, raw, size, sequence, &completion);
    if (status == ANV_NATIVE_OK) {
-      if (completion.sequence != sequence || completion.irq_identity != UINT32_C(0x80000001))
+      if (completion.sequence != sequence || completion.irq_identity != (video ? 0 : UINT32_C(0x80000001)))
          status = ANV_NATIVE_LOST;
    } else if (completion.sequence || completion.irq_identity) {
       status = ANV_NATIVE_LOST;
    }
    return finish(owner, status);
+}
+
+enum anv_native_status
+aluminos_anv_execute(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size)
+{
+   return execute_batch(owner, address, size, false);
+}
+
+enum anv_native_status
+aluminos_anv_execute_video(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size)
+{
+   return execute_batch(owner, address, size, true);
 }

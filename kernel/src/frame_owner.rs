@@ -138,11 +138,12 @@ mod owned {
             hhdm: u64,
             image: Image,
             entries: &[&limine::memmap::Entry],
+            dma_wc: Option<PhysRange>,
         ) -> Result<Self, Error> {
             ACQUIRED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| Error::AlreadyAcquired)?;
-            let usable = usable_ranges(
+            let mut usable = usable_ranges(
                 image,
                 entries.iter().map(|entry| {
                     (
@@ -152,6 +153,16 @@ mod owned {
                     )
                 }),
             )?;
+            let wc_pool = if let Some(wc) = dma_wc {
+                let range=usable.iter_mut().find(|r|r.start()==wc.start() && r.end()>wc.end())
+                    .ok_or(Error::InvalidBacking)?;
+                *range=PhysRange::new(wc.end(),range.end().get()-wc.end().get()).map_err(|_|Error::InvalidBacking)?;
+                #[cfg(target_arch="x86_64")]
+                if !active.contains_wc_ram(wc,hhdm) {return Err(Error::Unmapped);}
+                #[cfg(not(target_arch="x86_64"))]
+                return Err(Error::InvalidBacking);
+                Some(NumericFramePool::memory_backed(&[wc],&[])?)
+            } else { None };
             for &range in &usable {
                 backing(range, hhdm)?;
                 if !active.contains_normal_ram(range, hhdm) {
@@ -160,7 +171,7 @@ mod owned {
             }
             let pool = NumericFramePool::memory_backed(&usable, &[])?;
             Ok(Self {
-                frames: Frames { pool, hhdm },
+                frames: Frames { pool, wc_pool, hhdm },
                 active,
             })
         }
@@ -177,6 +188,7 @@ mod owned {
     /// No internal metadata or mutable mapping owner escapes to callers.
     pub struct Frames {
         pool: NumericFramePool<0>,
+        wc_pool: Option<NumericFramePool<0>>,
         hhdm: u64,
     }
     impl Frames {
@@ -199,7 +211,13 @@ mod owned {
         }
         /// Allocate exclusive pages with every byte initialized to zero.
         pub fn allocate(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
-            let lease = self.pool.allocate(pages, alignment_pages)?;
+            self.allocate_from(&self.pool,pages,alignment_pages)
+        }
+        pub fn allocate_wc(&self,pages:u64)->Result<Pages<'_>,Error>{
+            self.allocate_from(self.wc_pool.as_ref().ok_or(Error::InvalidBacking)?,pages,1)
+        }
+        fn allocate_from<'a>(&'a self,pool:&'a NumericFramePool<0>,pages:u64,alignment_pages:u64)->Result<Pages<'a>,Error>{
+            let lease = pool.allocate(pages, alignment_pages)?;
             let backing = backing(lease.range(), self.hhdm)?;
             let pointer = core::ptr::with_exposed_provenance_mut::<u8>(backing.address);
             // SAFETY: private Frames construction acquired authentic, unaliased

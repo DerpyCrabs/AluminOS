@@ -17,10 +17,9 @@ system root, with runtime application selection.
 
 Only the observed PCI identity, topology, firmware and gfx125 command contract
 are admitted. Future 358H support requires its actual hardware contracts and
-qualification; this work does not imply compatibility. Physical HDMI/DP,
-Intel desktop presentation, video, sparse/protected/external memory and optional
-Vulkan extensions are outside this milestone. ANV exposes the initial Vulkan 1.0
-contract, not general Vulkan conformance certification.
+qualification; this work does not imply compatibility. The original offscreen milestone used Vulkan 1.0. The HDMI browser path
+requests Vulkan 1.1 for Skia. The tests below cover the named operations on
+this device. Vulkan conformance, DP and video remain unqualified.
 
 ## Ownership and execution
 
@@ -44,8 +43,9 @@ contract, not general Vulkan conformance certification.
   live allocation and zero-reservation ownership constrain teardown.
 - Shutdown uses ordinary Ctrl+Alt+Delete, joins input services, disables and
   deregisters RCS, retires the C runtime and verifies the root. Firmware/context
-  backing remains retained through VM exit. The runner restores i915/GDM and
-  verifies three Linux GPU fills on the host after Intel assignment.
+  backing remains retained through VM exit. By default the runner restores
+  i915/GDM and verifies three Linux GPU fills after Intel assignment. An explicit
+  development hold retains VFIO until the user requests release (see below).
 
 The native ANV adaptation uses pinned Mesa
 `b492b11ecf5a72aa74f818b45c4930cd334474d8`. Host Mesa CLC generates the real
@@ -77,7 +77,8 @@ the actual target build separately compiles against the pinned Mesa headers.
 ## Reproduction
 
 ```sh
-scripts/remote.sh intel-gpu-test --machine spark-3
+scripts/remote.sh intel-qemu-build --machine mind
+scripts/remote.sh intel-gpu-test --machine mind
 scripts/remote.sh build --machine mind
 scripts/remote.sh run --machine mind --gpu intel --case intel-offscreen --timeout 30
 ALUMINOS_VFIO_BROWSER_PROFILE=1 \
@@ -86,8 +87,15 @@ scripts/remote.sh build --machine spark-3
 scripts/remote.sh run --machine spark-3 --case browser --timeout 45
 ```
 
+Intel browser runs use the QEMU 11.1.3 build pinned by the Intel launch
+contract. The stock build reported zero receive buffers for a single modern
+virtio-net packet and the guest rejected it before the first HTTPS response.
+The Intel QEMU build runs four RX-header tests against the candidate binary,
+including split descriptors, merged packets and legacy headers. The Mind qtest
+report is in `target/remote-evidence/mind/run.SwnVxDAm/`.
+
 Intel assignment temporarily interrupts Mind's local graphical session. SSH
-remains the control channel; no persistent driver override or physical storage
+remains the control channel; no boot-time driver override or physical storage
 passthrough is installed. A recovery timer protects against coordinator loss;
 intentional coordinator death has not been qualified. The runner requires normal
 VFIO/IOMMU isolation and interrupt remapping. Host i915's default identity domain
@@ -168,3 +176,68 @@ checkout exposed a stale Cargo build-script executable: the restored source had
 an older mtime. Updating the build-script input timestamp forced its recompilation
 without clearing caches; `mind/run.T5b4aw5X` built the corrected image. Failed
 builds `mind/run.KN2ircNg` and `mind/run.aLko58fG` remain archived.
+
+## Intel HDMI desktop on Mind
+
+The connected monitor advertises 1920x1280 at 60 Hz. The guest reads its EDID
+over GMBUS pin 2 and programs pipe A and DDI B. Pin selection is specific to
+the verified Mind route. The host VBT capture and EDID comparison are under
+`target/intel-display-discovery/`.
+
+The observer saw vertical bars followed by a green ANV triangle on physical
+HDMI in `mind/run.sTNGNJVS`. In `mind/run.1rRUcYYN`, two successive boots
+passed frame comparisons, move and resize, GPU retirement and root validation.
+The observer saw discrete movements. The ordinary browser uses the shared
+Skia Vulkan backend. Two consecutive browser boots passed scroll pixel and shutdown checks on Mind
+in invocation `run-1794963175434889644-3657825`. Runner artifacts are under
+`target/xtask/logs/<invocation>/` in the Mind build checkout.
+
+To exercise the physical output across repeated boots, run:
+
+```sh
+scripts/remote.sh intel-gpu-hold --machine mind
+scripts/remote.sh run --machine mind --gpu intel --case browser --timeout 150
+scripts/remote.sh intel-gpu-release --machine mind
+```
+
+Hold records the original graphics session in the VFIO ownership receipt.
+Release restores i915 and the session and checks host GPU readback. A failed
+release retains the receipt for recovery.
+
+## Vulkan Video
+
+AluminOS uses GT0 for graphics and VCS0 on the media GT for H.264 decode.
+Media control structures use CPU write-combining and GPU uncached mappings for
+Xe-LPM+ Wa_22016122933. The frame allocator excludes these pages from the
+write-back pool. The offscreen qualification compares all 24,576 bytes of a
+decoded 128×128 NV12 image.
+
+On Mind, Ladybird played the 720p60 H.264 fixture through fullscreen, replay,
+seek and close. The main decoder session returned 523 frames with zero CPU
+uploads. The final scanout pixel and GPU shutdown checks passed in
+`run-1794963268238293517-3672445`. The VM had no HDA function.
+
+## Intel vkQuake comparison
+
+The Vulkan swapchain owns uncompressed Tile4 images mapped in GGTT. The
+presenter waits for the image's rendering fence before requesting a flip.
+The previous image becomes available after its successor latches. Teardown
+restores the retained linear surface before releasing image mappings.
+
+Run both guests on the same Mind iGPU with matching host CPU placement:
+
+```sh
+scripts/remote.sh quake-linux-build --machine mind
+ALUMINOS_VKQUAKE_VSYNC=0 scripts/remote.sh run --machine mind --gpu intel --case vkquake --pinning 2,3,4,5:1 --timeout 120
+ALUMINOS_VKQUAKE_VSYNC=0 scripts/remote.sh quake-linux --machine mind --gpu intel --pinning 2,3,4,5:1 --timeout 120
+```
+
+Both guests ran 969 frames of demo1 at 1920×1280 with immediate presentation
+and one sample per pixel. AluminOS measured 163.8 FPS in
+`run-1794963776158573278-3752492`; Linux measured 195.6 FPS in
+`run-1794963476970711344-3705310`. The higher-than-Linux target remains open.
+Interactive run `run-1794963362249495990-3687161` verified movement, relative
+mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
+
+Final qualification still requires physical observation of the loaded browser
+page and current-revision system runs on Mind NVIDIA and Spark virtio GPU.

@@ -24,6 +24,18 @@ fn monitor() -> Timing {
 }
 
 #[test]
+fn hdmi_selection_preserves_order_among_usable_advertised_modes() {
+    let native = monitor();
+    let alternate = Timing { pixel_clock_hz: 148_500_000, ..native };
+    let wrong_clock = Timing { pixel_clock_hz: 1, ..native };
+    let wrong_extent = Timing { height: 1080, ..native };
+    assert_eq!(timing::select_mode([wrong_clock, wrong_extent, native, alternate]).unwrap().0, native);
+    assert_eq!(timing::select_mode([alternate, native]).unwrap().0, alternate);
+    assert!(timing::select_mode([wrong_extent, wrong_clock]).is_none());
+    assert!(timing::select_mode([]).is_none());
+}
+
+#[test]
 fn hdmi_timing_uses_modern_vblank_contract_and_no_enable_writes() {
     assert_eq!(Timings::new(monitor()).unwrap().hdmi_b_function(), 0x90010006);
     assert_eq!(Timings::new(monitor()).unwrap().pipe_a(), [

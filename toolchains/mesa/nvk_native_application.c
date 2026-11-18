@@ -23,7 +23,7 @@ PFN_vkVoidFunction aluminos_nvk_application_proc(VkInstance instance,const char 
    return aluminos_nvk_instance_proc(instance,name);
 }
 
-VkResult aluminos_nvk_application_surface(uint64_t token, VkInstance instance,
+VkResult aluminos_wsi_application_surface(PFN_vkGetInstanceProcAddr lookup, uint64_t token, VkInstance instance,
    const VkAllocationCallbacks *allocator, VkSurfaceKHR *output)
 {
    *output=VK_NULL_HANDLE;
@@ -33,22 +33,28 @@ VkResult aluminos_nvk_application_surface(uint64_t token, VkInstance instance,
    /* This instance's admission names one physical GPU. Never use a process
     * global last device, a monitor index as a handle, or another instance. */
    PFN_vkEnumeratePhysicalDevices enumerate=(PFN_vkEnumeratePhysicalDevices)
-      aluminos_nvk_instance_proc(instance,"vkEnumeratePhysicalDevices");
+      lookup(instance,"vkEnumeratePhysicalDevices");
    if(!enumerate)result=VK_ERROR_INITIALIZATION_FAILED;
    else {
       VkPhysicalDevice physical=VK_NULL_HANDLE;uint32_t count=1;
       result=enumerate(instance,&count,&physical);
       if(result>=0) {
          if(result!=VK_SUCCESS || count!=1 || !physical)result=VK_ERROR_INITIALIZATION_FAILED;
-         else result=aluminos_nvk_surface_create(physical,&window,allocator,output);
+         else result=aluminos_wsi_create_device_surface(physical,&window,allocator,output);
       }
    }
    window.release(window.owner);
    return result;
 }
 
+VkResult aluminos_nvk_application_surface(uint64_t token, VkInstance instance,
+   const VkAllocationCallbacks *allocator, VkSurfaceKHR *output)
+{
+   return aluminos_wsi_application_surface(aluminos_nvk_instance_proc, token, instance, allocator, output);
+}
+
 VkBool32 aluminos_nvk_application_support(VkInstance instance,VkPhysicalDevice physical,uint32_t family)
 {
    if(!instance || !physical)return VK_FALSE;
-   return aluminos_nvk_presentation_support(instance,physical,family);
+   return aluminos_wsi_presentation_support(instance,physical,family);
 }

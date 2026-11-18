@@ -316,17 +316,18 @@ unsafe extern "C" fn run(pointer: *mut c_void) {
                 let _mask = owner().irq_mask();
                 let mut windows = state().windows.borrow_mut();
                 owner().with_desktop_registry(|desktop, registry| {
-                    let browser = desktop.focused().and_then(|window|desktop.bounds(window)).or_else(||registry
+                    let browser = registry
                         .live()
                         .find(|(_, _, _, role, _)| {
                             *role == aluminos_desktop::shell::WindowRole::Browser
                         })
-                        .and_then(|(_, _, window, _, _)| desktop.bounds(window)))
+                        .and_then(|(_, _, window, _, _)| desktop.bounds(window))
                         .ok_or(Error::State)?;
+                    let anchor = desktop.focused().and_then(|window| desktop.bounds(window)).unwrap_or(browser);
                     let output=aluminos_desktop::shell::active_output(desktop);
                     let bounds = aluminos_desktop::shell::fit_on_output(aluminos_scene::Rect {
-                        x: browser.x.saturating_add(16),
-                        y: browser.y.saturating_add(16),
+                        x: anchor.x.saturating_add(16),
+                        y: anchor.y.saturating_add(16),
                         width: browser.width.saturating_sub(32).min(720),
                         height: browser.height.saturating_sub(32).min(520),
                     },output).map_err(|_|Error::State)?;

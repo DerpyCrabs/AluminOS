@@ -242,6 +242,7 @@ pub(crate) fn extension_allowed_bounded<const W: usize>(
                 return Err("WC device overlaps retained resource");
             }
         }
+        MemoryKind::DmaWriteCombining => return Err("DMA cache type established at boot only"),
         MemoryKind::BootFramebuffer => return Err("framebuffer extension unsupported"),
     }
     Ok(())

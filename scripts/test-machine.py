@@ -18,9 +18,12 @@ class MachineConfiguration(unittest.TestCase):
             self.assertEqual(argv[:3],['sudo','-n','env'])
             self.assertLess(argv.index('ALUMINOS_INTEL_GPU=1'),argv.index('systemd-inhibit'))
             launch.reset_mock()
-            for machine,application in [('spark-3','browser'),('mind','vkquake')]:
-                with self.assertRaises(ValueError):m.run_system(configuration(machine),application,30)
+            with self.assertRaises(ValueError):m.run_system(configuration('spark-3'),'browser',30)
             launch.assert_not_called()
+            m.run_system(configuration('mind'),'vkquake',30)
+            command=launch.call_args.args[0]
+            self.assertIn('--game-assets',command)
+            self.assertIn('ALUMINOS_INTEL_GPU=1',command)
 
     def test_intel_offscreen_is_an_explicit_runtime_application(self):
         from machine_config import configuration

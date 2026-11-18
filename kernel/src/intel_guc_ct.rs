@@ -14,6 +14,9 @@ pub trait Io {
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum Error<E>{Io(E),Wire(wire::Error),Poisoned,Clock,Timeout,Fence{expected:u16,observed:u16},Unexpected(wire::ReplyKind),Event{reply:wire::Reply,context:Option<u32>,detail:Option<u32>}}
+#[repr(u32)]
+pub enum TlbTarget { Engines = 0, GuC = 3 }
+
 pub struct Queue {tail:u32,head:u32,fence:u16,poisoned:bool,log_pending:bool}
 impl Queue {
     /// Only after successful initial CTB registration with zeroed descriptors.
@@ -39,15 +42,15 @@ impl Queue {
         send:&mut[u32],recv:&mut[u32],out:&mut[u32])->Result<wire::Reply,Error<I::Error>>{
         self.exchange(io,0x4503,&[context],Some((context,0x4600,3)),send,recv,out)
     }
-    /// Engine-level heavy TLB invalidation with cache flush (GuC 70 ABI).
+    /// Heavy invalidation with cache flush for engine translations or the GuC GGTT (GuC 70 ABI).
     /// The sequence is globally unique in this serialized CT owner. Only the
     /// matching TLB_DONE event completes it; a CT response is not completion.
     /// The caller must publish PTE writes first and retain old/new backing
     /// through completion. This does not itself grant CPU table ownership.
-    pub fn invalidate_engines<I:Io>(&mut self,io:&mut I,
+    pub fn invalidate_tlb<I:Io>(&mut self,target:TlbTarget,io:&mut I,
         send:&mut[u32],recv:&mut[u32],out:&mut[u32])->Result<(u32,wire::Reply),Error<I::Error>>{
         let sequence=u32::from(self.fence.checked_add(1).ok_or(Error::Poisoned)?);
-        let reply=self.exchange(io,0x7000,&[sequence,0x80000000],Some((sequence,0x7001,3)),send,recv,out)?;
+        let reply=self.exchange(io,0x7000,&[sequence,0x80000000 | target as u32],Some((sequence,0x7001,3)),send,recv,out)?;
         Ok((sequence,reply))
     }
     /// FAST kick of an already enabled context. Publication is not a GPU
@@ -86,8 +89,17 @@ impl Queue {
         }
         let fence=self.publish(io,action,payload,event.is_some(),send)?;
         let start=io.now_ns();let mut previous=start;
-        for _ in 0..1_000_000 {
-            let now=io.now_ns();if now<previous{return Err(Error::Clock);}previous=now;
+        let mut stalled_polls = 0;
+        loop {
+            let now = io.now_ns();
+            if now < previous { return Err(Error::Clock); }
+            if now == previous {
+                stalled_polls += 1;
+                if stalled_polls >= 1_000_000 { return Err(Error::Clock); }
+            } else {
+                stalled_polls = 0;
+            }
+            previous = now;
             if now-start>=1_000_000_000{return Err(Error::Timeout);}
             let desc=descriptor(io,layout::G2H_DESCRIPTOR)?;
             if desc.head!=self.head{return Err(Error::Wire(wire::Error::Ownership));}
@@ -127,7 +139,6 @@ impl Queue {
             }
             io.relax();
         }
-        Err(Error::Timeout)
     }
 }
 fn descriptor<I:Io>(io:&mut I,offset:usize)->Result<wire::Descriptor,Error<I::Error>>{

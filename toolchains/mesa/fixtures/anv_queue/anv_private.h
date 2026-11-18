@@ -8,9 +8,9 @@
 #include <stdint.h>
 typedef int VkResult;
 enum { VK_SUCCESS, VK_ERROR_UNKNOWN, VK_ERROR_FEATURE_NOT_PRESENT,
-       VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST, VK_TIMEOUT };
+       VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST, VK_TIMEOUT, VK_NOT_READY, VK_ERROR_OUT_OF_HOST_MEMORY };
 enum { VK_SYNC_FEATURE_CPU_WAIT = 16, VK_SYNC_FEATURE_CPU_SIGNAL = 64,
-       VK_SYNC_WAIT_COMPLETE = 0, INTEL_ENGINE_CLASS_RENDER = 0, VK_SYNC_IS_TIMELINE = 1 };
+       VK_SYNC_WAIT_COMPLETE = 0, INTEL_ENGINE_CLASS_RENDER = 0, INTEL_ENGINE_CLASS_VIDEO = 2, VK_SYNC_IS_TIMELINE = 1 };
 struct vk_device { int unused; };
 struct vk_sync_type { unsigned features; };
 struct vk_sync { const struct vk_sync_type *type; unsigned flags, signals; uint64_t value; };
@@ -31,11 +31,11 @@ struct anv_cmd_buffer {
    bool is_companion_rcs_cmd_buffer, chainable;
 };
 struct aluminos_anv_owner;
-struct anv_instance { struct aluminos_anv_owner *native_owner; };
+struct anv_instance { struct aluminos_anv_owner *native_owner; bool native_worker_access; };
 struct anv_physical_device { struct anv_instance *instance; struct { bool need_flush; } memory; };
 struct anv_device { struct vk_device vk; struct anv_physical_device *physical; struct anv_bo *trivial_batch_bo; };
 struct anv_queue_family { unsigned engine_class; };
-struct anv_queue { struct anv_device *device; struct anv_queue_family *family; struct vk_sync *sync; };
+struct anv_queue { struct anv_device *device; struct anv_queue_family *family; struct vk_sync *sync; uint64_t native_retired; };
 struct util_dynarray { void *data; unsigned size; };
 #define util_dynarray_num_elements(a, type) ((a)->size / sizeof(type))
 #define util_dynarray_element(a, type, i) (&((type *)(a)->data)[i])

@@ -16,7 +16,9 @@ struct vk_device_dispatch_table {
    PFN_vkResetFences ResetFences;
 };
 struct nvkmd_dev {unsigned unused;};
+struct vk_physical_device {struct vk_instance *instance;};
 struct vk_device {
+   struct vk_physical_device *physical;
    VkAllocationCallbacks alloc;
    struct vk_device_dispatch_table dispatch_table;
    bool lost;
@@ -27,6 +29,7 @@ struct vk_queue {struct {struct vk_device *device;} base;};
 struct vk_sync {unsigned signals;};
 struct vk_semaphore {struct {struct vk_device *device;} base; VkSemaphoreType type; struct vk_sync sync;};
 struct vk_fence {struct {struct vk_device *device;} base; struct vk_sync sync;};
+static inline struct vk_device *vk_device_from_handle(VkDevice h) {return (void *)h;}
 static inline struct nvk_device *nvk_device_from_handle(VkDevice h) {return (void *)h;}
 static inline struct nvk_physical_device *nvk_device_physical_mut(struct nvk_device *d) {return &d->physical;}
 static inline VkInstance vk_instance_to_handle(struct vk_instance *i) {return (VkInstance)i;}

@@ -93,6 +93,11 @@ impl Active {
                 .is_some_and(|tables| tables.covers(mapping))
         })
     }
+    pub fn contains_wc_ram(&self, range: aluminos_memory::PhysRange, hhdm: u64) -> bool {
+        crate::boot_memory::hhdm_ram_mapping(range,hhdm).and_then(|m|
+            Mapping::new(m.virtual_range(),range,Permissions::ReadWrite,MemoryKind::DmaWriteCombining).ok())
+            .is_some_and(|m|self._tables.as_ref().is_some_and(|t|t.covers(m)))
+    }
     /// Lend the exclusively retained mapping once; copied metadata grants no access.
     pub fn claim_display(&mut self) -> Result<super::display::BootDisplay<'_>, Error> {
         if self._tables.is_none() {
@@ -547,7 +552,7 @@ fn prepare_display(
         if mapping.kind() == MemoryKind::BootFramebuffer {
             continue;
         }
-        if mapping.kind() != MemoryKind::Normal {
+        if !matches!(mapping.kind(), MemoryKind::Normal | MemoryKind::DmaWriteCombining) {
             return Err(Error::Input("unsupported x86 device mapping"));
         }
         normal[count] = Range {

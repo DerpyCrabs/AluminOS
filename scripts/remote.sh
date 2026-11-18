@@ -24,8 +24,8 @@ while (($#)); do
     esac
 done
 if [[ -n "$gpu_selection" ]]; then
-    if [[ "$action" != run || "$machine" != mind || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel ) ]]; then
-        echo '--gpu requires run --machine mind and nvidia or intel' >&2; exit 2
+    if [[ ( "$action" != run && "$action" != quake-linux ) || "$machine" != mind || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel ) ]]; then
+        echo '--gpu requires run or quake-linux on --machine mind and nvidia or intel' >&2; exit 2
     fi
     if [[ "$gpu_selection" == intel ]]; then export ALUMINOS_INTEL_GPU=1; else export ALUMINOS_INTEL_GPU=0; fi
 fi
@@ -43,8 +43,8 @@ elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
-if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare ) && ( "$machine" != mind || -n "$image_case" ) ]]; then
+case "$action" in intel-gpu-hold|intel-gpu-release|intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare || "$action" == intel-gpu-hold || "$action" == intel-gpu-release ) && ( "$machine" != mind || -n "$image_case" ) ]]; then
     echo 'Intel hardware qualification requires --machine mind without --case' >&2; exit 2
 fi
 if [[ "$action" == usb-fixture-* && ( -z "$machine" || -n "$image_case" ) ]]; then
@@ -183,7 +183,7 @@ if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/
 vfio_pinning=()
 if [[ -n "${6:-}" ]]; then vfio_pinning=(--pinning "$6"); fi
 if [[ "$2" == quake-linux ]]; then
-    exec sudo -n env ALUMINOS_VKQUAKE_FILE_TRACE="${ALUMINOS_VKQUAKE_FILE_TRACE:-0}" systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
+    exec sudo -n env ALUMINOS_INTEL_GPU="${ALUMINOS_INTEL_GPU:-0}" ALUMINOS_VKQUAKE_FILE_TRACE="${ALUMINOS_VKQUAKE_FILE_TRACE:-0}" systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
 fi
 if [[ "$2" == quake-linux-build ]]; then
     exec python3 toolchains/vkquake/linux.py
@@ -197,15 +197,23 @@ fi
 if [[ "$2" == fs-bench ]]; then
     exec python3 toolchains/fs-bench/run.py --timeout "$4"
 fi
+if [[ "$2" == intel-gpu-hold || "$2" == intel-gpu-release ]]; then
+    exec sudo -n python3 -B scripts/intel_gpu_probe.py "--${2#intel-gpu-}"
+fi
 if [[ "$2" == intel-gpu-check || "$2" == intel-gpu-prepare || "$2" == intel-gpu-test ]]; then
     python3 -B toolchains/mesa/test_target.py
+    python3 -B -m unittest discover -s toolchains/mesa -p test_dispatch.py
     python3 -B scripts/test-intel-firmware.py
     python3 -B scripts/test-intel-gpu-probe.py
     python3 -B scripts/test-machine.py
     python3 -B scripts/test-vfio-gpu.py
     python3 -B tests/desktop-ux/test_trace_reader.py
+    python3 -B tests/desktop-ux/test_window_lifecycle.py
     cargo +nightly-2026-10-26 test -p aluminos-platform-tests --lib
-    if [[ "$2" == intel-gpu-test ]]; then exit; fi
+    if [[ "$2" == intel-gpu-test ]]; then
+        python3 -B toolchains/mesa/test_application.py
+        exec python3 -B toolchains/mesa/test_wsi.py --headers /usr/include
+    fi
     igd_args=(--submission "${ALUMINOS_INTEL_SUBMISSION:-guc}")
     if [[ "$2" == intel-gpu-prepare ]]; then igd_args+=(--prepare); fi
     exec sudo -n python3 -B scripts/intel_gpu_probe.py --timeout "$4" "${igd_args[@]}"

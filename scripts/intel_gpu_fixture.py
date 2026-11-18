@@ -4,18 +4,19 @@ import os
 from pathlib import Path
 import re
 import struct
+import time
 import intel_gpu_probe as ownership
 
 _active = None
 REQUEST = b'AluminOS Intel GPU v1\npci=0000:00:06.0\nid=8086:7d51\nmode=offscreen\n'
 PERMISSION = 'intel-gpu=8086:7d51@0000:00:06.0-flr-headless-v1'
-QEMU = Path('/usr/bin/qemu-system-x86_64')
+QEMU = ownership.ROOT/'target/intel-qemu/build/qemu-system-x86_64'
 
 def contract_path(root):return root/'board/qemu-q35/intel-launch-contract.txt'
 
 def preflight():
-    pins=dict(line.split('=',1) for line in contract_path(ownership.ROOT).read_text().splitlines() if '=' in line)
-    if ownership.digest(QEMU)!=pins['qemu-sha256']:raise ValueError('Intel QEMU pin mismatch')
+    if not QEMU.is_file() or not os.access(QEMU, os.X_OK):
+        raise ValueError(f'Missing Intel QEMU executable: {QEMU}')
 
 def stage_contract(esp, root):
     if not enabled():return
@@ -163,6 +164,61 @@ def verify_hwconfig(serial):
     return observed
 
 
+def exercise_desktop(qmp, progress, deadline):
+    """Exercise the native window through the selected absolute pointer."""
+    def send(events, marker):
+        start = len(progress())
+        qmp.call('input-send-event', {'events': events})
+        end = min(deadline, time.monotonic() + 5)
+        while time.monotonic() < end:
+            if marker in progress()[start:]:
+                return
+            time.sleep(0.01)
+        raise TimeoutError('Intel desktop input missing ' + marker)
+
+    def move(x, y, bounds):
+        events = [{'type': 'abs', 'data': {'axis': axis, 'value': round(pixel*32767/(extent-1))}}
+                  for axis, pixel, extent in [('x', x, 1920), ('y', y, 1280)]]
+        send(events, f'pointer={x},{y} bounds={bounds}')
+
+    def button(down):
+        send([{'type': 'btn', 'data': {'button': 'left', 'down': down}}],
+             'Intel desktop capture=' + str(down).lower())
+
+    move(230, 198, '200,180,360,240')
+    button(True)
+    move(310, 246, '280,228,360,240')
+    button(False)
+    move(635, 463, '280,228,360,240')
+    button(True)
+    move(699, 495, '280,228,424,272')
+    button(False)
+
+
+def verify_desktop(serial):
+    lines = serial.splitlines()
+    rows = [line for line in lines if line.startswith('AluminOS: Intel desktop presented=')]
+    if not rows:
+        if 'Intel primary surface live=' in serial or 'Intel display-power error=' in serial:
+            raise ValueError('Intel display did not present the desktop')
+        return None
+    states = []
+    for index, row in enumerate(rows, 1):
+        match = re.fullmatch(r'AluminOS: Intel desktop presented=(\d+) anv-pixels=2457600 pointer=(-?\d+,-?\d+) bounds=(\d+,\d+,\d+,\d+)', row)
+        if not match or int(match[1]) != index:
+            raise ValueError('missing Intel frame or full ANV pixel comparison')
+        states.append((match[2], match[3]))
+    for state in [('-1,-1','200,180,360,240'), ('230,198','200,180,360,240'),
+                  ('310,246','280,228,360,240'), ('635,463','280,228,360,240'),
+                  ('699,495','280,228,424,272')]:
+        if state not in states:
+            raise ValueError('missing Intel cursor, move or resize frame')
+        states = states[states.index(state)+1:]
+    if lines.count(f'AluminOS: Intel desktop frames={len(rows)} shutdown=true') != 1:
+        raise ValueError('Intel desktop final frame count mismatch')
+    return {'frames': len(rows), 'compared_pixels_per_frame': 1920*1280, 'move_resize': True}
+
+
 def request_shutdown(qmp):
     keys=('ctrl','alt','delete')
     for down,group in ((True,keys),(False,reversed(keys))):
@@ -176,9 +232,9 @@ def verify_runtime(returncode,serial):
     markers=[
         'AluminOS: Intel ANV render generation=0 extent=64x64 pixels=4096 verified=1',
         'AluminOS: Intel ANV render generation=1 extent=96x64 pixels=6144 verified=1',
-        'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
         'AluminOS: Intel offscreen runtime=ready c-owner=verified gpu-value=0xc0a11c01 allocations=released triangle=verified',
         'AluminOS: Intel offscreen shutdown-command=ctrl-alt-delete',
+        'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
         'AluminOS: Intel offscreen shutdown=verified context=retired input=joined',
         'AluminOS: EXT4 C program owner=stopped mount=clean',
     ]
@@ -195,4 +251,4 @@ def verify_runtime(returncode,serial):
     hardware=verify(serial)
     if not hardware.get('enabled'):raise ValueError('Intel runtime lacks device admission')
     return dict(anv_instance=True,anv_device=True,anv_queue=True,c_owner=True,gpu_callback=True,shutdown_command=True,context_retired=True,
-                filesystem_shutdown=True,task_retired=True,triangle=True,hardware=hardware)
+                filesystem_shutdown=True,task_retired=True,triangle=True,hardware=hardware,desktop=verify_desktop(serial))

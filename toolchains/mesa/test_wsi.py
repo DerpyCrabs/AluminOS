@@ -16,7 +16,7 @@ def main():
     (stubs/'c11').mkdir(parents=True)
     (stubs/'util').mkdir()
     (stubs/'util/os_time.h').write_text('#include <stdint.h>\nint64_t os_time_get_nano(void);\nvoid os_time_sleep(int64_t);\n')
-    for header in ['nvk_device.h', 'nvk_physical_device.h', 'nvk_entrypoints.h', 'vk_instance.h',
+    for header in ['vk_alloc.h', 'vk_device.h', 'vk_physical_device.h', 'nvk_device.h', 'nvk_physical_device.h', 'nvk_entrypoints.h', 'vk_instance.h',
                    'vk_queue.h', 'vk_fence.h', 'vk_semaphore.h', 'vk_sync.h', 'c11/threads.h']:
         (stubs/header).write_text('#include "runtime.h"\n')
     for name, extra in [('native-wsi-test', []), ('native-swapchain-test', ['nvk_native_swapchain.c']),

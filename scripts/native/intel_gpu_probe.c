@@ -1,11 +1,34 @@
 // Small headless hardware exercise, not an AluminOS Intel driver.
 #include <vulkan/vulkan.h>
 #include <stdint.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define CHECK(x) do { VkResult r=(x); if(r!=VK_SUCCESS) {fprintf(stderr,"%s: %d\n",#x,r);exit(1);} } while(0)
-int main(void) {
+/* Read only the display registers used by the active single-pipe guest. */
+static int display_snapshot(const char *resource) {
+    const unsigned offsets[] = {0x60050,0x60064,0x44404,0x44408,0x4440c,
+        0x7003c,0x4438c,0x45008,0x70240,0x7027c,0x7026c,0x70180,
+        0x70188,0x701cc,0x7019c,0x701ac,0x45270};
+    const size_t size = 0x80000;
+    int fd = open(resource, O_RDONLY);
+    if (fd < 0) { perror(resource); return 1; }
+    void *base = mmap(NULL,size,PROT_READ,MAP_SHARED,fd,0);
+    close(fd);
+    if (base == MAP_FAILED) { perror("display BAR"); return 1; }
+    for (size_t i = 0; i < sizeof(offsets)/sizeof(offsets[0]); i++) {
+        volatile const uint32_t *reg = (volatile const uint32_t *)((const char *)base + offsets[i]);
+        printf("IGD MMIO %05x=%08x\n", offsets[i], *reg);
+    }
+    return munmap(base,size) != 0;
+}
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1],"--display-registers"))
+        return display_snapshot(argv[2]);
+    if (argc != 1) return 1;
     VkInstance instance;
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="AluminOS IGD qualification",.apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ic={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};

@@ -29,11 +29,11 @@ pub fn timestamp_frequency<B:Bus>(bus:&mut B)->Result<u64,Error<B::Fault>> {
     }
 }
 
-fn wait<B:Bus>(bus:&mut B,set:bool)->Result<(),Error<B::Fault>> {
+fn wait<B:Bus>(bus:&mut B,ack_register:u32,set:bool)->Result<(),Error<B::Fault>> {
     let start=bus.now_ns();let mut previous=start;let mut ack=0;
     for _ in 0..100_000 {
         let now=bus.now_ns();if now<previous{return Err(Error::Clock);}previous=now;
-        ack=bus.read(ACK).map_err(Error::Io)?;
+        ack=bus.read(ack_register).map_err(Error::Io)?;
         if (ack&1!=0)==set{return Ok(());}
         if now-start>=50_000_000{return Err(Error::Timeout{ack});}
         bus.relax();
@@ -55,16 +55,44 @@ pub fn inspect<B:Bus>(bus:&mut B)->Result<Snapshot,Error<B::Fault>> {
 
 pub fn with_forcewake<B:Bus,T>(bus:&mut B,
     operation:impl FnOnce(&mut B)->Result<T,Error<B::Fault>>) -> Result<T,Error<B::Fault>> {
-    bus.write(REQUEST,1<<16).map_err(Error::Io)?;
-    wait(bus,false)?;
-    let result=(||{
+    with_wake_domain(bus, REQUEST, ACK, operation)
+}
+
+/// The exclusive native render owner keeps the root GT awake while a direct
+/// scanout swapchain is active. Media GT has its own request and ACK.
+pub struct RenderWake(());
+impl RenderWake {
+    pub fn acquire<B:Bus>(bus:&mut B)->Result<Self,Error<B::Fault>> {
         bus.write(REQUEST,(1<<16)|1).map_err(Error::Io)?;
-        wait(bus,true)?;
+        if let Err(error)=wait(bus,ACK,true) {
+            bus.write(REQUEST,1<<16).map_err(Error::Io)?;
+            wait(bus,ACK,false)?;
+            return Err(error);
+        }
+        Ok(Self(()))
+    }
+    pub fn release<B:Bus>(self,bus:&mut B)->Result<(),Error<B::Fault>> {
+        bus.write(REQUEST,1<<16).map_err(Error::Io)?;
+        wait(bus,ACK,false)
+    }
+    pub fn with<B:Bus,T>(held:Option<&Self>,bus:&mut B,
+        operation:impl FnOnce(&mut B)->Result<T,Error<B::Fault>>)->Result<T,Error<B::Fault>> {
+        if held.is_some(){operation(bus)}else{with_forcewake(bus,operation)}
+    }
+}
+
+fn with_wake_domain<B: Bus, T>(bus: &mut B, request: u32, ack: u32,
+    operation: impl FnOnce(&mut B) -> Result<T, Error<B::Fault>>) -> Result<T, Error<B::Fault>> {
+    bus.write(request,1<<16).map_err(Error::Io)?;
+    wait(bus,ack,false)?;
+    let result=(||{
+        bus.write(request,(1<<16)|1).map_err(Error::Io)?;
+        wait(bus,ack,true)?;
         operation(bus)
     })();
     // A read failure still releases our wake request. Neither failure nor
     // releasing forcewake permits reclaiming any live GPU DMA allocation.
-    let release=bus.write(REQUEST,1<<16).map_err(Error::Io).and_then(|_|wait(bus,false));
+    let release=bus.write(request,1<<16).map_err(Error::Io).and_then(|_|wait(bus,ack,false));
     let snapshot=result?;release?;Ok(snapshot)
 }
 
@@ -73,12 +101,17 @@ pub fn with_forcewake<B:Bus,T>(bus:&mut B,
 /// PAT[2] is uncached, PAT[3] is WB with one-way coherency. GGTT has only two
 /// PAT bits and cannot select PAT[4] (two-way coherency).
 pub fn setup_pat<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>> {
-    with_multicast(bus,|bus|{
-        for (index,value) in [0,4,12,2,3].into_iter().enumerate() {
-            bus.write(0x4800+index as u32*4,value).map_err(Error::Io)?;
-        }
-        bus.publish();Ok(())
-    })
+    with_multicast(bus, program_pat)
+}
+
+// Xe-LPM+ exposes the same five policies through ordinary tile-local MMIO.
+// On the render GT the caller must select multicast steering first.
+pub fn program_pat<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>> {
+    for (index,value) in [0,4,12,2,3].into_iter().enumerate() {
+        bus.write(0x4800+index as u32*4,value).map_err(Error::Io)?;
+    }
+    bus.publish();
+    Ok(())
 }
 
 /// MTL/ARL global MOCS and paired L3 controls. Matches the IP 12.70..12.74
@@ -101,13 +134,50 @@ pub fn setup_mocs<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
 /// IP 12.74 RCS startup after GuC registration, with forcewake held. The
 /// caller retains a mapped, zeroed 4-KiB HWSP and has not enabled scheduling.
 pub fn start_rcs<B:Bus>(bus:&mut B,hwsp:u64)->Result<(),Error<B::Fault>>{
-    if hwsp==0 || hwsp&4095!=0 || hwsp>=1u64<<32{return Err(Error::Address);}
-    bus.write(0x2098,u32::MAX).map_err(Error::Io)?; // HWSTAM
-    bus.write(0x2080,hwsp as u32).map_err(Error::Io)?;
-    bus.write(0x229c,0x00080008).map_err(Error::Io)?; // disable legacy mode
-    bus.write(0x209c,0x01000000).map_err(Error::Io)?; // masked STOP_RING clear
-    bus.read(0x209c).map_err(Error::Io)?; // posting read
+    start_engine(bus, 0x2000, hwsp)?;
     bus.write(0x14800,0x00010001).map_err(Error::Io)?; // shared RCS/CCS domain
+    Ok(())
+}
+
+/// Caller holds GT1 forcewake. VDBOX0 has its own wake domain for engine MMIO.
+pub fn start_vcs0<B:Bus>(bus: &mut B, hwsp: u64) -> Result<(), Error<B::Fault>> {
+    bus.write(0xc71c, 0x800000ff).map_err(Error::Io)?;
+    with_vcs_wake(bus, |bus| {
+        // Xe-LPM+ VDBOX0 workarounds from i915 xelpmp_gt_workarounds_init.
+        for (register, bits) in [
+            (0x1c3f1c, 1 << 3), // Wa_16021867713: keep MFX pipeline clocked
+            (0xcf34, 1 << 3),   // Wa_14018575942: bypass VDBOX first-level TLB
+            (0x8718, 1 << 23),  // Wa_22016670082: strict read-after-read ordering
+        ] {
+            let current = bus.read(register).map_err(Error::Io)?;
+            bus.write(register, current | bits).map_err(Error::Io)?;
+        }
+        start_engine(bus, 0x1c0000, hwsp)
+    })
+}
+
+pub fn with_vcs_wake<B:Bus,T>(bus: &mut B, operation: impl FnOnce(&mut B)->Result<T,Error<B::Fault>>) -> Result<T,Error<B::Fault>> {
+    with_wake_domain(bus, 0xa540, 0xd50, operation)
+}
+
+pub fn vcs_progress<B:Bus>(bus: &mut B) -> Result<[u32; 6], Error<B::Fault>> {
+    with_vcs_wake(bus, |bus| {
+        // Ring tail/head/start, active instruction address (low/high), and IPEHR.
+        let mut words = [0; 6];
+        for (word, offset) in words.iter_mut().zip([0x30, 0x34, 0x38, 0x74, 0x5c, 0x68]) {
+            *word = bus.read(0x1c0000 + offset).map_err(Error::Io)?;
+        }
+        Ok(words)
+    })
+}
+
+fn start_engine<B:Bus>(bus: &mut B, base: u32, hwsp: u64) -> Result<(), Error<B::Fault>> {
+    if hwsp==0 || hwsp&4095!=0 || hwsp>=1u64<<32{return Err(Error::Address);}
+    bus.write(base+0x98,u32::MAX).map_err(Error::Io)?; // HWSTAM
+    bus.write(base+0x80,hwsp as u32).map_err(Error::Io)?;
+    bus.write(base+0x29c,0x00080008).map_err(Error::Io)?; // disable legacy mode
+    bus.write(base+0x9c,0x01000000).map_err(Error::Io)?; // masked STOP_RING clear
+    bus.read(base+0x9c).map_err(Error::Io)?; // posting read
     Ok(())
 }
 
@@ -129,8 +199,17 @@ fn with_multicast<B:Bus>(bus:&mut B,operation:impl FnOnce(&mut B)->Result<(),Err
     result?;release
 }
 
+/// Low GuC registers use a separate GSI window on the MTL media GT.
+#[derive(Clone, Copy)]
+pub enum Tile { Render, Media }
+impl Tile {
+    pub fn register(self, offset: u32) -> u32 {
+        match self { Self::Media if offset < 0x40000 => 0x380000 + offset, _ => offset }
+    }
+}
+
 #[cfg(not(test))]
-pub fn inspect_owned(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)
+pub fn inspect_owned(tile:Tile,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)
     ->Result<Snapshot,Error<aluminos_acpi::host::HostError>> {
     use aluminos_acpi::host::Host;
     struct Registers<'a>{bar:crate::pci_device::Bar<'a>,host:&'a crate::acpi_host::BootstrapHost}
@@ -142,7 +221,7 @@ pub fn inspect_owned(device:&crate::pci_device::Device<'_>,host:&crate::acpi_hos
         fn now_ns(&mut self)->u64{self.host.now_ns()}
         fn relax(&mut self){core::hint::spin_loop();}
     }
-    let bar=device.bar_window(0,0,65536).map_err(Error::Io)?;
+    let bar=device.bar_window(0,u64::from(tile.register(0)),65536).map_err(Error::Io)?;
     device.enable_memory().map_err(Error::Io)?;
     inspect(&mut Registers{bar,host})
 }

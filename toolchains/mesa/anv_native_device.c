@@ -17,15 +17,21 @@ bool
 aluminos_anv_device_create_info_valid(const VkDeviceCreateInfo *info)
 {
    if (!info || info->sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO ||
-       info->flags || info->queueCreateInfoCount != 1 || !info->pQueueCreateInfos)
+       info->flags || !info->queueCreateInfoCount || info->queueCreateInfoCount > 2 || !info->pQueueCreateInfos)
       return false;
-   const VkDeviceQueueCreateInfo *queue = info->pQueueCreateInfos;
-   if (queue->sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || queue->flags ||
-       queue->queueFamilyIndex != 0 || queue->queueCount != 1 || !queue->pQueuePriorities)
-      return false;
-   /* A single registered RCS is shared by the selected logical device. */
-   return isfinite(queue->pQueuePriorities[0]) &&
-          queue->pQueuePriorities[0] >= 0.0f && queue->pQueuePriorities[0] <= 1.0f;
+   unsigned families = 0;
+   for (unsigned i = 0; i < info->queueCreateInfoCount; ++i) {
+      const VkDeviceQueueCreateInfo *queue = &info->pQueueCreateInfos[i];
+      if (queue->sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO || queue->flags ||
+          queue->queueFamilyIndex > 1 || queue->queueCount != 1 || !queue->pQueuePriorities)
+         return false;
+      unsigned bit = 1u << queue->queueFamilyIndex;
+      float priority = queue->pQueuePriorities[0];
+      if ((families & bit) || !isfinite(priority) || priority < 0 || priority > 1)
+         return false;
+      families |= bit;
+   }
+   return true;
 }
 
 VkResult
@@ -34,7 +40,7 @@ aluminos_anv_device_acquire(struct anv_device *device, const VkDeviceCreateInfo 
 {
    if (!device || !device->physical || !device->physical->instance ||
        !device->info || device->info->kmd_type != INTEL_KMD_TYPE_ALUMINOS ||
-       num_queues != 1 || !aluminos_anv_device_create_info_valid(info))
+       !aluminos_anv_device_create_info_valid(info) || num_queues != info->queueCreateInfoCount)
       return VK_ERROR_INITIALIZATION_FAILED;
    enum anv_native_status status =
       aluminos_anv_owner_device_claim(device->physical->instance->native_owner);

@@ -65,7 +65,7 @@ def validate_recording(path):
     events.sort(key=lambda row:row['sequence'])
     return validate(events)
 
-def run(qmp,trace,interaction,directory,deadline):
+def run(qmp,trace,interaction,directory,deadline,require_hda=True):
     receipts=[]
     def send(events):
         qmp.call('input-send-event',{'events':events})
@@ -80,7 +80,7 @@ def run(qmp,trace,interaction,directory,deadline):
             time.sleep(.025)
     try:
         from video_close import run as close_playing_video
-        close_playing_video(qmp,trace,lambda:(directory/'serial.log').read_text(),directory,deadline)
+        close_playing_video(qmp,trace,lambda:(directory/'serial.log').read_text(),directory,deadline,require_hda)
         navigate(qmp,collect,url=URL);wait('ready')
         page_id=markers(trace.events,'ready')[0]['view']
         layout=trace.layouts.current
@@ -140,10 +140,10 @@ def verify_final_pixels(data,descriptor,interaction):
     return dict(verified=True,points=points,scope='Final fullscreen H264 frame quadrants in completed GPU scanout; not physical monitor verification')
 
 
-def validate_hardware(serial):
-    frames=[int(count) for count in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)]
+def validate_hardware(serial,require_hda=True):
+    frames=[int(count) for count in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=(?:vulkan|nvk) upload=0$',serial,re.M)]
     if not frames or max(frames)<MIN_FRAMES:
-        raise ValueError(f'browser lacks a closed native NVK decoder covering two complete {FIXTURE["frames"]}-frame passes: {frames}')
+        raise ValueError(f'browser lacks a closed native Vulkan decoder covering two complete {FIXTURE["frames"]}-frame passes: {frames}')
     audio=[]
     for line in serial.splitlines():
         if not line.startswith('AluminOS: AUDIO HDA closed '):continue
@@ -152,7 +152,7 @@ def validate_hardware(serial):
         submitted,nonzero,played=map(int,row.groups())
         if nonzero>submitted*2:raise ValueError('invalid HDA sample accounting')
         audio.append((submitted,nonzero,played))
-    if sum(row[2] for row in audio)<48000*7 or sum(row[1] for row in audio)<48000:
+    if (require_hda or audio) and (sum(row[2] for row in audio)<48000*7 or sum(row[1] for row in audio)<48000):
         raise ValueError('browser lacks nonzero PCM and HDA link progress covering replay')
-    return dict(backend='nvk',closed_decoder_frames=frames,cpu_uploads=0,hda_streams=audio,
-                scope='Native NVK output, nonzero PCM, healthy HDA link progress and teardown; not audible-output or A/V-sync verification')
+    return dict(backend='vulkan',closed_decoder_frames=frames,cpu_uploads=0,hda_streams=audio,
+                hda_verified=bool(audio),scope='Native Vulkan output and decoder teardown')

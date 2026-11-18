@@ -105,7 +105,7 @@ public:
             m_codec = nullptr;
             m_snapshots = nullptr;
         }));
-        fprintf(stderr, "AluminOS: VIDEO native-decoder closed frames=%zu backend=nvk upload=0\n", m_output_frames);
+        fprintf(stderr, "AluminOS: VIDEO native-decoder closed frames=%zu backend=vulkan upload=0\n", m_output_frames);
         active_decoders.fetch_sub(1);
     }
     bool initialize(ReadonlyBytes data)

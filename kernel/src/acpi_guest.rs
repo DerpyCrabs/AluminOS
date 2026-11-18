@@ -130,9 +130,13 @@ pub unsafe fn start(
             // this affine handle for the upcoming GT/GuC owner; DMA stays off.
             let device=Box::leak(Box::new(device));
             writeln!(console,"AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06.0 bar0-bytes={bytes} command={}",command&7).ok();
-            match crate::intel_gt::inspect_owned(device,host) {
+            match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Render,device,host) {
                 Ok(snapshot)=>{writeln!(console,"AluminOS: Intel GT forcewake=verified released=1 registers={snapshot:?}").ok();}
                 Err(error)=>{writeln!(console,"AluminOS: Intel GT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+            }
+            match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Media,device,host) {
+                Ok(snapshot)=>{writeln!(console,"AluminOS: Intel media GT registers={snapshot:?}").ok();}
+                Err(error)=>{writeln!(console,"AluminOS: Intel media GT unavailable={error:?}").ok();}
             }
             match crate::intel_memory::prepare(device,host,interpreter,frames,&proof) {
                 Ok(mut memory)=>{
@@ -146,6 +150,10 @@ pub unsafe fn start(
                     match crate::intel_memory::boot(&memory,device,host){
                         Ok(status)=>{writeln!(console,"AluminOS: Intel GuC firmware=ready version=70.53.0 status={status:#x} submissions=0").ok();}
                         Err(error)=>{writeln!(console,"AluminOS: Intel GuC boot failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::boot_media(&mut memory,device,host) {
+                        Ok(status)=>{writeln!(console,"AluminOS: Intel media GuC ready status={status:#x} CTB=enabled TLB=acknowledged VCS0=ppgtt-batch-flushed-disabled").ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel media GuC unavailable={error:?}").ok();}
                     }
                     match crate::intel_memory::read_hwconfig(&mut memory,device,host){
                         Ok(summary)=>{writeln!(console,"AluminOS: Intel GuC HWCONFIG bytes={} data={summary:?} response=verified",
@@ -202,16 +210,7 @@ pub unsafe fn start(
                         Ok(())=>{writeln!(console,"AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started").ok();}
                         Err(error)=>{writeln!(console,"AluminOS: Intel ANV provider failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
                     }
-                    if launch.application()==crate::application::Application::IntelOffscreen {
-                        evidence.intel=Some(crate::intel_memory::Retained{memory,device,host});
-                    }else{
-                    match crate::intel_memory::retire_rcs(&mut memory,device,host){
-                        Ok(replies)=>{writeln!(console,"AluminOS: Intel RCS disabled={:?} deregistered={:?} context=1 backing=retained",replies[0],replies[1]).ok();}
-                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS retirement failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    let _owner=Box::leak(Box::new(memory));
-                    }
-
+                    evidence.intel=Some(crate::intel_memory::Retained{memory,device,host});
                 }
                 Err(error)=>{writeln!(console,"AluminOS: Intel GGTT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
             }

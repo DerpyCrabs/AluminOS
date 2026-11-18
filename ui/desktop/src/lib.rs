@@ -37,6 +37,7 @@ struct Window {
     configure: u64,
     decoration_view: Option<u64>,
     decoration_configure:u64,
+    decoration_extent: Option<(u32,u32)>,
     decoration_regions: Vec<(u64,Rect)>,
     id: WindowId,
     bounds: Rect,
@@ -342,7 +343,7 @@ impl Desktop {
         content.position.y = 36;
         content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - 36 });
         let content = self.scene.insert(Some(id.0), content)?;
-        self.windows.push(Window { configure:0, decoration_view:None, decoration_configure:0, decoration_regions:Vec::new(), id, bounds, fullscreen_restore:None, content, title, title_content: None, resize_handle: None });
+        self.windows.push(Window { configure:0, decoration_view:None, decoration_configure:0, decoration_extent:None, decoration_regions:Vec::new(), id, bounds, fullscreen_restore:None, content, title, title_content: None, resize_handle: None });
         self.scene.raise(self.shell_overlay)?;
         self.scene.raise(self.cursor)?;
         self.invalidate(bounds);
@@ -441,6 +442,15 @@ impl Desktop {
     }
     pub fn input_controls(&self)->&[(u64,Rect)] {
         self.presented.as_ref().map_or(&[],|frame|frame.controls.as_slice())
+    }
+    /// Interactive controls from the focused window's current-size chrome.
+    pub fn focused_decoration_controls(&self)->impl Iterator<Item=(u64,Rect)>+'_ {
+        self.windows.iter().find(|w|Some(w.id)==self.focused && w.fullscreen_restore.is_none()
+            && w.decoration_extent==Some((w.bounds.width,w.bounds.height)))
+            .into_iter().flat_map(|w|w.decoration_regions.iter().filter_map(move |&(action,r)| {
+                if !(102..=104).contains(&action) {return None;}
+                Some((action,Rect{x:w.bounds.x.checked_add(r.x)?,y:w.bounds.y.checked_add(r.y)?,..r}))
+            }))
     }
     pub fn input_focused(&self)->Option<WindowId> {
         self.focused
@@ -616,6 +626,7 @@ impl Desktop {
         if let Some(editor)=editor {self.scene.update(editor,Node::group())?;}
         if let Some((id,node))=handle {self.scene.update(id,node)?;}
         self.windows[index].decoration_view=Some(view);self.windows[index].decoration_configure=configure;
+        self.windows[index].decoration_extent=Some((b.width,b.height));
         self.windows[index].decoration_regions=regions;
         self.invalidate(b);Ok(true)
     }

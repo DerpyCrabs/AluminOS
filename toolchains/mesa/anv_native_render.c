@@ -25,7 +25,7 @@ static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice devic
 
 bool aluminos_anv_render_qualification(VkDevice device, VkQueue queue,
                                       const VkPhysicalDeviceMemoryProperties *heaps,
-                                      unsigned generation)
+                                      unsigned generation, uint8_t *pixels, size_t capacity)
 {
    struct vk_device_dispatch_table *vk = &anv_device_from_handle(device)->vk.dispatch_table;
    const uint32_t width = 64 + 32 * generation, height = 64;
@@ -175,6 +175,10 @@ bool aluminos_anv_render_qualification(VkDevice device, VkQueue queue,
    fprintf(stderr, "ANV render: GPU completed\n");
    struct native_triangle_mismatch mismatch;
    ok = native_triangle_pixels(mapped, width, height, pitch, generation, &mismatch);
+   if (ok && pixels) {
+      if (bytes > capacity) { ok = false; goto finish; }
+      memcpy(pixels, mapped, bytes);
+   }
    if (!ok)
       fprintf(stderr, "ANV render mismatch x=%u y=%u channel=%u expected=%u observed=%u\n",
               mismatch.x, mismatch.y, mismatch.channel, mismatch.expected, mismatch.observed);

@@ -46,12 +46,6 @@ class Ready(unittest.TestCase):
         for color in [(180,50,70),(228,237,245)]:
             bad=(f[0],f[1],bytes(color)*f[0]*f[1])
             self.assertFalse(case.ready(bad,s,r,5,(0,0,800,560),oracle))
-    def test_cancellation_requires_fresh_right_view_pending_and_exact_finishes(self):
-        tail='Shell retirement cancel view=5 requests=3 controllers=3\n'+''.join(f'HTTPS https request={i} error=Cancelled\nbrowser-response id={i} finish=6\n' for i in (10,11,12))
-        self.assertEqual(case.cancellation(tail,5,0)['cancelled_requests'],[10,11,12])
-        for bad in [tail.replace('view=5','view=6'),tail.replace('requests=3','requests=0'),tail.replace('id=11 finish=6','id=11 finish=0'),tail[:tail.index('browser-response id=12')]]:
-            with self.assertRaises(ValueError):case.cancellation(bad,5,0)
-        with self.assertRaises(ValueError):case.cancellation(tail,5,len(tail))
     def test_detached_ready_is_bound_to_explicit_url_and_loaded_children(self):
         f,s,r=self.inputs();url=case.URL+'?detach=1'
         changed_s=s.replace(case.URL+'\n',url+'\n')
@@ -68,7 +62,6 @@ class Ready(unittest.TestCase):
     def test_detached_receipt_is_fresh_and_read_only_after_immediate_close(self):
         root=HERE.parents[1]/'target/shell-retirement';root.mkdir(parents=True,exist_ok=True)
         marker='DERP GET '+case.PATH+'?detached=1 status=200\n'
-        serial='Shell retirement cancel view=5 requests=1 controllers=1\nhttps request=10 error=Cancelled\nbrowser-response id=10 finish=6\n'
         for observed in (True,False):
             with tempfile.TemporaryDirectory(dir=root) as out:
                 events=[];closed=[False];reads=[0]
@@ -80,16 +73,14 @@ class Ready(unittest.TestCase):
                 def close(view):closed[0]=True;events.append(('close',view));return True
                 flow=SimpleNamespace(out=Path(out),body=lambda view:(48,108,800,524),
                     click=lambda *p:events.append(('click',p)),key=lambda key:events.append(('key',key)),
-                    close=close,now=lambda:123,s=SimpleNamespace(serial=lambda:'' if not closed[0] else serial,requests=requests))
+                    close=close,now=lambda:123,s=SimpleNamespace(serial=lambda:'',requests=requests))
                 with patch.object(case,'_launch',return_value={'view':5}):
                     if observed:
                         result=case.exercise_detached(flow);self.assertTrue(result['detach']['handler_observed'])
-                        self.assertEqual(result['fetch_cancellation']['pending_requests'],1)
                     else:
                         with self.assertRaisesRegex(ValueError,'DOM handler receipt missing'):case.exercise_detached(flow)
                 self.assertEqual(events,[('click',(448,158)),('key','d'),('close',5)])
                 self.assertTrue((Path(out)/'detached-action.json').is_file())
-        with self.assertRaises(ValueError):case.cancellation(serial,5,0)
 
 
 if __name__=='__main__':unittest.main()

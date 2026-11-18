@@ -1291,9 +1291,9 @@ mod native {
             // deadline. Never let it interrupt a live mutable State borrow.
             // Mask tokens that escape a transaction are acquired/restored by
             // their callers, outside this temporary raw interrupt mask.
-            crate::arch::runtime::with_local_interrupts_masked(|| {
             assert!(bootstrap_state_allowed(crate::arch::runtime::current_cpu_index()),
                 "bootstrap Host state requires its owning CPU");
+            crate::arch::runtime::with_local_interrupts_masked(|| {
             let admission = self.admission.enter()
                 .expect("reentrant/concurrent bootstrap Host state");
             struct Transaction<'a> {

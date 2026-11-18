@@ -9,6 +9,18 @@ import intel_gpu_probe as p
 import intel_gpu_fixture as fixture
 
 class RuntimeLifecycle(unittest.TestCase):
+    def test_desktop_requires_compared_frames_in_input_order(self):
+        states = ['-1,-1 bounds=200,180,360,240', '230,198 bounds=200,180,360,240',
+                  '310,246 bounds=280,228,360,240', '635,463 bounds=280,228,360,240',
+                  '699,495 bounds=280,228,424,272']
+        rows = [f'AluminOS: Intel desktop presented={i} anv-pixels=2457600 pointer={s}'
+                for i,s in enumerate(states,1)]
+        serial = '\n'.join(rows + ['AluminOS: Intel desktop frames=5 shutdown=true'])
+        self.assertEqual(fixture.verify_desktop(serial)['frames'], 5)
+        for bad in [serial.replace('2457600','0'), serial.replace(rows[2],rows[3]),
+                    serial.replace('424,272','360,240'), serial.replace('frames=5','frames=4')]:
+            with self.assertRaises(ValueError): fixture.verify_desktop(bad)
+
     def test_shutdown_uses_real_key_events_and_requires_ordered_native_retirement(self):
         qmp=Mock();fixture.request_shutdown(qmp)
         self.assertEqual(len(qmp.call.call_args_list),2)
@@ -20,9 +32,9 @@ class RuntimeLifecycle(unittest.TestCase):
         rows=[
             'AluminOS: Intel ANV render generation=0 extent=64x64 pixels=4096 verified=1',
             'AluminOS: Intel ANV render generation=1 extent=96x64 pixels=6144 verified=1',
-            'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
         'AluminOS: Intel offscreen runtime=ready c-owner=verified gpu-value=0xc0a11c01 allocations=released triangle=verified',
             'AluminOS: Intel offscreen shutdown-command=ctrl-alt-delete',
+            'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
             'AluminOS: Intel offscreen shutdown=verified context=retired input=joined',
             'AluminOS: EXT4 C program owner=stopped mount=clean',
             'AluminOS: CXX entry=0 constructors=1 tls=512 thread=1 returned=true',
@@ -36,6 +48,16 @@ class RuntimeLifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):fixture.verify_runtime(33,serial)
 
 class Evidence(unittest.TestCase):
+    def test_live_identity_rejects_post_flr_all_ones_and_short_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp)
+            for identity in ['ffffffff', '8680', '8680507d']:
+                (device/'config').write_bytes(bytes.fromhex(identity))
+                with self.assertRaisesRegex(ValueError, 'PCI configuration'):
+                    p.check_live_identity(device)
+            (device/'config').write_bytes(bytes.fromhex('8680517d0000'))
+            p.check_live_identity(device)
+
     def serial(self):
         return '\n'.join(['IGD DEVICE vendor=8086 device=7d51 type=1 name=Intel Arc',
             'IGD FILL cycle=0 bytes=1048576 pattern=12345678 verified=1',
@@ -163,6 +185,76 @@ class Assignment(unittest.TestCase):
         self.assertEqual(outcome['recovery_error'],error)
         self.assertEqual(events[-1][0],'recover')
 
+class RetainedOwnership(unittest.TestCase):
+    def test_interrupted_hold_before_receipt_restores_linux(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(p,'HOLD',Path(tmp)/'absent.json'):
+            directory=Path(tmp)
+            p.write_json(directory/'host-before.json',dict(gdm=True,retain_vfio=True,capture_hold=True))
+            with patch.object(p,'driver',return_value='i915'),patch.object(p,'syswrite'),patch.object(p,'run') as run,patch.object(p,'active',return_value=True),patch.object(p,'validate_serial',return_value={}):
+                p.recover(directory)
+                self.assertEqual(run.call_args_list[0].args,('systemctl','start','gdm.service'))
+            self.assertTrue((directory/'host-restored.json').exists())
+
+    def test_held_cleanup_does_not_rebind_or_start_linux(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            p.write_json(directory/'host-before.json',dict(gdm=True,retain_vfio=True))
+            with patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'syswrite') as write,patch.object(p,'run') as run:
+                p.recover(directory)
+                write.assert_not_called();run.assert_not_called()
+            self.assertTrue(json.loads((directory/'host-retained.json').read_text())['success'])
+            self.assertFalse((directory/'host-restored.json').exists())
+
+    def test_lost_held_device_does_not_claim_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            p.write_json(directory/'host-before.json',dict(retain_vfio=True))
+            with patch.object(p,'driver',return_value='i915'),self.assertRaisesRegex(RuntimeError,'lost retained'):
+                p.recover(directory)
+            self.assertFalse((directory/'host-retained.json').exists())
+
+    def test_held_vm_failure_keeps_guard_and_vfio_cleanup_without_host_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp);(directory/'gpu-probe').touch()
+            with patch.object(p,'inspect',return_value=dict(gdm=False,retain_vfio=True)),patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'run') as run,patch.object(p,'syswrite') as write:
+                with self.assertRaisesRegex(RuntimeError,'guest failed'):
+                    with p.assigned(directory,30):raise RuntimeError('guest failed')
+                write.assert_not_called()
+                self.assertEqual(run.call_args_list[0].args[0],'systemd-run')
+                self.assertFalse(any('gdm.service' in call.args for call in run.call_args_list))
+            self.assertTrue((directory/'host-retained.json').exists())
+            self.assertFalse(json.loads((directory/'ownership-outcome.json').read_text())['success'])
+
+    def test_hold_receipt_cannot_escape_archive_or_select_another_device(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(p,'HOLD',Path(tmp)/'hold.json'),patch.object(p,'ROOT',Path(tmp)):
+            directory=Path(tmp)/'target/xtask/logs/run-test';directory.mkdir(parents=True)
+            p.write_json(directory/'host-before.json',dict(device=p.DEVICE,retain_vfio=True))
+            p.write_json(p.HOLD,dict(device=p.DEVICE,directory=str(directory)))
+            self.assertEqual(p.held_directory(),directory)
+            for receipt in [dict(device='0000:04:00.0',directory=str(directory)),dict(device=p.DEVICE,directory=tmp)]:
+                p.write_json(p.HOLD,receipt)
+                with self.assertRaises(ValueError):p.held_directory()
+
+    def test_release_failure_keeps_receipt_and_retry_restores_original_session(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(p,'HOLD',Path(tmp)/'hold.json'),patch.object(p,'ROOT',Path(tmp)):
+            directory=Path(tmp)/'target/xtask/logs/run-test';directory.mkdir(parents=True)
+            p.write_json(directory/'host-before.json',dict(device=p.DEVICE,retain_vfio=True,gdm=True))
+            p.write_json(p.HOLD,dict(device=p.DEVICE,directory=str(directory)))
+            with patch.object(p,'inspect'),patch.object(p,'recover',side_effect=RuntimeError('health failure')):
+                with self.assertRaisesRegex(RuntimeError,'health failure'):p.release_device()
+            self.assertTrue(p.HOLD.exists())
+            with self.assertRaisesRegex(ValueError,'release pending'):p.inspect()
+            with patch.object(p,'recover') as recover,patch.object(p.subprocess,'run',return_value=Mock(returncode=1)):
+                self.assertFalse(p.release_device()['held']);recover.assert_called_once_with(directory)
+            self.assertFalse(p.HOLD.exists())
+            self.assertTrue(json.loads((directory/'host-before.json').read_text())['gdm'])
+
+    def test_hold_and_release_reject_wrong_runner_before_ssh(self):
+        for action in ['intel-gpu-hold','intel-gpu-release']:
+            result=subprocess.run(['bash',str(p.ROOT/'scripts/remote.sh'),action,'--machine','spark-3'],capture_output=True,text=True)
+            self.assertEqual(result.returncode,2)
+            self.assertIn('requires --machine mind',result.stderr)
+
 class NativeFixture(unittest.TestCase):
     def test_disabled_and_invalid_selection(self):
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'0'}):
@@ -176,9 +268,9 @@ class NativeFixture(unittest.TestCase):
             with patch.object(fixture,'_active',Path('/owned')):
                 self.assertEqual(fixture.arguments(),['-device','vfio-pci,host=0000:00:02.0,bus=pcie.0,addr=0x6,x-igd-opregion=off,rombar=0,ats=off'])
 
-    def test_bad_qemu_pin_fails_before_assignment(self):
-        with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}),patch.object(p,'digest',return_value='wrong'),patch.object(p,'assigned') as assign:
-            with self.assertRaisesRegex(ValueError,'pin mismatch'):
+    def test_missing_qemu_fails_before_assignment(self):
+        with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}),patch.object(fixture,'QEMU',Path('/missing/qemu')),patch.object(p,'assigned') as assign:
+            with self.assertRaisesRegex(ValueError,'Missing Intel QEMU executable'):
                 with fixture.assignment(Path('/unused'),30):self.fail('unverified QEMU admitted')
             assign.assert_not_called()
 

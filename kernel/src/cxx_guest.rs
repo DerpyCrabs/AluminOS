@@ -246,7 +246,7 @@ fn scheduler_access(scheduler:&'static NativeScheduler)->crate::personality_back
 }
 
 #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
-pub enum Graphics{Nvidia(crate::nvidia_probe::RetainedDisplay),Intel(crate::intel_memory::Retained)}
+pub enum Graphics{Nvidia(crate::nvidia_probe::RetainedDisplay),Intel(crate::intel_memory::Retained),IntelOffscreen(crate::intel_memory::Retained)}
 #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
 impl From<crate::nvidia_probe::RetainedDisplay> for Graphics{
     fn from(gpu:crate::nvidia_probe::RetainedDisplay)->Self{Self::Nvidia(gpu)}
@@ -268,7 +268,7 @@ pub unsafe fn run(
     #[cfg(feature="native-smp")] nvme:alloc::vec::Vec<crate::nvme_device::NativeNvme>,
 ) -> ! {
     #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
-    let offscreen=matches!(&gpu,Graphics::Intel(_));
+    let offscreen=matches!(&gpu,Graphics::IntelOffscreen(_));
     #[cfg(not(any(feature="test-mesa-nvidia",feature="test-vkquake")))]
     let offscreen=false;
     let setup = Mask::new(host);
@@ -412,7 +412,12 @@ pub unsafe fn run(
                     let result=unsafe { aluminos_vkquake_entry_v1() };
                     crate::native_application::stop();result
                 },
-                Graphics::Intel(gpu)=>{crate::intel_application::run(gpu,inputs,frames);0},
+                Graphics::Intel(gpu)=>{
+                    crate::native_application::start_intel(Box::new(gpu),inputs,frames);
+                    let result=unsafe { aluminos_vkquake_entry_v1() };
+                    crate::native_application::stop();result
+                },
+                Graphics::IntelOffscreen(gpu)=>{crate::intel_application::run(gpu,inputs,frames);0},
             };
             #[cfg(feature="test-mesa")]
             let result = 0;

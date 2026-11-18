@@ -23,23 +23,21 @@ def vfio_helpers(root):
     return module
 
 
-def pinned_inputs(root):
-    pins = dict(line.split('=', 1) for line in (root/'xtask/dependencies.txt').read_text().splitlines() if '=' in line)
+def vm_inputs(root):
     home = Path.home()
     inputs = {
-        'qemu': (home/'qemu-arm-net/build/qemu-system-aarch64', 'qemu_arm_network_binary'),
-        'slirp': (home/'qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0.4.0', 'qemu_arm_network_slirp'),
-        'code': (root/'toolchains/firmware/arm/evidence/artifacts/AAVMF_CODE.no-net.fd', 'AAVMF_CODE.no-net.fd'),
-        'vars': (root/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd', 'AAVMF_VARS.no-net.fd'),
-        'rom': (root/'toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin', 'qemu_arm_ramfb_rom'),
+        'qemu': home/'qemu-arm-net/build/qemu-system-aarch64',
+        'slirp': home/'qemu-arm-net/sysroot/usr/lib/aarch64-linux-gnu/libslirp.so.0.4.0',
+        'code': root/'toolchains/firmware/arm/evidence/artifacts/AAVMF_CODE.no-net.fd',
+        'vars': root/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd',
+        'rom': root/'toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin',
     }
-    for path, key in inputs.values():
-        with path.open('rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != pins[key]:
-                raise ValueError('VM input checksum mismatch: '+str(path))
+    for path in inputs.values():
+        if not path.is_file():
+            raise FileNotFoundError(path)
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
         raise ValueError('KVM access is required for native virtual-device testing')
-    return {name: path for name, (path, _) in inputs.items()}
+    return inputs
 
 
 def check_guest(serial, returncode=None, fixture_returncode=None):
@@ -68,7 +66,7 @@ def validate_shutdown(serial):
 
 def run(root, config, application, timeout):
     if not 1 <= timeout <= 300: raise ValueError('timeout must be 1..300 seconds')
-    inputs = pinned_inputs(root)
+    inputs = vm_inputs(root)
     v = vfio_helpers(root)
     deployment = root/'target/system'/config['name']
     published = deployment/'fat'

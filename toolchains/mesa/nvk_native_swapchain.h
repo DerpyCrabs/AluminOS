@@ -35,6 +35,7 @@ void aluminos_wsi_chain_retire(struct aluminos_wsi_chain *);
  * Returns NOT_READY rather than freeing memory still read by the consumer. */
 VkResult aluminos_wsi_chain_destroy(struct aluminos_wsi_chain *);
 /* GPU-only image backing. No persistent CPU mapping or upload buffer. */
+VkResult aluminos_wsi_bind_image_memory(VkDevice,VkImage,bool,VkDeviceMemory *);
 VkResult aluminos_nvk_swapchain_image_create(VkDevice, const VkImageCreateInfo *, VkImage *, VkDeviceMemory *);
 void aluminos_nvk_swapchain_image_destroy(VkDevice, VkImage, VkDeviceMemory);
 

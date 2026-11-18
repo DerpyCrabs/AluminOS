@@ -81,7 +81,7 @@ static enum anv_native_status zero_range(void *context, uint64_t address, uint64
    else { assert(p->zero_address == address && p->zero_size == size); p->zero_address = p->zero_size = 0; }
    return ANV_NATIVE_OK;
 }
-static const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, zero_range};
+static const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, zero_range, NULL};
 static void *concurrent(void *data)
 {
    struct aluminos_anv_owner *owner = data;

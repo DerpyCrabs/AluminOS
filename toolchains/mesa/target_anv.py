@@ -17,9 +17,11 @@ def adapt_private(text):
     for header in ('vk_drm_syncobj.h', 'dev/virtio/intel_virtio.h'):
         text = replace_once(text, '#include "' + header + '"\n', '')
     text = replace_once(text, 'struct anv_instance {\n    struct vk_instance                          vk;\n};',
-                        'struct aluminos_anv_owner;\nstruct anv_instance {\n    struct vk_instance vk;\n    struct aluminos_anv_owner *native_owner;\n    struct intel_device_info native_info;\n};')
+                        'struct aluminos_anv_owner;\nstruct anv_instance {\n    struct vk_instance vk;\n    struct aluminos_anv_owner *native_owner;\n    struct intel_device_info native_info;\n    bool native_vcs_ready;\n    bool native_worker_access;\n};')
     text = replace_once(text, '#include "anv_drirc.h"',
                         '#include "anv_drirc.h"\n#include "anv_native_table.h"')
+    anchor = 'struct anv_queue {\n   struct vk_queue                           vk;'
+    text = replace_once(text, anchor, anchor + '\n   uint64_t native_retired;')
     start = text.index('struct anv_state_table {')
     end = text.index('\n};', start) + 3
     text = text[:start] + 'struct anv_state_table {\n   struct anv_device *device;\n   struct anv_native_table native;\n};' + text[end:]
@@ -50,6 +52,10 @@ def adapt_instance(text):
     text = replace_once(text, '   vk_instance_dispatch_table_from_entrypoints(\n      &dispatch_table, &wsi_instance_entrypoints, false);\n', '')
     text = replace_once(text, '   instance->vk.physical_devices.try_create_for_drm = anv_physical_device_try_create;',
                         '   instance->vk.physical_devices.enumerate = aluminos_anv_enumerate;')
+    surface = '   .KHR_surface                              = true,\n'
+    text = replace_once(text, surface, '')
+    text = replace_once(text, '#ifdef ANV_USE_WSI_PLATFORM\n   .KHR_get_surface_capabilities2',
+                        surface + '#ifdef ANV_USE_WSI_PLATFORM\n   .KHR_get_surface_capabilities2')
     text = replace_once(text, '.EXT_headless_surface                     = true,',
                         '.EXT_headless_surface                     = false,')
     text = replace_once(text, '   vk_instance_finish(&instance->vk);',
@@ -61,6 +67,34 @@ def adapt_instance(text):
         raise ValueError('ANV loader export changed')
     # NVK and ANV coexist in one static OS image; use their prefixed native API.
     return text[:text.index(marker)]
+
+
+def adapt_queries(text):
+    # The native KMD has no OA stream or metrics-library owner. Retain Mesa's
+    # regular query allocation, availability, timestamp and occlusion commands.
+    start = text.index('   switch (pCreateInfo->queryType)')
+    text = text[:start] + """   if (pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP &&
+       pCreateInfo->queryType != VK_QUERY_TYPE_OCCLUSION &&
+       pCreateInfo->queryType != VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR &&
+       pCreateInfo->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+""" + text[start:]
+    for kind in ('KHR', 'INTEL'):
+        marker = 'case VK_QUERY_TYPE_PERFORMANCE_QUERY_' + kind + ': {'
+        while marker in text:
+            start = text.index(marker)
+            # Each case ends with a closing brace at its own indentation.
+            indent = text[text.rfind('\n', 0, start)+1:start]
+            end = text.index('\n' + indent + '}\n', start) + len(indent) + 2
+            text = text[:start] + text[end:]
+    start = text.index('   if (pool->vk.query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL)')
+    end = text.index('if (pool->vk.query_type == VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR)', start)
+    text = text[:start] + '   ' + text[end:]
+    text = remove_span(text, '   if (metrics_library_query_pool)', '   vk_free2')
+    start = text.index('   if (pool->vk.query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL)',
+                       text.index('void genX(DestroyQueryPool)'))
+    end = text.index('   ANV_ADDR_BINDING_REPORT_BO_UNBIND', start)
+    return text[:start] + text[end:]
 
 
 def adapt_allocator(text):
@@ -140,6 +174,9 @@ def adapt_physical(text):
                         '#include "anv_native_physical.c"\n\nstatic VkQueueFamilyProperties\nget_anv_queue_family_properties_template(')
     text = replace_once(text, '   anv_update_meminfo(device, device->local_fd);',
                         '   /* EXT_memory_budget is not exposed by the native backend. */')
+    start = text.index('                  prop->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR')
+    end = text.index('\n               }', start)
+    text = text[:start] + '                  prop->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;' + text[end:]
     return text
 
 
@@ -301,7 +338,7 @@ def run(work, sdk, env):
     selected = {'anv_device.c', 'anv_queue.c', 'anv_allocator.c', 'anv_buffer.c', 'anv_buffer_view.c', 'anv_formats.c', 'anv_sampler.c',
                 'anv_descriptor_set.c', 'anv_dgc_layout.c', 'anv_dgc_set.c',
                 'anv_embedded_sampler.c', 'anv_image_view.c', 'anv_image.c',
-                'anv_image_host_copy.c', 'anv_shader.c', 'anv_shader_compile.c',
+                'anv_image_host_copy.c', 'anv_video.c', 'anv_shader.c', 'anv_shader_compile.c',
                 'anv_pipeline_cache.c', 'anv_cmd_buffer.c', 'anv_batch_chain.c', 'anv_event.c',
                 'anv_physical_device.c', 'anv_va.c', 'anv_measure.c', 'anv_rmv.c',
                 'anv_blorp.c', 'anv_internal_kernels.c', 'anv_astc_emu.c',
@@ -313,7 +350,7 @@ def run(work, sdk, env):
     sources += [upstream / 'genX_shader.c', upstream / 'genX_init_state.c',
                 upstream / 'genX_cmd_buffer.c', upstream / 'genX_gfx_state.c',
                 upstream / 'genX_cmd_draw.c', upstream / 'genX_cmd_compute.c',
-                upstream / 'genX_gpu_memcpy.c', upstream / 'genX_query.c',
+                upstream / 'genX_gpu_memcpy.c', upstream / 'genX_query.c', upstream / 'genX_cmd_video.c',
                 upstream / 'genX_simple_shader.c', upstream / 'genX_blorp_exec.c',
                 out / 'ds/intel_tracepoints.c',
                 *[source / 'src/intel/common' / name for name in (
@@ -327,7 +364,7 @@ def run(work, sdk, env):
     # header before the original directory, regardless of compiler include order.
     for i, path in enumerate(sources):
         if path.parent == upstream:
-            adapt = {'anv_device.c': adapt_device, 'anv_queue.c': adapt_queue, 'anv_allocator.c': adapt_allocator, 'anv_physical_device.c': adapt_physical,
+            adapt = {'genX_query.c': adapt_queries, 'anv_device.c': adapt_device, 'anv_queue.c': adapt_queue, 'anv_allocator.c': adapt_allocator, 'anv_physical_device.c': adapt_physical,
                      'anv_image.c': lambda text: adapt_image_lifecycle(adapt_image(text)),
                      'anv_buffer.c': adapt_buffer, 'anv_batch_chain.c': adapt_batch_chain,
                      'anv_formats.c': adapt_formats, 'genX_init_state.c': adapt_init_state,
@@ -336,7 +373,7 @@ def run(work, sdk, env):
             write_changed(out / path.name, content)
             sources[i] = out / path.name
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',
-             'rule archive', '  command = ' + shlex.quote(str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar')) + ' rcs $out $in']
+             'rule archive', '  command = rm -f $out.tmp && ' + shlex.quote(str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar')) + ' rcs $out.tmp $in && mv $out.tmp $out']
     objects = []
     for path in sources:
         obj = out / (path.stem + '.o')

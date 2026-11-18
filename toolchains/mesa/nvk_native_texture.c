@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_texture.h"
-#include "nvk_device.h"
+#include "vk_device.h"
 #include <string.h>
 
 static VkResult allocate(VkDevice device, const VkPhysicalDeviceMemoryProperties *heaps,
                          VkMemoryRequirements requirements, VkMemoryPropertyFlags flags,
                          VkImage dedicated_image, VkDeviceMemory *out)
 {
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    for (uint32_t i = 0; i < heaps->memoryTypeCount; i++) {
       if (!(requirements.memoryTypeBits & (1u << i)) ||
           (heaps->memoryTypes[i].propertyFlags & flags) != flags) continue;
@@ -21,7 +21,7 @@ static VkResult allocate(VkDevice device, const VkPhysicalDeviceMemoryProperties
 
 void aluminos_nvk_texture_destroy(VkDevice device, struct aluminos_nvk_texture *t)
 {
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    if (t->mapped) vk->UnmapMemory(device, t->staging_memory);
    if (t->view) vk->DestroyImageView(device, t->view, NULL);
    if (t->image) vk->DestroyImage(device, t->image, NULL);
@@ -38,7 +38,7 @@ VkResult aluminos_nvk_texture_create(VkDevice device, const VkPhysicalDeviceMemo
    if (!width || !height || width > 8192 || height > 8192 ||
        (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    struct aluminos_nvk_texture t = { .width = width, .height = height };
    VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
@@ -98,7 +98,7 @@ VkResult aluminos_nvk_texture_upload(VkDevice device, VkCommandBuffer cmd, struc
              r.y < p.y + p.height && p.y < r.y + r.height) return VK_ERROR_UNKNOWN;
       }
    }
-   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    VkImageMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
       .srcAccessMask = t->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
       .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = t->layout,

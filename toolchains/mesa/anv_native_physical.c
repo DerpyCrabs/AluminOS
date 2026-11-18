@@ -57,11 +57,26 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->sync_types[0] = &aluminos_nvk_sync_type;
    device->vk.supported_sync_types = device->sync_types;
    device->vk.pipeline_cache_import_ops = anv_cache_import_ops;
+   device->vk.supported_extensions.KHR_swapchain = true;
    device->queue.family_count = 1;
    device->queue.families[0] = (struct anv_queue_family){
       .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
       .queueCount = 1, .engine_class = INTEL_ENGINE_CLASS_RENDER,
    };
+   if (instance->native_vcs_ready) {
+      device->vk.supported_extensions.KHR_video_queue = true;
+      device->vk.supported_extensions.KHR_video_decode_queue = true;
+      device->vk.supported_extensions.KHR_video_decode_h264 = true;
+      device->vk.supported_extensions.KHR_synchronization2 = true;
+      device->vk.supported_extensions.KHR_timeline_semaphore = true;
+      device->vk.supported_features.synchronization2 = true;
+      device->vk.supported_features.timelineSemaphore = true;
+      device->vk.supported_features.samplerYcbcrConversion = true;
+      device->queue.families[device->queue.family_count++] = (struct anv_queue_family){
+         .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR, .queueCount = 1,
+         .engine_class = INTEL_ENGINE_CLASS_VIDEO,
+      };
+   }
    device->compiler = brw_compiler_create(NULL, &device->info);
    if (!device->compiler) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_budget; }
    device->compiler->shader_debug_log = compiler_debug_log;
@@ -76,10 +91,9 @@ aluminos_anv_enumerate(struct vk_instance *base)
    anv_physical_device_init_va_ranges(device);
    result = anv_physical_device_init_uuids(device);
    if (result != VK_SUCCESS) goto fail_compiler;
-   /* Initial offscreen contract: core Vulkan 1.0, no optional feature or
-    * extension promises before their native path has been qualified. */
+   /* Retain core 1.1 for the shared browser renderer. */
    get_properties(device, &device->vk.properties);
-   device->vk.properties.apiVersion = VK_API_VERSION_1_0;
+   device->vk.properties.apiVersion = VK_API_VERSION_1_1;
    gfx125_init_physical_device_state(device);
    gfx125_init_instructions(device);
    list_addtail(&device->vk.link, &base->physical_devices.list);

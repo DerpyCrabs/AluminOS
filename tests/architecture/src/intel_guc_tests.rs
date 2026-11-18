@@ -50,6 +50,43 @@ fn rcs_ads_admission_preserves_private_storage_and_disables_automatic_reset(){
     }
 }
 #[test]
+fn media_ads_admits_only_vcs0_with_its_own_context_size() {
+    let mut ads = vec![0; boot::ads_bytes(4096).unwrap()];
+    boot::initialize_ads(&mut ads, 0xa000000, 4096, 32).unwrap();
+    boot::admit_vcs0(&mut ads, 0xa000000, 4096, 0xd000000, 0xe010000).unwrap();
+    let word = |at| u32::from_le_bytes(ads[at..at+4].try_into().unwrap());
+    for class in 0..16 {
+        assert_eq!(word(boot::SYSTEM_INFO+512+4*class), u32::from(class == 1));
+    }
+    assert_eq!(ads[boot::SYSTEM_INFO+32], 0);
+    assert_eq!(word(4120), 0xe010000);
+    assert_eq!(word(4184), 3712);
+}
+
+#[test]
+fn vcs_batches_use_ppgtt_fetch_and_global_post_sync() {
+    let words = lrc::vcs_batch_commands(0x1234567800, 0xe040000, 7).unwrap();
+    assert_eq!(words, [0x04000001, 0x18800101, 0x34567800, 0x12,
+        0x13000002, 0, 0, 0, 0x13004002, 0xe040004, 0, 7,
+        0x01000000, 0x04000001, 0x02800000, 0]);
+    assert!(lrc::vcs_batch_commands(0x100003, 0xe040000, 7).is_err());
+    assert!(lrc::vcs_batch_commands(0x100000, 1 << 32, 7).is_err());
+}
+
+#[test]
+fn vcs0_restore_uses_video_registers_and_its_own_ring() {
+    let mut image = vec![0xff; lrc::VCS_BYTES];
+    let descriptor = lrc::initialize_vcs0(&mut image, 0xe020000, 0xe030000, 0x126000).unwrap();
+    let word = |i:usize| u32::from_le_bytes(image[4096+i*4..4100+i*4].try_into().unwrap());
+    assert_eq!(word(2), 0x1c0244);
+    assert_eq!(word(9), 0xe030000);
+    assert_eq!(word(0x33), 0x126000);
+    assert_eq!(word(0x34), (0x0a<<23)|1);
+    assert_eq!(lrc::vcs_registration(1, descriptor).unwrap(),
+               [1,1,1,1,0,0,0,0,0,0xe02011d,0]);
+}
+
+#[test]
 fn rcs_registration_has_single_engine_no_multi_lrc_queue(){
     assert_eq!(lrc::registration(1,0x0700011d),Ok([1,1,0,1,0,0,0,0,0,0x0700011d,0]));
     for (id,addr) in [(65535,0x0700011d),(u32::MAX,0x0700011d),(1,0x11d),(1,0x07000119),(1,0x0700011f)]{
@@ -203,6 +240,18 @@ fn ppgtt_zero_reservation_overlays_owned_pages_and_restores_after_unbind(){
 }
 
 #[test]
+fn ppgtt_full_zero_tables_share_backing_until_an_explicit_mapping_splits_one(){
+    let zero=ppgtt::ZeroRange{gpu:0,bytes:8<<30,page_dma:0x800000};
+    let map=ppgtt::Mapping{gpu:2<<20,dma:0x900000,bytes:4096,writable:true,pat:3};
+    let mut arena=vec![0;12*4096];
+    assert_eq!(ppgtt::build_with_zero(&mut arena,0x100000,&[map],Some(zero)),Ok(12));
+    assert_eq!(walk_ppgtt(&arena,0x100000,map.gpu),Some(map.dma|0x1b));
+    for gpu in [0,map.gpu+4096,4<<20,zero.bytes-4096] {
+        assert_eq!(walk_ppgtt(&arena,0x100000,gpu),Some(zero.page_dma|0x19));
+    }
+}
+
+#[test]
 fn ppgtt_zero_reservation_rejects_aliases_and_invalid_ranges_before_mutation(){
     let zero=ppgtt::ZeroRange{gpu:0x1fe000,bytes:5*4096,page_dma:0x800000};
     let map=ppgtt::Mapping{gpu:0x1000000,dma:zero.page_dma,bytes:4096,writable:true,pat:3};
@@ -323,6 +372,16 @@ fn ctb_stalled_and_backward_clocks_are_bounded_and_never_replay(){
     }
 }
 #[test]
+fn ctb_timeout_uses_elapsed_time_on_a_running_clock() {
+    let mut io = CtModel::new(None);
+    io.tick = 900;
+    let started = io.clock;
+    let mut queue = ct_queue::Queue::registered();
+    assert_eq!(ct_exchange(&mut queue, &mut io), Err(ct_queue::Error::Timeout));
+    assert!(io.clock - started >= 1_000_000_000);
+    assert_eq!(io.notifications, 1);
+}
+#[test]
 fn ctb_wraps_both_rings_and_returns_retry_without_implicit_resubmission(){
     let mut io=CtModel::new(None);let mut q=ct_queue::Queue::registered();
     for fence in 1..=2200{
@@ -421,17 +480,24 @@ impl upload::Bus for MmioBus {
     type Fault=();
     fn read(&mut self,r:u32)->Result<u32,()>{
         if self.fail{return Err(());}
-        Ok(if self.triggered && r==mmio::BASE {self.responses.pop_front().unwrap_or(0)} else {0})
+        Ok(if self.triggered && matches!(r, mmio::BASE | 0x190310) {self.responses.pop_front().unwrap_or(0)} else {0})
     }
     fn write(&mut self,r:u32,v:u32)->Result<(),()>{
         if self.fail{return Err(());}
-        if r==mmio::BASE {self.triggered=false;self.published=false;}
-        if r==mmio::NOTIFY {assert!(self.published);assert_eq!(v,1);self.triggered=true;}
+        if matches!(r, mmio::BASE | 0x190310) {self.triggered=false;self.published=false;}
+        if matches!(r, mmio::NOTIFY | 0x190304) {assert!(self.published);assert_eq!(v,1);self.triggered=true;}
         self.writes.push((r,v));Ok(())
     }
     fn publish(&mut self){self.published=true;}
     fn now_ns(&mut self)->u64{let now=self.now;self.now=self.now.wrapping_add(self.step);now}
     fn relax(&mut self){}
+}
+
+#[test]
+fn media_ct_enable_uses_gt1_scratch_and_doorbell() {
+    let mut bus = MmioBus::new(&[0xf0000000]);
+    assert_eq!(mmio::media_request(&mut bus, &[0x4509, 1]), Ok(0));
+    assert_eq!(bus.writes, [(0x190310, 0x4509), (0x190314, 1), (0x190304, 1)]);
 }
 
 #[test]
@@ -603,6 +669,17 @@ fn ggtt_boot_replaces_inherited_entries_before_invalidation() {
         let address = match index { 1 => 8192, 2 => 12288, _ => 4096 };
         assert_eq!(*pte, address | 1 | (2 << 52));
     }
+    for scratch in [None, Some(4096)] {
+        let mut live=fresh(usize::MAX);
+        ggtt::write_range(&mut live,g,mapping,scratch).unwrap();
+        assert!(live.published && !live.invalidated);
+        assert_eq!(live.writes,2);
+        assert_eq!(live.entries[0],0xdeadbeef);
+        assert_eq!(live.entries[3],0xdeadbeef);
+        for (index,dma) in [8192,12288].into_iter().enumerate() {
+            assert_eq!(live.entries[index+1],ggtt::system_pte(scratch.unwrap_or(dma),2).unwrap());
+        }
+    }
     for fail in [0, entries - 1, entries, entries + 1] {
         let mut table = fresh(fail);
         assert_eq!(ggtt::install_boot(&mut table, g, 4096, 2, &[mapping]), Err(InstallError::Io(())));
@@ -691,11 +768,51 @@ impl upload::Bus for WakeBus {
 }
 fn wake_bus()->WakeBus{WakeBus{request:0x80,now:0,stuck:false,fail_read:false,writes:vec![],reads:0}}
 #[test]
+fn media_pat_programs_tile_local_entries_without_multicast() {
+    let mut bus = MmioBus::new(&[]);
+    gt::program_pat(&mut bus).unwrap();
+    let physical: Vec<_> = bus.writes.into_iter()
+        .map(|(register, value)| (gt::Tile::Media.register(register), value))
+        .collect();
+    assert_eq!(physical, [(0x384800, 0), (0x384804, 4), (0x384808, 12),
+                          (0x38480c, 2), (0x384810, 3)]);
+}
+
+#[test]
+fn media_guc_rebases_only_the_gsi_register_window() {
+    for offset in [gt::REQUEST, gt::ACK, 0xc314, 0x3fffc] {
+        assert_eq!(gt::Tile::Media.register(offset), 0x380000 + offset);
+        assert_eq!(gt::Tile::Render.register(offset), offset);
+    }
+    for offset in [0x40000, 0x13816c, 0x1c0000] {
+        assert_eq!(gt::Tile::Media.register(offset), offset);
+    }
+}
+
+#[test]
 fn intel_forcewake_preserves_other_agents_and_releases_after_register_reads() {
     let mut bus=wake_bus();
     assert_eq!(gt::inspect(&mut bus),Ok(gt::Snapshot{status:0xc000,wopcm_size:0xc050,wopcm_offset:0xc340,dma_control:0xc314}));
     assert_eq!(bus.writes,vec![(gt::REQUEST,0x10000),(gt::REQUEST,0x10001),(gt::REQUEST,0x10000)]);
     assert_eq!(bus.request,0x80);assert_eq!(bus.reads,4);
+}
+#[test]
+fn render_wake_remains_held_across_queue_operations() {
+    let mut bus=wake_bus();
+    let wake=gt::RenderWake::acquire(&mut bus).unwrap();
+    for _ in 0..2 {
+        gt::RenderWake::with(Some(&wake),&mut bus,|bus|{
+            assert_eq!(bus.request,0x81);
+            Ok(())
+        }).unwrap();
+    }
+    wake.release(&mut bus).unwrap();
+    assert_eq!(bus.request,0x80);
+    assert_eq!(bus.writes,[(gt::REQUEST,0x10001),(gt::REQUEST,0x10000)]);
+
+    let mut bus=wake_bus();bus.stuck=true;
+    assert!(matches!(gt::RenderWake::acquire(&mut bus),Err(gt::Error::Timeout{..})));
+    assert_eq!(bus.request,0x80);
 }
 #[test]
 fn intel_forcewake_timeout_and_read_failure_release_without_dma() {
@@ -1048,12 +1165,12 @@ fn ctb_tlb_invalidation_requires_unique_sequence_and_heavy_flush_wire(){
     let mut io=schedule_model(&[2,0x90007001,1,2,0x90007001,2]);
     let mut q=ct_queue::Queue::registered();
     let mut send=vec![0;1024];let mut recv=vec![0;4096];let mut out=[0;256];
-    for sequence in 1..=2 {
-        let (actual,reply)=q.invalidate_engines(&mut io,&mut send,&mut recv,&mut out).unwrap();
+    for (sequence,target,flags) in [(1,ct_queue::TlbTarget::Engines,0x80000000),(2,ct_queue::TlbTarget::GuC,0x80000003)] {
+        let (actual,reply)=q.invalidate_tlb(target,&mut io,&mut send,&mut recv,&mut out).unwrap();
         assert_eq!(actual,sequence);
         assert_eq!((reply.kind,reply.data,reply.words,reply.next_head),(ReplyKind::Event,0x7001,3,sequence*3));
         let at=ct_setup::H2G_RING/4+(sequence as usize-1)*4;
-        assert_eq!(&io.ram[at..at+4],&[(sequence<<16)|3,0x20007000,sequence,0x80000000]);
+        assert_eq!(&io.ram[at..at+4],&[(sequence<<16)|3,0x20007000,sequence,flags]);
     }
     assert_eq!(io.notifications,2);
 }
@@ -1064,16 +1181,16 @@ fn ctb_tlb_invalid_receipts_and_timeouts_poison_without_replay(){
         vec![3,0x90007001,1,0],vec![1,0x90007001],vec![0x10001,0xf0000000]]{
         let mut io=schedule_model(&words);let mut q=ct_queue::Queue::registered();
         let mut send=vec![0;1024];let mut recv=vec![0;4096];let mut out=[0;256];
-        assert!(matches!(q.invalidate_engines(&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Event{..})));
+        assert!(matches!(q.invalidate_tlb(ct_queue::TlbTarget::Engines,&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Event{..})));
         assert_eq!(io.ram[ct_setup::G2H_DESCRIPTOR/4],0);
-        assert_eq!(q.invalidate_engines(&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Poisoned));
+        assert_eq!(q.invalidate_tlb(ct_queue::TlbTarget::Engines,&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Poisoned));
         assert_eq!(io.notifications,1);
     }
     let mut io=schedule_model(&[1,0x90008003]);io.tick=500_000_000;
     let mut q=ct_queue::Queue::registered();let mut send=vec![0;1024];let mut recv=vec![0;4096];let mut out=[0;256];
-    assert_eq!(q.invalidate_engines(&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Timeout));
+    assert_eq!(q.invalidate_tlb(ct_queue::TlbTarget::Engines,&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Timeout));
     assert!(q.log_pending());
-    assert_eq!(q.invalidate_engines(&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Poisoned));
+    assert_eq!(q.invalidate_tlb(ct_queue::TlbTarget::Engines,&mut io,&mut send,&mut recv,&mut out),Err(ct_queue::Error::Poisoned));
     assert_eq!(io.notifications,1);
 }
 #[test]
@@ -1162,6 +1279,17 @@ impl upload::Bus for IrqBus{
     fn publish(&mut self){} fn now_ns(&mut self)->u64{let now=self.clock;self.clock=self.clock.wrapping_add(self.tick);now} fn relax(&mut self){}
 }
 fn irq_bus(reads:&[(u32,u32)])->IrqBus{IrqBus{reads:reads.iter().copied().collect(),writes:vec![],clock:0,tick:1,fail:None}}
+#[test]
+fn vcs0_initializes_status_page_with_vdbox_awake() {
+    let mut bus = irq_bus(&[(0xd50,0),(0xd50,1),(0x1c3f1c,0x40),(0xcf34,0x80),(0x8718,1),(0x1c009c,0),(0xd50,0)]);
+    gt::start_vcs0(&mut bus, 0xe040000).unwrap();
+    assert!(bus.reads.is_empty());
+    assert_eq!(bus.writes, [(0xc71c,0x800000ff),(0xa540,0x10000),(0xa540,0x10001),
+        (0x1c3f1c,0x48),(0xcf34,0x88),(0x8718,0x800001),
+        (0x1c0098,u32::MAX),(0x1c0080,0xe040000),(0x1c029c,0x80008),
+        (0x1c009c,0x1000000),(0xa540,0x10000)]);
+}
+
 #[test]
 fn intel_rcs_irq_arms_only_render_user_and_rejects_stale_state(){
     use intel_irq::*;
@@ -1287,7 +1415,7 @@ impl ppgtt::UpdateIo for TableUpdateIo {
 #[test]
 fn ppgtt_updates_validate_before_hardware_and_allow_corrected_retry(){
     let mut state=ppgtt::Updates::default();let mut io=TableUpdateIo::default();
-    let mut staging=vec![0;4*4096];
+    let mut staging=vec![0;8*4096];
     let mut mapping=ppgtt::Mapping{gpu:1,dma:0x20000,bytes:4096,writable:true,pat:3};
     assert_eq!(state.replace(&mut io,&mut staging,0x10000,&[mapping],None),
         Err(ppgtt::UpdateError::Build(ppgtt::Error::Address)));
@@ -1298,7 +1426,7 @@ fn ppgtt_updates_validate_before_hardware_and_allow_corrected_retry(){
     assert!(io.calls.is_empty());
     assert_eq!(state.replace(&mut io,&mut staging,0x10000,&[mapping],None),Ok((11,13)));
     assert_eq!(io.calls,["disable","publish","invalidate"]);
-    assert_eq!(io.live,staging);
+    assert_eq!(io.live,staging[..4*4096]);
 }
 #[test]
 fn ppgtt_update_failure_at_each_hardware_stage_is_terminal(){
@@ -1347,11 +1475,11 @@ struct RcsModel {
     ring:[u32;1024],previous:Option<core::ops::Range<usize>>,
     expected:u64,fence:u64,fence_override:Option<u64>,count:u64,identity:u32,time:u64,
     step:u64,fail:Option<&'static str>,calls:Vec<&'static str>,
-    complete:bool,extra_irq:u64,wraps:usize,last_tail:u32,
+    irq_on_wait:bool,complete:bool,extra_irq:u64,wraps:usize,last_tail:u32,
 }
 impl Default for RcsModel {
     fn default()->Self{Self{ring:[0;1024],previous:None,expected:0,fence:0,fence_override:None,count:0,
-        identity:0x80000001,time:0,step:1,fail:None,calls:vec![],complete:true,
+        identity:0x80000001,time:0,step:1,fail:None,calls:vec![],irq_on_wait:false,complete:true,
         extra_irq:0,wraps:0,last_tail:0}}
 }
 impl RcsModel {
@@ -1385,7 +1513,23 @@ impl rcs::Io for RcsModel {
     fn irq_count(&mut self)->u64{self.count}
     fn acknowledge(&mut self)->Result<u32,u8>{self.step_call("ack")?;Ok(self.identity)}
     fn now_ns(&mut self)->u64{let now=self.time;self.time=self.time.wrapping_add(self.step);now}
+    fn wait_irq(&mut self,baseline:u64,deadline:u64){
+        if self.irq_on_wait {
+            assert_eq!(self.count,baseline);
+            assert!(deadline>self.time);
+            self.calls.push("wait_irq");
+            self.fence=self.expected;
+            self.count+=1;
+        }
+    }
     fn relax(&mut self){}
+}
+#[test]
+fn rcs_queue_rechecks_hardware_after_interrupt_wake(){
+    let mut q=rcs::Queue::default();
+    let mut io=RcsModel{complete:false,irq_on_wait:true,count:7,..Default::default()};
+    q.execute(&mut io,0x101000,0x7400000,33).unwrap();
+    assert_eq!(io.calls,["publish","kick","fence","wait_irq","fence","ack"]);
 }
 #[test]
 fn rcs_queue_wraps_without_overwriting_previous_packet_and_preserves_64bit_fences(){

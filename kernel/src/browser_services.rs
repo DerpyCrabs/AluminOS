@@ -47,7 +47,7 @@ pub struct Inputs {
     pub view_id: u64,
     #[cfg(not(feature="test-browser-mesa"))] pub output: Frame,
     pub display: Box<dyn aluminos_display::Display>,
-    #[cfg(feature="test-browser-mesa")] pub gpu:Option<Box<crate::nvidia_probe::RetainedDisplay>>,
+    #[cfg(feature="test-browser-mesa")] pub gpu:Option<crate::browser_gpu::Device>,
     pub callbacks: Callbacks,
 }
 pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
@@ -1108,7 +1108,7 @@ impl State {
         let live=|window|self.window_registry.live().find(|(_,_,w,_,_)|*w==window).map(|(_,v,_,_,_)|v.0);
         OutputLayout {
             windows:self.desktop.input_window_ids().filter_map(|w|Some((live(w)?,self.desktop.input_bounds(w)?))).collect(),
-            popups:self.desktop.visible_popups().collect(),controls:self.desktop.input_controls().to_vec(),
+            popups:self.desktop.visible_popups().collect(),controls:self.desktop.input_controls().iter().copied().chain(self.desktop.focused_decoration_controls()).collect(),
             focused:self.desktop.input_focused().and_then(live).unwrap_or(0),
             extent:(self.output_info().width(),self.output_info().height()),
         }

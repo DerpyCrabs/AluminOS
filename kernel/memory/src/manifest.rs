@@ -10,6 +10,8 @@ pub enum MemoryKind {
     Device,
     /// MMIO with a separately authenticated WC cache policy; never RAM ownership.
     DeviceWriteCombining,
+    /// Exclusively reserved system RAM for non-snooping DMA control structures.
+    DmaWriteCombining,
     /// Only usable when the backend has validated the boot framebuffer attribute.
     BootFramebuffer,
 }

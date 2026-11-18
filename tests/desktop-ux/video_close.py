@@ -9,16 +9,18 @@ URL='https://aluminos.test/browser-video-close'
 MARKS={n:name_hash('aluminos.video-close.'+n) for n in ('ready','playing','ended','error')}
 
 
-def retirement(serial,view):
+def retirement(serial,view,require_hda=True):
     if f'shell-closed view={view} proof=1' not in serial:raise ValueError('missing acknowledged page retirement')
-    frames=re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)
+    frames=re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=(?:vulkan|nvk) upload=0$',serial,re.M)
     if len(frames)!=1 or not 0<int(frames[0])<240:raise ValueError('decoder was not closed during active playback')
+    if not require_hda and "AluminOS: AUDIO HDA closed " not in serial:
+        return dict(decoder_frames=int(frames[0]),audio=None)
     audio=re.findall(r'^AluminOS: AUDIO HDA closed submitted=(\d+) nonzero=(\d+) played=(\d+) rate=48000 stopped=true healthy=true$',serial,re.M)
     if len(audio)!=1 or any(int(n)<=0 for n in audio[0]):raise ValueError('active HDA stream was not retired healthy')
     return dict(decoder_frames=int(frames[0]),audio=dict(zip(('submitted','nonzero','played'),map(int,audio[0]))))
 
 
-def run(qmp,trace,serial,directory,deadline):
+def run(qmp,trace,serial,directory,deadline,require_hda=True):
     receipts=[];offset=len(serial());initial=trace.layouts.current
     if initial is None:raise ValueError('missing initial window layout')
     original=dict(initial['windows']);primary=initial['focused']
@@ -61,11 +63,11 @@ def run(qmp,trace,serial,directory,deadline):
     click(x+w-20,y+18,opened['output'])
     def closed(layout):
         if not layout or set(layout['windows'])!=set(original):return None
-        try: proof=retirement(serial()[offset:],browser_view)
+        try: proof=retirement(serial()[offset:],browser_view,require_hda)
         except ValueError:return None
         if tuple(layout['windows'][primary])!=tuple(original[primary]):raise ValueError('primary geometry changed during secondary retirement')
         return proof
     proof=wait('retirement',closed)
     save(dict(verified=True,primary=primary,closed_view=view,**proof,
-              scope='Ordinary native close during active H264/AAC playback, decoder and HDA retirement, surviving primary layout. Subsequent primary playback verifies continued operation.'))
+              scope='Ordinary native close during active H264/AAC playback, decoder retirement and HDA retirement when configured, surviving primary layout. Subsequent primary playback verifies continued operation.'))
     return proof

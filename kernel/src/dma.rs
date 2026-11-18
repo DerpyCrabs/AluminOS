@@ -286,7 +286,7 @@ mod native {
             let bus = self.map_extent(range.start().get(),
                 range.end().get() - range.start().get(), mask)?;
             // SAFETY: domain authenticates root/RID and board memory path;
-            // Pages exclusively retains actual initialized Normal WB RAM under
+            // Pages retains initialized system RAM with its boot-verified cache type under
             // FrameOwner's verified Active (PAT/MTRR on x86, shareable on ARM).
             // Full translation, mask and aperture have just been checked.
             let address = unsafe { DmaAddr::from_admitted_mapping(bus) };
@@ -399,7 +399,7 @@ mod native {
         pub unsafe fn read_owned_payload(&self,offset:usize,output:&mut [u8])->Result<(),Error>{
             self.payload_bounds(offset,output.len())?;
             crate::arch::dma::acquire();
-            // SAFETY: acquired exclusive Normal WB RAM, checked complete range,
+            // SAFETY: acquired exclusive CPU-visible RAM, checked complete range,
             // and nonaliasing live output. The acquire barrier also clobbers
             // compiler memory; ring/status observations remain volatile.
             unsafe{core::ptr::copy_nonoverlapping(self.base.add(offset),output.as_mut_ptr(),output.len());}
@@ -425,7 +425,7 @@ mod native {
         /// not alias this allocation. Publish the descriptor only after return.
         pub unsafe fn write_owned_payload(&mut self,offset:usize,input:&[u8])->Result<(),Error>{
             self.payload_bounds(offset,input.len())?;
-            // SAFETY: exclusive unpublished Normal WB RAM and nonaliasing
+            // SAFETY: exclusive unpublished CPU-visible RAM and nonaliasing
             // source, both covering the checked range. Publish orders the copy.
             unsafe{core::ptr::copy_nonoverlapping(input.as_ptr(),self.base.add(offset),input.len());}
             crate::arch::dma::publish();Ok(())
@@ -443,6 +443,50 @@ mod native {
             // SAFETY: exclusive full-allocation ownership is required above.
             // The reference is temporary and never escapes cache maintenance.
             let pages=unsafe{core::slice::from_raw_parts_mut(self.base,self.length)};
+            crate::arch::dma::clean_owned_pages(pages)
+        }
+        /// Replace an entire inactive scanout surface after its previous flip
+        /// retired. Source and destination must be disjoint. The caller retains
+        /// exclusive ownership until the transfer has completed.
+        pub unsafe fn write_scanout(&mut self, input: &[u8]) -> Result<(),Error> {
+            if input.len() != self.length { return Err(Error::Bounds); }
+            #[cfg(target_arch="x86_64")]
+            {
+                // The WB allocation was cleaned before initial display ownership.
+                // Stream complete cache lines and order them before arming scanout.
+                self.payload_bounds(0, input.len())?;
+                if self.base.addr() % 64 != 0 || input.len() % 64 != 0 { return Err(Error::Bounds); }
+                let mut source = input.as_ptr();
+                let mut destination = self.base;
+                let end = source.wrapping_add(input.len());
+                while source != end {
+                    unsafe {
+                        core::arch::asm!(
+                            "mov {a:r}, [{src}]", "mov {b:r}, [{src}+8]",
+                            "movnti [{dst}], {a:r}", "movnti [{dst}+8], {b:r}",
+                            src=in(reg) source, dst=in(reg) destination,
+                            a=out(reg) _, b=out(reg) _, options(nostack,preserves_flags)
+                        );
+                        source = source.add(16);
+                        destination = destination.add(16);
+                    }
+                }
+                crate::arch::dma::publish();
+                Ok(())
+            }
+            #[cfg(not(target_arch="x86_64"))]
+            unsafe { self.write_owned_nonsnooping(0,input) }
+        }
+        /// Replace the reachable page-table prefix after context retirement.
+        /// # Safety
+        /// The caller has exclusive ownership of the allocation. The input
+        /// covers all pages reachable from the replacement root, is disjoint
+        /// from the allocation, and no other dirty bytes require publication.
+        pub unsafe fn write_owned_table_pages(&mut self,input:&[u8])->Result<(),Error>{
+            if input.is_empty() || input.len()%4096!=0 {return Err(Error::Bounds);}
+            unsafe{self.write_owned_payload(0,input)}?;
+            // The bounds-checked prefix starts on the allocation's page boundary.
+            let pages=unsafe{core::slice::from_raw_parts_mut(self.base,input.len())};
             crate::arch::dma::clean_owned_pages(pages)
         }
         /// # Safety

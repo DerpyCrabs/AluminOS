@@ -253,7 +253,7 @@ impl TableEncoder for Format {
     fn encode_leaf(&self, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
         self.validate_physical(pa)?;
         let slot = match k {
-            MemoryKind::DeviceWriteCombining if !p.executable() && self.device_wc => 5,
+            MemoryKind::DeviceWriteCombining | MemoryKind::DmaWriteCombining if !p.executable() && self.device_wc => 5,
             MemoryKind::Normal => self.normal,
             MemoryKind::BootFramebuffer if !p.executable() => {
                 self.framebuffer.ok_or(TableError::Descriptor)?
@@ -266,6 +266,7 @@ impl TableEncoder for Format {
             | if p.writable() { 2 } else { 0 }
             | if p.executable() { 0 } else { 1 << 63 }
             | Self::slot_bits(slot)
+            | if k == MemoryKind::DmaWriteCombining { 1 << 10 } else { 0 }
             | if k == MemoryKind::DeviceWriteCombining { 1 << 9 } else { 0 }
             | if self.stable_ad {0x60} else {0})
     }
@@ -286,7 +287,7 @@ impl TableEncoder for Format {
             } else if level < 3 {
                 0x27 | (1 << 63)
             } else {
-                0x2ff | (1 << 63)
+                0x6ff | (1 << 63)
             };
         if raw & 1 == 0 || raw & !allowed != 0 {
             return Err(TableError::Descriptor);
@@ -307,7 +308,10 @@ impl TableEncoder for Format {
             if slot != self.normal { return Err(TableError::Descriptor); }
         }
         let wc_tag = raw & (1 << 9) != 0;
-        let kind = if wc_tag {
+        let kind = if raw & (1 << 10) != 0 && !block {
+            if wc_tag || slot != 5 || !self.device_wc || raw & (1 << 63) == 0 {return Err(TableError::Descriptor);}
+            MemoryKind::DmaWriteCombining
+        } else if wc_tag {
             if slot != 5 || !self.device_wc || raw & (1 << 63) == 0 {
                 return Err(TableError::Descriptor);
             }

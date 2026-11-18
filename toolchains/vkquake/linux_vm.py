@@ -62,7 +62,8 @@ def timedemo(serial):
     return dict(frames=int(frames),seconds=seconds,fps=fps)
 
 
-def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
+def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing,intel_gpu_fixture):
+    intel = intel_gpu_fixture.enabled()
     directory.mkdir()
     outcome=dict(success=False,kind='vkquake-linux-timedemo',physical_image_verified=False,physical_audio_verified=False)
     proc=qmp=None
@@ -77,7 +78,8 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
         if not manifest.is_file() or digest(manifest)!=selected['sha256']:raise ValueError('Linux image manifest changed')
         image=json.loads(manifest.read_text())
         from nvk_compression import authenticated_configuration,require_compression
-        outcome.update(authenticated_configuration(image))
+        if not intel:
+            outcome.update(authenticated_configuration(image))
         for key in ('kernel','root'):
             path=Path(image[key])
             if not path.is_file() or path.is_symlink() or ',' in str(path) or digest(path)!=image[key+'_sha256']:
@@ -115,6 +117,7 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
         environment['LD_LIBRARY_PATH']=str(directory/'lib')
         with (directory/'qemu.stderr.log').open('w') as stderr,(directory/'qmp.jsonl').open('w') as log:
             proc=subprocess.Popen(args,stdout=stderr,stderr=stderr,env=environment)
+            intel_gpu_fixture.started(proc)
             deadline=time.monotonic()+15
             while not socket.exists():
                 if proc.poll() is not None or time.monotonic()>deadline:raise RuntimeError('Linux QEMU did not open QMP')
@@ -142,7 +145,12 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
                 exit_match=re.search(r'^Linux vkQuake comparison: exited status=(\d+)$',serial,re.M)
                 if exit_match:
                     if not measurement or exit_match[1]!='0' or 'Task workers joined' not in serial:raise RuntimeError('Linux vkQuake failed; see serial.log')
-                    outcome.update(require_compression(image,serial))
+                    if intel:
+                        device = re.search(r'^Device: (Intel[^\r\n]*)', serial, re.M|re.I)
+                        if not device: raise RuntimeError('vkQuake did not report the Intel Vulkan device')
+                        outcome['vulkan_device'] = device[1]
+                    else:
+                        outcome.update(require_compression(image,serial))
                     from timing import parse, require_gpu
                     timings=parse(serial)
                     if timings is None:raise RuntimeError('missing frame timing report')
@@ -173,6 +181,7 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
             proc.terminate()
             try:proc.wait(timeout=10)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        if proc: intel_gpu_fixture.reaped(proc)
         socket.unlink(missing_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome,indent=2))
         (directory/'diagnostic-acceptance.txt').write_text('Linux vkQuake timedemo and application exit only. Physical image/audio, matching render settings and comparative conclusions require separate evidence.\n')

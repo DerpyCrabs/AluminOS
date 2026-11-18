@@ -7,7 +7,105 @@ use crate::{mesa_gpu::OwnedRenderer,nvidia_probe::RetainedDisplay};
 #[path="gpu_output_poll.rs"]
 mod output_poll;
 
-pub(crate) fn output_layout(gpu:&RetainedDisplay)->Result<aluminos_desktop::outputs::Layout,i32> {
+pub(crate) enum Device {
+    Nvidia(Box<RetainedDisplay>),
+    Intel(Box<crate::intel_memory::Retained>, &'static crate::frame_owner::Frames, crate::intel_application::DisplayMode),
+}
+
+impl Device {
+    pub(crate) fn output_count(&self)->usize {
+        match self {Self::Intel(..)=>1,Self::Nvidia(gpu)=>gpu.render_output_count()}
+    }
+
+    pub(crate) fn output_mode(&self,index:usize)->Result<(u32,u32,aluminos_display::edid::Timing),i32> {
+        match self {
+            // The shared output identity combines a connector mask and pipe index.
+            // The qualified Mind routing is DDI B (bit 1) through pipe A (0).
+            Self::Intel(_,_,(timing,_,_)) if index==0=>Ok((1<<1,0,*timing)),
+            Self::Intel(..)=>Err(-13),
+            Self::Nvidia(gpu)=>gpu.render_output_mode(index).map_err(|_|-4),
+        }
+    }
+}
+
+enum Renderer {
+    Nvidia(OwnedRenderer),
+    Intel(crate::intel_application::BrowserRenderer,Option<crate::mesa_gpu::Presented>),
+}
+
+impl Renderer {
+    fn render_ready(&mut self)->Result<bool,i32> {
+        match self {Self::Nvidia(r)=>r.render_ready(),Self::Intel(_,_)=>Ok(true)}
+    }
+    #[cfg(feature="test-browser-skia")]
+    fn collect_gpu_images(&mut self)->Result<(),i32> {
+        match self {Self::Nvidia(r)=>r.collect_gpu_images().map(|_|()),Self::Intel(r,_)=>r.scene.collect()}
+    }
+    #[cfg(feature="test-browser-skia")]
+    unsafe fn skia_context(&mut self,out:*mut core::ffi::c_void)->Result<(),i32> {
+        match self {Self::Nvidia(r)=>unsafe{r.skia_context(out)},Self::Intel(r,_)=>unsafe{r.skia_context(out)}}
+    }
+    #[cfg(feature="test-browser-skia")]
+    unsafe fn import_gpu_image(&mut self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32> {
+        match self {Self::Nvidia(r)=>unsafe{r.import_gpu_image(image)},Self::Intel(r,_)=>unsafe{r.scene.import(image)}}
+    }
+    fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {
+        match self {
+            Self::Nvidia(r)=>r.submit_output(index,scene),
+            Self::Intel(r,pending)=>{
+                if index!=0 || pending.is_some() {return Err(-13);}
+                r.present(scene)?;
+                let mut uploaded=0;let mut textures=0;
+                for draw in scene.draws() {
+                    match draw.source {
+                        aluminos_scene::composition::Source::Image{image,..}=>{
+                            uploaded+=u64::from(image.width())*u64::from(image.height())*4;
+                            textures+=1;
+                        },
+                        aluminos_scene::composition::Source::GpuImage{..}=>textures+=1,
+                        _=>{}
+                    }
+                }
+                *pending=Some(crate::mesa_gpu::Presented{stamp:r.stamp,uploaded,textures,draws:scene.draws().len()});
+                Ok(())
+            }
+        }
+    }
+    fn poll_output(&mut self,index:usize)->Result<Option<crate::mesa_gpu::Presented>,i32> {
+        match self {Self::Nvidia(r)=>r.poll_output(index),Self::Intel(_,p) if index==0=>Ok(p.take()),_=>Err(-13)}
+    }
+    fn gpu_times(&self)->Result<Option<(u64,u64)>,i32> {
+        match self {Self::Nvidia(r)=>r.gpu_times(),Self::Intel(_,_)=>Ok(None)}
+    }
+    fn allocated_memory_bytes(&self)->Result<(u64,u64),i32> {
+        match self {Self::Nvidia(r)=>r.allocated_memory_bytes(),Self::Intel(r,_)=>Ok((r.allocated_bytes(),0))}
+    }
+    fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32> {
+        match self {Self::Nvidia(r)=>r.capture_scanout(),Self::Intel(r,_)=>Ok((r.extent.0,r.extent.1,r.pixels().to_vec()))}
+    }
+    fn verify_scanout(&mut self,expected:&Frame)->Result<Vec<u8>,i32> {
+        match self {
+            Self::Nvidia(r)=>r.verify_scanout(expected),
+            Self::Intel(r,_)=>{
+                let pixels=r.pixels();
+                if pixels.len()!=expected.bytes().len() || pixels.iter().zip(expected.bytes()).any(|(a,b)|a.abs_diff(*b)>1) {return Err(-13);}
+                Ok(pixels.to_vec())
+            }
+        }
+    }
+    fn shutdown(self)->Result<(usize,u64),i32> {
+        match self {
+            Self::Nvidia(r)=>{let result=r.into_device().shutdown().map_err(|_|-4)?;Ok((result.reclaimed_buffers,result.reclaimed_bytes))}
+            Self::Intel(r,_)=>r.shutdown(),
+        }
+    }
+}
+
+pub(crate) fn output_layout(device:&Device)->Result<aluminos_desktop::outputs::Layout,i32> {
+    let gpu=match device {
+        Device::Intel(_,_,(mode,_,_))=>return aluminos_desktop::outputs::Layout::new(&[aluminos_scene::Rect{x:0,y:0,width:mode.width,height:mode.height}]).map_err(|_|-13),
+        Device::Nvidia(gpu)=>gpu,
+    };
     let mut outputs=Vec::new();let mut x=0i32;
     for index in 0..gpu.render_output_count() {
         let mode=gpu.render_output_surface(index).map_err(|_|-4)?;
@@ -24,8 +122,8 @@ impl Display for Geometry {
     fn present_image(&mut self,_:Image,_:&[DamageRect])->Result<Presentation,Error> {Err(Error::Device)}
 }
 pub(crate) struct Backend {
-    device:Option<Box<RetainedDisplay>>,
-    renderer:Option<OwnedRenderer>,
+    device:Option<Device>,
+    renderer:Option<Renderer>,
     pending:Vec<bool>,expected:Vec<Option<Frame>>,serials:Vec<u64>,next_poll:usize,current_output:usize,
     host:&'static crate::acpi_host::BootstrapHost,frame:u64,last_log:Vec<u64>,
     // Qualification snapshot stays immutable until host capture; normal frames
@@ -125,10 +223,15 @@ impl Backend {
         #[cfg(feature="test-browser-skia")] if self.painting.is_some() {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.render_ready()
     }
-    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.render_output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
-    pub(crate) fn start(&mut self)->Result<(),i32> {
+    pub(crate) fn new(device:Device,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
+    pub(crate) fn start(&mut self)->Result<&'static str,i32> {
         if self.renderer.is_some() {return Err(-13);}
-        self.renderer=Some(OwnedRenderer::new(self.device.take().ok_or(-13)?)?);Ok(())
+        let (renderer,driver)=match self.device.take().ok_or(-13)? {
+            Device::Nvidia(gpu)=>(Renderer::Nvidia(OwnedRenderer::new(gpu)?),"nvk"),
+            Device::Intel(gpu,frames,mode)=>(Renderer::Intel(crate::intel_application::BrowserRenderer::new(gpu,frames,mode),None),"anv"),
+        };
+        self.renderer=Some(renderer);
+        Ok(driver)
     }
     pub(crate) fn poll(&mut self)->Result<Option<(usize,u64,u64,usize,usize,usize,bool)>,i32> {
         let count=self.pending.len();
@@ -201,15 +304,13 @@ impl Backend {
             // Imported publications retain the backend until scene destruction.
             unsafe {aluminos_gpu_renderer_shutdown();}
         }
-        let device=if let Some(renderer)=self.renderer.take() {renderer.into_device()}
-            else {self.device.take().ok_or(-13)?};
+        let renderer=self.renderer.take().ok_or(-13)?;
         for expected in &mut self.expected {*expected=None;}
         // The host captures this immutable CPU-only qualification snapshot
         // after shutdown. It owns no GPU resource and must remain readable.
         // Consuming shutdown joins the native dispatch workers. Like the
         // application owner, enter without a host mask so those workers can run.
-        let result=(*device).shutdown().map_err(|_|-4)?;
-        Ok((result.reclaimed_buffers,result.reclaimed_bytes))
+        renderer.shutdown()
     }
     fn observe(&self,records:&[(u64,u64)])->u64 {
         let saved=self.host.disable_interrupts();
