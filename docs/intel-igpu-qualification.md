@@ -372,6 +372,12 @@ at software admission, while the native owner drains its pair as a group.
 The sample does not support increasing the number of simultaneous requests
 beyond two as a throughput goal.
 
+For 3640 worker-submitted requests with both a wait-end and a retirement
+record, the waiter was a Linux kernel worker. In 3637 cases wait-end preceded
+software retirement (median lead across the 3640 pairs: 0.778 ms).
+Retirement timestamps are therefore unsuitable as a proxy for the hardware
+fence signal when estimating CPU wake latency.
+
 With two-packet admission, Mind run `1794985080252927752-2830350`
 completed demo1 at 170.2 FPS (969 frames, median frame interval 6.65 ms,
 95th percentile 11.39 ms). Across the application lifetime, 529 of 535
