@@ -1610,6 +1610,23 @@ fn rcs_prefix_reserves_its_slot_until_the_group_retires() {
     assert_eq!(io.calls,["publish","kick","publish","kick","fence","ack"]);
 }
 #[test]
+fn following_prefix_survives_previous_terminal_retirement() {
+    let mut q=rcs::Queue::default();
+    let mut io=RcsModel{complete:false,count:7,..Default::default()};
+    q.submit(&mut io,0x101000,0x7400000,1).unwrap();
+    assert!(q.submit_prefix(&mut io,0x102000,0x7400000,2).is_err());
+    q.submit_prefix(&mut io,0x102000,0x7400040,2).unwrap();
+    assert_eq!(q.seal_prefix(&mut io,0x7400000),Err(rcs::Error::Protocol(rcs::Failure::Pending)));
+    io.count=8;io.fence=1;
+    assert_eq!(q.retire(&mut io).unwrap().sequence,1);
+    assert_eq!(q.prefix_sequence(),Some(2));
+    q.seal_prefix(&mut io,0x7400000).unwrap();
+    io.fence=2;
+    assert!(q.poll(&mut io).unwrap().is_none());
+    io.count=9;
+    assert_eq!(q.retire(&mut io).unwrap().sequence,2);
+}
+#[test]
 fn lone_prefix_can_retire_without_another_user_batch() {
     let mut q=rcs::Queue::default();
     let mut io=RcsModel{complete:false,..Default::default()};

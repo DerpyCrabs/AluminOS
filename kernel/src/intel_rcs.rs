@@ -42,7 +42,7 @@ pub struct Receipt<S>{pub sequence:u64,pub identity:u32,pub tail:u32,pub schedul
 #[derive(Default)]
 pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,prefix:Option<Prefix>,pending:Option<Pending<S>>}
 struct Prefix{tail:u32,sequence:u64,status:u64,baseline:u64}
-struct Pending<S>{sequence:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,scheduled:S}
+struct Pending<S>{sequence:u64,status:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,scheduled:S}
 
 impl<S> Queue<S> {
     pub fn pending_sequence(&self)->Option<u64>{self.pending.as_ref().map(|packet|packet.sequence)}
@@ -77,7 +77,7 @@ impl<S> Queue<S> {
         let scheduled=io.kick().map_err(Error::Io)?;
         let start_time=io.now_ns();
         self.prefix=None;
-        self.pending=Some(Pending{sequence,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.pending=Some(Pending{sequence,status,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
         self.lost=false;
         Ok(())
     }
@@ -94,13 +94,18 @@ impl<S> Queue<S> {
     pub fn submit_prefix<I:Io<Scheduled=S>>(&mut self,io:&mut I,batch:u64,status:u64,sequence:u64)
         ->Result<(),Error<I::Error>> {
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
-        if self.prefix.is_some() || self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
-        if sequence<=self.sequence{return Err(Error::Protocol(Failure::Sequence));}
+        if self.prefix.is_some(){return Err(Error::Protocol(Failure::Pending));}
+        let (tail,previous,baseline)=if let Some(p)=&self.pending {
+            if p.status==status{return Err(Error::Protocol(Failure::Sequence));}
+            // Only the preceding terminal can interrupt. Its acknowledgement
+            // will advance this prefix's baseline before it can be sealed.
+            (p.tail as usize,p.sequence,p.baseline)
+        }else{(self.tail,self.sequence,io.irq_count())};
+        if sequence<=previous{return Err(Error::Protocol(Failure::Sequence));}
         let mut words=lrc::batch_commands(batch,status,sequence)
             .map_err(|e|Error::Protocol(Failure::Command(e)))?;
         words[36]=0; // MI_NOOP in place of the intermediate MI_USER_INTERRUPT.
-        let packet=Self::packet(self.tail,words);
-        let baseline=io.irq_count();
+        let packet=Self::packet(tail,words);
         self.lost=true;
         io.publish(&packet).map_err(Error::Io)?;
         io.kick().map_err(Error::Io)?;
@@ -114,6 +119,7 @@ impl<S> Queue<S> {
     /// Seal a lone prefix when a consumer waits before another batch arrives.
     /// Emit only cache retirement, the receipt write and the interrupt.
     pub fn seal_prefix<I:Io<Scheduled=S>>(&mut self,io:&mut I,status:u64)->Result<(),Error<I::Error>> {
+        if self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
         let prefix=self.prefix.as_ref().ok_or(Error::Protocol(Failure::Idle))?;
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
         if status==prefix.status{return Err(Error::Protocol(Failure::Sequence));}
@@ -125,7 +131,7 @@ impl<S> Queue<S> {
         io.publish(&packet).map_err(Error::Io)?;
         let scheduled=io.kick().map_err(Error::Io)?;
         let start_time=io.now_ns();
-        self.pending=Some(Pending{sequence,tail:packet.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.pending=Some(Pending{sequence,status,tail:packet.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
         self.prefix=None;
         self.lost=false;
         Ok(())
@@ -147,6 +153,7 @@ impl<S> Queue<S> {
         if fence==p.sequence && p.irqs==1 {
             let identity=io.acknowledge().map_err(Error::Io)?;
             if identity!=0x80000001{return Err(Error::Protocol(Failure::Identity(identity)));}
+            if let Some(prefix)=&mut self.prefix{prefix.baseline=p.baseline+p.irqs;}
             self.tail=p.tail as usize;
             self.sequence=p.sequence;
             self.lost=false;
