@@ -362,6 +362,16 @@ packet and rejected a second until retirement. Linux software retirement may lag
 hardware completion; the trace establishes admission overlap, not parallel
 GPU execution. Use the untraced pair above for the FPS comparison.
 
+Counting unmatched queue events immediately before each new worker submission
+in that trace gives five with no older request, 3644 with one and one with
+two. The count is restricted to the four vkQuake task workers as submitters,
+but includes all queue and retirement events on engine 0:0, context 26 when
+tracking older requests. Across all submitters, every one of the 3693 queued
+requests had a matching retirement. Linux thus normally kept a rolling pair
+at software admission, while the native owner drains its pair as a group.
+The sample does not support increasing the number of simultaneous requests
+beyond two as a throughput goal.
+
 With two-packet admission, Mind run `1794985080252927752-2830350`
 completed demo1 at 170.2 FPS (969 frames, median frame interval 6.65 ms,
 95th percentile 11.39 ms). Across the application lifetime, 529 of 535
