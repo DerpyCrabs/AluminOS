@@ -1,10 +1,27 @@
-# Native Intel offscreen qualification
+# Native Intel HDMI desktop qualification
 
-AluminOS runs Mesa ANV on Mind's Intel `8086:7d51` (Core Ultra 7 255H),
-with native memory ownership, GuC submission and real GPU-rendered offscreen
-triangles. The first-frame milestone is qualified: two Intel cycles, two long
-NVIDIA profile cycles on Mind, and the Spark virtual-GPU system workflow passed
-on the same changed sources. No physical Intel display output is claimed.
+Mind's Core Ultra 7 255H (PCI 8086:7d51) runs the shared Ladybird and Skia
+desktop through Mesa ANV and the Intel HDMI output. The operator confirmed
+the loaded browser page and scrolling on the physical 1920×1280 monitor.
+H.264 playback uses Vulkan Video on the media engine.
+
+On runtime revision 5c8acc3b, Mind Intel run 1794996743001585392-340510
+verified video pixels, fullscreen and restore, decoder close, GPU shutdown
+and the filesystem. The main session decoded 527 frames with zero CPU
+uploads. Intel run 1794997142150227245-396415 passed scrolling and
+shutdown in two consecutive VM boots. The final scanout from the second
+boot shows the browser chrome and blue “BOTTOM” band. Mind NVIDIA run 1794996846317349371-355038 passed both profile
+cycles, including write/read, displayed pixels and clean retirement.
+Spark virtio run 1794996823041634706-3417553 passed HTTPS, JavaScript,
+keyboard, pointer, three rendered states, shutdown and root verification.
+
+On that revision the vkQuake comparison without GPU queries used demo1, 969
+frames, 1920×1280, vsync off, one sample and identical Mind CPU pins.
+AluminOS reached 301.0 FPS (1794997058703686341-384600), Linux 201.0 FPS
+(1794997028766689768-380396). Median frame intervals were 3.173 and
+3.398 ms respectively. The Linux total includes a 1427 ms final interval.
+The comparison establishes the recorded results; the throughput difference
+varies between runs.
 
 ## Supported scope
 
@@ -19,7 +36,7 @@ Only the observed PCI identity, topology, firmware and gfx125 command contract
 are admitted. Future 358H support requires its actual hardware contracts and
 qualification; this work does not imply compatibility. The original offscreen milestone used Vulkan 1.0. The HDMI browser path
 requests Vulkan 1.1 for Skia. The tests below cover the named operations on
-this device. Vulkan conformance, DP and video remain unqualified.
+this device. The qualification covers HDMI and the H.264 workflow described below. Vulkan conformance and DisplayPort remain untested.
 
 ## Ownership and execution
 
@@ -649,8 +666,7 @@ The probe patch is archived with the invocation as `present-requests.patch`.
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
-verification. Final cross-architecture qualification still requires
-current-revision runs on Mind NVIDIA and Spark virtio GPU.
+verification. The final cross-architecture runs are recorded at the top of this document.
 
 During the Linux timedemo on Mind at 1920x1280, 3710 consecutive
 skl_plane_async_flip / flip_done_handler pairs had median latency 0.662 ms
