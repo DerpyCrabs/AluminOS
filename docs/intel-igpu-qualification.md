@@ -525,6 +525,21 @@ Across the timed frames the mean interval between GPU passes was 0.573 ms
 (112 above 1 ms), versus 0.576 ms before. The measured pass itself averaged
 3.116 ms. This run does not establish a reduction in the inter-pass delay.
 
+Diagnostic Mind run `1794992128785700591-3844851` bracketed native ring
+submission with MMIO reads of RCS_TIMESTAMP (0x2358) and stored that same
+register from the ring immediately before entering each user batch. The
+instrumentation patch is retained alongside the runner logs as
+`rcs-clock.patch`. Of 895 monotonically ordered batch-entry markers,
+887 timed passes fell entirely between consecutive markers. Match the
+Vulkan query ticks by their low 32 bits within this non-wrapping capture.
+For all 70 matched inter-pass intervals above 1 ms, the CPU's first
+timestamp was already later than the previous pass end. Median gap was
+3.920 ms; median time to the CPU's first sample was 3.847 ms, the median
+CPU submission bracket was 0.0034 ms and median batch entry to Vulkan
+begin was 0.0047 ms. This localizes the long gaps in this capture upstream
+of ring publication. It does not distinguish app scheduling, Mesa waits
+or dispatch to the GPU owner. Diagnostic code was removed after capture.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
