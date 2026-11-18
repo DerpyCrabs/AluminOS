@@ -23,6 +23,11 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class RuntimeKind(unittest.TestCase):
+    def test_compositor_backend_from_guest(self):
+        for backend in ('anv', 'nvk'):
+            line=f'AluminOS: browser-native gpu-compositor backend={backend} owner=dedicated native-locks=none'
+            self.assertEqual(v.browser_gpu_marker([line]).group(1),backend)
+
     def test_runtime_reports_preserve_device_and_application_identity(self):
         for mode,expected in [('intel','intel-offscreen-runtime'),('game','vkquake-timedemo'),
                               ('mesa','nvidia-mesa-runtime'),('browser','nvidia-browser-startup'),

@@ -65,7 +65,7 @@ def _summarize_one(events):
     output.update(observed_interval_ns=distribution(intervals),gpu_delta_ticks=distribution(gpu_deltas),missing_frames=missing,
                   uploaded_bytes=sum(f['upload_bytes'] for f in frames),zero_upload_frames=sum(f['upload_bytes']==0 for f in frames))
     return dict(scope='GPU composition: CPU capture/encoding and observed retirement including scheduling and display wait; Hardware timestamp fields, when present, measure instrumented compositor upload/render and scanout copy commands, excluding Skia production, CPU scheduling and display wait. Not a 60 fps acceptance.',
-                backend='nvk',outputs={'0':output},frames=frames,incomplete=incomplete)
+                outputs={'0':output},frames=frames,incomplete=incomplete)
 
 
 def _snapshot_fields(serial,prefix,label):

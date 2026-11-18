@@ -631,8 +631,8 @@ def basic_browser_complete(serial, events, summary, injected_at):
 
 
 def browser_gpu_marker(lines):
-    markers=[line for line in lines if re.fullmatch(
-        r'AluminOS: browser-native gpu-compositor backend=(nvk|anv) owner=dedicated native-locks=none',line)]
+    pattern=re.compile(r'AluminOS: browser-native gpu-compositor backend=(nvk|anv) owner=dedicated native-locks=none')
+    markers=[match for line in lines if (match:=pattern.fullmatch(line))]
     if len(markers)>1: raise RuntimeError('ambiguous browser GPU owner')
     return markers[0] if markers else None
 
@@ -651,7 +651,7 @@ def validate_browser_startup(serial):
             proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-native-capture frame=[1-9][0-9]* virtual=0x[0-9a-f]+ width=[1-9][0-9]* height=[1-9][0-9]* pitch=[1-9][0-9]* bytes=[1-9][0-9]* hash=[0-9a-f]{16}',line)]
         else:
             proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-scanout shell=2 pixels=[1-9][0-9]* verified=1',line)]
-        if lines.count(gpu)!=1 or len(proofs)!=1 or not lines.index(gpu)<proofs[0] or not any(gpu_composition_complete(line) for line in lines[proofs[0]+1:]):
+        if len(proofs)!=1 or not lines.index(gpu.group(0))<proofs[0] or not any(gpu_composition_complete(line) for line in lines[proofs[0]+1:]):
             raise RuntimeError('Missing shell GPU scanout verification and completed presentation')
         return
     proofs = [i for i,line in enumerate(lines) if re.fullmatch(
@@ -2018,6 +2018,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 timing=summarize(events)
                 if gpu:
                     from gpu_samples import validate_outputs
+                    timing['backend']=gpu.group(1)
                     observed_outputs=validate_outputs(serial,timing)
                     (directory/'gpu-outputs.json').write_text(json.dumps(observed_outputs,indent=2))
                 reads=[json.loads(line) for line in (directory/'trace/reads.jsonl').read_text().splitlines()]
