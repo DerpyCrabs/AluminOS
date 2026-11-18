@@ -1097,10 +1097,16 @@ impl BrowserScanout {
         if result.is_ok() { self.back^=1; }
         result
     }
+    pub fn flip_linear(&mut self,base:u32)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,false)
+    }
     pub fn flip_tile4(&mut self,base:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Tile4,immediate)
+    }
+    fn flip_mapped(&mut self,base:u32,layout:crate::intel_c10_bus::PlaneLayout,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         let mut bus=self.output.registers();
         let mut phy=self.phy.take().ok_or(crate::intel_c10_bus::Error::Active)?.resume(&mut bus,&self.power);
-        let result=phy.flip_surface(base,crate::intel_c10_bus::PlaneLayout::Tile4,display_timing::SCANOUT_PITCH as u32,immediate);
+        let result=phy.flip_surface(base,layout,display_timing::SCANOUT_PITCH as u32,immediate);
         self.phy=Some(phy.suspend());
         result
     }

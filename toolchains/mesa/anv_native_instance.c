@@ -60,6 +60,11 @@ struct anv_publication {
    VkImageView view;
    VkDescriptorSet descriptor;
 };
+struct linear_output {
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+   void *mapped;
+};
 struct aluminos_anv_session {
    VkInstance instance;
    VkPhysicalDevice physical;
@@ -67,9 +72,7 @@ struct aluminos_anv_session {
    VkQueue queue, video_queue;
    VkPhysicalDeviceMemoryProperties memory;
    struct aluminos_nvk_compositor compositor;
-   VkBuffer readback;
-   VkDeviceMemory readback_memory;
-   void *mapped;
+   struct linear_output outputs[2];
    VkCommandPool pool;
    VkCommandBuffer command;
    VkFence fence;
@@ -211,9 +214,12 @@ static void release_readback(struct aluminos_anv_session *session)
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    if (session->fence) vk->DestroyFence(device, session->fence, NULL);
    if (session->pool) vk->DestroyCommandPool(device, session->pool, NULL);
-   if (session->mapped) vk->UnmapMemory(device, session->readback_memory);
-   if (session->readback) vk->DestroyBuffer(device, session->readback, NULL);
-   if (session->readback_memory) vk->FreeMemory(device, session->readback_memory, NULL);
+   for (unsigned i=0; i<2; i++) {
+      struct linear_output *o=&session->outputs[i];
+      if (o->mapped) vk->UnmapMemory(device,o->memory);
+      if (o->buffer) vk->DestroyBuffer(device,o->buffer,NULL);
+      if (o->memory) vk->FreeMemory(device,o->memory,NULL);
+   }
 }
 
 void
@@ -258,7 +264,7 @@ static VkResult create_transfer_commands(struct aluminos_anv_session *session)
    return vk->CreateFence(device, &fence, NULL, &session->fence);
 }
 
-static VkResult create_readback(struct aluminos_anv_session *session, uint32_t width, uint32_t height)
+static VkResult create_readback(struct aluminos_anv_session *session, struct linear_output *o, uint32_t width, uint32_t height)
 {
    VkResult result;
    VkDevice device = session->device;
@@ -266,10 +272,10 @@ static VkResult create_readback(struct aluminos_anv_session *session, uint32_t w
    VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
    VkBufferCreateInfo buffer = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size=bytes, .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
-   result = vk->CreateBuffer(device, &buffer, NULL, &session->readback);
+   result = vk->CreateBuffer(device, &buffer, NULL, &o->buffer);
    if (result != VK_SUCCESS) return result;
    VkMemoryRequirements requirements;
-   vk->GetBufferMemoryRequirements(device, session->readback, &requirements);
+   vk->GetBufferMemoryRequirements(device, o->buffer, &requirements);
    const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    uint32_t index = 0;
    while (index < session->memory.memoryTypeCount &&
@@ -278,13 +284,13 @@ static VkResult create_readback(struct aluminos_anv_session *session, uint32_t w
    if (index == session->memory.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
    VkMemoryAllocateInfo allocation = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize=requirements.size, .memoryTypeIndex=index};
-   result = vk->AllocateMemory(device, &allocation, NULL, &session->readback_memory);
+   result = vk->AllocateMemory(device, &allocation, NULL, &o->memory);
    if (result != VK_SUCCESS) return result;
-   result = vk->BindBufferMemory(device, session->readback, session->readback_memory, 0);
+   result = vk->BindBufferMemory(device, o->buffer, o->memory, 0);
    if (result != VK_SUCCESS) return result;
-   result = vk->MapMemory(device, session->readback_memory, 0, bytes, 0, &session->mapped);
+   result = vk->MapMemory(device, o->memory, 0, bytes, 0, &o->mapped);
    if (result != VK_SUCCESS) return result;
-   return create_transfer_commands(session);
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -297,7 +303,11 @@ aluminos_anv_session_create_compositor(struct aluminos_anv_session *session,
                                          width, height, VK_FORMAT_B8G8R8A8_UNORM,
                                          64, &session->compositor);
    if (result != VK_SUCCESS) return result;
-   return create_readback(session,width,height);
+   for (unsigned i=0; i<2; i++) {
+      result=create_readback(session,&session->outputs[i],width,height);
+      if (result!=VK_SUCCESS) return result;
+   }
+   return create_transfer_commands(session);
 }
 
 VkResult
@@ -398,14 +408,21 @@ struct desktop_draw {
    struct anv_publication *publication;
 };
 
-static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,VkExtent2D extent)
+uint64_t aluminos_anv_session_output_address(struct aluminos_anv_session *s,unsigned slot)
+{
+   if (slot>=2 || !s->outputs[slot].buffer) return 0;
+   struct anv_buffer *buffer=anv_buffer_from_handle(s->outputs[slot].buffer);
+   return intel_48b_address(anv_address_physical(buffer->address));
+}
+
+static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,VkExtent2D extent,VkBuffer destination)
 {
    VkDevice device=s->device;
    struct vk_device_dispatch_table *vk=&vk_device_from_handle(device)->dispatch_table;
    VkCommandBuffer cmd=s->command;
    VkBufferImageCopy region = {.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
       .imageExtent={extent.width,extent.height,1}};
-   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->readback, 1, &region);
+   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, 1, &region);
    VkMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
    vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -425,11 +442,11 @@ static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,V
 
 VkResult
 aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_draw *scene,
-                          uint32_t count, const uint8_t **output, size_t capacity)
+                          uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity)
 {
    const struct aluminos_nvk_target *target = &s->compositor.target;
    const size_t bytes = (size_t)target->width * target->height * 4;
-   if (!output || capacity != bytes || !s->fence || !count || !scene)
+   if (slot >= 2 || !output || capacity != bytes || !s->fence || !count || !scene)
       return VK_ERROR_INITIALIZATION_FAILED;
    struct aluminos_nvk_texture *textures = calloc(count, sizeof(*textures));
    struct aluminos_nvk_draw *draws = calloc(count, sizeof(*draws));
@@ -468,9 +485,9 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_d
       TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &textures[i], &draws[i].texture));
    }
    TRY(aluminos_nvk_compositor_record(device, cmd, &s->compositor, draws, count));
-   result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height});
+   result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot].buffer);
    if(result!=VK_SUCCESS)return result;
-   *output = s->mapped;
+   *output = s->outputs[slot].mapped;
 done:
    for (uint32_t i = 0; i < count; i++) {
       if (draws && draws[i].texture && !scene[i].publication)

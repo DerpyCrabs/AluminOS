@@ -17,6 +17,7 @@ unsafe extern "C"{
     fn aluminos_anv_execute_video(owner:*mut c_void,address:u64,bytes:u64)->i32;
     fn aluminos_anv_execute(owner:*mut c_void,address:u64,bytes:u64)->i32;
     fn aluminos_anv_session_open(owner:*mut c_void,snapshot:*const Snapshot,session:*mut *mut c_void)->i32;
+    fn aluminos_anv_session_output_address(session:*mut c_void,slot:u32)->u64;
     fn aluminos_anv_session_create_compositor(session:*mut c_void,width:u32,height:u32)->i32;
     fn aluminos_anv_session_close(session:*mut c_void);
     fn aluminos_anv_probe_h264(session:*mut c_void)->bool;
@@ -151,7 +152,7 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
                     scene.capture_composition(1920,1280).map(Some)
                 }).expect("desktop scene");
                 if let Some(scene)=scene {
-                    let status=renderer.render(&scene,reference.bytes().len());
+                    let status=renderer.render(&scene,0,reference.bytes().len());
                     if status!=0 {
                         crate::application_runtime::output(alloc::format!("AluminOS: Intel desktop owner error={:?}\n",provider.error.as_ref()).as_bytes());
                         check(status,"desktop-draw");
@@ -322,6 +323,7 @@ pub(crate) struct BrowserRenderer {
     session:*mut c_void,
     pub scene:crate::intel_scene::Renderer,
     scanout:crate::intel_memory::BrowserScanout,
+    outputs:[(u64,u32);2],
     pub extent:(u32,u32),
     pub stamp:u64,
 }
@@ -329,13 +331,18 @@ pub(crate) struct BrowserRenderer {
 impl BrowserRenderer {
     pub fn new(gpu:Box<Retained>,frames:&'static crate::frame_owner::Frames,display:DisplayMode)->Self {
         let timing=display.0;
-        let (graphics,scanout)=GraphicsOwner::new(gpu,frames,display,false);
+        let (mut graphics,scanout)=GraphicsOwner::new(gpu,frames,display,false);
         let mut session=core::ptr::null_mut();
         unsafe {
             check(aluminos_anv_session_open(graphics.owner,&graphics.snapshot,&mut session),"browser-instance");
             check(aluminos_anv_session_create_compositor(session,timing.width,timing.height),"browser-compositor");
         }
-        Self{graphics,session,scene:unsafe {crate::intel_scene::Renderer::new(session)},
+        let outputs=[0,1].map(|slot|{
+            let address=unsafe{aluminos_anv_session_output_address(session,slot)};
+            graphics.provider.scanout_mapping(address,true).expect("Intel compositor GGTT mapping");
+            (address,graphics.provider.scanout_address(address).expect("Intel compositor output"))
+        });
+        Self{graphics,session,outputs,scene:unsafe {crate::intel_scene::Renderer::new(session)},
             scanout,extent:(timing.width,timing.height),stamp:0}
     }
 
@@ -346,9 +353,10 @@ impl BrowserRenderer {
     }
 
     pub fn present(&mut self,scene:&aluminos_scene::composition::Composition)->Result<(),i32> {
-        let status=self.scene.render(scene,crate::intel_display_timing::SCANOUT_BYTES);
+        let slot=(self.stamp & 1) as usize;
+        let status=self.scene.render(scene,slot as u32,crate::intel_display_timing::SCANOUT_BYTES);
         if status!=0 {return Err(status);}
-        self.scanout.present(self.scene.pixels(),false).map_err(|_|-4)?;
+        self.scanout.flip_linear(self.outputs[slot].1).map_err(|_|-4)?;
         self.stamp=self.stamp.checked_add(1).ok_or(-13)?;
         Ok(())
     }
@@ -359,6 +367,7 @@ impl BrowserRenderer {
         let reclaimed=(self.graphics.provider.allocation_count(),self.graphics.provider.allocated_bytes());
         self.scene.release_all()?;
         let output=self.scanout.stop();
+        for (address,_) in self.outputs {self.graphics.provider.scanout_mapping(address,false)?;}
         unsafe{aluminos_anv_session_close(self.session);}
         self.graphics.finish(output)?;
         Ok(reclaimed)

@@ -188,8 +188,13 @@ The observer saw vertical bars followed by a green ANV triangle on physical
 HDMI in `mind/run.sTNGNJVS`. In `mind/run.1rRUcYYN`, two successive boots
 passed frame comparisons, move and resize, GPU retirement and root validation.
 The observer saw discrete movements. The ordinary browser uses the shared
-Skia Vulkan backend. Two consecutive browser boots passed scroll pixel and shutdown checks on Mind
-in invocation `run-1794963175434889644-3657825`. Runner artifacts are under
+Skia Vulkan backend. ANV copies the composed image on the GPU into one of two
+linear buffers mapped in the GGTT. The compositor waits for the Vulkan copy
+fence before programming the plane and for the live plane address before
+reusing the previous buffer. Diagnostic captures read that same buffer.
+
+Two consecutive browser boots passed scroll pixel and shutdown checks on Mind
+in invocation `run-1794966822752805464-26792`. Runner artifacts are under
 `target/xtask/logs/<invocation>/` in the Mind build checkout.
 
 To exercise the physical output across repeated boots, run:
