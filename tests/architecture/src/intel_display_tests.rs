@@ -668,6 +668,8 @@ fn c10_hdmi_clock_requests_master_and_retires_frequency_after_powerdown() {
 #[test]
 fn primary_xrgb_stride_matches_the_selected_plane_layout() {
     use c10::PlaneLayout::{Linear, Tile4};
+    assert_eq!(Linear.async_watermark(1920), (0x80004010, 18 << 16));
+    assert_eq!(Tile4.async_watermark(1920), (0x8001003e, 122 << 16));
     assert_eq!(Linear.registers(7680, false), Some((0x84000000,120)));
     assert_eq!(Tile4.registers(7680, false), Some((0x84001400,60)));
     assert_eq!(Tile4.registers(7680, true), Some((0x84001600,60)));

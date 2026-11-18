@@ -651,3 +651,20 @@ HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
 verification. Final cross-architecture qualification still requires
 current-revision runs on Mind NVIDIA and Spark virtio GPU.
+
+During the Linux timedemo on Mind at 1920x1280, 3710 consecutive
+skl_plane_async_flip / flip_done_handler pairs had median latency 0.662 ms
+and p95 0.937 ms (invocation 1794994678065095945-41025). The AluminOS
+arm-to-first-observed-event median was 2.248 ms, which includes poll delay.
+A separate Linux guest capture (1794994833240795167-63230, cycle-1,
+linux-root.raw:/var/log/plane-regs) shows plane A DDB changing from
+0x0fd20000 to 0x00120000 during gameplay. WM0 remains 0x80004010.
+The Linux async plane control was 0x84000200 (linear); AluminOS also
+supports Tile4, so the Linux block count alone is insufficient to select
+a native allocation. See use_minimal_wm0_only in i915/display/skl_watermark.c.
+
+With layout-specific WM0 and minimum async plane allocation, AluminOS
+run 1794995055753724487-93983 completed the same 969 frames at 305.6 FPS
+and passed shutdown and filesystem validation. Linux measured 315.1 FPS
+with the register sampler and 295.1 FPS with function tracing. These
+instrumented measurements do not establish an advantage over Linux.

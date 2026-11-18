@@ -36,7 +36,7 @@ pub fn frame_timestamp_ns<B: Bus>(bus: &mut B) -> Result<u64, Error<B::Fault>> {
 pub struct Phy<'a, B> { bus: &'a mut B, _power: &'a Power, state:PhyState }
 
 #[derive(Default)]
-pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32 }
+pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32, width:u32, minimal_ddb:bool }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlaneLayout {
@@ -46,6 +46,22 @@ pub enum PlaneLayout {
 }
 
 impl PlaneLayout {
+    /// Display 14, unscaled XRGB8888, WM0 latency below one scanline.
+    /// Return WM0 and the inclusive last DDB block for async presentation.
+    pub fn async_watermark(self, width: u32) -> (u32, u32) {
+        let (lines, blocks, last) = match self {
+            Self::Linear => {
+                let blocks = (width * 4).div_ceil(512) + 1;
+                (1, blocks, blocks + blocks.div_ceil(10))
+            }
+            Self::Tile4 => {
+                let group = (width * 4 * 4).div_ceil(512) + 1;
+                (4, group + 1, 2 * group)
+            }
+        };
+        ((1 << 31) | (lines << 14) | blocks, last << 16)
+    }
+
     /// Display 14 XRGB8888 stride uses 64-byte units for linear surfaces
     /// and 128-byte tile widths for uncompressed Tile4.
     pub fn registers(self, pitch: u32, asynchronous: bool) -> Option<(u32,u32)> {
@@ -313,6 +329,9 @@ impl<'a, B: Bus> Phy<'a, B> {
             || self.mmio(0x70180)? >> 31 != 0 || self.mmio(0x7019c)? != SCANOUT_GGTT {
             return Err(Error::Active);
         }
+        self.state.width = (timings.linear_plane(super::intel_display_timing::SCANOUT_BYTES)
+            .ok_or(Error::Address)?.0 & 0xffff) + 1;
+        self.state.minimal_ddb = false;
         self.state.primary_armed = true;
         self.state.layout = PlaneLayout::Linear;
         self.state.pitch = super::intel_display_timing::SCANOUT_PITCH as u32;
@@ -356,12 +375,19 @@ impl<'a, B: Bus> Phy<'a, B> {
         if address == 0 || address & 4095 != 0 { return Err(Error::Address); }
         let layout_change = self.state.layout != layout || self.state.pitch != pitch;
         // Stride and tiling changes must latch at vblank together with SURF.
-        let (control,stride) = layout.registers(pitch, immediate && !layout_change).ok_or(Error::Address)?;
+        let allocation_change = self.state.minimal_ddb != immediate;
+        let (control,stride) = layout.registers(pitch, immediate && !layout_change && !allocation_change).ok_or(Error::Address)?;
+        if layout_change || allocation_change {
+            let (watermark, minimum) = layout.async_watermark(self.state.width);
+            self.bus.write(0x70240,watermark).map_err(Error::Io)?;
+            self.bus.write(0x7027c,if immediate { minimum } else { 4050 << 16 }).map_err(Error::Io)?;
+        }
         if layout_change {
             self.bus.write(0x70188,stride).map_err(Error::Io)?;
         }
         self.bus.write(0x70180,control).map_err(Error::Io)?;
         self.bus.write(0x7019c,address).map_err(Error::Io)?;
+        self.state.minimal_ddb = immediate;
         Ok(())
     }
 
