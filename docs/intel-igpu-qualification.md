@@ -218,9 +218,9 @@ write-back pool. The offscreen qualification compares all 24,576 bytes of a
 decoded 128×128 NV12 image.
 
 On Mind, Ladybird played the 720p60 H.264 fixture through fullscreen, replay,
-seek and close. The main decoder session returned 523 frames with zero CPU
+seek and close. The main decoder session returned 526 frames with zero CPU
 uploads. The final scanout pixel and GPU shutdown checks passed in
-`run-1794963268238293517-3672445`. The VM had no HDA function.
+`run-1794967034109807689-57848`. The VM had no HDA function.
 
 ## Intel vkQuake comparison
 
