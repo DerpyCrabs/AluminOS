@@ -418,6 +418,16 @@ Mean GPU elapsed was 3.314 ms and throughput was 255.1 FPS. Increasing
 admission depth moved the wait and did not close the throughput gap. The
 experiment passed host validation and was reverted.
 
+In the Linux i915 trace, vkQuake's four task workers queued 3650 RCS
+requests on context 26. Linux ANV builds the wait/signal syncobj arrays in
+`i915/anv_batch_chain.c` and submits the execbuffer from the caller.
+The native device adaptation forced Mesa's threaded-submit mode. Removing
+that override retains the runtime's on-demand worker. Mind run `run-1794987811351135322-3234732`
+passed at 254.2 FPS. Mean QueuePresentKHR fell from 0.993 to 0.010 ms,
+while QueueSubmit rose from 0.015 to 1.116 ms. This localizes the remaining
+host-side submission cost below the presentation entry point; it does not
+establish a throughput improvement.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4

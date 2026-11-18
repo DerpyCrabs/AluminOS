@@ -50,7 +50,6 @@ def adapt_device(text):
     text = replace_once(text, anchor,
                         '   if (physical_device->instance->native_worker_access) {\n'
                         '      vk_device_enable_threaded_submit(&device->vk);\n'
-                        '      device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;\n'
                         '   }\n' + anchor)
     # The owner retains the single VM; unlike Linux VM destruction, release
     # does not implicitly remove mappings. Remove the null reservation first.
