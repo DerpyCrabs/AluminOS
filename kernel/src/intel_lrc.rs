@@ -134,15 +134,6 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
         (0x31<<23)|1,indirect+2048,0,
         0x04000000, // MI_ARB_ON_OFF disable
     ]);
-    Ok(words)
-}
-
-/// Retire earlier ring work without dispatching a new user batch.
-pub fn retirement_packet(address:u64,value:u64)->Result<[u32;40],Error>{
-    if address>=1u64<<32{return Err(Error::Address);}
-    let mut completion=completion_commands(address,value as u32)?;
-    completion[5]=(value>>32) as u32;
-    let mut words=[0;40];
     // Wa_14016712196 (12.70..12.74): depth-flush dummy before the real
     // cache flush. Batch stores may remain in GPU caches; CS stall alone is
     // not a CPU visibility barrier for the batch data or the receipt line.
@@ -151,6 +142,15 @@ pub fn retirement_packet(address:u64,value:u64)->Result<[u32;40],Error>{
     // receipt with a separate PIPE_CONTROL to the kernel GGTT status page.
     // User batch data remains in its PPGTT address space.
     words[24..30].copy_from_slice(&[0x7a000204,0x101410a1,0,0,0,0]);
+    Ok(words)
+}
+
+/// Signal a receipt after an ordered prefix that already drained its batch caches.
+pub fn retirement_packet(address:u64,value:u64)->Result<[u32;40],Error>{
+    if address>=1u64<<32{return Err(Error::Address);}
+    let mut completion=completion_commands(address,value as u32)?;
+    completion[5]=(value>>32) as u32;
+    let mut words=[0;40];
     completion[1]|=(1<<24)|(1<<7); // GGTT + FLUSH_ENABLE on status write
     // Batch dispatch disabled arbitration while draining/retiring. Re-enable
     // it after the receipt IRQ, then provide a preemption point. Without this

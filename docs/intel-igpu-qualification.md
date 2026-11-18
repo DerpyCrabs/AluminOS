@@ -678,3 +678,10 @@ pass end to the next begin was 0.214 ms native and 0.101 ms Linux at the
 median (p95 0.248 and 0.120 ms). Only two native gaps and one Linux gap
 exceeded 1 ms. The remaining difference in this pair is present even in
 ordinary frames; the gap includes commands outside the query interval.
+
+An isolated render prefix used to flush its batch caches once on return
+and again when a waiter appended a terminal receipt. The latter packet has
+no user batch. Keeping the ordered receipt and IRQ while dropping the
+duplicate flush passed Mind run 1794995375070488959-139525 at 300.4 FPS.
+Median inter-pass time remained 0.214 ms (969 timed frames), ruling out
+that duplicate flush as the main source of the typical gap in this run.

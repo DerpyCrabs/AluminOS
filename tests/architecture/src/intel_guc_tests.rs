@@ -1634,7 +1634,9 @@ fn lone_prefix_can_retire_without_another_user_batch() {
     io.complete=true;
     q.seal_prefix(&mut io,0x7400000).unwrap();
     assert_eq!(q.retire(&mut io).unwrap().sequence,1);
-    assert_eq!(io.ring[40..58],[0;18]);
+    assert_eq!(io.ring[24],0x7a000204); // batch cache flush
+    assert_eq!(io.ring[40..70],[0;30]); // no second flush before terminal receipt
+    assert_eq!(io.ring[76],0x02<<23); // terminal interrupt
     assert_eq!(io.calls,["publish","kick","publish","kick","fence","ack"]);
 }
 #[test]

@@ -117,7 +117,7 @@ impl<S> Queue<S> {
     pub fn prefix_sequence(&self)->Option<u64>{self.prefix.as_ref().map(|p|p.sequence)}
 
     /// Seal a lone prefix when a consumer waits before another batch arrives.
-    /// Emit only cache retirement, the receipt write and the interrupt.
+    /// The prefix already flushed its caches. Publish the terminal receipt and interrupt.
     pub fn seal_prefix<I:Io<Scheduled=S>>(&mut self,io:&mut I,status:u64)->Result<(),Error<I::Error>> {
         if self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
         let prefix=self.prefix.as_ref().ok_or(Error::Protocol(Failure::Idle))?;
