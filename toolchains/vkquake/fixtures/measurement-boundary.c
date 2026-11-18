@@ -5,6 +5,7 @@
 #include <string.h>
 static struct { bool timedemo; int td_startframe; double td_starttime; } cls = {true, 10, 100};
 static struct { int width, height; } vid = {1920, 1280};
+static struct { unsigned sample_count; } vulkan_globals = {1};
 static int host_framecount = 14;
 static double realtime = 100.006;
 static double td_intervals[] = {.001, .002, .003};
@@ -22,7 +23,7 @@ static void Con_Printf(const char *format, ...) {
         int frames,samples,overflow,width,height,vsync,msaa; double seconds;
         assert(sscanf(line,"timedemo-timing frames=%d samples=%d overflow=%d width=%d height=%d vsync=%d msaa=%d seconds=%lf",
             &frames,&samples,&overflow,&width,&height,&vsync,&msaa,&seconds)==8);
-        assert(frames==3 && samples==3 && !overflow && width==1920 && height==1280 && vsync==0 && msaa==4);
+        assert(frames==3 && samples==3 && !overflow && width==1920 && height==1280 && vsync==0 && msaa==1);
         assert(seconds>.005999999 && seconds<.006000001); headers++;
     } else if (!strncmp(line,"timedemo-frame ",15)) rows++;
     else if (!strcmp(line,"timedemo-timing-end\n")) ends++;

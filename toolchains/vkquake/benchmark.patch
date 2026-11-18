@@ -46,9 +46,9 @@
 +	Host_PrintCPUPhases ();
 +	if (td_capture)
 +	{
-+		Con_Printf ("timedemo-timing frames=%d samples=%u overflow=%d width=%d height=%d vsync=%g msaa=%g seconds=%.9f\n",
++		Con_Printf ("timedemo-timing frames=%d samples=%u overflow=%d width=%d height=%d vsync=%g msaa=%u seconds=%.9f\n",
 +			frames, td_intervals_count, td_overflow, vid.width, vid.height,
-+			Cvar_VariableValue("vid_vsync"), Cvar_VariableValue("vid_fsaa"), measured_seconds);
++			Cvar_VariableValue("vid_vsync"), (unsigned)vulkan_globals.sample_count, measured_seconds);
 +		for (unsigned i = 0; i < td_intervals_count; ++i)
 +			Con_Printf ("timedemo-frame %u %.9f\n", i, td_intervals[i]);
 +		Con_Printf ("timedemo-timing-end\n");
