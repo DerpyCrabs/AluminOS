@@ -71,8 +71,9 @@ VkResult vk_sync_signal(struct vk_device *device, struct vk_sync *sync, uint64_t
    sync->signals++; sync->value = value;
    return VK_SUCCESS;
 }
-static enum anv_native_status allocate(void *ctx, uint64_t size, struct anv_native_allocation *out)
+static enum anv_native_status allocate(void *ctx, uint64_t size, uint8_t pat, struct anv_native_allocation *out)
 {
+   assert(pat == 3 || pat == 1);
    (void)ctx;
    void *cpu = aligned_alloc(4096, size);
    assert(cpu); memset(cpu, 0, size);
@@ -116,7 +117,7 @@ int main(void)
       assert(instance.native_owner && aluminos_anv_owner_claim(instance.native_owner) == ANV_NATIVE_OK);
       assert(aluminos_anv_owner_device_claim(instance.native_owner) == ANV_NATIVE_OK);
       uint32_t handle; uint64_t actual;
-      assert(aluminos_anv_memory_allocate(instance.native_owner, 4096, &handle, &actual) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_allocate(instance.native_owner, 4096, 3, &handle, &actual) == ANV_NATIVE_OK);
       assert(aluminos_anv_memory_bind(instance.native_owner, handle, 0x100000) == ANV_NATIVE_OK);
       void *map = NULL;
       assert(aluminos_anv_memory_map(instance.native_owner, handle, 0, actual, &map) == ANV_NATIVE_OK);

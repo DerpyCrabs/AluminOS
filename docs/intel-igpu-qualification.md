@@ -726,3 +726,14 @@ matching guest kernel BTF. Raw data: cycle-1/linux-root.raw at
 /var/log/bo-lifetime, with bo-lifetime.patch alongside the invocation.
 The existing native WC pool reserves 16 pages for media control at boot;
 serving ordinary ANV allocations requires a separate capacity policy.
+
+Native ANV now requests CPU WC backing and GPU PAT 1 for BOs without
+the host-cached allocation flag. Cached BOs retain WB backing and PAT 3.
+The boot pool is capped at 256 MiB and one eighth of the selected usable
+extent, subject to the existing media minimum; exhaustion permits a coherent
+WB allocation. Public Vulkan memory types still advertise host caching.
+Mind native timedemo 1794996509956416642-304653 passed at 324.7 FPS,
+with median inter-pass gap 0.203 ms. The corresponding Linux run
+1794996546772003323-310182 passed at 200.1 FPS, including one 1457.75 ms
+inter-pass interval (median 0.080 ms); the previous ordinary Linux result
+was 307.3 FPS. The outlier remains in the recorded result.

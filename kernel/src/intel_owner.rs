@@ -15,7 +15,7 @@ pub struct Allocation{pub token:u64,pub size:u64,pub cpu:*mut u8}
 pub struct Completion{pub sequence:u64,pub irq_identity:u32}
 #[repr(C)]
 pub struct Operations{
-    pub allocate:unsafe extern "C" fn(*mut c_void,u64,*mut Allocation)->i32,
+    pub allocate:unsafe extern "C" fn(*mut c_void,u64,u8,*mut Allocation)->i32,
     pub release:unsafe extern "C" fn(*mut c_void,u64)->i32,
     pub bind:unsafe extern "C" fn(*mut c_void,u64,u64,u64,u8)->i32,
     pub unbind:unsafe extern "C" fn(*mut c_void,u64,u64,u64)->i32,
@@ -35,7 +35,7 @@ const _:()={
     assert!(core::mem::offset_of!(Operations,zero_range)==40);
 };
 pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None,poll_render:None};
-struct Record{token:u64,buffer:Buffer,address:Option<u64>,scanout:Option<u32>}
+struct Record{token:u64,pat:u8,buffer:Buffer,address:Option<u64>,scanout:Option<u32>}
 pub struct Provider<'a>{
     memory:&'a mut Memory,
     device:&'static crate::pci_device::Device<'static>,
@@ -121,7 +121,7 @@ impl<'a> Provider<'a>{
         for record in &self.records{
             let address=match change{Some((token,address)) if token==record.token=>address,_=>record.address};
             if let Some(gpu)=address{mappings.push(crate::intel_ppgtt::Mapping{
-                gpu,dma:record.buffer.address().get(),bytes:record.buffer.len() as u64,writable:true,pat:3});}
+                gpu,dma:record.buffer.address().get(),bytes:record.buffer.len() as u64,writable:true,pat:record.pat});}
         }
         Ok(mappings)
     }
@@ -239,17 +239,22 @@ impl Drop for Provider<'_>{
 // SAFETY of every callback: the C adapter lends this live provider exclusively,
 // and output structures for this synchronous call. Returned CPU views are held
 // until release and joined before execute/release; no callback may reenter it.
-unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,out:*mut Allocation)->i32{
+unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allocation)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     if bytes==0 || bytes%4096!=0 || bytes>isize::MAX as u64{return INVALID;}
     if p.next_token==0{return NOMEM;}
     if p.records.try_reserve(1).is_err(){return NOMEM;}
-    let pages=match p.memory.frames.allocate(bytes/4096,1){Ok(pages)=>pages,Err(_)=>return NOMEM};
+    let backing = match pat {
+        1 => p.memory.frames.allocate_wc(bytes/4096),
+        3 => p.memory.frames.allocate(bytes/4096,1),
+        _ => return INVALID,
+    };
+    let pages=match backing{Ok(pages)=>pages,Err(_)=>return NOMEM};
     let mut cpu=match p.memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1){Ok(cpu)=>cpu,Err(_)=>return INVALID};
     cpu.as_bytes_mut().fill(0);let pointer=cpu.as_bytes_mut().as_mut_ptr();
     let token=p.next_token;p.next_token=p.next_token.checked_add(1).unwrap_or(0);
-    p.records.push(Record{token,buffer:cpu.publish(),address:None,scanout:None});
+    p.records.push(Record{token,pat,buffer:cpu.publish(),address:None,scanout:None});
     unsafe{out.write(Allocation{token,size:bytes,cpu:pointer});}OK
 }
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
@@ -267,7 +272,7 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
     if p.lost{return LOST;}
     let Some(index)=p.records.iter().position(|r|r.token==token)else{return INVALID;};
     if address==0 || address%4096!=0 || address>=1<<48 ||
-        p.records[index].address.is_some() || bytes!=p.records[index].buffer.len() as u64 || pat!=3{return INVALID;}
+        p.records[index].address.is_some() || bytes!=p.records[index].buffer.len() as u64 || pat!=p.records[index].pat{return INVALID;}
     let mappings=match p.mappings(Some((token,Some(address)))){Ok(m)=>m,Err(e)=>return e};
     let result=p.update(&mappings,p.zero);
     if result==OK{p.records[index].address=Some(address);}result
@@ -412,9 +417,9 @@ pub fn qualify(memory:&mut Memory,device:&'static crate::pci_device::Device<'sta
     const BASE:u64=0x8000000000;const BYTES:u64=8<<30;
     let mut target=Allocation::default();let mut batch=Allocation::default();let mut alternate=Allocation::default();
     check!(1,(ops.zero_range)(context,BASE,BYTES,true),OK);
-    check!(2,(ops.allocate)(context,4096,&mut target),OK);
-    check!(3,(ops.allocate)(context,4096,&mut batch),OK);
-    check!(4,(ops.allocate)(context,4096,&mut alternate),OK);
+    check!(2,(ops.allocate)(context,4096,3,&mut target),OK);
+    check!(3,(ops.allocate)(context,4096,3,&mut batch),OK);
+    check!(4,(ops.allocate)(context,4096,3,&mut alternate),OK);
     check!(26,(ops.bind)(context,target.token,BASE+1,4096,3),INVALID);
     check!(27,(ops.bind)(context,target.token,0,4096,3),INVALID);
     check!(28,(ops.bind)(context,target.token,BASE+4096,4096,2),INVALID);
@@ -609,7 +614,7 @@ macro_rules! home_operations {
     };
 }
 home_operations!(
-    allocate(bytes:u64,out:*mut Allocation),release(token:u64),
+    allocate(bytes:u64,pat:u8,out:*mut Allocation),release(token:u64),
     bind(token:u64,address:u64,bytes:u64,pat:u8),unbind(token:u64,address:u64,bytes:u64),
     zero_range(address:u64,bytes:u64,install:bool),
     execute_video(address:u64,bytes:u64,sequence:u64,out:*mut Completion)

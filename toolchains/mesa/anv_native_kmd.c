@@ -39,7 +39,10 @@ static uint32_t create(struct anv_device *device,
        !regions[0] || regions[0]->klass != 0 || regions[0]->instance != 0)
       return 0;
    uint32_t handle = 0;
-   enum anv_native_status status = aluminos_anv_memory_allocate(owner(device), bytes, &handle, actual);
+   uint8_t pat = flags & ANV_BO_ALLOC_HOST_CACHED ? 3 : 1;
+   enum anv_native_status status = aluminos_anv_memory_allocate(owner(device), bytes, pat, &handle, actual);
+   if (pat == 1 && status == ANV_NATIVE_NOMEM)
+      status = aluminos_anv_memory_allocate(owner(device), bytes, 3, &handle, actual);
    if (status == ANV_NATIVE_LOST) result(device, status);
    return status == ANV_NATIVE_OK ? handle : 0;
 }

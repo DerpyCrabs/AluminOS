@@ -20,7 +20,7 @@ struct anv_native_completion { uint64_t sequence; uint32_t irq_identity; };
  * mutation. Any ambiguous partial operation returns LOST and retains backing.
  * release succeeds only after all DMA access has retired. */
 struct anv_native_memory_ops {
-   enum anv_native_status (*allocate)(void *, uint64_t, struct anv_native_allocation *);
+   enum anv_native_status (*allocate)(void *, uint64_t, uint8_t, struct anv_native_allocation *);
    enum anv_native_status (*release)(void *, uint64_t);
    enum anv_native_status (*bind)(void *, uint64_t, uint64_t, uint64_t, uint8_t);
    enum anv_native_status (*unbind)(void *, uint64_t, uint64_t, uint64_t);
@@ -55,7 +55,7 @@ enum anv_native_status aluminos_anv_owner_mark_lost(struct aluminos_anv_owner *)
 /* BUSY/LOST preserve the owner and all records; no implicit draining/freeing. */
 enum anv_native_status aluminos_anv_owner_destroy(struct aluminos_anv_owner *);
 /* Allocation requires an active instance claim. */
-enum anv_native_status aluminos_anv_memory_allocate(struct aluminos_anv_owner *, uint64_t, uint32_t *, uint64_t *);
+enum anv_native_status aluminos_anv_memory_allocate(struct aluminos_anv_owner *, uint64_t, uint8_t, uint32_t *, uint64_t *);
 enum anv_native_status aluminos_anv_memory_release(struct aluminos_anv_owner *, uint32_t);
 enum anv_native_status aluminos_anv_memory_bind(struct aluminos_anv_owner *, uint32_t, uint64_t);
 enum anv_native_status aluminos_anv_memory_unbind(struct aluminos_anv_owner *, uint32_t);

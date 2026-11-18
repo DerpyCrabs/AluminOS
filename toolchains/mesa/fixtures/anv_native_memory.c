@@ -14,12 +14,14 @@ struct provider {
    bool malformed;
    uint64_t completed_prefix;
    void *pages[1024];
+   uint8_t policies[1024];
    unsigned executes, bad_completion;
    uint64_t sequence;
    enum anv_native_status execute_result;
 };
-static enum anv_native_status allocate(void *context, uint64_t size, struct anv_native_allocation *out)
+static enum anv_native_status allocate(void *context, uint64_t size, uint8_t pat, struct anv_native_allocation *out)
 {
+   assert(pat == 3 || pat == 1);
    struct provider *p = context;
    p->allocs++;
    if (p->alloc_result != ANV_NATIVE_OK) return p->alloc_result;
@@ -29,6 +31,7 @@ static enum anv_native_status allocate(void *context, uint64_t size, struct anv_
    memset(cpu, 0, size);
    uint64_t token = ++p->token;
    p->pages[token] = cpu;
+   p->policies[token] = pat;
    *out = (struct anv_native_allocation){token, p->malformed ? size - 1 : size, cpu};
    return ANV_NATIVE_OK;
 }
@@ -44,7 +47,7 @@ static enum anv_native_status release(void *context, uint64_t token)
 static enum anv_native_status bind(void *context, uint64_t token, uint64_t address, uint64_t size, uint8_t pat)
 {
    struct provider *p = context;
-   assert(token && p->pages[token] && address && !(address & 4095) && size && pat == 3);
+   assert(token && p->pages[token] && address && !(address & 4095) && size && pat == p->policies[token]);
    assert(address < (1ull << 48));
    p->binds++;
    return p->bind_result;
@@ -88,7 +91,7 @@ static void *concurrent(void *data)
    struct aluminos_anv_owner *owner = data;
    for (unsigned i = 0; i < 100; i++) {
       uint32_t handle = 0; uint64_t actual = 0; void *cpu = NULL;
-      assert(aluminos_anv_memory_allocate(owner, 17, &handle, &actual) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_allocate(owner, 17, 3, &handle, &actual) == ANV_NATIVE_OK);
       assert(actual == 4096);
       assert(aluminos_anv_memory_map(owner, handle, 0, 4096, &cpu) == ANV_NATIVE_OK);
       memset(cpu, 0x5a, 4096);
@@ -120,7 +123,7 @@ static void qualify_zero_range(void)
    assert(aluminos_anv_memory_zero_range(o,base,4096,false)==ANV_NATIVE_INVALID);
    assert(p.zero_calls==2);
    uint32_t handle; uint64_t actual;
-   assert(aluminos_anv_memory_allocate(o,4096,&handle,&actual)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_allocate(o,4096, 3,&handle,&actual)==ANV_NATIVE_OK);
    assert(aluminos_anv_memory_bind(o,handle,base+bytes-4096)==ANV_NATIVE_OK);
    assert(aluminos_anv_memory_zero_range(o,base,bytes,false)==ANV_NATIVE_BUSY);
    assert(p.zero_calls==2);
@@ -205,7 +208,7 @@ static void qualify_device_claim(void)
       assert(aluminos_anv_owner_unclaim(owner) == ANV_NATIVE_BUSY);
       assert(aluminos_anv_owner_destroy(owner) == ANV_NATIVE_BUSY);
       uint32_t handle; uint64_t bytes;
-      assert(aluminos_anv_memory_allocate(owner, 4096, &handle, &bytes) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_allocate(owner, 4096, 3, &handle, &bytes) == ANV_NATIVE_OK);
       assert(aluminos_anv_owner_device_unclaim(owner) == ANV_NATIVE_BUSY);
       assert(aluminos_anv_memory_release(owner, handle) == ANV_NATIVE_OK);
       assert(aluminos_anv_memory_zero_range(owner, 0x8000000000ull, 8192, true) == ANV_NATIVE_OK);
@@ -259,7 +262,7 @@ static void check_pending_unbind(void)
    uint32_t handle;
    uint64_t bytes,receipt;
    assert(o && aluminos_anv_owner_claim(o)==ANV_NATIVE_OK);
-   assert(aluminos_anv_memory_allocate(o,4096,&handle,&bytes)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_allocate(o,4096, 3,&handle,&bytes)==ANV_NATIVE_OK);
    assert(aluminos_anv_memory_bind(o,handle,0x100000)==ANV_NATIVE_OK);
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==1);
    assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_BUSY);
@@ -298,14 +301,14 @@ int main(void)
    assert(aluminos_anv_owner_claim(owner) == ANV_NATIVE_BUSY);
    assert(aluminos_anv_owner_destroy(owner) == ANV_NATIVE_BUSY);
    uint32_t a = 77, b = 0; uint64_t size = 77;
-   assert(aluminos_anv_memory_allocate(owner, UINT64_MAX, &a, &size) == ANV_NATIVE_INVALID);
+   assert(aluminos_anv_memory_allocate(owner, UINT64_MAX, 3, &a, &size) == ANV_NATIVE_INVALID);
    assert(a == 77 && size == 77 && provider.allocs == 0);
    provider.alloc_result = ANV_NATIVE_NOMEM;
-   assert(aluminos_anv_memory_allocate(owner, 1, &a, &size) == ANV_NATIVE_NOMEM);
+   assert(aluminos_anv_memory_allocate(owner, 1, 3, &a, &size) == ANV_NATIVE_NOMEM);
    assert(a == 77 && size == 77);
    provider.alloc_result = ANV_NATIVE_OK;
-   assert(aluminos_anv_memory_allocate(owner, 4097, &a, &size) == ANV_NATIVE_OK && size == 8192);
-   assert(aluminos_anv_memory_allocate(owner, 4096, &b, &size) == ANV_NATIVE_OK && b > a);
+   assert(aluminos_anv_memory_allocate(owner, 4097, 1, &a, &size) == ANV_NATIVE_OK && size == 8192);
+   assert(aluminos_anv_memory_allocate(owner, 4096, 3, &b, &size) == ANV_NATIVE_OK && b > a);
    assert(aluminos_anv_owner_destroy(owner) == ANV_NATIVE_BUSY);
    assert(aluminos_anv_owner_unclaim(owner) == ANV_NATIVE_BUSY);
    void *cpu = NULL;
@@ -369,10 +372,10 @@ int main(void)
       p->malformed = failure == 0;
       a = 77; size = 77;
       if (!failure) {
-         assert(aluminos_anv_memory_allocate(owner, 4096, &a, &size) == ANV_NATIVE_LOST);
+         assert(aluminos_anv_memory_allocate(owner, 4096, 3, &a, &size) == ANV_NATIVE_LOST);
          assert(a == 77 && size == 77);
       } else {
-         assert(aluminos_anv_memory_allocate(owner, 4096, &a, &size) == ANV_NATIVE_OK);
+         assert(aluminos_anv_memory_allocate(owner, 4096, 3, &a, &size) == ANV_NATIVE_OK);
          if (failure == 1) p->bind_result = ANV_NATIVE_LOST;
          enum anv_native_status result = aluminos_anv_memory_bind(owner, a, 0x100000);
          if (failure == 1) assert(result == ANV_NATIVE_LOST);
@@ -402,7 +405,7 @@ int main(void)
       struct provider *p = calloc(1, sizeof(*p));
       owner = aluminos_anv_owner_create(p, &ops);
       assert(aluminos_anv_owner_claim(owner) == ANV_NATIVE_OK);
-      assert(aluminos_anv_memory_allocate(owner, 4096, &a, &size) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_allocate(owner, 4096, 3, &a, &size) == ANV_NATIVE_OK);
       assert(aluminos_anv_memory_bind(owner, a, 0x100000) == ANV_NATIVE_OK);
       p->bad_completion = failure;
       if (!failure) p->execute_result = ANV_NATIVE_LOST;

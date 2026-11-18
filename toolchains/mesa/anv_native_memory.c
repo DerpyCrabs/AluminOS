@@ -15,6 +15,7 @@ struct allocation {
    struct anv_native_allocation memory;
    uint64_t address;
    uint32_t handle;
+   uint8_t pat;
    bool bound;
 };
 struct aluminos_anv_owner {
@@ -182,10 +183,10 @@ aluminos_anv_owner_mark_lost(struct aluminos_anv_owner *owner)
 }
 
 enum anv_native_status
-aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size,
+aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size, uint8_t pat,
                              uint32_t *handle, uint64_t *actual_size)
 {
-   if (!handle || !actual_size || !size || size > SIZE_MAX - 4095)
+   if ((pat != 1 && pat != 3) || !handle || !actual_size || !size || size > SIZE_MAX - 4095)
       return ANV_NATIVE_INVALID;
    size = (size + 4095) & ~UINT64_C(4095);
    enum anv_native_status status = enter(owner);
@@ -194,7 +195,7 @@ aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size,
    if (!owner->next_handle) return finish(owner, ANV_NATIVE_NOMEM);
    struct allocation *a = calloc(1, sizeof(*a));
    if (!a) return finish(owner, ANV_NATIVE_NOMEM);
-   status = owner->ops.allocate(owner->context, size, &a->memory);
+   status = owner->ops.allocate(owner->context, size, pat, &a->memory);
    if (status != ANV_NATIVE_OK && status != ANV_NATIVE_LOST &&
        (unsigned)status <= ANV_NATIVE_LOST &&
        !a->memory.token && !a->memory.cpu && !a->memory.size) {
@@ -203,6 +204,7 @@ aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size,
    }
    /* Even a malformed successful reply may own DMA backing. Quarantine it,
     * never guess a safe release and never publish its handle to ANV. */
+   a->pat = pat;
    a->handle = owner->next_handle++;
    a->next = owner->allocations;
    owner->allocations = a;
@@ -248,7 +250,7 @@ aluminos_anv_memory_bind(struct aluminos_anv_owner *owner, uint32_t handle, uint
    for (struct allocation *b = owner->allocations; b; b = b->next)
       if (b->bound && raw < b->address + b->memory.size && b->address < raw + a->memory.size)
          return finish(owner, ANV_NATIVE_INVALID);
-   status = owner->ops.bind(owner->context, a->memory.token, raw, a->memory.size, 3);
+   status = owner->ops.bind(owner->context, a->memory.token, raw, a->memory.size, a->pat);
    if (status == ANV_NATIVE_OK) { a->bound = true; a->address = raw; }
    return finish(owner, status);
 }

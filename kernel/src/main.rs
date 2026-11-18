@@ -540,19 +540,23 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     let dma_wc: Option<aluminos_memory::PhysRange> = None;
     #[cfg(all(target_arch="x86_64",not(feature="test-memory")))]
     let dma_wc = launch.as_ref().and_then(boot_launch::Verified::intel_gpu).map(|_| {
-        const BYTES: usize = 16 * 4096;
+        const MEDIA_BYTES: u64 = 16 * 4096;
         // Reserve a prefix of ordinary available RAM before building the HHDM.
         // The media CTB, LRC, HWSP, fence and ring fit in sixteen pages.
         let entry = memory.entries().iter().filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE
-            && e.base >= 0x100000 && e.length > BYTES as u64 && e.base < (1 << 40) - BYTES as u64)
+            && e.base >= 0x100000 && e.length > MEDIA_BYTES && e.base < (1 << 40) - MEDIA_BYTES)
             .max_by_key(|e| e.length).expect("media DMA control RAM");
-        let range=aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(entry.base),BYTES as u64).unwrap();
+        // Keep most of the extent for ordinary WB allocations. ANV can use
+        // coherent backing when this optional WC capacity is exhausted.
+        let bytes = (entry.length / 8).min(256 << 20).min((1 << 40) - entry.base)
+            .max(MEDIA_BYTES) & !4095;
+        let range=aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(entry.base),bytes).unwrap();
         // SAFETY: the sole boot CPU owns these unused pages; remove any WB
         // cache lines before switching to the new root's only mapping (WC).
         unsafe {
             let base = entry.base.checked_add(hhdm).expect("DMA boot RAM address") as *mut u8;
-            base.write_bytes(0,BYTES);
-            arch::dma::clean_owned_pages(core::slice::from_raw_parts_mut(base,BYTES))
+            base.write_bytes(0,bytes as usize);
+            arch::dma::clean_owned_pages(core::slice::from_raw_parts_mut(base,bytes as usize))
         }.expect("DMA cache transition");
         range
     });

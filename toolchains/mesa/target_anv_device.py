@@ -73,8 +73,8 @@ def adapt_device(text):
                 '   return VK_ERROR_FEATURE_NOT_PRESENT;')
     text = body(text, 'const struct intel_device_info_pat_entry *\nanv_device_get_pat_entry(',
                 'struct intel_pagefault_buffer *\nanv_device_alloc_get_vm_faults(',
-                '   /* All admitted native allocations use the owner\'s WB PAT[3]. */\n'
-                '   return &device->info->pat.cached_coherent;')
+                '   return alloc_flags & ANV_BO_ALLOC_HOST_CACHED ?\n'
+                '      &device->info->pat.cached_coherent : &device->info->pat.writecombining;')
     start = text.index('struct intel_pagefault_buffer *\nanv_device_alloc_get_vm_faults(')
     opening = text.index('\n{', start)
     text = text[:opening] + '\n{\n   return NULL; /* Native faults arrive through the owner status. */\n}\n'

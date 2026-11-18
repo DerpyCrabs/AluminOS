@@ -9,8 +9,8 @@ static bool recorded_install;
 static enum anv_native_status provider_result;
 VkResult vk_device_set_lost(struct vk_device *device,const char *message,...)
 {(void)message;device->lost++;return VK_ERROR_DEVICE_LOST;}
-static enum anv_native_status allocate_stub(void *p,uint64_t s,struct anv_native_allocation *o)
-{(void)p;(void)s;(void)o;abort();}
+static enum anv_native_status allocate_stub(void *p,uint64_t s,uint8_t pat,struct anv_native_allocation *o)
+{(void)p;(void)s;(void)pat;(void)o;abort();}
 static enum anv_native_status release_stub(void *p,uint64_t t)
 {(void)p;(void)t;abort();}
 static enum anv_native_status bind_stub(void *p,uint64_t t,uint64_t a,uint64_t s,uint8_t pat)
