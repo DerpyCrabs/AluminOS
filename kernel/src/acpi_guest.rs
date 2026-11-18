@@ -172,7 +172,10 @@ pub unsafe fn start(
                     writeln!(console,"AluminOS: Intel RCS context-bytes={} ring-bytes={} lrca={:#x} registered=0",
                         memory.context.len(),memory.ring.len(),memory.lrca).ok();
                     match crate::intel_memory::enable_ct(&mut memory,device,host){
-                        Ok((rpn,rp0,limits))=>{writeln!(console,"AluminOS: Intel GuC CTB enabled bytes={} pat=3 submissions=0 SLPC fused-ratios={rpn}..{rp0} task-limits={limits:#010x}",memory.ct.len()).ok();}
+                        Ok((rpn,rp0,limits))=>{
+                            writeln!(console,"AluminOS: Intel GuC CTB enabled bytes={} pat=3",memory.ct.len()).ok();
+                            writeln!(console,"AluminOS: Intel GuC SLPC fused-ratios={rpn}..{rp0} task-limits={limits:#010x}").ok();
+                        }
                         Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
                     }
                     match crate::intel_memory::probe_ct(&mut memory,device,host){

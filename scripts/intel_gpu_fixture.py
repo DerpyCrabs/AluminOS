@@ -88,12 +88,18 @@ def verify(serial):
         raise ValueError('GuC is not running authenticated firmware')
     config=verify_hwconfig(serial)
     verify_topology(serial,config[3],config[4])
-    ct=re.findall(r'^AluminOS: Intel GuC CTB enabled bytes=(\d+) pat=(\d+) submissions=0$',serial,re.M)
+    ct=re.findall(r'^AluminOS: Intel GuC CTB enabled bytes=(\d+) pat=(\d+)(?= |$)',serial,re.M)
     if ct!=[('24576','3')]:raise ValueError('missing unique coherent CTB registration')
-    reply=re.findall(r'^AluminOS: Intel GuC CTB response=Reply \{ fence: 1, kind: Failure, data: (\d+), words: 2, next_head: 2 \} gpu-commands=0$',serial,re.M)
-    if len(reply)!=1 or not 0<int(reply[0])<=0x0fffffff:raise ValueError('missing unique fenced CTB rejection')
-    registered=re.findall(r'^AluminOS: Intel RCS registration=Reply \{ fence: 2, kind: Success, data: 0, words: 2, next_head: 4 \} context=1 scheduled=0$',serial,re.M)
+    reply=re.findall(r'^AluminOS: Intel GuC CTB response=Reply \{ fence: (\d+), kind: Failure, data: (\d+), words: 2, next_head: (\d+) \} gpu-commands=0$',serial,re.M)
+    if len(reply)!=1:raise ValueError('missing unique fenced CTB rejection')
+    fence,error,head=map(int,reply[0])
+    if not (0<fence<=65535 and 0<error<=0x0fffffff and head<4096):
+        raise ValueError('invalid fenced CTB rejection')
+    registered=re.findall(r'^AluminOS: Intel RCS registration=Reply \{ fence: (\d+), kind: Success, data: 0, words: 2, next_head: (\d+) \} context=1 scheduled=0$',serial,re.M)
     if len(registered)!=1:raise ValueError('missing unique RCS registration acknowledgement')
+    reg_fence,reg_head=map(int,registered[0])
+    if not (fence<reg_fence<=65535 and reg_head<4096):
+        raise ValueError('invalid RCS registration acknowledgement')
     completed=re.findall(r'^AluminOS: Intel RCS scheduled=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} context=1 completion=0x51c0ffee high=0 gpu-commands=1 log-pending=(true|false)$',serial,re.M)
     if len(completed)!=1:raise ValueError('missing unique GPU PPGTT completion and scheduling event')
     fence,head,pending=completed[0]
@@ -107,7 +113,7 @@ def verify(serial):
     expected_repeated=[(str(i),hex(0x51c0ffee+i-1),str(i*136)) for i in (2,3)]
     if repeated!=expected_repeated:raise ValueError('missing ordered fresh repeated RCS completions')
     tlb=re.findall(r'^AluminOS: Intel RCS tlb-before=(\d+) sequence=(\d+) reply=Reply \{ fence: (\d+), kind: Event, data: 28673, words: 3, next_head: (\d+) \} mode=heavy cache-flush=1$',serial,re.M)
-    if [(before,sequence) for before,sequence,_,_ in tlb]!=[('2','5'),('3','8')]:
+    if [event[0] for event in tlb]!=['2','3'] or not (reg_fence<int(tlb[0][1])<int(tlb[1][1])<=65535):
         raise ValueError('missing unique sequenced heavy TLB invalidations')
     if any(int(fence)>65535 or int(head)>=4096 for _,_,fence,head in tlb):
         raise ValueError('invalid TLB completion CTB position')

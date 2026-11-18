@@ -318,6 +318,11 @@ class NativeFixture(unittest.TestCase):
         serial='\n'.join([claim,ggtt,backing,discovery,ready,hwconfig,topology,ct,reply,registered,completed,irq,spaces,*tlb,*remap,*repeated,*batches,stream,provider,retired])
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}):
             self.assertEqual(fixture.verify(serial),{'enabled':True,'pci_claim':True,'ggtt_readback':True,'firmware_backing':True,'guc_ready':True,'hwconfig_readback':True,'topology_readback':True,'ctb_registered':True,'ctb_exchange':True,'rcs_registered':True,'gpu_commands':True,'rcs_irq':True,'rcs_retired':True,'rcs_batches':3,'rcs_tlb':2,'rcs_remaps':2,'rcs_stream':40,'rcs_wraps':1,'anv_provider':True})
+            # GuC power control can use transport slots before RCS admission.
+            shifted=serial.replace(reply,reply.replace('fence: 1','fence: 4').replace('next_head: 2','next_head: 10'))
+            shifted=shifted.replace(registered,registered.replace('fence: 2','fence: 5').replace('next_head: 4','next_head: 12'))
+            shifted=shifted.replace('sequence=8','sequence=11').replace('sequence=5','sequence=8')
+            self.assertEqual(fixture.verify(shifted),fixture.verify(serial))
             for bad in ['',claim,ggtt,serial+'\n'+serial,serial+'\n'+ggtt,
                         serial.replace(stream,''),serial+'\n'+stream,
                         serial.replace(provider,''),serial+'\n'+provider,
@@ -340,12 +345,12 @@ class NativeFixture(unittest.TestCase):
                         serial.replace('24576','4096'),serial.replace(reply,''),serial+'\n'+reply,
                         serial.replace('fence: 1','fence: 2'),serial.replace('kind: Failure','kind: Success'),
                         serial.replace('data: 97','data: 0'),serial.replace('data: 97','data: 4294967295'),
-                        serial.replace('words: 2','words: 3'),serial.replace('next_head: 2','next_head: 0'),
+                        serial.replace('words: 2','words: 3'),serial.replace('next_head: 2','next_head: 4096'),
                         serial.replace(topology,''),serial+'\n'+topology,serial.replace('geometry: 255','geometry: 0'),
                         serial.replace('eu: 255','eu: 1'),serial.replace('total_eus: 128','total_eus: 64'),
                         serial.replace('release: 74','release: 70'),serial.replace(registered,''),serial+'\n'+registered,
                         serial.replace('context=1','context=2'),serial.replace('kind: Success','kind: Failure'),
-                        serial.replace('fence: 2','fence: 3'),serial.replace('next_head: 4','next_head: 5'),
+                        serial.replace('fence: 2','fence: 0'),serial.replace('next_head: 4','next_head: 4096'),
                         serial.replace('data: 0','data: 1'),serial.replace('engines=1','engines=0'),
                         serial.replace(completed,''),serial+'\n'+completed,
                         serial.replace('0x51c0ffee','0x0'),serial.replace('high=0','high=1'),
