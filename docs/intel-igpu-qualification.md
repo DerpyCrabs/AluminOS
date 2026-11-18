@@ -540,6 +540,22 @@ begin was 0.0047 ms. This localizes the long gaps in this capture upstream
 of ring publication. It does not distinguish app scheduling, Mesa waits
 or dispatch to the GPU owner. Diagnostic code was removed after capture.
 
+Mind diagnostic `1794992380513865729-3882702` measured the C ANV owner by
+receipt. In 86 of 114 inter-pass gaps above 1 ms the submit callback also
+exceeded 1 ms; none of these 114 had owner mutex acquisition, admission
+polling, blocking retirement, or allocation lookup above 1 ms.
+In `1794992535078660120-3907009` the dispatcher's existing profile split
+that callback into entry, execution and return. Join RCS-clock batches to
+Vulkan query ticks as above, then select the RCS dispatch interval entirely
+inside the matching owner's callback by its monotonic timestamp. Across
+887 matches, 105 inter-pass gaps exceeded 1 ms. In all 75 of these with
+QueueSubmit above 1 ms, dispatch entry to invocation exceeded 1 ms (median
+3.278 ms); invocation and return medians were 0.006 and 0.007 ms. This
+localizes this subset to admission/scheduling of work on the device home.
+It does not identify the competing operation. Both runs passed validation;
+temporary instrumentation is archived as `owner-span.patch` and
+`dispatch-span.patch` in their respective remote invocation directories.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
