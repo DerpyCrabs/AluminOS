@@ -17,10 +17,10 @@ pub enum Error<E>{Io(E),Wire(wire::Error),Poisoned,Clock,Timeout,Fence{expected:
 #[repr(u32)]
 pub enum TlbTarget { Engines = 0, GuC = 3 }
 
-pub struct Queue {tail:u32,head:u32,fence:u16,poisoned:bool,log_pending:bool}
+pub struct Queue {tail:u32,head:u32,sequence:u32,poisoned:bool,log_pending:bool}
 impl Queue {
     /// Only after successful initial CTB registration with zeroed descriptors.
-    pub fn registered()->Self{Self{tail:0,head:0,fence:0,poisoned:false,log_pending:false}}
+    pub fn registered()->Self{Self{tail:0,head:0,sequence:0,poisoned:false,log_pending:false}}
     /// GuC log backing is retained; no flush-complete is sent until copied.
     pub fn log_pending(&self)->bool{self.log_pending}
     pub fn request<I:Io>(&mut self,io:&mut I,action:u16,payload:&[u32],
@@ -43,13 +43,13 @@ impl Queue {
         self.exchange(io,0x4503,&[context],Some((context,0x4600,3)),send,recv,out)
     }
     /// Heavy invalidation with cache flush for engine translations or the GuC GGTT (GuC 70 ABI).
-    /// The sequence is globally unique in this serialized CT owner. Only the
+    /// There is at most one pending invalidation. Only the
     /// matching TLB_DONE event completes it; a CT response is not completion.
     /// The caller must publish PTE writes first and retain old/new backing
     /// through completion. This does not itself grant CPU table ownership.
     pub fn invalidate_tlb<I:Io>(&mut self,target:TlbTarget,io:&mut I,
         send:&mut[u32],recv:&mut[u32],out:&mut[u32])->Result<(u32,wire::Reply),Error<I::Error>>{
-        let sequence=u32::from(self.fence.checked_add(1).ok_or(Error::Poisoned)?);
+        let sequence=self.sequence.wrapping_add(1);
         let reply=self.exchange(io,0x7000,&[sequence,0x80000000 | target as u32],Some((sequence,0x7001,3)),send,recv,out)?;
         Ok((sequence,reply))
     }
@@ -64,8 +64,10 @@ impl Queue {
         send:&mut[u32])->Result<u16,Error<I::Error>>{
         if self.poisoned{return Err(Error::Poisoned);}
         if send.len()!=layout::H2G_BYTES/4{return Err(Error::Wire(wire::Error::Geometry));}
-        // Never reuse a fence in this initial serialized owner.
-        let fence=self.fence.checked_add(1).ok_or(Error::Poisoned)?;
+        // The CT header carries the low 16 bits. Synchronous replies are
+        // consumed before another request can publish; ambiguous I/O poisons the queue.
+        let sequence=self.sequence.wrapping_add(1);
+        let fence=sequence as u16;
         let mut packet=[0;wire::MAX_MESSAGE_WORDS];
         let count=wire::request(&mut packet,fence,action,0,payload,fast).map_err(Error::Wire)?;
         self.poisoned=true;
@@ -77,7 +79,7 @@ impl Queue {
         }
         io.publish();
         io.write(layout::H2G_DESCRIPTOR+4,tail).map_err(Error::Io)?;
-        self.tail=tail;self.fence=fence;
+        self.tail=tail;self.sequence=sequence;
         io.publish();io.notify().map_err(Error::Io)?;
         Ok(fence)
     }

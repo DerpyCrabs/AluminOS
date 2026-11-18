@@ -1368,6 +1368,25 @@ fn ctb_enabled_context_kick_is_fast_without_fake_completion(){
     assert_eq!(ct_exchange(&mut q,&mut io).unwrap().fence,1501);
 }
 #[test]
+fn ctb_wire_fence_wrap_preserves_full_tlb_sequence(){
+    let mut io=CtModel::new(None);let mut q=ct_queue::Queue::registered();
+    let mut send=vec![0;1024];let mut recv=vec![0;4096];let mut out=[0;256];
+    for _ in 0..u16::MAX {
+        q.submit(&mut io,1,&mut send).unwrap();
+        io.writes.clear();
+    }
+    io.reply=Some((0,0xf0000000));
+    assert_eq!(ct_exchange(&mut q,&mut io).unwrap().fence,0);
+    io.reply=None;
+    let start=io.ram[1] as usize;
+    let event=ct_setup::G2H_RING/4+2;
+    io.ram[event..event+3].copy_from_slice(&[2,0x90007001,65537]);
+    io.ram[(ct_setup::G2H_DESCRIPTOR+4)/4]=5;
+    let (sequence,_)=q.invalidate_tlb(ct_queue::TlbTarget::Engines,&mut io,&mut send,&mut recv,&mut out).unwrap();
+    assert_eq!(sequence,65537);
+    assert_eq!(io.ram[ct_setup::H2G_RING/4+(start+2)%1024],sequence);
+}
+#[test]
 fn ctb_partial_kick_publication_poison_prevents_replay(){
     for offset in [ct_setup::H2G_RING,ct_setup::H2G_RING+4,ct_setup::H2G_RING+8,4]{
         let mut io=CtModel::new(None);io.fail_write=Some(offset);
