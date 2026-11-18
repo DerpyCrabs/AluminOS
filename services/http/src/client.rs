@@ -439,15 +439,18 @@ impl Manager {
         {
             return Err(Error::Network(aluminos_network::Error::InvalidName));
         }
-        let wait = queue && (self.sessions.len() == self.transport_capacity() || !self.queued.is_empty());
+        let mut wait = queue && (self.sessions.len() == self.transport_capacity() || !self.queued.is_empty());
         let transport = if wait {
             Transport::Unbound
         } else {
-            let query = self
-                .network
-                .start_resolve_ipv4(dns_server, &route.server_name, now_ms)
-                .map_err(Error::Network)?;
-            Transport::Resolving { query, port }
+            match self.network.start_resolve_ipv4(dns_server, &route.server_name, now_ms) {
+                Ok(query) => Transport::Resolving { query, port },
+                Err(aluminos_network::Error::WouldBlock) if queue => {
+                    wait = true;
+                    Transport::Unbound
+                }
+                Err(error) => return Err(Error::Network(error)),
+            }
         };
         self.now = now_ms;
         let id = RequestId(self.next);

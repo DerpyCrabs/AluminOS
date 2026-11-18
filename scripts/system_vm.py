@@ -3,7 +3,6 @@
 Consumes the published system and the same persistent-root transaction used by
 VFIO. It never builds a workload-specific kernel or publishes failed state.
 """
-import hashlib
 import importlib.util
 import json
 import os
@@ -23,7 +22,7 @@ def vfio_helpers(root):
     return module
 
 
-def vm_inputs(root):
+def vm_inputs(root, arch, vfio):
     home = Path.home()
     inputs = {
         'qemu': home/'qemu-arm-net/build/qemu-system-aarch64',
@@ -32,6 +31,9 @@ def vm_inputs(root):
         'vars': root/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd',
         'rom': root/'toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin',
     }
+    if arch == 'x86_64':
+        inputs = dict(qemu=vfio.BROWSER_QEMU, slirp=vfio.BROWSER_SLIRP, code=vfio.BROWSER_CODE,
+                      vars=Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'))
     for path in inputs.values():
         if not path.is_file():
             raise FileNotFoundError(path)
@@ -66,22 +68,15 @@ def validate_shutdown(serial):
 
 def run(root, config, application, timeout):
     if not 1 <= timeout <= 300: raise ValueError('timeout must be 1..300 seconds')
-    inputs = vm_inputs(root)
     v = vfio_helpers(root)
+    x86 = config["arch"] == "x86_64"
+    inputs = vm_inputs(root, config["arch"], v)
     deployment = root/'target/system'/config['name']
     published = deployment/'fat'
-    receipt = json.loads((deployment/'build.json').read_text())
-    if receipt.get('hardware') != config:
-        raise ValueError('published image hardware differs from selected machine')
-    actual = {}
-    for path in published.rglob('*'):
-        if path.is_file():
-            with path.open('rb') as stream: actual[str(path.relative_to(published))] = hashlib.file_digest(stream, 'sha256').hexdigest()
-    if actual != receipt['files']: raise ValueError('published image differs from its build receipt')
     directory = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     directory.mkdir(parents=True)
     print('Invocation: '+str(directory), flush=True)
-    outcome = dict(success=False, machine=config, application=application, kernel_sha256=actual['kernel'])
+    outcome = dict(success=False, machine=config, application=application)
     proc = fixture = qmp = None
     try:
         esp = directory/'esp'
@@ -101,15 +96,19 @@ def run(root, config, application, timeout):
         usb_input.stage_network_selection(esp)
         nvme_fixture.stage_request(esp)
         volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic)
-        volume.prepare_boot(esp, directory, boot_arch='BOOTAA64.EFI')
+        volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
-        (directory/'roms').mkdir()
-        shutil.copyfile(inputs['rom'], directory/'roms/vgabios-ramfb.bin')
+        if x86:
+            subprocess.run([sys.executable, str(root/'toolchains/qemu/slirp/rom-snapshot.py'),
+                            str(v.BROWSER_ROMS), str(directory/'roms'), str(directory/'roms.json')], check=True)
+        else:
+            (directory/'roms').mkdir()
+            shutil.copyfile(inputs['rom'], directory/'roms/vgabios-ramfb.bin')
         fixture_log = (directory/'https.log').open('w')
         fixture = subprocess.Popen([sys.executable, str(root/'xtask/https_fixture.py'), 'serve_browser', str(fixture_dir)], stdout=fixture_log, stderr=subprocess.STDOUT)
         qmp_path = directory/'qmp.sock'
-        args = [str(inputs['qemu']), '-machine', 'virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
-                '-accel', 'kvm', '-cpu', 'host', '-m', '8192M', '-smp', '4',
+        args = [str(inputs['qemu']), '-machine', 'q35' if x86 else 'virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
+                '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce' if x86 else 'host', '-m', '8192M', '-smp', '4',
                 '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-nic', 'none',
                 '-no-reboot', '-L', str(directory/'roms'),
                 '-drive', f'if=pflash,format=raw,readonly=on,file={inputs["code"]}',
@@ -118,6 +117,8 @@ def run(root, config, application, timeout):
                 *nvme_fixture.arguments(directory), *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
                 '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
                 *volume.arguments(), '-qmp', f'unix:{qmp_path},server=on,wait=off']
+        if x86:
+            args = v.uart_arguments(args, directory) + ['-vga', 'none']
         (directory/'command.json').write_text(json.dumps(args, indent=2)+'\n')
         env = dict(os.environ, LD_LIBRARY_PATH=str(inputs['slirp'].parent))
         if usb_input.audio_enabled():

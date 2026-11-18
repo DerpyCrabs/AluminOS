@@ -8,22 +8,12 @@ import time
 import intel_gpu_probe as ownership
 
 _active = None
-REQUEST = b'AluminOS Intel GPU v1\npci=0000:00:06.0\nid=8086:7d51\nmode=offscreen\n'
-PERMISSION = 'intel-gpu=8086:7d51@0000:00:06.0-flr-headless-v1'
 QEMU = ownership.ROOT/'target/intel-qemu/build/qemu-system-x86_64'
 
-def contract_path(root):return root/'board/qemu-q35/intel-launch-contract.txt'
 
 def preflight():
     if not QEMU.is_file() or not os.access(QEMU, os.X_OK):
         raise ValueError(f'Missing Intel QEMU executable: {QEMU}')
-
-def stage_contract(esp, root):
-    if not enabled():return
-    original=(root/'board/qemu-q35/browser-nvidia-launch-contract.txt').read_bytes()
-    if (esp/'launch-contract').read_bytes()!=original:raise ValueError('unexpected source launch contract')
-    (esp/'launch-contract').write_bytes(contract_path(root).read_bytes())
-MODULE = '    module_path: boot():/intel-gpu-request\n    module_string: aluminos-intel-gpu-v1\n'
 
 def enabled():
     value=os.environ.get('ALUMINOS_INTEL_GPU','0')
@@ -49,14 +39,6 @@ def arguments():
     if not enabled():return []
     if _active is None:raise RuntimeError('Intel arguments require active ownership')
     return ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=off,rombar=0,ats=off']
-
-def stage_request(esp):
-    if not enabled():return
-    if PERMISSION not in (esp/'launch-contract').read_text().splitlines():
-        raise ValueError('image lacks Intel launch permission')
-    config=esp/'limine.conf';text=config.read_text();path=esp/'intel-gpu-request'
-    if path.exists() or 'aluminos-intel-gpu-v1' in text:raise ValueError('duplicate Intel runtime request')
-    path.write_bytes(REQUEST);config.write_text(text+MODULE)
 
 def started(process):
     if not enabled():return

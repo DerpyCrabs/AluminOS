@@ -46,7 +46,7 @@ pub struct BrowserOwner {
     wake: ExecutorWake,
     hooks: Hooks,
     state: spin::Mutex<State>,
-    #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell<crate::browser_gpu::Backend>,
+    #[cfg(feature="test-browser-mesa")] gpu:Option<core::cell::UnsafeCell<crate::browser_gpu::Backend>>,
     // Snapshot before moving the device to its exclusive compositor owner.
     #[cfg(feature="test-browser-mesa")] display_irq:Option<(usize,aluminos_platform::IrqSource)>,
     // Immutable selected modes: frontend reads do not enter the GPU owner.
@@ -169,21 +169,21 @@ impl BrowserOwner {
         let runtime = Activation::new(hooks.fatal);
         let identity = aluminos_browser_services::Activation::new(hooks.fatal);
         #[cfg(feature="test-browser-mesa")]
-        let output_timing = {
-            let device=inputs.gpu.as_ref().unwrap_or_else(||(hooks.fatal)());
+        let output_timing = inputs.gpu.as_ref().map(|device| {
             (0..device.output_count()).map(|index| {
                 let (display,head,mode)=device.output_mode(index).unwrap_or_else(|_|(hooks.fatal)());
                 let rate=mode.refresh_millihz().filter(|rate|*rate!=0).unwrap_or_else(||(hooks.fatal)());
                 ((u64::from(display)<<32)|u64::from(head),rate)
             }).collect()
+        }).unwrap_or_default();
+        #[cfg(feature="test-browser-mesa")]
+        let display_irq=match inputs.gpu.as_ref() {
+            Some(crate::browser_gpu::Device::Nvidia(device))=>aluminos_display::Display::wake_source(&**device),
+            Some(crate::browser_gpu::Device::Intel(..))=>None,
+            None=>inputs.display.wake_source(),
         };
         #[cfg(feature="test-browser-mesa")]
-        let display_irq=match inputs.gpu.as_ref().unwrap_or_else(||(hooks.fatal)()) {
-            crate::browser_gpu::Device::Nvidia(device)=>aluminos_display::Display::wake_source(&**device),
-            crate::browser_gpu::Device::Intel(..)=>None,
-        };
-        #[cfg(feature="test-browser-mesa")]
-        let gpu=crate::browser_gpu::Backend::new(inputs.gpu.take().unwrap_or_else(||(hooks.fatal)()),host);
+        let gpu=inputs.gpu.take().map(|d|core::cell::UnsafeCell::new(crate::browser_gpu::Backend::new(d,host)));
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
         let result = Self {
             host,
@@ -191,7 +191,7 @@ impl BrowserOwner {
             wake,
             hooks,
             state: spin::Mutex::new(state),
-            #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell::new(gpu),
+            #[cfg(feature="test-browser-mesa")] gpu,
             #[cfg(feature="test-browser-mesa")] display_irq,
             #[cfg(feature="test-browser-mesa")] output_timing,
             #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64::new(0),
@@ -425,7 +425,7 @@ impl BrowserOwner {
         // SAFETY: only this dedicated task can enter; no callback reenters GPU
         // access, and no State/seat/IRQ lock is held across Mesa calls. Capture
         // destruction may enter the independent metadata registry.
-        run(unsafe {&mut *self.gpu.get()})
+        run(unsafe {&mut *self.gpu.as_ref().expect("GPU compositor").get()})
     }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn request_compositor_stop(&self) {
@@ -462,7 +462,7 @@ impl BrowserOwner {
         #[cfg(feature="test-browser-mesa")]
         let mut gpu_progress=false;
         #[cfg(feature="test-browser-mesa")]
-        if let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|error| {
+        if self.gpu.is_some() && let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-retirement failed error={error}"));self.die()
         }) {
             gpu_progress=true;
@@ -477,9 +477,9 @@ impl BrowserOwner {
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
         #[cfg(feature="test-browser-skia")]
-        {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};}
+        if self.gpu.is_some() {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};}
         #[cfg(feature="test-browser-skia")]
-        if let Some((image,capture,revision))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
+        if self.gpu.is_some() && let Some((image,capture,revision))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-painting import error={error}"));self.die()
         }) {
             gpu_progress=true;
@@ -580,7 +580,7 @@ impl BrowserOwner {
             drop(retired);
         }
         #[cfg(feature="test-browser-mesa")]
-        if self.with_gpu(|gpu|gpu.can_compose()).unwrap_or_else(|_|self.die())
+        if self.gpu.is_some() && self.with_gpu(|gpu|gpu.can_compose()).unwrap_or_else(|_|self.die())
             && let Some((index,frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
             self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial)).unwrap_or_else(|_|self.die());
             #[cfg(feature="test-browser-skia")]
@@ -1004,6 +1004,8 @@ unsafe impl NativeServices for BrowserOwner {
         let network_done=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
         // Only the device-backed compositor moves input service off this
         // owner. A CPU-rendered shell still drains its physical input here.
+        #[cfg(feature="test-browser-mesa")]
+        if self.gpu.is_none() {self.poll_input();}
         #[cfg(not(feature="test-browser-mesa"))]
         self.poll_input();
         if cfg!(feature="test-browser-google") {
@@ -1534,3 +1536,7 @@ pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*cons
     owner.with_gpu(|gpu|gpu.accept_painting(image,capture,revision)).unwrap_or_else(|_|owner.die());
     1
 }
+
+#[cfg(feature="test-browser-mesa")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_gpu_v1_available()->bool { SERVICES.get().gpu.is_some() }

@@ -77,8 +77,8 @@ def network_mode():
     if value!='auto' and not network_enabled():raise ValueError('USB network mode requires USB network')
     return value
 
-def stage_network_selection(esp):
-    mode=network_mode()
+def stage_network_selection(esp, mode=None):
+    if mode is None: mode=network_mode()
     if mode=='auto':return
     config=esp/'limine.conf';text=config.read_text()
     path=esp/'usb-network-selection'

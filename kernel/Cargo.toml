@@ -12,8 +12,6 @@ bench = false
 [features]
 # Shared system services; device backends are independent of the CPU ABI.
 system = ["test-browser-shell", "test-browser-gpu-smp", "native-browser-storage", "test-cxx-threads", "native-hda"]
-graphics-nvidia = ["test-browser-nvidia", "test-browser-skia"]
-graphics-virtio = []
 test-nvidia-compute = ["test-nvidia"]
 test-nvidia = []
 test-nvidia-retained = ["test-nvidia"]

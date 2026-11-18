@@ -87,7 +87,7 @@ impl<B:Bus> Controller<B> {
         for e in &endpoints {
             if e.attributes==3 && ethernet.is_some_and(|n|n.notification==*e) {
                 interval(speed,e.interval)?;
-                if !match speed {1=>e.packet<=64 && e.companion.is_none(),3=>e.packet<=1024 && e.companion.is_none(),4=>e.packet<=1024 && e.companion.is_some_and(|c|c.attributes==0 && c.burst==0 && c.bytes_per_interval==e.packet),_=>false} {return Err(Error::Unsupported);}
+                if !match speed {1=>e.packet<=64 && e.companion.is_none(),3=>e.packet<=1024 && e.companion.is_none(),4=>e.packet<=1024 && e.companion.is_some_and(|c|c.attributes==0 && c.burst==0 && (1..=e.packet).contains(&c.bytes_per_interval)),_=>false} {return Err(Error::Unsupported);}
                 continue;
             }
             if e.attributes!=2 {return Err(Error::Unsupported);}
@@ -137,7 +137,8 @@ impl<B:Bus> Controller<B> {
                 self.bus.write_word(at,(max_pstreams<<10)|(1<<15))?;
                 self.write64(at+8,self.bus.base()+(region+index*0x22000) as u64)?;
             }else{self.write64(at+8,rings[index][0].dequeue())?;}
-            self.bus.write_word(at+16,u32::from(e.packet)|if interrupt{u32::from(e.packet)<<16}else{0})?;
+            let interval_bytes = if interrupt { e.companion.map_or(e.packet, |c| c.bytes_per_interval) } else { 0 };
+            self.bus.write_word(at+16,u32::from(e.packet)|(u32::from(interval_bytes)<<16))?;
         }
         self.bus.publish();self.command(Trb::new(12,self.bus.base()+input as u64,0,u32::from(slot)<<24))?;
         let halted=alloc::vec![false;endpoints.len()];

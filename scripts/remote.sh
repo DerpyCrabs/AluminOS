@@ -11,9 +11,13 @@ machine=
 qemu_pinning=
 runner_override=
 gpu_selection=
+usb_ethernet=
 while (($#)); do
     case "$1" in
         --machine) machine=${2:?missing machine}; shift 2 ;;
+        --usb-ethernet)
+            usb_ethernet=auto; shift
+            if (($#)) && [[ "$1" != --* ]]; then usb_ethernet=$1; shift; fi ;;
         --gpu) gpu_selection=${2:?missing GPU selection}; shift 2 ;;
         --target) target=${2:?missing target}; shift 2 ;;
         --case) image_case=${2:?missing case}; shift 2 ;;
@@ -23,9 +27,12 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+if [[ -n "$usb_ethernet" && ( "$action" != run || "$usb_ethernet" != auto && ! "$usb_ethernet" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ) ]]; then
+    echo "--usb-ethernet requires run and optionally a physical USB port" >&2; exit 2
+fi
 if [[ -n "$gpu_selection" ]]; then
-    if [[ ( "$action" != run && "$action" != quake-linux ) || "$machine" != mind || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel ) ]]; then
-        echo '--gpu requires run or quake-linux on --machine mind and nvidia or intel' >&2; exit 2
+    if [[ ( "$action" != run && "$action" != quake-linux ) || "$machine" != mind || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel && ( "$gpu_selection" != virtio || "$action" != run ) ) ]]; then
+        echo '--gpu requires run or quake-linux on --machine mind and a supported GPU (nvidia, intel, or virtio for run)' >&2; exit 2
     fi
     if [[ "$gpu_selection" == intel ]]; then export ALUMINOS_INTEL_GPU=1; else export ALUMINOS_INTEL_GPU=0; fi
 fi
@@ -153,7 +160,7 @@ run_one() (
     # SSH joins command arguments into a remote shell string. Quote every slot,
     # including optional fields, so settings retain their positions.
     local remote_command name argument
-    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine"
+    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
     for name in ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
@@ -169,12 +176,11 @@ cd "$1"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_BUILD_JOBS=${7:-4}
 unset ALUMINOS_X86_SMP_NEGATIVE
-for setting in "${@:9}"; do export "$setting"; done
+for setting in "${@:11}"; do export "$setting"; done
 machine=${8:-}
 if [[ -n "$machine" ]]; then
     export ALUMINOS_MACHINE="$machine"
     export ALUMINOS_ARCH=$(python3 scripts/machine_config.py "$machine" arch)
-    export ALUMINOS_GRAPHICS=$(python3 scripts/machine_config.py "$machine" graphics)
 fi
 export ALUMINOS_VFIO_ESP="$PWD/target/system/${machine:-mind}/fat"
 export ALUMINOS_VKQUAKE_ASSETS="$PWD/target/vkquake-port/id1"
@@ -256,6 +262,7 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
     exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS VFIO diagnostic' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" "${vfio_args[@]}"
 fi
 if [[ "$2" == system-check ]]; then
+    python3 -B toolchains/ext4/test_browser_volume.py
     python3 -B scripts/test-machine.py
     python3 -B -m unittest discover -s tests/build-pipeline
     python3 -B scripts/test-system-vm.py
@@ -285,7 +292,11 @@ case "${ALUMINOS_EXT4_READ_DIAGNOSTIC:-0}" in
     *) echo "ALUMINOS_EXT4_READ_DIAGNOSTIC must be 0 or 1" >&2; exit 2 ;;
 esac
 if [[ "$2" == run ]]; then
-    exec python3 scripts/machine.py run --machine "$machine" --application "${5:-browser}" --timeout "$4"
+    ethernet_args=()
+    if [[ -n "${9:-}" ]]; then ethernet_args=(--usb-ethernet "$9"); fi
+    gpu_args=()
+    if [[ -n "${10:-}" ]]; then gpu_args=(--gpu "${10}"); fi
+    exec python3 scripts/machine.py run "${gpu_args[@]}" "${ethernet_args[@]}" --machine "$machine" --application "${5:-browser}" --timeout "$4"
 fi
 if [[ "$2" == build ]]; then
     exec python3 scripts/machine.py build --machine "$machine"

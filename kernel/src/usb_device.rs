@@ -108,6 +108,7 @@ pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend)->Res
     Ok(NativeUsb{host,controller,storage,diagnostic:None,#[cfg(feature="native-smp")]publisher:None,#[cfg(feature="native-smp")]network:None,#[cfg(feature="native-smp")]audio:None,watching:false,writing:false,recovering:false,reconnecting:false,#[cfg(feature="test-smp-host")]source,#[cfg(feature="test-smp-host")]route:None,last_counts,last_pen:None})
 }
 impl NativeUsb {
+    pub(crate) fn has_ethernet(&self) -> bool { !self.controller.ethernet_devices().is_empty() }
     #[cfg(feature="native-smp")]
     pub(crate) fn storage_owner(&self)->Option<aluminos_usb::storage_directory::Owner> {self.publisher.as_ref().map(|p|p.owner())}
     #[cfg(feature="native-smp")]
@@ -202,11 +203,11 @@ impl NativeUsb {
         self.storage.take_clients()
     }
     #[cfg(feature="test-smp-host")]
-    pub(crate) fn prepare_irq(&mut self)->Result<(usize,u32)> {
+    pub(crate) fn prepare_irq(&mut self, first: Option<(crate::arch::smp::ServiceDestination, &'static crate::frame_owner::Frames)>)->Result<(usize,u32)> {
         use aluminos_virtio::InterruptSetup;
         let _mask=Mask::new(self.host);
         let source=self.source.take().ok_or(Error::Controller)?;
-        let route=crate::arch::irq_boot::add_service_irq(self.host,source).map_err(backend)?;
+        let route=match first { Some((dest,frames)) => crate::arch::irq_boot::prepare_service_irq(self.host,source,dest,frames), None => crate::arch::irq_boot::add_service_irq(self.host,source) }.map_err(backend)?;
         let vector=self.controller.bus_mut().backend.prepare_interrupts(&route).map_err(backend)?;
         if vector!=0{return Err(Error::Unsupported);}
         self.controller.bus_mut().backend.activate_interrupts().map_err(backend)?;

@@ -160,6 +160,22 @@ class BrowserVolume(unittest.TestCase):
                 install_paks(self.root/'missing.raw',self.image,payloads,{},self.root)
             self.assertFalse(self.image.exists())
 
+    def test_published_generation_survives_copy_to_another_directory(self):
+        import json
+        from shutil import copyfile
+        from system_root_store import SystemRootStore
+        store = SystemRootStore(self.root)
+        name = 'system-root-' + '1' * 32 + '.raw'
+        with (self.root / name).open('wb') as image:
+            image.truncate(128 * 1024 * 1024)
+        store.receipt.write_text(json.dumps(dict(image=name, identity=[0]*6)))
+        moved = self.root / 'moved'
+        moved.mkdir()
+        copyfile(store.receipt, moved / store.receipt.name)
+        with (moved / name).open('wb') as image:
+            image.truncate((self.root / name).stat().st_size)
+        self.assertEqual(SystemRootStore(moved).active()[0], moved / name)
+
     def test_resource_upgrade_preserves_user_data_and_refuses_unowned_conflicts(self):
         import system_root_store as store
         digest=self.archive([('res/keep',b'old',tarfile.REGTYPE),('res/remove',b'remove',tarfile.REGTYPE)])

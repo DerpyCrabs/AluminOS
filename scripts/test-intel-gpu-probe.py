@@ -277,17 +277,6 @@ class NativeFixture(unittest.TestCase):
                 with fixture.assignment(Path('/unused'),30):self.fail('unverified QEMU admitted')
             assign.assert_not_called()
 
-    def test_request_requires_permission_and_cannot_be_staged_twice(self):
-        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}):
-            esp=Path(tmp);(esp/'limine.conf').write_text('initial\n');(esp/'launch-contract').write_text('')
-            with self.assertRaises(ValueError):fixture.stage_request(esp)
-            self.assertFalse((esp/'intel-gpu-request').exists())
-            (esp/'launch-contract').write_text(fixture.PERMISSION+'\n')
-            fixture.stage_request(esp)
-            self.assertEqual((esp/'intel-gpu-request').read_bytes(),fixture.REQUEST)
-            self.assertEqual((esp/'limine.conf').read_text(),'initial\n'+fixture.MODULE)
-            with self.assertRaises(ValueError):fixture.stage_request(esp)
-
     def test_real_pid_identity_retained_until_reaped(self):
         with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}),patch.object(fixture,'_active',Path(tmp)):
             process=Mock(pid=os.getpid());process.poll.return_value=None

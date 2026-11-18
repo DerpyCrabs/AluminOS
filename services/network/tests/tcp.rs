@@ -614,3 +614,56 @@ fn dns_delayed_reordered_replies_and_cancelled_identity_do_not_cross_queries() {
     assert_eq!(network.resolve_result(replacement.unwrap(), 3000), Ok(Some([192,0,2,3])));
     assert_eq!(network.resolve_result(cancelled, 3000), Err(Error::InvalidQuery));
 }
+
+#[test]
+fn dhcp_obtains_a_route_and_dns_before_public_queries() {
+    use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, EthernetFrame,
+                        Ipv4Packet, UdpPacket};
+    let (_, mut wire, _, _, _, _) = setup();
+    let config = Config { address: [10,0,2,15], prefix_len: 24, gateway: Some([10,0,2,2]),
+        random_seed: 7, connect_timeout_ms: 1000 };
+    let mut network = Network::new_dhcp(config, &wire, 0).unwrap();
+    assert_eq!(network.start_resolve_ipv4([10,0,2,3], "example.org", 0), Err(Error::WouldBlock));
+    let router = [10,42,81,1];
+    let client = [10,42,81,197];
+    for (step, expected, reply) in [(0, DhcpMessageType::Discover, 2), (1, DhcpMessageType::Request, 5)] {
+        network.poll(&mut wire, step).unwrap();
+        let frame = wire.output.borrow_mut().pop_front().unwrap();
+        let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        let packet = DhcpPacket::new_checked(udp.payload()).unwrap();
+        assert_eq!(DhcpRepr::parse(&packet).unwrap().message_type, expected);
+        let mut payload = udp.payload()[..240].to_vec();
+        payload[0] = 2;
+        payload[16..20].copy_from_slice(&client);
+        payload.extend_from_slice(&[53,1,reply,54,4]);
+        payload.extend_from_slice(&router);
+        payload.extend_from_slice(&[1,4,255,255,255,0,3,4]);
+        payload.extend_from_slice(&router);
+        payload.extend_from_slice(&[6,4]);
+        payload.extend_from_slice(&router);
+        payload.push(255);
+        let mut answer = frame[..42].to_vec();
+        answer.extend_from_slice(&payload);
+        answer[..6].fill(255);
+        answer[6..12].copy_from_slice(&[2,0,0,0,0,2]);
+        let mut ip = Ipv4Packet::new_unchecked(&mut answer[14..]);
+        ip.set_src_addr(router.into());
+        ip.set_dst_addr([255;4].into());
+        ip.set_total_len((28+payload.len()) as u16);
+        ip.fill_checksum();
+        let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+        udp.set_src_port(67);
+        udp.set_dst_port(68);
+        udp.set_len((8+payload.len()) as u16);
+        udp.set_checksum(0);
+        wire.input.borrow_mut().push_back(answer);
+    }
+    network.poll(&mut wire, 2).unwrap();
+    assert!(network.start_resolve_ipv4([10,0,2,3], "example.org", 2).is_ok());
+    network.poll(&mut wire, 3).unwrap();
+    let packets = wire.output.borrow();
+    assert!(packets.iter().any(|p| p.len() >= 42 && p[12..14] == [8,6] &&
+        p[28..32] == client && p[38..42] == router));
+}

@@ -106,7 +106,11 @@ impl Worker {
         let tls = Box::leak(Box::new(Runtime::new(random)));
         let now = host.now_ns() / 1_000_000;
         let owned = crate::native_operation::run_owned(scheduler, move || {
-            let network = aluminos_network::Network::new(config, &net, now).map_err(|_| Failed)?;
+            let network = match &net {
+                Net::Virtio(_) => aluminos_network::Network::new(config, &net, now),
+                #[cfg(all(feature="test-input",feature="native-smp"))]
+                Net::Usb { .. } => aluminos_network::Network::new_dhcp(config, &net, now),
+            }.map_err(|_| Failed)?;
             Ok(Owned { engine: Engine::new(network), net, poll_at: Some(now),
                 #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))] _witness: Witness(host),
             })

@@ -118,7 +118,9 @@ pub unsafe fn start(
         let inventory=crate::pci_guest::run(host,interpreter.acpi(),&roots).map_err(Error::Inventory)?;
         evidence.inventory=inventory.summary();
         stage(console,host,&mut previous,"pci-inventory-ready");
-        if let Some(proof)=launch.intel_gpu() {
+        let has_display = |vendor| inventory.functions().iter().any(|f| f.class == 3 && f.vendor_id == vendor);
+        if has_display(0x8086) {
+            let proof = launch.intel_gpu().ok_or(Error::Native(HostError::Denied))?;
             let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::EmptyRoot)?;
             let mut claim_stage=crate::pci_device::ClaimStage::Inventory;
             let device=crate::pci_device::claim_intel_gpu(host,root,&inventory,&proof,&mut claim_stage)
@@ -238,7 +240,7 @@ pub unsafe fn start(
         }
 
         #[cfg(feature="test-nvidia")]
-        if evidence.intel.is_none() {
+        if has_display(0x10de) {
             let proof=launch.nvidia_handoff().ok_or(Error::Native(HostError::Denied))?;
             let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::MissingDevice)?;
             let mut stage=crate::pci_device::ClaimStage::Inventory;
@@ -322,12 +324,17 @@ pub unsafe fn start(
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
                 evidence.network=Some(crate::net_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
             }
-            if evidence.network.is_none() {return Err(Error::MissingDevice);}
+            #[cfg(all(feature="test-browser-smp", feature="test-input"))]
+            let usb_network = evidence.inputs.iter().flatten().any(|input|
+                matches!(input, crate::input_device::NativeInput::Usb(usb) if usb.has_ethernet()));
+            #[cfg(not(all(feature="test-browser-smp", feature="test-input")))]
+            let usb_network = false;
+            if evidence.network.is_none() && !usb_network {return Err(Error::MissingDevice);}
         }
         #[cfg(feature="test-network")]
         stage(console,host,&mut previous,"network-ready");
-        #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
-        {
+        #[cfg(feature="test-gpu")]
+        if inventory.functions().iter().any(|f| (f.vendor_id, f.device_id) == (0x1af4, 0x1050)) {
             let proof = launch.gpu_handoff().ok_or(Error::Native(HostError::Denied))?;
             for (index, function) in inventory.functions().iter().enumerate() {
                 if function.vendor_id != 0x1af4 || function.device_id != 0x1050 { continue; }

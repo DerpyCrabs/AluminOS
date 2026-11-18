@@ -872,35 +872,16 @@ fn modern_intel_admission_requires_exact_endpoint_and_unique_identity() {
 }
 
 #[test]
-fn intel_runtime_request_needs_explicit_trusted_permission() {
-    assert_eq!(gpu::requested(b"",None),Some(false));
-    assert_eq!(gpu::requested(b"",Some(gpu::REQUEST)),None);
-    assert_eq!(gpu::requested(gpu::LAUNCH_PERMISSION,Some(gpu::REQUEST)),Some(true));
-    let mut bad=gpu::REQUEST.to_vec(); bad.push(b'\n');
-    assert_eq!(gpu::requested(gpu::LAUNCH_PERMISSION,Some(&bad)),None);
-    let mut bad=gpu::LAUNCH_PERMISSION.to_vec(); bad.push(b' ');
-    assert_eq!(gpu::requested(&bad,Some(gpu::REQUEST)),None);
+fn intel_endpoint_admission_requires_qualified_hardware() {
     assert!(q35::intel_endpoint(0,6,0,0x7d518086));
     for (bus,device,function,id) in [(0,2,0,0x7d518086),(1,6,0,0x7d518086),
         (0,6,1,0x7d518086),(0,6,0,0x253110de),(0,6,0,0x10521af4)] {
         assert!(!q35::intel_endpoint(bus,device,function,id));
     }
+    assert!(q35::ui_emulated_endpoint(0,0x10501af4));
+    assert!(!q35::ui_emulated_endpoint(1,0x10501af4));
     assert!(!q35::ui_emulated_endpoint(0,0x7d518086));
     assert!(!q35::vfio_endpoint(0,0,0x7d518086));
-}
-
-#[test]
-fn one_image_authenticates_only_the_selected_fixed_gpu_contract() {
-    let nvidia=include_bytes!("../../../board/qemu-q35/browser-nvidia-launch-contract.txt");
-    let intel=include_bytes!("../../../board/qemu-q35/intel-launch-contract.txt");
-    assert_eq!(gpu::authenticate(nvidia,nvidia,None),Some(false));
-    assert_eq!(gpu::authenticate(nvidia,intel,Some(gpu::REQUEST)),Some(true));
-    assert_eq!(gpu::authenticate(nvidia,nvidia,Some(gpu::REQUEST)),None);
-    assert_eq!(gpu::authenticate(nvidia,intel,None),None);
-    assert_eq!(gpu::authenticate(b"another board",intel,Some(gpu::REQUEST)),None);
-    let mut changed=intel.to_vec();changed[40]^=1;
-    assert_eq!(gpu::authenticate(nvidia,&changed,Some(gpu::REQUEST)),None);
-    assert_eq!(gpu::authenticate(nvidia,intel,Some(b"wrong request")),None);
 }
 
 fn css_fixture(full: bool) -> Vec<u8> {

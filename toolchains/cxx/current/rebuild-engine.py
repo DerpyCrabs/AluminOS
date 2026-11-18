@@ -25,7 +25,7 @@ def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
             '--target', 'AluminOSCurrentLoopProbe' if loop else 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry',
             '--jobs', '8', '--graphics', '--web', '--page', '--gpu-page', '--browser',
             '--skia-build', str(work/'build-skia')]
-    if not cpu_browser and os.environ.get('ALUMINOS_GRAPHICS', 'nvidia') == 'nvidia':
+    if not cpu_browser and architecture() == 'x86_64':
         argv.append('--desktop')
     return argv
 

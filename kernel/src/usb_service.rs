@@ -57,7 +57,7 @@ pub(crate) fn start(mut device:Box<NativeUsb>,frames:&'static crate::frame_owner
     let scheduler=crate::smp_runtime::homes().current().map_err(|_|Error::Backend)?;
     // PCI/DMA capabilities are !Send. A local scheduler Task preserves their
     // home; no unsafe Send shim or foreign pthread transfers that authority.
-    if device.irq().is_none(){device.prepare_irq()?;}
+    if device.irq().is_none(){device.prepare_irq(None)?;}
     let irq=device.irq().ok_or(Error::Backend)?;
     let event=completion_event::Event::new().ok_or(Error::Backend)?;
     let registration=Registration::with_event(irq.home(),irq.source(),event.clone()).ok_or(Error::Backend)?;

@@ -47,7 +47,7 @@ def write_json(path,value):
 def preflight(config):
     from system_vm import vm_inputs, vfio_helpers
     if config['graphics'] == 'virtio':
-        vm_inputs(ROOT)
+        vm_inputs(ROOT, config['arch'], vfio_helpers(ROOT))
         return
     devices = vfio_helpers(ROOT)
     devices.preflight()
@@ -60,7 +60,7 @@ def build():
     if config['arch'] != platform.machine():
         raise ValueError('system builds require a runner with the selected native CPU architecture')
     preflight(config)
-    os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'], ALUMINOS_GRAPHICS=config['graphics'])
+    os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'])
     cache=system_path()/'stages'
     cxx=ROOT/'toolchains/cxx'
     sdk=ROOT/'target/current-sdk'
@@ -104,7 +104,7 @@ def build():
          ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
          ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
         applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
-        dependency=dict(command=application_command, arch=config['arch'], graphics=config['graphics'],
+        dependency=dict(command=application_command, arch=config['arch'],
             sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest(),
             streams=hashlib.sha256((sdk/'build/mlibc-stream.json').read_bytes()).hexdigest()),
         # Freezing admits the built closure for the kernel; it does not produce
@@ -149,18 +149,22 @@ def publish(stage):
     link.symlink_to(generation/'fat',target_is_directory=True);link.replace(current)
     print('Published system image: '+str(current),flush=True)
 
-def run_system(config, application, timeout):
+def run_system(config, application, timeout, usb_ethernet=None, gpu=None):
+    if usb_ethernet and (config["graphics"] != "nvidia" or application != "browser"):
+        raise ValueError("physical USB Ethernet requires the passthrough browser runner")
     import intel_gpu_fixture
     if intel_gpu_fixture.enabled() and (config['graphics']!='nvidia' or application not in ('browser','vkquake','intel-offscreen')):
         raise ValueError('Intel physical qualification requires the NVIDIA browser system runner')
     if application=='intel-offscreen' and not intel_gpu_fixture.enabled():
         raise ValueError('Intel offscreen requires an admitted Intel GPU')
-    if config['graphics'] == 'virtio':
+    if (gpu or config['graphics']) == 'virtio':
+        if usb_ethernet: raise ValueError('USB Ethernet passthrough requires the physical-device runner')
         from system_vm import run as run_virtual
         return run_virtual(ROOT, config, application, timeout)
     command = ['sudo', '-n', 'systemd-inhibit', '--what=sleep', '--mode=block',
                '--why=AluminOS system verification', sys.executable, str(ROOT/'scripts/vfio-gpu.py'),
                '--seconds', str(timeout), '--esp', str(system_path()/'fat')]
+    if usb_ethernet: command += ["--usb-ethernet", usb_ethernet]
     from usb_input import enabled as usb_enabled
     if usb_enabled():
         from usb_input import pointer_model,hub_depth,storage_enabled,storage_cancel_enabled,storage_model,usb_speed,network_mode,controller_count
@@ -208,14 +212,16 @@ if __name__=='__main__':
     parser.add_argument('directory', nargs='?', type=Path)
     parser.add_argument('--machine', required=True)
     parser.add_argument('--application', default='browser', choices=('browser', 'vkquake','intel-offscreen'))
+    parser.add_argument('--gpu', choices=('virtio','nvidia','intel'))
+    parser.add_argument('--usb-ethernet')
     parser.add_argument('--timeout', type=int, default=120)
     args = parser.parse_args()
     MACHINE = args.machine
     config = configuration(MACHINE)
-    os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'], ALUMINOS_GRAPHICS=config['graphics'])
+    os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'])
     if args.action == 'build': build()
     elif args.action == 'publish':
         if args.directory is None: parser.error('publish requires a staged directory')
         publish(args.directory)
     else:
-        run_system(config, args.application, args.timeout)
+        run_system(config, args.application, args.timeout, args.usb_ethernet, args.gpu)

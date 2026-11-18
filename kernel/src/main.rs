@@ -539,7 +539,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     #[cfg(not(all(target_arch="x86_64",not(feature="test-memory"))))]
     let dma_wc: Option<aluminos_memory::PhysRange> = None;
     #[cfg(all(target_arch="x86_64",not(feature="test-memory")))]
-    let dma_wc = launch.as_ref().and_then(boot_launch::Verified::intel_gpu).map(|_| {
+    let dma_wc = launch.as_ref().and_then(boot_launch::Verified::intel_gpu).filter(|_|board::intel_media_present()).map(|_| {
         const MEDIA_BYTES: u64 = 16 * 4096;
         // Reserve a prefix of ordinary available RAM before building the HHDM.
         // The media CTB, LRC, HWSP, fence and ring fit in sixteen pages.
@@ -1151,17 +1151,17 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 #[cfg(feature="test-browser-mesa")]
                 let gpu=if let Some(intel)=namespace.intel.take() {
                     let mode=intel_application::discover_display(&intel).expect("Intel HDMI EDID timing");
-                    browser_gpu::Device::Intel(alloc::boxed::Box::new(intel),frames,mode)
+                    Some(browser_gpu::Device::Intel(alloc::boxed::Box::new(intel),frames,mode))
                 } else {
-                    browser_gpu::Device::Nvidia(nvidia_device(alloc::boxed::Box::new(namespace.nvidia_display.take().expect("selected NVIDIA display"))))
+                    namespace.nvidia_display.take().map(|gpu|browser_gpu::Device::Nvidia(nvidia_device(alloc::boxed::Box::new(gpu))))
                 };
                 #[cfg(all(feature="test-browser-nvidia",not(feature="test-browser-mesa")))]
                 let gpu=nvidia_device(alloc::boxed::Box::new(namespace.nvidia_display.take().expect("selected NVIDIA display")));
                 #[cfg(feature="test-browser-mesa")]
-                let display:alloc::boxed::Box<dyn aluminos_display::Display>={
-                    let (width,height)=browser_gpu::output_layout(&gpu).expect("native output layout").extent();
+                let display:alloc::boxed::Box<dyn aluminos_display::Display>=if let Some(native)=gpu.as_ref(){
+                    let (width,height)=browser_gpu::output_layout(native).expect("native output layout").extent();
                     alloc::boxed::Box::new(browser_gpu::Geometry(aluminos_display::DisplayInfo::packed_rgba(width,height).expect("desktop geometry")))
-                };
+                } else {alloc::boxed::Box::new(namespace.gpu.take().expect("discovered virtio display"))};
                 #[cfg(all(feature="test-browser-nvidia",not(feature="test-browser-mesa")))]
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>=gpu;
                 #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
@@ -1174,7 +1174,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // initialization, Host callback or mask spans this entry.
                 unsafe { browser_guest::run(host, frames, cxx_image, proof.https(), proof.browser_url(),
                     #[cfg(feature="native-browser-storage")] system_root,
-                    proof.resources(), namespace.network.take().expect("browser native network"),
+                    proof.resources(), namespace.network.take(),
                     namespace.inputs.take().expect("browser native inputs"),
                     #[cfg(feature="native-smp")] core::mem::take(&mut namespace.nvme),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),

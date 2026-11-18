@@ -122,7 +122,7 @@ pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-browser-local-desktop") {
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-kvm-clock-launch-contract.txt");
 
 #[cfg(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake"))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.txt");
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("system-launch-contract.txt");
 
 #[cfg(feature="test-ext4-read")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
@@ -138,3 +138,23 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-ext4-launch-contract.txt
 
 // Match this board's standalone CXX RAM launch contract.
 pub const CXX_LARGE_BOOT_ARENA: bool = true;
+
+/// Early RAM setup precedes the general PCI inventory. On q35, configuration
+/// mechanism 1 exposes the root slots before the new HHDM exists. Only read
+/// identification here; normal PCI discovery owns device validation and BARs.
+#[cfg(not(feature="test-memory"))]
+pub(crate) fn intel_media_present() -> bool {
+    // SAFETY: the sole bootstrap CPU owns the PCI configuration selector.
+    unsafe {
+        let saved: u32;
+        core::arch::asm!("in eax, dx", in("dx") 0xcf8u16, out("eax") saved, options(nomem, nostack, preserves_flags));
+        let found = (0..32u32).any(|slot| {
+            let id: u32;
+            core::arch::asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") 0x80000000u32 | (slot << 11), options(nomem, nostack, preserves_flags));
+            core::arch::asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") id, options(nomem, nostack, preserves_flags));
+            id == 0x7d518086
+        });
+        core::arch::asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") saved, options(nomem, nostack, preserves_flags));
+        found
+    }
+}

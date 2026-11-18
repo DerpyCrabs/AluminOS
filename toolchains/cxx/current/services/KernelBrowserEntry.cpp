@@ -13,6 +13,7 @@
 #include "NativePlaybackStream.h"
 extern "C" int aluminos_thread_v1_creation_home(size_t,size_t*);
 #ifdef ALUMINOS_CURRENT_DESKTOP
+extern "C" bool aluminos_gpu_v1_available();
 #include "KernelGpuRenderer.h"
 #include <pthread.h>
 #include <aluminos/compositor-loop-v1.h>
@@ -180,12 +181,10 @@ struct Root {
     KernelHttpBackend http { create_kernel_http_backend() };
     NonnullRefPtr<Shared> shared { adopt_ref(*new Shared) };
     OwnPtr<NativeComponent> frontend;
-#ifndef ALUMINOS_CURRENT_DESKTOP
     OwnPtr<NativeComponent> cpu_services;
     Atomic<bool> cpu_ready { false };
     RefPtr<Core::WeakEventLoopReference> cpu_loop;
     NativeHttpBackend* cpu_http { nullptr };
-#endif
     NativeShellDocuments documents;
     struct DocumentGrant { AluminOSShell::InstallBindings installer; URL::URL url; };
     HashMap<u64, DocumentGrant> shell_installers;
@@ -241,7 +240,7 @@ public:
 };
 // Frontend services must be joined before this function: their presentation
 // objects own GPU callbacks, and the HTTP proxy can still serve WebContent.
-ErrorOr<void> stop_desktop_services()
+ErrorOr<void> stop_gpu_services()
 {
     bool failed = false;
     if (root->network) {
@@ -266,7 +265,7 @@ ErrorOr<void> stop_desktop_services()
     if (failed) return Error::from_errno(EIO);
     return {};
 }
-ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
+ErrorOr<void> start_gpu_services(Gfx::SystemFontProvider& fonts)
 {
     auto os_loop = Core::EventLoop::current_weak();
     pthread_attr_t attributes;
@@ -310,7 +309,7 @@ ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
         kernel_gpu_renderer_presentation, root->network_http, root->network_loop, os_loop));
     return {};
 }
-#else
+#endif
 class CpuServices final : public ComponentService {
 public:
     explicit CpuServices(NonnullOwnPtr<OwnerHttpBackend> value) : backend(move(value)) { }
@@ -319,6 +318,9 @@ public:
 };
 ErrorOr<void> stop_desktop_services()
 {
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    if (aluminos_gpu_v1_available()) return stop_gpu_services();
+#endif
     if (!root->cpu_services) return {};
     root->cpu_services->request_stop();
     if (!wait_for([] { return root->cpu_services->finished(); },AK::Duration::from_seconds(5)))
@@ -330,6 +332,9 @@ ErrorOr<void> stop_desktop_services()
 }
 ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
 {
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    if (aluminos_gpu_v1_available()) return start_gpu_services(fonts);
+#endif
     auto os_loop = Core::EventLoop::current_weak();
     root->cpu_services = TRY(NativeComponent::start([os_loop]() -> NativeComponent::InitResult {
         auto service = make<CpuServices>(TRY(OwnerHttpBackend::create(os_loop,root->http)));
@@ -346,7 +351,6 @@ ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
         root->cpu_http,root->cpu_loop,os_loop));
     return {};
 }
-#endif
 bool dimensions(u32 width, u32 height) { return width && height && width <= INT_MAX && height <= INT_MAX; }
 ErrorOr<URL::URL> parse_url(uint8_t const* bytes, size_t size)
 {
@@ -535,10 +539,11 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
         return stopped ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
 #ifdef ALUMINOS_CURRENT_DESKTOP
-    AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
-#else
-    AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu web-owner=os\n");
+    if (aluminos_gpu_v1_available())
+        AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
+    else
 #endif
+    AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu web-owner=os\n");
     return 0;
 }
 extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)

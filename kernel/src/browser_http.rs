@@ -19,23 +19,23 @@ pub(crate) struct Channel {
     pending: spin::Mutex<Option<Pending>>,
     #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool,
 }
-struct Pending { host: &'static BootstrapHost, net: FixedNet, config: aluminos_network::Config, stamp: u64 }
+struct Pending { host: &'static BootstrapHost, net: Option<FixedNet>, home: usize, config: aluminos_network::Config, stamp: u64 }
 struct Job {channel:Arc<Channel>,pending:Pending}
 static JOB: spin::Mutex<Option<Job>> = spin::Mutex::new(None);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
 impl Channel {
     /// Prepare the channel before BrowserOwner construction. Publish its worker
     /// job only after device-owner registration, via start().
-    pub(crate) fn launch(host: &'static BootstrapHost, net: NativeNet, config: aluminos_network::Config, home: usize, stamp: u64) -> Result<Arc<Self>, ()> {
+    pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize, stamp: u64) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
         let channel = Arc::new(Self { supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.irq(), pending:spin::Mutex::new(None), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
-        *channel.pending.lock()=Some(Pending{host,net:net.into_fixed(home).map_err(|_|())?,config,stamp});
+            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:spin::Mutex::new(None), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
+        *channel.pending.lock()=Some(Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config,stamp});
         Ok(channel)
     }
     pub(crate) fn start(self:&Arc<Self>)->Result<(),()> {
         if crate::arch::runtime::current_cpu_index()!=Some(0){return Err(());}
-        let pending=self.pending.lock().take().ok_or(())?;let home=pending.net.home();
+        let pending=self.pending.lock().take().ok_or(())?;let home=pending.home;
         {let mut job=JOB.lock();if job.is_some(){return Err(());}*job=Some(Job{channel:self.clone(),pending});}
         crate::application_runtime::record(format_args!("HTTP worker job published home={home}"));
         crate::browser_smp::notify_home(home);Ok(())
@@ -108,25 +108,27 @@ impl Channel {
 pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Option<(JoinHandle, Arc<Channel>)> {
     let job = {
         let mut pending = JOB.lock();
-        if crate::arch::runtime::current_cpu_index() != Some(pending.as_ref()?.pending.net.home()) { return None; }
+        if crate::arch::runtime::current_cpu_index() != Some(pending.as_ref()?.pending.home) { return None; }
         pending.take()?
     };
     let _mask = crate::virtio_device::Mask::new(job.pending.host);
     let stack = PageStack::allocate(frames, 256).expect("HTTP stack");
-    let tls = ProbeTls::allocate(frames, job.pending.net.home()).expect("HTTP TLS");
+    let tls = ProbeTls::allocate(frames, job.pending.home).expect("HTTP TLS");
     let channel = job.channel.clone();
     Some((scheduler.spawn(Box::new(stack), Box::new(tls), Task::new(move |thread| run(job, scheduler, thread))).expect("HTTP task"), channel))
 }
 fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -> Exit {
-    let Job {channel,pending:Pending{host,net,config,stamp}}=job;
+    let Job {channel,pending:Pending{host,net,home,config,stamp}}=job;
     #[cfg(all(feature="test-input",feature="native-smp"))]
     let net=if crate::usb_network::requested(){
         let selected=crate::usb_network::attach_worker(channel.clone()).and_then(|_|crate::usb_network::await_device(host));
         match selected{
-            Ok(device)=>{let home=net.home();drop(net);crate::application_runtime::record(format_args!("HTTP network transport=usb home={home}"));crate::native_http::Net::Usb{device,home}},
+            Ok(device)=>{drop(net);crate::application_runtime::record(format_args!("HTTP network transport=usb home={home}"));crate::native_http::Net::Usb{device,home}},
             Err(_)=>{channel.supervisor.with(|s|s.fail());channel.finished.store(true,Ordering::Release);channel.notify_finished();return Exit(42);},
         }
-    }else{crate::native_http::Net::from(net)};
+    }else{crate::native_http::Net::from(net.expect("verified virtio network"))};
+    #[cfg(not(all(feature="test-input",feature="native-smp")))]
+    let net = crate::native_http::Net::from(net.expect("verified virtio network"));
     let mut worker = match crate::native_http::Worker::new(scheduler, host, net, config, stamp, channel.supervisor.clone()) {
         Ok(worker) => worker,
         Err(_) => { channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }

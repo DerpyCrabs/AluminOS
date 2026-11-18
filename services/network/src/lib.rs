@@ -8,7 +8,7 @@ use alloc::{vec, vec::Vec};
 use aluminos_net::{MacAddress, NetworkDevice};
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
-    socket::{dns, tcp},
+    socket::{dhcpv4, dns, tcp},
     time::{Duration, Instant},
     wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address},
 };
@@ -97,6 +97,8 @@ pub struct Network {
     interface: Interface,
     sockets: SocketSet<'static>,
     adapter: Adapter,
+    dhcp: Option<SocketHandle>,
+    lease_dns: Option<[u8; 4]>,
     entries: Vec<Entry>,
     dns_entries: Vec<DnsEntry>,
     next_dns: u64,
@@ -180,6 +182,8 @@ impl Network {
             interface,
             sockets: SocketSet::new(vec![]),
             adapter,
+            dhcp: None,
+            lease_dns: None,
             entries: Vec::new(),
             dns_entries: Vec::new(),
             next_dns: 1,
@@ -191,6 +195,42 @@ impl Network {
             bounded: false,
         })
     }
+    /// Acquire the interface configuration before handing it to its owner.
+    pub fn new_dhcp(config: Config, device: &impl NetworkDevice, now_ms: u64) -> Result<Self, Error> {
+        let mut network = Self::new(config, device, now_ms)?;
+        network.interface.update_ip_addrs(|addresses| addresses.clear());
+        network.interface.routes_mut().remove_default_ipv4_route();
+        network.config.address = [0; 4];
+        network.config.gateway = None;
+        network.dhcp = Some(network.sockets.add(dhcpv4::Socket::new()));
+        Ok(network)
+    }
+
+    fn update_lease(&mut self) -> Result<(), Error> {
+        let Some(handle) = self.dhcp else { return Ok(()); };
+        let lease = match self.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
+            Some(dhcpv4::Event::Configured(c)) => Some((c.address, c.router,
+                c.dns_servers.iter().map(|a| a.octets()).find(|a| unicast(*a)))),
+            Some(dhcpv4::Event::Deconfigured) => None,
+            None => return Ok(()),
+        };
+        self.interface.routes_mut().remove_default_ipv4_route();
+        self.interface.update_ip_addrs(|addresses| {
+            addresses.clear();
+            if let Some((cidr, _, _)) = lease {
+                addresses.push(IpCidr::Ipv4(cidr)).expect("one DHCP address");
+            }
+        });
+        self.config.address = lease.map_or([0; 4], |l| l.0.address().octets());
+        self.config.prefix_len = lease.map_or(0, |l| l.0.prefix_len());
+        self.config.gateway = lease.and_then(|l| l.1).map(|a| a.octets());
+        self.lease_dns = lease.and_then(|l| l.2);
+        if let Some(router) = lease.and_then(|l| l.1) {
+            self.interface.routes_mut().add_default_ipv4_route(router).map_err(|_| Error::InvalidConfig)?;
+        }
+        Ok(())
+    }
+
     /// Explicit fixed-resource policy for callers that require admission quotas.
     /// The browser's ordinary network uses new(), backed by actual memory.
     pub fn new_bounded(config: Config, device: &impl NetworkDevice, now_ms: u64) -> Result<Self, Error> {
@@ -223,6 +263,7 @@ impl Network {
         now_ms: u64,
     ) -> Result<DnsQuery, Error> {
         self.time(now_ms)?;
+        let server = if self.dhcp.is_some() { self.lease_dns.ok_or(Error::WouldBlock)? } else { server };
         if !unicast(server) {
             return Err(Error::InvalidEndpoint);
         }
@@ -330,6 +371,7 @@ impl Network {
         if !unicast(endpoint.address) || endpoint.port == 0 {
             return Err(Error::InvalidEndpoint);
         }
+        if self.dhcp.is_some() && self.config.address == [0; 4] { return Err(Error::WouldBlock); }
         let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
         // The explicit bounded policy reclaims closed handle slots as before.
         // Ordinary owners retain each identity/socket until release, including
@@ -487,6 +529,7 @@ impl Network {
         self.adapter.remaining = WORK;
         self.interface
             .poll(now, &mut self.adapter, &mut self.sockets);
+        self.update_lease()?;
         for _ in 0..adapter::FRAMES {
             let Some(frame) = self.adapter.tx.front() else {
                 break;

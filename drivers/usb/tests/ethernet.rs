@@ -98,3 +98,12 @@ fn reply(kind:u32,len:usize)->Vec<u8>{let mut b=vec![0;len];set(&mut b,0,kind|0x
     for (bytes,selection) in [(b"auto\n".as_slice(),Selection::Auto),(b"cdc\n",Selection::Cdc),(b"rndis\n",Selection::Rndis)]{assert_eq!(Selection::parse(bytes),Ok(selection));}
     for bytes in [b"".as_slice(),b"rndis",b"RNDIS\n",b"rndis\ncdc\n",b"rndis\0\n",b"rndis\r\n"]{assert!(Selection::parse(bytes).is_err());}
 }
+
+#[test]
+fn rtl8153b_superspeed_configuration_exposes_ecm() {
+    let config = Configuration::parse(include_bytes!("fixtures/rtl8153b-ecm-super.bin")).unwrap();
+    let nic = Interface::parse(&config, 0).unwrap();
+    assert_eq!(nic.mode, Mode::Cdc { mac_string: 3, max_segment: 1514 });
+    assert_eq!((nic.data, nic.alternate), (1, 1));
+    assert_eq!((nic.notification.address, nic.input.address, nic.output.address), (0x83, 0x81, 2));
+}

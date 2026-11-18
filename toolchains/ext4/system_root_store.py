@@ -18,17 +18,16 @@ PAKS = {'native/quake/id1/pak0.pak', 'native/quake/id1/pak1.pak'}
 COMMAND = 'native/quake-command'
 
 
-def identity(path):
+def root_image_stat(path):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_size != 128*1024*1024:
         raise ValueError('invalid owned system root')
-    return [info.st_dev, info.st_ino, info.st_size, info.st_uid, info.st_gid, info.st_mode]
+    return info
 
 
 def copy_owned(source, destination):
     """Exclusive candidate creation; never overwrite a run or user file."""
-    identity(source)
-    info=source.stat()
+    info=root_image_stat(source)
     with source.open('rb') as before, os.fdopen(os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'wb') as after:
         try:
             fcntl.ioctl(after.fileno(),0x40049409,before.fileno())  # Linux FICLONE
@@ -60,7 +59,7 @@ def private_paks(assets):
 
 
 def resource_name(name):
-    return (isinstance(name,str) and name.startswith('res/')
+    return (isinstance(name,str) and name.startswith(('res/', 'licenses/'))
             and re.fullmatch(r'[A-Za-z0-9_.+/-]+',name) is not None
             and str(PurePosixPath(name))==name
             and all(part not in ('.','..') for part in name.split('/')))
@@ -79,6 +78,12 @@ def previous_resources(image,receipt,current,current_digest):
         if len(payload)>8*1024*1024 or hashlib.sha256(payload).hexdigest()!=digest:
             raise ValueError('previous browser resource mismatch')
         files[name]=payload
+    # Older receipts recorded only /res. Adopt an existing license only if it
+    # exactly matches the file in the authenticated replacement bundle.
+    for name, data in current.items():
+        if name.startswith('licenses/') and name not in files and resource_name(name):
+            if 'Inode:' in debug(image, 'stat /'+name).decode() and debug(image, 'cat /'+name) == data:
+                files[name] = data
     if sum(map(len,files.values()))>8*1024*1024:raise ValueError('previous resource capacity')
     return files
 
@@ -179,8 +184,9 @@ class SystemRootStore:
         leaf=owner['image']
         if not re.fullmatch(r'system-root-[0-9a-f]{32}\.raw',leaf):raise ValueError('invalid root generation')
         path=self.deployment/leaf
-        if owner['identity']!=identity(path) or (resources_digest is not None and owner['resources_sha256']!=resources_digest):
-            raise ValueError('system root ownership mismatch')
+        root_image_stat(path)
+        if resources_digest is not None and owner['resources_sha256'] != resources_digest:
+            raise ValueError('system root resources mismatch')
         return path,owner
 
     def publish(self,candidate,files,resources_digest,token):
@@ -192,16 +198,16 @@ class SystemRootStore:
         """
         if not re.fullmatch('[0-9a-f]{32}',token):raise ValueError('invalid generation')
         candidate=Path(candidate)
-        candidate_identity=identity(candidate)
+        root_image_stat(candidate)
         if self.receipt.exists() or self.receipt.is_symlink():
             active,_=self.active()
-            if candidate_identity[:2]==identity(active)[:2]:
+            if candidate.samefile(active):
                 raise ValueError('publication candidate aliases active system root')
         retire_command(candidate)
         verify(candidate,files)
         generation=self.deployment/f'system-root-{token}.raw'
         copy_owned(candidate,generation)
-        owner=dict(image=generation.name,identity=identity(generation),resources_sha256=resources_digest,
+        owner=dict(image=generation.name,resources_sha256=resources_digest,
                    installed_sha256={name:hashlib.sha256(data).hexdigest() for name,data in files.items() if name in PAKS},
                    resources_files_sha256={name:hashlib.sha256(data).hexdigest() for name,data in files.items() if resource_name(name)})
         temporary=self.deployment/f'system-root-{token}.json'

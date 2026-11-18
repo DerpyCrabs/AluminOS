@@ -26,11 +26,10 @@ class CompositionTests(unittest.TestCase):
         self.assertTrue(required <= {name.upper().replace('-', '_') for name in closure})
         self.assertNotIn('native-x86-kvm-wall-clock', closure)
         self.assertNotIn('test-nvidia', closure)
-        for backend in ('graphics-virtio', 'graphics-nvidia'):
-            self.assertIn(backend, features)
-            closure.clear()
-            visit(backend)
-            self.assertNotIn('native-x86-kvm-wall-clock', closure)
+        self.assertIn('test-gpu', closure)
+        visit('test-browser-skia')
+        self.assertIn('test-nvidia', closure)
+        self.assertIn('test-gpu', closure)
 
     def test_real_guard_accepts_and_rejects_compositions(self):
         artifacts = ROOT/'target/composition-tests'

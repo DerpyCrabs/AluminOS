@@ -64,11 +64,11 @@ mod native {
     impl VirtioInput {
         /// Bootstrap only; the Host authenticates this device's own ITS source
         /// against the retained controller. Failure retains all driver owners.
-        pub(crate) fn prepare_irq(&mut self) -> Result<(usize,u32),IrqPrepareError> {
+        pub(crate) fn prepare_irq(&mut self, first: Option<(crate::arch::smp::ServiceDestination, &'static crate::frame_owner::Frames)>) -> Result<(usize,u32),IrqPrepareError> {
             let _mask=Mask::new(self.host);
             if self.irq_route.is_some() {return Err(IrqPrepareError::State);}
             let source=self.irq_source.take().ok_or(IrqPrepareError::State)?;
-            let route=crate::arch::irq_boot::add_service_irq(self.host,source).map_err(IrqPrepareError::Route)?;
+            let route=match first { Some((dest,frames)) => crate::arch::irq_boot::prepare_service_irq(self.host,source,dest,frames), None => crate::arch::irq_boot::add_service_irq(self.host,source) }.map_err(IrqPrepareError::Route)?;
             let identity=(route.notification.home(),route.notification.id());
             self.driver.enable_interrupts(&route).map_err(IrqPrepareError::Device)?;
             self.irq_route=Some(route);
@@ -118,8 +118,8 @@ impl NativeInput {
     pub(crate) fn storage_watch(&mut self) {match self {Self::Usb(d)=>d.storage_watch(),#[cfg(feature="native-smp")]Self::UsbService(d)=>d.command(crate::usb_service::Command::Watch).expect("USB command admission"),_=>{}}}
     pub(crate) fn storage_diagnostic(&mut self) {match self {Self::Usb(d)=>d.storage_diagnostic(),#[cfg(feature="native-smp")]Self::UsbService(d)=>d.command(crate::usb_service::Command::Diagnostic).expect("USB command admission"),_=>{}}}
     #[cfg(feature="test-smp-host")]
-    pub(crate) fn prepare_irq(&mut self)->Result<(usize,u32),native::IrqPrepareError> {
-        match self {Self::Virtio(d)=>d.prepare_irq(),Self::Usb(d)=>d.prepare_irq().map_err(native::IrqPrepareError::Usb),#[cfg(feature="native-smp")]Self::UsbService(d)=>Ok((d.irq().home(),d.irq().id()))}
+    pub(crate) fn prepare_irq(&mut self, first: Option<(crate::arch::smp::ServiceDestination, &'static crate::frame_owner::Frames)>)->Result<(usize,u32),native::IrqPrepareError> {
+        match self {Self::Virtio(d)=>d.prepare_irq(first),Self::Usb(d)=>d.prepare_irq(first).map_err(native::IrqPrepareError::Usb),#[cfg(feature="native-smp")]Self::UsbService(d)=>Ok((d.irq().home(),d.irq().id()))}
     }
     #[cfg(feature="test-smp-host")]
     pub(crate) fn irq(&self)->Option<crate::arch::smp::ServiceIrq> {match self {Self::Virtio(d)=>d.irq(),Self::Usb(d)=>d.irq(),#[cfg(feature="native-smp")]Self::UsbService(d)=>Some(d.irq())}}

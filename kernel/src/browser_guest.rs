@@ -414,10 +414,10 @@ struct Boot {
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: &'static arch::cxx_image::Prepared,
     resources: &'static [u8], roots: Vec<Vec<u8>>,
-    device: NativeNet, inputs:alloc::vec::Vec<crate::input_device::NativeInput>, route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
+    device: Option<NativeNet>, inputs:alloc::vec::Vec<crate::input_device::NativeInput>, route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
     physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
-    #[cfg(feature="test-browser-mesa")] gpu:crate::browser_gpu::Device,
+    #[cfg(feature="test-browser-mesa")] gpu:Option<crate::browser_gpu::Device>,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] running:arch::smp::Running,
 }
@@ -446,11 +446,13 @@ fn setup(boot: Boot) -> Started {
     stage("resources");
     #[cfg(feature="test-browser-smp")]
     if crate::browser_smp::homes().cpu_count()>2 {
-        let destination=require(running.service_destination(2));
-        let (home,intid)=require(device.prepare_irq(destination,frames));
+        let mut destination=Some(require(running.service_destination(2)));
+        if let Some(device) = device.as_mut() {
+            let (home,intid)=require(device.prepare_irq(destination.take().unwrap(),frames));
         with_console(|c| { writeln!(c,"AluminOS: NET-IRQ ROUTE-READY home={home} intid={intid} source=enabled").ok(); });
+        }
         for (index,input) in inputs.iter_mut().enumerate() {
-            let (home,intid)=require(input.prepare_irq());
+            let (home,intid)=require(input.prepare_irq(destination.take().map(|dest|(dest,frames))));
             with_console(|c| {writeln!(c,"AluminOS: INPUT-IRQ ROUTE-READY device={index} home={home} intid={intid} source=enabled").ok();});
         }
     }
@@ -524,26 +526,26 @@ fn setup(boot: Boot) -> Started {
     stage("browser-owner");
     let route = crate::browser_services::network_config(route);
     #[cfg(not(feature="test-browser-smp"))]
+    let mut device = device.expect("single-home browser network");
+    #[cfg(not(feature="test-browser-smp"))]
     let network = require(aluminos_network::Network::new(route,&mut device,host.now_ns()/1_000_000));
     #[cfg(feature="test-browser-smp")]
     let http = require(crate::browser_http::Channel::launch(host, device, route,
         require(crate::thread_affinity::Placement::new(crate::browser_smp::homes().cpu_count(),
             current_scheduler().target().cpu().unwrap_or(0)).ok_or("HTTP placement")).worker(1),
         require(services().unwrap().clock.read(host.now_ns()).ok_or("HTTP clock")).0));
-    #[cfg(feature="test-browser-mesa")]
     let (desktop_width,desktop_height)=(display.info().width(),display.info().height());
-    #[cfg(not(feature="test-browser-mesa"))]
-    let (desktop_width,desktop_height)=(1024,768);
+
     let mut desktop = require(aluminos_desktop::Desktop::new(desktop_width,desktop_height));
     #[cfg(feature="test-browser-mesa")]
-    require(desktop.configure_outputs(require(crate::browser_gpu::output_layout(&gpu)).outputs()));
-    #[cfg(feature="test-browser-mesa")]
+    if let Some(gpu)=gpu.as_ref() {
+    require(desktop.configure_outputs(require(crate::browser_gpu::output_layout(gpu)).outputs()));
     for (index,rect) in desktop.output_layout().outputs().iter().enumerate() {
         native_failure(format_args!("gpu-output index={index} x={} y={} width={} height={}",rect.x,rect.y,rect.width,rect.height));
         let (display,head,mode)=require(gpu.output_mode(index));
         native_failure(format_args!("gpu-output-mode index={index} display={display:#x} head={head} width={} height={} refresh-millihz={} pixel-clock-hz={} htotal={} vtotal={}",
             mode.width,mode.height,require(mode.refresh_millihz().ok_or("display refresh")),mode.pixel_clock_hz,mode.htotal,mode.vtotal));
-    }
+    }}
     #[cfg(feature="test-browser-mesa")]
     let (initial_width,initial_height)={let output=desktop.output_layout().outputs()[0];(output.width,output.height)};
     #[cfg(not(feature="test-browser-mesa"))]
@@ -552,8 +554,11 @@ fn setup(boot: Boot) -> Started {
         else { aluminos_scene::Rect {x:32,y:32,width:initial_width.saturating_sub(64),height:initial_height.saturating_sub(64)} },
         aluminos_scene::Color::rgba(240,240,240,255)));
     require(desktop.set_resizable(window,!cfg!(feature="test-browser-scanout")));
+    #[cfg(feature="test-browser-mesa")]
+    let accelerated=gpu.is_some();
     #[cfg(not(feature="test-browser-mesa"))]
-    let output = require(aluminos_scene::Frame::new_with_format(1024,768,4096,aluminos_scene::PixelFormat::Bgra8Premultiplied));
+    let accelerated=false;
+    let output=(!accelerated).then(||require(aluminos_scene::Frame::new_with_format(desktop_width,desktop_height,desktop_width as usize*4,aluminos_scene::PixelFormat::Bgra8Premultiplied)));
     let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,frames,
         scheduler_access(),initial().id,crate::browser_owner::Hooks {context:context_ok,fatal:owner_fatal}, inputs,
         crate::browser_services::Inputs {
@@ -563,8 +568,8 @@ fn setup(boot: Boot) -> Started {
             route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
             limits:crate::browser_services::limits(),
-            desktop,window,view_id:1,#[cfg(not(feature="test-browser-mesa"))] output,display,
-            #[cfg(feature="test-browser-mesa")] gpu:Some(gpu),
+            desktop,window,view_id:1,output,display,
+            #[cfg(feature="test-browser-mesa")] gpu,
             #[cfg(feature="test-smp-browser-owner")] callbacks:crate::browser_http_probe::callbacks(),
             #[cfg(not(feature="test-smp-browser-owner"))] callbacks:crate::browser_services::Callbacks {
                 headers:aluminos_browser_v1_response_headers,chunk:aluminos_browser_v1_response_chunk,
@@ -798,11 +803,11 @@ pub unsafe fn run(
     host:&'static BootstrapHost,frames:&'static Frames,prepared:arch::cxx_image::Prepared,
     config:&boot_https::Config,start_url:&str,
     #[cfg(feature="native-browser-storage")] disk:crate::ext4_mount::MountedRoot,
-    resources:&browser_resources::Verified,device:NativeNet,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
+    resources:&browser_resources::Verified,device:Option<NativeNet>,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
     #[cfg(feature="native-smp")] nvme:Vec<crate::nvme_device::NativeNvme>,
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
-    #[cfg(feature="test-browser-mesa")] gpu:crate::browser_gpu::Device,
+    #[cfg(feature="test-browser-mesa")] gpu:Option<crate::browser_gpu::Device>,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] smp_prepared:arch::smp::Prepared,
 ) -> ! {

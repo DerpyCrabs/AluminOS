@@ -171,41 +171,41 @@ fn machine_name() -> String {
         .find(|pair| pair[0] == "--machine").map(|pair| pair[1].clone())
         .or_else(|| env::var("ALUMINOS_MACHINE").ok()).unwrap_or_else(|| "mind".into())
 }
-fn machine_hardware(name: &str) -> Result<(Arch, String)> {
+fn machine_arch(name: &str) -> Result<Arch> {
     let inventory: serde_json::Value = serde_json::from_str(include_str!("../../scripts/machines.json"))?;
     let machine = inventory.get(name).ok_or("unknown machine")?;
     let arch = match machine["arch"].as_str() {
         Some("aarch64") => Arch::Aarch64, Some("x86_64") => Arch::X86_64,
         _ => return Err("unsupported machine ABI".into()),
     };
-    let graphics = machine["graphics"].as_str().ok_or("missing graphics backend")?;
-    if !["nvidia", "virtio"].contains(&graphics) { return Err("unsupported graphics backend".into()); }
-    Ok((arch, graphics.to_owned()))
+    Ok(arch)
 }
 fn system_contract(arch: Arch, case: ImageCase) -> &'static [u8] {
     if case == ImageCase::BrowserGpuSmp {
         include_bytes!("../../board/qemu-virt/system-launch-contract.txt")
     } else { xtask::launch::network_contract_for_case(arch, case) }
 }
-fn system_features(arch: Arch, graphics: &str) -> String {
-    let mut features = format!("system,graphics-{graphics}");
-    if arch == Arch::X86_64 { features.push_str(",native-x86-kvm-wall-clock"); }
-    features
+fn system_features(arch: Arch) -> &'static str {
+    // Native ANV/NVK archives currently target the x86_64 ABI.
+    match arch {
+        Arch::X86_64 => "system,test-browser-skia,native-x86-kvm-wall-clock",
+        Arch::Aarch64 => "system",
+    }
 }
-fn system_build_env(cmd: &mut Command, root: &Path, inputs: &Path, arch: Arch, graphics: &str) {
-    cmd.args(["--features", &system_features(arch, graphics)])
+fn system_build_env(cmd: &mut Command, root: &Path, inputs: &Path, arch: Arch) {
+    cmd.args(["--features", system_features(arch)])
         .env("ALUMINOS_MESA_WORK", root.join("target/mesa"))
         .env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
 }
 
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
-    let (expected_arch, graphics) = machine_hardware(&machine_name())?;
-    if arch != expected_arch || case != if graphics == "nvidia" {ImageCase::BrowserNvidia} else {ImageCase::BrowserGpuSmp} {
+    let expected_arch = machine_arch(&machine_name())?;
+    if arch != expected_arch || case != if arch == Arch::X86_64 {ImageCase::BrowserNvidia} else {ImageCase::BrowserGpuSmp} {
         return Err("build does not match selected machine hardware".into());
     }
     reject_shutdown_image(env::var("ALUMINOS_MESA_STOP").ok().as_deref(),
         env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
-    if graphics == "nvidia" { checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?; }
+    if arch == Arch::X86_64 { checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?; }
     let output = root.join("target/system").join(machine_name()).join("build");
     let fat = output.join("fat");
     let efi = limine(root, arch)?;
@@ -236,7 +236,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     let cargo_target = root.join("target");
     cmd.arg("--target-dir").arg(&cargo_target);
     // Shared services plus the selected device backend; no workload feature.
-    system_build_env(&mut cmd, root, inputs, arch, &graphics);
+    system_build_env(&mut cmd, root, inputs, arch);
     // kernel/build.rs owns architecture linker scripts and linker settings.
     fs::write(
         invocation.join("build-command.txt"),
@@ -258,7 +258,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
-    if graphics == "nvidia" { checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?; }
+    if arch == Arch::X86_64 { checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?; }
     // Reuse one assembly directory. Invocation evidence retains manifests and
     // hashes; the machine publisher owns the bootable deployment generation.
     if output.exists() { fs::remove_dir_all(&output)?; }
@@ -1395,8 +1395,8 @@ fn machine_request(args: &[&str]) -> Result<Option<Vec<String>>> {
         return Err("use build/run --machine NAME; select applications at runtime".into());
     }
     let name = args.get(2).ok_or("missing machine name")?;
-    let (arch, graphics) = machine_hardware(name)?;
-    let case = if graphics == "nvidia" {"browser-nvidia"} else {"browser-gpu-smp"};
+    let arch = machine_arch(name)?;
+    let case = if arch == Arch::X86_64 {"browser-nvidia"} else {"browser-gpu-smp"};
     let mut admitted: Vec<String> = [action, "--target", arch.name(), "--case", case].into_iter().map(str::to_owned).collect();
     if action == "build" && args.len() != 3 { return Err("build selects hardware only".into()); }
     for pair in args[3..].chunks(2) {
@@ -1714,7 +1714,7 @@ fn run() -> Result<()> {
     fs::write(invocation.join("build-inputs.txt"), format!("{}\n", inputs.display()))?;
     record_provenance(&invocation)?;
     timings.finish("prepare-inputs")?;
-    let (arch, _) = machine_hardware(&machine_name())?;
+    let arch = machine_arch(&machine_name())?;
     let case = selected_case.ok_or("missing machine launch configuration")?;
     if action == "build" {
         build(&source,&invocation,&inputs,arch,case)?;
@@ -1741,7 +1741,7 @@ mod evidence_tests {
     fn machine_build_admission_rejects_workload_composition() {
         for name in ["mind", "spark-1", "spark-2", "spark-3"] {
             let build = machine_request(&["build", "--machine", name]).unwrap().unwrap();
-            assert_eq!(build[2], machine_hardware(name).unwrap().0.name());
+            assert_eq!(build[2], machine_arch(name).unwrap().name());
             assert!(machine_request(&["run", "--machine", name, "--application", "browser"]).is_ok());
         }
         for request in [vec!["build", "--case", "vkquake"], vec!["build", "--machine", "mind", "--case", "browser-nvidia"],vec!["test"],vec!["run", "--case", "pass"],vec!["build", "--machine", "unknown"]] {
@@ -1751,10 +1751,8 @@ mod evidence_tests {
     use super::*;
     #[test]
     fn hardware_clock_selection_is_independent_of_graphics() {
-        for graphics in ["virtio", "nvidia"] {
-            assert!(system_features(Arch::X86_64, graphics).contains("native-x86-kvm-wall-clock"));
-            assert!(!system_features(Arch::Aarch64, graphics).contains("native-x86-kvm-wall-clock"));
-        }
+        assert!(system_features(Arch::X86_64).contains("native-x86-kvm-wall-clock"));
+        assert!(!system_features(Arch::Aarch64).contains("native-x86-kvm-wall-clock"));
     }
     #[test]
     fn nvidia_shutdown_does_not_select_a_kernel_variant() {

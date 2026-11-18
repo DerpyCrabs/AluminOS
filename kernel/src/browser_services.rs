@@ -45,7 +45,7 @@ pub struct Inputs {
     pub desktop: Desktop,
     pub window: WindowId,
     pub view_id: u64,
-    #[cfg(not(feature="test-browser-mesa"))] pub output: Frame,
+    pub output: Option<Frame>,
     pub display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] pub gpu:Option<crate::browser_gpu::Device>,
     pub callbacks: Callbacks,
@@ -115,6 +115,7 @@ pub(crate) struct State {
     #[cfg(feature="test-browser-mesa")] gpu_receipts:gpu_presentations::Queue<FrameSignals>,
     #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals,
     output_valid: bool,
+    accelerated:bool,
     logical_output:aluminos_display::DisplayInfo,
     output_suspended:bool,
     output_damage: Vec<aluminos_display::DamageRect>,
@@ -269,8 +270,7 @@ impl State {
             scanout_source: None,
             chrome_only: false,
             chrome_epoch: 1,
-            #[cfg(not(feature="test-browser-mesa"))] output:Some(i.output),
-            #[cfg(feature="test-browser-mesa")] output:None,
+            accelerated:i.output.is_none(),output:i.output,
             pending_output:None,
             #[cfg(feature="test-browser-mesa")] gpu_dirty:true,
             #[cfg(feature="test-browser-mesa")] gpu_frame:alloc::vec![0;output_count],
@@ -495,7 +495,7 @@ impl State {
     pub fn render(&mut self) {
         self.refresh_preedit_scene().expect("retained preedit geometry");
         #[cfg(feature="test-browser-mesa")]
-        {self.gpu_dirty=true;return;}
+        if self.accelerated {self.gpu_dirty=true;return;}
         self.finish_output().expect("complete previous composition before rendering");
         if self.output_suspended {return;}
         self.chrome_epoch=self.chrome_epoch.checked_add(1).expect("chrome generation exhausted");
@@ -895,7 +895,7 @@ impl State {
     pub fn present_surface<W: Copy + Eq>(&mut self, view: u64, address: usize,
         registry: &crate::native_surfaces::Registry<W>, host: &crate::acpi_host::BootstrapHost, chrome_only: bool)
         -> Result<Option<(u64, u64, usize)>, ()> {
-        if cfg!(feature="test-browser-mesa") {return Ok(None);}
+        if self.accelerated {return Ok(None);}
         if !self.accepts_view(view) { return Err(()); }
         if self.shell_view.is_some() || view!=self.view_id {return Ok(None);}
         self.finish_output()?;
@@ -959,7 +959,7 @@ impl State {
     pub fn present_output<W: Copy + Eq>(&mut self, registry: &crate::native_surfaces::Registry<W>,
         host: &crate::acpi_host::BootstrapHost) -> Result<(), ()> {
         #[cfg(feature="test-browser-mesa")]
-        {self.gpu_dirty=true;return Ok(());}
+        if self.accelerated {self.gpu_dirty=true;return Ok(());}
         self.finish_output()?;
         if self.output_suspended {return Ok(());}
         if self.chrome_only {
@@ -988,7 +988,7 @@ impl State {
     /// A single bounded device observation; no State borrow survives the tick.
     pub(crate) fn poll_pending_output(&mut self)->Result<bool,()> {
         #[cfg(feature="test-browser-mesa")]
-        {
+        if self.accelerated {
             // GPU submissions own immutable scene snapshots. New input and
             // producer state must not wait for all outputs to become idle at
             // once: mixed refresh rates can starve that global condition.
@@ -1016,14 +1016,14 @@ impl State {
     // Legacy mutations can still render immediately. They must finish the
     // frozen image first; the compositor's ordinary tick uses bounded polling.
     fn finish_output(&mut self)->Result<(),()> {
-        if cfg!(feature="test-browser-mesa") {return Ok(());}
+        if self.accelerated {return Ok(());}
         while !self.poll_pending_output()? {core::hint::spin_loop();}
         Ok(())
     }
     pub(crate) fn queue_output<W:Copy+Eq>(&mut self,registry:&crate::native_surfaces::Registry<W>,
         host:&'static crate::acpi_host::BootstrapHost,signals:FrameSignals)->Result<(),()> {
         #[cfg(feature="test-browser-mesa")]
-        {
+        if self.accelerated {
             self.gpu_signals.publications.extend(signals.publications);
             self.gpu_signals.inputs.extend(signals.inputs);
             self.gpu_dirty=true;return Ok(());

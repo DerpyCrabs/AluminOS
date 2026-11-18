@@ -325,26 +325,27 @@ impl<B:Bus> Controller<B> {
         if device[0]!=18 || device[1]!=1 || device[17]==0 {return Err(Error::Descriptor);}
         let config=self.configuration(slot,0)?;
         let parsed=crate::configuration::Configuration::parse(&config)?;
-        if let Some(i)=parsed.interfaces.iter().find(|i|i.alternate==0 && i.class==2) {
-            let interface=crate::ethernet::Interface::parse(&parsed,i.number)?;
-            // Auto prefers CDC; explicit policy searches every advertised
-            // configuration by descriptor index and never changes protocol.
-            use crate::ethernet::{Selection,Mode,Interface};
-            let selection=self.network_selection;
-            if !selection.accepts(interface.mode) || (selection==Selection::Auto && matches!(interface.mode,Mode::Rndis)) {
-                for index in 1..device[17] {
-                    let bytes=self.configuration(slot,index)?;
-                    let alternate=crate::configuration::Configuration::parse(&bytes)?;
-                    for control in alternate.interfaces.iter().filter(|i|i.alternate==0 && i.class==2) {
-                        let candidate=Interface::parse(&alternate,control.number)?;
-                        if selection.accepts(candidate.mode) && (selection!=Selection::Auto || matches!(candidate.mode,Mode::Cdc{..})) {
-                            return self.configure_functions(slot,speed,&device,&bytes);
-                        }
+        use crate::ethernet::{Interface, Mode, Selection};
+        let selection = self.network_selection;
+        let first_mode = parsed.interfaces.iter().find(|i| i.alternate == 0 && i.class == 2)
+            .map(|i| Interface::parse(&parsed, i.number)).transpose()?.map(|i| i.mode);
+        // Some adapters expose a vendor-specific first configuration and ECM later.
+        if !first_mode.is_some_and(|mode| selection.accepts(mode)
+            && (selection != Selection::Auto || matches!(mode, Mode::Cdc { .. }))) {
+            for index in 1..device[17] {
+                let bytes = self.configuration(slot, index)?;
+                let alternate = crate::configuration::Configuration::parse(&bytes)?;
+                for control in alternate.interfaces.iter().filter(|i| i.alternate == 0 && i.class == 2) {
+                    let candidate = Interface::parse(&alternate, control.number)?;
+                    if selection.accepts(candidate.mode)
+                        && (selection != Selection::Auto || matches!(candidate.mode, Mode::Cdc { .. })) {
+                        return self.configure_functions(slot, speed, &device, &bytes);
                     }
                 }
             }
-            if !selection.accepts(interface.mode){return Err(Error::Unsupported);}
-
+            if first_mode.is_some_and(|mode| !selection.accepts(mode)) {
+                return Err(Error::Unsupported);
+            }
         }
         self.configure_functions(slot,speed,&device,&config)
     }
