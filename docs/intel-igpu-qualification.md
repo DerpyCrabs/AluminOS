@@ -603,6 +603,20 @@ The raw diagnostic scores were 278.0 FPS native and 207.1 FPS Linux. Linux
 recorded one 1421.646 ms frame and a 1420.375 ms acquire during the demo.
 This single pair does not establish a sustained native throughput advantage.
 
+Two native captures split the interval from a blocking acquisition to the
+successor flip publishing release of that exact receipt. Intersect the
+successor's stages with the wait interval so work before the wait contributes
+zero. In `1794993823767274790-4105522`, 682 of 684 release delays above
+1 ms overlapped the HDMI flip call for more than 1 ms; only one overlapped
+the render-fence wait for that long. In `1794993985051871447-4130821`,
+682 of 688 such waits spent over 1 ms between returning from the first
+surface observation and observing the requested PLANE_SURFLIVE. The median
+overlap there was 2.215 ms with a median of 139 device-home observations
+per successor flip. This interval includes scheduling between observations.
+First dispatch, initial programming and return to the output thread each
+contributed under 1 ms to all 688 waits. Patches are retained beside the
+respective invocation logs as `output-clock.patch` and `flip-clock.patch`.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
