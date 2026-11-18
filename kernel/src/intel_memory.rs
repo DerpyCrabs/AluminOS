@@ -90,6 +90,7 @@ pub enum Error {
     SlpcReply(crate::intel_guc_transport::Reply),
     SlpcState(u32),
     SlpcTasks(u32),
+    SlpcCaps(u32),
     MediaBatch { result: u32 },
     MediaReceipt { observed: u32 },
     MediaStall { sequence:u32, batch:u64, tail:usize, saved_tail:u32, scheduled:bool,
@@ -642,7 +643,7 @@ pub fn read_hwconfig(memory:&mut Memory,device:&'static crate::pci_device::Devic
 /// One-shot registration. Even a partial registration consumes this attempt;
 /// uncertain device ownership requires reset, never in-place reinitialization.
 pub fn enable_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'static>,
-    host:&'static crate::acpi_host::BootstrapHost)->Result<(),Error>{
+    host:&'static crate::acpi_host::BootstrapHost)->Result<(u32,u32,u32),Error>{
     if !memory.domain.belongs_to(device) || memory.ct_started || memory.hwconfig_copy.is_none(){
         return Err(Error::Io(HostError::Denied));
     }
@@ -657,17 +658,23 @@ pub fn enable_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'s
         Ok(())
     }).map_err(Error::Wake)?;
     reply.ok_or(Error::Io(HostError::Denied))?.map_err(Error::CtSetup)?;
+    let caps = gt::with_forcewake(&mut bus, |bus| {
+        // Allow the GuC to receive ARAT timer expiry events for SLPC.
+        let mask = bus.read(0xa168).map_err(gt::Error::Io)?;
+        bus.write(0xa168, mask & !(1 << 9)).map_err(gt::Error::Io)?;
+        bus.read(0x138000).map_err(gt::Error::Io)
+    }).map_err(Error::Wake)?;
     drop(bus); // Release the BAR window before request_ct acquires it.
     memory.ct_queue=Some(crate::intel_guc_ct::Queue::registered());
-    let send_event = |memory: &mut Memory, event: u32| -> Result<(), Error> {
-        let reply = request_ct(memory, device, host, 0x3003, &[(event << 8) | 2, SLPC_GGTT, 0])?;
+    let send_event = |memory: &mut Memory, event: u32, arg0: u32, arg1: u32| -> Result<(), Error> {
+        let reply = request_ct(memory, device, host, 0x3003, &[(event << 8) | 2, arg0, arg1])?;
         if reply.kind != crate::intel_guc_transport::ReplyKind::Success || reply.data != 0 || reply.words != 2 {
             return Err(Error::SlpcReply(reply));
         }
         Ok(())
     };
     memory.slpc.before_doorbell();
-    send_event(memory, 0)?; // RESET
+    send_event(memory, 0, SLPC_GGTT, 0)?; // RESET
     let start = host.now_ns();
     loop {
         // SAFETY: GuC publishes the aligned global_state field in coherent memory.
@@ -676,11 +683,18 @@ pub fn enable_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'s
         if host.now_ns().wrapping_sub(start) >= 100_000_000 { return Err(Error::SlpcState(state)); }
         core::hint::spin_loop();
     }
-    send_event(memory, 5)?; // QUERY_TASK_STATE
+    let rp0 = caps & 0x1ff;
+    let rpn = (caps >> 16) & 0x1ff;
+    if rpn == 0 || rp0 < rpn { return Err(Error::SlpcCaps(caps)); }
+    // MTL fused ratios use 50/3 MHz units. GuC expects whole MHz.
+    send_event(memory, 6, 7, (rp0 * 50 + 1) / 3)?;
+    send_event(memory, 5, SLPC_GGTT, 0)?; // QUERY_TASK_STATE
     // SAFETY: the completed query published the aligned task status word.
     let tasks = unsafe { memory.slpc.read_u32(128) }.map_err(Error::Mapping)?;
     if tasks & 1 == 0 { return Err(Error::SlpcTasks(tasks)); }
-    Ok(())
+    // SAFETY: the completed query published the adjacent frequency limits.
+    let limits = unsafe { memory.slpc.read_u32(132) }.map_err(Error::Mapping)?;
+    Ok((rpn, rp0, limits))
 }
 
 struct CtIo<'a,'r>{notify:u32,memory:&'a mut dma::DeviceBuffer<'static,'static,'static,'static>,registers:&'a mut Registers<'r>}
