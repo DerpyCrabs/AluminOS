@@ -178,6 +178,11 @@ class GameContract(unittest.TestCase):
                 self.assertEqual(settings['timedemo'],'demo1')
                 self.assertEqual('-timedemo-gputimes' in args,gpu)
 
+    def test_intel_timedemo_selects_shared_shadow_path_before_demo(self):
+        args=benchmark_arguments(0,True,intel=True)
+        self.assertEqual(args[args.index('+r_rtshadows'):],['+r_rtshadows','0','+timedemo','demo1'])
+        self.assertNotIn('+r_rtshadows',benchmark_arguments(0,True))
+
     def test_progs_phases_reject_incomplete_or_inconsistent_capture(self):
         report='timedemo-progs-phases count=1 capacity=3 frame_slot=0 units=ms\n'
         report+='timedemo-progs-phase attempt=0 filename=progs.dat bytes=123 success=1 complete=1 total_ms=3.0 file_ms=1.0 checksum_ms=1.5 vmprep_ms=0.5\n'

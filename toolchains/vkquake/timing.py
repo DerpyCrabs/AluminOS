@@ -166,16 +166,18 @@ def parse_cpu_phases(serial):
     return dict(scope='completed-host-iterations',td_startframe=base,rows_ms=rows)
 
 
-def benchmark_arguments(vsync, gpu_timing):
+def benchmark_arguments(vsync, gpu_timing, *, intel=False):
     """Shared workload policy: timedemo bypasses frame rejection, not its sleep.
 
     Override the saved host_maxfps before timedemo so neither guest inherits
-    an accidental delay from a user profile. No rendering settings are reduced.
+    an accidental delay from a user profile. The native Intel driver lacks ray
+    queries, so compare both Intel guests on the raster shadow path.
     """
     if vsync not in (0,1) or not isinstance(gpu_timing,bool):
         raise ValueError('invalid benchmark arguments')
     return (['-current','-timedemo-frametimes'] + (['-timedemo-gputimes'] if gpu_timing else []) +
-            ['+vid_vsync',str(vsync),'+host_maxfps','0','+timedemo','demo1'])
+            ['+vid_vsync',str(vsync),'+host_maxfps','0'] +
+            (['+r_rtshadows','0'] if intel else []) + ['+timedemo','demo1'])
 
 
 def parse_progs_phases(serial):

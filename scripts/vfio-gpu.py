@@ -475,8 +475,9 @@ class SystemVolume:
                 self.files=install_paks(self.path,installed,payloads,
                     {name:data for name,data in self.files.items() if name not in payloads},directory)
                 self.path=installed
+            import intel_gpu_fixture
             from timing import benchmark_arguments
-            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-benchmark']+benchmark_arguments(vsync,gpu_timing)
+            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-benchmark']+benchmark_arguments(vsync,gpu_timing,intel=intel_gpu_fixture.enabled())
         self.identity=self._identity()
         self.verified=False
 

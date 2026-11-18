@@ -283,6 +283,15 @@ every 64th call in `run-1794972971426859708-944126` located multi-millisecond
 delays in the submit that consumes the render-finished semaphore. Submitting
 the image to the presenter took under 0.014 ms in all 16 samples.
 
+The Linux driver also advertises ray queries. vkQuake defaults to
+`r_rtshadows 2`, and the native driver cannot use that path. The Intel timedemo
+now sets `r_rtshadows 0` on both guests before demo1. With the arguments above
+and GPU timing enabled, the native run `run-1794974747804517759-1220108`
+measured 136.7 FPS (4.95 ms median GPU time); Linux
+`run-1794974790821492397-1226462` measured 305.9 FPS (3.21 ms).
+Both logs report vkQuake 1.37.1, four CPUs, immediate presentation, FP16,
+subgroup operations, A2B10G10R10 color and D32_S8 depth.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 

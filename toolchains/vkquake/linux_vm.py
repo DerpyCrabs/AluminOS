@@ -15,9 +15,9 @@ def digest(path):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
-def install_benchmark_arguments(image, directory, vsync, gpu_timing, run):
+def install_benchmark_arguments(image, directory, vsync, gpu_timing, run, *, intel=False):
     from timing import benchmark_arguments
-    arguments = benchmark_arguments(vsync, gpu_timing)
+    arguments = benchmark_arguments(vsync, gpu_timing, intel=intel)
     argument_file = directory/'benchmark-arguments.txt'
     argument_file.write_text('\n'.join(arguments)+'\n')
     run('debugfs','-w','-R','write '+str(argument_file)+' /etc/quake-benchmark.args',str(image),capture_output=True)
@@ -97,7 +97,7 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing,intel_gpu_f
         writable.chmod(0o644)
         if image.get('benchmark_arguments_file') != '/etc/quake-benchmark.args':
             raise ValueError('Linux root must be rebuilt for shared runtime benchmark arguments')
-        outcome['benchmark_arguments'] = install_benchmark_arguments(writable,directory,vsync,gpu_timing,vfio.run)
+        outcome['benchmark_arguments'] = install_benchmark_arguments(writable,directory,vsync,gpu_timing,vfio.run,intel=intel)
         outcome['retained_root']=str(writable)
         if file_trace:install_file_trace(writable,directory,vfio.run)
         args=vfio.browser_arguments(vfio.base_arguments(directory,socket),relative_pointer=True)
