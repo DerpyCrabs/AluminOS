@@ -217,7 +217,9 @@ def adapt_image(text):
     # plane fetches its color surface directly and has no CCS plane programmed.
     return replace_once(text, '   isl_surf_usage_flags_t isl_usage = isl_extra_usage;',
                         '   isl_surf_usage_flags_t isl_usage = isl_extra_usage;\n'
-                        '   if (aspect != VK_IMAGE_ASPECT_COLOR_BIT || !(vk_usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR) ||\n'
+                        '   const bool color_target = aspect == VK_IMAGE_ASPECT_COLOR_BIT && (vk_usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR);\n'
+                        '   const bool depth_target = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && (vk_usage & VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR);\n'
+                        '   if ((!color_target && !depth_target) ||\n'
                         '       (isl_extra_usage & ISL_SURF_USAGE_DISPLAY_BIT))\n'
                         '      isl_usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;')
 

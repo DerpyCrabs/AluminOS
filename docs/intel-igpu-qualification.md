@@ -302,6 +302,13 @@ and 3.08 ms with normal Mesa settings. Only the latter is the performance
 target. Both Intel desktop comparison cycles and both browser scroll/shutdown
 cycles passed with native color compression enabled.
 
+Depth attachments may also use HiZ with CCS. ANV installed AUX-TT mappings
+for two 1920×1280 HiZ images in demo1 (`run-1794976605331516230-1510696`).
+The run without instrumentation measured 155.0 FPS and 4.04 ms median GPU
+time (`run-1794976342233044897-1467989`). The interactive run
+`run-1794976455082863051-1485483` captured the textured start map and HUD
+after movement and relative mouse input, then shut down cleanly.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 

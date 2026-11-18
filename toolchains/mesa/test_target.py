@@ -249,9 +249,11 @@ void anv_GetPhysicalDeviceExternalBufferProperties(args)
         from pathlib import Path
         source = """
 #include <assert.h>
+#include <stdbool.h>
 typedef unsigned isl_surf_usage_flags_t;
 enum { VK_IMAGE_ASPECT_COLOR_BIT=1, VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR=2,
-       ISL_SURF_USAGE_DISPLAY_BIT=4, ISL_SURF_USAGE_DISABLE_AUX_BIT=8 };
+       ISL_SURF_USAGE_DISPLAY_BIT=4, ISL_SURF_USAGE_DISABLE_AUX_BIT=8,
+       VK_IMAGE_ASPECT_DEPTH_BIT=2, VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR=4 };
 static unsigned usage(unsigned aspect, unsigned vk_usage, unsigned isl_extra_usage) {
 """ + adapt_image(original) + """
     return isl_usage;
@@ -263,6 +265,8 @@ int main(void) {
     assert(usage(color,target,other)==other);
     assert(usage(color,target,display)==(display|disable));
     assert(usage(color,target,disable)==disable);
+    assert(usage(VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR,0)==0);
+    assert(usage(VK_IMAGE_ASPECT_DEPTH_BIT,target,0)==disable);
     assert(usage(color,0,0)==disable);
     assert(usage(0,target,0)==disable);
 }
