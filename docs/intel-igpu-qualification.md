@@ -714,3 +714,15 @@ buffers that Mesa would treat differently. The native memory types currently
 advertise host-cached, coherent access and return a CPU pointer to WB RAM.
 Changing only the GPU PTE would leave CPU mapping/coherency semantics
 unaccounted for. This capture does not measure Linux cache-drain latency.
+
+Guest run 1794995938538122726-221985 paired explicit PAT selections
+with object size and destruction (915/915 trace events retained). Track
+vkQuake and its workers' selected objects by address, remove on
+__i915_gem_free_object across all threads, and sum live bytes per PAT.
+Peak live bytes were 216961024 for PAT 1, 59076608 for PAT 3, and
+56971264 for PAT 0. The largest individual PAT 1 allocation was
+67371008 bytes. The size field offset (216) was verified in the
+matching guest kernel BTF. Raw data: cycle-1/linux-root.raw at
+/var/log/bo-lifetime, with bo-lifetime.patch alongside the invocation.
+The existing native WC pool reserves 16 pages for media control at boot;
+serving ordinary ANV allocations requires a separate capacity policy.
