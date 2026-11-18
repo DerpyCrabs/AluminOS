@@ -40,11 +40,12 @@ pub fn arm<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
 pub fn acknowledge<B:Bus>(bus:&mut B)->Result<u32,Error<B::Fault>>{
     bus.write(TILE,0).map_err(Error::Io)?;
     let tile=bus.read(TILE).map_err(Error::Io)?;
-    bus.write(TILE,tile).map_err(Error::Io)?;
     let master=bus.read(MASTER).map_err(Error::Io)?;
-    bus.write(MASTER,master).map_err(Error::Io)?;
     let bank=bus.read(BANK).map_err(Error::Io)?;
     if tile!=1 || master!=1 || bank!=1{return Err(Error::Pending{tile,master,bank});}
+    // Validate the full render route before acknowledging either summary.
+    bus.write(TILE,1).map_err(Error::Io)?;
+    bus.write(MASTER,1).map_err(Error::Io)?;
     bus.write(SELECTOR,1).map_err(Error::Io)?;
     let start=bus.now_ns();let mut previous=start;
     for _ in 0..100_000 {

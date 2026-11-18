@@ -1315,6 +1315,15 @@ fn intel_rcs_irq_acknowledges_shared_identity_before_bank(){
     }
 }
 #[test]
+fn intel_rcs_irq_preserves_unowned_summary_bits() {
+    use intel_irq::*;
+    for (tile,master,bank) in [(3,1,1),(1,3,1),(1,1,3),(1,0,0)] {
+        let mut io=irq_bus(&[(TILE,tile),(MASTER,master),(BANK,bank)]);
+        assert_eq!(acknowledge(&mut io),Err(Error::Pending{tile,master,bank}));
+        assert_eq!(io.writes,[(TILE,0)]);
+    }
+}
+#[test]
 fn intel_rcs_irq_identity_wait_is_bounded_and_cleanup_attempts_all_masks(){
     use intel_irq::*;
     for tick in [100_000,u64::MAX]{
