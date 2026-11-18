@@ -128,11 +128,12 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
             announced=true;
         }
     };
-    if let Some((_, timings, pll)) = mode {
-        unsafe { check(aluminos_anv_session_create_compositor(session,1920,1280),"desktop-compositor"); }
+    if let Some((selected, timings, pll)) = mode {
+        let (width,height)=(selected.width,selected.height);
+        unsafe { check(aluminos_anv_session_create_compositor(session,width,height),"desktop-compositor"); }
         match crate::intel_memory::qualify_display_power(&mut output, timings, &pll, &pixels, |present| {
             use aluminos_scene::{Color,Frame,Rect,PixelFormat};
-            let mut desktop=aluminos_desktop::Desktop::new(1920,1280).expect("Intel desktop");
+            let mut desktop=aluminos_desktop::Desktop::new(width,height).expect("Intel desktop");
             let window=desktop.add_window(Rect{x:200,y:180,width:360,height:240},
                 Color::rgba(64,72,94,255)).expect("Intel desktop window");
             let content=Frame::copy_rows(96,64,384,PixelFormat::Rgba8Premultiplied,&pixels)
@@ -140,7 +141,7 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
             desktop.set_resizable(window,true).expect("Intel resize handle");
             desktop.set_content(window,content).expect("Intel desktop publication");
             seat.desktop=Some(desktop);
-            let mut reference=Frame::new_with_format(1920,1280,7680,PixelFormat::Bgra8Premultiplied)
+            let mut reference=Frame::new_with_format(width,height,width as usize * 4,PixelFormat::Bgra8Premultiplied)
                 .expect("Intel desktop reference frame");
             let mut renderer=unsafe {crate::intel_scene::Renderer::new(session)};
             let mut count=0u64;
@@ -149,7 +150,7 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
                     if damage.is_empty() {return Ok(None);}
                     // Diagnostic oracle only. Scanout always receives the ANV result.
                     aluminos_scene::CpuRenderer.render_damage(scene,&mut reference,damage)?;
-                    scene.capture_composition(1920,1280).map(Some)
+                    scene.capture_composition(width,height).map(Some)
                 }).expect("desktop scene");
                 if let Some(scene)=scene {
                     let status=renderer.render(&scene,0,reference.bytes().len());
@@ -170,8 +171,8 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
                     let b=desktop.bounds(window).unwrap();
                     let (x,y)=desktop.pointer().map_or((-1,-1),|p|(p.x,p.y));
                     crate::application_runtime::output(alloc::format!(
-                        "AluminOS: Intel desktop presented={count} anv-pixels=2457600 pointer={x},{y} bounds={},{},{},{}\n",
-                        b.x,b.y,b.width,b.height).as_bytes());
+                        "AluminOS: Intel desktop presented={count} anv-pixels={} pointer={x},{y} bounds={},{},{},{}\n",
+                        renderer.pixels().len()/4,b.x,b.y,b.width,b.height).as_bytes());
                 }
                 announce();
                 let captured=seat.desktop.as_ref().unwrap().pointer_capture().is_some();

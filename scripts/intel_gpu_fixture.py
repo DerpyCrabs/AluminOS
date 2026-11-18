@@ -170,8 +170,16 @@ def verify_hwconfig(serial):
     return observed
 
 
+def selected_extent(serial):
+    modes = re.findall(r'^AluminOS: Intel HDMI selected=(\d+)x(\d+) clock-hz=\d+ pll=available scanout=not-started$', serial, re.M)
+    if len(modes) != 1 or min(map(int, modes[0])) < 2:
+        raise ValueError('missing unique Intel HDMI mode')
+    return tuple(map(int, modes[0]))
+
+
 def exercise_desktop(qmp, progress, deadline):
     """Exercise the native window through the selected absolute pointer."""
+    width, height = selected_extent(progress())
     def send(events, marker):
         start = len(progress())
         qmp.call('input-send-event', {'events': events})
@@ -184,7 +192,7 @@ def exercise_desktop(qmp, progress, deadline):
 
     def move(x, y, bounds):
         events = [{'type': 'abs', 'data': {'axis': axis, 'value': round(pixel*32767/(extent-1))}}
-                  for axis, pixel, extent in [('x', x, 1920), ('y', y, 1280)]]
+                  for axis, pixel, extent in [('x', x, width), ('y', y, height)]]
         send(events, f'pointer={x},{y} bounds={bounds}')
 
     def button(down):
@@ -208,12 +216,13 @@ def verify_desktop(serial):
         if 'Intel primary surface live=' in serial or 'Intel display-power error=' in serial:
             raise ValueError('Intel display did not present the desktop')
         return None
+    width, height = selected_extent(serial)
     states = []
     for index, row in enumerate(rows, 1):
-        match = re.fullmatch(r'AluminOS: Intel desktop presented=(\d+) anv-pixels=2457600 pointer=(-?\d+,-?\d+) bounds=(\d+,\d+,\d+,\d+)', row)
-        if not match or int(match[1]) != index:
+        match = re.fullmatch(r'AluminOS: Intel desktop presented=(\d+) anv-pixels=(\d+) pointer=(-?\d+,-?\d+) bounds=(\d+,\d+,\d+,\d+)', row)
+        if not match or int(match[1]) != index or int(match[2]) != width*height:
             raise ValueError('missing Intel frame or full ANV pixel comparison')
-        states.append((match[2], match[3]))
+        states.append((match[3], match[4]))
     for state in [('-1,-1','200,180,360,240'), ('230,198','200,180,360,240'),
                   ('310,246','280,228,360,240'), ('635,463','280,228,360,240'),
                   ('699,495','280,228,424,272')]:
@@ -222,7 +231,7 @@ def verify_desktop(serial):
         states = states[states.index(state)+1:]
     if lines.count(f'AluminOS: Intel desktop frames={len(rows)} shutdown=true') != 1:
         raise ValueError('Intel desktop final frame count mismatch')
-    return {'frames': len(rows), 'compared_pixels_per_frame': 1920*1280, 'move_resize': True}
+    return {'frames': len(rows), 'compared_pixels_per_frame': width*height, 'move_resize': True}
 
 
 def request_shutdown(qmp):

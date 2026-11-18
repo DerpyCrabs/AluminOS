@@ -15,7 +15,10 @@ class RuntimeLifecycle(unittest.TestCase):
                   '699,495 bounds=280,228,424,272']
         rows = [f'AluminOS: Intel desktop presented={i} anv-pixels=2457600 pointer={s}'
                 for i,s in enumerate(states,1)]
-        serial = '\n'.join(rows + ['AluminOS: Intel desktop frames=5 shutdown=true'])
+        mode = 'AluminOS: Intel HDMI selected=1920x1280 clock-hz=158000000 pll=available scanout=not-started'
+        serial = '\n'.join([mode] + rows + ['AluminOS: Intel desktop frames=5 shutdown=true'])
+        alternate = serial.replace('1920x1280','1920x1080').replace('2457600','2073600')
+        self.assertEqual(fixture.verify_desktop(alternate)['compared_pixels_per_frame'], 2073600)
         self.assertEqual(fixture.verify_desktop(serial)['frames'], 5)
         for bad in [serial.replace('2457600','0'), serial.replace(rows[2],rows[3]),
                     serial.replace('424,272','360,240'), serial.replace('frames=5','frames=4')]:
