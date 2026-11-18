@@ -452,6 +452,15 @@ tree defaults force_guc_low_latency to false. The trace has no request-start
 or SLPC command observation proving that any particular wait raised frequency.
 The native SLPC setup sets the maximum once and has no waitboost path.
 
+Linux diagnostic run `1794988949116952715-3393134` read the GT0
+debugfs guc_slpc_info counter before launch and after vkQuake exit.
+Waitboosts increased from 1 to 5, with zero outstanding at both ends.
+The four increases are GT-wide and cover startup, demo and interactive
+validation. One-second snapshots are retained in the guest disk at
+`/var/log/slpc-samples`. They do not identify individual frames or measure
+the FPS contribution of waitboost. Earlier run `1794988830824705097-3376854`
+only captured the initial counter before host scheduling validation failed.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
