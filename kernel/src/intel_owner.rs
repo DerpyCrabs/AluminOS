@@ -255,12 +255,12 @@ unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,instal
     let result=p.update(&mappings,zero);if result==OK{p.zero=zero;}result
 }
 unsafe extern "C" fn execute(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32{
-    unsafe { execute_engine(context,address,bytes,sequence,out,false) }
+    unsafe { execute_engine(context,address,bytes,sequence,out,false,false) }
 }
 unsafe extern "C" fn execute_video(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32 {
-    unsafe { execute_engine(context,address,bytes,sequence,out,true) }
+    unsafe { execute_engine(context,address,bytes,sequence,out,true,false) }
 }
-unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion,video:bool)->i32 {
+unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion,video:bool,defer:bool)->i32 {
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     if address==0 || address%8!=0 || sequence==0 || sequence<=p.client_sequence || bytes==0 || bytes%4!=0{return INVALID;}
@@ -277,6 +277,10 @@ unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,
             Err(e) => p.fail(e),
         };
     }
+    render_packet(p,Some((address,hardware_sequence)),defer,out)
+}
+
+fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out:*mut Completion)->i32 {
     let result=(||{
         let memory=&mut p.memory;
         let mut bus=Registers{device:p.device,window:None,base:0,pending_reads:0,host:p.host};
@@ -289,11 +293,18 @@ unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,
             route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
             #[cfg(feature="native-smp")] irq_event:irq_event.as_deref(),
             wake:p.wake.as_ref(),first:false,resume:p.disabled};
-        memory.rcs_queue.execute(&mut io,address,0x07400000,hardware_sequence).map_err(|error|match error{
+        let queue=&mut memory.rcs_queue;
+        let result=match submission {
+            Some((address,sequence)) if defer=>queue.submit(&mut io,address,0x07400000,sequence).map(|()|None),
+            Some((address,sequence))=>queue.execute(&mut io,address,0x07400000,sequence).map(Some),
+            None=>queue.retire(&mut io).map(Some),
+        };
+        result.map_err(|error|match error{
             crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})
     })();
     match result{
-        Ok(receipt)=>{
+        Ok(None)=>OK,
+        Ok(Some(receipt))=>{
             p.disabled=false;p.memory.owner_disabled=None;
             unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:receipt.identity});}OK
         },
@@ -413,6 +424,33 @@ pub(crate) unsafe fn on_home<F:FnOnce(*mut c_void)->i32>(dispatch:*mut c_void,ca
     if result<0 {LOST} else {result}
 }
 
+// Mesa holds its owner lock until this callback returns. The submitting
+// thread keeps all allocation bindings alive while the device home is free
+// to service display flips. An IRQ wake alone never completes the callback.
+unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32 {
+    #[cfg(feature="native-smp")]
+    {
+        let mut wait=None;
+        let status=unsafe {on_home(dispatch,|context|{
+            let p=&*context.cast::<Provider<'_>>();
+            if let Some(registration)=&p.interrupts {
+                let event=registration.interrupt_event();
+                let observed=event.snapshot();
+                wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
+            }
+            execute_engine(context,address,bytes,sequence,out,false,wait.is_some())
+        })};
+        if status!=OK{return status;}
+        if let Some((event,observed,deadline))=wait {
+            event.wait(observed,deadline);
+            return unsafe {on_home(dispatch,|context|render_packet(&mut *context.cast::<Provider<'_>>(),None,false,out))};
+        }
+        OK
+    }
+    #[cfg(not(feature="native-smp"))]
+    unsafe {on_home(dispatch,|p|execute(p,address,bytes,sequence,out))}
+}
+
 macro_rules! home_operations {
     ($($name:ident($($arg:ident:$ty:ty),*)),*)=>{
         pub mod home {
@@ -420,14 +458,13 @@ macro_rules! home_operations {
             $(unsafe extern "C" fn $name(dispatch:*mut c_void,$($arg:$ty),*)->i32 {
                 unsafe{on_home(dispatch,|p|super::$name(p,$($arg),*))}
             })*
-            pub const OPERATIONS:Operations=Operations{$($name),*};
+            pub const OPERATIONS:Operations=Operations{execute:execute_on_home,$($name),*};
         }
     };
 }
 home_operations!(
     allocate(bytes:u64,out:*mut Allocation),release(token:u64),
     bind(token:u64,address:u64,bytes:u64,pat:u8),unbind(token:u64,address:u64,bytes:u64),
-    execute(address:u64,bytes:u64,sequence:u64,out:*mut Completion),
     zero_range(address:u64,bytes:u64,install:bool),
     execute_video(address:u64,bytes:u64,sequence:u64,out:*mut Completion)
 );
