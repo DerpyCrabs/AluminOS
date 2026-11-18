@@ -266,6 +266,17 @@ median of 1600 MHz and a maximum of 2250 MHz. The sampling windows differ.
 Invocations `run-1794970530196382167-589874` and
 `run-1794970584176454744-598034` retain the native and Linux measurements.
 
+With graphics GuC frequency control enabled, the fused limits read back as
+800–2250 MHz. A sampled native run reached 2200 MHz. At revision `2c19c473`,
+the uninstrumented presenter ran demo1 at 125.4 FPS with 5.65 ms median GPU
+elapsed time. The matching Linux run reached 189.2 FPS with 3.45 ms median
+GPU elapsed time (invocations `run-1794971944367031923-796708` and
+`run-1794972078122743475-817057`). Median QueuePresentKHR time was 5.48 ms
+on AluminOS and 0.008 ms on Linux. Sampling the two native presentation stages
+every 64th call in `run-1794972971426859708-944126` located multi-millisecond
+delays in the submit that consumes the render-finished semaphore. Submitting
+the image to the presenter took under 0.014 ms in all 16 samples.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 
