@@ -241,6 +241,15 @@ Both guests ran 969 frames of demo1 at 1920×1280 with immediate presentation
 and one sample per pixel. AluminOS measured 163.8 FPS in
 `run-1794963776158573278-3752492`; Linux measured 195.6 FPS in
 `run-1794963476970711344-3705310`. The higher-than-Linux target remains open.
+With GPU timing enabled on both guests, the same pinned demo measured 180.0 FPS
+on AluminOS and 187.8 FPS on Linux. Median GPU elapsed times were 3.44 and
+3.55 ms respectively. The median CPU duration of present was 3.21 ms on
+AluminOS and 0.007 ms on Linux. The corresponding CPU fence waits were
+0.005 and 2.84 ms. These waits occur at different points in the frame and
+must not be added to GPU elapsed time. Per-frame traces are in
+`run-1794967760986777302-169772` and `run-1794967796001657199-175329`.
+Add `ALUMINOS_VKQUAKE_GPU_TIMING=1` to both comparison commands above.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 
