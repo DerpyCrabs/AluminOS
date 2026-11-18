@@ -257,6 +257,15 @@ image formats, both games selected subgroup operations, FP16 and A2B10G10R10.
 Mind invocation `run-1794969781618944974-477873` completed at 131.7 FPS with
 a median GPU time of 5.55 ms. The Linux timing run above measured 3.55 ms.
 
+Frequency sampling on the same Mind and pinned CPUs showed 800 MHz in all 15
+native render-engine samples before the timedemo result (one later sample was
+700 MHz). The probe read the low nine bits of MTL_MIRROR_TARGET_WP1 after every
+64th engine kick starting at kick 128. Linux sampled gt0/rps_act_freq_mhz
+every 100 ms over the application lifetime. Its 121 nonzero samples had a
+median of 1600 MHz and a maximum of 2250 MHz. The sampling windows differ.
+Invocations `run-1794970530196382167-589874` and
+`run-1794970584176454744-598034` retain the native and Linux measurements.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 
