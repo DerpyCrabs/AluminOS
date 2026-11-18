@@ -685,3 +685,19 @@ no user batch. Keeping the ordered receipt and IRQ while dropping the
 duplicate flush passed Mind run 1794995375070488959-139525 at 300.4 FPS.
 Median inter-pass time remained 0.214 ms (969 timed frames), ruling out
 that duplicate flush as the main source of the typical gap in this run.
+
+In the earlier RCS clock capture, CPU publication had already finished
+before the previous pass ended in 699 of 887 matched intervals. Their
+median inter-pass gap was 219 µs. To split this on the current driver,
+Mind run 1794995530898345935-162793 stored RCS_TIMESTAMP before each
+batch, after returning from the batch/predicate helper, and after the
+batch cache flush. Pair consecutive batches with the game's GPU queries
+using the low 32 bits of the counter. Across 297 matched intervals
+the median from the previous query end to batch return was 2.8 µs,
+return to post-flush marker 154.9 µs, post-flush to next batch entry
+54.2 µs, and entry to query begin 4.3 µs. These are GPU command-stream
+intervals. The post-flush marker follows the CS stall and therefore
+includes draining earlier outstanding work. The diagnostic patch is
+archived as ring-phases.patch in the invocation directory. The ordinary
+i915 gen12_emit_fini_breadcrumb_rcs path for this IP also programs a
+dummy depth flush, HDC pipeline flush and the same cache/TLB flags.
