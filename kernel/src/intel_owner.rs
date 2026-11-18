@@ -23,7 +23,7 @@ pub struct Operations{
     pub zero_range:unsafe extern "C" fn(*mut c_void,u64,u64,bool)->i32,
     pub execute_video:unsafe extern "C" fn(*mut c_void,u64,u64,u64,*mut Completion)->i32,
     pub submit_render:Option<unsafe extern "C" fn(*mut c_void,u64,u64,u64)->i32>,
-    pub retire_render:Option<unsafe extern "C" fn(*mut c_void,*mut Completion)->i32>,
+    pub retire_render:Option<unsafe extern "C" fn(*mut c_void,u64,*mut Completion)->i32>,
     pub poll_render:Option<unsafe extern "C" fn(*mut c_void,u64,*mut Completion)->i32>,
 }
 const _:()={
@@ -565,7 +565,7 @@ unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Compl
         render_packet(p,None,true,out)
     })}
 }
-unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i32 {
+unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Completion)->i32 {
     #[cfg(feature="native-smp")]
     {
         let mut wait=None;
@@ -577,6 +577,7 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i3
                 wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
             }
             let status=render_packet(p,None,wait.is_some(),out);
+            if status==BUSY && (*out).sequence==target{return OK;}
             let status=if status==BUSY && (*out).sequence!=0 {
                 out.write(Completion::default());
                 render_packet(p,None,wait.is_some(),out)
@@ -591,6 +592,7 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i3
     unsafe{on_home(dispatch,|context|{
         let p=&mut *context.cast::<Provider<'_>>();
         let status=render_packet(p,None,false,out);
+        if status==BUSY && (*out).sequence==target{return OK;}
         if status==BUSY && (*out).sequence!=0{render_packet(p,None,false,out)}else{status}
     })}
 }

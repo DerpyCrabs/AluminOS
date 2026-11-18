@@ -56,11 +56,18 @@ lock_owner(struct aluminos_anv_owner *owner)
 }
 
 static enum anv_native_status
-retire_pending(struct aluminos_anv_owner *owner)
+retire_through(struct aluminos_anv_owner *owner, uint64_t target)
 {
    struct anv_native_completion completion = {0};
-   enum anv_native_status status = owner->ops.retire_render(owner->context, &completion);
-   if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
+   enum anv_native_status status = owner->ops.retire_render(owner->context, target, &completion);
+   if (status != ANV_NATIVE_OK) return ANV_NATIVE_LOST;
+   if (owner->render_count == 2 && target == owner->previous_render &&
+       completion.sequence == target && completion.irq_identity == 0) {
+      owner->retired_render = target;
+      owner->render_count = 1;
+      return ANV_NATIVE_OK;
+   }
+   if (completion.sequence != owner->pending_render ||
        completion.irq_identity != UINT32_C(0x80000001))
       return ANV_NATIVE_LOST;
    owner->retired_render = completion.sequence;
@@ -82,7 +89,7 @@ enter_for(struct aluminos_anv_owner *owner, bool enqueue)
       if (status != ANV_NATIVE_OK && status != ANV_NATIVE_BUSY) return finish(owner, status);
    }
    if (owner->pending_render && (!enqueue || owner->render_count == 2)) {
-      status = retire_pending(owner);
+      status = retire_through(owner, enqueue ? owner->previous_render : owner->pending_render);
       if (status != ANV_NATIVE_OK) return finish(owner, status);
    }
    return ANV_NATIVE_OK;
@@ -373,7 +380,7 @@ aluminos_anv_retire_render(struct aluminos_anv_owner *owner, uint64_t receipt)
    if (!receipt) return finish(owner, ANV_NATIVE_INVALID);
    if (receipt <= owner->retired_render) return finish(owner, ANV_NATIVE_OK);
    if (receipt > owner->pending_render) return finish(owner, ANV_NATIVE_INVALID);
-   return finish(owner, retire_pending(owner));
+   return finish(owner, retire_through(owner, receipt));
 }
 
 enum anv_native_status

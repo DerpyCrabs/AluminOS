@@ -232,12 +232,13 @@ static enum anv_native_status enqueue(void *context,uint64_t address,uint64_t si
    p->sequence=sequence;
    return ANV_NATIVE_OK;
 }
-static enum anv_native_status retire(void *context,struct anv_native_completion *completion)
+static enum anv_native_status retire(void *context,uint64_t target,struct anv_native_completion *completion)
 {
    struct provider *p=context;
    assert(!p->unbinds);
    p->executes++;
-   *completion=(struct anv_native_completion){p->sequence,0x80000001};
+   assert(target && target<=p->sequence);
+   *completion=(struct anv_native_completion){target,target==p->sequence ? 0x80000001u : 0};
    return ANV_NATIVE_OK;
 }
 static enum anv_native_status poll_busy(void *context,uint64_t receipt,struct anv_native_completion *completion)
@@ -274,9 +275,10 @@ static void check_pending_unbind(void)
    p.completed_prefix=2;
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==4);
    assert(p.executes==0);
-   // The third is still busy. The bounded owner must drain before it reuses a slot.
+   // Waiting for the third releases its slot while the fourth remains pending.
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==5);
    assert(p.executes==1);
+   assert(aluminos_anv_poll_render(o,4)==ANV_NATIVE_BUSY);
    assert(aluminos_anv_memory_unbind(o,handle)==ANV_NATIVE_OK && p.executes==2);
    assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_OK);
    assert(aluminos_anv_retire_render(o,receipt)==ANV_NATIVE_OK && p.executes==2);

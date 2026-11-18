@@ -517,6 +517,14 @@ had a median duration of 3.290 ms. These timestamps localize the difference
 to the space between measured passes in this pair but do not identify the
 blocking operation within QueueSubmit.
 
+Blocking admission now passes the older receipt to the kernel. When the
+older terminal interrupts with a newer prefix still queued, its acknowledgement
+releases one admission slot. Resource teardown still requests the newest
+receipt. Mind run `1794991894680458594-3812001` passed at 271.2 FPS.
+Across the timed frames the mean interval between GPU passes was 0.573 ms
+(112 above 1 ms), versus 0.576 ms before. The measured pass itself averaged
+3.116 ms. This run does not establish a reduction in the inter-pass delay.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4

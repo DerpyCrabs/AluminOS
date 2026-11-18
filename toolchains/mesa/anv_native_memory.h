@@ -38,7 +38,7 @@ struct anv_native_memory_ops {
    enum anv_native_status (*zero_range)(void *, uint64_t, uint64_t, bool);
    enum anv_native_status (*execute_video)(void *, uint64_t, uint64_t, uint64_t, struct anv_native_completion *);
    enum anv_native_status (*submit_render)(void *, uint64_t, uint64_t, uint64_t);
-   enum anv_native_status (*retire_render)(void *, struct anv_native_completion *);
+   enum anv_native_status (*retire_render)(void *, uint64_t target, struct anv_native_completion *);
    enum anv_native_status (*poll_render)(void *, uint64_t receipt, struct anv_native_completion *);
 };
 struct aluminos_anv_owner *aluminos_anv_owner_create(void *, const struct anv_native_memory_ops *);
