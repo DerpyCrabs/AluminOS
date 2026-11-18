@@ -47,20 +47,36 @@ finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
    return status;
 }
 static enum anv_native_status
-enter_for(struct aluminos_anv_owner *owner, bool enqueue)
+lock_owner(struct aluminos_anv_owner *owner)
 {
    if (!owner) return ANV_NATIVE_INVALID;
    if (pthread_mutex_lock(&owner->mutex)) return ANV_NATIVE_LOST;
    if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
+   return ANV_NATIVE_OK;
+}
+
+static enum anv_native_status
+retire_pending(struct aluminos_anv_owner *owner)
+{
+   struct anv_native_completion completion = {0};
+   enum anv_native_status status = owner->ops.retire_render(owner->context, &completion);
+   if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
+       completion.irq_identity != UINT32_C(0x80000001))
+      return ANV_NATIVE_LOST;
+   owner->retired_render = completion.sequence;
+   owner->pending_render = 0;
+   owner->render_count = 0;
+   return ANV_NATIVE_OK;
+}
+
+static enum anv_native_status
+enter_for(struct aluminos_anv_owner *owner, bool enqueue)
+{
+   enum anv_native_status status = lock_owner(owner);
+   if (status != ANV_NATIVE_OK) return status;
    if (owner->pending_render && (!enqueue || owner->render_count == 2)) {
-      struct anv_native_completion completion = {0};
-      enum anv_native_status status = owner->ops.retire_render(owner->context, &completion);
-      if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
-          completion.irq_identity != UINT32_C(0x80000001))
-         return finish(owner, ANV_NATIVE_LOST);
-      owner->retired_render = completion.sequence;
-      owner->pending_render = 0;
-      owner->render_count = 0;
+      status = retire_pending(owner);
+      if (status != ANV_NATIVE_OK) return finish(owner, status);
    }
    return ANV_NATIVE_OK;
 }
@@ -344,9 +360,12 @@ aluminos_anv_submit_render(struct aluminos_anv_owner *owner, uint64_t address, u
 enum anv_native_status
 aluminos_anv_retire_render(struct aluminos_anv_owner *owner, uint64_t receipt)
 {
-   enum anv_native_status status = enter(owner);
+   enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
-   return finish(owner, receipt && receipt <= owner->retired_render ? ANV_NATIVE_OK : ANV_NATIVE_INVALID);
+   if (!receipt) return finish(owner, ANV_NATIVE_INVALID);
+   if (receipt <= owner->retired_render) return finish(owner, ANV_NATIVE_OK);
+   if (receipt > owner->pending_render) return finish(owner, ANV_NATIVE_INVALID);
+   return finish(owner, retire_pending(owner));
 }
 
 enum anv_native_status
