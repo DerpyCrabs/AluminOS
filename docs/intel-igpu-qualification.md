@@ -353,6 +353,15 @@ GPU elapsed time stayed near 3.9 ms and the run reached 180.5 FPS
 (`1794982049582148874-2375703`). The change was reverted. Moving this
 wait off the presentation call did not improve demo throughput.
 
+Linux i915 trace (Mind run `1794983555908101538-2599781`, guest disk
+`cycle-1/linux-root.raw:/var/log/quake-gpu.trace`) captured 18,524 events
+without buffer loss. On RCS context 26, i915 queued sequence 762 at
+15.001202 s while a kernel worker was waiting for sequence 760. That wait
+returned at 15.003989 s. The native RCS owner admits one outstanding packet
+and rejects a second until retirement. Linux software retirement may lag
+hardware completion; the trace establishes admission overlap, not parallel
+GPU execution. Use the untraced pair above for the FPS comparison.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
