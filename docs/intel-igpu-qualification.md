@@ -333,6 +333,13 @@ together took 1.59 ms. Returning to the presenter took 0.17 ms. These
 measurements begin after the rendering fence. They do not isolate hardware
 latch latency. The run passed host validation and shutdown.
 
+Two independent presentation experiments on this configuration passed host
+validation. Reading the retirement counter without the output mutex reached
+157.6 FPS (`run-1794978739290253164-1844179`). Placing the output worker
+on the GPU owner's CPU reached 168.4 FPS (`run-1794978842180822380-1863008`).
+Neither single run established a speedup over the observed native range.
+Both experiments were reverted.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 
