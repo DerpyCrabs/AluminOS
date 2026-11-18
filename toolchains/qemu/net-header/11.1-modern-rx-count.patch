@@ -1,0 +1,23 @@
+--- a/hw/net/virtio-net.c
++++ b/hw/net/virtio-net.c
+@@ -2001,11 +2001,17 @@
+                                     sg, elem->in_num,
+                                     offsetof(typeof(extra_hdr), hdr.num_buffers),
+                                     sizeof(extra_hdr.hdr.num_buffers));
+-            } else {
++            }
++
++            receive_header(n, sg, elem->in_num, buf, size);
++            if (!n->mergeable_rx_bufs &&
++                virtio_vdev_has_feature(vdev, VIRTIO_F_VERSION_1)) {
+                 extra_hdr.hdr.num_buffers = cpu_to_le16(1);
++                iov_from_buf(sg, elem->in_num,
++                             offsetof(typeof(extra_hdr), hdr.num_buffers),
++                             &extra_hdr.hdr.num_buffers,
++                             sizeof(extra_hdr.hdr.num_buffers));
+             }
+-
+-            receive_header(n, sg, elem->in_num, buf, size);
+             if (n->rss_data.populate_hash) {
+                 offset = offsetof(typeof(extra_hdr), hash_value_lo);
+                 iov_from_buf(sg, elem->in_num, offset,

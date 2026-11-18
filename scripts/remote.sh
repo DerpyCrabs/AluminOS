@@ -43,7 +43,7 @@ elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+case "$action" in intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
 if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare ) && ( "$machine" != mind || -n "$image_case" ) ]]; then
     echo 'Intel hardware qualification requires --machine mind without --case' >&2; exit 2
 fi
@@ -225,6 +225,9 @@ if [[ "$2" == usbip-fixture-check ]]; then
     cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror scripts/native/usbip_composite_probe.c -o target/usbip-fixture/composite-probe
     sudo -n python3 -B scripts/usbip_fixture.py target/usbip-fixture/iso-probe
     exec sudo -n python3 -B scripts/usbip_worker.py --probe target/usbip-fixture/composite-probe
+fi
+if [[ "$2" == intel-qemu-build ]]; then
+    exec bash toolchains/qemu/net-header/build-intel.sh
 fi
 if [[ "$2" == qemu-usb-build ]]; then
     exec python3 -B toolchains/qemu/arm-net/enable-usb.py

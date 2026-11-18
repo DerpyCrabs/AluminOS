@@ -184,10 +184,10 @@ def case(binary, roms, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('root', type=Path)
+    parser.add_argument('--roms', type=Path)
     args = parser.parse_args()
-    assert socket.gethostname().split('.')[0] == 'spark-a862', 'Spark2 only'
     binary = args.root / 'build/qemu-system-x86_64'
     print(json.dumps({'binary': str(binary), 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}), flush=True)
-    results = [case(binary, args.root / 'src/qemu-8.2.2/pc-bios', mode)
+    results = [case(binary, args.roms or args.root / 'src/qemu-8.2.2/pc-bios', mode)
                for mode in ['modern-single', 'modern-split', 'merge-two', 'legacy']]
     raise SystemExit(0 if all(results) else 1)
