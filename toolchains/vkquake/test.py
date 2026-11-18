@@ -249,6 +249,10 @@ class GameContract(unittest.TestCase):
         report+='timedemo-gpu-frame 0 1 0.500000000 1.250000000\n'
         report+='timedemo-gpu-frame 1 1 0.750000000 0.000000000\ntimedemo-gpu-end\n'
         self.assertIsNone(parse_gpu('ordinary run'))
+        extended=report.replace('0.500000000 1.250000000','0.500000000 1.250000000 8100 9100')
+        with self.assertRaises(ValueError):parse_gpu(extended)
+        extended=extended.replace('0.750000000 0.000000000','0.750000000 0.000000000 9200 10700')
+        self.assertEqual(parse_gpu(extended)['gpu_timestamp_ticks'],[(8100,9100),(9200,10700)])
         self.assertEqual(parse_gpu(report)['gpu_elapsed_ms'],[.5,.75])
         self.assertEqual(parse_gpu(report)['cpu_fence_wait_ms'],[1.25,0])
         for broken in (report+report,report.replace('samples=2','samples=3'),

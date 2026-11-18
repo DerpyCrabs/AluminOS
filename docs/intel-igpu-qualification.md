@@ -502,6 +502,21 @@ above 1 ms (mean 0.258 ms), and 210 frame-slot fence waits above 1 ms
 beforehand. Host validation passed at 255.6 FPS. This change reduced
 observed submit delay without establishing an overall throughput gain.
 
+A matched pair with raw begin/end Vulkan query ticks retained from the
+existing per-submission query pools measured 261.9 FPS native
+(`1794991630292254235-3772025`) and 288.4 FPS Linux
+(`1794991586477332541-3765423`). For each of host frames 1–969, subtract
+the previous submission's end tick from the current begin tick, modulo the
+valid counter width, and multiply by the timestamp period. The mean interval
+between measured passes was 0.576 ms native and 0.095 ms Linux. Mean time
+inside the measured pass was 3.243 ms native and 3.373 ms Linux.
+The interval includes any unmeasured GPU commands and scheduling delays.
+Of the 969 native intervals, 100 exceeded 1 ms and accounted for 333 ms;
+none exceeded 1 ms on Linux. Native QueueSubmit for those 100 submissions
+had a median duration of 3.290 ms. These timestamps localize the difference
+to the space between measured passes in this pair but do not identify the
+blocking operation within QueueSubmit.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4

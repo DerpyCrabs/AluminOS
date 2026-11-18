@@ -70,17 +70,24 @@ def parse_gpu(serial):
     rows=[line for line in lines if line.startswith('timedemo-gpu-frame ')]
     if end-start-1!=count or len(rows)!=count or lines[start+1:end]!=rows:
         raise ValueError('GPU timing coverage mismatch')
-    gpu=[];fence=[]
+    gpu=[];fence=[];ticks=[]
     for ordinal,line in enumerate(rows):
-        row=re.fullmatch(r'timedemo-gpu-frame (\d+) 1 ([0-9.]+) ([0-9.]+)',line)
+        row=re.fullmatch(r'timedemo-gpu-frame (\d+) 1 ([0-9.]+) ([0-9.]+)(?: (\d+) (\d+))?',line)
         if not row or int(row[1])!=ordinal:
             raise ValueError('invalid GPU timing sample')
-        elapsed,wait=map(float,row.groups()[1:])
+        elapsed,wait=map(float,row.groups()[1:3])
         if not all(math.isfinite(v) and v>=0 for v in (elapsed,wait)):
             raise ValueError('invalid GPU timing duration')
+        if row[4] is not None:
+            begin,end=map(int,row.groups()[3:])
+            if max(begin,end)>=1<<64:raise ValueError('invalid GPU timestamp')
+            ticks.append((begin,end))
         gpu.append(elapsed);fence.append(wait)
     report=dict(samples=count,scope='rendered-submissions',valid_bits=bits,period_ns=period,
                 gpu_elapsed_ms=gpu,cpu_fence_wait_ms=fence)
+    if ticks:
+        if len(ticks)!=count:raise ValueError('incomplete GPU timestamp coverage')
+        report['gpu_timestamp_ticks']=ticks
     queue=parse_cpu_queue(serial, count)
     if queue is not None:report['cpu_queue']=queue
     phases=parse_cpu_phases(serial)

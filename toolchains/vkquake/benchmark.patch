@@ -69,7 +69,7 @@
  	cls.td_lastframe = -1; // get a new message this frame
 --- a/Quake/gl_vidsdl.c
 +++ b/Quake/gl_vidsdl.c
-@@ -145,6 +145,42 @@
+@@ -145,6 +145,45 @@
  static VkQueryPool		timestamp_query_pool;
  static qboolean			timestamps_written[DOUBLE_BUFFERED];
  static qboolean			frame_timing_enabled;
@@ -80,6 +80,7 @@
 +static uint32_t td_timestamp_bits, td_gpu_count;
 +static unsigned td_gpu_failures;
 +static struct {
++	uint64_t begin_tick, end_tick;
 +	double gpu_ms, fence_ms, submit_ms, present_ms;
 +	int host_frame;
 +	qboolean ready, cpu_ready, present_called;
@@ -106,13 +107,15 @@
 +	if (td_timestamp_bits < 64)
 +		ticks &= (UINT64_C(1) << td_timestamp_bits) - 1;
 +	td_gpu_samples[sample].gpu_ms = (double)ticks * vulkan_globals.device_properties.limits.timestampPeriod / 1000000.0;
++	td_gpu_samples[sample].begin_tick = timestamps[0];
++	td_gpu_samples[sample].end_tick = timestamps[1];
 +	td_gpu_samples[sample].ready = true;
 +}
 +
  static VkSemaphore		image_aquired_semaphores[DOUBLE_BUFFERED];
  static VkSemaphore		draw_complete_semaphores[MAX_SWAP_CHAIN_IMAGES];
  static VkImage			swapchain_images[MAX_SWAP_CHAIN_IMAGES];
-@@ -1277,6 +1313,7 @@
+@@ -1277,6 +1316,7 @@
  		{
  			found_graphics_queue = true;
  			vulkan_globals.gfx_queue_family_index = i;
@@ -120,7 +123,7 @@
  			break;
  		}
  	}
-@@ -2980,12 +3017,13 @@
+@@ -2980,12 +3020,13 @@
  GL_BeginRenderingTask
  =================
  */
@@ -136,7 +139,7 @@
  
  	// Wait for this slot's previous GPU submission to finish before reusing
  	// its command buffers and frame allocations.
-@@ -2996,15 +3034,18 @@
+@@ -2996,15 +3037,18 @@
  		if (err != VK_SUCCESS)
  			Sys_Error ("vkWaitForFences failed with code %i", (int)err);
  		if (frame_timing_enabled)
@@ -158,7 +161,7 @@
  		(vulkan_globals.device_properties.limits.timestampPeriod > 0.0f))
  	{
  		ZEROED_STRUCT (VkQueryPoolCreateInfo, query_pool_create_info);
-@@ -3016,9 +3057,12 @@
+@@ -3016,9 +3060,12 @@
  			Sys_Error ("vkCreateQueryPool failed with code %i", (int)err);
  	}
  
@@ -172,7 +175,7 @@
  	{
  		uint64_t timestamps[2];
  		if (vkGetQueryPoolResults (
-@@ -3026,7 +3070,21 @@
+@@ -3026,7 +3073,21 @@
  				VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
  			rs_gputime_us = (uint32_t)((double)(timestamps[1] - timestamps[0]) * (double)vulkan_globals.device_properties.limits.timestampPeriod / 1000.0);
  	}
@@ -194,7 +197,7 @@
  
  	R_CollectDynamicBufferGarbage ();
  	R_CollectMeshBufferGarbage ();
-@@ -3132,6 +3190,71 @@
+@@ -3132,6 +3193,72 @@
  		Task_Join (prev_end_rendering_task, TASK_TIMEOUT_INFINITE);
  		prev_end_rendering_task = INVALID_TASK_HANDLE;
  	}
@@ -246,8 +249,9 @@
 +		td_gpu_count, td_gpu_overflow, td_gpu_failures, td_timestamp_bits,
 +		(double)vulkan_globals.device_properties.limits.timestampPeriod);
 +	for (unsigned i = 0; i < td_gpu_count; ++i)
-+		Con_Printf ("timedemo-gpu-frame %u %d %.9f %.9f\n", i, td_gpu_samples[i].ready,
-+			td_gpu_samples[i].gpu_ms, td_gpu_samples[i].fence_ms);
++		Con_Printf ("timedemo-gpu-frame %u %d %.9f %.9f %llu %llu\n", i, td_gpu_samples[i].ready,
++			td_gpu_samples[i].gpu_ms, td_gpu_samples[i].fence_ms,
++			(unsigned long long)td_gpu_samples[i].begin_tick, (unsigned long long)td_gpu_samples[i].end_tick);
 +	Con_Printf ("timedemo-gpu-end\n");
 +	/* Separate block preserves the existing strict GPU report protocol. Rows
 +	 * share GPU submission ordinals, including warmup, not timedemo-frame IDs. */
@@ -266,7 +270,7 @@
  }
  
  /*
-@@ -3203,10 +3326,13 @@
+@@ -3203,10 +3330,13 @@
  	*width = vid.width;
  	*height = vid.height;
  
@@ -282,7 +286,7 @@
  
  	return true;
  }
-@@ -3443,6 +3569,11 @@
+@@ -3443,6 +3573,11 @@
  
  	VkResult err;
  	int		 cb_index = current_cb_index;
@@ -294,7 +298,7 @@
  
  	VkRect2D render_area;
  	render_area.offset.x = 0;
-@@ -3531,7 +3662,10 @@
+@@ -3531,7 +3666,10 @@
  		submit_info.pWaitDstStageMask = &wait_dst_stage_mask;
  
  		SDL_LockMutex (vulkan_globals.queue_mutex);
@@ -305,7 +309,7 @@
  		SDL_UnlockMutex (vulkan_globals.queue_mutex);
  		if (err != VK_SUCCESS)
  			Sys_Error ("vkQueueSubmit failed with code %i", (int)err);
-@@ -3565,7 +3699,13 @@
+@@ -3565,7 +3703,13 @@
  		}
  #endif
  		SDL_LockMutex (vulkan_globals.queue_mutex);
@@ -319,7 +323,7 @@
  		SDL_UnlockMutex (vulkan_globals.queue_mutex);
  #if defined(VK_KHR_present_wait2)
  		if (swapchain_present_wait)
-@@ -3589,6 +3729,13 @@
+@@ -3589,6 +3733,13 @@
  			num_images_acquired -= 1;
  	}
  
@@ -333,7 +337,7 @@
  	frame_submitted[cb_index] = true;
  	current_cb_index = (current_cb_index + 1) % DOUBLE_BUFFERED;
  }
-@@ -3961,6 +4108,10 @@
+@@ -3961,6 +4112,10 @@
  							   "vid_desktopfullscreen", "vid_fsaamode", "vid_fsaa",	  "vid_borderless"};
  #define num_readvars countof (read_vars)
  
