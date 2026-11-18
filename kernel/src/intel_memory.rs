@@ -1144,16 +1144,16 @@ impl BrowserScanout {
         result
     }
     pub fn flip_linear(&mut self,base:u32)->Result<u64,crate::intel_c10_bus::Error<Fault>> {
-        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,false)?;
+        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,display_timing::SCANOUT_PITCH as u32,false)?;
         crate::intel_c10_bus::frame_timestamp_ns(&mut self.output.registers())
     }
-    pub fn flip_tile4(&mut self,base:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
-        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Tile4,immediate)
+    pub fn flip_tile4(&mut self,base:u32,pitch:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Tile4,pitch,immediate)
     }
-    fn flip_mapped(&mut self,base:u32,layout:crate::intel_c10_bus::PlaneLayout,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+    fn flip_mapped(&mut self,base:u32,layout:crate::intel_c10_bus::PlaneLayout,pitch:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         let mut bus=self.output.registers();
         let mut phy=self.phy.take().ok_or(crate::intel_c10_bus::Error::Active)?.resume(&mut bus,&self.power);
-        let result=phy.flip_surface(base,layout,display_timing::SCANOUT_PITCH as u32,immediate);
+        let result=phy.flip_surface(base,layout,pitch,immediate);
         self.phy=Some(phy.suspend());
         result
     }

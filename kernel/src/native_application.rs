@@ -160,7 +160,7 @@ unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leas
  })};
  match result {0=>0,2=>-2,_=>-4}
 }
-#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,immediate:bool)->i32 {
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,pitch:u32,immediate:bool)->i32 {
  let scanout=unsafe{&*context};
  let result=unsafe{crate::intel_memory::owner::on_home(scanout.dispatch,|p|{
      let provider=&*p.cast::<crate::intel_memory::owner::Provider<'_>>();
@@ -170,7 +170,7 @@ unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leas
          display.flip(slot,false)
      } else {
          let Some(base)=provider.scanout_address(address) else {return 1;};
-         display.flip_tile4(base,immediate)
+         display.flip_tile4(base,pitch,immediate)
      };
      if result.is_ok(){0}else{4}
  })};

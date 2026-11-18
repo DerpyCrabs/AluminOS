@@ -523,7 +523,7 @@ done:
 }
 
 extern VkResult aluminos_anv_application_create(const VkInstanceCreateInfo *,const VkAllocationCallbacks *,VkInstance *);
-extern VkResult aluminos_anv_flip_image(const void *,uint64_t,bool);
+extern VkResult aluminos_anv_flip_image(const void *,uint64_t,uint32_t,bool);
 extern VkResult aluminos_anv_scanout_image(const void *,uint64_t,bool);
 
 PFN_vkVoidFunction aluminos_anv_application_proc(VkInstance instance,const char *name)
@@ -540,6 +540,7 @@ struct anv_present_job {
    struct anv_presenter *owner;
    VkFence fence;
    uint64_t address, receipt;
+   uint32_t pitch;
    bool queued;
 };
 
@@ -578,7 +579,7 @@ static int output_worker(void *context)
       VkDevice device=p->device;
       VkResult r=vk_device_from_handle(device)->dispatch_table.WaitForFences(
          device,1,&job->fence,VK_TRUE,UINT64_C(2000000000));
-      if (r==VK_SUCCESS) r=aluminos_anv_flip_image(o->scanout,job->address,p->immediate);
+      if (r==VK_SUCCESS) r=aluminos_anv_flip_image(o->scanout,job->address,job->pitch,p->immediate);
       mtx_lock(&o->mutex);
       if (r==VK_SUCCESS) {
          if (o->current) o->current->completed=o->current_receipt;
@@ -711,7 +712,8 @@ static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkI
    VkImage handle=anv_image_to_handle(allocation);
    const struct anv_image_plane *plane=&allocation->planes[0];
    if (plane->primary_surface.isl.tiling!=ISL_TILING_4 || plane->aux_usage!=ISL_AUX_USAGE_NONE ||
-       plane->primary_surface.memory_range.offset || plane->primary_surface.isl.row_pitch_B!=info->extent.width*4u) {
+       plane->primary_surface.memory_range.offset || plane->primary_surface.isl.row_pitch_B<(uint64_t)info->extent.width*4 ||
+       plane->primary_surface.isl.row_pitch_B%128 || plane->primary_surface.isl.row_pitch_B/128>0xfff) {
       anv_DestroyImage(p->device,handle,NULL);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -730,6 +732,7 @@ static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkI
          *memory=VK_NULL_HANDLE;
          return r;
       }
+      job->pitch=plane->primary_surface.isl.row_pitch_B;
       job->owner=p;
       job->image=handle;
       job->image_next=p->images;
@@ -771,7 +774,7 @@ static VkResult retire_present_images(void *ctx)
          o->lost=true;
    }
    if (!o->lost && o->current==p) {
-      if (aluminos_anv_flip_image(o->scanout,0,false)!=VK_SUCCESS) o->lost=true;
+      if (aluminos_anv_flip_image(o->scanout,0,0,false)!=VK_SUCCESS) o->lost=true;
       else {
          p->completed=o->current_receipt;
          o->current=NULL;
