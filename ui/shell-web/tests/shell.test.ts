@@ -38,6 +38,7 @@ test('compiled shell routes controls through native identities and refreshes on 
   ] }
   const bridge: ShellBridge = {
     snapshot: () => state,
+    selectRefresh: (output, rate) => { calls.push(['refresh', output, rate]); return true },
     setTheme: (palette, mode) => { state = { ...state, revision: `theme-${palette}-${mode}`, theme: { palette, mode } as ShellState['theme'] }; return true },
     commitFrame: (revision, value) => { commits.push(revision); regions.push(value); return true },
     createBrowser: url => { calls.push(['createBrowser', url]); return true },
@@ -81,6 +82,37 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal(document.querySelectorAll('.desktop').length, 1)
     assert.equal(document.querySelector('.titlebar'), null, 'root surface contains no window decorations')
     assertRegions()
+    assert.equal(document.querySelector('.wifi-toggle'), null)
+    const displays = [
+      { x: 0, y: 0, width: 1024, height: 768, refreshMilliHz: 60000, refreshOptions: [60000] },
+      { x: 1024, y: 0, width: 2560, height: 1600, refreshMilliHz: 119998, refreshOptions: [75000, 119998] },
+    ]
+    state = { ...state, revision: 'dual', outputs: displays }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    document.querySelector<HTMLElement>('.display-settings')!.click()
+    await settle()
+    assert.equal(document.querySelector<HTMLButtonElement>('[data-rate="119998"]')!.disabled, true)
+    document.querySelector<HTMLElement>('[data-rate="75000"]')!.click()
+    assert.deepEqual(calls.pop(), ['refresh', 1, 75000])
+    const active = state.focused
+    state = { ...state, revision: 'panel-focus', focused: null }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    document.querySelector<HTMLElement>('[data-destination="1"]')!.click()
+    assert.deepEqual(calls.splice(-2), [['setBounds', active, 1104, 80, 400, 300], ['focus', active]])
+    document.querySelector<HTMLElement>('.display-settings')!.click()
+    state = { ...state, focused: active }
+    state = { ...state, outputs: undefined }
+    state = { ...state, revision: 'scan', wifi: [{ ssid: 'Lab network', bssid: '020304050607', channel: 44, personal: true }] }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    document.querySelector<HTMLElement>('.wifi-toggle')!.click()
+    await settle()
+    assert.match(document.querySelector('[aria-label="Wi-Fi networks"]')!.textContent, /Lab network · Channel 44/)
+    document.querySelector<HTMLElement>('.wifi-toggle')!.click()
+    await settle()
+    assert.equal(document.querySelector('[aria-label="Wi-Fi networks"]'), null)
     const themeMutations: unknown[] = []
     const themeObserver = new window.MutationObserver(records => themeMutations.push(...records))
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
@@ -207,6 +239,12 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal(document.querySelector('[role="alert"]'), null, 'accepted retry clears its previous error')
     assert.equal(document.querySelectorAll('.task').length, 2, 'admission waits for the native window snapshot')
     assertRegions()
+    ;(document.querySelector('.launcher-toggle') as any).click()
+    await settle()
+    ;(document.querySelector('[data-application="vkquake"]') as any).click()
+    await settle()
+    assert.deepEqual(calls.pop(), ['openApplication', 'vkquake'])
+    assert.equal(document.querySelector('.launcher'), null)
     await surface('9007199254740993')
     ;(document.querySelector('.close') as any).click()
     assert.deepEqual(calls.pop(), ['close', '9007199254740993'])

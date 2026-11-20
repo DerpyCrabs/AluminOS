@@ -39,6 +39,15 @@ fn frame_owner_classification_subtracts_image_before_rw_validation() {
     );
 }
 #[test]
+fn frame_zero_is_reserved_even_when_firmware_offers_low_ram() {
+    assert!(usable_ranges(image(), [(0, PAGE_SIZE, true)]).unwrap().is_empty());
+    assert_eq!(usable_ranges(image(), [(0, 8 * PAGE_SIZE, true)]).unwrap(),
+        vec![range(1, 3), range(6, 2)]);
+    assert_eq!(usable_ranges(image(), [(0, 2 * PAGE_SIZE, true), (0, PAGE_SIZE, false)]),
+        Err(Error::Overlap));
+}
+
+#[test]
 fn frame_owner_excluded_classes_are_never_candidates() {
     // All non-USABLE types take this same false branch, including unknown types.
     let entries = (0..16).map(|i| (i * PAGE_SIZE, PAGE_SIZE, i == 12));

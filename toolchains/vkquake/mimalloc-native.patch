@@ -111,7 +111,7 @@
 +size_t _mi_prim_numa_node_count(void) { return 1; }
 --- a/Quake/mem.c
 +++ b/Quake/mem.c
-@@ -49,6 +49,15 @@
+@@ -49,6 +49,18 @@
  #include <stdlib.h>
  #endif
  
@@ -120,7 +120,10 @@
 +{
 +	mi_option_set(mi_option_destroy_on_exit, 1);
 +	_mi_auto_process_init();
-+	if (atexit(_mi_auto_process_done) != 0) abort();
++}
++void aluminos_vkquake_allocator_done(void)
++{
++	_mi_auto_process_done();
 +}
 +#endif
 +

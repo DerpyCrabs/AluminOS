@@ -772,7 +772,7 @@ pub(crate) struct FunctionClaim {
     pub(crate) config: Span,
     pub(crate) lease: NonZeroUsize,
     pub(crate) bars: [Option<DeviceBar>; 6],
-    pub(crate) quarantine_windows: [Option<Span>; 16],
+    pub(crate) quarantine_windows: [Option<Span>; aluminos_acpi::pci::CRS_WINDOWS],
     pub(crate) healthy: bool,
     pub(crate) runtime_transferred: bool,
     pub(crate) memory_enabled: bool,
@@ -911,6 +911,8 @@ mod native {
         maps: alloc::vec::Vec<Option<CachedMap>>,
         #[cfg(feature="test-smp-host")]
         its_claim: Option<Span>,
+        #[cfg(target_arch="x86_64")]
+        remappers: alloc::vec::Vec<(Span, NonZeroUsize, Option<(u8,usize,u64)>)>,
         next_va: u64,
         leases: Pool<Lease, OBJECTS>,
         pci: Pool<NonZeroUsize, OBJECTS>,
@@ -1139,6 +1141,8 @@ mod native {
                     maps: alloc::vec::Vec::new(),
                     #[cfg(feature="test-smp-host")]
                     its_claim: None,
+                    #[cfg(target_arch="x86_64")]
+                    remappers: alloc::vec::Vec::new(),
                     next_va,
                     leases: Pool::new(),
                     pci: Pool::new(),
@@ -1524,6 +1528,102 @@ mod native {
             -> Result<crate::arch::irq_boot::ServiceRedistributor> {
             self.with(|s|s.runtime.take_service_redistributor(started).map_err(runtime_error))
         }
+        /// Read the VT-d discovery registers through the unit's retained MMIO lease.
+        #[cfg(target_arch="x86_64")]
+        pub(crate) fn remapper_capabilities(&self, unit: aluminos_acpi::dma::RemappingUnit)
+            -> Result<(u32, u64, u64, u32)> {
+            let span = Span::new(unit.register_base, unit.register_bytes)?;
+            self.with(|s| {
+                let lease = if let Some((_, lease, _)) = s.remappers.iter().find(|(r, _, _)| *r == span) {
+                    *lease
+                } else {
+                    if s.claimed(span) || s.maps.iter().flatten().any(|m| m.physical.overlaps(span))
+                        || s.config.mmio.iter().chain(s.ecam.iter().flatten()).any(|r| r.overlaps(span)) {
+                        return Err(HostError::Denied);
+                    }
+                    let lease = s.map_with_window(&self.active, span.start, 4096, Some(span))?;
+                    s.remappers.push((span, lease, None));
+                    lease
+                };
+                let base = s.leases.get(lease)?.pointer;
+                // VT-d VER, CAP, ECAP and GSTS are naturally aligned read-only
+                // registers in the first page of every remapping unit.
+                unsafe {
+                    Ok(((base as *const u32).read_volatile(),
+                        ((base + 8) as *const u64).read_volatile(),
+                        ((base + 16) as *const u64).read_volatile(),
+                        ((base + 28) as *const u32).read_volatile()))
+                }
+            })
+        }
+        /// Publish a fresh legacy translation root. Keep its tables and buffer
+        /// pinned after the first register write, even on a completion timeout.
+        #[cfg(target_arch="x86_64")]
+        pub(crate) fn activate_remapper(&self, unit: aluminos_acpi::dma::RemappingUnit,
+            translation: crate::vtd::Translation) -> Result<core::mem::ManuallyDrop<crate::frame_owner::Pages<'static>>> {
+            let span = Span::new(unit.register_base, unit.register_bytes)?;
+            self.with(|s| {
+                let (_, lease, active) = s.remappers.iter_mut().find(|(r, _, _)| *r == span).ok_or(HostError::Denied)?;
+                let base = s.leases.get(*lease)?.pointer;
+                // SAFETY: this host holds the firmware unit's exclusive register
+                // lease. Register offsets and widths are for legacy VT-d.
+                unsafe {
+                    let gsts = (base + 0x1c) as *const u32;
+                    let requester = translation.requester;
+                    let slot = usize::from(requester.device()<<3 | requester.function());
+                    let cap = ((base + 8) as *const u64).read_volatile();
+                    if slot + 1 >= (1usize << (4 + 2*(cap as usize & 7))) { return Err(HostError::Unsupported); }
+                    let established = *active;
+                    match established {
+                        Some((bus, context, root)) if bus == requester.bus
+                            && gsts.read_volatile() == (3 << 30)
+                            && ((base + 0x20) as *const u64).read_volatile() == root
+                            && ((context + slot*16) as *const u64).read_volatile() == 0 => {}
+                        None if gsts.read_volatile() == 0 => {}
+                        _ => return Err(HostError::Denied),
+                    }
+                    let ecap = ((base + 0x10) as *const u64).read_volatile();
+                    let version = (base as *const u32).read_volatile();
+                    let iotlb = crate::vtd::legacy_iotlb(version, ecap).ok_or(HostError::Unsupported)?;
+                    let root = translation.root_address();
+                    let (tables, buffer) = translation.into_parts();
+                    let new_context = tables.address() + 4096;
+                    core::mem::forget(tables);
+                    let buffer = core::mem::ManuallyDrop::new(buffer);
+                    let command = (base + 0x18) as *mut u32;
+                    if let Some((_, context, _)) = established {
+                        // Hardware may read the context at any time. Set present last.
+                        let src = (new_context + slot*16) as *const u64;
+                        let dst = (context + slot*16) as *mut u64;
+                        dst.add(1).write_volatile(src.add(1).read_volatile());
+                        crate::arch::dma::publish();
+                        dst.write_volatile(src.read_volatile());
+                        core::arch::x86_64::_mm_clflush(dst.cast());
+                        crate::arch::dma::publish();
+                    } else {
+                        ((base + 0x20) as *mut u64).write_volatile(root);
+                        command.write_volatile(1 << 30);
+                        crate::vtd::wait_for(|| gsts.read_volatile() & (1 << 30) != 0)?;
+                    }
+                    let context = (base + 0x28) as *mut u64;
+                    context.write_volatile((1 << 63) | (1 << 61));
+                    crate::vtd::wait_for(|| context.read_volatile() & (1 << 63) == 0)?;
+                    if (context.read_volatile() >> 59) & 3 != 1 { return Err(HostError::Mapping); }
+                    let invalidate = (base + iotlb) as *mut u64;
+                    let cap = ((base + 8) as *const u64).read_volatile();
+                    let drains = ((cap >> 54) & 1) << 48 | ((cap >> 55) & 1) << 49;
+                    invalidate.write_volatile((1 << 63) | (1 << 60) | drains);
+                    crate::vtd::wait_for(|| invalidate.read_volatile() & (1 << 63) == 0)?;
+                    if (invalidate.read_volatile() >> 57) & 3 != 1 { return Err(HostError::Mapping); }
+                    if established.is_none() {
+                        command.write_volatile(1 << 31);
+                        crate::vtd::wait_for(|| gsts.read_volatile() & (1 << 31) != 0)?;
+                        *active = Some((requester.bus, new_context, root));
+                    }
+                    Ok(buffer)
+                }
+            })
+        }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn map_its(&'static self, source: crate::dma::ItsSource) -> Result<ItsMapping> {
             if crate::arch::runtime::current_cpu_index()!=Some(0)
@@ -1800,9 +1900,22 @@ mod native {
         fn claimed_except(&self, span: Span, except: Option<NonZeroUsize>) -> bool {
             #[cfg(feature="test-smp-host")]
             if self.its_claim.is_some_and(|r|r.overlaps(span)) { return true; }
+            #[cfg(target_arch="x86_64")]
+            if self.remappers.iter().any(|(r, _, _)| r.overlaps(span)) { return true; }
             self.devices
                 .iter()
                 .any(|(id, d)| Some(id) != except && d.conflicts(span))
+        }
+        /// PCI handles are mediated on every read/write and become inaccessible
+        /// once the function is claimed. An outstanding raw map cannot be revoked.
+        fn configuration_conflict(&self, span: Span) -> Option<crate::pci_device::ClaimStage> {
+            let conflict = |owner: Span, device| crate::pci_device::ClaimStage::ConfigConflict {
+                start: span.start, owner_start: owner.start, owner_end: owner.end, device,
+            };
+            if self.claimed(span) { return Some(conflict(span, true)); }
+            self.leases.iter().find(|(id, lease)| lease.physical.overlaps(span)
+                && !self.pci.iter().any(|(_, handle)| handle == id))
+                .map(|(_, lease)| conflict(lease.physical, false))
         }
         fn device_config(&self, id: NonZeroUsize) -> Result<NativeConfig> {
             let d = self.devices.get(id)?;
@@ -1947,7 +2060,9 @@ mod native {
             handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
             stage: &mut crate::pci_device::ClaimStage,
         ) -> Result<FunctionToken> {
-            self.claim_function_inner(root, f, handoff, None, None, None, stage)
+            let reset = aluminos_iwlwifi::supports(f.class, f.subclass, f.vendor_id, f.device_id, f.subsystem)
+                .then_some(crate::pci_device::ProtocolReset::PcieFlr);
+            self.claim_function_inner(root, f, handoff, None, None, reset, stage)
         }
         #[cfg(feature="test-nvidia")]
         pub(crate) fn claim_nvidia_function(&self, root: &aluminos_acpi::pci::PciRoot,
@@ -1982,18 +2097,17 @@ mod native {
         }
         pub(crate) fn claim_xhci_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, _proof: &crate::boot_launch::VerifiedUsbHandoff, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
-            if f.class!=0x0c || f.subclass!=3 || f.programming_interface!=0x30
-                || f.vendor_id!=0x1b36 || f.device_id!=0x000d {
+            if f.class!=0x0c || f.subclass!=3 || f.programming_interface!=0x30 {
                 return Err(HostError::Unsupported);
             }
             self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Xhci),stage)
         }
         pub(crate) fn claim_nvme_function(&self, root: &aluminos_acpi::pci::PciRoot,
-            f: &aluminos_pci::Function, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
+            f: &aluminos_pci::Function, parent:Option<&aluminos_pci::Function>, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             if f.class != 1 || f.subclass != 8 || f.programming_interface != 2 {
                 return Err(HostError::Unsupported);
             }
-            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Nvme),stage)
+            self.claim_function_inner(root,f,None,parent,None,Some(crate::pci_device::ProtocolReset::Nvme),stage)
         }
         pub(crate) fn claim_intel_gpu_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, _proof: &crate::boot_launch::VerifiedIntelGpu,
@@ -2024,6 +2138,11 @@ mod native {
                 let mut parent_id = None;
                 let mut parent_config = if let Some(parent) = parent {
                     *stage = ClaimStage::ParentBridge;
+                    let bridge = parent.bridge.ok_or(HostError::Denied)?;
+                    if parent.address.segment != root.segment() || f.address.segment != root.segment()
+                        || parent.address.bus != root.base_bus() || !bridge.directly_connects(root.base_bus(), f.address.bus) {
+                        return Err(HostError::Denied);
+                    }
                     let address = PciAddress::new(parent.address.segment, parent.address.bus,
                         parent.address.device(), parent.address.function())?;
                     let physical = root.configuration_address(&s.mcfg[..s.mcfg_len], address, 0, Width::U32)
@@ -2034,29 +2153,33 @@ mod native {
                         let gpu_physical = root.configuration_address(&s.mcfg[..s.mcfg_len], gpu_address, 0, Width::U32)
                             .map_err(|_|HostError::Denied)?;
                         let id = s.devices.get(sibling.0)?.retained_parent(Span::new(gpu_physical,4096)?)?;
-                        let bridge = s.devices.get(id)?;
-                        if !bridge.healthy || bridge.config != span { return Err(HostError::Denied); }
-                        let mut c = NativeConfig(s.leases.get(bridge.lease)?.pointer);
+                        let retained = s.devices.get(id)?;
+                        if !retained.healthy || retained.config != span { return Err(HostError::Denied); }
+                        let mut c = NativeConfig(s.leases.get(retained.lease)?.pointer);
                         if c.read(0,false)? != (u32::from(parent.vendor_id) | u32::from(parent.device_id)<<16)
-                            || c.read(0x18,false)? & 0x00ff_ffff != 0x0001_0100
+                            || c.read(0x18,false)? & 0x00ff_ffff != bridge.bus_register()
                             || c.read(0x0c,false)? >> 16 & 0x7f != 1 { return Err(HostError::Denied); }
                         parent_id = Some(id);
                         Some(c)
                     } else {
-                        if s.claimed(span) || s.leases.iter().any(|(_,l)| l.physical.overlaps(span)) {
+                        *stage = ClaimStage::ConfigExclusivity;
+                        if let Some(conflict) = s.configuration_conflict(span) {
+                            *stage = conflict;
                             return Err(HostError::Denied);
                         }
                         s.devices.available()?;
+                        *stage = ClaimStage::ConfigMap;
                         let lease = s.map(&self.active, physical, 4096)?;
+                        *stage = ClaimStage::Identity;
                         let mut c = NativeConfig(s.leases.get(lease)?.pointer);
                         if c.read(0, false)? != (u32::from(parent.vendor_id) | (u32::from(parent.device_id) << 16))
                             || c.read(4, true)? != u32::from(parent.command)
-                            || c.read(0x18, false)? & 0x00ff_ffff != 0x0001_0100
+                            || c.read(0x18, false)? & 0x00ff_ffff != bridge.bus_register()
                             || c.read(0x0c, false)? >> 16 & 0x7f != 1 { return Err(HostError::Denied); }
                         // Retain configuration ownership so AML and future native
                         // claimants cannot reroute this endpoint after validation.
                         parent_id = Some(s.devices.insert(FunctionClaim { parent: None, config: span, lease, bars: [None;6],
-                            quarantine_windows:[None;16], healthy:true, runtime_transferred:false,
+                            quarantine_windows:[None;aluminos_acpi::pci::CRS_WINDOWS], healthy:true, runtime_transferred:false,
                             memory_enabled:false, borrowed_bars:0 })?);
                         Some(c)
                     }
@@ -2074,7 +2197,8 @@ mod native {
                 let span = Span::new(physical, 4096)?;
                 s.devices.available()?;
                 *stage = ClaimStage::ConfigExclusivity;
-                if s.claimed(span) || s.leases.iter().any(|(_, l)| l.physical.overlaps(span)) {
+                if let Some(conflict) = s.configuration_conflict(span) {
+                    *stage = conflict;
                     return Err(HostError::Denied);
                 }
                 *stage = ClaimStage::ConfigMap;
@@ -2125,7 +2249,7 @@ mod native {
                 // From the first config mutation onward ownership is permanent,
                 // even if sizing, restoration, authorization or mapping fails.
                 *stage = ClaimStage::QuarantineWindows;
-                let mut quarantine_windows = [None; 16];
+                let mut quarantine_windows = [None; aluminos_acpi::pci::CRS_WINDOWS];
                 for (i, w) in root
                     .windows()
                     .filter(|w| w.kind == aluminos_acpi::pci::ResourceKind::Memory)
@@ -2157,12 +2281,16 @@ mod native {
                 let result = (|| {
                     if protocol_reset==Some(crate::pci_device::ProtocolReset::PcieFlr) {
                         *stage=ClaimStage::FunctionReset;
-                        crate::pci_device::function_reset(&mut c,||s.runtime.now_ns().map_err(runtime_error))?;
-                        reset_proved=true;
-                        dma_off(&mut c)?;
-                        for (i,bar) in f.bars.iter().enumerate() {
-                            if c.read(16+4*i,false)?!=*bar {return Err(HostError::Denied);}
+                        if let Err(error)=crate::pci_device::function_reset(&mut c,||s.runtime.now_ns().map_err(runtime_error)) {
+                            *stage=ClaimStage::ResetReadback { id:c.read(0,false)?, command:c.read(4,true)? };
+                            return Err(error);
                         }
+                        reset_proved=true;
+                        *stage=ClaimStage::ResetTranslation;
+                        dma_off(&mut c)?;
+                        crate::pci_device::clear_reset_interrupts(&mut c)?;
+                        *stage=ClaimStage::RestoreBars;
+                        crate::pci_device::restore_reset_bars(&mut c,&f.bars)?;
                     }
                     if let Some(kind @ (crate::pci_device::ProtocolReset::Xhci | crate::pci_device::ProtocolReset::Nvme)) = protocol_reset {
                         // Both protocols have their reset registers in BAR0's
@@ -2174,6 +2302,7 @@ mod native {
                         if f.bars[0]&15!=4 {return Err(HostError::Denied);}
                         let bus=u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32);
                         let reset_bar=crate::pci_device::SizedBar {bus,bytes:4096};
+                        if let Some(parent)=parent_config.as_mut() { crate::pci_device::bridge_covers(parent,reset_bar,false)?; }
                         let physical=Span::new(translate(reset_bar,root.windows())?,4096)?;
                         if bus==0 || physical.start%4096!=0 || s.claimed_except(physical,Some(id))
                             || s.ecam.iter().flatten().any(|e|e.overlaps(physical))
@@ -2189,7 +2318,7 @@ mod native {
                         match kind {
                             crate::pci_device::ProtocolReset::Xhci=>{
                                 *stage=ClaimStage::UsbReset;
-                                crate::pci_device::reset_xhci(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
+                                crate::pci_device::reset_xhci(&mut mmio,f.vendor_id,||s.runtime.now_ns().map_err(runtime_error))?;
                             }
                             crate::pci_device::ProtocolReset::Nvme=>{
                                 *stage=ClaimStage::NvmeReset;
@@ -2227,7 +2356,7 @@ mod native {
                         crate::pci_device::idle_pcie_function(&mut c)?;
                         s.leases.remove(reset_lease)?;
                         dma_off(&mut c)?;
-                    } else if parent.is_some() {
+                    } else if parent.is_some() && protocol_reset.is_none() {
                         *stage = ClaimStage::FunctionReset;
                         crate::pci_device::function_reset(&mut c, || s.runtime.now_ns().map_err(runtime_error))?;
                         reset_proved = true;
@@ -2307,7 +2436,7 @@ mod native {
                         // physical bring-up. VRAM apertures need no CPU alias.
                         // The initial PMC page fits the bounded mapping journal;
                         // the complete BAR remains reserved against other owners.
-                        let physical_gpu=parent.is_some() || protocol_reset==Some(crate::pci_device::ProtocolReset::PcieFlr);
+                        let physical_gpu=(parent.is_some() && protocol_reset.is_none()) || protocol_reset==Some(crate::pci_device::ProtocolReset::PcieFlr);
                         if physical_gpu && i != 0 { continue; }
                         if let Some(window) = window {
                             let b = s.devices.get(id)?.bars[i].unwrap();
@@ -2355,6 +2484,26 @@ mod native {
             let id = token.0;
             self.with(|s| dma_off(&mut s.device_config(id)?))
         }
+        /// Copy firmware-owned NVS through its retained direct mapping. Never
+        /// interpret a PCI-provided pointer as permission to read ordinary RAM.
+        pub(crate) fn copy_firmware_nvs(&self, physical: u64, out: &mut [u8]) -> Result<()> {
+            self.with(|s| {
+                let span = Span::new(physical, out.len() as u64)?;
+                if !s.config.entries.iter().any(|e| e.type_ == limine::memmap::MEMMAP_ACPI_NVS
+                    && Span::new(e.base, e.length).is_ok_and(|r| r.contains(span)))
+                    || !s.retained.iter().flatten().any(|r| r.contains(span)) {
+                    return Err(HostError::Denied);
+                }
+                let start = physical.checked_add(s.hhdm).ok_or(HostError::Invalid)?;
+                start.checked_add(out.len() as u64).ok_or(HostError::Invalid)?;
+                for (offset, byte) in out.iter_mut().enumerate() {
+                    // SAFETY: this byte lies in the checked retained NVS span.
+                    *byte = unsafe { core::ptr::read_volatile((start as usize + offset) as *const u8) };
+                }
+                Ok(())
+            })
+        }
+
         pub(crate) fn device_config_read(
             &self,
             token: &FunctionToken,
@@ -2431,6 +2580,18 @@ mod native {
                 let mut config=s.device_config(token.0)?;
                 let result=crate::pci_device::disable_msi(&mut config,&route.layout);
                 if result.is_err() {s.devices.get_mut(token.0)?.healthy=false;}
+                result
+            })
+        }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn device_enable_service_msi(&self, token: &FunctionToken, message: aluminos_platform::MsiMessage) -> Result<()> {
+            if crate::arch::runtime::current_cpu_index() != Some(0)
+                || crate::arch::runtime::host_mask_depth() == 0 { return Err(HostError::Denied); }
+            self.with(|s| {
+                let mut config = s.device_config(token.0)?;
+                let layout = crate::pci_device::prepare_msi(&mut config)?;
+                let result = crate::pci_device::activate_msi(&mut config, &layout, message.address, message.data);
+                if result.is_err() { s.devices.get_mut(token.0)?.healthy = false; }
                 result
             })
         }
@@ -2642,21 +2803,20 @@ mod native {
             });
             // Mapping/table pages remain reserved. This releases only the exact lease.
         }
-        unsafe fn memory_read(&self, p: NonNull<u8>, w: MemoryWidth) -> u64 {
+        unsafe fn memory_read(&self, p: NonNull<u8>, w: MemoryWidth) -> Result<u64> {
             self.with(|s| {
-                s.authorize(p.as_ptr() as usize, width(w), false)
-                    .expect("unauthorized ACPI memory read");
-                unsafe { read(p.as_ptr(), w) }
+                s.authorize(p.as_ptr() as usize, width(w), false)?;
+                Ok(unsafe { read(p.as_ptr(), w) })
             })
         }
-        unsafe fn memory_write(&self, p: NonNull<u8>, w: MemoryWidth, v: u64) {
+        unsafe fn memory_write(&self, p: NonNull<u8>, w: MemoryWidth, v: u64) -> Result<()> {
             self.with(|s| {
-                s.authorize(p.as_ptr() as usize, width(w), true)
-                    .expect("unauthorized ACPI memory write");
+                s.authorize(p.as_ptr() as usize, width(w), true)?;
                 unsafe {
                     write(p.as_ptr(), w, v);
                 }
-            });
+                Ok(())
+            })
         }
         fn pci_open(&self, address: PciAddress) -> Result<PciDevice> {
             self.with(|s| {
@@ -3004,14 +3164,21 @@ pub(crate) fn restore_mask(state: aluminos_acpi::host::InterruptState) -> Result
 #[cfg(feature="test-browser")]
 pub struct HostDisplay {
     host: &'static BootstrapHost,
+    #[cfg(target_arch="x86_64")]
+    first_present: bool,
     info: aluminos_display::DisplayInfo,
     cache: aluminos_display::CachePolicy,
 }
 #[cfg(feature="test-browser")]
 impl HostDisplay {
+    fn begin_present(&mut self) {
+        #[cfg(target_arch="x86_64")]
+        if core::mem::take(&mut self.first_present) { crate::boot_console::release_screen(); }
+    }
+
     pub fn new(host: &'static BootstrapHost) -> core::result::Result<Self, aluminos_display::Error> {
         let (info, cache) = host.with_display(|d| (d.info(), d.cache_policy())).map_err(|_| aluminos_display::Error::Device)?;
-        Ok(Self { host, info, cache })
+        Ok(Self { host, info, cache, #[cfg(target_arch="x86_64")] first_present:true })
     }
 }
 #[cfg(feature="test-browser")]
@@ -3019,10 +3186,12 @@ impl aluminos_display::Display for HostDisplay {
     fn info(&self) -> aluminos_display::DisplayInfo { self.info }
     fn cache_policy(&self) -> aluminos_display::CachePolicy { self.cache }
     fn present(&mut self, frame: &aluminos_scene::Frame) -> core::result::Result<(), aluminos_display::Error> {
+        self.begin_present();
         self.host.with_display(|d| d.present(frame)).map_err(|_| aluminos_display::Error::Device)?
     }
     fn present_image(&mut self, image: aluminos_scene::Image, damage: &[aluminos_display::DamageRect])
         -> core::result::Result<aluminos_display::Presentation, aluminos_display::Error> {
+        self.begin_present();
         self.host.with_display(|d| d.present_image(image, damage)).map_err(|_| aluminos_display::Error::Device)?
     }
 }

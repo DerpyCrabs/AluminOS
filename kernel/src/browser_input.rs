@@ -7,7 +7,7 @@ use aluminos_input::{Button, Event, InputSink, Key, KeyState};
 /// Desktop ignores key events; browser paints and preedit updates publish their
 /// own changed frames. Pointer/focus/resize/loss reports retain shell redraws.
 pub fn shell_redraw(events: &[Event]) -> bool {
-    events.iter().any(|event| !matches!(event, Event::Key { .. } | Event::Scroll { .. }))
+    events.iter().any(|event| !matches!(event, Event::Key { .. } | Event::Scroll { .. } | Event::ScrollPrecise { .. }))
 }
 
 /// System shutdown is a seat command, independent of the focused web surface.
@@ -68,11 +68,11 @@ pub enum Command {
     Resize { width:u32, height:u32 },
     Pointer { kind:u32, x:i32, y:i32, button:u32, buttons:u32, modifiers:u32 },
     Key { key:Key, state:KeyState, modifiers:u32 },
-    Wheel { x:i32, y:i32, dx:i32, dy:i32, buttons:u32, modifiers:u32 },
+    Wheel { precise:bool, x:i32, y:i32, dx:i32, dy:i32, buttons:u32, modifiers:u32 },
 }
 pub fn pointer_matches_configure(command:Command,applied:u64)->bool {
     match command {
-        Command::ViewPointer{configure,kind:0|2|4|5,..}|Command::SurfacePointer{configure,kind:0|2|4|5,..}=>configure==applied,
+        Command::ViewPointer{configure,kind:0|2|4|5|6,..}|Command::SurfacePointer{configure,kind:0|2|4|5|6,..}=>configure==applied,
         _=>true,
     }
 }
@@ -223,7 +223,7 @@ impl Seat {
     pub fn composition_focus(&mut self,window:Option<WindowId>,primary:WindowId,out:&mut VecDeque<Command>) {
         if self.surface_focus.is_none() && (!self.view_focus_known || self.view_focus.is_some()) {self.focus_view(window,primary,out);}
     }
-    fn view_pointer(&mut self,desktop:&Desktop,primary:WindowId,button:Option<(Button,bool)>,wheel:Option<(i32,i32)>,out:&mut VecDeque<Command>) {
+    fn view_pointer(&mut self,desktop:&Desktop,primary:WindowId,button:Option<(Button,bool)>,wheel:Option<(i32,i32,bool)>,out:&mut VecDeque<Command>) {
         let Some(p)=desktop.pointer() else{return;};
         if desktop.pointer_capture().is_some() {return;}
         let popup=desktop.popup_hit(p);
@@ -235,7 +235,7 @@ impl Seat {
             let (x,y)=(p.x-origin.x,p.y-origin.y);
             let configure=desktop.popup_configure(view).or_else(||desktop.decoration_configure(view)).unwrap_or(0);
             let modifiers=browser_modifiers(self.modifiers());
-            let (dx,dy)=wheel.unwrap_or((0,0));
+            let (dx,dy,precise)=wheel.unwrap_or((0,0,false));
             if let Some((button,down))=button {
                 let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,_=>return};
                 if down {
@@ -246,7 +246,7 @@ impl Seat {
                 out.push_back(Command::SurfacePointer{view,configure,kind:if down{0}else{1},x,y,button:bit,buttons:self.buttons,modifiers,dx:0,dy:0});
                 if self.buttons==0 {self.surface_capture=None;}
             } else {
-                queue_view_pointer(out,Command::SurfacePointer{view,configure,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
+                queue_view_pointer(out,Command::SurfacePointer{view,configure,kind:if precise{6}else if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
             }
             return;
         }
@@ -280,8 +280,8 @@ impl Seat {
                 let old=self.view_inside.unwrap();let (x,y)=coordinate(old);
                 out.push_back(Command::ViewPointer{window:old,configure:old.and_then(|id|desktop.input_configure(id)).unwrap_or(0),kind:3,x,y,button:0,buttons:self.buttons,modifiers,dx:0,dy:0});
             }
-            let (dx,dy)=wheel.unwrap_or((0,0));
-            queue_view_pointer(out,Command::ViewPointer{window:target,configure,kind:if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
+            let (dx,dy,precise)=wheel.unwrap_or((0,0,false));
+            queue_view_pointer(out,Command::ViewPointer{window:target,configure,kind:if precise{6}else if wheel.is_some(){4}else{2},x,y,button:0,buttons:self.buttons,modifiers,dx,dy});
         }
         self.view_inside=Some(target);
     }
@@ -436,19 +436,18 @@ impl Seat {
                     self.pointer(desktop,window,Some((button,pressed)),out);
                     if button==Button::Primary && !pressed {self.system_primary=false;}
                 }
-                Event::Scroll{axis,steps}=>{
+                Event::Scroll{axis,steps} | Event::ScrollPrecise{axis,units:steps}=>{
+                    let precise = matches!(event, Event::ScrollPrecise { .. });
+                    let delta = if precise { steps } else { steps.saturating_mul(120) };
                     if self.shell_mode {
-                        let delta=steps.saturating_mul(120);
-                        let wheel=match axis {aluminos_input::Axis::X=>(delta,0),aluminos_input::Axis::Y=>(0,delta)};
+                        let wheel=match axis {aluminos_input::Axis::X=>(delta,0,precise),aluminos_input::Axis::Y=>(0,delta,precise)};
                         self.view_pointer(desktop,window,None,Some(wheel),out);
                     }else if !self.system_primary {
                         if let (Some(p),Some(w))=(desktop.pointer(),desktop.content_bounds(window)) {
                             let (x,y)=(p.x-w.x,p.y-w.y);
                             if x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height {
-                                // Native discrete-wheel policy: 120 CSS pixels per notch (stock Qt Ladybird comparison policy).
-                                let delta=steps.saturating_mul(120);
                                 let (dx,dy)=match axis {aluminos_input::Axis::X=>(delta,0),aluminos_input::Axis::Y=>(0,delta)};
-                                out.push_back(Command::Wheel{x,y,dx,dy,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
+                                out.push_back(Command::Wheel{precise,x,y,dx,dy,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});
                             }
                         }
                     }
@@ -545,6 +544,12 @@ pub fn disposition(status:u32)->Result<Dispatch,u32> {
     }
 }
 pub fn view_disposition(command:Command,status:u32)->Result<Dispatch,u32> {
+    // The primary browser-entry ABI returns QUEUE_FULL (7) before admission;
+    // the per-window shell ABI translates the same result to BUSY (12).
+    if status == 7 && matches!(command, Command::Resize{..} | Command::Focus(_)
+        | Command::Pointer{..} | Command::Wheel{..} | Command::Key{..}) {
+        return Ok(Dispatch::Busy);
+    }
     if matches!(command,Command::ViewResize{..}) && status==12 {return Ok(Dispatch::Busy);}
     if matches!(command,Command::ViewResize{..}|Command::Resize{..}) && status!=0 {return Err(status);}
     disposition(status)
@@ -567,16 +572,23 @@ pub fn drain_commands(
     Ok(())
 }
 #[derive(Default)]
-pub struct Batches(pub Vec<Vec<Event>>,bool);
+pub struct Batches(pub Vec<Vec<Event>>,bool,Option<u64>);
 impl Batches {
+    pub fn oldest_observation(&self) -> Option<u64> { self.2 }
     pub fn device_boundary(&mut self) {self.1=false;}
 }
 impl InputSink for Batches {
+    fn batch_at(&mut self, events:&[Event], ns:u64) {
+        if !events.is_empty() {
+            self.2=Some(self.2.map_or(ns,|previous|previous.min(ns)));
+        }
+        self.batch(events);
+    }
     fn batch(&mut self,events:&[Event]) {
-        // Consecutive absolute-only reports describe one pending seat motion.
+        // Consecutive motion-only reports describe one pending seat update.
         // Keep axis order; Seat already applies the final coordinates before
         // dispatch. Never combine across transitions or physical devices.
-        let motion=!events.is_empty() && events.iter().all(|e|matches!(e,Event::Absolute{..}));
+        let motion=!events.is_empty() && events.iter().all(|e|matches!(e,Event::Absolute{..}|Event::Relative{..}));
         if motion && self.1 {self.0.last_mut().expect("pending motion").extend_from_slice(events);}
         else {self.0.push(events.to_vec());}
         self.1=motion;
@@ -627,7 +639,7 @@ mod native {
             Command::Resize{width,height}=>aluminos_browser_entry_v1_resize(width,height),
             Command::Focus(active)=>aluminos_browser_entry_v1_interaction_focus(u32::from(active)),
             Command::Pointer{kind,x,y,button,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(kind,x,y,button,buttons,modifiers,0,0),
-            Command::Wheel{x,y,dx,dy,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(4,x,y,0,buttons,modifiers,dx,dy),
+            Command::Wheel{precise,x,y,dx,dy,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(if precise{6}else{4},x,y,0,buttons,modifiers,dx,dy),
             Command::Key{key,state,modifiers}=>{
                 let (kind,label)=system_key(key);
                 let status=aluminos_browser_entry_v1_interaction_key(KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=KeyState::Released),modifiers});
@@ -645,7 +657,7 @@ mod native {
         // SAFETY: actual initialized owner calls outside every native borrow/mask.
         // The immutable owned UTF-8 allocation remains live through this call.
         let status=unsafe{aluminos_browser_entry_v1_navigate(url.as_ptr(),url.len())};
-        match status {0=>Ok(Dispatch::Completed),1=>Ok(Dispatch::Rejected(1)),other=>Err(other)}
+        match status {0=>Ok(Dispatch::Completed),1=>Ok(Dispatch::Rejected(1)),7=>Ok(Dispatch::Busy),other=>Err(other)}
     }
     pub fn overlay(owner:&BrowserOwner)->Result<(),u32> {
         let mut snapshot=Snapshot::empty();
@@ -695,6 +707,14 @@ mod switch_admission_tests {
             batches.batch(&[y]);batches.batch(&[x]);batches.device_boundary();batches.batch(&[next]);
             assert_eq!(batches.0,alloc::vec![alloc::vec![x,y,next],alloc::vec![barrier],alloc::vec![y,x],alloc::vec![next]]);
         }
+        let left=Event::Relative{axis:Axis::X,delta:-40};
+        let right=Event::Relative{axis:Axis::X,delta:12};
+        let wheel=Event::Scroll{axis:Axis::Y,steps:1};
+        let mut relative=Batches::default();
+        for event in [left,right,wheel,left,right] {relative.batch(&[event]);}
+        relative.device_boundary();
+        relative.batch(&[left]);
+        assert_eq!(relative.0,alloc::vec![alloc::vec![left,right],alloc::vec![wheel],alloc::vec![left,right],alloc::vec![left]]);
         let mut batches=Batches::default();
         batches.batch(&[x,Event::Button{button:Button::Primary,pressed:true}]);
         batches.batch(&[y]);

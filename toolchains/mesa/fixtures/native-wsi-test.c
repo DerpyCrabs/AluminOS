@@ -79,6 +79,13 @@ int main(void) {
    assert(aluminos_wsi_surface_present_modes(instance,surface,&count,modes)==VK_INCOMPLETE && count==1 && modes[0]==VK_PRESENT_MODE_FIFO_KHR);
    count=2;assert(aluminos_wsi_surface_present_modes(instance,surface,&count,modes)==VK_SUCCESS && count==2 && modes[1]==VK_PRESENT_MODE_IMMEDIATE_KHR);
    aluminos_wsi_surface_destroy(instance,surface);
+   window.immediate_present=VK_FALSE;
+   window.mailbox_present=VK_TRUE;
+   assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},&allocator,&surface)==VK_SUCCESS);
+   count=2;
+   assert(aluminos_wsi_surface_present_modes(instance,surface,&count,modes)==VK_SUCCESS);
+   assert(count==2 && modes[0]==VK_PRESENT_MODE_FIFO_KHR && modes[1]==VK_PRESENT_MODE_MAILBOX_KHR);
+   aluminos_wsi_surface_destroy(instance,surface);
    assert(owner.leases==0 && memory.count==0);
    puts("Native WSI surfaces: retained close/resize, allocation rollback and Vulkan enumeration verified");
 }

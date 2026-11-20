@@ -57,6 +57,12 @@ enum anv_native_status aluminos_anv_owner_destroy(struct aluminos_anv_owner *);
 /* Allocation requires an active instance claim. */
 enum anv_native_status aluminos_anv_memory_allocate(struct aluminos_anv_owner *, uint64_t, uint8_t, uint32_t *, uint64_t *);
 enum anv_native_status aluminos_anv_memory_release(struct aluminos_anv_owner *, uint32_t);
+/* Called on a shared device home while both allocation registries are locked.
+ * Success transfers a newly retained, read-only token to the destination. */
+typedef enum anv_native_status (*aluminos_anv_import_read_fn)(void *destination, void *source,
+                                                              uint64_t token, uint64_t *alias);
+enum anv_native_status aluminos_anv_memory_import_read(struct aluminos_anv_owner *destination,
+   struct aluminos_anv_owner *source, uint32_t source_handle, aluminos_anv_import_read_fn, uint32_t *handle);
 enum anv_native_status aluminos_anv_memory_bind(struct aluminos_anv_owner *, uint32_t, uint64_t);
 enum anv_native_status aluminos_anv_memory_unbind(struct aluminos_anv_owner *, uint32_t);
 enum anv_native_status aluminos_anv_memory_map(struct aluminos_anv_owner *, uint32_t, uint64_t, uint64_t, void **);
@@ -67,6 +73,7 @@ enum anv_native_status aluminos_anv_memory_zero_range(struct aluminos_anv_owner 
  * never reused, including after pre-publication failures. */
 enum anv_native_status aluminos_anv_execute(struct aluminos_anv_owner *, uint64_t, uint64_t);
 enum anv_native_status aluminos_anv_submit_render(struct aluminos_anv_owner *, uint64_t, uint64_t, uint64_t *);
+enum anv_native_status aluminos_anv_set_render_pipeline(struct aluminos_anv_owner *, bool enabled);
 bool aluminos_anv_has_render_queue(const struct aluminos_anv_owner *);
 enum anv_native_status aluminos_anv_poll_render(struct aluminos_anv_owner *, uint64_t);
 enum anv_native_status aluminos_anv_retire_render(struct aluminos_anv_owner *, uint64_t);

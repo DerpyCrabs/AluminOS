@@ -52,3 +52,21 @@ fn config(parts:&[Vec<u8>],count:u8)->Vec<u8>{
     assert_eq!(hid_interface(&bytes).unwrap(),parsed[0]);
     assert_eq!(hid_interfaces(&config(&[vec![9,4,4,0,0,0xff,0,0,0]],1)),Err(Error::Unsupported));
 }
+
+#[test]
+fn bidirectional_hid_claims_only_interrupt_in() {
+    let keyboard = interface(0, 0, 1, 0x81, 65);
+    let mut vendor = interface(2, 0, 0, 0x83, 34);
+    vendor[4] = 2;
+    vendor.extend_from_slice(&[7, 5, 3, 3, 32, 0, 1]);
+    let channels = hid_interfaces(&config(&[keyboard, vendor], 2)).unwrap();
+    assert_eq!(channels.iter().map(|i| i.endpoint).collect::<Vec<_>>(), [0x81, 0x83]);
+}
+
+#[test]
+fn control_only_interface_preserves_sibling_input_endpoint() {
+    let bytes = include_bytes!("fixtures/xplay-audio-config.bin");
+    let interfaces = aluminos_usb::descriptors::hid_interfaces(bytes).unwrap();
+    assert_eq!(interfaces.len(), 1);
+    assert_eq!((interfaces[0].interface, interfaces[0].endpoint), (3, 0x81));
+}

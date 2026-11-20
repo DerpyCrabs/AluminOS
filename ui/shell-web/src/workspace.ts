@@ -20,6 +20,10 @@ export function outputFor(bounds: Rect, state: ShellState): Rect {
 export function usableBounds(output: Output): Rect {
   return { x: output.x ?? 0, y: (output.y ?? 0) + PANEL_HEIGHT, width: output.width, height: output.height - PANEL_HEIGHT }
 }
+export function moveToOutput(bounds: Rect, source: Rect, target: Rect): Rect {
+  if (sameBounds(bounds, usableBounds(source))) return usableBounds(target)
+  return fitBounds({ ...bounds, x: target.x + bounds.x - source.x, y: target.y + bounds.y - source.y }, target)
+}
 export function fitBounds(bounds: Rect, output: Output): Rect {
   const area = usableBounds(output), width = Math.min(bounds.width, area.width), height = Math.min(bounds.height, area.height)
   return { x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - width)),

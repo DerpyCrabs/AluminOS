@@ -39,7 +39,8 @@ class ComposedIdle(unittest.TestCase):
             stream.write('\n[features]\nnative-primary-idle=[]\nnative-primary-idle-activity=["native-primary-idle"]\n[workspace]\n')
         source = ROOT/'kernel/src/acpi_host.rs'
         host = source.read_text()
-        pure = host[:host.index('/// First failed native allocation;')].replace('//!','//')
+        imports = host[host.index('use aluminos_acpi::host'):].split('\n\n', 1)[0]
+        pure = imports + '\n' + host[host.index('pub(crate) struct HostAdmission {'):host.index('/// First failed native allocation;')]
         native = host[host.index('impl BootstrapHost {'):]
         methods = '\n'.join(item(native, name) for name in (
             'foreground_available','dispatch','primary_idle_events','note_primary_idle_activity',

@@ -3,6 +3,8 @@
 //! Memory-backed direct-call IPv4/TCP service. Requires an allocator and periodic polling.
 extern crate alloc;
 mod adapter;
+pub mod wifi;
+pub mod reachability;
 use adapter::{Adapter, WORK};
 use alloc::{vec, vec::Vec};
 use aluminos_net::{MacAddress, NetworkDevice};
@@ -16,6 +18,9 @@ use smoltcp::{
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
 pub const MAX_CONNECTIONS: usize = 4;
 pub const BUFFER_BYTES: usize = 4096;
+// Receive credit is independent of the application's outbound write quantum.
+// Allow multiple full TLS records in flight between application reads.
+const TCP_RECEIVE_BYTES: usize = 64 * 1024;
 pub const MAX_DNS_QUERIES: usize = 4;
 pub const DNS_TIMEOUT_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug)]
@@ -93,7 +98,12 @@ struct DnsEntry {
     query: dns::QueryHandle,
     deadline: u64,
 }
+pub trait RuntimeService: Send {
+    fn drive(&mut self, network: &mut Network, now_ms: u64) -> u64;
+}
 pub struct Network {
+    service: Option<alloc::boxed::Box<dyn RuntimeService>>,
+    service_at: Option<u64>,
     interface: Interface,
     sockets: SocketSet<'static>,
     adapter: Adapter,
@@ -147,42 +157,61 @@ fn tcp_port_occupied(sockets:&SocketSet<'_>,local:IpAddress,remote:Endpoint,port
     })
 }
 
+/// DHCP metadata for boot diagnostics. The packet payload stays with its owner.
+pub fn dhcp_message(frame:&[u8])->Option<(smoltcp::wire::DhcpMessageType,u32)> {
+    use smoltcp::wire::{DhcpPacket,DhcpRepr,EthernetFrame,EthernetProtocol,IpProtocol,Ipv4Packet,UdpPacket};
+    let ethernet=EthernetFrame::new_checked(frame).ok()?;
+    if ethernet.ethertype()!=EthernetProtocol::Ipv4 {return None;}
+    let ip=Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+    if ip.next_header()!=IpProtocol::Udp {return None;}
+    let udp=UdpPacket::new_checked(ip.payload()).ok()?;
+    if !matches!((udp.src_port(),udp.dst_port()),(67,68)|(68,67)) {return None;}
+    let packet=DhcpPacket::new_checked(udp.payload()).ok()?;
+    Some((DhcpRepr::parse(&packet).ok()?.message_type,packet.transaction_id()))
+}
+
+// Spread initial DHCPDISCOVER transmissions after loss on a shared link.
+fn discover_interval(base_ms: u64, entropy: u64) -> Duration {
+    Duration::from_millis(base_ms - 1000 + entropy % 2001)
+}
+
 impl Network {
+    pub fn install_service(&mut self, service: alloc::boxed::Box<dyn RuntimeService>) {
+        self.service = Some(service);
+        self.service_at = Some(self.now);
+    }
+    pub fn has_service(&self) -> bool { self.service.is_some() }
     pub fn new(config: Config, device: &impl NetworkDevice, now_ms: u64) -> Result<Self, Error> {
+        Self::configure(config, device, now_ms, false)
+    }
+
+    fn configure(config: Config, device: &impl NetworkDevice, now_ms: u64, dhcp: bool) -> Result<Self, Error> {
         let now = instant(now_ms)?;
         let mac = device.mac_address();
-        if !unicast(config.address)
-            || config.prefix_len > 32
-            || mac.0 == [0; 6]
-            || mac.0[0] & 1 != 0
-        {
-            return Err(Error::InvalidConfig);
-        }
-        let cidr =
-            smoltcp::wire::Ipv4Cidr::new(Ipv4Address::from(config.address), config.prefix_len);
-        if let Some(g) = config.gateway {
-            if !unicast(g) || !cidr.contains_addr(&Ipv4Address::from(g)) {
-                return Err(Error::InvalidConfig);
-            }
-        }
+        if mac.0 == [0; 6] || mac.0[0] & 1 != 0 { return Err(Error::InvalidConfig); }
         let mut adapter = Adapter::new();
         let mut cfg = InterfaceConfig::new(EthernetAddress(mac.0).into());
         cfg.random_seed = config.random_seed;
         let mut interface = Interface::new(cfg, &mut adapter, now);
-        interface.update_ip_addrs(|addrs| {
-            addrs.push(IpCidr::Ipv4(cidr)).expect("one address");
-        });
-        if let Some(g) = config.gateway {
-            interface
-                .routes_mut()
-                .add_default_ipv4_route(Ipv4Address::from(g))
-                .map_err(|_| Error::InvalidConfig)?;
-        }
+        let mut sockets = SocketSet::new(vec![]);
+        let dhcp = if dhcp {
+            let mut socket = dhcpv4::Socket::new();
+            let mut retry = socket.get_retry_config();
+            retry.discover_timeout = discover_interval(4000, config.random_seed);
+            socket.set_retry_config(retry);
+            Some(sockets.add(socket))
+        } else {
+            if !unicast(config.address) || config.prefix_len > 32 { return Err(Error::InvalidConfig); }
+            let cidr = smoltcp::wire::Ipv4Cidr::new(config.address.into(), config.prefix_len);
+            interface.update_ip_addrs(|addrs| addrs.push(IpCidr::Ipv4(cidr)).expect("one address"));
+            if let Some(g) = config.gateway {
+                if !unicast(g) || !cidr.contains_addr(&Ipv4Address::from(g)) { return Err(Error::InvalidConfig); }
+                interface.routes_mut().add_default_ipv4_route(Ipv4Address::from(g)).map_err(|_| Error::InvalidConfig)?;
+            }
+            None
+        };
         Ok(Self {
-            interface,
-            sockets: SocketSet::new(vec![]),
-            adapter,
-            dhcp: None,
+            service: None, service_at: None, interface, sockets, adapter, dhcp,
             lease_dns: None,
             entries: Vec::new(),
             dns_entries: Vec::new(),
@@ -191,20 +220,20 @@ impl Network {
             mac,
             now: now_ms,
             next: 1,
-            next_port: 1,
+            next_port: 49152 + (config.random_seed as u16 & 0x3fff),
             bounded: false,
         })
     }
     /// Acquire the interface configuration before handing it to its owner.
     pub fn new_dhcp(config: Config, device: &impl NetworkDevice, now_ms: u64) -> Result<Self, Error> {
-        let mut network = Self::new(config, device, now_ms)?;
-        network.interface.update_ip_addrs(|addresses| addresses.clear());
-        network.interface.routes_mut().remove_default_ipv4_route();
-        network.config.address = [0; 4];
-        network.config.gateway = None;
-        network.dhcp = Some(network.sockets.add(dhcpv4::Socket::new()));
-        Ok(network)
+        Self::configure(Config { address: [0; 4], prefix_len: 0, gateway: None, ..config }, device, now_ms, true)
     }
+
+    pub fn ipv4_configuration(&self) -> Option<Config> {
+        (self.config.address != [0; 4]).then_some(self.config)
+    }
+
+    pub fn needs_background_poll(&self) -> bool { self.dhcp.is_some() || self.has_service() }
 
     fn update_lease(&mut self) -> Result<(), Error> {
         let Some(handle) = self.dhcp else { return Ok(()); };
@@ -225,6 +254,10 @@ impl Network {
         self.config.prefix_len = lease.map_or(0, |l| l.0.prefix_len());
         self.config.gateway = lease.and_then(|l| l.1).map(|a| a.octets());
         self.lease_dns = lease.and_then(|l| l.2);
+        let socket = self.sockets.get_mut::<dhcpv4::Socket>(handle);
+        let mut retry = socket.get_retry_config();
+        retry.discover_timeout = discover_interval(4000, self.config.random_seed);
+        socket.set_retry_config(retry);
         if let Some(router) = lease.and_then(|l| l.1) {
             self.interface.routes_mut().add_default_ipv4_route(router).map_err(|_| Error::InvalidConfig)?;
         }
@@ -317,6 +350,10 @@ impl Network {
     /// the query/socket; subsequent use of that identity is InvalidQuery. Bounds
     /// elapsed time from start, including time waiting on a busy device.
     pub fn resolve_result(&mut self, id: DnsQuery, now_ms: u64) -> Result<Option<[u8; 4]>, Error> {
+        self.resolve_addresses(id, now_ms).map(|answer| answer.map(|addresses| addresses[0]))
+    }
+    /// Addresses in resolver order, with duplicates removed. A successful answer is nonempty.
+    pub fn resolve_addresses(&mut self, id: DnsQuery, now_ms: u64) -> Result<Option<Vec<[u8; 4]>>, Error> {
         self.time(now_ms)?;
         let index = self
             .dns_entries
@@ -335,14 +372,16 @@ impl Network {
             {
                 Err(dns::GetQueryResultError::Pending) => return Ok(None),
                 Err(dns::GetQueryResultError::Failed) => Err(Error::DnsFailed),
-                Ok(addresses) => addresses
-                    .into_iter()
-                    .find_map(|ip| match ip {
-                        IpAddress::Ipv4(a) if unicast(a.octets()) => Some(a.octets()),
-                        _ => None,
-                    })
-                    .map(Some)
-                    .ok_or(Error::DnsFailed),
+                Ok(addresses) => {
+                    let mut candidates = Vec::new();
+                    for ip in addresses {
+                        match ip {
+                            IpAddress::Ipv4(a) if unicast(a.octets()) && !candidates.contains(&a.octets()) => candidates.push(a.octets()),
+                            _ => (),
+                        }
+                    }
+                    if candidates.is_empty() { Err(Error::DnsFailed) } else { Ok(Some(candidates)) }
+                }
             }
         };
         self.retire_dns(index, timed_out);
@@ -365,6 +404,32 @@ impl Network {
         if !self.dns_entries.iter().any(|e| e.socket == entry.socket) {
             self.sockets.remove(entry.socket);
         }
+    }
+    fn new_tcp_socket(&mut self) -> Result<tcp::Socket<'static>, Error> {
+        self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
+        let buffer = |capacity| {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(capacity).map_err(|_| Error::Capacity)?;
+            bytes.resize(capacity, 0);
+            Ok(bytes)
+        };
+        Ok(tcp::Socket::new(
+            tcp::SocketBuffer::new(buffer(TCP_RECEIVE_BYTES)?),
+            tcp::SocketBuffer::new(buffer(BUFFER_BYTES)?),
+        ))
+    }
+
+    pub fn listen(&mut self, port: u16) -> Result<Connection, Error> {
+        if port == 0 { return Err(Error::InvalidEndpoint); }
+        if self.bounded && self.entries.len() >= MAX_CONNECTIONS { return Err(Error::Capacity); }
+        let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
+        let mut socket = self.new_tcp_socket()?;
+        socket.listen(port).map_err(|_| Error::InvalidEndpoint)?;
+        let id = Connection(self.next);
+        self.entries.push(Entry { id, socket: self.sockets.add(socket), deadline: None,
+            established: false, closing: false, failed: false });
+        self.next = next;
+        Ok(id)
     }
     pub fn connect(&mut self, endpoint: Endpoint, now_ms: u64) -> Result<Connection, Error> {
         self.time(now_ms)?;
@@ -389,17 +454,7 @@ impl Network {
         let local=IpAddress::Ipv4(Ipv4Address::from(self.config.address));
         let port = available_port(&mut self.next_port, |port|
             tcp_port_occupied(&self.sockets,local,endpoint,port)).ok_or(Error::WouldBlock)?;
-        self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
-        let buffer = || {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(BUFFER_BYTES).map_err(|_| Error::Capacity)?;
-            bytes.resize(BUFFER_BYTES, 0);
-            Ok(bytes)
-        };
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(buffer()?),
-            tcp::SocketBuffer::new(buffer()?),
-        );
+        let mut socket = self.new_tcp_socket()?;
         socket.set_timeout((self.config.connect_timeout_ms != 0).then(||
             Duration::from_millis(self.config.connect_timeout_ms as u64)));
         socket
@@ -423,6 +478,18 @@ impl Network {
         });
         Ok(id)
     }
+    /// Snapshot queued TCP bytes on the network owner without draining any socket.
+    pub fn describe_connections(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        writeln!(out, "tcp connections={} dns-pending={}", self.entries.len(), self.dns_entries.len())?;
+        for entry in &self.entries {
+            let socket = self.sockets.get::<tcp::Socket>(entry.socket);
+            write!(out, "tcp id={} state={:?}", entry.id.0, socket.state())?;
+            if let Some(peer) = socket.remote_endpoint() { write!(out, " peer={peer}")?; }
+            writeln!(out, " rx-queued={} rx-capacity={} tx-queued={} tx-capacity={}",
+                socket.recv_queue(), socket.recv_capacity(), socket.send_queue(), socket.send_capacity())?;
+        }
+        Ok(())
+    }
     pub fn state(&self, id: Connection) -> Result<State, Error> {
         let e = &self.entries[self.index(id)?];
         let s = self.sockets.get::<tcp::Socket>(e.socket);
@@ -430,7 +497,7 @@ impl Network {
             State::Failed
         } else {
             match s.state() {
-                tcp::State::SynSent | tcp::State::SynReceived => State::Connecting,
+                tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived => State::Connecting,
                 tcp::State::Established => State::Connected,
                 tcp::State::Closed => {
                     if e.closing {
@@ -449,6 +516,14 @@ impl Network {
         Ok(socket.may_send() && socket.can_send()
             && bytes <= socket.send_capacity() - socket.send_queue())
     }
+    /// Queue as much of this borrowed slice as TCP can currently accept.
+    /// The caller owns the unsent suffix until the next writable notification.
+    pub fn write_some(&mut self, id: Connection, bytes: &[u8]) -> Result<usize, Error> {
+        let i = self.index(id)?;
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.entries[i].socket);
+        if !socket.may_send() { return Err(Error::Closed); }
+        socket.send_slice(bytes).map_err(|_| Error::Closed)
+    }
     /// Soft stack deadline; callers must also arrange ingress notification or a
     /// finite device poll. Persistent driver Busy may keep this immediately due.
     pub fn poll_at(&mut self, now_ms: u64) -> Result<Option<u64>, Error> {
@@ -457,7 +532,7 @@ impl Network {
             return Ok(Some(now_ms));
         }
         Ok(self.interface.poll_at(now, &self.sockets)
-            .map(|at| at.total_millis().max(0) as u64))
+            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.service_at).min())
     }
     /// All-or-nothing local enqueue, not a delivery acknowledgement. Failure retains ownership.
     pub fn write(&mut self, id: Connection, bytes: Vec<u8>) -> Result<(), WriteError> {
@@ -475,12 +550,25 @@ impl Network {
         })();
         result.map_err(|error| WriteError { error, bytes })
     }
+    /// True while bytes already buffered by TCP can be consumed without another packet.
+    pub fn read_ready(&self, id: Connection) -> Result<bool, Error> {
+        let entry = &self.entries[self.index(id)?];
+        Ok(self.sockets.get::<tcp::Socket>(entry.socket).can_recv())
+    }
+
     pub fn receive(&mut self, id: Connection) -> Result<Received, Error> {
+        self.receive_up_to(id, usize::MAX)
+    }
+
+    pub fn receive_up_to(&mut self, id: Connection, limit: usize) -> Result<Received, Error> {
         let i = self.index(id)?;
         let s = self.sockets.get_mut::<tcp::Socket>(self.entries[i].socket);
         if s.can_recv() {
             return s
-                .recv(|bytes| (bytes.len(), Received::Bytes(bytes.to_vec())))
+                .recv(|bytes| {
+                    let n = bytes.len().min(limit);
+                    (n, Received::Bytes(bytes[..n].to_vec()))
+                })
                 .map_err(|_| Error::Closed);
         }
         if self.entries[i].failed {
@@ -519,23 +607,45 @@ impl Network {
     /// One bounded driver completion pass, <=16 stack tokens and <=8 TX attempts.
     /// Busy retains the exact unsent frame; hard driver errors are surfaced.
     pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Result<(), Error> {
+        self.poll_observed(device,now_ms,|_,_|{})
+    }
+
+    pub fn poll_observed(&mut self, device:&mut impl NetworkDevice, now_ms:u64,
+        mut observe:impl FnMut(bool,&[u8]))->Result<(),Error> {
         let now = self.time(now_ms)?;
         if device.mac_address() != self.mac {
             return Err(Error::InvalidConfig);
         }
+        let queued=self.adapter.rx.len();
         device
             .poll(WORK, &mut self.adapter)
             .map_err(Error::Device)?;
+        for frame in self.adapter.rx.iter().skip(queued) {observe(false,frame.as_ref().bytes());}
         self.adapter.remaining = WORK;
         self.interface
             .poll(now, &mut self.adapter, &mut self.sockets);
         self.update_lease()?;
+        if let Some(mut service) = self.service.take() {
+            self.service_at = Some(service.drive(self, now_ms));
+            self.service = Some(service);
+        }
         for _ in 0..adapter::FRAMES {
             let Some(frame) = self.adapter.tx.front() else {
                 break;
             };
             match device.transmit(frame.as_ref()) {
                 Ok(()) => {
+                    if self.config.address == [0; 4] && let Some(handle) = self.dhcp
+                        && let Some((smoltcp::wire::DhcpMessageType::Discover, xid)) = dhcp_message(frame.as_ref().bytes()) {
+                        // smoltcp has already scheduled this Discover's retry.
+                        // Set the interval for the following unanswered Discover.
+                        let socket = self.sockets.get_mut::<dhcpv4::Socket>(handle);
+                        let mut retry = socket.get_retry_config();
+                        let base = (retry.discover_timeout.total_millis() * 2).clamp(4000, 64000);
+                        retry.discover_timeout = discover_interval(base, u64::from(xid));
+                        socket.set_retry_config(retry);
+                    }
+                    observe(true,frame.as_ref().bytes());
                     self.adapter.tx.pop_front();
                 }
                 Err(aluminos_net::Error::Busy) => break,

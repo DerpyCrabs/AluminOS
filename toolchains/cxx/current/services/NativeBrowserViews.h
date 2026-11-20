@@ -11,7 +11,7 @@ namespace AluminOS {
 // commands; renderer/GPU retirement must still complete before native removal.
 class NativeBrowserViews {
 public:
-    NativeBrowserViews();
+    explicit NativeBrowserViews(u64 reserved_view = 0);
     ~NativeBrowserViews();
     ErrorOr<NonnullRefPtr<NativeStorageProfile>> storage_profile(u64 identity);
     ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true, RefPtr<NativeStorageProfile> = {});
@@ -26,6 +26,7 @@ private:
     RefPtr<NativeStorageProfile> m_default_profile;
     AK::ThreadID m_owner { AK::ThreadID::current() };
     u64 m_last_id { 0 };
+    u64 m_reserved_view { 0 };
     HashMap<u64, NonnullOwnPtr<NativeBrowserView>> m_views;
     HashMap<u64, NonnullRefPtr<NativeStorageProfile>> m_profiles;
 };

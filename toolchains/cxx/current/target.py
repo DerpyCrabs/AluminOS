@@ -18,7 +18,7 @@ def abi_flags():
 
 
 def rust_flags():
-    flags = '--cfg getrandom_backend="custom" -Ztls-model=local-exec -Crelocation-model=static'
+    flags = '--cfg getrandom_backend="custom" -Ztls-model=local-exec -Crelocation-model=static -Cforce-unwind-tables=yes'
     if architecture() == 'aarch64':
         flags += ' -Ctarget-feature=+tpidr-el1'
     return flags

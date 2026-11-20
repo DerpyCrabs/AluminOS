@@ -2,6 +2,7 @@
 //! provider-example (MIT license included). This is not an audited provider.
 mod aead;
 mod hash;
+mod hybrid;
 mod hmac;
 mod verify;
 use alloc::{boxed::Box, sync::Arc, vec};
@@ -24,16 +25,17 @@ pub trait Entropy: core::fmt::Debug + Send + Sync {
 /// a boot-lifetime allocation). No process default provider or global RNG is set.
 #[derive(Debug)]
 pub struct Runtime {
+    hybrid: hybrid::Group,
     entropy: &'static dyn Entropy,
 }
 impl Runtime {
     pub const fn new(entropy: &'static dyn Entropy) -> Self {
-        Self { entropy }
+        Self { entropy, hybrid: hybrid::Group(entropy) }
     }
     pub(crate) fn provider(&'static self) -> crypto::CryptoProvider {
         crypto::CryptoProvider {
             cipher_suites: vec![SUITE],
-            kx_groups: vec![self],
+            kx_groups: vec![&self.hybrid, self],
             signature_verification_algorithms: verify::ALGORITHMS,
             secure_random: self,
             key_provider: self,
@@ -59,8 +61,16 @@ impl crypto::KeyProvider for Runtime {
 }
 impl SupportedKxGroup for Runtime {
     fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
+        Exchange::start(self.entropy)
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::X25519
+    }
+}
+impl Exchange {
+    fn start(entropy: &dyn Entropy) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
         let mut seed = [0u8; 32];
-        if self.entropy.fill(&mut seed).is_err() {
+        if entropy.fill(&mut seed).is_err() {
             seed.zeroize();
             return Err(rustls::Error::FailedToGetRandomBytes);
         }
@@ -68,9 +78,6 @@ impl SupportedKxGroup for Runtime {
         seed.zeroize();
         let public = x25519_dalek::PublicKey::from(&secret);
         Ok(Box::new(Exchange { secret, public }))
-    }
-    fn name(&self) -> rustls::NamedGroup {
-        rustls::NamedGroup::X25519
     }
 }
 struct Exchange {

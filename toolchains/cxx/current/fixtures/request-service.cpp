@@ -110,7 +110,11 @@ void run(unsigned mode)
         VERIFY(headers);
         for (auto byte : data.bytes()) { VERIFY(byte == (mode == 4 ? 0 : received % 251)); ++received; }
         if (mode == 1) { VERIFY(request->stop()); cancelled = true; }
-    }, [](auto) { VERIFY_NOT_REACHED(); }, [&](u64 total, auto const&, auto error) {
+    }, [](auto) { VERIFY_NOT_REACHED(); }, [&](u64 total, auto const& timing, auto error) {
+        if (mode == 0) {
+            VERIFY(timing.response_start_microseconds > 0);
+            VERIFY(timing.response_end_microseconds >= timing.response_start_microseconds);
+        }
         if (mode >= 2) VERIFY(error.has_value());
         else VERIFY(!error.has_value() && total == response_size && received == total);
         finished = true;

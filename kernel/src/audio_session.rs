@@ -32,3 +32,57 @@ mod tests {
         assert_eq!(s.open(1),None);
     }
 }
+
+/// Device-independent output level. Keep mute and the saved level in one
+/// atomic word so that input and PCM workers never need a shared lock.
+pub(crate) struct OutputVolume(core::sync::atomic::AtomicU8);
+pub(crate) static OUTPUT_VOLUME: OutputVolume = OutputVolume::new();
+#[derive(Clone, Copy)]
+pub(crate) enum Adjustment { Louder, Quieter, ToggleMute }
+
+impl OutputVolume {
+    const MUTED: u8 = 128;
+    const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(100)) }
+
+    pub(crate) fn adjust(&self, change: Adjustment) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let _ = self.0.fetch_update(Relaxed, Relaxed, |state| {
+            let level = state & !Self::MUTED;
+            Some(match change {
+                Adjustment::Louder => (level + 5).min(100),
+                Adjustment::Quieter => level.saturating_sub(5),
+                Adjustment::ToggleMute => state ^ Self::MUTED,
+            })
+        });
+    }
+
+    pub(crate) fn period<'a>(&self, samples: &'a [i16], scratch: &'a mut [i16]) -> &'a [i16] {
+        let level = self.0.load(core::sync::atomic::Ordering::Relaxed);
+        if level == 100 { return samples; }
+        let output = &mut scratch[..samples.len()];
+        if level & Self::MUTED != 0 { output.fill(0); }
+        else {
+            for (dst, src) in output.iter_mut().zip(samples) {
+                *dst = (i32::from(*src) * i32::from(level) / 100) as i16;
+            }
+        }
+        output
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn master_volume_restores_level_after_mute_and_preserves_input() {
+    let volume = OutputVolume::new();
+    let pcm = [i16::MIN, i16::MAX];
+    let mut scratch = [0; 2];
+    assert_eq!(volume.period(&pcm, &mut scratch).as_ptr(), pcm.as_ptr());
+    volume.adjust(Adjustment::Quieter);
+    assert_eq!(volume.period(&pcm, &mut scratch), &[-31129, 31128]);
+    volume.adjust(Adjustment::ToggleMute);
+    assert_eq!(volume.period(&pcm, &mut scratch), &[0, 0]);
+    volume.adjust(Adjustment::ToggleMute);
+    assert_eq!(volume.period(&pcm, &mut scratch), &[-31129, 31128]);
+    volume.adjust(Adjustment::Louder);
+    assert_eq!(volume.period(&pcm, &mut scratch), &pcm);
+}

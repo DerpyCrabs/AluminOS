@@ -4,6 +4,7 @@
 extern crate alloc;
 
 pub mod surface;
+pub mod damage_rows;
 pub mod composition;
 pub mod gpu;
 pub use gpu::{GpuImage, GpuImageDomain, GpuImageRetirement};

@@ -12,13 +12,50 @@ type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
 type Device<T=Transport>=aluminos_block::cache::Cache<aluminos_block::partition::Partition<T>>;
 type Owner<T=Transport>=aluminos_ext4::owner::Owner<Device<T>>;
 pub fn mount<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize)->Result<Owner<T>,&'static str>{
+    mount_with_progress(device,host,cache_bytes,||Ok(()))
+}
+fn mount_with_progress<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Owner<T>,&'static str>{
     if device.geometry().read_only{return Err("ext4 read-only transport")}
-    let device=crate::boot_root::open(device,||host.now_ns())?;
+    let device=crate::boot_root::open_with_progress(device,||host.now_ns(),&mut progress)?;
     let transfer_bytes=device.max_transfer_sectors() as usize*aluminos_block::SECTOR_BYTES;
     let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),aluminos_block::cache::DEFAULT_CLEAN_BYTES).map_err(|_|"ext4 block cache admission")?;
+    let mut recovery_deadline = host.now_ns().saturating_add(60_000_000_000);
+    #[cfg(target_arch="x86_64")]
+    let mut last_renewal = host.now_ns();
+    let mut progress_error = None;
+    let device = aluminos_ext4::recover_for_mount(device, |completed| {
+        let now = host.now_ns();
+        if completed {
+            recovery_deadline = now.saturating_add(60_000_000_000);
+            // Recovery owns the bootstrap thread before network supervision
+            // starts. Only completed disk operations may renew its trial lease.
+            #[cfg(target_arch="x86_64")]
+            if now.saturating_sub(last_renewal) >= 1_000_000_000 {
+                crate::arch::tco::renew(now);
+                last_renewal = now;
+            }
+        }
+        progress_error = progress().err();
+        if progress_error.is_none() && now >= recovery_deadline {
+            progress_error = Some("ext4 journal recovery timeout");
+        }
+        if progress_error.is_some() { return Err(aluminos_block::Error::Timeout); }
+        Ok(())
+    }).map_err(|error| {
+        let message = alloc::format!("AluminOS: ext4 journal recovery failed {error:?} progress={progress_error:?}\n");
+        #[cfg(target_arch="x86_64")]
+        if crate::application_runtime::services().is_none() {
+            for byte in message.bytes() { crate::boot_console::put(byte); }
+        }
+        if crate::application_runtime::services().is_some() {
+            crate::application_runtime::output(message.as_bytes());
+        }
+        progress_error.unwrap_or("ext4 journal recovery")
+    })?;
     let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"ext4 mount start")?;
     let deadline=host.now_ns().saturating_add(5_000_000_000);
     loop{
+        progress()?;
         if let Some(session)=mount.poll().map_err(|_|"ext4 mount")?{
             return aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"ext4 writable mount")?).map_err(|_|"ext4 owner")
         }
@@ -118,11 +155,47 @@ impl<T:BlockDevice+'static> Running<T>{
 
 /// Single system root mount, admitted before selecting the initial application.
 /// The opaque owner can be transferred once into the admitted native scheduler.
-pub struct MountedRoot(Owner<crate::block_device::NativeBlock>,crate::block_device::Wake);
+type RootDevice = Box<dyn BlockDevice>;
+enum RootWake {
+    NvmePolled,
+    Virtio(crate::block_device::Wake),
+    #[cfg(all(feature="test-input",feature="native-smp"))]
+    Usb(alloc::sync::Arc<crate::completion_event::Event>),
+}
+pub struct MountedRoot(Owner<RootDevice>,RootWake);
 impl MountedRoot {
     pub fn mount(device:Transport,source:crate::arch::irq_boot::ServiceSource,host:&'static BootstrapHost)->Result<Self,&'static str> {
         let (device,wake)=crate::block_device::NativeBlock::new(device,source,host);
-        mount(device,host,65536).map(|owner|Self(owner,wake))
+        mount(Box::new(device) as RootDevice,host,65536).map(|owner|Self(owner,RootWake::Virtio(wake)))
+    }
+    #[cfg(all(feature="test-input",feature="native-smp"))]
+    pub(crate) fn mount_usb(usb:&mut crate::usb_device::NativeUsb,host:&BootstrapHost,console:&mut impl core::fmt::Write)->Result<Option<Self>,&'static str>{
+        usb.mount_boot_root(console,|client,event,controller| {
+            mount_with_progress(Box::new(client) as RootDevice,host,65536,||controller.advance_boot_storage())
+                .map(|owner|Self(owner,RootWake::Usb(event)))
+        })
+    }
+    pub(crate) fn mount_nvme(devices: &mut alloc::vec::Vec<crate::nvme_device::NativeNvme>,
+        host: &BootstrapHost, console: &mut impl core::fmt::Write) -> Result<Option<Self>, &'static str> {
+        use aluminos_nvme::block::Device;
+        let mut selected = None;
+        for (index, device) in devices.iter_mut().enumerate() {
+            for ns in &device.namespaces {
+                let view = Device::borrow(&mut device.controller, ns.id()).map_err(|_| "NVMe namespace view")?;
+                match crate::boot_root::open(view, || host.now_ns()) {
+                    Ok(_) => {
+                        if selected.replace((index, ns.id())).is_some() { return Err("duplicate NVMe root GUID"); }
+                    }
+                    Err("boot root GUID absent" | "GPT admission" | "GPT discovery") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let Some((index, namespace)) = selected else { return Ok(None); };
+        let device = Device::new(devices.remove(index).controller, namespace).map_err(|_| "NVMe root device")?;
+        let owner = mount(Box::new(device) as RootDevice, host, 65536)?;
+        writeln!(console, "AluminOS: mounted NVMe root namespace={namespace}").ok();
+        Ok(Some(Self(owner, RootWake::NvmePolled)))
     }
     /// Called under the bootstrap mask, after the application's scheduler homes
     /// have been admitted. Keep those homes alive until this root has stopped.
@@ -130,16 +203,24 @@ impl MountedRoot {
         scheduler:&'static NativeScheduler,clients:crate::personality_backend::NativeSchedulerAccess,target:crate::arch::smp::ServiceDestination)
         ->Result<NativeRoot,&'static str> {
         let clients=&*Box::leak(Box::new(clients));
-        let event=crate::completion_event::Event::new().ok_or("ext4 owner event")?;
-        crate::block_device::configure(&self.1,event.clone(),target,frames);
-        let running=Running::start_with_event(self.0,host,frames,scheduler,Some(clients),Some(event))?;
+        let event=match self.1 {
+            RootWake::NvmePolled=>None,
+            RootWake::Virtio(wake)=>{
+                let event=crate::completion_event::Event::new().ok_or("ext4 owner event")?;
+                crate::block_device::configure(&wake,event.clone(),target,frames);
+                Some(event)
+            }
+            #[cfg(all(feature="test-input",feature="native-smp"))]
+            RootWake::Usb(event)=>Some(event),
+        };
+        let running=Running::start_with_event(self.0,host,frames,scheduler,Some(clients),event)?;
         Ok(NativeRoot{running,clients})
     }
 }
 /// System filesystem service and its permanent client routing capabilities.
 /// Applications receive bindings, while this owner retains the join/stop token.
 pub struct NativeRoot {
-    running:Running<crate::block_device::NativeBlock>,
+    running:Running<RootDevice>,
     clients:&'static crate::personality_backend::NativeSchedulerAccess,
 }
 impl NativeRoot {

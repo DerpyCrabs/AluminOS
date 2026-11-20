@@ -8,8 +8,9 @@ use aluminos_acpi::{
 /// Last claim operation attempted; diagnostics confer no device authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStage {
+    ConfigConflict { start:u64, owner_start:u64, owner_end:u64, device:bool },
     TranslationEnabled { offset: usize, capability: u16, control: u32 },
-    Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
+    ResetReadback { id:u32, command:u32 }, ResetTranslation, RestoreBars, Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
     UsbWindow, UsbReset, NvmeWindow, NvmeReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecExecute, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
@@ -47,8 +48,12 @@ pub(crate) struct MsixLayout {
     pub(crate) table_offset: u64,
     pub(crate) entries: u16,
 }
+fn master_interrupts_contained(c: &mut impl Configuration, command: u32) -> Result<bool> {
+    Ok(command & 7 == 6 && (command & 0x400 != 0 || c.read8(0x3d)? == 0))
+}
 pub(crate) fn prepare_msix(c: &mut impl Configuration, bars: [Option<u64>; 6]) -> Result<MsixLayout> {
-    if c.read(4, true)? & 0x407 != 0x406 || c.read(6, true)? & 0x10 == 0 {
+    let command = c.read(4, true)?;
+    if !master_interrupts_contained(c, command)? || c.read(6, true)? & 0x10 == 0 {
         return Err(HostError::Denied);
     }
     let mut next = c.read8(0x34)? as usize;
@@ -119,7 +124,8 @@ pub(crate) fn activate_msix(c: &mut impl Configuration, layout: &MsixLayout) -> 
 #[derive(Debug)]
 pub(crate) struct MsiLayout { capability: usize, control: u32 }
 pub(crate) fn prepare_msi(c: &mut impl Configuration) -> Result<MsiLayout> {
-    if c.read(4,true)? & 0x407 != 0x406 || c.read(6,true)? & 0x10 == 0 {
+    let command = c.read(4, true)?;
+    if !master_interrupts_contained(c, command)? || c.read(6,true)? & 0x10 == 0 {
         return Err(HostError::Denied);
     }
     let mut next=c.read8(0x34)? as usize;
@@ -163,6 +169,32 @@ pub(crate) fn activate_msi(c:&mut impl Configuration,l:&MsiLayout,address:u64,da
         checked_write(c,offset,false,mask&!1)?;
     }
     checked_write(c,l.capability+2,true,l.control|1)
+}
+/// Release inherited message routing after exclusive FLR and DMA shutdown.
+pub(crate) fn clear_reset_interrupts(c: &mut impl Configuration) -> Result<()> {
+    if c.read(4, true)? & 4 != 0 { return Err(HostError::Denied); }
+    if c.read(6, true)? & 0x10 == 0 { return Ok(()); }
+    let mut next = usize::from(c.read8(0x34)?);
+    let mut seen = [false; 256];
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+            return Err(HostError::Invalid);
+        }
+        seen[next] = true;
+        let enable = match c.read8(next)? {
+            5 => 1,
+            0x11 => 0x8000,
+            _ => 0,
+        };
+        if enable != 0 {
+            let control = c.read(next + 2, true)?;
+            if control & enable != 0 {
+                checked_write(c, next + 2, true, control & !enable)?;
+            }
+        }
+        next = usize::from(c.read8(next + 1)?);
+    }
+    Ok(())
 }
 pub(crate) fn disable_msi(c:&mut impl Configuration,l:&MsiLayout)->Result<()> {
     if c.read8(l.capability)?!=5 || c.read(l.capability+2,true)?!=l.control|1 {
@@ -292,12 +324,36 @@ fn size_bars_inner(c: &mut impl Configuration, memory_only: bool) -> Result<[Opt
 
 /// xHCI halt followed by host-controller reset before BAR sizing.
 /// The exclusive caller retains all unresolved root windows until this returns.
-pub(crate) fn reset_xhci(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
+pub(crate) fn reset_xhci(mmio:&mut impl Configuration, vendor:u16, mut now:impl FnMut()->Result<u64>)->Result<()> {
     let cap=mmio.read(0,false)?;
     let op=(cap&255) as usize;
     if !(0x20..=0x100).contains(&op) || op%4!=0 || cap>>16<0x100 {return Err(HostError::Unsupported);}
+    // Firmware may return while its controller reset is still completing.
+    // USBCMD must remain untouched until USBSTS.CNR clears.
+    let start = now()?;
+    let mut ready = false;
+    for _ in 0..1_000_000 {
+        if mmio.read(op + 4, false)? & (1 << 11) == 0 {
+            ready = true;
+            break;
+        }
+        if now()?.saturating_sub(start) >= 1_000_000_000 { break; }
+        core::hint::spin_loop();
+    }
+    if !ready { return Err(HostError::Timeout); }
     for (register,value,check,mask,expected) in [(op,0,op+4,1,1),(op,2,op,2,0)] {
         mmio.write(register,false,value)?;
+        if value == 2 && vendor == 0x8086 {
+            // Intel xHCI may hang the host on any register access immediately
+            // after HCRST. Use the independent host clock during this interval.
+            let start = now()?;
+            let mut elapsed = false;
+            for _ in 0..1_000_000 {
+                if now()?.saturating_sub(start) >= 1_000_000 { elapsed = true; break; }
+                core::hint::spin_loop();
+            }
+            if !elapsed { return Err(HostError::Timeout); }
+        }
         let start=now()?;let mut complete=false;
         for _ in 0..1_000_000 {
             if mmio.read(check,false)?&mask==expected {complete=true;break;}
@@ -438,6 +494,16 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
     Ok(())
 }
 
+/// Restore the exact BAR assignment captured under exclusive config ownership.
+pub(crate) fn restore_reset_bars(c:&mut impl Configuration, bars:&[u32;6]) -> Result<()> {
+    if c.read(4,true)? & 7 != 0 { return Err(HostError::Denied); }
+    for (index, &saved) in bars.iter().enumerate() {
+        let offset=0x10 + index*4;
+        if c.read(offset,false)? != saved { checked_write(c,offset,false,saved)?; }
+    }
+    Ok(())
+}
+
 /// The parent is exclusively configuration-owned before these windows are read.
 pub(crate) fn bridge_covers(c: &mut impl Configuration, bar: SizedBar, prefetch: bool) -> Result<()> {
     if c.read(4, true)? & 2 == 0 { return Err(HostError::Denied); }
@@ -508,7 +574,13 @@ pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
         }
     }
     // BME and INTx Disable, retaining memory decode. No numeric config API.
-    checked_write(c, 4, true, command | 0x404)
+    let requested = command | 0x404;
+    c.write(4, true, requested)?;
+    let observed = c.read(4, true)?;
+    if (observed ^ requested) & !0x400 != 0 || !master_interrupts_contained(c, observed)? {
+        return Err(HostError::Mapping);
+    }
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -534,6 +606,7 @@ mod native {
         id: FunctionToken,
         root: PciRoot,
         address: aluminos_pci::Address,
+        pub(crate) parent_address: Option<aluminos_pci::Address>,
         _cpu: PhantomData<*mut ()>,
     }
     pub fn claim<'h>(
@@ -552,7 +625,7 @@ mod native {
         let parent = inventory.functions().iter().find(|f| f.address.bus == 0 && f.address.device() == 2
             && f.address.function() == 0 && f.address.segment == 0).ok_or(HostError::Denied)?;
         let id = host.claim_nvidia_function(root, &n.gpu, parent, proof, stage)?;
-        Ok(Device { host, id, root: *root, address: n.gpu.address, _cpu: PhantomData })
+        Ok(Device { host, id, root: *root, address: n.gpu.address, parent_address: Some(parent.address), _cpu: PhantomData })
     }
     #[cfg(feature="test-nvidia")]
     pub fn claim_nvidia_audio<'h>(gpu: &Device<'h>, inventory: &Inventory<'h>,
@@ -563,19 +636,19 @@ mod native {
         let parent = inventory.functions().iter().find(|f| f.address.bus == 0 && f.address.device() == 2
             && f.address.function() == 0 && f.address.segment == 0).ok_or(HostError::Denied)?;
         let id = gpu.host.claim_nvidia_audio(&gpu.root, &n.audio, parent, &gpu.id, stage)?;
-        Ok(Device { host: gpu.host, id, root: gpu.root, address: n.audio.address, _cpu: PhantomData })
+        Ok(Device { host: gpu.host, id, root: gpu.root, address: n.audio.address, parent_address: Some(parent.address), _cpu: PhantomData })
     }
     pub(crate) fn claim_xhci<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,proof:&crate::boot_launch::VerifiedUsbHandoff,stage:&mut ClaimStage)->Result<Device<'h>> {
         if !inventory.belongs_to(host) {return Err(HostError::Denied);}
         let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
         let id=host.claim_xhci_function(root,function,proof,stage)?;
-        Ok(Device{host,id,root:*root,address:function.address,_cpu:PhantomData})
+        Ok(Device{host,id,root:*root,address:function.address,parent_address:None,_cpu:PhantomData})
     }
-    pub(crate) fn claim_nvme<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,stage:&mut ClaimStage)->Result<Device<'h>> {
+    pub(crate) fn claim_nvme<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,parent:Option<&aluminos_pci::Function>,stage:&mut ClaimStage)->Result<Device<'h>> {
         if !inventory.belongs_to(host) {return Err(HostError::Denied);}
         let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
-        let id=host.claim_nvme_function(root,function,stage)?;
-        Ok(Device{host,id,root:*root,address:function.address,_cpu:PhantomData})
+        let id=host.claim_nvme_function(root,function,parent,stage)?;
+        Ok(Device{host,id,root:*root,address:function.address,parent_address:parent.map(|p| p.address),_cpu:PhantomData})
     }
     pub(crate) fn claim_intel_gpu<'h>(host: &'h BootstrapHost, root: &PciRoot,
         inventory: &Inventory<'h>, proof: &crate::boot_launch::VerifiedIntelGpu,
@@ -583,7 +656,7 @@ mod native {
         if !inventory.belongs_to(host) { return Err(HostError::Denied); }
         let function=crate::intel_gpu::discover(inventory.functions()).ok_or(HostError::Denied)?;
         let id=host.claim_intel_gpu_function(root,&function,proof,stage)?;
-        Ok(Device {host,id,root:*root,address:function.address,_cpu:PhantomData})
+        Ok(Device {host,id,root:*root,address:function.address,parent_address:None,_cpu:PhantomData})
     }
     /// Same claim transaction, with its last attempted stage on error.
     pub fn claim_diagnosed<'h>(
@@ -616,6 +689,7 @@ mod native {
             id,
             root: *root,
             address: function.address,
+            parent_address: None,
             _cpu: PhantomData,
         })
     }
@@ -630,9 +704,12 @@ mod native {
         pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn enable_service_msi(&self, message: aluminos_platform::MsiMessage) -> Result<()> {
+            self.host.device_enable_service_msi(&self.id, message)
+        }
         pub(crate) fn enable_msi(&self,domain:&crate::dma::Domain<'_, '_>)->Result<MsiRoute> {
-            if !domain.belongs_to(self) || !matches!(domain.evidence().topology,
-                aluminos_acpi::dma::Topology::NoRemappingTableReported) || self.address.segment!=0 {
+            if !domain.belongs_to(self) || !domain.direct_msi || self.address.segment!=0 {
                 return Err(HostError::Denied);
             }
             self.host.device_enable_msi(&self.id)

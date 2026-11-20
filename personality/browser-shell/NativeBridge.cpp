@@ -27,9 +27,14 @@
 #include "../libc/browser/include/aluminos/shell-state-v1.h"
 
 extern "C" {
+struct WifiNetwork { u8 ssid[32], length, bssid[6], channel, personal; };
+i32 aluminos_shell_wifi_count_v1();
+u32 aluminos_shell_wifi_connect_v1(u32, u8 const*, size_t);
+WifiNetwork aluminos_shell_wifi_network_v1(u32);
 struct ShellOutput {i32 x,y;u32 width,height;};
 ShellOutput aluminos_shell_output_v1(u32 index);
 ShellWindow aluminos_shell_new_browser_v1();
+u32 aluminos_shell_request_sdl_close_v1(u64 id);
 u64 aluminos_shell_begin_browser_close_v1(u64 id);
 u32 aluminos_shell_finish_browser_close_v1(u64 view,u32 proof);
 u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
@@ -116,7 +121,31 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
         put(*item,"width"sv,Value(native.width));put(*item,"height"sv,Value(native.height));
         put(*item,"displayId"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,native.id));
         put(*item,"refreshMilliHz"sv,Value(native.refresh_millihz));
+        auto rates=TRY(JS::Array::create(realm,0));
+        for (u32 j=0; auto rate=aluminos_shell_refresh_option_v1(i,j); ++j)
+            TRY(rates->create_data_property_or_throw(j,Value(rate)));
+        put(*item,"refreshOptions"sv,rates);
         TRY(outputs->create_data_property_or_throw(i,item));
+    }
+    if (!decoration.has_value()) {
+        auto count = aluminos_shell_wifi_count_v1();
+        if (count >= 0) {
+            auto networks = TRY(JS::Array::create(realm, count));
+            for (i32 index = 0; index < count; ++index) {
+                auto network = aluminos_shell_wifi_network_v1(index);
+                auto item = JS::Object::create(realm, nullptr);
+                StringBuilder id;
+                for (auto byte : network.bssid)
+                    id.appendff("{:02x}", byte);
+                auto name = String::from_utf8({ network.ssid, network.length });
+                put(*item, "ssid"sv, js_string(vm, name.is_error() ? StringView {} : name.value().bytes_as_string_view()));
+                put(*item, "bssid"sv, js_string(vm, id.to_string_without_validation()));
+                put(*item, "channel"sv, Value(static_cast<u32>(network.channel)));
+                put(*item, "personal"sv, Value(network.personal != 0));
+                TRY(networks->create_data_property_or_throw(index, item));
+            }
+            put(*result, "wifi"sv, networks);
+        }
     }
     put(*result,"outputs"sv,outputs);
     put(*result,"focused"sv,data.focused?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,data.focused)):JS::js_null());
@@ -133,6 +162,19 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
         put(*window,"bounds"sv,bounds);TRY(windows->create_data_property_or_throw(i,window));
     }
     put(*result,"windows"sv,windows);return result;
+}
+JS::ThrowCompletionOr<Value> select_refresh(u64 view, JS::VM& vm) {
+    if (view != desktop_view) return Value(false);
+    auto output = TRY(vm.argument(0).to_u32(vm));
+    auto rate = TRY(vm.argument(1).to_u32(vm));
+    return Value(aluminos_shell_refresh_select_v1(output,rate) != 0);
+}
+JS::ThrowCompletionOr<Value> connect_wifi(u64 view, JS::VM& vm) {
+    if (view != desktop_view) return Value(false);
+    auto index = TRY(vm.argument(0).to_u32(vm));
+    auto password = TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();
+    auto bytes = password.bytes();
+    return Value(aluminos_shell_wifi_connect_v1(index, bytes.data(), bytes.size()) != 0);
 }
 JS::ThrowCompletionOr<Value> focus(u64,JS::VM& vm) {auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();return Value(id.has_value() && aluminos_shell_focus_v1(id.value()));}
 JS::ThrowCompletionOr<Value> bounds(u64,JS::VM& vm) {
@@ -174,9 +216,7 @@ bool browser_url(String const& url) {
     auto parsed=URL::Parser::basic_parse(url);
     return parsed.has_value() && parsed->scheme()=="https"sv && !parsed->serialized_host().is_empty();
 }
-JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
-    auto url=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
-    if (!browser_url(url)) return Value(false);
+bool schedule_browser(String url) {
     // The complete UTF-8 launch is owned by a native task; neither VM nor native
     // State/Desktop borrows survive into document construction or callbacks.
     auto task=AluminOSBrowser::owned_task([url=move(url)] {
@@ -189,11 +229,23 @@ JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
         if (result.producer_state==0) {VERIFY(aluminos_shell_finish_browser_close_v1(view,2));}
         else {VERIFY(result.producer_state==2);browser_stops.set(view);}
     });
-    return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
+    return aluminos_shell_schedule_retirement_v1(task)!=0;
+}
+extern "C" bool aluminos_desktop_launch_browser(u8 const* data, size_t length) {
+    if (!length) return schedule_browser("https://ladybird.org/"_string);
+    auto url = String::from_utf8({ data, length });
+    if (url.is_error() || !browser_url(url.value())) return false;
+    return schedule_browser(url.release_value());
+}
+JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
+    auto url=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
+    if (!browser_url(url)) return Value(false);
+    return Value(schedule_browser(move(url)));
 }
 JS::ThrowCompletionOr<Value> close_window(u64,JS::VM& vm) {
     auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();if (!id.has_value()) return Value(false);
     auto window=window_by_id(id.value());if (!window.id || window.view==1 || window.closing) return Value(false);
+    if (window.application==2) return Value(aluminos_shell_request_sdl_close_v1(window.id)!=0);
     if (window.application) {
         auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view] {
             if (!aluminos_shell_focus_v1(id)) return;
@@ -250,6 +302,8 @@ JS::ThrowCompletionOr<Value> forward(u64,JS::VM& vm) {return history(vm,1);}
 JS::ThrowCompletionOr<Value> reload(u64,JS::VM& vm) {return history(vm,0);}
 JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
     auto name=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
+    if (name=="camera"sv) return Value(aluminos_shell_open_application_v1(4)!=0);
+    if (name=="vkquake"sv) return Value(aluminos_shell_open_application_v1(3)!=0);
     return Value(name=="derp"sv && aluminos_shell_open_application_v1(1)!=0);
 }
 JS::ThrowCompletionOr<Value> set_theme(u64,JS::VM& vm) {
@@ -391,7 +445,7 @@ void poll_menus() {
 
 void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
-    AluminOSShell::Method const methods[]={ {"setTheme"sv,2,set_theme},{"commitFrame"sv,2,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
+    AluminOSShell::Method const methods[]={ {"selectRefresh"sv,2,select_refresh},{"connectWifi"sv,2,connect_wifi},{"setTheme"sv,2,set_theme},{"commitFrame"sv,2,regions},{"snapshot"sv,0,snapshot},{"focus"sv,1,focus},
         {"openApplication"sv,1,open_application},{"createBrowser"sv,1,create_browser},{"close"sv,1,close_window},{"setBounds"sv,5,bounds},
         {"navigate"sv,2,navigate},{"back"sv,1,back},{"forward"sv,1,forward},{"reload"sv,1,reload} };
     AluminOSShell::install_bindings(realm,global,view,"aluminosShell"sv,methods);

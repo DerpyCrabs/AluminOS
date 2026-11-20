@@ -78,7 +78,7 @@ mod child_threads {
         stack:&'static arch::memory::owned::OwnedMapping,tls:&'static arch::personality_tls::Owner<'static>) {
         let children=Box::leak(Box::new(require(unsafe {crate::personality_threads::Backend::new(
             host,frames,crate::smp_runtime::homes(),backend,prepared.tls,prepared.initialized(),&aluminos_libc_tcb_layout_v1,&[0],
-            crate::personality_threads::Hooks {is_current_context:context_ok,entropy,register_tcb:register,
+            crate::personality_threads::Hooks {context:||context_ok().then_some(()).ok_or("cxx-task-context"),entropy,register_tcb:register,
                 unregister_tcb:unregister,mapping_stack,terminate_component:terminate,fatal:thread_fatal,fatal_reason:thread_fatal_reason})})));
         require(unsafe {children.register_initial(id,stack,tls)});
         require(THREADS.install(children));

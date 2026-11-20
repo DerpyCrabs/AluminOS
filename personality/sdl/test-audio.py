@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run on a build runner: exercise the real backend callbacks with a fake HDA."""
+"""Run on a build runner: exercise the real backend callbacks with HDA and USB PCM fixtures."""
 from pathlib import Path
 import shutil
 import subprocess

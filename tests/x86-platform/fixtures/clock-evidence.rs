@@ -5,12 +5,20 @@ mod arch {pub mod wall_clock {use core::sync::atomic::{AtomicBool,Ordering}; /* 
 #[derive(Debug)]pub enum Error {Denied,TimedOut,Overflow}
 mod native {pub type Result<T>=ResultAlias<T>;type ResultAlias<T>=core::result::Result<T,super::Error>;pub use super::Error;}
 #[derive(Debug)]struct Timestamp {seconds:i64,nanos:u32}
-struct Clock;
+mod board {
+    pub mod network {
+        pub enum FreshClock { Paired, Firmware {} }
+    }
+}
+use board::network::FreshClock as Clock;
+struct Host;
+impl Host { fn now_ns(&self) -> u64 { NOW.load(Ordering::Relaxed) } }
+impl Clock { fn read(&self, _: u64) -> Option<(u64, u32)> { panic!("expected paired clock") } }
 static NOW:AtomicU64=AtomicU64::new(0);
 static SOURCE_ACTIVE:AtomicBool=AtomicBool::new(false);
 impl Clock {fn fresh_sample(&self)->Option<(Sample,u64)>{SOURCE_ACTIVE.store(true,Ordering::Relaxed);let delta=NOW.load(Ordering::Relaxed);let sample=Sample{unix_ns:1_000_000_000_000+delta,paired_ns:7_000_000_000+delta,received_ns:7_000_000_001+delta};SOURCE_ACTIVE.store(false,Ordering::Relaxed);Some((sample,7_000_000_000))}}
-struct Services {clock:Clock,console_busy:AtomicBool}
-static SERVICES:Services=Services{clock:Clock,console_busy:AtomicBool::new(false)};
+struct Services {host:Host,clock:Clock,console_busy:AtomicBool}
+static SERVICES:Services=Services{host:Host,clock:Clock::Paired,console_busy:AtomicBool::new(false)};
 fn context_ok()->bool{true}fn services()->Option<&'static Services>{Some(&SERVICES)}
 static CLOCK_CADENCE:arch::wall_clock::Cadence=arch::wall_clock::Cadence::new();
 static FAIL_WRITE:AtomicBool=AtomicBool::new(false);

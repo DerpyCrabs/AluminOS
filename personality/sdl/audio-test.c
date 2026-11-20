@@ -7,6 +7,7 @@
 #include <string.h>
 
 extern AudioBootStrap ALUMINOSAUDIO_bootstrap;
+static bool usb_available;
 static bool worker, active, refuse_open, fail_begin, fail_submit, fail_clock;
 static uint64_t now, writable_at;
 static unsigned submitted, closed, logged;
@@ -53,6 +54,18 @@ uint32_t aluminos_hda_v1_submit(uint64_t token, const int16_t *samples, size_t c
 uint32_t aluminos_hda_v1_end(uint64_t token) { assert(worker && active && token==7); return 0; }
 uint32_t aluminos_hda_v1_close(uint64_t token) { assert(worker && active && token==7); active=false; closed++; return 0; }
 
+int32_t aluminos_usb_audio_v1_home(void) { return usb_available ? 0 : -1; }
+uint64_t aluminos_usb_audio_v1_open(void) { assert(usb_available && worker && !active); active=true; return 8; }
+uint32_t aluminos_usb_audio_v1_begin(uint64_t token) { assert(active && token==8); return 0; }
+AluminOSAudioClock aluminos_usb_audio_v1_clock(uint64_t token) {
+    assert(active && token==8);
+    return (AluminOSAudioClock){.period_frames=480, .buffer_frames=1440, .writable=1};
+}
+uint32_t aluminos_usb_audio_v1_submit(uint64_t token,const int16_t *pcm,size_t count) {
+    assert(active && token==8 && count==960); memcpy(received,pcm,count*sizeof(*pcm)); return 0;
+}
+uint32_t aluminos_usb_audio_v1_close(uint64_t token) { assert(active && token==8); active=false; return 0; }
+
 static SDL_AudioDevice start(SDL_AudioDriverImpl *impl) {
     SDL_AudioDevice d={0}; worker=false;
     assert(impl->OpenDevice(&d)); assert(!active);assert(placement==3);
@@ -94,5 +107,11 @@ int main(void) {
     assert(latest_thread->entry(latest_thread->argument)==0);
     assert(!active && iterations==3 && submitted==4);worker=false;
     impl.CloseDevice(&d);assert(created==joined && closed==6);
+    usb_available=true;
+    d=start(&impl); buffer=impl.GetDeviceBuf(&d,&bytes);
+    assert(d.sample_frames==480 && bytes==1920 && impl.WaitDevice(&d));
+    ((int16_t *)buffer)[959]=123;
+    assert(impl.PlayDevice(&d,buffer,bytes) && received[959]==123);
+    finish(&impl,&d);
     puts("SDL audio: ownership, PCM delivery, backpressure, shutdown and failure retirement verified");
 }

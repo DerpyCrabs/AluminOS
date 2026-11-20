@@ -89,12 +89,12 @@ impl Power {
         Ok(Self{added:(!original)&(PW1|PWA)})
     }
 
-    pub fn program_pipe_a<B: Bus>(&self, bus: &mut B, timings: super::intel_display_timing::Timings)
+    pub fn program_pipe<B: Bus>(&self, bus: &mut B, pipe: super::intel_display_timing::Pipe, timings: super::intel_display_timing::Timings)
         -> Result<(), Error<B::Fault>> {
-        if read(bus, 0x70008)? & 0xc0000000 != 0 {
+        if read(bus, 0x70008 + pipe.offset())? & 0xc0000000 != 0 {
             return Err(Error::Active);
         }
-        for (register, expected) in timings.pipe_a() {
+        for (register, expected) in timings.registers(pipe) {
             bus.write(register, expected).map_err(Error::Io)?;
             let observed = read(bus, register)?;
             if observed != expected {
@@ -134,9 +134,9 @@ impl Power {
         Ok(())
     }
 
-    /// Configure joined MBUS while all pipes are idle. The primary gets the
-    /// first 4051 blocks; the remaining 45 are reserved for the cursor.
-    pub fn stage_dbuf<B: Bus>(&self, bus: &mut B) -> Result<Dbuf, Error<B::Fault>> {
+    /// MTL can join both DBUF banks for one pipe, or address each 2048-block
+    /// bank independently. Change topology only while all pipes are idle.
+    pub fn stage_dbuf<B: Bus>(&self, bus: &mut B, dual_pipe: bool) -> Result<Dbuf, Error<B::Fault>> {
         for pipe in 0..4 {
             if read(bus, 0x70008 + pipe * 0x1000)? & 0xc0000000 != 0 { return Err(Error::Active); }
         }
@@ -151,9 +151,12 @@ impl Power {
             update(bus, register, 0xf80000, (8 << 19) | (1 << 31))?;
             wait(bus, register, 0xc0000000, 0xc0000000)?;
         }
-        update(bus, 0x4438c, 0xdc000000, 0xdc000000)?;
-        bus.write(0x7027c, 4050 << 16).map_err(Error::Io)?;
-        wait(bus, 0x7027c, 0x0fff0fff, 4050 << 16)?;
+        let mbus = if dual_pipe { 0x1c000000 } else { 0xdc000000 };
+        let blocks = if dual_pipe { 2048 } else { 4096 };
+        let plane = (blocks - 45 - 1) << 16;
+        update(bus, 0x4438c, 0xdc000000, mbus)?;
+        bus.write(0x7027c, plane).map_err(Error::Io)?;
+        wait(bus, 0x7027c, 0x0fff0fff, plane)?;
         Ok(saved)
     }
 
@@ -211,6 +214,26 @@ pub fn with_core_clock<B: Bus, T>(bus: &mut B, power: &Power,
 pub struct CoreClock { original:u32, control:u32, squash:u32, locked:u32 }
 
 impl CoreClock {
+    /// Unscaled RGB on display 14 consumes at most two pixels per CDCLK.
+    /// These operating points share the existing 38.4 MHz reference and PLL ratio.
+    pub fn waveform_for_pixel_clock(hz:u32)->Option<(u32,u32)> {
+        [(172_800,0x8f00ad5a),(192_000,0x8f00b6b6),(307_200,0)]
+            .into_iter().find(|(khz,_)| hz <= khz * 2000)
+    }
+
+    pub fn configure_idle_pipe<B:Bus>(&self,bus:&mut B,hz:u32)->Result<(),Error<B::Fault>> {
+        let (khz,waveform)=Self::waveform_for_pixel_clock(hz).ok_or(Error::Clock)?;
+        for pipe in 0..4 {
+            if read(bus,0x70008+pipe*0x1000)? & 0xc0000000 != 0 {return Err(Error::Active);}
+        }
+        let decimal=(khz-1000+250)/500;
+        bus.write(0x46008,waveform).map_err(Error::Io)?;
+        update(bus,0x46000,0x7ff,decimal)?;
+        wait(bus,0x46008,u32::MAX,waveform)?;
+        wait(bus,0x46000,0x7ff,decimal)?;
+        Ok(())
+    }
+
     pub fn acquire<B:Bus>(bus:&mut B, _power:&Power)->Result<Self,Error<B::Fault>> {
         const PLL: u32 = 0x46070;
         const CONTROL: u32 = 0x46000;

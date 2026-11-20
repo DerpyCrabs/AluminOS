@@ -68,7 +68,7 @@ FN(Write,int (*)(int,const void *,size_t,ssize_t *)); FN(Seek,int (*)(int,off_t,
 FN(Isatty,int (*)(int)); FN(Stat,int (*)(int,int,const char *,int,struct stat *));
 FN(FdToPath,int (*)(int,char **)); FN(ClockGet,int (*)(int,time_t *,long *));
 FN(GetEntropy,int (*)(void *,size_t)); FN(FutexWait,int (*)(int *,int,const struct timespec *));
-FN(FutexWake,int (*)(int *,bool)); FN(ThreadGetname,int (*)(void *,char *,size_t));
+FN(FutexWakeCount,int (*)(int *,bool)); FN(FutexWake,int (*)(int *,bool)); FN(ThreadGetname,int (*)(void *,char *,size_t));
 FN(Startup,void (*)(int *,char ***,char ***)); FN(LibcLog,void (*)(const char *));
 FN(LibcPanic,void (*)(void)); FN(GetPid,pid_t (*)(void)); FN(FutexTid,pid_t (*)(void));
 FN(Yield,void (*)(void)); FN(ThreadExit,void (*)(void)); FN(Fini,void (*)(void));

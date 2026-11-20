@@ -2,6 +2,7 @@ use aluminos_nvme::{controller::{Bus, Controller, DMA_BYTES, PAGE}, Error, Resul
 use std::{cell::{Cell,RefCell}, rc::Rc, collections::BTreeMap};
 const BASE:u64=0x1234_0000_0000;
 struct State {
+    transfers:Vec<(aluminos_nvme::controller::Operation,usize)>,
     io_pending:Vec<[u8;64]>, io_commands:Vec<[u8;64]>, io_head:usize, io_cq_tail:usize, io_phase:bool,
     io_delay:bool, io_status:u16, io_bad_cid:bool, io_ack_error:bool, io_doorbell_error:bool,
     disks:BTreeMap<u32,Vec<u8>>, flushes:usize, namespace_read_only:bool,
@@ -13,7 +14,7 @@ struct State {
 impl State {
     fn new()->Self {
         let mut regs=vec![0;0x2000/4];regs[0]=15;regs[1]=1<<5;
-        Self {io_pending:vec![],io_commands:vec![],io_head:0,io_cq_tail:0,io_phase:true,
+        Self {transfers:vec![],io_pending:vec![],io_commands:vec![],io_head:0,io_cq_tail:0,io_phase:true,
             io_delay:false,io_status:0,io_bad_cid:false,io_ack_error:false,io_doorbell_error:false,
             disks:BTreeMap::new(),flushes:0,namespace_read_only:false,regs,memory:vec![0xa5;DMA_BYTES],commands:vec![],events:vec![],
             sq_head:0,cq_tail:0,phase:true,acquired:false,published:false,
@@ -61,6 +62,9 @@ impl aluminos_nvme::controller::InterruptBus for Model {
 }
 impl Drop for Model {fn drop(&mut self){let mut s=self.state.borrow_mut();assert_eq!(s.regs[0x14/4]&1,0,"freed DMA while controller enabled");s.drops+=1;}}
 impl Bus for Model {
+    fn completed_transfer(&mut self, operation: aluminos_nvme::controller::Operation, bytes: usize) {
+        self.state.borrow_mut().transfers.push((operation,bytes));
+    }
     fn dma_base(&self)->u64{BASE}
     fn dma_bytes(&self)->usize{DMA_BYTES}
     fn bar_bytes(&self)->u64{0x2000}
@@ -94,7 +98,7 @@ impl Bus for Model {
             match cmd[0] {
                 6=>assert_eq!(prp,BASE+2*PAGE as u64),
                 9=>{assert_eq!((prp,cdw10,cdw11),(0,7,0));},
-                5=>{assert_eq!((prp,cdw10,cdw11),(BASE+4*PAGE as u64,1|(15<<16),3));assert!(!s.cq_created);},
+                5=>{assert_eq!((prp,cdw10),(BASE+4*PAGE as u64,1|(15<<16)));assert_eq!(cdw11,if s.events.contains(&"irq-enable"){3}else{1});assert!(!s.cq_created);},
                 1=>{assert_eq!((prp,cdw10,cdw11),(BASE+3*PAGE as u64,1|(15<<16),1|(1<<16)));assert!(s.cq_created);assert!(!s.sq_created);},
                 _=>panic!("unexpected admin opcode"),
             }
@@ -284,6 +288,7 @@ fn io_reads_writes_and_flush_wrap_real_wire_queues() {
         assert_eq!((read.namespace,read.operation,read.status),(1,Operation::Read,0));assert_eq!(read.data,vec![cycle;8192]);
         assert_eq!(c.pending_io(),0);assert!(c.poll_io().unwrap().is_none());
     }
+    assert_eq!(state.borrow().transfers, [(Operation::Write,8192),(Operation::Read,8192)].repeat(80));
     assert_eq!(state.borrow().flushes,80);c.shutdown().unwrap();
 }
 #[test]
@@ -316,6 +321,7 @@ fn invalid_or_overlapping_io_never_publishes_and_flush_is_a_barrier() {
 fn io_device_error_does_not_return_stale_read_payload_and_can_be_followed_by_new_io() {
     let (mut c,state,ns)=io_model();state.borrow_mut().io_status=0x4001;
     c.submit_read(&ns,0,1).unwrap();let receipt=c.poll_io().unwrap().unwrap();
+    assert!(state.borrow().transfers.is_empty());
     assert_eq!(receipt.status,0x4001);assert!(receipt.data.is_empty());assert_eq!(c.pending_io(),0);
     state.borrow_mut().io_status=0;c.submit_read(&ns,0,1).unwrap();assert_eq!(c.poll_io().unwrap().unwrap().data,vec![0;512]);
 }

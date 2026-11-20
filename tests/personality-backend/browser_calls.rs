@@ -49,7 +49,7 @@ unsafe impl NativeServices for Model{
         assert_eq!(aluminos_libc_v1_VmProtect(p,4096,1),16);
         assert_eq!(aluminos_libc_v1_VmUnmap(p,4096),16);
     }}self.waits.set(self.waits.get()+1);Err(Error::TimedOut)}
-    fn wake(&self,_:&AtomicI32,_:Wake)->Result<()>{Err(Error::Unsupported)}fn yield_now(&self){}fn exit_task(&self)->!{std::process::abort()}
+    fn wake(&self,_:&AtomicI32,_:Wake)->Result<usize>{Err(Error::Unsupported)}fn yield_now(&self){}fn exit_task(&self)->!{std::process::abort()}
 }
 extern "C" fn fatal()->!{std::process::abort()}
 unsafe extern "C" fn allocate(_:usize)->*mut c_void{ptr::null_mut()}

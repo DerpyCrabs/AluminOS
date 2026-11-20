@@ -366,7 +366,8 @@ fn nvidia_display_vram_descriptors_and_frame_notifiers_are_distinct_from_ram_and
     assert_eq!(u32::from_le_bytes(table[0x2000..0x2004].try_into().unwrap()),7);
     assert_eq!(display::presentation_progress(0),Ok(0));
     assert_eq!(display::presentation_progress(0x40000003),Ok(4));
-    for value in [0x40000200,0x80000000,0xc0000000] {assert!(display::presentation_progress(value).is_err());}
+    assert_eq!(display::presentation_progress(0x80000000),Ok(4));
+    for value in [0x40000200,0x80000200,0xc0000000] {assert!(display::presentation_progress(value).is_err());}
     assert_eq!(display::completion_progress(0x40000003),Ok(0));
     let surface=display::Surface::new(257,129).unwrap();let mut a=vec![0;surface.bytes];let mut b=a.clone();
     surface.paint_frame(&mut a,false).unwrap();surface.paint_frame(&mut b,true).unwrap();
@@ -685,8 +686,9 @@ fn nvidia_immediate_flip_preserves_retirement_and_has_no_refresh_interval() {
     for i in 0..fifo.len() {if i!=method+1 {assert_eq!(fifo[i],immediate[i]);}}
     assert_eq!(display::presentation_progress_mode(0,display::PresentMode::Immediate),Ok(0));
     assert_eq!(display::presentation_progress_mode(0x40000200,display::PresentMode::Immediate),Ok(4));
-    assert!(display::presentation_progress(0x40000200).is_err());
-    assert!(display::presentation_progress_mode(0x80000000,display::PresentMode::Immediate).is_err());
+    assert_eq!(display::presentation_progress(0x40000200), Err(display::Error::PresentationStatus {mode:display::PresentMode::Fifo,word:0x40000200}));
+    assert_eq!(display::presentation_progress_mode(0x80000200,display::PresentMode::Immediate),Ok(4));
+    assert!(display::presentation_progress_mode(0xc0000200,display::PresentMode::Immediate).is_err());
 }
 
 #[test]
@@ -803,4 +805,13 @@ fn window_timestamp_rejects_torn_snapshots_and_propagates_read_failure() {
         assert_eq!(stamp,None);
     }
     assert_eq!(display::window_timestamp(|_|Err::<u32,_>("DMA read failed")),Err("DMA read failed"));
+}
+
+
+#[test]
+fn flip_waits_for_a_timestamp_after_the_previous_surface() {
+    for (low, expected) in [(99, None), (100, None), (101, Some(101))] {
+        let words = [0x80000200, 0, low, 0];
+        assert_eq!(display::next_window_timestamp(100, |i| Ok::<_, ()>(words[i / 4])), Ok(expected));
+    }
 }

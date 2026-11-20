@@ -56,6 +56,14 @@ def check(path):
     for index in range(shcount):
         name_offset, kind, flags, va, offset, size, _, _, alignment, entry_size = struct.unpack_from('<IIQQQQIIQQ', data, shoff + index * shsize)
         name = strings[name_offset:strings.index(b'\0', name_offset)].decode()
+        if machine == 62 and name == '.requests':
+            # Limine MP request ID followed by revision, response pointer and flags.
+            mp_id = struct.pack('<QQ', 0x95a67b819a1b857e, 0xa0b61b723b6a73e0)
+            requests = data[offset:offset + size]
+            position = requests.find(mp_id)
+            if position >= 0:
+                mp_flags = struct.unpack_from('<Q', requests, position + 32)[0]
+                assert mp_flags & 1, 'x86 SMP kernel must advertise x2APIC support to Limine'
         immutable_lifecycle = False
         if name in lifecycle_types:
             assert name not in seen_lifecycle, 'duplicate lifecycle section'

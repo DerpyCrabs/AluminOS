@@ -152,3 +152,14 @@ fn eld_rejects_unrepresentable_descriptor_count_without_truncating_edid(){
     assert_eq!(e.audio.descriptors(),descriptors);assert_eq!(e.audio.maximum_rate_code(),3);
     assert_eq!(e.audio.eld(Connection::Hdmi,[0;8]).unwrap_err(),EldError::Capacity);
 }
+
+#[test]
+fn dp_detailed_modes_preserve_distinct_refresh_rates_at_native_resolution() {
+    let edid = Edid::parse(include_bytes!("fixtures/dp-high-refresh.edid")).unwrap();
+    let mut rates: Vec<_> = edid.detailed.iter()
+        .filter(|mode| (mode.width, mode.height) == (2560, 1600))
+        .map(|mode| mode.refresh_millihz().unwrap())
+        .collect();
+    rates.sort_unstable();
+    assert_eq!(rates, [59_996, 75_000, 119_998, 129_885]);
+}

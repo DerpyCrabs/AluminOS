@@ -58,6 +58,8 @@ struct anv_publication {
    struct aluminos_anv_session *session;
    struct aluminos_nvk_published_image image;
    VkImageView view;
+   VkImage alias_image;
+   struct anv_bo *alias_bo;
    VkDescriptorSet descriptor;
 };
 struct linear_output {
@@ -65,14 +67,21 @@ struct linear_output {
    VkDeviceMemory memory;
    void *mapped;
 };
+struct display_output {
+   struct aluminos_nvk_target target;
+   struct linear_output frames[2];
+};
 struct aluminos_anv_session {
    VkInstance instance;
    VkPhysicalDevice physical;
    VkDevice device;
    VkQueue queue, video_queue;
+   struct aluminos_anv_owner *application_owner;
+   aluminos_anv_import_read_fn retain_application;
    VkPhysicalDeviceMemoryProperties memory;
    struct aluminos_nvk_compositor compositor;
-   struct linear_output outputs[2];
+   struct display_output *outputs;
+   size_t output_count;
    VkCommandPool pool;
    VkCommandBuffer command;
    VkFence fence;
@@ -214,12 +223,18 @@ static void release_readback(struct aluminos_anv_session *session)
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    if (session->fence) vk->DestroyFence(device, session->fence, NULL);
    if (session->pool) vk->DestroyCommandPool(device, session->pool, NULL);
+}
+
+static void release_output(VkDevice device, struct display_output *output)
+{
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    for (unsigned i=0; i<2; i++) {
-      struct linear_output *o=&session->outputs[i];
+      struct linear_output *o=&output->frames[i];
       if (o->mapped) vk->UnmapMemory(device,o->memory);
       if (o->buffer) vk->DestroyBuffer(device,o->buffer,NULL);
       if (o->memory) vk->FreeMemory(device,o->memory,NULL);
    }
+   aluminos_nvk_target_destroy(device, &output->target);
 }
 
 void
@@ -227,6 +242,8 @@ aluminos_anv_session_close(struct aluminos_anv_session *session)
 {
    VkDevice device = session->device;
    release_readback(session);
+   for (size_t i=0; i<session->output_count; i++) release_output(device,&session->outputs[i]);
+   free(session->outputs);
    if (session->compositor.pass)
       aluminos_nvk_compositor_destroy(session->device, &session->compositor);
    anv_DestroyDevice(session->device, NULL);
@@ -303,11 +320,42 @@ aluminos_anv_session_create_compositor(struct aluminos_anv_session *session,
                                          width, height, VK_FORMAT_B8G8R8A8_UNORM,
                                          64, &session->compositor);
    if (result != VK_SUCCESS) return result;
-   for (unsigned i=0; i<2; i++) {
-      result=create_readback(session,&session->outputs[i],width,height);
-      if (result!=VK_SUCCESS) return result;
+   result = create_transfer_commands(session);
+   if (result != VK_SUCCESS) return result;
+   return aluminos_anv_session_add_output(session,width,height);
+}
+
+VkResult
+aluminos_anv_session_add_output(struct aluminos_anv_session *session, uint32_t width, uint32_t height)
+{
+   if (!session->fence || !width || !height)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   size_t n = session->output_count;
+   if (n >= SIZE_MAX / sizeof(*session->outputs))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct display_output *outputs = realloc(session->outputs,(n+1)*sizeof(*outputs));
+   if (!outputs) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   session->outputs = outputs;
+   struct display_output entry = {0};
+   VkResult result;
+   if (session->compositor.target.image) {
+      entry.target = session->compositor.target;
+      memset(&session->compositor.target,0,sizeof(entry.target));
+   } else {
+      result = aluminos_nvk_target_create(session->device,&session->memory,
+                                          &session->compositor,width,height,&entry.target);
+      if (result != VK_SUCCESS) return result;
    }
-   return create_transfer_commands(session);
+   for (unsigned i=0; i<2; i++) {
+      result = create_readback(session,&entry.frames[i],width,height);
+      if (result != VK_SUCCESS) {
+         release_output(session->device,&entry);
+         return result;
+      }
+   }
+   outputs[n] = entry;
+   session->output_count++;
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -327,9 +375,9 @@ VkResult
 aluminos_anv_session_skia_context(struct aluminos_anv_session *session,
                                  struct aluminos_skia_context *out)
 {
-   if (!session || !out || !session->fence)
+   if (!session || !out || !session->output_count || !session->fence)
       return VK_ERROR_INITIALIZATION_FAILED;
-   const struct aluminos_nvk_target *target = &session->compositor.target;
+   const struct aluminos_nvk_target *target = &session->outputs[0].target;
    PFN_vkGetDeviceProcAddr device_proc =
       (PFN_vkGetDeviceProcAddr)anv_GetInstanceProcAddr(session->instance, "vkGetDeviceProcAddr");
    if (!device_proc)
@@ -346,10 +394,85 @@ aluminos_anv_session_skia_context(struct aluminos_anv_session *session,
    return VK_SUCCESS;
 }
 
+static VkResult create_tiled_image(struct anv_device *, const VkImageCreateInfo *, struct anv_image **);
+
+static VkResult import_tiled_image(struct anv_device *dst, struct anv_image *source,
+                                   aluminos_anv_import_read_fn retain, struct anv_publication *pub)
+{
+   const struct anv_surface *surface = &source->planes[0].primary_surface;
+   const struct anv_address address = source->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address;
+   if (source->n_planes != 1 || source->vk.mip_levels != 1 || source->vk.array_layers != 1 ||
+       surface->memory_range.binding != ANV_IMAGE_MEMORY_BINDING_MAIN || surface->memory_range.offset ||
+       surface->isl.tiling != ISL_TILING_4 || source->planes[0].aux_usage != ISL_AUX_USAGE_NONE ||
+       !address.bo || address.offset)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+      .format = source->vk.format, .extent = source->vk.extent,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .mipLevels = 1, .arrayLayers = 1,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   struct anv_image *alias;
+   VkResult r = create_tiled_image(dst, &info, &alias);
+   if (r != VK_SUCCESS) return r;
+   pub->alias_image = anv_image_to_handle(alias);
+   const struct anv_surface *target = &alias->planes[0].primary_surface;
+   if (target->isl.format != surface->isl.format || target->isl.row_pitch_B != surface->isl.row_pitch_B ||
+       target->isl.size_B != surface->isl.size_B || target->memory_range.binding != ANV_IMAGE_MEMORY_BINDING_MAIN ||
+       target->memory_range.size > address.bo->size)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   struct anv_device *src = container_of(source->vk.base.device, struct anv_device, vk);
+   r = aluminos_anv_import_read_bo(dst, src, address.bo, retain, &pub->alias_bo);
+   if (r != VK_SUCCESS) return r;
+   return aluminos_anv_bind_read_image(dst, alias, pub->alias_bo);
+}
+
+static void destroy_publication_view(struct aluminos_anv_session *s, struct anv_publication *p)
+{
+   struct anv_device *device = anv_device_from_handle(s->device);
+   if (p->view) device->vk.dispatch_table.DestroyImageView(s->device, p->view, NULL);
+   if (p->alias_image) anv_DestroyImage(s->device, p->alias_image, NULL);
+   if (p->alias_bo) anv_device_release_bo(device, p->alias_bo);
+}
+
 VkResult
-aluminos_anv_session_import(struct aluminos_anv_session *s,
+aluminos_anv_probe_window_import(struct aluminos_anv_session *consumer,
+                                struct aluminos_anv_session *producer,
+                                aluminos_anv_import_read_fn retain)
+{
+   VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_B8G8R8A8_UNORM, .extent = { 800, 600, 1 },
+      .samples = VK_SAMPLE_COUNT_1_BIT, .mipLevels = 1, .arrayLayers = 1,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   struct anv_image *source;
+   VkResult result = create_tiled_image(anv_device_from_handle(producer->device), &info, &source);
+   if (result != VK_SUCCESS) return result;
+   VkImage image = anv_image_to_handle(source);
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   struct anv_publication pub = {0};
+   result = aluminos_wsi_bind_image_memory(producer->device, image, false, &memory);
+   if (result == VK_SUCCESS)
+      result = import_tiled_image(anv_device_from_handle(consumer->device), source, retain, &pub);
+   anv_DestroyImage(producer->device, image, NULL);
+   if (memory) anv_FreeMemory(producer->device, memory, NULL);
+   if (result == VK_SUCCESS) {
+      VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = pub.alias_image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = info.format,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+      result = anv_CreateImageView(consumer->device, &view, NULL, &pub.view);
+   }
+   destroy_publication_view(consumer, &pub);
+   return result;
+}
+
+VkResult
+aluminos_anv_session_import_read(struct aluminos_anv_session *s,
                            const struct aluminos_nvk_published_image *image,
-                           struct anv_publication **out)
+                           aluminos_anv_import_read_fn retain, struct anv_publication **out)
 {
    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
    *out = NULL;
@@ -357,7 +480,8 @@ aluminos_anv_session_import(struct aluminos_anv_session *s,
        !image->poll_ready || !image->release)
       return VK_ERROR_INITIALIZATION_FAILED;
    struct anv_image *source = anv_image_from_handle(image->image);
-   if (source->vk.base.device != vk_device_from_handle(s->device) ||
+   bool foreign = source->vk.base.device != vk_device_from_handle(s->device);
+   if ((foreign && !retain) ||
        source->vk.image_type != VK_IMAGE_TYPE_2D || source->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        source->vk.extent.width != image->width || source->vk.extent.height != image->height ||
        source->vk.format != image->format || !(source->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
@@ -367,17 +491,19 @@ aluminos_anv_session_import(struct aluminos_anv_session *s,
    if (result != VK_SUCCESS) return result;
    struct anv_publication *p = calloc(1, sizeof(*p));
    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
-   struct vk_device_dispatch_table *vk = &source->vk.base.device->dispatch_table;
+   struct anv_device *dst = anv_device_from_handle(s->device);
+   struct vk_device_dispatch_table *vk = &dst->vk.dispatch_table;
+   if (foreign) result = import_tiled_image(dst, source, retain, p);
    VkImageViewCreateInfo info = {.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image=image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=image->format,
+      .image=foreign ? p->alias_image : image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=image->format,
       .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-   result = vk->CreateImageView(s->device, &info, NULL, &p->view);
+   if (result == VK_SUCCESS) result = vk->CreateImageView(s->device, &info, NULL, &p->view);
    if (result == VK_SUCCESS) {
       struct aluminos_nvk_texture texture = {.view=p->view, .layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       result = aluminos_nvk_compositor_bind(s->device, &s->compositor, &texture, &p->descriptor);
    }
    if (result != VK_SUCCESS) {
-      if (p->view) vk->DestroyImageView(s->device, p->view, NULL);
+      destroy_publication_view(s, p);
       free(p);
       return result;
    }
@@ -387,13 +513,39 @@ aluminos_anv_session_import(struct aluminos_anv_session *s,
    return VK_SUCCESS;
 }
 
+void
+aluminos_anv_session_attach_application(struct aluminos_anv_session *s,
+                                       struct aluminos_anv_owner *owner,
+                                       aluminos_anv_import_read_fn retain)
+{
+   s->application_owner = owner;
+   s->retain_application = retain;
+}
+
+VkResult
+aluminos_anv_session_import(struct aluminos_anv_session *s, const struct aluminos_nvk_published_image *image,
+                            struct anv_publication **out)
+{
+   aluminos_anv_import_read_fn retain = NULL;
+   if (s && s->application_owner && image && image->image) {
+      const struct vk_device *device = anv_image_from_handle(image->image)->vk.base.device;
+      if (device && device != vk_device_from_handle(s->device) &&
+          device->dispatch_table.GetDeviceProcAddr == vk_device_from_handle(s->device)->dispatch_table.GetDeviceProcAddr) {
+         const struct anv_device *src = container_of(device, struct anv_device, vk);
+         if (src->physical->instance->native_owner == s->application_owner)
+            retain = s->retain_application;
+      }
+   }
+   return aluminos_anv_session_import_read(s, image, retain, out);
+}
+
 VkResult
 aluminos_anv_session_release(struct aluminos_anv_session *s, struct anv_publication *p)
 {
    if (!p || p->session != s) return VK_ERROR_INITIALIZATION_FAILED;
    VkResult result = aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->descriptor);
    if (result != VK_SUCCESS) return result;
-   vk_device_from_handle(s->device)->dispatch_table.DestroyImageView(s->device, p->view, NULL);
+   destroy_publication_view(s, p);
    p->image.release(p->image.owner);
    free(p);
    return VK_SUCCESS;
@@ -424,18 +576,19 @@ struct desktop_draw {
 
 uint64_t aluminos_anv_session_output_address(struct aluminos_anv_session *s,unsigned slot)
 {
-   if (slot>=2 || !s->outputs[slot].buffer) return 0;
-   struct anv_buffer *buffer=anv_buffer_from_handle(s->outputs[slot].buffer);
+   if (slot/2>=s->output_count || !s->outputs[slot/2].frames[slot%2].buffer) return 0;
+   struct anv_buffer *buffer=anv_buffer_from_handle(s->outputs[slot/2].frames[slot%2].buffer);
    return intel_48b_address(anv_address_physical(buffer->address));
 }
 
-static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,VkExtent2D extent,VkBuffer destination)
+static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,VkExtent2D extent,VkBuffer destination,uint32_t first_row,uint32_t row_count)
 {
    VkDevice device=s->device;
    struct vk_device_dispatch_table *vk=&vk_device_from_handle(device)->dispatch_table;
    VkCommandBuffer cmd=s->command;
-   VkBufferImageCopy region = {.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-      .imageExtent={extent.width,extent.height,1}};
+   VkBufferImageCopy region = {.bufferOffset=(VkDeviceSize)first_row*extent.width*4,
+      .imageOffset={0,(int32_t)first_row,0}, .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+      .imageExtent={extent.width,row_count,1}};
    vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, 1, &region);
    VkMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
@@ -456,11 +609,13 @@ static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,V
 
 VkResult
 aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *scene,
-                          uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity)
+                          uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity,uint32_t first_row,uint32_t row_count)
 {
-   const struct aluminos_nvk_target *target = &s->compositor.target;
+   if (slot/2 >= s->output_count) return VK_ERROR_INITIALIZATION_FAILED;
+   const struct aluminos_nvk_target *target = &s->outputs[slot/2].target;
    const size_t bytes = (size_t)target->width * target->height * 4;
-   if (slot >= 2 || !output || capacity != bytes || !s->fence || !count || !scene)
+   if (!row_count || first_row>=target->height || row_count>target->height-first_row) return VK_ERROR_INITIALIZATION_FAILED;
+   if (!target->image || !s->outputs[slot/2].frames[slot%2].buffer || !output || capacity != bytes || !s->fence || !count || !scene)
       return VK_ERROR_INITIALIZATION_FAILED;
    struct aluminos_nvk_draw *draws = calloc(count, sizeof(*draws));
    VkDevice device = s->device;
@@ -504,10 +659,10 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
       TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &d->texture->texture, &d->texture->descriptor));
       draws[i].texture = d->texture->descriptor;
    }
-   TRY(aluminos_nvk_compositor_record(device, cmd, &s->compositor, draws, count));
-   result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot].buffer);
+   TRY(aluminos_nvk_compositor_record_target(device, cmd, &s->compositor, target, draws, count));
+   result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot/2].frames[slot%2].buffer,first_row,row_count);
    if(result!=VK_SUCCESS)return result;
-   *output = s->outputs[slot].mapped;
+   *output = s->outputs[slot/2].frames[slot%2].mapped;
 done:
    if (result != VK_SUCCESS) {
       for (uint32_t i = 0; i < count; i++) {
@@ -696,10 +851,9 @@ static VkResult present_disconnect(void *ctx)
    free(p);
    return VK_SUCCESS;
 }
-static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
+static VkResult create_tiled_image(struct anv_device *device, const VkImageCreateInfo *info,
+                                   struct anv_image **out)
 {
-   struct anv_presenter *p=ctx;
-   struct anv_device *device=anv_device_from_handle(p->device);
    struct anv_image *allocation=vk_object_zalloc(&device->vk,NULL,sizeof(*allocation),VK_OBJECT_TYPE_IMAGE);
    if (!allocation) return VK_ERROR_OUT_OF_HOST_MEMORY;
    struct anv_image_create_info create={.vk_info=info,.isl_tiling_flags=ISL_TILING_4_BIT,
@@ -714,9 +868,22 @@ static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkI
    if (plane->primary_surface.isl.tiling!=ISL_TILING_4 || plane->aux_usage!=ISL_AUX_USAGE_NONE ||
        plane->primary_surface.memory_range.offset || plane->primary_surface.isl.row_pitch_B<(uint64_t)info->extent.width*4 ||
        plane->primary_surface.isl.row_pitch_B%128 || plane->primary_surface.isl.row_pitch_B/128>0xfff) {
-      anv_DestroyImage(p->device,handle,NULL);
+      anv_DestroyImage(anv_device_to_handle(device),handle,NULL);
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
+   *out = allocation;
+   return VK_SUCCESS;
+}
+
+static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
+{
+   struct anv_presenter *p = ctx;
+   struct anv_device *device = anv_device_from_handle(p->device);
+   struct anv_image *allocation;
+   VkResult r = create_tiled_image(device, info, &allocation);
+   if (r != VK_SUCCESS) return r;
+   VkImage handle = anv_image_to_handle(allocation);
+   const struct anv_image_plane *plane = &allocation->planes[0];
    r=aluminos_wsi_bind_image_memory(p->device,handle,false,memory);
    if (r==VK_SUCCESS) {
       const struct anv_image_binding *binding=&allocation->bindings[plane->primary_surface.memory_range.binding];
@@ -800,4 +967,15 @@ VkResult aluminos_anv_wsi_presenter(const void *scanout,VkDevice device,uint32_t
    *out=(struct aluminos_wsi_consumer){.context=p,.submit=present_image,.poll=present_poll,.disconnect=present_disconnect,.wait_retired=present_wait,
       .create_image=create_present_image,.destroy_image=destroy_present_image,.prepare_destroy=retire_present_images};
    return VK_SUCCESS;
+}
+
+#include "anv_native_window_present.c"
+
+VkResult aluminos_anv_session_restore_queue(struct aluminos_anv_session *session)
+{
+   struct anv_device *device = anv_device_from_handle(session->device);
+   for (unsigned i = 0; i < device->queue_count; i++)
+      if (device->queues[i].family->engine_class == INTEL_ENGINE_CLASS_RENDER)
+         return gfx125_aluminos_restore_render_queue(&device->queues[i]);
+   return VK_ERROR_INITIALIZATION_FAILED;
 }

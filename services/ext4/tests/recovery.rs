@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+struct State {usb_transfer:bool,watch_read:Option<Vec<u8>>,watched_read_completed:bool,read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
@@ -30,7 +30,7 @@ impl BlockDevice for Disk {
     }
     fn geometry(&self)->Geometry {Geometry{sectors:self.file.metadata().unwrap().len()/512,read_only:self.readonly}}
     fn queue_depth(&self)->usize {let n=self.state.borrow().read_depth;if n==0{4}else{n}}
-    fn max_transfer_sectors(&self)->u32 {if self.state.borrow().large_transfers{2048}else{128}}
+    fn max_transfer_sectors(&self)->u32 {if self.state.borrow().usb_transfer {8} else if self.state.borrow().large_transfers{2048}else{128}}
     fn supports_flush(&self)->bool {self.flush}
     fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),_=>false}),"overlapping or mixed transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
@@ -98,6 +98,7 @@ impl BlockDevice for Disk {
                     }
                 }}
                 if count>8 && state.bad_read_length {bytes.pop();}
+                state.watched_read_completed = state.watch_read.as_ref().is_some_and(|wanted| bytes.starts_with(wanted));
                 let actual_sector=sector+if count>8 && state.bad_read_identity {8} else {0};
                 Ok(Some(Completion::Read{sector:actual_sector,data:bytes.into()}))
             },
@@ -4591,12 +4592,14 @@ fn parallel_final_completion_is_returned_in_the_device_completion_turn(){
     let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
     let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
     owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
-    let before=state.borrow().read_completions;
+    // Disk may finish speculative readahead first. Identify the demanded
+    // block by the contents written to the fixture before the read.
+    state.borrow_mut().watch_read = Some(expected[..4096].to_vec());
     for _ in 0..20 {
         let polls=state.borrow().polls;
         let ready=owner.poll();
         assert!(state.borrow().polls<=polls+1,"one transport poll per owner turn");
-        if state.borrow().read_completions!=before {
+        if state.borrow().watched_read_completed {
             assert!(ready,"ready bytes must not wait for another scheduler turn");
             let SessionEvent::Read(bytes)=owner.take().unwrap().1.unwrap()else{panic!("read response")};
             assert_eq!(bytes,&expected[..4096]);
@@ -4917,4 +4920,50 @@ fn readahead_pending_marker_is_shared_by_independent_open_descriptions(){
     assert_eq!(replies.len(),2);assert!(!owner.has_background_reads());assert!(!owner.failed());
     assert!(state.borrow().read_counts.contains(&64),"busy predecessor must not discard the growing successor");
     let mut session=owner.into_session().ok().unwrap();session.close(other).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn boot_mount_replays_then_leaves_a_clean_root_untouched() {
+    let (disk, state) = setup();
+    state.borrow_mut().usb_transfer = true;
+    state.borrow_mut().read_depth = 1;
+    let disk = aluminos_block::cache::Cache::with_limits(disk, 65536, aluminos_block::cache::DEFAULT_CLEAN_BYTES).ok().unwrap();
+    let mut polls = 0;
+    let mut idle = 0;
+    let disk = aluminos_ext4::recover_for_mount(disk, |completed| {
+        polls += 1;
+        idle = if completed { 0 } else { idle + 1 };
+        if idle > 100 { return Err(Io::Timeout); }
+        Ok(())
+    }).unwrap();
+    assert!(polls > 100);
+    let writes = state.borrow().writes;
+    assert!(writes > 0);
+    let disk = aluminos_ext4::recover_for_mount(disk, |_| Ok(())).unwrap();
+    assert_eq!(state.borrow().writes, writes);
+    let mut mount = aluminos_ext4::ReadMount::start(disk).unwrap();
+    while mount.poll().unwrap().is_none() {}
+}
+
+#[test]
+fn boot_mount_propagates_replay_flush_failure() {
+    let (disk, state) = setup();
+    state.borrow_mut().fail_flush = true;
+    assert!(matches!(aluminos_ext4::recover_for_mount(disk, |_| Ok(())), Err(Error::Io(Io::Device))));
+    assert!(state.borrow().stable.is_empty());
+}
+
+#[test]
+fn boot_mount_times_out_a_stalled_read_without_writing() {
+    let (disk, state) = setup();
+    state.borrow_mut().hold_reads = true;
+    let mut polls = 0;
+    let result = aluminos_ext4::recover_for_mount(disk, |completed| {
+        assert!(!completed);
+        polls += 1;
+        if polls == 8 { return Err(Io::Timeout); }
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::Io(Io::Timeout))));
+    assert_eq!(state.borrow().writes, 0);
 }

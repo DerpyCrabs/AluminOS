@@ -4,6 +4,24 @@ use aluminos_scene::{Error,Point,Rect};
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Layout {outputs:Vec<Rect>,width:u32,height:u32}
 impl Layout {
+    /// Default arrangement in connector order when no explicit positions are supplied.
+    pub fn horizontal(extents: &[(u32, u32)]) -> Result<Self, Error> {
+        if extents.is_empty() { return Err(Error::InvalidFrame); }
+        let mut outputs = Vec::new();
+        outputs.try_reserve_exact(extents.len()).map_err(|_| Error::NoSpace)?;
+        let mut right = 0i32;
+        let mut height = 0;
+        for &(w, h) in extents {
+            if w == 0 || h == 0 || h > i32::MAX as u32 { return Err(Error::InvalidFrame); }
+            let x = right;
+            right = right.checked_add(i32::try_from(w).map_err(|_| Error::InvalidFrame)?)
+                .ok_or(Error::InvalidFrame)?;
+            outputs.push(Rect { x, y: 0, width: w, height: h });
+            height = height.max(h);
+        }
+        Ok(Self { outputs, width: right as u32, height })
+    }
+
     pub fn new(outputs:&[Rect])->Result<Self,Error> {
         if outputs.is_empty() {return Err(Error::InvalidFrame);}
         let mut width=0;let mut height=0;

@@ -22,6 +22,10 @@ pub struct Mtrrs {
     pub fixed: [u64; 11],
     pub variable: [(u64, u64); 16],
 }
+pub(crate) fn supports_ranges(cap: u64) -> bool {
+    (cap & 255) <= 16 && cap & (1 << 8) != 0
+}
+
 impl Mtrrs {
     /// At most 4096 input ranges, 16 variable pairs and 88 fixed cells.
     /// Only WB is accepted. All non-WB/undefined intersections are returned,
@@ -38,9 +42,7 @@ impl Mtrrs {
     fn verify_ranges(&self, ranges: &[Range], framebuffer: bool) -> Result<(), Error> {
         if !(32..=52).contains(&self.bits)
             || ranges.len() > 4096
-            || self.cap & !0x5ff != 0
-            || self.cap & 255 > 16
-            || self.cap & (1 << 8) == 0
+            || !supports_ranges(self.cap)
             || self.default != 0xc06
         {
             return Err(Error::Unsupported);
@@ -50,7 +52,8 @@ impl Mtrrs {
         let count = (self.cap & 255) as usize;
         let valid_type =
             |t: u64| matches!(t, 0 | 4 | 5 | 6) || (t == 1 && self.cap & (1 << 10) != 0);
-        // MTRRCAP.WC is bit 10; SMRR (bit 11) is outside this finite model.
+        // Only VCNT, FIX and WC describe the ordinary MTRRs decoded here.
+        // Additional capabilities (including SMRR for SMM) can coexist with them.
         for value in self.fixed {
             for byte in value.to_le_bytes() {
                 if !valid_type(byte as u64) {
@@ -204,6 +207,16 @@ mod tests {
             ]),
             Ok(())
         );
+    }
+    #[test]
+    fn additional_capabilities_preserve_ram_cache_checks() {
+        let mut m = observed();
+        m.bits = 42;
+        m.cap = 0x5d0a;
+        m.variable[0] = (0x80000000, 0x3ff80000800);
+        m.variable[1] = (0, 0);
+        assert_eq!(m.verify(&[r(0x100000, 0x101000)]), Ok(()));
+        assert!(matches!(m.verify(&[r(0x80000000, 0x80001000)]), Err(Error::NonWb { .. })));
     }
     #[test]
     fn malformed_and_unsupported_fail_closed() {

@@ -23,7 +23,7 @@ options = {'SDL_ALUMINOS_NATIVE':'ON','SDL_SHARED':'OFF','SDL_STATIC':'ON',
            'SDL_TESTS':'OFF','SDL_TEST_LIBRARY':'OFF','SDL_EXAMPLES':'OFF',
            'SDL_AUDIO':'OFF','SDL_X11':'OFF','SDL_WAYLAND':'OFF','SDL_KMSDRM':'OFF',
            'SDL_OPENGL':'OFF','SDL_OPENGLES':'OFF','SDL_RENDER':'OFF','SDL_GPU':'OFF',
-           'SDL_CAMERA':'OFF','SDL_SENSOR':'OFF','SDL_HAPTIC':'OFF','SDL_JOYSTICK':'OFF',
+           'SDL_CAMERA':'ON','SDL_SENSOR':'OFF','SDL_HAPTIC':'OFF','SDL_JOYSTICK':'OFF',
            'SDL_DUMMYVIDEO':'OFF','SDL_OFFSCREEN':'OFF','SDL_UNIX_CONSOLE_BUILD':'ON',
            'CMAKE_BUILD_TYPE':'Release'}
 commands = [ ['cmake','-S',str(source),'-B',str(build),'-G','Ninja',
@@ -32,6 +32,7 @@ commands = [ ['cmake','-S',str(source),'-B',str(build),'-G','Ninja',
              ['cc','-std=c11','-Wall','-Wextra','-Werror',
               '-I'+str(source/'include'), '-I'+str(source/'src/video/khronos'),
               '-I'+str(root/'personality/sdl'),str(root/'personality/sdl/video-test.c'),
+              str(root/'personality/sdl/camera-lifecycle-test.c'),
               str(build/'libSDL3.a'),'-pthread','-lm','-ldl','-o',str(output/'video-test')],
              [str(output/'video-test')] ]
 for index, command in enumerate(commands):

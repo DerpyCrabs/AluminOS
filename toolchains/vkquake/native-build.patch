@@ -108,3 +108,166 @@
  #undef MAX_STACK_FRAMES
 +#endif
  }
+--- a/Quake/main_sdl.c
++++ b/Quake/main_sdl.c
+@@ -70,7 +70,11 @@
+ #endif
+ #endif
+ 
++#ifndef __aluminos__
+ 	atexit (Sys_AtExit);
++#else
++	(void)Sys_AtExit; /* The native program releases SDL in Sys_Quit. */
++#endif
+ }
+ 
+ static quakeparms_t parms;
+@@ -141,4 +145,8 @@
+ 		while (1)
+ 		{
++#ifdef __aluminos__
++			extern _Bool aluminos_vkquake_stop_requested (void);
++			if (aluminos_vkquake_stop_requested ()) Sys_Quit ();
++#endif
+ 			/* If we have no input focus at all, sleep a bit */
+ 			if ((!listening && !VID_HasMouseOrInputFocus ()) || cl.paused)
+--- a/Quake/sys_sdl_unix.c
++++ b/Quake/sys_sdl_unix.c
+@@ -689,6 +689,13 @@
+ 	Mem_Free (text);
+ 
++#ifdef __aluminos__
++	if (!Tasks_IsWorker ()) {
++		extern _Noreturn void aluminos_vkquake_exit (int);
++		SDL_Quit ();
++		aluminos_vkquake_exit (1);
++	}
++#endif
+ 	exit (1);
+ }
+ 
+ void Sys_Printf (const char *fmt, ...)
+@@ -704,7 +711,13 @@
+ {
+ 	Host_Shutdown ();
+ 
++#ifdef __aluminos__
++	extern _Noreturn void aluminos_vkquake_exit (int);
++	SDL_Quit ();
++	aluminos_vkquake_exit (0);
++#else
+ 	exit (0);
++#endif
+ }
+ 
+ double Sys_DoubleTime (void)
+--- a/Quake/sys_sdl_unix.c
++++ b/Quake/sys_sdl_unix.c
+@@ -704,6 +704,10 @@ void Sys_Printf (const char *fmt, ...)
+ 	va_start (argptr, fmt);
+ 	vprintf (fmt, argptr);
+ 	va_end (argptr);
++#ifdef __aluminos__
++	if (!host_initialized)
++		fflush (stdout);
++#endif
+ }
+ 
+ void Sys_Quit (void)
+--- a/Quake/gl_vidsdl.c
++++ b/Quake/gl_vidsdl.c
+@@ -711,7 +711,8 @@
+ */
+ static void VID_FSAAChanged_f (cvar_t *var)
+ {
+-	VID_Restart (false);
++	if (render_resources_created)
++		vid.restart_next_frame = true;
+ }
+ 
+ /*
+@@ -721,7 +722,8 @@
+ */
+ static void VID_VsyncChanged_f (cvar_t *var)
+ {
+-	VID_Restart (false);
++	if (render_resources_created)
++		vid.restart_next_frame = true;
+ }
+ 
+ /*
+--- a/Quake/in_sdl3.c
++++ b/Quake/in_sdl3.c
+@@ -153,9 +153,10 @@
+ 		// data1/data2 are in pixels, matching vid.width/height, and this also
+ 		// fires when only the display scale changes
+ 		case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
++			if (vid.width != event.window.data1 || vid.height != event.window.data2)
++				vid.restart_next_frame = true;
+ 			vid.width = event.window.data1;
+ 			vid.height = event.window.data2;
+-			vid.restart_next_frame = true;
+ 			Cvar_FindVar ("scr_conscale")->callback (NULL);
+ 			break;
+ 		case SDL_EVENT_TEXT_INPUT:
+
+--- a/Quake/sys_sdl_unix.c
++++ b/Quake/sys_sdl_unix.c
+@@ -793,3 +793,8 @@
+ bool Sys_PinCurrentThread (int core_index)
+ {
+-#if defined(PLATFORM_UNIX) && !defined(PLATFORM_OSX) && !defined(PLATFORM_BSD) && !defined(TASK_AFFINITY_NOT_AVAILABLE)
++#ifdef __aluminos__
++	/* AluminOS pins at thread creation. Verify the actual scheduler home. */
++	extern int aluminos_thread_v1_current_home (size_t *);
++	size_t home;
++	return !aluminos_thread_v1_current_home (&home) && home == (size_t)core_index;
++#elif defined(PLATFORM_UNIX) && !defined(PLATFORM_OSX) && !defined(PLATFORM_BSD) && !defined(TASK_AFFINITY_NOT_AVAILABLE)
+--- a/Quake/quakedef.h
++++ b/Quake/quakedef.h
+@@ -114 +114,2 @@
+-#define CMDLINE_LENGTH 256
++// The desktop supplies up to 4096 bytes of arguments after this prefix.
++#define CMDLINE_LENGTH (4096 + sizeof ("vkquake -basedir /native/quake "))
+--- a/Quake/common.c
++++ b/Quake/common.c
+@@ -2642,7 +2642,7 @@
+ 	// othewise multiline messages have a garbage character at the end of each line.
+ 	// TODO: could handle in a way that allows loading CRLF savegames on mac/linux
+ 	// without the junk characters appearing.
+-	f = Sys_fopen (path, "rt");
++	f = Sys_fopen (path, "r");
+ 	if (f == NULL)
+ 		return NULL;
+ 
+--- a/Quake/gl_sky.c
++++ b/Quake/gl_sky.c
+@@ -323,7 +323,7 @@
+ 
+ 	q_snprintf (relname, sizeof (relname), "gfx/env/%s" SKYWIND_CFG, skybox.name);
+ 	q_snprintf (path, sizeof (path), "%s/%s", com_gamedir, relname);
+-	f = Sys_fopen (path, "wt");
++	f = Sys_fopen (path, "w");
+ 	if (!f)
+ 	{
+ 		Con_Printf ("Couldn't write '%s'.\n", relname);
+--- a/Quake/keys.c
++++ b/Quake/keys.c
+@@ -836,7 +836,7 @@
+ 	}
+ 	key_linepos = 1;
+ 
+-	hf = History_OpenFile ("rt");
++	hf = History_OpenFile ("r");
+ 	if (hf != NULL)
+ 	{
+ 		do
+@@ -874,7 +874,7 @@
+ 	int	  i;
+ 	FILE *hf;
+ 
+-	hf = History_OpenFile ("wt");
++	hf = History_OpenFile ("w");
+ 	if (hf != NULL)
+ 	{
+ 		i = edit_line;

@@ -91,8 +91,9 @@ mod native {
     /// Non-Clone immutable capability. Device claim, firmware and board proof
     /// stay borrowed; no numeric PendingDomain supplied by a caller is trusted.
     pub struct Domain<'d, 'h> {
+        pub(crate) direct_msi: bool,
         device: &'d Device<'h>,
-        platform: Platform<'d>,
+        platform: Option<Platform<'d>>,
         namespace: NamespaceDma<'d>,
         pending: PendingDomain,
     }
@@ -173,10 +174,108 @@ mod native {
             platform.validate(&pending)?;
             Ok(Self {
                 device,
-                platform,
+                direct_msi: matches!(pending.topology, dma::Topology::NoRemappingTableReported),
+                platform: Some(platform),
                 namespace,
                 pending,
             })
+        }
+        #[cfg(target_arch="x86_64")]
+        fn requester_unit(host: &crate::acpi_host::BootstrapHost, device: &Device<'_>,
+            interpreter: &aluminos_acpi::pci::Interpreter<'_>) -> Result<dma::RemappingUnit, Error> {
+            let a = device.address();
+            if !device.belongs_to(host) {
+                return Err(Error::Device);
+            }
+            device.dma_preflight().map_err(|_|Error::Device)?;
+            let namespace = device.root().namespace_dma();
+            if namespace.coherent() == Some(false) || namespace.windows().next().is_some() {
+                return Err(Error::Namespace);
+            }
+            let tables = interpreter.dma_tables().map_err(|_|Error::Firmware)?;
+            let table = tables.dmar.ok_or(Error::Firmware)?;
+            let endpoint = [a.device(), a.function()];
+            let unit = match device.parent_address {
+                Some(parent) => dma::dmar_endpoint(table, a.segment, parent.bus, &[[parent.device(), parent.function()], endpoint]),
+                None => dma::dmar_root_endpoint(table, a.segment, a.bus, a.device(), a.function()),
+            }
+                .map_err(|_|Error::Firmware)?;
+            Ok(unit)
+        }
+        #[cfg(target_arch="x86_64")]
+        pub(crate) fn admit_intel_graphics(host: &crate::acpi_host::BootstrapHost, device: &'d Device<'h>,
+            interpreter: &aluminos_acpi::pci::Interpreter<'_>, _: &crate::boot_launch::VerifiedIntelGpu) -> Result<Self,Error> {
+            let unit = Self::requester_unit(host, device, interpreter)?;
+            let a = device.address();
+            let id = device.config_read(0, aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?;
+            if !crate::board::dma::intel_endpoint(a.bus,a.device(),a.function(),id) { return Err(Error::Device); }
+            let (_, _, _, status) = host.remapper_capabilities(unit).map_err(|_|Error::Device)?;
+            if status & (1 << 31) != 0 { return Err(Error::Platform); }
+            Ok(Self { device, direct_msi: crate::vtd::compatible_msi(status), platform: None, namespace: device.root().namespace_dma(),
+                pending: PendingDomain { segment: a.segment, requester_id: (u16::from(a.bus)<<8) | u16::from(a.device()<<3 | a.function()),
+                    topology: dma::Topology::IntelTranslationDisabled, translation: dma::Translation::LocalDmaAbsent,
+                    coherence: dma::Coherence::FirmwareCoherent, address_bits: Some(unit.host_address_bits),
+                    obligations: dma::PendingObligations::REQUIRED } })
+        }
+        #[cfg(target_arch="x86_64")]
+        pub(crate) fn admit_dmar(
+            host: &'static crate::acpi_host::BootstrapHost,
+            device: &'static Device<'static>,
+            frames: &'static crate::frame_owner::Frames,
+            interpreter: &aluminos_acpi::pci::Interpreter<'_>,
+        ) -> Result<(&'static Domain<'static,'static>, DeviceBuffer<'static,'static,'static,'static>), Error> {
+            use aluminos_acpi::host::Width;
+            let a = device.address();
+            let namespace = device.root().namespace_dma();
+            let unit = Self::requester_unit(host, device, interpreter)?;
+            let (version, cap, ecap, status) = host.remapper_capabilities(unit).map_err(|_|Error::Device)?;
+            let class = device.config_read(8, Width::U32).map_err(|_|Error::Device)? >> 8;
+            let id = device.config_read(0, Width::U32).map_err(|_|Error::Device)?;
+            let bytes = if class == 0x0c0330 {
+                aluminos_usb::controller::MEMORY_BYTES
+            } else if class == 0x010802 {
+                aluminos_nvme::controller::DMA_BYTES
+            } else if id == 0x1042_1af4 {
+                aluminos_virtio::block::maximum_queue_bytes().map_err(|_|Error::Bounds)?
+            } else {
+                let sub = device.config_read(0x2c, Width::U32).map_err(|_|Error::Device)?;
+                if !aluminos_iwlwifi::supports((class >> 16) as u8, (class >> 8) as u8,
+                    id as u16, (id >> 16) as u16, Some((sub as u16, (sub >> 16) as u16))) {
+                    return Err(Error::Device);
+                }
+                aluminos_iwlwifi::context::DMA_BYTES
+            };
+            let count = bytes.div_ceil(4096);
+            let pages = frames.allocate(count as u64, 1).map_err(|_|Error::Bounds)?;
+            if pages.range().end().get() > 1u64.checked_shl(unit.host_address_bits.into()).ok_or(Error::Aperture)? {
+                return Err(Error::Aperture);
+            }
+            // With translation disabled, this root-attached PCI requester uses
+            // the host physical address. No other owner may enable the unit
+            // later while this permanent identity buffer remains published.
+            let (mut pages, topology) = if status & (1 << 31) == 0 {
+                (core::mem::ManuallyDrop::new(pages), dma::Topology::IntelTranslationDisabled)
+            } else {
+                crate::vtd::legacy_iotlb(version, ecap).ok_or(Error::Platform)?;
+                let translation = crate::vtd::Translation::for_buffer(frames, pages, a, cap, unit.host_address_bits)?;
+                let pages = host.activate_remapper(unit, translation).map_err(|_|Error::Platform)?;
+                (pages, dma::Topology::IntelSecondLevel)
+            };
+            let domain = alloc::boxed::Box::leak(alloc::boxed::Box::new(Domain {
+                device, direct_msi: crate::vtd::compatible_msi(status), platform: None, namespace,
+                pending: PendingDomain {
+                    segment: a.segment, requester_id: (u16::from(a.bus)<<8) | u16::from(a.device()<<3 | a.function()),
+                    topology, translation: dma::Translation::LocalDmaAbsent,
+                    coherence: dma::Coherence::FirmwareCoherent, address_bits: Some(unit.host_address_bits),
+                    obligations: dma::PendingObligations::REQUIRED,
+                },
+            }));
+            // Both admitted paths use an identity bus address for these retained pages.
+            let address = unsafe { DmaAddr::from_admitted_mapping(pages.range().start().get()) };
+            let length = pages.as_bytes().len();
+            let base = pages.as_bytes_mut().as_mut_ptr();
+            let buffer = DeviceBuffer { pages, domain, address, length, base, direction: Direction::Bidirectional };
+            Ok((domain, buffer))
         }
         /// Exact affine Device identity, never equality of numeric PCI addresses.
         pub(crate) fn belongs_to(&self, device: &Device<'_>) -> bool {
@@ -221,7 +320,7 @@ mod native {
                 return Err(Error::Platform);
             };
             Ok(ItsSource { domain: self,
-                address: self.platform.its_address(route.its_identifier)?,
+                address: self.platform.as_ref().ok_or(Error::Platform)?.its_address(route.its_identifier)?,
                 device_id: route.device_id })
         }
         /// Map the retained Image's own bytes, never a staging allocation.
@@ -272,7 +371,11 @@ mod native {
                 *storage.get_mut(count).ok_or(Error::Bounds)? = window;
                 count += 1;
             }
-            let (first, end) = self.platform.aperture();
+            let (first, end) = match &self.platform {
+                Some(platform) => platform.aperture(),
+                None if self.pending.topology == dma::Topology::IntelTranslationDisabled => (0, u64::MAX),
+                None => return Err(Error::Platform),
+            };
             mapped_extent(pa, bytes, mask, self.pending.address_bits.ok_or(Error::Mask)?,
                 first, end, &storage[..count])
         }
@@ -363,6 +466,12 @@ mod native {
         length: usize,
     }
     impl<'b, 'd, 'h, 'p> DeviceBuffer<'b, 'd, 'h, 'p> {
+        /// # Safety
+        /// All engines that could access this allocation must be quiescent
+        /// for the entire borrow. Publish CPU writes before enabling DMA.
+        pub(crate) unsafe fn quiescent_bytes_mut(&mut self) -> &mut [u8] {
+            unsafe { core::slice::from_raw_parts_mut(self.base, self.length) }
+        }
         pub fn address(&self) -> DmaAddr {
             self.address
         }

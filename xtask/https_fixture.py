@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Per-invocation authenticated TLS fixture; stdout is an exact evidence protocol."""
+import gzip
 import http.server
 import hashlib
 import json
@@ -616,6 +617,10 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                     payload = b'accepted'
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
+                if self.path == '/system-runner' and self.headers.get('Accept-Encoding') == 'gzip':
+                    payload = gzip.compress(payload, mtime=0)
+                    self.send_header('Content-Encoding', 'gzip')
+                    print(f'BROWSER ENCODING gzip nonce={nonce}', flush=True)
                 self.send_header('Content-Length', str(len(payload)))
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers(); self.wfile.write(payload); return

@@ -145,7 +145,10 @@ size_t Loop::pump(PumpMode mode)
         return 0;
     }
     if (Core::EventLoopImplementation::was_exit_requested()) return 0;
-    if (mode == PumpMode::WaitForEvents && !m_thread_event_queue.has_pending_events()) m_manager.driver.dispatch_one();
+    if (mode == PumpMode::WaitForEvents && !m_thread_event_queue.has_pending_events())
+        m_manager.driver.dispatch_one();
+    else
+        m_manager.driver.dispatch_ready();
     if (m_manager.driver.quit_requested()) { m_thread_event_queue.discard_pending_events(); return 0; }
     return m_thread_event_queue.process();
 }
@@ -154,7 +157,7 @@ bool Loop::was_exit_requested() const { return Core::EventLoopImplementation::wa
 }
 ErrorOr<NonnullOwnPtr<Core::EventLoopManager>> create_browser_loop_manager(BrowserLoopDriver driver)
 {
-    if (!driver.assert_owner || !driver.enqueue || !driver.after_ns || !driver.cancel || !driver.dispatch_one || !driver.quit_requested)
+    if (!driver.assert_owner || !driver.enqueue || !driver.after_ns || !driver.cancel || !driver.dispatch_one || !driver.dispatch_ready || !driver.quit_requested)
         return Error::from_errno(EINVAL);
     return adopt_own(*new Manager(driver));
 }

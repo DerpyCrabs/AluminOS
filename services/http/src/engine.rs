@@ -25,10 +25,12 @@ pub struct Engine {
     failed: bool,
 }
 impl Engine {
+    pub fn network_mut(&mut self) -> &mut Network { self.manager.network_mut() }
     pub fn new(network: Network) -> Self {
         Self { manager: Manager::new(network), entries: Vec::new(),
             pending: VecDeque::new(), diagnostics: Diagnostics::default(), failed: false }
     }
+    pub fn owns(&self, key: Key) -> bool { self.entries.iter().any(|entry| entry.key == key) }
     pub fn active(&self) -> usize { self.entries.len() }
     pub fn pending(&self) -> usize { self.pending.len() }
     /// Requests whose actual Manager session/query has not yet finished.

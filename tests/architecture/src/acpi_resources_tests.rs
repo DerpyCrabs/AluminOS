@@ -30,3 +30,11 @@ fn reduced_hardware_and_invalid_spans_are_not_resource_grants() {
     b[150]=0; checksum(&mut b);
     assert_eq!(fixed_resources(&b).unwrap()[0].unwrap().space,Space::Memory);
 }
+
+#[test]
+fn physical_fadt_gpe_blocks_use_byte_lengths() {
+    let resources = fixed_resources(include_bytes!("../fixtures/mind-fadt.bin")).unwrap();
+    for (start, bytes) in [(0x1860, 32), (0x1810, 24)] {
+        assert!(resources.iter().flatten().any(|r| r.start == start && r.bytes == bytes && r.space == Space::Port));
+    }
+}

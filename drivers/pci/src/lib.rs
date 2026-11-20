@@ -171,6 +171,18 @@ pub struct Bridge {
     pub secondary: u8,
     pub subordinate: u8,
 }
+impl Bridge {
+    /// The endpoint resides directly on this bridge's secondary bus.
+    pub fn directly_connects(self, root_bus: u8, endpoint_bus: u8) -> bool {
+        self.primary == root_bus && self.secondary == endpoint_bus
+            && self.secondary > self.primary && self.secondary <= self.subordinate
+    }
+
+    pub fn bus_register(self) -> u32 {
+        u32::from(self.primary) | (u32::from(self.secondary) << 8)
+            | (u32::from(self.subordinate) << 16)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarReference {
     pub bar: u8,
@@ -373,49 +385,44 @@ impl<C: ConfigRead> Reader<'_, C> {
                         offset: pba & !7,
                     },
                 });
-            } else if id == 9 {
+            } else if id == 9 && f.vendor_id == 0x1af4 && (0x1000..=0x107f).contains(&f.device_id) {
                 size = self.read(a, o + 2, Width::U8)? as usize;
-                if size < 3 || o + size > 256 {
+                if size < 4 || o + size > 256 {
                     return Err(Error::InvalidCapability(p));
                 }
-                if f.vendor_id == 0x1af4 && (0x1000..=0x107f).contains(&f.device_id) {
-                    if size < 4 {
+                let cfg_type = self.read(a, o + 3, Width::U8)? as u8;
+                // Unknown and vendor-data types are retained as Other, never decoded as BAR regions.
+                if (1..=5).contains(&cfg_type) || cfg_type == 8 {
+                    let minimum = match cfg_type {
+                        2 | 5 => 20,
+                        8 => 24,
+                        _ => 16,
+                    };
+                    if size < minimum {
                         return Err(Error::InvalidCapability(p));
                     }
-                    let cfg_type = self.read(a, o + 3, Width::U8)? as u8;
-                    // Unknown and vendor-data types are retained as Other, never decoded as BAR regions.
-                    if (1..=5).contains(&cfg_type) || cfg_type == 8 {
-                        let minimum = match cfg_type {
-                            2 | 5 => 20,
-                            8 => 24,
-                            _ => 16,
+                    let bar = self.read(a, o + 4, Width::U8)? as u8;
+                    // Reserved BAR numbers must be ignored by virtio drivers.
+                    if bar < 6 {
+                        let mut v = VirtioCapability {
+                            cfg_type,
+                            bar,
+                            id: self.read(a, o + 5, Width::U8)? as u8,
+                            offset: self.read(a, o + 8, Width::U32)? as u64,
+                            length: self.read(a, o + 12, Width::U32)? as u64,
+                            notify_multiplier: None,
                         };
-                        if size < minimum {
+                        if cfg_type == 2 {
+                            v.notify_multiplier = Some(self.read(a, o + 16, Width::U32)?);
+                        }
+                        if cfg_type == 8 {
+                            v.offset |= (self.read(a, o + 16, Width::U32)? as u64) << 32;
+                            v.length |= (self.read(a, o + 20, Width::U32)? as u64) << 32;
+                        }
+                        if v.offset.checked_add(v.length).is_none() {
                             return Err(Error::InvalidCapability(p));
                         }
-                        let bar = self.read(a, o + 4, Width::U8)? as u8;
-                        // Reserved BAR numbers must be ignored by virtio drivers.
-                        if bar < 6 {
-                            let mut v = VirtioCapability {
-                                cfg_type,
-                                bar,
-                                id: self.read(a, o + 5, Width::U8)? as u8,
-                                offset: self.read(a, o + 8, Width::U32)? as u64,
-                                length: self.read(a, o + 12, Width::U32)? as u64,
-                                notify_multiplier: None,
-                            };
-                            if cfg_type == 2 {
-                                v.notify_multiplier = Some(self.read(a, o + 16, Width::U32)?);
-                            }
-                            if cfg_type == 8 {
-                                v.offset |= (self.read(a, o + 16, Width::U32)? as u64) << 32;
-                                v.length |= (self.read(a, o + 20, Width::U32)? as u64) << 32;
-                            }
-                            if v.offset.checked_add(v.length).is_none() {
-                                return Err(Error::InvalidCapability(p));
-                            }
-                            kind = CapabilityKind::Virtio(v);
-                        }
+                        kind = CapabilityKind::Virtio(v);
                     }
                 }
             }

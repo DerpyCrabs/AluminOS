@@ -55,20 +55,22 @@ mod aluminos_browser_services {
         Body {cpp:u64,bytes:Vec<u8>}, Finish {cpp:u64,error:u32}
     }
 }
+static RECORDS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn foreground_console(f:impl FnOnce(&mut String)) {
-    CONSOLE.fetch_add(1,Ordering::Relaxed); f(&mut String::new());
+    CONSOLE.fetch_add(1,Ordering::Relaxed); f(&mut RECORDS.lock().unwrap());
 }
 ''' + source[start:end] + '''
 fn main() {
     use aluminos_browser_services::Completion;
     let body=Completion::Body{cpp:7,bytes:vec![0;1378]};
-    for _ in 0..588 {response_diagnostic(&body);}
-    assert_eq!(CONSOLE.load(Ordering::Relaxed),
-        if browser_diagnostics::verbose_diagnostics() {588} else {0});
-    response_diagnostic(&Completion::Headers{cpp:7,status:200,fields:vec![()]});
-    response_diagnostic(&Completion::Finish{cpp:7,error:9});
-    assert_eq!(CONSOLE.load(Ordering::Relaxed),
-        if browser_diagnostics::verbose_diagnostics() {590} else {2});
+    for chunk in 1..=588 {response_diagnostic(&body, chunk * 1378);}
+    assert_eq!(CONSOLE.load(Ordering::Relaxed), 0);
+    response_diagnostic(&Completion::Headers{cpp:7,status:200,fields:vec![()]}, 0);
+    response_diagnostic(&Completion::Finish{cpp:7,error:9}, 588 * 1378);
+    assert_eq!(CONSOLE.load(Ordering::Relaxed), 2);
+    let records = RECORDS.lock().unwrap();
+    assert!(records.contains(&format!("id=7 bytes={}", 588 * 1378)));
+    assert!(records.contains("id=7 finish=9"));
 }
 ''')
         for name, features in [("local", ["test-browser-local-desktop"]),
@@ -113,6 +115,7 @@ mod browser_guest {
         super::LATENCY.fetch_add(1,super::Ordering::Relaxed);native_failure(args);
     }
 }
+mod application_runtime {pub use crate::browser_guest::native_failure as record;}
 mod browser_input {#[derive(Debug)] pub enum Dispatch {Ready,Busy,Rejected(u32)}}
 struct Probe;
 impl std::fmt::Debug for Probe {

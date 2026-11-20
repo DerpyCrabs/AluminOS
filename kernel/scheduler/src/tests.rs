@@ -51,8 +51,10 @@ unsafe impl Tls for Local {
         0
     }
 }
-fn slot(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'static>>> {
+fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
     Some(Box::new(Slot {
+        observation: None,
+        dispatch_time: DispatchTime::default(),
         id: ThreadId(identity().unwrap()),
         state,
         context: context::Context::default(),
@@ -483,4 +485,61 @@ fn idle_rescan_observes_all_waiters_and_foreground_wakes_without_consuming() {
     scheduler.locked(|c|c.current=None);
     assert_eq!(depth.get(),0);
     assert_eq!(drops.get(),0);
+}
+
+#[test]
+fn shared_waiters_observe_wakes_and_deadlines_without_another_notification() {
+    struct Notify;
+    impl wait::Notify for Notify { fn notify(&self, _: usize) {} }
+    let domain = wait::WaitDomain::new(2, 1, Arc::new(Notify)).unwrap();
+    let scheduler = unsafe {
+        Scheduler::new_on_cpu(TestHost { depth: Rc::new(Cell::new(0)) }, 2, domain.clone(), 0)
+    }.unwrap();
+    let drops = Rc::new(Cell::new(0));
+    let event = WaitToken::new().unwrap();
+    let timeout = WaitToken::new().unwrap();
+    let mut slots = [slot(State::Waiting(event.0, None), &drops),
+                     slot(State::Waiting(timeout.0, Some(10)), &drops)];
+    for (slot, (token, deadline)) in slots.iter_mut().zip([(&event, None), (&timeout, Some(10))]) {
+        let entry = slot.as_mut().unwrap();
+        domain.register(entry.id, 0).unwrap();
+        domain.park(entry.id, token, deadline, 0, &mut || true).unwrap();
+        entry.shared_wait = true;
+    }
+    scheduler.collect_shared_wakes(&domain, 0, &mut slots, 3);
+    assert_eq!(choose(&slots, 0), None);
+    assert_eq!(domain.wake(&event, false), 1);
+    scheduler.collect_shared_wakes(&domain, 0, &mut slots, 4);
+    assert_eq!(choose(&slots, 0), Some(0));
+    assert_eq!(slots[0].as_ref().unwrap().wake, WaitResult::Woken);
+    assert!(slots[1].as_ref().unwrap().shared_wait);
+    scheduler.collect_shared_wakes(&domain, 0, &mut slots, 10);
+    assert_eq!(choose(&slots, 1), Some(1));
+    assert_eq!(slots[1].as_ref().unwrap().wake, WaitResult::TimedOut);
+}
+
+#[test]
+fn dispatch_time_excludes_intervening_peer_and_idle_intervals() {
+    let mut time = DispatchTime::default();
+    time.started_ns = 10;
+    assert_eq!(time.total(19), 9);
+    time.finish(25);
+    time.started_ns = 400;
+    assert_eq!(time.total(400), 15);
+    time.finish(408);
+    assert_eq!(time.completed_ns, 23);
+}
+
+#[test]
+fn observed_wait_reports_wake_before_redispatch() {
+    let observation = TaskObservation::new();
+    let drops = Rc::new(Cell::new(0));
+    let mut slots = [slot(State::Running, &drops)];
+    let task = slots[0].as_mut().unwrap();
+    task.observation = Some(&observation);
+    let token = WaitToken::new().unwrap();
+    task.set_state(State::Waiting(token.0, None));
+    assert_eq!(observation.state(), "waiting");
+    assert_eq!(wake_slots(&mut slots, token.0, false), 1);
+    assert_eq!(observation.state(), "ready");
 }

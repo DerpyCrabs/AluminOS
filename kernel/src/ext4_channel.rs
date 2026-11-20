@@ -7,7 +7,16 @@ use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_block::BlockDevice;
 use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
 use aluminos_scheduler::{Thread, ThreadId, WaitToken};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+// Successful file data transfers at the client boundary, including cache hits.
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn describe_io(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out, "ext4 client-read-bytes={} client-written-bytes={}",
+        READ_BYTES.load(Ordering::Relaxed), WRITTEN_BYTES.load(Ordering::Relaxed))
+}
 
 // Bounded read envelopes: request ID, file offset and byte count, never file data.
 // ux_trace's dropped counter must be checked before interpreting missing edges.
@@ -503,7 +512,7 @@ impl<'a> Channel<'a> {
         if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 81, offset, id, 0); }
         let _mask = Mask::new(self.host);
         let result = match result {
-            Ok(SessionEvent::Read(bytes)) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); Ok(bytes.len()) },
+            Ok(SessionEvent::Read(bytes)) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); READ_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed); Ok(bytes.len()) },
             Err(error) => Err(error),
             _ => Err(Error::Corrupt),
         };
@@ -521,7 +530,7 @@ impl<'a> Channel<'a> {
             bytes.extend_from_slice(input); bytes };
         let result = self.call(thread, Request::Write { file, offset, bytes, seconds, nanos });
         let _mask = Mask::new(self.host);
-        match result? { SessionEvent::Written { file: actual, bytes, next } if actual == file && bytes == input.len() => Ok((bytes, next)), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Written { file: actual, bytes, next } if actual == file && bytes == input.len() => { WRITTEN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed); Ok((bytes, next)) }, _ => Err(Error::Corrupt) }
     }
     pub fn metadata(&self, thread: &dyn Thread, file: FileId) -> Result<Metadata, Error> {
         let result = self.call(thread, Request::Metadata(file));

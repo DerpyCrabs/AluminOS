@@ -400,6 +400,10 @@ fn c_boundary_semantics() {
             0
         );
         assert_eq!(CStr::from_ptr(name.as_ptr()).to_bytes(), b"task");
+        assert_eq!(aluminos_libc_v1_ThreadSetname(tcb, c"StyleWorker 0".as_ptr()), 0);
+        assert_eq!(aluminos_libc_v1_ThreadSetname(tcb, c"0123456789abcdef".as_ptr()), 34);
+        assert_eq!(aluminos_libc_v1_ThreadGetname(tcb, name.as_mut_ptr(), 16), 0);
+        assert_eq!(CStr::from_ptr(name.as_ptr()).to_bytes(), b"StyleWorker 0");
         name.fill(0x44);
         assert_eq!(
             aluminos_libc_v1_ThreadGetname(ptr::null_mut(), name.as_mut_ptr(), 16),
@@ -425,6 +429,7 @@ fn c_boundary_semantics() {
         );
         b.hook.set(Some(nested));
         assert_eq!(aluminos_libc_v1_FutexWake(memory.cast(), true), 2);
+        assert_eq!(aluminos_libc_v1_FutexWakeCount(memory.cast(), true), -2);
         assert_eq!(aluminos_libc_v1_AnonFree(memory, 4096), 0);
         assert_eq!(aluminos_libc_v1_AnonFree(memory, 4096), 22);
         // Synthetic aligned lease exercises the actual exported ABI and exact free.

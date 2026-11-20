@@ -46,13 +46,16 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
    if (!info->imageExtent.width || !info->imageExtent.height ||
        info->imageExtent.width != caps.currentExtent.width || info->imageExtent.height != caps.currentExtent.height)
       return VK_ERROR_OUT_OF_DATE_KHR;
-   VkPresentModeKHR supported[2];uint32_t supported_count=2;
+   VkPresentModeKHR supported[3];uint32_t supported_count=3;
    result=aluminos_wsi_surface_present_modes(instance,info->surface,&supported_count,supported);
    if (result!=VK_SUCCESS) return result;
    bool admitted=false;
    for(uint32_t i=0;i<supported_count;i++) admitted |= supported[i]==info->presentMode;
    if(!admitted) return VK_ERROR_INITIALIZATION_FAILED;
    uint32_t image_count=info->minImageCount;
+   /* Two compositor references (current and retiring), one queued frame,
+    * and one render target let a newer mailbox frame replace its predecessor. */
+   if (info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR && image_count<4) image_count=4;
    if (ops->preferred_images>image_count) image_count=ops->preferred_images;
    if (caps.maxImageCount && image_count>caps.maxImageCount) image_count=caps.maxImageCount;
    size_t bytes;

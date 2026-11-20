@@ -422,12 +422,37 @@ pub(crate) struct OwnedRenderer {
 }
 #[cfg(feature="test-browser-mesa")]
 impl OwnedRenderer {
+    pub(crate) fn restore_queue(&mut self)->Result<(),i32>{
+        unsafe extern "C"{fn aluminos_nvk_scene_restore_queue(scene:*mut c_void)->i32;}
+        match unsafe{aluminos_nvk_scene_restore_queue(self.renderer.as_ref().ok_or(-13)?.native.as_ptr())}{
+            0=>Ok(()),error=>Err(error),
+        }
+    }
+    pub(crate) fn yield_primary_output(&mut self)->Result<bool,i32>{
+        unsafe extern "C"{fn aluminos_nvk_scene_yield_output(scene:*mut c_void,index:u32)->i32;}
+        match unsafe{aluminos_nvk_scene_yield_output(self.renderer.as_ref().ok_or(-13)?.native.as_ptr(),0)}{
+            0=>Ok(true),1=>Ok(false),error=>Err(error),
+        }
+    }
     pub(crate) fn new(mut gpu:alloc::boxed::Box<RetainedDisplay>)->Result<Self,i32> {
         initialize(&mut gpu)?;
+        #[cfg(feature="test-browser-skia")]
+        let (info,mode)={
+            let info=gpu.render_info().map_err(status)?;
+            let (_,_,timing)=gpu.render_output_mode(0).map_err(status)?;
+            let mode=crate::native_window::Output{geometry:crate::native_window::Geometry{x:0,y:0,width:timing.width,height:timing.height},refresh:timing.refresh_millihz().ok_or(-3)?};
+            (info,mode)
+        };
         let ptr=&mut *gpu as *mut RetainedDisplay;
         // SAFETY: private box stays allocated and inaccessible for the entire
         // session. Drop explicitly ends its borrow before dropping the box.
         let renderer=SceneRenderer::new(unsafe {&mut *ptr})?;
+        #[cfg(feature="test-browser-skia")]
+        {
+            unsafe extern "C" {fn aluminos_nvk_scene_owner(scene:*mut c_void)->*mut c_void;}
+            let owner=unsafe{aluminos_nvk_scene_owner(renderer.native.as_ptr())};
+            crate::desktop_window::install_nvidia(owner as usize,info,mode);
+        }
         Ok(Self {renderer:Some(renderer),gpu:Some(gpu)})
     }
     pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit(scene)}
@@ -468,6 +493,8 @@ impl OwnedRenderer {
     /// Caller has retired the last frame. End the C borrow before returning
     /// exclusive ownership for native firmware shutdown.
     pub(crate) fn into_device(mut self)->alloc::boxed::Box<RetainedDisplay> {
+        #[cfg(feature="test-browser-skia")]
+        crate::desktop_window::uninstall();
         drop(self.renderer.take());
         self.gpu.take().expect("native compositor owner")
     }

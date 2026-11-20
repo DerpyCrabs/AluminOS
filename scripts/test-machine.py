@@ -69,17 +69,12 @@ class MachineConfiguration(unittest.TestCase):
             with self.assertRaises(ValueError):m.run_system(configuration('mind'),'browser',45)
             launch.assert_not_called()
 
-    def test_bad_vm_inputs_fail_before_any_build_stage(self):
-        with patch.object(m, 'preflight', side_effect=ValueError('bad VM pin')), patch.object(m, 'stage') as stage:
-            with self.assertRaisesRegex(ValueError, 'bad VM pin'): m.build()
-            stage.assert_not_called()
-
     def test_virtual_run_uses_shared_published_system(self):
         from machine_config import configuration
         with patch('system_vm.run') as run_virtual, patch.object(m.subprocess, 'run') as physical:
             config = configuration('spark-3')
             m.run_system(config, 'browser', 45)
-            run_virtual.assert_called_once_with(m.ROOT, config, 'browser', 45)
+            run_virtual.assert_called_once_with(m.ROOT, config, 'browser', 45, None, usb_image=False, stress_seed=None)
             physical.assert_not_called()
 
     def test_physical_run_preserves_device_contract_and_runtime_selection(self):
@@ -127,7 +122,7 @@ class Publication(unittest.TestCase):
                 original_stage(receipt,inputs,bootstrap,artifacts,**kwargs)
                 self.assertEqual(len(calls),2)
                 raise StopAfterSdk
-            with patch.object(m,'preflight'),patch.object(m,'stage',sdk_only),self.assertRaises(StopAfterSdk):m.build()
+            with patch.dict('sys.modules', {'system_vm': None}),patch.object(m,'stage',sdk_only),self.assertRaises(StopAfterSdk):m.build()
 
     def test_complete_generation_replaces_current_and_retains_previous(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):

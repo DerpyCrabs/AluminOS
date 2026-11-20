@@ -11,6 +11,7 @@ struct BrowserLoopDriver {
     uint64_t (*after_ns)(uint64_t, AluminosBrowserTask);
     void (*cancel)(uint64_t);
     void (*dispatch_one)();
+    void (*dispatch_ready)();
     uint32_t (*quit_requested)();
 };
 // Create/install on the BrowserOwner before starting component threads. This

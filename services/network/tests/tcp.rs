@@ -141,6 +141,33 @@ fn endpoint() -> Endpoint {
     }
 }
 #[test]
+fn incoming_tls_record_fits_without_an_intermediate_application_read() {
+    let (mut network, mut wire, mut peer, mut iface, mut sockets, server) = setup();
+    let connection = network.connect(endpoint(), 0).unwrap();
+    let payload = vec![0x75; 16 * 1024 + 22];
+    let mut queued = 0;
+    for ms in 0..500 {
+        network.poll(&mut wire, ms).unwrap();
+        iface.poll(Instant::from_millis(ms as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(server);
+        if socket.can_send() && queued < payload.len() {
+            queued += socket.send_slice(&payload[queued..]).unwrap();
+        }
+    }
+    assert_eq!(queued, payload.len());
+    assert_eq!(sockets.get::<tcp::Socket>(server).send_queue(), 0);
+    let mut snapshot = String::new();
+    network.describe_connections(&mut snapshot).unwrap();
+    assert!(snapshot.contains("peer=10.0.2.2:443"));
+    assert!(snapshot.contains(&format!("rx-queued={} ", payload.len())));
+    let split = 7;
+    assert_eq!(network.receive_up_to(connection, split), Ok(Received::Bytes(payload[..split].to_vec())));
+    assert_eq!(network.read_ready(connection), Ok(true));
+    assert_eq!(network.receive(connection), Ok(Received::Bytes(payload[split..].to_vec())));
+    assert_eq!(network.read_ready(connection), Ok(false));
+}
+
+#[test]
 fn actual_arp_tcp_handshake_bytes_backpressure_and_close() {
     let (mut n, mut w, mut p, mut iface, mut sockets, server) = setup();
     let c = n.connect(endpoint(), 0).unwrap();
@@ -169,7 +196,9 @@ fn actual_arp_tcp_handshake_bytes_backpressure_and_close() {
     );
     let request = vec![0x5a; BUFFER_BYTES];
     assert_eq!(n.write_ready(c, request.len()), Ok(true));
-    n.write(c, request.clone()).unwrap();
+    n.write(c, request[..3].to_vec()).unwrap();
+    assert_eq!(n.write_some(c, &request), Ok(BUFFER_BYTES - 3));
+    assert_eq!(n.write_some(c, &request), Ok(0));
     assert_eq!(n.write_ready(c, 1), Ok(false));
     assert!(n.poll_at(49).unwrap().is_some_and(|at| at <= 49));
     let rejected = n.write(c, vec![1, 2, 3]).unwrap_err();
@@ -286,9 +315,10 @@ fn synthetic_dns_query_response_same_poll_owner_and_stale_result() {
             let (packet, metadata) = socket.recv().unwrap();
             assert_eq!(&packet[12..], b"\x03www\x06google\x03com\0\0\x01\0\x01");
             let mut response = packet.to_vec();
-            response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-            response
-                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 142, 250, 74, 4]);
+            response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0]);
+            for last in [4, 4, 7] {
+                response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 142, 250, 74, last]);
+            }
             socket.send_slice(&response, metadata.endpoint).unwrap();
             answered = true;
         }
@@ -296,8 +326,8 @@ fn synthetic_dns_query_response_same_poll_owner_and_stale_result() {
     assert!(answered);
     assert_eq!(network.state(tcp), Ok(State::Connected));
     assert_eq!(
-        network.resolve_result(query, 100),
-        Ok(Some([142, 250, 74, 4]))
+        network.resolve_addresses(query, 100),
+        Ok(Some(vec![[142, 250, 74, 4], [142, 250, 74, 7]]))
     );
     assert_eq!(network.resolve_result(query, 100), Err(Error::InvalidQuery));
     assert_eq!(network.cancel_resolve(query), Err(Error::InvalidQuery));
@@ -497,7 +527,11 @@ fn full_port_namespace_reuses_distinct_remote_tuples_and_keeps_exact_live_tuples
         }
         iface.poll(Instant::from_millis(now as i64),&mut peer,&mut sockets);
     }
-    assert_eq!(tuples,[(2,443),(2,444),(3,443)].into_iter().collect(),"actual SYN tuples across two full namespace crossings");
+    let shared = tuples.iter().find(|(_, remote)| *remote == 444).unwrap().0;
+    assert_ne!(shared, 0);
+    let adjacent = shared.checked_add(1).unwrap_or(1);
+    assert_eq!(tuples, [(shared,443),(shared,444),(adjacent,443)].into_iter().collect(),
+        "actual SYN tuples across two full namespace crossings");
     assert_eq!(network.state(held),Ok(State::Connected));assert_eq!(network.state(reused),Ok(State::Connected));
     sockets.get_mut::<tcp::Socket>(server_a).send_slice(b"first remote").unwrap();
     sockets.get_mut::<tcp::Socket>(server_b).send_slice(b"second remote").unwrap();
@@ -617,23 +651,38 @@ fn dns_delayed_reordered_replies_and_cancelled_identity_do_not_cross_queries() {
 
 #[test]
 fn dhcp_obtains_a_route_and_dns_before_public_queries() {
+    check_dhcp_acquisition(true);
+}
+
+#[test]
+fn dhcp_accepts_unicast_offer_and_ack_before_assigning_the_address() {
+    check_dhcp_acquisition(false);
+}
+
+fn check_dhcp_acquisition(broadcast_reply: bool) {
     use smoltcp::wire::{DhcpMessageType, DhcpPacket, DhcpRepr, EthernetFrame,
                         Ipv4Packet, UdpPacket};
     let (_, mut wire, _, _, _, _) = setup();
-    let config = Config { address: [10,0,2,15], prefix_len: 24, gateway: Some([10,0,2,2]),
+    let config = Config { address: [0;4], prefix_len: 0, gateway: None,
         random_seed: 7, connect_timeout_ms: 1000 };
     let mut network = Network::new_dhcp(config, &wire, 0).unwrap();
     assert_eq!(network.start_resolve_ipv4([10,0,2,3], "example.org", 0), Err(Error::WouldBlock));
+    assert!(network.ipv4_configuration().is_none());
     let router = [10,42,81,1];
     let client = [10,42,81,197];
+    let mut exchange=Vec::new();
+    let mut observe=|tx,frame:&[u8]| {
+        if let Some((message,_))=aluminos_network::dhcp_message(frame) {exchange.push((tx,message));}
+    };
     for (step, expected, reply) in [(0, DhcpMessageType::Discover, 2), (1, DhcpMessageType::Request, 5)] {
-        network.poll(&mut wire, step).unwrap();
+        network.poll_observed(&mut wire, step, &mut observe).unwrap();
         let frame = wire.output.borrow_mut().pop_front().unwrap();
         let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
         let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
         let udp = UdpPacket::new_checked(ip.payload()).unwrap();
         let packet = DhcpPacket::new_checked(udp.payload()).unwrap();
         assert_eq!(DhcpRepr::parse(&packet).unwrap().message_type, expected);
+        assert_eq!(aluminos_network::dhcp_message(&frame),Some((expected,packet.transaction_id())));
         let mut payload = udp.payload()[..240].to_vec();
         payload[0] = 2;
         payload[16..20].copy_from_slice(&client);
@@ -646,11 +695,11 @@ fn dhcp_obtains_a_route_and_dns_before_public_queries() {
         payload.push(255);
         let mut answer = frame[..42].to_vec();
         answer.extend_from_slice(&payload);
-        answer[..6].fill(255);
+        if broadcast_reply { answer[..6].fill(255); } else { answer[..6].copy_from_slice(ethernet.src_addr().as_bytes()); }
         answer[6..12].copy_from_slice(&[2,0,0,0,0,2]);
         let mut ip = Ipv4Packet::new_unchecked(&mut answer[14..]);
         ip.set_src_addr(router.into());
-        ip.set_dst_addr([255;4].into());
+        ip.set_dst_addr(if broadcast_reply { [255;4] } else { client }.into());
         ip.set_total_len((28+payload.len()) as u16);
         ip.fill_checksum();
         let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
@@ -660,10 +709,73 @@ fn dhcp_obtains_a_route_and_dns_before_public_queries() {
         udp.set_checksum(0);
         wire.input.borrow_mut().push_back(answer);
     }
-    network.poll(&mut wire, 2).unwrap();
+    network.poll_observed(&mut wire, 2, &mut observe).unwrap();
+    assert_eq!(exchange,[(true,DhcpMessageType::Discover),(false,DhcpMessageType::Offer),
+                         (true,DhcpMessageType::Request),(false,DhcpMessageType::Ack)]);
+    let lease = network.ipv4_configuration().unwrap();
+    assert_eq!((lease.address, lease.prefix_len, lease.gateway), (client, 24, Some(router)));
     assert!(network.start_resolve_ipv4([10,0,2,3], "example.org", 2).is_ok());
     network.poll(&mut wire, 3).unwrap();
     let packets = wire.output.borrow();
     assert!(packets.iter().any(|p| p.len() >= 42 && p[12..14] == [8,6] &&
         p[28..32] == client && p[38..42] == router));
+}
+
+#[test]
+fn reachability_requires_tcp_after_dns_and_recovers_on_the_same_lease() {
+    use aluminos_network::reachability::Reachability;
+    use smoltcp::socket::udp;
+    let (mut net, mut wire, mut peer, mut iface, mut sockets, listener) = setup_config(false, 0);
+    let server = dns_server(&mut sockets);
+    let mut path = Reachability::default();
+    let mut failed = false;
+    for now in (0..15_000).step_by(20) {
+        net.poll(&mut wire, now).unwrap();
+        // Keep the router and its DNS service reachable. Initially discard
+        // outbound IPv4/TCP frames as a gateway with a broken uplink would.
+        if !failed {
+            peer.input.borrow_mut().retain(|frame| {
+                !(frame.get(12..14) == Some(&[8, 0]) && frame.get(23) == Some(&6))
+            });
+        }
+        iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
+        let dns = sockets.get_mut::<udp::Socket>(server);
+        if dns.can_recv() {
+            let (query, meta) = dns.recv().unwrap();
+            let mut response = dns_answer(query, 2);
+            let offset = response.len() - 4;
+            response[offset..].copy_from_slice(&[10, 0, 2, 2]);
+            dns.send_slice(&response, meta.endpoint).unwrap();
+        }
+        path.poll(&mut net, "site.example", 443, [10, 0, 2, 2], now);
+        match path.reachable() {
+            Some(false) => failed = true,
+            Some(true) => {
+                assert!(failed);
+                assert!(sockets.get::<tcp::Socket>(listener).recv_queue() == 0);
+                return;
+            }
+            None => {}
+        }
+    }
+    panic!("route never recovered");
+}
+
+#[test]
+fn unanswered_dhcp_discover_backs_off_after_first_retry() {
+    let (_, mut wire, _, _, _, _) = setup();
+    let config = Config { address: [0; 4], prefix_len: 0, gateway: None,
+        random_seed: 1000, connect_timeout_ms: 0 };
+    let mut network = Network::new_dhcp(config, &wire, 0).unwrap();
+    let mut sent = Vec::new();
+    for now in (0..=15000).step_by(100) {
+        network.poll_observed(&mut wire, now, |tx, frame| {
+            if tx && matches!(aluminos_network::dhcp_message(frame), Some((smoltcp::wire::DhcpMessageType::Discover, _))) {
+                sent.push(now);
+            }
+        }).unwrap();
+    }
+    assert_eq!(&sent[..2], &[0, 4000]);
+    assert_eq!(sent.len(), 3);
+    assert!((11000..=13000).contains(&sent[2]));
 }

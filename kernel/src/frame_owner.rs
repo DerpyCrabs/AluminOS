@@ -77,6 +77,15 @@ pub(crate) fn usable_ranges(
         if !is_usable {
             continue;
         }
+        // Direct DMA devices may use address zero to mean an unconfigured queue.
+        // Keep frame zero out of the general pool even when firmware offers it.
+        let range = if start == 0 {
+            if length == PAGE_SIZE { continue; }
+            PhysRange::new(PhysAddr::new(PAGE_SIZE), length - PAGE_SIZE)
+                .map_err(|_| Error::InvalidRange)?
+        } else {
+            range
+        };
         if !range.overlaps(image) {
             usable.push(range);
             continue;

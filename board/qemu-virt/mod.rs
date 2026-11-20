@@ -1,7 +1,37 @@
 #[cfg(not(feature = "test-memory"))]
 pub mod dma;
 use aluminos_acpi::{AddressSpace, Psci, SerialKind, SerialPort};
-pub type Console = aluminos_serial::Serial<crate::arch::Mmio>;
+type Serial = aluminos_serial::Serial<crate::arch::Mmio>;
+pub struct Console(Serial);
+static JOURNAL: spin::Mutex<crate::boot_journal::Journal<{crate::boot_journal::CAPACITY}>> =
+    spin::Mutex::new(crate::boot_journal::Journal::new());
+fn with_journal<R>(operation: impl FnOnce(&mut crate::boot_journal::Journal<{crate::boot_journal::CAPACITY}>) -> R) -> R {
+    crate::arch::runtime::with_local_interrupts_masked(|| operation(&mut JOURNAL.lock()))
+}
+pub(crate) fn journal_line(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    with_journal(|log| { let _ = writeln!(log, "{args}"); });
+}
+pub(crate) fn console_try_read_since(cursor:u64, bytes:&mut [u8]) -> Option<(u64,usize)> {
+    crate::arch::runtime::with_local_interrupts_masked(|| Some(JOURNAL.try_lock()?.read_since(cursor,bytes)))
+}
+pub(crate) fn console_read_since(cursor: u64, bytes: &mut [u8]) -> (u64, usize) { with_journal(|log| log.read_since(cursor, bytes)) }
+pub(crate) fn console_try_snapshot(bytes: &mut [u8]) -> Option<usize> {
+    crate::arch::runtime::with_local_interrupts_masked(|| Some(JOURNAL.try_lock()?.snapshot(bytes)))
+}
+impl Console {
+    pub fn put(&mut self, byte: u8) -> Result<(), aluminos_serial::TimedOut> {
+        with_journal(|log| log.push(byte));
+        self.0.put(byte)
+    }
+    pub fn drain(&mut self) -> Result<(), aluminos_serial::TimedOut> { self.0.drain() }
+}
+impl core::fmt::Write for Console {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        with_journal(|log| { for byte in text.bytes() { log.push(byte); } });
+        self.0.write_str(text)
+    }
+}
 /// Safety: called once before SMP, firmware descriptors validated by uACPI.
 pub unsafe fn console(
     port: SerialPort,
@@ -20,12 +50,14 @@ pub unsafe fn console(
     }
     let page = port.validate_mmio_page(protected).ok()?;
     let base = unsafe { crate::arch::map_device_page(page, image_physical, image_virtual)? };
-    Some(Console::new(
+    Some(Console(Serial::new(
         unsafe { crate::arch::Mmio::new(base) },
         aluminos_serial::Kind::Pl011,
-    ))
+    )))
 }
-pub fn exit(_passed: bool, psci: Psci) -> ! {
+#[track_caller]
+pub fn exit(passed: bool, psci: Psci) -> ! {
+    if !passed { crate::boot_journal::record_reason(format_args!("unsuccessful system exit")); }
     if !psci.compliant {
         crate::arch::halt();
     }

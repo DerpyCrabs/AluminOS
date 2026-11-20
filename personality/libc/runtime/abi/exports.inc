@@ -17,6 +17,7 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_ClockGe
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_GetEntropy),int (*)(void *,unsigned long)),"aluminos_libc_v1_GetEntropy");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_FutexWait),int (*)(int *,int,const struct timespec *)),"aluminos_libc_v1_FutexWait");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_FutexWake),int (*)(int *,bool)),"aluminos_libc_v1_FutexWake");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_FutexWakeCount),int (*)(int *,bool)),"aluminos_libc_v1_FutexWakeCount");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_ThreadGetname),int (*)(void *,char *,unsigned long)),"aluminos_libc_v1_ThreadGetname");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Startup),void (*)(int *,char * * *,char * * *)),"aluminos_libc_v1_Startup");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_LibcLog),void (*)(const char *)),"aluminos_libc_v1_LibcLog");

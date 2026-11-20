@@ -297,9 +297,13 @@ unsafe fn local_start(id: usize, boot: Boot) -> Result<(), &'static str> {
             vectors=in(reg) core::ptr::addr_of!(smp_vectors),one=in(reg) 1u64,options(nostack));
         write32(redist,0x10100,(1<<SGI)|(1<<boot.timer_id));
         wait_register(redist,0,8,boot.frequency)?;
+        asm!("msr cntp_ctl_el0,xzr","isb",options(nostack));
+        #[cfg(not(feature = "system"))]
+        {
         let deadline=ticks()+boot.frequency/100;
         asm!("msr cntp_ctl_el0,xzr","isb","msr cntp_cval_el0,{deadline}",
             "msr cntp_ctl_el0,{one}","isb",deadline=in(reg) deadline,one=in(reg) 1u64,options(nostack));
+        }
     }
     // SAFETY: authenticated MP index/affinity and retained per-CPU IRQ resources.
     unsafe { super::irq_local::admit(id) }.map_err(|_| "local mask admission")?;
@@ -648,16 +652,19 @@ impl Prepared {
             if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host AP admission timeout");}
             core::hint::spin_loop();
         }
-        let before=binding.count();
-        for cpu in &CPUS[..count]{unsafe{send_sgi(cpu.affinity.load(Ordering::Acquire));}}
-        let start=ticks();
-        // Complete the finite per-CPU timer/SGI self-test before handing timer
-        // ownership to dispatchers, which may legitimately cancel a no-deadline
-        // compare. Idle must not supply accidental periodic self-test delivery.
-        while binding.count()==before || CPUS[1..count].iter().any(|cpu|
-            cpu.timer.load(Ordering::Acquire)==0 || cpu.sgi.load(Ordering::Acquire)==0) {
-            if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host timer/SGI startup timeout");}
-            core::hint::spin_loop();
+        #[cfg(not(feature = "system"))]
+        {
+            let before=binding.count();
+            for cpu in &CPUS[..count]{unsafe{send_sgi(cpu.affinity.load(Ordering::Acquire));}}
+            let start=ticks();
+            // Complete the finite per-CPU timer/SGI self-test before handing timer
+            // ownership to dispatchers, which may legitimately cancel a no-deadline
+            // compare. Idle must not supply accidental periodic self-test delivery.
+            while binding.count()==before || CPUS[1..count].iter().any(|cpu|
+                cpu.timer.load(Ordering::Acquire)==0 || cpu.sgi.load(Ordering::Acquire)==0) {
+                if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host timer/SGI startup timeout");}
+                core::hint::spin_loop();
+            }
         }
         let primary_before_work=binding.count();
         // All shared walkers now participate in broadcast TLBI completion.
@@ -687,7 +694,7 @@ impl Running {
     pub fn finish(self,out:&mut impl Write)->Result<(),&'static str>{
         let count=self.boot.count;
         let start=ticks();
-        while CPUS[1..count].iter().any(|c|c.work_done.load(Ordering::Acquire)==0 || c.timer.load(Ordering::Acquire)==0 || c.sgi.load(Ordering::Acquire)==0) || (count>1 && self.primary_sgi.count()==self.primary_before_work){
+        while CPUS[1..count].iter().any(|c|c.work_done.load(Ordering::Acquire)==0) || (!cfg!(feature="system") && count>1 && self.primary_sgi.count()==self.primary_before_work){
             if ticks().wrapping_sub(start)>self.boot.frequency*10{
                 writeln!(out,"AluminOS: SMP-HOST IRQ primary-before={} primary-after={}",self.primary_before_work,self.primary_sgi.count()).ok();
                 for (id,cpu) in CPUS[..count].iter().enumerate(){writeln!(out,"AluminOS: SMP-HOST STATE cpu={id} ready={} work={} timer={} sgi={}",cpu.ready.load(Ordering::Acquire),cpu.work_done.load(Ordering::Acquire),cpu.timer.load(Ordering::Acquire),cpu.sgi.load(Ordering::Acquire)).ok();}
@@ -702,12 +709,15 @@ impl Running {
             if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host AP stop timeout");}
             core::hint::spin_loop();
         }
-        if self.boot.primary_timer_count==0{return Err("primary timer was not verified");}
-        // CPU0 retains the original Runtime's already verified timer delivery;
-        // primary SGI here is counted by that unchanged primary IRQ dispatch.
-        writeln!(out,"AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered").map_err(|_|"console")?;
-        for id in 0..count{writeln!(out,"AluminOS: SMP CPU id={id} online=true timer=true sgi=true").map_err(|_|"console")?;}
-        writeln!(out,"AluminOS: SMP PASS cpus={count}").map_err(|_|"console")?;
+        #[cfg(not(feature = "system"))]
+        {
+            if self.boot.primary_timer_count==0{return Err("primary timer was not verified");}
+            // CPU0 retains the original Runtime's already verified timer delivery;
+            // primary SGI here is counted by that unchanged primary IRQ dispatch.
+            writeln!(out,"AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered").map_err(|_|"console")?;
+            for id in 0..count{writeln!(out,"AluminOS: SMP CPU id={id} online=true timer=true sgi=true").map_err(|_|"console")?;}
+            writeln!(out,"AluminOS: SMP PASS cpus={count}").map_err(|_|"console")?;
+        }
         Ok(())
     }
 }

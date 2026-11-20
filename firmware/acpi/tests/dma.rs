@@ -282,3 +282,38 @@ fn explicit_capacity_and_parent_side_overlap() {
     let b = vec![0; MAX_TABLE_BYTES + 1];
     assert_eq!(evaluate(root(), tables(Some(&b))), Err(DmaError::Capacity));
 }
+
+#[test]
+fn dmar_root_endpoint_selects_scoped_unit_before_segment_default() {
+    let mut b = table(b"DMAR", 48 + 16 + 24);
+    b[36] = 41;
+    let default = &mut b[48..64];
+    default[2..4].copy_from_slice(&16u16.to_le_bytes());
+    default[4] = 1;
+    default[8..16].copy_from_slice(&0xfc801000u64.to_le_bytes());
+    let scoped = &mut b[64..];
+    scoped[2..4].copy_from_slice(&24u16.to_le_bytes());
+    scoped[8..16].copy_from_slice(&0xfc800000u64.to_le_bytes());
+    scoped[16..].copy_from_slice(&[1, 8, 0, 0, 0, 0, 2, 0]);
+    checksum(&mut b);
+
+    let igpu = dmar_root_endpoint(&b, 0, 0, 2, 0).unwrap();
+    assert_eq!(igpu.register_base, 0xfc800000);
+    let xhci = dmar_root_endpoint(&b, 0, 0, 20, 0).unwrap();
+    assert_eq!(xhci.register_base, 0xfc801000);
+    assert_eq!(xhci.host_address_bits, 42);
+    assert_eq!(dmar_root_endpoint(&b, 1, 0, 20, 0), Err(DmaError::Requester));
+}
+
+#[test]
+fn dmar_bridge_scope_covers_only_downstream_requesters() {
+    let mut b = table(b"DMAR", 72);
+    b[36] = 41;
+    b[50..52].copy_from_slice(&24u16.to_le_bytes());
+    b[56..64].copy_from_slice(&0xfc800000u64.to_le_bytes());
+    b[64..].copy_from_slice(&[2, 8, 0, 0, 0, 4, 6, 1]);
+    checksum(&mut b);
+    assert!(dmar_endpoint(&b, 0, 4, &[[6, 1], [0, 0]]).is_ok());
+    assert_eq!(dmar_endpoint(&b, 0, 4, &[[6, 1]]), Err(DmaError::Requester));
+    assert_eq!(dmar_endpoint(&b, 0, 4, &[[7, 1], [0, 0]]), Err(DmaError::Requester));
+}

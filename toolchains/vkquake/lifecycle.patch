@@ -590,12 +590,23 @@
 +			break;
  		task_t	*task = &tasks[task_index];
  		ANNOTATE_HAPPENS_AFTER (task);
-@@ -451,6 +454,47 @@
+@@ -451,6 +454,58 @@
  	for (int i = 0; i < num_workers; ++i)
  	{
 -		SDL_DetachThread (SDL_CreateThread (Task_Worker, va ("Task_Worker_%d", i), (void *)(intptr_t)i));
 -	}
++#ifdef __aluminos__
++		extern int aluminos_thread_v1_creation_home (size_t, size_t *);
++		size_t previous;
++		if (num_pinned_workers && aluminos_thread_v1_creation_home ((size_t)pinned_workers_core_ids[i], &previous))
++			Sys_Error ("Cannot select CPU %d for worker %d", pinned_workers_core_ids[i], i);
++#endif
 +		worker_threads[i] = SDL_CreateThread (Task_Worker, va ("Task_Worker_%d", i), (void *)(intptr_t)i);
++#ifdef __aluminos__
++		size_t discarded;
++		if (num_pinned_workers && aluminos_thread_v1_creation_home (previous, &discarded))
++			Sys_Error ("Cannot restore thread creation policy after worker %d", i);
++#endif
 +		if (!worker_threads[i])
 +			Sys_Error ("Could not create task worker: %s", SDL_GetError ());
 +	}

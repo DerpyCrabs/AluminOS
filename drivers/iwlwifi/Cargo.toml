@@ -1,0 +1,4 @@
+[package]
+name = "aluminos-iwlwifi"
+version = "0.1.0"
+edition = "2024"

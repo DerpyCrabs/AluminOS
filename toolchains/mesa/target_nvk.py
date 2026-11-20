@@ -129,6 +129,18 @@ def adapt(name, text):
         text = replace_once(text, '#include "nvk_queue.h"',
                             '#include "nvk_queue.h"\n#include "nvk_native_memory.h"\n#include "nvk_native_exec_batch.h"')
 
+        # The native GR channel is shared across exclusive desktop clients.
+        # Restore Mesa's per-queue hardware state after another device used it.
+        text += """
+VkResult aluminos_nvk_restore_queue(VkQueue handle)
+{
+   struct nvk_queue *queue = container_of(vk_queue_from_handle(handle), struct nvk_queue, vk);
+   nvk_queue_heap_state_init(&queue->heap_state);
+   nvk_queue_slm_state_finish(nvk_queue_device(queue), &queue->slm_state);
+   nvk_queue_slm_state_init(&queue->slm_state);
+   return nvk_queue_init_context_state(queue);
+}
+"""
         # Coalesce only inside one already dependency-ordered Vulkan submit.
         text = replace_once(text, 'static VkResult\nnvk_queue_submit_exec(', 'static VkResult\nnvk_queue_native_emit(void *data, uint32_t count,\n                      const struct nvkmd_ctx_exec *execs)\n{\n   struct nvk_queue *queue = data;\n   return nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base, count, execs);\n}\n\nstatic VkResult\nnvk_queue_submit_exec(')
         text = replace_once(text, '   for (unsigned i = 0; i < submit->command_buffer_count; i++) {\n      struct nvk_cmd_buffer *cmd =\n         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);\n      result = nvk_queue_exec_cmd_buffer(queue, cmd);\n      if (result != VK_SUCCESS)\n         return result;\n   }\n\n', '   /* Validate all method chains before publishing any part of this submit. */\n   for (unsigned i = 0; i < submit->command_buffer_count; i++) {\n      struct nvk_cmd_buffer *cmd =\n         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);\n      uint32_t chain = 0;\n      util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {\n         if (!push->range) continue;\n         if (++chain > NVK_NATIVE_EXEC_LIMIT) {\n            result = VK_ERROR_UNKNOWN;\n            return result;\n         }\n         if (!push->incomplete) chain = 0;\n      }\n      if (chain) { result = VK_ERROR_UNKNOWN; return result; }\n   }\n\n   struct nvk_native_exec_batch batch = {0};\n   for (unsigned i = 0; i < submit->command_buffer_count; i++) {\n      struct nvk_cmd_buffer *cmd =\n         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);\n      util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {\n         if (!push->range) continue;\n         struct nvkmd_ctx_exec exec = {\n            .addr = push->addr, .size_B = push->range,\n            .incomplete = push->incomplete, .no_prefetch = push->no_prefetch,\n         };\n         result = nvk_native_exec_batch_add(&batch, exec,\n                                            nvk_queue_native_emit, queue);\n         if (result != VK_SUCCESS) return result;\n      }\n   }\n   result = nvk_native_exec_batch_flush(&batch, nvk_queue_native_emit, queue);\n   if (result != VK_SUCCESS) return result;\n\n')

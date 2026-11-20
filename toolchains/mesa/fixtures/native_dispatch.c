@@ -50,10 +50,10 @@ int main(int argc,char **argv) {
  creation_home=3;fail_create=1;assert(!aluminos_nvk_dispatch_create((void*)42));assert(creation_home==3);fail_create=0;
  for(int round=0;round<4;round++) {
   struct aluminos_nvk_dispatch *d=aluminos_nvk_dispatch_create((void*)42);assert(d);assert(creation_home==3);
-  struct argument a={.input=19,.caller=thrd_current(),.expect_inline=1};
-  assert(aluminos_nvk_dispatch_call(d,operation,&a)==20 && a.output==133);
   thrd_t clients[3];
   for(int i=0;i<3;i++){creation_home=(size_t)i+1;assert(mock_create(&clients[i],client,d)==thrd_success);}
+  struct argument a={.input=19,.caller=thrd_current(),.expect_inline=1};
+  assert(aluminos_nvk_dispatch_call(d,operation,&a)==20 && a.output==133);
   for(int i=0;i<3;i++){int result;assert(thrd_join(clients[i],&result)==thrd_success && !result);}
   assert(!aluminos_nvk_dispatch_finish());
   aluminos_nvk_dispatch_destroy(d);

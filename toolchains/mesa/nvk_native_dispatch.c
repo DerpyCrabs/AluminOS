@@ -19,6 +19,7 @@ struct profile_record {
    atomic_bool published;
    const char *name;
    uint64_t start, invoke_start, invoke_end, returned;
+   uint64_t posted, dequeued, reply_ready, reply_observed;
    int32_t result;
    bool same_home;
 };
@@ -69,10 +70,12 @@ void aluminos_nvk_dispatch_profile_end(void)
       struct profile_record *r = &profile_records[i];
       if (!atomic_load_explicit(&r->published, memory_order_acquire)) continue;
       ++complete;
-      fprintf(stderr, "dispatch-profile-call %llu %s %s %llu %llu %llu %llu %d\n",
+      fprintf(stderr, "dispatch-profile-call %llu %s %s %llu %llu %llu %llu %d posted=%llu dequeued=%llu reply_ready=%llu reply_observed=%llu\n",
          (unsigned long long)i, r->name, r->same_home ? "samehome" : "crosshome",
          (unsigned long long)r->start, (unsigned long long)r->invoke_start,
-         (unsigned long long)r->invoke_end, (unsigned long long)r->returned, r->result);
+         (unsigned long long)r->invoke_end, (unsigned long long)r->returned, r->result,
+         (unsigned long long)r->posted, (unsigned long long)r->dequeued,
+         (unsigned long long)r->reply_ready, (unsigned long long)r->reply_observed);
    }
    fprintf(stderr, "dispatch-profile-summary reserved=%llu complete=%llu overflow=%llu incomplete=%llu\n",
       (unsigned long long)n, (unsigned long long)complete,
@@ -86,14 +89,17 @@ struct request {
    void *context, *argument;
    int32_t result;
    bool done;
+   cnd_t completed;
+   struct request *next;
    struct profile_record *profile;
 };
 struct service {
    mtx_t mutex;
+   mtx_t execution;
    cnd_t changed;
    thrd_t worker;
    size_t home, leases;
-   struct request *pending;
+   struct request *pending, *tail;
    bool stopping;
 };
 struct aluminos_nvk_dispatch {struct service *service;void *context;};
@@ -115,12 +121,19 @@ static int serve(void *argument)
       while (!s->pending && !s->stopping) check(cnd_wait(&s->changed, &s->mutex));
       if (s->stopping) break;
       struct request *r = s->pending;
+      if (r->profile) r->profile->dequeued = profile_now();
+      s->pending = r->next;
+      if (!s->pending) s->tail = NULL;
+      check(mtx_unlock(&s->mutex));
+      check(mtx_lock(&s->execution));
       if (r->profile) r->profile->invoke_start = profile_now();
       r->result = r->invoke(r->context, r->argument);
       if (r->profile) r->profile->invoke_end = profile_now();
+      check(mtx_unlock(&s->execution));
+      check(mtx_lock(&s->mutex));
+      if (r->profile) r->profile->reply_ready = profile_now();
       r->done = true;
-      s->pending = NULL;
-      check(cnd_broadcast(&s->changed));
+      check(cnd_signal(&r->completed));
    }
    check(mtx_unlock(&s->mutex));
    return 0;
@@ -132,13 +145,19 @@ static struct service *create_service(size_t home)
    s->home=home;
    if(mtx_init(&s->mutex,mtx_plain)!=thrd_success){free(s);return NULL;}
    if(cnd_init(&s->changed)!=thrd_success){mtx_destroy(&s->mutex);free(s);return NULL;}
+   if (mtx_init(&s->execution, mtx_plain) != thrd_success) {
+      cnd_destroy(&s->changed);
+      mtx_destroy(&s->mutex);
+      free(s);
+      return NULL;
+   }
    size_t previous;int created=thrd_error;
    if(!aluminos_thread_v1_creation_home(home,&previous)) {
       created=thrd_create(&s->worker,serve,s);
       size_t ignored;
       if(aluminos_thread_v1_creation_home(previous,&ignored))abort();
    }
-   if(created!=thrd_success){cnd_destroy(&s->changed);mtx_destroy(&s->mutex);free(s);return NULL;}
+   if(created!=thrd_success){mtx_destroy(&s->execution);cnd_destroy(&s->changed);mtx_destroy(&s->mutex);free(s);return NULL;}
    return s;
 }
 struct aluminos_nvk_dispatch *aluminos_nvk_dispatch_create(void *context)
@@ -166,16 +185,28 @@ int32_t aluminos_nvk_dispatch_call_named(struct aluminos_nvk_dispatch *d, const 
    check(mtx_lock(&s->mutex));
    if(s->stopping){check(mtx_unlock(&s->mutex));return profile_return(profile, -4);}
    if(home==s->home) {
+      check(mtx_unlock(&s->mutex));
+      check(mtx_lock(&s->execution));
       if (profile) profile->invoke_start = profile_now();
       int32_t result=invoke(d->context,argument);
       if (profile) profile->invoke_end = profile_now();
-      check(mtx_unlock(&s->mutex));return profile_return(profile, result);
+      check(mtx_unlock(&s->execution));return profile_return(profile, result);
    }
-   while(s->pending)check(cnd_wait(&s->changed,&s->mutex));
-   struct request r={.invoke=invoke,.context=d->context,.argument=argument,.profile=profile};
-   s->pending=&r;check(cnd_broadcast(&s->changed));
-   while(!r.done)check(cnd_wait(&s->changed,&s->mutex));
-   check(mtx_unlock(&s->mutex));return profile_return(profile, r.result);
+   struct request r = {.invoke=invoke, .context=d->context, .argument=argument, .profile=profile};
+   if (cnd_init(&r.completed) != thrd_success) {
+      check(mtx_unlock(&s->mutex));
+      return profile_return(profile, -4);
+   }
+   if (s->tail) s->tail->next = &r;
+   else s->pending = &r;
+   s->tail = &r;
+   if (profile) profile->posted = profile_now();
+   check(cnd_signal(&s->changed));
+   while (!r.done) check(cnd_wait(&r.completed, &s->mutex));
+   if (profile) profile->reply_observed = profile_now();
+   check(mtx_unlock(&s->mutex));
+   cnd_destroy(&r.completed);
+   return profile_return(profile, r.result);
 }
 void aluminos_nvk_dispatch_destroy(struct aluminos_nvk_dispatch *d)
 {
@@ -197,7 +228,7 @@ bool aluminos_nvk_dispatch_finish(void)
       check(mtx_lock(&s->mutex));if(s->pending)abort();s->stopping=true;
       check(cnd_broadcast(&s->changed));check(mtx_unlock(&s->mutex));
       int result;check(thrd_join(s->worker,&result));if(result)abort();
-      cnd_destroy(&s->changed);mtx_destroy(&s->mutex);free(s);services[i]=NULL;
+      cnd_destroy(&s->changed);mtx_destroy(&s->execution);mtx_destroy(&s->mutex);free(s);services[i]=NULL;
    }
    check(mtx_unlock(&registry));return true;
 }

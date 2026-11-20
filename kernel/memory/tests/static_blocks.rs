@@ -315,13 +315,17 @@ fn no_op_publication_and_changed_old_block_cannot_certify_extension() {
     assert_eq!(*store.0.borrow(), before);
 }
 #[test]
-fn retains_conservative_four_k_equivalent_budget_even_for_dense_blocks() {
+fn dense_blocks_fit_the_arena_while_four_kib_leaves_exhaust_it() {
     let mut manifest = Manifest::<16>::new();
     manifest
         .insert(mapping(0x200000, 0x400000, 5 * 512, Permissions::ReadWrite))
         .unwrap();
+    let tables = build::<_, _, 4, 16>(Store::new(), format(true), manifest.clone())
+        .unwrap().verify().unwrap();
+    assert_eq!(tables.report().block_leaves, 5);
+    assert_eq!(tables.report().leaf_pages, 5 * 512);
     assert_eq!(
-        required_pages::<_, _, 4, 16>(&Store::new(), &format(true), &manifest),
+        required_pages::<_, _, 4, 16>(&Store::new(), &format(false), &manifest),
         Err(TableError::Capacity)
     );
 }

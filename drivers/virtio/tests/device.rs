@@ -10,6 +10,26 @@ impl InputSink for Sink {
     }
 }
 #[test]
+fn translated_queue_requires_platform_access_before_dma() {
+    for translated in [false, true] {
+        for offered in [false, true] {
+            let (backend, state) = model();
+            state.borrow_mut().translated = translated;
+            state.borrow_mut().access_platform = offered;
+            let result = Driver::<_, 8>::initialize(backend, 4);
+            let state = state.borrow();
+            if translated && !offered {
+                assert_eq!(result.err(), Some(Error::Features));
+                assert!(state.regions.is_empty());
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(read(&state.common, 12, Width::U32), 1 | (u64::from(translated) << 1));
+            }
+        }
+    }
+}
+
+#[test]
 fn initializes_and_services_real_ring_layout() {
     let (b, m) = model();
     let mut d = Driver::<_, 8>::initialize(b, 4).unwrap();

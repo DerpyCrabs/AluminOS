@@ -49,6 +49,7 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
             });
         }
     }
+    if !BOUNDARY.load(Ordering::SeqCst) {crate::boot_journal::record_reason(format_args!("{info}"));}
     if PANICKING.swap(true, Ordering::SeqCst) {
         fatal("recursive-panic");
     }
@@ -61,7 +62,9 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     fatal("unwind-returned")
 }
 
+#[track_caller]
 pub fn fatal(reason: &str) -> ! {
+    crate::boot_journal::record_reason(format_args!("component fatal: {reason}"));
     // Take once before formatting: a panic in this sink cannot alias/reenter it.
     let context = FATAL.swap(ptr::null_mut(), Ordering::SeqCst);
     if !context.is_null() {
@@ -78,6 +81,8 @@ pub fn fatal(reason: &str) -> ! {
         console.drain().ok();
         board::exit(false, context.psci);
     }
+    #[cfg(all(target_arch="x86_64",feature="test-network"))]
+    crate::arch::tco::reset_active_trial();
     crate::arch::halt()
 }
 

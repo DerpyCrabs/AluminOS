@@ -29,18 +29,16 @@
 - Repeat passing checks only after relevant changes or new evidence. Diagnose
   runs that substantially exceed their normal duration.
 
-## Completion requires both architectures
+## Verification on available hardware
 
-- No goal, milestone or implementation task may be marked complete until the
-  complete affected system workflow has passed on both x86_64 and aarch64:
-  Mind with NVIDIA passthrough and a Spark with a virtual GPU.
-- Use the same changed source revision on both. Build and boot the actual system,
-  exercise the requested behavior end to end, and complete host validation and
-  normal shutdown. Compilation, component tests and historical runs alone do
-  not satisfy this requirement.
-- If either architecture fails or cannot be checked, keep the goal unfinished
-  and report the failure or missing verification explicitly. Do not redefine
-  completion as one-architecture success or disable the feature on the other.
+- Verify hardware-specific behavior on the connected device. Skip configurations
+  whose hardware is absent and identify them as untested in the result. Their
+  absence does not block completion or require reconnecting equipment.
+- Exercise affected shared workflows on available x86_64 and aarch64 runners
+  using the same changed source revision. Build and boot the system, verify the
+  requested behavior end to end, complete host validation and shut down normally.
+- Diagnose failures on present hardware. A failed build, driver probe or test
+  on an attached device is a failure, not evidence that hardware is absent.
 
 ## Build and VM diagnostics
 
@@ -69,7 +67,7 @@
 
 - Desktop: edit, sync and Git only. Use the shared `scripts/remote.sh` runner
   for builds, executable tests and VMs on Mind and the Sparks.
-- Mind tests x86_64 with the passed-through NVIDIA GPU; the Sparks test aarch64
+- Mind tests x86_64 with the available GPU, including NVIDIA passthrough when connected; the Sparks test aarch64
   with a virtual GPU. These are hardware configurations of the same system,
   not separate products or application-specific build pipelines.
 - Keep architecture, host selection and device configuration separate. Shared

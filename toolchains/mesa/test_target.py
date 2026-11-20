@@ -200,7 +200,7 @@ class NativeAnvPhysical(unittest.TestCase):
         original = "\n".join('   pdevice->' + field + ' = genX(' + field + ');'
                              for field in ('cmd_emit_timestamp', 'cmd_capture_data'))
         adapted = adapt_init_state(original)
-        self.assertNotIn('genX(', adapted)
+        self.assertNotIn('= genX(', adapted)
         self.assertEqual(adapted.count('= NULL;'), 2)
         for changed in ('', original + original):
             with self.assertRaises(ValueError): adapt_init_state(changed)

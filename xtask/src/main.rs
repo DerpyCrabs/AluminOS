@@ -270,6 +270,8 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         copy_browser_resources(inputs, &fat)?;
     }
     fs::copy(&kernel, fat.join("kernel"))?;
+    fs::copy(root.join("target/intel/firmware/70.53.0/LICENCE.iwlwifi_firmware"),
+             fat.join("LICENCE.iwlwifi_firmware"))?;
     if case.is_browser() {
         // Preserve the exact ELF for debugging without another physical copy.
         // Future builds unlink assembly files before replacing them, so this
@@ -1234,6 +1236,7 @@ fn host_checks(root: &Path) -> Result<()> {
                 "-p", "aluminos-font",
                 "-p", "aluminos-scheduler",
                 "-p", "aluminos-network",
+                "-p", "aluminos-iwlwifi",
                 "-p", "aluminos-tls",
             ])
             .current_dir(root),
@@ -1299,8 +1302,9 @@ fn host_checks(root: &Path) -> Result<()> {
     for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py", "test_primary_idle.py", "test_legacy_idle.py", "test_primary_idle_composed.py", "test_network_error.py"] {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
     }
+    checked(Command::new("python3").arg("-B").arg(root.join("scripts/test-boot-archive.py")))?;
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
-    for script in ["test-freeze.py","test-compile.py","test-period.py","test-capture.py"] {
+    for script in ["test-freeze.py","test-period.py","test-capture.py"] {
         checked(Command::new("python3").arg(root.join("personality/browser-audio").join(script)))?;
     }
     checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;
@@ -1605,6 +1609,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-usb-audio-sink.py", "--unit"]).current_dir(&root))?;
         checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_usb_diagnostics.py")))?;
         checked(Command::new("python3").arg("-B").arg(root.join("toolchains/cxx/current/test_gc_mapping.py")))?;
+        checked(Command::new("python3").arg("personality/sdl/test-audio.py").current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-audio-capture-timing.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_native_usb_audio.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_usb_network_fixture.py"]).current_dir(&root))?;

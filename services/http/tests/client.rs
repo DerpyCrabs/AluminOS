@@ -337,6 +337,24 @@ fn real_tcp_tls_status_headers_body_and_large_owned_request_under_backpressure()
     let (root, _) = fixture(); let id = start(&mut m, &root, 10_001); assert!(id.get() > 1); assert!(m.cancel(id).is_some());
 }
 #[test]
+fn compressed_tls_response_can_span_multiple_delivery_turns() {
+    let gzip = include_bytes!("fixtures/repeated-body.gz");
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", gzip.len()).into_bytes();
+    response.extend_from_slice(gzip);
+    let (events, request, _) = exchange(&response, Vec::new(), false);
+    assert!(request.windows(b"Accept-Encoding: gzip".len()).any(|w| w == b"Accept-Encoding: gzip"));
+    assert!(matches!(events.last(), Some(Event::Finish { result: Ok(()), .. })));
+    let mut decoded = Vec::new();
+    for event in events {
+        if let Event::Body { bytes, .. } = event {
+            assert!(bytes.len() <= aluminos_tls::MAX_PLAINTEXT);
+            decoded.extend(bytes);
+        }
+    }
+    assert_eq!(decoded, b"abcde".repeat(20000));
+}
+
+#[test]
 fn real_tls_rejects_wrong_identity_and_codec_unsupported_or_truncated_response() {
     let (events, _, _) = exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", vec![], true);
     assert!(matches!(events.as_slice(), [Event::Finish { result: Err(aluminos_http::client::Error::Tls(_)), .. }]));

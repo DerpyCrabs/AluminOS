@@ -283,8 +283,12 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         })())
     }
     pub unsafe fn futex_wake(&self, p: *mut i32, all: bool) -> i32 {
+        let count = unsafe { self.futex_wake_count(p, all) };
+        if count < 0 { -count } else { 0 }
+    }
+    pub unsafe fn futex_wake_count(&self, p: *mut i32, all: bool) -> i32 {
         self.check();
-        code((|| {
+        let result = (|| {
             valid(p, 1)?;
             self.with_pinned_memory(p as usize, 4, || {
                 self.backend.wake(
@@ -292,7 +296,23 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                     if all { Wake::All } else { Wake::One },
                 )
             })
-        })())
+        })();
+        match result {
+            Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
+            Err(error) => -abi::errno(error),
+        }
+    }
+    pub unsafe fn set_thread_name(&self, tcb: *mut c_void, name: *const c_char) -> i32 {
+        self.check();
+        let result = self.task(tcb).and_then(|task| {
+            self.backend.set_task_name(task, unsafe { string(name, 16) }?)
+        });
+        match result {
+            Ok(()) => 0,
+            Err(Error::Missing) => 3,
+            Err(Error::NameTooLong) => 34,
+            Err(error) => abi::errno(error),
+        }
     }
     pub unsafe fn thread_name(&self, tcb: *mut c_void, out: *mut c_char, size: usize) -> i32 {
         self.check();

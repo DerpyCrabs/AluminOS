@@ -90,6 +90,7 @@ pub struct Backend {
     pub panic_log: Cell<bool>,
     pub reenter_read: Cell<bool>,
     pub reenter_metadata: Cell<bool>,
+    task_name: RefCell<Vec<u8>>,
     pub messages: RefCell<Vec<Vec<u8>>>,
     pub pages: Rc<Cell<usize>>,
     pub files: std::sync::Arc<DropCount>,
@@ -97,7 +98,7 @@ pub struct Backend {
     pub lock_conflict: Cell<Option<FileLock>>,
     pub lock_query: Cell<Option<(u64,u64,FileLockKind)>>,
     pub io_hook: RefCell<Option<Box<dyn Fn()>>>,
-    pub park_pair: Option<std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>>,
+    pub park_pair: Option<std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>,
     pub park_entered: Option<std::sync::mpsc::SyncSender<()>>,
     pub opens: Cell<usize>,
     pub data: RefCell<Vec<u8>>,
@@ -133,6 +134,7 @@ impl Backend {
             panic_log: Cell::new(false),
             reenter_read: Cell::new(false),
             reenter_metadata: Cell::new(false),
+            task_name: RefCell::new(b"task".to_vec()),
             messages: RefCell::new(Vec::new()),
             pages: Rc::new(Cell::new(0)),
             files: std::sync::Arc::new(DropCount(std::sync::atomic::AtomicUsize::new(0))),
@@ -429,15 +431,19 @@ unsafe impl NativeServices for Backend {
     fn task_id(&self) -> TaskId {
         TaskId::assigned(23).unwrap()
     }
+    fn set_task_name(&self, task: TaskId, name: &[u8]) -> Result<()> {
+        if task.get() != 23 { return Err(Error::Missing); }
+        *self.task_name.borrow_mut() = name.to_vec();
+        Ok(())
+    }
     fn task_name(&self, task: TaskId, out: &mut [u8]) -> Result<usize> {
         if task.get() != 23 {
             return Err(Error::Missing);
         }
-        if out.len() < 4 {
-            return Err(Error::NameTooLong);
-        }
-        out[..4].copy_from_slice(b"task");
-        Ok(4)
+        let name = self.task_name.borrow();
+        let out = out.get_mut(..name.len()).ok_or(Error::NameTooLong)?;
+        out.copy_from_slice(&name);
+        Ok(name.len())
     }
     fn diagnostic(&self, text: &[u8]) {
         assert!(!self.panic_log.get(), "injected backend panic");
@@ -449,7 +455,8 @@ unsafe impl NativeServices for Backend {
     fn compare_park(&self, word: &AtomicI32, expected: i32, _: Option<Duration>) -> Result<()> {
         assert_eq!(self.depth.get(), 0);
         if let Some(pair) = &self.park_pair {
-            let lock = pair.0.lock().unwrap();
+            let mut lock = pair.0.lock().unwrap();
+            *lock += 1;
             if let Some(entered) = &self.park_entered { entered.send(()).unwrap(); }
             let (_guard, timeout) = pair.1.wait_timeout_while(lock, std::time::Duration::from_secs(5), |_| word.load(std::sync::atomic::Ordering::Acquire) == expected).unwrap();
             assert!(!timeout.timed_out(), "cursor waiter was not awakened");
@@ -463,8 +470,16 @@ unsafe impl NativeServices for Backend {
         self.waits.set(self.waits.get() + 1);
         Err(Error::TimedOut)
     }
-    fn wake(&self, _: &AtomicI32, _: Wake) -> Result<()> {
-        if let Some(pair) = &self.park_pair { let _lock = pair.0.lock().unwrap(); pair.1.notify_all(); return Ok(()) }
+    fn wake(&self, _: &AtomicI32, wake: Wake) -> Result<usize> {
+        if let Some(pair) = &self.park_pair {
+            let mut waiters = pair.0.lock().unwrap();
+            let count = match wake {
+                Wake::One => { pair.1.notify_one(); (*waiters).min(1) }
+                Wake::All => { pair.1.notify_all(); *waiters }
+            };
+            *waiters -= count;
+            return Ok(count);
+        }
         Err(Error::Missing)
     }
     fn yield_now(&self) {

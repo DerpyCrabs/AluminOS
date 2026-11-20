@@ -6,8 +6,46 @@ use aluminos_memory::{VirtAddr,VirtRange};
 use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resources,Space},
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
-pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Usb(aluminos_usb::Error), Nvme(aluminos_nvme::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
-pub struct Evidence {pub intel:Option<crate::intel_memory::Retained>,pub nvme:Vec<crate::nvme_device::NativeNvme>,#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
+pub enum Error { WifiFirmware(aluminos_iwlwifi::firmware::Error), Root(&'static str), Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Block(aluminos_virtio::Error), Usb(aluminos_usb::Error), Nvme(aluminos_nvme::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
+pub struct WifiBoot {
+    pending_scan: Option<(usize,u64,u8)>,
+    pub(crate) tx_sequence: u16,
+    pub(crate) management_pending: bool,
+    pub(crate) management_status: Option<u8>,
+    pub(crate) legacy_tlc_v4: bool,
+    pub(crate) peer_queue_supported: bool,
+    pub(crate) explicit_mfp: bool,
+    pub(crate) management_queue: Option<(u16, u16)>,
+    pub(crate) rx_released: usize,
+    pub(crate) rx_free_write: usize,
+    pub(crate) command_write: Option<u16>,
+    #[cfg(feature="test-network")] pub profile: Option<aluminos_network::wifi::PersonalProfile>,
+    pub association: Option<crate::iwlwifi_device::Association>,
+    pub(crate) error_tables: Vec<(u8, u32)>,
+    pub(crate) phy_band: Option<u8>,
+    pub dual_band_concurrent: bool,
+    pub station_address: [u8; 6],
+    pub networks: Vec<aluminos_iwlwifi::station::Bss>,
+    pub radio: Option<aluminos_iwlwifi::nvm::Radio>,
+    pub backend: crate::virtio_device::Backend,
+    pub memory: crate::dma::DeviceBuffer<'static,'static,'static,'static>,
+    pub context: aluminos_iwlwifi::context::BootContext,
+}
+
+impl WifiBoot {
+    fn finish_boot_scan(&mut self, host:&BootstrapHost, console:&mut crate::board::Console, _launch:&crate::boot_launch::Verified) {
+        let Some((index, started, channels))=self.pending_scan.take() else {return;};
+        let survey=self.survey(host,index,started,console);
+        writeln!(console,"AluminOS: AX211 survey={survey:?} channels={channels} head={:?}",self.rx_head()).ok();
+        #[cfg(feature="test-browser-shell")]
+        if survey.is_ok() {
+            crate::shell_native::publish_wifi_scan(&self.networks);
+            if let Some(profile)=_launch.wifi_profile.lock().take() {crate::shell_native::autoconnect(profile);}
+        }
+    }
+}
+
+pub struct Evidence {pub wifi:Option<WifiBoot>,#[cfg(all(feature="native-ext4",feature="test-input"))] pub discovered_root:Option<crate::ext4_mount::MountedRoot>,pub intel:Option<crate::intel_memory::Retained>,pub nvme:Vec<crate::nvme_device::NativeNvme>,#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 fn stage(console:&mut crate::board::Console,host:&BootstrapHost,previous:&mut u64,name:&str) {
     let ns=host.now_ns();
@@ -86,6 +124,10 @@ pub unsafe fn start(
     let host=unsafe {install_host(heap,active,runtime,acpi,shared,image,entries,display)?};
     stage(console,host,&mut previous,"host-installed");
     unsafe {
+        #[cfg(all(target_arch="x86_64",feature="test-browser-smp",feature="test-input",feature="test-network"))]
+        let reset_port=crate::arch::reset_port(acpi.fadt());
+        #[cfg(feature="test-network")]
+        crate::remote_control::configure(launch, acpi.fadt());
         let mut interpreter=acpi.start_interpreter().map_err(|error| Error::Start(error, host.allocation_failure()))?;
         stage(console,host,&mut previous,"interpreter-ready");
         let roots=interpreter.pci_roots().map_err(|error| Error::Roots(error, host.allocation_failure()))?;
@@ -95,7 +137,7 @@ pub unsafe fn start(
         let irq=host.disable_interrupts();
         let interpreter:&'static aluminos_acpi::pci::Interpreter<'static>=Box::leak(Box::new(interpreter));
         host.restore_interrupts(irq);
-        let mut evidence=Evidence {intel:None,nvme:Vec::new(),#[cfg(feature="native-ext4")] block_source:None,#[cfg(feature="test-nvidia-retained")] nvidia_display:None,#[cfg(feature="test-nvidia")] nvidia:None,#[cfg(feature="test-block")] block:None,#[cfg(feature="test-audio")] audio:None,#[cfg(feature="test-gpu")] gpu:None,#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
+        let mut evidence=Evidence {wifi:None,#[cfg(all(feature="native-ext4",feature="test-input"))] discovered_root:None,intel:None,nvme:Vec::new(),#[cfg(feature="native-ext4")] block_source:None,#[cfg(feature="test-nvidia-retained")] nvidia_display:None,#[cfg(feature="test-nvidia")] nvidia:None,#[cfg(feature="test-block")] block:None,#[cfg(feature="test-audio")] audio:None,#[cfg(feature="test-gpu")] gpu:None,#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
         for root in roots.iter() {
             let dma=root.namespace_dma();
             evidence.dma_nodes+=dma.examined_nodes();
@@ -116,148 +158,157 @@ pub unsafe fn start(
         }
         if evidence.roots==0 {return Err(Error::EmptyRoot);}
         let inventory=crate::pci_guest::run(host,interpreter.acpi(),&roots).map_err(Error::Inventory)?;
+        // Read the firmware-owned ASLS while the device still has its boot
+        // configuration. The later exclusive driver claim performs PCIe FLR.
+        let intel_connectors = if let Some(f) = crate::intel_gpu::discover(inventory.functions()) {
+            let a = f.address;
+            let config = host.pci_open(PciAddress::new(a.segment, a.bus, a.device(), a.function())
+                .map_err(Error::Native)?).map_err(Error::Native)?;
+            let result = host.pci_read(&config, 0xfc, Width::U32);
+            host.pci_close(config);
+            let address = result.map_err(Error::Native)?;
+            writeln!(console, "AluminOS: Intel firmware ASLS={address:#x}").ok();
+            if address == 0 { None } else {
+                let wiring = crate::intel_memory::firmware_connectors(host, address);
+                writeln!(console, "AluminOS: Intel firmware connector wiring={wiring:?}").ok();
+                Some(wiring)
+            }
+        } else { None };
+        #[cfg(all(target_arch="x86_64", feature="test-network"))]
+        if let Some(seconds) = launch.watchdog_seconds {
+            let (reset_port, reset_value) = crate::arch::reset_port(interpreter.acpi().fadt()).map_err(|_| Error::Resources)?;
+            crate::arch::faults::REPORT_TICKS.store(crate::arch::time::counter_frequency().unwrap_or(0).saturating_mul(2),core::sync::atomic::Ordering::Release);
+            crate::arch::tco::start_lease(host.now_ns(), seconds, reset_port, reset_value);
+            let arm = || -> Result<(), Error> {
+                // Arrow Lake-H exposes the v6 TCO on the SMBus PCI function.
+                let f = inventory.functions().iter().find(|f| (f.vendor_id, f.device_id) == (0x8086, 0x7722))
+                    .ok_or(Error::MissingDevice)?;
+                let a = f.address;
+                let device = host.pci_open(PciAddress::new(a.segment,a.bus,a.device(),a.function()).map_err(Error::Native)?)
+                    .map_err(Error::Native)?;
+                let base = host.pci_read(&device, 0x50, Width::U32);
+                let ctl = host.pci_read(&device, 0x54, Width::U32);
+                host.pci_close(device);
+                let base = u16::try_from(base.map_err(Error::Native)? & !31).map_err(|_| Error::Resources)?;
+                if ctl.map_err(Error::Native)? & (1 << 8) == 0 { return Err(Error::Resources); }
+                crate::arch::tco::arm(base, seconds).map_err(|_| Error::Resources)
+            };
+            if let Err(error) = arm() {
+                if !matches!(error, Error::MissingDevice) {
+                    writeln!(console,"AluminOS: trial hardware watchdog failed {error:?}; returning to firmware").ok();
+                    crate::arch::tco::reset_active_trial();
+                    return Err(error);
+                }
+                writeln!(console,"AluminOS: no supported TCO device; trial CPU timer interval_s={seconds}").ok();
+            } else {
+                writeln!(console,"AluminOS: trial hardware watchdog armed interval_s={seconds}").ok();
+            }
+        }
+        #[cfg(feature="test-network")]
+        crate::remote_control::inventory(inventory.functions());
+        for (index, function) in inventory.functions().iter().enumerate() {
+            if aluminos_iwlwifi::supports(function.class, function.subclass, function.vendor_id, function.device_id, function.subsystem) {
+                let Some(root) = roots.iter().find(|r| r.segment() == function.address.segment
+                    && r.base_bus() == function.address.bus) else { continue };
+                let mut stage = crate::pci_device::ClaimStage::Inventory;
+                let device = match crate::pci_device::claim_diagnosed(host, root, &inventory, index, &mut stage) {
+                    Ok(device) => device,
+                    Err(error) => {
+                        writeln!(console, "AluminOS: AX211 PCI claim stage={stage:?} error={error:?}").ok();
+                        continue;
+                    }
+                };
+                device.enable_memory().map_err(Error::Native)?;
+                let mut csr = device.bar_window(0, 0, 0x3000).map_err(Error::Native)?;
+                let revision = csr.read32(0x028).map_err(Error::Native)?;
+                let radio = csr.read32(0x09c).map_err(Error::Native)?;
+                writeln!(console, "AluminOS: AX211 CSR revision={revision:#010x} radio={radio:#010x}").ok();
+                let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/iwlwifi-bz-b0-gf-a0-100.ucode"));
+                let firmware = aluminos_iwlwifi::firmware::Firmware::parse(bytes).map_err(Error::WifiFirmware)?;
+                drop(csr);
+                let mut backend = match crate::virtio_device::prepare(host, device, frames, interpreter, launch) {
+                    Ok(backend) => backend,
+                    Err(err) => {
+                        writeln!(console, "AluminOS: AX211 DMA admission failed {err:?}").ok();
+                        continue;
+                    }
+                };
+                let mut memory = backend.allocate_dma(aluminos_iwlwifi::context::DMA_BYTES).map_err(Error::Input)?;
+                let base = memory.address().get();
+                // PCI claim reset the function and disabled bus mastering. No
+                // context or ring address has been published to this device.
+                let context = aluminos_iwlwifi::context::prepare(&firmware, revision as u16, base,
+                    memory.quiescent_bytes_mut()).map_err(Error::WifiFirmware)?;
+                memory.before_doorbell();
+                writeln!(console, "AluminOS: AX211 DMA context={:#x} loader={:#x} bytes={}",
+                    context.context_address, context.loader.address, context.loader.length).ok();
+                let station_address = WifiBoot::read_station_address(&mut backend).map_err(Error::Input)?;
+                let mut wifi = WifiBoot { pending_scan: None, #[cfg(feature="test-network")] profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: firmware.has_capability(40), tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, rx_released: 0, rx_free_write: aluminos_iwlwifi::context::INITIAL_RX_WRITE as usize, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new() };
+                let started = wifi.start_rom(host);
+                let received = started.and_then(|_| wifi.receive_boot(host));
+                let status = wifi.boot_status();
+                writeln!(console, "AluminOS: AX211 ROM receive={received:?} gp/iml/irq/msix-hw/msix-fh/scratch/stage={status:x?}").ok();
+                if let Ok(head) = received {
+                    for index in 0..usize::from(head).min(256) {
+                        let packet = wifi.boot_packet(index);
+                        writeln!(console, "AluminOS: AX211 boot packet index={index} len/header/payload={packet:x?}").ok();
+                    }
+                }
+                if let Ok(head) = received {
+                    let calibration = wifi.calibrate(host, &firmware, head);
+                    writeln!(console, "AluminOS: AX211 PNVM completion={calibration:x?}").ok();
+                    if calibration.is_ok() {
+                        let config = wifi.command(host, 2, 3, &2u32.to_le_bytes());
+                        let nvm = config.and_then(|_| wifi.command(host, 12, 0, &[0;4]));
+                        if nvm.is_ok() {
+                            match wifi.read_radio(host) {
+                                Ok(radio) => {
+                                    writeln!(console, "AluminOS: AX211 NVM version={:#x} channel profiles={} tx={:#x} rx={:#x}", radio.version, radio.count, radio.tx_chains, radio.rx_chains).ok();
+                                    let scan = radio.passive_scan();
+                                    let mut scan_config = [0; 12];
+                                    scan_config[4..8].copy_from_slice(&radio.tx_chains.to_le_bytes());
+                                    scan_config[8..].copy_from_slice(&radio.rx_chains.to_le_bytes());
+                                    let phy = if firmware.command_version(1, 8) == Some(4) &&
+                                        firmware.command_version(5, 8).is_some_and(|v| v >= 3) {
+                                        radio.initial_channel().and_then(|ch| radio.add_phy(ch, firmware.has_capability(40)))
+                                    } else { None };
+                                    let antenna = wifi.command(host, 1, 0x98, &radio.tx_chains.to_le_bytes());
+                                    let configured = antenna.and_then(|_| phy.ok_or(aluminos_virtio::Error::Backend))
+                                        .and_then(|cmd| {
+                                            let slot = wifi.command(host, 1, 8, &cmd)?;
+                                            wifi.phy_band = Some(cmd[12]);
+                                            Ok(slot)
+                                        });
+                                    writeln!(console, "AluminOS: AX211 PHY_CONFIG={configured:?}").ok();
+                                    let configured = configured.and_then(|_| wifi.command(host, 1, 0xc, &scan_config));
+                                    let mac = aluminos_iwlwifi::station::add_station_mac(wifi.station_address);
+                                    let station = configured.and_then(|_| wifi.command(host, 3, 8, &mac));
+                                    writeln!(console, "AluminOS: AX211 station={:02x?} MAC_CONFIG={station:?}", wifi.station_address).ok();
+                                    let link = aluminos_iwlwifi::station::add_station_link(wifi.station_address);
+                                    let linked = station.and_then(|_| wifi.command(host, 3, 9, &link));
+                                    writeln!(console, "AluminOS: AX211 LINK_CONFIG={linked:?}").ok();
+                                    match linked.and_then(|_| wifi.command(host, 1, 0xd, &scan)) {
+                                        Ok(index) => wifi.pending_scan = Some((aluminos_iwlwifi::context::next_rx_slot(index), host.now_ns(), scan[45])),
+                                        Err(error) => { writeln!(console,"AluminOS: AX211 scan command failed {error:?}").ok(); }
+                                    }
+                                    wifi.radio = Some(radio);
+                                }
+                                Err(err) => { writeln!(console, "AluminOS: AX211 NVM read failed {err:?}").ok(); }
+                            }
+                        }
+                    }
+                }
+                if received.is_err() {
+                    for (kind, address) in firmware.error_tables() {
+                        let words = wifi.firmware_error(address);
+                        writeln!(console, "AluminOS: AX211 error-table type={kind} addr={address:#x} valid/id={words:x?}").ok();
+                    }
+                }
+                evidence.wifi = Some(wifi);
+            }
+        }
         evidence.inventory=inventory.summary();
         stage(console,host,&mut previous,"pci-inventory-ready");
-        let has_display = |vendor| inventory.functions().iter().any(|f| f.class == 3 && f.vendor_id == vendor);
-        if has_display(0x8086) {
-            let proof = launch.intel_gpu().ok_or(Error::Native(HostError::Denied))?;
-            let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::EmptyRoot)?;
-            let mut claim_stage=crate::pci_device::ClaimStage::Inventory;
-            let device=crate::pci_device::claim_intel_gpu(host,root,&inventory,&proof,&mut claim_stage)
-                .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage:claim_stage,source}))?;
-            let bytes=device.bar_bytes(0).map_err(Error::Native)?;
-            let command=device.config_read(4,aluminos_acpi::host::Width::U16).map_err(Error::Native)?;
-            if bytes!=16*1024*1024 || command&7!=0 {return Err(Error::Native(HostError::Denied));}
-            // The host permanently owns the function and reserved BARs. Retain
-            // this affine handle for the upcoming GT/GuC owner; DMA stays off.
-            let device=Box::leak(Box::new(device));
-            writeln!(console,"AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06.0 bar0-bytes={bytes} command={}",command&7).ok();
-            match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Render,device,host) {
-                Ok(snapshot)=>{writeln!(console,"AluminOS: Intel GT forcewake=verified released=1 registers={snapshot:?}").ok();}
-                Err(error)=>{writeln!(console,"AluminOS: Intel GT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-            }
-            match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Media,device,host) {
-                Ok(snapshot)=>{writeln!(console,"AluminOS: Intel media GT registers={snapshot:?}").ok();}
-                Err(error)=>{writeln!(console,"AluminOS: Intel media GT unavailable={error:?}").ok();}
-            }
-            match crate::intel_memory::prepare(device,host,interpreter,frames,&proof) {
-                Ok(mut memory)=>{
-                    writeln!(console,"AluminOS: Intel GGTT initialized table-bytes={} address-bytes={} readback=verified bme=admitted",
-                        memory.geometry.table_bytes(),memory.geometry.address_bytes()).ok();
-                    writeln!(console,"AluminOS: Intel GGTT pending-reads={}",memory.ggtt_pending_reads).ok();
-                    writeln!(console,"AluminOS: Intel GuC backing version=70.53.0 firmware-bytes={} signature-bytes={} ggtt=02000000,02100000 upload=not-started",
-                        memory.firmware.len(),memory.signature.len()).ok();
-                    writeln!(console,"AluminOS: Intel GuC discovery ads-bytes={} log-bytes={} params=verified engines=1 upload=not-started",
-                        memory.ads.len(),memory.log.len()).ok();
-                    match crate::intel_memory::boot(&memory,device,host){
-                        Ok(status)=>{writeln!(console,"AluminOS: Intel GuC firmware=ready version=70.53.0 status={status:#x} submissions=0").ok();}
-                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC boot failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    match crate::intel_memory::boot_media(&mut memory,device,host) {
-                        Ok(status)=>{writeln!(console,"AluminOS: Intel media GuC ready status={status:#x} CTB=enabled TLB=acknowledged VCS0=ppgtt-batch-flushed-disabled").ok();}
-                        Err(error)=>{writeln!(console,"AluminOS: Intel media GuC unavailable={error:?}").ok();}
-                    }
-                    match crate::intel_memory::read_hwconfig(&mut memory,device,host){
-                        Ok(summary)=>{writeln!(console,"AluminOS: Intel GuC HWCONFIG bytes={} data={summary:?} response=verified",
-                            memory.hwconfig_copy.as_ref().map_or(0,|bytes|bytes.len())).ok();
-                            if let Some(bytes)=memory.hwconfig_copy.as_ref(){
-                                write!(console,"AluminOS: Intel GuC HWCONFIG raw=").ok();
-                                for byte in bytes{write!(console,"{byte:02x}").ok();}
-                                writeln!(console).ok();
-                            }
-                        }
-                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC MMIO failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    if let Some(topology)=memory.topology.as_ref(){writeln!(console,"AluminOS: Intel topology={topology:?}").ok();}
-                    writeln!(console,"AluminOS: Intel PPGTT root={:#x} bytes={} completion-dma={:#x} completion-gpu=0x100000 active=0",
-                        memory.ppgtt.address().get(),memory.ppgtt.len(),memory.completion.address().get()).ok();
-                    writeln!(console,"AluminOS: Intel RCS context-bytes={} ring-bytes={} lrca={:#x} registered=0",
-                        memory.context.len(),memory.ring.len(),memory.lrca).ok();
-                    match crate::intel_memory::enable_ct(&mut memory,device,host){
-                        Ok((rpn,rp0,limits))=>{
-                            writeln!(console,"AluminOS: Intel GuC CTB enabled bytes={} pat=3",memory.ct.len()).ok();
-                            writeln!(console,"AluminOS: Intel GuC SLPC fused-ratios={rpn}..{rp0} task-limits={limits:#010x}").ok();
-                        }
-                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    match crate::intel_memory::probe_ct(&mut memory,device,host){
-                        Ok(reply)=>{writeln!(console,"AluminOS: Intel GuC CTB response={reply:?} gpu-commands=0").ok();
-                            if reply.kind!=crate::intel_guc_transport::ReplyKind::Failure{return Err(Error::Native(HostError::Denied));}
-                        }
-                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB exchange failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    match crate::intel_memory::register_rcs(&mut memory,device,host){
-                        Ok(reply)=>{writeln!(console,"AluminOS: Intel RCS registration={reply:?} context=1 scheduled=0").ok();
-                            if reply.kind!=crate::intel_guc_transport::ReplyKind::Success || reply.data!=0{return Err(Error::Native(HostError::Denied));}
-                        }
-                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS registration failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    match crate::intel_memory::execute_rcs(&mut memory,device,host){
-                        Ok(result)=>{writeln!(console,"AluminOS: Intel RCS scheduled={:?} context=1 completion={:#x} high={} gpu-commands=1 log-pending={}",result.scheduled,result.low,result.high,result.log_pending).ok();
-                            writeln!(console,"AluminOS: Intel RCS IRQ count={} identity={:#x} msi=disabled source=masked",result.irq_count,result.irq_identity).ok();
-                            writeln!(console,"AluminOS: Intel RCS fence-gpu=0x07400000 space=ggtt batch-space=ppgtt").ok();
-                            writeln!(console,"AluminOS: Intel RCS batch=1 value={:#x} gpu=0x101000 ppgtt=read-only",result.first_batch).ok();
-                            for (index,receipt) in result.repeated.iter().enumerate(){
-                                if let Some((sequence,reply))=receipt.tlb {
-                                    writeln!(console,"AluminOS: Intel RCS tlb-before={} sequence={} reply={reply:?} mode=heavy cache-flush=1",index+2,sequence).ok();
-                                }
-                                if let (Some(disabled),Some(resumed))=(receipt.disabled,receipt.resumed) {
-                                    writeln!(console,"AluminOS: Intel RCS remap={} old-value={:#x} disabled={disabled:?} resumed={resumed:?} ppgtt=cleaned backing=retained",index+2,receipt.old_value).ok();
-                                }
-                                writeln!(console,"AluminOS: Intel RCS repeat={} completion={:#x} high={} irq-count={} identity={:#x} tail={} context=1",index+2,receipt.value,receipt.high,receipt.irq_count,receipt.identity,receipt.tail).ok();
-                                writeln!(console,"AluminOS: Intel RCS batch={} value={:#x} gpu={:#x} ppgtt=read-only",index+2,receipt.batch_value,0x101000+(index+1)*64).ok();
-                            }
-                            writeln!(console,"AluminOS: Intel RCS stream count={} sequence={:#x} tail={} wraps={} fence-bits=64 irq=each batch-value=0xba7c0003",result.stream.count,result.stream.sequence,result.stream.tail,result.stream.wraps).ok();
-                        }
-                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS execution failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    match crate::intel_memory::owner::qualify(&mut memory,device,host){
-                        Ok(())=>{writeln!(console,"AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started").ok();}
-                        Err(error)=>{writeln!(console,"AluminOS: Intel ANV provider failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-                    }
-                    evidence.intel=Some(crate::intel_memory::Retained{memory,device,host});
-                }
-                Err(error)=>{writeln!(console,"AluminOS: Intel GGTT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
-            }
-        }
-        if probe_devices {
-            for (index,function) in inventory.functions().iter().enumerate() {
-                if function.class!=1 || function.subclass!=8 || function.programming_interface!=2 {continue;}
-                let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus)
-                    .ok_or(Error::EmptyRoot)?;
-                let mut claim_stage=crate::pci_device::ClaimStage::Inventory;
-                let device=crate::pci_device::claim_nvme(host,root,&inventory,index,&mut claim_stage)
-                    .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage:claim_stage,source}))?;
-                let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
-                let nvme=crate::nvme_device::initialize(host,backend).map_err(Error::Nvme)?;
-                writeln!(console,"AluminOS: NVMe ready controller={} namespaces={}",evidence.nvme.len(),nvme.namespaces.len()).ok();
-                for ns in &nvme.namespaces {
-                    writeln!(console,"AluminOS: NVMe namespace id={} sectors={} block-bytes={} read-only={}",
-                        ns.id(),ns.sectors(),ns.block_bytes(),ns.read_only()).ok();
-                }
-                evidence.nvme.push(nvme);
-            }
-        }
-
-        #[cfg(feature="test-nvidia")]
-        if has_display(0x10de) {
-            let proof=launch.nvidia_handoff().ok_or(Error::Native(HostError::Denied))?;
-            let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::MissingDevice)?;
-            let mut stage=crate::pci_device::ClaimStage::Inventory;
-            #[cfg(not(feature="test-nvidia-retained"))]
-            { evidence.nvidia=Some(crate::nvidia_probe::initialize(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
-                .map_err(|e|Error::Nvidia(e,stage))?); }
-            #[cfg(feature="test-nvidia-retained")]
-            { let display=crate::nvidia_probe::prepare(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
-                .map_err(|e|Error::Nvidia(e,stage))?;
-                let ([prom_ns,firmware_ns,display_ns],rom_bytes)=display.startup_timing();
-                evidence.nvidia_display=Some(display);
-                let total_ns=aluminos_acpi::host::Host::now_ns(host).saturating_sub(previous);
-                writeln!(console,"AluminOS: NVIDIA startup total_ns={total_ns} prom_ns={prom_ns} firmware_ns={firmware_ns} display_ns={display_ns} rom_bytes={rom_bytes}").ok();
-            }
-        }
-        #[cfg(feature="test-nvidia")]
-        stage(console,host,&mut previous,"nvidia-ready");
         if inventory.functions().is_empty() {return Err(Error::MissingDevice);}
         evidence.input_functions=inventory.functions().iter().filter(|f| {
             if f.vendor_id!=0x1af4 || f.device_id!=0x1052 {return false;}
@@ -278,7 +329,6 @@ pub unsafe fn start(
             let mut devices=Vec::new(); let mut count=0;
             for (index,function) in inventory.functions().iter().enumerate() {
                 if function.vendor_id!=0x1af4 || function.device_id!=0x1052 {continue;}
-                if count==2 {return Err(Error::MissingDevice);}
                 let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
                 let mut stage=crate::pci_device::ClaimStage::Inventory;
                 let device=crate::input_handoff::claim(host,root,&inventory,index,proof,&mut stage)
@@ -286,32 +336,86 @@ pub unsafe fn start(
                 devices.push(crate::input_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
                 count+=1;
             }
-            let mut usb_caps=aluminos_input::Capabilities::default();
-            let mut usb_count=0;
+            use aluminos_input::InputSource;
             for (index,function) in inventory.functions().iter().enumerate() {
                 if function.class!=0x0c || function.subclass!=3 || function.programming_interface!=0x30 {continue;}
-                if evidence.input_functions!=0 {return Err(Error::MissingDevice);}
                 let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
                 let mut stage=crate::pci_device::ClaimStage::Inventory;
+                #[cfg(target_arch="x86_64")]
+                if let Some(table) = interpreter.dma_tables().map_err(Error::Firmware)?.dmar {
+                    let address = function.address;
+                    let unit = aluminos_acpi::dma::dmar_root_endpoint(table, address.segment, address.bus,
+                        address.device(), address.function()).map_err(|_|Error::Native(HostError::Unsupported))?;
+                    let (version, cap, ecap, status) = host.remapper_capabilities(unit).map_err(Error::Native)?;
+                    writeln!(console,"AluminOS: VT-d version={version:#x} cap={cap:#x} ecap={ecap:#x} status={status:#x}").ok();
+                    writeln!(console,"AluminOS: USB VT-d register-base={:#x} bytes={} host-address-bits={}",
+                        unit.register_base,unit.register_bytes,unit.host_address_bits).ok();
+                }
                 writeln!(console,"AluminOS: USB PCI command={:#x} bars={:x?}",function.command,function.bars).ok();
                 let usb_proof=launch.usb_handoff().ok_or(Error::Native(HostError::Denied))?;
                 let device=crate::pci_device::claim_xhci(host,root,&inventory,index,&usb_proof,&mut stage)
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
                 let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
-                let usb=crate::usb_device::initialize(host,backend).map_err(Error::Usb)?;
-                use aluminos_input::InputSource;
+                let has_msix = function.capabilities().iter().any(|c| matches!(c.kind, aluminos_pci::CapabilityKind::Msix(_)));
+                let usb=match crate::usb_device::initialize(host,backend,has_msix) {
+                    Ok(usb)=>usb,
+                    Err(error)=>{
+                        writeln!(console,"AluminOS: xHCI initialization failed at {:?}: {error:?}",function.address).ok();
+                        #[cfg(all(target_arch="x86_64",feature="test-browser-shell",feature="test-browser-smp",feature="test-network"))]
+                        if let (Some(peer),Some(radio))=(launch.journal_peer,evidence.wifi.as_mut()) {
+                            radio.finish_boot_scan(host,console,launch);
+                            if matches!(crate::wifi_network::early_journal(host,radio,peer,launch.journal_key.as_ref()),Ok(true)) {
+                                let (port,value)=reset_port.map_err(|_|Error::Resources)?;
+                                crate::arch::firmware_reset(port,value);
+                            }
+                        }
+                        return Err(Error::Usb(error));
+                    }
+                };
+                for (route,vendor,product) in usb.devices() {
+                    writeln!(console,"AluminOS: USB device root-port={} route={:#x} id={vendor:04x}:{product:04x}",route.root_port(),route.string()).ok();
+                }
                 let caps=usb.capabilities();
-                usb_caps=usb_caps.union(caps);usb_count+=1;
                 writeln!(console,"AluminOS: USB ready controller=xhci keyboard={} relative={} absolute={}",caps.keyboard,caps.relative_pointer,caps.absolute_pointer).ok();
                 devices.push(crate::input_device::NativeInput::Usb(Box::new(usb)));
                 count+=1;
             }
-            if devices.is_empty() || (usb_count!=0 && !usb_caps.desktop_ready()) {return Err(Error::MissingDevice);}
             evidence.inputs=Some(devices);
             evidence.devices=count;
         }
         #[cfg(feature="test-input")]
         stage(console,host,&mut previous,"input-ready");
+        // The radio scans autonomously. Claim storage during that interval,
+        // retaining any failure until the early journal can report it.
+        let nvme_ready = (|| -> Result<(), Error> {
+            if probe_devices {
+                for (index,function) in inventory.functions().iter().enumerate() {
+                    if function.class!=1 || function.subclass!=8 || function.programming_interface!=2 {continue;}
+                    let attachment = roots.iter().find_map(|root| {
+                        if root.segment() != function.address.segment { return None; }
+                        if root.base_bus() == function.address.bus { return Some((root, None)); }
+                        let parent = inventory.functions().iter().find(|candidate|
+                            candidate.address.segment == root.segment() && candidate.address.bus == root.base_bus()
+                            && candidate.bridge.is_some_and(|b| b.directly_connects(root.base_bus(), function.address.bus)))?;
+                        Some((root, Some(parent)))
+                    });
+                    let Some((root, parent)) = attachment else { continue; };
+                    let mut claim_stage=crate::pci_device::ClaimStage::Inventory;
+                    let device=crate::pci_device::claim_nvme(host,root,&inventory,index,parent,&mut claim_stage)
+                        .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage:claim_stage,source}))?;
+                    let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
+                    let nvme=crate::nvme_device::initialize(host,backend,console).map_err(Error::Nvme)?;
+                    writeln!(console,"AluminOS: NVMe ready controller={} namespaces={}",evidence.nvme.len(),nvme.namespaces.len()).ok();
+                    for ns in &nvme.namespaces {
+                        writeln!(console,"AluminOS: NVMe namespace id={} sectors={} block-bytes={} read-only={}",
+                            ns.id(),ns.sectors(),ns.block_bytes(),ns.read_only()).ok();
+                    }
+                    evidence.nvme.push(nvme);
+                }
+            }
+            Ok(())
+        })();
+        if let Some(radio)=evidence.wifi.as_mut(){radio.finish_boot_scan(host,console,launch);}
         #[cfg(feature="test-network")]
         {
             let proof=launch.network_handoff();
@@ -329,12 +433,184 @@ pub unsafe fn start(
                 matches!(input, crate::input_device::NativeInput::Usb(usb) if usb.has_ethernet()));
             #[cfg(not(all(feature="test-browser-smp", feature="test-input")))]
             let usb_network = false;
-            if evidence.network.is_none() && !usb_network {return Err(Error::MissingDevice);}
+            #[cfg(all(target_arch="x86_64", feature="test-browser-smp", feature="test-input"))]
+            if let Some(peer) = launch.journal_peer {
+                for input in evidence.inputs.iter_mut().flatten() {
+                    if let crate::input_device::NativeInput::Usb(usb) = input {
+                        if usb.has_ethernet() {
+                            let Some((config,reboot)) = usb.boot_ethernet(peer,launch.journal_key.as_ref(),crate::usb_device::BootNetworkPhase::Startup).map_err(Error::Usb)? else {
+                                writeln!(console,"AluminOS: early journal receiver unavailable").ok();
+                                break
+                            };
+                            if reboot {
+                                let (port,value)=reset_port.map_err(|_|Error::Resources)?;
+                                crate::arch::firmware_reset(port,value);
+                                return Err(Error::Resources);
+                            }
+                            let [a,b,c,d] = config.address;
+                            writeln!(console, "AluminOS: early USB Ethernet DHCP {a}.{b}.{c}.{d}/{}", config.prefix_len).ok();
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(all(target_arch="x86_64",feature="test-browser-shell",feature="test-browser-smp",feature="test-input"))]
+            if !usb_network && evidence.network.is_none()
+                && let (Some(peer),Some(radio))=(launch.journal_peer,evidence.wifi.as_mut()) {
+                match crate::wifi_network::early_journal(host,radio,peer,launch.journal_key.as_ref()) {
+                    Ok(true) => {
+                        let (port,value)=reset_port.map_err(|_|Error::Resources)?;
+                        crate::arch::firmware_reset(port,value);
+                        return Err(Error::Resources);
+                    }
+                    Err(error) => {writeln!(console,"AluminOS: early Wi-Fi journal={error:?}").ok();}
+                    Ok(false) => {}
+                }
+            }
+            // The desktop offers network configuration before a transport is available.
+            if !cfg!(feature="test-browser-smp") && evidence.network.is_none() && !usb_network {
+                return Err(Error::MissingDevice);
+            }
         }
         #[cfg(feature="test-network")]
         stage(console,host,&mut previous,"network-ready");
+        let initialize_devices = || -> Result<(), Error> {
+        nvme_ready?;
+        let has_display = |vendor| inventory.functions().iter().any(|f| f.class == 3 && f.vendor_id == vendor);
+        if crate::intel_gpu::discover(inventory.functions()).is_some() {
+            #[cfg(target_arch="x86_64")]
+            crate::boot_console::release_screen();
+            let proof = launch.intel_gpu().ok_or(Error::Native(HostError::Denied))?;
+            let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::EmptyRoot)?;
+            let mut claim_stage=crate::pci_device::ClaimStage::Inventory;
+            let device=crate::pci_device::claim_intel_gpu(host,root,&inventory,&proof,&mut claim_stage)
+                .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage:claim_stage,source}))?;
+            let bytes=device.bar_bytes(0).map_err(Error::Native)?;
+            let command=device.config_read(4,aluminos_acpi::host::Width::U16).map_err(Error::Native)?;
+            if bytes!=16*1024*1024 || command&7!=0 {return Err(Error::Native(HostError::Denied));}
+            // The host permanently owns the function and reserved BARs. Retain
+            // this affine handle for the upcoming GT/GuC owner; DMA stays off.
+            let device=Box::leak(Box::new(device));
+            let address = device.address();
+            writeln!(console,"AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf={:02x}:{:02x}.{} bar0-bytes={bytes} command={}",address.bus,address.device(),address.function(),command&7).ok();
+            let qualify_render = launch.application() == crate::application::Application::IntelOffscreen;
+            match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Render,device,host) {
+                Ok(snapshot) if qualify_render=>{writeln!(console,"AluminOS: Intel GT forcewake=verified released=1 registers={snapshot:?}").ok();}
+                Ok(_)=>{}
+                Err(error)=>{writeln!(console,"AluminOS: Intel GT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+            }
+            match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Media,device,host) {
+                Ok(snapshot) if qualify_render=>{writeln!(console,"AluminOS: Intel media GT registers={snapshot:?}").ok();}
+                Ok(_)=>{}
+                Err(error)=>{writeln!(console,"AluminOS: Intel media GT unavailable={error:?}").ok();}
+            }
+            match crate::intel_memory::prepare(device,host,interpreter,frames,&proof) {
+                Ok(mut memory)=>{
+                    writeln!(console,"AluminOS: Intel GGTT initialized table-bytes={} address-bytes={} readback=verified bme=admitted",
+                        memory.geometry.table_bytes(),memory.geometry.address_bytes()).ok();
+                    writeln!(console,"AluminOS: Intel GGTT pending-reads={}",memory.ggtt_pending_reads).ok();
+                    writeln!(console,"AluminOS: Intel GuC backing version=70.53.0 firmware-bytes={} signature-bytes={} ggtt=02000000,02100000 upload=not-started",
+                        memory.firmware.len(),memory.signature.len()).ok();
+                    writeln!(console,"AluminOS: Intel GuC discovery ads-bytes={} log-bytes={} params=verified engines=1 upload=not-started",
+                        memory.ads.len(),memory.log.len()).ok();
+                    match crate::intel_memory::boot(&memory,device,host){
+                        Ok(status)=>{writeln!(console,"AluminOS: Intel GuC firmware=ready version=70.53.0 status={status:#x} submissions=0").ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC boot failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::boot_media(&mut memory,device,host,qualify_render) {
+                        Ok(status)=>{writeln!(console,"AluminOS: Intel media GuC ready status={status:#x} CTB=enabled TLB=acknowledged VCS0=ppgtt-batch-flushed-disabled").ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel media GuC unavailable={error:?}").ok();}
+                    }
+                    match crate::intel_memory::read_hwconfig(&mut memory,device,host){
+                        Ok(summary)=>{writeln!(console,"AluminOS: Intel GuC HWCONFIG bytes={} data={summary:?} response=verified",
+                            memory.hwconfig_copy.as_ref().map_or(0,|bytes|bytes.len())).ok();
+                            if let Some(bytes)=memory.hwconfig_copy.as_ref().filter(|_| qualify_render){
+                                write!(console,"AluminOS: Intel GuC HWCONFIG raw=").ok();
+                                for byte in bytes{write!(console,"{byte:02x}").ok();}
+                                writeln!(console).ok();
+                            }
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC MMIO failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    if let Some(topology)=memory.topology.as_ref(){writeln!(console,"AluminOS: Intel topology={topology:?}").ok();}
+                    writeln!(console,"AluminOS: Intel PPGTT root={:#x} bytes={} completion-dma={:#x} completion-gpu=0x100000 active=0",
+                        memory.ppgtt.address().get(),memory.ppgtt.len(),memory.completion.address().get()).ok();
+                    writeln!(console,"AluminOS: Intel RCS context-bytes={} ring-bytes={} lrca={:#x} registered=0",
+                        memory.context.len(),memory.ring.len(),memory.lrca).ok();
+                    match crate::intel_memory::enable_ct(&mut memory,device,host){
+                        Ok((rpn,rp0,limits))=>{
+                            writeln!(console,"AluminOS: Intel GuC CTB enabled bytes={} pat=3",memory.ct.len()).ok();
+                            writeln!(console,"AluminOS: Intel GuC SLPC fused-ratios={rpn}..{rp0} task-limits={limits:#010x}").ok();
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    if qualify_render {
+                        match crate::intel_memory::probe_ct(&mut memory,device,host){
+                            Ok(reply)=>{writeln!(console,"AluminOS: Intel GuC CTB response={reply:?} gpu-commands=0").ok();
+                                if reply.kind!=crate::intel_guc_transport::ReplyKind::Failure{return Err(Error::Native(HostError::Denied));}
+                            }
+                            Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB exchange failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                        }
+                    }
+                    match crate::intel_memory::register_rcs(&mut memory,device,host){
+                        Ok(reply)=>{writeln!(console,"AluminOS: Intel RCS registration={reply:?} context=1 scheduled=0").ok();
+                            if reply.kind!=crate::intel_guc_transport::ReplyKind::Success || reply.data!=0{return Err(Error::Native(HostError::Denied));}
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS registration failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    if qualify_render {
+                        match crate::intel_memory::execute_rcs(&mut memory,device,host){
+                            Ok(result)=>{writeln!(console,"AluminOS: Intel RCS scheduled={:?} context=1 completion={:#x} high={} gpu-commands=1 log-pending={}",result.scheduled,result.low,result.high,result.log_pending).ok();
+                                writeln!(console,"AluminOS: Intel RCS IRQ count={} identity={:#x} msi=disabled source=masked",result.irq_count,result.irq_identity).ok();
+                                writeln!(console,"AluminOS: Intel RCS fence-gpu=0x07400000 space=ggtt batch-space=ppgtt").ok();
+                                writeln!(console,"AluminOS: Intel RCS batch=1 value={:#x} gpu=0x101000 ppgtt=read-only",result.first_batch).ok();
+                                for (index,receipt) in result.repeated.iter().enumerate(){
+                                    if let Some((sequence,reply))=receipt.tlb {
+                                        writeln!(console,"AluminOS: Intel RCS tlb-before={} sequence={} reply={reply:?} mode=heavy cache-flush=1",index+2,sequence).ok();
+                                    }
+                                    if let (Some(disabled),Some(resumed))=(receipt.disabled,receipt.resumed) {
+                                        writeln!(console,"AluminOS: Intel RCS remap={} old-value={:#x} disabled={disabled:?} resumed={resumed:?} ppgtt=cleaned backing=retained",index+2,receipt.old_value).ok();
+                                    }
+                                    writeln!(console,"AluminOS: Intel RCS repeat={} completion={:#x} high={} irq-count={} identity={:#x} tail={} context=1",index+2,receipt.value,receipt.high,receipt.irq_count,receipt.identity,receipt.tail).ok();
+                                    writeln!(console,"AluminOS: Intel RCS batch={} value={:#x} gpu={:#x} ppgtt=read-only",index+2,receipt.batch_value,0x101000+(index+1)*64).ok();
+                                }
+                                writeln!(console,"AluminOS: Intel RCS stream count={} sequence={:#x} tail={} wraps={} fence-bits=64 irq=each batch-value=0xba7c0003",result.stream.count,result.stream.sequence,result.stream.tail,result.stream.wraps).ok();
+                            }
+                            Err(error)=>{writeln!(console,"AluminOS: Intel RCS execution failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                        }
+                        match crate::intel_memory::owner::qualify(&mut memory,device,host){
+                            Ok(())=>{writeln!(console,"AluminOS: Intel ANV provider address-space-switch=verified zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started").ok();}
+                            Err(error)=>{writeln!(console,"AluminOS: Intel ANV provider failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                        }
+                    }
+                    evidence.intel=Some(crate::intel_memory::Retained{memory,device,host,dp_sinks:Vec::new(),connectors:intel_connectors.transpose().map_err(Error::Native)?});
+                }
+                Err(error)=>{writeln!(console,"AluminOS: Intel GGTT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+            }
+        }
+        #[cfg(feature="test-nvidia")]
+        if evidence.intel.is_none() && has_display(0x10de) {
+            #[cfg(target_arch="x86_64")]
+            crate::boot_console::release_screen();
+            let proof=launch.nvidia_handoff().ok_or(Error::Native(HostError::Denied))?;
+            let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::MissingDevice)?;
+            let mut stage=crate::pci_device::ClaimStage::Inventory;
+            #[cfg(not(feature="test-nvidia-retained"))]
+            { evidence.nvidia=Some(crate::nvidia_probe::initialize(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
+                .map_err(|e|Error::Nvidia(e,stage))?); }
+            #[cfg(feature="test-nvidia-retained")]
+            { let display=crate::nvidia_probe::prepare(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
+                .map_err(|e|Error::Nvidia(e,stage))?;
+                let ([prom_ns,firmware_ns,display_ns],rom_bytes)=display.startup_timing();
+                evidence.nvidia_display=Some(display);
+                let total_ns=aluminos_acpi::host::Host::now_ns(host).saturating_sub(previous);
+                writeln!(console,"AluminOS: NVIDIA startup total_ns={total_ns} prom_ns={prom_ns} firmware_ns={firmware_ns} display_ns={display_ns} rom_bytes={rom_bytes}").ok();
+            }
+        }
         #[cfg(feature="test-gpu")]
         if inventory.functions().iter().any(|f| (f.vendor_id, f.device_id) == (0x1af4, 0x1050)) {
+            #[cfg(target_arch="x86_64")]
+            crate::boot_console::release_screen();
             let proof = launch.gpu_handoff().ok_or(Error::Native(HostError::Denied))?;
             for (index, function) in inventory.functions().iter().enumerate() {
                 if function.vendor_id != 0x1af4 || function.device_id != 0x1050 { continue; }
@@ -354,6 +630,7 @@ pub unsafe fn start(
             }
             if evidence.gpu.is_none() { return Err(Error::MissingDevice); }
         }
+        stage(console,host,&mut previous,"graphics-probed");
         #[cfg(feature="test-block")]
         {
             let proof=launch.block_handoff().ok_or(Error::Resources)?;
@@ -366,12 +643,30 @@ pub unsafe fn start(
                 let device=crate::pci_device::claim_handoff(host,root,&inventory,index,
                     crate::input_handoff::FirmwareHandoff::Block(&proof),&mut stage)
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
-                let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
+                let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Block)?;
                 #[cfg(feature="native-ext4")]
-                {evidence.block_source=Some(backend.service_source().map_err(Error::Input)?);}
-                evidence.block=Some(aluminos_virtio::block::Driver::initialize(backend,100_000).map_err(Error::Input)?);
+                {evidence.block_source=Some(backend.service_source().map_err(Error::Block)?);}
+                evidence.block=Some(aluminos_virtio::block::Driver::initialize(backend,100_000).map_err(Error::Block)?);
             }
-            if evidence.block.is_none(){return Err(Error::MissingDevice);}
+            if evidence.block.is_none(){
+                #[cfg(all(feature="native-ext4",feature="test-input"))]
+                {
+                    evidence.discovered_root=crate::ext4_mount::MountedRoot::mount_nvme(&mut evidence.nvme,host,console).map_err(Error::Root)?;
+                }
+                #[cfg(all(feature="native-ext4",feature="test-input"))]
+                for input in evidence.inputs.iter_mut().flatten() {
+                    if evidence.discovered_root.is_some(){break}
+                    if let crate::input_device::NativeInput::Usb(usb)=input {
+                        evidence.discovered_root=crate::ext4_mount::MountedRoot::mount_usb(usb,host,console).map_err(Error::Root)?;
+                        if evidence.discovered_root.is_some(){break}
+                    }
+                }
+                #[cfg(all(feature="native-ext4",feature="test-input"))]
+                let mounted=evidence.discovered_root.is_some();
+                #[cfg(not(all(feature="native-ext4",feature="test-input")))]
+                let mounted=false;
+                if !mounted{return Err(Error::MissingDevice)}
+            }
         }
         #[cfg(feature="test-block")]
         stage(console,host,&mut previous,"block-ready");
@@ -389,7 +684,34 @@ pub unsafe fn start(
                 let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
                 evidence.audio=Some(aluminos_virtio::sound::Driver::initialize(backend,100_000_000).map_err(Error::Input)?);
             }
-            if evidence.audio.is_none(){return Err(Error::MissingDevice);}
+            if !cfg!(feature="test-browser") && evidence.audio.is_none(){return Err(Error::MissingDevice);}
+        }
+        Ok(())
+        };
+        let mut initialize_devices = initialize_devices;
+        if let Err(error) = initialize_devices() {
+            writeln!(console,"AluminOS: device initialization failure={error:?}").ok();
+            #[cfg(all(target_arch="x86_64",feature="test-browser-smp",feature="test-input",feature="test-network"))]
+            if let Some(peer) = launch.journal_peer {
+                #[cfg(feature="test-browser-shell")]
+                if !evidence.inputs.iter().flatten().any(|i|matches!(i,crate::input_device::NativeInput::Usb(usb) if usb.has_ethernet()))
+                    && let Some(radio)=evidence.wifi.as_mut() {
+                    if matches!(crate::wifi_network::early_journal(host,radio,peer,launch.journal_key.as_ref()),Ok(true)) {
+                        if let Ok((port,value))=reset_port {crate::arch::firmware_reset(port,value);}
+                    }
+                }
+                for input in evidence.inputs.iter_mut().flatten() {
+                    if let crate::input_device::NativeInput::Usb(usb) = input {
+                        if usb.has_ethernet() {
+                            if let Ok(Some((_,true)))=usb.boot_ethernet(peer,launch.journal_key.as_ref(),crate::usb_device::BootNetworkPhase::Recovery) {
+                                if let Ok((port,value))=reset_port { crate::arch::firmware_reset(port,value); }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            return Err(error);
         }
         drop(inventory);
         host.dispatch().map_err(Error::Native)?;

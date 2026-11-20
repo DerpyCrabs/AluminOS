@@ -23,6 +23,29 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class EthernetDiscovery(unittest.TestCase):
+    def test_controller_of_nested_hub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            controller = root / 'pci0000:00' / '0000:00:14.0'
+            endpoint = controller / 'usb4' / '4-2' / '4-2.2' / '4-2.2.1'
+            endpoint.mkdir(parents=True)
+            (root / endpoint.name).symlink_to(endpoint)
+            (endpoint.parent / 'bDeviceClass').write_text('09')
+            (controller / 'class').write_text('0x0c0330')
+            self.assertEqual(v.ethernet_controller(endpoint.name, root), controller)
+            (controller / 'class').write_text('0x028000')
+            with self.assertRaises(ValueError):
+                v.ethernet_controller(endpoint.name, root)
+
+    def test_guest_branch_requires_every_hub_on_one_root_port(self):
+        serial = ('AluminOS: USB device root-port=4 route=0x0 id=1111:1111\n'
+                  'AluminOS: USB device root-port=4 route=0x3 id=2222:2222\n'
+                  'AluminOS: USB device root-port=4 route=0x23 id=3333:3333\n')
+        branch = [(0, '1111:1111'), (3, '2222:2222'), (0x23, '3333:3333')]
+        v.verify_guest_hub_branch(branch, serial)
+        with self.assertRaises(RuntimeError):
+            v.verify_guest_hub_branch(branch, serial.replace('4 route=0x3', '9 route=0x3'))
+
     def test_port_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             devices = Path(tmp)
@@ -72,6 +95,12 @@ class DeviceShutdown(unittest.TestCase):
                 else:shutdown.assert_not_called()
                 self.assertEqual(pen.call_count,int(usb and not profile and not already))
 
+
+    def test_managed_desktop_returns_after_orderly_shutdown(self):
+        with patch('browser_profile.shutdown') as shutdown:
+            directory=Path('/fixture'); qmp=Mock(); trace=Mock()
+            v.finish_device_diagnostics(qmp,trace,lambda:'',123,directory,False,managed=True)
+            shutdown.assert_called_once_with(qmp,trace,directory,123)
 
     def test_intel_browser_retires_gpu_before_host_stop(self):
         with patch('intel_gpu_fixture.enabled',return_value=True),patch('browser_profile.shutdown') as shutdown:
@@ -166,13 +195,13 @@ class BrowserCycles(unittest.TestCase):
             (directory/'serial.log').write_text(prefix)
             self.assertEqual(chronology.read(),prefix)
             chronology.read()
-            tail='AluminOS: OWNED-MEMORY roots=1\nCreating pipelines\ntimedemo-timing-end\nAluminOS: native-application shutdown=verified\n'
+            tail='AluminOS: OWNED-MEMORY roots=1\nAluminOS: boot-startup stage=network-ready ns=1\nAluminOS: boot-startup stage=graphics-probed ns=2\nCreating pipelines\ntimedemo-timing-end\nAluminOS: native-application shutdown=verified\n'
             (directory/'serial.log').write_text(prefix+tail)
             self.assertEqual(chronology.read(),prefix+tail)
             chronology.read();chronology.mark('qmp-cont-requested')
             records=[json.loads(line) for line in (directory/'serial-events.jsonl').read_text().splitlines()]
             self.assertEqual([row['event'] for row in records],
-                             ['qmp-cont-requested','kernel-entry','kernel-takeover',
+                             ['qmp-cont-requested','kernel-entry','kernel-takeover','boot-network-ready','boot-graphics-probed',
                               'game-pipelines','timedemo-complete','application-shutdown'])
             self.assertEqual([row['elapsed_ns'] for row in records],
                              sorted(row['elapsed_ns'] for row in records))
@@ -393,6 +422,8 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(v.native_guest_failure('boot\n'+fatal+'\r\n'),fatal)
         panic='AluminOS: kernel panic at kernel.rs:42: rejected device access'
         self.assertEqual(v.native_guest_failure(panic+'\n'),panic)
+        early = 'panicked at kernel/src/example.rs:12:3:'
+        self.assertEqual(v.native_guest_failure(early+'\nAluminOS: TEST PASS\n'),early)
         self.assertEqual(v.native_guest_failure('AluminOS: TEST FAIL\n'), 'AluminOS: TEST FAIL')
         failure='AluminOS: MESA GPU initialization failed: -4'
         self.assertEqual(v.native_guest_failure('boot\n'+failure+'\n'),failure)
@@ -798,6 +829,7 @@ class AssignmentTests(unittest.TestCase):
                 return type('Result',(),dict(stdout=b'{}',stderr=b''))()
             with patch.object(v,'run',side_effect=prepare):volume.prepare_boot(esp,root)
             first=volume.arguments()
+            self.assertEqual(volume.arguments(boot_first=True)[-1], first[-1] + ",bootindex=1")
             self.assertIn('boot-disk.raw',first[1])
             self.assertEqual(volume.boot_path.stat().st_uid,root.stat().st_uid)
             self.assertEqual(volume.boot_path.stat().st_gid,root.stat().st_gid)
@@ -812,6 +844,29 @@ class AssignmentTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):volume.arguments()
             volume.path.unlink();volume.path.symlink_to(esp/'browser-resources.tar')
             with self.assertRaises(RuntimeError):volume.arguments()
+
+    def test_desktop_control_is_scoped_to_vm_and_forwarded_on_loopback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            esp=Path(directory)
+            args=['-netdev','user,id=net0']
+            (esp/'limine.conf').write_text('')
+            peer=v.stage_control(esp, args, '127.0.0.1:48782')
+            self.assertEqual(peer, bytes([10,0,2,2])+int(48782).to_bytes(2,'big'))
+            self.assertEqual((esp/'journal-peer').read_bytes(),peer)
+            self.assertEqual((esp/'journal-key').stat().st_mode & 0o777,0o600)
+            self.assertEqual(len((esp/'journal-key').read_bytes()),32)
+            self.assertEqual(args[-1],'user,id=net0,hostfwd=tcp:127.0.0.1:48782-:48782')
+
+    def test_boot_generation_changes_preserve_deployment_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deployment = Path(directory)
+            published = deployment / 'fat'
+            for generation in ('first', 'second'):
+                esp = deployment / 'generations' / generation / 'fat'
+                esp.mkdir(parents=True)
+                published.unlink(missing_ok=True)
+                published.symlink_to(esp, target_is_directory=True)
+                self.assertEqual(v.deployment_paths(published), (esp, deployment))
 
     def test_browser_rejects_retained_probe_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,6 +896,10 @@ class AssignmentTests(unittest.TestCase):
             (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
             (esp/'kernel').write_bytes(b'kernel')
             (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'pinned-test-artifact')
+            with (esp/'LICENCE.iwlwifi_firmware').open('w') as licence:
+                licence.write('Redistributable firmware notice')
+            self.assertIn('LICENCE.iwlwifi_firmware', v.validate_native_esp(esp,root,True))
+            (esp/'LICENCE.iwlwifi_firmware').unlink()
             self.assertIn('kernel',v.validate_native_esp(esp,root,True))
             import nvme_fixture
             base=(esp/'limine.conf').read_text()

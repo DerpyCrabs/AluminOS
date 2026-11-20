@@ -47,11 +47,11 @@ fn children()->Option<&'static personality_threads::Backend>{
     // SAFETY: permanent fully initialized adapter, published once before exports.
     unsafe{CHILDREN.load(Ordering::Acquire).as_ref()}
 }
-pub(crate) fn diagnostic(args:core::fmt::Arguments<'_>){
+pub(crate) fn diagnostic(args:core::fmt::Arguments<'_>)->bool {
     // Bootstrap mapping deliberately tests rejection before this composition
     // root owns the console. Preserve the existing optional diagnostic contract.
-    if STATE.load(Ordering::Acquire).is_null(){return;}
-    let _=writeln!(&mut *state().console.lock(),"{args}");
+    if STATE.load(Ordering::Acquire).is_null(){return false;}
+    writeln!(&mut *state().console.lock(),"{args}").is_ok()
 }
 pub(crate) fn fatal()->! {
     diagnostic(format_args!("AluminOS: SMP-FOREIGN FAIL boundary"));
@@ -151,7 +151,7 @@ fn setup()->(&'static Runtime,&'static [unsafe extern "C" fn()],&'static [unsafe
         let assigned=require(backend.register_task(i.id,b"pthread-probe-owner",true));
         require(runtime.register_tcb(i.tls.tcb_pointer() as *mut c_void,assigned));
         let children=Box::leak(Box::new(require(personality_threads::Backend::new(s.host,s.frames,&s.homes,backend,s.prepared.tls,s.prepared.initialized(),&aluminos_libc_tcb_layout_v1,&[0,1],
-            personality_threads::Hooks{is_current_context:context_ok,entropy,register_tcb,unregister_tcb,mapping_stack,terminate_component:terminate,fatal}))));
+            personality_threads::Hooks{context:||context_ok().then_some(()).ok_or("foreign-task-context"),entropy,register_tcb,unregister_tcb,mapping_stack,terminate_component:terminate,fatal,fatal_reason:|_|fatal()}))));
         require(children.register_initial(i.id,i.stack,i.tls));children
     };
     CHILDREN.store(children,Ordering::Release);

@@ -1,4 +1,5 @@
 #include <uacpi/kernel_api.h>
+#include <uacpi/internal/io.h>
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 static unsigned calls;
 static uacpi_handle item;
@@ -9,6 +10,11 @@ static void work(void *ctx) {
 }
 static uint32_t irq(void *ctx) { return ctx == &calls ? UACPI_INTERRUPT_HANDLED : UACPI_INTERRUPT_NOT_HANDLED; }
 int aluminos_callback_fixture(void) {
+    uacpi_u64 protected_word = 17, result = 42;
+    CHECK(uacpi_system_memory_write(&protected_word, 0, 8, 0) == UACPI_STATUS_DENIED);
+    CHECK(protected_word == 17);
+    CHECK(uacpi_system_memory_read(&protected_word, 0, 8, &result) == UACPI_STATUS_DENIED);
+    CHECK(result == 42);
     void *p = uacpi_kernel_alloc(37);
     CHECK(p && !((uacpi_uintptr)p & 15));
     uacpi_kernel_free(p, 37);

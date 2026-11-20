@@ -582,7 +582,8 @@ mod hardware {
         acpi: &Acpi,
         image: Image,
         entries: &[&limine::memmap::Entry],
-    ) -> Result<(Prepared, Evidence), Error> {
+        qualify_timer: bool,
+    ) -> Result<(Prepared, Option<Evidence>), Error> {
         let (daif, el, sp, mpidr): (u64, u64, u64, u64);
         unsafe {
             asm!("mrs {0}, daif", "mrs {1}, CurrentEL", "mrs {2}, SPSel", "mrs {3}, mpidr_el1", out(reg) daif, out(reg) el, out(reg) sp, out(reg) mpidr, options(nostack,preserves_flags));
@@ -674,14 +675,19 @@ mod hardware {
                 .bind(gtdt.interrupt, trigger, aluminos_platform::Polarity::High)
                 .map_err(Error::Binding)?;
             let mut timer = Clock::initialize(&binding, gtdt.flags).map_err(Error::Timer)?;
-            controller.unmask(&binding).map_err(Error::Binding)?;
-            interrupt::enable_local();
-            let result = exercise(&mut timer, &binding, roots);
-            interrupt::disable_local();
-            timer.cancel();
-            let masked = controller.mask(&binding).map_err(Error::Binding);
-            masked?;
-            let evidence = result?;
+            let evidence = if qualify_timer {
+                controller.unmask(&binding).map_err(Error::Binding)?;
+                interrupt::enable_local();
+                let result = exercise(&mut timer, &binding, roots);
+                interrupt::disable_local();
+                timer.cancel();
+                controller.mask(&binding).map_err(Error::Binding)?;
+                Some(result?)
+            } else {
+                timer.cancel();
+                controller.mask(&binding).map_err(Error::Binding)?;
+                None
+            };
             Ok((
                 Prepared {
                     controller,
@@ -724,7 +730,7 @@ mod hardware {
     ) -> Result<Evidence, Error> {
         // SAFETY: identical caller contract; the one production preparation path
         // performs the unchanged smoke, and its controller retains MMIO forever.
-        unsafe { prepare(active, acpi, image, entries).map(|(_, evidence)| evidence) }
+        unsafe { prepare(active, acpi, image, entries, true).map(|(_, evidence)| evidence.expect("timer qualification requested")) }
     }
 }
 

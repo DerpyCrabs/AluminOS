@@ -89,7 +89,7 @@ impl Bus for Model {
     fn base(&self)->u64{BASE}
     fn read_reg(&mut self,o:usize)->Result<u32>{Ok(self.regs[o/4])}
     fn write_reg(&mut self,o:usize,v:u32)->Result<()> {
-        if o==0x440 {self.regs[o/4]&=!(v&0x00fe_0000);if v&16!=0 {self.regs[o/4]|=2;}return Ok(());}
+        if o==0x440 {self.regs[o/4]&=!(v&0x00fe_0000);if v&16!=0 {self.regs[o/4]|=2 | (1<<10);}return Ok(());}
         if o==0x44 {self.regs[o/4]&=!v;return Ok(());}
         self.regs[o/4]=v;
         if o==0x40 {if v&2!=0{self.regs[o/4]=0;}self.regs[0x44/4]=u32::from(v&1==0);}
@@ -131,4 +131,16 @@ impl Bus for Model {
         assert_eq!(c.counts(),(((cycle+2)*3) as u64,((cycle+1)*3) as u64));assert!(c.capabilities().keyboard);
     }
     c.shutdown().unwrap();
+}
+
+#[test]
+fn boot_rescan_finds_late_usb2_hub_with_speed_reported_after_reset() {
+    let mut model=Model::new();
+    model.regs[0x440/4]=0;
+    let mut controller=Controller::initialize(model).unwrap();
+    controller.bus_mut().regs[0x440/4]=1;
+    controller.refresh_ports().unwrap();
+    assert!(controller.capabilities().keyboard);
+    controller.refresh_ports().unwrap();
+    assert_eq!(controller.counts(),(3,0));
 }

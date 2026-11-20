@@ -62,6 +62,8 @@ pub struct ItsRoute {
 pub enum Topology {
     NoRemappingTableReported,
     ItsOnly(ItsRoute),
+    IntelTranslationDisabled,
+    IntelSecondLevel,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NamespaceObligation {
@@ -364,4 +366,66 @@ fn iort(
         }
     }
     selected.ok_or(DmaError::Requester)
+}
+
+/// Firmware location of the unit covering a PCI endpoint on a root bus.
+/// This is discovery metadata; callers must separately admit the MMIO region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemappingUnit {
+    pub register_base: u64,
+    pub register_bytes: u64,
+    pub host_address_bits: u8,
+}
+
+pub fn dmar_root_endpoint(table: &[u8], segment: u16, bus: u8, device: u8, function: u8)
+    -> Result<RemappingUnit, DmaError>
+{
+    dmar_endpoint(table, segment, bus, &[[device, function]])
+}
+
+/// Resolve the complete PCI path, including DRHD sub-hierarchy scopes.
+pub fn dmar_endpoint(table: &[u8], segment: u16, start_bus: u8, path: &[[u8; 2]])
+    -> Result<RemappingUnit, DmaError>
+{
+    header(table, b"DMAR", 48)?;
+    if path.is_empty() || path.iter().any(|p| p[0] >= 32 || p[1] >= 8) { return Err(DmaError::Requester); }
+    let bits = table[36].checked_add(1).filter(|n| *n <= 64).ok_or(DmaError::AddressWidth)?;
+    let mut explicit = None;
+    let mut default = None;
+    let mut rest = &table[48..];
+    while !rest.is_empty() {
+        if rest.len() < 4 { return Err(DmaError::Bounds); }
+        let length = usize::from(u16::from_le_bytes([rest[2], rest[3]]));
+        if length < 4 || length > rest.len() { return Err(DmaError::Bounds); }
+        let (record, next) = rest.split_at(length);
+        rest = next;
+        if record[..2] != [0, 0] { continue; }
+        if length < 16 { return Err(DmaError::Bounds); }
+        if u16::from_le_bytes([record[6], record[7]]) != segment { continue; }
+        let base = u64::from_le_bytes(record[8..16].try_into().unwrap());
+        let bytes = 4096u64 << (record[5] & 15);
+        if base == 0 || base % 4096 != 0 || base.checked_add(bytes).is_none() {
+            return Err(DmaError::Table);
+        }
+        let unit = RemappingUnit { register_base: base, register_bytes: bytes, host_address_bits: bits };
+        if record[4] & 1 != 0 && default.replace(unit).is_some() { return Err(DmaError::Ambiguous); }
+        let mut scopes = &record[16..];
+        while !scopes.is_empty() {
+            if scopes.len() < 6 { return Err(DmaError::Bounds); }
+            let size = usize::from(scopes[1]);
+            if size < 6 || size > scopes.len() { return Err(DmaError::Bounds); }
+            let (scope, remaining) = scopes.split_at(size);
+            scopes = remaining;
+            if !matches!(scope[0], 1 | 2) { continue; }
+            if size < 8 || size % 2 != 0 || scope[6..].chunks_exact(2).any(|p| p[0]>=32 || p[1]>=8) {
+                return Err(DmaError::Table);
+            }
+            let depth = (size - 6) / 2;
+            if scope[5] == start_bus && depth <= path.len()
+                && (if scope[0] == 1 { depth == path.len() } else { depth < path.len() })
+                && scope[6..].chunks_exact(2).zip(path).all(|(a,b)| a == b)
+                && explicit.replace(unit).is_some() { return Err(DmaError::Ambiguous); }
+        }
+    }
+    explicit.or(default).ok_or(DmaError::Requester)
 }

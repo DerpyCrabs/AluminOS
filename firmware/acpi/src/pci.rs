@@ -3,6 +3,7 @@ use crate::{Acpi, Error, host};
 use core::sync::atomic::{AtomicBool, Ordering};
 static STARTED: AtomicBool = AtomicBool::new(false);
 pub(crate) static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub const CRS_WINDOWS: usize = 32;
 const WINDOWS: usize = 16;
 const ROOTS: usize = 16;
 /// Failed extraction operation. Node is its four-byte ACPI NameSeg; Walk has no node.
@@ -43,7 +44,7 @@ struct RawRoot {
     dma_count: u32,
     dma_present: u32,
     cca_present: u32,
-    crs: [RawWindow; WINDOWS],
+    crs: [RawWindow; CRS_WINDOWS],
     dma: [RawWindow; WINDOWS],
     namespace_nodes: u32,
     dma_definitions: u32,
@@ -51,7 +52,7 @@ struct RawRoot {
     namespace_complete: u32,
     effective: [RawWindow; WINDOWS],
 }
-const _: () = assert!(core::mem::size_of::<RawRoot>() == 1976);
+const _: () = assert!(core::mem::size_of::<RawRoot>() == 2616);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
@@ -288,7 +289,7 @@ fn validate_root(r: &RawRoot) -> Result<(), Error> {
     if r.segment > u16::MAX as u64
         || r.base_bus > 255
         || (r.cca_present != 0 && r.cca > 1)
-        || r.crs_count as usize > WINDOWS
+        || r.crs_count as usize > CRS_WINDOWS
         || r.dma_count as usize > WINDOWS
         || r.effective_count as usize > WINDOWS
         || r.namespace_complete != 1

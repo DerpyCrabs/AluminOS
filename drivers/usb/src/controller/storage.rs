@@ -19,7 +19,7 @@ pub(super) struct Storage {function:u8,region:usize,ethernet:Option<ethernet::In
 /// Receipt identity. Reusing a ring address or USB slot never reuses a token.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct BulkToken {controller:u64,id:DeviceId,sequence:u64}
-pub(super) struct PendingBulk {pub slot:u8,pub endpoint:u8,address:u64,length:usize,incoming:bool,index:usize,lane:usize,stream:u16,pub retiring:bool,pub result:Option<Result<TransferResult>>,token:BulkToken,start:u64,observed:bool,persistent:bool}
+pub(super) struct PendingBulk {pub slot:u8,pub endpoint:u8,address:u64,length:usize,incoming:bool,index:usize,lane:usize,stream:u16,pub retiring:bool,pub result:Option<Result<TransferResult>>,token:BulkToken,start:u64,timeout_ns:u64,observed:bool,persistent:bool}
 pub struct BulkTransport<'a,B:Bus> {controller:&'a mut Controller<B>,id:DeviceId}
 impl<B:Bus> Controller<B> {
     pub fn storage_devices(&self)->Vec<StorageDevice> {
@@ -75,7 +75,7 @@ impl<B:Bus> Controller<B> {
     pub(super) fn configure_uas(&mut self,slot:u8,speed:u8,mut interface:uas::Interface)->Result<()> {
         match interface.mode {
             uas::Mode::HighSpeed if speed==3=>{},
-            uas::Mode::SuperSpeed{streams} if speed==4 && self.max_streams!=0=>{
+            uas::Mode::SuperSpeed{streams} if speed>=4 && self.max_streams!=0=>{
                 interface.mode=uas::Mode::SuperSpeed{streams:streams.min(self.max_streams)};
             },
             _=>return Err(Error::Unsupported),
@@ -87,11 +87,11 @@ impl<B:Bus> Controller<B> {
         for e in &endpoints {
             if e.attributes==3 && ethernet.is_some_and(|n|n.notification==*e) {
                 interval(speed,e.interval)?;
-                if !match speed {1=>e.packet<=64 && e.companion.is_none(),3=>e.packet<=1024 && e.companion.is_none(),4=>e.packet<=1024 && e.companion.is_some_and(|c|c.attributes==0 && c.burst==0 && (1..=e.packet).contains(&c.bytes_per_interval)),_=>false} {return Err(Error::Unsupported);}
+                if !match speed {1=>e.packet<=64 && e.companion.is_none(),3=>e.packet<=1024 && e.companion.is_none(),4|5=>e.packet<=1024 && e.companion.is_some_and(|c|c.attributes==0 && c.burst==0 && (1..=e.packet).contains(&c.bytes_per_interval)),_=>false} {return Err(Error::Unsupported);}
                 continue;
             }
             if e.attributes!=2 {return Err(Error::Unsupported);}
-            if !match speed {1=>matches!(e.packet,8|16|32|64) && e.companion.is_none(),3=>e.packet==512 && e.companion.is_none(),4=>e.packet==1024 && e.companion.is_some_and(|c|(c.attributes==0 || uas.is_some()) && c.bytes_per_interval==0),_=>false} {return Err(Error::Unsupported);}
+            if !match speed {1=>matches!(e.packet,8|16|32|64) && e.companion.is_none(),3=>e.packet==512 && e.companion.is_none(),4|5=>e.packet==1024 && e.companion.is_some_and(|c|(c.attributes==0 || uas.is_some()) && c.bytes_per_interval==0),_=>false} {return Err(Error::Unsupported);}
         }
         let function=interface.map(|i|i.number).or(uas.map(|i|i.number)).or(ethernet.map(|i|i.control)).ok_or(Error::Unsupported)?;
         let state=self.slots[usize::from(slot)].as_ref().ok_or(Error::Disconnected)?;
@@ -151,6 +151,17 @@ impl<B:Bus> Controller<B> {
         self.command(Trb::new(16,dequeue,0,flags))?;Ok(())
     }
     pub(super) fn bulk_event(&mut self,event:Trb)->Result<()> {
+        // Stop Endpoint can report the controller's dequeue position after
+        // the last completed TD. This event acknowledges no transfer. Only
+        // accept that position on a ring currently being fenced.
+        if matches!(event.completion(),26..=28) && event.control&4==0 {
+            for pending in self.bulk_wait.iter().filter(|p|p.retiring && p.slot==event.slot() && p.endpoint==event.endpoint()) {
+                if pending.address == event.parameter { return Ok(()); }
+                let storage = self.storage_slot(pending.token.id)?;
+                let dequeue = storage.rings[pending.index][pending.lane].dequeue() & !1;
+                if event.parameter == dequeue { return Ok(()); }
+            }
+        }
         let p=self.bulk_wait.iter_mut().find(|p|p.slot==event.slot() && p.endpoint==event.endpoint() && p.address==event.parameter).ok_or(Error::Completion)?;
         if event.control&4!=0 {return Err(Error::Completion);}
         // Disable Slot is the ownership fence while retiring a removed disk.
@@ -183,6 +194,7 @@ impl<B:Bus> Controller<B> {
     }
     fn submit_bulk(&mut self,id:DeviceId,endpoint:u8,stream:u16,incoming:bool,length:usize,bytes:Option<&[u8]>)->Result<BulkToken> {
         let storage=self.storage_slot(id)?;
+        let timeout_ns=if storage.interface.is_some() || storage.uas.is_some() {30_000_000_000}else{1_000_000_000};
         let index=storage.endpoints.iter().position(|e|e.address==endpoint && e.incoming()==incoming).ok_or(Error::Bounds)?;
         let e=storage.endpoints[index];let count=storage.streams[index];let base=storage.region;
         if (count==0 && stream!=0) || (count!=0 && (stream==0 || stream>count)){return Err(Error::Bounds);}
@@ -199,7 +211,7 @@ impl<B:Bus> Controller<B> {
             let s=self.storage_slot_mut(id)?;
             let submission=s.rings[index][lane].submit(Trb::new(1,dma_base+payload as u64,length as u32,(1<<5)|if incoming{1<<2}else{0}))?;
             let address=self.publish_submission(region,submission)?;
-            self.bulk_wait.push(PendingBulk{slot,endpoint:e.context_index(),address,length,incoming,index,lane,stream,retiring:false,result:None,token,start:self.bus.now_ns(),observed:false,persistent:false});
+            self.bulk_wait.push(PendingBulk{slot,endpoint:e.context_index(),address,length,incoming,index,lane,stream,retiring:false,result:None,token,start:self.bus.now_ns(),timeout_ns,observed:false,persistent:false});
             self.bus.write_reg(self.doorbell+usize::from(slot)*4,u32::from(e.context_index())|(u32::from(stream)<<16))?;
             Ok(token)
         })();
@@ -211,14 +223,14 @@ impl<B:Bus> Controller<B> {
     /// Deadline to use when parking on IRQ/request events. Not a polling timer.
     pub fn bulk_deadline(&self,token:BulkToken)->Result<u64> {
         let p=self.pending_bulk(token)?;
-        Ok(if p.persistent{u64::MAX}else{p.start.saturating_add(1_000_000_001)})
+        Ok(if p.persistent{u64::MAX}else{p.start.saturating_add(p.timeout_ns+1)})
     }
     fn bulk_wake_deadline(&self,token:BulkToken)->Result<u64>{
         let p=self.pending_bulk(token)?;
         if p.persistent{return Ok(u64::MAX);}
         // One progress receipt for a slow transfer, followed by its timeout;
         // no periodic polling interval is introduced for normal completions.
-        Ok(p.start.saturating_add(if p.observed{1_000_000_001}else{50_000_000}))
+        Ok(p.start.saturating_add(if p.observed{p.timeout_ns+1}else{50_000_000}))
     }
     /// At most one event-ring drain on the pending path. Error/cancellation
     /// fences still use bounded command completion; normal I/O does not spin.
@@ -252,7 +264,7 @@ impl<B:Bus> Controller<B> {
             let p=self.bulk_wait.iter_mut().find(|p|p.token==token).unwrap();
             let elapsed=self.bus.now_ns().saturating_sub(p.start);
             if !p.persistent && !p.observed && elapsed>=50_000_000 {self.bus.bulk_waiting(slot,p.endpoint,p.length);p.observed=true;}
-            if !p.persistent && elapsed>1_000_000_000 {
+            if !p.persistent && elapsed>p.timeout_ns {
                 self.quiesce_bulk(token,index)?;recoverable=true;return Err(Error::Timeout);
             }
             Ok(None)
@@ -274,8 +286,10 @@ impl<B:Bus> Controller<B> {
             Data::Out(bytes)=>(self.submit_bulk_out(id,endpoint,bytes)?,&mut[][..]),
             Data::None=>return Err(Error::Bounds),
         };
-        for _ in 0..2_000_000 {if let Some(result)=self.poll_bulk(token,output)? {return Ok(result);}}
-        self.cancel_bulk(token)?;Err(Error::Timeout)
+        loop {
+            if let Some(result)=self.poll_bulk(token,output)? {return Ok(result);}
+            core::hint::spin_loop();
+        }
     }
     fn quiesce_bulk(&mut self,token:BulkToken,index:usize)->Result<()> {
         let p=self.pending_bulk(token)?;let slot=p.slot;let endpoint=p.endpoint;

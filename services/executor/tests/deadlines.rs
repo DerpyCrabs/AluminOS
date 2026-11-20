@@ -45,6 +45,9 @@ fn exact_absolute_and_relative_deadlines() {
         let due=CLOCK.now_ns()+delta;
         // SAFETY: immortal owner, stateless callbacks with no capture.
         unsafe { runtime.enqueue_at_ns(due,task()); }
+        let before = CLOCK.now_ns();
+        runtime.dispatch_ready();
+        assert_eq!(CLOCK.now_ns(), before, "poll cannot sleep until a future timer");
         runtime.dispatch_one();
         assert_eq!(WAIT.load(Ordering::Relaxed),due);
         assert_eq!(FIRED.load(Ordering::Relaxed),due);

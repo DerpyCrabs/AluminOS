@@ -17,7 +17,7 @@ struct InputWake {
 static INPUT: spin::Mutex<Option<InputWake>> = spin::Mutex::new(None);
 pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>) {
-    assert!(!irqs.is_empty() && irqs.len()<=2);
+    assert!(!irqs.is_empty());
     assert!(irqs.iter().all(|irq|irq.home()==irqs[0].home()));
     let home=irqs[0].home();
     #[cfg(feature="test-browser-shell")]
@@ -39,13 +39,13 @@ struct Services {
     http: Option<(JoinHandle, Arc<crate::browser_http::Channel>)>,
     irq_seen: Option<aluminos_platform::IrqObservation>,
     irq_logged: bool,
-    input_seen: [Option<aluminos_platform::IrqObservation>;2],
-    input_logged: [bool;2],
+    input_seen: alloc::vec::Vec<Option<aluminos_platform::IrqObservation>>,
+    input_logged: alloc::vec::Vec<bool>,
     #[cfg(feature="test-browser-shell")]
     display_seen:Option<aluminos_platform::IrqObservation>,
 }
 pub(crate) fn service(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Box<dyn HomeService> {
-    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:[None;2], input_logged:[false;2],#[cfg(feature="test-browser-shell")] display_seen:None })
+    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:alloc::vec::Vec::new(), input_logged:alloc::vec::Vec::new(),#[cfg(feature="test-browser-shell")] display_seen:None })
 }
 impl HomeService for Services {
     fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> {
@@ -65,7 +65,7 @@ impl HomeService for Services {
     }
     fn before_run(&mut self) {
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
-        let mut delivered=[None;2];
+        let mut delivered=alloc::vec::Vec::new();
         {
             let input=INPUT.lock();
             if let Some(input)=input.as_ref() {
@@ -77,6 +77,8 @@ impl HomeService for Services {
                         self.display_seen=Some(current);
                     }
                 }
+                self.input_seen.resize(input.irqs.len(), None);
+                self.input_logged.resize(input.irqs.len(), false);
                 for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
                     let current=irq.observe();
                     if self.input_seen[index].is_none_or(|old|!old.is_current()) {
@@ -85,16 +87,14 @@ impl HomeService for Services {
                     self.input_seen[index]=Some(current);
                     let local=irq.delivered();
                     if !self.input_logged[index] && local!=0 {
-                        delivered[index]=Some((irq.id(),irq.count(),local));
+                        delivered.push((index,irq.id(),irq.count(),local));
                         self.input_logged[index]=true;
                     }
                 }
             }
         }
-        for (index,counts) in delivered.into_iter().enumerate() {
-            if let Some((id,count,local))=counts {
+        for (index,id,count,local) in delivered {
                 crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
-            }
         }
         if self.http.is_none() { self.http = crate::browser_http::spawn(self.scheduler, self.frames); }
         if let Some((_, channel)) = &self.http {

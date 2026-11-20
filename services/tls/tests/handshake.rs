@@ -673,6 +673,32 @@ fn fragmented_interleave(ticket: bool, key_update: bool, close: bool) {
     assert!(client.transport_eof().is_ok());
 }
 #[test]
+fn partial_record_and_full_tcp_window_share_the_tls_input_budget() {
+    let (root, mut server) = fixture();
+    let time = Box::leak(Box::new(Clock(now())));
+    let mut client = Client::new(Config { trusted_roots: vec![root], server_name: "localhost".into(), time }, &RUNTIME).unwrap();
+    exchange(&mut client, &mut server).unwrap();
+    let expected = vec![0x9d; aluminos_tls::MAX_INPUT + 4096];
+    let mut wire = Vec::new();
+    for record in expected.chunks(aluminos_tls::MAX_PLAINTEXT) {
+        server.writer().write_all(record).unwrap();
+        while server.wants_write() {server.write_tls(&mut wire).unwrap();}
+    }
+    assert!(client.advance(EncryptedInput(wire[..3].to_vec())).unwrap().plaintext.0.is_empty());
+    assert_eq!(client.input_capacity(), aluminos_tls::MAX_INPUT - 3);
+    let mut remaining = &wire[3..];
+    let mut received = Vec::new();
+    while !remaining.is_empty() {
+        let n = remaining.len().min(client.input_capacity());
+        assert!(n > 0);
+        received.extend(client.advance(EncryptedInput(remaining[..n].to_vec())).unwrap().plaintext.0);
+        remaining = &remaining[n..];
+    }
+    assert_eq!(received, expected);
+    assert_eq!(client.input_capacity(), aluminos_tls::MAX_INPUT);
+}
+
+#[test]
 fn fragmented_ticket_then_write() {
     fragmented_interleave(true, false, false);
 }

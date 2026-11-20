@@ -206,14 +206,15 @@ impl<T: Transport> Modern<T> {
         }
     }
     /// Negotiate VERSION_1, required network MAC and offered block read-only
-    /// capability. No offload, ACCESS_PLATFORM or optional queue features.
+    /// capability. Require ACCESS_PLATFORM for translated queue addresses.
     /// A device requiring additional features must reject FEATURES_OK.
     pub fn initialize(&mut self, reset_attempts: usize) -> Result<(), Error> {
         self.reset(reset_attempts)?;
         self.set_status(1)?;
         self.set_status(3)?;
         self.common.write(&mut *self.backend, 0, Width::U32, 1)?;
-        if self.common.read(&mut *self.backend, 4, Width::U32)? & 1 == 0 {
+        let high = 1 | (u64::from(self.backend.requires_access_platform()) << 1);
+        if self.common.read(&mut *self.backend, 4, Width::U32)? & high != high {
             return Err(Error::Features);
         }
         let mut low = self.kind.features_low();
@@ -228,7 +229,7 @@ impl<T: Transport> Modern<T> {
         self.common.write(&mut *self.backend, 8, Width::U32, 0)?;
         self.common.write(&mut *self.backend, 12, Width::U32, low)?;
         self.common.write(&mut *self.backend, 8, Width::U32, 1)?;
-        self.common.write(&mut *self.backend, 12, Width::U32, 1)?;
+        self.common.write(&mut *self.backend, 12, Width::U32, high)?;
         self.set_status(11)?;
         let s = self.status()?;
         if s != 11 {

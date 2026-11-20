@@ -251,6 +251,56 @@ static enum anv_native_status poll_busy(void *context,uint64_t receipt,struct an
       *completion=(struct anv_native_completion){receipt,0};
    return ANV_NATIVE_BUSY;
 }
+static enum anv_native_status poll_previous_terminal(void *context,uint64_t receipt,struct anv_native_completion *completion)
+{
+   struct provider *p=context;
+   if (receipt != p->completed_prefix) return ANV_NATIVE_BUSY;
+   *completion=(struct anv_native_completion){receipt,0x80000001u};
+   return ANV_NATIVE_OK;
+}
+static void check_cross_client_retirement(void)
+{
+   struct provider p={0};
+   struct anv_native_memory_ops split=ops;
+   split.submit_render=enqueue;
+   split.retire_render=retire;
+   split.poll_render=poll_previous_terminal;
+   struct aluminos_anv_owner *owner=aluminos_anv_owner_create(&p,&split);
+   uint32_t handle;
+   uint64_t bytes,first,second;
+   assert(owner && aluminos_anv_owner_claim(owner)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_allocate(owner,4096,3,&handle,&bytes)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_bind(owner,handle,0x100000)==ANV_NATIVE_OK);
+   assert(aluminos_anv_submit_render(owner,0x100008,8,&first)==ANV_NATIVE_OK);
+   p.completed_prefix=first; // Another client acquired the engine and retired this batch.
+   assert(aluminos_anv_submit_render(owner,0x100008,8,&second)==ANV_NATIVE_OK);
+   assert(aluminos_anv_poll_render(owner,first)==ANV_NATIVE_OK);
+   assert(aluminos_anv_poll_render(owner,second)==ANV_NATIVE_BUSY);
+   assert(aluminos_anv_retire_render(owner,second)==ANV_NATIVE_OK && p.executes==1);
+   assert(aluminos_anv_memory_unbind(owner,handle)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_release(owner,handle)==ANV_NATIVE_OK);
+   assert(aluminos_anv_owner_unclaim(owner)==ANV_NATIVE_OK);
+   assert(aluminos_anv_owner_destroy(owner)==ANV_NATIVE_OK);
+}
+static void check_loss_with_pending_render(void)
+{
+   struct provider p = {0};
+   struct anv_native_memory_ops split = ops;
+   split.submit_render = enqueue;
+   split.retire_render = retire;
+   split.poll_render = poll_busy;
+   struct aluminos_anv_owner *owner = aluminos_anv_owner_create(&p, &split);
+   uint32_t handle;
+   uint64_t bytes, receipt;
+   assert(owner && aluminos_anv_owner_claim(owner) == ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_allocate(owner,4096,3,&handle,&bytes) == ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_bind(owner,handle,0x100000) == ANV_NATIVE_OK);
+   assert(aluminos_anv_submit_render(owner,0x100008,8,&receipt) == ANV_NATIVE_OK);
+   assert(aluminos_anv_owner_mark_lost(owner) == ANV_NATIVE_LOST);
+   assert(aluminos_anv_poll_render(owner,receipt) == ANV_NATIVE_LOST);
+   assert(aluminos_anv_memory_unbind(owner,handle) == ANV_NATIVE_LOST);
+   assert(p.executes == 0 && p.unbinds == 0);
+}
 static void check_pending_unbind(void)
 {
    struct provider p={0};
@@ -267,6 +317,15 @@ static void check_pending_unbind(void)
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==1);
    assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_BUSY);
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==2);
+   uint32_t fresh;
+   assert(aluminos_anv_memory_allocate(o,4096,3,&fresh,&bytes)==ANV_NATIVE_OK);
+   assert(fresh != handle && p.executes == 0);
+   assert(aluminos_anv_memory_release(o,handle)==ANV_NATIVE_BUSY && p.executes==0);
+   assert(aluminos_anv_memory_release(o,fresh)==ANV_NATIVE_OK && p.executes==0);
+   void *mapping = NULL;
+   assert(aluminos_anv_memory_map(o, handle, 0, bytes, &mapping) == ANV_NATIVE_OK);
+   assert(mapping && p.executes == 0);
+   assert(aluminos_anv_poll_render(o, receipt) == ANV_NATIVE_BUSY);
    p.completed_prefix=1;
    assert(aluminos_anv_poll_render(o,1)==ANV_NATIVE_OK);
    assert(aluminos_anv_retire_render(o,1)==ANV_NATIVE_OK && p.executes==0);
@@ -282,6 +341,11 @@ static void check_pending_unbind(void)
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==5);
    assert(p.executes==1);
    assert(aluminos_anv_poll_render(o,4)==ANV_NATIVE_BUSY);
+   assert(aluminos_anv_has_render_queue(o));
+   assert(aluminos_anv_set_render_pipeline(o,false)==ANV_NATIVE_OK && p.executes==2);
+   assert(!aluminos_anv_has_render_queue(o));
+   assert(aluminos_anv_set_render_pipeline(o,true)==ANV_NATIVE_OK);
+   assert(aluminos_anv_has_render_queue(o));
    assert(aluminos_anv_memory_unbind(o,handle)==ANV_NATIVE_OK && p.executes==2);
    assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_OK);
    assert(aluminos_anv_retire_render(o,receipt)==ANV_NATIVE_OK && p.executes==2);
@@ -291,6 +355,8 @@ static void check_pending_unbind(void)
 }
 int main(void)
 {
+   check_loss_with_pending_render();
+   check_cross_client_retirement();
    check_pending_unbind();
    qualify_zero_range();
    qualify_device_claim();

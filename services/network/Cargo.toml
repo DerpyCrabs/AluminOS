@@ -5,8 +5,13 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+aes-kw = { version = "=0.2.1", default-features = false }
+hmac = { version = "=0.12.1", default-features = false }
+pbkdf2 = { version = "=0.12.2", default-features = false, features = ["hmac"] }
+sha1 = { version = "=0.10.6", default-features = false, features = ["force-soft"] }
+zeroize = { version = "=1.8.2", default-features = false, features = ["alloc"] }
 aluminos-net = { path = "../../drivers/net" }
-smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dns", "socket-dhcpv4"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dns", "dns-max-result-count-16", "socket-dhcpv4"] }
 
 [dev-dependencies]
 smoltcp = { version = "=0.14.0", default-features = false, features = ["socket-udp"] }

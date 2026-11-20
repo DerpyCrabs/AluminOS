@@ -239,6 +239,11 @@ fn composition_backend_failure_preserves_damage_without_cpu_frame() {
         Err(aluminos_scene::Error::NoSpace)
     });
     assert_eq!(failed, Err(aluminos_scene::Error::NoSpace));
+    // Each output can capture the prepared scene without accepting damage.
+    for x in [0, 50] {
+        let viewport = Rect { x, y: 0, width: 50, height: 80 };
+        desktop.prepared_scene().capture_viewport(viewport).unwrap();
+    }
     assert!(!submitted.is_empty());
     let (_, accepted) = desktop.compose_pending::<(), aluminos_scene::Error>(|_, damage| {
         assert_eq!(damage, submitted);

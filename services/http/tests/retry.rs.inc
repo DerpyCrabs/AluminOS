@@ -89,7 +89,11 @@ fn sent_post_partial_response_and_second_failure_do_not_replay() {
     for case in [Case::PostSent,Case::Partial,Case::PartialHeader,Case::Twice] {
         let events=run(case);
         assert_eq!(events.iter().filter(|e|matches!(e,Event::Retrying{..})).count(),usize::from(matches!(case,Case::Twice)));
-        assert!(matches!(events.last(),Some(Event::Finish{result:Err(_),..})));
+        if matches!(case, Case::Partial | Case::PartialHeader) {
+            assert!(matches!(events.last(), Some(Event::Finish { result: Err(ClientError::Http(aluminos_http::Error::Incomplete)), .. })));
+        } else {
+            assert!(matches!(events.last(),Some(Event::Finish{result:Err(_),..})));
+        }
     }
 }
 #[test]

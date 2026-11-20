@@ -44,22 +44,10 @@ def write_json(path,value):
     pending=path.with_suffix('.pending')
     pending.write_text(json.dumps(value,indent=2)+'\n');pending.replace(path)
 
-def preflight(config):
-    from system_vm import vm_inputs, vfio_helpers
-    if config['graphics'] == 'virtio':
-        vm_inputs(ROOT, config['arch'], vfio_helpers(ROOT))
-        return
-    devices = vfio_helpers(ROOT)
-    devices.preflight()
-    for path in (devices.BROWSER_QEMU, devices.BROWSER_CODE, devices.BROWSER_SLIRP):
-        if not path.is_file():
-            raise FileNotFoundError(path)
-
 def build():
     config = configuration(MACHINE)
     if config['arch'] != platform.machine():
         raise ValueError('system builds require a runner with the selected native CPU architecture')
-    preflight(config)
     os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'])
     cache=system_path()/'stages'
     cxx=ROOT/'toolchains/cxx'
@@ -99,7 +87,9 @@ def build():
         output=run(application_command)
         return next(line for line in reversed(output.splitlines()) if '/manifest.json@' in line)
     selector=stage(cache/'applications.json',
-        [cxx,ROOT/'toolchains/sdl',ROOT/'toolchains/vkquake',
+        [cxx,ROOT/'toolchains/sdl',ROOT/'toolchains/vkquake',ROOT/'apps/camera',ROOT/'personality/sdl/camera-v1.h',
+         *sorted((ROOT/'personality/sdl').glob('SDL_aluminos*')),ROOT/'personality/sdl/window-v1.h',
+         ROOT/'personality/libc/patches/sdl-aluminos.patch',
          ROOT/'personality/libc/bridge',ROOT/'personality/libc/runtime/bridge',
          ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
          ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
@@ -149,7 +139,34 @@ def publish(stage):
     link.symlink_to(generation/'fat',target_is_directory=True);link.replace(current)
     print('Published system image: '+str(current),flush=True)
 
-def run_system(config, application, timeout, usb_ethernet=None, gpu=None):
+def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journal_peer=None, boot_media=None, stress_seed=None):
+    usb_image = boot_media == Path("image")
+    if usb_image and application != "browser":
+        raise ValueError("USB image workflow requires browser")
+    if boot_media and not usb_image:
+        if application not in ("browser","boot-network") or gpu != "virtio" or config["arch"] != "x86_64" or usb_ethernet:
+            raise ValueError("physical boot media verification requires virtual Q35")
+        if not os.access(boot_media, os.R_OK) and os.geteuid() != 0:
+            subprocess.run(['sudo', '-n', sys.executable, __file__, 'run', '--machine', config['name'],
+                '--application', application, '--gpu', gpu, '--boot-media', str(boot_media),
+                '--timeout', str(timeout)], check=True)
+            return
+        from system_vm import run as run_virtual
+        return run_virtual(ROOT, config, application, timeout, boot_media=boot_media)
+    if application in ("boot-network","boot-reboot","boot-recovery","boot-watchdog") and not journal_peer: raise ValueError("boot-network requires --journal-peer IPv4:port")
+    if stress_seed is not None and (application != "browser" or not journal_peer or (gpu or config["graphics"]) != "virtio"):
+        raise ValueError("--stress-seed requires the virtual desktop and a journal peer")
+    if journal_peer and application not in ("boot-network","boot-reboot","boot-recovery","boot-watchdog") and application != "browser": raise ValueError("journal peer requires boot-network")
+    if application in ("boot-console", "boot-network", "boot-reboot", "boot-recovery", "boot-watchdog") and (config["arch"] != "x86_64" or gpu != "virtio"):
+        raise ValueError("boot-console requires x86 Q35 with --gpu virtio")
+    if application in ('boot-network', 'boot-reboot') and usb_ethernet == 'hub':
+        if os.geteuid() != 0:
+            subprocess.run(['sudo', '-n', sys.executable, __file__, 'run', '--machine', config['name'],
+                '--application', application, '--gpu', 'virtio', '--usb-hub', '--journal-peer', journal_peer,
+                '--timeout', str(timeout)], check=True)
+            return
+        from system_vm import run as run_virtual
+        return run_virtual(ROOT, config, application, timeout, journal_peer, physical_hub=True)
     if usb_ethernet and (config["graphics"] != "nvidia" or application != "browser"):
         raise ValueError("physical USB Ethernet requires the passthrough browser runner")
     import intel_gpu_fixture
@@ -160,11 +177,14 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None):
     if (gpu or config['graphics']) == 'virtio':
         if usb_ethernet: raise ValueError('USB Ethernet passthrough requires the physical-device runner')
         from system_vm import run as run_virtual
-        return run_virtual(ROOT, config, application, timeout)
+        return run_virtual(ROOT, config, application, timeout, journal_peer, usb_image=usb_image, stress_seed=stress_seed)
     command = ['sudo', '-n', 'systemd-inhibit', '--what=sleep', '--mode=block',
                '--why=AluminOS system verification', sys.executable, str(ROOT/'scripts/vfio-gpu.py'),
                '--seconds', str(timeout), '--esp', str(system_path()/'fat')]
-    if usb_ethernet: command += ["--usb-ethernet", usb_ethernet]
+    if journal_peer: command += ["--journal-peer", journal_peer]
+    if usb_image: command.append("--usb-root")
+    if usb_ethernet == "hub": command.append("--usb-hub")
+    elif usb_ethernet: command += ["--usb-ethernet", usb_ethernet]
     from usb_input import enabled as usb_enabled
     if usb_enabled():
         from usb_input import pointer_model,hub_depth,storage_enabled,storage_cancel_enabled,storage_model,usb_speed,network_mode,controller_count
@@ -194,10 +214,10 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None):
             if value not in ('0', '1'): raise ValueError('invalid browser '+suffix.lower())
             if value == '1': command.append(option)
         observation = os.environ.get('ALUMINOS_VFIO_BROWSER_OBSERVE', '0')
-        if observation not in ('0', '1', 'audio'): raise ValueError('invalid browser observation')
+        if observation not in ('0', '1', 'audio', 'interactive'): raise ValueError('invalid browser observation')
         if observation != '0':
             command.append('--browser-observe')
-            if observation == 'audio': command.append('audio')
+            if observation != '1': command.append(observation)
         for variable, option in [('ALUMINOS_VFIO_OBSERVATION_VIDEO','--observation-video'),
                                  ('ALUMINOS_VFIO_CYCLES','--cycles'),
                                  ('ALUMINOS_VFIO_VIDEO_STABILITY','--video-stability'),
@@ -211,9 +231,14 @@ if __name__=='__main__':
     parser.add_argument('action', choices=('build', 'publish', 'run'))
     parser.add_argument('directory', nargs='?', type=Path)
     parser.add_argument('--machine', required=True)
-    parser.add_argument('--application', default='browser', choices=('browser', 'vkquake','intel-offscreen'))
+    parser.add_argument('--application', default='browser', choices=('browser', 'vkquake','intel-offscreen','boot-console','boot-network','boot-reboot','boot-recovery','boot-watchdog'))
     parser.add_argument('--gpu', choices=('virtio','nvidia','intel'))
-    parser.add_argument('--usb-ethernet')
+    usb = parser.add_mutually_exclusive_group()
+    parser.add_argument('--journal-peer')
+    parser.add_argument('--stress-seed', type=int)
+    parser.add_argument('--boot-media', type=Path)
+    usb.add_argument('--usb-ethernet')
+    usb.add_argument('--usb-hub', dest='usb_ethernet', action='store_const', const='hub')
     parser.add_argument('--timeout', type=int, default=120)
     args = parser.parse_args()
     MACHINE = args.machine
@@ -224,4 +249,4 @@ if __name__=='__main__':
         if args.directory is None: parser.error('publish requires a staged directory')
         publish(args.directory)
     else:
-        run_system(config, args.application, args.timeout, args.usb_ethernet, args.gpu)
+        run_system(config, args.application, args.timeout, args.usb_ethernet, args.gpu, args.journal_peer, args.boot_media, args.stress_seed)

@@ -29,6 +29,7 @@ void aluminos_browser_v1_cancel_task(uint64_t);
  * After quit, callers must stop producers and pump once more before releasing
  * capture dependencies. No callback or caller stack is abandoned by this API. */
 void aluminos_browser_v1_dispatch_one(void);
+void aluminos_browser_v1_dispatch_ready(void);
 /* Sets component quit and wakes the owner; returns, never terminates the owner.
  * View close, VM cleanup, and thread shutdown remain caller responsibilities. */
 void aluminos_browser_v1_request_quit(void);
@@ -66,7 +67,8 @@ enum AluminosBrowserNetworkError { ALUMINOS_BROWSER_NETWORK_OK=0,
     ALUMINOS_BROWSER_NETWORK_DNS=1, ALUMINOS_BROWSER_NETWORK_CONNECT=2,
     ALUMINOS_BROWSER_NETWORK_TIMEOUT=3, ALUMINOS_BROWSER_NETWORK_TLS=4,
     ALUMINOS_BROWSER_NETWORK_CERTIFICATE=5, ALUMINOS_BROWSER_NETWORK_CANCELLED=6,
-    ALUMINOS_BROWSER_NETWORK_UNSUPPORTED=7, ALUMINOS_BROWSER_NETWORK_OTHER=8 };
+    ALUMINOS_BROWSER_NETWORK_UNSUPPORTED=7, ALUMINOS_BROWSER_NETWORK_OTHER=8,
+    ALUMINOS_BROWSER_NETWORK_INCOMPLETE=9 };
 uint32_t aluminos_browser_v1_request_start(const AluminosBrowserRequest *);
 void aluminos_browser_v1_request_cancel(uint64_t);
 /* Completions are exported by C++ and called by parent-owned tasks on the owner

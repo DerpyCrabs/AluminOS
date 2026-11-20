@@ -1,0 +1,275 @@
+"""Query AluminOS or request orderly shutdown over its debug LAN."""
+import argparse
+import hmac
+import socket
+import sys
+import time
+from pathlib import Path
+
+COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21}
+
+
+APPLICATIONS = {"ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4}
+
+
+class ChallengeUnavailable(ConnectionError):
+    """The peer closed before it received a command."""
+
+
+def control(connection, key, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None):
+    with connection.makefile("rb") as stream:
+        def read(size):
+            data = stream.read(size)
+            if len(data) != size:
+                raise EOFError("incomplete control response")
+            return data
+
+        try:
+            challenge = read(32)
+        except (OSError, EOFError) as exc:
+            raise ChallengeUnavailable("peer did not send the challenge") from exc
+        op = bytes([COMMANDS[command]])
+        body = op + (cursor.to_bytes(8, "big") + boot_id if command in ("follow", "journal") else b"")
+        if command == "pointer":
+            x, y, action = pointer
+            body += x.to_bytes(2, "big") + y.to_bytes(2, "big") + bytes([action])
+        if command == "renew-boot":
+            body += boot_id
+        if command == "launch":
+            if arguments:
+                browser_url = application == "ladybird" and len(arguments) == 1 and arguments[0].startswith("https://")
+                if (application != "vkquake" and not browser_url) or len(arguments) > 29 or any("\0" in arg for arg in arguments):
+                    raise ValueError("invalid launch arguments")
+                argv = b"".join(arg.encode() + b"\0" for arg in arguments)
+                if len(argv) > 4096:
+                    raise ValueError("launch arguments exceed 4096 bytes")
+                op = bytes([10])
+                body = op + bytes([APPLICATIONS[application]]) + len(argv).to_bytes(2, "big") + argv
+            else:
+                body += bytes([APPLICATIONS[application]])
+        auth = hmac.digest(key, b"AluminOS control request v1" + challenge + body, "sha256")
+        connection.sendall(body + auth)
+        header = read(4)
+        size = int.from_bytes(header, "big")
+        if size > (1024 * 1024 if command == "devices" else 16384):
+            raise ValueError("oversized control response")
+        payload = read(size)
+        tag = hmac.digest(key, b"AluminOS control response v1" + challenge + op + header + payload, "sha256")
+        if not hmac.compare_digest(tag, read(32)):
+            raise ValueError("invalid response authentication")
+        connection.sendall(b"!")
+        return payload
+
+
+def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, application=None, arguments=(), pointer=None):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            try:
+                sock = socket.create_connection(peer, timeout=max(0.01, deadline - time.monotonic()))
+            except ConnectionRefusedError as exc:
+                raise ChallengeUnavailable(f"control connection refused by {peer[0]}:{peer[1]}") from exc
+            with sock as connection:
+                return control(connection, key, command, cursor, boot_id, application, arguments, pointer)
+        except ChallengeUnavailable:
+            # No command was sent. A closing TCP forwarding connection can
+            # precede the replacement listener during a rapid series of queries.
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+class MonitorPeers:
+    """Keep the working path first. All paths use the same device key."""
+    def __init__(self, peers, key):
+        self.peers = list(dict.fromkeys(peers))
+        self.key = key
+
+    def query(self, command, cursor=0, boot_id=bytes(16)):
+        for peer in tuple(self.peers):
+            try:
+                result = query_peer(peer, self.key, command, cursor, boot_id)
+            except (OSError, EOFError) as error:
+                failure = error
+                continue
+            self.peers.remove(peer)
+            self.peers.insert(0, peer)
+            return result
+        raise failure
+
+
+def renew_boot(paths, identity, *, follow_reboots=False):
+    # A single authenticated transaction checks the boot ID and reloads the
+    # watchdog. Journal transfers and link failover may proceed independently.
+    result = paths.query("renew-boot", boot_id=identity or bytes(16))
+    if len(result) != 17 or result[0] not in (0, 1):
+        raise ValueError("malformed watchdog response")
+    observed = result[1:]
+    if follow_reboots and identity is not None and not result[0] and observed != identity and any(observed):
+        # The peer authenticated a different boot. Bind the next renewal to
+        # that exact identity, even if the machine restarts again in between.
+        return renew_boot(paths, observed)
+    if not result[0] or (identity is not None and observed != identity):
+        raise SystemExit("supervised boot ended")
+    return result[1:]
+
+
+class BootArchive:
+    """File offsets match guest journal offsets, even after collector restart."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = None
+
+    def select(self, identity):
+        self.path = self.directory / (identity.hex() + ".log")
+        self.path.touch()
+        runs = sorted(self.directory.glob("[0-9a-f]" * 32 + ".log"),
+                      key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        for old in [path for path in runs if path != self.path][2:]:
+            old.unlink()
+            for suffix in (".gaps", ".fatal"):
+                old.with_suffix(suffix).unlink(missing_ok=True)
+        return self.path.stat().st_size
+
+    def fatal(self, data):
+        path = self.path.with_suffix(".fatal")
+        if path.exists() and path.read_bytes() == data:
+            return
+        pending = path.with_suffix(".fatal.tmp")
+        pending.write_bytes(data)
+        pending.replace(path)
+
+    def append(self, offset, data):
+        with self.path.open("r+b") as stream:
+            end = stream.seek(0, 2)
+            if offset < end:
+                raise ValueError("archive cursor moved backwards")
+            if offset > end:
+                # Preserve byte offsets in the raw stream and keep explicit
+                # half-open loss ranges alongside it for offline diagnosis.
+                with self.path.with_suffix(".gaps").open("a") as gaps:
+                    gaps.write(f"{end} {offset}\n")
+                # An empty reply can be the final observation before reset.
+                # Persist its offset even when there is no next chunk.
+                if not data:
+                    stream.truncate(offset)
+            stream.seek(offset)
+            stream.write(data)
+
+
+def decode_journal(payload):
+    if len(payload) < 26:
+        raise ValueError("incomplete journal header")
+    size = int.from_bytes(payload[24:26], "big")
+    if size > 512 or len(payload) < 26 + size:
+        raise ValueError("invalid terminal record length")
+    return payload[:24] + payload[26 + size:], payload[26:26 + size]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("peer", help="guest IPv4:journal-port")
+    parser.add_argument("command", choices=[name for name in COMMANDS if name not in ("renew-boot", "journal")] + ["supervise"],
+                        help="supervise renews the trial watchdog; force-reset immediately resets hardware and can lose unflushed writes")
+    parser.add_argument("--key", type=Path, required=True)
+    parser.add_argument("--position", type=int, nargs=2, metavar=("X","Y"), help="normalized pointer coordinates, 0..65535")
+    parser.add_argument("--button", choices=("move","press","release"), default="move")
+    parser.add_argument("--archive", type=Path, help="keep the three most recent boot logs in this directory")
+    parser.add_argument("--alternate", action="append", default=[], metavar="HOST:PORT",
+                        help="additional path to the same guest for follow or supervise")
+    parser.add_argument("application", nargs="?", choices=APPLICATIONS)
+    tokens = sys.argv[1:]
+    split = tokens.index("--") if "--" in tokens else len(tokens)
+    args = parser.parse_args(tokens[:split])
+    arguments = tokens[split + 1:]
+    if arguments and args.command != "launch":
+        parser.error("program arguments require launch")
+    if (args.command == "launch") != bool(args.application):
+        parser.error("launch requires an application name")
+    if args.alternate and args.command not in ("follow", "supervise"):
+        parser.error("--alternate requires follow or supervise")
+    if args.archive and args.command != "follow":
+        parser.error("--archive requires follow")
+    archive = BootArchive(args.archive) if args.archive else None
+    key = args.key.read_bytes()
+    if len(key) != 32:
+        parser.error("expected a 32-byte key")
+    endpoints = [item.rsplit(":", 1) for item in [args.peer, *args.alternate]]
+    paths = MonitorPeers([(name, int(number)) for name, number in endpoints], key)
+    if args.command == "pointer":
+        if args.position is None or any(not 0 <= n <= 65535 for n in args.position):
+            parser.error("pointer requires --position X Y in 0..65535")
+        action = ("move","press","release").index(args.button)
+        response = query_peer(paths.peers[0], key, "pointer", pointer=(*args.position, action))
+        sys.stdout.buffer.write(response)
+        sys.exit(0 if response == b"queued\n" else 1)
+    if args.command == "launch":
+        response = query_peer(paths.peers[0], key, "launch", application=args.application, arguments=arguments)
+        sys.stdout.buffer.write(response)
+        sys.exit(0 if response == b"queued\n" else 1)
+    if args.command == "supervise":
+        initial = None
+        while True:
+            try:
+                initial = renew_boot(paths, initial, follow_reboots=True)
+                print(f"watchdog renewed boot={initial.hex()}", flush=True)
+                time.sleep(10)
+            except (OSError, EOFError) as error:
+                if initial is not None:
+                    print(f"watchdog renewal unconfirmed: {error}", file=sys.stderr, flush=True)
+                time.sleep(1)
+    cursor = 0
+    boot_id = bytes(16)
+    disconnected = False
+    last_fatal = None
+    while True:
+        try:
+            fault = b""
+            if args.command == "follow":
+                try:
+                    result, fault = decode_journal(paths.query("journal", cursor, boot_id))
+                except EOFError:
+                    # Older kernels close an authenticated unknown command.
+                    result = paths.query("follow", cursor, boot_id)
+            else:
+                result = paths.query(args.command, cursor, boot_id)
+        except (OSError, EOFError) as exc:
+            if args.command != "follow":
+                raise
+            if not disconnected:
+                print(f"journal connection lost: {exc}; reconnecting", file=sys.stderr)
+            disconnected = True
+            time.sleep(0.5)
+            continue
+        disconnected = False
+        if args.command != "follow":
+            sys.stdout.buffer.write(result)
+            break
+        if len(result) < 24:
+            raise ValueError("missing journal offset")
+        first = int.from_bytes(result[:8], "big")
+        if result[8:24] != boot_id:
+            if boot_id != bytes(16):
+                print("new AluminOS boot", file=sys.stderr)
+            boot_id = result[8:24]
+            cursor = archive.select(boot_id) if archive else 0
+        if fault and last_fatal != (boot_id, fault):
+            if archive:
+                archive.fatal(fault)
+            print(f"terminal failure [{boot_id.hex()}]: {fault.decode(errors='replace')}", file=sys.stderr, flush=True)
+            last_fatal = boot_id, fault
+        if cursor > first:
+            continue
+        if first != cursor:
+            print(f"journal discontinuity: expected {cursor}, received {first}", file=sys.stderr)
+        if archive:
+            if first != cursor or len(result) > 24:
+                archive.append(first, result[24:])
+        else:
+            sys.stdout.buffer.write(result[24:])
+            sys.stdout.buffer.flush()
+        cursor = first + len(result) - 24
+        if len(result) == 24:
+            time.sleep(0.2)

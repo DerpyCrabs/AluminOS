@@ -335,7 +335,7 @@ macro_rules! export_browser_services {
 /// Gaps are legitimate (requests can be cancelled before their start task runs).
 pub struct IdMap<T> {
     last: u64,
-    active: Vec<(u64, T)>,
+    active: Vec<(u64, T, u64)>,
 }
 impl<T: Copy + PartialEq> Default for IdMap<T> {
     fn default() -> Self {
@@ -362,24 +362,29 @@ impl<T: Copy + PartialEq> IdMap<T> {
     pub fn insert(&mut self, cpp: u64, native: T) -> Result<(), Error> {
         if cpp != self.last
             || cpp == 0
-            || self.active.iter().any(|(c, n)| *c == cpp || *n == native)
+            || self.active.iter().any(|(c, n, _)| *c == cpp || *n == native)
         {
             return Err(Error::Other);
         }
-        self.active.push((cpp, native));
+        self.active.push((cpp, native, 0));
         Ok(())
     }
     pub fn is_empty(&self) -> bool { self.active.is_empty() }
     pub fn native(&self, cpp: u64) -> Option<T> {
-        self.active.iter().find(|(c, _)| *c == cpp).map(|(_, n)| *n)
+        self.active.iter().find(|(c, _, _)| *c == cpp).map(|(_, n, _)| *n)
     }
     pub fn cpp(&mut self, native: T, terminal: bool) -> Option<u64> {
-        let index = self.active.iter().position(|(_, n)| *n == native)?;
+        self.account_response(native, 0, terminal).map(|(cpp, _)| cpp)
+    }
+    pub fn account_response(&mut self, native: T, bytes: usize, terminal: bool) -> Option<(u64, u64)> {
+        let index = self.active.iter().position(|(_, n, _)| *n == native)?;
+        let total = self.active[index].2.saturating_add(bytes as u64);
+        self.active[index].2 = total;
         let cpp = self.active[index].0;
         if terminal {
             self.active.remove(index);
         }
-        Some(cpp)
+        Some((cpp, total))
     }
 }
 #[derive(Clone, Copy)]

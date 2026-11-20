@@ -753,3 +753,150 @@ with median inter-pass gap 0.203 ms. The corresponding Linux run
 1794996546772003323-310182 passed at 200.1 FPS, including one 1457.75 ms
 inter-pass interval (median 0.080 ms); the previous ordinary Linux result
 was 307.3 FPS. The outlier remains in the recorded result.
+
+## Physical Mind desktop timedemo, 2026-11-19
+
+Khadas Mind, Core Ultra 7 255H, Intel ANV, AluminOS booted from its SSD
+partition. Each sample used a fresh boot. Spark launched vkQuake into an
+800×600 desktop window on the 1920×1280 output with Ladybird still running.
+
+```sh
+python3 scripts/remote_control.py "$peer" launch vkquake --key "$key" -- \
+  -window -width 800 -height 600 -nosound \
+  +vid_vsync 0 +host_maxfps 0 +r_rtshadows 0 +timedemo demo1
+```
+
+| Boot | Frames | Time (s) | FPS |
+| --- | ---: | ---: | ---: |
+| 1 | 969 | 17.5 | 55.3 |
+| 2 | 969 | 19.7 | 49.1 |
+| 3 | 969 | 19.1 | 50.7 |
+
+Median 50.7 FPS. The same command in QEMU with Intel passthrough produced
+45.1 FPS in one run. All four desktop runs logged `Using FIFO present mode`
+despite the requested `vid_vsync 0`. The SDL desktop surface advertises only
+FIFO. The earlier 324.7 FPS measurement used direct immediate presentation
+at 1920×1280. The physical boot journals are archived on spark-1 in
+`~/.local/state/aluminos/benchmarks/mind-vkquake-20261119/`.
+
+### Fullscreen application launched from the desktop
+
+The authenticated remote command launches the installed game while the shell
+is running. Use the current display mode for the fullscreen surface:
+
+```sh
+python3 scripts/remote_control.py "$peer" launch vkquake --key "$key" -- \
+  -current -nosound +vid_vsync 0 +host_maxfps 0 +r_rtshadows 0 +timedemo demo1
+```
+
+| Configuration | Active display | Present mode | demo1 frames | FPS |
+| --- | --- | --- | ---: | ---: |
+| Mind, QEMU with RTX A2000 passthrough | 1920×1080 | IMMEDIATE | 969 | 620.7 |
+| Mind, physical Intel HDMI | 1920×1280 | IMMEDIATE | 969 | 224.7 |
+
+Both game processes exited with status 0. The NVIDIA run also bound F9 to
+`quit` and delivered that key through the guest input path. Its host report
+and serial log are on Mind under
+`target/xtask/logs/run-1795077934442867974-45225/cycle-1/`.
+The Intel journal is on spark-1 under
+`~/.local/state/aluminos/benchmarks/vkquake/ff68240c57cc02e657093e4c90932622.log`.
+These runs used different display modes and builds. The physical Intel
+250 FPS target and repeatability remain open.
+
+In a separate QEMU Intel desktop run with `-timedemo-gputimes`, the game
+reported 305.9 FPS. Across 972 render submissions the median GPU interval was
+2.990 ms and the CPU fence wait was 2.149 ms. The median queue-submit and
+present call durations were 0.061 ms and 0.011 ms. These intervals overlap.
+The profile output stopped during the post-demo render-join dump; the host
+timed out waiting for shutdown. All four vCPU instruction pointers resolved
+to the scheduler idle path in the final sample. The failed run and raw
+timings remain on Mind under
+`target/xtask/logs/run-1795078373896222814-110164/cycle-1/`.
+
+The retained scheduler trace records render-related task 18 entering and
+leaving execution up to guest time 156.424 s, including 5,832 transitions
+between 120 and 130 s. The idle instruction pointers are a point sample.
+The trace has no samples between 10 and 100 s and the task-running hook
+filters by PAINT_TASK, so this capture cannot identify the game thread's
+wait at the point where its console output stopped.
+
+A follow-up observation on Mind established that stdout retained the end of
+the report. While the render-join text was incomplete, the guest answered a
+remote status request and accepted F9. The missing rows and terminator
+appeared during normal exit. Flushing stdout after all timing sections lets
+the original observer see the terminator before sending F9. Both follow-up
+runs exited cleanly from an ordinary desktop launch.
+
+| Intel QEMU profile on Mind | FPS | Mean GPU interval (ms) | Median gap between consecutive GPU intervals (ms) |
+| --- | ---: | ---: | ---: |
+| Before the flush change, run-1795078877441068389-184758 | 310.0 | 3.002 | 0.212 |
+| After the flush change, run-1795078966835425847-200002 | 263.4 | 3.537 | 0.230 |
+
+The intervals use the GPU timestamp pair for each of 972 submissions. The
+gaps use the next start minus the previous end at the reported timestamp
+period. The mean GPU interval increased in all four quarters of the demo.
+Reporting happens after the measured frames. These samples give no basis for
+attributing the difference to flushing. The 224.7 FPS physical run did not
+record per-submission timestamps or GT frequency. Its bottleneck remains
+unmeasured.
+
+Intel QEMU run `run-1795079287971649046-248512` sampled the render clock
+through the observation QMP socket during a profiled desktop launch. Look
+up the Intel display function's memory BAR 0 using `query-pci`. Read
+`BAR0+0x2358` (timestamp low word) followed by `BAR0+0xc60` (mirror
+workpoint) with `xp /1wx`, sleeping 50 ms between pairs. The run retained
+the host monotonic time and both raw words in `cycle-1/gt-workpoint.jsonl`
+beside the serial GPU timestamps. Of the samples whose timestamp fell
+inside GPU intervals 2 through 970, 54 reported 900–2000 MHz with a median
+of 1700 MHz. Register reads were sequential, so the frequency is sampled
+near the matched GPU interval. The game reported 324.1 FPS and exited
+cleanly. The data establish active frequency scaling in this VM.
+
+With 16 guest CPUs, the ordinary Intel desktop profile reached 253.0 FPS
+with the default pool (run-1795079451462822188-274260), and 307.1 FPS
+with `-pinnedworkers 0,1,2,3` (run-1795079606333909626-298603). The traces contain
+16 and 4 distinct worker IDs respectively. The respective 95th-percentile
+gaps between consecutive GPU intervals were 7.001 ms and 0.225 ms.
+That build's native `Sys_PinCurrentThread` returned false
+unconditionally (verified by disassembling Quake_sys_sdl_unix.c.o). The option
+therefore changed the pool size while leaving CPU placement to AluminOS.
+This was one profiled run per configuration.
+
+On the SSD-booted physical Mind, the updated libc and four-worker command
+completed 969 frames at 283.2 FPS on Intel HDMI (1920×1280, IMMEDIATE).
+Spark launched the game and requested reboot after the result. The game
+exited with status 0 and Linux SSH reported BootCurrent 0003. A second
+boot accepted the same command and logged native game entry, then returned
+to Linux without a timedemo result. Both journals are on spark-1 under
+`~/.local/state/aluminos/benchmarks/vkquake/` (93e56a24f603184842cf2558fa89a22e
+and e74de3cc3e6a6153a2642d11451da4e0). The second boot's reset cause is
+unconfirmed. This verifies one physical result above target.
+
+A further physical SSD boot reached 282.5 FPS with the same four-worker
+command, IMMEDIATE presentation and 969 frames. The process exited with
+status 0 and Linux boot entry 0003 returned (journal 4b23feb974b35c731fca725b76beec04).
+Two further launches reset before a score (7682bd0a7135216c0fe3a8889e1dc92f
+and ccd47f9f5f24893ab5d6b99c05a8313d). Both had authenticated watchdog
+renewals. For the last launch Spark acknowledged renewal at 09:38:04 UTC;
+the Linux kernel boot time was 09:38:20 UTC. The last observed game
+initialization included swapchain buffers and `Creating pipelines`.
+This bounds the observed progress, but the last archived line does not
+identify the failing instruction. Linux pstore had no retained crash record.
+
+### Physical desktop reset and timedemo exit
+
+The retained boot console for `d655325a29d9fcc60b3917e9808c7199`
+records a successful terminal interrupt for receipt 1617 with receipt 1618
+still outstanding. ANV rejected the older completion, vkWaitForFences returned
+VK_ERROR_DEVICE_LOST and the native component fatal path reset the machine.
+The capture and symbolized postmortem are on spark-1 in
+`~/.local/state/aluminos/benchmarks/vkquake/d655325a29d9fcc60b3917e9808c7199/`.
+The native memory regression exercises that ordering, retires the older receipt
+and checks that the newer one stays busy until its own completion.
+
+For a desktop benchmark, launch vkquake with
+`-current -timedemo-quit -nosound -pinnedworkers 0,1,2,3 +vid_vsync 0 +host_maxfps 0 +r_rtshadows 0 +timedemo demo1`.
+The game queues its normal quit command after flushing the completed report.
+Physical journal `9623231890eb1d9b5586df247f83d2a6.log` in the same archive
+records two consecutive launches, 258.2 and 269.7 FPS and two successful exits.
+The current port requests each worker's scheduler home at thread creation.

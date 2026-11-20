@@ -9,6 +9,21 @@ use aluminos_display::edid::Timing;
 pub enum Error { Clock, Horizontal, Vertical }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pipe { A, B }
+
+impl Pipe {
+    /// Display Engine Fuse Status uses non-consecutive disable bits.
+    pub fn available(dfsm:u32)->impl Iterator<Item=Self> {
+        [(Self::A,30),(Self::B,21)].into_iter()
+            .filter_map(move |(pipe,disable)| (dfsm & (1 << disable)==0).then_some(pipe))
+    }
+    pub const fn index(self) -> u32 { self.offset()/0x1000 }
+    pub const fn offset(self) -> u32 {
+        match self { Self::A => 0, Self::B => 0x1000 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timings {
     pixel_clock_hz: u32,
     htotal: u32,
@@ -31,6 +46,43 @@ impl Timings {
         let pixels = u64::from((self.htotal >> 16) + 1);
         let ticks = (pixels * 8_000_000).div_ceil(u64::from(self.pixel_clock_hz));
         (ticks <= 0x1ff).then_some(ticks as u32)
+    }
+
+    /// Display 14 linear XRGB plane, in 512-byte DDB blocks. Admission
+    /// includes the ten percent DDB headroom required for a linear surface.
+    pub fn linear_watermark(self, latency_us:u32, allocation:u32)->Option<u32> {
+        if latency_us==0 {return None;}
+        let width=u64::from((self.source>>16)+1);
+        let line_blocks=(width*4).div_ceil(512)+1;
+        let line_period=u64::from((self.htotal>>16)+1)*1_000_000;
+        let rate=u64::from(self.pixel_clock_hz);
+        let clocks=u64::from(latency_us)*rate;
+        let (blocks,lines)=if u64::from(latency_us)>=line_period.div_ceil(rate) {
+            let lines=clocks.div_ceil(line_period);
+            (lines*line_blocks+1,lines)
+        } else {
+            let selected=clocks*4+512_000_000;
+            ((selected.div_ceil(512_000_000)+1).max(line_blocks),
+             selected.div_ceil(512_000_000*line_blocks))
+        };
+        if blocks+blocks.div_ceil(10)>u64::from(allocation) || lines>0x1fff || blocks>0x1fff {return None;}
+        Some((1<<31)|((lines as u32)<<14)|blocks as u32)
+    }
+
+    /// Display 14 uncompressed Tile4 XRGB8888. The fetch unit reads four
+    /// scanlines together. Reserve one additional complete group beyond the
+    /// rounded latency window, as required during memory clock transitions.
+    pub fn tile4_watermark(self, latency_us:u32, allocation:u32)->Option<u32> {
+        if latency_us==0 {return None;}
+        let width=u64::from((self.source>>16)+1);
+        let group_blocks=(width*4*4).div_ceil(512)+1;
+        let line_period=u64::from((self.htotal>>16)+1)*1_000_000;
+        let lines=(u64::from(latency_us)*u64::from(self.pixel_clock_hz)).div_ceil(line_period).max(4);
+        if lines>0x1fff {return None;}
+        let blocks=(lines*group_blocks).div_ceil(4)+1;
+        let required=(lines.div_ceil(4)+1)*group_blocks;
+        if required>u64::from(allocation) || blocks>0x1fff {return None;}
+        Some((1<<31)|((lines as u32)<<14)|blocks as u32)
     }
 
     pub fn refresh_millihz(&self,clock_khz:u32)->u32 {
@@ -67,13 +119,13 @@ impl Timings {
         (1 << 31) | (2 << 27) | self.sync_flags | (3 << 1)
     }
 
-    /// Pipe/transcoder A only. Caller must own it and hold it disabled while
+    /// Caller must own the selected pipe and hold its transcoder disabled while
     /// programming. These writes neither enable the pipe nor publish a plane.
-    pub fn pipe_a(self) -> [(u32, u32); 9] {
+    pub fn registers(self, pipe: Pipe) -> [(u32, u32); 9] {
         [(0x6007c, 0), (0x60028, 0),
          (0x60000, self.htotal), (0x60004, self.htotal), (0x60008, self.hsync),
          (0x6000c, self.vtotal), (0x60010, self.vblank), (0x60014, self.vsync),
-         (0x6001c, self.source)]
+         (0x6001c, self.source)].map(|(register, value)| (register + pipe.offset(), value))
     }
 }
 
@@ -173,6 +225,49 @@ pub fn select_mode(modes: impl IntoIterator<Item = Timing>) -> Option<(Timing, T
         if !timings.fits_scanout() || timings.line_time().is_none() { return None; }
         Some((mode, timings, HdmiPll::for_timing(mode)?))
     })
+}
+
+/// Complete SST stream and linear framebuffer requirements for an EDID mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpMode {
+    pub mode: Timing,
+    pub timings: Timings,
+    pub stream_m_n: [u32; 4],
+    pub pitch: u32,
+    pub bytes: usize,
+}
+
+impl DpMode {
+    pub fn new(mode: Timing, link: aluminos_display::displayport::Link) -> Option<Self> {
+        let timings = Timings::new(mode).ok()?;
+        timings.line_time()?;
+        let stream_m_n = link.stream_m_n(mode.pixel_clock_hz, 8)?;
+        let (_, pitch) = timings.linear_plane(usize::MAX)?;
+        let bytes = (pitch as usize).checked_mul(mode.height as usize)?;
+        Some(Self { mode, timings, stream_m_n, pitch, bytes })
+    }
+}
+
+/// Prefer native resolution, then the refresh closest to the requested rate.
+/// With no refresh preference choose the fastest admitted timing.
+pub fn dp_modes(modes: impl IntoIterator<Item=Timing>, preferred: Option<Timing>,
+                link: aluminos_display::displayport::Link, refresh_millihz: Option<u32>) -> alloc::vec::Vec<DpMode> {
+    let mut result = alloc::vec::Vec::new();
+    for mode in modes {
+        if let Some(plan) = DpMode::new(mode, link) {
+            if !result.contains(&plan) { result.push(plan); }
+        }
+    }
+    result.sort_by_key(|plan| {
+        let mode = plan.mode;
+        core::cmp::Reverse((
+            preferred.is_some_and(|m| (m.width, m.height) == (mode.width, mode.height)),
+            u64::from(mode.width) * u64::from(mode.height),
+            core::cmp::Reverse(refresh_millihz.map(|target| target.abs_diff(mode.refresh_millihz().unwrap_or(0)))),
+            mode.refresh_millihz(),
+        ))
+    });
+    result
 }
 
 // First linear XRGB8888 surface for the qualified HDMI panel. The boot GGTT

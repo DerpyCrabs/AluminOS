@@ -105,7 +105,10 @@ mod native {
             }
             if !self.vfio_a2000 && !self.vfio_intel && cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {
                 let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
-                if !super::ui_emulated_endpoint(address.bus,id) {return Err(Error::Platform);}
+                if !super::ui_emulated_endpoint(address.bus,id) {
+                    let class = device.config_read(8,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)? >> 8;
+                    if class != 0x0c0330 { return Err(Error::Platform); }
+                }
             }
             if self.vfio_a2000 && !super::vfio_endpoint(address.device(),address.function(),
                 device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?) {
@@ -152,5 +155,5 @@ pub(crate) fn vfio_endpoint(device:u8,function:u8,id:u32)->bool {
 
 /// Separate sealed Intel proof cannot admit the A2000 or an emulated endpoint.
 pub(crate) fn intel_endpoint(bus:u8,device:u8,function:u8,id:u32)->bool {
-    bus==0 && device==6 && function==0 && id==0x7d518086
+    bus==0 && device<32 && function==0 && id==0x7d518086
 }

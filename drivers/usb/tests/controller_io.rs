@@ -18,16 +18,28 @@ mod ethernet_config;
 const BASE:u64=0x100000;
 const DEVICE:[u8;18]=[18,1,0,2,0,0,0,8,0x36,0x1b,1,0,0,1,0,0,0,1];
 const CONFIG:[u8;34]=[9,2,34,0,1,1,0,0x80,50,9,4,0,0,1,3,1,1,0,9,0x21,0x11,1,0,1,0x22,63,0,7,5,0x81,3,8,0,10];
-#[derive(Clone,Copy)]enum Fault {None,StallSetup,StallData,StatusError,Foreign,NoCompletion,Doorbell,ShortIn}
+#[derive(Clone,Copy)]enum Fault {None,StallIdle,StallLed,StallSetup,StallData,StatusError,Foreign,NoCompletion,Doorbell,ShortIn}
+#[derive(Default)]
+struct Camera {
+    fail_refill: bool,
+    exposure_priority: u8,
+    status_reads: usize,
+    rejected: Vec<Trb>,
+    probe: [u8;26],
+    streaming: bool,
+    stopped: bool,
+}
+
 struct Model {
+    camera: Option<Camera>,
     regs:Vec<u32>,memory:Vec<u8>,commands:u64,control:u64,event:usize,cycle:bool,
-    mixed:bool,composite:bool,composite_reverse:bool,hid_rings:[u64;32],fault:Fault,leds:Vec<u8>,requests:Vec<([u8;8],Vec<Trb>)>,now:Cell<u64>,doorbells:usize,tablet:bool,wacom:bool,storage:bool,network:Option<bool>,network_second:Option<Vec<u8>>,audio:bool,audio_ring:u64,audio_cycle:bool,audio_batches:Vec<usize>,audio_packets:Vec<Vec<u8>>,uas:bool,uas_rings:[u64;32],uas_streams:[[u64;17];32],stream_resets:Vec<(u8,u16)>,super_speed:bool,bulk_rings:[u64;2],bulk_code:u8,bulk_residual:u32,bulk_tag:u32,block_bytes:u32,bulk_writes:Vec<Vec<u8>>,resets:Vec<(u8,u8)>,cdb:Vec<u8>,lun:usize,disk_data:Vec<u8>,unplug_bulk:bool,unplug_at:Option<(u8,usize)>,fail_bulk_at:Option<(u8,usize,u8)>,fail_command:Option<u8>,disabled:usize,last_bulk:u64,late_bulk:bool,
+    mixed:bool,composite:bool,composite_reverse:bool,hid_rings:[u64;32],fault:Fault,leds:Vec<u8>,requests:Vec<([u8;8],Vec<Trb>)>,now:Cell<u64>,doorbells:usize,tablet:bool,wacom:bool,storage:bool,network:Option<bool>,network_second:Option<Vec<u8>>,audio:bool,audio_ring:u64,audio_cycle:bool,audio_batches:Vec<usize>,audio_packets:Vec<Vec<u8>>,uas:bool,uas_rings:[u64;32],uas_streams:[[u64;17];32],stream_resets:Vec<(u8,u16)>,super_speed:bool,bulk_rings:[u64;2],bulk_code:u8,bulk_residual:u32,bulk_tag:u32,block_bytes:u32,bulk_writes:Vec<Vec<u8>>,resets:Vec<(u8,u8)>,cdb:Vec<u8>,lun:usize,disk_data:Vec<u8>,unplug_bulk:bool,unplug_at:Option<(u8,usize)>,fail_bulk_at:Option<(u8,usize,u8)>,fail_command:Option<u8>,disabled:usize,last_bulk:u64,stop_at_next:bool,late_bulk:bool,
 }
 impl Model {
     fn new()->Self {
         let mut regs=vec![0;0x4000/4];
         for (o,v) in [(0,0x0100_0040),(4,0x0100_0008),(0x10,1),(0x14,0x2000),(0x18,0x1000),(0x44,1),(0x48,1),(0x440,(1<<10)|3)] {regs[o/4]=v;}
-        Self {regs,memory:vec![0;MEMORY_BYTES],commands:BASE+0x1000,control:BASE+0xf000,event:0,cycle:true,mixed:false,composite:false,composite_reverse:false,hid_rings:[0;32],fault:Fault::None,leds:Vec::new(),requests:Vec::new(),now:Cell::new(0),doorbells:0,tablet:false,wacom:false,storage:false,network:None,network_second:None,audio:false,audio_ring:0,audio_cycle:true,audio_batches:vec![],audio_packets:vec![],uas:false,uas_rings:[0;32],uas_streams:[[0;17];32],stream_resets:Vec::new(),super_speed:false,bulk_rings:[0;2],bulk_code:1,bulk_residual:0,bulk_tag:0,block_bytes:512,bulk_writes:Vec::new(),resets:Vec::new(),cdb:Vec::new(),lun:0,disk_data:vec![0;3*128*512],unplug_bulk:false,unplug_at:None,fail_bulk_at:None,fail_command:None,disabled:0,last_bulk:0,late_bulk:false}
+        Self {camera:None,regs,memory:vec![0;MEMORY_BYTES],commands:BASE+0x1000,control:BASE+0xf000,event:0,cycle:true,mixed:false,composite:false,composite_reverse:false,hid_rings:[0;32],fault:Fault::None,leds:Vec::new(),requests:Vec::new(),now:Cell::new(0),doorbells:0,tablet:false,wacom:false,storage:false,network:None,network_second:None,audio:false,audio_ring:0,audio_cycle:true,audio_batches:vec![],audio_packets:vec![],uas:false,uas_rings:[0;32],uas_streams:[[0;17];32],stream_resets:Vec::new(),super_speed:false,bulk_rings:[0;2],bulk_code:1,bulk_residual:0,bulk_tag:0,block_bytes:512,bulk_writes:Vec::new(),resets:Vec::new(),cdb:Vec::new(),lun:0,disk_data:vec![0;3*128*512],unplug_bulk:false,unplug_at:None,fail_bulk_at:None,fail_command:None,disabled:0,last_bulk:0,stop_at_next:false,late_bulk:false}
     }
     fn trb(&self,address:u64)->Trb {
         let o=(address-BASE) as usize;
@@ -55,7 +67,12 @@ impl Model {
             14|15=>{
                 let ep=((t.control>>16)&31) as u8;self.resets.push((t.kind(),ep));
                 self.memory[0xd000+usize::from(ep)*32]=3;
-                if t.kind()==15 && self.late_bulk {self.emit(Trb::new(32,self.last_bulk,26<<24,(1<<24)|(u32::from(ep)<<16)));}
+                if t.kind()==15 && ep==3 && let Some(camera)=&mut self.camera {
+                    assert!(camera.streaming);
+                    camera.stopped=true;
+                    self.emit(Trb::new(32,0,27<<24,1<<24|3<<16));
+                }
+                if t.kind()==15 && self.late_bulk {self.emit(Trb::new(32,self.last_bulk + if self.stop_at_next {16} else {0},26<<24,(1<<24)|(u32::from(ep)<<16)));}
             },
             16=>{
                 let ep=((t.control>>16)&31) as u8;self.resets.push((16,ep));
@@ -157,6 +174,10 @@ impl Model {
             let offset=(t.parameter-BASE) as usize;
             if packet[0]&0x80!=0 {
                 let mut config=CONFIG.to_vec();let mut device=DEVICE;
+                if self.camera.is_some() {
+                    config=include_bytes!("fixtures/xplay-camera-config.bin").to_vec();
+                    device[7]=64;
+                }
                 if self.composite {
                     config=CONFIG.to_vec();config[4]=3;
                     let mut second=CONFIG[9..].to_vec();second[2]=7;second[20]=0x82;config.extend(second);
@@ -208,9 +229,25 @@ impl Model {
                 let network_string=if self.network==Some(true) && packet[3]==3 {
                     if packet[2]==0 {vec![4,3,9,4]}else{let mut b=vec![26,3];for c in b"525400123456"{b.extend([*c,0]);}b}
                 }else{vec![]};
-                let source=if !network_string.is_empty(){&network_string[..]}else if self.storage && packet[1]==0xfe {&[2][..]}else if self.wacom && packet[1]==1 {&[2,0,0,0,0,0,129][..]}else{match packet[3] {1=>&device[..],2=>&config[..],0x22 if self.tablet || self.composite=>include_bytes!("fixtures/qemu-tablet-report.bin"),_=>panic!("descriptor")}};
+                let source=if let Some(camera) = &self.camera && packet == [0xa1,0x81,0,3,0,1,1,0] {
+                    core::slice::from_ref(&camera.exposure_priority)
+                } else if self.camera.is_some() && packet[..4]==[0xa1,0x81,0,1] {&self.camera.as_ref().unwrap().probe[..]}else if self.audio && packet[..2]==[0xa1,0x81] && packet[3]==2 {&[0,0xf8][..]}else if self.audio && packet[..4]==[0xa1,0x81,0,1] {&[0][..]}else if !network_string.is_empty(){&network_string[..]}else if self.storage && packet[1]==0xfe {&[2][..]}else if self.wacom && packet[1]==1 {&[2,0,0,0,0,0,129][..]}else{match packet[3] {1=>&device[..],2=>&config[..],0x22 if self.tablet || self.composite=>include_bytes!("fixtures/qemu-tablet-report.bin"),_=>panic!("descriptor")}};
                 let actual=n.min(source.len());self.memory[offset..offset+actual].copy_from_slice(&source[..actual]);
                 if actual<n {self.emit(Trb::new(32,address,(13<<24)|(n-actual) as u32,(1<<24)|(1<<16)));}
+            } else if let Some(camera) = &mut self.camera && packet == [0x21,1,0,3,0,1,1,0] {
+                assert_eq!(n, 1);
+                camera.exposure_priority = self.memory[offset];
+            } else if let Some(camera)=&mut self.camera {
+                assert_eq!(n,26);
+                assert_eq!(packet[..2],[0x21,1]);
+                if packet[3]==1 {
+                    camera.probe.copy_from_slice(&self.memory[offset..offset+n]);
+                    camera.probe[18..22].copy_from_slice(&400000u32.to_le_bytes());
+                    camera.probe[22..26].copy_from_slice(&384u32.to_le_bytes());
+                } else {
+                    assert_eq!(packet[3],2);
+                    assert_eq!(self.memory[offset..offset+n],camera.probe);
+                }
             }else {
                 assert_eq!(n,1);
                 if self.audio && packet[1]==1{assert_eq!(packet,[0x21,1,0,1,if self.network.is_some(){4}else{3},2,1,0]);assert_eq!(self.memory[offset],0);}
@@ -221,9 +258,18 @@ impl Model {
         }else {
             let (address,status,next)=self.next(next);status_address=address;stages.push(status);self.control=next;
         }
+        if packet[..2]==[1,11] && let Some(camera)=&mut self.camera {
+            if packet[2]==0 && camera.streaming {
+                assert!(camera.stopped,"device alternate released before the host stopped its endpoint");
+            }
+            camera.streaming=packet[2]!=0;
+            camera.stopped=false;
+        }
         assert_eq!(stages.last().unwrap().kind(),4);self.requests.push((packet,stages));
         let (address,code,slot)=match self.fault {
-            Fault::None=>(status_address,1,1),Fault::StallSetup=>(setup_address,6,1),
+            Fault::StallIdle if packet[..2]==[0x21,10]=>(setup_address,6,1),
+            Fault::StallLed if packet[..4]==[0x21,9,0,2]=>(data_address.unwrap(),6,1),
+            Fault::None|Fault::StallIdle|Fault::StallLed=>(status_address,1,1),Fault::StallSetup=>(setup_address,6,1),
             Fault::StallData=>(data_address.unwrap(),6,1),Fault::StatusError=>(status_address,4,1),
             Fault::Foreign=>(status_address,1,2),Fault::NoCompletion=>return Ok(()),Fault::Doorbell=>return Err(Error::Backend),
             Fault::ShortIn=>{
@@ -235,11 +281,23 @@ impl Model {
     }
 }
 impl Bus for Model {
+    fn failed_event(&mut self, event:Trb) {
+        if let Some(camera)=&mut self.camera {camera.rejected.push(event);}
+    }
     fn base(&self)->u64 {BASE}
-    fn read_reg(&mut self,o:usize)->Result<u32>{Ok(self.regs[o/4])}
+    fn read_reg(&mut self,o:usize)->Result<u32>{
+        if o == 0x44 {
+            if let Some(camera) = &mut self.camera { camera.status_reads += 1; }
+        }
+        Ok(self.regs[o/4])
+    }
     fn write_reg(&mut self,o:usize,v:u32)->Result<()> {
+        if o == 0x2004 && v == 3 && self.camera.as_ref().is_some_and(|c| c.fail_refill) { return Err(Error::Backend); }
         if o==0x1020 {self.regs[o/4]=(v&2)|(self.regs[o/4]&1&!(v&1));return Ok(());}
         if o==0x440 {
+            if self.regs[0x10/4] & 8 != 0 && self.regs[o/4] & (1<<9) == 0 && v & (1<<9) != 0 {
+                self.regs[o/4] |= (1<<9) | (1<<10) | 1;
+            }
             self.regs[o/4]&=!(v&0x00fe_0000);
             if v&(1<<4)!=0 && self.regs[o/4]&1!=0 {self.regs[o/4]|=2;}
             return Ok(());
@@ -266,6 +324,25 @@ impl Bus for Model {
     fn acquire(&mut self){} fn publish(&mut self){}
     fn now_ns(&self)->u64 {let n=self.now.get();self.now.set(n+10_000_000);n}
 }
+#[test]
+fn claimed_controller_must_still_be_halted_and_ready() {
+    for (command,status) in [(1,0),(2,1),(0,1<<11)] {
+        let mut model=Model::new();
+        model.regs[0x40/4]=command;
+        model.regs[0x44/4]=status;
+        assert!(matches!(Controller::from_reset_handoff(model,aluminos_usb::ethernet::Selection::Auto),
+            Err(Error::Controller)));
+    }
+}
+#[test]
+fn root_keyboard_enumerates_when_controller_requires_port_power() {
+    let mut model = Model::new();
+    model.regs[0x10/4] |= 8;
+    model.regs[0x440/4] = 0;
+    let mut controller = Controller::initialize(model).unwrap();
+    assert!(controller.capabilities().keyboard);
+    controller.shutdown().unwrap();
+}
 struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
 #[test]fn wacom_switches_vendor_mode_then_activates_input_before_interrupt_wait() {
     let mut model=Model::new();model.wacom=true;
@@ -279,7 +356,7 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
 }
 #[test]fn report_only_tablet_enumerates_without_boot_protocol_request_and_delivers_position() {
     use aluminos_input::{Axis,Button};
-    let mut model=Model::new();model.tablet=true;
+    let mut model=Model::new();model.tablet=true;model.fault=Fault::StallIdle;
     let mut c=Controller::initialize(model).unwrap();
     assert!(c.capabilities().absolute_pointer);assert!(!c.capabilities().relative_pointer);
     assert!(!c.bus_mut().requests.iter().any(|(p,_)|p[0]==0x21 && p[1]==11));
@@ -291,6 +368,37 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
     assert_eq!(sink.0,vec![Event::Absolute{axis:Axis::X,position:65535},Event::Absolute{axis:Axis::Y,position:0},Event::Button{button:Button::Primary,pressed:true}]);
     c.shutdown().unwrap();
 }
+#[test]
+fn pointer_receives_a_burst_in_order_before_the_first_software_poll() {
+    use aluminos_input::Axis;
+    let mut model=Model::new();
+    model.tablet=true;
+    let mut c=Controller::initialize(model).unwrap();
+    struct Positions(Vec<u16>);
+    impl InputSink for Positions {
+        fn batch(&mut self,events:&[Event]) {
+            for event in events {
+                if let Event::Absolute{axis:Axis::X,position}=event {self.0.push(*position);}
+            }
+        }
+    }
+    let mut positions=Positions(Vec::new());
+    let mut cursor=BASE+0x10000;
+    for _ in 0..32 {
+        for x in 1u8..=16 {
+            let (address,trb,next)=c.bus_mut().next(cursor);
+            cursor=next;
+            assert_eq!(trb.kind(),1);
+            c.bus_mut().write_bytes((trb.parameter-BASE) as usize,&[0,x,0,0,0,0]).unwrap();
+            c.bus_mut().emit(Trb::new(32,address,(13<<24)|2,(1<<24)|(3<<16)));
+        }
+        c.poll(256,&mut positions).unwrap();
+        assert_eq!(positions.0,(1..=16).map(|x|x*2).collect::<Vec<_>>());
+        positions.0.clear();
+    }
+    c.shutdown().unwrap();
+}
+
 #[test]fn reconnect_retires_slots_and_restores_keyboard_led_state_across_ring_wraps() {
     let mut c=Controller::initialize(Model::new()).unwrap();
     c.set_led(Led::CapsLock,true).unwrap();
@@ -329,11 +437,30 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
     c.shutdown().unwrap();
 }
 #[test]fn failed_transfer_never_allows_reuse_or_false_led_success() {
-    for fault in [Fault::StatusError,Fault::Foreign,Fault::NoCompletion,Fault::Doorbell] {
+    for fault in [Fault::StatusError,Fault::Foreign,Fault::Doorbell] {
         let mut c=Controller::initialize(Model::new()).unwrap();c.bus_mut().fault=fault;
         assert!(c.set_led(Led::CapsLock,true).is_err());let submitted=c.bus_mut().doorbells;
         assert_eq!(c.set_led(Led::NumLock,true),Err(Error::Controller));
         assert_eq!(c.poll(1,&mut Sink),Err(Error::Controller));assert_eq!(c.bus_mut().doorbells,submitted);
+        c.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn control_timeout_releases_td_only_after_endpoint_fence() {
+    for failed_command in [None, Some(15), Some(16)] {
+        let mut c = Controller::initialize(Model::new()).unwrap();
+        c.bus_mut().fault = Fault::NoCompletion;
+        c.bus_mut().fail_command = failed_command;
+        assert!(c.set_led(Led::CapsLock, true).is_err());
+        c.bus_mut().fault = Fault::None;
+        if failed_command.is_none() {
+            assert_eq!(c.bus_mut().resets, [(15, 1), (16, 1)]);
+            c.poll(1, &mut Sink).unwrap();
+            c.set_led(Led::NumLock, true).unwrap();
+        } else {
+            assert_eq!(c.poll(1, &mut Sink), Err(Error::Controller));
+        }
         c.shutdown().unwrap();
     }
 }
@@ -387,6 +514,21 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
     let new=c.storage_devices()[0];assert_ne!(old.id,new.id);
     assert!(matches!(c.storage_transport(old.id),Err(Error::Disconnected)));
     assert_eq!(c.storage_transport(new.id).unwrap().bulk_in(0x81,&mut[0;8]).unwrap().bytes,8);c.shutdown().unwrap();
+}
+
+#[test]
+fn boot_disk_selection_preserves_unclaimed_luns() {
+    use aluminos_usb::storage_service::Storage;
+    let mut model=Model::new();
+    model.storage=true;
+    let mut controller=Controller::initialize(model).unwrap();
+    let mut service=Storage::default();
+    service.refresh(&mut controller).unwrap();
+    assert!(service.select_client::<()>(|_,_,_|Err(())).is_err());
+    let root=service.select_client::<()>(|_,lun,_|Ok(lun==1)).unwrap();
+    assert!(root.is_some());
+    assert_eq!(service.take_clients().iter().map(|(_,lun,_)|*lun).collect::<Vec<_>>(),vec![0,2]);
+    controller.shutdown().unwrap();
 }
 
 #[test]fn block_clients_share_usb_owner_without_sharing_dma_or_completions() {
@@ -480,8 +622,13 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
         let mut model=Model::new();model.storage=true;let mut c=Controller::initialize(model).unwrap();let disk=c.storage_devices()[0];
         c.bus_mut().bulk_code=code;c.bus_mut().late_bulk=late;
         let mut data=[0xa5;512];
+        let started=c.bus_mut().now.get();
         let result=if incoming {c.storage_transport(disk.id).unwrap().bulk_in(0x81,&mut data)}else{c.storage_transport(disk.id).unwrap().bulk_out(2,&data)};
         assert_eq!(result,Err(if code==0{Error::Timeout}else{Error::Completion}));
+        if code==0 {
+            let elapsed=c.bus_mut().now.get()-started;
+            assert!((30_000_000_000..31_000_000_000).contains(&elapsed),"BOT timeout: {elapsed} ns");
+        }
         assert_eq!(data,[0xa5;512]);assert_eq!(c.bus_mut().disabled,0);
         let endpoint=if incoming{3}else{4};
         assert_eq!(c.bus_mut().resets,[(if code==0{15}else{14},endpoint),(16,endpoint)]);
@@ -677,6 +824,20 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
     }
     assert!(reused);c.shutdown().unwrap();
 }
+#[test]
+fn stop_after_td_completion_accepts_ring_dequeue_then_fences_dma() {
+    let mut model = Model::new();
+    model.storage = true;
+    model.late_bulk = true;
+    model.stop_at_next = true;
+    let mut controller = Controller::initialize(model).unwrap();
+    let disk = controller.storage_devices()[0];
+    let token = controller.submit_bulk_in(disk.id, 0x81, 512).unwrap();
+    controller.cancel_bulk(token).unwrap();
+    assert_eq!(controller.bus_mut().resets, [(15, 3), (16, 3)]);
+    assert_eq!(controller.poll_bulk(token, &mut [0; 512]), Err(Error::Bounds));
+}
+
 #[test]fn async_bulk_cancel_fences_owned_dma_before_reusing_ring(){
     for incoming in [false,true] {for completed in [false,true] {for late in [false,true] {
         let mut model=Model::new();model.storage=true;let mut c=Controller::initialize(model).unwrap();let disk=c.storage_devices()[0];
@@ -809,6 +970,23 @@ struct Sink;impl InputSink for Sink {fn batch(&mut self,_:&[Event]){}}
         assert!(!c.prepare_wait().unwrap());
         assert_eq!(c.cancel_bulk(output),Err(Error::Bounds));
     }
+    c.shutdown().unwrap();
+}
+
+#[test]
+fn storage_write_can_finish_after_a_two_second_media_stall() {
+    let mut model=Model::new();
+    model.storage=true;
+    model.bulk_code=0;
+    let mut c=Controller::initialize(model).unwrap();
+    let id=c.storage_devices()[0].id;
+    let token=c.submit_bulk_out(id,2,&[0xa5;512]).unwrap();
+    let address=c.bus_mut().last_bulk;
+    let later=c.bus_mut().now.get()+2_000_000_000;
+    c.bus_mut().now.set(later);
+    assert_eq!(c.poll_bulk(token,&mut[]),Ok(None));
+    c.bus_mut().emit(Trb::new(32,address,1<<24,(1<<24)|(4<<16)));
+    assert_eq!(c.poll_bulk(token,&mut[]).unwrap().unwrap().bytes,512);
     c.shutdown().unwrap();
 }
 
@@ -1215,6 +1393,7 @@ fn stream_controller()->Controller<Model>{
  assert!(c.storage_devices().is_empty());assert!(c.ethernet_devices().is_empty());
  let at=0xd000+2*32;assert_eq!(c.bus_mut().read_word(at).unwrap(),3<<16);assert_eq!(c.bus_mut().read_word(at+4).unwrap(),192<<16|1<<3);
  assert_eq!(c.submit_audio(d.id,&[0;192]),Err(Error::Controller));c.start_audio(d.id).unwrap();
+ assert!(c.bus_mut().requests.iter().any(|(packet,_)|packet[..4]==[0xa1,0x81,0,1]));
  assert_eq!(c.submit_audio(d.id,&[0;191]),Err(Error::Bounds));
  let mut pending=std::collections::VecDeque::new();for i in 0..32{pending.push_back(c.submit_audio(d.id,&[i;192]).unwrap());}
  assert_eq!(c.submit_audio(d.id,&[99;192]),Err(Error::Busy));
@@ -1224,6 +1403,8 @@ fn stream_controller()->Controller<Model>{
   pending.push_back(c.submit_audio(d.id,&[(i%251) as u8;192]).unwrap());
  }
  for token in pending{assert_eq!(c.poll_audio(token),Ok(Some(192)));}
+ let mut snapshot=String::new(); c.describe(&mut snapshot).unwrap();
+ assert!(snapshot.lines().any(|line|line.contains("audio-output") && line.contains("running=true completed=1056 ") && line.contains("signal-packets=1050 peak=32640")));
  assert_eq!(c.bus_mut().audio_packets.len(),1056);for (i,p) in c.bus_mut().audio_packets[..32].iter().enumerate(){assert_eq!(p,&vec![i as u8;192]);}
  c.stop_audio(d.id).unwrap();assert!(c.bus_mut().resets.contains(&(15,2)));assert!(c.bus_mut().resets.contains(&(16,2)));c.start_audio(d.id).unwrap();c.stop_audio(d.id).unwrap();c.shutdown().unwrap();
 }
@@ -1287,7 +1468,7 @@ fn stream_controller()->Controller<Model>{
 #[test]fn pcm_session_rejects_inconsistent_public_profile_before_queue_allocation(){
  use aluminos_usb::audio::session::{Session,Notify};struct Signals;impl Notify for Signals{fn request(&self){}fn completion(&self){}}
  let mut m=Model::new();m.audio=true;let mut c=Controller::initialize(m).unwrap();let original=c.audio_devices()[0];
- for field in 0..3{let mut device=original;match field{0=>device.profile.channels=255,1=>device.profile.sample_rate=44100,_=>device.profile.endpoint.packet=193};assert!(matches!(Session::new(device,std::sync::Arc::new(Signals)),Err(Error::Descriptor)));}c.shutdown().unwrap();
+ for field in 0..4{let mut device=original;match field{0=>device.profile.channels=255,1=>device.profile.sample_rate=44100,2=>device.profile.endpoint.packet=191,_=>device.profile.endpoint.packet=1024};assert!(matches!(Session::new(device,std::sync::Arc::new(Signals)),Err(Error::Descriptor)));}c.shutdown().unwrap();
 }
 
 #[test]fn audio_service_retires_generation_and_publishes_replacement_once(){
@@ -1514,6 +1695,11 @@ impl aluminos_usb::audio::consumer::Wait for &PcmWait{
     // Wrap each endpoint at different rates; a completion on one interface
     // must never retire another interface's TD or overwrite its report buffer.
     for _ in 0..300{report(&mut c,5,&[0;8],&mut sink);report(&mut c,3,&[0;8],&mut sink);}
+    report(&mut c,3,&[0,0,4],&mut sink);
+    assert!(sink.0.is_empty());
+    let mut states = String::new();
+    c.describe(&mut states).unwrap();
+    assert!(states.lines().any(|line| line.contains("keyboard") && line.contains("dci=3") && line.contains("rejected=1 armed=true")));
     report(&mut c,3,&[0,0,4,0,0,0,0,0],&mut sink);
     report(&mut c,5,&[0,0,5,0,0,0,0,0],&mut sink);
     report(&mut c,7,&[1,0,0,0,0,0],&mut sink);
@@ -1557,14 +1743,17 @@ impl aluminos_usb::audio::consumer::Wait for &PcmWait{
     }
 }
 
-#[test]fn nonempty_truncated_keyboard_reports_still_fail_admission(){
+#[test]fn truncated_keyboard_reports_are_rejected_and_endpoint_rearmed(){
     for length in 1..8 {
         let mut model=Model::new();model.composite=true;
         let mut c=Controller::initialize(model).unwrap();
         let cursor=c.bus_mut().hid_rings[3];let (address,trb,_)=c.bus_mut().next(cursor);
         c.bus_mut().write_bytes((trb.parameter-BASE) as usize,&vec![0;length]).unwrap();
         c.bus_mut().emit(Trb::new(32,address,(13<<24)|(8-length) as u32,(1<<24)|(3<<16)));
-        assert_eq!(c.poll(256,&mut Sink),Err(Error::Descriptor));
+        c.poll(256,&mut Sink).unwrap();
+        let mut state = String::new();
+        c.describe(&mut state).unwrap();
+        assert!(state.lines().any(|line| line.contains("dci=3 reports=1 rejected=1 armed=true")));
         c.shutdown().unwrap();
     }
 }
@@ -1729,4 +1918,152 @@ impl aluminos_usb::audio::consumer::Wait for &PcmWait{
     assert_eq!(c.bus_mut().doorbells,before);
     c.shutdown().unwrap();assert_eq!(c.poll_bulk(one,&mut bytes),Err(Error::Disconnected));assert_eq!(c.poll_bulk(two,&mut bytes),Err(Error::Disconnected));
     assert_eq!(bytes,[0xa5;512]);
+}
+
+#[test]
+fn keyboard_accepts_input_when_optional_initial_setup_stalls() {
+    for fault in [Fault::StallLed, Fault::StallIdle] {
+        let mut model = Model::new();
+        model.fault = fault;
+        let mut c = Controller::initialize(model).unwrap();
+        assert!(c.capabilities().keyboard);
+        assert_eq!(c.bus_mut().resets, [(14,1), (16,1)]);
+        c.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn camera_exposure_priority_round_trips_through_the_control_terminal() {
+    let mut model = Model::new();
+    model.camera = Some(Camera { exposure_priority: 1, ..Camera::default() });
+    model.regs[0x440 / 4] = 3 << 10 | 3;
+    let mut controller = Controller::initialize(model).unwrap();
+    let id = controller.video_devices().next().unwrap().0;
+    assert_eq!(controller.dynamic_frame_rate(id), Ok(true));
+    for enabled in [false, true] {
+        controller.set_dynamic_frame_rate(id, enabled).unwrap();
+        assert_eq!(controller.dynamic_frame_rate(id), Ok(enabled));
+    }
+    controller.bus_mut().camera.as_mut().unwrap().exposure_priority = 2;
+    assert_eq!(controller.dynamic_frame_rate(id), Err(Error::Descriptor));
+    controller.shutdown().unwrap();
+    assert!(controller.video_devices().next().is_none());
+    assert_eq!(controller.dynamic_frame_rate(id), Err(Error::Controller));
+    assert_eq!(controller.set_dynamic_frame_rate(id, false), Err(Error::Controller));
+}
+
+#[test]
+fn camera_stops_in_flight_transfers_before_releasing_stream_bandwidth() {
+    let mut model=Model::new();
+    model.camera=Some(Camera::default());
+    model.regs[0x440/4]=3<<10|3;
+    let mut controller=Controller::initialize(model).unwrap();
+    let (id,mode)=controller.video_devices().map(|(id,modes)|(id,modes[0])).next().unwrap();
+    for _ in 0..2 {
+        controller.start_video(id,mode).unwrap();
+        controller.stop_capture(id).unwrap();
+        assert!(!controller.bus_mut().camera.as_ref().unwrap().streaming);
+    }
+    assert_eq!(controller.bus_mut().resets,[(15,3),(15,3)]);
+    controller.shutdown().unwrap();
+}
+
+#[test]
+fn camera_recovers_at_next_frame_boundary_after_transaction_loss() {
+    exercise_camera_delivery(false);
+}
+
+#[test]
+fn camera_does_not_publish_a_frame_when_rearming_fails() {
+    exercise_camera_delivery(true);
+}
+
+fn exercise_camera_delivery(fail_refill: bool) {
+    let mut model = Model::new();
+    model.camera = Some(Camera::default());
+    model.regs[0x440/4] = 3<<10 | 3;
+    let mut controller = Controller::initialize(model).unwrap();
+    let (id, modes) = controller.video_devices().next().unwrap();
+    let mode = *modes.iter().find(|m| m.encoding == aluminos_usb::video::Encoding::Mjpeg).unwrap();
+    controller.start_video(id, mode).unwrap();
+    let bus = controller.bus_mut();
+    let context = 0xd000 + 3*32 + 8;
+    let ring = u64::from_le_bytes(bus.memory[context..context+8].try_into().unwrap()) & !15;
+    for (index, (code, payload)) in [
+        (13, &[2,0,0xff,0xd8][..]),
+        (4, &[]),
+        (13, &[2,2,0xff,0xd9]),
+        (13, &[2,3,0xff,0xd8,0x42,0xff,0xd9]),
+    ].into_iter().enumerate() {
+        let ptr = ring + index as u64 * 16;
+        let td = bus.trb(ptr);
+        let offset = (td.parameter - BASE) as usize;
+        bus.memory[offset..offset+payload.len()].copy_from_slice(payload);
+        let residual = (td.status & 0x1ffff) - payload.len() as u32;
+        bus.emit(Trb::new(32,ptr,code<<24 | residual,1<<24 | 3<<16));
+    }
+    controller.poll(256,&mut Sink).unwrap();
+    assert!(controller.prepare_wait().unwrap(), "a drained xHCI event ring still has captured packets");
+    let doorbells = controller.bus_mut().doorbells;
+    let before = controller.bus_mut().camera.as_ref().unwrap().status_reads;
+    if fail_refill {
+        controller.bus_mut().camera.as_mut().unwrap().fail_refill = true;
+        let result = controller.with_video_frame(id, |_| panic!("frame published before ring refill"));
+        assert_eq!(result, Err(Error::Backend));
+        controller.bus_mut().camera.as_mut().unwrap().fail_refill = false;
+        controller.stop_capture(id).unwrap();
+        controller.shutdown().unwrap();
+        return;
+    }
+    let mut frame = vec![0xaa; 32];
+    assert!(controller.exchange_video_frame(id, &mut frame).unwrap());
+    assert_eq!(frame, [0xff,0xd8,0x42,0xff,0xd9]);
+    assert_eq!(controller.bus_mut().camera.as_ref().unwrap().status_reads - before, 1);
+    assert_eq!(controller.bus_mut().doorbells - doorbells, 1);
+    assert!(!controller.exchange_video_frame(id, &mut frame).unwrap());
+    assert_eq!(frame, [0xff,0xd8,0x42,0xff,0xd9]);
+    let empty = ring + 4*16;
+    let residual = controller.bus_mut().trb(empty).status & 0x1ffff;
+    controller.bus_mut().emit(Trb::new(32, empty, 13<<24 | residual, 1<<24 | 3<<16));
+    let ptr=ring+5*16;
+    let rejected=Trb::new(32,ptr,3<<24 | 51,1<<24 | 3<<16);
+    controller.bus_mut().emit(rejected);
+    let doorbells = controller.bus_mut().doorbells;
+    assert_eq!(controller.exchange_video_frame(id, &mut frame), Err(Error::Completion));
+    assert_eq!(frame, [0xff,0xd8,0x42,0xff,0xd9]);
+    assert_eq!(controller.bus_mut().doorbells - doorbells, 1, "the good buffer was returned before the error");
+    let events=&controller.bus_mut().camera.as_ref().unwrap().rejected;
+    assert_eq!(events.len(),1);
+    assert_eq!((events[0].parameter,events[0].status),(ptr,rejected.status));
+    controller.stop_capture(id).unwrap();
+    controller.shutdown().unwrap();
+}
+
+#[test]
+fn stale_camera_handle_cannot_consume_or_stop_replacement_stream() {
+    let mut model = Model::new();
+    model.camera = Some(Camera::default());
+    model.regs[0x440 / 4] = (3 << 10) | 3;
+    let mut controller = Controller::initialize(model).unwrap();
+    let (old, modes) = controller.video_devices().next().unwrap();
+    let mode = modes[0];
+    controller.start_video(old, mode).unwrap();
+
+    controller.bus_mut().regs[0x440 / 4] = 1 << 17;
+    controller.bus_mut().emit(Trb::new(34, 1 << 24, 0, 0));
+    controller.poll(256, &mut Sink).unwrap();
+    assert!(controller.video_devices().next().is_none());
+
+    controller.bus_mut().regs[0x440 / 4] = (1 << 17) | (3 << 10) | 3;
+    controller.bus_mut().emit(Trb::new(34, 1 << 24, 0, 0));
+    controller.poll(256, &mut Sink).unwrap();
+    let (replacement, _) = controller.video_devices().next().unwrap();
+    assert_ne!(replacement, old);
+    controller.start_video(replacement, mode).unwrap();
+    assert_eq!(controller.start_video(old, mode), Err(Error::Disconnected));
+    assert_eq!(controller.read_video_frame(old), Err(Error::Disconnected));
+    assert_eq!(controller.stop_capture(old), Err(Error::Disconnected));
+    assert!(controller.bus_mut().camera.as_ref().unwrap().streaming);
+    controller.stop_capture(replacement).unwrap();
+    controller.shutdown().unwrap();
 }

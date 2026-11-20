@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real kernel build script's immutable memory-case selection."""
+"""Standalone diagnostic selections must pass through system composition admission."""
 import os
 from pathlib import Path
 import subprocess
@@ -7,15 +7,6 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-CASES = {
-    'CAPACITY': 'Capacity',
-    'MALFORMED_TABLE': 'MalformedTable',
-    'WRITE_TEXT': 'WriteText',
-    'WRITE_RODATA': 'WriteRodata',
-    'EXECUTE_DATA': 'ExecuteData',
-    'RETIRED_ALIAS': 'RetiredAlias',
-}
-
 class Selection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -36,40 +27,16 @@ class Selection(unittest.TestCase):
                        CARGO_MANIFEST_DIR=str(ROOT / 'kernel'), OUT_DIR=output)
             env.update({f'CARGO_FEATURE_{f}': '1' for f in features})
             result = subprocess.run([str(self.binary)], env=env, capture_output=True, text=True)
-            return result.returncode
+            return result
 
-    def test_post_group_is_closed_and_exclusive(self):
-        code = self.run_case(['TEST_MEMORY', 'TEST_MEMORY_POST'])
-        self.assertEqual(code, 0)
-        for other in ('TEST_MEMORY_CAPACITY', 'TEST_MEMORY_WRITE_TEXT', 'TEST_FAIL', 'TEST_COMPONENT_FATAL', 'TEST_DISPLAY'):
-            code = self.run_case(['TEST_MEMORY', 'TEST_MEMORY_POST', other])
-            self.assertNotEqual(code, 0)
-
-    def test_component_fatal_is_an_exclusive_image(self):
-        code = self.run_case(['TEST_COMPONENT_FATAL'])
-        self.assertEqual(code, 0)
-        for other in (['TEST_FAIL'], ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY']):
-            code = self.run_case(['TEST_COMPONENT_FATAL'] + other)
-            self.assertNotEqual(code, 0)
-
-    def test_display_is_an_exclusive_image(self):
-        code = self.run_case(['TEST_DISPLAY'])
-        self.assertEqual(code, 0)
-        for other in (['TEST_FAIL'], ['TEST_COMPONENT_FATAL'], ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY']):
-            code = self.run_case(['TEST_DISPLAY'] + other)
-            self.assertNotEqual(code, 0)
-
-    def test_ambiguous_or_incomplete_selection_fails_closed(self):
-        invalid = [['TEST_MEMORY'], ['TEST_MEMORY_CAPACITY'], ['TEST_MEMORY_POST'],
-                   ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY', 'TEST_FAIL']]
-        suffixes = list(CASES)
-        for i, first in enumerate(suffixes):
-            for second in suffixes[i + 1:]:
-                invalid.append(['TEST_MEMORY', 'TEST_MEMORY_' + first, 'TEST_MEMORY_' + second])
-        for features in invalid:
+    def test_standalone_diagnostics_require_the_system_image(self):
+        for features in (['TEST_MEMORY', 'TEST_MEMORY_POST'],
+                         ['TEST_MEMORY', 'TEST_MEMORY_CAPACITY'],
+                         ['TEST_COMPONENT_FATAL'], ['TEST_DISPLAY']):
             with self.subTest(features=features):
-                code = self.run_case(features)
-                self.assertNotEqual(code, 0)
+                result = self.run_case(features)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('system is missing capability SYSTEM', result.stderr)
 
 if __name__ == '__main__':
     unittest.main()

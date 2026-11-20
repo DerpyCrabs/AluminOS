@@ -229,6 +229,14 @@ class GameContract(unittest.TestCase):
         self.assertEqual(parsed['submit_ms'],[.5,.75])
         self.assertEqual(parsed['present_ms'],[1.25,0])
         self.assertEqual(parsed['present_called'],[True,False])
+        measured = report.replace('mutex=excluded', 'mutex=separate').replace(
+            '1.250000000\n', '1.250000000 0.125 0.25\n').replace(
+            '0.000000000\n', '0.000000000 0.375 0\n')
+        sample = parse_cpu_queue(measured, 2)
+        self.assertEqual(sample['submit_lock_ms'], [.125, .375])
+        self.assertEqual(sample['present_lock_ms'], [.25, 0])
+        for bad in (measured.replace('0.375 0', '0.375 1'), measured.replace('0.125 0.25', '0.125')):
+            with self.assertRaises(ValueError): parse_cpu_queue(bad, 2)
         for bad in (report+report,report.replace('samples=2','samples=3'),
                     report.replace('overflow=0','overflow=1'),report.replace('frame 0 1','frame 0 0'),
                     report.replace('frame 1 1 0','frame 1 1 1',1).replace('0.000000000','nan'),
@@ -249,6 +257,12 @@ class GameContract(unittest.TestCase):
         report+='timedemo-gpu-frame 0 1 0.500000000 1.250000000\n'
         report+='timedemo-gpu-frame 1 1 0.750000000 0.000000000\ntimedemo-gpu-end\n'
         self.assertIsNone(parse_gpu('ordinary run'))
+        sample = 'timedemo-fence-return 1 waited=0 cpu_seconds=4.125\n'
+        self.assertEqual(parse_gpu(report + sample)['slot_fence_returns'][1],
+                         dict(previous_submission=0, returned_seconds=4.125))
+        for invalid in (sample + sample, sample.replace('waited=0', 'waited=1')):
+            with self.assertRaises(ValueError):
+                parse_gpu(report + invalid)
         extended=report.replace('0.500000000 1.250000000','0.500000000 1.250000000 8100 9100')
         with self.assertRaises(ValueError):parse_gpu(extended)
         extended=extended.replace('0.750000000 0.000000000','0.750000000 0.000000000 9200 10700')

@@ -84,6 +84,14 @@ def main():
                        '--wrap-mode=nodownload', '-Duse_sdl3=enabled', '-Ddo_userdirs=enabled'],
                 ['ninja', '-C', str(build), '-j8'],
                 [str(llvm/'clang'), *flags, '-O2', '-c', str(here/'entry.c'), '-o', str(work/'entry.o')]]
+    camera_objects = []
+    for name in ('main', 'preview', 'desktop'):
+        obj = work / f'camera-{name}.o'
+        commands.append([str(llvm/'clang'), *flags, '-O2', '-Dmain=camera_main',
+                         '-I'+str(sdl/'include'), '-c', str(ROOT/'apps/camera'/f'{name}.c'), '-o', str(obj)])
+        camera_objects.append(str(obj))
+    camera_archive = work/'libAluminOSCamera.a'
+    commands.append([str(llvm/'llvm-ar'), 'rcs', str(camera_archive), *camera_objects])
     receipt = dict(source=pin, mimalloc_native_patch_sha256=patches['mimalloc-native_patch_sha256'], pipeline_cache_patch_sha256=patches['pipeline-cache_patch_sha256'], lifecycle_patch_sha256=lifecycle_sha, benchmark_patch_sha256=benchmark_sha, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c'), steps=[],
                    scope='native archive only; runtime and presentation not yet qualified')
     for index, command in enumerate(commands):
@@ -110,7 +118,7 @@ def main():
         if not separator:
             raise ValueError('current runtime requires manifest@sha256')
         packaged = package(Path(manifest), digest, published, sdl/'lib/libSDL3.a',
-                           invocation/'package', dict(source=pin, mimalloc_native_patch_sha256=patches['mimalloc-native_patch_sha256'], patch_sha256=sha(patch), benchmark_patch_sha256=benchmark_sha,
+                           invocation/'package', camera_archive, dict(source=pin, mimalloc_native_patch_sha256=patches['mimalloc-native_patch_sha256'], patch_sha256=sha(patch), benchmark_patch_sha256=benchmark_sha,
                                                       pipeline_cache_patch_sha256=patches['pipeline-cache_patch_sha256'], lifecycle_patch_sha256=lifecycle_sha, entry_sha256=sha(here/'entry.c')))
         receipt['package'] = dict(manifest=str(packaged), sha256=sha(packaged))
         print(json.dumps(receipt['package']), flush=True)

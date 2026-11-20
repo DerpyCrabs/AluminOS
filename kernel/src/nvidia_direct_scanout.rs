@@ -99,7 +99,8 @@ impl RetainedDisplay {
         }
         result
     }
-    fn direct_failure(&self,index:usize,_source:Error)->Error {
+    fn direct_failure(&self,index:usize,source:Error)->Error {
+        crate::application_runtime::record(format_args!("NVIDIA direct flip failed output={index} cause={source:?}"));
         let output=&self.outputs[index];let commands=&output.commands;
         let offset=1024+output.window*32+(output.serial%2) as u32*16;
         let get=commands.device.bar_window(0,commands.bar,4096).and_then(|mut b|b.read32(4)).unwrap_or(u32::MAX);

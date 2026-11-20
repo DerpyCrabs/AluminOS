@@ -65,7 +65,7 @@ fn main() {
                 "-Wextra",
                 "-Werror",
                 "-DUACPI_SIZED_FREES",
-                "-DUACPI_NATIVE_MMIO",
+                "-DALUMINOS_CHECKED_MMIO",
                 "-DUACPI_USE_BUILTIN_STRING",
                 "-Ivendor/uacpi/include",
                 "-c",

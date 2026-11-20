@@ -236,7 +236,9 @@ pub trait Thread {
     fn scheduler_id(&self) -> ThreadId;
     fn id(&self) -> ThreadId;
     fn yield_now(&self);
+    #[track_caller]
     fn join(&self, handle: &mut JoinHandle) -> Result<Exit, Error>;
+    #[track_caller]
     fn wait(
         &self,
         token: &WaitToken,
@@ -257,7 +259,47 @@ enum State {
     Waiting(NonZeroU64, Option<u64>),
     Exited(Exit),
 }
+/// Elapsed time on the CPU during this task's dispatch intervals, including IRQs.
+#[derive(Default)]
+struct DispatchTime {
+    completed_ns: u64,
+    started_ns: u64,
+}
+impl DispatchTime {
+    fn total(&self, now: u64) -> u64 {
+        self.completed_ns.saturating_add(now.saturating_sub(self.started_ns))
+    }
+    fn finish(&mut self, now: u64) {
+        self.completed_ns = self.total(now);
+    }
+}
+/// Snapshot for observers on other CPUs. Reading it never acquires the task's home lock.
+#[derive(Default)]
+pub struct TaskObservation {
+    state: AtomicU64,
+    last_park: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
+}
+impl TaskObservation {
+    pub const fn new() -> Self { Self { state: AtomicU64::new(0), last_park: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) } }
+    pub fn state(&self) -> &'static str {
+        match self.state.load(Ordering::Relaxed) {
+            1 => "ready", 2 => "running", 3 => "waiting", 4 => "timed-wait", 5 => "exited", _ => "unobserved",
+        }
+    }
+    pub fn last_park(&self) -> Option<&'static core::panic::Location<'static>> {
+        // The sole writer publishes only compiler-owned static caller locations.
+        unsafe { self.last_park.load(Ordering::Acquire).as_ref() }
+    }
+    fn publish(&self, state: State) {
+        self.state.store(match state {
+            State::Ready => 1, State::Running => 2, State::Waiting(_, None) => 3,
+            State::Waiting(_, Some(_)) => 4, State::Exited(_) => 5,
+        }, Ordering::Relaxed);
+    }
+}
 struct Slot<'a> {
+    observation: Option<&'a TaskObservation>,
+    dispatch_time: DispatchTime,
     id: ThreadId,
     state: State,
     context: context::Context,
@@ -269,6 +311,12 @@ struct Slot<'a> {
     shared_wait: bool,
     preemption_tail: bool,
     domain: Option<Arc<wait::WaitDomain>>,
+}
+impl Slot<'_> {
+    fn set_state(&mut self, state: State) {
+        self.state = state;
+        if let Some(observer) = self.observation { observer.publish(state); }
+    }
 }
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
@@ -294,6 +342,7 @@ pub struct Scheduler<'a, H: Host> {
     task_active: Cell<bool>,
     deferred_preemption: AtomicBool,
     shared: Option<(Arc<wait::WaitDomain>, usize)>,
+    observed_wake_epoch: Cell<u64>,
     _pin: PhantomPinned,
 }
 struct Mask<'s, H: Host>(&'s H, Option<H::Mask>);
@@ -351,6 +400,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
             task_active: Cell::new(false),
             deferred_preemption: AtomicBool::new(false),
             shared,
+            observed_wake_epoch: Cell::new(0),
             core: UnsafeCell::new(Core {
                 slots,
                 dispatcher: context::Context::default(),
@@ -429,6 +479,8 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 )
             };
             c.slots[index] = Some(Box::new(Slot {
+                observation: None,
+                dispatch_time: DispatchTime::default(),
                 id,
                 state: State::Ready,
                 context,
@@ -442,6 +494,19 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 domain: self.shared.as_ref().map(|(domain, _)| Arc::clone(domain)),
             }));
             Ok(JoinHandle { id, joined: false })
+        })
+    }
+    pub fn observe_current(&self, observer: &'a TaskObservation) {
+        self.locked(|c| {
+            let slot = c.slots[c.current.expect("observe outside task")].as_mut().unwrap();
+            observer.publish(slot.state);
+            slot.observation = Some(observer);
+        });
+    }
+    pub fn current_dispatch_ns(&self) -> Option<u64> {
+        self.locked(|c| {
+            let slot = c.slots[c.current?].as_ref()?;
+            (slot.state == State::Running).then(|| slot.dispatch_time.total(self.host.now_ns()))
         })
     }
     pub fn current_id(&self) -> ThreadId {
@@ -522,6 +587,23 @@ impl<'a, H: Host> Scheduler<'a, H> {
             domain.wake(token, all)
         } else { self.locked(|c| wake_slots(&mut c.slots, token.0, all)) }
     }
+    fn collect_shared_wakes(&self, domain: &wait::WaitDomain, cpu: usize,
+        slots: &mut [Option<Box<Slot<'a>>>], now: u64) {
+        // A wake publishes its outcome before advancing this home's epoch.
+        // Snapshot before consuming results so a racing wake is seen on
+        // the next dispatch. Deadlines expire independently of notifications.
+        let epoch = domain.epoch(cpu);
+        let notified = self.observed_wake_epoch.replace(epoch) != epoch;
+        for slot in slots.iter_mut().flatten().filter(|s| s.shared_wait &&
+            (notified || matches!(s.state, State::Waiting(_, Some(d)) if d <= now))) {
+            if let Some(outcome) = domain.result(slot.id, now) {
+                slot.set_state(State::Ready);
+                slot.wake = outcome;
+                slot.shared_wait = false;
+            }
+        }
+    }
+
     /// At most budget switches. Idle returns the earliest absolute deadline;
     /// caller services events/clock then calls run again. No busy idle loop.
     pub fn run(&self, budget: usize) -> Result<RunResult, Error> {
@@ -534,14 +616,8 @@ impl<'a, H: Host> Scheduler<'a, H> {
             self.host.service_pending();
             let choice = self.locked(|c| {
                 let now = self.host.now_ns();
-                if let Some((domain, _)) = &self.shared {
-                    for slot in c.slots.iter_mut().flatten().filter(|s| s.shared_wait) {
-                        if let Some(outcome) = domain.result(slot.id, now) {
-                            slot.state = State::Ready;
-                            slot.wake = outcome;
-                            slot.shared_wait = false;
-                        }
-                    }
+                if let Some((domain, cpu)) = &self.shared {
+                    self.collect_shared_wakes(domain, *cpu, &mut c.slots, now);
                 }
                 expire(&mut c.slots, now);
                 let choice = choose(&c.slots, c.cursor);
@@ -549,7 +625,8 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     c.current = Some(i);
                     c.cursor = (i + 1) % c.slots.len();
                     let s = c.slots[i].as_mut().unwrap();
-                    s.state = State::Running;
+                    s.dispatch_time.started_ns = now;
+                    s.set_state(State::Running);
                     Some((&mut c.dispatcher as *mut _, &s.context as *const _))
                 } else {
                     None
@@ -578,10 +655,12 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 (*self.core.get()).transfer = Some(mask);
                 context::switch(out, input);
             }
+            let returned_ns = self.host.now_ns();
             self.arrived();
             self.locked(|c| {
                 let i = c.current.take().unwrap();
-                let s = c.slots[i].as_ref().unwrap();
+                let s = c.slots[i].as_mut().unwrap();
+                s.dispatch_time.finish(returned_ns);
                 if matches!(s.state, State::Exited(_)) {
                     let id = s.id.0;
                     wake_slots(&mut c.slots, id, true);
@@ -599,7 +678,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
         let (out, input) = self.locked(|c| {
             let i = c.current.expect("thread-only operation");
             let s = c.slots[i].as_mut().unwrap();
-            s.state = state;
+            s.set_state(state);
             (&mut s.context as *mut _, &c.dispatcher as *const _)
         });
         // This transition already dispatches peers; it satisfies every
@@ -696,6 +775,7 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                 return Ok(result);
             }
             let mask = self.host.disable();
+            let caller = core::panic::Location::caller();
             let parked = self.locked(|c| {
                 let i = c.current.ok_or(Error::Busy)?;
                 if c.slots[i].as_ref().unwrap().id == handle.id {
@@ -711,7 +791,8 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                     return Ok(None);
                 }
                 let s = c.slots[i].as_mut().unwrap();
-                s.state = State::Waiting(handle.id.0, None);
+                if let Some(observer) = s.observation { observer.last_park.store(core::ptr::from_ref(caller).cast_mut(), Ordering::Release); }
+                s.set_state(State::Waiting(handle.id.0, None));
                 Ok(Some((&mut s.context as *mut _, &c.dispatcher as *const _)))
             });
             match parked {
@@ -741,6 +822,7 @@ impl<H: Host> Thread for Scheduler<'_, H> {
         // compare/register under its mutex and may win before the local switch;
         // it never accesses this CPU's Slot/context. No lock spans the switch.
         let mask = self.host.disable();
+        let caller = core::panic::Location::caller();
         let outcome = self.locked(|c| {
             let i = c.current.expect("wait outside thread");
             let s = c.slots[i].as_mut().unwrap();
@@ -751,7 +833,8 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                 if !unchanged() { return Err(WaitResult::Changed); }
                 if deadline.is_some_and(|d| self.host.now_ns() >= d) { return Err(WaitResult::TimedOut); }
             }
-            s.state = State::Waiting(token.0, deadline);
+            if let Some(observer) = s.observation { observer.last_park.store(core::ptr::from_ref(caller).cast_mut(), Ordering::Release); }
+            s.set_state(State::Waiting(token.0, deadline));
             Ok((&mut s.context as *mut _, &c.dispatcher as *const _))
         });
         match outcome {
@@ -786,7 +869,7 @@ fn choose(slots: &[Option<Box<Slot<'_>>>], cursor: usize) -> Option<usize> {
 fn expire(slots: &mut [Option<Box<Slot<'_>>>], now: u64) {
     for s in slots.iter_mut().flatten() {
         if !s.shared_wait && matches!(s.state, State::Waiting(_, Some(d)) if d <= now) {
-            s.state = State::Ready;
+            s.set_state(State::Ready);
             s.wake = WaitResult::TimedOut;
         }
     }
@@ -795,7 +878,7 @@ fn wake_slots(slots: &mut [Option<Box<Slot<'_>>>], token: NonZeroU64, all: bool)
     let mut count = 0;
     for s in slots.iter_mut().flatten() {
         if matches!(s.state, State::Waiting(t, _) if t == token) {
-            s.state = State::Ready;
+            s.set_state(State::Ready);
             s.wake = WaitResult::Woken;
             count += 1;
             if !all {

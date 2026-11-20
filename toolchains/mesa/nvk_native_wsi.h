@@ -31,7 +31,7 @@ struct aluminos_wsi_window {
    void (*release)(void *);
    VkResult (*snapshot)(void *, VkExtent2D *);
    VkResult (*connect)(void *, VkDevice, const VkSwapchainCreateInfoKHR *, struct aluminos_wsi_consumer *);
-   VkBool32 immediate_present; /* The owner can change scanout without waiting for vertical blank. */
+   VkBool32 immediate_present; VkBool32 mailbox_present; /* The owner can change scanout without waiting for vertical blank. */
 };
 VkResult aluminos_wsi_surface_create(VkInstance, const struct aluminos_wsi_window *,
    VkExtent2D max_extent, const VkAllocationCallbacks *, VkSurfaceKHR *);

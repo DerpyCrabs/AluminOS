@@ -25,17 +25,18 @@ class GamePackage(unittest.TestCase):
             resources=dict(source=str(self.resources),sha256=m.sha(self.resources)),
             bulk_read_proof=dict(source=str(self.proof),sha256=m.sha(self.proof),archive_sha256=digest))))
         self.game=self.root/'game.a';self.game.write_bytes(b'game')
+        (self.root/'camera.a').write_bytes(b'camera')
         self.sdl=self.root/'sdl.a';self.sdl.write_bytes(b'sdl')
         (self.root/'PAK0.PAK').write_bytes(b'private assets excluded')
 
     def package(self):
-        return m.package(self.manifest,m.sha(self.manifest),self.game,self.sdl,self.root/'output',dict(revision='test'))
+        return m.package(self.manifest,m.sha(self.manifest),self.game,self.sdl,self.root/'output',self.root/'camera.a',dict(revision='test'))
 
     def test_system_keeps_browser_and_game_with_one_runtime(self):
         manifest=self.package();data=json.loads(manifest.read_text())
-        expected=['libAluminOSVkQuake.a',*[r['name'] for r in self.records]]
+        expected=['libAluminOSCamera.a','libAluminOSVkQuake.a',*[r['name'] for r in self.records]]
         self.assertEqual([r['name'] for r in data['inputs']],expected)
-        self.assertEqual(data['applications'],['ladybird','vkquake'])
+        self.assertEqual(data['applications'],['ladybird','vkquake','camera'])
         self.assertEqual(data['entry'],'browser')
         self.assertEqual(sum(r['name']=='libSDL3.a' for r in data['inputs']),1)
         self.assertEqual((manifest.parent/'libSDL3.a').read_bytes(),b'sdl')

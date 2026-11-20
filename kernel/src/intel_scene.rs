@@ -5,7 +5,7 @@ use core::{ffi::c_void,ptr::NonNull};
 use aluminos_scene::{GpuImage,GpuImageDomain,GpuImageRetirement,PixelFormat};
 
 unsafe extern "C" {
-    fn aluminos_anv_session_draw(session:*mut c_void,draws:*mut DesktopDraw,count:u32,slot:u32,output:*mut *const u8,bytes:usize)->i32;
+    fn aluminos_anv_session_draw(session:*mut c_void,draws:*mut DesktopDraw,count:u32,slot:u32,output:*mut *const u8,bytes:usize,first_row:u32,row_count:u32)->i32;
     fn aluminos_anv_desktop_texture_release(session:*mut c_void,texture:*mut c_void);
     fn aluminos_anv_session_import(session:*mut c_void,image:*const crate::mesa_gpu::PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_anv_session_release(session:*mut c_void,publication:*mut c_void)->i32;
@@ -18,16 +18,16 @@ struct DesktopDraw {
 
 pub(crate) struct Renderer {
     session:*mut c_void,
-    completed:Option<(NonNull<u8>,usize)>,
+    completed:Vec<Option<(NonNull<u8>,usize)>>,
     domain:GpuImageDomain,
-    textures:BTreeMap<DrawId,(ImagePublication,NonNull<c_void>)>,
+    textures:Vec<BTreeMap<DrawId,(ImagePublication,NonNull<c_void>)>>,
     publications:BTreeMap<u64,(NonNull<c_void>,GpuImageRetirement)>,
 }
 impl Renderer {
     /// The owning compositor task keeps session and its device alive until all
     /// scene publications have been released and this renderer is dropped.
-    pub(crate) unsafe fn new(session:*mut c_void)->Self {
-        Self {session,completed:None,domain:Default::default(),textures:BTreeMap::new(),publications:BTreeMap::new()}
+    pub(crate) unsafe fn new(session:*mut c_void,output_count:usize)->Self {
+        Self {session,completed:alloc::vec![None;output_count],domain:Default::default(),textures:(0..output_count).map(|_|BTreeMap::new()).collect(),publications:BTreeMap::new()}
     }
 
     pub(crate) unsafe fn import(&mut self, image:&crate::mesa_gpu::PublishedGpuImage)->Result<GpuImage,i32> {
@@ -43,8 +43,10 @@ impl Renderer {
     }
 
     pub(crate) fn release_all(&mut self)->Result<(),i32> {
-        for (_,(_,texture)) in core::mem::take(&mut self.textures) {
-            unsafe {aluminos_anv_desktop_texture_release(self.session,texture.as_ptr())};
+        for output in &mut self.textures {
+            for (_,(_,texture)) in core::mem::take(output) {
+                unsafe {aluminos_anv_desktop_texture_release(self.session,texture.as_ptr())};
+            }
         }
         while let Some((&key,(native,_)))=self.publications.first_key_value() {
             let status=unsafe {aluminos_anv_session_release(self.session,native.as_ptr())};
@@ -64,16 +66,19 @@ impl Renderer {
         Ok(())
     }
 
-    pub(crate) fn pixels(&self)->&[u8] {
+    pub(crate) fn pixels(&self,output:usize)->&[u8] {
         // The session owns this coherent mapping. Only the next exclusive
         // render can submit another write, and it waits for the copy fence.
-        self.completed.map_or(&[], |(ptr,len)|unsafe {core::slice::from_raw_parts(ptr.as_ptr(),len)})
+        self.completed[output].map_or(&[], |(ptr,len)|unsafe {core::slice::from_raw_parts(ptr.as_ptr(),len)})
     }
 
-    pub(crate) fn render(&mut self, scene:&aluminos_scene::composition::Composition, slot:u32, bytes:usize)->i32 {
-    self.completed=None;
+    pub(crate) fn render(&mut self, scene:&aluminos_scene::composition::Composition, slot:u32, bytes:usize, rows:core::ops::Range<u32>)->i32 {
+    let Some(completed)=self.completed.get_mut(slot as usize / 2) else {return -13;};
+    *completed=None;
     use aluminos_scene::{composition::Source,PixelFormat};
     if let Err(status)=self.collect() {return status;}
+    // Each output retains its own previous scene until its next submission.
+    let textures=&mut self.textures[slot as usize / 2];
     let mut draws=Vec::with_capacity(scene.draws().len());
     for draw in scene.draws() {
         let r=draw.destination;
@@ -86,7 +91,7 @@ impl Renderer {
             }
             Source::Image{image,x,y}=>{
                 d.source_x=x; d.source_y=y; d.source_width=image.width(); d.source_height=image.height();
-                if let Some((publication,texture))=self.textures.get(&draw.id)
+                if let Some((publication,texture))=textures.get(&draw.id)
                     && publication.matches(image) {
                     d.texture=texture.as_ptr();
                 } else {
@@ -106,21 +111,21 @@ impl Renderer {
     }
     let count=u32::try_from(draws.len()).expect("Intel desktop draw count");
     let mut output=core::ptr::null();
-    let status=unsafe {aluminos_anv_session_draw(self.session,draws.as_mut_ptr(),count,slot,&mut output,bytes)};
+    let status=unsafe {aluminos_anv_session_draw(self.session,draws.as_mut_ptr(),count,slot,&mut output,bytes,rows.start,rows.end-rows.start)};
     if status==0 {
         let mut retained=BTreeMap::new();
         for (draw,d) in scene.draws().zip(&draws) {
             if let Source::Image{image,..}=draw.source {
                 let texture=NonNull::new(d.texture).expect("ANV desktop texture");
-                if d.pixels.is_null() {self.textures.remove(&draw.id);}
+                if d.pixels.is_null() {textures.remove(&draw.id);}
                 retained.insert(draw.id,(image.publication(),texture));
             }
         }
-        for (_,(_,texture)) in core::mem::replace(&mut self.textures,retained) {
+        for (_,(_,texture)) in core::mem::replace(textures,retained) {
             unsafe {aluminos_anv_desktop_texture_release(self.session,texture.as_ptr())};
         }
         let Some(ptr)=NonNull::new(output.cast_mut()) else {return -13;};
-        self.completed=Some((ptr,bytes));
+        self.completed[slot as usize / 2]=Some((ptr,bytes));
     }
     status
 }

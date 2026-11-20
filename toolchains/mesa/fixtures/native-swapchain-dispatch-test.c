@@ -60,7 +60,7 @@ int main(void) {
    VkSemaphore sem=(VkSemaphore)(uintptr_t)&semaphore;
    struct owner owners[2]={{.owned=true,.wait_result=VK_NOT_READY},{0}};VkSurfaceKHR surfaces[2];VkSwapchainKHR chains[2];uint32_t indices[2];
    for(unsigned i=0;i<2;i++) {
-      struct aluminos_wsi_window w={&owners[i],retain,release,snapshot,connect,0};
+      struct aluminos_wsi_window w={&owners[i],retain,release,snapshot,connect,0,0};
       assert(aluminos_wsi_surface_create((VkInstance)&instance,&w,(VkExtent2D){8192,8192},NULL,&surfaces[i])==VK_SUCCESS);
       VkSwapchainCreateInfoKHR info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,.surface=surfaces[i],.minImageCount=2,
          .imageFormat=VK_FORMAT_B8G8R8A8_UNORM,.imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,.imageExtent={1280,720},

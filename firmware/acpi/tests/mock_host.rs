@@ -52,11 +52,11 @@ unsafe impl Host for Mock {
             self.free(NonNull::new_unchecked(p.as_ptr().sub(3)), bytes + 3);
         }
     }
-    unsafe fn memory_read(&self, _: NonNull<u8>, _: MemoryWidth) -> u64 {
-        panic!("MMIO forbidden in fixture");
+    unsafe fn memory_read(&self, _: NonNull<u8>, _: MemoryWidth) -> Result<u64> {
+        Err(HostError::Denied)
     }
-    unsafe fn memory_write(&self, _: NonNull<u8>, _: MemoryWidth, _: u64) {
-        panic!("MMIO forbidden in fixture");
+    unsafe fn memory_write(&self, _: NonNull<u8>, _: MemoryWidth, _: u64) -> Result<()> {
+        Err(HostError::Denied)
     }
     fn pci_open(&self, a: PciAddress) -> Result<PciDevice> {
         if a.bus != 17 {

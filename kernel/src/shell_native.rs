@@ -1,6 +1,68 @@
 //! Owner-only shell bridge. Scalars cross ordinary native calls, never a protocol.
 use crate::browser_owner::shell_owner;
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WifiNetwork {
+    ssid: [u8; 32],
+    length: u8,
+    bssid: [u8; 6],
+    channel: u8,
+    personal: u8,
+}
+pub(crate) struct WifiRequest {
+    pub bssid: [u8; 6],
+    pub profile: aluminos_network::wifi::PersonalProfile,
+}
+static WIFI_REQUEST: spin::Mutex<Option<WifiRequest>> = spin::Mutex::new(None);
+pub(crate) fn take_wifi_request() -> Option<WifiRequest> { WIFI_REQUEST.lock().take() }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aluminos_shell_wifi_connect_v1(index: u32, password: *const u8, length: usize) -> u32 {
+    shell_owner().assert_owner();
+    if password.is_null() || !(8..=64).contains(&length) { return 0; }
+    let Some(net) = WIFI_NETWORKS.get().and_then(|nets| nets.get(index as usize)) else { return 0 };
+    if net.personal == 0 { return 0; }
+    // The shell binding lends a live immutable UTF-8 string for this call.
+    let password = unsafe { core::slice::from_raw_parts(password, length) };
+    let Ok(profile) = aluminos_network::wifi::PersonalProfile::new(&net.ssid[..usize::from(net.length)], password) else { return 0 };
+    let mut request = WIFI_REQUEST.lock();
+    if request.is_some() { return 0; }
+    *request = Some(WifiRequest { bssid: net.bssid, profile });
+    1
+}
+
+pub(crate) fn autoconnect(profile: aluminos_network::wifi::PersonalProfile) {
+    if let Some(network) = WIFI_NETWORKS.get().and_then(|networks| networks.iter().find(|net|
+        net.personal != 0 && &net.ssid[..usize::from(net.length)] == profile.ssid())) {
+        *WIFI_REQUEST.lock() = Some(WifiRequest { bssid: network.bssid, profile });
+    }
+}
+
+static WIFI_NETWORKS: spin::Once<alloc::vec::Vec<WifiNetwork>> = spin::Once::new();
+
+pub fn publish_wifi_scan(networks: &[aluminos_iwlwifi::station::Bss]) {
+    WIFI_NETWORKS.call_once(|| networks.iter().map(|bss| {
+        let name = bss.ssid();
+        let mut ssid = [0; 32];
+        ssid[..name.len()].copy_from_slice(name);
+        WifiNetwork { ssid, length: name.len() as u8, bssid: bss.bssid,
+            channel: bss.channel, personal: u8::from(bss.wpa2_psk) }
+    }).collect());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_wifi_count_v1() -> i32 {
+    shell_owner().assert_owner();
+    WIFI_NETWORKS.get().map_or(-1, |networks| networks.len() as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_wifi_network_v1(index: u32) -> WifiNetwork {
+    shell_owner().assert_owner();
+    WIFI_NETWORKS.get().and_then(|networks| networks.get(index as usize)).copied().unwrap_or_default()
+}
+
+#[repr(C)]
 pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32,pub output_count:u32,pub viewport_revision:u64}
 #[repr(C)]
 #[derive(Default)]
@@ -32,6 +94,20 @@ pub extern "C" fn aluminos_shell_display_v1(index:u32)->DisplayOutput {
  DisplayOutput{id,x:geometry.x,y:geometry.y,width:geometry.width,height:geometry.height,refresh_millihz,reserved:0}
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_refresh_option_v1(output:u32, option:u32)->u32 {
+    #[cfg(feature="test-browser-mesa")]
+    {shell_owner().refresh_choices(output as usize).get(option as usize).copied().unwrap_or(0)}
+    #[cfg(not(feature="test-browser-mesa"))]
+    {let _=(output,option);0}
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_refresh_select_v1(output:u32,rate:u32)->u32 {
+    #[cfg(feature="test-browser-mesa")]
+    {u32::from(shell_owner().request_refresh(output as usize,rate))}
+    #[cfg(not(feature="test-browser-mesa"))]
+    {let _=(output,rate);0}
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
  // Creation order is stable across compositor focus/stack changes. A sequence
  // of owner reads cannot skip/duplicate clients when a native drag raises one.
@@ -39,8 +115,27 @@ pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
  owner.state(|s|{
   let Some((id,view,w,role,closing))=s.window_registry.live().nth(index as usize) else{return Window::default();};
   let Some(b)=s.desktop.bounds(w) else{return Window::default();};
-  Window{id:id.0,view:view.0,x:b.x,y:b.y,width:b.width,height:b.height,application:u32::from(role==aluminos_desktop::shell::WindowRole::Application),closing:u32::from(closing)}
+  let application=u32::from(role==aluminos_desktop::shell::WindowRole::Application);
+  #[cfg(feature="test-browser-skia")]
+  let application=if s.sdl_windows.native_id(w).is_some(){2}else{application};
+  Window{id:id.0,view:view.0,x:b.x,y:b.y,width:b.width,height:b.height,application,closing:u32::from(closing)}
  })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_request_sdl_close_v1(id:u64)->u32 {
+    #[cfg(feature="test-browser-skia")]
+    {
+        let owner=shell_owner();
+        owner.assert_owner();
+        owner.state(|s|{
+            let Some(window)=s.window_registry.window(aluminos_desktop::shell::AppWindowId(id)) else{return 0;};
+            let Some(native)=s.sdl_windows.native_id(window) else{return 0;};
+            crate::desktop_window::request_close(native);
+            1
+        })
+    }
+    #[cfg(not(feature="test-browser-skia"))]
+    {let _=id;0}
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_focus_v1(id:u64)->u32 {
@@ -80,6 +175,8 @@ fn configure_applied(view:u64,generation:u64) {
  // state borrow has ended before requesting native display-list recording.
  unsafe {aluminos_shell_v1_configure_ready(view);}
 }
+static DESKTOP_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn desktop_ready() -> bool { DESKTOP_READY.load(core::sync::atomic::Ordering::Acquire) }
 pub fn tick() {
  crate::derp_native::poll();
  // SAFETY: outer owner pump returned; no callback, mask or native borrow spans it.
@@ -128,7 +225,7 @@ pub unsafe extern "C" fn aluminos_shell_regions_v1(view:u64,revision:u64,regions
  let input=if count==0 {&[]}else{unsafe {core::slice::from_raw_parts(regions,count)}};
  if crate::browser_diagnostics::verbose_diagnostics() {
   crate::browser_guest::native_failure(format_args!("shell-regions count={count}"));
-  for r in input {crate::browser_guest::native_failure(format_args!("shell-region x={} y={} width={} height={}",r.x,r.y,r.width,r.height));}
+  for r in input {crate::browser_guest::native_failure(format_args!("shell-region x={} y={} width={} height={} target={}",r.x,r.y,r.width,r.height,r.target));}
  }
  let mut owned=alloc::vec::Vec::new();if owned.try_reserve_exact(count).is_err(){return 0;}
   let mut controls=alloc::vec::Vec::new();if controls.try_reserve_exact(count).is_err(){return 0;}
@@ -136,7 +233,9 @@ pub unsafe extern "C" fn aluminos_shell_regions_v1(view:u64,revision:u64,regions
    let rect=aluminos_scene::Rect{x:r.x,y:r.y,width:r.width,height:r.height};
    if r.target==0 {owned.push(rect);}else{controls.push((r.target,rect));}
   }
-  u32::from(owner.submit_shell_frame(view,revision,owned,controls))
+  let accepted = owner.submit_shell_frame(view,revision,owned,controls);
+  if accepted && view == 2 { DESKTOP_READY.store(true,core::sync::atomic::Ordering::Release); }
+  u32::from(accepted)
 }
 
 #[repr(C)]
@@ -187,7 +286,7 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
  }
  if view==1 {
   let legacy=match command {
-   Command::ViewPointer{kind:4,x,y,buttons,modifiers,dx,dy,..}=>Command::Wheel{x,y,buttons,modifiers,dx,dy},
+   Command::ViewPointer{kind:kind @ (4|6),x,y,buttons,modifiers,dx,dy,..}=>Command::Wheel{precise:kind==6,x,y,buttons,modifiers,dx,dy},
    Command::ViewPointer{kind,x,y,button,buttons,modifiers,..}=>Command::Pointer{kind,x,y,button,buttons,modifiers},
    Command::ViewKey{key,state,modifiers,..}=>Command::Key{key,state,modifiers},
    Command::ViewFocus{active,..}=>Command::Focus(active),
@@ -258,8 +357,15 @@ pub extern "C" fn aluminos_shell_finish_browser_close_v1(view:u64,proof:u32)->u3
 /// UI names the application role; native policy owns its root target and view.
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_open_application_v1(application:u32)->u32 {
- let owner=shell_owner();owner.assert_owner();if application!=1{return 0;}
- let accepted=crate::derp_native::request_root().is_ok();
+ let owner=shell_owner();owner.assert_owner();
+ let accepted=match application {
+     1=>crate::derp_native::request_root().is_ok(),
+     #[cfg(feature="test-browser-skia")]
+     3=>crate::desktop_window::launch_vkquake(&[]),
+     #[cfg(feature="test-browser-skia")]
+     4=>crate::desktop_window::launch_camera(),
+     _=>false,
+ };
  crate::browser_guest::native_failure(format_args!("shell-application kind={application} accepted={accepted}"));
  u32::from(accepted)
 }

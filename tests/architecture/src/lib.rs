@@ -106,6 +106,9 @@ mod block_fault_tests;
 #[cfg(test)]
 #[path = "../../../kernel/src/ux_trace.rs"]
 mod ux_trace;
+#[cfg(test)]
+#[path = "../../../kernel/src/frame_signals.rs"]
+mod frame_signals;
 
 #[cfg(test)]
 mod nvidia_falcon_tests;
@@ -164,3 +167,11 @@ mod board {pub const CXX_LARGE_BOOT_ARENA:bool=false;}
 #[cfg(test)]
 #[path = "../../../kernel/src/shutdown_chord.rs"]
 mod shutdown_chord;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/boot_journal.rs"]
+mod boot_journal;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/vtd.rs"]
+mod vtd;

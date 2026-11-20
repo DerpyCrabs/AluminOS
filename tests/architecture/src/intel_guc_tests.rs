@@ -849,6 +849,9 @@ fn modern_intel_admission_requires_exact_endpoint_and_unique_identity() {
     let inventory=intel_inventory();
     assert_eq!(inventory.len(),1);
     assert!(gpu::discover(&inventory).is_some());
+    let mut physical = inventory[0];
+    physical.address = aluminos_pci::Address::new(0,0,2,0).unwrap();
+    assert!(gpu::discover(&[physical]).is_some());
     assert!(gpu::discover(&[]).is_none());
     assert!(gpu::discover(&[inventory[0],inventory[0]]).is_none());
     for mutation in 0..11 {
@@ -862,7 +865,7 @@ fn modern_intel_admission_requires_exact_endpoint_and_unique_identity() {
             5=>function.header_type=1,
             6=>function.multifunction=true,
             7=>function.bar_count=2,
-            8=>function.address=aluminos_pci::Address::new(0,0,2,0).unwrap(),
+            8=>function.address=aluminos_pci::Address::new(0,0,6,1).unwrap(),
             9=>function.address=aluminos_pci::Address::new(0,1,6,0).unwrap(),
             10=>function.address=aluminos_pci::Address::new(1,0,6,0).unwrap(),
             _=>unreachable!(),
@@ -874,7 +877,7 @@ fn modern_intel_admission_requires_exact_endpoint_and_unique_identity() {
 #[test]
 fn intel_endpoint_admission_requires_qualified_hardware() {
     assert!(q35::intel_endpoint(0,6,0,0x7d518086));
-    for (bus,device,function,id) in [(0,2,0,0x7d518086),(1,6,0,0x7d518086),
+    for (bus,device,function,id) in [(0,32,0,0x7d518086),(1,6,0,0x7d518086),
         (0,6,1,0x7d518086),(0,6,0,0x253110de),(0,6,0,0x10521af4)] {
         assert!(!q35::intel_endpoint(bus,device,function,id));
     }
@@ -1288,7 +1291,7 @@ fn intel_rcs_irq_acknowledges_shared_identity_before_bank(){
     use intel_irq::*;
     let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0),(IDENTITY,0x80000001),(TILE,1<<31)]);
     assert_eq!(acknowledge(&mut io),Ok(0x80000001));
-    assert_eq!(io.writes,[(TILE,0),(TILE,1),(MASTER,1),(SELECTOR,1),(IDENTITY,1<<31),(BANK,1),(TILE,1<<31)]);
+    assert_eq!(io.writes,[(TILE,0),(SELECTOR,1),(TILE,1),(MASTER,1),(IDENTITY,1<<31),(BANK,1),(TILE,1<<31)]);
     for identity in [0x80010001,0x80100001,0x80000002,0xffffffff]{
         let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,identity)]);
         assert_eq!(acknowledge(&mut io),Err(Error::Identity(identity)));
@@ -1459,6 +1462,21 @@ fn ppgtt_updates_validate_before_hardware_and_allow_corrected_retry(){
     assert_eq!(io.live,staging[..4*4096]);
 }
 #[test]
+fn ppgtt_replacement_reuses_dirty_pages_without_touching_unpublished_capacity() {
+    let mut state = ppgtt::Updates::default();
+    let mut io = TableUpdateIo::default();
+    let mut staging = vec![0xaa; 8 * 4096];
+    let mut map = ppgtt::Mapping { gpu: 4096, dma: 0x20000, bytes: 4096, writable: true, pat: 0 };
+    for address in [4096, 8192] {
+        map.gpu = address;
+        state.replace(&mut io, &mut staging, 0x10000, &[map], None).unwrap();
+        assert_eq!(io.live.len(), 4 * 4096);
+        assert_eq!(walk_ppgtt(&io.live, 0x10000, address), Some(0x20003));
+        assert_eq!(walk_ppgtt(&io.live, 0x10000, 12288 - address), None);
+        assert!(staging[io.live.len()..].iter().all(|&byte| byte == 0xaa));
+    }
+}
+#[test]
 fn ppgtt_update_failure_at_each_hardware_stage_is_terminal(){
     for (index,stage) in ["disable","publish","invalidate"].into_iter().enumerate(){
         let mut state=ppgtt::Updates::default();
@@ -1540,7 +1558,7 @@ impl rcs::Io for RcsModel {
         Ok(())
     }
     fn fence(&mut self)->Result<u64,u8>{self.step_call("fence")?;Ok(self.fence)}
-    fn irq_count(&mut self)->u64{self.count}
+    fn irq_count(&mut self)->Result<u64,Self::Error>{Ok(self.count)}
     fn acknowledge(&mut self)->Result<u32,u8>{self.step_call("ack")?;Ok(self.identity)}
     fn now_ns(&mut self)->u64{let now=self.time;self.time=self.time.wrapping_add(self.step);now}
     fn wait_irq(&mut self,baseline:u64,deadline:u64){
@@ -1735,4 +1753,204 @@ fn slpc_reset_overrides_only_the_gtperf_enable_pair() {
     expected[224] = 1;
     assert_eq!(shared, expected);
     assert_eq!(boot::initialize_slpc(&mut shared[..4096]), Err(boot::Error::Size));
+}
+
+#[test]
+fn application_scanouts_retire_without_releasing_desktop_slots() {
+    let mut slots=ggtt::ScanoutSlots::default();
+    let all:Vec<_>=(0..16).map(|_|{
+        let slot=slots.available(4096).unwrap();
+        slots.published(slot,4096,true);
+        slot
+    }).collect();
+    assert_eq!(slots.available(4096),None);
+    for &slot in &all[2..]{slots.published(slot,4096,false);}
+    assert_eq!(slots.available(4096),Some(all[2]));
+    assert!(!slots.empty());
+    for &slot in &all[..2]{slots.published(slot,4096,false);}
+    assert!(slots.empty());
+}
+
+#[test]
+fn native_panel_buffers_coexist_with_replacement_swapchains() {
+    let mut slots=ggtt::ScanoutSlots::default();
+    let bytes=2880*1920*4;
+    let mut bases=Vec::new();
+    for _ in 0..8 {
+        let base=slots.available(bytes).unwrap();
+        assert!(bases.iter().all(|&prev|u64::from(base)>=u64::from(prev)+bytes));
+        slots.published(base,bytes,true);
+        bases.push(base);
+    }
+    assert_eq!(slots.available(bytes),None);
+    slots.published(bases[2],bytes,false);
+    assert_eq!(slots.available(bytes),Some(bases[2]));
+    assert_eq!(slots.available(u64::MAX),None);
+}
+
+/// Exercise timing independently of the queue's own counters. The test device
+/// advances its IRQ and fence separately; only their conjunction retires work.
+#[test]
+fn rcs_seeded_submission_and_completion_schedules() {
+    for seed in 1..=256u64 {
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut io = RcsModel { complete: false, count: next() % 4096, ..Default::default() };
+        let mut queue = rcs::Queue::default();
+        let mut sequence = 1;
+        for _ in 0..64 {
+            if next() & 1 != 0 {
+                queue.submit_prefix(&mut io, 0x101000, 0x7400040, sequence).unwrap();
+                if next() & 1 == 0 {
+                    queue.seal_prefix(&mut io, 0x7400000).unwrap();
+                } else {
+                    sequence += 1;
+                    queue.submit(&mut io, 0x102000, 0x7400000, sequence).unwrap();
+                }
+            } else {
+                queue.submit(&mut io, 0x102000, 0x7400000, sequence).unwrap();
+            }
+            let fence_tick = (next() % 8) as usize;
+            let irq_tick = (next() % 8) as usize;
+            for tick in 0..=fence_tick.max(irq_tick) {
+                if tick == fence_tick { io.fence = sequence; }
+                if tick == irq_tick { io.count += 1; }
+                let receipt = queue.poll(&mut io).unwrap().map(|r| r.sequence);
+                let expected = (tick >= fence_tick && tick >= irq_tick).then_some(sequence);
+                assert_eq!(receipt, expected, "seed={seed} submission={sequence} tick={tick}");
+            }
+            assert_eq!(queue.last_sequence(), Some(sequence), "seed={seed}");
+            sequence += 1;
+        }
+        assert!(io.wraps > 0, "seed={seed} did not cross a ring boundary");
+    }
+}
+
+#[test]
+fn rcs_seeded_device_errors_quarantine_unconfirmed_work() {
+    for seed in 0..256u64 {
+        let mut queue = rcs::Queue::default();
+        let sequence = (1u64 << 32) + seed + 1;
+        let mut io = RcsModel { complete: false, count: 4096 + seed, ..Default::default() };
+        queue.submit(&mut io, 0x101000, 0x7400000, sequence).unwrap();
+        for _ in 0..seed % 11 { assert!(queue.poll(&mut io).unwrap().is_none()); }
+        let extra = 1 + seed / 4;
+        io.fence = sequence;
+        io.count += 1;
+        let expected = match seed % 4 {
+            0 => {
+                io.identity ^= 1 << (extra % 30);
+                rcs::Error::Protocol(rcs::Failure::Identity(io.identity))
+            }
+            1 => {
+                io.count += extra;
+                rcs::Error::Protocol(rcs::Failure::IrqCount(1 + extra))
+            }
+            2 => {
+                io.fail = Some("fence");
+                rcs::Error::Io(7)
+            }
+            _ => {
+                io.fail = Some("ack");
+                rcs::Error::Io(7)
+            }
+        };
+        assert_eq!(queue.poll(&mut io).unwrap_err(), expected, "seed={seed}");
+        assert_eq!(queue.last_sequence(), None, "seed={seed} falsely retired the batch");
+        let calls = io.calls.len();
+        assert!(queue.submit(&mut io, 0x102000, 0x7400000, sequence + 1).is_err());
+        assert_eq!(io.calls.len(), calls, "seed={seed} published work after losing ownership");
+    }
+}
+
+#[test]
+fn shared_display_irq_reports_only_owned_plane_completions() {
+    use intel_irq::*;
+    for render in [false, true] {
+        let master = (1 << 16) | u32::from(render);
+        let mut reads = vec![(TILE,1),(MASTER,master),(BANK,u32::from(render)),
+            (0x44200,(1 << 31) | (1 << 17)),(0x44418,(1 << 31) | 8)];
+        if render { reads.push((IDENTITY,0x80000001)); }
+        reads.push((TILE,1<<31));
+        let mut io = irq_bus(&reads);
+        assert_eq!(acknowledge_sources(&mut io,2),Ok(Sources{
+            render:render.then_some(0x80000001),flipped_pipes:2}));
+        assert!(io.reads.is_empty());
+        assert!(io.writes.contains(&(0x44418,8)));
+        assert!(!io.writes.contains(&(0x44418,(1<<31)|8)));
+    }
+    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<18)]);
+    assert!(acknowledge_sources(&mut io,2).is_err());
+    assert_eq!(io.writes,[(TILE,0)]);
+}
+
+#[test]
+fn display_msi_does_not_advance_render_receipt() {
+    use intel_irq::*;
+    let mut irq = Interrupts::new(10);
+    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<16),
+        (0x44408,8),(TILE,1<<31),(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
+    assert_eq!(irq.service(&mut io,11,1),Ok(0));
+    assert_eq!(irq.take_render(),None);
+    assert_eq!(irq.service(&mut io,12,1),Ok(1));
+    assert_eq!(irq.service(&mut io,12,1),Ok(1));
+    assert_eq!(irq.take_flips(2),0);
+    assert_eq!(irq.take_flips(1),1);
+    assert_eq!(irq.take_flips(1),0);
+    assert_eq!(irq.take_render(),Some(0x80000001));
+    assert_eq!(irq.take_render(),None);
+    assert_eq!(irq.service(&mut io,14,1),Err(Error::Count));
+    assert_eq!(irq.observed_msi(),12);
+    assert!(io.reads.is_empty());
+}
+
+#[test]
+fn invalid_render_identity_preserves_simultaneous_display_completion() {
+    use intel_irq::*;
+    let mut io = irq_bus(&[(TILE,1),(MASTER,0x10001),(BANK,1),
+        (0x44200,1 << 16),(0x44408,8),(IDENTITY,0x80000002)]);
+    assert_eq!(acknowledge_sources(&mut io,1),Err(Error::Identity(0x80000002)));
+    assert_eq!(io.writes,[(TILE,0),(SELECTOR,1)]);
+}
+
+#[test]
+fn display_summary_cannot_alias_the_port_interrupt_bank() {
+    use intel_irq::*;
+    // Even an overbroad ownership mask must never make a port IIR a pipe IIR.
+    for bit in 20..24 {
+        let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<bit)]);
+        assert!(matches!(acknowledge_sources(&mut io,u8::MAX),Err(Error::Pending{..})));
+        assert_eq!(io.writes,[(TILE,0)]);
+    }
+}
+
+#[test]
+fn restoring_underrun_capture_preserves_live_pipe_interrupt_configuration() {
+    let underrun = 1 << 31;
+    let plane_done = 1 << 3;
+    let mut io = irq_bus(&[(0x44404, plane_done), (0x4440c, 0)]);
+    intel_irq::restore_bits(&mut io, 0x44404, underrun, underrun).unwrap();
+    intel_irq::restore_bits(&mut io, 0x4440c, underrun, plane_done).unwrap();
+    assert_eq!(io.writes, [(0x44404, plane_done | underrun), (0x4440c, 0)]);
+}
+
+#[test]
+fn primary_plane_interrupt_route_restores_only_its_pipe_bits() {
+    use intel_irq::Interrupts;
+    let mut irq=Interrupts::new(0);
+    let mut io=irq_bus(&[(0x44424,0xffff),(0x4442c,0),(0x44200,0),
+        (0x44424,0xfff6),(0x4442c,0x18)]);
+    assert!(irq.enable_plane(&mut io,4).is_err());
+    irq.enable_plane(&mut io,2).unwrap();
+    irq.enable_plane(&mut io,2).unwrap();
+    assert_eq!(irq.owned_pipes(),4);
+    irq.restore_planes(&mut io).unwrap();
+    assert_eq!(irq.owned_pipes(),0);
+    assert_eq!(io.writes,[(0x44428,8),(0x4442c,8),(0x44424,0xfff7),(0x44200,1<<31),
+        (0x44424,0xfffe),(0x4442c,0x10),(0x44428,8),(0x44200,0)]);
 }

@@ -49,8 +49,8 @@ pub struct BrowserOwner {
     #[cfg(feature="test-browser-mesa")] gpu:Option<core::cell::UnsafeCell<crate::browser_gpu::Backend>>,
     // Snapshot before moving the device to its exclusive compositor owner.
     #[cfg(feature="test-browser-mesa")] display_irq:Option<(usize,aluminos_platform::IrqSource)>,
-    // Immutable selected modes: frontend reads do not enter the GPU owner.
-    #[cfg(feature="test-browser-mesa")] output_timing:Vec<(u64,u32)>,
+    #[cfg(feature="test-browser-mesa")] refresh_request:AtomicU64,
+    #[cfg(feature="test-browser-mesa")] output_timing:Vec<(u64,AtomicU64,Vec<u32>)>,
     // 0 running, 1 stop requested, 2 resources reclaimed. Only the compositor
     // writes completion, after retiring the last submitted frame.
     #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64,
@@ -162,8 +162,6 @@ impl BrowserOwner {
         {
             (hooks.fatal)()
         }
-        if devices.iter().filter(|d| d.capabilities().keyboard).count()!=1
-            || devices.iter().filter(|d| (d.capabilities().absolute_pointer || d.capabilities().relative_pointer)).count()!=1 {(hooks.fatal)()}
         let wake = ExecutorWake::new(scheduler,owner).unwrap_or_else(|_| (hooks.fatal)());
         let callbacks = inputs.callbacks;
         let runtime = Activation::new(hooks.fatal);
@@ -173,7 +171,7 @@ impl BrowserOwner {
             (0..device.output_count()).map(|index| {
                 let (display,head,mode)=device.output_mode(index).unwrap_or_else(|_|(hooks.fatal)());
                 let rate=mode.refresh_millihz().filter(|rate|*rate!=0).unwrap_or_else(||(hooks.fatal)());
-                ((u64::from(display)<<32)|u64::from(head),rate)
+                ((u64::from(display)<<32)|u64::from(head),AtomicU64::new(u64::from(rate)),device.refresh_choices(index))
             }).collect()
         }).unwrap_or_default();
         #[cfg(feature="test-browser-mesa")]
@@ -194,6 +192,7 @@ impl BrowserOwner {
             #[cfg(feature="test-browser-mesa")] gpu,
             #[cfg(feature="test-browser-mesa")] display_irq,
             #[cfg(feature="test-browser-mesa")] output_timing,
+            #[cfg(feature="test-browser-mesa")] refresh_request:AtomicU64::new(0),
             #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64::new(0),
             surfaces: crate::native_surfaces::Registry::new(),
             callbacks,
@@ -229,6 +228,7 @@ impl BrowserOwner {
     }
     #[track_caller]
     pub fn die(&self) -> ! {
+        crate::boot_journal::record_reason(format_args!("browser-owner"));
         crate::browser_guest::native_failure(format_args!("owner-failure at={}", core::panic::Location::caller()));
         (self.hooks.fatal)()
     }
@@ -419,7 +419,7 @@ impl BrowserOwner {
         INTERACTION.install(interaction)
     }
     #[cfg(feature="test-browser-mesa")]
-    fn with_gpu<T>(&self,run:impl FnOnce(&mut crate::browser_gpu::Backend)->T)->T {
+    pub(crate) fn with_gpu<T>(&self,run:impl FnOnce(&mut crate::browser_gpu::Backend)->T)->T {
         self.check();
         if crate::arch::runtime::host_mask_depth()!=0 || self.compositor.load(Ordering::Acquire)!=self.wake.current_id().unwrap_or_else(|_|self.die()).get() {self.die();}
         // SAFETY: only this dedicated task can enter; no callback reenters GPU
@@ -457,10 +457,33 @@ impl BrowserOwner {
         self.compositor_stop.store(2,Ordering::Release);
         true
     }
+    #[cfg(feature="test-browser-skia")]
+    pub(crate) fn application_time(&self)->u64 {self.host.now_ns()}
+    #[cfg(feature="test-browser-skia")]
+    pub(crate) fn application_frames(&self)->&'static crate::frame_owner::Frames {self.frames}
+    #[cfg(feature="test-browser-skia")]
+    pub(crate) fn import_window_image(&self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32>{
+        self.with_gpu(|gpu|unsafe{gpu.import_window_image(image)})
+    }
     fn poll_input(&self)->bool {
         self.assert_state_context();
         #[cfg(feature="test-browser-mesa")]
         let mut gpu_progress=false;
+        #[cfg(feature="test-browser-mesa")]
+        {
+            let request=self.refresh_request.swap(0,Ordering::AcqRel);
+            if request!=0 {
+                let index=(request>>32) as usize;
+                let rate=request as u32;
+                if self.with_gpu(|gpu|gpu.select_refresh(index,rate)).is_ok() {
+                    self.output_timing[index].1.store(u64::from(rate),Ordering::Release);
+                    self.state(|s|s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision"));
+                }
+                gpu_progress=true;
+            }
+        }
+        #[cfg(feature="test-browser-skia")]
+        {gpu_progress|=crate::desktop_window::tick(self);}
         #[cfg(feature="test-browser-mesa")]
         if self.gpu.is_some() && let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-retirement failed error={error}"));self.die()
@@ -512,8 +535,18 @@ impl BrowserOwner {
                     batches.device_boundary();
                     device.poll(256,&mut batches).unwrap_or_else(|_|self.die());
                 }
+                #[cfg(all(feature="test-browser-shell",feature="test-network"))]
+                if let Some((x,y,action))=crate::remote_control::take_pointer() {
+                    use aluminos_input::{Axis,Button,Event};
+                    batches.0.push(alloc::vec![Event::Absolute{axis:Axis::X,position:x},Event::Absolute{axis:Axis::Y,position:y}]);
+                    if action!=0 {
+                        batches.0.push(alloc::vec![Event::Button{button:Button::Primary,pressed:action==1}]);
+                    }
+                }
+                #[cfg(feature="test-browser-skia")]
+                crate::desktop_window::route_input(&mut batches.0);
                 if !batches.0.is_empty() {
-                    let input_start=self.host.now_ns();
+                    let input_start=batches.oldest_observation().unwrap_or_else(||self.host.now_ns());
                     if input.deferred_start.is_none() {
                         crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len()).sum::<usize>() as u64);
                         input.deferred_start=Some(input_start);
@@ -581,8 +614,8 @@ impl BrowserOwner {
         }
         #[cfg(feature="test-browser-mesa")]
         if self.gpu.is_some() && self.with_gpu(|gpu|gpu.can_compose()).unwrap_or_else(|_|self.die())
-            && let Some((index,frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
-            self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial)).unwrap_or_else(|_|self.die());
+            && let Some((index,frame,expected,serial,rows))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
+            self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial,rows)).unwrap_or_else(|_|self.die());
             #[cfg(feature="test-browser-skia")]
             {unsafe extern "C" {fn aluminos_gpu_renderer_activity();} unsafe {aluminos_gpu_renderer_activity();}}
             drop(frame);
@@ -823,6 +856,20 @@ impl BrowserOwner {
             Ok(())
         })
     }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn refresh_choices(&self,index:usize)->&[u32] {
+        self.output_timing.get(index).map_or(&[],|(_,_,rates)|rates.as_slice())
+    }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn request_refresh(&self,index:usize,rate:u32)->bool {
+        self.assert_owner();
+        if !self.refresh_choices(index).contains(&rate) {return false;}
+        if self.output_timing[index].1.load(Ordering::Acquire)==u64::from(rate) {return true;}
+        let request=((index as u64)<<32)|u64::from(rate);
+        if self.refresh_request.compare_exchange(0,request,Ordering::AcqRel,Ordering::Acquire).is_err() {return false;}
+        self.notify_compositor();
+        true
+    }
     pub fn clear_preedit(&self) {
         self.state(|s| {if s.clear_preedit(){s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}})
     }
@@ -830,7 +877,7 @@ impl BrowserOwner {
     pub(crate) fn output_timing(&self,index:usize)->Option<(u64,u32)> {
         self.assert_owner();
         #[cfg(feature="test-browser-mesa")]
-        { self.output_timing.get(index).copied() }
+        { self.output_timing.get(index).map(|(id,rate,_)|(*id,rate.load(Ordering::Acquire) as u32)) }
         #[cfg(not(feature="test-browser-mesa"))]
         { let _=index;None }
     }
@@ -932,6 +979,18 @@ impl BrowserOwner {
             Err(_)=>{},
         }
     }
+    // The USB controller can also own the root disk. Keep it running until
+    // filesystem clients have closed and the ext4 owner has drained its writes.
+    pub(crate) fn stop_usb_services(&self) {
+        self.assert_owner();
+        #[cfg(feature="native-smp")]
+        {
+            loop {
+                let running={let _mask=self.irq_mask();self.usb_services.lock().pop()};
+                let Some(running)=running else{break;};running.stop().unwrap_or_else(|_|self.die());
+            }
+        }
+    }
     pub(crate) fn shutdown_input(&self) {
         self.assert_owner();
         let _mask=self.irq_mask();
@@ -944,13 +1003,6 @@ impl BrowserOwner {
         self.finish_usb_consumer(true);
         #[cfg(feature="test-browser-mesa")]
         self.request_compositor_stop();
-        #[cfg(feature="native-smp")]
-        {
-            loop {
-                let running={let _mask=self.irq_mask();self.usb_services.lock().pop()};
-                let Some(running)=running else{break;};running.stop().unwrap_or_else(|_|self.die());
-            }
-        }
         #[cfg(feature="test-browser-smp")]
         crate::browser_smp::detach_input();
         let tasks = self.state(|s| s.shutdown(self.immortal()));
@@ -1062,7 +1114,10 @@ unsafe impl NativeServices for BrowserOwner {
         crate::browser_smp_probe::before_wait();
         #[cfg(feature="test-browser-idle-counters")]
         let idle_wait_start={let now=self.host.now_ns();crate::browser_idle::COUNTERS.wait_enter(now,deadline);now};
+        let wait_start = self.host.now_ns();
+        let previous = crate::application_runtime::foreground_wait_begin();
         let _outcome=self.wake.wait(epoch,observed,deadline).unwrap_or_else(|_|self.die());
+        crate::application_runtime::foreground_wait_end(previous, self.host.now_ns().saturating_sub(wait_start));
         #[cfg(feature="test-browser-idle-counters")]
         {
             use crate::browser_idle_counters::Outcome;

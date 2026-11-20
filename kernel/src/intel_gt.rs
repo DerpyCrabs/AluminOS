@@ -58,8 +58,7 @@ pub fn with_forcewake<B:Bus,T>(bus:&mut B,
     with_wake_domain(bus, REQUEST, ACK, operation)
 }
 
-/// The exclusive native render owner keeps the root GT awake while a direct
-/// scanout swapchain is active. Media GT has its own request and ACK.
+/// Holds root GT forcewake for a register transaction. Media has a separate domain.
 pub struct RenderWake(());
 impl RenderWake {
     pub fn acquire<B:Bus>(bus:&mut B)->Result<Self,Error<B::Fault>> {

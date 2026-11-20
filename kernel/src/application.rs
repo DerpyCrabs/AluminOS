@@ -49,11 +49,23 @@ impl BrowserUrl {
         let mut owned=[0;2048];owned[..bytes.len()].copy_from_slice(bytes);
         Some(Self{bytes:owned,len:bytes.len()})
     }
+    pub fn from_browser_argument(argv: &[u8]) -> Option<Self> {
+        let url = Self::parse(argv.strip_suffix(&[0])?)?;
+        url.as_str().starts_with("https://").then_some(url)
+    }
     pub fn as_str(&self)->&str {core::str::from_utf8(&self.bytes[..self.len]).expect("validated URL")}
 }
 #[cfg(test)]
 mod browser_url_tests {
     use super::*;
+    #[test]
+    fn browser_launch_accepts_one_terminated_https_url() {
+        assert!(BrowserUrl::from_browser_argument(b"https://example.org:8443/path?q=1\0").is_some());
+        for invalid in [b"https://example.org".as_slice(), b"http://example.org\0",
+                        b"https://a\0https://b\0", b"\0", b"https://user@a\0"] {
+            assert!(BrowserUrl::from_browser_argument(invalid).is_none());
+        }
+    }
     #[test]
     fn runtime_url_is_bounded_owned_http_input() {
         for good in ["https://www.google.com/","https://aluminos.test/browser","http://127.0.0.1:8080/path?q=1#x"] {

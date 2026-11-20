@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn pthread_detach(thread: *mut c_void) -> i32;
     fn pthread_self() -> *mut c_void;
     fn pthread_setname_np(thread: *mut c_void, name: *const core::ffi::c_char) -> i32;
+    fn aluminos_libc_v1_Sysconf(key:i32, out:*mut i64) -> i32;
     fn sched_yield() -> i32;
     fn nanosleep(request: *const Timespec, remainder: *mut Timespec) -> i32;
 }
@@ -34,7 +35,13 @@ impl Drop for Thread {
     fn drop(&mut self) { assert_eq!(unsafe { pthread_detach(self.id) }, 0, "AluminOS thread detach failed"); }
 }
 pub fn current_os_id() -> Option<u64> { Some(unsafe { pthread_self() } as u64) }
-pub fn available_parallelism() -> io::Result<NonZero<usize>> { Err(io::Error::UNKNOWN_THREAD_COUNT) }
+pub fn available_parallelism() -> io::Result<NonZero<usize>> {
+    const SC_NPROCESSORS_ONLN: i32 = 84;
+    let mut count = 0;
+    let status = unsafe { aluminos_libc_v1_Sysconf(SC_NPROCESSORS_ONLN, &mut count) };
+    if status != 0 { return Err(io::Error::from_raw_os_error(status)); }
+    usize::try_from(count).ok().and_then(NonZero::new).ok_or(io::Error::UNKNOWN_THREAD_COUNT)
+}
 pub fn yield_now() { assert_eq!(unsafe { sched_yield() }, 0); }
 pub fn set_name(name: &CStr) { unsafe { pthread_setname_np(pthread_self(), name.as_ptr()); } }
 pub fn sleep(duration: Duration) {

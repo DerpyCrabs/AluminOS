@@ -317,21 +317,27 @@ fn intentions<E: TableEncoder, const P: usize, const N: usize>(
     manifest: &Manifest<N>,
     roots: usize,
 ) -> Result<u64, TableError> {
-    // Refuse enormous ranges before any page-by-page work, even with a lying
-    // backend. Retain the conservative P*512 budget in 4 KiB-equivalent pages
-    // even when block compression would permit a denser hardware tree.
-    let limit = u64::try_from(P)
-        .ok()
-        .and_then(|n| n.checked_mul(SLOTS as u64))
-        .ok_or(TableError::Capacity)?;
+    // Budget leaf descriptors before validating spans. Aligned Normal blocks
+    // consume one descriptor apiece; account for both unaligned ends in pages.
+    let mut remaining = (P as u64).checked_mul(SLOTS as u64).ok_or(TableError::Capacity)?;
     let mut count = 0u64;
     for m in manifest.iter() {
-        count = count
-            .checked_add(m.virtual_range().page_count())
-            .ok_or(TableError::Capacity)?;
-    }
-    if count > limit {
-        return Err(TableError::Capacity);
+        let pages = m.virtual_range().page_count();
+        count = count.checked_add(pages).ok_or(TableError::Capacity)?;
+        let va = m.virtual_range().start().get() / PAGE_SIZE;
+        let pa = m.physical_range().start().get() / PAGE_SIZE;
+        let block = SLOTS as u64;
+        let blocks = if m.kind() == MemoryKind::Normal
+            && encoder.bootstrap_block_pages(m.permissions(), m.kind()) == Some(block)
+            && va % block == pa % block
+        {
+            let prefix = (block - va % block) % block;
+            pages.saturating_sub(prefix) / block
+        } else {
+            0
+        };
+        let descriptors = pages - blocks * (block - 1);
+        remaining = remaining.checked_sub(descriptors).ok_or(TableError::Capacity)?;
     }
     for m in manifest.iter() {
         encoder.validate_span(m.virtual_range(), m.physical_range())?;

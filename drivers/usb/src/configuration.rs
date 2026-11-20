@@ -23,13 +23,14 @@ pub struct Endpoint {
 impl Endpoint {
     pub fn incoming(self) -> bool { self.address & 0x80 != 0 }
     pub fn context_index(self) -> u8 { (self.address & 15)*2 + u8::from(self.incoming()) }
-    fn parse(d: &[u8]) -> Result<Self> {
+    fn parse(d: &[u8], alternate: u8) -> Result<Self> {
         if !matches!(d.len(),7|9) || d[2]&0x70!=0 || d[2]&15==0 { return Err(Error::Descriptor); }
         let raw=u16::from_le_bytes([d[4],d[5]]);
         let transfer=match d[3]&3 { 0=>Transfer::Control,1=>Transfer::Isochronous,2=>Transfer::Bulk,_=>Transfer::Interrupt };
         let transactions=((raw>>11)&3) as u8;
         let packet=raw&0x7ff;
-        if raw&0xe000!=0 || transactions==3 || packet==0 || packet>1024
+        let zero_bandwidth = transfer == Transfer::Isochronous && alternate == 0 && raw == 0;
+        if raw&0xe000!=0 || transactions==3 || (packet==0 && !zero_bandwidth) || packet>1024
             || (transactions!=0 && matches!(transfer,Transfer::Control|Transfer::Bulk))
             || (matches!(transfer,Transfer::Isochronous|Transfer::Interrupt) && d[6]==0) {
             return Err(Error::Descriptor);
@@ -98,7 +99,7 @@ impl<'a> Configuration<'a> {
                 5=>{
                     let i=config.interfaces.last_mut().ok_or(Error::Descriptor)?;
                     if i.endpoints.len()>=expected {return Err(Error::Descriptor);}
-                    let ep=Endpoint::parse(d)?;let index=usize::from(ep.context_index());
+                    let ep=Endpoint::parse(d, i.alternate)?;let index=usize::from(ep.context_index());
                     if addresses&(1<<index)!=0 || (owners[index]!=u16::MAX && owners[index]!=u16::from(i.number)) {return Err(Error::Descriptor);}
                     addresses|=1<<index;owners[index]=u16::from(i.number);i.endpoints.push(ep);
                 },

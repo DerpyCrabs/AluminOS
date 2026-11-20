@@ -1,0 +1,41 @@
+diff --git i/uacpi/source/io.c w/uacpi/source/io.c
+index 67583aac..42ba56c2 100644
+--- i/uacpi/source/io.c
++++ w/uacpi/source/io.c
+@@ -1133,6 +1133,10 @@ uacpi_status uacpi_system_memory_read(
+     void *ptr, uacpi_size offset, uacpi_u8 width, uacpi_u64 *out
+ )
+ {
++#ifdef ALUMINOS_CHECKED_MMIO
++    extern uacpi_status aluminos_mmio_read(void *, uacpi_u8, uacpi_u64 *out);
++    return aluminos_mmio_read(UACPI_PTR_ADD(ptr, offset), width, out);
++#else
+     ptr = UACPI_PTR_ADD(ptr, offset);
+ 
+     switch (width) {
+@@ -1153,12 +1157,17 @@ uacpi_status uacpi_system_memory_read(
+     }
+ 
+     return UACPI_STATUS_OK;
++#endif
+ }
+ 
+ uacpi_status uacpi_system_memory_write(
+     void *ptr, uacpi_size offset, uacpi_u8 width, uacpi_u64 in
+ )
+ {
++#ifdef ALUMINOS_CHECKED_MMIO
++    extern uacpi_status aluminos_mmio_write(void *, uacpi_u8, uacpi_u64 in);
++    return aluminos_mmio_write(UACPI_PTR_ADD(ptr, offset), width, in);
++#else
+     ptr = UACPI_PTR_ADD(ptr, offset);
+ 
+     switch (width) {
+@@ -1179,6 +1188,7 @@ uacpi_status uacpi_system_memory_write(
+     }
+ 
+     return UACPI_STATUS_OK;
++#endif
+ }
+ 
+ union integer_data {

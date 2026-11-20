@@ -22,7 +22,8 @@ pub mod wacom;
 pub mod ring;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Bounds, Descriptor, Unsupported, Busy, Completion, Stall, Cancelled, Disconnected, Timeout, Controller, Backend, Adapter(&'static str,usize) }
+pub enum Error { Bounds, Descriptor, Unsupported, Busy, Completion, IsochronousTransaction, Stall, Cancelled, Disconnected, Timeout, HardwareTimeout(&'static str,usize,u32), Controller, Backend, Adapter(&'static str,usize) }
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub mod controller;
+pub mod video;

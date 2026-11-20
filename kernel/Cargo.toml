@@ -80,7 +80,7 @@ test-browser-scanout = ["test-browser-google"]
 test-input = ["test-display"]
 test-threads = ["test-display", "dep:aluminos-scheduler"]
 test-text = ["test-input", "dep:aluminos-font"]
-test-network = ["test-display", "dep:aluminos-network", "dep:aluminos-tls"]
+test-network = ["test-display", "dep:aluminos-network", "dep:aluminos-tls", "dep:hmac", "dep:sha2"]
 test-vkquake = ["test-cxx-ext4", "test-input", "native-hda", "native-mesa"]
 test-skia-nvidia = ["test-mesa-nvidia"]
 test-mesa-nvidia = ["test-mesa", "test-nvidia-retained"]
@@ -108,10 +108,13 @@ test-memory-execute-data = ["test-memory"]
 test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
+hmac = { version = "0.12", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
 aluminos-ext4 = { path = "../services/ext4", optional = true }
 aluminos-hda = { path = "../drivers/hda" }
 aluminos-audio = { path = "../drivers/audio" }
 aluminos-block = { path = "../drivers/block" }
+aluminos-iwlwifi = { path = "../drivers/iwlwifi" }
 aluminos-nvme = { path = "../drivers/nvme" }
 # ADR0116: shared native ownership registries.
 spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once"] }

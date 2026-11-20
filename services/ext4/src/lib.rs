@@ -100,7 +100,7 @@ pub use path::{InspectPath,OpenPath};
 
 mod recovery;
 pub use file::{InspectJournal,JournalImage};
-pub use recovery::{ReplayPlan,ReplayWrite,ReplayDurable,FinishRecovery,Recovered,FinishCheckpoint,DirtyCheckpoint};
+pub use recovery::{recover_for_mount,ReplayPlan,ReplayWrite,ReplayDurable,FinishRecovery,Recovered,FinishCheckpoint,DirtyCheckpoint};
 
 pub mod journal;
 mod commit;

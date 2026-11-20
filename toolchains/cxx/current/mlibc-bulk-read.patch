@@ -181,3 +181,23 @@
  	int determine_type(stream_type *type) override;
  	int determine_bufmode(buffer_mode *mode) override;
  
+--- a/options/posix/generic/semaphore.cpp
++++ b/options/posix/generic/semaphore.cpp
+@@ -132,7 +132,7 @@
+ 	}
+ 
+ 	if (state & semaphoreHasWaiters)
+-		if (int e = mlibc::sysdep<FutexWake>((int *)&sem->__mlibc_count, true); e)
++		if (int e = mlibc::sysdep<FutexWake>((int *)&sem->__mlibc_count, false); e)
+ 			__ensure(!"sys_futex_wake() failed");
+ 
+ 	return 0;
+@@ -157,7 +157,7 @@
+ 	while (true) {
+ 		auto state = __atomic_load_n(&sem->__mlibc_count, __ATOMIC_ACQUIRE);
+ 
+-		if ((state & semaphoreHasWaiters) || !state) {
++		if (!(state & semaphoreCountMask)) {
+ 			errno = EAGAIN;
+ 			return -1;
+ 		}

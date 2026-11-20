@@ -51,7 +51,8 @@ def ensure_sdk(entry):
     subprocess.run(['ninja','-C',str(entry/f'build/{architecture()}-libc'),'-j','8','libc.a'],env=env,check=True)
     files=[PATCH,entry/'native-source/mlibc/options/ansi/generic/file-io.cpp',
            entry/'native-source/mlibc/options/ansi/include/mlibc/file-io.hpp',
-           entry/f'build/{architecture()}-libc/libc.a',HERE/'test_mlibc_bulk_read.py',HERE/'test-mlibc-bulk-read.cpp']
+           entry/f'build/{architecture()}-libc/libc.a',HERE/'test_mlibc_bulk_read.py',HERE/'test-mlibc-bulk-read.cpp',HERE/'test_mlibc_semaphore.py',
+           entry/'native-source/mlibc/options/posix/generic/semaphore.cpp']
     identity={str(p):sha(p) for p in files}
     receipt=entry/'build/mlibc-stream.json'
     old=json.loads(receipt.read_text()) if receipt.exists() else {}
@@ -60,6 +61,8 @@ def ensure_sdk(entry):
         subprocess.run([sys.executable,str(HERE/'test_mlibc_bulk_read.py'),
             '--source',str(entry/'build/mlibc-stream-control.cpp'),'--corrected',str(files[1]),
             '--output',str(entry/'build/mlibc-stream-tests'),'--compiler',str(compiler)],env=env,check=True)
+        subprocess.run([sys.executable,str(HERE/'test_mlibc_semaphore.py'),str(files[-1]),
+                        str(entry/'build/mlibc-stream-tests'),str(compiler)],env=env,check=True)
         shutil.copyfile(files[3],entry/f'sysroots/{architecture()}/usr/lib/libc.a')
         receipt.write_text(json.dumps(identity,indent=2)+'\n')
 

@@ -7,6 +7,9 @@
 namespace AluminOS {
 ErrorOr<NonnullOwnPtr<Gfx::SharedFontProvider>> initialize_native_resources()
 {
+    // Native applications inherit the desktop user's writable profile.
+    if (setenv("HOME", "/home/browser", 0) != 0)
+        return Error::from_errno(errno);
     // Configure fontconfig before its process-global lazy initialization.
     if (setenv("FONTCONFIG_FILE", "/res/fonts.conf", 1) != 0)
         return Error::from_errno(errno);

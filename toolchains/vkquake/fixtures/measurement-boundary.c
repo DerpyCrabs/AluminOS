@@ -13,9 +13,16 @@ static unsigned td_intervals_count = 3;
 static int td_overflow = 0;
 static bool td_capture = true, capture_active = true;
 static int rows, ends, headers;
+static bool phases_printed, report_visible;
+static int flush_report(FILE *stream) {
+    assert(stream == stdout);
+    report_visible = phases_printed && (!td_capture || ends == 1);
+    return 0;
+}
+#define fflush flush_report
 static double Cvar_VariableValue(const char *name) { return !strcmp(name,"vid_fsaa") ? 4 : 0; }
 static void GL_TimeDemoGPUEnd(void) { capture_active = false; realtime += 10; }
-static void Host_PrintCPUPhases(void) { assert(!capture_active); realtime += 10; }
+static void Host_PrintCPUPhases(void) { assert(!capture_active); phases_printed = true; realtime += 10; }
 static void Con_Printf(const char *format, ...) {
     assert(!capture_active);
     char line[512]; va_list ap; va_start(ap,format); vsnprintf(line,sizeof line,format,ap); va_end(ap);
@@ -29,5 +36,24 @@ static void Con_Printf(const char *format, ...) {
     else if (!strcmp(line,"timedemo-timing-end\n")) ends++;
     realtime += 10;
 }
+static bool quit_requested;
+static int quits;
+static int COM_CheckParm(const char *name) {
+    assert(!strcmp(name, "-timedemo-quit"));
+    return quit_requested;
+}
+static void Cbuf_AddText(const char *command) {
+    assert(report_visible && !strcmp(command, "quit\n"));
+    ++quits;
+}
 /* PRODUCTION_FINISH */
-int main(void) { CL_FinishTimeDemo(); assert(!cls.timedemo && headers==1 && rows==3 && ends==1); return 0; }
+int main(void) {
+    CL_FinishTimeDemo();
+    assert(!cls.timedemo && headers==1 && rows==3 && ends==1 && report_visible && quits==0);
+    quit_requested = true;
+    td_capture = report_visible = phases_printed = false;
+    capture_active = cls.timedemo = true;
+    CL_FinishTimeDemo();
+    assert(!cls.timedemo && report_visible && quits==1);
+    return 0;
+}

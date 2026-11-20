@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* SPDX-License-Identifier: MIT */
 #include "anv_native_memory.h"
 #include <pthread.h>
@@ -28,6 +29,7 @@ struct aluminos_anv_owner {
    uint64_t zero_address, zero_size;
    unsigned render_count;
    bool claimed;
+   _Atomic bool pipeline;
    _Atomic enum anv_native_status device_status;
 };
 static struct allocation *
@@ -57,24 +59,60 @@ lock_owner(struct aluminos_anv_owner *owner)
 }
 
 static enum anv_native_status
+completion_error(const struct aluminos_anv_owner *owner, const char *operation,
+                 uint64_t target, enum anv_native_status status,
+                 const struct anv_native_completion *completion)
+{
+   fprintf(stderr, "ANV %s failed: target=%llu provider=%u sequence=%llu irq=%x "
+           "retired=%llu previous=%llu pending=%llu in_flight=%u\n",
+           operation, (unsigned long long)target, (unsigned)status,
+           (unsigned long long)completion->sequence, completion->irq_identity,
+           (unsigned long long)owner->retired_render, (unsigned long long)owner->previous_render,
+           (unsigned long long)owner->pending_render, (unsigned)owner->render_count);
+   return ANV_NATIVE_LOST;
+}
+
+/* A receipt belongs to its submission, not to the current hardware batch.
+ * Switching GPU address spaces can retire the older submission with its
+ * own terminal interrupt before this client enqueues the next one. */
+static enum anv_native_status
+observe_completion(struct aluminos_anv_owner *owner, const char *operation,
+                   uint64_t target, enum anv_native_status status,
+                   const struct anv_native_completion *result)
+{
+   if (status == ANV_NATIVE_BUSY && !result->sequence)
+      return ANV_NATIVE_BUSY;
+   bool terminal = status == ANV_NATIVE_OK && result->irq_identity == UINT32_C(0x80000001);
+   bool prefix = (status == ANV_NATIVE_BUSY || status == ANV_NATIVE_OK) && !result->irq_identity;
+   if (owner->render_count == 2 && result->sequence == owner->previous_render &&
+       result->sequence == target && (terminal || prefix)) {
+      owner->retired_render = result->sequence;
+      owner->render_count = 1;
+      return ANV_NATIVE_OK;
+   }
+   if (terminal && result->sequence == owner->pending_render) {
+      owner->retired_render = result->sequence;
+      owner->pending_render = 0;
+      owner->render_count = 0;
+      return ANV_NATIVE_OK;
+   }
+   if (status == ANV_NATIVE_BUSY && prefix && result->sequence == target &&
+       target == owner->pending_render) {
+      // The payload is visible. The kernel still owns the terminal retirement
+      // and it must be drained before resources or the address space change.
+      owner->retired_render = target;
+      return ANV_NATIVE_OK;
+   }
+   return completion_error(owner, operation, target, status, result);
+}
+
+static enum anv_native_status
 retire_through(struct aluminos_anv_owner *owner, uint64_t target)
 {
    struct anv_native_completion completion = {0};
    enum anv_native_status status = owner->ops.retire_render(owner->context, target, &completion);
-   if (status != ANV_NATIVE_OK) return ANV_NATIVE_LOST;
-   if (owner->render_count == 2 && target == owner->previous_render &&
-       completion.sequence == target && completion.irq_identity == 0) {
-      owner->retired_render = target;
-      owner->render_count = 1;
-      return ANV_NATIVE_OK;
-   }
-   if (completion.sequence != owner->pending_render ||
-       completion.irq_identity != UINT32_C(0x80000001))
-      return ANV_NATIVE_LOST;
-   owner->retired_render = completion.sequence;
-   owner->pending_render = 0;
-   owner->render_count = 0;
-   return ANV_NATIVE_OK;
+   if (status != ANV_NATIVE_OK) return completion_error(owner,"retire",target,status,&completion);
+   return observe_completion(owner, "retire", target, status, &completion);
 }
 
 static enum anv_native_status poll_locked(struct aluminos_anv_owner *, uint64_t);
@@ -111,6 +149,7 @@ aluminos_anv_owner_create(void *context, const struct anv_native_memory_ops *ops
    if (pthread_mutex_init(&owner->mutex, NULL)) { free(owner); return NULL; }
    owner->context = context;
    owner->ops = *ops;
+   atomic_init(&owner->pipeline, ops->submit_render && ops->poll_render);
    atomic_init(&owner->device_status, ANV_NATIVE_INVALID);
    owner->next_handle = 1;
    owner->next_sequence = 1;
@@ -178,7 +217,8 @@ aluminos_anv_owner_device_status(struct aluminos_anv_owner *owner)
 enum anv_native_status
 aluminos_anv_owner_mark_lost(struct aluminos_anv_owner *owner)
 {
-   enum anv_native_status status = enter(owner);
+   /* Quarantine pending allocations. The failed engine may never retire. */
+   enum anv_native_status status = lock_owner(owner);
    return status == ANV_NATIVE_OK ? finish(owner, ANV_NATIVE_LOST) : status;
 }
 
@@ -189,7 +229,8 @@ aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size, ui
    if ((pat != 1 && pat != 3) || !handle || !actual_size || !size || size > SIZE_MAX - 4095)
       return ANV_NATIVE_INVALID;
    size = (size + 4095) & ~UINT64_C(4095);
-   enum anv_native_status status = enter(owner);
+   /* Fresh backing has no GPU virtual address until bind publishes it. */
+   enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
    if (!owner->claimed) return finish(owner, ANV_NATIVE_INVALID);
    if (!owner->next_handle) return finish(owner, ANV_NATIVE_NOMEM);
@@ -215,7 +256,7 @@ aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size, ui
    for (struct allocation *other = a->next; other; other = other->next) {
       uintptr_t start = (uintptr_t)a->memory.cpu, old = (uintptr_t)other->memory.cpu;
       if (a->memory.token == other->memory.token ||
-          (start < old + other->memory.size && old < start + size))
+          (other->memory.cpu && start < old + other->memory.size && old < start + size))
          return finish(owner, ANV_NATIVE_LOST);
    }
    *handle = a->handle;
@@ -223,14 +264,55 @@ aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size, ui
    return finish(owner, ANV_NATIVE_OK);
 }
 enum anv_native_status
+aluminos_anv_memory_import_read(struct aluminos_anv_owner *dst, struct aluminos_anv_owner *src,
+                               uint32_t source_handle, aluminos_anv_import_read_fn retain, uint32_t *handle)
+{
+   if (!src || !dst || src == dst || !retain || !handle) return ANV_NATIVE_INVALID;
+   struct aluminos_anv_owner *first = (uintptr_t)src < (uintptr_t)dst ? src : dst;
+   struct aluminos_anv_owner *second = first == src ? dst : src;
+   enum anv_native_status status = enter(first);
+   if (status != ANV_NATIVE_OK) return status;
+   status = enter(second);
+   if (status != ANV_NATIVE_OK) {
+      pthread_mutex_unlock(&first->mutex);
+      return status;
+   }
+
+   struct allocation *source = find(src, source_handle);
+   if (!src->claimed || !dst->claimed || !source || !source->memory.cpu) {
+      status = ANV_NATIVE_INVALID;
+   } else {
+      struct allocation *alias = dst->next_handle ? calloc(1, sizeof(*alias)) : NULL;
+      if (!alias) {
+         status = ANV_NATIVE_NOMEM;
+      } else {
+         status = retain(dst->context, src->context, source->memory.token, &alias->memory.token);
+         if (status == ANV_NATIVE_OK) {
+            alias->memory.size = source->memory.size;
+            alias->pat = source->pat;
+            alias->handle = dst->next_handle++;
+            alias->next = dst->allocations;
+            dst->allocations = alias;
+            *handle = alias->handle;
+         } else {
+            free(alias);
+         }
+      }
+   }
+   pthread_mutex_unlock(&src->mutex);
+   return finish(dst, status);
+}
+enum anv_native_status
 aluminos_anv_memory_map(struct aluminos_anv_owner *owner, uint32_t handle,
                         uint64_t offset, uint64_t size, void **output)
 {
    if (!output || !size) return ANV_NATIVE_INVALID;
-   enum anv_native_status status = enter(owner);
+   /* The allocation already has a CPU mapping. Synchronization of host
+    * accesses to its contents belongs to the Vulkan caller. */
+   enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
    struct allocation *a = find(owner, handle);
-   if (!a || offset > a->memory.size || size > a->memory.size - offset)
+   if (!a || !a->memory.cpu || offset > a->memory.size || size > a->memory.size - offset)
       return finish(owner, ANV_NATIVE_INVALID);
    *output = (char *)a->memory.cpu + offset;
    return finish(owner, ANV_NATIVE_OK);
@@ -268,7 +350,8 @@ aluminos_anv_memory_unbind(struct aluminos_anv_owner *owner, uint32_t handle)
 enum anv_native_status
 aluminos_anv_memory_release(struct aluminos_anv_owner *owner, uint32_t handle)
 {
-   enum anv_native_status status = enter(owner);
+   /* Unbind already fenced this backing; other live BOs have independent leases. */
+   enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
    struct allocation *a = find(owner, handle);
    if (!a) return finish(owner, ANV_NATIVE_INVALID);
@@ -329,10 +412,10 @@ execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size,
    for (a = owner->allocations; a; a = a->next)
       if (a->bound && raw >= a->address && raw - a->address < a->memory.size &&
           size <= a->memory.size - (raw - a->address)) break;
-   if (!a) return finish(owner, ANV_NATIVE_INVALID);
+   if (!a) {fprintf(stderr,"ANV batch outside bound memory address=%llx bytes=%llu\n",(unsigned long long)raw,(unsigned long long)size); return finish(owner, ANV_NATIVE_INVALID);}
    if (!owner->next_sequence) return finish(owner, ANV_NATIVE_LOST);
    uint64_t sequence = owner->next_sequence++;
-   if (receipt && owner->ops.submit_render) {
+   if (receipt && owner->pipeline && owner->ops.submit_render) {
       status = owner->ops.submit_render(owner->context, raw, size, sequence);
       if (status == ANV_NATIVE_OK) {
          owner->previous_render = owner->pending_render;
@@ -349,6 +432,10 @@ execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size,
    } else if (completion.sequence || completion.irq_identity) {
       status = ANV_NATIVE_LOST;
    }
+   if (status != ANV_NATIVE_OK)
+      fprintf(stderr,"ANV execute error=%u sequence=%llu completion=%llu irq=%x address=%llx\n",
+              (unsigned)status,(unsigned long long)sequence,(unsigned long long)completion.sequence,
+              completion.irq_identity,(unsigned long long)raw);
    if (status == ANV_NATIVE_OK && receipt)
       *receipt = owner->retired_render = sequence;
    return finish(owner, status);
@@ -404,25 +491,20 @@ poll_locked(struct aluminos_anv_owner *owner, uint64_t receipt)
    if (!owner->ops.poll_render) return ANV_NATIVE_BUSY;
    struct anv_native_completion completion = {0};
    enum anv_native_status status = owner->ops.poll_render(owner->context, receipt, &completion);
-   if (status == ANV_NATIVE_BUSY) {
-      if (completion.sequence) {
-         // The first fence can signal while the group still owns both mappings.
-         if (completion.sequence != receipt ||
-             completion.irq_identity != 0) return ANV_NATIVE_LOST;
-         owner->retired_render = receipt;
-         return ANV_NATIVE_OK;
-      }
-      return status;
-   }
-   if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
-       completion.irq_identity != UINT32_C(0x80000001)) return ANV_NATIVE_LOST;
-   owner->retired_render = completion.sequence;
-   owner->pending_render = 0;
-   owner->render_count = 0;
-   return ANV_NATIVE_OK;
+   return observe_completion(owner, "poll", receipt, status, &completion);
 }
 
 bool aluminos_anv_has_render_queue(const struct aluminos_anv_owner *owner)
 {
-   return owner && owner->ops.submit_render && owner->ops.poll_render;
+   return owner && owner->pipeline;
+}
+
+enum anv_native_status aluminos_anv_set_render_pipeline(struct aluminos_anv_owner *owner, bool enabled)
+{
+   enum anv_native_status status = enter(owner);
+   if (status != ANV_NATIVE_OK) return status;
+   if (enabled && (!owner->ops.submit_render || !owner->ops.poll_render))
+      return finish(owner, ANV_NATIVE_INVALID);
+   owner->pipeline = enabled;
+   return finish(owner, ANV_NATIVE_OK);
 }

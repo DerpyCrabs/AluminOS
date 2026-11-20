@@ -188,6 +188,10 @@ impl Client {
         }
         Ok(())
     }
+    /// Space available after retaining an incomplete record from the previous read.
+    pub fn input_capacity(&self) -> usize {
+        MAX_INPUT - self.incoming.len()
+    }
     pub fn state(&self) -> State {
         self.state
     }

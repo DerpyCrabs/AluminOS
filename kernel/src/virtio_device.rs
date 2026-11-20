@@ -128,6 +128,8 @@ mod native {
         device: &'static Device<'static>,
         domain: &'static Domain<'static, 'static>,
         frames: &'static Frames,
+        #[cfg(target_arch="x86_64")]
+        translated_buffer: Option<DeviceBuffer<'static,'static,'static,'static>>,
         bars: [Option<ManuallyDrop<Bar<'static>>>; 6],
         runtime: Option<Arc<RuntimeDevice>>,
         #[cfg(feature="test-input-latency")]
@@ -140,11 +142,19 @@ mod native {
         pub(crate) fn service_source(&self) -> Result<crate::arch::irq_boot::ServiceSource, Error> {
             crate::arch::irq_boot::service_source(self.domain).map_err(|_|Error::Backend)
         }
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn enable_service_msi(&self, route: &crate::arch::irq_boot::ServiceRoute) -> Result<(), Error> {
+            self.device.enable_service_msi(route.message).map_err(|_| Error::Backend)
+        }
         /// Shared PCI/DMA allocation for protocol drivers with non-virtio rings.
         /// Publication retains the pages permanently, including on driver failure.
         pub(crate) fn allocate_dma(&mut self, bytes:usize) -> Result<DeviceBuffer<'static,'static,'static,'static>,Error> {
             if self.runtime().is_some() || bytes==0 {return Err(Error::Backend);}
             let _mask=Mask::new(self.host);
+            #[cfg(target_arch="x86_64")]
+            if let Some(buffer) = self.translated_buffer.take() {
+                return if bytes <= buffer.len() { Ok(buffer) } else { Err(Error::Bounds) };
+            }
             let pages=bytes.checked_add(4095).ok_or(Error::Bounds)?/4096;
             let pages=self.frames.allocate(pages as u64,1).map_err(|_|Error::Backend)?;
             let mut buffer=self.domain.map_owned(pages,Direction::Bidirectional,u64::MAX).map_err(|_|Error::Backend)?;
@@ -188,12 +198,19 @@ mod native {
         }
         let _mask = Mask::new(host);
         let device: &'static Device<'static> = Box::leak(Box::new(device));
-        let domain = Domain::admit(
-            device,
-            launch.platform(interpreter).map_err(|_| Error::Backend)?,
-        )
-        .map_err(|_| Error::Backend)?;
-        let domain: &'static Domain<'static, 'static> = Box::leak(Box::new(domain));
+        let direct = || -> Result<&'static Domain<'static,'static>, Error> {
+            let platform = launch.platform(interpreter).map_err(|_| Error::Backend)?;
+            let domain = Domain::admit(device, platform).map_err(|_| Error::Backend)?;
+            Ok(Box::leak(Box::new(domain)))
+        };
+        #[cfg(target_arch="x86_64")]
+        let (domain, translated_buffer) = if interpreter.dma_tables().map_err(|_|Error::Backend)?.dmar.is_some()
+            {
+            let (domain, buffer) = Domain::admit_dmar(host, device, frames, interpreter).map_err(|_|Error::Backend)?;
+            (domain, Some(buffer))
+        } else { (direct()?, None) };
+        #[cfg(not(target_arch="x86_64"))]
+        let domain = direct()?;
         // Missing BARs remain absent. A required BAR that failed native admission
         // causes core capability discovery to fail; no numeric mapping is made.
         let bars =
@@ -204,6 +221,7 @@ mod native {
             domain,
             frames,
             bars,
+            #[cfg(target_arch="x86_64")] translated_buffer,
             runtime: None,
             #[cfg(feature="test-input-latency")] image_map_profile:None,
             #[cfg(feature="test-smp-host")]
@@ -287,6 +305,9 @@ mod native {
     // and core exclusively controls configuration/queues. All allocation is IRQ
     // masked on the sole boot thread. No raw address confers authority here.
     unsafe impl Transport for Backend {
+        fn requires_access_platform(&self) -> bool {
+            matches!(self.domain.evidence().topology, aluminos_acpi::dma::Topology::IntelTranslationDisabled | aluminos_acpi::dma::Topology::IntelSecondLevel)
+        }
         fn observe_block_read(&self, phase:aluminos_virtio::block::ReadPhase, sector:u64, bytes:usize) {
             // Fixed ring, no allocation/serial output. Small metadata reads
             // cannot flood out the payload observations between snapshots.
@@ -352,23 +373,10 @@ mod native {
         }
         fn allocate(&mut self, layout: Layout) -> Result<Memory, Error> {
             if self.runtime().is_some() { return Err(Error::Backend); }
-            let _mask = Mask::new(self.host);
             if Layout::new(layout.size, layout.stride)? != layout {
                 return Err(Error::Bounds);
             }
-            let pages = layout.bytes.checked_add(4095).ok_or(Error::Bounds)? / 4096;
-            let pages = self
-                .frames
-                .allocate(pages as u64, 1)
-                .map_err(|_| Error::Backend)?;
-            // Mapping rejection occurs before any DMA address is exposed; these
-            // unpublished Pages may return to Frames. Published pages never do.
-            let mut buffer = self
-                .domain
-                .map_owned(pages, Direction::Bidirectional, u64::MAX)
-                .map_err(|_| Error::Backend)?;
-            buffer.as_bytes_mut().fill(0);
-            let buffer = Memory {buffer:ManuallyDrop::new(buffer.publish()),
+            let buffer = Memory {buffer:ManuallyDrop::new(self.allocate_dma(layout.bytes)?),
                 #[cfg(feature="test-block-fault")]
                 observer:crate::block_fault::Observer::new(layout),
             };

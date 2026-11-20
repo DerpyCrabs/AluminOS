@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { WorkspaceLayout, tileBounds, usableBounds, outputFor } from '../src/workspace.ts'
+import { WorkspaceLayout, tileBounds, usableBounds, moveToOutput, outputFor } from '../src/workspace.ts'
 import type { Rect, ShellState, WindowRecord } from '../src/model.ts'
 const output = { width: 1024, height: 768 }
 const one: WindowRecord = { id: '9007199254740993', viewId: '5', title: 'One', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false }
@@ -88,4 +88,13 @@ test('tile groups windows by monitor and preserves their independent restore pos
   assert.deepEqual(calls, [[one.id, one.bounds], [two.id, secondary.bounds]])
   const offset = { x: 1920, y: 200, width: 2560, height: 1400 }
   assert.deepEqual(tileBounds([secondary], offset), [{ x: 1920, y: 240, width: 2560, height: 1360 }])
+})
+
+test('moving between unequal displays preserves window offset and maximized geometry', () => {
+  const a = { x: 0, y: 0, width: 1920, height: 1280 }
+  const b = { x: 1920, y: 0, width: 2560, height: 1600 }
+  const moved = moveToOutput(one.bounds, a, b)
+  assert.deepEqual(moved, { ...one.bounds, x: 2000 })
+  assert.deepEqual(moveToOutput(moved, b, a), one.bounds)
+  assert.deepEqual(moveToOutput(usableBounds(b), b, a), usableBounds(a))
 })

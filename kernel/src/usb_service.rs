@@ -68,9 +68,9 @@ pub(crate) fn start(mut device:Box<NativeUsb>,frames:&'static crate::frame_owner
     let stack=Box::new(crate::thread_runtime::PageStack::allocate(frames,64).map_err(|_|Error::Backend)?);
     let tls=Box::new(crate::thread_runtime::ProbeTls::allocate(frames,1).map_err(|_|Error::Backend)?);
     let task_shared=shared.clone();
-    let task=scheduler.spawn(stack,tls,Task::new(move |_|{
+    let task=scheduler.spawn(stack,tls,Task::new(move |thread|{
         crate::application_runtime::record(format_args!("USB service started home={}",crate::arch::runtime::current_cpu_index().unwrap_or(usize::MAX)));
-        let result=run(&mut device,&task_shared);
+        let result=run(&mut device,&task_shared,thread);
         let shutdown=device.shutdown();
         let failed=result.is_err() || shutdown.is_err();
         masked(||{let mut state=task_shared.state.lock();state.failed=failed;state.input.close();state.commands.clear();});
@@ -81,11 +81,17 @@ pub(crate) fn start(mut device:Box<NativeUsb>,frames:&'static crate::frame_owner
     })).map_err(|_|Error::Backend)?;
     Ok((proxy,Running{shared,task}))
 })}
-fn run(device:&mut NativeUsb,shared:&Shared)->Result<(),Error>{
-    struct Sink<'a>(&'a Shared);
+fn run(device:&mut NativeUsb,shared:&Shared,thread:&dyn Thread)->Result<(),Error>{
+    struct Sink<'a> { shared: &'a Shared, published: bool }
     impl InputSink for Sink<'_>{fn batch(&mut self,events:&[Event]){
-        masked(||self.0.state.lock().input.push(events));
-        if !events.is_empty(){if let Some(notify)=&self.0.notify {notify.request();}}
+        if events.is_empty() { return; }
+        masked(||self.shared.state.lock().input.push(events));
+        self.published = true;
+    }
+    fn batch_at(&mut self,events:&[Event],ns:u64) {
+        if events.is_empty() {return;}
+        masked(||self.shared.state.lock().input.push_observed(events,Some(ns)));
+        self.published=true;
     }}
     loop {
         let epoch=shared.event.snapshot();
@@ -103,9 +109,14 @@ fn run(device:&mut NativeUsb,shared:&Shared)->Result<(),Error>{
         }
         Ok(())
         })?;
-        device.poll(256,&mut Sink(shared)).map_err(|_|Error::Controller)?;
+        let mut sink = Sink { shared, published: false };
+        device.poll(256,&mut sink).map_err(|_|Error::Controller)?;
+        // Wake the UI only after the controller released its IRQ mask.
+        if sink.published {
+            if let Some(notify) = &shared.notify { notify.request(); }
+        }
         masked(||shared.state.lock().capabilities=device.capabilities());
-        if device.prepare_wait()? {continue;}
+        if device.prepare_wait()? {thread.yield_now();continue;}
         shared.event.wait(epoch,device.wait_deadline()?);
     }
 }

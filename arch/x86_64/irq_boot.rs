@@ -147,11 +147,11 @@ impl Selection {
 pub fn select<'a>(
     local: u32,
     flags: u32,
-    bootstrap: u8,
+    bootstrap: u32,
     entries: impl IntoIterator<Item = aluminos_acpi::interrupts::Entry<'a>>,
 ) -> Result<Selection, Error> {
     use aluminos_acpi::interrupts::Entry;
-    if flags & !1 != 0 || bootstrap == 255 {
+    if flags & !1 != 0 || bootstrap >= 255 {
         return Err(Error::Unsupported);
     }
     let (mut address, mut io, mut cpu) = (None, None, false);
@@ -169,13 +169,18 @@ pub fn select<'a>(
                     return Err(Error::Unsupported);
                 }
             }
-            Entry::LocalApic { id, flags, .. } if id == bootstrap => {
+            Entry::LocalApic { id, flags, .. } if u32::from(id) == bootstrap => {
                 if cpu || flags & 1 == 0 || flags & !3 != 0 {
                     return Err(Error::Unsupported);
                 }
                 cpu = true;
             }
-            Entry::LocalX2Apic { flags, .. } if flags & 1 != 0 => return Err(Error::Unsupported),
+            Entry::LocalX2Apic { id, flags, .. } if id == bootstrap => {
+                if cpu || flags & 1 == 0 || flags & !3 != 0 {
+                    return Err(Error::Unsupported);
+                }
+                cpu = true;
+            }
             _ => {}
         }
     }
@@ -265,8 +270,7 @@ mod hardware {
             excluded[n] = Range::new(r.start, r.length)?;
             n += 1;
         }
-        let serial = acpi.summary().spcr.ok_or(Error::Unsupported)?;
-        if serial.address_space == AddressSpace::SystemMemory {
+        if let Some(serial) = acpi.summary().spcr.filter(|s| s.address_space == AddressSpace::SystemMemory) {
             excluded[n] = Range::new(serial.base & !4095, 4096)?;
             n += 1;
         }
@@ -432,7 +436,8 @@ mod hardware {
         acpi: &Acpi,
         image: Image,
         entries: &[&limine::memmap::Entry],
-    ) -> Result<(Prepared, Evidence), Error> {
+        qualify_timer: bool,
+    ) -> Result<(Prepared, Option<Evidence>), Error> {
         let flags: u64;
         unsafe {
             asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags));
@@ -442,7 +447,11 @@ mod hardware {
         }
         let _mask = Mask;
         let madt = aluminos_acpi::interrupts::Madt::parse(acpi.madt()).map_err(Error::Madt)?;
-        let id = (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8;
+        let max = core::arch::x86_64::__cpuid(0).eax;
+        let id = [0x1f, 0xb].into_iter().filter(|&leaf| leaf <= max)
+            .map(|leaf| core::arch::x86_64::__cpuid_count(leaf, 0))
+            .find(|r| r.ebx & 0xffff != 0)
+            .map_or_else(|| core::arch::x86_64::__cpuid(1).ebx >> 24, |r| r.edx);
         let selected = select(
             madt.local_controller_address(),
             madt.flags(),
@@ -468,15 +477,19 @@ mod hardware {
                 .map_err(Error::Controller)?;
             let binding = controller.bind_timer().map_err(Error::Binding)?;
             let mut timer = Clock::initialize().map_err(Error::Timer)?;
-            controller.unmask(&binding).map_err(Error::Binding)?;
-            interrupt::enable_local();
-            let result = exercise(&mut timer, &binding, roots);
-            interrupt::disable_local();
-            timer.cancel();
-            let masked = controller.mask(&binding).map_err(Error::Binding);
-            // Controller internally ManuallyDrop-retains every MMIO owner.
-            masked?;
-            let evidence = result?;
+            let evidence = if qualify_timer {
+                controller.unmask(&binding).map_err(Error::Binding)?;
+                interrupt::enable_local();
+                let result = exercise(&mut timer, &binding, roots);
+                interrupt::disable_local();
+                timer.cancel();
+                controller.mask(&binding).map_err(Error::Binding)?;
+                Some(result?)
+            } else {
+                timer.cancel();
+                controller.mask(&binding).map_err(Error::Binding)?;
+                None
+            };
             Ok((
                 Prepared {
                     controller,
@@ -514,7 +527,7 @@ mod hardware {
     ) -> Result<Evidence, Error> {
         // SAFETY: identical caller contract; the one production preparation path
         // performs the unchanged smoke, and its controller retains MMIO forever.
-        unsafe { prepare(active, acpi, image, entries).map(|(_, evidence)| evidence) }
+        unsafe { prepare(active, acpi, image, entries, true).map(|(_, evidence)| evidence.expect("timer qualification requested")) }
     }
 }
 

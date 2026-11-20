@@ -9,20 +9,35 @@ mod output_poll;
 
 pub(crate) enum Device {
     Nvidia(Box<RetainedDisplay>),
-    Intel(Box<crate::intel_memory::Retained>, &'static crate::frame_owner::Frames, crate::intel_application::DisplayMode),
+    Intel(Box<crate::intel_memory::Retained>, &'static crate::frame_owner::Frames, crate::intel_application::DesktopMode, crate::intel_memory::BrowserScanout),
 }
 
 impl Device {
+    pub(crate) fn refresh_choices(&self,index:usize)->Vec<u32> {
+        if let Self::Intel(gpu,_,_,scanout)=self {
+            let sink=match index {
+                0=>scanout.dp.as_ref(),
+                i=>gpu.dp_sinks.iter().filter(|s|s.active()).nth(i-1),
+            };
+            if let Some(sink)=sink {
+                let mut rates:Vec<_>=sink.refresh_modes().map(|(_,rate)|rate).collect();
+                rates.sort_unstable();
+                rates.dedup();
+                return rates;
+            }
+        }
+        self.output_mode(index).ok().and_then(|(_,_,m)|m.refresh_millihz()).into_iter().collect()
+    }
     pub(crate) fn output_count(&self)->usize {
-        match self {Self::Intel(..)=>1,Self::Nvidia(gpu)=>gpu.render_output_count()}
+        match self {Self::Intel(gpu,..)=>1+gpu.dp_sinks.iter().filter(|s|s.active()).count(),Self::Nvidia(gpu)=>gpu.render_output_count()}
     }
 
     pub(crate) fn output_mode(&self,index:usize)->Result<(u32,u32,aluminos_display::edid::Timing),i32> {
         match self {
             // The shared output identity combines a connector mask and pipe index.
-            // The qualified Mind routing is DDI B (bit 1) through pipe A (0).
-            Self::Intel(_,_,(timing,_,_)) if index==0=>Ok((1<<1,0,*timing)),
-            Self::Intel(..)=>Err(-13),
+            Self::Intel(_,_,(timing,_),scanout) if index==0=>{let (port,pipe)=scanout.connector();Ok((port,pipe,*timing))},
+            Self::Intel(gpu,..)=>gpu.dp_sinks.iter().filter(|s|s.active()).nth(index-1)
+                .and_then(|sink|Some((1<<sink.dvo_port,sink.pipe()?.index(),sink.selected_mode().mode))).ok_or(-13),
             Self::Nvidia(gpu)=>gpu.render_output_mode(index).map_err(|_|-4),
         }
     }
@@ -30,7 +45,7 @@ impl Device {
 
 enum Renderer {
     Nvidia(OwnedRenderer),
-    Intel(crate::intel_application::BrowserRenderer,Option<crate::mesa_gpu::Presented>),
+    Intel(crate::intel_application::BrowserRenderer,Vec<Option<crate::mesa_gpu::Presented>>),
 }
 
 impl Renderer {
@@ -49,12 +64,13 @@ impl Renderer {
     unsafe fn import_gpu_image(&mut self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32> {
         match self {Self::Nvidia(r)=>unsafe{r.import_gpu_image(image)},Self::Intel(r,_)=>unsafe{r.scene.import(image)}}
     }
-    fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {
+    fn submit_output(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {
         match self {
             Self::Nvidia(r)=>r.submit_output(index,scene),
             Self::Intel(r,pending)=>{
-                if index!=0 || pending.is_some() {return Err(-13);}
-                r.present(scene)?;
+                let pending=pending.get_mut(index).ok_or(-13)?;
+                if pending.is_some() {return Err(-13);}
+                r.present(index,scene,rows)?;
                 let mut uploaded=0;let mut textures=0;
                 for draw in scene.draws() {
                     match draw.source {
@@ -72,7 +88,14 @@ impl Renderer {
         }
     }
     fn poll_output(&mut self,index:usize)->Result<Option<crate::mesa_gpu::Presented>,i32> {
-        match self {Self::Nvidia(r)=>r.poll_output(index),Self::Intel(_,p) if index==0=>Ok(p.take()),_=>Err(-13)}
+        match self {Self::Nvidia(r)=>r.poll_output(index),Self::Intel(renderer,p)=>{
+            let slot=p.get_mut(index).ok_or(-13)?;
+            if let Some(frame)=slot {
+                let Some(stamp)=renderer.poll_output(index,frame.stamp)? else {return Ok(None);};
+                frame.stamp=stamp;
+            }
+            Ok(slot.take())
+        }}
     }
     fn gpu_times(&self)->Result<Option<(u64,u64)>,i32> {
         match self {Self::Nvidia(r)=>r.gpu_times(),Self::Intel(_,_)=>Ok(None)}
@@ -81,13 +104,13 @@ impl Renderer {
         match self {Self::Nvidia(r)=>r.allocated_memory_bytes(),Self::Intel(r,_)=>Ok((r.allocated_bytes(),0))}
     }
     fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32> {
-        match self {Self::Nvidia(r)=>r.capture_scanout(),Self::Intel(r,_)=>Ok((r.extent.0,r.extent.1,r.pixels().to_vec()))}
+        match self {Self::Nvidia(r)=>r.capture_scanout(),Self::Intel(r,_)=>Ok((r.extent.0,r.extent.1,r.pixels(0).to_vec()))}
     }
-    fn verify_scanout(&mut self,expected:&Frame)->Result<Vec<u8>,i32> {
+    fn verify_scanout(&mut self,index:usize,expected:&Frame)->Result<Vec<u8>,i32> {
         match self {
             Self::Nvidia(r)=>r.verify_scanout(expected),
             Self::Intel(r,_)=>{
-                let pixels=r.pixels();
+                let pixels=r.pixels(index);
                 if pixels.len()!=expected.bytes().len() || pixels.iter().zip(expected.bytes()).any(|(a,b)|a.abs_diff(*b)>1) {return Err(-13);}
                 Ok(pixels.to_vec())
             }
@@ -102,17 +125,21 @@ impl Renderer {
 }
 
 pub(crate) fn output_layout(device:&Device)->Result<aluminos_desktop::outputs::Layout,i32> {
-    let gpu=match device {
-        Device::Intel(_,_,(mode,_,_))=>return aluminos_desktop::outputs::Layout::new(&[aluminos_scene::Rect{x:0,y:0,width:mode.width,height:mode.height}]).map_err(|_|-13),
-        Device::Nvidia(gpu)=>gpu,
-    };
-    let mut outputs=Vec::new();let mut x=0i32;
-    for index in 0..gpu.render_output_count() {
-        let mode=gpu.render_output_surface(index).map_err(|_|-4)?;
-        outputs.push(aluminos_scene::Rect{x,y:0,width:mode.width,height:mode.height});
-        x=x.checked_add(i32::try_from(mode.width).map_err(|_|-13)?).ok_or(-13)?;
+    let mut extents = Vec::new();
+    for index in 0..device.output_count() {
+        let extent = match device {
+            Device::Nvidia(gpu) => {
+                let surface = gpu.render_output_surface(index).map_err(|_| -4)?;
+                (surface.width, surface.height)
+            }
+            Device::Intel(..) => {
+                let (_, _, timing) = device.output_mode(index)?;
+                (timing.width, timing.height)
+            }
+        };
+        extents.push(extent);
     }
-    aluminos_desktop::outputs::Layout::new(&outputs).map_err(|_|-13)
+    aluminos_desktop::outputs::Layout::horizontal(&extents).map_err(|_| -13)
 }
 pub(crate) struct Geometry(pub DisplayInfo);
 impl Display for Geometry {
@@ -148,7 +175,11 @@ impl Backend {
     pub(crate) unsafe fn skia_context(&mut self,out:*mut core::ffi::c_void)->Result<(),i32> {
         unsafe {self.renderer.as_mut().ok_or(-13)?.skia_context(out)}
     }
+    pub(crate) unsafe fn import_window_image(&mut self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32>{
+        unsafe {self.renderer.as_mut().ok_or(-13)?.import_gpu_image(image)}
+    }
     pub(crate) fn can_record(&mut self)->Result<bool,i32> {
+        if crate::desktop_window::scanout_requested(){return Ok(false);}
         // GPU producers may supply the first shell frame. Diagnostic CPU
         // readback is not a prerequisite for accepting a GPU publication.
         if self.painting.is_some() || !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(false);}
@@ -181,6 +212,9 @@ impl Backend {
         self.painting=Some(Painting{image,capture,revision,polls:0});Ok(())
     }
     pub(crate) fn poll_painting(&mut self)->Result<Option<(aluminos_scene::GpuImage,alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,u64)>,i32> {
+        if !crate::desktop_window::scanout_requested() && let Some(Renderer::Intel(renderer,_)) = &mut self.renderer {
+            renderer.service_power_sample();
+        }
         let Some(painting)=&mut self.painting else{return Ok(None);};
         painting.polls=painting.polls.checked_add(1).ok_or(-13)?;
         // Import makes one bounded producer readiness observation; NOT_READY
@@ -219,7 +253,20 @@ impl Backend {
     }
 }
 impl Backend {
+    pub(crate) fn restore_desktop_queue(&mut self)->Result<(),i32>{
+        match self.renderer.as_mut().ok_or(-13)?{
+            Renderer::Nvidia(r)=>r.restore_queue(),Renderer::Intel(r,_)=>r.restore_queue(),
+        }
+    }
     pub(crate) fn can_compose(&mut self)->Result<bool,i32> {
+        #[cfg(feature="test-browser-skia")]
+        if crate::desktop_window::suspend_scanout(||{
+            if self.painting.is_some() || self.pending.iter().any(|p|*p){return Ok(false);}
+            match self.renderer.as_mut().ok_or(-13)?{
+                Renderer::Nvidia(r)=>r.yield_primary_output(),
+                Renderer::Intel(_,_)=>Ok(true),
+            }
+        })?{return Ok(false);}
         #[cfg(feature="test-browser-skia")] if self.painting.is_some() {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.render_ready()
     }
@@ -228,10 +275,13 @@ impl Backend {
         if self.renderer.is_some() {return Err(-13);}
         let (renderer,driver)=match self.device.take().ok_or(-13)? {
             Device::Nvidia(gpu)=>(Renderer::Nvidia(OwnedRenderer::new(gpu)?),"nvk"),
-            Device::Intel(gpu,frames,mode)=>(Renderer::Intel(crate::intel_application::BrowserRenderer::new(gpu,frames,mode),None),"anv"),
+            Device::Intel(gpu,frames,mode,scanout)=>(Renderer::Intel(crate::intel_application::BrowserRenderer::new(gpu,frames,mode,scanout),(0..self.pending.len()).map(|_|None).collect()),"anv"),
         };
         self.renderer=Some(renderer);
         Ok(driver)
+    }
+    pub(crate) fn select_refresh(&mut self,index:usize,rate:u32)->Result<(),i32> {
+        match self.renderer.as_mut() {Some(Renderer::Intel(r,_))=>r.select_refresh(index,rate),_=>Err(-13)}
     }
     pub(crate) fn poll(&mut self)->Result<Option<(usize,u64,u64,usize,usize,usize,bool)>,i32> {
         let count=self.pending.len();
@@ -254,7 +304,7 @@ impl Backend {
         let ns=self.observe(&[(47,r.uploaded),(48,r.textures as u64),(49,r.draws as u64),(46,r.stamp)]);
         let mut verified=0;
         if let Some(expected)=self.expected[index].take() {
-            let pixels=self.renderer.as_mut().ok_or(-13)?.verify_scanout(&expected)?;
+            let pixels=self.renderer.as_mut().ok_or(-13)?.verify_scanout(index,&expected)?;
             let hash=pixels.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
             crate::browser_guest::native_failure(format_args!("gpu-capture frame={} virtual={:#x} width={} height={} pitch={} bytes={} hash={hash:016x}",
                 self.frame,pixels.as_ptr() as usize,expected.width(),expected.height(),expected.stride(),pixels.len()));
@@ -269,7 +319,7 @@ impl Backend {
         }
         // Detailed frame measurements use the fixed ring, not serial I/O in
         // the hot path. Preserve startup and sparse liveness observations.
-        let log=verified!=0 || ns.saturating_sub(self.last_log[index])>=1_000_000_000;
+        let log=capture || verified!=0 || ns.saturating_sub(self.last_log[index])>=1_000_000_000;
         if log {self.last_log[index]=ns;}
         if log && index==0 {
             let (sysmem,vram)=self.renderer.as_ref().ok_or(-13)?.allocated_memory_bytes()?;
@@ -318,7 +368,7 @@ impl Backend {
         for &(kind,detail) in records {crate::ux_trace::record(ns,kind,self.current_output as u64,self.frame,detail);}
         self.host.restore_interrupts(saved);ns
     }
-    pub(crate) fn submit(&mut self,index:usize,scene:&Composition,expected:Option<Frame>,serial:u64)->Result<(),i32> {
+    pub(crate) fn submit(&mut self,index:usize,scene:&Composition,expected:Option<Frame>,serial:u64,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {
         if self.pending.get(index)!=Some(&false) || serial<=self.serials[index] {return Err(-13);}
         self.frame=serial;self.current_output=index;self.serials[index]=serial;
         self.observe(&[(44,0)]);
@@ -331,7 +381,7 @@ impl Backend {
             }
         }
         self.observe(&[(61,sources)]);
-        self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene)?;
+        self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene,rows)?;
         self.observe(&[(45,0)]);
         self.pending[index]=true;self.expected[index]=expected;Ok(())
     }

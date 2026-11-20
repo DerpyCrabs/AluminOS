@@ -7,6 +7,11 @@ use alloc::vec::Vec;
 // Bounded payload per queue slot; large filesystem reads need not become
 // a serial chain of 64 KiB device round trips.
 const MAX_SECTORS: u32 = 2048;
+const MAX_QUEUE: u16 = 8;
+fn queue_layout(size: u16) -> Result<Layout, Error> {
+    Layout::new(size, MAX_SECTORS as usize * SECTOR_BYTES + 16)
+}
+pub fn maximum_queue_bytes() -> Result<usize, Error> { Ok(queue_layout(MAX_QUEUE)?.bytes) }
 const HEALTH_POLL_INTERVAL: u32 = 64;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(u8)]
@@ -64,11 +69,11 @@ impl<T: Transport> Driver<T> {
             if sectors == 0 || generation != transport.generation()? {
                 return Err(Error::Config);
             }
-            let size = transport.queue_size(0, 8)?;
+            let size = transport.queue_size(0, MAX_QUEUE)?;
             if size < 2 || !size.is_power_of_two() {
                 return Err(Error::Queue);
             }
-            let layout = Layout::new(size, MAX_SECTORS as usize * SECTOR_BYTES + 16)?;
+            let layout = queue_layout(size)?;
             let mut queue = SplitQueue::new(transport.allocate(layout)?, layout)?;
             queue.before_doorbell();
             let notify = transport.configure_queue(0, size, queue.addresses())?;

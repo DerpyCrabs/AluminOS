@@ -6,8 +6,7 @@ transition requires a permanently installed native Host; no platform backend is
 provided by this crate. See [INTERFACE.md](INTERFACE.md), [Host](src/host.rs),
 [PCI extraction](src/pci.rs), and [ADR0021](../../adr/0021-acpi-native-host.md).
 
-All pinned interpreter, resource and event sources are compiled. Vendor content
-and its previously documented table-installation-error patch are unchanged.
+All pinned interpreter, resource and event sources are compiled. Local patches propagate table-installation and SystemMemory access errors to uACPI callers.
 `CLANG`/`LLVM_AR` override the tool executables. Build target selection remains
 in build.rs; generic firmware code contains no architecture dispatch or device
 addresses. Earlier verification below records historical barebones evidence,

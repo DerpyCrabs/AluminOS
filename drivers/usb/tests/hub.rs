@@ -13,7 +13,7 @@ use aluminos_usb::{Error,hub::{self,Descriptor,Interface,PortStatus},topology::R
     for port in 0..=8 {let bits=1u16<<port;assert_eq!(d.changes(&bits.to_le_bytes()),Ok(bits));}
     assert_eq!(d.changes(&[0,2]),Err(Error::Descriptor));
     assert_eq!(d.changes(&[0]),Err(Error::Descriptor));
-    assert_eq!(d.changes(&[0,0,0]),Err(Error::Descriptor));
+    assert_eq!(d.changes(&[0,0,1]),Err(Error::Descriptor));
 }
 #[test]fn descriptor_length_depends_on_port_count_and_rejects_reserved_values() {
     for ports in 1..=15 {
@@ -76,4 +76,36 @@ use aluminos_usb::{Error,hub::{self,Descriptor,Interface,PortStatus},topology::R
         assert!(!node.below(Route::root(2).unwrap()));
         for c in 1..=15 {assert_eq!(node.below(root.child(c).unwrap()),a==c);}
     }}
+}
+
+#[test]
+fn superspeed_hub_has_a_fixed_length_descriptor() {
+    let bytes = [12, 0x2a, 4, 0, 0, 0, 72, 4, 94, 1, 0, 0];
+    let hub = Descriptor::parse(&bytes).unwrap();
+    assert_eq!(hub.ports, 4);
+    assert_eq!(hub.bitmap_bytes(), 1);
+    assert_eq!(hub.changes(&[2, 0]), Ok(2));
+    assert_eq!(hub.changes(&[2, 1]), Err(Error::Descriptor));
+    assert!(Descriptor::parse(&bytes[..11]).is_err());
+}
+
+#[test]
+fn superspeed_port_power_link_and_change_selectors() {
+    let connected = PortStatus::parse_superspeed(&[3,2,0xe1,0]).unwrap();
+    assert!(connected.ready());
+    assert_eq!(connected.speed(), Ok(4));
+    let selectors:Vec<_> = connected.clear_requests(1).unwrap().into_iter().map(|s|s[2]).collect();
+    assert_eq!(selectors, [16,29,25,26]);
+    let empty = PortStatus::parse_superspeed(&[0xa0,2,0,0]).unwrap();
+    assert!(!empty.connected());
+    assert!(!empty.ready());
+}
+
+#[test]
+fn bluetooth_idle_isochronous_interface_allows_zero_bandwidth() {
+    use aluminos_usb::configuration::Configuration;
+    let mut config = [9,2,25,0,1,1,0,0x80,50, 9,4,0,0,1,0xe0,1,1,0, 7,5,0x83,1,0,0,1];
+    assert_eq!(Configuration::parse(&config).unwrap().interfaces[0].endpoints[0].packet, 0);
+    config[21] = 2;
+    assert!(Configuration::parse(&config).is_err());
 }

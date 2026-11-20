@@ -28,9 +28,11 @@ pub fn hid_interfaces(bytes: &[u8]) -> Result<alloc::vec::Vec<HidInterface>> {
     for i in &config.interfaces {
         if i.alternate!=0 || i.class!=3 {continue;}
         if !((i.subclass==1 && matches!(i.protocol,1|2)) || (i.subclass==0 && i.protocol==0)) {continue;}
-        if i.endpoints.len()!=1 {return Err(Error::Unsupported);}
-        let ep=i.endpoints[0];
-        if !ep.incoming() || ep.transfer!=Transfer::Interrupt || ep.packet>64 || ep.transactions!=1 {return Err(Error::Unsupported);}
+        let mut inputs = i.endpoints.iter().filter(|ep| ep.incoming());
+        // A control-only HID function can share a configuration with an input device.
+        let Some(ep) = inputs.next() else { continue; };
+        if inputs.next().is_some() {return Err(Error::Unsupported);}
+        if ep.transfer!=Transfer::Interrupt || ep.packet>64 || ep.transactions!=1 {return Err(Error::Unsupported);}
         let mut report_bytes=None;
         for d in i.extra.iter().filter(|d|d[1]==0x21) {
             if d.len()<9 || d[5]==0 || d.len()!=6+3*usize::from(d[5]) {return Err(Error::Descriptor);}
@@ -55,7 +57,7 @@ pub fn interval(speed: u8, usb_interval: u8) -> Result<u8> {
     if usb_interval==0 {return Err(Error::Descriptor);}
     match speed {
         1|2=>Ok((7-usb_interval.leading_zeros() as u8)+3),
-        3|4 if usb_interval<=16=>Ok(usb_interval-1),
+        3..=5 if usb_interval<=16=>Ok(usb_interval-1),
         _=>Err(Error::Unsupported),
     }
 }

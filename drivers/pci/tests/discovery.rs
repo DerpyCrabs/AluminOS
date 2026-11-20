@@ -260,10 +260,12 @@ fn full_conventional_list_terminates_and_nonvirtio_vendor_is_opaque() {
     let b = c.functions.get_mut(&(7, 16, 0, 0)).unwrap();
     b[0] = 0x34;
     b[1] = 0x12;
-    b[0x40..0x44].copy_from_slice(&[9, 0, 4, 1]);
+    b[0x40..0x44].copy_from_slice(&[9, 0xb0, 4, 1]);
+    b[0xb0..0xb4].copy_from_slice(&[9, 0, 0, 1]);
     let (f, r) = run(&mut c);
     r.unwrap();
-    assert_eq!(f[0].capabilities()[0].kind, CapabilityKind::Other);
+    assert_eq!(f[0].capabilities()[1].kind, CapabilityKind::Other);
+    assert_eq!(f[0].capabilities()[1].offset, 0xb0);
 }
 #[test]
 fn window_gaps_unconfigured_bridge_and_read_budget() {
@@ -309,4 +311,14 @@ fn crs_and_cardbus_are_explicit_errors() {
     b[0] = 1;
     b[1] = 0;
     assert!(matches!(run(&mut c).1.unwrap_err().error, Error::NotReady));
+}
+
+#[test]
+fn direct_bridge_attachment_checks_all_bus_numbers() {
+    let bridge = Bridge { primary: 4, secondary: 7, subordinate: 12 };
+    assert_eq!(bridge.bus_register(), 0x0c0704);
+    assert!(bridge.directly_connects(4, 7));
+    assert!(!bridge.directly_connects(4, 9));
+    assert!(!bridge.directly_connects(0, 7));
+    assert!(!Bridge { subordinate: 6, ..bridge }.directly_connects(4, 7));
 }

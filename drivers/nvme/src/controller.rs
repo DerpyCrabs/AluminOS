@@ -22,6 +22,9 @@ const POLL_LIMIT: usize = 1_000_000;
 /// Drop releases the allocation: Controller retains this entire owner on a
 /// failed reset, including mappings and interrupt routes, rather than freeing it.
 pub trait Bus {
+    /// Successful data command after acknowledgement of its completion.
+    fn completed_transfer(&mut self, _operation: Operation, _bytes: usize) {}
+
     fn dma_base(&self) -> u64;
     fn dma_bytes(&self) -> usize;
     fn bar_bytes(&self) -> u64;
@@ -208,7 +211,7 @@ impl<B: Bus> Controller<B> {
         let mut cq = Command::new(5, 0, 0);
         cq.set_prps(base + IO_CQ as u64, 0);
         cq.0[10] = 1 | ((entries-1) << 16);
-        cq.0[11] = 3; // PC=1, IEN=1, IV=0.
+        cq.0[11] = 1 | (u32::from(self.interrupts) << 1); // Contiguous CQ, vector zero when routed.
         if self.admin_command(cq)?.status != 0 { return Err(Error::Controller); }
         let mut sq = Command::new(1, 0, 0);
         sq.set_prps(base + IO_SQ as u64, 0);

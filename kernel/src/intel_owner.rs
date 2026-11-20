@@ -3,7 +3,7 @@
 //! run synchronously on the device home; there is no process-global GPU state.
 #![deny(unsafe_op_in_unsafe_fn)]
 use super::*;
-use alloc::vec::Vec;
+use alloc::{rc::Rc,vec::Vec};
 use core::ffi::c_void;
 const OK:i32=0;const INVALID:i32=1;const NOMEM:i32=2;const BUSY:i32=3;const LOST:i32=4;
 type Buffer=dma::DeviceBuffer<'static,'static,'static,'static>;
@@ -35,40 +35,49 @@ const _:()={
     assert!(core::mem::offset_of!(Operations,zero_range)==40);
 };
 pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None,poll_render:None};
-struct Record{token:u64,pat:u8,buffer:Buffer,address:Option<u64>,scanout:Option<u32>}
+struct Record{token:u64,pat:u8,buffer:Rc<Buffer>,writable:bool,address:Option<u64>,scanout:Option<u32>}
+/// Bindings and completion numbering retained while another client uses RCS.
+#[derive(Default)]
+pub struct AddressSpace {
+    records: Vec<Record>,
+    zero: Option<crate::intel_ppgtt::ZeroRange>,
+    sequence: u64,
+}
 pub struct Provider<'a>{
     memory:&'a mut Memory,
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     route:Option<crate::pci_device::MsiRoute>,
+    irq_sources:crate::intel_irq::Interrupts,
     #[cfg(feature="native-smp")]
     interrupts:Option<crate::completion_event::Registration>,
-    wake:Option<gt::RenderWake>,records:Vec<Record>,next_token:u64,
+    records:Vec<Record>,next_token:u64,
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
     boosted:bool,waitboosts:u64,
+    scanout_slots:ggtt::ScanoutSlots,
     prefix_receipt:Option<u64>, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
 impl<'a> Provider<'a>{
     pub fn new(memory:&'a mut Memory,device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost)->Result<Self,Error>{
-        if !memory.domain.belongs_to(device) || !memory.executed || !memory.rcs_registered || memory.retirement_attempted {
+        if !memory.domain.belongs_to(device) || memory.render_lost || !memory.rcs_registered || memory.retirement_attempted {
             return Err(Error::Io(HostError::Denied));
         }
-        let disabled=memory.owner_disabled.is_some();
+        let disabled=!memory.scheduled || memory.owner_disabled.is_some();
         let base_sequence=memory.rcs_queue.last_sequence().ok_or(Error::Io(HostError::Denied))?;
         let pages=memory.frames.allocate(1,1).map_err(|_|Error::Io(HostError::NoMemory))?;
         let mut zero=memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)?;
         zero.as_bytes_mut().fill(0);
         let route=device.enable_msi(memory.domain)?;
-        let provider=Self{memory,device,host,route:Some(route),
+        let provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
             #[cfg(feature="native-smp")] interrupts:None,
-            wake:None,records:Vec::new(),next_token:1,
+            records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,boosted:false,waitboosts:0,prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
+            disabled,lost:false,boosted:false,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
@@ -91,7 +100,7 @@ impl<'a> Provider<'a>{
         let queue=self.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let start=self.host.now_ns();
         loop {
-            let sent=gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
+            let sent=gt::with_forcewake(&mut bus,|regs|{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut self.memory.ct,registers:regs};
                 Ok(queue.try_set_min_frequency(&mut io,if boost{max}else{min},&mut self.ct_send))
             }).map_err(Error::Wake)?.map_err(Error::Ct)?;
@@ -113,17 +122,52 @@ impl<'a> Provider<'a>{
         }
         status
     }
+    #[track_caller]
     fn fail(&mut self,error:Error)->i32{
-        crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?}\n").as_bytes());
-        self.lost=true;self.memory.executed=false;self.error=Some(error);LOST}
+        crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?} at {}\n",core::panic::Location::caller()).as_bytes());
+        self.lost=true;self.memory.render_lost=true;self.error=Some(error);LOST}
     fn mappings(&self,change:Option<(u64,Option<u64>)>)->Result<Vec<crate::intel_ppgtt::Mapping>,i32>{
         let mut mappings=Vec::new();mappings.try_reserve(self.records.len()).map_err(|_|NOMEM)?;
         for record in &self.records{
             let address=match change{Some((token,address)) if token==record.token=>address,_=>record.address};
             if let Some(gpu)=address{mappings.push(crate::intel_ppgtt::Mapping{
-                gpu,dma:record.buffer.address().get(),bytes:record.buffer.len() as u64,writable:true,pat:record.pat});}
+                gpu,dma:record.buffer.address().get(),bytes:record.buffer.len() as u64,writable:record.writable,pat:record.pat});}
         }
         Ok(mappings)
+    }
+    /// Exchange the active PPGTT at an idle boundary. DMA buffers stay owned
+    /// throughout the replacement and the required heavy TLB invalidation.
+    pub fn exchange_space(&mut self, other: &mut AddressSpace) -> Result<(), i32> {
+        if self.lost {return Err(LOST);}
+        let queue = &self.memory.rcs_queue;
+        if queue.pending_sequence().is_some() || queue.prefix_sequence().is_some() {
+            return Err(BUSY);
+        }
+        let last = queue.last_sequence().ok_or(INVALID)?;
+        core::mem::swap(&mut self.records, &mut other.records);
+        let status = self.mappings(None).map_or_else(|error| error, |maps| self.update(&maps, other.zero));
+        if status != OK {
+            core::mem::swap(&mut self.records, &mut other.records);
+            return Err(status);
+        }
+        core::mem::swap(&mut self.zero, &mut other.zero);
+        core::mem::swap(&mut self.client_sequence, &mut other.sequence);
+        self.base_sequence = last.saturating_sub(self.client_sequence);
+        Ok(())
+    }
+    /// Share a retained producer allocation with the active consumer VM. The
+    /// consumer receives a fresh token and its PTEs grant read access only.
+    /// The caller owns the parked space and has retired producer submissions.
+    pub fn import_for_read(&mut self, producer: &AddressSpace, token: u64) -> Result<u64, i32> {
+        if self.lost {return Err(LOST);}
+        let source = producer.records.iter().find(|r| r.token == token && r.writable).ok_or(INVALID)?;
+        let token = self.next_token;
+        if token == 0 {return Err(NOMEM);}
+        self.records.try_reserve(1).map_err(|_| NOMEM)?;
+        self.records.push(Record {token, pat:source.pat, buffer:source.buffer.clone(),
+            writable:false, address:None, scanout:None});
+        self.next_token=token.checked_add(1).unwrap_or(0);
+        Ok(token)
     }
     pub fn scanout_address(&self,address:u64)->Option<u32> {
         self.records.iter().find(|r|r.address==Some(address))?.scanout
@@ -131,29 +175,30 @@ impl<'a> Provider<'a>{
     /// Stable GGTT address for a dedicated ANV scanout allocation. Slots above
     /// the boot mappings permit old and replacement swapchains to coexist.
     pub fn scanout_mapping(&mut self,address:u64,install:bool)->Result<(),i32> {
-        const SLOT:u32=16<<20;
         if self.lost {return Err(LOST);}
         let index=self.records.iter().position(|r|r.address==Some(address)).ok_or(INVALID)?;
         let record=&self.records[index];
         let bytes=record.buffer.len() as u64;
-        if bytes<display_timing::SCANOUT_BYTES as u64 || bytes>u64::from(SLOT) {return Err(INVALID);}
+        if bytes==0 || bytes%ggtt::PAGE!=0 {return Err(INVALID);}
         let base=if install {
             if record.scanout.is_some(){return Err(BUSY);}
-            (16..32).map(|i|i*SLOT).find(|base|self.records.iter().all(|r|r.scanout!=Some(*base))).ok_or(NOMEM)?
+            self.scanout_slots.available(bytes).ok_or(NOMEM)?
         } else {record.scanout.ok_or(INVALID)?};
         let mapping=ggtt::Mapping{gpu:u64::from(base),dma:record.buffer.address().get(),bytes,pat:2};
         let memory=&mut self.memory;
         let scratch=(!install).then(||memory.scratch.address().get());
         let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
+        // GGTT programming needs the GT awake. The display can keep scanning
+        // the published mapping after this register transaction finishes.
+        let wake=match gt::RenderWake::acquire(&mut bus){Ok(wake)=>wake,Err(e)=>return Err(self.fail(Error::Wake(e)))};
         let result=(||{
-            if install && self.wake.is_none(){ self.wake=Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?); }
             ggtt::write_range(&mut bus,memory.geometry,mapping,scratch).map_err(|e|match e{
                 ggtt::InstallError::Layout(_)=>Error::Io(HostError::Denied),
                 ggtt::InstallError::Io(f)=>Error::Wake(gt::Error::Io(f)),
             })?;
             let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
             let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
-            gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
+            gt::RenderWake::with(Some(&wake),&mut bus,|regs|{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut memory.ct,registers:regs};
                 Ok(queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::GuC,&mut io,&mut self.ct_send,&mut self.ct_recv,&mut out))
             }).map_err(Error::Wake)?.map_err(Error::Ct)?;
@@ -165,13 +210,10 @@ impl<'a> Provider<'a>{
             }
             Ok(())
         })();
-        if let Err(e)=result{return Err(self.fail(e));}
+        let release=wake.release(&mut bus).map_err(Error::Wake);
+        if let Err(e)=result.and(release){return Err(self.fail(e));}
+        self.scanout_slots.published(base,bytes,install);
         self.records[index].scanout=install.then_some(base);
-        if !install && self.records.iter().all(|r|r.scanout.is_none()) {
-            if let Some(wake)=self.wake.take() {
-                if let Err(e)=wake.release(&mut bus){return Err(self.fail(Error::Wake(e)));}
-            }
-        }
         Ok(())
     }
     fn update(&mut self,mappings:&[crate::intel_ppgtt::Mapping],zero:Option<crate::intel_ppgtt::ZeroRange>)->i32{
@@ -184,7 +226,7 @@ impl<'a> Provider<'a>{
             let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
             let root=memory.ppgtt.address().get();
             let mut io=PpgttIo{tables:&mut memory.ppgtt,ct:&mut memory.ct,queue,registers:&mut bus,
-                send:&mut self.ct_send,recv:&mut self.ct_recv,out:&mut out,wake:self.wake.as_ref(),already_disabled:self.disabled};
+                send:&mut self.ct_send,recv:&mut self.ct_recv,out:&mut out,already_disabled:self.disabled};
             Ok(memory.ppgtt_updates.replace(&mut io,memory.ppgtt_staging.as_bytes_mut(),root,mappings,zero))
         })();
         match result{
@@ -198,18 +240,28 @@ impl<'a> Provider<'a>{
             Ok(Err(crate::intel_ppgtt::UpdateError::Io(e)))|Err(e)=>self.fail(e),
         }
     }
+    #[cfg(feature="native-smp")]
+    pub fn flip_event(&mut self,pipe:usize)->Result<Option<(alloc::sync::Arc<crate::completion_event::Event>,u64)>,Error>{
+        let Some(registration)=self.interrupts.as_ref() else{return Ok(None)};
+        let event=registration.interrupt_event();
+        let epoch=event.snapshot();
+        let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
+        self.irq_sources.enable_plane(&mut bus,pipe).map_err(Error::Irq)?;
+        let msi=self.route.as_ref().ok_or(Error::Io(HostError::Denied))?.binding.count();
+        self.irq_sources.service(&mut bus,msi,self.irq_sources.owned_pipes()).map_err(Error::Irq)?;
+        self.irq_sources.take_flips(1<<pipe);
+        Ok(Some((event,epoch)))
+    }
     fn cleanup_irq(&mut self)->Result<(),Error>{
-        if let Some(wake)=self.wake.take(){
-            let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
-            wake.release(&mut bus).map_err(Error::Wake)?;
-        }
         #[cfg(feature="native-smp")]
         drop(self.interrupts.take());
         if let Some(route)=self.route.take(){
             let masked=(||{
                 let registers=self.device.bar_window(0,0,65536)?;
                 let mut bus=Registers{device:self.device,window:Some(registers),base:0,pending_reads:0,host:self.host};
-                crate::intel_irq::mask(&mut bus).map_err(Error::Irq)
+                let masked=crate::intel_irq::mask(&mut bus);
+                self.irq_sources.restore_planes(&mut bus).map_err(Error::Irq)?;
+                masked.map_err(Error::Irq)
             })();
             let disabled=self.device.disable_msi(route).map_err(Error::Io);
             masked?;disabled?;
@@ -231,8 +283,8 @@ impl<'a> Provider<'a>{
 }
 impl Drop for Provider<'_>{
     fn drop(&mut self){
-        if self.set_boost(false).is_err(){self.memory.executed=false;}
-        if self.cleanup_irq().is_err(){self.memory.executed=false;}
+        if self.set_boost(false).is_err(){self.memory.render_lost=true;}
+        if self.cleanup_irq().is_err(){self.memory.render_lost=true;}
         // DeviceBuffer retains backing on every unfinished or failed path.
     }
 }
@@ -242,30 +294,40 @@ impl Drop for Provider<'_>{
 unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allocation)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
+    unsafe {allocate_record(p.memory,&mut p.next_token,&mut p.records,bytes,pat,out)}
+}
+
+unsafe fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Record>,
+    bytes:u64,pat:u8,out:*mut Allocation)->i32 {
     if bytes==0 || bytes%4096!=0 || bytes>isize::MAX as u64{return INVALID;}
-    if p.next_token==0{return NOMEM;}
-    if p.records.try_reserve(1).is_err(){return NOMEM;}
+    if *next_token==0{return NOMEM;}
+    if records.try_reserve(1).is_err(){return NOMEM;}
     let backing = match pat {
-        1 => p.memory.frames.allocate_wc(bytes/4096),
-        3 => p.memory.frames.allocate(bytes/4096,1),
+        1 => memory.frames.allocate_wc(bytes/4096),
+        3 => memory.frames.allocate(bytes/4096,1),
         _ => return INVALID,
     };
     let pages=match backing{Ok(pages)=>pages,Err(_)=>return NOMEM};
-    let mut cpu=match p.memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1){Ok(cpu)=>cpu,Err(_)=>return INVALID};
+    let mut cpu=match memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1){Ok(cpu)=>cpu,Err(_)=>return INVALID};
     cpu.as_bytes_mut().fill(0);let pointer=cpu.as_bytes_mut().as_mut_ptr();
-    let token=p.next_token;p.next_token=p.next_token.checked_add(1).unwrap_or(0);
-    p.records.push(Record{token,pat,buffer:cpu.publish(),address:None,scanout:None});
+    let token=*next_token;*next_token=token.checked_add(1).unwrap_or(0);
+    records.push(Record{token,pat,buffer:Rc::new(cpu.publish()),writable:true,address:None,scanout:None});
     unsafe{out.write(Allocation{token,size:bytes,cpu:pointer});}OK
 }
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
-    let Some(index)=p.records.iter().position(|r|r.token==token)else{return INVALID;};
-    if p.records[index].address.is_some(){return BUSY;}
-    let record=p.records.remove(index);
+    unsafe { release_record(&mut p.records,token) }
+}
+
+unsafe fn release_record(records: &mut Vec<Record>, token: u64) -> i32 {
+    let Some(index)=records.iter().position(|r|r.token==token) else {return INVALID;};
+    if records[index].address.is_some(){return BUSY;}
+    let record=records.remove(index);
     // SAFETY: either never bound, or unbound after GPU retirement and heavy
     // invalidation. The C owner has joined all mapped CPU users before release.
-    drop(unsafe{record.buffer.reclaim_quiesced()});OK
+    if let Ok(buffer)=Rc::try_unwrap(record.buffer) {drop(unsafe{buffer.reclaim_quiesced()});}
+    OK
 }
 unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pat:u8)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
@@ -280,13 +342,18 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
 unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
-    let Some(index)=p.records.iter().position(|r|r.token==token)else{return INVALID;};
-    if p.records[index].scanout.is_some(){return BUSY;}
-    if p.records[index].address!=Some(address) || bytes!=p.records[index].buffer.len() as u64{return INVALID;}
+    let index=match bound_index(&p.records,token,address,bytes){Ok(i)=>i,Err(e)=>return e};
     let mappings=match p.mappings(Some((token,None))){Ok(m)=>m,Err(e)=>return e};
     let result=p.update(&mappings,p.zero);
     if result==OK{p.records[index].address=None;}result
 }
+fn bound_index(records: &[Record], token: u64, address: u64, bytes: u64) -> Result<usize,i32> {
+    let Some(index)=records.iter().position(|r|r.token==token)else{return Err(INVALID);};
+    if records[index].scanout.is_some(){return Err(BUSY);}
+    if records[index].address!=Some(address) || bytes!=records[index].buffer.len() as u64{return Err(INVALID);}
+    Ok(index)
+}
+
 unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,install:bool)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
@@ -339,9 +406,9 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         let irq_event=p.interrupts.as_ref().map(|registration|registration.interrupt_event());
         let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
             fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,registers:&mut bus,
-            route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
+            interrupts:&mut p.irq_sources,route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
             #[cfg(feature="native-smp")] irq_event:irq_event.as_deref(),
-            wake:p.wake.as_ref(),first:false,resume:p.disabled};
+            first:!memory.scheduled,resume:p.disabled};
         let queue=&mut memory.rcs_queue;
         if submission.is_none() && queue.pending_sequence().is_none() && queue.prefix_sequence().is_some() {
             queue.seal_prefix(&mut io,0x07400000).map_err(|error|match error{
@@ -361,6 +428,24 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             None if defer=>queue.poll(&mut io),
             None=>queue.retire(&mut io).map(Some),
         };
+        if submission.is_some() && result.is_ok() { memory.scheduled = true; }
+        super::sample_if_requested(&mut bus);
+        // Sample on the submitting home while it still owns the BAR window.
+        // MTL_MIRROR_TARGET_WP1 reports the actual GT ratio even under a
+        // platform power limit. SLPC's requested range alone cannot show that.
+        if let Some((_, sequence)) = submission {
+            if result.is_ok() && sequence % 256 == 0 {
+                if let (Ok(workpoint), Ok(request), Ok(limit), Ok(rc6)) = (Bus::read(&mut bus, 0xc60),
+                    Bus::read(&mut bus, 0xa008), Bus::read(&mut bus, 0x1381a8), Bus::read(&mut bus, 0x138108)) {
+                    let mhz = ((workpoint & 0x1ff) * 50 + 1) / 3;
+                    let requested = ((request >> 23) * 50 + 1) / 3;
+                    let limits = limit & 0xde3;
+                    crate::application_runtime::output(alloc::format!(
+                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} waitboost={}\n", p.boosted
+                    ).as_bytes());
+                }
+            }
+        }
         result.map_err(|error|match error{
             crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})
     })();
@@ -400,6 +485,188 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         Err(e)=>p.fail(e),
     }
 }
+
+/// Synchronous Vulkan clients on one device home. Each callback selects its
+/// caller's bindings before entering the existing KMD operation.
+pub struct ClientSwitch {
+    provider: *mut c_void,
+    inactive: AddressSpace,
+    retired:[u64;2],
+    active: usize,
+}
+
+pub struct ClientContext {
+    switch: *mut ClientSwitch,
+    id: usize,
+    dispatch: *mut c_void,
+    dispatch_call: Option<DispatchCall>,
+}
+
+impl ClientSwitch {
+    // The provider and switch must outlive all C owners. The caller runs all
+    // callbacks on one device home and joins them before releasing either.
+    pub unsafe fn new(provider: *mut c_void) -> Self {
+        Self {provider, inactive: AddressSpace::default(), retired:[0;2], active: 0}
+    }
+
+    pub fn contexts(&mut self) -> [ClientContext; 2] {
+        core::array::from_fn(|id| ClientContext {switch: self, id, dispatch: core::ptr::null_mut(), dispatch_call: None})
+    }
+
+    unsafe fn select(&mut self, id: usize) -> Result<*mut c_void, i32> {
+        if self.active != id {
+            let provider = unsafe {&mut *self.provider.cast::<Provider<'_>>()};
+            // Another client may release a retained texture while this queue
+            // owns an in-flight batch. Retire on the same device home before
+            // replacing its PPGTT, retaining the proof for its Vulkan fence.
+            while provider.memory.rcs_queue.pending_sequence().is_some()
+                || provider.memory.rcs_queue.prefix_sequence().is_some(){
+                let mut completion=Completion::default();
+                let status=render_packet(provider,None,false,&mut completion);
+                if status!=OK && !(status==BUSY && completion.sequence!=0){return Err(status);}
+                if status==OK{self.retired[self.active]=completion.sequence;}
+            }
+            if let Err(status)=provider.exchange_space(&mut self.inactive){
+                crate::application_runtime::record(format_args!("Intel address-space switch {} to {} failed status={status}",self.active,id));
+                return Err(status);
+            }
+            self.active = id;
+        }
+        Ok(self.provider)
+    }
+}
+
+impl ClientContext {
+    /// Attach before either context is published to Mesa. Both clients use
+    /// the same device-home dispatcher for selection and the entire operation.
+    pub fn attach(&mut self, home: &Home) {
+        self.dispatch = home.context();
+        self.dispatch_call = Some(aluminos_nvk_dispatch_call_named);
+    }
+
+    unsafe fn with_switch(&self, name: &'static core::ffi::CStr, call: impl FnOnce(&mut ClientSwitch) -> i32) -> i32 {
+        match self.dispatch_call {
+            Some(submit) => unsafe { dispatch_using(submit, self.dispatch, name, |_| call(&mut *self.switch)) },
+            None => unsafe { call(&mut *self.switch) },
+        }
+    }
+
+    // Called only inside a device-home operation.
+    unsafe fn retired_receipt(&self,seq:u64,out:*mut Completion)->bool {
+        let complete=unsafe{(*self.switch).retired[self.id]};
+        if seq>complete{return false;}
+        unsafe{out.write(Completion{sequence:complete,irq_identity:0x80000001});}
+        true
+    }
+
+    pub fn allocated_bytes(&self)->u64 {
+        let mut bytes=0;
+        unsafe {self.with_switch(c"intel-memory-usage", |switch|{
+            let provider=&*switch.provider.cast::<Provider<'_>>();
+            bytes=provider.allocated_bytes()+switch.inactive.records.iter().map(|r|r.buffer.len() as u64).sum::<u64>();
+            OK
+        });}
+        bytes
+    }
+
+    /// Called on the device home. Display fetch uses GGTT and is independent
+    /// of which client's per-process translations are installed on RCS.
+    pub unsafe fn scanout_on_home(&self, address: u64) -> Option<u32> {
+        let switch = unsafe { &*self.switch };
+        if switch.active == self.id {
+            let provider = unsafe { &*switch.provider.cast::<Provider<'_>>() };
+            provider.scanout_address(address)
+        } else {
+            switch.inactive.records.iter().find(|r| r.address == Some(address))?.scanout
+        }
+    }
+
+    pub unsafe fn with_provider(&self, name: &'static core::ffi::CStr, call: impl FnOnce(*mut c_void) -> i32) -> i32 {
+        unsafe {self.with_switch(name, |switch| match switch.select(self.id) {
+            Ok(provider) => call(provider),
+            Err(status) => status,
+        })}
+    }
+}
+
+pub unsafe extern "C" fn retain_client_buffer(dst:*mut c_void, src:*mut c_void, token:u64, alias:*mut u64)->i32 {
+    let (dst,src)=unsafe {(&*dst.cast::<ClientContext>(),&*src.cast::<ClientContext>())};
+    if dst.switch!=src.switch || dst.id==src.id || alias.is_null() {return INVALID;}
+    unsafe {dst.with_switch(c"intel-import", |switch| {
+        let provider=match switch.select(dst.id) {Ok(p)=>&mut *p.cast::<Provider<'_>>(),Err(status)=>return status};
+        match provider.import_for_read(&switch.inactive,token) {
+            Ok(token)=>{alias.write(token); OK}
+            Err(status)=>status,
+        }
+    })}
+}
+
+macro_rules! client_operations {
+    ($($name:ident($($arg:ident:$ty:ty),*) => $label:literal),*) => {
+        pub mod client {
+            use super::*;
+            $(unsafe extern "C" fn $name(context:*mut c_void,$($arg:$ty),*) -> i32 {
+                let client = unsafe {&*context.cast::<ClientContext>()};
+                unsafe {client.with_provider($label, |provider|super::$name(provider,$($arg),*))}
+            })*
+            unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allocation)->i32 {
+                let client=unsafe {&*context.cast::<ClientContext>()};
+                unsafe {client.with_switch(c"intel-allocate", |s| {
+                    let provider=&mut *s.provider.cast::<Provider<'_>>();
+                    if provider.lost {return LOST;}
+                    let records=if s.active==client.id {&mut provider.records} else {&mut s.inactive.records};
+                    allocate_record(provider.memory,&mut provider.next_token,records,bytes,pat,out)
+                })}
+            }
+
+            unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32 {
+                let client=unsafe {&*context.cast::<ClientContext>()};
+                unsafe {client.with_switch(c"intel-release", |s| {
+                    if s.active==client.id {return super::release(s.provider,token);}
+                    if (*s.provider.cast::<Provider<'_>>()).lost {return LOST;}
+                    release_record(&mut s.inactive.records,token)
+                })}
+            }
+
+            unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)->i32 {
+                let client=unsafe {&*context.cast::<ClientContext>()};
+                unsafe {client.with_switch(c"intel-unbind", |s| {
+                    if s.active==client.id {return super::unbind(s.provider,token,address,bytes);}
+                    if (*s.provider.cast::<Provider<'_>>()).lost {return LOST;}
+                    // exchange_space retired this client and invalidated its
+                    // translations before exposing its records as inactive.
+                    match bound_index(&s.inactive.records,token,address,bytes) {
+                        Ok(i)=>{s.inactive.records[i].address=None; OK},
+                        Err(status)=>status,
+                    }
+                })}
+            }
+            unsafe extern "C" fn enqueue(context:*mut c_void,address:u64,bytes:u64,seq:u64)->i32 {
+                let client=unsafe {&*context.cast::<ClientContext>()};
+                unsafe {client.with_provider(c"intel-render-enqueue", |p|execute_engine(p,address,bytes,seq,core::ptr::null_mut(),false,true))}
+            }
+            // Cross-client retirement is observed on the same serialized device home.
+            unsafe extern "C" fn poll(context:*mut c_void,seq:u64,out:*mut Completion)->i32 {
+                let client=unsafe{&*context.cast::<ClientContext>()};
+                unsafe{super::poll_for(client.dispatch,Some(client),seq,out)}
+            }
+            unsafe extern "C" fn retire(context:*mut c_void,seq:u64,out:*mut Completion)->i32 {
+                let client=unsafe{&*context.cast::<ClientContext>()};
+                unsafe{super::retire_for(client.dispatch,Some(client),seq,out)}
+            }
+            pub const PIPELINED:Operations=Operations{submit_render:Some(enqueue),poll_render:Some(poll),retire_render:Some(retire),..OPERATIONS};
+            pub const OPERATIONS: Operations = Operations {
+                $($name),*, allocate, release, unbind, submit_render: None, retire_render: None, poll_render: None,
+            };
+        }
+    };
+}
+client_operations!(
+    bind(token:u64,address:u64,bytes:u64,pat:u8) => c"intel-bind",
+    zero_range(address:u64,bytes:u64,install:bool) => c"intel-zero-range",
+    execute(address:u64,bytes:u64,sequence:u64,out:*mut Completion) => c"intel-execute",
+    execute_video(address:u64,bytes:u64,sequence:u64,out:*mut Completion) => c"intel-execute-video"
+);
 
 /// Execute the actual callback ABI on hardware before the C runtime is ready.
 /// This is provider qualification, not Vulkan instance/device creation.
@@ -471,6 +738,57 @@ pub fn qualify(memory:&mut Memory,device:&'static crate::pci_device::Device<'sta
     check!(18,(ops.execute)(context,BASE+8192,20,3,&mut completion),OK);
     let replacement=unsafe{alternate.cpu.cast::<u32>().read_volatile()};
     if replacement!=0xa11c0002 || completion.sequence!=3{return Err(Error::Owner{stage:19,status:LOST});}
+    // Use identical target and command VAs in a second client; verify both
+    // the write destination and the first client's data after restoring it.
+    let mut parked = AddressSpace::default();
+    provider.exchange_space(&mut parked).map_err(|status|Error::Owner{stage:31,status})?;
+    let mut other_target=Allocation::default();
+    let mut other_batch=Allocation::default();
+    check!(32,(ops.allocate)(context,4096,3,&mut other_target),OK);
+    check!(33,(ops.allocate)(context,4096,3,&mut other_batch),OK);
+    check!(34,(ops.bind)(context,other_target.token,BASE+4096,4096,3),OK);
+    check!(35,(ops.bind)(context,other_batch.token,BASE+8192,4096,3),OK);
+    let store=crate::intel_lrc::store_batch(BASE+4096,0xaca00003).map_err(Error::Lrc)?;
+    unsafe {core::ptr::copy_nonoverlapping(store.as_ptr(),other_batch.cpu.cast::<u32>(),store.len());}
+    check!(36,(ops.execute)(context,BASE+8192,20,1,&mut completion),OK);
+    if unsafe {other_target.cpu.cast::<u32>().read_volatile()}!=0xaca00003 ||
+       unsafe {alternate.cpu.cast::<u32>().read_volatile()}!=replacement || completion.sequence!=1 {
+        return Err(Error::Owner{stage:37,status:LOST});
+    }
+    // Sample the first client's rendered word through a read-only binding
+    // at a different VA in the second client's GPU page table.
+    let imported=provider.import_for_read(&parked,alternate.token)
+        .map_err(|status|Error::Owner{stage:43,status})?;
+    let source=BASE+16384;
+    check!(44,(ops.bind)(context,imported,source,4096,3),OK);
+    let destination=BASE+4096;
+    let copy=[(46<<23)|3,destination as u32,(destination>>32) as u32,
+        source as u32,(source>>32) as u32,0x0a<<23];
+    unsafe {core::ptr::copy_nonoverlapping(copy.as_ptr(),other_batch.cpu.cast::<u32>(),copy.len());}
+    check!(45,(ops.execute)(context,BASE+8192,24,2,&mut completion),OK);
+    if unsafe {other_target.cpu.cast::<u32>().read_volatile()}!=replacement {
+        return Err(Error::Owner{stage:46,status:LOST});
+    }
+    check!(47,(ops.unbind)(context,imported,source,4096),OK);
+    check!(48,(ops.release)(context,imported),OK);
+    // Park this client and release its buffers while the first client owns
+    // RCS. Both clients used the same VAs, so check the owner as well as data.
+    let mut switch = unsafe {ClientSwitch::new(context)};
+    switch.active = 1;
+    switch.inactive = parked;
+    unsafe {switch.select(0)}.map_err(|status|Error::Owner{stage:42,status})?;
+    let clients = switch.contexts();
+    let other = core::ptr::from_ref(&clients[1]).cast_mut().cast();
+    let client_ops = &client::OPERATIONS;
+    check!(49,(client_ops.release)(other,other_target.token),BUSY);
+    check!(50,(client_ops.unbind)(other,other_target.token,BASE+8192,4096),INVALID);
+    check!(38,(client_ops.unbind)(other,other_batch.token,BASE+8192,4096),OK);
+    check!(39,(client_ops.unbind)(other,other_target.token,BASE+4096,4096),OK);
+    check!(40,(client_ops.release)(other,other_batch.token),OK);
+    check!(41,(client_ops.release)(other,other_target.token),OK);
+    if switch.active != 0 || !switch.inactive.records.is_empty() {
+        return Err(Error::Owner{stage:51,status:LOST});
+    }
     check!(20,(ops.execute)(context,BASE+8192,20,3,&mut completion),INVALID);
     check!(21,(ops.unbind)(context,alternate.token,BASE+4096,4096),OK);
     check!(22,(ops.unbind)(context,batch.token,BASE+8192,4096),OK);
@@ -485,7 +803,7 @@ pub fn qualify(memory:&mut Memory,device:&'static crate::pci_device::Device<'sta
 pub struct Home(*mut c_void);
 unsafe extern "C" {
     fn aluminos_nvk_dispatch_create(context:*mut c_void)->*mut c_void;
-    fn aluminos_nvk_dispatch_call(dispatch:*mut c_void,invoke:unsafe extern "C" fn(*mut c_void,*mut c_void)->i32,argument:*mut c_void)->i32;
+    fn aluminos_nvk_dispatch_call_named(dispatch:*mut c_void,name:*const core::ffi::c_char,invoke:unsafe extern "C" fn(*mut c_void,*mut c_void)->i32,argument:*mut c_void)->i32;
     fn aluminos_nvk_dispatch_destroy(dispatch:*mut c_void);
     fn aluminos_nvk_dispatch_finish()->bool;
 }
@@ -503,13 +821,22 @@ impl Home {
     }
 }
 
+type DispatchCall = unsafe extern "C" fn(*mut c_void, *const core::ffi::c_char, unsafe extern "C" fn(*mut c_void,*mut c_void)->i32, *mut c_void)->i32;
 pub(crate) unsafe fn on_home<F:FnOnce(*mut c_void)->i32>(dispatch:*mut c_void,call:F)->i32 {
+    unsafe { on_home_named(dispatch, c"intel-owner", call) }
+}
+
+pub(crate) unsafe fn on_home_named<F:FnOnce(*mut c_void)->i32>(dispatch:*mut c_void,name:&'static core::ffi::CStr,call:F)->i32 {
+    unsafe { dispatch_using(aluminos_nvk_dispatch_call_named, dispatch, name, call) }
+}
+
+unsafe fn dispatch_using<F:FnOnce(*mut c_void)->i32>(submit:DispatchCall,dispatch:*mut c_void,name:&'static core::ffi::CStr,call:F)->i32 {
     unsafe extern "C" fn invoke<F:FnOnce(*mut c_void)->i32>(provider:*mut c_void,arg:*mut c_void)->i32 {
         // The dispatcher invokes exactly once and joins before returning.
         unsafe{(*arg.cast::<Option<F>>()).take().expect("pending device call")(provider)}
     }
     let mut request=Some(call);
-    let result=unsafe{aluminos_nvk_dispatch_call(dispatch,invoke::<F>,core::ptr::from_mut(&mut request).cast())};
+    let result=unsafe{submit(dispatch,name.as_ptr(),invoke::<F>,core::ptr::from_mut(&mut request).cast())};
     if result<0 {LOST} else {result}
 }
 
@@ -545,7 +872,11 @@ unsafe extern "C" fn submit_render(dispatch:*mut c_void,address:u64,bytes:u64,se
     unsafe{on_home(dispatch,|p|execute_engine(p,address,bytes,sequence,core::ptr::null_mut(),false,true))}
 }
 unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Completion)->i32 {
-    unsafe{on_home(dispatch,|context|{
+    unsafe{poll_for(dispatch,None,receipt,out)}
+}
+unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u64,out:*mut Completion)->i32 {
+    unsafe{on_home_named(dispatch,c"intel-render-poll",|context|{
+        if client.is_some_and(|c|c.retired_receipt(receipt,out)){return OK;}
         let p=&mut *context.cast::<Provider<'_>>();
         if p.memory.rcs_queue.pending_sequence().is_some() && p.memory.rcs_queue.prefix_sequence().is_some() {
             let status=render_packet(p,None,true,out);
@@ -571,11 +902,15 @@ unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Compl
     })}
 }
 unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Completion)->i32 {
+    unsafe{retire_for(dispatch,None,target,out)}
+}
+unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u64,out:*mut Completion)->i32 {
     #[cfg(feature="native-smp")]
     {
         let mut wait=None;
-        let status=unsafe{on_home(dispatch,|context|{
-            let p=&mut *context.cast::<Provider<'_>>();
+        let status=unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{
+            if client.is_some_and(|c|c.retired_receipt(target,out)){return OK;}
+        let p=&mut *context.cast::<Provider<'_>>();
             if let Some(registration)=&p.interrupts {
                 let event=registration.interrupt_event();
                 let observed=event.snapshot();
@@ -594,7 +929,8 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Comp
             event.wait(observed,deadline);
         }
     }
-    unsafe{on_home(dispatch,|context|{
+    unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{
+        if client.is_some_and(|c|c.retired_receipt(target,out)){return OK;}
         let p=&mut *context.cast::<Provider<'_>>();
         let status=render_packet(p,None,false,out);
         if status==BUSY && (*out).sequence==target{return OK;}

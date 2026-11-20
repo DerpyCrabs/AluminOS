@@ -10,7 +10,7 @@ pub fn supported(f: &Function) -> bool {
         && f.class == 3 && f.subclass == 0 && f.programming_interface == 0
         && f.header_type == 0 && !f.multifunction && f.bridge.is_none() && f.bar_count == 6
         && f.address.segment == 0 && f.address.bus == 0
-        && f.address.device() == 6 && f.address.function() == 0
+        && f.address.function() == 0
 }
 
 pub fn discover(functions: &[Function]) -> Option<Function> {

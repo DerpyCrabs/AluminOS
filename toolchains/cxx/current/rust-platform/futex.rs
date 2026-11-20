@@ -9,6 +9,7 @@ pub type SmallFutex = AtomicU32;
 struct Timespec { seconds: i64, nanos: i64 }
 unsafe extern "C" {
     fn aluminos_libc_v1_FutexWait(pointer: *mut i32, expected: i32, timeout: *const Timespec) -> i32;
+    fn aluminos_libc_v1_FutexWakeCount(pointer: *mut i32, all: bool) -> i32;
     fn aluminos_libc_v1_FutexWake(pointer: *mut i32, all: bool) -> i32;
 }
 pub fn futex_wait(futex: &Futex, expected: u32, timeout: Option<Duration>) -> bool {
@@ -18,10 +19,11 @@ pub fn futex_wait(futex: &Futex, expected: u32, timeout: Option<Duration>) -> bo
     status != 110
 }
 pub fn futex_wake(futex: &Futex) -> bool {
-    let status = unsafe { aluminos_libc_v1_FutexWake(futex.as_ptr().cast(), false) };
-    assert_eq!(status, 0, "AluminOS futex wake failed");
-    // The personality returns status, not a waiter count. Conservatively report a wake.
-    true
+    match unsafe { aluminos_libc_v1_FutexWakeCount(futex.as_ptr().cast(), false) } {
+        0 => false,
+        1 => true,
+        count => panic!("invalid AluminOS wake-one result: {count}"),
+    }
 }
 pub fn futex_wake_all(futex: &Futex) {
     let status = unsafe { aluminos_libc_v1_FutexWake(futex.as_ptr().cast(), true) };

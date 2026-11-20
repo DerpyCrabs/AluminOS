@@ -245,3 +245,64 @@ impl<D:BlockDevice> Finalize<D> {
         Ok(None)
     }
 }
+
+/// Scoped mount adapter. Report actual I/O completions to the caller so a
+/// slow device can keep making progress without extending a stalled request.
+struct MountIo<'a, D, F> {
+    device: &'a mut D,
+    progress: F,
+    completed: bool,
+}
+
+impl<D: BlockDevice, F: FnMut(bool) -> Result<(), aluminos_block::Error>> BlockDevice for MountIo<'_, D, F> {
+    fn geometry(&self) -> aluminos_block::Geometry { self.device.geometry() }
+    fn queue_depth(&self) -> usize { self.device.queue_depth() }
+    fn read_queue_depth(&self) -> usize { self.device.read_queue_depth() }
+    fn max_transfer_sectors(&self) -> u32 { self.device.max_transfer_sectors() }
+    fn supports_flush(&self) -> bool { self.device.supports_flush() }
+    fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), aluminos_block::Error> {
+        self.device.try_read(sector, sectors)
+    }
+    fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), aluminos_block::Error> {
+        self.device.try_write(sector, data)
+    }
+    fn try_flush(&mut self) -> Result<(), aluminos_block::Error> { self.device.try_flush() }
+    fn poll(&mut self) -> Result<Option<Completion>, aluminos_block::Error> {
+        (self.progress)(self.completed)?;
+        let result = self.device.poll()?;
+        self.completed = result.is_some();
+        Ok(result)
+    }
+}
+
+/// Replay a dirty journal before admitting the deployment root. The caller
+/// pumps its controller between completion polls, including durability barriers.
+pub fn recover_for_mount<D: BlockDevice>(
+    mut device: D, progress: impl FnMut(bool) -> Result<(), aluminos_block::Error>,
+) -> Result<D, Error> {
+    fn wait<T>(
+        mut poll: impl FnMut() -> Result<Option<T>, Error>,
+    ) -> Result<T, Error> {
+        loop {
+            if let Some(value) = poll()? { return Ok(value); }
+        }
+    }
+
+    let mut io = MountIo { device: &mut device, progress, completed: false };
+    io.try_read(2, 2).map_err(Error::Io)?;
+    let completion = wait(|| io.poll().map_err(Error::Io))?;
+    let Completion::Read { sector: 2, data } = completion else { return Err(Error::Corrupt); };
+    if data.len() != 1024 { return Err(Error::Corrupt); }
+    // This bit only selects the admission path. InspectJournal checks the
+    // complete superblock, journal mapping and checksums before replay writes.
+    if data[96] & 4 == 0 { return Ok(device); }
+    if io.geometry().read_only { return Err(Error::Io(aluminos_block::Error::ReadOnly)); }
+    let mut capture = crate::InspectJournal::start(io)?;
+    let journal = wait(|| capture.poll())?;
+    let limit = if journal.parameters()[3] == 0 { 1 } else { (journal.parameters()[1] as usize).min(4096) };
+    let mut replay = journal.plan(limit)?.apply()?;
+    let durable = wait(|| replay.poll())?;
+    let mut finish = durable.finish()?;
+    wait(|| finish.poll())?;
+    Ok(device)
+}

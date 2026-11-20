@@ -135,7 +135,7 @@ unsafe impl NativeServices for Backend {
         if super::irq_local::current().unwrap().depth().unwrap() != 0 { fail(); }
         if word.load(Ordering::Acquire) != expected { Err(Error::CompareMismatch) } else { Err(Error::Unsupported) }
     }
-    fn wake(&self, _: &AtomicI32, _: Wake) -> Result<()> {
+    fn wake(&self, _: &AtomicI32, _: Wake) -> Result<usize> {
         if super::irq_local::current().unwrap().depth().unwrap() != 0 { fail(); }
         let address = PIN_RELEASE[cpu()].swap(0, Ordering::AcqRel);
         if address != 0 {

@@ -1,7 +1,32 @@
+pub(crate) use crate::boot_console::try_read_since as console_try_read_since;
+pub(crate) use crate::boot_console::journal_line;
+pub(crate) use crate::boot_console::read_since as console_read_since;
+pub(crate) use crate::boot_console::try_snapshot as console_try_snapshot;
 #[cfg(not(feature = "test-memory"))]
 pub mod dma;
 use aluminos_acpi::{AddressSpace, Psci, SerialKind, SerialPort};
-pub type Console = aluminos_serial::Serial<crate::arch::PortIo>;
+type Serial = aluminos_serial::Serial<crate::arch::PortIo>;
+pub struct Console(Option<Serial>);
+impl Console {
+    pub fn framebuffer() -> Self { Self(None) }
+    pub fn put(&mut self, byte: u8) -> Result<(), aluminos_serial::TimedOut> {
+        crate::boot_console::put(byte);
+        if let Some(serial) = &mut self.0 { serial.put(byte)?; }
+        Ok(())
+    }
+    pub fn drain(&mut self) -> Result<(), aluminos_serial::TimedOut> {
+        self.0.as_mut().map_or(Ok(()), Serial::drain)
+    }
+}
+impl core::fmt::Write for Console {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            if byte == b'\n' { self.put(b'\r').map_err(|_|core::fmt::Error)?; }
+            self.put(byte).map_err(|_|core::fmt::Error)?;
+        }
+        Ok(())
+    }
+}
 /// Safety: called once before SMP, firmware descriptors validated by uACPI.
 pub unsafe fn console(
     port: SerialPort,
@@ -18,12 +43,18 @@ pub unsafe fn console(
     {
         return None;
     }
-    Some(Console::new(
+    Some(Console(Some(Serial::new(
         unsafe { crate::arch::PortIo::new(port.base as u16) },
         aluminos_serial::Kind::Uart16550,
-    ))
+    ))))
 }
+#[track_caller]
 pub fn exit(passed: bool, _: Psci) -> ! {
+    if !passed { crate::boot_journal::record_reason(format_args!("unsuccessful system exit")); }
+    // On a supervised physical boot the debug-exit port has no consumer.
+    // End the lease before halting, even when other CPUs still serve the LAN.
+    #[cfg(feature="test-network")]
+    if !passed { crate::arch::tco::reset_active_trial(); }
     // QEMU test instrumentation, not hardware discovery or a native system API.
     unsafe {
         crate::arch::write_port32(0xf4, if passed { 0x10 } else { 0x11 });

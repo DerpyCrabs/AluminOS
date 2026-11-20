@@ -20,7 +20,7 @@ pub trait Io {
     fn publish(&mut self,packet:&Packet)->Result<(),Self::Error>;
     fn kick(&mut self)->Result<Self::Scheduled,Self::Error>;
     fn fence(&mut self)->Result<u64,Self::Error>;
-    fn irq_count(&mut self)->u64;
+    fn irq_count(&mut self)->Result<u64,Self::Error>;
     /// Must acknowledge this RCS user interrupt, not an unrelated GT source.
     fn acknowledge(&mut self)->Result<u32,Self::Error>;
     fn now_ns(&mut self)->u64;
@@ -63,7 +63,7 @@ impl<S> Queue<S> {
         let (previous_tail,previous_sequence,baseline)=match &self.prefix {
             Some(prefix) if prefix.status==status=>return Err(Error::Protocol(Failure::Sequence)),
             Some(prefix)=>(prefix.tail as usize,prefix.sequence,prefix.baseline),
-            None=>(self.tail,self.sequence,io.irq_count()),
+            None=>(self.tail,self.sequence,io.irq_count().map_err(Error::Io)?),
         };
         if sequence<=previous_sequence{return Err(Error::Protocol(Failure::Sequence));}
         let words=lrc::batch_commands(batch,status,sequence)
@@ -100,7 +100,7 @@ impl<S> Queue<S> {
             // Only the preceding terminal can interrupt. Its acknowledgement
             // will advance this prefix's baseline before it can be sealed.
             (p.tail as usize,p.sequence,p.baseline)
-        }else{(self.tail,self.sequence,io.irq_count())};
+        }else{(self.tail,self.sequence,io.irq_count().map_err(Error::Io)?)};
         if sequence<=previous{return Err(Error::Protocol(Failure::Sequence));}
         let mut words=lrc::batch_commands(batch,status,sequence)
             .map_err(|e|Error::Protocol(Failure::Command(e)))?;
@@ -147,7 +147,7 @@ impl<S> Queue<S> {
         if now<p.previous{return Err(Error::Protocol(Failure::Clock));}
         p.previous=now;
         let fence=io.fence().map_err(Error::Io)?;
-        p.irqs=io.irq_count().checked_sub(p.baseline)
+        p.irqs=io.irq_count().map_err(Error::Io)?.checked_sub(p.baseline)
             .ok_or(Error::Protocol(Failure::IrqCount(u64::MAX)))?;
         if p.irqs>1{return Err(Error::Protocol(Failure::IrqCount(p.irqs)));}
         if fence==p.sequence && p.irqs==1 {

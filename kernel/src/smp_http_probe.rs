@@ -126,8 +126,9 @@ pub(crate) fn run(thread: &dyn Thread, scheduler: &Scheduler<'_, ClockIrq<'_>>,
     host: &'static BootstrapHost, net: FixedNet, boot: &boot_https::Config, seed: u64)
     -> Result<(), &'static str> {
     let s = shared();
+    let clock = crate::board::network::Clock::new(boot.unix_seconds(0).map_err(|_| "HTTP clock")?, host.now_ns()).ok_or("HTTP clock")?;
     let mut worker = crate::native_http::Worker::new(scheduler, host, net,
-        crate::board::network::route(seed), boot.unix_seconds(0).map_err(|_| "HTTP clock")?, s.supervisor.clone())
+        crate::board::network::route(seed), move |now| clock.read(now).map(|(seconds, _)| seconds), s.supervisor.clone())
         .map_err(|_| "HTTP worker initialization")?;
     let start = host.now_ns();
     let mut caught = false;

@@ -53,6 +53,7 @@ struct aluminos_nvk_completion_event;
 struct aluminos_nvk_event_handle {void *owner;const struct aluminos_nvk_completion_event *ops;};
 /* Independent retained IRQ notification lease; caller releases through ops.
  * Shared GPU/display IRQ prompts separate authoritative receipt checks. */
+VkResult aluminos_nvk_restore_queue(VkQueue handle);
 VkResult aluminos_nvk_completion_acquire(struct nvkmd_dev *,struct aluminos_nvk_event_handle *);
 struct aluminos_nvk_memory_ops {
    VkResult (*allocate)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);

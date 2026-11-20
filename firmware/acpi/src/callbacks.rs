@@ -310,62 +310,31 @@ extern "C" fn uacpi_kernel_io_write32(v: usize, offset: usize, value: u32) -> i3
     status(get().and_then(|h| h.io_write(&IoRange(id(v)), offset, Width::U32, value as u32)))
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_read8(p: *mut u8) -> u8 {
-    unsafe { required().memory_read(NonNull::new(p).expect("null MMIO"), MemoryWidth::U8) as u8 }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_write8(p: *mut u8, value: u8) {
-    unsafe {
-        required().memory_write(
-            NonNull::new(p).expect("null MMIO"),
-            MemoryWidth::U8,
-            value as u64,
-        );
+fn memory_width(bytes: u8) -> Result<MemoryWidth> {
+    match bytes {
+        1 => Ok(MemoryWidth::U8),
+        2 => Ok(MemoryWidth::U16),
+        4 => Ok(MemoryWidth::U32),
+        8 => Ok(MemoryWidth::U64),
+        _ => Err(HostError::Invalid),
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_read16(p: *mut u8) -> u16 {
-    unsafe { required().memory_read(NonNull::new(p).expect("null MMIO"), MemoryWidth::U16) as u16 }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_write16(p: *mut u8, value: u16) {
-    unsafe {
-        required().memory_write(
-            NonNull::new(p).expect("null MMIO"),
-            MemoryWidth::U16,
-            value as u64,
-        );
-    }
+unsafe extern "C" fn aluminos_mmio_read(p: *mut u8, bytes: u8, out: *mut u64) -> i32 {
+    status((|| {
+        let out = NonNull::new(out).ok_or(HostError::Invalid)?;
+        let pointer = NonNull::new(p).ok_or(HostError::Invalid)?;
+        let value = unsafe { get()?.memory_read(pointer, memory_width(bytes)?)? };
+        unsafe { out.as_ptr().write(value) };
+        Ok(())
+    })())
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_read32(p: *mut u8) -> u32 {
-    unsafe { required().memory_read(NonNull::new(p).expect("null MMIO"), MemoryWidth::U32) as u32 }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_write32(p: *mut u8, value: u32) {
-    unsafe {
-        required().memory_write(
-            NonNull::new(p).expect("null MMIO"),
-            MemoryWidth::U32,
-            value as u64,
-        );
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_read64(p: *mut u8) -> u64 {
-    unsafe { required().memory_read(NonNull::new(p).expect("null MMIO"), MemoryWidth::U64) as u64 }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn uacpi_kernel_mmio_write64(p: *mut u8, value: u64) {
-    unsafe {
-        required().memory_write(
-            NonNull::new(p).expect("null MMIO"),
-            MemoryWidth::U64,
-            value as u64,
-        );
-    }
+unsafe extern "C" fn aluminos_mmio_write(p: *mut u8, bytes: u8, value: u64) -> i32 {
+    status((|| {
+        let pointer = NonNull::new(p).ok_or(HostError::Invalid)?;
+        unsafe { get()?.memory_write(pointer, memory_width(bytes)?, value) }
+    })())
 }

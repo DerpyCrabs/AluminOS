@@ -2242,9 +2242,7 @@ fn arm_window_notifier(buffer:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,slot
 #[cfg(not(test))]
 fn read_window_stamp(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,slot:usize,previous:u64)
     ->Result<Option<u64>,Error> {
-    let stamp=crate::nvidia_display::window_timestamp(|offset|read_display_notifier(buffer,slot+offset))?;
-    if stamp.is_some_and(|stamp|stamp<=previous) {return Err(aluminos_acpi::host::HostError::Invalid.into());}
-    Ok(stamp)
+    Ok(crate::nvidia_display::next_window_timestamp(previous,|offset|read_display_notifier(buffer,slot+offset))?)
 }
 #[cfg(not(test))]
 fn wait_window_stamp(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,host:&crate::acpi_host::BootstrapHost,slot:usize,previous:u64)
@@ -2261,9 +2259,8 @@ fn wait_window_stamp(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,host:&crat
 fn read_display_notifier(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,offset:usize)
     ->Result<u32,aluminos_acpi::host::HostError> {
     use aluminos_acpi::host::HostError;
-    let low=unsafe {buffer.read_u16(offset)}.map_err(|_|HostError::Denied)?;
-    let high=unsafe {buffer.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
-    Ok(u32::from(low)|(u32::from(high)<<16))
+    // Each notifier limb is a naturally aligned hardware-published word.
+    unsafe {buffer.read_u32(offset)}.map_err(|_|HostError::Denied)
 }
 
 /// Scoped owner used by the native regression and the Display frontend. Its

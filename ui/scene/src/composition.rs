@@ -127,6 +127,24 @@ impl Scene {
         let mut failed = false;
         self.visit_viewport(viewport, |draw| {
             if failed { return; }
+            // Destinations are already clipped to this viewport. Remove a
+            // covered suffix in linear total time: each draw can be popped once.
+            let opaque = match draw.source {
+                Source::Solid(color) => color.a == 255,
+                Source::Image { image, .. } => image.is_opaque(),
+                Source::GpuImage { .. } => false,
+            };
+            if opaque {
+                let cover = draw.destination;
+                while frame.draws.last().is_some_and(|last| {
+                    let r = last.destination;
+                    cover.x <= r.x && cover.y <= r.y
+                        && r.x + r.width <= cover.x + cover.width
+                        && r.y + r.height <= cover.y + cover.height
+                }) {
+                    frame.draws.pop();
+                }
+            }
             if frame.draws.try_reserve(1).is_err() { failed = true; return; }
             let source = match draw.source {
                 Source::GpuImage { image, x, y } => OwnedSource::GpuImage { image:image.clone(), x, y },

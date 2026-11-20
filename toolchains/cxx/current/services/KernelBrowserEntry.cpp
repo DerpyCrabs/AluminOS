@@ -34,6 +34,7 @@ extern "C" u64 aluminos_shell_frame_v1_enter(u64);
 #include <aluminos/browser-entry-v1.h>
 #include <AK/Atomic.h>
 #include <AK/HashTable.h>
+#include <AK/Time.h>
 #include <AK/Mutex.h>
 #include "../../../../personality/browser-shell/Embedding.h"
 #include <AK/AtomicRefCounted.h>
@@ -132,8 +133,25 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
         auto text=title.to_utf8();AluminOS::native_diagnostic("AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
     };
     view.on_url_change = [publish](auto const&) { publish(); };
-    view.on_loading_state_change = [publish](bool) { publish(); };
-    view.on_top_level_navigation_commit = [publish] { publish(); };
+    view.on_loading_state_change = [publish, id, started = Optional<MonotonicTime> {}](bool loading) mutable {
+        auto now = MonotonicTime::now();
+        if (loading && !started.has_value()) {
+            started = now;
+            AluminOS::native_diagnostic("AluminOS: browser view=%llu loading-started monotonic_ms=%lld\n",
+                static_cast<unsigned long long>(id), static_cast<long long>(now.milliseconds()));
+        } else if (!loading && started.has_value()) {
+            auto elapsed_ms = (now - *started).to_milliseconds();
+            started.clear();
+            AluminOS::native_diagnostic("AluminOS: browser view=%llu loading-finished elapsed_ms=%lld\n",
+                static_cast<unsigned long long>(id), static_cast<long long>(elapsed_ms));
+        }
+        publish();
+    };
+    view.on_top_level_navigation_commit = [publish, id] {
+        AluminOS::native_diagnostic("AluminOS: browser view=%llu navigation-committed monotonic_ms=%lld\n",
+            static_cast<unsigned long long>(id), static_cast<long long>(MonotonicTime::now().milliseconds()));
+        publish();
+    };
     view.on_browser_history_traversal_complete = [publish] { publish(); };
     auto fullscreen = [shared,id](bool enabled) {
         if (shared->stopping.load()) return;
@@ -150,13 +168,9 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
 }
 class Frontend final : public ComponentService {
 public:
-    Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app, Web::DevicePixelSize size, URL::URL url, RefPtr<NativeFrameCapture> capture)
-        : m_shared(move(shared)), m_app(move(app)), m_view(MUST(m_views.create(m_shared->view_id,size)))
+    Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app)
+        : m_shared(move(shared)), m_app(move(app)), m_views(m_shared->view_id)
     {
-        observe_metadata(m_shared,*m_view,m_shared->view_id);
-        if (capture) MUST(m_view->configure_frame(capture.release_nonnull()));
-        m_view->set_has_system_focus(true);
-        m_view->load(url);
         m_shared->views = &m_views;
         m_shared->ui_loop = Core::EventLoop::current_weak();
         m_shared->ready.store(true, AK::MemoryOrder::memory_order_release);
@@ -165,15 +179,16 @@ public:
     {
         m_shared->stopping.store(true);
         m_shared->views = nullptr;
-        m_view = nullptr;
+        native_diagnostic("AluminOS: shutdown releasing browser views\n");
         m_views.clear();
+        native_diagnostic("AluminOS: shutdown releasing browser application\n");
         m_app.clear();
+        native_diagnostic("AluminOS: shutdown released browser application\n");
     }
 private:
     NonnullRefPtr<Shared> m_shared;
     OwnPtr<NativeBrowser> m_app;
     NativeBrowserViews m_views;
-    NativeBrowserView* m_view;
 };
 struct Root {
     NonnullOwnPtr<Core::EventLoopManager> manager;
@@ -222,7 +237,7 @@ bool wait_for(Function<bool()> predicate, AK::Duration bound)
     deadline->start(); poll->start();
     while (!predicate() && !expired) root->loop->pump();
     deadline->stop(); poll->stop();
-    return !expired;
+    return predicate();
 }
 #ifdef ALUMINOS_CURRENT_DESKTOP
 void* compositor_main(void*)
@@ -466,12 +481,11 @@ void install_shell_document(JS::Realm& realm, JS::Object& global, u64 view)
 }
 }
 
-extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t length, u32 width, u32 height, u64 view)
+extern "C" uint32_t aluminos_desktop_runtime_v1_start(u32 width, u32 height, u64 view)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (attempted) return ALUMINOS_BROWSER_ENTRY_STATE;
-    auto url = parse_url(bytes,length);
-    if (url.is_error() || !view || !dimensions(width,height)) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    if (!view || !dimensions(width,height)) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     attempted = true;
     static AluminOS::NativeAudioBackend const audio_backend {
         aluminos_hda_v1_home, aluminos_thread_v1_creation_home,
@@ -512,16 +526,14 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
         auto cleanup = stop_desktop_services();
         return cleanup.is_error() ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
-    RefPtr<NativeFrameCapture> capture;
-    capture = capture_frame(view,width,height);
-    auto frontend = NativeComponent::start([shared = root->shared, size = Web::DevicePixelSize(width,height), url = url.release_value(), capture = move(capture)]() mutable -> NativeComponent::InitResult {
+    auto frontend = NativeComponent::start([shared = root->shared]() mutable -> NativeComponent::InitResult {
         char name[] = "Ladybird";
         auto* profile_root = getenv("ALUMINOS_PROFILE_ROOT");
         auto profile = ByteString::formatted("--profile-path={}/browser", profile_root ? profile_root : "/native-profile");
         char* argv[] = { name, const_cast<char*>(profile.characters()) };
         StringView args[] = { {name,sizeof(name)-1}, profile.view() };
         auto app = TRY(NativeBrowser::create({2,argv,{args,2}},Core::EventLoop::current()));
-        return make<Frontend>(move(shared),move(app),size,move(url),move(capture));
+        return make<Frontend>(move(shared),move(app));
     },8*MiB);
     if (frontend.is_error()) {
         root->closed = true;
@@ -545,6 +557,36 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
 #endif
     AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu web-owner=os\n");
     return 0;
+}
+extern "C" uint32_t aluminos_primary_browser_v1_open(uint8_t const* bytes, size_t length)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto url = parse_url(bytes, length);
+    if (url.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto id = root->shared->view_id;
+    auto size = root->sizes.get(id);
+    if (!size.has_value()) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto capture = capture_frame(id, size->width().value(), size->height().value());
+    return post_views([shared = root->shared, id, size = *size, url = url.release_value(), capture = move(capture)](auto& views) mutable {
+        auto created = views.create(id, size);
+        if (created.is_error()) {
+            AluminOS::native_diagnostic("AluminOS: primary browser window creation failed\n");
+            return;
+        }
+        auto* view = created.release_value();
+        observe_metadata(shared, *view, id);
+        if (view->configure_frame(move(capture)).is_error()) return;
+        view->set_has_system_focus(true);
+        view->load(url);
+    });
+}
+
+extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t length, u32 width, u32 height, u64 view)
+{
+    if (parse_url(bytes, length).is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto result = aluminos_desktop_runtime_v1_start(width, height, view);
+    return result ? result : aluminos_primary_browser_v1_open(bytes, length);
 }
 extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
 {
@@ -611,15 +653,17 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     aluminos_browser_v1_assert_owner_thread();
     if(!root || root->closed)return ALUMINOS_BROWSER_ENTRY_STATE;
     root->closed=true;root->documents.clear();root->shell_installers.clear();
+    native_diagnostic("AluminOS: shutdown requesting frontend stop\n");
     root->shared->stopping.store(true);root->frontend->request_stop();
-    bool expired=false;
-    auto timeout=Core::Timer::create_single_shot(AK::Duration::from_seconds(5),[&] {expired=true;});
-    timeout->start();
-    while(!root->frontend->finished() && !expired)root->loop->pump();
-    if(expired){AluminOS::native_diagnostic("native-close failed stage=frontend-wait\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
+    // WebContent runs on this loop. Keep dispatching while the frontend joins
+    // its children and commits its persistent profile. NativeComponent posts
+    // completion to this loop, including when it finishes before pump().
+    while (!root->frontend->finished())
+        root->loop->pump();
     auto result=root->frontend->join(AK::Duration::from_seconds(2));
     WebView::Process::set_native_factory({});
     if (result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=frontend-join\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
+    native_diagnostic("AluminOS: shutdown frontend joined\n");
     auto services_result=stop_desktop_services();
     if (services_result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=services-stop\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
     if (result.value()!=0) {AluminOS::native_diagnostic("native-close failed stage=frontend-status result=%d\n",result.value());return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}

@@ -55,7 +55,7 @@ class Interaction(unittest.TestCase):
         with self.assertRaises(ValueError): button_center(image, COLORS[0])
 
     def test_guest_failures_stop_interaction_without_waiting_for_deadline(self):
-        for failure in ('VERIFICATION FAILED: reserve == 0', 'AluminOS: TEST FAIL', 'PANIC'):
+        for failure in ('VERIFICATION FAILED: reserve == 0', 'AluminOS: TEST FAIL', 'PANIC', 'panicked at kernel/src/example.rs:12:3:', 'AluminOS: kernel panic at example.rs:2:3: failure'):
             with self.assertRaisesRegex(RuntimeError, 'guest failure'):
                 check_guest('shell-start status=0\n'+failure)
         check_guest('shell-start status=0')
@@ -73,7 +73,8 @@ class Interaction(unittest.TestCase):
         for index in range(len(lines)):
             with self.assertRaises(ValueError): validate_shutdown('\n'.join(lines[:index]+lines[index+1:]))
         with self.assertRaises(ValueError): validate_shutdown('\n'.join(reversed(lines)))
-        with self.assertRaises(ValueError): validate_shutdown('\n'.join(lines+['AluminOS: TEST FAIL']))
+        for failure in ('AluminOS: TEST FAIL', 'panicked at kernel/src/example.rs:12:3:'):
+            with self.assertRaises(ValueError): validate_shutdown('\n'.join(lines+[failure]))
 
 
 if __name__ == '__main__': unittest.main()

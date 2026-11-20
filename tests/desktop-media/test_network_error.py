@@ -26,7 +26,7 @@ class NetworkError(unittest.TestCase):
         header=ROOT/'personality/libc/browser/include/aluminos/browser-v1.h'
         native=ROOT/'personality/libc/browser/Requests/RequestClient.cpp'
         fixture=Path(__file__).with_name('fixtures')/'network-error.rs'
-        names=('DNS','CONNECT','TIMEOUT','TLS','CERTIFICATE','CANCELLED','UNSUPPORTED','OTHER')
+        names=('DNS','CONNECT','TIMEOUT','TLS','CERTIFICATE','CANCELLED','UNSUPPORTED','OTHER','INCOMPLETE')
         values={}
         for name in names:
             matches=re.findall(r'\bALUMINOS_BROWSER_NETWORK_'+name+r'\s*=\s*(\d+)',header.read_text())

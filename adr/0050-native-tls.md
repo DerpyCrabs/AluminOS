@@ -19,7 +19,7 @@ No dangerous custom certificate verifier is installed. A small local RustCrypto
 provider supplies one deliberately finite set of cryptographic algorithms:
 
 - TLS 1.3 only; TLS_CHACHA20_POLY1305_SHA256.
-- X25519 ephemeral key exchange, including rejection of non-contributory peer keys.
+- X25519MLKEM768 using RustCrypto ML-KEM and Dalek X25519. The client also offers the classical X25519 share for peers that select it. Both paths reject non-contributory X25519 peer keys.
 - ECDSA P-256/SHA-256 certificate and CertificateVerify signatures.
 - SHA-256/HMAC/HKDF and ChaCha20-Poly1305 via pinned RustCrypto crates.
 
@@ -134,7 +134,7 @@ is external. Unsupported root/chain signature algorithms fail verification.
 Revocation/OCSP policy, trust-store refresh and public-Web policy are not supplied.
 
 Runtime borrows one boot-lived caller entropy provider, used both for ClientHello
-randoms and every ephemeral X25519 secret. It installs no global default provider,
+randoms, ephemeral X25519 secrets and ML-KEM seeds. It installs no global default provider,
 uses no ambient OS RNG in the library, and holds no public persisted seed. Each
 successful callback must fill every byte with fresh cryptographically secure
 randomness; failures propagate. Key seed scratch is zeroized, and Dalek secret
@@ -305,7 +305,7 @@ an RSA-signed chain and RSA-PSS handshake; wrong hostname, forged chain and a
 private certificate under public-only roots fail.
 
 These changes remove artificial site restrictions. Remaining protocol scope
-(TLS 1.3, X25519, ChaCha20-Poly1305 and HTTP/1.1), browser-engine compatibility
+(TLS 1.3, X25519MLKEM768 or X25519, ChaCha20-Poly1305 and HTTP/1.1), browser-engine compatibility
 and external network availability still determine whether a particular site
 loads. Supporting those protocols and engine features is normal compatibility
 work, never a reason to reinstate an origin allowlist.

@@ -36,6 +36,10 @@ macro_rules! export_browser_runtime {
             $slot.get().dispatch_one();
         }
         #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v1_dispatch_ready() {
+            $slot.get().dispatch_ready();
+        }
+        #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v1_quit_requested() -> u32 {
             u32::from($slot.get().quit_requested())
         }

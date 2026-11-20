@@ -167,7 +167,11 @@ impl<B: Bus> Controller<B> {
         // Until the final CQ acknowledgement succeeds, retain the request even
         // if its wire receipt was already consumed. Failure poisons all reuse.
         let mut request = self.requests[owner].take().unwrap();
-        if receipt.completion.status != 0 { request.readback.clear(); }
+        if receipt.completion.status != 0 {
+            request.readback.clear();
+        } else if request.operation != Operation::Flush {
+            self.bus().completed_transfer(request.operation, request.bytes);
+        }
         Ok(Some(IoCompletion { namespace: request.namespace, sector: request.sector, bytes: request.bytes,
             operation: request.operation, status: receipt.completion.status, data: request.readback }))
     }

@@ -401,6 +401,7 @@ pub unsafe trait NativeServices {
     /// components have no parent in the application's process namespace.
     fn parent_component_id(&self)->Option<ComponentId>{None}
     fn task_id(&self) -> TaskId;
+    fn set_task_name(&self, _task: TaskId, _name: &[u8]) -> Result<()> { Err(Error::Unsupported) }
     fn task_name(&self, task: TaskId, output: &mut [u8]) -> Result<usize>;
     fn diagnostic(&self, message: &[u8]);
     fn fatal(&self) -> !;
@@ -410,7 +411,7 @@ pub unsafe trait NativeServices {
         expected: i32,
         timeout: Option<Duration>,
     ) -> Result<()>;
-    fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<()>;
+    fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<usize>;
     fn yield_now(&self);
     fn exit_task(&self) -> !;
 }

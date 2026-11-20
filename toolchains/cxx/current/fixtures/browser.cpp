@@ -282,7 +282,10 @@ uint32_t current_browser_probe()
     VERIFY(AluminOS::native_key_event(2,0x41,0,'a',0).is_error());
     VERIFY(AluminOS::native_key_event(1,0x41,0,0xd800,0).is_error());
     VERIFY(AluminOS::native_key_event(1,0xffffffff,0,'a',0).is_error());
-    VERIFY(AluminOS::native_pointer_event(6,0,0,0,0,0,0,0).is_error());
+    VERIFY(AluminOS::native_pointer_event(7,0,0,0,0,0,0,0).is_error());
+    auto scroll = MUST(AluminOS::native_pointer_event(6,0,0,0,0,0,0,7));
+    VERIFY(scroll.wheel_delta_precision == Web::WheelDeltaPrecision::Precise);
+    VERIFY(scroll.wheel_delta_y == 7 && scroll.wheel_tick_120ths_y == 21);
     VERIFY(AluminOS::native_pointer_event(0,0,0,3,0,0,0,0).is_error());
     VERIFY(AluminOS::native_pointer_event(2,0,0,0,32,0,0,0).is_error());
     Observed observed;
@@ -410,11 +413,14 @@ uint32_t current_browser_probe()
             VERIFY(app->site_compatibility_data().as_array().size() == 2);
         }
         {
-            AluminOS::NativeBrowserViews views;
+            AluminOS::NativeBrowserViews views(40);
             VERIFY(views.create(0,{128,80}).is_error());
             VERIFY(views.create(41,{0,80}).is_error());
             auto& view = *MUST(views.create(41,{128,80}));
             VERIFY(views.find(41) == &view && !views.find(42));
+            VERIFY(!views.create(40,{128,80}).is_error());
+            VERIFY(views.close(40));
+            VERIFY(views.create(40,{128,80}).is_error());
             VERIFY(views.create(41,{128,80}).is_error());
             frame_capture_releases.store(0);
             rejected_capture_releases.store(0);

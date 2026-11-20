@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 struct aluminos_nvk_scene;
+VkResult aluminos_nvk_scene_restore_queue(struct aluminos_nvk_scene *);
+VkResult aluminos_nvk_scene_yield_output(struct aluminos_nvk_scene *,uint32_t);
+void *aluminos_nvk_scene_owner(struct aluminos_nvk_scene *);
 struct aluminos_nvk_surface;
 struct aluminos_nvk_scene_draw {
    struct aluminos_nvk_surface *surface;

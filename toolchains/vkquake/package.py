@@ -45,7 +45,7 @@ def runtime_inputs(manifest, expected):
     return records
 
 
-def package(manifest, expected, game, sdl, output, provenance):
+def package(manifest, expected, game, sdl, output, camera, provenance):
     manifest, game, sdl, output = map(Path, (manifest, game, sdl, output))
     runtime_inputs(manifest, expected)
     donor = freeze_module.validate(manifest, expected)
@@ -64,6 +64,7 @@ def package(manifest, expected, game, sdl, output, provenance):
         raise ValueError('desktop must contain exactly one SDL library')
     records[replacements[0]] = dict(name='libSDL3.a', source=str(sdl), sha256=sha(sdl))
     records.insert(0, dict(name='libAluminOSVkQuake.a',source=str(game),sha256=sha(game)))
+    records.insert(0, dict(name='libAluminOSCamera.a',source=str(camera),sha256=sha(camera)))
     output.mkdir(parents=True, exist_ok=False)
     frozen = []
     for record in records:
@@ -73,7 +74,7 @@ def package(manifest, expected, game, sdl, output, provenance):
             raise ValueError('input changed during copy: '+record['name'])
         destination.chmod(0o444)
         frozen.append(dict(record, source=str(destination)))
-    data = dict(donor, inputs=frozen, applications=['ladybird', 'vkquake'],
+    data = dict(donor, inputs=frozen, applications=['ladybird', 'vkquake', 'camera'],
                 donor=dict(manifest=str(manifest), sha256=expected), game=provenance)
     for field, filename in [('resources','resources.tar'), ('bulk_read_proof','bulk-read-proof.json')]:
         record = data[field]

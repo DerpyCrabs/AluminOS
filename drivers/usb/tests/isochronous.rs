@@ -28,3 +28,41 @@ use aluminos_usb::{isochronous::{self,Schedule,Pending},ring::{Trb,Producer},Err
  }
  assert!(cycles>250);assert_eq!(ring.available(),14);
 }
+
+#[test]
+fn microphone_accepts_short_packets_only_for_its_own_input_transfer() {
+    let transfer=isochronous::full_speed_in(0x20000,256,Schedule::Asap).unwrap();
+    assert_eq!(transfer.status,256);
+    assert_ne!(transfer.control & (1<<2),0);
+    let pending=Pending::input(0x1000,256,4,9).unwrap();
+    let event=Trb::new(32,0x1000,(13<<24)|64,(4<<24)|(9<<16));
+    assert_eq!(pending.receipt(event),Ok(192));
+    assert_eq!(pending.receipt(Trb{status:(13<<24)|257,..event}),Err(Error::Completion));
+    assert_eq!(pending.receipt(Trb{parameter:0x1010,..event}),Err(Error::Completion));
+}
+
+#[test]
+fn high_speed_camera_reserves_one_complete_microframe_per_td() {
+    let td=isochronous::high_speed_in(0x20000,1024,3,Schedule::Asap).unwrap();
+    assert_eq!(td.status,3072);
+    assert_eq!((td.control>>16)&15,2);
+    let pending=Pending::input(0x1000,3072,4,3).unwrap();
+    let event=Trb::new(32,0x1000,(13<<24)|72,(4<<24)|(3<<16));
+    assert_eq!(pending.receipt(event),Ok(3000));
+    assert!(isochronous::high_speed_in(0xff00,1024,3,Schedule::Asap).is_err());
+    assert!(isochronous::high_speed_in(0,1024,4,Schedule::Asap).is_err());
+}
+
+#[test]
+fn a_lost_input_transaction_never_authorizes_another_buffer() {
+    let transfer = Pending::input(0x1000, 384, 4, 3).unwrap();
+    let event = Trb::new(32, 0x1000, (4 << 24) | 384, (4 << 24) | (3 << 16));
+    assert_eq!(transfer.receipt(event), Err(Error::IsochronousTransaction));
+    for invalid in [
+        Trb { parameter: 0x1010, ..event },
+        Trb { status: (4 << 24) | 385, ..event },
+        Trb { control: event.control | 4, ..event },
+    ] {
+        assert_eq!(transfer.receipt(invalid), Err(Error::Completion));
+    }
+}

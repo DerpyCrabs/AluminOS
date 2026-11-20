@@ -29,3 +29,39 @@ mod smp_topology;
 mod shootdown;
 #[path = "owned_mapping_tests.rs"]
 mod owned_mapping_tests;
+
+#[cfg(target_arch="x86_64")]
+#[path = "tco.rs"]
+mod tco;
+
+#[cfg(target_arch="x86_64")]
+static RESETS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_arch="x86_64")]
+static JOURNAL_PERSISTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(target_arch="x86_64")]
+fn persist_for_reset() {
+    JOURNAL_PERSISTED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_arch="x86_64")]
+unsafe fn firmware_reset(port: u16, value: u8) {
+    assert!(JOURNAL_PERSISTED.swap(false, core::sync::atomic::Ordering::Acquire));
+    assert_eq!((port,value),(0xcf9,6));
+    RESETS.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn expired_trial_cannot_be_revived_by_a_delayed_renewal() {
+    use core::sync::atomic::Ordering;
+    tco::start_lease(0, 1, 0xcf9, 6);
+    assert!(tco::renew(500_000_000));
+    assert_eq!(tco::idle_deadline(1_000_000_000, None), Some(1_500_000_000));
+    assert_eq!(RESETS.load(Ordering::Relaxed), 0);
+    assert!(!tco::renew(1_500_000_000));
+    tco::idle_deadline(1_500_000_000, None);
+    assert_eq!(RESETS.load(Ordering::Relaxed), 1);
+    assert!(!tco::renew(1_500_000_001));
+    assert_eq!(tco::idle_deadline(1_500_000_002, None), None);
+}

@@ -213,6 +213,7 @@ mod native {
             let _mask = Mask::new(host);
             update_time(wall_time(stamp, start))?;
             let mut network = Network::new(route, device, start / 1_000_000).map_err(|e| network_error(serial, "new", e))?;
+            crate::remote_control::attach(&mut network);
             let connection = network.connect(endpoint, start / 1_000_000).map_err(|e| network_error(serial, "connect", e))?;
             let tls = Client::new(aluminos_tls::Config {
                 trusted_roots: vec![boot.root_der().to_vec()], server_name: String::from("aluminos.test"), time: &CLOCK,

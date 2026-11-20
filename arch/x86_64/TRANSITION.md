@@ -72,8 +72,8 @@ alignment and **zero PWT/PCD**; no PCID, no-flush or LAM fields are accepted. Ne
 CR3 uses the same zero-low-bits policy and must fit wholly inside a checked arena
 range. No control bits, PAT entries or MTRRs are rewritten.
 
-MTRRCAP accepts 0..16 variable pairs, fixed ranges, optional WC; all other
-capability bits (including SMRR) reject. Default must be exactly `0xc06` (enabled
+MTRRCAP must advertise fixed ranges and at most 16 variable pairs. WC support
+is checked for WC entries. Additional capabilities such as SMRR may coexist. Default must be exactly `0xc06` (enabled
 fixed+variable model, default WB). All 11 fixed registers and all advertised
 variable pairs are read; no truncation. Enabled variable ranges must have legal
 memory type, no reserved address/mask bits, contiguous power-of-two masks and
@@ -141,8 +141,10 @@ Installation avoids a mismatched selector/IDT/TSS window:
    edited in place. Read back GDTR/IDTR/TR and segment selectors before returning
    `Installed`. The CR3 boundary requires this token and repeats that readback.
 
-The fatal entry is exactly `cli; hlt; jmp` back to HLT: no Rust prologue, stdio,
-stack parsing, calls or IRET. Exceptions never resume. CLI does not mask NMI,
+The fatal entry masks interrupts and records a terminal fault. A supervised
+boot publishes the validated firmware reset port for a stackless reset here.
+The entry ends in a HLT loop if execution continues. It uses no Rust prologue,
+stdio, stack parsing, calls or IRET. Exceptions never resume. CLI does not mask NMI,
 #MC or synchronous faults. Before final IDT installation, corrupted live stack
 handling is unsupported; afterwards dedicated emergency stacks contain those
 three vectors. These finite 16 KiB stacks have no guard holes in this all-image

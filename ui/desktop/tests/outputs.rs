@@ -73,3 +73,13 @@ fn relative_pointer_initializes_and_can_leave_screen_edges() {
     d.batch(&[Event::Relative{axis:Axis::X,delta:-100}]);
     assert_eq!(d.pointer(),Some(Point{x:1179,y:340}));
 }
+
+#[test]
+fn horizontal_layout_preserves_connector_order_and_coordinate_limits() {
+    let layout = Layout::horizontal(&[(1920,1280),(2560,1600)]).unwrap();
+    assert_eq!(layout.outputs(), monitors());
+    assert_eq!(layout.extent(), (4480,1600));
+    for invalid in [&[][..], &[(0,1)], &[(1,0)], &[(i32::MAX as u32,1),(1,1)], &[(1,u32::MAX)]] {
+        assert!(Layout::horizontal(invalid).is_err());
+    }
+}

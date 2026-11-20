@@ -34,10 +34,18 @@ pub fn fixed_resources(bytes:&[u8])->Result<[Option<Resource>;9],Error> {
             let g=gas.unwrap();
             // Restrict to whole-byte, unshifted fixed registers; never grant an
             // undersized extent for an explicit wider access granule.
-            if g[1]==0 || g[1]%8!=0 || g[2]!=0 || g[3]>4 {return Err(Error::Unsupported);}
+            if g[1]%8!=0 || g[2]!=0 || g[3]>4 {return Err(Error::Unsupported);}
             let space=match g[0] {0=>Space::Memory,1=>Space::Port,_=>return Err(Error::Unsupported)};
             let granule=if g[3]==0 {1} else {1u64<<(g[3]-1)};
-            let extent=(u64::from(g[1])/8).max(granule);
+            // GPE blocks are byte arrays. A 32-byte block already
+            // exceeds what the 8-bit GAS bit-width field can express.
+            let width = if matches!(legacy, 80 | 84) {
+                u64::from(b[len_offset])
+            } else {
+                u64::from(g[1]) / 8
+            };
+            if width == 0 { return Err(Error::Unsupported); }
+            let extent=width.max(granule);
             Some(resource(address,extent,space)?)
         } else {
             let address=u32::from_le_bytes(b[legacy..legacy+4].try_into().unwrap()) as u64;

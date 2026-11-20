@@ -20,7 +20,7 @@ struct Job{bytes:Vec<u8>,submitted:usize,completed:usize,tokens:VecDeque<AudioTo
 pub struct Session{device:AudioDevice,shared:Arc<Shared>,running:bool,closed:bool,jobs:VecDeque<Job>,underrun_base:u64}
 impl Session{
  pub fn new(device:AudioDevice,notify:Arc<dyn Notify>)->Result<(Self,Client)>{
-  if device.profile.sample_rate!=48000 || !matches!(device.profile.channels,2|6|8) || device.profile.endpoint.packet!=u16::from(device.profile.channels)*96{return Err(Error::Descriptor);}
+  if device.profile.sample_rate!=48000 || !matches!(device.profile.channels,2|6|8) || !(device.profile.packet_bytes()..=1023).contains(&device.profile.endpoint.packet){return Err(Error::Descriptor);}
   let shared=Arc::new(Shared{state:spin::Mutex::new(State{run:Run::Idle,queued:VecDeque::new(),pending:0,depth:1,complete:VecDeque::new(),timing:Timing::default()}),notify});
   let format=Format{sample_rate:device.profile.sample_rate,channels:device.profile.channels,period_frames:480};
   Ok((Self{device,shared:shared.clone(),running:false,closed:false,jobs:VecDeque::new(),underrun_base:0},Client{shared,format}))
@@ -79,7 +79,7 @@ impl Session{
    }
    self.jobs.push_back(Job{bytes,submitted:0,completed:0,tokens:VecDeque::new(),deadline:now.saturating_add(100_000_000)});
   }
-  let packet=usize::from(self.device.profile.endpoint.packet);
+  let packet=usize::from(self.device.profile.packet_bytes());
   let mut published=false;
   'submit:for job in &mut self.jobs{
    for _ in 0..10{

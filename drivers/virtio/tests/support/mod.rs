@@ -101,6 +101,8 @@ pub struct Model {
     pub subselect: u8,
     pub config: Vec<(u8, u8, Vec<u8>)>,
     pub version: bool,
+    pub translated: bool,
+    pub access_platform: bool,
     pub reset_stuck: bool,
     pub reject_features: bool,
     pub fail_allocation: Option<usize>,
@@ -176,6 +178,8 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
         subselect: 0,
         config: vec![],
         version: true,
+        translated: false,
+        access_platform: false,
         reset_stuck: false,
         reject_features: false,
         fail_allocation: None,
@@ -223,6 +227,7 @@ pub fn model() -> (Backend, Rc<RefCell<Model>>) {
     (Backend(m.clone()), m)
 }
 unsafe impl Transport for Backend {
+    fn requires_access_platform(&self) -> bool { self.0.borrow().translated }
     type Memory = Memory;
     fn config_read(&mut self, o: usize, w: Width) -> Result<u64, Error> {
         Ok(read(&self.0.borrow().cfg, o, w))
@@ -243,7 +248,7 @@ unsafe impl Transport for Backend {
         Ok(match o {
             4 => {
                 if read(&m.common, 0, Width::U32) == 1 {
-                    u64::from(m.version)
+                    u64::from(m.version) | (u64::from(m.access_platform) << 1)
                 } else {
                     0
                 }
@@ -357,7 +362,7 @@ unsafe impl Transport for Backend {
         let mut m = self.0.borrow_mut();
         assert_eq!(m.status, 11);
         assert_eq!(read(&m.common, 8, Width::U32), 1);
-        assert_eq!(read(&m.common, 12, Width::U32), 1);
+        assert_eq!(read(&m.common, 12, Width::U32), 1 | (u64::from(m.translated) << 1));
         m.dma = true;
         Ok(())
     }

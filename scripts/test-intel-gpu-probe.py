@@ -35,6 +35,8 @@ class RuntimeLifecycle(unittest.TestCase):
         rows=[
             'AluminOS: Intel ANV render generation=0 extent=64x64 pixels=4096 verified=1',
             'AluminOS: Intel ANV render generation=1 extent=96x64 pixels=6144 verified=1',
+            'AluminOS: Intel ANV render generation=0 extent=64x64 pixels=4096 verified=1',
+            'AluminOS: Intel ANV render generation=1 extent=96x64 pixels=6144 verified=1',
         'AluminOS: Intel offscreen runtime=ready c-owner=verified gpu-value=0xc0a11c01 allocations=released triangle=verified',
             'AluminOS: Intel offscreen shutdown-command=ctrl-alt-delete',
             'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
@@ -306,7 +308,7 @@ class NativeFixture(unittest.TestCase):
         tlb=[f'AluminOS: Intel RCS tlb-before={i} sequence={i*3-1} reply=Reply {{ fence: 0, kind: Event, data: 28673, words: 3, next_head: {17+(i-2)*11} }} mode=heavy cache-flush=1' for i in (2,3)]
         remap=[f'AluminOS: Intel RCS remap={i} old-value={0xba7c0000+i-1:#x} disabled=Reply {{ fence: 0, kind: Event, data: 4098, words: 4, next_head: {14+(i-2)*11} }} resumed=Reply {{ fence: 0, kind: Event, data: 4098, words: 4, next_head: {21+(i-2)*11} }} ppgtt=cleaned backing=retained' for i in (2,3)]
         stream='AluminOS: Intel RCS stream count=40 sequence=0x100000028 tail=2880 wraps=1 fence-bits=64 irq=each batch-value=0xba7c0003'
-        provider='AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started'
+        provider='AluminOS: Intel ANV provider address-space-switch=verified zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started'
         serial='\n'.join([claim,ggtt,backing,discovery,ready,hwconfig,topology,ct,reply,registered,completed,irq,spaces,*tlb,*remap,*repeated,*batches,stream,provider,retired])
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}):
             self.assertEqual(fixture.verify(serial),{'enabled':True,'pci_claim':True,'ggtt_readback':True,'firmware_backing':True,'guc_ready':True,'hwconfig_readback':True,'topology_readback':True,'ctb_registered':True,'ctb_exchange':True,'rcs_registered':True,'gpu_commands':True,'rcs_irq':True,'rcs_retired':True,'rcs_batches':3,'rcs_tlb':2,'rcs_remaps':2,'rcs_stream':40,'rcs_wraps':1,'anv_provider':True})
@@ -318,7 +320,7 @@ class NativeFixture(unittest.TestCase):
             for bad in ['',claim,ggtt,serial+'\n'+serial,serial+'\n'+ggtt,
                         serial.replace(stream,''),serial+'\n'+stream,
                         serial.replace(provider,''),serial+'\n'+provider,
-                        serial.replace('released=3','released=2'),serial.replace('8589934592','4096'),
+                        serial.replace('address-space-switch=verified','address-space-switch=failed'),serial.replace('8589934592','4096'),
                         serial.replace('fallback=verified','fallback=missing'),serial.replace('zero-ends=verified','zero-ends=missing'),
                         serial.replace('rebind=verified','rebind=missing'),
                         serial.replace('count=40','count=39'),serial.replace('0x100000028','0x28'),

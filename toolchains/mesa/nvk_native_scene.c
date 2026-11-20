@@ -68,6 +68,21 @@ static struct aluminos_nvk_target *target(struct aluminos_nvk_scene *s)
 }
 #define VK(s) (&nvk_device_from_handle((s)->device)->vk.dispatch_table)
 
+VkResult aluminos_nvk_scene_yield_output(struct aluminos_nvk_scene *s,uint32_t index)
+{
+   if (index>=s->output_count || s->failed) return VK_ERROR_DEVICE_LOST;
+   if (s->recording || s->outputs[index].pending) return VK_NOT_READY;
+   VkResult status=aluminos_nvk_scene_render_ready(s);
+   if (status!=VK_SUCCESS) return status;
+   aluminos_nvk_present_pool_destroy(s->device,&s->outputs[index].scanouts);
+   return VK_SUCCESS;
+}
+VkResult aluminos_nvk_scene_restore_queue(struct aluminos_nvk_scene *s)
+{
+   return aluminos_nvk_restore_queue(s->queue);
+}
+void *aluminos_nvk_scene_owner(struct aluminos_nvk_scene *scene) { return scene->owner; }
+
 VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *s, uint64_t *total, uint64_t *available)
 {
    if (!s->owner) return VK_ERROR_FEATURE_NOT_PRESENT;

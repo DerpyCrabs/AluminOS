@@ -32,6 +32,14 @@ pub fn build(arena:&mut[u8],dma:u64,mappings:&[Mapping])->Result<usize,Error>{
 /// range for command prefetch. Publishing/replacing it still requires a
 /// separately proven idle/TLB protocol; this function never edits live tables.
 pub fn build_with_zero(arena:&mut[u8],dma:u64,mappings:&[Mapping],zero:Option<ZeroRange>)->Result<usize,Error>{
+    let pages = build_tree(arena, dma, mappings, zero)?;
+    arena[pages * PAGE..].fill(0);
+    Ok(pages)
+}
+
+// A replacement publishes only the reachable prefix. Clear each page before
+// inserting any entries so staging can be reused even after a failed build.
+fn build_tree(arena:&mut[u8],dma:u64,mappings:&[Mapping],zero:Option<ZeroRange>)->Result<usize,Error>{
     if arena.len()<PAGE || arena.len()%PAGE!=0 || dma==0{return Err(Error::Arena);}
     let backing=range(dma,arena.len() as u64,DMA_LIMIT)?;
     let zero_page=if let Some(zero)=zero {
@@ -53,7 +61,7 @@ pub fn build_with_zero(arena:&mut[u8],dma:u64,mappings:&[Mapping],zero:Option<Ze
             if overlaps(&gpu,&(other.gpu..other.gpu+other.bytes)){return Err(Error::Overlap);}
         }
     }
-    arena.fill(0);let mut used=1;
+    arena[..PAGE].fill(0);let mut used=1;
     let mut shared_zero_table=None;
     if let Some(zero)=zero {
         let end=zero.gpu+zero.bytes;
@@ -107,6 +115,7 @@ pub fn build_with_zero(arena:&mut[u8],dma:u64,mappings:&[Mapping],zero:Option<Ze
 fn allocate_table(arena:&mut[u8],used:&mut usize)->Result<usize,Error>{
     if *used>=arena.len()/PAGE{return Err(Error::Capacity);}
     let table=*used;
+    arena[table*PAGE..(table+1)*PAGE].fill(0);
     *used+=1;
     Ok(table)
 }
@@ -150,7 +159,7 @@ impl Updates {
         mappings:&[Mapping],zero:Option<ZeroRange>)
         ->Result<(I::Disabled,I::Invalidated),UpdateError<I::Error>> {
         if self.lost{return Err(UpdateError::Lost);}
-        let pages=build_with_zero(staging,dma,mappings,zero).map_err(UpdateError::Build)?;
+        let pages=build_tree(staging,dma,mappings,zero).map_err(UpdateError::Build)?;
         // Set before the first possible hardware side effect. Neither a failed
         // publish nor a missing acknowledgment permits retry or reclamation.
         self.lost=true;

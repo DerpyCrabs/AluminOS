@@ -4,15 +4,25 @@
 #include "NativeAudioApi.h"
 #include <stdlib.h>
 
-/* The current HDA worker ABI accepts stereo S16/48kHz periods of 1024 frames.
- * SDL converts application streams to this device format before PlayDevice.
- * All stream authority stays on SDL's audio thread, including close. */
-enum { NATIVE_FRAMES = 1024, NATIVE_SAMPLES = 2 * NATIVE_FRAMES };
+/* SDL converts to stereo 48 kHz S16 in periods sized for the selected sink. */
+struct PlaybackSink {
+    int frames;
+    uint64_t (*open)(void);
+    uint32_t (*begin)(uint64_t);
+    AluminOSAudioClock (*clock)(uint64_t);
+    uint32_t (*submit)(uint64_t, const int16_t *, size_t);
+    uint32_t (*close)(uint64_t);
+};
+static const struct PlaybackSink hda = {1024, aluminos_hda_v1_open, aluminos_hda_v1_begin,
+    aluminos_hda_v1_clock, aluminos_hda_v1_submit, aluminos_hda_v1_close};
+static const struct PlaybackSink usb = {480, aluminos_usb_audio_v1_open, aluminos_usb_audio_v1_begin,
+    aluminos_usb_audio_v1_clock, aluminos_usb_audio_v1_submit, aluminos_usb_audio_v1_close};
 struct SDL_PrivateAudioData {
     SDL_Thread *thread;
     uint64_t token;
     bool failed;
-    Sint16 samples[NATIVE_SAMPLES];
+    const struct PlaybackSink *sink;
+    Sint16 samples[2048];
 };
 extern int aluminos_thread_v1_creation_home(size_t, size_t *);
 static int SDLCALL NativeThread(void *argument);
@@ -29,9 +39,11 @@ static bool NativeOpen(SDL_AudioDevice *device)
     device->spec.format = SDL_AUDIO_S16;
     device->spec.freq = 48000;
     device->spec.channels = 2;
-    device->sample_frames = NATIVE_FRAMES;
+    int32_t home = aluminos_usb_audio_v1_home();
+    device->hidden->sink = home >= 0 ? &usb : &hda;
+    if (home < 0) home = aluminos_hda_v1_home();
+    device->sample_frames = device->hidden->sink->frames;
     SDL_UpdatedAudioDeviceFormat(device);
-    int32_t home = aluminos_hda_v1_home();
     size_t previous;
     if (home < 0 || aluminos_thread_v1_creation_home((size_t)home, &previous)) {
         return SDL_SetError("AluminOS audio device placement unavailable");
@@ -46,13 +58,13 @@ static bool NativeOpen(SDL_AudioDevice *device)
 static void NativeThreadInit(SDL_AudioDevice *device)
 {
     struct SDL_PrivateAudioData *state = device->hidden;
-    state->token = aluminos_hda_v1_open();
-    if (!state->token || aluminos_hda_v1_begin(state->token) != 0) {
+    state->token = state->sink->open();
+    if (!state->token || state->sink->begin(state->token) != 0) {
         state->failed = true;
         return;
     }
-    AluminOSAudioClock clock = aluminos_hda_v1_clock(state->token);
-    state->failed = clock.status != 0 || clock.period_frames != NATIVE_FRAMES;
+    AluminOSAudioClock clock = state->sink->clock(state->token);
+    state->failed = clock.status != 0 || clock.period_frames != (uint32_t)state->sink->frames;
 }
 
 static bool NativeWait(SDL_AudioDevice *device)
@@ -63,8 +75,8 @@ static bool NativeWait(SDL_AudioDevice *device)
     }
     const Uint64 deadline = SDL_GetTicksNS() + 1000000000;
     while (!SDL_GetAtomicInt(&device->shutdown)) {
-        AluminOSAudioClock clock = aluminos_hda_v1_clock(state->token);
-        if (clock.status != 0 || clock.period_frames != NATIVE_FRAMES) {
+        AluminOSAudioClock clock = state->sink->clock(state->token);
+        if (clock.status != 0 || clock.period_frames != (uint32_t)state->sink->frames) {
             state->failed = true;
             return false;
         }
@@ -87,7 +99,7 @@ static Uint8 *NativeBuffer(SDL_AudioDevice *device, int *size)
     if (device->hidden->failed) {
         return NULL;
     }
-    *size = sizeof(device->hidden->samples);
+    *size = device->buffer_size;
     return (Uint8 *)device->hidden->samples;
 }
 
@@ -95,13 +107,13 @@ static bool NativePlay(SDL_AudioDevice *device, const Uint8 *buffer, int size)
 {
     struct SDL_PrivateAudioData *state = device->hidden;
     if (state->failed || buffer != (const Uint8 *)state->samples ||
-        size != sizeof(state->samples)) {
+        size != (int)device->buffer_size) {
         return false;
     }
     /* Exactly one owner writes this device. After WaitDevice reports writable,
      * no other writer can consume its slot. A rejected period is a real error;
      * never drop it and claim successful playback. */
-    if (aluminos_hda_v1_submit(state->token, state->samples, NATIVE_SAMPLES) != 0) {
+    if (state->sink->submit(state->token, state->samples, (size_t)size / sizeof(Sint16)) != 0) {
         state->failed = true;
         return SDL_SetError("AluminOS audio period submission failed");
     }
@@ -112,7 +124,7 @@ static void NativeThreadDeinit(SDL_AudioDevice *device)
 {
     struct SDL_PrivateAudioData *state = device->hidden;
     if (state->token) {
-        if (aluminos_hda_v1_close(state->token) != 0) {
+        if (state->sink->close(state->token) != 0) {
             state->failed = true;
             SDL_LogError(SDL_LOG_CATEGORY_AUDIO, "AluminOS audio stream retirement failed");
         } else {

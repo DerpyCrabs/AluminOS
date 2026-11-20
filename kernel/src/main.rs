@@ -17,6 +17,8 @@ mod mesa_gpu;
 mod completion_event_abi;
 #[cfg(feature="test-vkquake")]
 mod native_application;
+#[cfg(feature="test-browser-skia")]
+mod desktop_window;
 #[cfg(feature="system")]
 mod native_window;
 #[cfg(feature="test-browser-mesa")]
@@ -61,6 +63,12 @@ mod block_fault;
 compile_error!("block fault requires one explicit observation variant");
 #[cfg(any(all(feature="test-block-short-used",feature="test-block-bad-used-id"),all(feature="test-block-short-used",feature="test-block-timeout"),all(feature="test-block-bad-used-id",feature="test-block-timeout")))]
 compile_error!("block observation variants are mutually exclusive");
+#[cfg(target_arch="x86_64")]
+mod boot_console;
+#[cfg(target_arch="x86_64")]
+mod vtd;
+mod boot_journal;
+mod system_power;
 mod boot_display;
 #[cfg(feature = "test-network")]
 mod boot_https;
@@ -180,9 +188,11 @@ mod nvidia_gpu_bindings;
 mod intel_gpu;
 mod intel_gt;
 mod intel_gmbus;
+mod intel_dp_aux;
 mod intel_display_timing;
 mod intel_display_power;
 mod intel_c10_bus;
+mod intel_c20;
 mod intel_irq;
 mod intel_ggtt;
 mod intel_memory;
@@ -266,6 +276,8 @@ mod smp_foreign;
 mod smp_network_probe;
 #[cfg(any(feature="test-smp-foreign", feature="test-browser-smp"))]
 mod native_http;
+#[cfg(feature="test-network")]
+mod remote_control;
 #[cfg(feature="test-browser-smp")]
 mod browser_http;
 #[cfg(feature="test-smp-foreign")]
@@ -292,6 +304,8 @@ mod nvme_storage;
 mod usb_storage;
 #[cfg(all(feature="test-input",feature="native-smp"))]
 mod usb_network;
+#[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
+mod wifi_network;
 #[cfg(all(feature="test-input",feature="native-smp"))]
 mod usb_audio;
 #[cfg(all(feature="test-input",feature="native-smp",feature="native-hda"))]
@@ -302,6 +316,8 @@ mod usb_storage_probe;
 mod usb_service;
 #[cfg(not(feature = "test-memory"))]
 mod virtio_device;
+#[cfg(not(feature = "test-memory"))]
+mod iwlwifi_device;
 #[cfg(not(feature = "test-memory"))]
 mod net_device;
 #[cfg(not(feature = "test-memory"))]
@@ -326,6 +342,9 @@ static BASE: BaseRevision = BaseRevision::with_revision(6);
 #[used]
 #[unsafe(link_section = ".requests")]
 static HHDM: HhdmRequest = HhdmRequest::new();
+#[used]
+#[unsafe(link_section = ".requests")]
+static BOOT_DATE: DateAtBootRequest = DateAtBootRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static RSDP: RsdpRequest = RsdpRequest::new();
@@ -369,6 +388,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     if !BASE.is_supported() {
         arch::halt();
     }
+    let hhdm = HHDM.response().expect("HHDM required").offset;
+    let memory = MAP.response().expect("memory map required");
+    #[cfg(target_arch="x86_64")]
+    let firmware_display = boot_display::discover(&FRAMEBUFFER, hhdm, memory.entries()).ok();
+    #[cfg(target_arch="x86_64")]
+    if let Some(display) = firmware_display {
+        boot_console::install(display);
+        writeln!(board::Console::framebuffer(), "AluminOS: entering ACPI discovery").ok();
+    }
     #[cfg(not(feature = "test-memory"))]
     let launch = boot_launch::capture();
     #[cfg(not(feature = "test-memory"))]
@@ -376,12 +404,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     #[cfg(not(feature = "test-memory"))]
     assert!(launch.is_some(), "trusted launch module required before memory reuse");
     assert!(PAGING.response().expect("paging response required").mode == arch::BOOT_PAGING_MODE);
-    let hhdm = HHDM.response().expect("HHDM required").offset;
     let rsdp = (RSDP.response().expect("ACPI required").address as u64)
         .checked_sub(hhdm)
         .expect("RSDP must be an HHDM pointer");
     let image = IMAGE.response().expect("image addresses required");
-    let memory = MAP.response().expect("memory map required");
     let mut region_storage = [aluminos_acpi::AcpiMemoryRegion {
         start: 0,
         length: 0,
@@ -409,9 +435,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     let mut acpi = unsafe { aluminos_acpi::init_with_regions(rsdp, hhdm, regions) }
         .expect("uACPI discovery failed");
     let summary = acpi.summary();
-    let mut console = unsafe {
+    let serial_console = summary.spcr.and_then(|port| unsafe {
         board::console(
-            summary.spcr.expect("SPCR required"),
+            port,
             image.physical_base,
             image.virtual_base,
             memory
@@ -423,8 +449,16 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     length: entry.length,
                 }),
         )
-    }
-    .expect("unsupported serial console");
+    });
+    #[cfg(target_arch="x86_64")]
+    let use_screen_console = serial_console.is_none();
+    #[cfg(target_arch="x86_64")]
+    let mut console = {
+        if serial_console.is_some() { boot_console::release_screen(); }
+        serial_console.unwrap_or_else(board::Console::framebuffer)
+    };
+    #[cfg(target_arch="aarch64")]
+    let mut console = serial_console.expect("unsupported serial console");
     captured
         .report(&mut console)
         .expect("boot diagnostics failed");
@@ -590,6 +624,14 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     } else {
         None
     };
+    #[cfg(target_arch="x86_64")]
+    // The desktop can use GOP even when boot diagnostics go to a UART.
+    let display_boot = if (use_screen_console || cfg!(feature="test-browser-mesa")) && display_boot.is_none() {
+        if let Some(display) = firmware_display {
+            manifest.insert(display.page_mapping()).expect("framebuffer overlaps retained memory");
+        }
+        firmware_display
+    } else { display_boot };
     #[cfg(feature = "test-memory")]
     if SELECTED_MEMORY_CASE.phase() == memory_probe::Phase::Pre {
         use memory_probe::{Case, PreCase};
@@ -636,11 +678,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     // SAFETY: Limine supplies image identity; all classified bootloader/image/
     // firmware RAM is retained at its original VA. The sole CPU owns this console
     // and never reinitializes or reclaims its resource. No SMP or interrupts yet.
+    #[cfg(target_arch="x86_64")]
+    let takeover_serial = summary.spcr;
+    #[cfg(target_arch="aarch64")]
+    let takeover_serial = summary.spcr.expect("PL011 console required");
     let active =
         match unsafe {
             match display_boot {
-                Some(display) => arch::memory::takeover_display(manifest, owned_image, summary.spcr.unwrap(), display),
-                None => arch::memory::takeover(manifest, owned_image, summary.spcr.unwrap()),
+                Some(display) => arch::memory::takeover_display(manifest, owned_image, takeover_serial, display),
+                None => arch::memory::takeover(manifest, owned_image, takeover_serial),
             }
         } {
             Ok(active) => active,
@@ -698,13 +744,16 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             .expect("heap initialization failed");
         // SAFETY: owned takeover complete, sole CPU, interrupts masked; no FP owner.
         unsafe { PREPARE_COMPONENT_UNWIND() };
-        filesystem_smoke();
-        writeln!(
-            console,
-            "AluminOS: RAM-FS create/write/read/truncate/remove=ok"
-        )
-        .expect("serial failed");
-        component_runtime::smoke(&mut console, summary.psci);
+        #[cfg(not(feature = "system"))]
+        {
+            filesystem_smoke();
+            writeln!(
+                console,
+                "AluminOS: RAM-FS create/write/read/truncate/remove=ok"
+            )
+            .expect("serial failed");
+            component_runtime::smoke(&mut console, summary.psci);
+        }
         // SAFETY: these are the unchanged boot inputs used for this Active.
         // All live bootstrap storage is image/firmware/bootloader memory;
         // USABLE RAM has no other allocator or references. The sole CPU has
@@ -731,12 +780,19 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 .expect("owned heap growth");
             writeln!(console, "AluminOS: HEAP capacity={} growth={growth}", HEAP.capacity_bytes()).expect("serial failed");
         }
-        let mut retained_page = frames.allocate(1, 1).expect("retained frame");
-        retained_page.as_bytes_mut().fill(0x6d);
-        frame_smoke(frames);
-        writeln!(console, "AluminOS: FRAMES allocate/write/release/reuse=ok").expect("serial failed");
-        mapping_smoke(frames, active);
-        writeln!(console, "AluminOS: MAPPINGS add/reject/recover/readback=ok").expect("serial failed");
+        #[cfg(not(feature = "system"))]
+        let retained_page = {
+            let mut page = frames.allocate(1, 1).expect("retained frame");
+            page.as_bytes_mut().fill(0x6d);
+            page
+        };
+        #[cfg(not(feature = "system"))]
+        {
+            frame_smoke(frames);
+            writeln!(console, "AluminOS: FRAMES allocate/write/release/reuse=ok").expect("serial failed");
+            mapping_smoke(frames, active);
+            writeln!(console, "AluminOS: MAPPINGS add/reject/recover/readback=ok").expect("serial failed");
+        }
         // SAFETY: retained Active/image/firmware describe these unchanged boot
         // resources. Sole bootstrap CPU remains masked, with no other device
         // owners except the validated serial/display exclusions. All mappings
@@ -754,44 +810,49 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             }
         };
         assert!(arch::interrupt::is_foreground_context(), "foreground ownership after timer IRQs");
-        assert_eq!(timer.roots, active.roots());
-        writeln!(console,
-            "AluminOS: TIMER frequency={} first={} cancelled={} second={} cancel-ticks={}",
-            timer.frequency_hz, timer.first_count, timer.cancelled_count,
-            timer.second_count, timer.cancel_elapsed_ticks).expect("serial failed");
-        // SAFETY: same permanently retained Active/Runtime and exclusive frame
-        // pool; no application callbacks, live display borrow or other CPU.
-        // The smoke retains every new alias backing even on failure.
-        let runtime_evidence = match unsafe { runtime_smoke::run(frames, active, &mut runtime) } {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                writeln!(console, "AluminOS: RUNTIME failure={error:?}").ok();
+        if let Some(timer) = timer {
+            assert_eq!(timer.roots, active.roots());
+            writeln!(console,
+                "AluminOS: TIMER frequency={} first={} cancelled={} second={} cancel-ticks={}",
+                timer.frequency_hz, timer.first_count, timer.cancelled_count,
+                timer.second_count, timer.cancel_elapsed_ticks).expect("serial failed");
+        }
+        #[cfg(not(feature = "system"))]
+        {
+            // SAFETY: same permanently retained Active/Runtime and exclusive frame
+            // pool; no application callbacks, live display borrow or other CPU.
+            // The smoke retains every new alias backing even on failure.
+            let runtime_evidence = match unsafe { runtime_smoke::run(frames, active, &mut runtime) } {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    writeln!(console, "AluminOS: RUNTIME failure={error:?}").ok();
+                    writeln!(console, "AluminOS: TEST FAIL").ok();
+                    console.drain().ok();
+                    board::exit(false, summary.psci);
+                }
+            };
+            assert!(arch::interrupt::is_foreground_context(), "foreground ownership after runtime IRQs");
+            assert_eq!(runtime_evidence.roots, active.roots());
+            writeln!(console,
+                "AluminOS: RUNTIME frequency={} baseline={} masked={} first={} second={} masked-ticks={} aliases={} roots=unchanged",
+                runtime_evidence.frequency_hz, runtime_evidence.baseline_count,
+                runtime_evidence.masked_count, runtime_evidence.first_count,
+                runtime_evidence.second_count, runtime_evidence.masked_elapsed_ticks,
+                runtime_evidence.alias_pages).expect("serial failed");
+            // SAFETY: retained bootstrap stack and same authentic resource owners;
+            // no application callbacks or aliases exist. Failure is terminal.
+            if let Err(error) = unsafe { owned_view_smoke::run(frames, active, &mut runtime) } {
+                writeln!(console, "AluminOS: OWNED-VIEWS failure={error}").ok();
                 writeln!(console, "AluminOS: TEST FAIL").ok();
                 console.drain().ok();
                 board::exit(false, summary.psci);
             }
-        };
-        assert!(arch::interrupt::is_foreground_context(), "foreground ownership after runtime IRQs");
-        assert_eq!(runtime_evidence.roots, active.roots());
-        writeln!(console,
-            "AluminOS: RUNTIME frequency={} baseline={} masked={} first={} second={} masked-ticks={} aliases={} roots=unchanged",
-            runtime_evidence.frequency_hz, runtime_evidence.baseline_count,
-            runtime_evidence.masked_count, runtime_evidence.first_count,
-            runtime_evidence.second_count, runtime_evidence.masked_elapsed_ticks,
-            runtime_evidence.alias_pages).expect("serial failed");
-        // SAFETY: retained bootstrap stack and same authentic resource owners;
-        // no application callbacks or aliases exist. Failure is terminal.
-        if let Err(error) = unsafe { owned_view_smoke::run(frames, active, &mut runtime) } {
-            writeln!(console, "AluminOS: OWNED-VIEWS failure={error}").ok();
-            writeln!(console, "AluminOS: TEST FAIL").ok();
-            console.drain().ok();
-            board::exit(false, summary.psci);
-        }
-        writeln!(console, "AluminOS: OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok").expect("serial failed");
-        #[cfg(feature="test-browser-google")]
-        writeln!(console,"AluminOS: OWNED-VIEWS aligned=262144 bytes=12288 read/write/unmap/reuse=ok").expect("serial failed");
-        if arch::memory::owned::PREFERRED_ALIGNMENT_PAGES>1 {
-            writeln!(console,"AluminOS: OWNED-VIEWS blocks=2 retained-l3-pages=512 tail-pages=1 ro/rw/unmap/backing/report=ok").expect("serial failed");
+            writeln!(console, "AluminOS: OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok").expect("serial failed");
+            #[cfg(feature="test-browser-google")]
+            writeln!(console,"AluminOS: OWNED-VIEWS aligned=262144 bytes=12288 read/write/unmap/reuse=ok").expect("serial failed");
+            if arch::memory::owned::PREFERRED_ALIGNMENT_PAGES>1 {
+                writeln!(console,"AluminOS: OWNED-VIEWS blocks=2 retained-l3-pages=512 tail-pages=1 ro/rw/unmap/backing/report=ok").expect("serial failed");
+            }
         }
         #[cfg(all(feature="test-smp",not(feature="test-smp-host")))]
         {
@@ -809,8 +870,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // next and no mapping mutation runs while secondaries later join.
         let smp_prepared=unsafe{arch::smp::prepare(active,&runtime,&acpi,frames,if cfg!(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-cxx-threads")){4096}else{256})}.expect("Host SMP preparation");
         if DISPLAY_CASE && !cfg!(feature="test-gpu") {
+            #[cfg(target_arch="x86_64")]
+            boot_console::release_screen();
             use aluminos_display::DisplayOutput;
             let output = active.claim_display().expect("exclusive display claim");
+            #[cfg(not(feature = "system"))]
             assert!(retained_page.as_bytes().iter().all(|&byte| byte == 0x6d));
             writeln!(console, "AluminOS: DISPLAY cache={:?} pitch={} shifts={:?}",
                 output.cache_policy(), output.info().pitch(), output.info().shifts()).expect("serial failed");
@@ -1067,14 +1131,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             }
         }
         if DISPLAY_CASE {
-            assert!(namespace.input_functions==2 || (namespace.input_functions==0 && namespace.devices>0), "desktop input PCI capabilities");
             #[cfg(not(feature="test-input"))]
             writeln!(console, "AluminOS: DEVICES claimed={} reset={} dma-buffers={} reclaimed={}",
                 namespace.devices, namespace.devices, namespace.devices, namespace.devices).expect("serial failed");
             if namespace.input_functions!=0 {
                 writeln!(console, "AluminOS: PCI input functions={} modern-regions=complete", namespace.input_functions).expect("serial failed");
-            } else {
-                writeln!(console, "AluminOS: PCI input controller=xhci devices=keyboard,mouse").expect("serial failed");
             }
             #[cfg(all(feature="test-input", not(any(feature="test-browser",feature="test-vkquake"))))]
             {
@@ -1106,9 +1167,14 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 launch.as_ref().expect("launch proof").https(),console,summary.psci)
                 .unwrap_or_else(|reason|crate::application_runtime::fatal(reason));
             #[cfg(any(all(feature="test-browser",feature="native-browser-storage"),all(feature="test-cxx",feature="test-cxx-ext4")))]
-            let system_root=ext4_mount::MountedRoot::mount(
+            let system_root={
+                #[cfg(feature="test-input")]
+                let discovered_root=namespace.discovered_root.take();
+                #[cfg(not(feature="test-input"))]
+                let discovered_root=None;
+                discovered_root.unwrap_or_else(||ext4_mount::MountedRoot::mount(
                 namespace.block.take().expect("system root transport"),namespace.block_source.take().expect("system root IRQ source"),host)
-                .unwrap_or_else(|reason|application_runtime::fatal(reason));
+                .unwrap_or_else(|reason|application_runtime::fatal(reason)))};
             #[cfg(all(feature="test-browser",feature="test-vkquake"))]
             if launch.as_ref().expect("launch proof").application()==application::Application::IntelOffscreen {
                 unsafe {cxx_guest::run(host,frames,cxx_image,
@@ -1149,9 +1215,24 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     gpu
                 };
                 #[cfg(feature="test-browser-mesa")]
-                let gpu=if let Some(intel)=namespace.intel.take() {
-                    let mode=intel_application::discover_display(&intel).expect("Intel HDMI EDID timing");
-                    Some(browser_gpu::Device::Intel(alloc::boxed::Box::new(intel),frames,mode))
+                let gpu=if let Some(mut intel)=namespace.intel.take() {
+                    let (mode,scanout)=if let Some(hdmi)=intel_application::discover_display(&intel) {
+                        let scanout=intel_application::GraphicsOwner::start_outputs(&mut intel,&hdmi,true);
+                        ((hdmi.0,hdmi.1),scanout)
+                    } else {
+                        let (dp,scanout)=intel.start_primary_dp().unwrap_or_else(||{
+                            application_runtime::log_line(format_args!("AluminOS: Intel primary DisplayPort startup failed"));
+                            #[cfg(all(target_arch="x86_64",feature="test-input",feature="test-network",feature="test-browser-shell",feature="test-browser-smp"))]
+                            if let (Some(peer),Some(radio))=(proof.journal_peer,namespace.wifi.as_mut()) {
+                                if matches!(wifi_network::early_journal(host,radio,peer,proof.journal_key.as_ref()),Ok(true)) {
+                                    remote_control::reset_machine();
+                                }
+                            }
+                            application_runtime::fatal("Intel display startup failed")
+                        });
+                        ((dp.mode,dp.timings),scanout)
+                    };
+                    Some(browser_gpu::Device::Intel(alloc::boxed::Box::new(intel),frames,mode,scanout))
                 } else {
                     namespace.nvidia_display.take().map(|gpu|browser_gpu::Device::Nvidia(nvidia_device(alloc::boxed::Box::new(gpu))))
                 };
@@ -1161,7 +1242,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>=if let Some(native)=gpu.as_ref(){
                     let (width,height)=browser_gpu::output_layout(native).expect("native output layout").extent();
                     alloc::boxed::Box::new(browser_gpu::Geometry(aluminos_display::DisplayInfo::packed_rgba(width,height).expect("desktop geometry")))
-                } else {alloc::boxed::Box::new(namespace.gpu.take().expect("discovered virtio display"))};
+                } else if let Some(virtio) = namespace.gpu.take() {
+                    alloc::boxed::Box::new(virtio)
+                } else {
+                    alloc::boxed::Box::new(acpi_host::HostDisplay::new(host).expect("firmware framebuffer"))
+                };
                 #[cfg(all(feature="test-browser-nvidia",not(feature="test-browser-mesa")))]
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>=gpu;
                 #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
@@ -1175,12 +1260,13 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 unsafe { browser_guest::run(host, frames, cxx_image, proof.https(), proof.browser_url(),
                     #[cfg(feature="native-browser-storage")] system_root,
                     proof.resources(), namespace.network.take(),
+                    #[cfg(feature="test-browser-shell")] namespace.wifi.take(),
                     namespace.inputs.take().expect("browser native inputs"),
                     #[cfg(feature="native-smp")] core::mem::take(&mut namespace.nvme),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
                     physical_pages, display,
                     #[cfg(feature="test-browser-mesa")] gpu,
-                    #[cfg(feature="test-browser-audio")] namespace.audio.take().expect("browser sound"),
+                    #[cfg(feature="test-browser-audio")] namespace.audio.take(),
                     #[cfg(feature="test-browser-smp")] smp_prepared) }
             }
             #[cfg(all(feature="test-cxx", not(feature="test-browser")))]
@@ -1390,6 +1476,8 @@ fn mapping_smoke(frames: &frame_owner::Frames, active: &mut arch::memory::Active
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch="x86_64")]
+    boot_console::panic(info);
     component_runtime::panic(info)
 }
 

@@ -9,9 +9,6 @@ pub fn discover(
 ) -> Result<ValidatedBootDisplay, &'static str> {
     let response = request.response().ok_or("missing framebuffer response")?;
     for fb in response.framebuffers() {
-        if fb.width != 1024 || fb.height != 768 {
-            continue;
-        }
         let raw = RawFramebuffer {
             base: fb.address() as u64,
             width: fb.width,
@@ -38,5 +35,5 @@ pub fn discover(
             }
         }
     }
-    Err("no supported 1024x768 framebuffer in authenticated memory map")
+    Err("no supported framebuffer in authenticated memory map")
 }

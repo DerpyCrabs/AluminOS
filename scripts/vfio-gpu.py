@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Opt-in Mind A2000 assignment diagnostic; GPU stays reserved for VFIO."""
+from contextlib import ExitStack, contextmanager
 import argparse
 import fcntl
 import json
@@ -40,6 +41,7 @@ class SerialChronology:
         ('boot-interpreter-ready', 'AluminOS: boot-startup stage=interpreter-ready '),
         ('boot-roots-ready', 'AluminOS: boot-startup stage=roots-ready '),
         ('boot-pci-inventory-ready', 'AluminOS: boot-startup stage=pci-inventory-ready '),
+        ('boot-graphics-probed', 'AluminOS: boot-startup stage=graphics-probed '),
         ('boot-nvidia-ready', 'AluminOS: boot-startup stage=nvidia-ready '),
         ('boot-input-ready', 'AluminOS: boot-startup stage=input-ready '),
         ('boot-network-ready', 'AluminOS: boot-startup stage=network-ready '),
@@ -76,8 +78,14 @@ class SerialChronology:
 
     def observe(self, serial):
         # Retain original serial text and emit each known milestone at most once.
+        matches = []
         for event, marker in self.MARKERS:
-            if event not in self.seen and marker in serial: self.mark(event)
+            if event not in self.seen:
+                position = serial.find(marker)
+                if position >= 0:
+                    matches.append((position, event))
+        for _, event in sorted(matches):
+            self.mark(event)
         return serial
 
     def read(self):
@@ -327,7 +335,34 @@ def stage_browser_url(esp, url):
     (esp/'browser-url').write_bytes(payload)
     config.write_text(text+BROWSER_URL_MODULE)
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None):
+def stage_control(esp, args, endpoint):
+    from ipaddress import IPv4Address
+    host, port = endpoint.rsplit(':', 1)
+    port = int(port)
+    if not 1 <= port <= 65535:
+        raise ValueError('invalid journal port')
+    address = IPv4Address(host)
+    if address.is_loopback:
+        address = IPv4Address('10.0.2.2')
+    index = args.index('user,id=net0')
+    args[index] += f',hostfwd=tcp:127.0.0.1:{port}-:{port}'
+    peer = address.packed + port.to_bytes(2, 'big')
+    (esp/'journal-peer').write_bytes(peer)
+    key = esp/'journal-key'
+    with os.fdopen(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
+        stream.write(secrets.token_bytes(32))
+        owner = Path(__file__).stat()
+        os.fchown(stream.fileno(), owner.st_uid, owner.st_gid)
+    with (esp/'limine.conf').open('a') as config:
+        config.write(CONTROL_MODULES)
+    return peer
+
+
+CONTROL_MODULES = ''.join(f'    module_path: boot():/{name}\n    module_string: aluminos-{name}-v1\n'
+                          for name in ('journal-peer', 'journal-key'))
+
+
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None):
     """Closed system image with separately admitted optional Intel ownership."""
     network = browser or mesa
     import intel_gpu_fixture
@@ -338,6 +373,8 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
                 f'    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v{3 if network else 2}\n')
     files_expected = ['EFI/BOOT/BOOTX64.EFI', 'kernel', 'launch-contract', 'limine.conf']
     if network:
+        if (esp/"LICENCE.iwlwifi_firmware").is_file():
+            files_expected.append("LICENCE.iwlwifi_firmware")
         modules = [('boot-time','aluminos-time-v1'), ('https-root.der','aluminos-https-root-v1'),
                              ('https-nonce','aluminos-https-nonce-v1')]
         if browser: modules.append(('browser-resources.tar','aluminos-browser-resources-v1'))
@@ -379,6 +416,11 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
         files_expected.append('nvme-write-request')
         if (esp/'nvme-write-request').read_bytes()!=nvme_request:
             raise RuntimeError('NVMe runtime request mismatch')
+    if control_peer is not None:
+        expected += CONTROL_MODULES
+        files_expected.extend(('journal-key', 'journal-peer'))
+        if (esp/'journal-peer').read_bytes() != control_peer or (esp/'journal-key').stat().st_size != 32:
+            raise RuntimeError('invalid desktop control modules')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     files = sorted(p.relative_to(esp).as_posix() for p in esp.rglob('*') if p.is_file())
@@ -405,6 +447,79 @@ def ethernet_port(selection, devices=Path('/sys/bus/usb/devices')):
     raise ValueError(f'Cannot select USB Ethernet port {selection}; available ports: {sorted(candidates)}')
 
 
+def ethernet_controller(port, devices=Path('/sys/bus/usb/devices')):
+    usb_device = (devices / port).resolve(strict=True)
+    for parent in usb_device.parents:
+        if re.fullmatch(r'usb[0-9]+', parent.name):
+            controller = parent.parent
+            if (controller / 'class').read_text().strip() == '0x0c0330':
+                if usb_device.parent == parent or (usb_device.parent / 'bDeviceClass').read_text().strip() != '09':
+                    raise ValueError(f'USB Ethernet port {port} has no external parent hub')
+                return controller
+            break
+    raise ValueError(f'No PCI xHCI controller for USB port {port}')
+
+
+def ethernet_hub_branch(port, devices=Path('/sys/bus/usb/devices')):
+    device = (devices / port).resolve(strict=True)
+    branch = []
+    while (device / 'idVendor').exists() and not re.fullmatch(r'usb[0-9]+', device.name):
+        route = 0
+        for depth, number in enumerate(device.name.split('-', 1)[1].split('.')[1:]):
+            route |= int(number) << (depth * 4)
+        identity = ':'.join((device / field).read_text().strip().lower() for field in ('idVendor', 'idProduct'))
+        branch.append((route, identity))
+        device = device.parent
+    if len(branch) < 2:
+        raise ValueError('Expected a USB Ethernet adapter downstream of a hub')
+    return list(reversed(branch))
+
+
+def verify_guest_hub_branch(branch, serial):
+    ports = {}
+    for root, route, identity in re.findall(r'^AluminOS: USB device root-port=(\d+) route=(0x[0-9a-f]+) id=([0-9a-f]{4}:[0-9a-f]{4})\s*$', serial, re.M):
+        ports.setdefault(int(root), {})[int(route, 16)] = identity
+    for devices in ports.values():
+        if all(devices.get(route) == identity for route, identity in branch):
+            return
+    raise RuntimeError(f'Guest did not enumerate the physical USB Ethernet branch {branch}')
+
+
+@contextmanager
+def assign_usb_controller(controller):
+    if controller is None:
+        yield
+        return
+    members = list((controller / 'iommu_group/devices').iterdir())
+    attached = []
+    for member in members:
+        driver_link = member / 'driver'
+        if driver_link.exists():
+            driver = driver_link.resolve()
+            if member.name == controller.name:
+                if driver.name != 'xhci_hcd':
+                    raise RuntimeError(f'Unexpected xHCI driver {driver.name}')
+            elif driver.name != 'intel_pmc_ssram_telemetry':
+                raise RuntimeError(f'Cannot release IOMMU group member {member.name} ({driver.name})')
+            attached.append((member, driver))
+    for interface in Path('/sys/class/net').iterdir():
+        if (interface / 'wireless').exists() and interface.resolve().is_relative_to(controller):
+            raise RuntimeError(f'Controller hosts Wi-Fi interface {interface.name}')
+    subprocess.run(['modprobe', 'vfio-pci'], check=True)
+    vfio = Path('/sys/bus/pci/drivers/vfio-pci')
+    with ExitStack() as restore:
+        for member, driver in attached:
+            (driver / 'unbind').write_text(member.name)
+            restore.callback((driver / 'bind').write_text, member.name)
+        override = controller / 'driver_override'
+        previous = override.read_text().strip()
+        override.write_text('vfio-pci')
+        restore.callback(override.write_text, '\n' if previous == '(null)' else previous + '\n')
+        (vfio / 'bind').write_text(controller.name)
+        restore.callback((vfio / 'unbind').write_text, controller.name)
+        yield
+
+
 def browser_arguments(args, *, relative_pointer=False, usb_ethernet=None):
     import usb_input
     """Extend only the fixed native launch; no caller-supplied device arguments."""
@@ -417,6 +532,10 @@ def browser_arguments(args, *, relative_pointer=False, usb_ethernet=None):
     args += ['-mem-prealloc']
     code = args.index('if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd')
     args[code] = f'if=pflash,format=raw,readonly=on,file={BROWSER_CODE}'
+    if isinstance(usb_ethernet, Path):
+        return args + ['-nic', 'none', '-device', f'vfio-pci,host={usb_ethernet.name}',
+                       '-device', 'virtio-keyboard-pci,disable-legacy=on',
+                       '-device', 'virtio-tablet-pci,disable-legacy=on']
     if usb_ethernet:
         if not re.fullmatch(r'[0-9]+-[0-9]+(?:\.[0-9]+)*', usb_ethernet):
             raise ValueError('invalid USB bus-port path')
@@ -440,9 +559,16 @@ def publish_verified_root(volume,outcomes,expected):
     volume.commit()
 
 
+def deployment_paths(esp):
+    # Pin this boot generation while keeping installed applications and profiles
+    # on the deployment selected by the caller.
+    return esp.resolve(strict=True), esp.parent.resolve(strict=True)
+
+
 class SystemVolume:
     """One deployment root, with uncommitted state retained in invocation evidence."""
-    def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False):
+    def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False,usb_root=False,deployment=None):
+        self.usb_root=usb_root
         self.read_diagnostic=read_diagnostic
         sys.path.insert(0,str(root/'toolchains/ext4'))
         from browser_volume import resources,create,verify,debug
@@ -456,7 +582,7 @@ class SystemVolume:
         self.digest=hashlib.sha256(self.bundle.read_bytes()).hexdigest()
         self.files=resources(self.bundle,self.digest)
         new_resources=self.files.copy()
-        self.store=SystemRootStore(esp.parent)
+        self.store=SystemRootStore(deployment if deployment is not None else esp.parent)
         self.path=directory/'system-root.raw'
         if self.store.receipt.exists() or self.store.receipt.is_symlink():
             active,receipt=self.store.active()
@@ -540,7 +666,7 @@ class SystemVolume:
         if self._identity() != self.identity or ',' in str(self.path):
             raise RuntimeError('browser root volume replaced or resized')
 
-    def arguments(self):
+    def arguments(self, *, boot_first=False):
         self.check_identity()
         if self.boot_path is None:raise RuntimeError('browser requires prepared GPT image')
         info=self.boot_path.lstat()
@@ -548,7 +674,15 @@ class SystemVolume:
         if (info.st_dev,info.st_ino,info.st_size,info.st_mode)!=(old.st_dev,old.st_ino,old.st_size,old.st_mode):
             raise RuntimeError('browser GPT image replaced or resized')
         if ',' in str(self.boot_path):raise RuntimeError('invalid GPT path')
-        return root_disk_arguments(self.boot_path)
+        args=root_disk_arguments(self.boot_path)
+        if self.usb_root:
+            import usb_input
+            controller = [] if usb_input.enabled() else ['-device','qemu-xhci,id=rootusb']
+            bus = 'usb.0' if usb_input.enabled() else 'rootusb.0'
+            args = args[:2]+controller+['-device',f'usb-storage,bus={bus},drive=rootfs']
+        if boot_first:
+            args[-1] += ',bootindex=1'
+        return args
 
     def verify(self, directory):
         self.arguments()
@@ -1203,7 +1337,7 @@ def native_guest_failure(serial):
     for line in serial.splitlines():
         if re.match(r'^\S*/skia/src/[^:]+:\d+: fatal error: ', line):
             return line
-        if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: kernel panic at ', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
+        if line.startswith(('panicked at ', 'VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: kernel panic at ', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
 
@@ -1228,11 +1362,11 @@ def exercise_usb_with_trace(qmp,trace,read,deadline,directory):
         trace.flush()
 
 
-def finish_device_diagnostics(qmp,trace,read,deadline,directory,profile):
+def finish_device_diagnostics(qmp,trace,read,deadline,directory,profile,usb_root=False,managed=False):
     import usb_input
     import nvme_fixture
     import intel_gpu_fixture
-    if profile or not (usb_input.enabled() or nvme_fixture.enabled() or intel_gpu_fixture.enabled()):
+    if profile or not (managed or usb_root or usb_input.enabled() or nvme_fixture.enabled() or intel_gpu_fixture.enabled()):
         return
     if 'system-shutdown completed' not in read():
         # The eraser probe clicks the desktop, after focused-window interactions.
@@ -1741,7 +1875,7 @@ def finish_game(qmp, read_serial, directory, observe, hold):
         send_command(qmp,'quit')
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None, usb_ethernet=None):
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None, usb_ethernet=None, journal_peer=None):
     import shutil
     directory.mkdir()
     chronology = SerialChronology(directory)
@@ -1750,6 +1884,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     # A short socket path avoids AF_UNIX's 108-byte limit.
     qmp_path = Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
     args = base_arguments(directory,qmp_path)
+    observation_qmp=qmp_path.with_suffix('.observe.sock')
+    if browser_observe:
+        # Allow the operator to send normal seat input while the validator
+        # retains its own independent event stream and QMP connection.
+        args += ['-qmp',f'unix:{observation_qmp},server=on,wait=off']
     require_hda = any(arg.startswith(f'vfio-pci,host={AUDIO},') for arg in args)
     video_options = {} if video_stability else {'require_hda': require_hda}
     browser = native_probe == 'browser'
@@ -1815,17 +1954,19 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         usb_input.stage_network_selection(esp, network_mode)
         nvme_fixture.stage_request(esp)
         import intel_gpu_fixture
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload())
+        peer = stage_control(esp, args, journal_peer) if journal_peer else None
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer)
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
         root_volume.prepare_boot(esp,directory)
-        args += root_volume.arguments()
+        args += root_volume.arguments(boot_first=True)
+        args += ['-boot', 'strict=on']
     args += qemu_block_trace_arguments(directory, root_volume)
     args = qemu_launch_command(args,benchmark=game)
     (directory/'command.json').write_text(json.dumps(args, indent=2))
     physical_configuration = None
-    if usb_ethernet:
+    if isinstance(usb_ethernet, str):
         physical_configuration = Path('/sys/bus/usb/devices') / usb_ethernet / 'bConfigurationValue'
         host_configuration = physical_configuration.read_text().strip()
     qmp = None
@@ -1889,6 +2030,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     time.sleep(.05)
                 else:
                     raise RuntimeError('Google page did not reach completed scanout via USB Ethernet')
+                if browser_observe:
+                    hold_vm_observation(directory, proc, fixture, qmp, resume=False)
+                    deadline = time.monotonic() + seconds
                 lifecycle = shutdown(qmp, trace, directory, deadline)
                 trace.collect(force=True)
                 events = [json.loads(row) for row in (directory/'trace/events.jsonl').read_text().splitlines()]
@@ -2005,7 +2149,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 if drag is not None:
                     (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
                 if not browser_observe:
-                    finish_device_diagnostics(qmp,trace,chronology.read,deadline,directory,root_volume.profile)
+                    finish_device_diagnostics(qmp,trace,chronology.read,deadline,directory,root_volume.profile,root_volume.usb_root)
                 from scanout_samples import summarize
                 from scanout_capture import completed_source
                 def collect_capture():
@@ -2120,9 +2264,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     if browser_observe=='audio':
                         from browser_audio_observation import prepare
                         observation_prepare=lambda:prepare(qmp,trace,directory)
+                    elif browser_observe=='interactive':observation_prepare=None
                     else:observation_prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory)
                     hold_vm_observation(directory,proc,fixture,qmp,prepare=observation_prepare)
-                    finish_device_diagnostics(qmp,trace,chronology.read,time.monotonic()+25,directory,root_volume.profile)
+                    finish_device_diagnostics(qmp,trace,chronology.read,time.monotonic()+25,directory,root_volume.profile,root_volume.usb_root,managed=journal_peer is not None)
                 if root_volume.profile:
                     from browser_profile import run as profile_run
                     profile_run(qmp,trace,directory,root_volume.nonce,root_volume.phase,drag.summary(),deadline)
@@ -2258,6 +2403,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             if network:
                 nvme_fixture.close(directory)
             qmp_path.unlink(missing_ok=True)
+            observation_qmp.unlink(missing_ok=True)
             if physical_configuration is not None and physical_configuration.read_text().strip() != host_configuration:
                 physical_configuration.write_text(host_configuration)
 
@@ -2302,10 +2448,10 @@ def native_probe_kind(mode):
             'retained':'nvidia-retained-display'}.get(mode,'nvidia-native-dma' if mode else 'vfio-assignment-only')
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None, usb_ethernet=None):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None, usb_ethernet=None, journal_peer=None):
     outcome = {'success': False, 'kind': native_probe_kind(native_probe)}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume, usb_ethernet)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume, usb_ethernet, journal_peer)
         if native_probe in ('browser','game','intel'):
             root_volume.verify(directory)
             outcome['ext4_volume_verified'] = True
@@ -2350,7 +2496,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             import nvme_fixture
             outcome['nvme']=nvme_fixture.verify(directory,(directory/'serial.log').read_text())
             import intel_gpu_fixture
-            outcome['intel']=intel_gpu_fixture.verify((directory/'serial.log').read_text())
+            outcome['intel']=intel_gpu_fixture.verify((directory/'serial.log').read_text(), qualification=False)
             import usb_input
             if usb_input.enabled():
                 outcome['usb_service']=usb_input.verify_service((directory/'serial.log').read_text(),http=True)
@@ -2427,7 +2573,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
     p.add_argument('--cycles', type=int, choices=(1,2), help='explicit browser/Mesa reset cycles; default 2, or 1 for observation')
-    p.add_argument('--browser-observe', nargs='?', const='motion', choices=('motion','audio'), default=False, help='hold qualified browser for motion or HDMI/DP audio observation until explicitly released')
+    p.add_argument('--browser-observe', nargs='?', const='motion', choices=('motion','audio','interactive'), default=False, help='hold the desktop for interactive use, motion or audio observation until explicitly released')
     p.add_argument('--observation-video', type=Path, help='temporary user media for audio observation only; never a qualification fixture')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
     p.add_argument('--ext4-read-diagnostic', action='store_true', help='qualify concurrent shared-root clients before application entry')
@@ -2445,6 +2591,7 @@ def main():
     p.add_argument('--require-skia', action='store_true', help='require Skia Ganesh/Vulkan pixel oracle and allocator reclamation')
     p.add_argument('--native-mesa', action='store_true', help='validate native Mesa task with retained GPU ownership')
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
+    p.add_argument('--journal-peer', help='journal receiver IPv4:port; forward desktop control to runner loopback')
     p.add_argument('--game-assets', type=Path, help='native vkQuake with an owned ext4 game volume')
     p.add_argument('--intel-offscreen',action='store_true',help='Intel offscreen session in the ordinary system image')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
@@ -2452,9 +2599,17 @@ def main():
     p.add_argument('--game-vsync',type=int,choices=(0,1),default=1)
     p.add_argument('--game-gpu-timing',type=int,choices=(0,1),default=0)
     p.add_argument('--linux-game',type=Path,help='authenticated owned Linux comparison image selector')
-    p.add_argument('--usb-ethernet')
+    usb = p.add_mutually_exclusive_group()
+    usb.add_argument('--usb-ethernet')
+    p.add_argument('--usb-root', action='store_true')
+    usb.add_argument('--usb-hub', action='store_true')
     opts = p.parse_args()
-    if opts.usb_ethernet:
+    port = ethernet_port('auto') if opts.usb_hub else None
+    controller = ethernet_controller(port) if port else None
+    branch = ethernet_hub_branch(port) if port else None
+    if controller:
+        opts.usb_ethernet = controller
+    elif opts.usb_ethernet:
         opts.usb_ethernet = ethernet_port(opts.usb_ethernet)
     if opts.ext4_read_diagnostic and not (opts.browser or opts.game_assets):p.error("ext4-read-diagnostic requires the ordinary browser or game system root")
     try: cycles=gpu_cycle_count(opts.browser or opts.intel_offscreen,opts.browser_observe,opts.cycles,mesa=opts.native_mesa)
@@ -2496,6 +2651,8 @@ def main():
     if opts.linux_game:
         if opts.native_probe or opts.browser or opts.native_mesa or opts.game_assets or opts.reserve or opts.esp is None:p.error('Linux comparison requires only its image and paired ESP')
         cycles=1
+    if opts.journal_peer and (not opts.browser or opts.usb_ethernet or opts.usb_hub):
+        p.error('desktop control forwarding requires the virtual network interface')
     if opts.game_observe and not opts.game_assets:p.error('game observation requires native game assets')
     if opts.game_assets:
         if opts.native_probe or opts.browser or opts.native_mesa:p.error('choose one native application')
@@ -2507,7 +2664,7 @@ def main():
     if opts.native_probe and (opts.esp is None or opts.reserve):
         p.error('native-probe requires ESP and cannot reserve the host device')
     if opts.esp is not None:
-        opts.esp = opts.esp.resolve(strict=True)
+        opts.esp, deployment = deployment_paths(opts.esp)
         if ',' in str(opts.esp) or not (opts.esp/'EFI/BOOT/BOOTX64.EFI').is_file():
             p.error('ESP must contain EFI/BOOT/BOOTX64.EFI and no comma in its path')
     if not 1 <= opts.seconds <= 300:
@@ -2552,16 +2709,18 @@ def main():
                     run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning,opts.game_vsync,bool(opts.game_gpu_timing),intel_gpu_fixture)
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
-                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic) if opts.game_assets or opts.browser or opts.intel_offscreen else None
+                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic,usb_root=opts.usb_root,deployment=deployment) if opts.game_assets or opts.browser or opts.intel_offscreen else None
                 if opts.game_assets:root_volume.observe=opts.game_observe
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe if i==0 else False, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video, video_stability=opts.video_stability, root_volume=root_volume, usb_ethernet=opts.usb_ethernet)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe if i==0 else False, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video, video_stability=opts.video_stability, root_volume=root_volume, usb_ethernet=opts.usb_ethernet,journal_peer=opts.journal_peer)
+                    if branch:
+                        verify_guest_hub_branch(branch, (directory/'serial.log').read_text())
                     result['cycles'] += 1
                 return root_volume
             import intel_gpu_fixture
-            with intel_gpu_fixture.assignment(out,cycles*opts.seconds):
+            with intel_gpu_fixture.assignment(out,cycles*opts.seconds), assign_usb_controller(controller):
                 root_volume=checks()
             outcomes=[json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)]
             result['gpu_rendering_tested'] = gpu_cycles_verified(outcomes,expected=cycles,presentation=False)

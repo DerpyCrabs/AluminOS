@@ -12,6 +12,7 @@ Optional<Requests::NetworkError> error_from_native(uint32_t error)
     case ALUMINOS_BROWSER_NETWORK_DNS: return E::UnableToResolveHost;
     case ALUMINOS_BROWSER_NETWORK_CONNECT: return E::UnableToConnect;
     case ALUMINOS_BROWSER_NETWORK_TIMEOUT: return E::TimeoutReached;
+    case ALUMINOS_BROWSER_NETWORK_INCOMPLETE: return E::IncompleteContent;
     case ALUMINOS_BROWSER_NETWORK_TLS: return E::SSLHandshakeFailed;
     case ALUMINOS_BROWSER_NETWORK_CERTIFICATE: return E::SSLVerificationFailed;
     default: return E::Unknown;

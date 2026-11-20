@@ -4,14 +4,14 @@ import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
 import { taskWindows, decorationChrome, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
 import './themes.css'
-import { WorkspaceLayout, outputFor } from './workspace'
+import { WorkspaceLayout, moveToOutput, outputFor } from './workspace'
 import { DEFAULT_THEME, readTheme, writeTheme, resolveTheme, type Theme } from './theme'
 import { Icon } from './Icon'
 import { canLaunchApplication, canSelectInOs, connectionError, connectionStatus, serverName, type ConnectionBridge, type ConnectionSnapshot } from './connection'
 
 declare global { interface Window { aluminosShell?: ShellBridge; derpConnection?: ConnectionBridge } }
-interface Model { readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>>; readonly theme: Theme; readonly canRestore: boolean; readonly connection: ConnectionSnapshot | null; readonly serverOpen: boolean; readonly serverOrigin: string; readonly serverDirty: boolean; readonly serverError: string; readonly connectionReadError: string }
-const owner = modelOwner<Model>({ state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {}, theme: DEFAULT_THEME, canRestore: false, connection: null, serverOpen: false, serverOrigin: '', serverDirty: false, serverError: '', connectionReadError: '' })
+interface Model { readonly displaysOpen: boolean; readonly activeWindow: string | null; readonly state: ShellState | null; readonly tasks: readonly WindowRecord[]; readonly error: string; readonly launcher: boolean; readonly address: string; readonly drafts: Readonly<Record<string, string>>; readonly theme: Theme; readonly canRestore: boolean; readonly connection: ConnectionSnapshot | null; readonly wifiOpen: boolean; readonly wifiIndex: number | null; readonly wifiMessage: string; readonly serverOpen: boolean; readonly serverOrigin: string; readonly serverDirty: boolean; readonly serverError: string; readonly connectionReadError: string }
+const owner = modelOwner<Model>({ displaysOpen: false, activeWindow: null, state: null, tasks: [], error: '', launcher: false, address: 'https://ladybird.org', drafts: {}, theme: DEFAULT_THEME, canRestore: false, connection: null, wifiOpen: false, wifiIndex: null, wifiMessage: '', serverOpen: false, serverOrigin: '', serverDirty: false, serverError: '', connectionReadError: '' })
 const layout = new WorkspaceLayout()
 const bridge = () => {
   if (!window.aluminosShell) throw new Error('Waiting for the desktop connection')
@@ -35,7 +35,7 @@ function refresh() {
     const live = new Set(state.windows.map(w => w.id))
     const entries = Object.entries(current.drafts).filter(([id]) => live.has(id))
     const drafts = entries.length === Object.keys(current.drafts).length ? current.drafts : Object.fromEntries(entries)
-    owner.patch({ state, ...(state.theme ? { theme: state.theme } : {}), tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating(), ...connectionState, ...(!current.serverDirty ? { serverOrigin: connection?.selected?.kind === 'external' ? connection.selected.origin : current.serverOrigin } : {}) })
+    owner.patch({ state, activeWindow: state.focused ?? (current.activeWindow && live.has(current.activeWindow) ? current.activeWindow : null), ...(state.theme ? { theme: state.theme } : {}), tasks: taskWindows(current.tasks, state.windows), error: '', drafts, canRestore: layout.hasFloating(), ...connectionState, ...(!current.serverDirty ? { serverOrigin: connection?.selected?.kind === 'external' ? connection.selected.origin : current.serverOrigin } : {}) })
   })
 }
 function accepted(ok: boolean, message = 'The window could not complete that action') { if (!ok) throw new Error(message) }
@@ -62,7 +62,7 @@ function addressShortcut(event: KeyboardEvent) {
   if (address) {
     focusLauncherAddress = false
     perform(() => { address.focus(); address.select() })
-  } else owner.patch({ launcher: true, serverOpen: false })
+  } else owner.patch({ displaysOpen: false, launcher: true, wifiOpen: false, serverOpen: false })
 }
 function applyTheme(theme: Theme) {
   const resolved = resolveTheme(theme, (systemPreference?.matches ?? false))
@@ -98,6 +98,17 @@ function maximize(id: string) {
     layout.maximize(item, outputFor(item.bounds, state), r => bounds(id, r)); refresh()
   })
 }
+function moveWindow(index: number) {
+  perform(() => {
+    const state = bridge().snapshot()
+    const item = state.windows.find(window => window.id === owner.read().activeWindow && !window.closing)
+    const output = state.outputs?.[index]
+    if (item && output) {
+      bounds(item.id, moveToOutput(item.bounds, outputFor(item.bounds, state), output))
+      focus(item.id)
+    }
+  })
+}
 function workspace(restore: boolean) {
   const ok = perform(() => {
     const state = bridge().snapshot()
@@ -108,10 +119,10 @@ function workspace(restore: boolean) {
   refresh(); owner.patch({ canRestore: layout.hasFloating(), ...(!ok ? { error } : {}) })
 }
 function dismissLauncher(event: KeyboardEvent) {
-  if (event.key === 'Escape' && (owner.read().launcher || owner.read().serverOpen)) { event.preventDefault(); focusLauncherAddress = false; owner.patch({ launcher: false, serverOpen: false }) }
+  if (event.key === 'Escape' && (owner.read().displaysOpen || owner.read().launcher || owner.read().wifiOpen || owner.read().serverOpen)) { event.preventDefault(); focusLauncherAddress = false; owner.patch({ displaysOpen: false, launcher: false, wifiOpen: false, serverOpen: false }) }
 }
-function toggleLauncher() { focusLauncherAddress = false; owner.patch({ launcher: !owner.read().launcher, serverOpen: false }) }
-function toggleServer() { focusLauncherAddress = false; owner.patch({ serverOpen: !owner.read().serverOpen, launcher: false }) }
+function toggleLauncher() { focusLauncherAddress = false; owner.patch({ displaysOpen: false, launcher: !owner.read().launcher, wifiOpen: false, serverOpen: false }) }
+function toggleServer() { focusLauncherAddress = false; owner.patch({ displaysOpen: false, wifiOpen: false, serverOpen: !owner.read().serverOpen, launcher: false }) }
 function readConnection(): { connection: ConnectionSnapshot | null; connectionReadError: string } {
   try { return { connection: window.derpConnection?.getConnection() ?? null, connectionReadError: '' } }
   catch (error) { return { connection: null, connectionReadError: connectionError(error) } }
@@ -161,7 +172,7 @@ function publishRegions() {
     }
   }
   // These stable semantic targets travel with the raster, not the current DOM.
-  for (const [target, selector] of [[1, '#address'], [2, '[data-application="derp"]'], [3, '.launcher-toggle']] as const) {
+  for (const [target, selector] of [[1, '#address'], [2, '[data-application="derp"]'], [3, '.launcher-toggle'], [4, '.display-settings']] as const) {
     const element = document.querySelector<HTMLElement>(selector)
     if (!element || element.hasAttribute('disabled')) continue
     const b = element.getBoundingClientRect()
@@ -179,7 +190,7 @@ const promotedSurface = domMount((element: HTMLElement) => {
   return () => { observer?.disconnect(); promotedElements.delete(element); publishRegions() }
 })
 function launch(action: () => boolean, message: string) {
-  perform(() => { accepted(action(), message); focusLauncherAddress = false; owner.patch({ launcher: false, error: '' }); refresh() })
+  perform(() => { accepted(action(), message); focusLauncherAddress = false; owner.patch({ displaysOpen: false, launcher: false, error: '' }); refresh() })
 }
 function openBrowser(url: string) { launch(() => bridge().createBrowser(url), 'The browser could not be opened') }
 function openApplication() {
@@ -220,11 +231,32 @@ const App = view<Model>(model => {
     </div>)}
     {!decoration ? <><header class="panel" use={promotedSurface}><button class="launcher-toggle" aria-expanded={model.launcher} onClick={toggleLauncher}><span class="brand-mark">A</span>AluminOS<span class="chevron"><Icon name="down" /></span></button>
       <nav class="tasks" aria-label="Open windows">{list(model.tasks, item => item.id, item => <button class={`task ${state.focused === item.id ? 'selected' : ''}`} data-window-id={item.id} disabled={item.closing} onClick={() => focus(item.id)}>{item.title || 'Untitled'}</button>)}</nav>
+      {state.wifi && <button class="wifi-toggle" aria-expanded={model.wifiOpen} onClick={() => owner.patch({ displaysOpen: false, wifiOpen: !model.wifiOpen, wifiIndex: null, wifiMessage: '', serverOpen: false, launcher: false })}>Wi-Fi</button>}
       <button class="server-toggle" aria-expanded={model.serverOpen} onClick={toggleServer}>Server</button>
       <div class="workspace-actions" aria-label="Workspace layout"><button onClick={() => workspace(false)} disabled={!state.windows.some(w => !w.closing)}>Tile windows</button><button onClick={() => workspace(true)} disabled={!model.canRestore}>Restore layout</button></div>
+      {((state.outputs?.length ?? 0) > 1 || state.outputs?.some(o => (o.refreshOptions?.length ?? 0) > 1)) && <button class="display-settings" aria-expanded={model.displaysOpen} onClick={() => owner.patch({ displaysOpen: !model.displaysOpen, launcher: false, wifiOpen: false, serverOpen: false })}>Displays</button>}
       <span class="system-status">{state.output.width} × {state.output.height}</span>
     </header>
-    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" disabled={!canLaunchApplication(model.connection, window.derpConnection !== undefined)} onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><section class="theme-settings" aria-label="Appearance"><fieldset><legend>Palette</legend><div class="theme-options">{(['default', 'caffeine', 'cosmic-night'] as const).map(palette => <button type="button" data-palette={palette} aria-pressed={model.theme.palette === palette} onClick={() => selectTheme({ ...owner.read().theme, palette })}>{palette === 'cosmic-night' ? 'Cosmic Night' : palette === 'caffeine' ? 'Caffeine' : 'Default'}</button>)}</div></fieldset><fieldset><legend>Appearance</legend><div class="theme-options">{(['dark', 'light', 'system'] as const).map(mode => <button type="button" data-mode={mode} aria-pressed={model.theme.mode === mode} onClick={() => selectTheme({ ...owner.read().theme, mode })}>{mode === 'dark' ? 'Dark' : mode === 'light' ? 'Light' : 'System'}</button>)}</div></fieldset></section><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.displaysOpen && <section class="server-panel" aria-label="Displays" use={promotedSurface}>
+      {state.outputs?.map((output, index) => <fieldset><legend>Display {index + 1} · {output.width} × {output.height}</legend>
+        {(output.refreshOptions ?? []).map(rate => <button use={promotedSurface} data-rate={rate} aria-pressed={output.refreshMilliHz === rate} disabled={output.refreshMilliHz === rate} onClick={() => perform(() => accepted(bridge().selectRefresh?.(index,rate) === true, 'Display mode request declined'))}>{Number((rate / 1000).toFixed(2))} Hz</button>)}
+        {model.activeWindow && <button use={promotedSurface} data-destination={index} onClick={() => moveWindow(index)}>Move window here</button>}
+      </fieldset>)}
+    </section>}
+    {model.launcher ? <section class="launcher" aria-label="Applications" use={promotedSurface}><div class="section-label">YOUR WORKSPACE</div><h1>A place to begin.</h1><p>Open an app or explore the web.</p><button class="app-tile" onClick={() => openBrowser('https://ladybird.org')}><span class="app-icon"><Icon name="browser" /></span><span><strong>Ladybird</strong><small>Explore the web</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="derp" disabled={!canLaunchApplication(model.connection, window.derpConnection !== undefined)} onClick={openApplication}><span class="app-icon"><Icon name="app" /></span><span><strong>Derp Media Server</strong><small>Browse your library</small></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="camera" onClick={() => launch(() => bridge().openApplication('camera'), 'Camera could not be opened')}><span class="app-icon"><Icon name="app" /></span><span><strong>Camera</strong></span><span><Icon name="external" /></span></button><button class="app-tile" data-application="vkquake" onClick={() => launch(() => bridge().openApplication('vkquake'), 'vkQuake could not be opened')}><span class="app-icon"><Icon name="app" /></span><span><strong>vkQuake</strong></span><span><Icon name="external" /></span></button><form onSubmit={(e: SubmitEvent) => { e.preventDefault(); openBrowser(owner.read().address) }}><label for="address">Open an address</label><div class="address-row"><input id="address" type="url" use={launcherAddressMount} value={model.address} onInput={(e: Event) => owner.patch({ address: (e.target as HTMLInputElement).value })} required /><button type="submit" aria-label="Open address"><Icon name="external" /></button></div></form><section class="theme-settings" aria-label="Appearance"><fieldset><legend>Palette</legend><div class="theme-options">{(['default', 'caffeine', 'cosmic-night'] as const).map(palette => <button type="button" data-palette={palette} aria-pressed={model.theme.palette === palette} onClick={() => selectTheme({ ...owner.read().theme, palette })}>{palette === 'cosmic-night' ? 'Cosmic Night' : palette === 'caffeine' ? 'Caffeine' : 'Default'}</button>)}</div></fieldset><fieldset><legend>Appearance</legend><div class="theme-options">{(['dark', 'light', 'system'] as const).map(mode => <button type="button" data-mode={mode} aria-pressed={model.theme.mode === mode} onClick={() => selectTheme({ ...owner.read().theme, mode })}>{mode === 'dark' ? 'Dark' : mode === 'light' ? 'Light' : 'System'}</button>)}</div></fieldset></section><div class="launcher-footer">{state.windows.length} open windows</div></section> : null}
+    {model.wifiOpen && state.wifi ? <section class="server-panel" aria-label="Wi-Fi networks" use={promotedSurface}>
+      <h1>Wi-Fi networks</h1>
+      {state.wifi.length ? <ul>{state.wifi.map((network, index) => <li><button type="button" disabled={!network.personal} aria-pressed={model.wifiIndex === index} onClick={() => owner.patch({ wifiIndex: index, wifiMessage: '' })}>{network.ssid || network.bssid} · Channel {network.channel}</button></li>)}</ul> : <p>No networks found.</p>}
+      {model.wifiIndex !== null ? <form onSubmit={(event: SubmitEvent) => {
+        event.preventDefault()
+        const input = (event.currentTarget as HTMLFormElement).querySelector<HTMLInputElement>('input')!
+        const index = owner.read().wifiIndex
+        const accepted = index !== null && bridge().connectWifi?.(index, input.value)
+        input.value = ''
+        owner.patch({ wifiMessage: accepted ? 'Connection requested.' : 'Could not start the connection.' })
+      }}><label for="wifi-password">Network password</label><input id="wifi-password" type="password" autocomplete="off" required minLength={8} maxLength={64} /><button type="submit">Connect</button></form> : null}
+      {model.wifiMessage ? <p role="status">{model.wifiMessage}</p> : null}
+    </section> : null}
     {model.serverOpen ? <section class="server-panel" aria-label="Application server" use={promotedSurface}>
       <h1>Application server</h1>
       {model.connection ? <div data-connection-generation={model.connection.generation} data-connection-state={model.connection.state} aria-live="polite"><p class="connection-status"><span class="connection-dot" data-state={model.connection.switching ? 'switching' : model.connection.state} aria-hidden="true" />{connectionStatus(model.connection)}</p><p class="server-selection">{serverName(model.connection.selected)}</p></div> : <p role="status">Server controls are not available.</p>}

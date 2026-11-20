@@ -32,7 +32,14 @@ pub enum Key {
     Insert,
     Delete,
     Function(u8),
+    Media(MediaKey),
+    Power,
+    Sleep,
+    Wake,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKey { VolumeUp, VolumeDown, Mute, NextTrack, PreviousTrack, FastForward, PlayPause, Stop }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyState {
     Pressed,
@@ -72,6 +79,8 @@ pub enum Event {
     Relative { axis: Axis, delta: i32 },
     /// Discrete wheel steps; positive moves content viewport right/down.
     Scroll { axis: Axis, steps: i32 },
+    /// Continuous scroll distance in 120ths of a discrete wheel step.
+    ScrollPrecise { axis: Axis, units: i32 },
     /// Digitizer state accompanying the position in the same batch. Pressure
     /// is normalized to 0..65535; zero means no contact.
     Pen { pressure: u16, eraser: bool },
@@ -106,6 +115,8 @@ pub enum Led {
 /// The slice is CPU-owned and valid only during the callback. Do not reenter source.
 pub trait InputSink {
     fn batch(&mut self, events: &[Event]);
+    /// Monotonic timestamp when the device owner observed this input.
+    fn batch_at(&mut self, events: &[Event], _observed_ns: u64) { self.batch(events); }
 }
 pub trait InputSource {
     fn capabilities(&self) -> Capabilities;

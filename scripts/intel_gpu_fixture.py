@@ -53,9 +53,9 @@ def reaped(process):
     if _active is None:raise RuntimeError('Intel owner disappeared before QEMU exit')
     (_active/'qemu-owner.json').unlink(missing_ok=True)
 
-def verify(serial):
+def verify(serial, *, qualification=True):
     if not enabled():return dict(enabled=False)
-    matches=re.findall(r'^AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06.0 bar0-bytes=(\d+) command=(\d+)$',serial,re.M)
+    matches=re.findall(r'^AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06\.0 bar0-bytes=(\d+) command=(\d+)$',serial,re.M)
     if matches!=[('16777216','0')]:raise ValueError('missing unique Intel PCI claim with DMA/decode disabled')
     ggtt=re.findall(r'^AluminOS: Intel GGTT initialized table-bytes=(\d+) address-bytes=(\d+) readback=verified bme=admitted$',serial,re.M)
     if ggtt!=[('8388608','4294967296')]:raise ValueError('missing unique verified Intel GGTT initialization')
@@ -68,10 +68,16 @@ def verify(serial):
     status=int(ready[0],16)
     if status>0xffffffff or status&1 or (status>>8)&255!=0xf0 or status>>30!=2:
         raise ValueError('GuC is not running authenticated firmware')
-    config=verify_hwconfig(serial)
-    verify_topology(serial,config[3],config[4])
     ct=re.findall(r'^AluminOS: Intel GuC CTB enabled bytes=(\d+) pat=(\d+)(?= |$)',serial,re.M)
     if ct!=[('24576','3')]:raise ValueError('missing unique coherent CTB registration')
+    if not qualification:
+        if 'AluminOS: Intel RCS registration=Reply' not in serial or 'AluminOS: Intel RCS disabled=Reply' not in serial:
+            raise ValueError('missing Intel render context registration or retirement')
+        if 'AluminOS: Intel RCS stream count=' in serial or 'AluminOS: Intel GuC CTB response=' in serial:
+            raise ValueError('diagnostic render workload on ordinary desktop')
+        return dict(enabled=True, guc_ready=True, rcs_registered=True, rcs_retired=True)
+    config=verify_hwconfig(serial)
+    verify_topology(serial,config[3],config[4])
     reply=re.findall(r'^AluminOS: Intel GuC CTB response=Reply \{ fence: (\d+), kind: Failure, data: (\d+), words: 2, next_head: (\d+) \} gpu-commands=0$',serial,re.M)
     if len(reply)!=1:raise ValueError('missing unique fenced CTB rejection')
     fence,error,head=map(int,reply[0])
@@ -109,7 +115,7 @@ def verify(serial):
     if batches!=expected_batches:raise ValueError('missing ordered independent PPGTT batch readbacks')
     stream=re.findall(r'^AluminOS: Intel RCS stream count=(\d+) sequence=(0x[0-9a-f]+) tail=(\d+) wraps=(\d+) fence-bits=64 irq=each batch-value=0xba7c0003$',serial,re.M)
     if stream!=[('40','0x100000028','2880','1')]:raise ValueError('missing bounded RCS stream, ring wrap and 64-bit completion')
-    provider=re.findall(r'^AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started$',serial,re.M)
+    provider=re.findall(r'^AluminOS: Intel ANV provider address-space-switch=verified zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started$',serial,re.M)
     if len(provider)!=1:raise ValueError('missing unique native ANV provider allocation, zero fallback and execution qualification')
     retired=re.findall(r'^AluminOS: Intel RCS disabled=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} deregistered=Reply \{ fence: (\d+), kind: Event, data: 17920, words: 3, next_head: (\d+) \} context=1 backing=retained$',serial,re.M)
     if len(retired)!=1:raise ValueError('missing unique RCS disable and deregistration events')
@@ -226,16 +232,22 @@ def request_shutdown(qmp):
 
 def verify_runtime(returncode,serial):
     if returncode!=33:raise ValueError('Intel runtime did not exit through ordinary system shutdown')
-    markers=[
+    frame_markers=[
         'AluminOS: Intel ANV render generation=0 extent=64x64 pixels=4096 verified=1',
         'AluminOS: Intel ANV render generation=1 extent=96x64 pixels=6144 verified=1',
+    ]
+    lines=serial.splitlines()
+    frames=[line for line in lines if line.startswith('AluminOS: Intel ANV render generation=')]
+    if frames!=frame_markers*2:
+        raise ValueError('expected both render generations from each of two Intel Vulkan clients')
+    markers=[
         'AluminOS: Intel offscreen runtime=ready c-owner=verified gpu-value=0xc0a11c01 allocations=released triangle=verified',
         'AluminOS: Intel offscreen shutdown-command=ctrl-alt-delete',
         'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
         'AluminOS: Intel offscreen shutdown=verified context=retired input=joined',
         'AluminOS: EXT4 C program owner=stopped mount=clean',
     ]
-    positions=[]
+    positions=[serial.rindex(frame_markers[-1])]
     for marker in markers:
         if serial.splitlines().count(marker)!=1:raise ValueError('missing unique Intel runtime stage: '+marker)
         positions.append(serial.index(marker))

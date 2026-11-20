@@ -5,18 +5,21 @@ export interface WindowRecord {
   readonly canGoBack?: boolean; readonly canGoForward?: boolean
 }
 export interface ShellState {
+  readonly wifi?: readonly { ssid: string; bssid: string; channel: number; personal: boolean }[]
   readonly surfaceWindowId?: string | null
   readonly theme?: import('./theme').Theme
   readonly revision: string; readonly layoutRevision: string; readonly output: { readonly width: number; readonly height: number }
-  readonly outputs?: readonly Rect[]
+  readonly outputs?: readonly (Rect & { readonly displayId?: string; readonly refreshMilliHz?: number; readonly refreshOptions?: readonly number[] })[]
   readonly focused: string | null; readonly windows: readonly WindowRecord[]
 }
 export interface ShellBridge {
+  selectRefresh?(output: number, rate: number): boolean
+  connectWifi?(index: number, password: string): boolean
   snapshot(): ShellState
   setTheme(palette: string, mode: string): boolean
   commitFrame(layoutRevision: string, regions: readonly (Rect & { readonly target?: number })[]): boolean
   createBrowser(url: string): boolean
-  openApplication(application: 'derp'): boolean
+  openApplication(application: 'derp' | 'vkquake' | 'camera'): boolean
   navigate(id: string, url: string): boolean
   back(id: string): boolean
   forward(id: string): boolean

@@ -19,18 +19,18 @@ pub(crate) struct Channel {
     pending: spin::Mutex<Option<Pending>>,
     #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool,
 }
-struct Pending { host: &'static BootstrapHost, net: Option<FixedNet>, home: usize, config: aluminos_network::Config, stamp: u64 }
+struct Pending { host: &'static BootstrapHost, net: Option<FixedNet>, home: usize, config: aluminos_network::Config }
 struct Job {channel:Arc<Channel>,pending:Pending}
 static JOB: spin::Mutex<Option<Job>> = spin::Mutex::new(None);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
 impl Channel {
     /// Prepare the channel before BrowserOwner construction. Publish its worker
     /// job only after device-owner registration, via start().
-    pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize, stamp: u64) -> Result<Arc<Self>, ()> {
+    pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
         let channel = Arc::new(Self { supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
             owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:spin::Mutex::new(None), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
-        *channel.pending.lock()=Some(Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config,stamp});
+        *channel.pending.lock()=Some(Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config});
         Ok(channel)
     }
     pub(crate) fn start(self:&Arc<Self>)->Result<(),()> {
@@ -117,22 +117,57 @@ pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, f
     let channel = job.channel.clone();
     Some((scheduler.spawn(Box::new(stack), Box::new(tls), Task::new(move |thread| run(job, scheduler, thread))).expect("HTTP task"), channel))
 }
-fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -> Exit {
-    let Job {channel,pending:Pending{host,net,home,config,stamp}}=job;
-    #[cfg(all(feature="test-input",feature="native-smp"))]
-    let net=if crate::usb_network::requested(){
-        let selected=crate::usb_network::attach_worker(channel.clone()).and_then(|_|crate::usb_network::await_device(host));
-        match selected{
-            Ok(device)=>{drop(net);crate::application_runtime::record(format_args!("HTTP network transport=usb home={home}"));crate::native_http::Net::Usb{device,home}},
-            Err(_)=>{channel.supervisor.with(|s|s.fail());channel.finished.store(true,Ordering::Release);channel.notify_finished();return Exit(42);},
+fn offline(channel: &Arc<Channel>, thread: &dyn Thread, home:usize) -> Result<crate::native_http::Net,Exit> {
+    #[cfg(feature="test-browser-shell")]
+    crate::wifi_network::subscribe(channel);
+    loop {
+        let observed = channel.epoch.load(Ordering::Acquire);
+        #[cfg(feature="test-browser-shell")]
+        if let Some((device,network)) = crate::wifi_network::claim() { return Ok(crate::native_http::Net::Wifi { device, home,network }); }
+        let (closed, published) = channel.supervisor.with(|supervisor| {
+            let mut published = false;
+            while let Some(request) = supervisor.take_work() {
+                published |= supervisor.worker_finished(request.key, Terminal::Http(Error::InvalidRoute));
+            }
+            (supervisor.closed(), published)
+        });
+        if published { channel.notify_owner(); }
+        if closed {
+            channel.finished.store(true, Ordering::Release);
+            channel.notify_finished();
+            return Err(Exit(0));
         }
-    }else{crate::native_http::Net::from(net.expect("verified virtio network"))};
+        thread.wait(&channel.token, None, &mut || channel.epoch.load(Ordering::Acquire) == observed);
+    }
+}
+
+fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -> Exit {
+    let Job {channel,pending:Pending{host,net,home,config}}=job;
+    #[cfg(all(feature="test-input",feature="native-smp"))]
+    let net = if crate::usb_network::requested() {
+        let device = crate::usb_network::attach_worker(channel.clone())
+            .and_then(|_| crate::usb_network::await_device(host));
+        match device {
+            Ok(device) => {
+                crate::application_runtime::record(format_args!("HTTP network transport=usb home={home}"));
+                Some(crate::native_http::Net::Usb { device, home })
+            }
+            Err(_) => net.map(Into::into),
+        }
+    } else { net.map(Into::into) };
     #[cfg(not(all(feature="test-input",feature="native-smp")))]
-    let net = crate::native_http::Net::from(net.expect("verified virtio network"));
-    let mut worker = match crate::native_http::Worker::new(scheduler, host, net, config, stamp, channel.supervisor.clone()) {
+    let net = net.map(Into::into);
+    let net = match net {
+        Some(net) => net,
+        None => match offline(&channel, thread, home) { Ok(net) => net, Err(exit) => return exit },
+    };
+    let unix_time = |now| crate::application_runtime::services()?.clock.read(now).map(|(seconds, _)| seconds);
+    let mut worker = match crate::native_http::Worker::new(scheduler, host, net, config, unix_time, channel.supervisor.clone()) {
         Ok(worker) => worker,
         Err(_) => { channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
     };
+    #[cfg(feature="test-browser-shell")]
+    crate::wifi_network::subscribe(&channel);
     let mut ready_polls = 0u8;
     loop {
         let observed = channel.epoch.load(Ordering::Acquire);
@@ -164,12 +199,13 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
             thread.yield_now(); continue;
         }
         ready_polls = 0;
-        let deadline = if result.blocked || worker.quiescent() { None }
+        let background = worker.background_network_active();
+        let deadline = if result.blocked || worker.quiescent() { due.filter(|_| background) }
             else {
                 let cap = now.checked_add(10_000_000).expect("HTTP deadline");
                 Some(due.filter(|at| *at > now).map_or(cap, |at| at.min(cap)))
             };
-        match worker.prepare_wait(!result.blocked && !worker.quiescent()) {
+        match worker.prepare_wait(background || (!result.blocked && !worker.quiescent())) {
             Ok(true) => { thread.yield_now(); continue; }
             Ok(false) => (),
             Err(_) => { drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
@@ -183,9 +219,10 @@ struct Capture {
     channel: Arc<Channel>,
     delivery: Option<Delivery>,
     cpp: u64,
+    total: u64,
     headers: Vec<aluminos_browser_services::Header>,
 }
-pub(crate) fn capture(owner: &'static BrowserOwner, channel: Arc<Channel>, cpp: u64, delivery: Delivery) -> aluminos_executor::Task {
+pub(crate) fn capture(owner: &'static BrowserOwner, channel: Arc<Channel>, cpp: u64, total: u64, delivery: Delivery) -> aluminos_executor::Task {
     owner.assert_owner();
     let headers = match &delivery.completion().output {
         Output::Data(Data::Headers { fields, .. }) => fields.iter().map(|h| aluminos_browser_services::Header {
@@ -193,7 +230,7 @@ pub(crate) fn capture(owner: &'static BrowserOwner, channel: Arc<Channel>, cpp: 
         }).collect(),
         _ => Vec::new(),
     };
-    aluminos_executor::Task { capture: Box::into_raw(Box::new(Capture { owner, channel, delivery: Some(delivery), cpp, headers })).cast(),
+    aluminos_executor::Task { capture: Box::into_raw(Box::new(Capture { owner, channel, delivery: Some(delivery), cpp, total, headers })).cast(),
         run: Some(deliver), destroy: Some(destroy) }
 }
 pub(crate) fn terminal_error(terminal: &Terminal) -> u32 {
@@ -208,7 +245,7 @@ unsafe extern "C" fn deliver(pointer: *mut core::ffi::c_void) {
     let capture = unsafe { &*pointer.cast::<Capture>() };
     capture.owner.assert_owner();
     let callbacks = capture.owner.callbacks();
-    crate::browser_guest::native_response_diagnostic(capture.cpp, &capture.delivery.as_ref().expect("HTTP lease").completion().output);
+    crate::browser_guest::native_response_diagnostic(capture.cpp, capture.total, &capture.delivery.as_ref().expect("HTTP lease").completion().output);
     // SAFETY: admitted synchronous nonthrowing callbacks borrow the retained
     // native buffers/descriptors only for this call; no lock or IRQ mask spans it.
     unsafe {

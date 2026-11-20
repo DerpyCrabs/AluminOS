@@ -305,7 +305,7 @@ fn mapping_msr(index: u32) -> u64 {
 }
 fn mapping_mtrrs(bits: u8) -> Result<transition::cache::Mtrrs, Error> {
     let cap = mapping_msr(0xfe);
-    if cap & !0x5ff != 0 || cap & 255 > 16 || cap & (1 << 8) == 0 {
+    if !transition::cache::supports_ranges(cap) {
         return Err("x86 unsupported extension MTRRs".into());
     }
     let mut variable = [(0, 0); 16];
@@ -403,7 +403,7 @@ fn covered(manifest: &BootManifest, start: u64, end: u64, permissions: Permissio
 pub unsafe fn takeover(
     manifest: BootManifest,
     image: Image,
-    port: aluminos_acpi::SerialPort,
+    port: Option<aluminos_acpi::SerialPort>,
 ) -> Result<Active, Error> {
     // SAFETY: forwards the unchanged takeover contract with no display resource.
     unsafe { takeover_inner(manifest, image, port, None) }
@@ -418,7 +418,7 @@ pub unsafe fn takeover(
 pub unsafe fn takeover_display(
     manifest: BootManifest,
     image: Image,
-    port: aluminos_acpi::SerialPort,
+    port: Option<aluminos_acpi::SerialPort>,
     display: aluminos_display::ValidatedBootDisplay,
 ) -> Result<Active, Error> {
     // SAFETY: forwards the caller's authentic exclusive framebuffer ownership.
@@ -428,7 +428,7 @@ pub unsafe fn takeover_display(
 unsafe fn takeover_inner(
     manifest: BootManifest,
     image: Image,
-    port: aluminos_acpi::SerialPort,
+    port: Option<aluminos_acpi::SerialPort>,
     display: Option<aluminos_display::ValidatedBootDisplay>,
 ) -> Result<Active, Error> {
     let prepared = prepare_display(manifest, image, port, display)?;
@@ -528,12 +528,12 @@ pub(super) fn prepare(
     image: Image,
     port: aluminos_acpi::SerialPort,
 ) -> Result<Prepared, Error> {
-    prepare_display(manifest, image, port, None)
+    prepare_display(manifest, image, Some(port), None)
 }
 fn prepare_display(
     manifest: BootManifest,
     image: Image,
-    port: aluminos_acpi::SerialPort,
+    port: Option<aluminos_acpi::SerialPort>,
     display: Option<aluminos_display::ValidatedBootDisplay>,
 ) -> Result<Prepared, Error> {
     check_display(&manifest, display)?;
@@ -543,7 +543,7 @@ fn prepare_display(
             end: d.page_mapping().physical_range().end().get(),
         })
         .unwrap_or(Range { start: 0, end: 0 })];
-    if port.address_space != aluminos_acpi::AddressSpace::SystemIo {
+    if port.is_some_and(|p| p.address_space != aluminos_acpi::AddressSpace::SystemIo) {
         return Err(Error::Input("x86 takeover requires port console"));
     }
     let mut normal = [Range { start: 0, end: 0 }; MAP_CAPACITY];

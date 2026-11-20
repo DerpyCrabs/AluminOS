@@ -38,7 +38,12 @@ pub struct Clock {
 #[cfg(feature="native-x86-kvm-wall-clock")]
 pub type FreshSource = crate::arch::wall_clock::Source<crate::frame_owner::Pages<'static>,crate::arch::wall_clock::Hardware>;
 #[cfg(feature="native-x86-kvm-wall-clock")]
-pub struct FreshClock {
+pub enum FreshClock {
+    Kvm(KvmClock),
+    Firmware { seconds:u64, origin:u64 },
+}
+#[cfg(feature="native-x86-kvm-wall-clock")]
+pub struct KvmClock {
     sources:crate::arch::wall_clock::Sources<crate::frame_owner::Pages<'static>,crate::arch::wall_clock::Hardware,64>,
     anchor:crate::arch::wall_clock::Anchor,
     host:&'static crate::acpi_host::BootstrapHost,
@@ -75,16 +80,20 @@ impl Clock {
 impl FreshClock {
     #[cfg(feature="native-x86-kvm-wall-clock")]
     pub fn with_kvm(stamp:u64,host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames)->Option<Self> {
+        use aluminos_acpi::host::Host;
+        if matches!(crate::arch::wall_clock::Hardware::discover(),Err(crate::arch::wall_clock::Error::Unsupported)) {
+            return Some(Self::Firmware{seconds:stamp,origin:host.now_ns()});
+        }
         let sources=crate::arch::wall_clock::Sources::new();
         let cpu=crate::arch::runtime::current_cpu_index()?;
         let initial=sources.sample(cpu,||fresh_source(frames)).ok()?;
         let anchor=crate::arch::wall_clock::Anchor::new(stamp,initial).ok()?;
-        Some(Self{sources,anchor,host,frames})
+        Some(Self::Kvm(KvmClock{sources,anchor,host,frames}))
     }
     #[cfg(feature="native-x86-kvm-wall-clock")]
     pub fn fresh_sample(&self)->Option<(crate::arch::wall_clock::Sample,u64)> {
         use aluminos_acpi::host::Host;
-        let fresh=self;
+        let Self::Kvm(fresh)=self else{return None};
         // Initialization allocates only once on each CPU under the native
         // allocator mask; later calls reuse that CPU's exclusive pairing page.
         let saved=fresh.host.disable_interrupts();
@@ -97,7 +106,11 @@ impl FreshClock {
         fresh.host.restore_interrupts(saved);
         result
     }
-    pub fn read(&self,_now_ns:u64)->Option<(u64,u32)> {
+    pub fn read(&self,now_ns:u64)->Option<(u64,u32)> {
+        if let Self::Firmware{seconds,origin}=self {
+            let elapsed=now_ns.checked_sub(*origin)?;
+            return Some((seconds.checked_add(elapsed/1_000_000_000)?,(elapsed%1_000_000_000) as u32))
+        }
         let (sample,_)=self.fresh_sample()?;
         Some((sample.unix_ns/1_000_000_000,(sample.unix_ns%1_000_000_000)as u32))
     }

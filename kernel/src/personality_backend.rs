@@ -1079,6 +1079,17 @@ mod production {
             let tasks = self.tasks.lock();
             tasks.iter().flatten().find(|t| t.native == native).map(|t| t.id).unwrap_or_else(|| backend_failure!(self.hooks.fatal))
         }
+        fn set_task_name(&self, task: TaskId, name: &[u8]) -> Result<()> {
+            self.check();
+            let _mask = IrqMask::new(self.host);
+            let mut tasks = self.tasks.lock();
+            let t = tasks.iter_mut().flatten().find(|t| t.id == task).ok_or(Error::Missing)?;
+            t.name.try_reserve(name.len().saturating_sub(t.name.len())).map_err(|_| Error::Exhausted)?;
+            t.name.clear();
+            t.name.extend_from_slice(name);
+            t.length = name.len();
+            Ok(())
+        }
         fn task_name(&self, task: TaskId, out: &mut [u8]) -> Result<usize> {
             self.check(); let _mask = IrqMask::new(self.host);
             let tasks = self.tasks.lock();
@@ -1105,6 +1116,12 @@ mod production {
             // Single CPU cooperative execution: no task runs in the gap; IRQ
             // callbacks cannot enter the backend. Scheduler performs atomic
             // compare + registration + switch under its own transferred mask.
+            #[cfg(all(feature="test-browser",target_arch="x86_64",feature="test-network"))]
+            let _trace = if deadline.is_none() && crate::browser_guest::wait_tracing::enabled() {
+                let mut name = [0u8;32];
+                let len = self.task_name(_task,&mut name).unwrap_or(0);
+                crate::browser_guest::wait_tracing::enter(&name[..len],address,expected)
+            } else { None };
             let result = self.scheduler().wait(&token, deadline, &mut || word.load(Ordering::Acquire) == expected);
             {
                 let _mask = IrqMask::new(self.host);
@@ -1114,12 +1131,11 @@ mod production {
             fence(Ordering::Acquire);
             match result { WaitResult::Changed => Err(Error::CompareMismatch), WaitResult::Woken => Ok(()), WaitResult::TimedOut => Err(Error::TimedOut) }
         }
-        fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<()> {
+        fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<usize> {
             self.check(); let _mask = IrqMask::new(self.host);
             let token = self.waits.lock().find(word as *const AtomicI32 as usize);
             fence(Ordering::Release);
-            if let Some(token) = token { self.scheduler().wake(&token, wake == Wake::All); }
-            Ok(())
+            Ok(token.map_or(0, |token| self.scheduler().wake(&token, wake == Wake::All)))
         }
         fn yield_now(&self) { let _task = self.task_id(); self.scheduler().yield_now(); }
         fn exit_task(&self) -> ! {

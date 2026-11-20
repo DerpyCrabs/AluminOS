@@ -71,6 +71,7 @@ pub(crate) struct State {
     local:Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>,
     stopped: bool,
     pub desktop: Desktop,
+    #[cfg(feature="test-browser-skia")] pub sdl_windows:crate::desktop_window::Windows,
     pub window_registry:aluminos_desktop::shell::Registry,
     window: WindowId,
     view_id: u64,
@@ -108,7 +109,7 @@ pub(crate) struct State {
     #[cfg(feature="test-browser-mesa")] gpu_frame:Vec<u64>,
     #[cfg(feature="test-browser-mesa")] gpu_verification_requested:bool,
     #[cfg(feature="test-browser-mesa")] gpu_pending:Vec<Option<(OutputLayout,u64)>>,
-    #[cfg(feature="test-browser-mesa")] gpu_needed:Vec<bool>,
+    #[cfg(feature="test-browser-mesa")] gpu_needed:Vec<aluminos_scene::damage_rows::DamageRows>,
     #[cfg(feature="test-browser-mesa")] gpu_next:usize,
     #[cfg(feature="test-browser-mesa")] gpu_revision:u64,
     #[cfg(feature="test-browser-mesa")] gpu_observed_revision:u64,
@@ -126,27 +127,9 @@ pub(crate) struct State {
     pub handoff: Option<ChromeHandoff>,
     font: Option<aluminos_font::Font>,
 }
-pub(crate) struct FrameSignals {
-    pub publications:Vec<(u64,u64)>,
-    pub inputs:Vec<(u64,bool)>,
-}
-impl FrameSignals {
-    #[cfg(feature="test-browser-mesa")]
-    fn complete_outputs(self,ns:u64,outputs:&[(usize,u64)]) {
-        for &(start,_) in &self.inputs {
-            crate::ux_trace::record(ns,57,0,start,outputs.len() as u64);
-            for &(output,frame) in outputs {crate::ux_trace::record(ns,56,output as u64,start,frame);}
-        }
-        self.complete(ns);
-    }
-    fn complete(self,ns:u64) {self.complete_frame(ns,0);}
-    fn complete_frame(self,ns:u64,frame:u64) {
-        for (view,revision) in self.publications {
-            crate::ux_trace::record(ns,if revision==0 {9}else{14},view,revision,0);
-        }
-        for (start,redraw) in self.inputs {crate::ux_trace::record(ns,42,frame,start,u64::from(redraw));}
-    }
-}
+#[path="frame_signals.rs"]
+mod frame_signals;
+pub(crate) use frame_signals::{FrameSignals,presented_input};
 #[cfg(feature="test-browser-shell")]
 struct OutputLayout {
     windows:Vec<(u64,aluminos_scene::Rect)>,popups:Vec<(u64,aluminos_scene::Rect)>,
@@ -254,6 +237,7 @@ impl State {
             window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
+            #[cfg(feature="test-browser-skia")] sdl_windows:Default::default(),
             shell_view:None,shell_revision:1,shell_viewport_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
             #[cfg(feature="test-browser-shell")] shell_observed_popups:Vec::new(),
             #[cfg(feature="test-browser-shell")]
@@ -276,7 +260,7 @@ impl State {
             #[cfg(feature="test-browser-mesa")] gpu_frame:alloc::vec![0;output_count],
             #[cfg(feature="test-browser-mesa")] gpu_verification_requested:false,
             #[cfg(feature="test-browser-mesa")] gpu_pending:(0..output_count).map(|_|None).collect(),
-            #[cfg(feature="test-browser-mesa")] gpu_needed:alloc::vec![true;output_count],
+            #[cfg(feature="test-browser-mesa")] gpu_needed:alloc::vec![aluminos_scene::damage_rows::DamageRows::Full;output_count],
             #[cfg(feature="test-browser-mesa")] gpu_next:0,
             #[cfg(feature="test-browser-mesa")] gpu_revision:0,
             #[cfg(feature="test-browser-mesa")] gpu_observed_revision:0,
@@ -655,8 +639,12 @@ impl State {
             let Some(delivery) = self.http.take() else { break; };
             let completion = delivery.completion();
             let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
-            let cpp = self.mapping.cpp(ResourceId::Remote(completion.key), terminal).unwrap_or_else(|| owner.die());
-            tasks.push(crate::browser_http::capture(owner, self.http.clone(), cpp, delivery));
+            let bytes = match &completion.output {
+                aluminos_http::worker::Output::Data(aluminos_http::worker::Data::Body(bytes)) => bytes.len(),
+                _ => 0,
+            };
+            let (cpp, total) = self.mapping.account_response(ResourceId::Remote(completion.key), bytes, terminal).unwrap_or_else(|| owner.die());
+            tasks.push(crate::browser_http::capture(owner, self.http.clone(), cpp, total, delivery));
         }
         tasks
     }
@@ -697,9 +685,8 @@ impl State {
                     *id
                 }
             };
-            let cpp = self
-                .mapping
-                .cpp(ResourceId::Remote(native), matches!(event, Event::Finish { .. }))
+            let bytes = match &event { Event::Body { bytes, .. } => bytes.len(), _ => 0 };
+            let (cpp, total) = self.mapping.account_response(ResourceId::Remote(native), bytes, matches!(event, Event::Finish { .. }))
                 .unwrap_or_else(|| owner.die());
             if let Event::Finish {result:Err(ref e),..} = event {
                 crate::browser_guest::native_failure(format_args!("https request={cpp} error={e:?}"));
@@ -727,7 +714,7 @@ impl State {
                     if stream.flow.retired() { self.streams.remove(index); }
                 }
             }
-            let capture = Box::new(Delivery { owner, completion, body_flow });
+            let capture = Box::new(Delivery { owner, completion, body_flow, total });
             tasks.push(aluminos_browser_runtime::BrowserTask {
                 capture: Box::into_raw(capture).cast(),
                 run: Some(Delivery::run),
@@ -1010,7 +997,7 @@ impl State {
         let ns=pending.host.now_ns();
         #[cfg(feature="test-browser-shell")]
         self.observe_output_layout(ns,pending.layout);
-        pending.signals.complete(ns);
+        pending.signals.complete(ns,true);
         Ok(())
     }
     // Legacy mutations can still render immediately. They must finish the
@@ -1033,7 +1020,7 @@ impl State {
             self.present_output(registry,host)?;
             #[cfg(feature="test-browser-shell")]
             self.observe_shell_scanout(host.now_ns());
-            signals.complete(host.now_ns());return Ok(());
+            signals.complete(host.now_ns(),self.chrome_only && !self.output_suspended);return Ok(());
         }
         let image=self.output.take().ok_or(())?.freeze().map_err(|_|())?;
         #[cfg(feature="test-browser-shell")]
@@ -1050,15 +1037,19 @@ impl State {
         self.gpu_signals.publications.push((view,revision));self.gpu_dirty=true;
     }
     #[cfg(feature="test-browser-mesa")]
-    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64)>,()> {
+    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64,aluminos_scene::damage_rows::DamageRows)>,()> {
         if self.output_suspended {return Ok(None);}
         if self.gpu_dirty {
             self.refresh_preedit_scene()?;
             let (_,damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|_,_|Ok(())).map_err(|_|())?;
             let mut outputs=Vec::new();
             for index in 0..self.gpu_needed.len() {
-                if self.desktop.output_layout().damaged(index,&damage) {
-                    self.gpu_needed[index]=true;
+                use aluminos_scene::damage_rows::DamageRows;
+                let viewport = self.desktop.output_layout().outputs()[index];
+                let mut rows = DamageRows::Clean;
+                for &rect in &damage { rows.include(DamageRows::clipped(viewport, rect)); }
+                if rows != DamageRows::Clean {
+                    self.gpu_needed[index].include(rows);
                     outputs.push((index,self.gpu_frame[index].checked_add(1).ok_or(())?));
                 }
             }
@@ -1069,7 +1060,7 @@ impl State {
             self.complete_gpu_receipts(host.now_ns());
         }
         let count=self.gpu_pending.len();
-        let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|self.gpu_needed[i]&&self.gpu_pending[i].is_none()) else{return Ok(None);};
+        let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|self.gpu_needed[i]!=aluminos_scene::damage_rows::DamageRows::Clean && self.gpu_pending[i].is_none()) else{return Ok(None);};
         let viewport=self.desktop.output_layout().outputs()[index];
         let verify=index==0 && self.shell_presented_frame!=0 && !self.gpu_verification_requested && !cfg!(feature="test-browser-skia");
         self.gpu_frame[index]=self.gpu_frame[index].checked_add(1).ok_or(())?;
@@ -1079,15 +1070,16 @@ impl State {
         let mut expected=if verify {
             Some(Frame::new_with_format(viewport.width,viewport.height,viewport.width as usize*4,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|())?)
         } else {None};
-        let (frame,_damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
-            if let Some(expected)=&mut expected {
-                aluminos_scene::CpuRenderer.render_damage(scene,expected,&[aluminos_scene::Rect{x:0,y:0,width:viewport.width,height:viewport.height}])?;
-            }
-            scene.capture_viewport(viewport)
-        }).map_err(|_|())?;
+        let scene = self.desktop.prepared_scene();
+        if let Some(expected) = &mut expected {
+            aluminos_scene::CpuRenderer.render_damage(scene, expected, &[aluminos_scene::Rect {
+                x: 0, y: 0, width: viewport.width, height: viewport.height,
+            }]).map_err(|_| ())?;
+        }
+        let frame = scene.capture_viewport(viewport).map_err(|_| ())?;
         self.gpu_verification_requested|=expected.is_some();
-        self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));self.gpu_needed[index]=false;self.gpu_next=(index+1)%count;
-        Ok(Some((index,frame,expected,self.gpu_frame[index])))
+        self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));let rows=core::mem::replace(&mut self.gpu_needed[index],aluminos_scene::damage_rows::DamageRows::Clean);self.gpu_next=(index+1)%count;
+        Ok(Some((index,frame,expected,self.gpu_frame[index],rows)))
     }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn complete_gpu_frame(&mut self,index:usize,ns:u64)->Result<(),()> {
@@ -1290,6 +1282,7 @@ pub(crate) fn error(e: &Error) -> u32 {
         Error::Network(_) => 2,
         Error::Tls(aluminos_tls::Error::Tls(rustls::Error::InvalidCertificate(_))) => 5,
         Error::Tls(_) => 4,
+        Error::Http(aluminos_http::Error::Incomplete) => 9,
         Error::InvalidRoute | Error::Http(aluminos_http::Error::Unsupported) => 7,
         _ => 8,
     }
@@ -1298,13 +1291,14 @@ struct Delivery {
     owner: &'static BrowserOwner,
     completion: Completion,
     body_flow: Option<u64>,
+    total: u64,
 }
 impl Delivery {
     unsafe extern "C" fn run(p: *mut core::ffi::c_void) {
         let d = unsafe { &*p.cast::<Self>() };
         d.owner.assert_owner();
         // Payloads own every byte. No state/Host/IRQ borrow spans foreign code.
-        crate::browser_guest::response_diagnostic(&d.completion);
+        crate::browser_guest::response_diagnostic(&d.completion, d.total);
         unsafe { d.completion.deliver(d.owner.callbacks()) };
     }
     unsafe extern "C" fn destroy(p: *mut core::ffi::c_void) {

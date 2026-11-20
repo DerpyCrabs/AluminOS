@@ -24,7 +24,7 @@ impl Drop for NativeBus {
         // On failed reset it forgets the entire bus instead, retaining pages,
         // BAR mappings and IRQ authority. No raw DMA address escapes the core.
         drop(unsafe {ManuallyDrop::take(&mut self.memory).reclaim_quiesced()});
-        crate::application_runtime::record(format_args!("NVMe DMA released bytes={bytes}"));
+        crate::application_runtime::diagnostic(format_args!("NVMe DMA released bytes={bytes}"));
     }
 }
 #[cfg(feature="test-smp-host")]
@@ -40,7 +40,25 @@ impl aluminos_nvme::controller::InterruptBus for NativeBus {
         self.backend.activate_interrupts().map_err(|_|Error::Controller)
     }
 }
+use core::sync::atomic::{AtomicU64, Ordering};
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn describe_io(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out, "nvme completed-read-bytes={} completed-written-bytes={}",
+        READ_BYTES.load(Ordering::Relaxed), WRITTEN_BYTES.load(Ordering::Relaxed))
+}
+
 impl Bus for NativeBus {
+    fn completed_transfer(&mut self, operation: aluminos_nvme::controller::Operation, bytes: usize) {
+        use aluminos_nvme::controller::Operation;
+        let counter = match operation {
+            Operation::Read => &READ_BYTES,
+            Operation::Write => &WRITTEN_BYTES,
+            Operation::Flush => return,
+        };
+        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
     fn dma_base(&self) -> u64 { self.memory.address().get() }
     fn dma_bytes(&self) -> usize { self.memory.len() }
     fn bar_bytes(&self) -> u64 { self.bar_bytes }
@@ -97,7 +115,7 @@ impl NativeNvme {
         Ok(irq)
     }
 }
-pub(crate) fn initialize(host: &'static BootstrapHost, mut backend: Backend) -> Result<NativeNvme> {
+pub(crate) fn initialize(host: &'static BootstrapHost, mut backend: Backend, console: &mut impl core::fmt::Write) -> Result<NativeNvme> {
     let _mask=Mask::new(host);
     #[cfg(feature="test-smp-host")]
     let source=Some(backend.service_source().map_err(|_|Error::Controller)?);
@@ -105,7 +123,9 @@ pub(crate) fn initialize(host: &'static BootstrapHost, mut backend: Backend) -> 
     let memory=ManuallyDrop::new(backend.allocate_dma(DMA_BYTES).map_err(|_|Error::Resources)?);
     backend.enable_dma().map_err(|_|Error::Controller)?;
     let mut controller=Controller::initialize(NativeBus{host,backend,memory,bar_bytes,#[cfg(feature="test-smp-host")]route:None})?;
+    writeln!(console, "AluminOS: NVMe admin queue ready").ok();
     let info=controller.configure_io()?;
+    writeln!(console, "AluminOS: NVMe I/O queue ready").ok();
     let mut namespaces=alloc::vec::Vec::new();
     let mut cursor=0;
     loop {

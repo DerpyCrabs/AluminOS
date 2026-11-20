@@ -86,6 +86,16 @@ impl Default for Storage {fn default()->Self {Self{discovery_error:None,devices:
 impl Storage {
     pub fn discovery_error(&self)->Option<(u8,scsi::Error)> {self.discovery_error}
     pub fn take_clients(&mut self)->Vec<(DeviceId,u8,Client)> {core::mem::take(&mut self.published)}
+    /// Probe unclaimed LUNs before runtime publication, retaining all other clients.
+    pub fn select_client<E>(&mut self,mut probe:impl FnMut(&mut Self,u8,&mut Client)->Result<bool,E>)->Result<Option<Client>,E> {
+        let mut clients=self.take_clients();
+        let index=clients.iter_mut().enumerate().find_map(|(i,(_,lun,client))|match probe(self,*lun,client){
+            Ok(false)=>None,Ok(true)=>Some(Ok(i)),Err(error)=>Some(Err(error)),
+        });
+        let selected=index.transpose().map(|index|index.map(|i|clients.remove(i).2));
+        self.published=clients;
+        selected
+    }
     pub fn ready(&self)->bool {
         if let Some(active)=&self.active{return active.channel.state.lock().closed;}
         self.devices.iter().any(|d|d.luns.iter().any(|l|l.channel.state.lock().request.is_some()))

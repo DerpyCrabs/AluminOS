@@ -75,6 +75,16 @@ fn status_and_head_semantics_are_not_fabricated_success() {
 }
 
 #[test]
+fn no_content_accepts_explicit_zero_without_consuming_a_body() {
+    let mut response = Response::new(0, false);
+    let events = response.feed(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
+    assert!(matches!(events.as_slice(), [Event::Headers { status: 204, .. }, Event::Complete]));
+    assert!(response.feed(b"x").is_err());
+    let mut response = Response::new(1, false);
+    assert!(response.feed(b"HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n").is_err());
+}
+
+#[test]
 fn requests_own_exact_body_and_reject_header_injection() {
     let headers = vec![Header::new(b"Content-Type", b"text/plain")];
     assert_eq!(request(b"POST",b"/submit?q=a%20b",b"aluminos.test:8443",&headers,b"hello").unwrap(),

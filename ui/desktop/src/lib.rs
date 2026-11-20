@@ -967,6 +967,12 @@ impl Desktop {
         let (width, height) = (self.width, self.height);
         self.compose_pending(|scene, _| scene.capture_composition(width, height))
     }
+    /// The retained scene as prepared by compose_pending. Reading it for another
+    /// output must not consume damage belonging to the next desktop update.
+    pub fn prepared_scene(&self) -> &Scene {
+        &self.scene
+    }
+
     /// Prepare the retained scene for a backend without allocating or painting
     /// a CPU output frame. Damage is consumed only if the backend accepts it;
     /// on failure it remains pending for retry. The backend owns any resources

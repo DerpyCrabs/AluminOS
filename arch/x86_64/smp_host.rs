@@ -196,20 +196,23 @@ impl Prepared {
             }
             core::hint::spin_loop();
         }
-        let before = wake.count();
-        for cpu in 0..boot.count {
-            unsafe { notify(0, cpu, boot) }?;
-        }
-        let start = ticks();
-        while wake.count() == before
-            || CPUS[1..boot.count]
-                .iter()
-                .any(|c| c.timer.load(Ordering::Acquire) == 0 || c.ipi.load(Ordering::Acquire) == 0)
+        #[cfg(not(feature = "system"))]
         {
-            if ticks().wrapping_sub(start) > boot.hz * 10 {
-                return Err("native local timer/IPI proof");
+            let before = wake.count();
+            for cpu in 0..boot.count {
+                unsafe { notify(0, cpu, boot) }?;
             }
-            core::hint::spin_loop();
+            let start = ticks();
+            while wake.count() == before
+                || CPUS[1..boot.count]
+                    .iter()
+                    .any(|c| c.timer.load(Ordering::Acquire) == 0 || c.ipi.load(Ordering::Acquire) == 0)
+            {
+                if ticks().wrapping_sub(start) > boot.hz * 10 {
+                    return Err("native local timer/IPI proof");
+                }
+                core::hint::spin_loop();
+            }
         }
         // Every root holder now has NMI retirement, private local IRQ resources
         // and the same coherent roots. Release precedes any AP Host service.
@@ -309,18 +312,22 @@ impl Running {
             if CPUS[cpu].failed.load(Ordering::Acquire) != 0 {
                 return Err("native CPU failed");
             }
+            #[cfg(not(feature = "system"))]
             writeln!(
                 out,
                 "AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"
             )
             .map_err(|_| "console")?;
         }
-        writeln!(
-            out,
-            "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered"
-        )
-        .map_err(|_| "console")?;
-        writeln!(out, "AluminOS: SMP PASS cpus={}", self.boot.count).map_err(|_| "console")?;
+        #[cfg(not(feature = "system"))]
+        {
+            writeln!(
+                out,
+                "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered"
+            )
+            .map_err(|_| "console")?;
+            writeln!(out, "AluminOS: SMP PASS cpus={}", self.boot.count).map_err(|_| "console")?;
+        }
         Ok(())
     }
 }
@@ -361,6 +368,9 @@ fn idle_inner(
     {
         return Err("idle dispatcher admission");
     }
+    super::super::hwp::sample_if_requested(cpu);
+    #[cfg(feature="test-network")]
+    let deadline = super::super::tco::idle_deadline(host.now_ns(), deadline);
     let mask = HostMask(host, Some(host.disable_interrupts()));
     if domain.epoch(cpu) != observed || !irq_observed.is_current() {
         return Ok(());

@@ -78,3 +78,23 @@ impl InputSink for Sink{fn batch(&mut self,e:&[Event]){self.0.extend_from_slice(
     c.poll(1,&mut Sink::default()).unwrap();
     assert!(!c.prepare_wait().unwrap());
 }
+
+#[test]
+fn scratchpad_pages_are_published_through_dcbaa_entry_zero() {
+    let mut bus = Model::new();
+    bus.regs[8 / 4] = 0x1420_0054;
+    let mut controller = Controller::initialize(bus).unwrap();
+    let bus = controller.bus_mut();
+    let dma_base = bus.base();
+    let dcbaa = u64::from(bus.regs[0x70 / 4]) - dma_base;
+    let array = u64::from(bus.read_word(dcbaa as usize).unwrap()) - dma_base;
+    let mut pages = std::collections::BTreeSet::new();
+    for index in 0..34 {
+        let entry = array as usize + index * 8;
+        let page = u64::from(bus.read_word(entry).unwrap()) - dma_base;
+        assert_eq!(bus.read_word(entry + 4).unwrap(), 0);
+        assert_eq!(page % 4096, 0);
+        assert!(page >= array + 4096 && page + 4096 <= MEMORY_BYTES as u64);
+        assert!(pages.insert(page));
+    }
+}

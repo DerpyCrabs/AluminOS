@@ -100,12 +100,14 @@
  
  cvar_t r_lodbias = {"r_lodbias", "1", CVAR_ARCHIVE};
  cvar_t gl_lodbias = {"gl_lodbias", "0", CVAR_ARCHIVE};
-@@ -3044,7 +3136,9 @@
+@@ -3044,7 +3136,11 @@
  		depth_stencil.back = depth_stencil.front;
  	}
  	infos->graphics_pipeline.pDepthStencilState = &depth_stencil;
 -	const VkResult err = vkCreateGraphicsPipelines (vulkan_globals.device, VK_NULL_HANDLE, 1, &infos->graphics_pipeline, NULL, &pipeline->handle);
 +	if (pipeline_cache_mutex) SDL_LockMutex(pipeline_cache_mutex);
++	if (COM_CheckParm ("-developer"))
++		Sys_Printf ("Creating graphics pipeline %s\n", name);
 +	const VkResult err = vkCreateGraphicsPipelines (vulkan_globals.device, pipeline_cache, 1, &infos->graphics_pipeline, NULL, &pipeline->handle);
 +	if (pipeline_cache_mutex) SDL_UnlockMutex(pipeline_cache_mutex);
  	if (err != VK_SUCCESS)
@@ -122,12 +124,14 @@
  		if (instance_err != VK_SUCCESS)
  			Sys_Error ("vkCreateGraphicsPipelines failed (%s instance) with code %i", name, (int)instance_err);
  		instance->binding = *binding;
-@@ -3100,7 +3196,9 @@
+@@ -3100,7 +3196,11 @@
  	create_info.stage.pSpecializationInfo = specialization_info;
  	create_info.layout = pipeline->layout.handle;
  
 -	const VkResult err = vkCreateComputePipelines (vulkan_globals.device, VK_NULL_HANDLE, 1, &create_info, NULL, &pipeline->handle);
 +	if (pipeline_cache_mutex) SDL_LockMutex(pipeline_cache_mutex);
++	if (COM_CheckParm ("-developer"))
++		Sys_Printf ("Creating compute pipeline %s\n", name);
 +	const VkResult err = vkCreateComputePipelines (vulkan_globals.device, pipeline_cache, 1, &create_info, NULL, &pipeline->handle);
 +	if (pipeline_cache_mutex) SDL_UnlockMutex(pipeline_cache_mutex);
  	if (err != VK_SUCCESS)

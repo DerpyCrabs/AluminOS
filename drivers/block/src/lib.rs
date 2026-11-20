@@ -63,6 +63,25 @@ pub trait BlockDevice {
     fn poll(&mut self) -> Result<Option<Completion>, Error>;
 }
 
+macro_rules! forward_block_device {
+    ($wrapper:ty) => {
+        impl<D: BlockDevice + ?Sized> BlockDevice for $wrapper {
+    fn geometry(&self) -> Geometry { (**self).geometry() }
+    fn queue_depth(&self) -> usize { (**self).queue_depth() }
+    fn read_queue_depth(&self) -> usize { (**self).read_queue_depth() }
+    fn max_transfer_sectors(&self) -> u32 { (**self).max_transfer_sectors() }
+    fn supports_flush(&self) -> bool { (**self).supports_flush() }
+    fn try_read(&mut self, sector:u64,sectors:u32) -> Result<(), Error> { (**self).try_read(sector, sectors) }
+    fn try_write(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write(sector, data) }
+    fn try_flush(&mut self) -> Result<(), Error> { (**self).try_flush() }
+    fn poll(&mut self) -> Result<Option<Completion>, Error> { (**self).poll() }
+    fn prepare_wait(&mut self) -> Result<bool, Error> { (**self).prepare_wait() }
+        }
+    };
+}
+forward_block_device!(alloc::boxed::Box<D>);
+forward_block_device!(&mut D);
+
 pub mod cache;
 pub mod partition;
 pub mod gpt;

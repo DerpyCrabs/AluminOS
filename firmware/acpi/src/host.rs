@@ -152,10 +152,10 @@ pub unsafe trait Host: Sync {
     /// # Safety
     /// Pointer is within a live mapping. Apply architecture device ordering and
     /// exactly the requested width, never split accesses.
-    unsafe fn memory_read(&self, pointer: NonNull<u8>, width: MemoryWidth) -> u64;
+    unsafe fn memory_read(&self, pointer: NonNull<u8>, width: MemoryWidth) -> Result<u64>;
     /// # Safety
     /// Same mapping, alignment and ordering requirements as memory_read.
-    unsafe fn memory_write(&self, pointer: NonNull<u8>, width: MemoryWidth, value: u64);
+    unsafe fn memory_write(&self, pointer: NonNull<u8>, width: MemoryWidth, value: u64) -> Result<()>;
     fn pci_open(&self, address: PciAddress) -> Result<PciDevice>;
     fn pci_close(&self, device: PciDevice);
     fn pci_read(&self, device: &PciDevice, offset: usize, width: Width) -> Result<u32>;

@@ -21,6 +21,9 @@ fn resolving(m: &mut Manager, root: &[u8], now: u64, limits: Limits) -> RequestI
 // Intercept only the client's DNS UDP packet; ordinary ARP/TCP remains on the
 // existing peer stack. IPv4 permits UDP checksum zero; IP header is checksummed.
 fn answer_dns(peer: &mut Peer, failed: bool) -> bool {
+    answer_dns_candidates(peer, failed, &[2])
+}
+fn answer_dns_candidates(peer: &mut Peer, failed: bool, candidates: &[u8]) -> bool {
     let index = peer.input.borrow().iter().position(|b| {
         b.len() >= 54 && b[12..14] == [8, 0] && b[14] == 0x45 && b[23] == 17 && b[36..38] == [0, 53]
     });
@@ -43,7 +46,10 @@ fn answer_dns(peer: &mut Peer, failed: bool) -> bool {
         &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]
     });
     if !failed {
-        b.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 10, 0, 2, 2]);
+        b[49] = candidates.len() as u8;
+        for &last in candidates {
+            b.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 10, 0, 2, last]);
+        }
     }
     let total = (b.len() - 14) as u16;
     b[16..18].copy_from_slice(&total.to_be_bytes());
@@ -65,7 +71,16 @@ fn answer_dns(peer: &mut Peer, failed: bool) -> bool {
 
 #[test]
 fn synthetic_dns_to_real_tls_keeps_id_authority_and_name() {
-    let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
+    assert_dns_https(&[2], false);
+}
+
+#[test]
+fn unreachable_first_dns_address_retries_the_next_without_changing_authority() {
+    assert_dns_https(&[99, 2], true);
+}
+
+fn assert_dns_https(candidates: &[u8], expect_retry: bool) {
+    let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup_timeout(0);
     let (root, mut tls) = fixture();
     let mut manager = Manager::new_bounded(network);
     let id = resolving(&mut manager, &root, 0, limits());
@@ -74,9 +89,9 @@ fn synthetic_dns_to_real_tls_keeps_id_authority_and_name() {
     let mut pending = VecDeque::new();
     let mut answered = false;
     let mut dns = false;
-    for now in 0..2000 {
+    for now in 0..5000 {
         events.extend(manager.poll(&mut wire, now));
-        dns |= answer_dns(&mut peer, false);
+        dns |= answer_dns_candidates(&mut peer, false, candidates);
         iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
         if socket.can_recv() {
@@ -116,7 +131,8 @@ fn synthetic_dns_to_real_tls_keeps_id_authority_and_name() {
     }
     assert!(dns && answered);
     assert!(received.starts_with(b"GET /actual HTTP/1.1\r\nHost: localhost\r\n"));
-    assert!(matches!(events.first(),Some(Event::Headers{id:got,status:200,..}) if *got==id));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Retrying { id: got, .. } if *got == id)).count(), usize::from(expect_retry));
+    assert!(events.iter().any(|e| matches!(e,Event::Headers{id:got,status:200,..} if *got==id)));
     assert!(
         events
             .iter()

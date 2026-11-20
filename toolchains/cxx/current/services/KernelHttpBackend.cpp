@@ -45,6 +45,7 @@ Optional<Requests::NetworkError> network_error(u32 code)
     case ALUMINOS_BROWSER_NETWORK_DNS: return Requests::NetworkError::UnableToResolveHost;
     case ALUMINOS_BROWSER_NETWORK_CONNECT: return Requests::NetworkError::UnableToConnect;
     case ALUMINOS_BROWSER_NETWORK_TIMEOUT: return Requests::NetworkError::TimeoutReached;
+    case ALUMINOS_BROWSER_NETWORK_INCOMPLETE: return Requests::NetworkError::IncompleteContent;
     case ALUMINOS_BROWSER_NETWORK_TLS: return Requests::NetworkError::SSLHandshakeFailed;
     case ALUMINOS_BROWSER_NETWORK_CERTIFICATE: return Requests::NetworkError::SSLVerificationFailed;
     default: return Requests::NetworkError::Unknown;

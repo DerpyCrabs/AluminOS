@@ -43,6 +43,7 @@ int aluminos_libc_v1_PrepareStack(void **stack, void *entry, void *user_arg, voi
 int aluminos_libc_v1_Clone(void *tcb, pid_t *pid_out, void *stack);
 int aluminos_libc_v1_FutexWait(int *pointer, int expected, const struct timespec *time);
 int aluminos_libc_v1_FutexWake(int *pointer, bool all);
+int aluminos_libc_v1_FutexWakeCount(int *pointer, bool all);
 int aluminos_libc_v1_Open(const char *pathname, int flags, mode_t mode, int *fd);
 int aluminos_libc_v1_Flock(int fd, int options);
 int aluminos_libc_v1_OpenDir(const char *path, int *handle);

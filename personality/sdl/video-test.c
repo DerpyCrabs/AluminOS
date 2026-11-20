@@ -58,6 +58,8 @@ static void queue(uint32_t kind, uint32_t code, uint32_t flags) {
     events[write_event++]=(AluminosWindowEvent){.window=live,.timestamp_ns=SDL_GetTicksNS(),.kind=kind,.code=code,.flags=flags};
 }
 int main(void) {
+    extern void test_camera_lifecycle(void);
+    test_camera_lifecycle();
     assert(SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"aluminos"));
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr,"SDL_Init: %s\n",SDL_GetError()); return 1; }
     assert(!strcmp(SDL_GetCurrentVideoDriver(),"aluminos"));

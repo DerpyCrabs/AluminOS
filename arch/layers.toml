@@ -19,13 +19,22 @@ host_paths = [
 
 [[layer]]
 path = "kernel"
-allow = ["apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
+allow = ["apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
 [[layer]]
 path = "drivers/serial"
 allow = []
+[[layer]]
+path = "drivers/iwlwifi"
+allow = []
+[[layer]]
+path = "drivers/nvme"
+allow = ["drivers/block", "spin"]
+[[layer]]
+path = "drivers/usb"
+allow = ["drivers/audio", "drivers/input", "drivers/block", "drivers/net", "spin"]
 [[layer]]
 path = "xtask"
 # Host-only CLOCK_MONOTONIC timestamps for matching QMP observations to perf.
@@ -114,11 +123,11 @@ allow = ["drivers/input", "services/interaction", "ui/text", "ui/font", "ui/scen
 
 [[layer]]
 path = "services/network"
-allow = ["drivers/net", "smoltcp"]
+allow = ["drivers/net", "smoltcp", "aes-kw", "hmac", "pbkdf2", "sha1", "zeroize"]
 
 [[layer]]
 path = "services/tls"
-allow = ["rustls", "chacha20poly1305", "sha2", "rsa", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom"]
+allow = ["rustls", "chacha20poly1305", "sha2", "rsa", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom", "ml-kem"]
 
 [[layer]]
 path = "tests/boot-https"
@@ -158,7 +167,7 @@ allow = []
 
 [[layer]]
 path = "services/http"
-allow = ["services/network", "drivers/net", "services/tls", "rustls", "rcgen", "getrandom", "smoltcp"]
+allow = ["services/network", "drivers/net", "services/tls", "rustls", "rcgen", "getrandom", "smoltcp", "miniz_oxide", "crc32fast"]
 
 [[layer]]
 path = "tests/browser-services"

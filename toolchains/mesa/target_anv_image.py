@@ -34,7 +34,14 @@ def adapt_image_lifecycle(text):
     text = replace_once(text, '#pragma GCC diagnostic pop',
                         '      case VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID:\n'
                         '         return VK_ERROR_FEATURE_NOT_PRESENT;\n#pragma GCC diagnostic pop')
-    return text
+    return text + """
+VkResult
+aluminos_anv_bind_read_image(struct anv_device *device, struct anv_image *image, struct anv_bo *bo)
+{
+   return anv_image_bind_address(device, image, ANV_IMAGE_MEMORY_BINDING_MAIN,
+                                 (struct anv_address){ .bo = bo });
+}
+"""
 
 
 def adapt_buffer(text):

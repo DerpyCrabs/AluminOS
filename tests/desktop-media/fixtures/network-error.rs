@@ -27,7 +27,7 @@ fn tls_and_certificate_categories_are_unchanged() {
 fn cancellation_timeout_route_http_and_fallback_categories_are_unchanged() {
     for (cause,expected) in [(Error::Cancelled,CANCELLED),(Error::Timeout,TIMEOUT),(Error::InvalidRoute,UNSUPPORTED),
         (Error::Http(aluminos_http::Error::Unsupported),UNSUPPORTED),(Error::Http(aluminos_http::Error::Invalid),OTHER),
-        (Error::Http(aluminos_http::Error::Limit),OTHER),(Error::Http(aluminos_http::Error::Incomplete),OTHER),
+        (Error::Http(aluminos_http::Error::Limit),OTHER),(Error::Http(aluminos_http::Error::Incomplete),INCOMPLETE),
         (Error::Http(aluminos_http::Error::Failed),OTHER),(Error::Capacity,OTHER),(Error::Exhausted,OTHER),
         (Error::InvalidLimits,OTHER),(Error::InvalidTime,OTHER)] {
         assert_eq!(error(&cause),expected,"{cause:?}");

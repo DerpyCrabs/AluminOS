@@ -7,6 +7,32 @@
 
 pub const PAGE: u64 = 4096;
 pub const TABLE_OFFSET: u64 = 8 << 20;
+/// Plane buffers above the boot mappings share one GGTT across GPU clients.
+#[derive(Default)]
+pub struct ScanoutSlots(u16);
+impl ScanoutSlots {
+    const BASE: u32 = 256 << 20;
+    const UNIT: u32 = 16 << 20;
+
+    fn mask(bytes: u64) -> Option<u16> {
+        let count = bytes.div_ceil(u64::from(Self::UNIT));
+        if !(1..=16).contains(&count) { return None; }
+        Some((u16::MAX as u32 >> (16-count)) as u16)
+    }
+
+    pub fn available(&self, bytes:u64) -> Option<u32> {
+        let mask = Self::mask(bytes)?;
+        (0..=mask.leading_zeros()).find(|index| self.0 & (mask << index) == 0)
+            .map(|index| Self::BASE + index * Self::UNIT)
+    }
+
+    pub fn published(&mut self, base:u32, bytes:u64, installed:bool) {
+        let index = (base - Self::BASE) / Self::UNIT;
+        let mask = Self::mask(bytes).expect("admitted scanout extent") << index;
+        if installed { self.0 |= mask; } else { self.0 &= !mask; }
+    }
+    pub fn empty(&self)->bool{self.0==0}
+}
 const ADDRESS_MASK: u64 = ((1u64 << 46) - 1) & !(PAGE - 1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

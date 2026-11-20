@@ -8,7 +8,7 @@
 //! Normal shutdown returns terminal events. A failed owned operation must drop
 //! its entire Manager and use an independent supervisor for terminal publication;
 //! never call shutdown on partially mutated state after catching a panic.
-use crate::{Header, Response};
+use crate::{Header, gzip::ContentResponse as Response};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use aluminos_net::NetworkDevice;
 use aluminos_network::{Connection, DnsQuery, Endpoint, Network, Received, State as TcpState};
@@ -135,6 +135,8 @@ enum Transport {
     // DNS terminal results consume the query before TCP creation can fail.
     Unbound,
 }
+// Give another DNS address a turn if TCP/TLS setup makes no progress.
+const ALTERNATE_ADDRESS_DELAY_MS: u64 = 3_000;
 struct Session {
     id: RequestId,
     transport: Transport,
@@ -151,6 +153,8 @@ struct Session {
     response_started: bool,
     response_paused: bool,
     retried: bool,
+    alternate_addresses: VecDeque<[u8; 4]>,
+    setup_progress_ms: u64,
 }
 /// IDs are scoped to this owner and never reused, including after shutdown.
 /// Owns the network so connections cannot be mixed between stacks. Drop destroys
@@ -173,6 +177,7 @@ pub struct Manager {
     bounded: bool,
 }
 impl Manager {
+    pub(crate) fn network_mut(&mut self) -> &mut Network { &mut self.network }
     pub fn new(network: Network) -> Self {
         Self {
             network,
@@ -232,7 +237,7 @@ impl Manager {
         validate_route(&route)?;
         let head = request.method == b"HEAD";
         let replayable = head || request.method == b"GET";
-        let bytes = crate::request(
+        let bytes = session_request(
             &request.method,
             &request.path,
             &route.authority,
@@ -283,6 +288,8 @@ impl Manager {
             response_started: false,
             response_paused: false,
             retried: false,
+            alternate_addresses: VecDeque::new(),
+            setup_progress_ms: now_ms,
         };
         if wait { self.queued.push_back(Queued { session, target: QueuedTarget::Fixed(route.endpoint) }); }
         else { self.sessions.push(session); }
@@ -395,7 +402,7 @@ impl Manager {
         validate_route(&route)?;
         let head = request.method == b"HEAD";
         let replayable = head || request.method == b"GET";
-        let bytes = crate::request(
+        let bytes = session_request(
             &request.method,
             &request.path,
             &route.authority,
@@ -471,6 +478,8 @@ impl Manager {
             response_started: false,
             response_paused: false,
             retried: false,
+            alternate_addresses: VecDeque::new(),
+            setup_progress_ms: now_ms,
         };
         if wait {
             self.queued.push_back(Queued {
@@ -586,6 +595,13 @@ impl Manager {
             return Ok(Some(now_ms));
         }
         for session in &self.sessions {
+            if !session.response_paused && session.response.needs_drain() { return Ok(Some(now_ms)); }
+            if let Transport::Connected(connection) = session.transport
+                && !session.response_paused && session.pending.chunks.is_empty()
+                && self.network.read_ready(connection).unwrap_or(true)
+            {
+                return Ok(Some(now_ms));
+            }
             if let (Transport::Connected(connection), Some(bytes)) =
                 (session.transport, session.pending.chunks.front()) {
                 // A stale handle requires normal step/error retirement; the
@@ -595,7 +611,9 @@ impl Manager {
                 }
             }
         }
-        self.network.poll_at(now_ms).map_err(Error::Network)
+        let network_wake = self.network.poll_at(now_ms).map_err(Error::Network)?;
+        let setup_wake = self.sessions.iter().filter_map(Session::alternate_deadline).min();
+        Ok(network_wake.into_iter().chain(setup_wake).min().map(|wake| wake.max(now_ms)))
     }
     /// One bounded NetworkDevice pass, then at most one send/receive/TLS advance
     /// and one application record per session. Returned events retain no borrows.
@@ -628,14 +646,16 @@ impl Manager {
         let mut i = 0;
         while i < self.sessions.len() {
             let s = &mut self.sessions[i];
-            let result = if s.deadline.is_some_and(|deadline| now_ms >= deadline) || s.polls == Some(0) {
+            let expired = s.deadline.is_some_and(|deadline| now_ms >= deadline) || s.polls == Some(0);
+            let try_alternate = !expired && s.alternate_deadline().is_some_and(|deadline| now_ms >= deadline);
+            let result = if expired || try_alternate {
                 Err(Error::Timeout)
             } else {
                 if let Some(polls) = &mut s.polls { *polls -= 1; }
                 s.step(&mut self.network, now_ms)
             };
             match result {
-                Err(e) if self.sessions[i].can_retry(&e) => {
+                Err(e) if try_alternate || self.sessions[i].can_retry(&e) => {
                     let s = &mut self.sessions[i];
                     events.push(Event::Retrying { id: s.id, error: e });
                     match s.retry(&mut self.network, now_ms) {
@@ -698,11 +718,35 @@ fn validate_route(route: &Route) -> Result<(), Error> {
     }
     Ok(())
 }
+fn session_request(method: &[u8], path: &[u8], authority: &[u8], headers: &[Header], body: &[u8]) -> Result<Vec<u8>, crate::Error> {
+    let ranged = headers.iter().any(|h| h.name.eq_ignore_ascii_case(b"range"));
+    crate::request_with_encoding(method, path, authority, headers, body, if ranged { b"identity" } else { b"gzip" })
+}
+
 impl Session {
+    fn deliver(&self, batch: Vec<crate::Event>) -> Vec<Event> {
+        let mut events = Vec::new();
+        for event in batch {
+            match event {
+                crate::Event::Headers { status, headers } => events.push(Event::Headers {
+                    id: self.id,
+                    status,
+                    headers,
+                }),
+                crate::Event::Body(bytes) => events.push(Event::Body { id: self.id, bytes }),
+                crate::Event::Complete => (),
+            }
+        }
+        events
+    }
+    fn alternate_deadline(&self) -> Option<u64> {
+        (!self.alternate_addresses.is_empty() && self.tls.state() == TlsState::Handshaking)
+            .then(|| self.setup_progress_ms.saturating_add(ALTERNATE_ADDRESS_DELAY_MS))
+    }
     fn can_retry(&self, error: &Error) -> bool {
         // No authenticated response byte may be discarded or replayed. Before
         // any application write, all methods are safe; after that only GET/HEAD.
-        !self.retried && !self.response_started && self.endpoint.is_some()
+        (!self.retried || !self.alternate_addresses.is_empty()) && !self.response_started && self.endpoint.is_some()
             && matches!(self.transport, Transport::Connected(_))
             && (self.sent == 0 || self.replayable)
             && matches!(error, Error::Network(aluminos_network::Error::Closed)
@@ -710,6 +754,7 @@ impl Session {
     }
     fn retry(&mut self, network: &mut Network, now_ms: u64) -> Result<(), Error> {
         self.retried = true;
+        self.setup_progress_ms = now_ms;
         let Transport::Connected(old) = self.transport else { unreachable!() };
         network.release(old).map_err(Error::Network)?;
         self.transport = Transport::Unbound;
@@ -717,7 +762,10 @@ impl Session {
         self.tls = self.tls.fresh_connection().map_err(Error::Tls)?;
         self.response = Response::new(self.response_limits.0, self.response_limits.1);
         self.sent = 0;
-        self.transport = Transport::Connected(network.connect(self.endpoint.unwrap(), now_ms)
+        let mut endpoint = self.endpoint.unwrap();
+        if let Some(address) = self.alternate_addresses.pop_front() { endpoint.address = address; }
+        self.endpoint = Some(endpoint);
+        self.transport = Transport::Connected(network.connect(endpoint, now_ms)
             .map_err(Error::Network)?);
         // Deliberately retain deadline, remaining polls, request bytes and ID.
         Ok(())
@@ -725,16 +773,19 @@ impl Session {
     fn step(&mut self, network: &mut Network, now_ms: u64) -> Result<Vec<Event>, Error> {
         let connection = match self.transport {
             Transport::Resolving { query, port } => {
-                let result = network.resolve_result(query, now_ms);
+                let result = network.resolve_addresses(query, now_ms);
                 if matches!(result, Ok(None)) {
                     return Ok(Vec::new());
                 }
                 // Every terminal DNS result consumes its query. Record that
                 // ownership transition before a failed result/connect can exit.
                 self.transport = Transport::Unbound;
-                let address = result
+                let addresses = result
                     .map_err(Error::Network)?
                     .ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
+                self.setup_progress_ms = now_ms;
+                self.alternate_addresses = addresses.into();
+                let address = self.alternate_addresses.pop_front().ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
                 let endpoint = Endpoint { address, port };
                 let connection = network
                     .connect(endpoint, now_ms)
@@ -746,6 +797,11 @@ impl Session {
             Transport::Connected(connection) => connection,
             Transport::Unbound => return Err(Error::Network(aluminos_network::Error::Closed)),
         };
+        if self.response.needs_drain() {
+            if self.response_paused { return Ok(Vec::new()); }
+            let batch = self.response.drain().map_err(Error::Http)?;
+            return Ok(self.deliver(batch));
+        }
         self.pending.send_one(network, connection)?;
         let tcp = network.state(connection).map_err(Error::Network)?;
         if matches!(tcp, TcpState::Closed | TcpState::Failed) {
@@ -755,15 +811,25 @@ impl Session {
             return Ok(Vec::new());
         }
         if self.response_paused { return Ok(Vec::new()); }
-        let bytes = match network.receive(connection).map_err(Error::Network)? {
+        let credit = self.tls.input_capacity();
+        if credit == 0 { return Err(Error::Tls(aluminos_tls::Error::Capacity)); }
+        let bytes = match network.receive_up_to(connection, credit).map_err(Error::Network)? {
             Received::Bytes(bytes) => bytes,
             Received::Pending => Vec::new(),
             Received::End => {
-                self.tls.transport_eof().map_err(Error::Tls)?;
+                let state = self.tls.state();
+                self.tls.transport_eof().map_err(|error| {
+                    if state == TlsState::Connected && error == aluminos_tls::Error::Closed {
+                        Error::Http(crate::Error::Incomplete)
+                    } else {
+                        Error::Tls(error)
+                    }
+                })?;
                 self.response.eof().map_err(Error::Http)?;
                 return Ok(Vec::new());
             }
         };
+        if !bytes.is_empty() { self.setup_progress_ms = now_ms; }
         let (progress, terminal_error) = match self.tls.advance_preserving(EncryptedInput(bytes)) {
             Ok(progress) => (progress, None),
             Err(failure) => (aluminos_tls::Progress {
@@ -776,23 +842,9 @@ impl Session {
         if !progress.plaintext.0.is_empty() && self.sent == 0 {
             return Err(Error::Http(crate::Error::Invalid));
         }
-        let mut events = Vec::new();
-        for event in self
-            .response
-            .feed(&progress.plaintext.0)
-            .map_err(Error::Http)?
-        {
-            match event {
-                crate::Event::Headers { status, headers } => events.push(Event::Headers {
-                    id: self.id,
-                    status,
-                    headers,
-                }),
-                crate::Event::Body(bytes) => events.push(Event::Body { id: self.id, bytes }),
-                crate::Event::Complete => (),
-            }
-        }
-        if self.response.complete() {
+        let batch = self.response.feed(&progress.plaintext.0).map_err(Error::Http)?;
+        let mut events = self.deliver(batch);
+        if self.response.framed() {
             // Only authenticated prefix bytes can establish exact HTTP framing.
             // Report the terminal TLS error separately before the sole Finish;
             // the failed connection is released and never reused.

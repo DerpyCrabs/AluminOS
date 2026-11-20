@@ -166,6 +166,11 @@ macro_rules! export_runtime {
         }
         #[unsafe(no_mangle)]
         #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_FutexWakeCount(pointer: *mut i32, all: bool) -> i32 {
+            unsafe { $slot.get().futex_wake_count(pointer, all) }
+        }
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
         pub unsafe extern "C" fn aluminos_libc_v1_ThreadGetname(
             tcb: *mut core::ffi::c_void,
             name: *mut core::ffi::c_char,
@@ -714,7 +719,7 @@ macro_rules! export_runtime {
             tcb: *mut core::ffi::c_void,
             name: *const core::ffi::c_char,
         ) -> i32 {
-            $slot.get().unsupported()
+            unsafe { $slot.get().set_thread_name(tcb, name) }
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]

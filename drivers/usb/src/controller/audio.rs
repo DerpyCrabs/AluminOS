@@ -8,9 +8,15 @@ pub(super) fn arena(slot:u8)->usize {AUDIO_DMA+usize::from(slot)*0x9000}
 pub struct AudioDevice{pub id:DeviceId,pub profile:Profile}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct AudioToken{controller:u64,id:DeviceId,sequence:u64}
-pub(super) struct Audio{pub(super) profile:Profile,ring:Producer,used:u32,running:bool,failed:bool,halted:bool,underruns:u64,submitted:bool,empty:bool,restarts:u64,completed_packets:u64,first_restart_packets:u64}
-pub(super) struct Wait{token:AudioToken,pub slot:u8,pub endpoint:u8,address:u64,buffer:usize,bytes:u16,pub retiring:bool,pub result:Option<Result<u16>>}
+pub(super) struct Audio{volume_at_open:[Option<i16>;9],mute_at_open:Option<bool>,pub(super) profile:Profile,ring:Producer,used:u32,running:bool,failed:bool,halted:bool,underruns:u64,submitted:bool,empty:bool,restarts:u64,completed_packets:u64,first_restart_packets:u64,signal_packets:u64,peak:u16}
+pub(super) struct Wait{token:AudioToken,pub slot:u8,pub endpoint:u8,address:u64,buffer:usize,bytes:u16,peak:u16,pub retiring:bool,pub result:Option<Result<u16>>}
 impl<B:Bus> Controller<B>{
+    pub(super) fn describe_playback(audio: &Audio, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        let profile = audio.profile;
+        writeln!(out, "  audio-output interface={} alternate={} channels={} rate={} endpoint={:#x} running={} completed={} underruns={} signal-packets={} peak={} mute-at-open={:?} volume-at-open-1/256dB={:?}",
+            profile.stream, profile.alternate, profile.channels, profile.sample_rate, profile.endpoint.address,
+            audio.running, audio.completed_packets, audio.underruns, audio.signal_packets, audio.peak, audio.mute_at_open, &audio.volume_at_open[..=usize::from(profile.channels)])
+    }
     pub fn audio_devices(&self)->Vec<AudioDevice>{self.slots.iter().enumerate().filter_map(|(slot,s)|{let s=s.as_ref()?;let profile=s.audio.as_ref()?.profile;Some(AudioDevice{id:DeviceId{slot:slot as u8,generation:s.generation,interface:profile.control},profile})}).collect()}
     fn audio_slot(&self,id:DeviceId)->Result<&Audio>{
         if self.failed || self.stopped{return Err(Error::Controller);}
@@ -21,22 +27,76 @@ impl<B:Bus> Controller<B>{
         if speed!=1{return Err(Error::Unsupported);}
         let region=arena(slot);for offset in (0..0x9000).step_by(0x1000){self.bus.write_bytes(region+offset,&[0;0x1000])?;}
         let ring=Producer::new(self.bus.base()+region as u64,ENTRIES)?;
-        let endpoint=profile.endpoint.context_index();let input=self.input_context(slot,1|(1<<endpoint))?;
+        self.configure_iso(slot,profile.endpoint,&ring)?;
+        self.slots[usize::from(slot)].as_mut().unwrap().audio=Some(Audio{volume_at_open:[None;9],mute_at_open:None,profile,ring,used:0,running:false,failed:false,halted:false,underruns:0,submitted:false,empty:false,restarts:0,completed_packets:0,first_restart_packets:0,signal_packets:0,peak:0});Ok(())
+    }
+    pub(super) fn configure_iso(&mut self,slot:u8,ep:crate::configuration::Endpoint,ring:&Producer)->Result<()> {
+        let high_speed=self.slots[usize::from(slot)].as_ref().ok_or(Error::Disconnected)?.speed==3;
+        if ep.transfer!=crate::configuration::Transfer::Isochronous || ep.interval!=1
+            || ep.packet==0 || ep.packet>if high_speed {1024}else{1023} || (!high_speed && ep.transactions!=1) || ep.companion.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let endpoint=ep.context_index();let input=self.input_context(slot,1|(1<<endpoint))?;
         let base=slot_base(slot);let mut ctx=[0;64];self.bus.read_bytes(base,&mut ctx[..self.context])?;self.bus.write_bytes(input+self.context,&ctx[..self.context])?;
         let old=self.bus.read_word(input+self.context)?;self.bus.write_word(input+self.context,(old&0x07ff_ffff)|((old>>27).max(u32::from(endpoint))<<27))?;
+        let kind=if ep.incoming() {5} else {1};
         let at=input+(usize::from(endpoint)+1)*self.context;
-        self.bus.write_word(at,3<<16)?; // Full speed: one service interval = 8 microframes.
-        self.bus.write_word(at+4,(u32::from(profile.endpoint.packet)<<16)|(1<<3))?; // Iso OUT, CErr=0.
+        self.bus.write_word(at,if high_speed {0} else {3<<16})?;
+        self.bus.write_word(at+4,(u32::from(ep.packet)<<16)|(u32::from(ep.transactions-1)<<8)|(kind<<3))?; // Isochronous endpoints have CErr=0.
         self.write64(at+8,ring.dequeue())?;
-        self.bus.write_word(at+16,u32::from(profile.endpoint.packet)|(u32::from(profile.endpoint.packet)<<16))?;
+        let payload=u32::from(ep.packet)*u32::from(ep.transactions);
+        self.bus.write_word(at+16,payload|(payload<<16))?;
         self.bus.publish();self.command(Trb::new(12,self.bus.base()+input as u64,0,u32::from(slot)<<24))?;
-        self.slots[usize::from(slot)].as_mut().unwrap().audio=Some(Audio{profile,ring,used:0,running:false,failed:false,halted:false,underruns:0,submitted:false,empty:false,restarts:0,completed_packets:0,first_restart_packets:0});Ok(())
+        Ok(())
     }
     pub fn start_audio(&mut self,id:DeviceId)->Result<()>{
         let a=self.audio_slot(id)?;if a.running || a.failed || self.audio_wait.iter().any(|p|p.slot==id.slot){return Err(Error::Busy);}
         let profile=a.profile;self.control(id.slot,profile.select(true),&mut[])?;
-        if let Ok(mute)=profile.mute(){self.control(id.slot,mute,&mut[0])?;}
-        let a=self.slots[usize::from(id.slot)].as_mut().unwrap().audio.as_mut().unwrap();a.running=true;a.submitted=false;a.empty=false;a.restarts=0;a.completed_packets=0;a.first_restart_packets=0;Ok(())
+        let activate = (|| {
+            if let Some(request) = profile.frequency_request() {
+                if self.control(id.slot, request, &mut profile.sample_rate.to_le_bytes()[..3])? != 3 {
+                    return Err(Error::Completion);
+                }
+            }
+            let mut mute_at_open = None;
+            if let Ok(mut mute) = profile.mute() {
+                if self.control(id.slot, mute, &mut [0])? != 1 { return Err(Error::Completion); }
+                mute[0] = 0xa1;
+                mute[1] = 0x81;
+                let mut value = [0];
+                match self.control(id.slot, mute, &mut value) {
+                    Ok(1) => mute_at_open = Some(value[0] != 0),
+                    Err(Error::Stall) => (),
+                    Ok(_) => return Err(Error::Completion),
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut volumes = [None; 9];
+            for channel in 0..=profile.channels {
+                let Ok(mut request) = profile.volume(channel) else { continue; };
+                request[0] = 0xa1;
+                request[1] = 0x81;
+                let mut raw = [0; 2];
+                match self.control(id.slot, request, &mut raw) {
+                    Ok(2) => volumes[usize::from(channel)] = Some(i16::from_le_bytes(raw)),
+                    Err(Error::Stall) => (),
+                    Ok(_) => return Err(Error::Completion),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok((mute_at_open, volumes))
+        })();
+        let (mute_at_open, volumes) = match activate {
+            Ok(value) => value,
+            Err(error) => {
+                self.control(id.slot, profile.select(false), &mut [])?;
+                return Err(error);
+            }
+        };
+        let a=self.slots[usize::from(id.slot)].as_mut().unwrap().audio.as_mut().unwrap();
+        a.mute_at_open = mute_at_open;
+        a.volume_at_open = volumes;
+        a.running=true;a.submitted=false;a.empty=false;a.restarts=0;a.completed_packets=0;a.first_restart_packets=0;a.signal_packets=0;a.peak=0;Ok(())
     }
     pub fn submit_audio(&mut self,id:DeviceId,pcm:&[u8])->Result<AudioToken>{
         let token=self.queue_audio(id,pcm)?;self.kick_audio(id)?;Ok(token)
@@ -44,7 +104,7 @@ impl<B:Bus> Controller<B>{
     pub(crate) fn queue_audio(&mut self,id:DeviceId,pcm:&[u8])->Result<AudioToken>{
         let a=self.audio_slot(id)?;
         if !a.running || a.failed{return Err(Error::Controller);}
-        if pcm.len()!=usize::from(a.profile.endpoint.packet){return Err(Error::Bounds);}
+        if pcm.len()!=usize::from(a.profile.packet_bytes()){return Err(Error::Bounds);}
         let buffer=(!a.used).trailing_zeros() as usize;if buffer>=BUFFERS{return Err(Error::Busy);}
         let endpoint=a.profile.endpoint.context_index();let packet=a.profile.endpoint.packet;
         self.audio_wait.try_reserve(1).map_err(|_|Error::Bounds)?;
@@ -58,7 +118,8 @@ impl<B:Bus> Controller<B>{
         // Retain ownership before publication; even a failed MMIO write cannot
         // make this buffer reusable without a stop/shutdown fence.
         let address=self.bus.base()+(region+submission.offset) as u64;
-        self.audio_wait.push(Wait{token,slot:id.slot,endpoint,address,buffer,bytes:packet,retiring:false,result:None});
+        let peak = pcm.chunks_exact(2).map(|s| i16::from_le_bytes([s[0],s[1]]).unsigned_abs()).max().unwrap_or(0);
+        self.audio_wait.push(Wait{token,slot:id.slot,endpoint,address,buffer,peak,bytes:a.profile.packet_bytes(),retiring:false,result:None});
         let result=self.publish_submission(region,submission);
         if result.is_err(){self.failed=true;}result?;Ok(token)
     }
@@ -91,7 +152,11 @@ impl<B:Bus> Controller<B>{
         let result=Pending::new(p.address,p.bytes,p.slot,p.endpoint)?.receipt(event);
         if result.is_err(){if let Some(a)=self.slots[usize::from(p.slot)].as_mut().and_then(|s|s.audio.as_mut()){a.failed=true;a.halted|=result==Err(Error::Stall);}}
         p.result=Some(result);
-        if result.is_ok(){let a=self.slots[usize::from(p.slot)].as_mut().and_then(|s|s.audio.as_mut()).ok_or(Error::Completion)?;a.completed_packets=a.completed_packets.checked_add(1).ok_or(Error::Completion)?;}
+        if result.is_ok(){let a=self.slots[usize::from(p.slot)].as_mut().and_then(|s|s.audio.as_mut()).ok_or(Error::Completion)?;a.completed_packets=a.completed_packets.checked_add(1).ok_or(Error::Completion)?;
+            if p.peak != 0 {
+                a.signal_packets += 1;
+                a.peak = a.peak.max(p.peak);
+            }}
         Ok(())
     }
     pub fn poll_audio(&mut self,token:AudioToken)->Result<Option<u16>>{

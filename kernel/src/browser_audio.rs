@@ -43,6 +43,7 @@ fn owned<R>(token:u64,f:impl FnOnce(&NativeAudio)->R)->Option<R>{
 /// Executed on the real engine task before foreign constructors. It proves
 /// that reserving a stream does not authorize engine-owner DMA operations.
 pub(crate) fn probe_engine_guard(){
+    if audio().is_none() { return; }
     let first=aluminos_audio_v1_open();assert!(first!=0);
     assert_eq!(aluminos_audio_v1_bind(first),DEVICE);
     assert_eq!(aluminos_audio_v1_begin(first),DEVICE);

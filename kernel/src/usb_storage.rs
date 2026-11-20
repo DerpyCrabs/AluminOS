@@ -43,6 +43,7 @@ pub(crate) fn claim(key:Key)->Result<Disk,Error> {
 }
 pub(crate) struct Disk {client:Option<Client>,event:Arc<Event>}
 impl Disk {
+    pub(crate) fn new(client:Client,event:Arc<Event>)->Self {Self{client:Some(client),event}}
     pub(crate) fn into_client(mut self)->Client {self.client.take().unwrap()}
     pub(crate) fn epoch(&self)->u64 {self.event.snapshot()}
     /// Snapshot before polling; Event rechecks that epoch while registering the waiter.

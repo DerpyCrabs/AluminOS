@@ -145,7 +145,7 @@ fn capture() -> Result<State, Error> {
         out(reg) cr0,out(reg) cr3,out(reg) cr4,options(nostack,preserves_flags));
     }
     let cap = msr(0xfe);
-    if cap & !0x5ff != 0 || cap & 255 > 16 || cap & (1 << 8) == 0 {
+    if !cache::supports_ranges(cap) {
         return Err(Error::Cache(cache::Error::Unsupported));
     }
     let mut variable = [(0, 0); 16];

@@ -8,6 +8,10 @@ pub mod personality_tls;
 #[cfg(not(feature = "test-memory"))]
 pub mod dma;
 pub mod boot_state;
+#[cfg(feature="test-network")]
+pub(crate) mod tco;
+#[cfg(feature="test-network")]
+use crate::boot_console::persist_for_reset;
 use core::arch::{asm, global_asm};
 global_asm!(
     r#"
@@ -80,6 +84,20 @@ pub unsafe fn write_port32(port: u16, value: u32) {
     }
 }
 
+/// Issue the byte-wide SystemIO reset described by the validated firmware FADT.
+pub(crate) fn reset_port(fadt:&[u8])->Result<(u16,u8),()> {
+    let reg=fadt.get(116..129).ok_or(())?;
+    let flags=u32::from_le_bytes(fadt[112..116].try_into().map_err(|_|())?);
+    if flags & (1<<10)==0 || reg[..3]!=[1,8,0] || reg[3]>1 {return Err(())}
+    let port=u16::try_from(u64::from_le_bytes(reg[4..12].try_into().map_err(|_|())?)).map_err(|_|())?;
+    if port==0 {return Err(())}
+    Ok((port,reg[12]))
+}
+pub(crate) unsafe fn firmware_reset(port:u16,value:u8) {
+    // SAFETY: caller supplies the firmware's validated reset descriptor before root mount.
+    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nostack)); }
+}
+
 pub mod display;
 pub mod paging;
 pub mod transition;
@@ -94,6 +112,10 @@ pub mod unwind;
 mod native_math;
 
 pub mod interrupt;
+#[cfg(feature="test-smp-host")]
+pub(crate) mod package_energy;
+#[cfg(feature="test-smp-host")]
+pub(crate) mod hwp;
 pub use interrupt::preemption;
 pub mod time;
 #[cfg(feature="native-x86-kvm-wall-clock")]

@@ -63,6 +63,12 @@ SECTIONS {
         __data_start = .;
         __dso_handle = .;
         QUAD(__dso_handle);
+        /* Private mutable image of the embedded game. The launcher, SDL,
+           libc and the graphics driver retain their own lifetimes. */
+        . = ALIGN(64);
+        __vkquake_data_start = .;
+        *libAluminOSVkQuake.a:*Quake_*.c.o(.data .data.*)
+        __vkquake_data_end = .;
         *(.data .data.*)
         *(.got .got.*)
     } :data
@@ -82,6 +88,12 @@ SECTIONS {
     /* TLS NOBITS must not alias ordinary BSS in the retained image mapping. */
     . = __tls_end;
     .bss : {
+        /* Private mutable image of the embedded game. The launcher, SDL,
+           libc and the graphics driver retain their own lifetimes. */
+        . = ALIGN(64);
+        __vkquake_bss_start = .;
+        *libAluminOSVkQuake.a:*Quake_*.c.o(.bss .bss.* COMMON)
+        __vkquake_bss_end = .;
         *(.bss .bss.*) *(COMMON)
         . = ALIGN(4096);
         __data_end = .;

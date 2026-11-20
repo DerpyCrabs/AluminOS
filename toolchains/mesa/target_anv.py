@@ -133,6 +133,19 @@ def adapt_allocator(text):
         end = 'VkResult\n' + names[index + 1] + '(' if index + 1 < len(names) else 'void\nanv_device_release_bo('
         text = replace_body(text, 'VkResult\n' + name + '(', end,
                             '   return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);')
+    # Imported handles use exactly the same VMA binding, BO registry and
+    # failure cleanup as freshly created handles.
+    alloc = text.index('VkResult\nanv_device_alloc_bo(')
+    tail = text.index('   VkResult result = anv_bo_vma_alloc_or_close', alloc)
+    end = text.index('\n}', tail)
+    shared = text[tail:end]
+    helper = ('static VkResult\naluminos_anv_register_bo(struct anv_device *device, '
+              'struct anv_bo new_bo, uint64_t explicit_address, uint32_t alignment, '
+              'struct anv_bo **bo_out)\n{\n'
+              '   enum anv_bo_alloc_flags alloc_flags = new_bo.alloc_flags;\n' + shared + '\n}\n\n')
+    text = (text[:alloc] + helper + text[alloc:tail] +
+            '   return aluminos_anv_register_bo(device, new_bo, explicit_address, alignment, bo_out);' +
+            text[end:] + '\n#include "anv_native_import.c"\n')
     if 'table->map' in text or 'table->fd' in text:
         raise ValueError('unadapted ANV state table access')
     return text
@@ -191,6 +204,13 @@ def adapt_init_state(text):
     for field in ('cmd_emit_timestamp', 'cmd_capture_data'):
         text = replace_once(text, '   pdevice->' + field + ' = genX(' + field + ');',
                             '   pdevice->' + field + ' = NULL;')
+    text += """
+#include "anv_native.h"
+VkResult genX(aluminos_restore_render_queue)(struct anv_queue *queue)
+{
+   return init_render_queue_state(queue, false);
+}
+"""
     return text
 
 
@@ -284,7 +304,7 @@ def run(work, sdk, env):
     write_changed(out / 'common/intel_gem.h', native_address_header(
         (source / 'src/intel/common/intel_gem.h').read_text()).encode())
     write_changed(out / 'anv_instance.c', adapt_instance((upstream / 'anv_instance.c').read_text()).encode())
-    for name in ('anv_native.h', 'anv_native_memory.h', 'anv_native_table.h', 'anv_native_state.c', 'anv_native_wait.h',
+    for name in ('anv_native.h', 'anv_native_memory.h', 'anv_native_table.h', 'anv_native_state.c', 'anv_native_import.c', 'anv_native_wait.h',
                  'anv_native_physical.c', 'anv_native_device.h', 'native_triangle_pixels.h', 'nvk_native_sync.h', 'intel_native_device.h'):
         write_changed(out / name, (here / name).read_bytes())
     xml = source / 'src/vulkan/registry/vk.xml'

@@ -3,6 +3,8 @@
 #include <AK/Checked.h>
 #include <AK/Atomic.h>
 #include <AK/HashMap.h>
+#include <AK/Time.h>
+#include <LibRequests/RequestTimingInfo.h>
 #include <LibCore/EventLoop.h>
 #include <LibHTTP/Method.h>
 #include <LibHTTP/Port.h>
@@ -81,6 +83,8 @@ private:
         Core::AnonymousBuffer staging;
         size_t length { 0 };
         u64 total { 0 };
+        MonotonicTime admitted_at { MonotonicTime::now() };
+        Requests::RequestTimingInfo timing;
         unsigned outstanding { 0 };
         bool headers { false }, terminal { false }, sent_finish { false }, flush_scheduled { false };
         Optional<Requests::NetworkError> error;
@@ -145,7 +149,7 @@ private:
         }
         if (request.terminal && !request.length && !request.sent_finish) {
             request.sent_finish = true;
-            async_request_finished(id, request.total, {}, request.error);
+            async_request_finished(id, request.total, request.timing, request.error);
         }
         if (!request.terminal && request.operation)
             request.operation->pause(request.outstanding == window_size || lease_full(request));
@@ -167,6 +171,7 @@ private:
     {
         auto* request = find(id);
         if (!request || request->terminal) return;
+        request->timing.response_end_microseconds = (MonotonicTime::now() - request->admitted_at).to_microseconds();
         request->terminal = true;
         request->error = error;
         if (!request->headers && !error.has_value()) request->error = Requests::NetworkError::IncompleteContent;
@@ -289,6 +294,7 @@ private:
         auto* request = find(id);
         if (!request || request->terminal) return;
         if (exchange(request->headers, true)) { finish(id, Requests::NetworkError::IncompleteContent); return; }
+        request->timing.response_start_microseconds = (MonotonicTime::now() - request->admitted_at).to_microseconds();
         request->status = status;
         Vector<HTTP::Cookie::ParsedCookie> cookies;
         Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts;

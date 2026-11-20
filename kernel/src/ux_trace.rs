@@ -28,20 +28,98 @@ pub struct Buffer {
     pub sequence: AtomicU64,
     pub dropped: AtomicU64,
     pub records: [Record;CAPACITY],
+    // Separate retention so scheduler and frame traffic cannot evict input samples.
+    input_sequence: AtomicU64,
+    input_records: [Record; 512],
 }
 impl Buffer {
     pub const fn new() -> Self { Self { magic:MAGIC,version:1,capacity:CAPACITY as u64,record_bytes:56,
-        sequence:AtomicU64::new(0),dropped:AtomicU64::new(0),records:[const {Record::new()};CAPACITY] } }
+        sequence:AtomicU64::new(0),dropped:AtomicU64::new(0),records:[const {Record::new()};CAPACITY],
+        input_sequence: AtomicU64::new(0), input_records: [const {Record::new()}; 512] } }
+    /// Visit recent committed presents newest first. Read both sequence words
+    /// so a concurrent writer wrapping this slot cannot mix two frames.
+    pub fn recent_presents(&self, limit: usize, mut visit: impl FnMut(u64,u64,u64,u64)) {
+        self.recent(46, limit, |seq,_,output,frame,stamp|visit(seq,output,frame,stamp));
+    }
+    pub fn recent_input_latency(&self, visit: impl FnMut(u64)) {
+        let mut visit=visit;
+        self.recent_input(42, 256, |_,end,_,start,redraw| {
+            if redraw==1 && let Some(elapsed)=end.checked_sub(start) {visit(elapsed);}
+        });
+    }
+    /// Matched routing and completion stamps from the same input transaction.
+    /// A trace wrap or a dropped route simply leaves that sample unattributed.
+    pub fn recent_input_stages(&self, mut visit:impl FnMut(u64,u64)) {
+        extern crate alloc;
+        let mut ends=alloc::collections::BTreeMap::new();
+        self.recent_input(42,256,|_,end,_,start,redraw| {
+            if redraw==1 {ends.insert(start,end);}
+        });
+        self.recent_input(40,256,|_,route,_,start,redraw| {
+            if redraw==1 && let Some(end)=ends.remove(&start)
+                && let (Some(before),Some(after))=(route.checked_sub(start),end.checked_sub(route)) {
+                visit(before,after);
+            }
+        });
+    }
+    /// Match redraw receipts to the display and frame they actually used.
+    /// Each affected output contributes its own sample when both records survive.
+    pub fn recent_input_scanout(&self, mut visit: impl FnMut(u64, u64)) {
+        extern crate alloc;
+        let mut redraws = alloc::collections::BTreeSet::new();
+        self.recent_input(42, 256, |_, end, _, start, redraw| {
+            if redraw == 1 { redraws.insert((start, end)); }
+        });
+        let mut frames = alloc::collections::BTreeMap::new();
+        self.recent(46, 512, |_, observed, output, frame, stamp| {
+            if stamp != 0 && stamp <= observed {
+                frames.insert((output, frame), (stamp, observed));
+            }
+        });
+        self.recent(56, 512, |_, end, output, start, frame| {
+            if redraws.contains(&(start, end))
+                && let Some(&(stamp, observed)) = frames.get(&(output, frame))
+                && start <= stamp && observed <= end {
+                visit(stamp - start, observed - stamp);
+            }
+        });
+    }
+    fn recent(&self, kind:u64, limit:usize, visit:impl FnMut(u64,u64,u64,u64,u64)) {
+        Self::read_records(&self.records, &self.sequence, kind, limit, visit);
+    }
+    fn recent_input(&self, kind:u64, limit:usize, visit:impl FnMut(u64,u64,u64,u64,u64)) {
+        Self::read_records(&self.input_records, &self.input_sequence, kind, limit, visit);
+    }
+    fn read_records(records:&[Record], counter:&AtomicU64, kind:u64, limit:usize, mut visit:impl FnMut(u64,u64,u64,u64,u64)) {
+        let last=counter.load(Ordering::Acquire);
+        let mut emitted=0;
+        for sequence in (last.saturating_sub(records.len() as u64)..last).rev().map(|n|n+1) {
+            if emitted==limit {break;}
+            let r=&records[(sequence as usize-1)%records.len()];
+            if r.begin.load(Ordering::SeqCst)!=sequence || r.kind.load(Ordering::SeqCst)!=kind {continue;}
+            let ns=r.ns.load(Ordering::SeqCst);
+            let output=r.view.load(Ordering::SeqCst);
+            let frame=r.operation.load(Ordering::SeqCst);
+            let stamp=r.detail.load(Ordering::SeqCst);
+            if r.end.load(Ordering::SeqCst)==sequence {visit(sequence,ns,output,frame,stamp);emitted+=1;}
+        }
+    }
     fn append(&self,ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
-        let sequence=self.sequence.load(Ordering::Relaxed)+1;
-        let slot=&self.records[(sequence as usize-1)%CAPACITY];
+        Self::write_record(&self.records, &self.sequence, ns, kind, view, operation, detail);
+        if detail == 1 && matches!(kind, 40 | 42) {
+            Self::write_record(&self.input_records, &self.input_sequence, ns, kind, view, operation, detail);
+        }
+    }
+    fn write_record(records:&[Record], counter:&AtomicU64, ns:u64, kind:u64, view:u64, operation:u64, detail:u64) {
+        let sequence=counter.load(Ordering::Relaxed)+1;
+        let slot=&records[(sequence as usize-1)%records.len()];
         // Invalidate both ends before changing payload. External reads can race
         // a wrap; an old begin cannot validate a newly written payload/end.
         slot.begin.store(0,Ordering::SeqCst);slot.end.store(0,Ordering::SeqCst);
         slot.ns.store(ns,Ordering::SeqCst);slot.kind.store(kind,Ordering::SeqCst);
         slot.view.store(view,Ordering::SeqCst);slot.operation.store(operation,Ordering::SeqCst);
         slot.detail.store(detail,Ordering::SeqCst);slot.end.store(sequence,Ordering::SeqCst);
-        slot.begin.store(sequence,Ordering::SeqCst);self.sequence.store(sequence,Ordering::Release);
+        slot.begin.store(sequence,Ordering::SeqCst);counter.store(sequence,Ordering::Release);
     }
 }
 pub static BUFFER:Buffer=Buffer::new();
@@ -110,6 +188,49 @@ mod tests {
         for task in [0,7,8,18] {assert!(!observation.contains(task));}
         assert!(observation.contains(14));assert_eq!(observation.select(7),Err(()));
         assert!(observation.contains(14));
+    }
+    #[test]
+    fn presents_skip_uncommitted_and_unrelated_events() {
+        static TRACE:Buffer=Buffer::new();
+        TRACE.append(10,46,0,8,9);
+        TRACE.append(11,45,1,7,10);
+        TRACE.append(12,46,1,7,11);
+        TRACE.append(13,46,1,8,12);
+        TRACE.records[3].end.store(0,Ordering::SeqCst);
+        let mut rows=std::vec::Vec::new();
+        TRACE.recent_presents(1,|s,o,f,t|rows.push((s,o,f,t)));
+        assert_eq!(rows,[(3,1,7,11)]);
+    }
+    #[test]
+    fn scanout_latency_uses_only_outputs_acknowledged_for_the_redraw() {
+        static TRACE: Buffer = Buffer::new();
+        TRACE.append(18,46,1,2,16);
+        TRACE.append(20,46,0,2,12);
+        TRACE.append(21,46,2,2,0);
+        TRACE.append(24,56,0,10,2);
+        TRACE.append(24,56,2,10,2);
+        TRACE.append(24,42,0,10,1);
+        TRACE.append(26,56,1,11,2);
+        TRACE.append(26,42,0,11,0);
+        let mut samples = std::vec::Vec::new();
+        TRACE.recent_input_scanout(|latency, age| samples.push((latency, age)));
+        assert_eq!(samples,[(2,8)]);
+    }
+    #[test]
+    fn input_latency_counts_only_completed_redraws() {
+        static TRACE:Buffer=Buffer::new();
+        TRACE.append(16,40,0,12,1);
+        TRACE.append(20,42,0,12,1);
+        TRACE.append(21,42,0,14,0);
+        TRACE.append(22,41,0,15,1);
+        TRACE.append(23,42,0,24,1);
+        for n in 0..CAPACITY { TRACE.append(30+n as u64,46,0,0,0); }
+        let mut samples=std::vec::Vec::new();
+        TRACE.recent_input_latency(|ns|samples.push(ns));
+        assert_eq!(samples,[8]);
+        let mut stages=std::vec::Vec::new();
+        TRACE.recent_input_stages(|a,b|stages.push((a,b)));
+        assert_eq!(stages,[(4,4)]);
     }
     #[test]
     fn stable_layout_and_wrap_have_no_stale_committed_records() {

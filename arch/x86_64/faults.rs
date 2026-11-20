@@ -7,6 +7,23 @@ use core::mem::size_of;
 // Also admit an earlier bootstrap step that has already cleared both selectors.
 fn supported_boot_segments(fs:u16,gs:u16)->bool { fs==gs && matches!(fs,0|0x30) }
 
+// Published only for a supervised boot, after validation of the FADT reset GAS.
+pub(crate) static TRIAL_RESET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub(crate) static TERMINAL_FAULT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+// Written by the first terminal exception without locks or allocation.
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+static FAULT_VECTOR: AtomicU64 = AtomicU64::new(0);
+static FAULT_PC: AtomicU64 = AtomicU64::new(0);
+static FAULT_ADDRESS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REPORT_TICKS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
+    let vector = FAULT_VECTOR.load(AtomicOrdering::Acquire);
+    (vector != 0).then(|| (vector, FAULT_PC.load(AtomicOrdering::Relaxed),
+                           FAULT_ADDRESS.load(AtomicOrdering::Relaxed)))
+}
+
 const GDT_ENTRIES: usize = 64;
 const DATA: u16 = 61 * 8;
 const TSS_SELECTOR: u16 = 62 * 8;
@@ -165,17 +182,66 @@ mod hardware {
     global_asm!(
         r#"
         .section .text.aluminos_x86_fatal,"ax",@progbits
+        .macro exception name, vector, pc_offset
+        .global \name
+        \name:
+            mov edi, \vector
+            mov rsi, [rsp + \pc_offset]
+            jmp 1f
+        .endm
+        exception aluminos_x86_ud, 6, 0
+        exception aluminos_x86_df, 8, 8
+        exception aluminos_x86_gp, 13, 8
+        exception aluminos_x86_pf, 14, 8
+    1:  cli
+        mov al, 1
+        xchg byte ptr [rip + {fault}], al
+        test al, al
+        jnz 2f
+        mov [rip + {pc}], rsi
+        mov rsi, cr2
+        mov [rip + {address}], rsi
+        mov [rip + {vector}], rdi
+        // Permit a healthy network CPU to export the last fault before reset.
+        mov rdi, [rip + {ticks}]
+        rdtsc
+        shl rdx, 32
+        or rax, rdx
+        mov rsi, rax
+    3:  pause
+        rdtsc
+        shl rdx, 32
+        or rax, rdx
+        sub rax, rsi
+        cmp rax, rdi
+        jb 3b
+        jmp aluminos_x86_fatal
         .global aluminos_x86_fatal
         .type aluminos_x86_fatal,@function
     aluminos_x86_fatal:
         cli
+        // A fault can arrive with a broken stack or while holding any lock.
+        // Use the published reset port directly without calling into Rust.
+        mov byte ptr [rip + {fault}], 1
+        mov eax, dword ptr [rip + {reset}]
+        test eax, eax
+        jz 2f
+        mov edx, eax
+        shr edx, 8
+        out dx, al
     2:  hlt
         jmp 2b
         .size aluminos_x86_fatal, .-aluminos_x86_fatal
-    "#
+    "#, fault = sym super::TERMINAL_FAULT, reset = sym super::TRIAL_RESET,
+        pc = sym super::FAULT_PC, address = sym super::FAULT_ADDRESS,
+        vector = sym super::FAULT_VECTOR, ticks = sym super::REPORT_TICKS
     );
     unsafe extern "C" {
         fn aluminos_x86_fatal();
+        fn aluminos_x86_ud();
+        fn aluminos_x86_df();
+        fn aluminos_x86_gp();
+        fn aluminos_x86_pf();
     }
 
     /// Noncloneable, !Send/!Sync evidence for this CPU; not an interrupt handle.
@@ -425,7 +491,13 @@ mod hardware {
                     ptr::addr_of_mut!((*storage).final_idt)
                         .cast::<Gate>()
                         .add(vector),
-                    final_gate(fatal_address(), before.cs, vector),
+                    final_gate(match vector {
+                        6 => aluminos_x86_ud as *const () as u64,
+                        8 => aluminos_x86_df as *const () as u64,
+                        13 => aluminos_x86_gp as *const () as u64,
+                        14 => aluminos_x86_pf as *const () as u64,
+                        _ => fatal_address(),
+                    }, before.cs, vector),
                 );
             }
             gdtr = Descriptor {

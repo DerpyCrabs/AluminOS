@@ -32,6 +32,16 @@ impl Configuration for MsixConfig {
     }
 }
 #[test]
+fn msi_preparation_accepts_unmasked_intx_only_without_an_interrupt_pin() {
+    let mut c = MsixConfig::new();
+    c.put(4, 6);
+    c.put(6, 0x10);
+    c.bytes[0x3d] = 1;
+    assert!(prepare_msix(&mut c, [Some(0x1000), None, None, None, None, None]).is_err());
+    c.bytes[0x3d] = 0;
+    assert!(prepare_msix(&mut c, [Some(0x1000), None, None, None, None, None]).is_ok());
+}
+#[test]
 fn msix_prepare_masks_before_table_and_activation_checks_state() {
     let mut c = MsixConfig::new();
     let layout = prepare_msix(&mut c, [Some(0x1000), None, None, None, None, None]).unwrap();
@@ -212,7 +222,7 @@ fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
         config: Span::new(0x100000, 4096).unwrap(),
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [None; 6],
-        quarantine_windows: [None; 16],
+        quarantine_windows: [None; aluminos_acpi::pci::CRS_WINDOWS],
         healthy: true, runtime_transferred: false, memory_enabled: false,
         borrowed_bars: 0,
     };
@@ -356,7 +366,7 @@ fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
         parent: None,
             config:Span::new(0x100000,4096).unwrap(),
             lease:core::num::NonZeroUsize::new(1).unwrap(),
-            bars:[None;6], quarantine_windows:[None;16],healthy:true,runtime_transferred:false, memory_enabled:false,borrowed_bars:0,
+            bars:[None;6], quarantine_windows:[None;aluminos_acpi::pci::CRS_WINDOWS],healthy:true,runtime_transferred:false, memory_enabled:false,borrowed_bars:0,
         };
         a.bars[0]=Some(DeviceBar{prefetchable:false,physical:Span::new(0x80000000,4096).unwrap(),lease:None});
         // A already holds its live BAR before B enters failed-claim cleanup.
@@ -404,7 +414,7 @@ fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
         config: Span::new(0x100000, 4096).unwrap(),
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [Some(DeviceBar { prefetchable:false, physical: extent, lease: None }), None, None, None, None, None],
-        quarantine_windows: [None; 16], healthy: true,
+        quarantine_windows: [None; aluminos_acpi::pci::CRS_WINDOWS], healthy: true,
         runtime_transferred: false, memory_enabled: false, borrowed_bars: 0,
     };
     assert_eq!(claim.borrow_bar(0), Ok(4096));
@@ -436,7 +446,7 @@ fn bar_access_requires_verified_decode_and_live_exclusive_claim() {
         parent: None,
         config: span, lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [Some(DeviceBar { prefetchable:false, physical: span, lease: core::num::NonZeroUsize::new(2) }), None, None, None, None, None],
-        quarantine_windows: [None; 16], healthy: true, runtime_transferred: false,
+        quarantine_windows: [None; aluminos_acpi::pci::CRS_WINDOWS], healthy: true, runtime_transferred: false,
         memory_enabled: false, borrowed_bars: 1,
     };
     assert!(claim.accessible_bar(0).is_err());
@@ -537,6 +547,19 @@ fn nvidia_flr_accepts_legacy_endpoint() {
     let mut c=FlrConfig::new(); c.inner.put(0x40,0x00120010);let clock=c.clock.clone();
     function_reset(&mut c,||{let t=clock.get()+100_000_000;clock.set(t);Ok(t)}).unwrap();
 }
+#[test]
+fn reset_bars_restore_only_changed_assignments_with_decode_off() {
+    let mut c=MsixConfig::new();
+    c.put(4,0);
+    let bars=[0x1000000c,0x50,0xc,0x40,0,0];
+    restore_reset_bars(&mut c,&bars).unwrap();
+    let writes=c.writes.len();
+    restore_reset_bars(&mut c,&bars).unwrap();
+    assert_eq!(c.writes.len(),writes);
+    c.put(4,2);
+    assert!(restore_reset_bars(&mut c,&bars).is_err());
+}
+
 #[test]
 fn flr_admits_integrated_intel_endpoint_but_no_bridge_or_event_collector() {
     for kind in 0..16 {
@@ -651,7 +674,7 @@ fn sibling_bridge_authority_requires_exact_healthy_function_and_retained_parent(
     let parent=core::num::NonZeroUsize::new(7).unwrap();
     let mut claim=FunctionClaim {parent:Some(parent),config,
         lease:core::num::NonZeroUsize::new(8).unwrap(),bars:[None;6],
-        quarantine_windows:[None;16],healthy:true,runtime_transferred:false,
+        quarantine_windows:[None;aluminos_acpi::pci::CRS_WINDOWS],healthy:true,runtime_transferred:false,
         memory_enabled:false,borrowed_bars:0};
     assert_eq!(claim.retained_parent(config),Ok(parent));
     assert_eq!(claim.retained_parent(Span::new(0x101000,4096).unwrap()),Err(HostError::Denied));
@@ -689,9 +712,61 @@ fn xhci_handoff_must_halt_then_reset_before_resource_sizing() {
     }
     for ignore in [false,true] {
         let mut r=Reset{cmd:1,status:0,ignore,writes:Vec::new()};let mut now=0;
-        let result=reset_xhci(&mut r,||{now+=100_000_000;Ok(now)});
+        let result=reset_xhci(&mut r,0x8086,||{now+=100_000_000;Ok(now)});
         if ignore {assert_eq!(result,Err(HostError::Timeout));assert_eq!(r.writes,[(0x40,0)]);}
         else {assert_eq!(result,Ok(()));assert_eq!(r.writes,[(0x40,0),(0x40,2)]);}
+    }
+}
+
+#[test]
+fn intel_xhci_is_not_polled_during_its_reset_quiet_period() {
+    use core::cell::Cell;
+    struct Intel<'a> { clock: &'a Cell<u64>, reset: Option<u64> }
+    impl Configuration for Intel<'_> {
+        fn read(&mut self, offset:usize, _:bool)->Result<u32> {
+            if let Some(at)=self.reset { assert!(self.clock.get()-at>=1_000_000); }
+            Ok(match offset {0=>0x0100_0040,0x44=>1,0x40=>0,_=>unreachable!()})
+        }
+        fn write(&mut self, offset:usize, _:bool, value:u32)->Result<()> {
+            assert_eq!(offset,0x40);
+            if value==2 {self.reset=Some(self.clock.get());}
+            Ok(())
+        }
+    }
+    let clock=Cell::new(0);
+    let mut controller=Intel{clock:&clock,reset:None};
+    reset_xhci(&mut controller,0x8086,||{clock.set(clock.get()+10_000);Ok(clock.get())}).unwrap();
+    assert!(controller.reset.is_some());
+}
+
+#[test]
+fn xhci_waits_for_firmware_reset_before_writing_operational_registers() {
+    struct Controller { busy_reads: usize, writes: Vec<u32> }
+    impl Configuration for Controller {
+        fn read(&mut self, offset: usize, _: bool) -> Result<u32> {
+            Ok(match offset {
+                0 => 0x0100_0040,
+                0x44 if self.busy_reads > 0 => {
+                    self.busy_reads -= 1;
+                    1 << 11
+                }
+                0x44 => 1,
+                0x40 => 0,
+                _ => unreachable!(),
+            })
+        }
+        fn write(&mut self, offset: usize, _: bool, value: u32) -> Result<()> {
+            assert_eq!(offset, 0x40);
+            assert_eq!(self.busy_reads, 0);
+            self.writes.push(value);
+            Ok(())
+        }
+    }
+    for (busy_reads, expected) in [(3, Ok(())), (usize::MAX, Err(HostError::Timeout))] {
+        let mut controller = Controller { busy_reads, writes: Vec::new() };
+        let mut ns = 0;
+        assert_eq!(reset_xhci(&mut controller,0x8086, || { ns += 100_000_000; Ok(ns) }), expected);
+        assert_eq!(controller.writes.as_slice(), if expected.is_ok() { &[0, 2][..] } else { &[] });
     }
 }
 
@@ -735,4 +810,21 @@ fn reset_window_extension_preserves_va_and_rejects_aliases_or_other_allocations(
     for (new,next) in [(new,0x60002000),(old,0x60001000),(Span::new(0xf000,0x4000).unwrap(),0x60001000),(Span::new(0x10000,0x4001).unwrap(),0x60001000)] {
         assert_eq!(mapping_extension(old,new,0x60000000,next),Err(HostError::Denied));
     }
+}
+
+#[test]
+fn flr_handoff_clears_only_inherited_interrupt_enables() {
+    let mut c = MsixConfig::new();
+    c.bytes[0x41] = 0xd0;
+    c.put(0x42, 0xc01f);
+    c.bytes[0xd0] = 5;
+    c.put(0xd2, 0x81);
+    assert!(clear_reset_interrupts(&mut c).is_err());
+    assert!(c.writes.is_empty());
+    c.bytes[4] &= !4;
+    clear_reset_interrupts(&mut c).unwrap();
+    assert_eq!(c.writes, [(0x42, 0x401f), (0xd2, 0x80)]);
+    c.put(0x42, 0x801f);
+    c.ignore_write = true;
+    assert!(clear_reset_interrupts(&mut c).is_err());
 }

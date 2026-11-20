@@ -6,11 +6,15 @@ pub fn capture(bytes:&[u8])->Option<()> {
     let id:Guid=bytes[8..].try_into().ok()?;if id==[0;16]||ROOT.get().is_some(){return None}
     ROOT.call_once(||id);Some(())
 }
-pub fn open<D:BlockDevice>(device:D,mut now:impl FnMut()->u64)->Result<Partition<D>,&'static str>{
+pub fn open<D:BlockDevice>(device:D,now:impl FnMut()->u64)->Result<Partition<D>,&'static str>{
+    open_with_progress(device,now,||Ok(()))
+}
+pub fn open_with_progress<D:BlockDevice>(device:D,mut now:impl FnMut()->u64,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Partition<D>,&'static str>{
     let id=ROOT.get().ok_or("missing boot root identity")?;
     let deadline=now().checked_add(5_000_000_000).ok_or("root deadline")?;
     let mut discovery=Discover::new(device).map_err(|_|"GPT admission")?;
     loop {
+        progress()?;
         if let Some((device,table))=discovery.poll().map_err(|_|"GPT discovery")? {
             let entry=table.find(*id).ok_or("boot root GUID absent")?;
             // Linux data GUID, little-endian wire representation. Read-only,

@@ -88,6 +88,20 @@ def parse_gpu(serial):
     if ticks:
         if len(ticks)!=count:raise ValueError('incomplete GPU timestamp coverage')
         report['gpu_timestamp_ticks']=ticks
+    waited = {}
+    for line in lines:
+        if not line.startswith('timedemo-fence-return '):
+            continue
+        match = re.fullmatch(r'timedemo-fence-return (\d+) waited=(\d+) cpu_seconds=([0-9.]+)', line)
+        if not match:
+            raise ValueError('invalid fence return')
+        current, previous = map(int, match.groups()[:2])
+        returned = float(match[3])
+        if not previous < current < count or current in waited or not math.isfinite(returned):
+            raise ValueError('invalid fence submission identity or time')
+        waited[current] = dict(previous_submission=previous, returned_seconds=returned)
+    if waited:
+        report['slot_fence_returns'] = waited
     queue=parse_cpu_queue(serial, count)
     if queue is not None:report['cpu_queue']=queue
     phases=parse_cpu_phases(serial)
@@ -123,22 +137,30 @@ def parse_cpu_queue(serial, expected):
     lines=serial.splitlines()
     headers=[line for line in lines if line.startswith('timedemo-cpu-queue samples=')]
     if not headers:return None
-    match=re.fullmatch(r'timedemo-cpu-queue samples=(\d+) overflow=0 scope=rendered-submissions mutex=excluded',headers[0])
+    match=re.fullmatch(r'timedemo-cpu-queue samples=(\d+) overflow=0 scope=rendered-submissions mutex=(excluded|separate)',headers[0])
     if len(headers)!=1 or not match or int(match[1])!=expected or lines.count('timedemo-cpu-queue-end')!=1:
         raise ValueError('incomplete CPU queue timing report')
     start=lines.index(headers[0]);end=lines.index('timedemo-cpu-queue-end')
     rows=[line for line in lines if line.startswith('timedemo-cpu-queue-frame ')]
     if end-start-1!=expected or len(rows)!=expected or lines[start+1:end]!=rows:
         raise ValueError('CPU queue timing coverage mismatch')
+    separate = match[2] == "separate"
+    locks = {"submit_lock_ms": [], "present_lock_ms": []} if separate else {}
     submit=[];present=[];called=[]
     for ordinal,line in enumerate(rows):
-        row=re.fullmatch(r'timedemo-cpu-queue-frame (\d+) 1 ([01]) ([0-9.]+) ([0-9.]+)',line)
+        row=re.fullmatch(r'timedemo-cpu-queue-frame (\d+) 1 ([01]) ([0-9.]+) ([0-9.]+)' + (r' ([0-9.]+) ([0-9.]+)' if separate else ''),line)
         if not row or int(row[1])!=ordinal:raise ValueError('invalid CPU queue timing sample')
-        a,b=map(float,row.groups()[2:])
+        a,b=map(float,row.groups()[2:4])
+        if separate:
+            for key, value in zip(locks, row.groups()[4:]):
+                wait = float(value)
+                if not math.isfinite(wait) or wait < 0 or (key == "present_lock_ms" and row[2] == "0" and wait):
+                    raise ValueError("invalid queue mutex duration")
+                locks[key].append(wait)
         if not all(math.isfinite(v) and v>=0 for v in (a,b)) or (row[2]=='0' and b!=0):
             raise ValueError('invalid CPU queue timing duration')
         submit.append(a);present.append(b);called.append(row[2]=='1')
-    return dict(submit_ms=submit,present_ms=present,present_called=called,mutex='excluded')
+    return dict(submit_ms=submit,present_ms=present,present_called=called,mutex=match[2],**locks)
 
 
 def parse_cpu_phases(serial):

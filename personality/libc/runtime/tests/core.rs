@@ -328,7 +328,7 @@ fn pinned_io_serializes_aliases_across_close_and_reuse() {
     table.dup2(fd, 3, false, |_|{}).unwrap();
     let first = table.prepare_io(fd).unwrap();
     let second = table.prepare_io(3).unwrap();
-    let pair = Arc::new((Mutex::new(()), Condvar::new()));
+    let pair = Arc::new((Mutex::new(0usize), Condvar::new()));
     let (started_tx, started_rx) = sync_channel(1);
     let (release_tx, release_rx) = sync_channel(1);
     let (park_tx, park_rx) = sync_channel(1);

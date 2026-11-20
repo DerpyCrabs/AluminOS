@@ -11,7 +11,7 @@ fn find(b:&[u8],prefix:&[u8])->usize{b.windows(prefix.len()).position(|w|w==pref
 }
 #[test]fn malformed_routes_lengths_and_packet_capacity_are_rejected(){
  let original=config(2);
- for (prefix,offset,value) in [(vec![9,0x24,1],5,44),(vec![12,0x24,2],3,0),(vec![13,0x24,6],4,9),(vec![9,0x24,3],3,5),(vec![9,0x24,3],7,5),(vec![7,0x24,1],3,9),(vec![9,5],4,190),(vec![7,0x25,1],3,1)]{
+ for (prefix,offset,value) in [(vec![9,0x24,1],5,44),(vec![12,0x24,2],3,0),(vec![13,0x24,6],4,9),(vec![9,0x24,3],3,5),(vec![9,0x24,3],7,5),(vec![7,0x24,1],3,9),(vec![9,5],4,190),(vec![7,0x25,1],3,2)]{
   let mut b=original.clone();let at=find(&b,&prefix);b[at+offset]=value;assert!(parse(&b).is_err(),"{prefix:?} offset={offset}");
  }
 }
@@ -29,4 +29,63 @@ fn find(b:&[u8],prefix:&[u8])->usize{b.windows(prefix.len()).position(|w|w==pref
 }
 #[test]fn qemu_multichannel_inconsistent_ac_total_requires_explicit_quirk(){
  let mut b=config(8);let at=find(&b,&[9,0x24,1]);assert_eq!(b[at+5],55);b[at+5]=56;assert_eq!(parse(&b),Err(Error::Descriptor));
+}
+
+#[test]
+fn pcm_playback_finds_48khz_after_44100hz() {
+    let mut bytes = config(2);
+    let start = find(&bytes, &[11, 0x24, 2]);
+    bytes[start] = 14;
+    bytes[start + 7] = 2;
+    bytes.splice(start + 8..start + 8, [0x44, 0xac, 0]);
+    let total = (bytes.len() as u16).to_le_bytes();
+    bytes[2..4].copy_from_slice(&total);
+    assert_eq!(parse(&bytes).unwrap().sample_rate, 48000);
+    bytes[start + 7] = 3;
+    assert_eq!(parse(&bytes), Err(Error::Descriptor));
+}
+
+#[test]
+fn composite_speaker_uses_playback_controls_and_actual_pcm_packet_size() {
+    let config = Configuration::parse(include_bytes!("fixtures/xplay-audio-config.bin")).unwrap();
+    let profile = Profile::parse(&config, 0, 1).unwrap();
+    assert_eq!((profile.stream, profile.feature, profile.channels), (1, 2, 2));
+    assert_eq!((profile.packet_bytes(), profile.endpoint.packet), (192, 288));
+    assert_eq!(profile.frequency_request(), Some([0x22, 1, 0, 1, 5, 0, 3, 0]));
+}
+
+#[test]
+fn xplay_capture_identifies_streaming_output_terminal_and_advertised_pcm_rates() {
+    use aluminos_usb::audio::CaptureProfile;
+    let config = Configuration::parse(include_bytes!("fixtures/xplay-audio-config.bin")).unwrap();
+    let rates: Vec<_> = CaptureProfile::discover(&config,0).unwrap().into_iter().map(|p|p.sample_rate).collect();
+    assert_eq!(rates,[44100,48000]);
+    for rate in rates {
+        let mic = CaptureProfile::parse(&config, 0, 2, 1, rate).unwrap();
+        assert_eq!((mic.channels, mic.endpoint.address, mic.endpoint.packet), (2, 0x84, 256));
+    }
+    assert!(CaptureProfile::parse(&config, 0, 1, 1, 48000).is_err());
+    assert!(CaptureProfile::parse(&config, 0, 2, 1, 96000).is_err());
+}
+
+#[test]
+fn capture_selects_requested_rate_and_rolls_back_a_short_control_transfer() {
+    use aluminos_usb::audio::CaptureProfile;
+    let config=Configuration::parse(include_bytes!("fixtures/xplay-audio-config.bin")).unwrap();
+    let mic=CaptureProfile::parse(&config,0,2,1,44100).unwrap();
+    for received in [2,3] {
+        let mut calls=Vec::new();
+        let result=mic.activate(|setup,data| {
+            calls.push(setup);
+            if setup[0]==0x22 {
+                assert_eq!(data,[0x44,0xac,0]);
+                Ok(received)
+            } else { Ok(0) }
+        });
+        assert_eq!(calls[..2],[[1,11,1,0,2,0,0,0],[0x22,1,0,1,0x84,0,3,0]]);
+        if received==2 {
+            assert_eq!(result,Err(Error::Completion));
+            assert_eq!(calls[2..],[[1,11,0,0,2,0,0,0]]);
+        } else { assert_eq!(result,Ok(())); assert_eq!(calls.len(),2); }
+    }
 }

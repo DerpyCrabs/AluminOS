@@ -13,6 +13,8 @@ typedef struct {
 /* BrowserOwner only. Index is from shell snapshot's output_count. Zero extent
  * means no such output. Zero rate means unknown (e.g. firmware framebuffer),
  * never an assumed 60 Hz. Identity is stable within this display session. */
+uint32_t aluminos_shell_refresh_option_v1(uint32_t output, uint32_t option);
+uint32_t aluminos_shell_refresh_select_v1(uint32_t output, uint32_t rate);
 AluminosDisplayOutput aluminos_shell_display_v1(uint32_t index);
 #ifdef __cplusplus
 }

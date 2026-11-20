@@ -14,16 +14,16 @@ pub enum Error<E> {
     Io(E), Unavailable(u32), Clock, Timeout { register: u32, mask: u32, expected: u32, observed: u32 }, Response(u32), Readback { address: u16, expected: u8, observed: u8 }, Address, Active, CoreClock,
 }
 
-/// Pipe A latches the display's microsecond counter at the start of vblank.
+/// Each pipe latches the display's microsecond counter at the start of vblank.
 /// Sample both registers within one frame, as in i915 intel_vblank.c.
-pub fn frame_timestamp_ns<B: Bus>(bus: &mut B) -> Result<u64, Error<B::Fault>> {
-    const FRAME: u32 = 0x70048;
+pub fn frame_timestamp_ns<B: Bus>(bus: &mut B, pipe: super::intel_display_timing::Pipe) -> Result<u64, Error<B::Fault>> {
+    let frame_register = 0x70048 + pipe.offset();
     const COUNTER: u32 = 0x44070;
     for _ in 0..8 {
-        let frame = bus.read(FRAME).map_err(Error::Io)?;
+        let frame = bus.read(frame_register).map_err(Error::Io)?;
         let counter = bus.read(COUNTER).map_err(Error::Io)?;
         let now = bus.now_ns();
-        if bus.read(FRAME).map_err(Error::Io)? == frame {
+        if bus.read(frame_register).map_err(Error::Io)? == frame {
             let age_ns = u64::from(counter.wrapping_sub(frame)) * 1000;
             return now.checked_sub(age_ns).ok_or(Error::Clock);
         }
@@ -36,7 +36,7 @@ pub fn frame_timestamp_ns<B: Bus>(bus: &mut B) -> Result<u64, Error<B::Fault>> {
 pub struct Phy<'a, B> { bus: &'a mut B, _power: &'a Power, state:PhyState }
 
 #[derive(Default)]
-pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32, width:u32, minimal_ddb:bool }
+pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32, width:u32, minimal_ddb:bool, normal_ddb:u32 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlaneLayout {
@@ -119,19 +119,7 @@ impl<'a, B: Bus> Phy<'a, B> {
     }
 
     fn wait_for(&mut self, register: u32, mask: u32, expected: u32, timeout: u64) -> Result<u32, Error<B::Fault>> {
-        let start = self.bus.now_ns();
-        let mut previous = start;
-        let mut observed = 0;
-        for _ in 0..100_000 {
-            let now = self.bus.now_ns();
-            if now < previous { return Err(Error::Clock); }
-            previous = now;
-            observed = self.mmio(register)?;
-            if observed & mask == expected { return Ok(observed); }
-            if now - start >= timeout { break; }
-            self.bus.relax();
-        }
-        Err(Error::Timeout { register, mask, expected, observed })
+        poll_register(self.bus, register, mask, expected, timeout)
     }
 
     fn update(&mut self, register: u32, clear: u32, set: u32) -> Result<(), Error<B::Fault>> {
@@ -331,6 +319,7 @@ impl<'a, B: Bus> Phy<'a, B> {
         }
         self.state.width = (timings.linear_plane(super::intel_display_timing::SCANOUT_BYTES)
             .ok_or(Error::Address)?.0 & 0xffff) + 1;
+        self.state.normal_ddb = self.mmio(0x7027c)? & 0x0fff0fff;
         self.state.minimal_ddb = false;
         self.state.primary_armed = true;
         self.state.layout = PlaneLayout::Linear;
@@ -380,7 +369,7 @@ impl<'a, B: Bus> Phy<'a, B> {
         if layout_change || allocation_change {
             let (watermark, minimum) = layout.async_watermark(self.state.width);
             self.bus.write(0x70240,watermark).map_err(Error::Io)?;
-            self.bus.write(0x7027c,if immediate { minimum } else { 4050 << 16 }).map_err(Error::Io)?;
+            self.bus.write(0x7027c,if immediate { minimum } else { self.state.normal_ddb }).map_err(Error::Io)?;
         }
         if layout_change {
             self.bus.write(0x70188,stride).map_err(Error::Io)?;
@@ -446,56 +435,12 @@ impl<'a, B: Bus> Phy<'a, B> {
         self.update(0x641e0, 0xf400, 0)
     }
 
-    fn clear(&mut self, lane: u8) -> Result<(), Error<B::Fault>> {
-        let register = 0x64148 + u32::from(lane) * 4;
-        let value = self.mmio(register)?;
-        self.bus.write(register, value | READY | ERROR).map_err(Error::Io)
+    pub fn read(&mut self, lane:u8, address:u16) -> Result<u8,Error<B::Fault>> {
+        MessageBus::new(self.bus,0x64140).read(lane,address)
     }
 
-    fn reset(&mut self, lane: u8) -> Result<(), Error<B::Fault>> {
-        let register = 0x64140 + u32::from(lane) * 4;
-        self.bus.write(register, RESET).map_err(Error::Io)?;
-        self.wait(register, RESET, 0)?;
-        self.clear(lane)
-    }
-
-    fn transaction(&mut self, lane: u8, address: u16, data: Option<(u8, bool)>)
-        -> Result<u8, Error<B::Fault>> {
-        if lane > 1 || address > 0xfff { return Err(Error::Address); }
-        let control = 0x64140 + u32::from(lane) * 4;
-        let status = control + 8;
-        let result = (|| {
-            self.wait(control, PENDING, 0)?;
-            // Never accept a ready response left by a previous transaction.
-            self.clear(lane)?;
-            let command = match data { None => 3, Some((_, true)) => 2, Some((_, false)) => 1 };
-            self.bus.write(control, PENDING | (command << 27)
-                | (u32::from(data.map_or(0, |(value, _)| value)) << 16)
-                | u32::from(address)).map_err(Error::Io)?;
-            let response = if let Some((_, committed)) = data {
-                self.wait(control, PENDING, 0)?;
-                if committed { self.wait(status, READY, READY)? } else { self.mmio(status)? }
-            } else { self.wait(status, READY, READY)? };
-            if response & ERROR != 0 { return Err(Error::Response(response)); }
-            if !matches!(data, Some((_, false))) {
-                let expected = if data.is_some() { 5 } else { 4 };
-                if (response >> 27) & 0xf != expected { return Err(Error::Response(response)); }
-            }
-            Ok((response >> 16) as u8)
-        })();
-        // MTL requires the message-bus settling workaround after success as
-        // well as recovery after errors. A failed reset must not publish data.
-        self.reset(lane)?;
-        result
-    }
-
-    pub fn read(&mut self, lane: u8, address: u16) -> Result<u8, Error<B::Fault>> {
-        self.transaction(lane, address, None)
-    }
-
-    pub fn write(&mut self, lane: u8, address: u16, value: u8, committed: bool)
-        -> Result<(), Error<B::Fault>> {
-        self.transaction(lane, address, Some((value, committed))).map(|_| ())
+    pub fn write(&mut self, lane:u8, address:u16, data:u8, committed:bool) -> Result<(),Error<B::Fault>> {
+        MessageBus::new(self.bus,0x64140).write(lane,address,data,committed)
     }
 
     /// Configure the master lane while the transmitter and port PLL are idle.
@@ -535,4 +480,87 @@ impl<'a, B: Bus> Phy<'a, B> {
         self.write(0, 0xc70, control, true)?;
         result
     }
+}
+
+/// CX0 sideband registers share a transaction protocol on C10 and C20.
+pub(crate) struct MessageBus<'a,B> { bus:&'a mut B, control:u32 }
+impl<'a,B:Bus> MessageBus<'a,B> {
+    pub(crate) fn new(bus:&'a mut B, control:u32) -> Self { Self { bus,control } }
+    fn mmio(&mut self, reg:u32) -> Result<u32,Error<B::Fault>> {
+        let value=self.bus.read(reg).map_err(Error::Io)?;
+        if value==u32::MAX { return Err(Error::Unavailable(reg)); }
+        Ok(value)
+    }
+    fn wait(&mut self, register:u32, mask:u32, expected:u32) -> Result<u32,Error<B::Fault>> {
+        poll_register(self.bus, register, mask, expected, 1_000_000)
+    }
+    fn clear(&mut self, lane: u8) -> Result<(), Error<B::Fault>> {
+        let register = self.control + 8 + u32::from(lane) * 4;
+        let value = self.mmio(register)?;
+        self.bus.write(register, value | READY | ERROR).map_err(Error::Io)
+    }
+
+    fn reset(&mut self, lane: u8) -> Result<(), Error<B::Fault>> {
+        let register = self.control + u32::from(lane) * 4;
+        self.bus.write(register, RESET).map_err(Error::Io)?;
+        self.wait(register, RESET, 0)?;
+        self.clear(lane)
+    }
+
+    fn transaction(&mut self, lane: u8, address: u16, data: Option<(u8, bool)>)
+        -> Result<u8, Error<B::Fault>> {
+        if lane > 1 || address > 0xfff { return Err(Error::Address); }
+        let control = self.control + u32::from(lane) * 4;
+        let status = control + 8;
+        let result = (|| {
+            self.wait(control, PENDING, 0)?;
+            // Never accept a ready response left by a previous transaction.
+            self.clear(lane)?;
+            let command = match data { None => 3, Some((_, true)) => 2, Some((_, false)) => 1 };
+            self.bus.write(control, PENDING | (command << 27)
+                | (u32::from(data.map_or(0, |(value, _)| value)) << 16)
+                | u32::from(address)).map_err(Error::Io)?;
+            let response = if let Some((_, committed)) = data {
+                self.wait(control, PENDING, 0)?;
+                if committed { self.wait(status, READY, READY)? } else { self.mmio(status)? }
+            } else { self.wait(status, READY, READY)? };
+            if response & ERROR != 0 { return Err(Error::Response(response)); }
+            if !matches!(data, Some((_, false))) {
+                let expected = if data.is_some() { 5 } else { 4 };
+                if (response >> 27) & 0xf != expected { return Err(Error::Response(response)); }
+            }
+            Ok((response >> 16) as u8)
+        })();
+        // MTL requires the message-bus settling workaround after success as
+        // well as recovery after errors. A failed reset must not publish data.
+        self.reset(lane)?;
+        result
+    }
+
+    pub fn read(&mut self, lane: u8, address: u16) -> Result<u8, Error<B::Fault>> {
+        self.transaction(lane, address, None)
+    }
+
+    pub fn write(&mut self, lane: u8, address: u16, value: u8, committed: bool)
+        -> Result<(), Error<B::Fault>> {
+        self.transaction(lane, address, Some((value, committed))).map(|_| ())
+    }
+
+}
+
+pub(crate) fn poll_register<B: Bus>(bus: &mut B, register: u32, mask: u32, expected: u32, timeout: u64) -> Result<u32, Error<B::Fault>> {
+    let start = bus.now_ns();
+    let mut previous = start;
+    let mut observed = 0;
+    for _ in 0..100_000 {
+        let now = bus.now_ns();
+        if now < previous { return Err(Error::Clock); }
+        previous = now;
+        observed = bus.read(register).map_err(Error::Io)?;
+        if observed == u32::MAX { return Err(Error::Unavailable(register)); }
+        if observed & mask == expected { return Ok(observed); }
+        if now - start >= timeout { break; }
+        bus.relax();
+    }
+    Err(Error::Timeout { register, mask, expected, observed })
 }

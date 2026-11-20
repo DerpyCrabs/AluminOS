@@ -15,7 +15,7 @@ use arch::{memory::owned::{OwnedMapping, Layout}, personality_tls::{Owner, Initi
 // Child TLS remains owned until both libc releases its joined TCB and the
 // scheduler retires its saved context. Unreleased handles stay quarantined.
 pub struct Hooks {
-    pub is_current_context:fn()->bool,
+    pub context:fn()->core::result::Result<(), &'static str>,
     pub entropy:fn(&mut [u8])->RuntimeResult<()>,
     pub register_tcb:unsafe fn(*mut c_void,TaskId)->RuntimeResult<()>,
     pub unregister_tcb:unsafe fn(*mut c_void)->RuntimeResult<()>,
@@ -82,8 +82,8 @@ struct Record {
     prepared:Option<PreparedThread>, entry:Option<Entry>, handle:Option<JoinHandle>,
 }
 #[derive(Clone,Copy)]
-struct View { id:ThreadId, home:usize, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, released:bool, creation:crate::thread_affinity::Creation }
-impl Record { fn view(&self)->View { View { id:self.id, home:self.home, tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, released:self.released, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), creation:self.creation } } }
+struct View { id:ThreadId, home:usize, entry:Option<usize>, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, released:bool, creation:crate::thread_affinity::Creation }
+impl Record { fn view(&self)->View { View { id:self.id, home:self.home, entry:self.entry.map(|e|e.entry), tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, released:self.released, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), creation:self.creation } } }
 #[derive(Clone,Copy)]
 struct Initial { id:ThreadId, creation:crate::thread_affinity::Creation, stack:&'static OwnedMapping, tls:&'static Owner<'static> }
 pub struct Backend {
@@ -109,7 +109,7 @@ impl Backend {
     /// scheduling or diagnostics which touch Host. It may abandon IRQ masks.
     pub unsafe fn new(host:&'static BootstrapHost,frames:&'static Frames,scheduler:impl Into<NativeSchedulerAccess>,
         services:&'static Services,image:TlsMetadata,initialized:&'static [u8],descriptor:&'static TcbLayoutV1,reserved_workers:&[usize],hooks:Hooks)->Result<Self> {
-        if !(hooks.is_current_context)() {return Err(Error::Denied);}
+        if (hooks.context)().is_err() {return Err(Error::Denied);}
         let scheduler=scheduler.into();
         let owner=scheduler.current().map_err(|_|Error::Denied)?.target().cpu().unwrap_or(0);
         let cpus=match scheduler {aluminos_scheduler::home::Access::Local(_)=>1,aluminos_scheduler::home::Access::Homes(homes)=>homes.cpu_count()};
@@ -126,7 +126,7 @@ impl Backend {
             if self.records.find(|v|v.tcb==tcb).is_some(){Error::Busy}else{Error::Denied})?;
         let r=lease.value();
         if cookie!=r.info.base+r.info.size || r.entry.is_none() || r.prepared.is_none() || r.published{return Err(Error::Invalid);}
-        let entry=r.entry.take().ok_or(Error::Invalid)?;
+        let entry=r.entry.ok_or(Error::Invalid)?;
         let prepared=r.prepared.take().ok_or(Error::Invalid)?;
         let stack=r.stack.take().ok_or(Error::Invalid)?;
         let id=r.id; let home=r.home;
@@ -171,7 +171,13 @@ impl Backend {
         }
         Ok(count)
     }
-    fn check(&self, site: &'static str) {if !(self.hooks.is_current_context)(){(self.hooks.fatal_reason)(site);}}
+    #[track_caller]
+    fn check(&self, site: &'static str) {
+        if let Err(reason) = (self.hooks.context)() {
+            crate::boot_journal::record_reason(format_args!("{site}: {reason}"));
+            (self.hooks.fatal_reason)(site);
+        }
+    }
     fn tcb_diagnostic(&self,stage:&str,success:bool,detail:core::fmt::Arguments<'_>) {
         #[cfg(feature="test-browser-google")]
         {
@@ -277,12 +283,16 @@ impl Backend {
         // SAFETY: the local supervisor excludes new child construction.
         unsafe { self.reap_stopped_children() }
     }
-    pub fn visit_pending_children(&self, mut visit:impl FnMut(ThreadId,usize,bool,bool,bool,StackInfo)) {
+    pub fn visit_pending_children(&self, mut visit:impl FnMut(ThreadId,usize,bool,bool,bool,StackInfo,Option<usize>,&[u8])) {
         let count={let _mask=Mask::new(self.host);self.records.len()};
         for index in 0..count {
             let view={let _mask=Mask::new(self.host);self.records.view(index)};
             if let Some(v)=view.filter(|v|v.live||v.prepared||v.has_handle) {
-                visit(v.id,v.home,v.live,v.prepared,v.has_handle,v.info);
+                let mut name = [0; 64];
+                let length = u32::try_from(v.id.get()).ok().and_then(|id| TaskId::assigned(id).ok())
+                    .and_then(|id| aluminos_native_services::NativeServices::task_name(self.services, id, &mut name).ok())
+                    .unwrap_or(0);
+                visit(v.id,v.home,v.live,v.prepared,v.has_handle,v.info,v.entry,&name[..length]);
             }
         }
     }
@@ -334,7 +344,7 @@ unsafe impl NativeServices for Backend {
             self.initial.lock().as_mut().filter(|r|r.id==id).ok_or(Error::Denied)?.creation.exchange(home,cpus).map_err(|_|Error::Invalid)
         }
     }
-    fn is_current_context(&self)->bool {(self.hooks.is_current_context)()}
+    fn is_current_context(&self)->bool {(self.hooks.context)().is_ok()}
     fn fatal(&self)->! {(self.hooks.fatal_reason)("native-threads/fatal")}
     fn allocate_tcb(&self)->Result<usize> {
         self.check("native-threads/allocate_tcb/context");admit_mapping(self.hooks.mapping_stack).map_err(|error|{
@@ -436,7 +446,7 @@ unsafe impl NativeServices for Backend {
         if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler{return self.spawn_remote(tcb,cookie,homes);}
         self.with_record(tcb,|r|{
         if cookie!=r.info.base+r.info.size || r.entry.is_none() || r.prepared.is_none(){return Err(Error::Invalid);}
-        let entry=r.entry.take().ok_or(Error::Invalid)?;
+        let entry=r.entry.ok_or(Error::Invalid)?;
         let prepared=r.prepared.take().ok_or(Error::Invalid)?;
         let stack=r.stack.take().ok_or(Error::Invalid)?;
         let task=unsafe{Task::foreign(entry,enter)};

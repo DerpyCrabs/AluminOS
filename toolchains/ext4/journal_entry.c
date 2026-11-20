@@ -18,7 +18,6 @@ static int journal_admit(const void *super,size_t slen,uint64_t capacity,
     uint64_t blocks;
     int error=recovery?aluminos_ext4_probe_recovery(super,slen,capacity,&blocks):aluminos_ext4_probe(super,slen,capacity,&blocks);
     if (error) return error;
-    struct ext4_super_block es;__builtin_memcpy(&es,super,1024);
     journal_superblock_t disk;__builtin_memcpy(&disk,bytes,1024);
     if (be32_to_cpu(disk.s_header.h_blocktype)!=4) return -EOPNOTSUPP;
     if (be32_to_cpu(disk.s_feature_compat) || (be32_to_cpu(disk.s_feature_incompat)&~0x1bU)
@@ -28,8 +27,10 @@ static int journal_admit(const void *super,size_t slen,uint64_t capacity,
     if (error) return error;
     if (be32_to_cpu(disk.s_first)>=be32_to_cpu(disk.s_maxlen)
         || be32_to_cpu(disk.s_nr_users)!=1 || disk.s_dynsuper || disk.s_num_fc_blks) return -EINVAL;
-    for (unsigned i=0;i<16;i++) if (disk.s_uuid[i]!=es.s_uuid[i]) return -EINVAL;
+    /* The internal journal is selected by inode. tune2fs can change the
+     * filesystem UUID while preserving the journal and its checksum seed. */
     if(recovery) {
+        struct ext4_super_block es;__builtin_memcpy(&es,super,1024);
         u32 first=be32_to_cpu(disk.s_first),last=be32_to_cpu(disk.s_maxlen),start=be32_to_cpu(disk.s_start);
         u32 features=be32_to_cpu(disk.s_feature_incompat);
         if(!(es.s_feature_incompat&4))return -EINVAL;

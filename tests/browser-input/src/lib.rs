@@ -113,7 +113,7 @@ mod tests {
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
         seat.batch(&mut d,w,&point(200,450),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();
-        assert_eq!(q.pop_front(),Some(Command::Wheel{x:168,y:382,dx:0,dy:120,buttons:0,modifiers:0}));
+        assert_eq!(q.pop_front(),Some(Command::Wheel{precise:false,x:168,y:382,dx:0,dy:120,buttons:0,modifiers:0}));
         assert!(!shell_redraw(&[scroll]));
         seat.batch(&mut d,w,&point(200,40),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
@@ -285,10 +285,10 @@ mod shell_routing_tests {
   let mut d=aluminos_desktop::Desktop::new(1024,768).unwrap();let w=d.add_window(Rect{x:32,y:72,width:960,height:640},Color::rgba(255,255,255,255)).unwrap();
   let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
   seat.batch(&mut d,w,&motion(200,200),&mut q).unwrap();
-  seat.batch(&mut d,w,&[Event::Scroll{axis:Axis::Y,steps:1},Event::Scroll{axis:Axis::Y,steps:2},Event::Key{key:Key::LeftControl,state:KeyState::Pressed}],&mut q).unwrap();
+  seat.batch(&mut d,w,&[Event::Scroll{axis:Axis::Y,steps:1},Event::ScrollPrecise{axis:Axis::Y,units:7},Event::Key{key:Key::LeftControl,state:KeyState::Pressed}],&mut q).unwrap();
   seat.batch(&mut d,w,&motion(220,220),&mut q).unwrap();
   seat.batch(&mut d,w,&motion(10,10),&mut q).unwrap();
-  assert_eq!(q.iter().filter(|c|matches!(c,Command::ViewPointer{kind:4,..})).count(),2);
+  assert_eq!(q.iter().filter_map(|c|match c { Command::ViewPointer{kind:kind @ (4|6),dy,..}=>Some((*kind,*dy)), _=>None }).collect::<Vec<_>>(), [(4,120),(6,7)]);
   assert!(q.iter().any(|c|matches!(c,Command::ViewKey{key:Key::LeftControl,..})));
   assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:2,modifiers:2,..} if *id==w)));
   assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:3,..} if *id==w)));
@@ -443,6 +443,11 @@ fn mode_view_resize_busy_is_retryable_but_malformed_and_primary_resize_stay_stri
  drain_commands(||q.borrow().front().copied(),|c|view_disposition(c,0),|_|{q.borrow_mut().pop_front();}).unwrap();
  assert!(q.borrow().is_empty());
  for status in [1,2,7,13] {assert_eq!(view_disposition(resize,status),Err(status));}
+ let early = Command::Pointer{kind:2,x:42,y:10,button:0,buttons:0,modifiers:0};
+ let pending = core::cell::Cell::new(Some(early));
+ drain_commands(||pending.get(),|cmd|view_disposition(cmd,7),|_|panic!("unadmitted input retired")).unwrap();
+ drain_commands(||pending.get(),|cmd|view_disposition(cmd,0),|_|pending.set(None)).unwrap();
+ assert!(pending.get().is_none());
  assert_eq!(view_disposition(Command::Resize{width:640,height:444},12),Err(12));
 }
 

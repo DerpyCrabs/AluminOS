@@ -19,6 +19,7 @@ int aluminos_uacpi_start(void)
     return uacpi_namespace_initialize();
 }
 
+#define CRS_WINDOW_LIMIT 32
 #define WINDOW_LIMIT 16
 #define ANCESTOR_LIMIT 32
 /* Only normalized scalar records cross into Rust. No upstream ABI types. */
@@ -30,7 +31,7 @@ struct native_window {
 struct native_root {
     uint64_t segment, base_bus, cca;
     uint32_t crs_count, dma_count, dma_present, cca_present;
-    struct native_window crs[WINDOW_LIMIT], dma[WINDOW_LIMIT];
+    struct native_window crs[CRS_WINDOW_LIMIT], dma[WINDOW_LIMIT];
     uint32_t namespace_nodes, dma_definitions, effective_count, namespace_complete;
     struct native_window effective[WINDOW_LIMIT];
 };
@@ -75,7 +76,7 @@ static uacpi_iteration_decision resource(void *user, uacpi_resource *r)
         ctx->status = UACPI_STATUS_UNIMPLEMENTED; goto stop;
     }
     if (!w.length) return UACPI_ITERATION_DECISION_CONTINUE;
-    if (*ctx->count == WINDOW_LIMIT) { ctx->status = UACPI_STATUS_OUT_OF_MEMORY; goto stop; }
+    if (*ctx->count >= (ctx->dma ? WINDOW_LIMIT : CRS_WINDOW_LIMIT)) { ctx->status = UACPI_STATUS_OUT_OF_MEMORY; goto stop; }
     w.kind = c->type;
     ctx->windows[(*ctx->count)++] = w;
     return UACPI_ITERATION_DECISION_CONTINUE;
@@ -292,7 +293,7 @@ int aluminos_uacpi_roots(struct native_root *out, size_t capacity, size_t *count
 
 _Static_assert(sizeof(struct root_diagnostic) == 8, "root diagnostic ABI");
 _Static_assert(sizeof(struct native_window) == 40, "native window ABI");
-_Static_assert(sizeof(struct native_root) == 1976, "native root ABI");
+_Static_assert(sizeof(struct native_root) == 2616, "native root ABI");
 #ifdef ALUMINOS_HOST_FIXTURES
 /* Actual pinned resource decoding, with a bounded byte fixture, never AML execution. */
 int aluminos_resource_fixture(void)
@@ -307,14 +308,20 @@ int aluminos_resource_fixture(void)
     uacpi_resource *r = UACPI_NULL;
     uacpi_status s = uacpi_get_resource_from_buffer(view, &r);
     if (s != UACPI_STATUS_OK) return s;
-    struct native_window windows[WINDOW_LIMIT] = {0};
+    struct native_window windows[CRS_WINDOW_LIMIT] = {0};
     uint32_t count=0;
     struct resource_context ctx = {windows, &count, UACPI_STATUS_OK, 0};
     resource(&ctx, r);
     int result = !(ctx.status == UACPI_STATUS_OK && count == 1 &&
         windows[0].minimum == 0x1000 && windows[0].maximum == 0x1fff &&
         windows[0].translation == 0x10000 && windows[0].length == 0x1000);
-    count=WINDOW_LIMIT; resource(&ctx,r);
+    for (unsigned i = 1; i < CRS_WINDOW_LIMIT; ++i) {
+        r->address64.minimum += 0x1000;
+        r->address64.maximum += 0x1000;
+        resource(&ctx, r);
+        result |= count != i + 1 || windows[i].minimum != r->address64.minimum;
+    }
+    resource(&ctx,r);
     result |= ctx.status != UACPI_STATUS_OUT_OF_MEMORY;
     ctx.status=UACPI_STATUS_OK; count=0;
     r->address64.common.decode_type=UACPI_SUBTRACTIVE_DECODE;

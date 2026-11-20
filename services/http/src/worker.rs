@@ -162,6 +162,12 @@ impl Supervisor {
         self.input.push_back(Submission { key, work, response_paused: streamed.then_some(true) });
         Ok(key)
     }
+    pub fn next_dns_target(&self) -> Option<(String, u16, [u8;4])> {
+        match &self.input.front()?.work.destination {
+            Destination::Resolve { server_name, port, dns_server, .. } => Some((server_name.clone(), *port, *dns_server)),
+            Destination::Resolved(_) => None,
+        }
+    }
     pub fn take_work(&mut self) -> Option<Submission> {
         let mut submission = self.input.pop_front()?;
         let index = self.index(submission.key).expect("queued accepted request");

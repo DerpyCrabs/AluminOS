@@ -8,6 +8,7 @@ impl Notify for Deferred{
     fn completion(&self){self.pending.fetch_or(2,Ordering::Release);}
 }
 impl Deferred{
+    pub const fn new() -> Self { Self { pending: AtomicU8::new(0) } }
     /// Call only after leaving the protected operation, including error/unwind
     /// cleanup. A notification racing with delivery remains for the next flush.
     pub fn flush(&self,target:&dyn Notify){

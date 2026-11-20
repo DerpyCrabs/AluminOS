@@ -29,7 +29,7 @@ def check(lib,image,crc):
         data=bytearray(original);struct.pack_into('>I',data,offset,value);test(data)
     for offset in (28,32):
         data=bytearray(original);struct.pack_into('>I',data,offset,1);test(data,expected=-117)
-    data=bytearray(original);data[48]^=1;test(data)
+    data=bytearray(original);data[48]^=1;test(data,True)
     # JBD2 v3 CRC32C covers the complete 1024-byte header with its checksum zero.
     checksummed=bytearray(original);struct.pack_into('>I',checksummed,40,16)
     checksummed[80]=4;struct.pack_into('>I',checksummed,252,0)
@@ -58,6 +58,11 @@ def check(lib,image,crc):
             assert output[3]==struct.unpack_from('>I',j,28)[0]
         cases+=1
     admit(dirty,checksummed)
+    # tune2fs -U changes the filesystem UUID, not the internal JBD2 UUID.
+    renamed=bytearray(dirty);renamed[104]^=1;super_csum(renamed)
+    output=(C.c_uint64*7)()
+    assert recovery(bytes(renamed),1024,capacity,bytes(checksummed),4096,blocks,output)==0
+    assert output[6]==crc(0xffffffff,bytes(checksummed[48:64]),16)
     active=bytearray(checksummed);struct.pack_into('>I',active,28,1);journal_csum(active)
     admit(dirty,active)
     admit(superblock,active,-22)

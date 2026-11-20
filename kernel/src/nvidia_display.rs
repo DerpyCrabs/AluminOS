@@ -5,7 +5,7 @@ extern crate alloc;
 #[path="nvidia_dp.rs"]
 pub mod dp;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Error {Length,Identity,Signal,Clock,Resources}
+pub enum Error {Length,Identity,Signal,Clock,Resources,PresentationStatus{mode:PresentMode,word:u32}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Signal {Tmds,DisplayPort}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -269,6 +269,12 @@ pub fn window_timestamp<E>(mut read:impl FnMut(usize)->Result<u32,E>)->Result<Op
     if low==WINDOW_NOTIFIER_PENDING[2] || high>0x1fffffff {return Ok(None);}
     if low!=read(8)? || high!=read(12)? {return Ok(None);}
     Ok(Some(u64::from(low)|(u64::from(high)<<32)))
+}
+
+/// Status and timestamp are separately published. Only a newer stamp may
+/// retire this flip; the caller owns the deadline for an unchanged slot.
+pub fn next_window_timestamp<E>(previous:u64, read:impl FnMut(usize)->Result<u32,E>)->Result<Option<u64>,E> {
+    Ok(window_timestamp(read)?.filter(|stamp| *stamp > previous))
 }
 
 pub const INSTANCE_BYTES:usize=65536;
@@ -596,13 +602,17 @@ pub fn eld_audio(display:u32,eld:Option<&[u8]>,rate:u32,entry:u32)->Result<[u8;1
     Ok(p)
 }
 
-/// A window reports the new frame as BEGUN; FINISHED belongs to core updates.
+/// A poll may first observe either BEGUN or FINISHED (NV_DISP_NOTIFIER__0_STATUS).
 /// Reject tearing flips in the native synchronized presentation path.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PresentMode {Fifo,Immediate}
 pub fn presentation_progress(word:u32)->Result<u32,Error> {presentation_progress_mode(word,PresentMode::Fifo)}
 pub fn presentation_progress_mode(word:u32,mode:PresentMode)->Result<u32,Error> {
-    match word>>30 {0=>Ok(0),1 if mode==PresentMode::Immediate || word&(1<<9)==0=>Ok(4),_=>Err(Error::Resources)}
+    match word >> 30 {
+        0 => Ok(0),
+        1 | 2 if mode == PresentMode::Immediate || word & (1 << 9) == 0 => Ok(4),
+        _ => Err(Error::PresentationStatus { mode, word }),
+    }
 }
 
 /// Probe-scoped VRAM arena. Only unreserved ISO-capable regions explicitly

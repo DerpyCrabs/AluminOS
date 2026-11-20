@@ -518,42 +518,27 @@ static uacpi_status handle_pci_region(uacpi_region_op op, uacpi_handle op_data)
 
 struct memory_region_ctx {
     uacpi_phys_addr phys;
-    uacpi_u8 *virt;
     uacpi_size size;
 };
 
 static uacpi_status memory_region_attach(uacpi_region_attach_data *data)
 {
     struct memory_region_ctx *ctx;
-    uacpi_status ret = UACPI_STATUS_OK;
-
     ctx = uacpi_kernel_alloc(sizeof(*ctx));
     if (ctx == UACPI_NULL)
         return UACPI_STATUS_OUT_OF_MEMORY;
 
     ctx->size = data->generic_info.length;
 
-    // FIXME: this really shouldn't try to map everything at once
     ctx->phys = data->generic_info.base;
-    ctx->virt = uacpi_kernel_map(ctx->phys, ctx->size);
-
-    if (uacpi_unlikely(ctx->virt == UACPI_MAP_FAILED)) {
-        ret = UACPI_STATUS_MAPPING_FAILED;
-        uacpi_trace_region_error(data->region_node, "unable to map", ret);
-        uacpi_free(ctx, sizeof(*ctx));
-        goto out;
-    }
-
     data->out_region_context = ctx;
-out:
-    return ret;
+    return UACPI_STATUS_OK;
 }
 
 static uacpi_status memory_region_detach(uacpi_region_detach_data *data)
 {
     struct memory_region_ctx *ctx = data->region_context;
 
-    uacpi_kernel_unmap(ctx->virt, ctx->size);
     uacpi_free(ctx, sizeof(*ctx));
     return UACPI_STATUS_OK;
 }
@@ -602,13 +587,24 @@ static uacpi_status memory_region_do_rw(
 )
 {
     struct memory_region_ctx *ctx = data->region_context;
-    uacpi_size offset;
+    uacpi_u64 offset;
+    void *mapping;
+    uacpi_status status;
 
+    if (data->address < ctx->phys || data->byte_width > ctx->size)
+        return UACPI_STATUS_INVALID_ARGUMENT;
     offset = data->address - ctx->phys;
+    if (offset > ctx->size - data->byte_width)
+        return UACPI_STATUS_INVALID_ARGUMENT;
 
-    return op == UACPI_REGION_OP_READ ?
-        uacpi_system_memory_read(ctx->virt, offset, data->byte_width, &data->value) :
-        uacpi_system_memory_write(ctx->virt, offset, data->byte_width, data->value);
+    mapping = uacpi_kernel_map(data->address, data->byte_width);
+    if (mapping == UACPI_MAP_FAILED)
+        return UACPI_STATUS_MAPPING_FAILED;
+    status = op == UACPI_REGION_OP_READ ?
+        uacpi_system_memory_read(mapping, 0, data->byte_width, &data->value) :
+        uacpi_system_memory_write(mapping, 0, data->byte_width, data->value);
+    uacpi_kernel_unmap(mapping, data->byte_width);
+    return status;
 }
 
 static uacpi_status handle_memory_region(uacpi_region_op op, uacpi_handle op_data)

@@ -111,12 +111,16 @@ VkResult aluminos_nvk_sync_defer_event(struct vk_sync *sync, uint64_t value, voi
    if (!sync || sync->type != &aluminos_nvk_sync_type || !owner || !poll || !receipt ||
        (!(sync->flags & VK_SYNC_IS_TIMELINE) && value)) return VK_ERROR_UNKNOWN;
    struct native_sync *s = event(sync);
-   /* Reclaim completed payloads before admission, including after a full-queue
-    * backpressure drain. An unfinished timeline payload does not block a later
-    * signal; binary reuse must still wait for its sole payload. */
+   /* Ordered timeline publication does not consume older signals. Only
+    * query their GPU owner when a completed entry would free a required slot. */
    bool timeline = sync->flags & VK_SYNC_IS_TIMELINE;
-   VkResult result = timeline ? progress_through(s, UINT64_MAX) : progress(s);
-   if (result != VK_SUCCESS && !(timeline && result == VK_NOT_READY)) return result;
+   if (mtx_lock(&s->mutex) != thrd_success) return VK_ERROR_UNKNOWN;
+   bool needs_slot = timeline ? s->length == NATIVE_TIMELINE_CAPACITY : s->completion != NULL;
+   mtx_unlock(&s->mutex);
+   if (needs_slot) {
+      VkResult result = progress(s);
+      if (result != VK_SUCCESS && !(timeline && result == VK_NOT_READY)) return result;
+   }
    struct native_completion *c = malloc(sizeof(*c));
    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
    atomic_init(&c->references, 1);
@@ -257,15 +261,27 @@ static VkResult wait_event(struct vk_device *dev, struct vk_sync *sync, uint64_t
    struct native_sync *s = event(sync);
    while (true) {
       if (dev && vk_device_is_lost_no_report(dev)) return VK_ERROR_DEVICE_LOST;
-      if (flags & VK_SYNC_WAIT_PENDING) {
-         if (mtx_lock(&s->mutex) != thrd_success) return VK_ERROR_UNKNOWN;
-         bool pending = s->value >= target || (sync->flags & VK_SYNC_IS_TIMELINE ?
-            (s->length && pending_at(s, s->length - 1)->value >= target) : s->completion != NULL);
-         mtx_unlock(&s->mutex);
-         if (pending) return VK_SUCCESS;
-      }
       struct native_completion *captured = NULL;
       if (mtx_lock(&s->mutex) != thrd_success) return VK_ERROR_UNKNOWN;
+      bool pending = (flags & VK_SYNC_WAIT_PENDING) && ((sync->flags & VK_SYNC_IS_TIMELINE) ?
+         (s->length && pending_at(s, s->length - 1)->value >= target) : s->completion != NULL);
+      if (s->value >= target || pending) {
+         mtx_unlock(&s->mutex);
+         return VK_SUCCESS;
+      }
+      if (flags & VK_SYNC_WAIT_PENDING) {
+         /* Only publication can make this target pending. Waiting on the
+          * oldest GPU receipt would delay observation of a later signal. */
+         uint64_t now = os_time_get_nano();
+         if (now >= deadline) { mtx_unlock(&s->mutex); return VK_TIMEOUT; }
+         uint64_t interval = MIN2(deadline - now, UINT64_C(100000000));
+         struct timespec timeout;
+         timespec_from_nsec(&timeout, now + interval);
+         int ret = u_cnd_monotonic_timedwait(&s->changed, &s->mutex, &timeout);
+         mtx_unlock(&s->mutex);
+         if (ret != thrd_success && ret != thrd_timedout) return VK_ERROR_UNKNOWN;
+         continue;
+      }
       captured = (sync->flags & VK_SYNC_IS_TIMELINE) ?
          (s->length ? pending_at(s, 0) : NULL) : s->completion;
       if (captured && captured->event_ops) atomic_fetch_add(&captured->references, 1);
@@ -275,8 +291,7 @@ static VkResult wait_event(struct vk_device *dev, struct vk_sync *sync, uint64_t
       VkResult result = progress_through(s, target);
       if (result != VK_SUCCESS && result != VK_NOT_READY) { unref_completion(captured); return result; }
       if (mtx_lock(&s->mutex) != thrd_success) { unref_completion(captured); return VK_ERROR_UNKNOWN; }
-      if (s->value >= target || ((flags & VK_SYNC_WAIT_PENDING) && (sync->flags & VK_SYNC_IS_TIMELINE ?
-            (s->length && pending_at(s, s->length - 1)->value >= target) : s->completion != NULL))) {
+      if (s->value >= target) {
          mtx_unlock(&s->mutex); unref_completion(captured); return VK_SUCCESS;
       }
       uint64_t now = os_time_get_nano();
@@ -450,6 +465,10 @@ static bool qualify_timeline_queue(void)
    }
    for (unsigned i = 0; i < NATIVE_TIMELINE_CAPACITY; i++)
       ok &= aluminos_nvk_sync_defer(&timeline.base, i + 1, &probes[i], poll_probe, i + 1) == VK_SUCCESS;
+   for (unsigned i = 0; i < NATIVE_TIMELINE_CAPACITY; i++)
+      ok &= probes[i].polls == 0;
+   ok &= vk_sync_wait(NULL, &timeline.base, 9, VK_SYNC_WAIT_PENDING, 0) == VK_TIMEOUT;
+   ok &= probes[0].polls == 0;
    ok &= aluminos_nvk_sync_defer(&timeline.base, 9, &probes[8], poll_probe, 9) == VK_NOT_READY;
    uint64_t receipt = 0, value = 0;
    ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base, 1, &probes[0], poll_probe, false, &receipt) == VK_SUCCESS && receipt == 1;
@@ -458,7 +477,9 @@ static bool qualify_timeline_queue(void)
    ok &= vk_sync_wait(NULL, &timeline.base, 8, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS;
    atomic_store(&probes[0].result, VK_SUCCESS);
    ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_SUCCESS && value == 1;
+   unsigned later_polls = probes[1].polls;
    ok &= vk_sync_wait(NULL, &timeline.base, 1, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
+   ok &= probes[1].polls == later_polls;
    ok &= vk_sync_wait(NULL, &timeline.base, 2, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
    ok &= aluminos_nvk_sync_defer(&timeline.base, 9, &probes[8], poll_probe, 9) == VK_SUCCESS;
    atomic_store(&probes[1].result, VK_ERROR_DEVICE_LOST);

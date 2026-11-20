@@ -12,9 +12,16 @@ qemu_pinning=
 runner_override=
 gpu_selection=
 usb_ethernet=
+journal_peer=
+stress_seed=
+boot_media=
 while (($#)); do
     case "$1" in
+        --boot-media) boot_media=${2:?missing USB media path}; shift 2 ;;
+        --stress-seed) stress_seed=${2:?missing stress seed}; shift 2 ;;
+        --journal-peer) journal_peer=${2:?missing collector address:port}; shift 2 ;;
         --machine) machine=${2:?missing machine}; shift 2 ;;
+        --usb-hub) usb_ethernet=hub; shift ;;
         --usb-ethernet)
             usb_ethernet=auto; shift
             if (($#)) && [[ "$1" != --* ]]; then usb_ethernet=$1; shift; fi ;;
@@ -27,7 +34,7 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-if [[ -n "$usb_ethernet" && ( "$action" != run || "$usb_ethernet" != auto && ! "$usb_ethernet" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ) ]]; then
+if [[ -n "$usb_ethernet" && ( "$action" != run || "$usb_ethernet" != hub && "$usb_ethernet" != auto && ! "$usb_ethernet" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ) ]]; then
     echo "--usb-ethernet requires run and optionally a physical USB port" >&2; exit 2
 fi
 if [[ -n "$gpu_selection" ]]; then
@@ -44,7 +51,7 @@ if [[ "$action" == build || "$action" == run ]]; then
     graphics=$(python3 "$root/scripts/machine_config.py" "$machine" graphics)
     if [[ "$action" == build && -n "$image_case" ]]; then echo 'select applications at runtime, not during build' >&2; exit 2; fi
     if [[ "$action" == run ]]; then
-        case "$image_case" in ""|browser|browser-nvidia) image_case=browser ;; vkquake|intel-offscreen) ;; *) echo 'unknown runtime application' >&2; exit 2 ;; esac
+        case "$image_case" in ""|browser|browser-nvidia) image_case=browser ;; boot-console|boot-network|boot-reboot|boot-recovery|boot-watchdog|vkquake|intel-offscreen) ;; *) echo 'unknown runtime application' >&2; exit 2 ;; esac
     fi
 elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
@@ -79,7 +86,7 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|intel-offscreen|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|boot-console|boot-network|boot-reboot|boot-recovery|boot-watchdog|intel-offscreen|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && ( "$action" != build && "$action" != run && "$action" != host-test ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
@@ -160,7 +167,7 @@ run_one() (
     # SSH joins command arguments into a remote shell string. Quote every slot,
     # including optional fields, so settings retain their positions.
     local remote_command name argument
-    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection"
+    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
     for name in ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
@@ -176,7 +183,7 @@ cd "$1"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_BUILD_JOBS=${7:-4}
 unset ALUMINOS_X86_SMP_NEGATIVE
-for setting in "${@:11}"; do export "$setting"; done
+for setting in "${@:14}"; do export "$setting"; done
 machine=${8:-}
 if [[ -n "$machine" ]]; then
     export ALUMINOS_MACHINE="$machine"
@@ -293,7 +300,11 @@ case "${ALUMINOS_EXT4_READ_DIAGNOSTIC:-0}" in
 esac
 if [[ "$2" == run ]]; then
     ethernet_args=()
-    if [[ -n "${9:-}" ]]; then ethernet_args=(--usb-ethernet "$9"); fi
+    if [[ "${9:-}" == hub ]]; then ethernet_args=(--usb-hub);
+    elif [[ -n "${9:-}" ]]; then ethernet_args=(--usb-ethernet "$9"); fi
+    if [[ -n "${13:-}" ]]; then ethernet_args+=(--stress-seed "${13}"); fi
+    if [[ -n "${11:-}" ]]; then ethernet_args+=(--journal-peer "${11}"); fi
+    if [[ -n "${12:-}" ]]; then ethernet_args+=(--boot-media "${12}"); fi
     gpu_args=()
     if [[ -n "${10:-}" ]]; then gpu_args=(--gpu "${10}"); fi
     exec python3 scripts/machine.py run "${gpu_args[@]}" "${ethernet_args[@]}" --machine "$machine" --application "${5:-browser}" --timeout "$4"
@@ -306,6 +317,11 @@ REMOTE
     span_record remote_execution "$span_start" "$status"
     span_start=$(span_now)
     local collection_status=0
+    local -a reader=()
+    # Passthrough runs create root-owned fixture directories on the runner.
+    if [[ "$usb_ethernet" == hub || -n "$boot_media" ]]; then
+        reader=(--rsync-path='sudo -n rsync')
+    fi
     # Fetch only this invocation's results, never the accumulated run history.
     # Raw disks stay in the remote invocation, including failed candidates.
     # Validators and screenshot extraction finish there before collection;
@@ -314,7 +330,7 @@ REMOTE
     while IFS= read -r invocation; do
         [[ "$invocation" =~ ^run-[0-9]+-[0-9]+$ ]] || continue
         mkdir -p "$evidence/logs/$invocation"
-        rsync -am --filter="merge $root/scripts/evidence.filter" "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || { status=1; collection_status=1; }
+        rsync -am "${reader[@]}" --filter="merge $root/scripts/evidence.filter" "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || { status=1; collection_status=1; }
     done < <(sed -n "s|^Invocation: $remote/target/xtask/logs/||p" "$evidence/session.log")
     span_record artifact_collection "$span_start" "$collection_status"
     span_run report_generation python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1

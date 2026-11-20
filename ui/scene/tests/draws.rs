@@ -190,3 +190,40 @@ fn monitor_viewports_share_images_and_clip_straddling_windows() {
     assert_eq!(offscreen.image_info(l.id),left.image_info(l.id));
     assert!(scene.capture_viewport(Rect{x:0,y:0,width:0,height:10}).is_err());
 }
+
+#[test]
+fn opaque_cover_discards_only_layers_hidden_on_this_output() {
+    let mut scene = Scene::new();
+    let background = scene.insert(None, Node {
+        position: Point { x: 0, y: 0 }, clip: None, content: Content::Image(image()),
+    }).unwrap();
+    let insert = |scene: &mut Scene, x, width, alpha| scene.insert(None, Node {
+        position: Point { x, y: 0 }, clip: None,
+        content: Content::Solid { width, height: 7, color: Color::rgba(0, 0, 0, alpha) },
+    }).unwrap();
+    let translucent = insert(&mut scene, 0, 9, 254);
+    let cover = insert(&mut scene, 4, 5, 255);
+    let overlay = insert(&mut scene, 4, 1, 128);
+    let visible = |x, width| scene.capture_viewport(Rect { x, y: 0, width, height: 7 })
+        .unwrap().draws().map(|draw| draw.id.node).collect::<Vec<_>>();
+    assert_eq!(visible(4, 5), [cover, overlay]);
+    assert_eq!(visible(0, 9), [background, translucent, cover, overlay]);
+}
+
+#[test]
+fn opaque_window_image_hides_covered_draws_but_keeps_the_desktop_and_cursor() {
+    let mut scene = Scene::new();
+    let mut insert = |x, content| scene.insert(None, Node {
+        position: Point { x, y: 0 }, clip: None, content,
+    }).unwrap();
+    let background = insert(0, Content::Image(image()));
+    let solid = |width| Content::Solid { width, height: 2, color: Color::rgba(8, 9, 10, 255) };
+    let _hidden = insert(3, solid(2));
+    let mut frame = Frame::new(5, 2, 20).unwrap();
+    frame.bytes_mut().fill(255);
+    let window = insert(2, Content::Image(frame.freeze().unwrap()));
+    let cursor = insert(4, solid(1));
+    let packet = scene.capture_composition(9, 7).unwrap();
+    assert_eq!(packet.draws().map(|draw| draw.id.node).collect::<Vec<_>>(),
+               [background, window, cursor]);
+}

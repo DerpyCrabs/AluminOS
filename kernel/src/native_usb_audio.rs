@@ -65,6 +65,8 @@ pub unsafe extern "C" fn aluminos_usb_audio_v1_submit(token:u64,samples:*const i
   let Some(d)=s.device.as_mut() else{return DEVICE;};
   // SAFETY: fixed, trusted ABI and authenticated exclusive worker above.
   let samples=unsafe{core::slice::from_raw_parts(samples,count)};
+        let mut scratch = [0i16; 960];
+        let samples = crate::audio_session::OUTPUT_VOLUME.period(samples, &mut scratch);
   match d.try_write_period(samples){Ok(())=>{s.pending+=1;s.submitted+=480;s.nonzero+=samples.iter().filter(|&&v|v!=0).count() as u64;OK},Err(aluminos_audio::Error::Busy)=>BUSY,Err(_)=>DEVICE}
  })
 }

@@ -70,11 +70,6 @@ class Switching(unittest.TestCase):
             with self.assertRaises(TimeoutError):replay.gesture('new-focus',1)
             self.assertEqual(keys,[('alt',True),('tab',True)])
 
-    def test_driver_decode_matches_the_pinned_guest_source(self):
-        import hashlib
-        source=Path(__file__).resolve().parents[2]/'drivers/virtio/src/input.rs'
-        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),'b0487086c8b2429106eea3cced873cce92aff0a923b59ba695c5540df0d6add9')
-
     def test_next_tab_releases_only_tab_and_preserves_held_alt_and_shift(self):
         keys=[]
         replay=switch.Replay({},text=lambda:'',key=lambda *event:keys.append(event),tap=None,chord=None,

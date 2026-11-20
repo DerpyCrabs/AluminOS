@@ -5,6 +5,7 @@ pub mod origin;
 pub mod client;
 pub mod worker;
 pub mod engine;
+mod gzip;
 use alloc::vec::Vec;
 
 /// Default streamed-body policy: checked usize accounting, not a byte quota.
@@ -92,6 +93,10 @@ pub fn request(
     headers: &[Header],
     body: &[u8],
 ) -> Result<Vec<u8>, Error> {
+    request_with_encoding(method, path, authority, headers, body, b"identity")
+}
+
+fn request_with_encoding(method: &[u8], path: &[u8], authority: &[u8], headers: &[Header], body: &[u8], encoding: &[u8]) -> Result<Vec<u8>, Error> {
     if method.is_empty()
         || !method.iter().copied().all(token)
         || path.first() != Some(&b'/')
@@ -119,7 +124,9 @@ pub fn request(
         path,
         b" HTTP/1.1\r\nHost: ",
         authority,
-        b"\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: ",
+        b"\r\nConnection: close\r\nAccept-Encoding: ",
+        encoding,
+        b"\r\nContent-Length: ",
         &digits[start..],
         b"\r\n",
     ] {
@@ -167,6 +174,7 @@ enum Chunk {
     Trailers,
 }
 pub struct Response {
+    allow_gzip: bool,
     chunk: Option<Chunk>,
     line: Vec<u8>,
     decoded: usize,
@@ -180,6 +188,7 @@ pub struct Response {
 impl Response {
     pub fn new(max_body: usize, head_request: bool) -> Self {
         Self {
+            allow_gzip: false,
             chunk: None,
             line: Vec::new(),
             decoded: 0,
@@ -326,6 +335,7 @@ impl Response {
         let mut headers = Vec::new();
         let mut length = None;
         let mut chunked = false;
+        let mut coded = false;
         for line in lines {
             let (name, v) = line.split_once(':').ok_or(Error::Invalid)?;
             if name.is_empty() || !name.bytes().all(token) || !value(v.as_bytes()) {
@@ -341,9 +351,9 @@ impl Response {
                 }
                 chunked = true;
             }
-            if name.eq_ignore_ascii_case("content-encoding") && !v.eq_ignore_ascii_case(b"identity")
-            {
-                return Err(Error::Unsupported);
+            if name.eq_ignore_ascii_case("content-encoding") {
+                if coded || !(v.eq_ignore_ascii_case(b"identity") || self.allow_gzip && code != 206 && v.eq_ignore_ascii_case(b"gzip")) { return Err(Error::Unsupported); }
+                coded = true;
             }
             if name.eq_ignore_ascii_case("content-length") {
                 if length.is_some() {
@@ -357,7 +367,8 @@ impl Response {
             return Err(Error::Invalid);
         }
         let length = if code == 204 {
-            if length.is_some() || chunked {
+            // Some origins explicitly declare a zero length on a bodyless reply.
+            if length.is_some_and(|n| n != 0) || chunked {
                 return Err(Error::Invalid);
             }
             Some(0)

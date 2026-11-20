@@ -29,7 +29,8 @@ const TIMER: u8 = 240;
 const IPI: u8 = 241;
 #[used]
 #[unsafe(link_section = ".requests")]
-static MP: limine::request::MpRequest = limine::request::MpRequest::new(0);
+static MP: limine::request::MpRequest =
+    limine::request::MpRequest::new(limine::mp::MP_FLAG_X2APIC);
 #[repr(C, align(64))]
 struct Cpu {
     timer: AtomicU64,
@@ -252,9 +253,7 @@ x86_smp_entry:
     add rsp,16
     call x86_smp_main
 x86_smp_fatal:
-    cli
-1:  hlt
-    jmp 1b
+    jmp aluminos_x86_fatal
 .global x86_smp_timer
 x86_smp_timer:
     push rax
@@ -397,7 +396,11 @@ fn ticks() -> u64 {
     }
     (u64::from(hi) << 32) | u64::from(lo)
 }
-fn park() -> ! {
+#[track_caller]
+fn park_after_failure() -> ! {
+    crate::boot_journal::record_reason(format_args!("SMP failure"));
+    #[cfg(feature="test-network")]
+    super::tco::reset_active_trial();
     super::halt()
 }
 unsafe fn local_read(cpu: usize, reg: usize) -> u32 {
@@ -428,6 +431,8 @@ unsafe fn local_write(cpu: usize, reg: usize, value: u32) {
 /// Safety: private stack, owned fault resources and frozen root installed; IF=0.
 /// CPU0 terminally transfers its old Runtime's local IRQ/timer programming here.
 unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
+    #[cfg(feature="test-smp-host")]
+    super::hwp::configure(cpu);
     CPUS[cpu].lapic.store(boot.lapic as u64, Ordering::Release);
     let features = core::arch::x86_64::__cpuid(1);
     if features.ecx & (1 << 24) == 0
@@ -553,9 +558,7 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             // offsets or migration are allowed by the pinned deadline launch.
             super::interrupt::write_msr(
                 0x6e0,
-                ticks()
-                    .checked_add(boot.hz / 100)
-                    .ok_or("deadline overflow")?,
+                if cfg!(feature="system") { 0 } else { ticks().checked_add(boot.hz / 100).ok_or("deadline overflow")? },
             );
         }
         CPUS[cpu].ready.store(1, Ordering::Release);
@@ -601,12 +604,12 @@ unsafe fn send(
 unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
     let cpu = info.extra_argument() as usize;
     if !PUBLISHED.load(Ordering::Acquire) || cpu == 0 || cpu >= CAPACITY {
-        park();
+        park_after_failure();
     }
     // SAFETY: Release publication precedes Limine handoff; BOOT immutable forever.
     let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
     if cpu >= boot.count || u64::from(info.lapic_id) != CPUS[cpu].apic.load(Ordering::Acquire) {
-        park();
+        park_after_failure();
     }
     // SAFETY: topology-authenticated index; private stack, retained image/fault
     // storage in both roots. No CPU mutates the shared root during admission.
@@ -616,7 +619,7 @@ unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
         .and_then(|()| unsafe { local_start(cpu, boot) });
     if result.is_err() {
         CPUS[cpu].failed.store(1, Ordering::Release);
-        park();
+        park_after_failure();
     }
     #[cfg(feature = "test-smp-host")]
     if let Some(host) = boot.host {
@@ -670,7 +673,7 @@ unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
         super::interrupt::write_msr(0x6e0, 0);
     }
     CPUS[cpu].stopped.store(1, Ordering::Release);
-    park()
+    super::halt()
 }
 /// Terminal bring-up gate through the same shared kernel entry as ARM.
 /// # Safety
@@ -989,7 +992,7 @@ fn flush_cpu(cpu: usize, boot: &Boot) {
     impl super::shootdown::Backend for Backend<'_> {
         fn invalidate_local(&self, cpu: usize) {
             if cpu != self.cpu || current_cpu_index() != Some(cpu) {
-                park();
+                park_after_failure();
             }
             // SAFETY: same admitted root, PGE/PCIDE excluded at admission and
             // retained unchanged. No global or tagged translation can survive.
@@ -1009,9 +1012,10 @@ fn flush_cpu(cpu: usize, boot: &Boot) {
             }
             core::hint::spin_loop();
         }
-        fn fatal(&self, _reason: &'static str) -> ! {
+        fn fatal(&self, reason: &'static str) -> ! {
+            crate::boot_journal::record_reason(format_args!("TLB shootdown: {reason}"));
             CPUS[self.cpu].failed.store(100, Ordering::Release);
-            park()
+            park_after_failure()
         }
     }
     boot.tlb.flush(
@@ -1051,7 +1055,7 @@ impl MappingGuard {
             || prior.limit != 4095
             || CPUS[cpu].root.load(Ordering::Acquire) != root
         {
-            park();
+            park_after_failure();
         }
         let (base, limit) =
             super::faults::mapping_vectors(cpu).map_err(|_| "mapping fault vectors")?;
@@ -1061,7 +1065,7 @@ impl MappingGuard {
             asm!("lidt [{}]",in(reg)&descriptor,options(nostack,preserves_flags));
         }
         if super::faults::verify_mapping_cpu(cpu).is_err() {
-            park();
+            park_after_failure();
         }
         Ok(Self { cpu, saved })
     }
@@ -1071,7 +1075,7 @@ impl Drop for MappingGuard {
         if current_cpu_index() != Some(self.cpu)
             || super::faults::verify_mapping_cpu(self.cpu).is_err()
         {
-            park();
+            park_after_failure();
         }
         let descriptor = Descriptor {
             limit: 4095,
@@ -1091,14 +1095,14 @@ impl Drop for MappingGuard {
 /// the permanently shared admitted root, non-global and PCIDE disabled.
 pub(crate) unsafe fn invalidate(root: u64) {
     if !mappings_active() {
-        park();
+        park_after_failure();
     }
     // SAFETY: immutable BOOT initialized before Release admission.
     let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
     if boot.root != root {
-        park();
+        park_after_failure();
     }
-    let cpu = current_cpu_index().unwrap_or_else(|| park());
+    let cpu = current_cpu_index().unwrap_or_else(|| park_after_failure());
     flush_cpu(cpu, boot);
 }
 
@@ -1107,7 +1111,7 @@ pub(crate) fn mapping_event(acquired: bool) {
     if !MEMORY_WORK.load(Ordering::Acquire) {
         return;
     }
-    let cpu = current_cpu_index().unwrap_or_else(|| park());
+    let cpu = current_cpu_index().unwrap_or_else(|| park_after_failure());
     CPUS[cpu]
         .mapping_wait
         .store(u64::from(!acquired), Ordering::Release);
@@ -1144,10 +1148,10 @@ pub(crate) fn notify_cpu(target: usize) {
     // only the current CPU writes its ICR. No lock, allocation or callback.
     let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
     if !ALL_ADMITTED.load(Ordering::Acquire) || target >= boot.count {
-        park();
+        park_after_failure();
     }
     if unsafe { notify(source, target, boot) }.is_err() {
-        park();
+        park_after_failure();
     }
 }
 #[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]

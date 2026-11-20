@@ -49,3 +49,7 @@ Each codepoint has a 33-byte record: width 0 (absent), 8 or 16, then 16 big-endi
 16-bit rows with the high bit leftmost. Original 8-bit rows are zero-padded on
 the right. Ranges are concatenated in the order above. Runtime lookup is bounded
 and allocation-free; only the table is embedded, not the gzipped source.
+
+The boot console uses the 8×16 glyphs U+0020 through U+007E from the same
+Unifont source. `boot-ascii.bin` contains their unmodified bitmap bytes in
+ascending code point order, most significant bit first in each row.

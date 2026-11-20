@@ -14,6 +14,9 @@ static TIMEOUT:std::sync::Mutex<Option<(i64,i64)>>=std::sync::Mutex::new(None);
 #[unsafe(no_mangle)] extern "C" fn aluminos_libc_v1_FutexWake(_pointer:*mut i32, all:bool)->i32 {
     EXPECTED.store(i32::from(all),Ordering::SeqCst); STATUS.load(Ordering::SeqCst)
 }
+#[unsafe(no_mangle)] extern "C" fn aluminos_libc_v1_FutexWakeCount(pointer:*mut i32, all:bool)->i32 {
+    aluminos_libc_v1_FutexWake(pointer,all)
+}
 #[test] fn native_futex_status_timeout_and_wake_contract() {
     let word=AtomicU32::new(u32::MAX);
     for code in [0,4,11,110] {
@@ -27,7 +30,10 @@ static TIMEOUT:std::sync::Mutex<Option<(i64,i64)>>=std::sync::Mutex::new(None);
     assert_eq!(*TIMEOUT.lock().unwrap(),None);
     assert!(futex::futex_wait(&word,0,Some(time::Duration::MAX)));
     assert_eq!(*TIMEOUT.lock().unwrap(),None);
+    assert!(!futex::futex_wake(&word));
+    STATUS.store(1,Ordering::SeqCst);
     assert!(futex::futex_wake(&word));
+    STATUS.store(0,Ordering::SeqCst);
     assert_eq!(EXPECTED.load(Ordering::SeqCst),0);
     futex::futex_wake_all(&word);
     assert_eq!(EXPECTED.load(Ordering::SeqCst),1);

@@ -300,6 +300,13 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     /// Returns on quit, preserving every active callback and caller stack.
     /// Adapters must observe quit_requested and retain their caller lifecycle.
     pub fn dispatch_one(&'static self) {
+        self.dispatch(true);
+    }
+    /// Poll sources and run at most one ready callback, without parking the owner.
+    pub fn dispatch_ready(&'static self) {
+        self.dispatch(false);
+    }
+    fn dispatch(&'static self, may_wait: bool) {
         self.assert_owner_thread();
         if self.quit_requested() {
             self.drain_quit_if_idle();
@@ -325,6 +332,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
                 break;
             }
             self.observe(Observation::Empty { now_ns: now, deadline_ns: deadline });
+            if !may_wait { break; }
             self.backend.wait_ns(&self.epoch, observed, deadline);
         }
         self.state(|s| s.depth -= 1);

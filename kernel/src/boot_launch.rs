@@ -8,6 +8,14 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 /// Trust comes from the immutable harness/bootloader chain, not these bytes.
 /// This private token cannot be constructed by application components.
 pub struct Verified {
+    #[cfg(all(target_arch="x86_64", feature="test-network"))]
+    pub(crate) watchdog_seconds: Option<u16>,
+    #[cfg(feature="test-network")]
+    pub(crate) journal_peer: Option<aluminos_network::Endpoint>,
+    #[cfg(feature="test-network")]
+    pub(crate) journal_key: Option<[u8;32]>,
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) wifi_profile: spin::Mutex<Option<aluminos_network::wifi::PersonalProfile>>,
     input_handoff: bool,
     application:crate::application::Application,
     #[cfg(feature = "test-browser")]
@@ -73,14 +81,54 @@ pub fn capture() -> Option<Verified> {
     #[cfg(feature = "test-network")]
     let https={
         if !version_three && !version_four && !version_five && !version_six {return None;}
-        crate::boot_https::Config::parse(unique("aluminos-time-v1")?,
+        let firmware=crate::BOOT_DATE.response().and_then(|r|u64::try_from(r.timestamp).ok())
+            .filter(|seconds|*seconds>0).map(u64::to_le_bytes);
+        crate::boot_https::Config::parse(firmware.as_ref().map(|v|v.as_slice()).or_else(||unique("aluminos-time-v1"))?,
             unique("aluminos-https-root-v1")?,unique("aluminos-https-nonce-v1")?).ok()?
     };
     #[cfg(feature = "test-browser")]
     let resources = crate::browser_resources::authenticate(unique("aluminos-browser-resources-v1")?)?;
     #[cfg(feature="native-ext4")]
     crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;
+    #[cfg(feature="test-network")]
+    let journal_peer = {
+        let mut peers = modules.iter().filter(|m| m.cmdline()=="aluminos-journal-peer-v1");
+        let peer = if let Some(module) = peers.next() {
+            let [a,b,c,d,hi,lo] = *<&[u8;6]>::try_from(module.data()).ok()?;
+            Some(aluminos_network::Endpoint { address:[a,b,c,d], port:u16::from_be_bytes([hi,lo]) })
+        } else { None };
+        if peers.next().is_some() { return None; }
+        peer
+    };
+    #[cfg(feature="test-network")]
+    let journal_key = {
+        let mut keys=modules.iter().filter(|m|m.cmdline()=="aluminos-journal-key-v1");
+        let key=match keys.next() {Some(m)=>Some(m.data().try_into().ok()?),None=>None};
+        if keys.next().is_some() {return None}
+        key
+    };
+    #[cfg(all(target_arch="x86_64", feature="test-network"))]
+    let watchdog_seconds = {
+        let mut entries = modules.iter().filter(|m| m.cmdline()=="aluminos-trial-watchdog-v1");
+        match entries.next() {
+            Some(m) => {
+                let seconds = u16::from_be_bytes(m.data().try_into().ok()?);
+                if entries.next().is_some() || journal_key.is_none() || journal_peer.is_none()
+                    || !(30..=600).contains(&seconds) { return None; }
+                Some(seconds)
+            }
+            None => None,
+        }
+    };
+    #[cfg(feature="test-browser-shell")]
+    let wifi_profile = unique("aluminos-wifi-profile-v1")
+        .and_then(aluminos_network::wifi::PersonalProfile::from_config)
+        .and_then(|(profile, auto)| auto.then_some(profile));
     Some(Verified {
+        #[cfg(feature="test-browser-shell")] wifi_profile: spin::Mutex::new(wifi_profile),
+        #[cfg(all(target_arch="x86_64", feature="test-network"))] watchdog_seconds,
+        #[cfg(feature="test-network")] journal_key,
+        #[cfg(feature="test-network")] journal_peer,
         application,
         #[cfg(feature = "test-browser")]
         resources,

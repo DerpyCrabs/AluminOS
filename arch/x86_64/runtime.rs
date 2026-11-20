@@ -101,10 +101,10 @@ mod hardware {
             acpi: &Acpi,
             image: Image,
             entries: &[&limine::memmap::Entry],
-        ) -> Result<(Self, irq_boot::Evidence), Error> {
+        ) -> Result<(Self, Option<irq_boot::Evidence>), Error> {
             let fatal = capture();
             let (prepared, evidence) =
-                unsafe { irq_boot::prepare(active, acpi, image, entries) }.map_err(Error::Boot)?;
+                unsafe { irq_boot::prepare(active, acpi, image, entries, !cfg!(feature = "system")) }.map_err(Error::Boot)?;
             let irq = capture();
             if fatal.vector() == irq.vector()
                 || fatal.roots() != irq.roots()

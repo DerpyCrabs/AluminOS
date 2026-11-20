@@ -38,8 +38,10 @@ def build(root, sdk, invocation):
               *sorted((root/'personality/sdl').glob('SDL_aluminosvideo.*')),
               root/'personality/sdl/SDL_aluminosvulkan.c',
               root/'personality/sdl/window-v1.h']
+    camera_patch = root/'toolchains/sdl/native-camera.patch'
+    camera_sources = [root/'personality/sdl/SDL_aluminoscamera.c', root/'personality/sdl/camera-v1.h']
     identity = hashlib.sha256(bytes.fromhex(expected))
-    for path in inputs:
+    for path in [*inputs, camera_patch, *camera_sources]:
         identity.update(path.read_bytes())
     source = work/('source-'+expected)
     source_stamp = source/'aluminos-inputs.sha256'
@@ -52,13 +54,17 @@ def build(root, sdk, invocation):
                     raise ValueError('unexpected SDL archive roots')
                 tar.extractall(stage, filter='data')
             extracted = Path(stage)/roots.pop()
-            for patch in (inputs[0], inputs[1], inputs[4]):
+            for patch in (inputs[0], inputs[1], inputs[4], camera_patch):
                 subprocess.run(['patch', '--batch', '--silent', '-p1', '-i', str(patch)],
                                cwd=extracted, check=True)
             driver = extracted/'src/audio/aluminos'
             driver.mkdir()
             for path in inputs[2:4]:
                 shutil.copyfile(path, driver/path.name)
+            camera = extracted/'src/camera/aluminos'
+            camera.mkdir()
+            for path in camera_sources:
+                shutil.copyfile(path, camera/path.name)
             video = extracted/'src/video/aluminos'
             video.mkdir()
             for path in inputs[5:]:
@@ -89,7 +95,7 @@ def build(root, sdk, invocation):
                    SDL_AUDIO='ON', SDL_DUMMYAUDIO='OFF', SDL_DISKAUDIO='OFF',
                    SDL_ALSA='OFF', SDL_PULSEAUDIO='OFF', SDL_PIPEWIRE='OFF',
                    SDL_JACK='OFF', SDL_SNDIO='OFF', SDL_DBUS='OFF', SDL_LIBUDEV='OFF',
-                   SDL_VIDEO='ON', SDL_DUMMYVIDEO='OFF', SDL_OFFSCREEN='OFF', SDL_RENDER='OFF', SDL_CAMERA='OFF', SDL_SENSOR='OFF',
+                   SDL_VIDEO='ON', SDL_DUMMYVIDEO='OFF', SDL_OFFSCREEN='OFF', SDL_RENDER='ON', SDL_CAMERA='ON', SDL_SENSOR='OFF',
                    SDL_HAPTIC='OFF', SDL_OPENGL='OFF', SDL_OPENGLES='OFF', SDL_VULKAN='ON',
                    # Headers describe libc syntax, not native process/signal
                    # facilities. SDL uses window events and native task joins.

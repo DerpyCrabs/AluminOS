@@ -161,12 +161,16 @@ impl aluminos_serial::Registers for Mmio {
 
 /// PSCI v0.2 SYSTEM_OFF. Caller checked FADT PSCI compliance/conduit.
 pub unsafe fn power_off(hvc: bool) -> ! {
+    unsafe { psci_power(hvc, 0x84000008) }
+}
+
+pub(crate) unsafe fn psci_power(hvc: bool, function: u64) -> ! {
     unsafe {
         if hvc {
-            asm!("hvc #0", inout("x0") 0x84000008u64 => _, inout("x1") 0u64 => _,
+            asm!("hvc #0", inout("x0") function => _, inout("x1") 0u64 => _,
                 inout("x2") 0u64 => _, inout("x3") 0u64 => _, clobber_abi("C"));
         } else {
-            asm!("smc #0", inout("x0") 0x84000008u64 => _, inout("x1") 0u64 => _,
+            asm!("smc #0", inout("x0") function => _, inout("x1") 0u64 => _,
                 inout("x2") 0u64 => _, inout("x3") 0u64 => _, clobber_abi("C"));
         }
     }

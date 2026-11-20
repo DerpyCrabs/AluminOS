@@ -17,7 +17,7 @@ impl<B: NativeServices> Services<'_, B> {
         self.0.compare_park(word, expected, timeout)
     }
     pub fn wake(&self, word: &AtomicI32, all: bool) -> Result<()> {
-        self.0.wake(word, if all { Wake::All } else { Wake::One })
+        self.0.wake(word, if all { Wake::All } else { Wake::One }).map(|_| ())
     }
     pub fn yield_now(&self) {
         self.0.yield_now();

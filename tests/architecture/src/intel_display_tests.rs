@@ -13,7 +13,8 @@ mod gmbus;
 mod intel_display_power;
 use intel_display_power as power;
 #[path = "../../../kernel/src/intel_c10_bus.rs"]
-mod c10;
+mod intel_c10_bus;
+use intel_c10_bus as c10;
 
 fn monitor() -> Timing {
     // Observed HDMI DTD on Mind, independent of any register encoder.
@@ -38,7 +39,7 @@ fn hdmi_selection_preserves_order_among_usable_advertised_modes() {
 #[test]
 fn hdmi_timing_uses_modern_vblank_contract_and_no_enable_writes() {
     assert_eq!(Timings::new(monitor()).unwrap().hdmi_b_function(), 0x90010006);
-    assert_eq!(Timings::new(monitor()).unwrap().pipe_a(), [
+    assert_eq!(Timings::new(monitor()).unwrap().registers(timing::Pipe::A), [
         (0x6007c, 0), (0x60028, 0),
         (0x60000, 0x0801_077f), (0x60004, 0x0801_077f),
         (0x60008, 0x07cf_07af), (0x6000c, 0x053b_04ff),
@@ -70,7 +71,7 @@ fn maximum_encoded_total_is_not_truncated_and_sync_may_end_at_blank_end() {
     let mut m = monitor();
     m.htotal = 65536; m.hsync_end = 65536;
     m.vtotal = 65536; m.vsync_end = 65536;
-    let writes = Timings::new(m).unwrap().pipe_a();
+    let writes = Timings::new(m).unwrap().registers(timing::Pipe::A);
     assert_eq!(writes[2].1, 0xffff_077f);
     assert_eq!(writes[4].1, 0xffff_07af);
     assert_eq!(writes[5].1, 0xffff_04ff);
@@ -240,12 +241,22 @@ fn pipe_timing_writes_require_an_idle_transcoder() {
     bus.writes.clear();
     for active in [1 << 31, 1 << 30] {
         bus.regs.insert(0x70008, active);
-        assert_eq!(power.program_pipe_a(&mut bus, timings), Err(power::Error::Active));
+        assert_eq!(power.program_pipe(&mut bus, timing::Pipe::A, timings), Err(power::Error::Active));
         assert!(bus.writes.is_empty());
     }
     bus.regs.insert(0x70008, 0);
-    power.program_pipe_a(&mut bus, timings).unwrap();
-    assert_eq!(bus.writes, timings.pipe_a());
+    power.program_pipe(&mut bus, timing::Pipe::A, timings).unwrap();
+    assert_eq!(bus.writes, timings.registers(timing::Pipe::A));
+    // Reprogram B while A continues scanning out.
+    bus.writes.clear();
+    bus.regs.insert(0x70008, 1 << 31);
+    power.program_pipe(&mut bus, timing::Pipe::B, timings).unwrap();
+    let pipe_b = timings.registers(timing::Pipe::A).map(|(r,v)| (r + 0x1000,v));
+    assert_eq!(bus.writes, pipe_b);
+    bus.regs.insert(0x71008, 1 << 30);
+    bus.writes.clear();
+    assert_eq!(power.program_pipe(&mut bus, timing::Pipe::B, timings), Err(power::Error::Active));
+    assert!(bus.writes.is_empty());
 }
 
 #[test]
@@ -521,6 +532,34 @@ fn cdclk_snapshot_preserves_reference_straps_and_squash_waveform() {
 }
 
 #[test]
+fn linear_watermark_accounts_for_memory_frequency_transition_and_allocation() {
+    let mode = Timing {
+        pixel_clock_hz: 368_700_000, width: 2880, height: 1920,
+        htotal: 3100, hsync_start: 2968, hsync_end: 3012,
+        vtotal: 1982, vsync_start: 1924, vsync_end: 1929,
+        hsync_positive: true, vsync_positive: true,
+    };
+    let timings = timing::Timings::new(mode).unwrap();
+    assert_eq!(timings.linear_watermark(6, 2003), Some(0x80004018));
+    assert_eq!(timings.linear_watermark(16, 54), Some(0x80008031));
+    assert_eq!(timings.linear_watermark(16, 53), None);
+    assert_eq!(timings.linear_watermark(0, 2003), None);
+    assert_eq!(timings.tile4_watermark(6,182),Some(0x8001005c));
+    assert_eq!(timings.tile4_watermark(6,181),None);
+    assert_eq!(timings.tile4_watermark(40,273),Some(0x80014073));
+    assert_eq!(timings.tile4_watermark(40,272),None);
+}
+
+#[test]
+fn display_clock_covers_two_pixels_per_cycle_at_each_waveform_boundary() {
+    for (hz, khz) in [(345_600_000,172_800),(345_600_001,192_000),(368_700_000,192_000),
+                      (384_000_000,192_000),(384_000_001,307_200),(614_400_000,307_200)] {
+        assert_eq!(power::CoreClock::waveform_for_pixel_clock(hz).unwrap().0,khz);
+    }
+    assert!(power::CoreClock::waveform_for_pixel_clock(614_400_001).is_none());
+}
+
+#[test]
 fn cdclk_qualifies_lock_and_restores_bypass_after_lock_timeout() {
     for ack in [true, false] {
         let mut io=Wells::default();
@@ -738,7 +777,7 @@ fn dbuf_slice_uses_pm_demand_and_restores_previous_allocation() {
     let mut bus = Wells::default();
     let power = power::Power::acquire(&mut bus).unwrap();
     bus.regs.insert(0x7027c, 0x30002);
-    let saved = power.stage_dbuf(&mut bus).unwrap();
+    let saved = power.stage_dbuf(&mut bus,false).unwrap();
     assert_eq!(bus.regs[&0x7027c],4050 << 16);
     assert_eq!(bus.regs[&0x45230],0x30);
     assert_eq!(bus.regs[&0x4438c],0xdc000000);
@@ -746,6 +785,11 @@ fn dbuf_slice_uses_pm_demand_and_restores_previous_allocation() {
     assert_eq!(bus.regs[&0x7027c],0x30002);
     assert_eq!(bus.regs[&0x45230],0);
     assert_eq!(bus.regs[&0x45008],0);
+    let dual = power.stage_dbuf(&mut bus,true).unwrap();
+    assert_eq!(bus.regs[&0x4438c],0x1c000000);
+    assert_eq!(bus.regs[&0x7027c],2002 << 16);
+    power.retire_dbuf(&mut bus,dual).unwrap();
+    assert_eq!(bus.regs[&0x7027c],0x30002);
 }
 
 #[test]
@@ -776,12 +820,292 @@ fn frame_timestamp_retries_across_vblank_and_extends_wrapped_display_time() {
         fn publish(&mut self) {}
         fn relax(&mut self) {}
     }
-    let frame=0x70048;
+    for (pipe,frame) in [(timing::Pipe::A,0x70048),(timing::Pipe::B,0x71048)] {
     let counter=0x44070;
     let mut clock=Clock(vec![
         (frame,100),(counter,103),(frame,120),
         (frame,u32::MAX-1),(counter,3),(frame,u32::MAX-1),
     ].into_iter());
-    assert_eq!(c10::frame_timestamp_ns(&mut clock),Ok(9_000_000_000_000-5000));
+    assert_eq!(c10::frame_timestamp_ns(&mut clock,pipe),Ok(9_000_000_000_000-5000));
     assert!(clock.0.next().is_none());
+    }
+}
+
+#[path = "../../../kernel/src/intel_dp_aux.rs"]
+mod dp_aux;
+
+#[test]
+fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
+    struct Aux {
+        writes: Vec<(u32,u32)>,
+        regs: std::collections::BTreeMap<u32,u32>,
+        commands: usize,
+        now: u64,
+    }
+    impl intel_guc_upload::Bus for Aux {
+        type Fault = ();
+        fn read(&mut self, reg:u32) -> Result<u32,()> {
+            if matches!(reg,0x70040|0x71040) && self.regs.get(&(reg-0x38)) == Some(&0xc0000000) {
+                *self.regs.entry(reg).or_default() += 1;
+                *self.regs.entry(reg+8).or_default() += 8334;
+            }
+            Ok(*self.regs.get(&reg).unwrap_or(&0))
+        }
+        fn write(&mut self, reg:u32, value:u32) -> Result<(),()> {
+            self.writes.push((reg,value));
+            // TC1 is connected but the board routes its AUX to channel G.
+            let ctl = 0x16f410;
+            if reg == ctl && value & (1 << 31) != 0 {
+                let request = self.regs[&(ctl+4)];
+                let (len, first) = match request {
+                    0x9000000f => {
+                        assert_eq!((value >> 20) & 31, 4);
+                        self.commands += 1;
+                        (17, 0x001214c4)
+                    }
+                    0x90020205 => (7, 0x00777701),
+                    0x80010701 => {assert_eq!(self.regs[&(ctl+8)] >> 16,1); (1,0)},
+                    0x80060000 | 0x80010001 | 0x80010200 | 0x80010303 => (1, 0),
+                    _ => panic!("unexpected DPCD request {request:#x}"),
+                };
+                self.regs.insert(ctl, (1 << 30) | (len << 20) | (1 << 19));
+                self.regs.insert(ctl+4, first);
+            } else if matches!(reg,0x7019c|0x7119c) {
+                self.regs.insert(reg,value);
+                self.regs.insert(reg+0x10,value);
+            } else if matches!(reg,0x70008|0x71008) {
+                self.regs.insert(reg, value | ((value >> 1) & (1 << 30)));
+                if value >> 31 == 0 { self.regs.insert(reg, value & !(1 << 30)); }
+            } else if reg == 0x45404 {
+                let requests = (1 << 13) | (1 << 3);
+                self.regs.insert(reg,(value & !(requests >> 1)) | ((value & requests) >> 1));
+            } else if reg == 0x16f200 {
+                self.regs.insert(reg,(value & !(1<<28)) | ((value & (1<<29)) >> 1));
+            } else if reg == 0x64300 {
+                self.regs.insert(reg,value);
+                let base = self.regs.entry(0x16f200).or_default();
+                if value >> 31 == 1 { *base &= !(1<<7); } else { *base |= 1<<7; }
+            } else if reg == 0x16f204 {
+                self.regs.insert(reg, (value & !0x33000000) | ((value & 0xc0000000) >> 2));
+            } else if reg == 0x16f260 {
+                self.regs.insert(reg, (value & !0x55000000) | ((value & 0xaa000000) >> 1));
+            } else if matches!(reg, 0x16f240 | 0x16f244) {
+                self.regs.insert(reg, 0);
+                if value & (1 << 31) != 0 {
+                    let reply = match (value >> 27) & 15 { 3 => 4, 2 => 5, 1 => 0, _ => unreachable!() };
+                    self.regs.insert(reg + 8, (1 << 31) | (reply << 27));
+                }
+            } else {
+                self.regs.insert(reg,value);
+            }
+            Ok(())
+        }
+        fn now_ns(&mut self) -> u64 { self.now += 1000; self.now }
+        fn relax(&mut self) {}
+        fn publish(&mut self) {}
+    }
+    let port=dp_aux::Port::from_vbt(13,0x70,false).unwrap();
+    assert!(dp_aux::Port::from_vbt(13,0,false).is_none());
+    assert!(dp_aux::Port::from_vbt(1,0x60,false).is_none());
+    let mut bus=Aux { writes: Vec::new(), regs: [(0x16fe50,1<<16),(0x161500,4),(0x16f200,1<<4),(0x163880,3)].into(),
+                      commands:0,now:0 };
+    let caps=port.with_sink(&mut bus, |_, connection| Ok(connection.caps)).unwrap().unwrap();
+    assert_eq!(&caps[..3], &[0x12,0x14,0xc4]);
+    assert_eq!(bus.commands,1);
+    assert_eq!(bus.regs[&0x16f200],1<<4);
+    assert_eq!(bus.regs[&0x16f410] & (1<<19),0);
+    let caps = port.with_sink(&mut bus, |bus,_| {
+        port.exchange(bus,&[1;21],&mut [0;1])
+    });
+    assert_eq!(caps,Err(dp_aux::Error::Size));
+    assert_eq!(bus.regs[&0x16f200],1<<4);
+    assert_eq!(bus.regs[&0x16f410] & (1<<19),0);
+    let mut connection = port.connect(&mut bus).unwrap().unwrap();
+    assert_eq!(bus.regs[&0x16f200] & 0x60, 0x60);
+    assert_ne!(bus.regs[&0x16f410] & (1 << 19), 0);
+    let plan = timing::DpMode::new(monitor(),connection.link().unwrap()).unwrap();
+    assert_eq!(connection.prepare_stream(&mut bus,timing::Pipe::B,&plan),Err(dp_aux::Error::Unavailable));
+    assert!(!bus.regs.contains_key(&0x46144));
+    bus.regs.insert(0x16f260,0xf0008400);
+    bus.regs.insert(0x71008,1<<30);
+    assert_eq!(connection.prepare_stream(&mut bus,timing::Pipe::B,&plan),Err(dp_aux::Error::Busy));
+    bus.regs.insert(0x71008,0);
+    connection.prepare_stream(&mut bus,timing::Pipe::B,&plan).unwrap();
+    assert_eq!(bus.regs[&0x46144],0x60000000);
+    assert_eq!(bus.regs[&0x61400] & 0xff000007,0x22000006);
+    assert_eq!(bus.regs[&0x61410],0x21);
+    assert_eq!(bus.regs[&0x61030],plan.stream_m_n[0]);
+    assert!(!bus.regs.contains_key(&0x60400));
+    // Reject an inherited live clock without taking ownership. Start only
+    // after the pipe and port are quiescent, then retain until PLL shutdown.
+    assert!(connection.start_clock(&mut bus).is_err());
+    bus.regs.insert(0x16f260,0);
+    bus.regs.insert(0x46070,3<<30);
+    let ready = bus.regs[&0x16f200] | (1 << 24);
+    bus.regs.insert(0x16f200,ready);
+    connection.start_clock(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x64330],540000);
+    assert_eq!(bus.regs[&0x16f260] & 0xff000000,0xf0000000);
+    assert_eq!(connection.release(&mut bus),Err(dp_aux::Error::Busy));
+    connection.stop_clock(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x16f260] & 0xff000000,0);
+    bus.regs.insert(0x46144,0);
+    bus.regs.insert(0x42000,(1<<25)|(1<<20));
+    connection.train_stream(&mut bus,timing::Pipe::B,&plan).unwrap();
+    assert_eq!(bus.regs[&0x61540],0x80040300);
+    assert_eq!(bus.regs[&0x64300] >> 31,1);
+    assert_eq!(connection.start_stream(&mut bus).unwrap(),8334);
+    assert_eq!(bus.regs[&0x71008],3<<30);
+    assert!(connection.present_linear(&mut bus,&plan,4097).is_err());
+    let timestamp=bus.regs[&0x71048];
+    bus.regs.insert(0x44070,timestamp);
+    bus.regs.insert(0x45780,0);
+    bus.regs.insert(0x4578c,10);
+    for surface in [0x1000000,0x2000000] {
+        connection.present_linear(&mut bus,&plan,surface).unwrap();
+        assert_eq!(bus.regs[&0x711ac],surface);
+        assert!(bus.regs[&0x71258]>bus.regs[&0x71240]);
+        assert_ne!(bus.regs[&0x71180] >> 31,0);
+        assert!(!bus.regs.contains_key(&0x7019c));
+    }
+    let tiled_pitch=plan.pitch.next_multiple_of(128);
+    let linear_control=bus.regs[&0x71180];
+    let linear_watermark=bus.regs[&0x71240];
+    let tile=c10::PlaneLayout::Tile4;
+    connection.arm_surface(&mut bus,&plan,0x3000000,tile,tiled_pitch,true).unwrap();
+    assert_eq!(bus.regs[&0x71180],tile.registers(tiled_pitch,false).unwrap().0);
+    assert_eq!(bus.regs[&0x71240],plan.timings.tile4_watermark(6,2003).unwrap());
+    connection.arm_surface(&mut bus,&plan,0x4000000,tile,tiled_pitch,true).unwrap();
+    assert_eq!(bus.regs[&0x71180],tile.registers(tiled_pitch,true).unwrap().0);
+    bus.writes.clear();
+    connection.arm_surface(&mut bus,&plan,0x5000000,tile,tiled_pitch,true).unwrap();
+    assert_eq!(bus.writes, [(0x71180,tile.registers(tiled_pitch,true).unwrap().0),(0x7119c,0x5000000)]);
+    connection.present_linear(&mut bus,&plan,0x2000000).unwrap();
+    assert_eq!(bus.regs[&0x71180],linear_control);
+    assert_eq!(bus.regs[&0x71240],linear_watermark);
+    assert!(!bus.regs.contains_key(&0x7019c));
+    // A submitted surface cannot retire until the hardware live address changes.
+    bus.regs.insert(0x701ac,0x2000000); // A different pipe already latched the same address.
+    bus.regs.insert(0x711ac,0x1000000);
+    assert_eq!(dp_aux::Connection::poll_linear(&mut bus,timing::Pipe::B,0x2000000).unwrap(),None);
+    bus.regs.insert(0x711ac,0x2000000);
+    assert!(dp_aux::Connection::poll_linear(&mut bus,timing::Pipe::B,0x2000000).unwrap().is_some());
+    let mut timing=plan.mode;
+    timing.pixel_clock_hz /= 2;
+    let slower=timing::DpMode::new(timing,connection.link().unwrap()).unwrap();
+    let mut invalid=slower;
+    invalid.stream_m_n[0] ^= 1;
+    assert!(connection.retime_stream(&mut bus,&invalid).is_err());
+    assert_eq!(bus.regs[&0x711ac],0x2000000);
+    assert_ne!(bus.regs[&0x71180] >> 31,0);
+    connection.retime_stream(&mut bus,&slower).unwrap();
+    assert_eq!(bus.regs[&0x61030],slower.stream_m_n[0]);
+    assert_eq!(bus.regs[&0x64300] >> 31,1);
+    assert_eq!(bus.regs[&0x71180],0);
+    connection.stop_transport(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x711ac],0);
+    assert_eq!(bus.regs[&0x71180],0);
+    for reg in [0x46144,0x45404] { assert_eq!(bus.regs[&reg],0); }
+    connection.train_stream(&mut bus,timing::Pipe::A,&plan).unwrap();
+    connection.start_stream(&mut bus).unwrap();
+    let timestamp=bus.regs[&0x70048];
+    bus.regs.insert(0x44070,timestamp);
+    connection.present_linear(&mut bus,&plan,0x3000000).unwrap();
+    assert_eq!(bus.regs[&0x701ac],0x3000000);
+    assert_eq!(bus.regs[&0x711ac],0);
+    connection.stop_transport(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x701ac],0);
+    bus.regs.insert(0x16f200,ready & !(1 << 24));
+    let ctl = bus.regs[&0x16f410];
+    bus.regs.insert(0x16f410, ctl | (1 << 31));
+    assert_eq!(connection.release(&mut bus), Err(dp_aux::Error::Busy));
+    assert_eq!(bus.regs[&0x16f200] & 0x60, 0x60);
+    bus.regs.insert(0x16f410, ctl);
+    connection.release(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x16f200], 1 << 4);
+    assert_eq!(bus.regs[&0x16f410] & (1 << 19), 0);
+    bus.regs.insert(0x163880, 4);
+    let link = port.with_sink(&mut bus, |_, c| Ok(c.link().unwrap())).unwrap().unwrap();
+    assert_eq!(link, aluminos_display::displayport::Link::from_dpcd(0x14, 2).unwrap());
+    bus.regs.insert(0x163880, 0);
+    assert_eq!(port.with_sink(&mut bus, |_,_| Ok(())), Err(dp_aux::Error::Unavailable));
+    assert_eq!(bus.regs[&0x16f200], 1 << 4);
+    bus.regs.insert(0x16fe50,0);
+    assert_eq!(port.with_sink(&mut bus, |_, connection| Ok(connection.caps)),Ok(None));
+    assert_eq!(bus.commands,4);
+    // Fixed DP wiring uses PCH hotplug even with no DP-alt pin assignment.
+    let fixed=dp_aux::Port::from_vbt(13,0x70,true).unwrap();
+    bus.regs.insert(0xc4000,1<<24);
+    bus.regs.insert(0xc4034,0x8030);
+    let fixed_link=fixed.with_sink(&mut bus,|_,c|Ok(c.link().unwrap())).unwrap().unwrap();
+    assert_eq!(bus.regs[&0xc4034],0x8008);
+    assert_eq!(fixed_link,aluminos_display::displayport::Link::from_dpcd(0x14,4).unwrap());
+    bus.regs.insert(0xc4000,0);
+    bus.regs.insert(0x16fe50,1<<16);
+    bus.regs.insert(0x163880,4);
+    let alt_link=fixed.with_sink(&mut bus,|_,c|Ok(c.link().unwrap())).unwrap().unwrap();
+    assert_eq!(alt_link,aluminos_display::displayport::Link::from_dpcd(0x14,2).unwrap());
+}
+
+#[path = "../../../kernel/src/intel_c20.rs"]
+mod intel_c20;
+
+#[test]
+fn dp_pll_stages_only_the_inactive_bank_and_stops_on_io_failure() {
+    for (active_b, tx, pll) in [(false,0xcf2a,0xcb4e),(true,0xcf2e,0xcb5a)] {
+        let mut words = Vec::new();
+        intel_c20::stage_dp_pll(0x14,active_b,|a,v| { words.push((a,v)); Ok::<(),()>(()) }).unwrap();
+        assert_eq!(words.len(),18);
+        assert_eq!(words[0],(tx,0xbe88));
+        assert_eq!(words[7],(pll,0x108c));
+        assert_eq!(words[17],(pll-10,0));
+    }
+    let mut attempts = 0;
+    assert_eq!(intel_c20::stage_dp_pll(0x14,false,|_,_| { attempts+=1; Err(7) }),Err(intel_c20::Error::Write(7)));
+    assert_eq!(attempts,1);
+    assert_eq!(intel_c20::stage_dp_pll::<()>(0xff,false,|_,_| unreachable!()),Err(intel_c20::Error::Rate));
+}
+
+#[test]
+fn dp_mode_selects_refresh_within_link_and_sizes_each_surface() {
+    let slow = monitor();
+    let fast = Timing { pixel_clock_hz: slow.pixel_clock_hz * 2, ..slow };
+    let other = Timing { width: 1280, ..fast };
+    let link = aluminos_display::displayport::Link::from_dpcd(0x14, 4).unwrap();
+    let plans = timing::dp_modes([other, slow, fast, fast], Some(slow), link, None);
+    assert_eq!(plans.iter().map(|p| p.mode).collect::<Vec<_>>(), [fast, slow, other]);
+    assert_eq!(plans[2].pitch, 1280 * 4);
+    assert_eq!(plans[2].bytes, 1280 * 4 * other.height as usize);
+    let faster = Timing { pixel_clock_hz: fast.pixel_clock_hz + 25_000_000, ..fast };
+    assert_eq!(timing::dp_modes([faster,fast,slow], Some(slow), link, Some(120_000))[0].mode,fast);
+    let narrow = aluminos_display::displayport::Link::from_dpcd(0x14, 1).unwrap();
+    assert_eq!(timing::dp_modes([fast, slow], Some(fast), narrow, None)[0].mode, slow);
+}
+
+#[test]
+fn c20_applies_sink_request_to_all_transmitters_before_override_enable() {
+    let mut io = messages();
+    let mut bus = c10::MessageBus::new(&mut io, 0x64140);
+    assert_eq!(intel_c20::set_four_lane_levels(&mut bus, 2, 2), Err(c10::Error::Address));
+    intel_c20::set_four_lane_levels(&mut bus, 2, 1).unwrap();
+    let writes: Vec<_> = io.wells.writes.iter().filter(|(reg,v)|
+        matches!(*reg,0x64140|0x64144) && (v >> 27) & 15 == 2)
+        .map(|(reg,v)| (*reg, v & 0xfff, (v >> 16) & 0xff)).collect();
+    assert_eq!(writes.len(), 14);
+    for (i, chunk) in writes[..12].chunks_exact(3).enumerate() {
+        let lane = i / 2;
+        let base = 0xd80 + ((lane ^ (i % 2)) as u32 * 16);
+        let reg = 0x64140 + lane as u32 * 4;
+        assert_eq!(chunk, [(reg,base,0x40),(reg,base+1,0x40|40),(reg,base+2,0x40|6)]);
+    }
+    assert_eq!(&writes[12..], [(0x64140,0xd71,0x5f),(0x64144,0xd71,0x5f)]);
+}
+
+#[test]
+fn pipe_candidates_respect_individual_hardware_disable_bits() {
+    use timing::Pipe;
+    assert_eq!(Pipe::available(0).collect::<Vec<_>>(),[Pipe::A,Pipe::B]);
+    assert_eq!(Pipe::available(1<<30).collect::<Vec<_>>(),[Pipe::B]);
+    assert_eq!(Pipe::available(1<<21).collect::<Vec<_>>(),[Pipe::A]);
+    assert_eq!(Pipe::available(u32::MAX).count(),0);
 }

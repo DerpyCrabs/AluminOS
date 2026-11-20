@@ -124,8 +124,10 @@ VkResult aluminos_wsi_surface_present_modes(VkInstance instance, VkSurfaceKHR ha
    VkExtent2D extent;
    VkResult result=aluminos_wsi_surface_extent(instance,handle,&extent);
    if (result!=VK_SUCCESS) return result;
-   const VkPresentModeKHR supported[]={VK_PRESENT_MODE_FIFO_KHR,VK_PRESENT_MODE_IMMEDIATE_KHR};
-   uint32_t available=surface_ptr(handle)->window.immediate_present ? 2 : 1;
+   VkPresentModeKHR supported[3]={VK_PRESENT_MODE_FIFO_KHR};
+   uint32_t available=1;
+   if (surface_ptr(handle)->window.immediate_present) supported[available++]=VK_PRESENT_MODE_IMMEDIATE_KHR;
+   if (surface_ptr(handle)->window.mailbox_present) supported[available++]=VK_PRESENT_MODE_MAILBOX_KHR;
    if (!modes) {*count=available;return VK_SUCCESS;}
    uint32_t written=*count<available ? *count : available;
    memcpy(modes,supported,written*sizeof(*modes));*count=written;

@@ -39,13 +39,16 @@
 +      sdl_glob_sources("${SDL3_SOURCE_DIR}/src/tray/unix/*.c")
 +      set(HAVE_SDL_TRAY TRUE)
 +    endif()
-@@ -3057,6 +3057,17 @@
+@@ -3057,6 +3057,20 @@
    endif()
  endif()
  
 +if((CMAKE_SYSTEM_NAME STREQUAL "AluminOS" OR SDL_ALUMINOS_NATIVE) AND SDL_VIDEO)
 +  set(SDL_VIDEO_DRIVER_ALUMINOS 1)
 +  set(SDL_VIDEO_VULKAN 1)
++  if(SDL_RENDER)
++    set(SDL_VIDEO_RENDER_VULKAN 1)
++  endif()
 +  # Header availability does not imply native POSIX signal delivery.
 +  set(HAVE_SIGNAL_H 0)
 +  set(HAVE_SIGACTION 0)
@@ -57,3 +60,13 @@
  # Dummies
  # configure.ac does it differently:
  # if not have X
+--- a/src/thread/pthread/SDL_systhread.c
++++ b/src/thread/pthread/SDL_systhread.c
+@@ -187,3 +187,6 @@
+ {
+-#ifdef SDL_PLATFORM_RISCOS
++#if defined(__aluminos__)
++    (void)priority;
++    return SDL_Unsupported();
++#elif defined(SDL_PLATFORM_RISCOS)
+     // FIXME: Setting thread priority does not seem to be supported

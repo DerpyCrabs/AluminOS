@@ -3,7 +3,8 @@
 #include <stdlib.h>
 #include <LibWebView/CanonicalTraversable.h>
 namespace AluminOS {
-NativeBrowserViews::NativeBrowserViews()
+NativeBrowserViews::NativeBrowserViews(u64 reserved_view)
+    : m_last_id(reserved_view), m_reserved_view(reserved_view)
 {
     if (auto* root = getenv("ALUMINOS_PROFILE_ROOT")) m_profile_root = ByteString(root);
 }
@@ -26,9 +27,10 @@ ErrorOr<NonnullRefPtr<NativeStorageProfile>> NativeBrowserViews::storage_profile
 ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed, RefPtr<NativeStorageProfile> storage)
 {
     VERIFY(m_owner.is_current_thread());
-    if (!id || id <= m_last_id || size.is_empty()) return Error::from_errno(EINVAL);
+    if (!id || (id <= m_last_id && id != m_reserved_view) || size.is_empty()) return Error::from_errno(EINVAL);
     // Consume the identity before construction can start any component work.
-    m_last_id = id;
+    if (id == m_reserved_view) m_reserved_view = 0;
+    else m_last_id = id;
     if (!storage && m_profile_root.has_value()) {
         // The ordinary browser and an application with identity 1 are distinct
         // persistent namespaces, just as their transient sessions were.

@@ -60,7 +60,7 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     fn diagnostic(&self,_:&[u8]){self.fatal()}
     fn fatal(&self)->!{crate::component_runtime::fatal("ext4 libc probe")}
     fn compare_park(&self,_:&AtomicI32,_:i32,_:Option<n::Duration>)->n::Result<()>{Err(n::Error::Unsupported)}
-    fn wake(&self,_:&AtomicI32,_:n::Wake)->n::Result<()>{Err(n::Error::Unsupported)}
+    fn wake(&self,_:&AtomicI32,_:n::Wake)->n::Result<usize>{Err(n::Error::Unsupported)}
     fn yield_now(&self){self.fatal()}
     fn exit_task(&self)->!{self.fatal()}
 }

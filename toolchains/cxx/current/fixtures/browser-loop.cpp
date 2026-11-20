@@ -49,7 +49,7 @@ public:
         }
         VERIFY_NOT_REACHED();
     }
-    void dispatch()
+    void dispatch(bool may_wait = true)
     {
         assert_owner(); VERIFY(!pthread_mutex_lock(&mutex));
         if (quit) {
@@ -64,6 +64,7 @@ public:
                 auto task = tasks.take(*earliest); VERIFY(!pthread_mutex_unlock(&mutex));
                 task.callback.run(task.callback.capture); task.callback.destroy(task.callback.capture); return;
             }
+            if (!may_wait) { VERIFY(!pthread_mutex_unlock(&mutex)); return; }
             ++waits;
             int status;
             if (earliest.has_value()) {
@@ -122,11 +123,17 @@ extern "C" uint32_t aluminos_native_entry_v1()
         [] { driver->assert_owner(); },
         [](AluminosBrowserTask task) { driver->put(0, task); },
         [](u64 ns, AluminosBrowserTask task) { driver->assert_owner(); if (ns == 125000) driver->sub_ms = true; return driver->put(ns, task); },
-        [](u64 id) { driver->cancel(id); }, [] { driver->dispatch(); }, [] { driver->assert_owner(); return u32(driver->quit); }
+        [](u64 id) { driver->cancel(id); }, [] { driver->dispatch(); }, [] { driver->dispatch(false); }, [] { driver->assert_owner(); return u32(driver->quit); }
     }));
     Core::EventLoopManager::install(*manager);
     {
         Core::EventLoop loop;
+        bool native_ran = false;
+        bool core_ran = false;
+        driver->put(0, { &native_ran, [](void* p) { *static_cast<bool*>(p) = true; }, [](void*) {} });
+        loop.deferred_invoke([&] { core_ran = true; });
+        loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+        VERIFY(native_ran && core_ran);
         bool timeout = false;
         auto external = MUST(AluminOS::NativeComponent::start([]() -> AluminOS::NativeComponent::InitResult {
             current_external_loop_probe();

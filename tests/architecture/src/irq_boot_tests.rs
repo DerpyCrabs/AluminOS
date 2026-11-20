@@ -337,3 +337,13 @@ fn retained_controller_exclusions_follow_selection() {
     assert_eq!((mmio[1].start, mmio[1].len), (0x20000, 0x80000));
     assert!(selected.reserved_ports().is_empty());
 }
+
+#[test]
+fn physical_x2apic_madt_selects_boot_processor_and_io_controller() {
+    let madt = aluminos_acpi::interrupts::Madt::parse(include_bytes!("../fixtures/mind-madt.bin")).unwrap();
+    let select = |id| x86::select(madt.local_controller_address(), madt.flags(), id, madt.entries());
+    let selected = select(0).unwrap();
+    assert_eq!(selected.io.start, 0xfec00000);
+    assert_eq!(selected.local.start, 0xfee00000);
+    assert!(select(0x100).is_err());
+}

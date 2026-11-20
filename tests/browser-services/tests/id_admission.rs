@@ -26,3 +26,18 @@ fn failed_reservation_preserves_identity_and_successful_insert_never_allocates()
     assert_eq!(ids.admit(1),Err(Error::Unsupported));ids.admit(2).unwrap();ids.insert(2,18).unwrap();
     assert_eq!(ids.cpp(18,true),Some(2));assert!(ids.is_empty());
 }
+
+#[test]
+fn interleaved_body_fragments_are_totalled_until_each_request_finishes() {
+    let mut ids = IdMap::default();
+    for (cpp, native) in [(1, 30), (2, 15)] {
+        ids.admit(cpp).unwrap();
+        ids.insert(cpp, native).unwrap();
+    }
+    assert_eq!(ids.account_response(30, 1390, false), Some((1, 1390)));
+    assert_eq!(ids.account_response(15, 42, false), Some((2, 42)));
+    assert_eq!(ids.account_response(30, 2780, false), Some((1, 4170)));
+    assert_eq!(ids.account_response(15, 0, true), Some((2, 42)));
+    assert_eq!(ids.account_response(30, 0, true), Some((1, 4170)));
+    assert_eq!(ids.cpp(30, false), None);
+}
