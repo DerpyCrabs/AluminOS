@@ -15,9 +15,9 @@ use aluminos_network::{Connection, DnsQuery, Endpoint, Network, Received, State 
 use aluminos_tls::{Client, EncryptedInput, Plaintext, Runtime, State as TlsState, TimeSource};
 
 /// Defaults for explicitly selected bounded-policy owners.
-pub const MAX_SESSIONS: usize = 4;
+pub const MAX_SESSIONS: usize = 32;
 /// Total accepted live and queued requests for Manager::new_bounded.
-pub const MAX_QUEUED_REQUESTS: usize = 32;
+pub const MAX_QUEUED_REQUESTS: usize = 256;
 
 /// Caller-authenticated mapping, never DNS guessed from an untrusted URL.
 /// Authority's DNS host must match server_name. Its optional logical port need
@@ -867,7 +867,7 @@ impl Session {
                 .min(self.sent + aluminos_tls::MAX_PLAINTEXT);
             let encrypted = self
                 .tls
-                .write(Plaintext(self.request[self.sent..end].to_vec()))
+                .write(Plaintext(crate::copy(&self.request[self.sent..end]).map_err(Error::Http)?))
                 .map_err(|e| Error::Tls(e.error))?;
             self.pending.append(encrypted.0)?;
             self.sent = end;

@@ -400,8 +400,8 @@ fn queued_capacity_cancellation_deadlines_and_rejections() {
         assert_eq!(m.active(), MAX_SESSIONS);
     }
     let first = queued(&mut m, &root, 0, limits()).unwrap();
-    assert_eq!(first.get(), 5);
-    assert_eq!(m.active(), 5);
+    assert_eq!(first.get(), MAX_SESSIONS as u64 + 1);
+    assert_eq!(m.active(), MAX_SESSIONS + 1);
     assert_eq!(
         m.cancel(first),
         Some(Event::Finish {
@@ -458,7 +458,7 @@ fn queued_capacity_cancellation_deadlines_and_rejections() {
     assert!(bad.is_err());
     assert_eq!(m.active(), 0);
     let next = queued(&mut m, &root, 2, limits()).unwrap();
-    assert_eq!(next.get(), 36);
+    assert_eq!(next.get(), MAX_QUEUED_REQUESTS as u64 + 4);
     assert_eq!(
         m.shutdown(),
         vec![Event::Finish {
@@ -469,12 +469,12 @@ fn queued_capacity_cancellation_deadlines_and_rejections() {
 }
 
 #[test]
-fn eight_queued_requests_promote_fifo_and_complete_over_real_tls() {
+fn queued_requests_promote_fifo_and_complete_over_real_tls() {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, config) = fixture_config();
     let mut m = Manager::new_bounded(network);
     let mut handles = vec![handle];
-    for _ in 1..4 {
+    for _ in 1..MAX_SESSIONS {
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; 8192]),
             tcp::SocketBuffer::new(vec![0; 8192]),
@@ -494,7 +494,7 @@ fn eight_queued_requests_promote_fifo_and_complete_over_real_tls() {
             )
         })
         .collect();
-    let ids: Vec<_> = (1..=8)
+    let ids: Vec<_> = (1..=2 * MAX_SESSIONS)
         .map(|index| {
             let mut request = request();
             request.path = format!("/queued/{index}").into_bytes();
@@ -539,7 +539,7 @@ fn eight_queued_requests_promote_fifo_and_complete_over_real_tls() {
         if finished.len() == ids.len() {
             break;
         }
-        answer_dns(&mut peer, false);
+        while answer_dns(&mut peer, false) {}
         iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
         for (handle, tls, received, pending, answered) in &mut servers {
             let socket = sockets.get_mut::<tcp::Socket>(*handle);
@@ -600,7 +600,7 @@ fn queued_dns_promotion_is_fifo_and_shutdown_is_exactly_once() {
     let (network, mut wire, mut peer, mut iface, mut sockets, ..) = setup();
     let (root, _) = fixture();
     let mut m = Manager::new_bounded(network);
-    let live: Vec<_> = (0..4)
+    let live: Vec<_> = (0..MAX_SESSIONS)
         .map(|_| resolving(&mut m, &root, 0, limits()))
         .collect();
     let mut budget = limits();

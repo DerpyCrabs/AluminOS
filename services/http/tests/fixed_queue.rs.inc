@@ -35,12 +35,24 @@ fn deferred_tls_activation_failure_finishes_accepted_request_once() {
 }
 
 #[test]
-fn eight_queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
+fn queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
+    for suite in [
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    ] {
+        complete_batch(suite);
+    }
+}
+
+fn complete_batch(suite: rustls::CipherSuite) {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
-    let (root, config) = fixture_config();
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites.retain(|candidate| candidate.suite() == suite);
+    let (root, config) = fixture_provider(provider);
     let mut m = Manager::new_bounded(network);
     let mut handles = vec![handle];
-    for _ in 1..4 {
+    for _ in 1..MAX_SESSIONS {
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; 8192]),
             tcp::SocketBuffer::new(vec![0; 8192]),
@@ -60,7 +72,7 @@ fn eight_queued_fixed_routes_promote_fifo_and_complete_over_real_tls() {
             )
         })
         .collect();
-    let ids: Vec<_> = (1..=8)
+    let ids: Vec<_> = (1..=2 * MAX_SESSIONS)
         .map(|index| {
             let mut request = request();
             request.path = format!("/queued/{index}").into_bytes();
@@ -172,9 +184,9 @@ fn queued_fixed_capacity_validation_cancel_deadline_and_shared_dns_fifo() {
         assert_eq!(m.active(),MAX_SESSIONS);
     }
     let mut short=limits();short.timeout_ms=2;
-    let timed=m.start_queued(route(),request(),vec![root.clone()],&CLOCK,&RUNTIME,short,0).unwrap();assert_eq!(timed.get(),5);
+    let timed=m.start_queued(route(),request(),vec![root.clone()],&CLOCK,&RUNTIME,short,0).unwrap();assert_eq!(timed.get(),MAX_SESSIONS as u64 + 1);
     let dns=m.start_queued_resolving("localhost".into(),b"localhost".to_vec(),443,[10,0,2,2],request(),vec![root.clone()],&CLOCK,&RUNTIME,limits(),0).unwrap();
-    assert_eq!(dns.get(),6);assert_eq!(m.active(),6);
+    assert_eq!(dns.get(),MAX_SESSIONS as u64 + 2);assert_eq!(m.active(),MAX_SESSIONS + 2);
     assert_eq!(m.start(route(),request(),vec![root.clone()],&CLOCK,&RUNTIME,limits(),0),Err(ClientError::Capacity));
     assert!(m.poll(&mut wire,2).contains(&Event::Finish{id:timed,result:Err(ClientError::Timeout)}));assert!(m.cancel(timed).is_none());
     assert_eq!(m.cancel(dns),Some(Event::Finish{id:dns,result:Err(ClientError::Cancelled)}));assert!(m.cancel(dns).is_none());

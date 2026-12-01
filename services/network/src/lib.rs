@@ -3,6 +3,7 @@
 //! Memory-backed direct-call IPv4/TCP service. Requires an allocator and periodic polling.
 extern crate alloc;
 mod adapter;
+mod sntp;
 pub mod wifi;
 pub mod reachability;
 use adapter::{Adapter, WORK};
@@ -16,12 +17,12 @@ use smoltcp::{
 };
 
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
-pub const MAX_CONNECTIONS: usize = 4;
+pub const MAX_CONNECTIONS: usize = 64;
 pub const BUFFER_BYTES: usize = 4096;
 // Receive credit is independent of the application's outbound write quantum.
 // Allow multiple full TLS records in flight between application reads.
 const TCP_RECEIVE_BYTES: usize = 64 * 1024;
-pub const MAX_DNS_QUERIES: usize = 4;
+pub const MAX_DNS_QUERIES: usize = 32;
 pub const DNS_TIMEOUT_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -102,6 +103,8 @@ pub trait RuntimeService: Send {
     fn drive(&mut self, network: &mut Network, now_ms: u64) -> u64;
 }
 pub struct Network {
+    tcp_buffer: fn(usize) -> Option<Vec<u8>>,
+    time_client: Option<sntp::Client>,
     service: Option<alloc::boxed::Box<dyn RuntimeService>>,
     service_at: Option<u64>,
     interface: Interface,
@@ -176,6 +179,12 @@ fn discover_interval(base_ms: u64, entropy: u64) -> Duration {
 }
 
 impl Network {
+    pub fn enable_sntp(&mut self, server: [u8; 4], nonce: fn() -> Option<u64>, publish: fn(u64, u64)) -> Result<(), Error> {
+        if self.time_client.is_none() {
+            self.time_client = Some(sntp::Client::new(&mut self.sockets, server, self.config.random_seed, nonce, publish)?);
+        }
+        Ok(())
+    }
     pub fn install_service(&mut self, service: alloc::boxed::Box<dyn RuntimeService>) {
         self.service = Some(service);
         self.service_at = Some(self.now);
@@ -189,7 +198,7 @@ impl Network {
         let now = instant(now_ms)?;
         let mac = device.mac_address();
         if mac.0 == [0; 6] || mac.0[0] & 1 != 0 { return Err(Error::InvalidConfig); }
-        let mut adapter = Adapter::new();
+        let mut adapter = Adapter::new()?;
         let mut cfg = InterfaceConfig::new(EthernetAddress(mac.0).into());
         cfg.random_seed = config.random_seed;
         let mut interface = Interface::new(cfg, &mut adapter, now);
@@ -211,7 +220,13 @@ impl Network {
             None
         };
         Ok(Self {
-            service: None, service_at: None, interface, sockets, adapter, dhcp,
+            tcp_buffer: |capacity| {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(capacity).ok()?;
+                bytes.resize(capacity, 0);
+                Some(bytes)
+            },
+            time_client: None, service: None, service_at: None, interface, sockets, adapter, dhcp,
             lease_dns: None,
             entries: Vec::new(),
             dns_entries: Vec::new(),
@@ -233,7 +248,7 @@ impl Network {
         (self.config.address != [0; 4]).then_some(self.config)
     }
 
-    pub fn needs_background_poll(&self) -> bool { self.dhcp.is_some() || self.has_service() }
+    pub fn needs_background_poll(&self) -> bool { self.dhcp.is_some() || self.has_service() || self.time_client.is_some() }
 
     fn update_lease(&mut self) -> Result<(), Error> {
         let Some(handle) = self.dhcp else { return Ok(()); };
@@ -374,6 +389,10 @@ impl Network {
                 Err(dns::GetQueryResultError::Failed) => Err(Error::DnsFailed),
                 Ok(addresses) => {
                     let mut candidates = Vec::new();
+                    if candidates.try_reserve_exact(addresses.len()).is_err() {
+                        self.retire_dns(index, false);
+                        return Err(Error::Capacity);
+                    }
                     for ip in addresses {
                         match ip {
                             IpAddress::Ipv4(a) if unicast(a.octets()) && !candidates.contains(&a.octets()) => candidates.push(a.octets()),
@@ -405,24 +424,36 @@ impl Network {
             self.sockets.remove(entry.socket);
         }
     }
-    fn new_tcp_socket(&mut self) -> Result<tcp::Socket<'static>, Error> {
-        self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
+    pub fn set_tcp_buffer_allocator(&mut self, allocate: fn(usize) -> Option<Vec<u8>>) {
+        self.tcp_buffer = allocate;
+    }
+
+    fn new_tcp_socket(&self) -> Result<tcp::Socket<'static>, Error> {
         let buffer = |capacity| {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(capacity).map_err(|_| Error::Capacity)?;
-            bytes.resize(capacity, 0);
-            Ok(bytes)
+            (self.tcp_buffer)(capacity).filter(|bytes| bytes.len() == capacity)
+                .map(tcp::SocketBuffer::new).ok_or(Error::Capacity)
         };
-        Ok(tcp::Socket::new(
-            tcp::SocketBuffer::new(buffer(TCP_RECEIVE_BYTES)?),
-            tcp::SocketBuffer::new(buffer(BUFFER_BYTES)?),
-        ))
+        Ok(tcp::Socket::new(buffer(TCP_RECEIVE_BYTES)?, buffer(BUFFER_BYTES)?))
+    }
+
+    fn admit_connection(&mut self) -> Result<(), Error> {
+        if !self.bounded || self.entries.len() < MAX_CONNECTIONS {
+            return Ok(());
+        }
+        let idle = self.entries.iter().position(|entry| {
+            let socket = self.sockets.get::<tcp::Socket>(entry.socket);
+            socket.state() == tcp::State::Closed && socket.recv_queue() == 0
+        }).ok_or(Error::Capacity)?;
+        let retired = self.entries.remove(idle);
+        self.sockets.remove(retired.socket);
+        Ok(())
     }
 
     pub fn listen(&mut self, port: u16) -> Result<Connection, Error> {
         if port == 0 { return Err(Error::InvalidEndpoint); }
-        if self.bounded && self.entries.len() >= MAX_CONNECTIONS { return Err(Error::Capacity); }
+        self.admit_connection()?;
         let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
+        self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
         let mut socket = self.new_tcp_socket()?;
         socket.listen(port).map_err(|_| Error::InvalidEndpoint)?;
         let id = Connection(self.next);
@@ -438,22 +469,11 @@ impl Network {
         }
         if self.dhcp.is_some() && self.config.address == [0; 4] { return Err(Error::WouldBlock); }
         let next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
-        // The explicit bounded policy reclaims closed handle slots as before.
-        // Ordinary owners retain each identity/socket until release, including
-        // unread receive storage and observable terminal state.
-        if self.bounded {
-            let mut index = 0;
-            while index < self.entries.len() {
-                if self.sockets.get::<tcp::Socket>(self.entries[index].socket).state() == tcp::State::Closed {
-                    let old = self.entries.remove(index);
-                    self.sockets.remove(old.socket);
-                } else { index += 1; }
-            }
-        }
-        if self.bounded && self.entries.len() >= MAX_CONNECTIONS { return Err(Error::Capacity); }
+        self.admit_connection()?;
         let local=IpAddress::Ipv4(Ipv4Address::from(self.config.address));
         let port = available_port(&mut self.next_port, |port|
             tcp_port_occupied(&self.sockets,local,endpoint,port)).ok_or(Error::WouldBlock)?;
+        self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
         let mut socket = self.new_tcp_socket()?;
         socket.set_timeout((self.config.connect_timeout_ms != 0).then(||
             Duration::from_millis(self.config.connect_timeout_ms as u64)));
@@ -532,7 +552,7 @@ impl Network {
             return Ok(Some(now_ms));
         }
         Ok(self.interface.poll_at(now, &self.sockets)
-            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.service_at).min())
+            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.service_at).chain(self.time_client.as_ref().map(|client| client.next_ms)).min())
     }
     /// All-or-nothing local enqueue, not a delivery acknowledgement. Failure retains ownership.
     pub fn write(&mut self, id: Connection, bytes: Vec<u8>) -> Result<(), WriteError> {
@@ -567,9 +587,14 @@ impl Network {
             return s
                 .recv(|bytes| {
                     let n = bytes.len().min(limit);
-                    (n, Received::Bytes(bytes[..n].to_vec()))
+                    let mut received = Vec::new();
+                    if received.try_reserve_exact(n).is_err() {
+                        return (0, Err(Error::Capacity));
+                    }
+                    received.extend_from_slice(&bytes[..n]);
+                    (n, Ok(Received::Bytes(received)))
                 })
-                .map_err(|_| Error::Closed);
+                .map_err(|_| Error::Closed)?;
         }
         if self.entries[i].failed {
             return Err(Error::Closed);
@@ -625,6 +650,9 @@ impl Network {
         self.interface
             .poll(now, &mut self.adapter, &mut self.sockets);
         self.update_lease()?;
+        if let Some(client) = self.time_client.as_mut() {
+            client.poll(&mut self.sockets, now_ms, self.config.address != [0; 4]);
+        }
         if let Some(mut service) = self.service.take() {
             self.service_at = Some(service.drive(self, now_ms));
             self.service = Some(service);
@@ -688,7 +716,7 @@ mod port_tests {
         let address=Ipv4Address::new(10,0,2,15);let local=IpAddress::Ipv4(address);
         let a=Endpoint{address:[10,0,2,2],port:443};let b=Endpoint{address:[10,0,2,2],port:444};
         let c=Endpoint{address:[10,0,2,3],port:443};
-        let mut adapter=Adapter::new();
+        let mut adapter=Adapter::new().unwrap();
         let mut interface=Interface::new(InterfaceConfig::new(EthernetAddress([2,0,0,0,0,1]).into()),&mut adapter,Instant::from_millis(0));
         interface.update_ip_addrs(|addresses|addresses.push(IpCidr::new(local,24)).unwrap());
         let socket=||tcp::Socket::new(tcp::SocketBuffer::new(vec![0;16]),tcp::SocketBuffer::new(vec![0;16]));

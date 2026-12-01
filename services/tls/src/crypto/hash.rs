@@ -3,29 +3,31 @@ use alloc::boxed::Box;
 use rustls::crypto::hash;
 use sha2::Digest;
 
-pub(crate) struct Sha256;
+pub(crate) enum Algorithm { Sha256, Sha384 }
 
-impl hash::Hash for Sha256 {
+impl hash::Hash for Algorithm {
     fn start(&self) -> Box<dyn hash::Context> {
-        Box::new(Sha256Context(sha2::Sha256::new()))
+        match self {
+            Self::Sha256 => Box::new(Context(sha2::Sha256::new())),
+            Self::Sha384 => Box::new(Context(sha2::Sha384::new())),
+        }
     }
-
     fn hash(&self, data: &[u8]) -> hash::Output {
-        hash::Output::new(&sha2::Sha256::digest(data)[..])
+        match self {
+            Self::Sha256 => hash::Output::new(&sha2::Sha256::digest(data)),
+            Self::Sha384 => hash::Output::new(&sha2::Sha384::digest(data)),
+        }
     }
-
     fn algorithm(&self) -> hash::HashAlgorithm {
-        hash::HashAlgorithm::SHA256
+        match self { Self::Sha256 => hash::HashAlgorithm::SHA256, Self::Sha384 => hash::HashAlgorithm::SHA384 }
     }
-
     fn output_len(&self) -> usize {
-        32
+        match self { Self::Sha256 => 32, Self::Sha384 => 48 }
     }
 }
 
-struct Sha256Context(sha2::Sha256);
-
-impl hash::Context for Sha256Context {
+struct Context<D>(D);
+impl<D: Digest + Clone + Send + Sync + 'static> hash::Context for Context<D> {
     fn fork_finish(&self) -> hash::Output {
         hash::Output::new(&self.0.clone().finalize()[..])
     }

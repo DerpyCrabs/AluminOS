@@ -168,6 +168,9 @@ fn fixture() -> (Vec<u8>, rustls::ServerConnection) {
     (root, rustls::ServerConnection::new(config).unwrap())
 }
 fn fixture_config() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    fixture_provider(rustls::crypto::ring::default_provider())
+}
+fn fixture_provider(provider: rustls::crypto::CryptoProvider) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -175,7 +178,7 @@ fn fixture_config() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let issuer = rcgen::Issuer::from_params(&params, &key);
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let leaf = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth()
         .with_single_cert(vec![leaf.der().clone()], rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into()).unwrap();
     (root.der().to_vec(), Arc::new(config))
@@ -191,13 +194,13 @@ fn cancellation_capacity_nonreuse_and_shutdown() {
     let (network, mut wire, ..) = setup();
     let (root, _) = fixture();
     let mut m = Manager::new_bounded(network);
-    let ids: Vec<_> = (0..4).map(|_| start(&mut m, &root, 0)).collect();
+    let ids: Vec<_> = (0..32).map(|_| start(&mut m, &root, 0)).collect();
     assert_eq!(m.start(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0), Err(aluminos_http::client::Error::Capacity));
     for id in ids {
         assert_eq!(m.cancel(id), Some(Event::Finish { id, result: Err(aluminos_http::client::Error::Cancelled) }));
         assert!(m.cancel(id).is_none());
     }
-    for _ in 0..12 { let id = start(&mut m, &root, 0); assert!(id.get() > 4); assert!(m.cancel(id).is_some()); }
+    for _ in 0..12 { let id = start(&mut m, &root, 0); assert!(id.get() > 32); assert!(m.cancel(id).is_some()); }
     let id = start(&mut m, &root, 0);
     assert_eq!(m.shutdown(), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Cancelled) }]);
     assert!(m.shutdown().is_empty());
@@ -564,11 +567,11 @@ fn paused_request_still_obeys_explicit_deadline_and_queued_cancellation() {
 
     let (network, ..) = setup(); let (root, _) = fixture(); let mut manager = Manager::new_bounded(network);
     let mut ids = Vec::new();
-    for _ in 0..8 { ids.push(manager.start_queued(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0).unwrap()); }
+    for _ in 0..=aluminos_http::client::MAX_SESSIONS { ids.push(manager.start_queued(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0).unwrap()); }
     let queued = *ids.last().unwrap();
     assert!(manager.disable_session_resumption(queued));
     assert!(manager.set_response_paused(queued, true));
     assert!(matches!(manager.cancel(queued), Some(Event::Finish { id, .. }) if id == queued));
     assert!(!manager.set_response_paused(queued, false));
-    assert_eq!(manager.shutdown().len(), 7);
+    assert_eq!(manager.shutdown().len(), aluminos_http::client::MAX_SESSIONS);
 }

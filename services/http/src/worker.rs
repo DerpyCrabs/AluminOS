@@ -255,6 +255,19 @@ impl Supervisor {
     pub fn cancellation(&self) -> Option<Key> {
         self.entries.iter().flatten().find(|entry| entry.worker_live && entry.phase == Phase::Terminal).map(|entry| entry.key)
     }
+    /// A discarded Manager no longer owns these live keys. Keep submissions
+    /// waiting for admission, and live work on any surviving interface.
+    pub fn manager_retired(&mut self, survives: impl Fn(Key) -> bool) -> usize {
+        let mut published = 0;
+        for index in 0..self.entries.len() {
+            if let Some(entry) = &self.entries[index] {
+                if entry.worker_live && !survives(entry.key) {
+                    published += usize::from(self.worker_finished(entry.key, Terminal::WorkerFailed));
+                }
+            }
+        }
+        published
+    }
     /// Call only AFTER the sole worker's operation/Manager has been destroyed.
     /// Failure itself cannot stop a still-executing worker or revoke its borrows.
     pub fn fail(&mut self) { self.close(true); }

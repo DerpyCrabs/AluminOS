@@ -322,3 +322,24 @@ fn direct_bridge_attachment_checks_all_bus_numbers() {
     assert!(!bridge.directly_connects(0, 7));
     assert!(!Bridge { subordinate: 6, ..bridge }.directly_connects(4, 7));
 }
+
+#[test]
+fn dense_bus_exceeds_128_functions_and_preserves_partial_failure_count() {
+    let mut config = Config::default();
+    for device in 0..32 {
+        for function in 0..8 {
+            config.function(16, device, function, if function == 0 { 0x80 } else { 0 });
+        }
+    }
+    let (found, summary) = run(&mut config);
+    assert_eq!(found.len(), 256);
+    assert_eq!(summary.unwrap().functions, 256);
+
+    let windows = [BusWindow::new(16, 16).unwrap()];
+    let roots = [Root::new(7, 16, &windows).unwrap()];
+    let failure = try_enumerate(&mut config, &roots, Limits::default(), |function| {
+        if function.address.device() == 17 { Err(Error::VisitorCapacity) } else { Ok(()) }
+    }).unwrap_err();
+    assert_eq!(failure.error, Error::VisitorCapacity);
+    assert_eq!(failure.completed.functions, 17 * 8);
+}

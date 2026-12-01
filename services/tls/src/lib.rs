@@ -20,6 +20,13 @@ pub const MAX_INPUT: usize = 65536;
 pub const MAX_PLAINTEXT: usize = 16384;
 const MAX_OUTPUT: usize = 131072;
 const MAX_STEPS: usize = 512;
+fn append_record(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), Error> {
+    if bytes.len() > limit.saturating_sub(buffer.len()) { return Err(Error::Capacity); }
+    buffer.try_reserve(bytes.len()).map_err(|_| Error::Capacity)?;
+    buffer.extend_from_slice(bytes);
+    Ok(())
+}
+
 /// Every root is a DER-encoded certificate from a caller-authenticated trust store.
 /// TimeSource must return actual current Unix seconds. No system clock or
 /// trust-store authority is invented here.
@@ -126,7 +133,7 @@ impl ClientCache {
         if let Some(entry) = self.entries.iter().find(|entry|
             entry.name == config.server_name && entry.roots == config.trusted_roots
             && core::ptr::eq(entry.time, config.time) && core::ptr::eq(entry.runtime, runtime)) {
-            let name = ServerName::try_from(entry.name.clone()).map_err(|_|Error::InvalidName)?;
+            let name = ServerName::try_from(config.server_name).map_err(|_|Error::InvalidName)?;
             return Ok(Client::prepared(entry.config.clone(), name));
         }
         let roots = config.trusted_roots.clone();
@@ -230,7 +237,8 @@ impl Client {
         if matches!(self.state, State::Failed | State::Closed) {
             return Err(reject(Error::Closed));
         }
-        if self.incoming.len().saturating_add(input.0.len()) > MAX_INPUT {
+        if self.incoming.len().saturating_add(input.0.len()) > MAX_INPUT
+            || self.incoming.try_reserve(input.0.len()).is_err() {
             self.state = State::Failed;
             self.incoming.clear();
             return Err(reject(Error::Capacity));
@@ -287,8 +295,10 @@ impl Client {
         self.activate().map_err(|error|ReadError {error, plaintext:Plaintext(Vec::new())})?;
         let mut output = Vec::new();
         let mut received = Vec::new();
-        let mut scratch = vec![0; MAX_INPUT];
         let result = (|| -> Result<(), Error> {
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(MAX_INPUT).map_err(|_| Error::Capacity)?;
+        scratch.resize(MAX_INPUT, 0);
         for _ in 0..MAX_STEPS {
             // Rustls can retain offsets into incoming for a handshake message
             // fragmented across complete TLS records, even at WriteTraffic.
@@ -302,7 +312,7 @@ impl Client {
             match status.state.map_err(Error::Tls)? {
                 ConnectionState::EncodeTlsData(mut encode) => {
                     let n = encode.encode(&mut scratch).map_err(|_| Error::Capacity)?;
-                    output.extend_from_slice(&scratch[..n]);
+                    append_record(&mut output, &scratch[..n], MAX_OUTPUT)?;
                 }
                 ConnectionState::TransmitTlsData(transmit) => {
                     transmit.done();
@@ -311,10 +321,7 @@ impl Client {
                     while let Some(record) = traffic.next_record() {
                         let record = record.map_err(Error::Tls)?;
                         discard += record.discard;
-                        if received.len().saturating_add(record.payload.len()) > MAX_INPUT {
-                            return Err(Error::Capacity);
-                        }
-                        received.extend_from_slice(record.payload);
+                        append_record(&mut received, record.payload, MAX_INPUT)?;
                     }
                 }
                 ConnectionState::WriteTraffic(mut traffic) => {
@@ -322,7 +329,7 @@ impl Client {
                         let n = traffic
                             .queue_close_notify(&mut scratch)
                             .map_err(|_| Error::Internal)?;
-                        output.extend_from_slice(&scratch[..n]);
+                        append_record(&mut output, &scratch[..n], MAX_OUTPUT)?;
                         self.state = if self.state == State::PeerClosed {
                             State::Closed
                         } else {
@@ -334,7 +341,7 @@ impl Client {
                             let n = traffic
                                 .encrypt(bytes, &mut scratch)
                                 .map_err(|_| Error::Internal)?;
-                            output.extend_from_slice(&scratch[..n]);
+                            append_record(&mut output, &scratch[..n], MAX_OUTPUT)?;
                         }
                     }
                     stop = true;

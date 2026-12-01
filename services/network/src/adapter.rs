@@ -13,12 +13,13 @@ pub(crate) struct Adapter {
     pub remaining: usize,
 }
 impl Adapter {
-    pub fn new() -> Self {
-        Self {
-            rx: VecDeque::with_capacity(FRAMES),
-            tx: VecDeque::with_capacity(FRAMES),
-            remaining: 0,
-        }
+    pub fn new() -> Result<Self, crate::Error> {
+        let queue = || -> Result<VecDeque<Frame>, crate::Error> {
+            let mut queue = VecDeque::new();
+            queue.try_reserve_exact(FRAMES).map_err(|_| crate::Error::Capacity)?;
+            Ok(queue)
+        };
+        Ok(Self { rx: queue()?, tx: queue()?, remaining: 0 })
     }
 }
 impl FrameSink for Adapter {
@@ -86,7 +87,7 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_frames_and_tokens() {
-        let mut a = Adapter::new();
+        let mut a = Adapter::new().unwrap();
         let bytes = [0u8; MAX_FRAME_LEN];
         for _ in 0..100 {
             FrameSink::receive(&mut a, FrameRef::new(&bytes).unwrap());

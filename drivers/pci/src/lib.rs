@@ -150,6 +150,7 @@ pub enum Error<E> {
     Read(E),
     InvalidRoots,
     Limit,
+    VisitorCapacity,
     UnsupportedHeader(u8),
     InvalidBridge,
     CapabilityPointer(u8),
@@ -463,6 +464,16 @@ pub fn enumerate<C: ConfigRead>(
     limits: Limits,
     mut visit: impl FnMut(&Function),
 ) -> Result<Summary, Failure<C::Error>> {
+    try_enumerate(config, roots, limits, |function| { visit(function); Ok(()) })
+}
+
+/// As enumerate, stopping before counting a record the receiver cannot store.
+pub fn try_enumerate<C: ConfigRead>(
+    config: &mut C,
+    roots: &[Root<'_>],
+    limits: Limits,
+    mut visit: impl FnMut(&Function) -> Result<(), Error<C::Error>>,
+) -> Result<Summary, Failure<C::Error>> {
     let mut r = Reader {
         config,
         limits,
@@ -563,7 +574,7 @@ pub fn enumerate<C: ConfigRead>(
                                     tail += 1;
                                 }
                             }
-                            visit(&f);
+                            visit(&f)?;
                             r.summary.functions += 1;
                         }
                         function += 1;

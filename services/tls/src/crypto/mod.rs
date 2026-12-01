@@ -34,7 +34,7 @@ impl Runtime {
     }
     pub(crate) fn provider(&'static self) -> crypto::CryptoProvider {
         crypto::CryptoProvider {
-            cipher_suites: vec![SUITE],
+            cipher_suites: vec![CHACHA20, AES128, AES256],
             kx_groups: vec![&self.hybrid, self],
             signature_verification_algorithms: verify::ALGORITHMS,
             secure_random: self,
@@ -105,14 +105,20 @@ impl crypto::ActiveKeyExchange for Exchange {
         rustls::NamedGroup::X25519
     }
 }
-static SUITE: rustls::SupportedCipherSuite =
-    rustls::SupportedCipherSuite::Tls13(&rustls::Tls13CipherSuite {
-        common: crypto::CipherSuiteCommon {
-            suite: rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-            hash_provider: &hash::Sha256,
-            confidentiality_limit: u64::MAX,
-        },
-        hkdf_provider: &crypto::tls13::HkdfUsingHmac(&hmac::Sha256Hmac),
-        aead_alg: &aead::Chacha20Poly1305,
-        quic: None,
-    });
+macro_rules! suite {
+    ($id:ident, $hash:ident, $cipher:ident, $limit:expr) => {
+        rustls::SupportedCipherSuite::Tls13(&rustls::Tls13CipherSuite {
+            common: crypto::CipherSuiteCommon {
+                suite: rustls::CipherSuite::$id,
+                hash_provider: &hash::Algorithm::$hash,
+                confidentiality_limit: $limit,
+            },
+            hkdf_provider: &crypto::tls13::HkdfUsingHmac(&hmac::Algorithm::$hash),
+            aead_alg: &aead::Algorithm(aead::$cipher),
+            quic: None,
+        })
+    }
+}
+static CHACHA20: rustls::SupportedCipherSuite = suite!(TLS13_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20, u64::MAX);
+static AES128: rustls::SupportedCipherSuite = suite!(TLS13_AES_128_GCM_SHA256, Sha256, Aes128, 1 << 24);
+static AES256: rustls::SupportedCipherSuite = suite!(TLS13_AES_256_GCM_SHA384, Sha384, Aes256, 1 << 24);

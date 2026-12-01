@@ -205,3 +205,23 @@ fn streamed_credit_waits_for_all_owned_body_leases_and_survives_cancellation() {
     assert!(s.complete_delivery(held).is_ok());
     assert!(s.retired());
 }
+
+#[test]
+fn replacing_a_manager_preserves_queued_work_and_other_interfaces() {
+    let mut supervisor = Supervisor::new_bounded(3, 3, 256).unwrap();
+    let lost = submit(&mut supervisor);
+    let standby = submit(&mut supervisor);
+    let waiting = submit(&mut supervisor);
+    assert_eq!(supervisor.take_work().unwrap().key, lost);
+    assert_eq!(supervisor.take_work().unwrap().key, standby);
+    assert_eq!(supervisor.manager_retired(|key| key == standby), 1);
+    let delivery = supervisor.take_completion().unwrap();
+    assert_eq!(delivery.completion().key, lost);
+    assert!(matches!(delivery.completion().output, Output::Terminal(Terminal::WorkerFailed)));
+    assert!(supervisor.complete_delivery(delivery).is_ok());
+    assert_eq!(supervisor.take_work().unwrap().key, waiting);
+    assert!(supervisor.worker_finished(standby, Terminal::Complete));
+    assert!(supervisor.worker_finished(waiting, Terminal::Complete));
+    let replacement = submit(&mut supervisor);
+    assert_ne!(replacement, lost);
+}

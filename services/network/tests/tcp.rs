@@ -235,6 +235,36 @@ fn actual_arp_tcp_handshake_bytes_backpressure_and_close() {
     assert_eq!(n.receive(c).unwrap(), Received::End);
 }
 #[test]
+fn failed_tcp_buffer_reservation_preserves_connection_capacity() {
+    let (mut network, _, _, _, _, _) = setup();
+    network.set_tcp_buffer_allocator(|_| None);
+    assert_eq!(network.listen(443), Err(Error::Capacity));
+    assert_eq!(network.connect(endpoint(), 0), Err(Error::Capacity));
+    network.set_tcp_buffer_allocator(|len| Some(vec![0; len]));
+    for _ in 0..MAX_CONNECTIONS {
+        network.connect(endpoint(), 0).unwrap();
+    }
+    assert_eq!(network.connect(endpoint(), 0), Err(Error::Capacity));
+}
+
+#[test]
+fn listener_reuses_a_timed_out_slot_without_evicting_an_active_listener() {
+    let (mut network, mut wire, _, _, _, _) = setup();
+    wire.busy = true;
+    let listener = network.listen(443).unwrap();
+    let first = network.connect(endpoint(), 0).unwrap();
+    for _ in 2..MAX_CONNECTIONS {
+        network.connect(endpoint(), 0).unwrap();
+    }
+    assert_eq!(network.listen(8443), Err(Error::Capacity));
+    network.poll(&mut wire, 1001).unwrap();
+    let replacement = network.listen(8443).unwrap();
+    assert_eq!(network.state(first), Err(Error::InvalidConnection));
+    assert!(network.state(listener).is_ok());
+    assert!(network.state(replacement).is_ok());
+}
+
+#[test]
 fn bounded_capacity_timeout_stale_handles_and_driver_error() {
     let (mut n, mut w, _, _, _, _) = setup();
     w.busy = true;

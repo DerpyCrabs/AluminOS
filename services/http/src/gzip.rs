@@ -1,6 +1,6 @@
 //! Incremental gzip member decoding. The caller owns the output budget.
 use crate::Error;
-use alloc::boxed::Box;
+use alloc::vec::Vec;
 use miniz_oxide::{
     DataFormat, MZError, MZFlush, MZStatus,
     inflate::stream::{InflateState, inflate},
@@ -19,7 +19,7 @@ enum Phase {
 }
 
 pub(crate) struct Decoder {
-    stream: Box<InflateState>,
+    stream: Vec<InflateState>,
     phase: Phase,
     flags: u8,
     field: [u8; 10],
@@ -30,9 +30,12 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn new() -> Self {
-        Self {
-            stream: InflateState::new_boxed(DataFormat::Raw),
+    pub(crate) fn try_new() -> Result<Self, Error> {
+        let mut stream = Vec::new();
+        stream.try_reserve_exact(1).map_err(|_| Error::Limit)?;
+        stream.push(InflateState::new(DataFormat::Raw));
+        Ok(Self {
+            stream,
             phase: Phase::Header,
             flags: 0,
             field: [0; 10],
@@ -40,7 +43,7 @@ impl Decoder {
             extra: 0,
             checksum: crc32fast::Hasher::new(),
             size: 0,
-        }
+        })
     }
 
     fn next_field(&mut self) {
@@ -69,7 +72,7 @@ impl Decoder {
         let mut used = 0;
         loop {
             if matches!(self.phase, Phase::Deflate) {
-                let result = inflate(&mut self.stream, &input[used..], output, MZFlush::None);
+                let result = inflate(&mut self.stream[0], &input[used..], output, MZFlush::None);
                 match result.status {
                     Ok(MZStatus::StreamEnd) => {
                         self.phase = Phase::Trailer;
@@ -94,7 +97,7 @@ impl Decoder {
                 return Ok((used, 0));
             };
             if matches!(self.phase, Phase::End) {
-                self.stream.reset(DataFormat::Raw);
+                self.stream[0].reset(DataFormat::Raw);
                 self.phase = Phase::Header;
                 self.checksum.reset();
                 self.pos = 0;
@@ -186,7 +189,7 @@ mod tests {
         member.extend_from_slice(&crc.to_le_bytes());
         let end_header = member.len();
         member.extend_from_slice(&MEMBER[10..]);
-        let mut decoder = Decoder::new();
+        let mut decoder = Decoder::try_new().unwrap();
         let mut data = alloc::vec::Vec::new();
         for byte in &member {
             let mut input = core::slice::from_ref(byte);
@@ -202,14 +205,14 @@ mod tests {
         assert_eq!(data, b"hello");
         member[end_header - 1] ^= 1;
         assert_eq!(
-            Decoder::new().read(&member, &mut [0; 8]),
+            Decoder::try_new().unwrap().read(&member, &mut [0; 8]),
             Err(Error::Invalid)
         );
     }
 
     #[test]
     fn split_members_respect_output_credit_and_validate_the_trailer() {
-        let mut decoder = Decoder::new();
+        let mut decoder = Decoder::try_new().unwrap();
         let mut decoded = alloc::vec::Vec::new();
         for byte in MEMBER.iter().chain(MEMBER) {
             let mut input = core::slice::from_ref(byte);
@@ -233,7 +236,7 @@ mod tests {
             decoder.read(&corrupt[used..], &mut [0; 8]),
             Err(Error::Invalid)
         );
-        let mut truncated = Decoder::new();
+        let mut truncated = Decoder::try_new().unwrap();
         truncated.read(&MEMBER[..24], &mut [0; 8]).unwrap();
         assert_eq!(truncated.finish(), Err(Error::Incomplete));
     }
@@ -268,7 +271,9 @@ impl ContentResponse {
     }
 
     pub(crate) fn feed(&mut self, input: &[u8]) -> Result<alloc::vec::Vec<crate::Event>, Error> {
-        self.pending.extend(self.framing.feed(input)?);
+        let events = self.framing.feed(input)?;
+        self.pending.try_reserve(events.len()).map_err(|_| Error::Limit)?;
+        self.pending.extend(events);
         self.drain()
     }
 
@@ -298,11 +303,13 @@ impl ContentResponse {
                                 && h.value.eq_ignore_ascii_case(b"gzip")
                         })
                     {
-                        self.decoder = Some(Decoder::new());
+                        self.decoder = Some(Decoder::try_new()?);
                     }
                 }
                 Event::Body(bytes) if self.decoder.is_some() => {
-                    let mut output = alloc::vec![0; aluminos_tls::MAX_PLAINTEXT];
+                    let mut output = Vec::new();
+                    output.try_reserve_exact(aluminos_tls::MAX_PLAINTEXT).map_err(|_| Error::Limit)?;
+                    output.resize(aluminos_tls::MAX_PLAINTEXT, 0);
                     let (used, written) = self
                         .decoder
                         .as_mut()
@@ -318,7 +325,7 @@ impl ContentResponse {
                     }
                     if written != 0 {
                         output.truncate(written);
-                        events.push(Event::Body(output));
+                        crate::push(&mut events, Event::Body(output))?;
                         break;
                     }
                     continue;
@@ -331,7 +338,7 @@ impl ContentResponse {
                 }
                 Event::Body(_) => {}
             }
-            events.push(self.pending.pop_front().unwrap());
+            crate::push(&mut events, self.pending.pop_front().ok_or(Error::Invalid)?)?;
         }
         Ok(events)
     }

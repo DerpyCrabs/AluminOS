@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 
 use chacha20poly1305::aead::Buffer;
 use chacha20poly1305::{AeadInPlace, KeyInit, KeySizeUser};
+use chacha20poly1305::aead::consts::{U0, U12, U16};
 use rustls::crypto::cipher::{
     AeadKey, BorrowedPayload, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter,
     MessageEncrypter, Nonce, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
@@ -9,39 +10,48 @@ use rustls::crypto::cipher::{
 };
 use rustls::{ConnectionTrafficSecrets, ContentType, ProtocolVersion};
 
-pub(crate) struct Chacha20Poly1305;
+trait RecordAlgorithm {
+    type Cipher: AeadInPlace<NonceSize = U12, TagSize = U16, CiphertextOverhead = U0> + KeyInit + Send + Sync + 'static;
+    fn secrets(key: AeadKey, iv: Iv) -> ConnectionTrafficSecrets;
+}
 
-impl Tls13AeadAlgorithm for Chacha20Poly1305 {
+macro_rules! algorithm {
+    ($name:ident, $cipher:ty, $secrets:ident) => {
+        pub(crate) struct $name;
+        impl RecordAlgorithm for $name {
+            type Cipher = $cipher;
+            fn secrets(key: AeadKey, iv: Iv) -> ConnectionTrafficSecrets {
+                ConnectionTrafficSecrets::$secrets { key, iv }
+            }
+        }
+    };
+}
+algorithm!(ChaCha20, chacha20poly1305::ChaCha20Poly1305, Chacha20Poly1305);
+algorithm!(Aes128, aes_gcm::Aes128Gcm, Aes128Gcm);
+algorithm!(Aes256, aes_gcm::Aes256Gcm, Aes256Gcm);
+
+pub(crate) struct Algorithm<A>(pub(crate) A);
+impl<A: RecordAlgorithm + Send + Sync> Tls13AeadAlgorithm for Algorithm<A> {
     fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
-        Box::new(Tls13Cipher(
-            chacha20poly1305::ChaCha20Poly1305::new_from_slice(key.as_ref()).unwrap(),
-            iv,
-        ))
+        Box::new(Record::<A::Cipher>::new(key, iv))
     }
-
     fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(Tls13Cipher(
-            chacha20poly1305::ChaCha20Poly1305::new_from_slice(key.as_ref()).unwrap(),
-            iv,
-        ))
+        Box::new(Record::<A::Cipher>::new(key, iv))
     }
-
-    fn key_len(&self) -> usize {
-        chacha20poly1305::ChaCha20Poly1305::key_size()
-    }
-
-    fn extract_keys(
-        &self,
-        key: AeadKey,
-        iv: Iv,
-    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
-        Ok(ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv })
+    fn key_len(&self) -> usize { A::Cipher::key_size() }
+    fn extract_keys(&self, key: AeadKey, iv: Iv) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        Ok(A::secrets(key, iv))
     }
 }
 
-struct Tls13Cipher(chacha20poly1305::ChaCha20Poly1305, Iv);
+struct Record<C> { cipher: C, iv: Iv }
+impl<C: KeyInit> Record<C> {
+    fn new(key: AeadKey, iv: Iv) -> Self {
+        Self { cipher: C::new_from_slice(key.as_ref()).expect("rustls uses the suite key length"), iv }
+    }
+}
 
-impl MessageEncrypter for Tls13Cipher {
+impl<C: AeadInPlace<NonceSize = U12> + Send + Sync> MessageEncrypter for Record<C> {
     fn encrypt(
         &mut self,
         m: OutboundPlainMessage<'_>,
@@ -52,10 +62,10 @@ impl MessageEncrypter for Tls13Cipher {
 
         payload.extend_from_chunks(&m.payload);
         payload.extend_from_slice(&m.typ.to_array());
-        let nonce = chacha20poly1305::Nonce::from(Nonce::new(&self.1, seq).0);
+        let nonce = chacha20poly1305::Nonce::from(Nonce::new(&self.iv, seq).0);
         let aad = make_tls13_aad(total_len);
 
-        self.0
+        self.cipher
             .encrypt_in_place(&nonce, &aad, &mut EncryptBufferAdapter(&mut payload))
             .map_err(|_| rustls::Error::EncryptError)
             .map(|_| {
@@ -68,21 +78,21 @@ impl MessageEncrypter for Tls13Cipher {
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        payload_len + 1 + CHACHAPOLY1305_OVERHEAD
+        payload_len + 1 + TAG_BYTES
     }
 }
 
-impl MessageDecrypter for Tls13Cipher {
+impl<C: AeadInPlace<NonceSize = U12> + Send + Sync> MessageDecrypter for Record<C> {
     fn decrypt<'a>(
         &mut self,
         mut m: InboundOpaqueMessage<'a>,
         seq: u64,
     ) -> Result<InboundPlainMessage<'a>, rustls::Error> {
         let payload = &mut m.payload;
-        let nonce = chacha20poly1305::Nonce::from(Nonce::new(&self.1, seq).0);
+        let nonce = chacha20poly1305::Nonce::from(Nonce::new(&self.iv, seq).0);
         let aad = make_tls13_aad(payload.len());
 
-        self.0
+        self.cipher
             .decrypt_in_place(&nonce, &aad, &mut DecryptBufferAdapter(payload))
             .map_err(|_| rustls::Error::DecryptError)?;
 
@@ -90,7 +100,7 @@ impl MessageDecrypter for Tls13Cipher {
     }
 }
 
-const CHACHAPOLY1305_OVERHEAD: usize = 16;
+const TAG_BYTES: usize = 16;
 
 struct EncryptBufferAdapter<'a>(&'a mut PrefixedPayload);
 
