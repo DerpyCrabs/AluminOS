@@ -114,6 +114,10 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     pub unsafe fn open(&self, path: *const c_char, flags: i32, mode: u32, out: *mut i32) -> i32 {
         unsafe { self.openat(-100, path, flags, mode, out) }
     }
+    pub fn descriptor_is_unique(&self, fd: i32) -> bool {
+        self.check();
+        self.state(|state| state.fds.is_unique(fd)).unwrap_or(false)
+    }
     pub fn close(&self, fd: i32) -> i32 {
         self.check();
         code(self.state(|s| s.fds.close(fd,|file|self.backend.descriptor_closed(file))))

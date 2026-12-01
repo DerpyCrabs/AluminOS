@@ -69,6 +69,7 @@ fn dup_shares_cursor_and_last_close_owns_file() {
     let mut d = Descriptors::<File, 4>::default();
     let a = d.open(&b, b"/file", options(), false, true).unwrap();
     d.dup2(a, 3, false, |_|{}).unwrap();
+    assert_eq!(d.is_unique(a), Ok(false));
     assert!(!d.close_on_exec(3).unwrap());
     let mut out = [0; 2];
     assert_eq!(d.read(&b, a, &mut out), Ok(2));
@@ -78,6 +79,7 @@ fn dup_shares_cursor_and_last_close_owns_file() {
     assert_eq!(d.cursor(a), Ok(4));
     d.close(a, |_|{}).unwrap();
     assert_eq!(b.files.get(), 0);
+    assert_eq!(d.is_unique(3), Ok(true));
     d.close(3, |_|{}).unwrap();
     assert_eq!(b.files.get(), 1);
     assert_eq!(d.close(3, |_|{}), Err(Error::BadHandle));

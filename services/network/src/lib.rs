@@ -3,6 +3,7 @@
 //! Memory-backed direct-call IPv4/TCP service. Requires an allocator and periodic polling.
 extern crate alloc;
 mod adapter;
+pub mod dns_answer;
 mod sntp;
 pub mod wifi;
 pub mod reachability;
@@ -11,9 +12,9 @@ use alloc::{vec, vec::Vec};
 use aluminos_net::{MacAddress, NetworkDevice};
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
-    socket::{dhcpv4, dns, tcp},
+    socket::{dhcpv4, tcp},
     time::{Duration, Instant},
-    wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address},
+    wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address},
 };
 
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
@@ -92,13 +93,6 @@ struct Entry {
     closing: bool,
     failed: bool,
 }
-struct DnsEntry {
-    id: DnsQuery,
-    server: [u8; 4],
-    socket: SocketHandle,
-    query: dns::QueryHandle,
-    deadline: u64,
-}
 pub trait RuntimeService: Send {
     fn drive(&mut self, network: &mut Network, now_ms: u64) -> u64;
 }
@@ -113,7 +107,7 @@ pub struct Network {
     dhcp: Option<SocketHandle>,
     lease_dns: Option<[u8; 4]>,
     entries: Vec<Entry>,
-    dns_entries: Vec<DnsEntry>,
+    dns_entries: Vec<dns_answer::Query>,
     next_dns: u64,
     config: Config,
     mac: MacAddress,
@@ -335,30 +329,10 @@ impl Network {
         }
         let next = self.next_dns.checked_add(1).ok_or(Error::Exhausted)?;
         self.dns_entries.try_reserve(1).map_err(|_| Error::Capacity)?;
-        // smoltcp dispatches DNS replies to the first socket accepting the
-        // resolver's source address, before matching the query port/ID. Queries
-        // to one resolver must therefore share its growable query storage.
-        // Distinct resolvers keep distinct sockets and explicit routing policy.
-        let existing = self.dns_entries.iter().find(|e| e.server == server).map(|e| e.socket);
-        let socket = existing.unwrap_or_else(|| self.sockets.add(dns::Socket::new(
-            &[IpAddress::Ipv4(Ipv4Address::from(server))], Vec::new())));
-        let query = match self.sockets.get_mut::<dns::Socket>(socket)
-            .start_query(self.interface.context(), host, DnsQueryType::A) {
-            Ok(query) => query,
-            Err(_) => {
-                if existing.is_none() { self.sockets.remove(socket); }
-                return Err(Error::InvalidName);
-            }
-        };
         let id = DnsQuery(self.next_dns);
+        let query = dns_answer::Query::start(&mut self.sockets, id, self.config.random_seed, server, host, now_ms)?;
+        self.dns_entries.push(query);
         self.next_dns = next;
-        self.dns_entries.push(DnsEntry {
-            id,
-            server,
-            socket,
-            query,
-            deadline: now_ms + DNS_TIMEOUT_MS,
-        });
         Ok(id)
     }
     /// Pending is Ok(None). A terminal result (including failure/timeout) removes
@@ -369,41 +343,17 @@ impl Network {
     }
     /// Addresses in resolver order, with duplicates removed. A successful answer is nonempty.
     pub fn resolve_addresses(&mut self, id: DnsQuery, now_ms: u64) -> Result<Option<Vec<[u8; 4]>>, Error> {
+        self.resolve_destination(id, now_ms).map(|answer| answer.map(|answer| answer.addresses))
+    }
+
+    pub fn resolve_destination(&mut self, id: DnsQuery, now_ms: u64) -> Result<Option<dns_answer::DestinationAnswer>, Error> {
         self.time(now_ms)?;
-        let index = self
-            .dns_entries
-            .iter()
-            .position(|e| e.id == id)
-            .ok_or(Error::InvalidQuery)?;
-        let entry = &self.dns_entries[index];
-        let timed_out = now_ms >= entry.deadline;
-        let result = if timed_out {
-            Err(Error::DnsTimeout)
-        } else {
-            match self
-                .sockets
-                .get_mut::<dns::Socket>(entry.socket)
-                .get_query_result(entry.query)
-            {
-                Err(dns::GetQueryResultError::Pending) => return Ok(None),
-                Err(dns::GetQueryResultError::Failed) => Err(Error::DnsFailed),
-                Ok(addresses) => {
-                    let mut candidates = Vec::new();
-                    if candidates.try_reserve_exact(addresses.len()).is_err() {
-                        self.retire_dns(index, false);
-                        return Err(Error::Capacity);
-                    }
-                    for ip in addresses {
-                        match ip {
-                            IpAddress::Ipv4(a) if unicast(a.octets()) && !candidates.contains(&a.octets()) => candidates.push(a.octets()),
-                            _ => (),
-                        }
-                    }
-                    if candidates.is_empty() { Err(Error::DnsFailed) } else { Ok(Some(candidates)) }
-                }
-            }
-        };
-        self.retire_dns(index, timed_out);
+        let index = self.dns_entries.iter().position(|q| q.id == id).ok_or(Error::InvalidQuery)?;
+        let query = &mut self.dns_entries[index];
+        let result = if now_ms >= query.deadline { Err(Error::DnsTimeout) }
+            else if let Some(result) = query.result.take() { result.map(Some) }
+            else { return Ok(None); };
+        self.retire_dns(index);
         result
     }
     /// Cancel and reclaim a query/socket. Already queued network frames cannot
@@ -414,15 +364,11 @@ impl Network {
             .iter()
             .position(|e| e.id == id)
             .ok_or(Error::InvalidQuery)?;
-        self.retire_dns(index, true);
+        self.retire_dns(index);
         Ok(())
     }
-    fn retire_dns(&mut self, index: usize, cancel: bool) {
-        let entry = self.dns_entries.remove(index);
-        if cancel { self.sockets.get_mut::<dns::Socket>(entry.socket).cancel_query(entry.query); }
-        if !self.dns_entries.iter().any(|e| e.socket == entry.socket) {
-            self.sockets.remove(entry.socket);
-        }
+    fn retire_dns(&mut self, index: usize) {
+        self.sockets.remove(self.dns_entries.swap_remove(index).socket);
     }
     pub fn set_tcp_buffer_allocator(&mut self, allocate: fn(usize) -> Option<Vec<u8>>) {
         self.tcp_buffer = allocate;
@@ -552,7 +498,7 @@ impl Network {
             return Ok(Some(now_ms));
         }
         Ok(self.interface.poll_at(now, &self.sockets)
-            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.service_at).chain(self.time_client.as_ref().map(|client| client.next_ms)).min())
+            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.dns_entries.iter().filter_map(dns_answer::Query::next_wake)).chain(self.service_at).chain(self.time_client.as_ref().map(|client| client.next_ms)).min())
     }
     /// All-or-nothing local enqueue, not a delivery acknowledgement. Failure retains ownership.
     pub fn write(&mut self, id: Connection, bytes: Vec<u8>) -> Result<(), WriteError> {
@@ -646,9 +592,11 @@ impl Network {
             .poll(WORK, &mut self.adapter)
             .map_err(Error::Device)?;
         for frame in self.adapter.rx.iter().skip(queued) {observe(false,frame.as_ref().bytes());}
+        for query in &mut self.dns_entries { query.poll(&mut self.sockets, now_ms); }
         self.adapter.remaining = WORK;
         self.interface
             .poll(now, &mut self.adapter, &mut self.sockets);
+        for query in &mut self.dns_entries { query.poll(&mut self.sockets, now_ms); }
         self.update_lease()?;
         if let Some(client) = self.time_client.as_mut() {
             client.poll(&mut self.sockets, now_ms, self.config.address != [0; 4]);

@@ -11,6 +11,7 @@ pub struct Key(u64);
 impl Key { pub fn get(self) -> u64 { self.0 } }
 pub enum Destination {
     Resolved(Route),
+    HttpProxy { server_name: String, authority: Vec<u8>, port: u16, proxy_host: String, proxy_port: u16, dns_server: [u8; 4] },
     Resolve { server_name: String, authority: Vec<u8>, port: u16, dns_server: [u8; 4] },
 }
 /// Policy-authenticated by the caller before submission, like client::Route.
@@ -25,6 +26,7 @@ pub const MAX_WORK_BYTES: usize = 16 * 1024 * 1024;
 impl Work {
     fn retained_bytes(&self) -> usize {
         let destination = match &self.destination {
+            Destination::HttpProxy { server_name, authority, proxy_host, .. } => server_name.capacity().saturating_add(authority.capacity()).saturating_add(proxy_host.capacity()),
             Destination::Resolved(r) => r.server_name.capacity().saturating_add(r.authority.capacity()),
             Destination::Resolve { server_name, authority, .. } => server_name.capacity().saturating_add(authority.capacity()),
         };
@@ -39,15 +41,17 @@ fn header_bytes(fields: &Vec<Header>) -> usize {
     fields.iter().fold(fields.capacity().saturating_mul(core::mem::size_of::<Header>()),
         |n, h| n.saturating_add(h.name.capacity()).saturating_add(h.value.capacity()))
 }
-pub struct Submission { pub key: Key, pub work: Work, pub response_paused: Option<bool> }
+pub struct Submission { pub key: Key, pub work: Work, pub needs_decision: bool, pub response_paused: Option<bool> }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Data {
+    Destination(aluminos_network::dns_answer::DestinationAnswer),
     Headers { status: u16, fields: Vec<Header> },
     Body(Vec<u8>),
 }
 impl Data {
     pub(crate) fn retained_bytes(&self) -> usize {
         match self {
+            Self::Destination(answer) => answer.aliases.iter().fold(answer.addresses.capacity() * 4 + answer.aliases.capacity() * core::mem::size_of::<String>(), |n, alias| n.saturating_add(alias.capacity())),
             Self::Body(bytes) => bytes.capacity(),
             Self::Headers { fields, .. } => header_bytes(fields),
         }
@@ -65,7 +69,7 @@ pub struct Rejected<T> { pub reason: Rejection, pub value: T }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Waiting, Running, Terminal }
 struct Flow { paused: bool, bodies: usize, dirty: bool }
-struct Entry { key: Key, phase: Phase, worker_live: bool, delivered: bool, flow: Option<Flow> }
+struct Entry { decision_ready: bool, decision_allowed: bool, key: Key, phase: Phase, worker_live: bool, delivered: bool, flow: Option<Flow> }
 struct InFlight { key: Key }
 /// Noncloneable owner delivery. Dropping without acknowledgment pins capacity;
 /// it never silently authorizes resource reuse or claims callback delivery.
@@ -131,12 +135,13 @@ impl Supervisor {
     pub fn pending(&self) -> usize { self.input.len() }
     pub fn has_output(&self) -> bool { !self.output.is_empty() }
     pub fn submit(&mut self, work: Work) -> Result<Key, Rejected<Work>> {
-        self.submit_response(work, false)
+        self.submit_response(work, false, false)
     }
     pub fn submit_streamed(&mut self, work: Work) -> Result<Key, Rejected<Work>> {
-        self.submit_response(work, true)
+        self.submit_response(work, true, false)
     }
-    fn submit_response(&mut self, work: Work, streamed: bool) -> Result<Key, Rejected<Work>> {
+    pub fn submit_with_policy(&mut self, work: Work) -> Result<Key, Rejected<Work>> { self.submit_response(work, true, true) }
+    fn submit_response(&mut self, work: Work, streamed: bool, needs_decision: bool) -> Result<Key, Rejected<Work>> {
         if self.closed { return Err(Rejected { reason: Rejection::Closed, value: work }); }
         if self.bounded && work.retained_bytes() > MAX_WORK_BYTES { return Err(Rejected { reason: Rejection::Oversized, value: work }); }
         // Grow metadata before accepting ownership/key. Each admitted operation
@@ -158,13 +163,24 @@ impl Supervisor {
             return Err(Rejected { reason: Rejection::Exhausted, value: work });
         };
         let key = Key(serial);
-        self.entries[index] = Some(Entry { key, phase: Phase::Waiting, worker_live: false, delivered: false, flow: streamed.then_some(Flow { paused: true, bodies: 0, dirty: false }) });
-        self.input.push_back(Submission { key, work, response_paused: streamed.then_some(true) });
+        self.entries[index] = Some(Entry { decision_ready: false, decision_allowed: false, key, phase: Phase::Waiting, worker_live: false, delivered: false, flow: streamed.then_some(Flow { paused: true, bodies: 0, dirty: false }) });
+        self.input.push_back(Submission { key, work, needs_decision, response_paused: streamed.then_some(true) });
         Ok(key)
     }
     pub fn next_dns_target(&self) -> Option<(String, u16, [u8;4])> {
-        match &self.input.front()?.work.destination {
+        let submission = self.input.front()?;
+        if submission.needs_decision { return None; }
+        match &submission.work.destination {
             Destination::Resolve { server_name, port, dns_server, .. } => Some((server_name.clone(), *port, *dns_server)),
+            Destination::HttpProxy { proxy_host, proxy_port, dns_server, .. } => {
+                // Reachability probes must follow the configured proxy. Numeric
+                // proxy endpoints need no DNS lookup.
+                if proxy_host.trim_end_matches('.').parse::<core::net::Ipv4Addr>().is_ok() {
+                    None
+                } else {
+                    Some((proxy_host.clone(), *proxy_port, *dns_server))
+                }
+            }
             Destination::Resolved(_) => None,
         }
     }
@@ -188,6 +204,19 @@ impl Supervisor {
         let Some(flow) = entry.flow.as_mut() else { return false; };
         flow.paused = paused; flow.dirty = true;
         true
+    }
+    pub fn allow_destination(&mut self, key: Key) -> bool {
+        let Some(index) = self.index(key) else { return false; };
+        let entry = self.entries[index].as_mut().unwrap();
+        if entry.phase != Phase::Running || !entry.decision_ready { return false; }
+        entry.decision_ready = false;
+        entry.decision_allowed = true;
+        true
+    }
+    pub fn take_destination_control(&mut self) -> Option<Key> {
+        let entry = self.entries.iter_mut().flatten().find(|e| e.phase == Phase::Running && e.decision_allowed)?;
+        entry.decision_allowed = false;
+        Some(entry.key)
     }
     pub fn take_response_control(&mut self) -> Option<(Key, bool)> {
         for entry in self.entries.iter_mut().flatten() {
@@ -215,6 +244,10 @@ impl Supervisor {
             Some(Phase::Running) => None,
         };
         if let Some(reason) = reason { return Err(Rejected { reason, value: data }); }
+        if matches!(&data, Data::Destination(_)) {
+            let index = self.index(key).unwrap();
+            self.entries[index].as_mut().unwrap().decision_ready = true;
+        }
         if matches!(&data, Data::Body(_)) {
             let index = self.index(key).unwrap();
             if let Some(flow) = self.entries[index].as_mut().unwrap().flow.as_mut() {

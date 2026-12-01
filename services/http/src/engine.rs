@@ -5,7 +5,7 @@ use aluminos_net::NetworkDevice;
 use aluminos_network::Network;
 use aluminos_tls::{Runtime, TimeSource};
 use crate::{client::{Event, Manager, RequestId}, worker::{
-    Completion, Data, Destination, Key, Output, Rejection, Submission, Supervisor, Terminal,
+    Completion, Data, Key, Output, Rejection, Submission, Supervisor, Terminal,
 }};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,13 +60,8 @@ impl Engine {
             return self.fail(Error::Capacity);
         }
         if self.entries.iter().any(|e| e.key == submission.key) { return self.fail(Error::Duplicate); }
-        let Submission { key, work, response_paused } = submission;
-        let result = match work.destination {
-            Destination::Resolved(route) => self.manager.start_queued(route, work.request, work.roots,
-                time, runtime, work.limits, now_ms),
-            Destination::Resolve { server_name, authority, port, dns_server } => self.manager.start_queued_resolving(
-                server_name, authority, port, dns_server, work.request, work.roots, time, runtime, work.limits, now_ms),
-        };
+        let Submission { key, work, needs_decision, response_paused } = submission;
+        let result = self.manager.start_destination_with_policy(work.destination, work.request, work.roots, time, runtime, work.limits, now_ms, needs_decision);
         match result {
             Ok(request) => {
                 if let Some(paused) = response_paused {
@@ -80,6 +75,13 @@ impl Engine {
                 self.entries.push(Entry { key, request: None, streamed: response_paused.is_some() });
                 self.pending.push_back(Completion { key, output: Output::Terminal(Terminal::Http(error)) });
             }
+        }
+        Ok(())
+    }
+    pub fn allow_destination(&mut self, key: Key) -> Result<(), Error> {
+        self.checked()?;
+        if let Some(id) = self.entries.iter().find(|e| e.key == key).and_then(|e| e.request) {
+            if !self.manager.allow_destination(id) { return self.fail(Error::Event); }
         }
         Ok(())
     }
@@ -99,7 +101,7 @@ impl Engine {
         if self.pending.try_reserve(events.len()).is_err() { return self.fail(Error::OutputBudget); }
         for event in events {
             let id = match &event {
-                Event::Retrying { id, .. } | Event::TlsFailure { id, .. } | Event::Headers { id, .. }
+                Event::Destination { id, .. } | Event::Retrying { id, .. } | Event::TlsFailure { id, .. } | Event::Headers { id, .. }
                 | Event::Body { id, .. } | Event::Finish { id, .. } => *id,
             };
             let Some(index) = self.entries.iter().position(|e| e.request == Some(id)) else {
@@ -107,6 +109,7 @@ impl Engine {
             };
             let key = self.entries[index].key;
             let output = match event {
+                Event::Destination { answer, .. } => Output::Data(Data::Destination(answer)),
                 Event::Retrying { .. } => { self.diagnostics.retries = self.diagnostics.retries.saturating_add(1); continue; }
                 Event::TlsFailure { .. } => { self.diagnostics.tls_failures = self.diagnostics.tls_failures.saturating_add(1); continue; }
                 Event::Headers { status, headers, .. } => Output::Data(Data::Headers { status, fields: headers }),

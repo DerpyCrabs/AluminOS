@@ -71,31 +71,76 @@ fn answer_dns_candidates(peer: &mut Peer, failed: bool, candidates: &[u8]) -> bo
 
 #[test]
 fn synthetic_dns_to_real_tls_keeps_id_authority_and_name() {
-    assert_dns_https(&[2], false);
+    assert_https(Some(&[2]), false, false);
 }
 
 #[test]
 fn unreachable_first_dns_address_retries_the_next_without_changing_authority() {
-    assert_dns_https(&[99, 2], true);
+    assert_https(Some(&[99, 2]), true, false);
 }
 
-fn assert_dns_https(candidates: &[u8], expect_retry: bool) {
+#[test]
+fn numeric_http_proxy_tunnels_to_the_original_tls_authority_without_dns() {
+    assert_https(None, false, false);
+}
+
+#[test]
+fn proxy_waits_for_policy_then_tunnels_to_the_approved_ip() {
+    assert_https(None, false, true);
+}
+
+fn assert_https(dns_candidates: Option<&[u8]>, expect_retry: bool, policy: bool) {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup_timeout(0);
     let (root, mut tls) = fixture();
     let mut manager = Manager::new_bounded(network);
-    let id = resolving(&mut manager, &root, 0, limits());
+    let id = if dns_candidates.is_some() {
+        resolving(&mut manager, &root, 0, limits())
+    } else {
+        manager.start_destination_with_policy(aluminos_http::worker::Destination::HttpProxy {
+            server_name: "localhost".into(), authority: b"localhost".to_vec(), port: 443,
+            proxy_host: "10.0.2.2".into(), proxy_port: 443, dns_server: if policy { [10, 0, 2, 2] } else { [0; 4] },
+        }, request(), vec![root.to_vec()], &CLOCK, &RUNTIME, limits(), 0, policy).unwrap()
+    };
+    let mut tunnel_ready = dns_candidates.is_some();
+    let mut connect_request = Vec::new();
     let mut events = Vec::new();
     let mut received = Vec::new();
     let mut pending = VecDeque::new();
     let mut answered = false;
     let mut dns = false;
+    let mut decision_at = None;
+    let mut allowed = false;
     for now in 0..5000 {
         events.extend(manager.poll(&mut wire, now));
-        dns |= answer_dns_candidates(&mut peer, false, candidates);
+        if policy && !allowed {
+            assert!(peer.input.borrow().iter().all(|frame| frame.get(12..14) != Some(&[8, 0]) || frame.get(23) != Some(&6)));
+            if let Some(Event::Destination { id: observed, answer }) = events.last() {
+                assert_eq!(*observed, id);
+                assert_eq!(answer.addresses, [[10, 0, 2, 7]]);
+                if now >= *decision_at.get_or_insert(now + 20) {
+                    assert!(manager.allow_destination(id));
+                    assert!(!manager.allow_destination(id));
+                    allowed = true;
+                }
+            }
+        }
+        if let Some(candidates) = dns_candidates.or(if policy { Some(&[7][..]) } else { None }) {
+            dns |= answer_dns_candidates(&mut peer, false, candidates);
+        }
         iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
         if socket.can_recv() {
             let bytes = socket.recv(|b| (b.len(), b.to_vec())).unwrap();
+            if !tunnel_ready {
+                connect_request.extend_from_slice(&bytes);
+                if connect_request.ends_with(b"\r\n\r\n") {
+                    let target = if policy { "10.0.2.7:443" } else { "localhost:443" };
+                    assert_eq!(connect_request, format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes());
+                    pending.extend(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    tunnel_ready = true;
+                }
+                continue;
+            }
             let mut cursor = Cursor::new(bytes);
             while cursor.position() < cursor.get_ref().len() as u64 {
                 assert!(tls.read_tls(&mut cursor).unwrap() > 0);
@@ -129,7 +174,9 @@ fn assert_dns_https(candidates: &[u8], expect_retry: bool) {
             break;
         }
     }
-    assert!(dns && answered);
+    assert_eq!(dns, dns_candidates.is_some() || policy);
+    assert_eq!(allowed, policy);
+    assert!(tunnel_ready && answered);
     assert!(received.starts_with(b"GET /actual HTTP/1.1\r\nHost: localhost\r\n"));
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Retrying { id: got, .. } if *got == id)).count(), usize::from(expect_retry));
     assert!(events.iter().any(|e| matches!(e,Event::Headers{id:got,status:200,..} if *got==id)));

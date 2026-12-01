@@ -809,3 +809,29 @@ fn unanswered_dhcp_discover_backs_off_after_first_retry() {
     assert_eq!(sent.len(), 3);
     assert!((11000..=13000).contains(&sent[2]));
 }
+
+#[test]
+fn destination_answer_retains_only_the_cname_chain_and_its_addresses() {
+    use smoltcp::socket::udp;
+    let (mut network, mut wire, mut peer, mut iface, mut sockets, _) = setup();
+    let server = dns_server(&mut sockets);
+    let id = network.start_resolve_ipv4([10, 0, 2, 2], "alias.example", 0).unwrap();
+    for now in 0..100 {
+        network.poll(&mut wire, now).unwrap();
+        iface.poll(Instant::from_millis(now as i64), &mut peer, &mut sockets);
+        let socket = sockets.get_mut::<udp::Socket>(server);
+        if let Ok((query, metadata)) = socket.recv() {
+            let mut answer = query.to_vec();
+            answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0]);
+            // The final A record precedes its CNAME. An unrelated answer is ignored.
+            answer.extend_from_slice(b"\x04real\xc0\x12\0\x01\0\x01\0\0\0\x1e\0\x04\xc0\x00\x02\x09");
+            answer.extend_from_slice(b"\x05other\xc0\x12\0\x01\0\x01\0\0\0\x1e\0\x04\xc0\x00\x02\x01");
+            answer.extend_from_slice(b"\xc0\x0c\0\x05\0\x01\0\0\0\x1e\0\x07\x04real\xc0\x12");
+            socket.send_slice(&answer, metadata.endpoint).unwrap();
+        }
+    }
+    let answer = network.resolve_destination(id, 100).unwrap().unwrap();
+    assert_eq!(answer.aliases, ["real.example"]);
+    assert_eq!(answer.addresses, [[192, 0, 2, 9]]);
+    assert_eq!(network.resolve_result(id, 100), Err(Error::InvalidQuery));
+}

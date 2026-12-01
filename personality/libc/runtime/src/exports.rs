@@ -7,6 +7,10 @@ macro_rules! export_runtime {
         pub static $slot: $crate::activation::Activation<$backend, $fds, $pages, $tcbs> =
             $crate::activation::Activation::new($fatal);
         #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_libc_descriptor_is_unique(fd: i32) -> bool {
+            $slot.get().descriptor_is_unique(fd)
+        }
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_libc_v1_AnonReserve(size: usize, alignment: usize, out: *mut *mut core::ffi::c_void) -> i32 {
             unsafe { $slot.get().anon_reserve(size, alignment, out) }
         }
