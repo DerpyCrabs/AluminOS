@@ -327,6 +327,17 @@ fn namespace_profile_requires_all_native_operations(){
     let original=good.lines().find(|line|line.starts_with("AluminOS: EXT4 namespace ")).unwrap();
     let reboot=good.replace(original,"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified");
     block::classify_ext4_namespace_boot(&reboot,true).unwrap();
+    let fixture="AluminOS: GPT root identity=verified copies=consistent scope=partition";
+    let desktop="AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles";
+    for (records,persisted) in [(good,false),(reboot.as_str(),true)] {
+        let diagnostic=records.split_once("AluminOS: SMP CPU").unwrap().0;
+        let serial=format!("{fixture}\n{diagnostic}{desktop}\nAluminOS: EXT4 shared-root verified\n");
+        block::classify_namespace_records(&serial,persisted,false).unwrap();
+        for bad in [serial.replace(fixture,""), serial.replace(desktop,""),
+                    serial.replace(desktop,&format!("{desktop}\n{desktop}")),format!("{desktop}\n{fixture}\n{diagnostic}")] {
+            assert!(block::classify_namespace_records(&bad,persisted,false).is_err());
+        }
+    }
     assert!(block::classify_ext4_namespace_boot(good,true).is_err());
     assert!(block::classify_ext4_namespace_boot(&reboot,false).is_err());
     assert!(block::classify_ext4_namespace_boot(&reboot.replace("contents=verified","contents=missing"),true).is_err());

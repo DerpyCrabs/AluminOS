@@ -58,6 +58,7 @@ def package(manifest, digest, output, git=False):
         '-fno-pic', '-fno-pie', '-funwind-tables', '-ftls-model=local-exec', '-D__aluminos__=1',
         '-D_GNU_SOURCE=1', '-nostdinc', '-isystem', sysroot/'usr/include', '-isystem', Path(resource)/'include',
         '-mno-red-zone', '-mcmodel=kernel', '-march=x86-64', '-MD', '-MF', work/'headers.d',
+        '-Daluminos_git_ext4_entry_v1=aluminos_native_entry_v1' if git else '-Daluminos_sqlite_ext4_entry_v1=aluminos_native_entry_v1',
         '-c', source, '-o', obj])
     archive = work/'libAluminOSFilesystemProgram.a'
     run('archive', [llvm/'llvm-ar', 'rcsD', archive, obj])

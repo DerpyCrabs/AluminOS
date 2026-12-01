@@ -365,6 +365,9 @@ fn result_unique_keys(text: &str) -> bool {
     }
     stack.is_empty()
 }
+pub fn valid_speedometer_result(text: &str) -> bool {
+    text.len() <= 1024*1024 && result_unique_keys(text) && serde_json::from_str(text).ok().is_some_and(|value| speedometer20_schema(&value))
+}
 fn speedometer20_schema(value: &Value) -> bool {
     if !result_fields(value, &["version","title","url","readyState","summaryClass","resultNumber",
         "measuredValues","confidence","resultsWithStatistics","observations"])

@@ -21,7 +21,6 @@ pub(crate) struct Failed;
 fn current() -> Option<&'static Boundary> {
     BOUNDARIES.get(arch::runtime::current_cpu_index()?)
 }
-#[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))]
 pub(crate) fn unwinding() -> bool {
     current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0 && b.panicking.load(Ordering::Acquire))
 }

@@ -9,10 +9,22 @@ from pathlib import Path
 CLASSES = (0, 50_000, 200_000, 1_000_000, 5_000_000, 10_000_000, 16_000_000)
 
 
-def probe(serial, policy):
+def probe(serial, policy, *, runtime=False):
     if policy not in ('legacy', 'deadline'):
         raise ValueError('explicit policy required')
-    if not serial.endswith('\n') or 'FAIL' in serial or serial.count('AluminOS: TEST PASS') != 1:
+    if runtime:
+        lines=serial.splitlines()
+        begin='AluminOS: PRIMARY-IDLE probe=begin'
+        end='AluminOS: PRIMARY-IDLE completed before-ap-release=true'
+        if lines.count(begin)!=1 or lines.count(end)!=1 or lines.index(end)<=lines.index(begin):
+            raise ValueError('incomplete runtime diagnostic')
+        smp=[i for i,line in enumerate(lines) if line.startswith('AluminOS: SMP BEGIN cpus=')]
+        if len(smp)!=1 or smp[0]<=lines.index(end):
+            raise ValueError('AP startup must follow primary wait measurements')
+        serial='\n'.join(lines[lines.index(begin):lines.index(end)+1])+'\n'
+        if serial.count('AluminOS: PRIMARY-IDLE event-only polls=8 wake=1 wfi=0\n')!=1:
+            raise ValueError('missing event-only ownership evidence')
+    if not serial.endswith('\n') or 'FAIL' in serial or (not runtime and serial.count('AluminOS: TEST PASS') != 1):
         raise ValueError('incomplete/failed native probe')
     samples, rows = {}, {}
     for line in serial.splitlines():

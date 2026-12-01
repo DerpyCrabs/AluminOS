@@ -244,7 +244,7 @@ impl Prepared {
     /// does not establish these code properties or function-entry validity.
     #[cfg(target_arch = "x86_64")]
     pub unsafe fn resolve_once(&self) -> Result<usize, Error> {
-        #[cfg(all(not(test),feature="test-cxx"))]
+        #[cfg(not(test))]
         // SAFETY: native startup requires initialized SSE and an owned aligned
         // stack. IRQ entries never touch FP/SIMD. Check before any IFUNC or
         // archive constructor runs, returning through the caller's error path.

@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
-source=(root/'kernel/src/nvidia_probe.rs').read_text()
+source=(root/'kernel/src/nvidia/nvidia_probe.rs').read_text()
 a=source.index('    fn clear_owned_physical(')
 method=source[a:source.index('    fn begin_upload(',a)]
 fixture=r'''
@@ -14,7 +14,7 @@ mod aluminos_acpi {pub mod host {
  #[derive(Debug)] pub enum HostError {Invalid}
  pub trait Host {fn now_ns(&self)->u64;}
 }}
-#[path="'''+str(root/'kernel/src/nvidia_ce.rs')+r'''"] mod nvidia_ce;
+#[path="'''+str(root/'kernel/src/nvidia/nvidia_ce.rs')+r'''"] mod nvidia_ce;
 mod nvidia_gpu_va {
  pub struct Lease {pub address:u64,pub bytes:u64}
  impl Lease {pub fn address(&self)->u64 {self.address} pub fn bytes(&self)->u64 {self.bytes}}

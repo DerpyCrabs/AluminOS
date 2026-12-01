@@ -1,7 +1,6 @@
 //! AArch64 bootstrap. Architectural registers never escape this module.
 /// Representational ceiling; online CPU count is discovered separately.
 pub(crate) const CPU_CAPACITY: usize = 64;
-#[cfg(not(feature = "test-memory"))]
 pub mod dma;
 pub mod boot_state;
 use core::arch::{asm, global_asm};
@@ -181,7 +180,6 @@ pub mod display;
 pub mod paging;
 pub mod transition;
 pub mod memory;
-#[cfg(feature = "test-memory")]
 pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::AARCH64_4LVL;
 
@@ -190,45 +188,101 @@ pub use interrupt::preemption;
 pub mod time;
 pub mod irq_boot;
 pub mod runtime;
-#[cfg(feature="test-network")]
 pub mod entropy;
-#[cfg(feature="test-network")]
 pub mod wall_clock;
 
-#[cfg(not(feature = "test-memory"))]
 pub mod personality_tls;
 
-#[cfg(not(feature = "test-memory"))]
 pub mod cxx_image;
 
 mod memory_ops;
 
-#[cfg(feature="test-smp")]
 pub mod smp;
 
-#[cfg(any(feature="test-smp-memory",feature="test-smp-runtime"))]
 pub(crate) mod smp_probe;
-#[cfg(feature="test-smp-runtime")]
 pub(crate) mod smp_retirement;
-#[cfg(feature="test-smp-memory")]
 pub(crate) mod smp_memory;
 
-#[cfg(feature="test-smp-memory")]
 pub(crate) mod smp_surfaces;
 
 pub(crate) mod irq_local;
 
-#[cfg(feature="test-smp-memory")]
 pub(crate) mod smp_masks;
 
-#[cfg(feature="test-smp-memory")]
 pub(crate) mod smp_heap;
 
-#[cfg(feature = "test-smp-memory")]
 pub(crate) mod smp_executor;
 
-#[cfg(feature = "test-smp-memory")]
 pub(crate) mod smp_personality;
 
-#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-personality"))]
 pub(crate) mod smp_scheduler;
+
+pub(crate) const FRAME_POINTER_REGISTER: i32 = 29;
+
+/// # Safety
+/// The two aligned words at frame must be readable in the current stack.
+pub(crate) unsafe fn read_frame_record(frame: usize) -> (usize, usize) {
+    let (next, pc);
+    unsafe {
+        core::arch::asm!("ldp {next}, {pc}, [{frame}]",
+            next=out(reg) next, pc=out(reg) pc, frame=in(reg) frame,
+            options(readonly, nostack, preserves_flags));
+    }
+    (next, pc)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FirmwareReset(bool);
+impl FirmwareReset {
+    pub(crate) fn discover(fadt: &[u8]) -> Option<Self> {
+        aluminos_acpi::parse_psci(fadt).ok().filter(|psci| psci.compliant).map(|psci| Self(psci.use_hvc))
+    }
+    pub(crate) unsafe fn trigger(self) {
+        unsafe { psci_power(self.0, 0x84000009) }
+    }
+}
+pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> { None }
+pub(crate) fn renew_trial(_now_ns: u64) -> bool { false }
+pub(crate) fn reset_active_trial() {}
+pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
+    output.push_str("package_energy=unavailable\n");
+}
+
+/// Make writes to this retained object visible in RAM before a firmware reset.
+pub(crate) fn persist_record<T>(record: &T) {
+    let base = core::ptr::from_ref(record).cast::<u8>();
+    let bytes = core::mem::size_of::<T>();
+    if bytes == 0 { return; }
+    let ctr: u64;
+    // SAFETY: EL1 cache maintenance is admitted on this platform. Every
+    // operand is within the live record and DC CVAC preserves its contents.
+    unsafe {
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nostack, preserves_flags));
+        let line = 4usize << ((ctr >> 16) & 15);
+        for offset in (0..bytes).step_by(line) {
+            asm!("dc cvac, {}", in(reg) base.add(offset), options(nostack));
+        }
+        asm!("dc cvac, {}", "dsb sy", in(reg) base.add(bytes - 1), options(nostack));
+    }
+}
+pub(crate) fn reset_location() -> Option<&'static core::panic::Location<'static>> { None }
+pub(crate) fn idle_deadline(_now: u64, deadline: Option<u64>) -> Option<u64> { deadline }
+
+pub(crate) const COMPARE_CANDIDATE:Option<crate::memory_compare::Compare>=Some(memory_ops::aluminos_arm_compare_candidate);
+pub(crate) const COPY_CANDIDATE:Option<crate::memory_primitives::CopyFn>=Some(memory_ops::aluminos_arm_copy_candidate);
+pub(crate) const FILL_CANDIDATE:Option<crate::memory_fill::FillFn>=Some(memory_ops::aluminos_arm_fill_candidate);
+
+#[path = "../../kernel/src/smp_frames.rs"]
+pub(crate) mod smp_frames;
+
+#[path = "../../kernel/src/smp_threads.rs"]
+pub(crate) mod smp_threads;
+
+#[path = "../../kernel/src/smp_admission.rs"]
+pub(crate) mod smp_admission;
+
+#[path = "../../kernel/src/smp_files.rs"]
+pub(crate) mod smp_files;
+
+#[path = "../../kernel/src/smp_waits.rs"]
+pub(crate) mod smp_waits;

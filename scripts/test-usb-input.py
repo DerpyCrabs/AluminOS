@@ -153,6 +153,25 @@ class Usb(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'PCM sequence'):
             usb_input.verify_audio_samples(attenuated,attenuated)
 
+    def test_virtio_capture_uses_completed_buffers_at_contiguous_clip_boundaries(self):
+        import math
+        clip = [int(round(8192*math.sin(2*math.pi*440*i/48000)) *
+                    (.5*(1-math.cos(2*math.pi*i/960)) if i<480 else 1)) for i in range(24000)]
+        left = clip*3 + [0]*480
+        right = [-x for x in left]
+        receipts = ''.join(f'AUDIO-CONSUMER end frames={n} completed={n} nonzero=47910\n'
+                           for n in (24000,24000,24480))
+        cycles = usb_input.verify_virtio_audio_cycles(receipts,left,right)
+        self.assertEqual([c['trailing_silence_frames'] for c in cycles],[0,0,480])
+        for bad in (receipts.replace('completed=24000','completed=23999',1), receipts*2):
+            with self.assertRaises(ValueError):
+                usb_input.verify_virtio_audio_cycles(bad,left,right)
+        with self.assertRaises(ValueError):
+            usb_input.verify_virtio_audio_cycles(receipts,left+[0],right+[0])
+        right[24001+12000]=30000
+        with self.assertRaises(ValueError):
+            usb_input.verify_virtio_audio_cycles(receipts,left,right)
+
     def test_audio_navigation_wait_requires_fresh_success(self):
         with tempfile.TemporaryDirectory() as temporary,patch.dict(os.environ,ALUMINOS_USB_INPUT='1',ALUMINOS_USB_AUDIO='1'):
             directory=Path(temporary);(directory/'https').mkdir();nonce='b'*32

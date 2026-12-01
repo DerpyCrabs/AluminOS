@@ -22,7 +22,7 @@ pub(crate) fn describe_io(out: &mut impl core::fmt::Write) -> core::fmt::Result 
 // ux_trace's dropped counter must be checked before interpreting missing edges.
 static READ_OBSERVATIONS: AtomicUsize = AtomicUsize::new(0);
 fn read_observation() -> Option<u64> {
-    READ_OBSERVATIONS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+    READ_OBSERVATIONS.try_update(Ordering::Relaxed, Ordering::Relaxed,
         |n| (n < 1024).then_some(n + 1)).ok().map(|n| n as u64 + 1)
 }
 
@@ -260,7 +260,7 @@ pub(super) trait LocalProgress {
 }
 
 pub struct Channel<'a> {
-    local_progress:spin::Once<&'a dyn LocalProgress>,
+    local_progress:spin::Once<crate::ext4_local::HomeProgress<'a>>,
     local_steps:AtomicUsize,
     local_replies:AtomicUsize,
     home: ThreadId,
@@ -285,7 +285,7 @@ impl<'a> Channel<'a> {
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
-    pub(super) fn set_local_progress(&self,owner:&'a dyn LocalProgress){self.local_progress.call_once(||owner);}
+    pub(super) fn set_local_progress(&self,owner:&'a dyn LocalProgress){self.local_progress.call_once(||crate::ext4_local::HomeProgress::new(owner));}
     pub(crate) fn local_counts(&self)->(usize,usize){(self.local_steps.load(Ordering::Relaxed),self.local_replies.load(Ordering::Relaxed))}
     /// Configure before publication. All clients must resolve their own CPU in
     /// the same scheduler registry as the fixed device owner.
@@ -488,11 +488,6 @@ impl<'a> Channel<'a> {
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Opened(file,stat) => Ok((file,stat)), _ => Err(Error::Corrupt) }
     }
-    pub fn open_relative(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<FileId, Error> { self.open_relative_options(thread, parent, path, directory, true) }
-    pub fn open_relative_options(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> { self.open_relative_kind(thread,parent,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow) }
-    pub fn open_relative_kind(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<FileId, Error> {
-        self.open_relative_authorized(thread,parent,path,kind,follow,None).map(|(id,_)|id)
-    }
     fn open_relative_authorized(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool,access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata), Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
@@ -582,7 +577,6 @@ impl<'a> Channel<'a> {
     }
 }
 
-#[cfg(feature="test-ext4-namespace")]
 impl Channel<'_> {
     pub(super) fn qualify_close_pressure(&self, thread: &dyn Thread) {
         // This fixture fills every mailbox slot itself. Drain earlier deferred

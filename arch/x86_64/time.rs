@@ -1,11 +1,14 @@
-use aluminos_platform::{Error, TickScale};
+use aluminos_platform::Error;
+#[cfg(not(test))]
+use aluminos_platform::TickScale;
 /// Read-only stable counter capability, admitted by the timer or per-CPU owner.
+#[cfg(not(test))]
 #[derive(Clone, Copy)]
 pub struct CounterReader {
     scale: TickScale,
 }
+#[cfg(not(test))]
 impl CounterReader {
-    #[cfg(feature = "test-smp")]
     pub(crate) fn for_current() -> Result<Self, Error> {
         super::smp::counter_frequency()
             .map(TickScale::new).transpose()?.map(|scale| Self { scale })
@@ -15,20 +18,12 @@ impl CounterReader {
         self.scale.frequency()
     }
     pub fn now_ticks(&self) -> Result<u64, Error> {
-        #[cfg(feature = "test-smp")]
         if super::smp::counter_frequency() == Some(self.scale.frequency())
             || (!super::smp::mappings_active() && super::smp::current_cpu_index() == Some(0))
         {
             return Ok(super::smp::counter_ticks());
         }
-        #[cfg(feature = "test-smp")]
-        return Err(Error::Unsupported);
-        #[cfg(all(not(feature = "test-smp"), target_arch = "x86_64"))]
-        { Ok(hardware::read_counter()) }
-        // Host predicate tests also compile this module on ARM. They cannot
-        // acquire or read an x86 counter capability there.
-        #[cfg(all(not(feature = "test-smp"), not(target_arch = "x86_64")))]
-        { Err(Error::Unsupported) }
+        Err(Error::Unsupported)
     }
     pub fn now_ns(&self) -> Result<u64, Error> {
         self.scale.ticks_to_ns(self.now_ticks()?)
@@ -58,12 +53,12 @@ pub fn kvm_cpuid_frequency(signature: [u32; 3], highest: u32, khz: u32) -> Resul
     Ok(u64::from(khz) * 1000)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 pub(crate) fn counter_frequency() -> Result<u64, Error> { hardware::counter_frequency() }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 mod hardware {
-    use super::super::interrupt::{read_msr, write_msr};
+    use super::super::interrupt::write_msr;
     use super::{cpuid_frequency, kvm_cpuid_frequency};
     use aluminos_platform::{Error, Timer, TickScale};
     use core::{
@@ -130,9 +125,6 @@ mod hardware {
             self.scale.frequency()
         }
         pub fn now_ticks(&self) -> u64 { read_counter() }
-        pub fn armed_ticks(&self) -> u64 {
-            unsafe { read_msr(0x6e0) }
-        }
     }
     impl Timer for DeadlineTimer {
         fn now_ns(&self) -> Result<u64, Error> {
@@ -153,5 +145,5 @@ mod hardware {
         }
     }
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 pub use hardware::DeadlineTimer;

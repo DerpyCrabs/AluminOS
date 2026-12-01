@@ -4,12 +4,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
-source=(ROOT/'kernel/src/nvidia_probe.rs').read_text()
+source=(ROOT/'kernel/src/nvidia/nvidia_probe.rs').read_text()
 control=source[source.index('struct RetainedControl {'):source.index('enum PendingPresentation {')].replace('#[cfg(not(test))]','')
-demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default)]\npub struct PerformanceDemand',1)[1]
-shutdown=(ROOT/'kernel/src/nvidia_retained_shutdown.rs').read_text()
+demand=(ROOT/'kernel/src/nvidia/nvidia_display.rs').read_text().split('#[derive(Default)]\npub struct PerformanceDemand',1)[1]
+shutdown=(ROOT/'kernel/src/nvidia/nvidia_retained_shutdown.rs').read_text()
 shutdown=shutdown[shutdown.index('impl RetainedControl {'):shutdown.index('impl RetainedDisplay {')]
-render=(ROOT/'kernel/src/nvidia_retained_render.rs').read_text()
+render=(ROOT/'kernel/src/nvidia/nvidia_retained_render.rs').read_text()
 poll=render[render.index('    pub fn render_poll_scanout('):render.index('    pub fn render_pool_open(')]
 # Keep the tested method only, excluding the following method's documentation.
 poll=poll[:poll.rindex('\n    }')+6]
@@ -23,6 +23,7 @@ mod aluminos_acpi {pub mod host {
     #[derive(Debug)] pub enum HostError {Denied,Invalid,Internal}
     pub trait Host {fn now_ns(&self)->u64;}
 }}
+mod ux_trace {pub fn record(_:u64,kind:u64,output:u64,frame:u64,_:u64){assert!(matches!(kind,34|39));assert_eq!((output,frame),(0,0));}}
 mod pci_device {pub struct Device<'a>(pub &'a ());impl Device<'_>{pub fn bar_window(&self,_:usize,_:usize,_:usize)->Result<(),super::Error>{Ok(())}}}
 struct Falcon<'a>{bar:(),host:&'a acpi_host::BootstrapHost}
 mod acpi_host {
@@ -34,7 +35,7 @@ mod nvidia_display {
     #[derive(Default)] pub struct PerformanceDemand
 '''+demand+r'''
 }
-#[path="'''+str(ROOT/'kernel/src/nvidia_gsp_init.rs')+r'''"] mod nvidia_gsp_init;
+#[path="'''+str(ROOT/'kernel/src/nvidia/nvidia_gsp_init.rs')+r'''"] mod nvidia_gsp_init;
 #[derive(Debug)] enum Error {PerformanceTimeout{tx:u32,rx:u32,elapsed_ns:u64,polls:u32},Host,DisplayCaps(nvidia_display::Error),GspInit(nvidia_gsp_init::Error)}
 impl From<aluminos_acpi::host::HostError> for Error {fn from(_:aluminos_acpi::host::HostError)->Self {Self::Host}}
 type RetainedBuffer=();

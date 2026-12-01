@@ -5,6 +5,7 @@ import json
 import tempfile
 import time
 from system_interaction import button_center, COLORS, exercise
+from runtime_diagnostics import verify_terminal
 from system_vm import validate_shutdown, check_guest
 
 
@@ -18,6 +19,46 @@ def scanout(color=None, bounds=(200, 300, 240, 100)):
 
 
 class Interaction(unittest.TestCase):
+    def test_negative_boot_requires_exact_reason_and_native_exit_code(self):
+        for diagnostic, reason in [
+            ('fail', 'AluminOS: deliberate failure requested'),
+            ('component-fatal', 'AluminOS: RAM-FS create/write/read/truncate/remove=ok\n'
+                                'AluminOS: COMPONENT begin\nAluminOS: COMPONENT FATAL recursive-panic'),
+        ]:
+            text = f'AluminOS: ABI stack aligned=true\n{reason}\nAluminOS: TEST FAIL\n'
+            for arch, status in [('x86_64', 35), ('aarch64', 0)]:
+                self.assertEqual(verify_terminal(text, diagnostic, arch, status)['diagnostic'], diagnostic)
+                with self.assertRaises(ValueError):
+                    verify_terminal(text, "nvidia-inventory", arch, status)
+                for bad, code in [(text, 1), (text.replace(reason, ''), status),
+                                  (text + 'AluminOS: TEST PASS\n', status)]:
+                    with self.assertRaises(ValueError):
+                        verify_terminal(bad, diagnostic, arch, code)
+
+    def test_compiler_qualification_requires_real_compile_and_join_in_order(self):
+        compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
+        joined='AluminOS: CXX entry=0 constructors=2 tls=32 thread=1 returned=true'
+        verdict='AluminOS: TEST PASS'
+        good='\n'.join((compiler,joined,verdict))
+        for arch,code in [('aarch64',0),('x86_64',33)]:
+            self.assertEqual(verify_terminal(good,'mesa-compiler',arch,code)['guest_exit_status'],code)
+            for bad in (good.replace(compiler,''),good.replace('unwind-drops=1','unwind-drops=0'),
+                        good+'\n'+joined,'\n'.join((joined,compiler,verdict)),good+'\nAluminOS: TEST FAIL'):
+                with self.assertRaises(ValueError):
+                    verify_terminal(bad,'mesa-compiler',arch,code)
+
+    def test_filesystem_program_requires_root_and_component_retirement(self):
+        clean = 'AluminOS: EXT4 C program owner=stopped mount=clean'
+        joined = 'AluminOS: CXX entry=0 constructors=2 tls=32 thread=3 returned=true'
+        verdict = 'AluminOS: TEST PASS'
+        good = '\n'.join((clean, joined, verdict))
+        for mode in ('cxx-ext4', 'git-ext4', 'profile-ext4'):
+            for arch, status in (('aarch64', 0), ('x86_64', 33)):
+                self.assertEqual(verify_terminal(good, mode, arch, status)['diagnostic'],mode)
+                for bad in (good.replace(clean,''), good.replace(joined,''), good+'\n'+clean,
+                            '\n'.join((joined,clean,verdict)), good+'\nAluminOS: TEST FAIL'):
+                    with self.assertRaises(ValueError): verify_terminal(bad,mode,arch,status)
+
     def test_interaction_requires_pointer_then_keyboard_and_authenticated_result(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

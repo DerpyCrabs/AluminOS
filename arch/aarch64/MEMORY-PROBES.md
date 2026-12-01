@@ -141,9 +141,8 @@ mismatch. No restoration comparison was weakened.
 The minimal fix accepts both current-EL synchronous slots, ties the actual slot
 and saved SPSR to incoming SPSel, and keeps the handler stackless. There is no
 banked-stack switching or SP_EL1 access. Parent approved the contract amendment
-and owns matching host-parser changes (vector 0 or 512). Safe scalar diagnostic
-accessor `restoration_diagnostic()` exposes `[stage, expected, actual]` only;
-extra Raw output fields carry the comparison readbacks. Unsafe ceiling stays 4.
+and owns matching host-parser changes (vector 0 or 512). On restoration failure the guest reports the stage, expected value and actual
+value from the assembly readbacks. Unsafe ceiling stays 4.
 
 Focused updated predicates and assembly mutations failed 2/2 before the fix and
 passed 2/2 afterward on spark-3 (`run.KIejnZII/sp0-red.log`, `sp0-green.log`).

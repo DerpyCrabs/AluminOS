@@ -1,8 +1,3 @@
-pub(crate) use crate::boot_console::try_read_since as console_try_read_since;
-pub(crate) use crate::boot_console::journal_line;
-pub(crate) use crate::boot_console::read_since as console_read_since;
-pub(crate) use crate::boot_console::try_snapshot as console_try_snapshot;
-#[cfg(not(feature = "test-memory"))]
 pub mod dma;
 use aluminos_acpi::{AddressSpace, Psci, SerialKind, SerialPort};
 type Serial = aluminos_serial::Serial<crate::arch::PortIo>;
@@ -53,7 +48,6 @@ pub fn exit(passed: bool, _: Psci) -> ! {
     if !passed { crate::boot_journal::record_reason(format_args!("unsuccessful system exit")); }
     // On a supervised physical boot the debug-exit port has no consumer.
     // End the lease before halting, even when other CPUs still serve the LAN.
-    #[cfg(feature="test-network")]
     if !passed { crate::arch::tco::reset_active_trial(); }
     // QEMU test instrumentation, not hardware discovery or a native system API.
     unsafe {
@@ -62,118 +56,15 @@ pub fn exit(passed: bool, _: Psci) -> ! {
     crate::arch::halt()
 }
 
-#[cfg(not(feature = "test-smp"))]
-#[cfg(not(feature = "test-nvidia"))]
-#[cfg(not(feature = "test-network"))]
-#[cfg(not(feature="test-gpu"))]
-#[cfg(not(feature="test-browser-gpu"))]
-#[cfg(not(feature="test-block"))]
-#[cfg(not(feature="test-audio"))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
-
-#[cfg(feature = "test-nvidia")]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("nvidia-launch-contract.txt");
-
-#[cfg(all(feature = "test-network",not(feature="test-smp")))]
-#[cfg(not(feature="test-browser-gpu"))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-#[cfg(not(all(feature="test-cxx",not(feature="test-browser"),not(feature="test-mesa"))))]
-#[cfg(not(feature="test-browser-google"))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
-#[cfg(all(feature="test-browser-google",not(feature="test-browser-ext4"),not(feature="test-smp"),not(feature="test-browser-gpu")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
-#[cfg(all(feature="test-cxx",not(feature="test-browser"),not(feature="test-mesa"),not(feature="test-cxx-ext4")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("cxx-launch-contract.txt");
-#[cfg(feature = "test-network")]
 pub mod network;
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("system-launch-contract.txt");
 
-#[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
-
-#[cfg(all(feature="test-browser-gpu",not(feature="test-browser-audio"),not(feature="native-x86-kvm-wall-clock")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
-
-#[cfg(all(feature="test-smp",not(feature="test-block"),not(feature="test-network")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
-
-/// Finite focused native-runtime gate budget; TCG is protocol evidence only.
+/// Finite deadline for the explicit SMP qualification workload.
 pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=1_800_000_000_000;
-
-#[cfg(all(feature="test-network",feature="test-smp",not(feature="test-browser-gpu")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("smp-network-launch-contract.txt");
-
-#[cfg(all(feature="test-block",not(feature="test-block-ro"),not(feature="test-ext4-replay"),not(feature="test-cxx-ext4")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-#[cfg(not(feature="test-browser-ext4"))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
-
-#[cfg(all(feature="test-block-ro",not(feature="test-block-fault"),not(feature="test-ext4-read")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");
-
-#[cfg(feature="test-block-short-used")]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-short-used-launch-contract.txt");
-
-#[cfg(feature="test-block-bad-used-id")]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-bad-used-id-launch-contract.txt");
-
-#[cfg(feature="test-block-timeout")]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-timeout-launch-contract.txt");
-
-#[cfg(all(feature="test-audio",not(feature="test-browser-audio")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("audio-launch-contract.txt");
-
-#[cfg(all(feature="test-browser-audio",not(feature="test-browser-audio-large")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-launch-contract.txt");
-
-#[cfg(all(feature="test-browser-audio-large",not(feature="test-browser-desktop-media")))]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contract.txt");
-
-#[cfg(feature="test-browser-desktop-media")]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-browser-local-desktop") {
-    include_bytes!("local-desktop-launch-contract.txt")
-} else {include_bytes!("browser-desktop-media-launch-contract.txt")};
-
-#[cfg(feature="native-x86-kvm-wall-clock")]
-#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-kvm-clock-launch-contract.txt");
-
-#[cfg(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake"))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("system-launch-contract.txt");
-
-#[cfg(feature="test-ext4-read")]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
-
-#[cfg(feature="test-ext4-replay")]
-pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-ext4-namespace") {include_bytes!("ext4-smp-launch-contract.txt")} else {include_bytes!("ext4-replay-launch-contract.txt")};
-
-#[cfg(all(feature="test-cxx-ext4",not(feature="test-vkquake")))]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("cxx-ext4-launch-contract.txt");
-
-#[cfg(feature="test-browser-ext4")]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-ext4-launch-contract.txt");
-
-// Match this board's standalone CXX RAM launch contract.
-pub const CXX_LARGE_BOOT_ARENA: bool = true;
 
 /// Early RAM setup precedes the general PCI inventory. On q35, configuration
 /// mechanism 1 exposes the root slots before the new HHDM exists. Only read
 /// identification here; normal PCI discovery owns device validation and BARs.
-#[cfg(not(feature="test-memory"))]
 pub(crate) fn intel_media_present() -> bool {
     // SAFETY: the sole bootstrap CPU owns the PCI configuration selector.
     unsafe {
@@ -188,4 +79,57 @@ pub(crate) fn intel_media_present() -> bool {
         core::arch::asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") saved, options(nomem, nostack, preserves_flags));
         found
     }
+}
+
+pub(crate) fn virtual_intel_hdmi_port() -> Option<u8> {
+    (core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0).then_some(2)
+}
+
+pub(crate) fn start_trial_watchdog(host: &crate::acpi_host::BootstrapHost, fadt: &[u8],
+    functions: &[aluminos_pci::Function], seconds: u16, console: &mut Console) -> Result<(), crate::acpi_guest::Error> {
+    use crate::acpi_guest::Error;
+    use aluminos_acpi::host::{Host, PciAddress, Width};
+    use core::fmt::Write;
+    let (reset_port, reset_value) = crate::arch::reset_port(fadt).map_err(|_| Error::Resources)?;
+    crate::arch::faults::REPORT_TICKS.store(crate::arch::time::counter_frequency().unwrap_or(0).saturating_mul(2),core::sync::atomic::Ordering::Release);
+    crate::arch::tco::start_lease(host.now_ns(), seconds, reset_port, reset_value);
+    let arm = || -> Result<(), Error> {
+        // Arrow Lake-H exposes the v6 TCO on the SMBus PCI function.
+        let f = functions.iter().find(|f| (f.vendor_id, f.device_id) == (0x8086, 0x7722))
+            .ok_or(Error::MissingDevice)?;
+        let a = f.address;
+        let device = host.pci_open(PciAddress::new(a.segment,a.bus,a.device(),a.function()).map_err(Error::Native)?)
+            .map_err(Error::Native)?;
+        let base = host.pci_read(&device, 0x50, Width::U32);
+        let ctl = host.pci_read(&device, 0x54, Width::U32);
+        host.pci_close(device);
+        let base = u16::try_from(base.map_err(Error::Native)? & !31).map_err(|_| Error::Resources)?;
+        if ctl.map_err(Error::Native)? & (1 << 8) == 0 { return Err(Error::Resources); }
+        // SAFETY: the discovered Arrow Lake-H SMBus function enabled its TCO
+        // I/O window. The sole bootstrap thread owns the timer at this stage.
+        unsafe { crate::arch::tco::arm(base, seconds) }.map_err(|_| Error::Resources)
+    };
+    if let Err(error) = arm() {
+        if !matches!(error, Error::MissingDevice) {
+            writeln!(console,"AluminOS: trial hardware watchdog failed {error:?}; returning to firmware").ok();
+            crate::arch::tco::reset_active_trial();
+            return Err(error);
+        }
+        writeln!(console,"AluminOS: no supported TCO device; trial CPU timer interval_s={seconds}").ok();
+    } else {
+        writeln!(console,"AluminOS: trial hardware watchdog armed interval_s={seconds}").ok();
+    }
+    Ok(())
+}
+
+pub(crate) fn early_display(discover: impl FnOnce() -> Option<aluminos_display::ValidatedBootDisplay>) -> Option<aluminos_display::ValidatedBootDisplay> {
+    use core::fmt::Write;
+    let display = discover()?;
+    crate::boot_console::set_screen(Some(display));
+    writeln!(Console::framebuffer(), "AluminOS: entering ACPI discovery").ok();
+    Some(display)
+}
+pub(crate) fn select_console(serial: Option<Console>) -> Console {
+    if serial.is_some() { crate::boot_console::release_screen(); }
+    serial.unwrap_or_else(Console::framebuffer)
 }

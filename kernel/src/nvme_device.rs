@@ -11,7 +11,6 @@ pub(crate) struct NativeBus {
     backend: Backend,
     memory: ManuallyDrop<DeviceBuffer<'static,'static,'static,'static>>,
     bar_bytes: u64,
-    #[cfg(feature="test-smp-host")]
     route: Option<crate::arch::irq_boot::ServiceRoute>,
 }
 impl Drop for NativeBus {
@@ -27,7 +26,6 @@ impl Drop for NativeBus {
         crate::application_runtime::diagnostic(format_args!("NVMe DMA released bytes={bytes}"));
     }
 }
-#[cfg(feature="test-smp-host")]
 impl aluminos_nvme::controller::InterruptBus for NativeBus {
     type Route=crate::arch::irq_boot::ServiceRoute;
     fn enable_interrupts(&mut self, route: Self::Route) -> Result<()> {
@@ -95,10 +93,8 @@ pub(crate) struct NativeNvme {
     pub(crate) controller: Controller<NativeBus>,
     pub(crate) namespaces: alloc::vec::Vec<aluminos_nvme::identify::Namespace>,
     host: &'static BootstrapHost,
-    #[cfg(feature="test-smp-host")]
     source: Option<crate::arch::irq_boot::ServiceSource>,
 }
-#[cfg(feature="test-smp-host")]
 impl NativeNvme {
     pub(crate) fn prepare_irq(&mut self) -> Result<crate::arch::smp::ServiceIrq> {
         let _mask=Mask::new(self.host);
@@ -117,12 +113,11 @@ impl NativeNvme {
 }
 pub(crate) fn initialize(host: &'static BootstrapHost, mut backend: Backend, console: &mut impl core::fmt::Write) -> Result<NativeNvme> {
     let _mask=Mask::new(host);
-    #[cfg(feature="test-smp-host")]
     let source=Some(backend.service_source().map_err(|_|Error::Controller)?);
     let bar_bytes=backend.bar_len(0).ok_or(Error::Unsupported)?;
     let memory=ManuallyDrop::new(backend.allocate_dma(DMA_BYTES).map_err(|_|Error::Resources)?);
     backend.enable_dma().map_err(|_|Error::Controller)?;
-    let mut controller=Controller::initialize(NativeBus{host,backend,memory,bar_bytes,#[cfg(feature="test-smp-host")]route:None})?;
+    let mut controller=Controller::initialize(NativeBus{host,backend,memory,bar_bytes,route:None})?;
     writeln!(console, "AluminOS: NVMe admin queue ready").ok();
     let info=controller.configure_io()?;
     writeln!(console, "AluminOS: NVMe I/O queue ready").ok();
@@ -137,5 +132,5 @@ pub(crate) fn initialize(host: &'static BootstrapHost, mut backend: Backend, con
         for &id in page.ids() {namespaces.push(controller.namespace_info(id)?);}
         match page.next_after() {Some(next)=>cursor=next,None=>break}
     }
-    Ok(NativeNvme{controller,namespaces,host,#[cfg(feature="test-smp-host")]source})
+    Ok(NativeNvme{controller,namespaces,host,source})
 }

@@ -166,6 +166,10 @@ def verify_native_symbols(symbols):
 
 
 def adapt_physical(text):
+    # The pinned ANV table lists the same extension twice with the same value.
+    text = replace_once(text,
+        '      /* VK_EXT_device_memory_report */\n      .deviceMemoryReport = true,\n\n      /* VK_EXT_graphics_pipeline_library */',
+        '      /* VK_EXT_graphics_pipeline_library */')
     for name in ('i915/anv_device.h', 'xe/anv_device.h', 'common/intel_common.h',
                  'common/xe/intel_gem.h', 'common/xe/intel_queue.h'):
         text = replace_once(text, '#include "' + name + '"\n', '')
@@ -402,8 +406,7 @@ def run(work, sdk, env):
     objects = []
     for path in sources:
         obj = out / (path.stem + '.o')
-        command = nvk_command(entry, obj, path)
-        command[1:1] = ['-I' + str(p) for p in includes]
+        command = nvk_command(entry, obj, path, includes)
         if path.name.startswith('genX_'):
             command += ['-DGFX_VERx10=125']
         command += ['-DANV_SUPPORT_RT=0', '-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]

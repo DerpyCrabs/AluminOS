@@ -47,6 +47,12 @@ mod native {
             _: &crate::boot_launch::VerifiedIntelGpu) -> Result<Self, Error> {
             Err(Error::Platform)
         }
+        /// The virt launch contract has no assigned NVIDIA PCI group.
+
+        pub(crate) fn from_vfio_contract(_: &'a Interpreter<'_>,
+            _: &crate::boot_launch::VerifiedNvidiaDma) -> Result<Self, Error> {
+            Err(Error::Platform)
+        }
         /// # Safety
         /// Caller validated the trusted bootloader-delivered harness module against
         /// this exact board/QEMU executable+version and complete immutable launch
@@ -84,7 +90,6 @@ mod native {
         /// Its table accesses use coherent guest RAM and its TRANSLATER is in
         /// the direct guest physical namespace. This does not generalize the
         /// PCI coherence result to arbitrary physical interrupt controllers.
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn its_address(&self, identifier: u32) -> Result<u64, Error> {
             let madt = aluminos_acpi::interrupts::Madt::parse(self.acpi.madt())
                 .map_err(|_| Error::Firmware)?;
@@ -131,3 +136,6 @@ mod native {
         }
     }
 }
+
+// This board's sealed DMA contract admits only its emulated devices.
+pub(crate) fn intel_endpoint(_bus: u8, _device: u8, _function: u8, _id: u32) -> bool { false }

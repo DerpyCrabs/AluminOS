@@ -2,7 +2,7 @@
 use alloc::boxed::Box;
 use core::{ffi::c_void, sync::atomic::{AtomicU64, Ordering}};
 use aluminos_executor::{NativeServices, Runtime, Task};
-use crate::smp_frames::{barrier, ROUNDS};
+use crate::arch::smp_frames::{barrier, ROUNDS};
 use aluminos_acpi::host::InterruptState;
 struct Backend;
 static BACKEND: Backend = Backend;

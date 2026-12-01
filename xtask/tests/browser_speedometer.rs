@@ -3,7 +3,7 @@ use std::path::Path;
 #[test]
 fn speedometer_inherits_exact_arm_diagnostic_profile() {
     let case=ImageCase::BrowserSpeedometer;
-    assert_eq!(case.id(),"browser-speedometer");assert_eq!(case.feature(),Some("test-browser-speedometer"));
+    assert_eq!(case.id(),"browser-speedometer");
     assert!(case.is_browser() && case.is_diagnostic_browser() && case.uses_network() && case.uses_display());
     let args=xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),case);
     assert_eq!(args,xtask::qemu_args_for_case(Arch::Aarch64,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),ImageCase::BrowserGoogle));

@@ -1,12 +1,12 @@
 #[path = "../../../arch/aarch64/irq_boot.rs"]
-mod arm;
+pub mod arm;
 #[path = "../../../arch/x86_64/irq_boot.rs"]
-mod x86;
+pub mod x86;
 
 #[test]
 fn service_rd_partition_excludes_primary_and_preserves_exact_bounds() {
     use arm::{Error, service_rd_offset as offset};
-    let base = 0x5100_0000;
+    let base = arm::SECONDARY_GICR_VA;
     assert_eq!(offset(base, 0x80000, 0, base + 0x40000), Ok(0x40000));
     assert_eq!(offset(base, 0x80000, 0x40000, base), Ok(0));
     assert_eq!(offset(base, 0x80000, 0, base + 0x70000), Ok(0x70000));

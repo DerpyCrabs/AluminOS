@@ -167,10 +167,7 @@ mod owned {
                 let range=usable.iter_mut().find(|r|r.start()==wc.start() && r.end()>wc.end())
                     .ok_or(Error::InvalidBacking)?;
                 *range=PhysRange::new(wc.end(),range.end().get()-wc.end().get()).map_err(|_|Error::InvalidBacking)?;
-                #[cfg(target_arch="x86_64")]
                 if !active.contains_wc_ram(wc,hhdm) {return Err(Error::Unmapped);}
-                #[cfg(not(target_arch="x86_64"))]
-                return Err(Error::InvalidBacking);
                 Some(NumericFramePool::memory_backed(&[wc],&[])?)
             } else { None };
             for &range in &usable {
@@ -202,6 +199,9 @@ mod owned {
         hhdm: u64,
     }
     impl Frames {
+        pub(crate) fn reserve_extent_slots(&self, slots: usize) -> Result<(), Error> {
+            with_local_interrupts_masked(|| self.pool.reserve_extent_slots(slots)).map_err(Error::from)
+        }
         pub fn memory_budget(&self) -> (u64,u64) { with_local_interrupts_masked(||self.pool.memory_budget()) }
         /// Numeric extent count/free pages/largest free extent; no exposed lease.
         pub fn availability(&self) -> (usize,u64,u64) {with_local_interrupts_masked(||self.pool.availability())}

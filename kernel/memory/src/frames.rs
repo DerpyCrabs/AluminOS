@@ -319,6 +319,10 @@ pub struct NumericFramePool<const N: usize> {
 }
 
 impl<const N: usize> NumericFramePool<N> {
+    /// Preallocate numeric slots for callers that measure heap use during concurrent leases.
+    pub fn reserve_extent_slots(&self, slots: usize) -> Result<(), FrameError> {
+        self.state.lock().prepare_slots(slots)
+    }
     /// Accept disjoint, page-aligned usable ranges, in any order. Subtract the
     /// union of all reservations (which may overlap or extend outside usable RAM).
     /// Reservations are permanent and must be supplied before allocation begins.

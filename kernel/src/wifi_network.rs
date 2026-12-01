@@ -72,7 +72,6 @@ pub(crate) fn publish(mac: [u8; 6]) -> Owner {
 pub(crate) fn subscribe(worker: &Arc<Channel>) { *WORKER.lock() = Some(Arc::downgrade(worker)); }
 pub(crate) fn claim() -> Option<Handoff> { CLIENT.lock().take() }
 
-#[cfg(all(target_arch="x86_64",feature="test-input"))]
 pub(crate) fn early_journal(
     host: &crate::acpi_host::BootstrapHost,
     radio: &mut crate::acpi_guest::WifiBoot,

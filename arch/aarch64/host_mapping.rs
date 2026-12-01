@@ -16,7 +16,6 @@ impl HostMappings {
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.retire(owner).map_err(Error::OwnedMemory)
     }
-    #[cfg(feature="test-smp-memory")]
     pub(crate) fn metrics(&self) -> [u64; 7] { self.0.metrics() }
     /// # Safety
     /// Permanently consumes the exclusive Active owner, after all bootstrap
@@ -26,12 +25,8 @@ impl HostMappings {
         unsafe { super::shared::SharedMappings::new(active) }.map(Self)
     }
     pub(crate) fn map(&self, pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, Error> {
-        #[cfg(feature="test-browser-google")]
         let clock = crate::arch::time::CounterReader::for_current().map_err(Error::Clock)?;
-        #[cfg(feature="test-browser-google")]
         let profile = Some(&clock);
-        #[cfg(not(feature="test-browser-google"))]
-        let profile = None;
         self.0.admit_current().map_err(Error::OwnedMemory)?.map_profiled(pages, layout, profile).map_err(Error::OwnedMemory)
     }
     pub(crate) fn protect(&self, owner: &mut OwnedMapping, access: Access) -> Result<(), Error> {
@@ -50,9 +45,6 @@ impl HostMappings {
     }
     pub(crate) fn with_display<R>(&self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, super::Error> {
         self.0.admit_current()?.with_display(operation)
-    }
-    pub(crate) fn present(&self, frame: &aluminos_scene::Frame) -> Result<(), super::Error> {
-        self.0.admit_current()?.present(frame)
     }
     /// # Safety
     /// Caller owns the permanent MMIO backing and virtual aperture, excludes all

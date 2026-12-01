@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
-source=(root/'kernel/src/nvidia_probe.rs').read_text()
+source=(root/'kernel/src/nvidia/nvidia_probe.rs').read_text()
 stage=source[source.index('    fn stage<T>'):source.index('    fn initialize_scanouts')]
 poll=source[source.index('    fn poll_upload'):source.index('/// Retained firmware queue ownership')]
 pending=source[source.index('struct PendingCopy {'):source.index('#[cfg(not(test))]\nimpl RetainedCopy {')]
@@ -17,7 +17,7 @@ mod aluminos_acpi {pub mod host {
  pub trait Host {fn now_ns(&self)->u64;}
 }}
 mod aluminos_display {#[derive(Debug,PartialEq)] pub enum Error {Device,InvalidFrame}}
-#[path="'''+str(root/'kernel/src/nvidia_ce.rs')+r'''"] mod nvidia_ce;
+#[path="'''+str(root/'kernel/src/nvidia/nvidia_ce.rs')+r'''"] mod nvidia_ce;
 #[derive(Debug)] struct Error;
 impl From<aluminos_acpi::host::HostError> for Error {fn from(_:aluminos_acpi::host::HostError)->Self{Self}}
 struct Host(Cell<u64>);
@@ -37,7 +37,7 @@ struct RetainedCopy {
  device:(),irq:Irq,
  host:Host,commands:u32,get:u32,failed:bool,pending:Option<PendingCopy>,
  data:Option<Buffer>,readback:Option<Buffer>,surface:Surface,scanouts:Vec<(Surface,(u64,u64),u64)>,
- verified:u32,timings:[u64;4],total_ns:u64,max_ns:u64,put:u32,serial:u32,
+ verified:u32,timings:[u64;4],put:u32,serial:u32,
 }
 fn read_display_notifier(value:&u32,offset:usize)->Result<u32,Error>{assert_eq!(offset,8192);Ok(*value)}
 '''+pending+r'''
@@ -49,7 +49,7 @@ fn fresh(verify:bool)->RetainedCopy {
   pending:Some(PendingCopy {start:5,submitted:10,fenced:None,next:0,serial:2,verify,bytes:4,
    completion:nvidia_ce::ValueCompletion::new(2,10,100,4)}),
   data:Some(Buffer(vec![1;4])),readback:Some(Buffer(vec![1;4])),surface:Surface{bytes:4,pitch:4,height:1},scanouts:vec![(Surface{bytes:4,pitch:4,height:1},(65536,65536),0x10000000)],
-  verified:0,timings:[0;4],total_ns:0,max_ns:0,put:511,serial:1}
+  verified:0,timings:[0;4],put:511,serial:1}
 }
 fn unchanged(c:&RetainedCopy){assert_eq!(c.put,511);assert_eq!(c.serial,1);assert_eq!(c.verified,0);assert_eq!(c.data.as_ref().unwrap().0,[1;4]);}
 fn main(){

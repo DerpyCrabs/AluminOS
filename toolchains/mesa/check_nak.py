@@ -61,7 +61,7 @@ pub extern "C" fn aluminos_nak_configure_debug(flags: u32) -> bool { DEBUG.confi
     # Runtime tests remain cfg(test), validated separately from the production rlib.
     source = source.replace('eprintln!', 'mesa_log!').replace('eprint!', 'mesa_print!')
     source = source.replace('10_f32.powf((loop_depth + 1.0).log2()) as u64', 'crate::runtime::loop_weight(loop_depth)')
-    for module in ('graph', 'net_live', 'tests'):
+    for module in ('graph', 'net_live'):
         source = source.replace('mod ' + module + ' {', 'mod ' + module + ' {\n    use alloc::vec::Vec;')
     return source + '\n'
 
@@ -82,6 +82,13 @@ def prepare_nak(source, out):
                 'macro_rules! mesa_log { () => { crate::runtime::log(format_args!("")) }; ($($arg:tt)*) => { crate::runtime::log(format_args!($($arg)*)) }; }\n'
                 'macro_rules! mesa_print { ($($arg:tt)*) => { crate::runtime::print(format_args!($($arg)*), false) }; }\n'
                 'mod runtime;\n#[cfg(test)] mod runtime_host;\n#[cfg(test)] mod runtime_tests;\n' + adapted)
+        # These upstream modules also serve the pre-SM75 backends omitted above.
+        # Keep the shared IR/legalizer definitions intact when building our subset.
+        if path.stem in ('ir', 'legalize'):
+            adapted = '#![allow(dead_code)]\n' + adapted
+        if path.stem in ('ir', 'from_nir', 'qmd'):
+            # Preserve Mesa's F/I/U constructors and size_B unit convention.
+            adapted = '#![allow(non_snake_case)]\n' + adapted
         if path.stem != 'lib':
             lines = adapted.splitlines(keepends=True)
             index = max((i + 1 for i, line in enumerate(lines) if line.startswith('#![')), default=0)
@@ -89,7 +96,7 @@ def prepare_nak(source, out):
             adapted = ''.join(lines)
         write_changed(out / path.name, adapted.encode())
     for dest, original in [('runtime', 'nak_runtime'), ('runtime_host', 'nak_runtime_host'),
-                           ('runtime_tests', 'nak_runtime_tests')]:
+                           ('runtime_tests', 'nak_runtime_tests'), ('compile_guard', 'compile_guard')]:
         write_changed(out / (dest + '.rs'), (here / (original + '.rs')).read_bytes())
 
 
@@ -210,7 +217,10 @@ def run(work, export_store=False):
                         *links, '-Clink-arg=' + str(work / 'compiler-no-std-host/errno.o'),
                         '-Clink-arg=' + str(fixture), '-Clink-arg=' + str(out / 'compiler_layout.o'),
                         '-o', str(exporter)], cwd=build, check=True)
-        subprocess.run([str(exporter), str(out / 'compute-image.bin')], check=True)
+        generated = out / 'compute-image.bin'
+        subprocess.run([str(exporter), str(generated)], check=True)
+        if generated.read_bytes() != (here / 'fixtures/sm86-compute.bin').read_bytes():
+            raise ValueError('NAK exporter disagrees with the SM86 compute qualification fixture')
 
 
 if __name__ == '__main__':

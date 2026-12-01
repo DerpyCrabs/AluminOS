@@ -1,5 +1,5 @@
 //! x86 coherent DMA facade. Active proves WB through PAT/MTRR and alias checks.
-pub use crate::dma::{CpuBuffer, DeviceBuffer, Direction, Domain, Error};
+use crate::dma::Error;
 /// Called only while CpuBuffer exclusively owns initialized Normal WB pages.
 /// CPUID controls both instruction admission and the cache-line stride.
 pub(crate) fn clean_owned_pages(bytes:&mut [u8])->Result<(),Error> {
@@ -35,4 +35,33 @@ pub fn acquire() {
 }
 pub fn before_doorbell() {
     unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) }
+}
+
+pub(crate) fn write_scanout(surface: &mut [u8], input: &[u8]) -> Result<(), Error> {
+    if surface.len() != input.len() { return Err(Error::Bounds); }
+    if !surface.as_ptr().addr().is_multiple_of(64) || !surface.len().is_multiple_of(64) {
+        return Err(Error::Bounds);
+    }
+    for (dst, src) in surface.chunks_exact_mut(16).zip(input.chunks_exact(16)) {
+        // SAFETY: two complete words fit each chunk. MOVNTI accepts these
+        // aligned destination words. The slices guarantee disjoint ownership.
+        unsafe {
+            core::arch::asm!(
+                "mov {a:r}, [{src}]", "mov {b:r}, [{src}+8]",
+                "movnti [{dst}], {a:r}", "movnti [{dst}+8], {b:r}",
+                src=in(reg) src.as_ptr(), dst=in(reg) dst.as_mut_ptr(),
+                a=out(reg) _, b=out(reg) _, options(nostack,preserves_flags)
+            );
+        }
+    }
+    publish();
+    Ok(())
+}
+
+/// # Safety
+/// Entry points into the retained cacheable VT-d context table. Before this
+/// table is admitted, Translation::for_buffer calls clean_owned_pages on the
+/// bootstrap CPU and requires its CLFSH capability check to succeed.
+pub(crate) unsafe fn clean_context_entry(entry: *const u64) {
+    unsafe { core::arch::x86_64::_mm_clflush(entry.cast()); }
 }

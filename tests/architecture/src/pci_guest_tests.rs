@@ -1,6 +1,5 @@
 //! Pure production preflight only; no fake Host, configuration reads or firmware interpreter.
-#[path = "../../../kernel/src/pci_guest.rs"]
-mod guest;
+use crate::pci_guest as guest;
 use aluminos_acpi::pci::{ResourceKind, Window};
 use aluminos_pci::{Address, Width};
 use guest::*;

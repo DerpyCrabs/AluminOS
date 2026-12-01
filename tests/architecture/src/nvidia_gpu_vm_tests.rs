@@ -1,5 +1,4 @@
-#[path="../../../kernel/src/nvidia_gpu_vm.rs"]
-mod vm;
+use crate::nvidia_gpu_vm as vm;
 use vm::{Aperture,Mapping};
 #[test]
 fn firmware_vram_directory_rejects_leaf_aperture_reserved_bits_and_bounds() {

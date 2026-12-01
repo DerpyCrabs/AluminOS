@@ -8,7 +8,6 @@ use aluminos_scheduler::WaitToken;
 // Fatal-only diagnostics use the retained browser console directly; never Host.
 macro_rules! backend_failure {
     ($fatal:expr) => {{
-        #[cfg(feature="test-browser")]
         crate::browser_guest::native_failure(format_args!("backend line={}", line!()));
         ($fatal)()
     }};
@@ -32,7 +31,6 @@ fn file_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:F
 }
 // Disk permissions alone cannot establish lifetime immutability. Private views
 // own a populated copy; shared views need a coherent pager before admission.
-#[cfg(any(test,feature="native-ext4"))]
 fn disk_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:FileView,max_pages:u64)->Result<(usize,usize)>{
     if view!=FileView::Private || m.kind!=FileKind::Regular{return Err(Error::Unsupported)}
     file_view_plan(m,offset,length,access,view,max_pages)
@@ -109,10 +107,10 @@ impl DirectorySnapshot for DirectoryData {
 struct Object { path: String, metadata: Metadata }
 /// Only this module can reach the filesystem. There is deliberately no unlink,
 /// rename, replacement or external mutable-filesystem capability.
-struct SharedFiles { store: spin::Mutex<FileStore> }
-struct FileStore { fs: RamFilesystem, objects: Vec<Object>, policy: PermissionPolicy, max_file_len: usize, imported: bool }
+pub(crate) struct SharedFiles { pub(crate) store: spin::Mutex<FileStore> }
+pub(crate) struct FileStore { fs: RamFilesystem, objects: Vec<Object>, policy: PermissionPolicy, max_file_len: usize, imported: bool }
 impl FileStore {
-    fn new(max_file_len: usize, policy: PermissionPolicy, now: Timestamp) -> Result<Self> {
+    pub(crate) fn new(max_file_len: usize, policy: PermissionPolicy, now: Timestamp) -> Result<Self> {
         valid_time(now)?;
         let mut objects = Vec::new();
         objects.try_reserve_exact(1).map_err(|_| Error::Exhausted)?;
@@ -183,7 +181,7 @@ impl FileStore {
         self.traverse(p)?;
         self.objects.iter().position(|o| o.path == p).ok_or(Error::Missing)
     }
-    fn open(&mut self, p: &str, o: OpenOptions, now: Timestamp) -> Result<usize> {
+    pub(crate) fn open(&mut self, p: &str, o: OpenOptions, now: Timestamp) -> Result<usize> {
         path(p.as_bytes())?;
         self.traverse(p)?;
         valid_time(now)?;
@@ -242,20 +240,20 @@ impl FileStore {
         self.objects.push(Object { path: owned, metadata: metadata(self.objects.len() as u64 + 1, FileKind::Directory, permissions, now) });
         Ok(())
     }
-    fn metadata(&mut self, i: usize) -> Result<Metadata> {
+    pub(crate) fn metadata(&mut self, i: usize) -> Result<Metadata> {
         let object = self.objects.get(i).ok_or(Error::BadHandle)?;
         let mut m = object.metadata;
         m.length = self.fs.metadata(&object.path).map_err(fs_error)?.len;
         Ok(m)
     }
-    fn read(&mut self, i: usize, offset: u64, output: &mut [u8], now: Timestamp) -> Result<usize> {
+    pub(crate) fn read(&mut self, i: usize, offset: u64, output: &mut [u8], now: Timestamp) -> Result<usize> {
         valid_time(now)?;
         let object = self.objects.get_mut(i).ok_or(Error::BadHandle)?;
         let n = self.fs.read(&object.path, offset, output).map_err(fs_error)?;
         object.metadata.accessed = now;
         Ok(n)
     }
-    fn write(&mut self, i: usize, position: WritePosition, input: &[u8], now: Timestamp) -> Result<WriteResult> {
+    pub(crate) fn write(&mut self, i: usize, position: WritePosition, input: &[u8], now: Timestamp) -> Result<WriteResult> {
         valid_time(now)?;
         let object = self.objects.get_mut(i).ok_or(Error::BadHandle)?;
         if !object.metadata.permissions.write { return Err(Error::Denied); }
@@ -324,10 +322,11 @@ fn metadata(object: u64, kind: FileKind, permissions: Permissions, now: Timestam
 }
 
 struct WaitEntry { address: usize, token: Arc<WaitToken>, users: usize }
-struct WaitRegistry { entries: Vec<Option<WaitEntry>> }
+pub(crate) struct WaitRegistry { entries: Vec<Option<WaitEntry>> }
 impl WaitRegistry {
-    fn new() -> Self { Self { entries: Vec::new() } }
-    fn acquire(&mut self, address: usize) -> Result<Arc<WaitToken>> {
+    pub(crate) fn is_empty(&self) -> bool { self.entries.iter().all(Option::is_none) }
+    pub(crate) fn new() -> Self { Self { entries: Vec::new() } }
+    pub(crate) fn acquire(&mut self, address: usize) -> Result<Arc<WaitToken>> {
         if let Some(e) = self.entries.iter_mut().flatten().find(|e| e.address == address) {
             e.users = e.users.checked_add(1).ok_or(Error::Exhausted)?;
             return Ok(Arc::clone(&e.token));
@@ -340,10 +339,10 @@ impl WaitRegistry {
         self.entries[index] = Some(WaitEntry { address, token: Arc::clone(&token), users: 1 });
         Ok(token)
     }
-    fn find(&self, address: usize) -> Option<Arc<WaitToken>> {
+    pub(crate) fn find(&self, address: usize) -> Option<Arc<WaitToken>> {
         self.entries.iter().flatten().find(|e| e.address == address).map(|e| Arc::clone(&e.token))
     }
-    fn release(&mut self, address: usize) {
+    pub(crate) fn release(&mut self, address: usize) {
         if let Some(slot) = self.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.address == address)) {
             if let Some(e) = slot.as_mut() { e.users -= 1; if e.users == 0 { *slot = None; } }
         }
@@ -379,9 +378,9 @@ unsafe impl MappingLease for NativeMapping {
     }
 }
 
-#[cfg(all(not(test), any(feature="test-cxx",feature="test-ext4-namespace")))]
+#[cfg(not(test))]
 pub use production::*;
-#[cfg(all(not(test), any(feature="test-cxx",feature="test-ext4-namespace")))]
+#[cfg(not(test))]
 mod production {
     use super::*;
     use crate::arch;
@@ -422,7 +421,6 @@ mod production {
     pub struct VmAdmission { pub current_stack: fn()->bool, pub anonymous: bool }
     enum PageBacking {
         Frames(ManuallyDrop<Pages<'static>>),
-        #[cfg(feature="test-cxx")]
         Owned(ManuallyDrop<arch::memory::owned::OwnedMapping>, VmAdmission, fn()->!),
     }
     pub struct NativePages { host: &'static BootstrapHost, backing: PageBacking, bytes: usize }
@@ -441,7 +439,6 @@ mod production {
         fn base(&self) -> NonNull<u8> {
             let address = match &self.backing {
                 PageBacking::Frames(pages) => pages.address(),
-                #[cfg(feature="test-cxx")]
                 PageBacking::Owned(owner, _, _) => owner.address() as usize,
             };
             NonNull::new(address as *mut u8).expect("admitted page address")
@@ -453,7 +450,6 @@ mod production {
             let _mask = IrqMask::new(self.host);
             match &mut self.backing {
                 PageBacking::Frames(pages)=>unsafe { ManuallyDrop::drop(pages); },
-                #[cfg(feature="test-cxx")]
                 PageBacking::Owned(owner,admission,fatal)=>{
                     if !(admission.current_stack)(){backend_failure!(fatal);}
                     // Exact owned view is consumed only after foreign quiescence.
@@ -463,20 +459,18 @@ mod production {
             }
         }
     }
-    #[cfg(feature="native-ext4")]
     struct DiskFile { file:crate::ext4_native::File<'static,'static>, scheduler:NativeSchedulerAccess, context:fn()->bool, fatal:fn()->! }
-    #[cfg(feature="native-ext4")]
     impl Drop for DiskFile {fn drop(&mut self){
         if !(self.context)()||self.scheduler.current().map(|s|s.scheduler_id()).ok()!=Some(self.file.scheduler_id()){(self.fatal)()}
         // The inner file queues retirement on its authenticated home; no wait.
     }}
     enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata), Null(Metadata),
-        #[cfg(feature="native-ext4")] Ext4(DiskFile),
+        Ext4(DiskFile),
     }
-    enum Snapshot { Ram(DirectoryData), #[cfg(feature="native-ext4")] Ext4(crate::ext4_native::Directory<'static>) }
+    enum Snapshot { Ram(DirectoryData), Ext4(crate::ext4_native::Directory<'static>) }
     impl DirectorySnapshot for Snapshot {
-        fn len(&self)->usize{match self{Self::Ram(data)=>data.len(),#[cfg(feature="native-ext4")] Self::Ext4(data)=>data.len()}}
-        fn entry(&self,index:usize)->Option<DirectoryEntry<'_>>{match self{Self::Ram(data)=>data.entry(index),#[cfg(feature="native-ext4")] Self::Ext4(data)=>data.entry(index)}}
+        fn len(&self)->usize{match self{Self::Ram(data)=>data.len(),Self::Ext4(data)=>data.len()}}
+        fn entry(&self,index:usize)->Option<DirectoryEntry<'_>>{match self{Self::Ram(data)=>data.entry(index),Self::Ext4(data)=>data.entry(index)}}
     }
     /// An owned reference to the private store, not a descriptor or a public path.
     pub struct OwnedFile {
@@ -503,12 +497,11 @@ mod production {
         hooks: Hooks,
         vm: Option<VmAdmission>,
         files: ManuallyDrop<Arc<SharedFiles>>,
-        #[cfg(feature="native-ext4")] disk:Option<crate::ext4_native::Mount<'static,'static>>,
+        disk:Option<crate::ext4_native::Mount<'static,'static>>,
         waits: spin::Mutex<WaitRegistry>,
         tasks: spin::Mutex<Vec<Option<TaskName>>>,
     }
     impl Backend {
-        #[cfg(feature="test-mapping-benchmark")]
         pub(crate) fn benchmark_guarded_mapping(&self,count:usize)->Result<NativeMapping> {
             self.vm_admitted()?; let _mask=IrqMask::new(self.host);
             if count==0 || count as u64>arch::memory::owned::MAX_PAGES {return Err(Error::Invalid);}
@@ -540,31 +533,27 @@ mod production {
             let _mask = IrqMask::new(host);
             let now = valid_time((hooks.wall)()?)?;
             Ok(Self { host, frames, scheduler, component, hooks, vm: None,
-                #[cfg(feature="native-ext4")] disk:None,
+                disk:None,
                 files: ManuallyDrop::new(Arc::new(SharedFiles { store: spin::Mutex::new(FileStore::new(max_file_len, policy, now)?) })),
                 waits: spin::Mutex::new(WaitRegistry::new()), tasks: spin::Mutex::new(Vec::new()) })
         }
         /// Install before publishing any capabilities. The retained service and
         /// scheduler must outlive this backend. No RAM fallback follows errors.
-        #[cfg(feature="native-ext4")]
         pub fn install_ext4(&mut self,mount:crate::ext4_native::Mount<'static,'static>)->Result<()>{
             self.check();let _mask=IrqMask::new(self.host);
             if self.disk.is_some()||Arc::strong_count(&self.files)!=1||self.files.store.lock().imported{return Err(Error::Busy)}
             if self.scheduler.current().map_err(|_|Error::Denied)?.scheduler_id()!=mount.scheduler_id(){return Err(Error::Denied)}
             self.disk=Some(mount);Ok(())
         }
-        #[cfg(feature="native-ext4")]
         fn disk(&self)->Result<Option<&crate::ext4_native::Mount<'static,'static>>>{
             self.check();if let Some(mount)=&self.disk{
                 if self.scheduler.current().map_err(|_|Error::Denied)?.scheduler_id()!=mount.scheduler_id(){return Err(Error::Denied)}
             }Ok(self.disk.as_ref())
         }
-        #[cfg(feature="native-ext4")]
         fn disk_file<'f>(&self,file:&'f OwnedFile)->Result<Option<&'f crate::ext4_native::File<'static,'static>>>{
             self.check();self.validate(file)?;self.disk()?;
             Ok(match &file.resource{Resource::Ext4(file)=>Some(&file.file),_=>None})
         }
-        #[cfg(feature="native-ext4")]
         fn own_disk(&self,file:crate::ext4_native::File<'static,'static>,access:Access)->OwnedFile{
             let _mask=IrqMask::new(self.host);
             OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),access,
@@ -582,7 +571,7 @@ mod production {
         /// destroyed under the same real IRQ mask. No scheduling or callbacks
         /// occur except the constructor-qualified timestamp/context services.
         pub fn install_resources(&mut self, files: &[ResourceFile<'_>]) -> Result<()> {
-            #[cfg(feature="native-ext4")] if self.disk.is_some(){return Err(Error::Busy)}
+            if self.disk.is_some(){return Err(Error::Busy)}
             self.check();
             let _mask = IrqMask::new(self.host);
             let now = self.time()?;
@@ -608,21 +597,15 @@ mod production {
             self.check();
             if self.vm.is_some(){return Err(Error::Busy);}
             if !(admission.current_stack)(){return Err(Error::Denied);}
-            #[cfg(not(feature="test-cxx"))]
-            {let _=admission;return Err(Error::Unsupported);}
-            #[cfg(feature="test-cxx")]
             {self.vm=Some(admission);Ok(())}
         }
-        #[cfg(feature="test-cxx")]
         fn vm_admitted(&self)->Result<VmAdmission>{
             self.check();let admission=self.vm.ok_or(Error::Unsupported)?;
             if !(admission.current_stack)(){return Err(Error::Denied);}Ok(admission)
         }
-        #[cfg(feature="test-cxx")]
         fn publish_view(&self,pages:Pages<'static>,access:MappingAccess)->Result<NativeMapping>{
             self.publish_view_layout(pages,access,arch::memory::owned::Layout::Plain)
         }
-        #[cfg(feature="test-cxx")]
         fn publish_view_layout(&self,pages:Pages<'static>,access:MappingAccess,layout:arch::memory::owned::Layout)->Result<NativeMapping>{
             // All initialization ended before transfer; no HHDM access follows.
             let mut owner=self.host.map_owned(pages,layout).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));
@@ -709,7 +692,9 @@ mod production {
             let _mask = IrqMask::new(self.host);
             // Pre-publication disposal only (constructor safety contract).
             unsafe { ManuallyDrop::drop(&mut self.files); }
-            for slot in self.waits.get_mut().entries.iter_mut() { *slot = None; }
+            let waits=self.waits.get_mut();
+            for slot in waits.entries.iter_mut() { *slot = None; }
+            debug_assert!(waits.is_empty());
         }
     }
     // SAFETY: resources and mutation are masked; only scheduler calls switch,
@@ -717,9 +702,7 @@ mod production {
     // explicit in unsafe construction/registration, not fabricated authorities.
     unsafe impl NativeServices for Backend {
         type Pages = NativePages;
-        #[cfg(feature="test-cxx")] type Reservation = NativeReservation;
-        #[cfg(not(feature="test-cxx"))] type Reservation = NoReservation;
-        #[cfg(feature="test-cxx")]
+        type Reservation = NativeReservation;
         fn reserve_address_space(&self, bytes: usize, alignment: usize) -> Result<NativeReservation> {
             if !arch::memory::owned::RESERVATIONS_SUPPORTED { return Err(Error::Unsupported); }
             let admission = self.vm_admitted()?;
@@ -727,13 +710,11 @@ mod production {
             let _mask = IrqMask::new(self.host);
             self.host.reserve_owned(bytes as u64, alignment as u64).map(NativeReservation).map_err(|_| Error::Exhausted)
         }
-        #[cfg(feature="test-cxx")]
         fn prepare_commit_metadata(&self, owner: &mut NativeReservation, offset: usize, bytes: usize) -> Result<()> {
             self.vm_admitted()?; let _mask = IrqMask::new(self.host);
             if !owner.0.can_commit(offset as u64, bytes as u64) { return Err(Error::Invalid); }
             owner.0.prepare_commit(offset as u64, bytes as u64).map_err(|_| Error::Exhausted)
         }
-        #[cfg(feature="test-cxx")]
         fn prepare_commit_pages(&self, count: usize) -> Result<NativePages> {
             self.vm_admitted()?; let _mask = IrqMask::new(self.host);
             if count == 0 || count as u64 > arch::memory::owned::MAX_PAGES { return Err(Error::Invalid); }
@@ -741,7 +722,6 @@ mod production {
             let pages = self.frames.allocate_view(count as u64).map_err(|_| Error::Exhausted)?;
             Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), bytes })
         }
-        #[cfg(feature="test-cxx")]
         fn commit_address_space(&self, owner: &mut NativeReservation, offset: usize, pages: NativePages) -> Result<()> {
             self.vm_admitted()?; let _mask = IrqMask::new(self.host);
             let mut pages = ManuallyDrop::new(pages);
@@ -755,29 +735,22 @@ mod production {
             self.host.commit_owned(&mut owner.0, offset as u64, backing).unwrap_or_else(|_| backend_failure!(self.hooks.fatal));
             Ok(())
         }
-        #[cfg(feature="test-cxx")]
         fn decommit_address_space(&self, owner: &mut NativeReservation, offset: usize, bytes: usize) -> Result<()> {
             self.vm_admitted()?; let _mask=IrqMask::new(self.host);
             self.host.decommit_owned(&mut owner.0,offset as u64,bytes as u64).map_err(|_|Error::Io)?.release();
             Ok(())
         }
-        #[cfg(feature="test-cxx")]
         fn release_address_space(&self, owner: NativeReservation) -> Result<()> {
             self.vm_admitted()?; let _mask = IrqMask::new(self.host);
             self.host.retire_reserved(owner.0).unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).release();
             Ok(())
         }
-        #[cfg(feature="test-cxx")] type Mapping = NativeMapping;
-        #[cfg(not(feature="test-cxx"))] type Mapping = UnavailableMapping;
+        type Mapping = NativeMapping;
         fn map_zeroed(&self,count:usize,access:MappingAccess)->Result<Self::Mapping>{
-            #[cfg(not(feature="test-cxx"))]
-            {let _=(count,access);Err(Error::Unsupported)}
-            #[cfg(feature="test-cxx")]
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
                 if count==0 || count as u64>arch::memory::owned::MAX_PAGES{return Err(Error::Invalid);}
                 let pages=self.frames.allocate_view(count as u64).map_err(|error| {
-                    #[cfg(any(feature="test-browser-google",feature="test-worker-panic"))]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
                 })?;
@@ -786,13 +759,9 @@ mod production {
             }
         }
         fn map_file(&self,file:&OwnedFile,offset:u64,length:usize,access:MappingAccess,view:FileView)->Result<Self::Mapping>{
-            #[cfg(not(feature="test-cxx"))]
-            {let _=(file,offset,length,access,view);Err(Error::Unsupported)}
-            #[cfg(feature="test-cxx")]
             {
                 self.vm_admitted()?;self.validate(file)?;
                 if !file.access.readable(){return Err(Error::Denied);}
-                #[cfg(feature="native-ext4")]
                 if let Some(disk)=self.disk_file(file)? {
                     let (count,copy)=disk_view_plan(disk.metadata()?,offset,length,access,view,arch::memory::owned::MAX_PAGES)?;
                     let mut pages={
@@ -815,7 +784,6 @@ mod production {
                     let m=s.metadata(index)?;
                     let (count,copy)=file_view_plan(m,offset,length,access,view,arch::memory::owned::MAX_PAGES)?;
                     let mut pages=self.frames.allocate_view(count as u64).map_err(|error| {
-                    #[cfg(any(feature="test-browser-google",feature="test-worker-panic"))]
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
                 })?;
@@ -827,18 +795,12 @@ mod production {
             }
         }
         fn protect_mapping(&self,mapping:&mut Self::Mapping,access:MappingAccess)->Result<()>{
-            #[cfg(not(feature="test-cxx"))]
-            {let _=(mapping,access);Err(Error::Unsupported)}
-            #[cfg(feature="test-cxx")]
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
-                self.host.protect_owned(&mut mapping.owner,match access{MappingAccess::ReadOnly=>arch::memory::owned::Access::ReadOnly,MappingAccess::ReadWrite=>arch::memory::owned::Access::ReadWrite}).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));Ok(())
+                self.host.protect_owned(mapping.owner_mut(),match access{MappingAccess::ReadOnly=>arch::memory::owned::Access::ReadOnly,MappingAccess::ReadWrite=>arch::memory::owned::Access::ReadWrite}).unwrap_or_else(|_|backend_failure!(self.hooks.fatal));Ok(())
             }
         }
         fn release_mapping(&self,mapping:Self::Mapping)->Result<()>{
-            #[cfg(not(feature="test-cxx"))]
-            {match mapping{}}
-            #[cfg(feature="test-cxx")]
             {
                 self.vm_admitted()?;let _mask=IrqMask::new(self.host);
                 let owner=mapping.into_owner();
@@ -849,14 +811,14 @@ mod production {
         type OwnedFile = OwnedFile;
         type Directory = OwnedDirectory;
         fn relative_open(&self,directory:&OwnedFile,bytes:&[u8],options:OpenOptions)->Result<OwnedFile>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(directory)?{let mount=self.disk()?.ok_or(Error::BadHandle)?;return mount.open_relative(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,self.time()?).map(|f|self.own_disk(f,options.access))}
+            if let Some(file)=self.disk_file(directory)?{let mount=self.disk()?.ok_or(Error::BadHandle)?;return mount.open_relative(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,self.time()?).map(|f|self.own_disk(f,options.access))}
             self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
             let now=self.time()?;
             let i=match directory.resource{Resource::File(i)=>self.with_files(|s|s.relative_open(i,bytes,options,now))?,_=>return Err(Error::NotDirectory)};
             Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),resource:Resource::File(i),access:options.access})
         }
         fn snapshot_directory(&self,directory:&OwnedFile)->Result<OwnedDirectory>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(directory)?{let data=file.snapshot_directory()?;return Ok(OwnedDirectory{host:self.host,data:ManuallyDrop::new(Snapshot::Ext4(data))})}
+            if let Some(file)=self.disk_file(directory)?{let data=file.snapshot_directory()?;return Ok(OwnedDirectory{host:self.host,data:ManuallyDrop::new(Snapshot::Ext4(data))})}
             self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
             if !directory.access.readable(){return Err(Error::Denied);}
             let data=match directory.resource{Resource::File(i)=>self.with_files(|s|s.snapshot(i))?,_=>return Err(Error::NotDirectory)};
@@ -879,7 +841,6 @@ mod production {
         fn allocate_pages(&self, count: usize) -> Result<NativePages> {
             self.check(); let _mask = IrqMask::new(self.host);
             let bytes = count.checked_mul(4096).filter(|n| *n != 0 && *n <= isize::MAX as usize).ok_or(Error::Invalid)?;
-            #[cfg(feature="test-cxx")]
             if self.vm.is_some_and(|v|v.anonymous){
                 let admission=self.vm_admitted()?;
                 let mapping=self.map_zeroed(count,MappingAccess::ReadWrite)?;
@@ -892,7 +853,6 @@ mod production {
             self.check();
             if !alignment_pages.is_power_of_two(){return Err(Error::Invalid);}
             if alignment_pages==1{return self.allocate_pages(count);}
-            #[cfg(feature="test-cxx")]
             {
                 if !self.vm.is_some_and(|v|v.anonymous){return Err(Error::Unsupported);}
                 let admission=self.vm_admitted()?;
@@ -902,14 +862,12 @@ mod production {
                 let layout=arch::memory::owned::Layout::aligned(alignment as u64).map_err(|_|Error::Unsupported)?;
                 let _mask=IrqMask::new(self.host);
                 let pages=self.frames.allocate_view(count as u64).map_err(|error|{
-                    #[cfg(feature="test-browser-google")]
                     crate::browser_guest::native_failure(format_args!("aligned-frame-allocation pages={count} alignment={alignment} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error;Error::Exhausted
                 })?;
                 // Frames::allocate already initializes every byte to zero.
                 let mapping=self.publish_view_layout(pages,MappingAccess::ReadWrite,layout)?;
                 let base=mapping.base();
-                #[cfg(feature="test-browser-google")]
                 {
                     use core::sync::atomic::{AtomicBool,Ordering};
                     static REPORTED:AtomicBool=AtomicBool::new(false);
@@ -919,16 +877,14 @@ mod production {
                 }
                 Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),bytes})
             }
-            #[cfg(not(feature="test-cxx"))]
-            {let _=count;Err(Error::Unsupported)}
         }
         fn create_directory(&self, bytes: &[u8], permissions: CreationPermissions) -> Result<()> {
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.create_directory(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,permissions,self.time()?)}
+            if let Some(mount)=self.disk()?{return mount.create_directory(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,permissions,self.time()?)}
             self.check(); let _mask=IrqMask::new(self.host); let now=self.time()?;
             self.with_files(|s| {let p=s.resolve("/",bytes)?; s.create_directory(&p,permissions,now)})
         }
         fn relative_create_directory(&self, directory:&OwnedFile, bytes:&[u8], permissions:CreationPermissions)->Result<()> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(directory)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_create_directory(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,permissions,self.time()?)}
+            if let Some(file)=self.disk_file(directory)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_create_directory(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,permissions,self.time()?)}
             self.check(); let _mask=IrqMask::new(self.host); self.validate(directory)?; let now=self.time()?;
             match directory.resource {
                 Resource::File(i)=>self.with_files(|s| {let p=s.directory_path(i,bytes)?;s.create_directory(&p,permissions,now)}),
@@ -938,24 +894,24 @@ mod production {
         fn open(&self, bytes: &[u8], options: OpenOptions) -> Result<OwnedFile> {
             // Native device endpoint is independent of the mounted disk namespace.
             if bytes==b"/dev/null"{return self.null_file(options)}
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.open(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,self.time()?).map(|f|self.own_disk(f,options.access))}
+            if let Some(mount)=self.disk()?{return mount.open(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,self.time()?).map(|f|self.own_disk(f,options.access))}
             self.check(); let _mask = IrqMask::new(self.host);
             let now = self.time()?;
             let i = self.with_files(|s| {let p=s.resolve("/",bytes)?;s.open(&p, options, now)})?;
             Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Arc::clone(&self.files)), resource: Resource::File(i), access: options.access })
         }
         fn read_at(&self, file: &OwnedFile, offset: u64, out: &mut [u8]) -> Result<usize> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.read_at(offset,out)}
+            if let Some(file)=self.disk_file(file)?{return file.read_at(offset,out)}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
             if !file.access.readable() { return Err(Error::Denied); }
             match file.resource {
                 Resource::File(i) => { let now = self.time()?; self.with_files(|s| s.read(i, offset, out, now)) }
                 Resource::EmptyInput(_) | Resource::Null(_) => Ok(0), Resource::Diagnostic(_) => Err(Error::Denied),
-                #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle),
+                Resource::Ext4(_)=>Err(Error::BadHandle),
             }
         }
         fn write(&self, file: &OwnedFile, position: WritePosition, input: &[u8]) -> Result<WriteResult> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.write(position,input,self.time()?)}
+            if let Some(file)=self.disk_file(file)?{return file.write(position,input,self.time()?)}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
             if !file.access.writable() { return Err(Error::Denied); }
             match file.resource {
@@ -967,54 +923,52 @@ mod production {
                 }
                 Resource::Null(_) => Ok(WriteResult{bytes:input.len(),next:0}),
                 Resource::EmptyInput(_) => Err(Error::Denied),
-                #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle),
+                Resource::Ext4(_)=>Err(Error::BadHandle),
             }
         }
         fn descriptor_closed(&self,file:&OwnedFile){
-            #[cfg(feature="native-ext4")]
             match self.disk_file(file){
                 Ok(Some(file))=>if file.release_locks(self.component.0).is_err(){backend_failure!(self.hooks.fatal)},
                 Ok(None)=>{},Err(_)=>backend_failure!(self.hooks.fatal),
             }
-            #[cfg(not(feature="native-ext4"))] let _=file;
         }
         fn query_file_lock(&self,file:&OwnedFile,start:u64,length:u64,kind:FileLockKind)->Result<Option<FileLock>>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.query_lock(self.component.0,start,length,kind)}
+            if let Some(file)=self.disk_file(file)?{return file.query_lock(self.component.0,start,length,kind)}
             let _=(file,start,length,kind);Err(Error::Unsupported)
         }
         fn set_file_lock(&self,file:&OwnedFile,start:u64,length:u64,kind:Option<FileLockKind>)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.set_lock(self.component.0,start,length,kind)}
+            if let Some(file)=self.disk_file(file)?{return file.set_lock(self.component.0,start,length,kind)}
             let _=(file,start,length,kind);Err(Error::Unsupported)
         }
         fn change_file_permissions(&self,file:&OwnedFile,p:CreationPermissions)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(inner)=self.disk_file(file)?{return self.disk()?.ok_or(Error::BadHandle)?.chmod_file(inner,p,self.time()?)}
+            if let Some(inner)=self.disk_file(file)?{return self.disk()?.ok_or(Error::BadHandle)?.chmod_file(inner,p,self.time()?)}
             let _=(file,p);Err(Error::Unsupported)
         }
         fn change_path_permissions(&self,parent:Option<&OwnedFile>,path:&[u8],p:CreationPermissions)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{
+            if let Some(mount)=self.disk()?{
                 let parent=parent.map(|f|self.disk_file(f)?.ok_or(Error::BadHandle)).transpose()?;
                 return mount.chmod_path(parent,core::str::from_utf8(path).map_err(|_|Error::Invalid)?,p,self.time()?);
             }
             let _=(parent,path,p);Err(Error::Unsupported)
         }
         fn truncate_file(&self,file:&OwnedFile,size:u64)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.truncate(size,self.time()?)}
+            if let Some(file)=self.disk_file(file)?{return file.truncate(size,self.time()?)}
             let _=(file,size);Err(Error::Unsupported)
         }
         fn sync_file(&self,file:&OwnedFile,data_only:bool)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.sync(data_only)}
+            if let Some(file)=self.disk_file(file)?{return file.sync(data_only)}
             let _=(file,data_only);Err(Error::Unsupported)
         }
         fn readlink(&self,bytes:&[u8],output:&mut[u8])->Result<usize>{
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.readlink(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
+            if let Some(mount)=self.disk()?{return mount.readlink(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
             let _=(bytes,output);Err(Error::Unsupported)
         }
         fn relative_readlink(&self,parent:&OwnedFile,bytes:&[u8],output:&mut[u8])->Result<usize>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_readlink(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
+            if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_readlink(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
             let _=(parent,bytes,output);Err(Error::Unsupported)
         }
         fn rename(&self,source:Option<&OwnedFile>,old:&[u8],destination:Option<&OwnedFile>,new:&[u8])->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{
+            if let Some(mount)=self.disk()?{
                 let source=source.map(|f|self.disk_file(f)?.ok_or(Error::BadHandle)).transpose()?;
                 let destination=destination.map(|f|self.disk_file(f)?.ok_or(Error::BadHandle)).transpose()?;
                 return mount.rename(source,core::str::from_utf8(old).map_err(|_|Error::Invalid)?,destination,core::str::from_utf8(new).map_err(|_|Error::Invalid)?,self.time()?);
@@ -1022,34 +976,34 @@ mod production {
             let _=(source,old,destination,new);Err(Error::Unsupported)
         }
         fn remove(&self,bytes:&[u8],directory:bool)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.remove(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
+            if let Some(mount)=self.disk()?{return mount.remove(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
             let _=(bytes,directory);Err(Error::Unsupported)
         }
         fn relative_remove(&self,parent:&OwnedFile,bytes:&[u8],directory:bool)->Result<()>{
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_remove(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
+            if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_remove(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
             let _=(parent,bytes,directory);Err(Error::Unsupported)
         }
         fn file_kind(&self, file: &OwnedFile) -> Result<FileKind> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return Ok(file.kind())}
+            if let Some(file)=self.disk_file(file)?{return Ok(file.kind())}
             Ok(self.metadata(file)?.kind)
         }
         fn metadata(&self, file: &OwnedFile) -> Result<Metadata> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.metadata()}
+            if let Some(file)=self.disk_file(file)?{return file.metadata()}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
-            match file.resource { Resource::File(i) => self.with_files(|s| s.metadata(i)), Resource::EmptyInput(m) | Resource::Diagnostic(m) | Resource::Null(m) => Ok(m), #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle) }
+            match file.resource { Resource::File(i) => self.with_files(|s| s.metadata(i)), Resource::EmptyInput(m) | Resource::Diagnostic(m) | Resource::Null(m) => Ok(m), Resource::Ext4(_)=>Err(Error::BadHandle) }
         }
         fn path_metadata(&self, bytes: &[u8], _follow: bool) -> Result<Metadata> {
             if bytes==b"/dev/null"{return self.null_metadata()}
-            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.path_metadata(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,_follow)}
+            if let Some(mount)=self.disk()?{return mount.path_metadata(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,_follow)}
             self.with_files(|s| { let p = s.resolve("/",bytes)?; s.fs.metadata(&p).map_err(fs_error)?; let i = s.index(&p)?; s.metadata(i) })
         }
         fn relative_metadata(&self, directory: &OwnedFile, bytes: &[u8], _follow: bool) -> Result<Metadata> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(directory)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_metadata(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,_follow)}
+            if let Some(file)=self.disk_file(directory)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_metadata(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,_follow)}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(directory)?;
             match directory.resource { Resource::File(i) => self.with_files(|s| s.relative(i, bytes)), _ => Err(Error::NotDirectory) }
         }
         fn file_path(&self, file: &OwnedFile, out: &mut [u8]) -> Result<usize> {
-            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.directory_path(out)}
+            if let Some(file)=self.disk_file(file)?{return file.directory_path(out)}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
             match file.resource { Resource::File(i) => self.with_files(|s| copy_output(s.objects.get(i).ok_or(Error::BadHandle)?.path.as_bytes(), out)), _ => Err(Error::Missing) }
         }
@@ -1116,7 +1070,6 @@ mod production {
             // Single CPU cooperative execution: no task runs in the gap; IRQ
             // callbacks cannot enter the backend. Scheduler performs atomic
             // compare + registration + switch under its own transferred mask.
-            #[cfg(all(feature="test-browser",target_arch="x86_64",feature="test-network"))]
             let _trace = if deadline.is_none() && crate::browser_guest::wait_tracing::enabled() {
                 let mut name = [0u8;32];
                 let len = self.task_name(_task,&mut name).unwrap_or(0);
@@ -1156,11 +1109,3 @@ mod production {
 #[cfg(test)]
 #[path = "../../tests/personality-backend/helpers.rs"]
 mod tests;
-
-#[cfg(feature="test-smp-memory")]
-#[path = "smp_files.rs"]
-pub(crate) mod smp_files;
-
-#[cfg(feature="test-smp-memory")]
-#[path = "smp_waits.rs"]
-pub(crate) mod smp_waits;

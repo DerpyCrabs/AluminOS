@@ -34,6 +34,51 @@ pub fn initial_bytes() -> Vec<u8> {
         .map(|i| (((i / 512) * 29 + (i % 512) * 7 + 13) % 251) as u8)
         .collect()
 }
+fn expected_written_sector() -> [u8; 512] {
+    std::array::from_fn(|i| ((i * 13 + 109) % 256) as u8)
+}
+
+pub fn prepare_runtime_fixture(directory:&Path, diagnostic:&str) -> Result<(),String> {
+    let disk = match diagnostic {
+        "ext4-namespace" => { TestDisk::create_ext4_namespace(directory)?; return Ok(()); }
+        "ext4-read" => TestDisk::create_ext4(directory)?,
+        "ext4-replay" => TestDisk::create_ext4_recovery(directory)?,
+        _ => { TestDisk::create(directory,diagnostic != "block").map_err(|e|e.to_string())?; return Ok(()); }
+    };
+    fs::write(directory.join("block-expected.raw"),disk.expected_contents()?).map_err(|e|e.to_string())
+}
+pub fn verify_runtime_fixture(directory: &Path, diagnostic: &str, serial: &str) -> Result<(), String> {
+    if matches!(diagnostic,"ext4-read" | "ext4-replay") {
+        let start = "AluminOS: EXT4 fixture begin\n";
+        let end = "AluminOS: EXT4 fixture end\n";
+        // Serial consoles may supply CRLF. Delimit the independent diagnostic
+        // volume so ordinary system-root mount and shutdown records stay intact.
+        let serial = serial.replace("\r\n","\n");
+        if serial.matches(start).count()!=1 || serial.matches(end).count()!=1 {return Err("missing or duplicate ext4 fixture evidence".into());}
+        let (_,tail)=serial.split_once(start).ok_or("missing ext4 begin")?;
+        let (records,_) = tail.split_once(end).ok_or("incomplete ext4 fixture evidence")?;
+        match diagnostic {
+            "ext4-read" => classify_ext4_records(records,false,false)?,
+            _ => classify_ext4_records(records,true,false)?,
+        }
+        let path=directory.join("block-test.raw");
+        let equal=Command::new("cmp").arg("--silent").arg(&path).arg(directory.join("block-expected.raw")).status().map_err(|e|e.to_string())?;
+        if !equal.success(){return Err("whole ext4 fixture differs from expected contents".into());}
+        let recovered = diagnostic == "ext4-replay";
+        return verify_ext4_contents(&path,recovered,recovered);
+    }
+    let readonly = diagnostic != "block";
+    match diagnostic {
+        "block" | "block-ro" => classify_io(serial, readonly, false)?,
+        _ => classify_fault_io(serial, diagnostic.strip_prefix("block-").ok_or("unknown block diagnostic")?, false)?,
+    }
+    let mut expected = initial_bytes();
+    if !readonly { expected[17 * 512..18 * 512].copy_from_slice(&expected_written_sector()); }
+    let actual = fs::read(directory.join("block-test.raw")).map_err(|error| error.to_string())?;
+    if actual != expected { return Err("diagnostic disk contents differ".into()); }
+    Ok(())
+}
+
 impl TestDisk {
     /// No caller-supplied image: construct a fresh disposable ext4 volume.
     pub fn create_ext4(directory: &Path) -> Result<Self, String> {
@@ -212,6 +257,20 @@ impl TestDisk {
         std::io::copy(&mut input,&mut self.file).map_err(|e|e.to_string())?;
         self.file.sync_all().map_err(|e|e.to_string())?;Ok(())
     }
+    fn expected_contents(&self) -> Result<Vec<u8>, String> {
+        let mut expected = self.initial.clone();
+        if let Some(offset)=self.replay {expected[offset..offset+4096].fill(b'R');}
+        else if !self.readonly {
+            expected[17 * 512..18 * 512].copy_from_slice(&expected_written_sector());
+        }
+        if self.finish {
+            let (offset,header,superblock)=self.finalization.as_ref().ok_or("ext4 finalization expectation")?;
+            expected[*offset..*offset+4096].copy_from_slice(header);
+            expected[1024..2048].copy_from_slice(superblock);
+            for (offset,bytes) in &self.overwrite {expected[*offset..*offset+4096].copy_from_slice(bytes);}
+        }
+        Ok(expected)
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -264,46 +323,14 @@ impl TestDisk {
         self.file
             .read_to_end(&mut actual)
             .map_err(|e| e.to_string())?;
-        let mut expected = self.initial.clone();
-        if let Some(offset)=self.replay {expected[offset..offset+4096].fill(b'R');}
-        else if !self.readonly {
-            for (i, b) in expected[17 * 512..18 * 512].iter_mut().enumerate() {
-                *b = ((i * 13 + 109) % 256) as u8;
-            }
-        }
-        if self.finish {
-            let (offset,header,superblock)=self.finalization.as_ref().ok_or("ext4 finalization expectation")?;
-            expected[*offset..*offset+4096].copy_from_slice(header);
-            expected[1024..2048].copy_from_slice(superblock);
-            for (offset,bytes) in &self.overwrite {expected[*offset..*offset+4096].copy_from_slice(bytes);}
-        }
+        let expected = self.expected_contents()?;
         if actual != expected {
             fs::write(self.path.with_file_name("block-expected.raw"),&expected).map_err(|e|e.to_string())?;
             let differences:Vec<_>=actual.iter().zip(&expected).enumerate().filter_map(|(offset,(a,b))|(a!=b).then_some(offset)).take(8).collect();
             return Err(format!("whole test image differs at bytes {differences:?}; only the intended ranges may change"));
         }
         if self.initial.len()!=BYTES {
-            let checked=if self.replay.is_some()&&!self.finish {
-                let clone=self.path.with_file_name("ext4-after-oracle.raw");
-                // Never let the oracle repair the guest's evidence.
-                let status=Command::new("cp").args(["--reflink=auto","--sparse=always"]).arg(&self.path).arg(&clone).status().map_err(|e|e.to_string())?;
-                if !status.success(){return Err("ext4 oracle clone failed".into());}
-                let output=Command::new("e2fsck").args(["-fy","-E","journal_only"]).arg(&clone).output().map_err(|e|e.to_string())?;
-                fs::write(self.path.with_file_name("ext4-after-recovery.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
-                if !matches!(output.status.code(),Some(0|1)){return Err("ext4 oracle recovery failed".into());}
-                clone
-            } else {self.path.clone()};
-            if self.replay.is_some() {
-                let output=Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&checked).output().map_err(|e|e.to_string())?;
-                let mut content=fs::read(self.path.with_file_name("ext4-input.bin")).map_err(|e|e.to_string())?;
-                content[..4096].fill(b'R');
-                if self.finish {content[113..2824].fill(b'X');content.extend_from_slice(&[b'Z';4096]);}
-                if !output.status.success() || output.stdout!=content {return Err("ext4 recovered whole-file mismatch".into());}
-            }
-            let output=Command::new("e2fsck").arg("-fn").arg(&checked).output().map_err(|e|e.to_string())?;
-            fs::write(self.path.with_file_name("ext4-after-fsck.stdout"),&output.stdout).map_err(|e|e.to_string())?;
-            fs::write(self.path.with_file_name("ext4-after-fsck.stderr"),&output.stderr).map_err(|e|e.to_string())?;
-            if !output.status.success(){return Err("ext4 post-run e2fsck failed".into());}
+            verify_ext4_contents(&self.path, self.replay.is_some(), self.finish)?;
         }
         let bytes=self.initial.len();
         Ok(format!(
@@ -311,6 +338,30 @@ impl TestDisk {
             actual.chunks_exact(512).zip(self.initial.chunks_exact(512)).filter(|(a,b)|a!=b).count()
         ))
     }
+}
+fn verify_ext4_contents(path:&Path, replay:bool, finish:bool) -> Result<(),String>{
+    let checked=if replay&&!finish {
+        let clone=path.with_file_name("ext4-after-oracle.raw");
+        // Never let the oracle repair the guest's evidence.
+        let status=Command::new("cp").args(["--reflink=auto","--sparse=always"]).arg(path).arg(&clone).status().map_err(|e|e.to_string())?;
+        if !status.success(){return Err("ext4 oracle clone failed".into());}
+        let output=Command::new("e2fsck").args(["-fy","-E","journal_only"]).arg(&clone).output().map_err(|e|e.to_string())?;
+        fs::write(path.with_file_name("ext4-after-recovery.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        if !matches!(output.status.code(),Some(0|1)){return Err("ext4 oracle recovery failed".into());}
+        clone
+    } else {path.to_path_buf()};
+    if replay {
+        let output=Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&checked).output().map_err(|e|e.to_string())?;
+        let mut content=fs::read(path.with_file_name("ext4-input.bin")).map_err(|e|e.to_string())?;
+        content[..4096].fill(b'R');
+        if finish {content[113..2824].fill(b'X');content.extend_from_slice(&[b'Z';4096]);}
+        if !output.status.success() || output.stdout!=content {return Err("ext4 recovered whole-file mismatch".into());}
+    }
+    let output=Command::new("e2fsck").arg("-fn").arg(&checked).output().map_err(|e|e.to_string())?;
+    fs::write(path.with_file_name("ext4-after-fsck.stdout"),&output.stdout).map_err(|e|e.to_string())?;
+    fs::write(path.with_file_name("ext4-after-fsck.stderr"),&output.stderr).map_err(|e|e.to_string())?;
+    if !output.status.success(){return Err("ext4 post-run e2fsck failed".into());}
+    Ok(())
 }
 pub fn drive(path: &Path, readonly: bool) -> String {
     format!(
@@ -359,6 +410,9 @@ pub fn authenticate_sources_for_arch(root: &Path, arch: crate::Arch) -> Result<(
     Ok(())
 }
 pub fn classify(serial: &str, readonly: bool) -> Result<(), String> {
+    classify_io(serial, readonly, true)
+}
+fn classify_io(serial: &str, readonly: bool, terminal: bool) -> Result<(), String> {
     let wanted = if readonly {
         "AluminOS: BLOCK readonly write=rejected before-submit"
     } else {
@@ -377,7 +431,8 @@ pub fn classify(serial: &str, readonly: bool) -> Result<(), String> {
         .iter()
         .map(String::as_str)
         .chain((!readonly).then_some("AluminOS: BLOCK reread lba=17 bytes=512 pattern=verified"))
-        .chain(["AluminOS: BLOCK PASS", "AluminOS: TEST PASS"])
+        .chain(["AluminOS: BLOCK PASS"])
+        .chain(terminal.then_some("AluminOS: TEST PASS"))
     {
         let matches: Vec<_> = serial
             .lines()
@@ -401,6 +456,9 @@ pub fn classify(serial: &str, readonly: bool) -> Result<(), String> {
 /// Diagnostic-only rejection of observations made after real DMA reads. This
 /// does not establish that QEMU itself produced corrupt metadata or timed out.
 pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
+    classify_fault_io(serial, kind, true)
+}
+fn classify_fault_io(serial: &str, kind: &str, terminal: bool) -> Result<(), String> {
     let (actual, observed, error) = match kind {
         "short-used" => (513, 512, "Device"),
         "bad-used-id" => (0, 1, "Device"),
@@ -409,9 +467,9 @@ pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
     };
     let lines: Vec<_> = serial
         .lines()
-        .filter(|line| line.starts_with("AluminOS: BLOCK ") || line.starts_with("AluminOS: TEST "))
+        .filter(|line| line.starts_with("AluminOS: BLOCK ") || (terminal && line.starts_with("AluminOS: TEST ")))
         .collect();
-    if lines.len() != 7 {
+    if lines.len() != 6 + usize::from(terminal) {
         return Err("missing/extra block fault evidence".into());
     }
     let count = lines[2]
@@ -441,22 +499,31 @@ pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
     if lines
         .iter()
         .copied()
-        .ne(expected.iter().map(String::as_str))
+        .ne(expected[..lines.len()].iter().map(String::as_str))
     {
         return Err("wrong scalar/identity/order/retirement fault evidence".into());
     }
     Ok(())
 }
 
-pub fn classify_ext4(serial: &str) -> Result<(), String> {
+pub fn classify_ext4(serial:&str) -> Result<(),String> { classify_ext4_records(serial,false,true) }
+pub fn classify_ext4_replay(serial:&str) -> Result<(),String> { classify_ext4_records(serial,true,true) }
+fn classify_ext4_records(serial:&str,replay:bool,terminal:bool)->Result<(),String>{
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 read path=/lost+found/nested bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
-    Ok(())
-}
-
-pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
-    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified", "AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean", "AluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
+    let mut expected=if replay { vec![
+        "AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved",
+        "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified",
+        "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified",
+        "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified",
+        "AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean",
+        "AluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean",
+        "AluminOS: EXT4 PASS"
+    ] } else { vec![
+        "AluminOS: EXT4 read path=/lost+found/nested bytes=69632 chunks=17 holes=8 content=verified",
+        "AluminOS: EXT4 PASS"
+    ] };
+    if terminal { expected.push("AluminOS: TEST PASS"); }
+    if lines != expected { return Err("missing/conflicting ext4 fixture evidence".into()); }
     Ok(())
 }
 
@@ -464,8 +531,23 @@ pub fn classify_ext4_namespace(serial:&str)->Result<(),String>{
     classify_ext4_namespace_boot(serial,false)
 }
 pub fn classify_ext4_namespace_boot(serial:&str,persisted:bool)->Result<(),String>{
+    classify_namespace_records(serial,persisted,true)
+}
+pub fn classify_namespace_records(serial:&str,persisted:bool,terminal:bool)->Result<(),String>{
+    let serial = if terminal {serial} else {
+        let start = "AluminOS: GPT root identity=verified copies=consistent scope=partition";
+        let end = "AluminOS: EXT4 browser root=mounted";
+        if serial.matches(start).count() != 1 || serial.matches(end).count() != 1 {
+            return Err("missing or duplicate fixture/desktop root admission".into());
+        }
+        let (_, diagnostic) = serial.split_once(start).ok_or("missing namespace fixture start")?;
+        diagnostic.split_once(end).ok_or("missing desktop after namespace fixture")?.0
+    };
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ")||line.starts_with("AluminOS: TEST ")||line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines!=["AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2","AluminOS: EXT4 parallel reads=4 payloads=verified close-barrier=verified",if persisted {"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified"} else {"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified"},"AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}
+    let mut required=vec!["AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2","AluminOS: EXT4 parallel reads=4 payloads=verified close-barrier=verified",if persisted {"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified"} else {"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified"},"AluminOS: EXT4 PASS"];
+    if terminal {required.push("AluminOS: TEST PASS");}
+    if lines!=required {return Err("missing/conflicting ext4 namespace evidence".into())}
+    if !terminal {return Ok(());}
     let mut expected:Vec<String>=(0..4).map(|cpu|format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true")).collect();
     expected.push("AluminOS: SMP PASS cpus=4".into());
     let observed:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: SMP ")).collect();
@@ -484,9 +566,9 @@ pub fn program_metrics(serial:&str)->Result<serde_json::Value,String>{
     let mut values=std::collections::BTreeMap::new();
     for word in lines[0].split_whitespace(){
         let (key,value)=word.split_once('=').ok_or("malformed ext4 workload field")?;
-        if !fields.contains(&key) || values.insert(key,value.parse::<u64>().map_err(|_|"invalid ext4 workload number")?).is_some(){return Err("unknown or duplicate ext4 workload field".into())}
+        if !(fields.contains(&key)||["peak_device_reads","cache_shared_bytes","cache_assembly_bytes","cache_adopted_bytes"].contains(&key)) || values.insert(key,value.parse::<u64>().map_err(|_|"invalid ext4 workload number")?).is_some(){return Err("unknown or duplicate ext4 workload field".into())}
     }
-    if values.len()!=fields.len(){return Err("incomplete ext4 workload measurements".into())}
+    if !fields.iter().all(|field|values.contains_key(field)){return Err("incomplete ext4 workload measurements".into())}
     if values["component_ns"]==0 || values["retirement_ns"]==0 || values["flushes"]==0
         || values["peak_clean_bytes"]>65536 || values["peak_dirty_bytes"]>65536 || values["peak_device_writes"]>64{
         return Err("ext4 workload exceeded configured bounds or did not retire".into())

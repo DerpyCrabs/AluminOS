@@ -15,7 +15,7 @@ struct State {
     prepared:&'static arch::cxx_image::Prepared,
     homes:Homes<ClockIrq<'static>>,
     domain:Arc<WaitDomain>,
-    clock:board::network::Clock,
+    clock:board::network::SystemClock,
     console:spin::Mutex<board::Console>,
     psci:Psci,
 }
@@ -151,7 +151,7 @@ fn setup()->(&'static Runtime,&'static [unsafe extern "C" fn()],&'static [unsafe
         let assigned=require(backend.register_task(i.id,b"pthread-probe-owner",true));
         require(runtime.register_tcb(i.tls.tcb_pointer() as *mut c_void,assigned));
         let children=Box::leak(Box::new(require(personality_threads::Backend::new(s.host,s.frames,&s.homes,backend,s.prepared.tls,s.prepared.initialized(),&aluminos_libc_tcb_layout_v1,&[0,1],
-            personality_threads::Hooks{context:||context_ok().then_some(()).ok_or("foreign-task-context"),entropy,register_tcb,unregister_tcb,mapping_stack,terminate_component:terminate,fatal,fatal_reason:|_|fatal()}))));
+            personality_threads::Hooks{context:||context_ok().then_some(()).ok_or("foreign-task-context"),entropy,register_tcb,unregister_tcb,mapping_stack,terminate_component:terminate,fatal,fatal_reason:|site|{diagnostic(format_args!("AluminOS: SMP-FOREIGN failed at {site}"));fatal()}}))));
         require(children.register_initial(i.id,i.stack,i.tls));children
     };
     CHILDREN.store(children,Ordering::Release);
@@ -180,9 +180,11 @@ fn owner()->Exit{
 // only after reap returns, while the parent still retains the actual record lease.
 pub(crate) fn construction_checkpoint(home:usize){
     let ticket=((CHECKPOINTS.load(Ordering::Acquire)+1)<<3)|(home as u64+1);
-    CONSTRUCTION.store(ticket,Ordering::Release);let started=state().host.now_ns();
+    CONSTRUCTION.store(ticket,Ordering::Release);
+    state().domain.notify_cpu(home);
+    let started=state().host.now_ns();
     while ACK.load(Ordering::Acquire)!=ticket{
-        if state().host.now_ns().saturating_sub(started)>5_000_000_000{fatal();}
+        if state().host.now_ns().saturating_sub(started)>5_000_000_000{diagnostic(format_args!("AluminOS: SMP-FOREIGN construction acknowledgement timeout home={home} ticket={ticket}"));fatal();}
         core::hint::spin_loop();
     }
     CONSTRUCTION.store(0,Ordering::Release);CHECKPOINTS.fetch_add(1,Ordering::Release);
@@ -201,6 +203,7 @@ fn home_with_primary(cpu:usize,host:&'static BootstrapHost,frames:&'static Frame
     DISPATCHERS[cpu].store(scheduler.current_id().get(),Ordering::Release);
     READY.fetch_or(1<<cpu,Ordering::Release);
     while READY.load(Ordering::Acquire)!=15{if host.now_ns()-started>5_000_000_000{fatal();}core::hint::spin_loop();}
+    if cpu==0 {diagnostic(format_args!("AluminOS: SMP ONLINE cpus={} mask={:#x}",s.homes.cpu_count(),READY.load(Ordering::Acquire)));}
     if !crate::smp_network_probe::exercise(cpu, host, frames, primary, scheduler) { fatal(); }
     let started = host.now_ns();
     let mut owner_handle=None;
@@ -228,7 +231,10 @@ fn home_with_primary(cpu:usize,host:&'static BootstrapHost,frames:&'static Frame
         }
         if let Some(handle)=owner_handle.as_mut(){
             if let Some(exit)=require(scheduler.try_join(handle)){
-                if exit!=Exit(0){fatal();}owner_handle=None;OWNER_RETURNED.store(true,Ordering::Release);
+                if exit!=Exit(0){fatal();}
+                owner_handle=None;
+                OWNER_RETURNED.store(true,Ordering::Release);
+                for home in 0..s.homes.cpu_count() {s.domain.notify_cpu(home);}
             }
         }
         if OWNER_RETURNED.load(Ordering::Acquire)&&REAPED.load(Ordering::Acquire)==4{break;}
@@ -244,17 +250,17 @@ fn home_with_primary(cpu:usize,host:&'static BootstrapHost,frames:&'static Frame
 /// validated immutable C++ image, trusted boot time and exclusive console owner.
 /// No libc activation or foreign task already exists. Never returns/reclaims.
 pub(crate) unsafe fn run(prepared:arch::smp::Prepared,host:&'static BootstrapHost,frames:&'static Frames,
-    image:arch::cxx_image::Prepared,config:&crate::boot_https::Config,network:crate::net_device::NativeNet,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,console:board::Console,psci:Psci)->!{
+    image:arch::cxx_image::Prepared,config:&crate::boot_https::Config,network:crate::net_device::NativeNet,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,display:Box<dyn aluminos_display::Display>,console:board::Console,psci:Psci)->!{
     // SAFETY: before MP release/foreign access, exact validated image, once only.
     require(unsafe{image.resolve_once()});
     let domain=require(WaitDomain::new(256,4,Arc::new(Wake)));
     // SAFETY: admitted fixed foreground identity; bounded assembly IRQs never
     // invoke this service, and all installed schedulers remain permanently pinned.
     let homes=require(unsafe{Homes::new(domain.clone(),64,arch::runtime::current_cpu_index)});
-    let clock=require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or("clock"));
+    let clock=require(board::network::SystemClock::start(require(config.unix_seconds(0)),host,frames).ok_or("clock"));
     STATE.store(Box::leak(Box::new(State{host,frames,prepared:Box::leak(Box::new(image)),homes,domain,clock,console:spin::Mutex::new(console),psci})),Ordering::Release);
     require(crate::smp_network_probe::initialize(network, config));
-    let mut primary = require(crate::smp_network_probe::Primary::new(host, inputs));
+    let mut primary = require(crate::smp_network_probe::Primary::new(host, inputs, display));
     diagnostic(format_args!("AluminOS: SMP BEGIN cpus=4"));
     // SAFETY: no mappings mutate until all AP root acknowledgements; CPU0
     // retains device Runtime, APs enter only shared native services/home tasks.
@@ -269,5 +275,5 @@ pub(crate) unsafe fn run(prepared:arch::smp::Prepared,host:&'static BootstrapHos
     diagnostic(format_args!("AluminOS: SMP-PTHREAD PASS affinity=fixed tls=isolated joins=complete"));
     diagnostic(format_args!("AluminOS: SMP-FOREIGN PASS owner=1 workers=2,3 archives=unchanged"));
     diagnostic(format_args!("AluminOS: DISPLAY ready width=1024 height=768"));
-    diagnostic(format_args!("AluminOS: TEST PASS"));state().console.lock().drain().ok();arch::halt()
+    diagnostic(format_args!("AluminOS: TEST PASS"));state().console.lock().drain().ok();board::exit(true,psci)
 }

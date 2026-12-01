@@ -9,15 +9,7 @@ pub(crate) fn report(now:u64) {
     struct Arch;
     impl core::fmt::Display for Arch {
         fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result {
-            #[cfg(feature="test-browser-smp")]
-            {
-                let (spins,spin_ns)=crate::arch::smp::spin_accounting(0);
-                let (wfi,sgi)=crate::arch::smp::idle_counts(0);
-                let idle=crate::arch::smp::idle_accounting(0);
-                write!(f," smp=true arch-idle-available=true spin={spins} spin-ns={spin_ns} wfi={wfi} wfi-return={} wfi-ns={} wfi-timer={} wfi-sgi={sgi}",idle[0],idle[1],idle[4])
-            }
-            #[cfg(not(feature="test-browser-smp"))]
-            write!(f," smp=false arch-idle-available=false")
+            crate::arch::smp::write_idle_counters(f)
         }
     }
     struct Values<'a>(&'a [u64]);

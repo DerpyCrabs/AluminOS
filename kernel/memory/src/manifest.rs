@@ -120,6 +120,10 @@ impl<const N: usize> Manifest<N> {
         entries.extend_from_slice(&self.entries[..self.len]);
         self.entries=Entries::Memory(entries);Ok(())
     }
+    pub(crate) fn reserve_intentions(&mut self, additional: usize) -> Result<(), ManifestError> {
+        let Entries::Memory(entries) = &mut self.entries else { return Err(ManifestError::Capacity); };
+        entries.try_reserve_exact(additional).map_err(|_| ManifestError::Capacity)
+    }
     pub(crate) fn is_memory_backed(&self)->bool {matches!(self.entries,Entries::Memory(_))}
     // Reserve metadata before any physical descriptor publication. The slot
     // remains initialized so committing the validated update cannot allocate.

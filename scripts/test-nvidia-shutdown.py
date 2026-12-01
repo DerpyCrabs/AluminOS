@@ -4,13 +4,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 root = Path(__file__).resolve().parents[1]
-source = (root/'kernel/src/nvidia_retained_shutdown.rs').read_text()
+source = (root/'kernel/src/nvidia/nvidia_retained_shutdown.rs').read_text()
 wait = source[source.index('fn wait_blank_stamp('):]
-display = (root/'kernel/src/nvidia_display.rs').read_text()
+display = (root/'kernel/src/nvidia/nvidia_display.rs').read_text()
 drain = display[display.index('pub enum DrainError'):display.index('/// One core UPDATE')]
 a=display.index('pub const WINDOW_NOTIFIER_PENDING:')
 timestamp=display[a:display.index('pub const INSTANCE_BYTES:',a)]
-probe=(root/'kernel/src/nvidia_probe.rs').read_text()
+probe=(root/'kernel/src/nvidia/nvidia_probe.rs').read_text()
 a=probe.index('fn read_window_stamp(')
 shared=probe[a:probe.index('#[cfg(not(test))]\nfn read_display_notifier',a)]
 shared=shared.replace("crate::dma::DeviceBuffer<'_, '_, '_, '_>", 'RetainedBuffer')
@@ -19,10 +19,10 @@ fixture = r'''
 use std::cell::Cell;
 #[derive(Debug)] pub enum HostError {Invalid,Internal}
 type Error=HostError;
-mod aluminos_acpi {pub mod host {pub use crate::HostError;pub trait Host {}}}
+mod aluminos_acpi {pub mod host {pub use crate::HostError;pub trait Host {fn now_ns(&self)->u64;}}}
 mod acpi_host {
  pub struct BootstrapHost(pub std::cell::Cell<u64>);
- impl BootstrapHost {pub fn now_ns(&self)->u64 {let n=self.0.get();self.0.set(n+250_000_000);n}}
+ impl crate::aluminos_acpi::host::Host for BootstrapHost {fn now_ns(&self)->u64 {let n=self.0.get();self.0.set(n+250_000_000);n}}
 }
 mod nvidia_display {
 '''+drain+timestamp+r'''

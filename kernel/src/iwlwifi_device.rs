@@ -14,14 +14,11 @@ pub struct Association {
     association_sent: bool,
     protection: aluminos_iwlwifi::station::SessionProtection,
     aid: Option<u16>,
-    #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
     network: Option<aluminos_usb::ethernet::channel::Owner>,
     data_pending: bool,
     group_key: u8,
     counters: [[u64; 16]; 2],
-    #[cfg(feature="test-network")]
     handshake: Option<aluminos_network::wifi::PendingHandshake>,
-    #[cfg(feature="test-network")]
     completed: Option<(alloc::vec::Vec<u8>, [u8; 99])>,
 }
 
@@ -251,12 +248,10 @@ impl WifiBoot {
                 read = next_rx_slot(read);
             }
         }
-        #[cfg(feature="test-browser-shell")]
         crate::browser_guest::native_failure(format_args!(
             "AX211 command timeout group={group:#x} opcode={opcode:#x} sequence={sequence} link_modify_mask={:?} rx_head={:?} released={} irq={:x?}",
             if (group, opcode) == (3, 9) { data.get(24) } else { None },
             self.rx_head(), self.rx_released, self.backend.bar_read(0, 8, Width::U32)));
-        #[cfg(feature="test-browser-shell")]
         for index in 0..self.error_tables.len() {
             let (kind, address) = self.error_tables[index];
             if let Ok(words) = self.firmware_error(address) {
@@ -289,7 +284,6 @@ impl WifiBoot {
                     if let Some((queue, next)) = self.management_queue {
                         if let Some(report) = aluminos_iwlwifi::context::management_completion(&reply, queue, next) {
                             self.management_status = Some(report.status);
-                            #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
                             if reply[34..36] == [8, 0x41] { crate::wifi_network::observe_tx(report); }
                             self.management_pending = false;
                         }
@@ -410,7 +404,7 @@ impl WifiBoot {
         self.allocate_management_queue(host)?;
         self.submit_management(channel, &frame)?;
         self.association = Some(Association { bssid, deadline: host.now_ns().saturating_add(2_000_000_000),
-            retry_at: host.now_ns().saturating_add(250_000_000), authenticated: false, association_sent: false, protection: Default::default(), aid: None, #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))] network: None, data_pending: false, group_key: 0, counters: [[0;16];2], #[cfg(feature="test-network")] handshake: None, #[cfg(feature="test-network")] completed: None });
+            retry_at: host.now_ns().saturating_add(250_000_000), authenticated: false, association_sent: false, protection: Default::default(), aid: None, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], handshake: None, completed: None });
         Ok(())
     }
 
@@ -483,7 +477,6 @@ impl WifiBoot {
                         let mut remove = [0; 24];
                         remove[4] = 3; // FW_CTXT_ACTION_REMOVE for the association reservation
                         self.command(host, 3, 5, &remove)?;
-                        #[cfg(feature="test-browser-shell")]
                         crate::browser_guest::native_observation(format_args!("Wi-Fi association airtime released"));
                     }
                     match management_reply(&bytes[64..94], self.station_address, state.bssid) {
@@ -497,7 +490,6 @@ impl WifiBoot {
                         Some(ManagementReply::AssociationRejected(_) | ManagementReply::AuthenticationRejected(_)) => return Err(Error::Config),
                         _ => {}
                     }
-                    #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
                     if let Some(net) = state.network.as_mut() {
                         use aluminos_net::{FrameSink, FrameRef};
                         let mut frame = [0; aluminos_net::MAX_FRAME_LEN];
@@ -517,7 +509,6 @@ impl WifiBoot {
                             }
                         }
                     }
-                    #[cfg(feature="test-network")]
                     if state.aid.is_some() && !self.management_pending {
                         if let Some(packet) = aluminos_iwlwifi::station::received_eapol(&bytes[64..64+size], bytes[3] & 0x20 != 0, state.bssid, self.station_address) {
                             self.handle_key_packet(host, &mut state, packet)?;
@@ -528,7 +519,6 @@ impl WifiBoot {
             self.recycle_before(next_rx_slot(index))?;
         }
         if host.now_ns() >= state.deadline {
-            #[cfg(feature="test-browser-shell")]
             crate::browser_guest::native_failure(format_args!("Wi-Fi timeout authenticated={} association_sent={} aid={:?} awaiting_install={}", state.authenticated, state.association_sent, state.aid, state.handshake.is_some()));
             return Err(Error::Backend);
         }
@@ -551,7 +541,6 @@ impl WifiBoot {
             }
             state.retry_at = now.saturating_add(250_000_000);
         }
-        #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
         if state.completed.is_some() && !self.management_pending {
             let net = state.network.get_or_insert_with(|| crate::wifi_network::publish(self.station_address));
             if state.data_pending {
@@ -570,7 +559,6 @@ impl WifiBoot {
         Ok(associated)
     }
 
-    #[cfg(feature="test-network")]
     fn handle_key_packet(&mut self, host: &crate::acpi_host::BootstrapHost, state: &mut Association, packet: &[u8]) -> Result<(), Error> {
         use aluminos_iwlwifi::station::{Bss, eapol_to_ap};
         let bss = self.networks.iter().find(|b| b.bssid == state.bssid).ok_or(Error::Config)?;
@@ -611,7 +599,6 @@ impl WifiBoot {
         let mut frame = [0; 256];
         let n = eapol_to_ap(state.bssid, self.station_address, &reply, &mut frame).ok_or(Error::Bounds)?;
         self.submit_management(channel, &frame[..n])?;
-        #[cfg(feature="test-browser-shell")]
         crate::browser_guest::native_failure(format_args!("Wi-Fi EAPOL message {} submitted", if state.completed.is_some() { 4 } else { 2 }));
         Ok(())
     }

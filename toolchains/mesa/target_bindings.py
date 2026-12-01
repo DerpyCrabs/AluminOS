@@ -7,11 +7,21 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 
 from check_compiler import adapt_compiler
 from check_rust import cached_archive
 from generated import generate_files, write_changed
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'cxx/current'))
+from target import architecture, abi_flags
+
+
+def rust_target():
+    if architecture() == 'x86_64':
+        return str(Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json')
+    return 'aarch64-unknown-none'
 
 
 def meson_strings(text, name):
@@ -27,9 +37,15 @@ def meson_strings(text, name):
     return result
 
 
-def target_command(entry, output, source):
+def compiler_arguments_start(command):
+    return 2 if Path(command[0]).name in ('ccache', 'sccache') else 1
+
+
+def target_command(entry, output, source, includes=()):
     command = entry.get('arguments') or shlex.split(entry['command'])
     command = list(command)
+    start = compiler_arguments_start(command)
+    command[start:start] = ['-I' + str(directory) for directory in includes]
     for flag in ('-MD', '-MMD'):
         if flag in command: command.remove(flag)
     for flag in ('-MQ', '-MT', '-MF'):
@@ -44,7 +60,7 @@ def target_command(entry, output, source):
 def binding_c_args(command):
     # Visibility controls exported ELF symbols, not C layout. Bindgen omits
     # hidden external declarations; upstream passes no visibility option here.
-    args = [arg for arg in command[1:] if not arg.startswith('-fvisibility=')]
+    args = [arg for arg in command[compiler_arguments_start(command):] if not arg.startswith('-fvisibility=')]
     for flag in ('-o', '-c'):
         index = args.index(flag)
         del args[index:index + 2]
@@ -60,7 +76,7 @@ def run(work, sdk, env):
     tools = work / 'target-host-tools'
     bindgen = tools / 'bin/bindgen'
     if not bindgen.exists():
-        # Tool executes on Spark's ARM host; all parsed declarations target x86_64.
+        # Bindgen is a host tool. Its Clang arguments describe the selected guest ABI.
         subprocess.run(['cargo', 'install', '--locked', '--version', '0.72.1', '--jobs', '4',
                         '--root', str(tools), 'bindgen-cli'], check=True)
     if subprocess.check_output([str(bindgen), '--version'], text=True).strip() != 'bindgen 0.72.1':
@@ -120,7 +136,7 @@ hashbrown = {{ path = {str(dependency)!r}, default-features = false }}
 opt-level = 3
 panic = "unwind"
 '''.encode())
-    target = here.parents[1] / 'arch/x86_64/x86_64-unknown-none.json'
+    target = rust_target()
     rust_env = dict(env, CARGO_TARGET_DIR=str(work / 'target-rust'))
     subprocess.run(['cargo', 'build', '--manifest-path', str(out / 'Cargo.toml'), '--release',
                     '-Zbuild-std=core,alloc', '-Zbuild-std-features=', '-Zjson-target-spec', '--target', str(target)],

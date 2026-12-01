@@ -10,7 +10,7 @@ method=source[start:source.index('    pub fn irq_mask(',start)]
 services=(ROOT/'kernel/src/browser_services.rs').read_text()
 start=services.index('    pub fn present_image(')
 wrapper=services[start:services.index('    /// Validate and retain a producer image',start)]
-wrapper=wrapper.replace('#[cfg(feature="test-browser-shell")] ','').replace('aluminos_scene::Image','u64').replace('alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>','Rc<Capture>')
+wrapper=wrapper.replace('aluminos_scene::Image','u64').replace('alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>','Rc<Capture>')
 fixture=r'''
 #![allow(dead_code)]
 use std::cell::RefCell;
@@ -45,7 +45,7 @@ impl State {
  fn observe_shell_scanout(&mut self,_:u64){note(3,0);}
  fn queue_output(&mut self,r:&(),h:&Host,signals:browser_services::FrameSignals)->Result<(),()> {
   self.present_output(r,h)?;
-  #[cfg(feature="test-browser-shell")] self.observe_shell_scanout(0);
+  self.observe_shell_scanout(0);
   for (view,revision) in signals.publications {note(if revision==0 {9}else{14},view);}
   if !signals.inputs.is_empty(){note(42,0);} Ok(())
  }
@@ -94,25 +94,10 @@ fn main(){
 parent=ROOT/'target/compositor-batch-tests';parent.mkdir(parents=True,exist_ok=True)
 out=Path(tempfile.mkdtemp(dir=parent,prefix='run-'))
 src=out/'batch.rs';src.write_text(fixture)
-subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-shell"',str(src),'-o',str(out/'batch')],check=True)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'batch')],check=True)
 subprocess.run([str(out/'batch')],check=True,cwd=out)
-# The same production transaction also serves the non-shell input profile.
-legacy=fixture[:fixture.index('fn main(){')].replace('owner.composite_frame(s,&mut frames,','owner.composite_frame(s,')
-legacy+=r'''
-fn main(){
- assert!(run(&[],None,false).is_empty());
- assert_eq!(run(&[],Some(false),false),vec![(5,0),(42,0)]);
- assert_eq!(run(&[],Some(true),false),vec![(5,0),(4,0),(41,0),(2,0),(42,0)]);
- assert_eq!(run(&[],Some(true),true),vec![(5,0),(4,0),(41,0),(2,0)]);
-}
-'''
-src=out/'legacy.rs';src.write_text(legacy)
-subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'legacy')],check=True)
-subprocess.run([str(out/'legacy')],check=True,cwd=out)
-
-
 start=source.index('pub extern "C" fn aluminos_compositor_v1_tick()')
-tick=source[start:source.index('/// # Safety',start)]
+tick=source[start:source.index('\n}',start)+2]
 start=source.index('    pub(crate) fn notify_compositor(')
 notify=source[start:source.index('\n    }',start)+6]
 tick_fixture='#[path="'+str(ROOT/'kernel/src/compositor_deadline.rs')+'"] mod compositor_deadline;\n'+r'''
@@ -134,17 +119,18 @@ struct Wait;impl Wait{
   if epoch.load(Ordering::Acquire)==observed {PARKS.fetch_add(1,Ordering::Relaxed);} Ok(())
  }
 }
-struct Owner{compositor:AtomicU64,wake:Wake,compositor_epoch:AtomicU64,compositor_deadline:AtomicU64,compositor_wait:Wait,host:Host}
+struct Owner{compositor:AtomicU64,compositor_stop:AtomicU64,wake:Wake,compositor_epoch:AtomicU64,compositor_deadline:AtomicU64,compositor_wait:Wait,host:Host}
 impl Owner{
  fn check(&self){}
  fn die(&self)->!{panic!("owner mismatch")}
+ fn retire_compositor(&self)->bool{self.compositor_stop.load(Ordering::Acquire)==2}
  fn poll_input(&self)->bool{
   POLLS.fetch_add(1,Ordering::Relaxed);
   if ARRIVAL.load(Ordering::Relaxed){self.compositor_epoch.fetch_add(1,Ordering::Release);}
   INPUT.load(Ordering::Relaxed)
  }
 }
-static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake,compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),compositor_wait:Wait,host:Host};
+static OWNER:Owner=Owner{compositor:AtomicU64::new(9),compositor_stop:AtomicU64::new(0),wake:Wake,compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),compositor_wait:Wait,host:Host};
 struct Services;impl Services{fn get(&self)->&'static Owner{&OWNER}}
 static SERVICES:Services=Services;
 '''+tick+'\nimpl Owner {\n'+notify+'\n}\n'+r'''
@@ -160,34 +146,40 @@ fn main(){
   assert_eq!(PARKS.load(Ordering::Relaxed),parks,"arrival between poll and wait must not sleep");
   assert_eq!(POLLS.load(Ordering::Relaxed),1,"publication must not skip input polling");
  }
+ POLLS.store(0,Ordering::Relaxed);WAITS.store(0,Ordering::Relaxed);
+ OWNER.compositor_stop.store(1,Ordering::Release);assert_eq!(aluminos_compositor_v1_tick(),1);
+ OWNER.compositor_stop.store(2,Ordering::Release);assert_eq!(aluminos_compositor_v1_tick(),2);
+ assert_eq!(WAITS.load(Ordering::Relaxed),1);assert_eq!(POLLS.load(Ordering::Relaxed),0);
 }
 '''
 src=out/'tick.rs';src.write_text(tick_fixture)
-subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-shell"',str(src),'-o',str(out/'tick')],check=True)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'tick')],check=True)
 subprocess.run([str(out/'tick')],check=True,cwd=out)
 
 # GPU ownership replaces State.display with geometry-only metadata. Execute the
 # real source snapshot and lookup to ensure that move cannot lose its MSI wake.
 start=source.index('    pub(crate) fn display_wake_source(')
-wake_method=source[start:source.index('    #[cfg(feature="test-browser-shell")]',start)]
-snapshot=next(line.strip() for line in source.splitlines() if line.strip().startswith('let display_irq='))
+wake_method=source[start:source.index('\n    }',start)+6]
+start=source.index('let display_irq=')
+snapshot=source[start:source.index(';',start)+1]
 wake_fixture=r'''
 mod aluminos_platform {pub type IrqSource=u64;}
 mod aluminos_display {pub trait Display {fn wake_source(&self)->Option<(usize,u64)>;}}
 struct Device(Option<(usize,u64)>);
 impl aluminos_display::Display for Device {fn wake_source(&self)->Option<(usize,u64)>{self.0}}
-struct Inputs {gpu:Option<Box<Device>>}
-struct Hooks {fatal:fn()->!}
+mod browser_gpu {pub enum Device {Nvidia(Box<super::Device>),Intel(())}}
+struct Inputs {gpu:Option<browser_gpu::Device>,display:Box<dyn aluminos_display::Display>}
 struct Owner {display_irq:Option<(usize,u64)>}
 impl Owner {
 '''+wake_method+r'''
 }
 fn main() {
- for expected in [None,Some((0,47)),Some((3,91))] {
-  let mut inputs=Inputs{gpu:Some(Box::new(Device(expected)))};
-  let hooks=Hooks{fatal:||panic!("missing GPU")};
+ let display=Some((0,47));let gpu_irq=Some((3,91));
+ for (gpu,expected) in [(None,display),(Some(browser_gpu::Device::Intel(())),None),
+     (Some(browser_gpu::Device::Nvidia(Box::new(Device(gpu_irq)))),gpu_irq)] {
+  let mut inputs=Inputs{gpu,display:Box::new(Device(display))};
 '''+snapshot+r'''
-  let device=inputs.gpu.take().unwrap();
+  let device=inputs.gpu.take();
   let owner=Owner{display_irq};
   assert_eq!(owner.display_wake_source(),expected);
   assert!(inputs.gpu.is_none());
@@ -196,5 +188,52 @@ fn main() {
 }
 '''
 src=out/'display-wake.rs';src.write_text(wake_fixture)
-subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-mesa"',str(src),'-o',str(out/'display-wake')],check=True)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'display-wake')],check=True)
 subprocess.run([str(out/'display-wake')],check=True,cwd=out)
+
+# A CPU scanout has already presented. Only an accelerated publication waits
+# for a later compositor acknowledgement on its GPU owner.
+start=source.index('fn trace_presented(')
+trace=source[start:source.index('\n}',start)+2]
+trace_fixture=r'''
+use std::cell::RefCell;
+use std::sync::OnceLock;
+type Event=(u64,u64,u64);
+thread_local! {static EVENTS:RefCell<Vec<Event>>=RefCell::new(Vec::new());}
+fn event(tag:u64,a:u64,b:u64) {EVENTS.with_borrow_mut(|e|e.push((tag,a,b)));}
+mod ux_trace {
+ pub fn frame_revision()->u64{7}
+ pub fn record(ns:u64,kind:u64,view:u64,revision:u64,_:u64){
+  assert_eq!(kind,14);assert_eq!(revision,7);super::event(4,ns,view);
+ }
+}
+struct State;
+impl State {
+ fn gpu_publication(&mut self,view:u64,revision:u64){event(1,view,revision);}
+ fn observe_shell_scanout(&mut self,ns:u64){event(3,ns,0);}
+}
+struct Owner{gpu:Option<()>}
+impl Owner{
+ fn state(&self,call:impl FnOnce(&mut State)){call(&mut State);}
+ fn notify_compositor(&self){event(2,0,0);}
+}
+struct Services;
+static SERVICES:Services=Services;
+impl Services{
+ fn get(&self)->&'static Owner {
+  static OWNER:OnceLock<Owner>=OnceLock::new();
+  OWNER.get_or_init(||Owner{gpu:std::env::args().nth(1).map(|_|())})
+ }
+}
+'''+trace+r'''
+fn main(){
+ trace_presented(17,21);
+ let expected=if SERVICES.get().gpu.is_some(){vec![(1,21,7),(2,0,0)]}
+              else{vec![(3,17,0),(4,17,21)]};
+ EVENTS.with_borrow(|e|assert_eq!(e,&expected));
+}
+'''
+src=out/'trace-presented.rs';src.write_text(trace_fixture)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'trace-presented')],check=True)
+for args in ([],['gpu']):
+    subprocess.run([str(out/'trace-presented'),*args],check=True,cwd=out)

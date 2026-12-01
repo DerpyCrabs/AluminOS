@@ -49,7 +49,6 @@ pub struct Provider<'a>{
     host:&'static crate::acpi_host::BootstrapHost,
     route:Option<crate::pci_device::MsiRoute>,
     irq_sources:crate::intel_irq::Interrupts,
-    #[cfg(feature="native-smp")]
     interrupts:Option<crate::completion_event::Registration>,
     records:Vec<Record>,next_token:u64,
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
@@ -73,7 +72,7 @@ impl<'a> Provider<'a>{
         zero.as_bytes_mut().fill(0);
         let route=device.enable_msi(memory.domain)?;
         let provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
-            #[cfg(feature="native-smp")] interrupts:None,
+            interrupts:None,
             records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
@@ -82,7 +81,6 @@ impl<'a> Provider<'a>{
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
     }
-    #[cfg(feature="native-smp")]
     pub fn enable_irq_wait(&mut self)->Result<(),Error>{
         let route=self.route.as_ref().ok_or(Error::Io(HostError::Denied))?;
         let home=crate::arch::runtime::current_cpu_index().ok_or(Error::Io(HostError::Denied))?;
@@ -110,7 +108,6 @@ impl<'a> Provider<'a>{
             core::hint::spin_loop();
         }
     }
-    #[cfg(feature="native-smp")]
     fn boost_wait(&mut self,status:i32)->i32{
         if let Some(sequence)=self.memory.rcs_queue.pending_sequence(){
             // SAFETY: the retained coherent GGTT status page belongs to this render queue.
@@ -240,7 +237,6 @@ impl<'a> Provider<'a>{
             Ok(Err(crate::intel_ppgtt::UpdateError::Io(e)))|Err(e)=>self.fail(e),
         }
     }
-    #[cfg(feature="native-smp")]
     pub fn flip_event(&mut self,pipe:usize)->Result<Option<(alloc::sync::Arc<crate::completion_event::Event>,u64)>,Error>{
         let Some(registration)=self.interrupts.as_ref() else{return Ok(None)};
         let event=registration.interrupt_event();
@@ -253,7 +249,6 @@ impl<'a> Provider<'a>{
         Ok(Some((event,epoch)))
     }
     fn cleanup_irq(&mut self)->Result<(),Error>{
-        #[cfg(feature="native-smp")]
         drop(self.interrupts.take());
         if let Some(route)=self.route.take(){
             let masked=(||{
@@ -294,11 +289,12 @@ impl Drop for Provider<'_>{
 unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allocation)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
-    unsafe {allocate_record(p.memory,&mut p.next_token,&mut p.records,bytes,pat,out)}
+    let Some(out) = (unsafe { out.cast::<core::mem::MaybeUninit<Allocation>>().as_mut() }) else { return INVALID; };
+    allocate_record(p.memory,&mut p.next_token,&mut p.records,bytes,pat,out)
 }
 
-unsafe fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Record>,
-    bytes:u64,pat:u8,out:*mut Allocation)->i32 {
+fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Record>,
+    bytes:u64,pat:u8,out:&mut core::mem::MaybeUninit<Allocation>)->i32 {
     if bytes==0 || bytes%4096!=0 || bytes>isize::MAX as u64{return INVALID;}
     if *next_token==0{return NOMEM;}
     if records.try_reserve(1).is_err(){return NOMEM;}
@@ -312,7 +308,8 @@ unsafe fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Ve
     cpu.as_bytes_mut().fill(0);let pointer=cpu.as_bytes_mut().as_mut_ptr();
     let token=*next_token;*next_token=token.checked_add(1).unwrap_or(0);
     records.push(Record{token,pat,buffer:Rc::new(cpu.publish()),writable:true,address:None,scanout:None});
-    unsafe{out.write(Allocation{token,size:bytes,cpu:pointer});}OK
+    out.write(Allocation{token,size:bytes,cpu:pointer});
+    OK
 }
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
@@ -402,12 +399,11 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         let mut bus=Registers{device:p.device,window:None,base:0,pending_reads:0,host:p.host};
         let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
         let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
-        #[cfg(feature="native-smp")]
         let irq_event=p.interrupts.as_ref().map(|registration|registration.interrupt_event());
         let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
             fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,registers:&mut bus,
             interrupts:&mut p.irq_sources,route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
-            #[cfg(feature="native-smp")] irq_event:irq_event.as_deref(),
+            irq_event:irq_event.as_deref(),
             first:!memory.scheduled,resume:p.disabled};
         let queue=&mut memory.rcs_queue;
         if submission.is_none() && queue.pending_sequence().is_none() && queue.prefix_sequence().is_some() {
@@ -615,6 +611,7 @@ macro_rules! client_operations {
                     let provider=&mut *s.provider.cast::<Provider<'_>>();
                     if provider.lost {return LOST;}
                     let records=if s.active==client.id {&mut provider.records} else {&mut s.inactive.records};
+                    let Some(out) = out.cast::<core::mem::MaybeUninit<Allocation>>().as_mut() else { return INVALID; };
                     allocate_record(provider.memory,&mut provider.next_token,records,bytes,pat,out)
                 })}
             }
@@ -844,7 +841,6 @@ unsafe fn dispatch_using<F:FnOnce(*mut c_void)->i32>(submit:DispatchCall,dispatc
 // thread keeps all allocation bindings alive while the device home is free
 // to service display flips. An IRQ wake alone never completes the callback.
 unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32 {
-    #[cfg(feature="native-smp")]
     {
         let mut wait=None;
         let status=unsafe {on_home(dispatch,|context|{
@@ -864,8 +860,6 @@ unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,
         }
         OK
     }
-    #[cfg(not(feature="native-smp"))]
-    unsafe {on_home(dispatch,|p|execute(p,address,bytes,sequence,out))}
 }
 
 unsafe extern "C" fn submit_render(dispatch:*mut c_void,address:u64,bytes:u64,sequence:u64)->i32 {
@@ -905,7 +899,6 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Comp
     unsafe{retire_for(dispatch,None,target,out)}
 }
 unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u64,out:*mut Completion)->i32 {
-    #[cfg(feature="native-smp")]
     {
         let mut wait=None;
         let status=unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{

@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_gr.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_gr.rs"]
 mod gr;
 
 #[test]
@@ -180,24 +180,6 @@ fn nvidia_compute_batches_bind_once_and_keep_dispatch_before_idle_and_release() 
 }
 
 #[test]
-fn nvidia_qmd_release_preserves_compiler_fields_and_orders_system_visibility() {
-    let mut qmd=[0u8;256];qmd[72..76].copy_from_slice(&0x10030u32.to_le_bytes());
-    qmd[44..48].copy_from_slice(&0x04000000u32.to_le_bytes());
-    let before=qmd;
-    gr::qmd3_release(&mut qmd,(1<<40)-4,7).unwrap();
-    let word=|i:usize|u32::from_le_bytes(qmd[i*4..i*4+4].try_into().unwrap());
-    assert_eq!(word(11),0x04010000);assert_eq!(word(24),0xfffffffc);
-    assert_eq!(word(25),0x408800ff);assert_eq!(word(26),7);assert_eq!(word(27),0);
-    for i in 0..64 {if ![11,24,25,26,27].contains(&i) {assert_eq!(&qmd[i*4..i*4+4],&before[i*4..i*4+4]);}}
-    let attached=qmd;assert!(gr::qmd3_release(&mut qmd,4,1).is_err());assert_eq!(qmd,attached);
-    for address in [0,1,1<<40,u64::MAX] {
-        let mut bad=before;assert!(gr::qmd3_release(&mut bad,address,1).is_err());assert_eq!(bad,before);
-    }
-    let mut bad=before;assert!(gr::qmd3_release(&mut bad[..255],4,1).is_err());assert_eq!(bad,before);
-    bad[72]=0x22;let saved=bad;assert!(gr::qmd3_release(&mut bad,4,1).is_err());assert_eq!(bad,saved);
-}
-
-#[test]
 fn nvidia_gr_main_context_includes_queried_subcontext_headers_without_overlap() {
     let mut raw=[0u8;1664];raw[..4].copy_from_slice(&8193u32.to_le_bytes());raw[4..8].copy_from_slice(&4096u32.to_le_bytes());
     raw[16*8..16*8+4].copy_from_slice(&4096u32.to_le_bytes());raw[16*8+4..16*8+8].copy_from_slice(&4096u32.to_le_bytes());
@@ -294,8 +276,7 @@ fn nvidia_gr_scratch_vram_preserves_initialization_policy_and_aperture() {
     assert_eq!(&p[24..],[5,0,0,0,2,0,1,0]);
 }
 
-#[path="../../../kernel/src/nvidia_gpu_vm.rs"]
-mod scratch_vm;
+use crate::nvidia_gpu_vm as scratch_vm;
 
 #[test]
 fn nvidia_gr_scratch_placement_rejects_incomplete_aliasing_or_invalid_storage() {
@@ -481,7 +462,7 @@ fn nvidia_gr_slot_fences_keep_all_engine_gates_independent() {
     }
 }
 
-#[path="../../../kernel/src/nvidia_scanout_pool.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_scanout_pool.rs"]
 mod scanout_pool;
 
 fn imported_scanout_pool()->scanout_pool::Pool {
@@ -494,6 +475,7 @@ fn imported_scanout_pool()->scanout_pool::Pool {
 #[test]
 fn nvidia_scanout_pool_reuses_imports_with_new_write_generations() {
     let mut pool=imported_scanout_pool();let imports=pool.imports;
+    let identity=(pool.token,pool.output);
     assert_eq!(pool.acquire(0,100),Ok(Some(1)));
     assert_eq!(pool.acquire(0,101),Ok(None));
     assert_eq!(pool.begin(100),Ok(1));
@@ -508,6 +490,7 @@ fn nvidia_scanout_pool_reuses_imports_with_new_write_generations() {
     assert_eq!(pool.acquire(1,102),Ok(Some(0)));
     assert!(pool.begin(101).is_err());
     assert_eq!(pool.imports,imports); // Neither import is recreated per frame.
+    assert_eq!((pool.token,pool.output),identity);
 }
 
 #[test]

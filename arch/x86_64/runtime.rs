@@ -28,11 +28,11 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
 }
 
 #[cfg(not(test))]
-pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
+pub use hardware::{Binding, Error, PortRange, Runtime};
 #[cfg(not(test))]
 pub(crate) use hardware::with_local_interrupts_masked;
 #[cfg(not(test))]
-pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext,mapping_ticks};
+pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext,mapping_ticks,PrimaryIdleMask,PrimaryIdlePermit};
 #[cfg(not(test))]
 mod hardware {
 
@@ -55,6 +55,17 @@ mod hardware {
         InvalidRange,
         Unsupported,
     }
+    impl core::fmt::Display for Error {
+        fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Boot(error) => write!(out, "interrupt bootstrap: {error:?}"),
+                Self::OwnedMemory(error) => write!(out, "owned mapping: {error:?}"),
+                Self::Interrupt(error) => write!(out, "interrupt controller: {error:?}"),
+                Self::Clock(error) => write!(out, "timer: {error:?}"),
+                other => write!(out, "{other:?}"),
+            }
+        }
+    }
     /// Not cloneable or forgeable; source routing stays allocated permanently.
     pub struct Binding {
         inner: aluminos_platform::Binding,
@@ -64,6 +75,39 @@ mod hardware {
     pub struct InterruptState {
         bits: u64,
         _cpu: PhantomData<*mut ()>,
+    }
+    static IDLE_GENERATION:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+    pub(crate) struct PrimaryIdleBoundary(State);
+    pub(crate) struct PrimaryIdleMask {state:State, token:usize, _cpu:PhantomData<*mut ()>}
+    pub(crate) struct PrimaryIdlePermit {generation:u64, _cpu:PhantomData<*mut ()>}
+    impl PrimaryIdleBoundary {
+        pub(crate) fn mask(self)->Result<PrimaryIdleMask,Error> {
+            if !super::super::smp::before_host_release() || !interrupt::is_foreground_context()
+                || host_mask_depth()!=0 {return Err(Error::ChangedState);}
+            let saved = mask_local();
+            restore_local(saved);
+            if saved==0 {return Err(Error::ChangedState);}
+            let token=disable_host_interrupts()?;
+            Ok(PrimaryIdleMask{state:self.0,token,_cpu:PhantomData})
+        }
+    }
+    impl PrimaryIdleMask {
+        pub(crate) fn finish(self,permit:Option<PrimaryIdlePermit>)->Result<(),Error>{
+            if host_mask_depth()!=1 || !capture().same(self.state) || !super::super::smp::before_host_release() {
+                return Err(Error::ChangedState);
+            }
+            if let Some(permit)=permit {
+                if IDLE_GENERATION.load(core::sync::atomic::Ordering::Acquire)!=permit.generation {
+                    return Err(Error::ChangedState);
+                }
+                // SAFETY: bootstrap sole CPU, retained IRQ stack, unmasked timer
+                // route and armed one-shot. STI's interrupt shadow includes HLT.
+                unsafe {asm!("sti","hlt","cli",options(nostack));}
+            }
+            // SAFETY: same bootstrap caller owns this depth-one token, and no
+            // mutable Host or device borrow survives into the handoff.
+            unsafe {restore_host_interrupts(self.token)}
+        }
     }
     /// Caller-supplied exclusive resource owner, never a bare numeric port permit.
     pub struct PortRange<O> {
@@ -75,6 +119,7 @@ mod hardware {
 
     pub struct Runtime {
         prepared: irq_boot::Prepared,
+        idle_generation:u64,
         boundary: Boundary,
         poisoned: bool,
         _cpu: PhantomData<*mut ()>,
@@ -82,16 +127,15 @@ mod hardware {
     impl Runtime {
         /// Retained immutable mapping metadata, not another controller owner.
         /// SMP admission must revoke this Runtime's programming before use.
-        #[cfg(feature="test-smp")]
         pub(crate) fn secondary_lapic_region(&self) -> Result<(usize,u64),Error> {
             self.check()?;
             Ok(self.prepared.controller.secondary_region())
         }
 
-        /// Initialize once instead of calling irq_boot::smoke separately. Executes
-        /// the identical smoke and keeps its tested controller, clock and binding.
+        /// Initialize once and retain the controller, clock and binding returned
+        /// by irq_boot::prepare.
         /// # Safety
-        /// All irq_boot::smoke contracts apply. Permanently retain Active, Runtime,
+        /// All irq_boot::prepare contracts apply. Permanently retain Active, Runtime,
         /// image, ACPI, original fault vectors/GDT/TSS/IST and IRQ stack. No SMP,
         /// user mode, migration, register/descriptor mutation or other IRQ owner.
         /// Only this module may temporarily reload the two captured vector states.
@@ -101,10 +145,11 @@ mod hardware {
             acpi: &Acpi,
             image: Image,
             entries: &[&limine::memmap::Entry],
+            qualify_timer: bool,
         ) -> Result<(Self, Option<irq_boot::Evidence>), Error> {
             let fatal = capture();
             let (prepared, evidence) =
-                unsafe { irq_boot::prepare(active, acpi, image, entries, !cfg!(feature = "system")) }.map_err(Error::Boot)?;
+                unsafe { irq_boot::prepare(active, acpi, image, entries, qualify_timer) }.map_err(Error::Boot)?;
             let irq = capture();
             if fatal.vector() == irq.vector()
                 || fatal.roots() != irq.roots()
@@ -116,6 +161,7 @@ mod hardware {
                 Self {
                     prepared,
                     boundary: Boundary { fatal, irq },
+                    idle_generation:0,
                     poisoned: false,
                     _cpu: PhantomData,
                 },
@@ -125,7 +171,6 @@ mod hardware {
         /// Admit the primary's non-paging base-read control through its sole
         /// Runtime owner. Captured IRQ/fatal boundaries move together; no other
         /// architectural state is accepted as part of this transition.
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn admit_base_reads(&mut self) -> Result<bool, Error> {
             let _mask = LocalMask::new();
             self.check()?;
@@ -187,6 +232,7 @@ mod hardware {
         /// cancelled and return the original cause.
         /// A previously accepted pending interrupt cannot be retracted.
         pub fn arm_timer(&mut self, absolute_ns: u64) -> Result<(), Error> {
+            IDLE_GENERATION.store(0,core::sync::atomic::Ordering::Release);
             let _mask = LocalMask::new();
             self.check()?;
             self.prepared.clock.cancel();
@@ -206,9 +252,22 @@ mod hardware {
             }
             Ok(())
         }
+        pub(crate) fn primary_idle_boundary(&self)->Result<PrimaryIdleBoundary,Error>{
+            self.check()?;
+            Ok(PrimaryIdleBoundary(self.boundary.irq))
+        }
+        pub(crate) fn arm_primary_idle(&mut self,deadline:u64)->Result<PrimaryIdlePermit,Error>{
+            if host_mask_depth()!=1 {return Err(Error::ChangedState);}
+            let generation=self.idle_generation.checked_add(1).ok_or(Error::ChangedState)?;
+            self.arm_timer(deadline)?;
+            self.idle_generation=generation;
+            IDLE_GENERATION.store(generation,core::sync::atomic::Ordering::Release);
+            Ok(PrimaryIdlePermit{generation,_cpu:PhantomData})
+        }
         /// Cancel the actual compare and mask its existing controller binding.
         /// Preserves the incoming local mask; already pending delivery may remain.
         pub fn cancel_timer(&mut self) -> Result<(), Error> {
+            IDLE_GENERATION.store(0,core::sync::atomic::Ordering::Release);
             let _mask = LocalMask::new();
             self.check()?;
             self.prepared.clock.cancel();
@@ -231,19 +290,12 @@ mod hardware {
             let _mask=LocalMask::new();self.check()?;
             self.prepared.controller.allocate_msi().map_err(Error::Interrupt)
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn allocate_service_msi(&mut self,apic:u32)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
             let _mask=LocalMask::new();self.check()?;
             let destination=u8::try_from(apic).map_err(|_|Error::Unsupported)?;
             if destination==255{return Err(Error::Unsupported);}
             self.prepared.controller.allocate_msi_to(destination).map_err(Error::Interrupt)
         }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn take_service_redistributor(&mut self,started:super::super::smp::StartedRedistributor)->Result<irq_boot::ServiceRedistributor,Error>{let _=started;Err(Error::Unsupported)}
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn initialize_service_its(&mut self,_:crate::acpi_host::ItsMapping,_:irq_boot::ServiceRedistributor,_:&'static crate::frame_owner::Frames)->Result<irq_boot::ServiceRoute,Error>{Err(Error::Unsupported)}
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn add_service_requester(&mut self,_:crate::acpi_host::ItsRequester)->Result<irq_boot::ServiceRoute,Error>{Err(Error::Unsupported)}
         /// Architecture-owned port reservations; caller separately excludes serial.
         pub fn reserved_ports(&self) -> &[irq_boot::Range] {
             self.prepared.reserved_ports
@@ -255,8 +307,7 @@ mod hardware {
             self.prepared.clock.now_ns().map_err(Error::Clock)
         }
         pub fn counter_reader(&self) -> Option<super::super::time::CounterReader> {
-            #[cfg(any(not(feature="test-smp"),feature="test-smp-host"))] {Some(self.prepared.clock.counter_reader())}
-            #[cfg(all(feature="test-smp",not(feature="test-smp-host")))] {None}
+            Some(self.prepared.clock.counter_reader())
         }
         pub fn now_ticks(&self) -> u64 {
             self.prepared.clock.now_ticks()
@@ -405,7 +456,6 @@ mod hardware {
     static HOST_MASKS: spin::Mutex<crate::irq_tokens::Stack<u64, 64>> =
         spin::Mutex::new(crate::irq_tokens::Stack::new(0));
     pub(crate) fn disable_host_interrupts() -> Result<usize, Error> {
-        #[cfg(feature="test-smp")]
         if super::super::smp::mappings_active() {
             return super::super::irq_local::current().map_err(|_|Error::ChangedState)?
                 .disable().map(|token|token.into_raw()).map_err(|_|Error::ChangedState);
@@ -420,7 +470,6 @@ mod hardware {
     /// # Safety
     /// Current admitted CPU's matching LIFO token; no live critical borrow.
     pub(crate) unsafe fn restore_host_interrupts(token: usize) -> Result<(), Error> {
-        #[cfg(feature="test-smp")]
         if super::super::smp::mappings_active() {
             // SAFETY: caller ended all mask-protected borrows. The local stack
             // checks CPU, generation and order before touching actual IF.
@@ -432,7 +481,6 @@ mod hardware {
         Ok(())
     }
     pub(crate) fn host_mask_depth() -> usize {
-        #[cfg(feature="test-smp")]
         if super::super::smp::mappings_active() {
             return super::super::irq_local::current().and_then(|local|local.depth()).unwrap_or(usize::MAX);
         }
@@ -474,21 +522,12 @@ mod hardware {
     impl MappingContext {
         pub(crate) fn owns(&self,active:&Active)->bool {active.roots()==self.boundary.irq.roots()}
         pub(crate) fn with_local<R>(&self,operation:impl FnOnce()->R)->Result<R,Error> {
-            #[cfg(feature="test-smp")]
             if super::super::smp::mappings_active() {
                 let guard=super::super::smp::MappingGuard::enter().map_err(|_|Error::ChangedState)?;
                 let result=operation();drop(guard);return Ok(result);
             }
             let guard=MappingGuard::enter_roots(&self.boundary,self.boundary.irq.roots())?;
             let result=operation();drop(guard);Ok(result)
-        }
-        pub(crate) fn with_active<R>(&self, active: &mut Active,
-            f: impl FnOnce(&mut Active) -> Result<R, Error>,
-        ) -> Result<R, Error> {
-            let guard = MappingGuard::enter(&self.boundary, active)?;
-            let result = f(active);
-            drop(guard);
-            result
         }
     }
     // No arbitrary pointer or callback enters this boundary. Constructed only by
@@ -693,12 +732,11 @@ mod hardware {
 /// Legacy images admit CPU0; focused SMP images authenticate permanent GS homes.
 #[cfg(not(test))]
 pub(crate) fn current_cpu_index() -> Option<usize> {
-    #[cfg(feature="test-smp")] {super::smp::current_cpu_index()}
-    #[cfg(not(feature="test-smp"))] {Some(0)}
+    super::smp::current_cpu_index()
 }
 
 /// Immutable prepared topology; per-CPU admission is checked separately.
+#[cfg(not(test))]
 pub(crate) fn cpu_count() -> usize {
-    #[cfg(feature="test-smp")] {super::smp::cpu_count()}
-    #[cfg(not(feature="test-smp"))] {1}
+    super::smp::cpu_count()
 }

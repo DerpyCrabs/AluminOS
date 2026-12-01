@@ -18,6 +18,7 @@ pub struct Evidence {pub reclaimed_buffers:usize,pub reclaimed_bytes:u64}
 
 #[derive(Clone,Copy,Debug)]
 pub enum Phase { Presentation, Blank, Objects, Interrupts, Suspend, RestoreBoot, Unload, Reset, Reclaim }
+#[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
 #[derive(Debug)]
 pub struct Failure {pub phase:Phase,pub source:Error}
 
@@ -104,7 +105,6 @@ impl RetainedDisplay {
     /// No backing is reclaimed until firmware unload, requester reset, fresh
     /// boot completion and removal of the old sysmem-flush pointer all succeed.
     pub fn shutdown(self)->Result<Evidence,Failure> {
-        #[cfg(feature="native-mesa")]
         {
             unsafe extern "C" {fn aluminos_nvk_dispatch_finish()->bool;}
             // SAFETY: consuming device retirement, after renderer teardown.
@@ -126,7 +126,6 @@ impl RetainedDisplay {
         }
         self.control.finish(device,host)?;
         *phase=Phase::Blank;
-        #[cfg(feature="native-hda")]
         if let Some(retirement)=self.audio_retirement.take() {self.audio=Some(retirement.stop().map_err(Error::Hda)?);}
         if let Some(audio)=self.audio.take() {
             let evidence=audio.stop().map_err(Error::Hda)?;

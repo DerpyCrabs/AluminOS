@@ -20,7 +20,7 @@ pub(super) fn accepts(case: PostCase, vector: u64, pc: u64, address: u64,
 }
 
 #[cfg(not(test))]
-pub use hardware::{restoration_diagnostic, FaultEvidence, RejectionEvidence, reject_before_activation, run_after_activation};
+pub use hardware::{ reject_before_activation, run_after_activation};
 
 #[cfg(not(test))]
 pub(super) use hardware::image_extents;
@@ -28,27 +28,16 @@ pub(super) use hardware::image_extents;
 #[cfg(not(test))]
 mod hardware {
     use super::*;
-    use shared::{Case, FaultRecord, PreCase, ProbeError, RejectionRecord};
-    use crate::{boot_memory::{BootManifest, Image}, boot_store};
+    use shared::{ FaultRecord, PreCase, ProbeError, RejectionRecord};
+    use crate::{boot_memory::BootManifest, boot_store};
     use crate::arch::memory;
     use core::arch::global_asm;
 
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static RESTORE_DIAGNOSTIC: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    /// Failure-only scalars; no handler, address or ownership capability.
-    pub fn restoration_diagnostic() -> [u64; 3] {
-        core::array::from_fn(|i| RESTORE_DIAGNOSTIC[i].load(Ordering::Relaxed))
-    }
-    fn save_diagnostic(values: [u64; 3]) {
-        for (slot, value) in RESTORE_DIAGNOSTIC.iter().zip(values) {
-            slot.store(value, Ordering::Relaxed);
-        }
-    }
     pub struct FaultEvidence { case: PostCase, raw: Raw, pc: u64, address: u64 }
     impl FaultEvidence {
         pub fn record(&self) -> FaultRecord {
             FaultRecord {
-                case: case_id(self.case), vector: self.raw.vector as u32,
+                case: self.case.id(), vector: self.raw.vector as u32,
                 pc: self.raw.pc, address: self.raw.address, status: self.raw.status,
                 expected_pc: self.pc, expected_address: self.address,
                 expected_status: expected_status(self.case), status_mask: status_mask(self.case),
@@ -65,12 +54,6 @@ mod hardware {
                 root0_after: r.root0_after, root1_after: r.root1_after,
                 activation_calls: r.activation_calls, injection_count: r.injection_count }
         }
-    }
-    fn case_id(case: PostCase) -> Case {
-        match case { PostCase::WriteText => Case::WriteText,
-            PostCase::WriteRodata => Case::WriteRodata,
-            PostCase::ExecuteData => Case::ExecuteData,
-            PostCase::RetiredAlias => Case::RetiredAlias }
     }
     #[repr(C)]
     #[derive(Default)]
@@ -98,7 +81,6 @@ mod hardware {
             page(data, data + 4, ReadWrite), page(rust, rust + 1, ReadExecute)]
     }
     pub fn run_after_activation(active: &mut memory::Active, case: PostCase) -> Result<FaultEvidence, ProbeError> {
-        if !crate::SELECTED_MEMORY_CASES.contains(&case_id(case)) { return Err(ProbeError::WrongPhase); }
         let before = active.begin_probe(case)?;
         let (index, pc, address) = match case {
             PostCase::WriteText => (0, core::ptr::addr_of!(__aluminos_probe_write_text) as u64,
@@ -114,12 +96,10 @@ mod hardware {
         // Only the four assembly-owned symbols and common fixed recovery are used.
         // No Rust executes under temporary VBAR; raw is a unique live stack output.
         unsafe { __aluminos_probe_run(index, &mut raw); }
-        save_diagnostic([raw.restore_stage, raw.restore_expected, raw.restore_actual]);
-        if let Err(error) = active.end_probe(before) {
-            save_diagnostic([100, 0, 0]);
-            return Err(error);
+        active.end_probe(before)?;
+        if raw.restored != 1 {
+            return Err(ProbeError::Restore(Some([raw.restore_stage, raw.restore_expected, raw.restore_actual])));
         }
-        if raw.restored != 1 { return Err(ProbeError::Restore); }
         if raw.count == 0 { return Err(ProbeError::NoFault); }
         if raw.count != 1 { return Err(ProbeError::RepeatedFault); }
         if !accepts(case, raw.vector, raw.pc, raw.address, raw.status, raw.count, pc, address) {
@@ -129,20 +109,12 @@ mod hardware {
     }
 
     /// Reject an inactive candidate without an activation capability.
-    /// # Safety
-    /// Same authentic image, live stack, sole-PE, disjoint unused arenas and
-    /// nontrapping register contract as memory::takeover / TRANSITION.md.
-    pub unsafe fn reject_before_activation(case: PreCase, manifest: BootManifest, image: Image,
-        port: aluminos_acpi::SerialPort) -> Result<RejectionEvidence, ProbeError> {
-        let selected = match case { PreCase::Capacity => Case::Capacity, PreCase::MalformedTable => Case::MalformedTable };
-        if selected != crate::SELECTED_MEMORY_CASE { return Err(ProbeError::WrongPhase); }
-        let prepared = memory::prepare(manifest, image, port).map_err(|_| ProbeError::Setup)?;
-        let before = prepared.before;
-        // SAFETY: exact production preparation plus caller's takeover obligations.
-        let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
-            .map_err(|_| ProbeError::Setup)?;
+    pub fn reject_before_activation(case: PreCase, store: &mut boot_store::Store,
+        encoder: crate::arch::paging::Format, manifest: BootManifest) -> Result<RejectionEvidence, ProbeError> {
+        let selected = case.id();
+        let before = memory::capture();
         let result = crate::probe_store::reject::<_, _, {boot_store::TABLE_PAGES}, {crate::boot_memory::MAP_CAPACITY}>(
-            case, store, prepared.encoder, prepared.manifest);
+            case, store, encoder, manifest);
         let after = memory::capture();
         if !before.same_controls(after) { return Err(ProbeError::StateChanged); }
         let (stage, error, injection_count) = result?;

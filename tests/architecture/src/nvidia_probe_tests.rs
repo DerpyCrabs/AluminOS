@@ -1,7 +1,13 @@
-#[path = "../../../kernel/src/nvidia_probe.rs"]
+#[path = "../../../kernel/src/nvidia/nvidia_probe.rs"]
 mod probe;
 use aluminos_pci::*;
 
+#[test]
+fn dma_probe_words_distinguish_every_offset_in_a_full_transfer() {
+    let values: std::collections::BTreeSet<_> = (0..16384).map(probe::pattern).collect();
+    assert_eq!(values.len(),16384);
+    assert!(!values.contains(&0));
+}
 struct Config([[u8; 256]; 3]);
 impl ConfigRead for Config {
     type Error = ();

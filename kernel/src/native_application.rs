@@ -123,13 +123,11 @@ pub(crate) fn start_intel(gpu:Box<crate::intel_memory::Retained>,inputs:Vec<crat
  crate::native_usb_audio::install(||Some(current()));
  install(Graphics::Intel{gpu,scanout},&INTEL_PROVIDER,alloc::vec![screen],inputs,frames);
 }
-#[cfg(feature="test-browser-skia")]
 pub(crate) fn start_desktop(scanout:Option<usize>,owner:*mut c_void,snapshot:crate::intel_application::Snapshot,mode:Output,frames:&'static crate::frame_owner::Frames) {
  let output=scanout.map_or(core::ptr::null_mut(), |context| unsafe { aluminos_anv_output_create(context as *const c_void) });
  let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output},immediate_present:false});
  install(Graphics::Desktop{owner,snapshot,output},&INTEL_PROVIDER,alloc::vec![screen],Vec::new(),frames);
 }
-#[cfg(feature="test-browser-skia")]
 pub(crate) fn start_nvidia_desktop(owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo,mode:Output,frames:&'static crate::frame_owner::Frames){
  let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Nvidia,immediate_present:true});
  install(Graphics::NvidiaDesktop{owner,info},&WINDOW_PROVIDER,alloc::vec![screen],Vec::new(),frames);
@@ -206,7 +204,6 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
  // The presenter retains the GGTT mapping until this call confirms SURFLIVE.
  // Releasing the device home between observations lets RCS accept new work.
  for _ in 0..100_000 {
-     #[cfg(feature="native-smp")]
      let mut wait=None;
      let status=unsafe{crate::intel_memory::owner::on_home_named(scanout.dispatch,c"intel-scanout-flip",|p|{
          let mut display=scanout.display.lock();
@@ -221,7 +218,6 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
              let Some(mapped)=mapping else{return 4;};
              base=mapped;
          }
-         #[cfg(feature="native-smp")]
          {
              let provider=&mut *p.cast::<crate::intel_memory::owner::Provider>();
              match provider.flip_event(display.connector().1 as usize) {
@@ -237,7 +233,6 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
          }
      })};
      if status!=1{return if status==0{0}else{-4};}
-     #[cfg(feature="native-smp")]
      if let (Some((event,epoch)),Some(began))=(wait,start){event.wait(epoch,began.saturating_add(75_000_000));}
  }
  -4
@@ -260,7 +255,6 @@ unsafe extern "C" fn window_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geom
      w.set_output(screen.clone());
  }
  crate::arch::runtime::with_local_interrupts_masked(||w.geometry.lock().output=enabled.then_some(screen.mode.geometry));
- #[cfg(feature="test-browser-skia")]
  if matches!(s.gpu,Some(Graphics::Desktop{..})){crate::desktop_window::fullscreen(id,enabled);}
  unsafe{g.write(w.bounds())};1
 }
@@ -271,7 +265,7 @@ extern "C" fn window_visible(id:u64,visible:i32)->i32 {
 extern "C" fn window_title(id:u64,_:*const c_char)->i32 {i32::from(window(state(),id).is_some())}
 extern "C" fn window_relative(id:u64,enabled:i32)->i32 {let Some(w)=window(state(),id)else{return 0;};w.relative.store(enabled!=0,Ordering::Release);1}
 extern "C" fn window_destroy(id:u64){let s=state();
- #[cfg(feature="test-browser-skia")] if matches!(s.gpu,Some(Graphics::Desktop{..})){crate::desktop_window::close(id);}
+ if matches!(s.gpu,Some(Graphics::Desktop{..})){crate::desktop_window::close(id);}
  if let Some(w)=window(s,id){w.closed.store(true,Ordering::Release);}s.windows.retain(|w|w.id!=id);if s.visible==Some(id){s.visible=None;}}
 unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_count(p.cast::<Window>())};0}
 unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
@@ -294,7 +288,6 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
  if !screen.acquire(w.id,d as usize){return -1000000001;}
  let index=screen.index;
  let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{match screen.presenter {
-  #[cfg(feature="test-browser-skia")]
   Presenter::Desktop{output} if w.fullscreen() && !output.is_null()=>{
    if !crate::desktop_window::claim_or_hold_scanout(){-3}else{aluminos_anv_wsi_presenter(output.cast(),d,index,info,inner.as_mut_ptr())}
   }
@@ -331,7 +324,6 @@ fn scancode(key:Key)->u32 {match key {
 struct Batch(Vec<Event>);impl InputSink for Batch{fn batch(&mut self,e:&[Event]){self.0.extend_from_slice(e);}}
 unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
  let s=state();
- #[cfg(feature="test-browser-skia")]
  for w in &s.windows {
      if crate::desktop_window::take_close(w.id) {
          unsafe{out.write(Input{window:w.id,kind:6,..Default::default()})};
@@ -339,7 +331,6 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
      }
  }
  if s.events.is_empty(){let mut batch=Batch(Vec::new());
- #[cfg(feature="test-browser-skia")]
  if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::poll_input(&mut batch);}
  for d in &mut s.inputs{if let Err(error)=d.poll(128,&mut batch){panic!("native input poll: {error:?}");}}
  if let Some(w)=s.visible.and_then(|id|window(s,id)){let g=w.bounds();for event in batch.0 {let mut e=Input{window:w.id,..Default::default()};match event {

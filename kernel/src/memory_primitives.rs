@@ -3,13 +3,12 @@ use crate::{acpi_host::BootstrapHost, personality_backend::Backend};
 use alloc::vec::Vec;
 use aluminos_acpi::host::Host;
 use aluminos_native_services::{MappingAccess, MappingLease, NativeServices};
-use core::{fmt::Arguments, hint::black_box};
+use core::{ffi::c_void, fmt::Arguments, hint::black_box};
 
-type CopyFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+pub(crate) type CopyFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void;
 unsafe extern "C" {
-    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    fn aluminos_arm_copy_candidate(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+    fn memmove(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
 }
 const PAGE: usize = 4096;
 const MAX: usize = 16 * 1024 * 1024;
@@ -24,10 +23,10 @@ fn view(mapping: &mut impl MappingLease) -> &mut [u8] {
 
 fn copy(f: CopyFn, dst: &mut [u8], src: &[u8], n: usize) {
     assert!(n <= dst.len() && n <= src.len());
-    let expected = dst.as_mut_ptr();
+    let expected = dst.as_mut_ptr().cast::<c_void>();
     // SAFETY: safe distinct slice borrows establish disjoint live ranges of n
     // bytes; these ABI-compatible functions must return the destination.
-    let result = unsafe { black_box(f)(expected, src.as_ptr(), black_box(n)) };
+    let result = unsafe { black_box(f)(expected, src.as_ptr().cast(), black_box(n)) };
     assert_eq!(result, expected);
 }
 
@@ -37,8 +36,8 @@ fn move_within(f: CopyFn, buf: &mut [u8], dst: usize, src: usize, n: usize) {
     // SAFETY: both ranges belong to this exclusive live buffer, are in bounds,
     // and this helper is used only with overlap-supporting implementations.
     unsafe {
-        let expected = base.add(dst);
-        assert_eq!(black_box(f)(expected, base.add(src), black_box(n)), expected);
+        let expected = base.add(dst).cast::<c_void>();
+        assert_eq!(black_box(f)(expected, base.add(src).cast(), black_box(n)), expected);
     }
 }
 
@@ -55,7 +54,7 @@ fn correctness(src: &mut [u8], dst: &mut [u8]) {
     for n in lengths {
         for so in 0..16 {
             for doff in 0..16 {
-                for f in [memcpy as CopyFn, aluminos_arm_copy_candidate as CopyFn] {
+                for f in core::iter::once(memcpy as CopyFn).chain(crate::arch::COPY_CANDIDATE) {
                     dst[..CHECK].fill(0xa5);
                     expected.fill(0xa5);
                     for i in 0..n { expected[32 + doff + i]=saved[black_box(32 + so + i)]; }
@@ -66,7 +65,7 @@ fn correctness(src: &mut [u8], dst: &mut [u8]) {
             }
             for delta in [0, 1, 7, 15, 16, 63] {
                 for (s, d) in [(32 + so, 32 + so + delta), (32 + so + delta, 32 + so)] {
-                    for f in [memmove as CopyFn, aluminos_arm_copy_candidate as CopyFn] {
+                    for f in core::iter::once(memmove as CopyFn).chain(crate::arch::COPY_CANDIDATE) {
                         dst[..CHECK].copy_from_slice(&saved);
                         expected.copy_from_slice(&saved);
                         for i in 0..n {expected[d+i]=saved[black_box(s+i)];}
@@ -96,7 +95,7 @@ pub fn run(backend: &Backend, host: &BootstrapHost, mut emit: impl FnMut(Argumen
             for end in [false,true] {
                 let so=if end {src.len()-n} else {0};
                 let doff=if end {dst.len()-n} else {0};
-                for f in [memcpy as CopyFn,aluminos_arm_copy_candidate as CopyFn] {
+                for f in core::iter::once(memcpy as CopyFn).chain(crate::arch::COPY_CANDIDATE) {
                     src[so..so+n].fill(0x37); dst[doff..doff+n].fill(0x92);
                     copy(f,&mut dst[doff..doff+n],&src[so..so+n],n);
                     assert!(dst[doff..doff+n].iter().all(|&v|v==0x37));
@@ -108,13 +107,12 @@ pub fn run(backend: &Backend, host: &BootstrapHost, mut emit: impl FnMut(Argumen
         for n in [64, 256, 4096, 65536, 1048576, MAX] {
             let iterations = (MAX / n).min(4096);
             for (so, doff) in [(0, 0), (1, 0), (1, 3)] {
-                for (name, function) in [("memcpy", memcpy as CopyFn), ("memmove", memmove as CopyFn),
-                    ("candidate", aluminos_arm_copy_candidate as CopyFn)] {
+                for (name, function) in [("memcpy", memcpy as CopyFn), ("memmove", memmove as CopyFn)].into_iter().chain(crate::arch::COPY_CANDIDATE.map(|f|("candidate",f))) {
                     let start_src = PAGE + so;
                     let start_dst = PAGE + doff;
                     dst.fill(0xa5);
-                    let source_ptr = src[start_src..].as_ptr();
-                    let destination_ptr = dst[start_dst..].as_mut_ptr();
+                    let source_ptr = src[start_src..].as_ptr().cast::<c_void>();
+                    let destination_ptr = dst[start_dst..].as_mut_ptr().cast::<c_void>();
                     for trial in -3..21 {
                         let f = black_box(function);
                         let mut returned = destination_ptr;

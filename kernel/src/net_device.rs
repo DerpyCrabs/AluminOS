@@ -34,11 +34,10 @@ mod native {
         let _mask = Mask::new(host);
         let mut backend = prepare(host, device, frames, interpreter, launch)?;
         let runtime = backend.runtime_candidate()?;
-        #[cfg(feature="test-smp-host")]
         let irq_source=Some(backend.service_source()?);
         Driver::initialize(backend, 100_000).map(|driver| NativeNet { host, driver, runtime,
-            #[cfg(feature="test-smp-host")] irq_source,
-            #[cfg(feature="test-smp-host")] irq_route:None })
+            irq_source,
+            irq_route:None })
     }
 
     /// Bounded queue owner; no shutdown/reclamation or transport escape API.
@@ -46,12 +45,10 @@ mod native {
         host: &'static BootstrapHost,
         driver: Driver<Backend, 64>,
         runtime: Arc<RuntimeDevice>,
-        #[cfg(feature="test-smp-host")]
         irq_source: Option<crate::arch::irq_boot::ServiceSource>,
-        #[cfg(feature="test-smp-host")]
         irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
     }
-    #[cfg(feature="test-smp-host")]
+    #[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
     #[derive(Debug)]
     pub(crate) enum IrqPrepareError {
         State,
@@ -61,7 +58,6 @@ mod native {
         Device(aluminos_net::Error),
     }
     impl NativeNet {
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn prepare_irq(&mut self, destination: crate::arch::smp::ServiceDestination,
             frames: &'static Frames) -> Result<(usize,u32), IrqPrepareError> {
             let _mask=Mask::new(self.host);
@@ -81,7 +77,6 @@ mod native {
         /// or affine transport access survives on the returned private wrapper.
         pub(crate) fn into_fixed(self, home: usize) -> Result<FixedNet, Error> {
             let _mask = Mask::new(self.host);
-            #[cfg(feature="test-smp-host")]
             if self.irq_route.as_ref().is_some_and(|r|r.notification.home()!=home) {
                 self.runtime.quarantine();
                 return Err(Error::Backend);
@@ -93,7 +88,6 @@ mod native {
             Ok(FixedNet { net: self, home })
         }
         pub fn diagnostic(&self) -> [u64; 3] { self.driver.diagnostic() }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn irq(&self) -> Option<crate::arch::smp::ServiceIrq> {
             self.irq_route.as_ref().map(|r| r.notification)
         }
@@ -114,12 +108,8 @@ mod native {
     impl FixedNet {
         pub(crate) fn home(&self) -> usize { self.home }
         pub(crate) fn check_home(&self) -> bool { self.net.runtime.check().is_ok() }
-        #[cfg(feature="test-smp-foreign")]
         pub(crate) fn probe_drop_denied() -> bool { DROP_DENIED.load(core::sync::atomic::Ordering::Acquire) }
-        #[cfg(feature="test-smp-foreign")]
         pub(crate) fn probe_revoked(&self) -> bool { self.net.runtime.probe_revoked() }
-        #[cfg(feature="test-smp-foreign")]
-        pub(crate) fn probe_quarantine(&self) { self.net.runtime.quarantine(); }
         pub(crate) fn diagnostic(&self) -> [u64; 3] { self.net.driver.diagnostic() }
         pub(crate) fn prepare_wait(&mut self, arm: bool) -> Result<bool, aluminos_net::Error> {
             self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
@@ -129,13 +119,11 @@ mod native {
             result
         }
     }
-    #[cfg(feature="test-smp-foreign")]
     static DROP_DENIED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     impl Drop for FixedNet {
         fn drop(&mut self) {
             self.net.runtime.quarantine();
-            #[cfg(feature="test-smp-foreign")]
-            {
+            if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpForeign {
                 struct Sink(bool);
                 impl FrameSink for Sink { fn receive(&mut self, _: FrameRef<'_>) { self.0 = true; } }
                 let before = self.diagnostic();

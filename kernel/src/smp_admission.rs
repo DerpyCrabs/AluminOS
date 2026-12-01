@@ -1,7 +1,7 @@
 //! Exact personality reentry policy exercised by four admitted CPUs.
 #![forbid(unsafe_code)]
 use aluminos_libc_native_runtime::{admission::Admission, native::Error};
-use crate::smp_frames::{barrier, ROUNDS};
+use crate::arch::smp_frames::{barrier, ROUNDS};
 use core::sync::atomic::{AtomicU64, Ordering};
 static ADMISSION: Admission = Admission::new();
 static DONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

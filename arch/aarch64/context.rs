@@ -114,6 +114,10 @@ pub unsafe fn thread_pointer() -> usize {
 pub struct Controls { pub fpcr: u64, pub fpsr: u64 }
 #[cfg(target_arch = "aarch64")]
 impl Controls {
+    /// Distinct rounding modes for the cooperative context-switch diagnostic.
+    pub const fn diagnostic_pair() -> [Self; 2] {
+        [Self { fpcr: 1 << 22, fpsr: 0 }, Self { fpcr: 2 << 22, fpsr: 0 }]
+    }
     /// # Safety
     /// EL1 FP/SIMD access has been enabled and no higher-level trap intercepts it.
     pub unsafe fn read() -> Self {

@@ -60,7 +60,6 @@ impl Active {
         self.owned_ranges.enable_memory_backed()
     }
 
-    #[cfg(feature="test-smp")]
     pub(crate) fn secondary_boot(&self) -> Result<transition::SecondaryBoot, &'static str> {
         let now=mapping_capture(self.mapping_snapshot).map_err(|_|"secondary controls")?;
         self.check_mapping_state(&now).map_err(|_|"secondary mapping state")?;
@@ -70,7 +69,6 @@ impl Active {
     }
 
     fn verify_mapping_faults(&self)->Result<(),Error> {
-        #[cfg(feature="test-smp")]
         if super::smp::mappings_active() {
             let cpu=super::smp::current_cpu_index().ok_or("mapping CPU identity")?;
             return faults::verify_mapping_cpu(cpu).map_err(|_|"private mapping fault resources".into());
@@ -196,9 +194,10 @@ impl Active {
             device_cache(&before.mtrrs, before.snapshot.pat, range)?;
         }
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
-        let allocated = tables.report().table_pages;
+        let previous = tables.report();
+        let allocated = previous.table_pages;
         let plan=tables.prepare_extension::<W>(mapping)
-            .map_err(|_|"x86 incremental extension preflight rejected")?;
+            .map_err(|error| Error::Tables("x86 incremental extension preflight", error, previous))?;
         // SAFETY: the arena was fully inspected at admission. Stable A/D bits
         // prevent hardware value changes; the shared owner excludes all software
         // writers. The callback changes only the exact listed entries.
@@ -248,10 +247,7 @@ impl Active {
         // FP setup clears CR0.EM/TS. The shared controls contract permits
         // monotonic OSFXSR/FSGSBASE enablement; paging controls stay frozen.
         let fp0 = (1 << 2) | (1 << 3);
-        #[cfg(feature="test-smp-host")]
         let cr4_preserved=aluminos_scheduler::context::controls_preserved(base.cr4,now.cr4);
-        #[cfg(not(feature="test-smp-host"))]
-        let cr4_preserved=base.cr4 & !(1<<9)==now.cr4 & !(1<<9) && base.cr4 & (1<<9) & !now.cr4==0;
         if state.root != self.root
             || state.flags & (1 << 9) != 0
             || now.cr0 & !fp0 != base.cr0 & !fp0
@@ -279,7 +275,6 @@ impl Active {
 /// The caller owns checked table publication with local IRQs masked and retains
 /// its root. PGE/PCIDE are rejected by the admitted Format on every CPU.
 unsafe fn invalidate(root:u64) {
-    #[cfg(feature="test-smp")]
     if super::smp::mappings_active() {
         // SAFETY: same verified owner/root; peers joined before work admission.
         unsafe{super::smp::invalidate(root)};return;
@@ -404,34 +399,11 @@ pub unsafe fn takeover(
     manifest: BootManifest,
     image: Image,
     port: Option<aluminos_acpi::SerialPort>,
-) -> Result<Active, Error> {
-    // SAFETY: forwards the unchanged takeover contract with no display resource.
-    unsafe { takeover_inner(manifest, image, port, None) }
-}
-
-/// Take ownership of a validated boot framebuffer as well as the retained image.
-/// # Safety
-/// All `takeover` obligations apply. The display must describe the authentic
-/// exclusively owned loader framebuffer reservation, with no surviving writer or
-/// conflicting inherited alias. Its page mapping must already be in the manifest.
-/// Register/cache-maintenance access must remain nontrapping on the sole CPU.
-pub unsafe fn takeover_display(
-    manifest: BootManifest,
-    image: Image,
-    port: Option<aluminos_acpi::SerialPort>,
-    display: aluminos_display::ValidatedBootDisplay,
-) -> Result<Active, Error> {
-    // SAFETY: forwards the caller's authentic exclusive framebuffer ownership.
-    unsafe { takeover_inner(manifest, image, port, Some(display)) }
-}
-
-unsafe fn takeover_inner(
-    manifest: BootManifest,
-    image: Image,
-    port: Option<aluminos_acpi::SerialPort>,
     display: Option<aluminos_display::ValidatedBootDisplay>,
+    probe: Option<(crate::memory_probe::PreCase, &mut crate::board::Console)>,
+    post_probe: bool,
 ) -> Result<Active, Error> {
-    let prepared = prepare_display(manifest, image, port, display)?;
+    let prepared = prepare_display(manifest, image, port, display, post_probe)?;
     let display_resource = display.map(super::display::Resource::prepare);
     let Prepared {
         manifest,
@@ -453,6 +425,17 @@ unsafe fn takeover_inner(
     let mut store =
         unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
             .map_err(|_| "final table arena acquisition failed")?;
+    if let Some((case, console)) = probe {
+        let id = case.id();
+        crate::memory_probe::begin(console, crate::BOOT_ARCH_NAME, id).map_err(|_| "probe logging")?;
+        let evidence = super::memory_probe::reject_before_activation(case, &mut store, format, manifest.clone())
+            .map_err(|error| {
+                crate::memory_probe::failed(console, crate::BOOT_ARCH_NAME, id, error).ok();
+                "inactive memory rejection diagnostic"
+            })?;
+        crate::memory_probe::rejection(console, crate::BOOT_ARCH_NAME, &evidence.record()).map_err(|_| "probe logging")?;
+        crate::memory_probe::passed(console, crate::BOOT_ARCH_NAME, id).map_err(|_| "probe logging")?;
+    }
     let publication = store.publication();
     let retained = store
         .retain_manifest(&manifest)
@@ -523,18 +506,12 @@ pub(super) struct Prepared {
     framebuffer: [Range; 1],
     pub format: Format,
 }
-pub(super) fn prepare(
-    manifest: BootManifest,
-    image: Image,
-    port: aluminos_acpi::SerialPort,
-) -> Result<Prepared, Error> {
-    prepare_display(manifest, image, Some(port), None)
-}
 fn prepare_display(
     manifest: BootManifest,
     image: Image,
     port: Option<aluminos_acpi::SerialPort>,
     display: Option<aluminos_display::ValidatedBootDisplay>,
+    post_probe: bool,
 ) -> Result<Prepared, Error> {
     check_display(&manifest, display)?;
     let framebuffer = [display
@@ -633,18 +610,18 @@ fn prepare_display(
         .with_stable_ad()
         .with_static_blocks()
         .with_canonical_leaf_runs();
-    #[cfg(feature = "test-memory")]
-    for (start, end, permissions) in super::memory_probe::image_extents() {
-        if !covered(&manifest, start, end, permissions) {
-            return Err(Error::Input("missing x86 probe image resource"));
+    if post_probe {
+        for (start, end, permissions) in super::memory_probe::image_extents() {
+            if !covered(&manifest, start, end, permissions) {
+                return Err(Error::Input("missing x86 probe image resource"));
+            }
         }
-    }
-    #[cfg(feature = "test-memory")]
-    if manifest.iter().any(|m| {
-        m.virtual_range().start().get() <= 0x2000_0000
-            && 0x2000_0000 < m.virtual_range().end().get()
-    }) {
-        return Err(Error::Input("x86 absent probe address is mapped"));
+        if manifest.iter().any(|m| {
+            m.virtual_range().start().get() <= 0x2000_0000
+                && 0x2000_0000 < m.virtual_range().end().get()
+        }) {
+            return Err(Error::Input("x86 absent probe address is mapped"));
+        }
     }
     Ok(Prepared {
         manifest,
@@ -656,13 +633,12 @@ fn prepare_display(
     })
 }
 
-#[cfg(feature = "test-memory")]
 impl Active {
     pub(super) fn check_probe(&self) -> Result<(), crate::memory_probe::ProbeError> {
         use crate::memory_probe::ProbeError;
         self._faults
             .verify_current()
-            .map_err(|_| ProbeError::Restore)?;
+            .map_err(|_| ProbeError::Restore(None))?;
         let actual = super::memory_probe::current_root();
         if actual != self.root {
             return Err(ProbeError::StateChanged);
@@ -685,3 +661,6 @@ impl Active {
 #[cfg(not(test))]
 #[path = "host_mapping.rs"]
 pub(crate) mod host;
+
+// The x86 page-table owner has no per-stage timing source.
+pub(crate) fn mapping_profile_report() {}

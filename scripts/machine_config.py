@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import sys
 
+NVIDIA_GPU = '0000:04:00.0'
+NVIDIA_AUDIO = '0000:04:00.1'
 INVENTORY = Path(__file__).with_name('machines.json')
 
 

@@ -13,7 +13,6 @@ pub(crate) struct FrameSignals {
     pub inputs:Vec<(u64,bool)>,
 }
 impl FrameSignals {
-    #[cfg(any(test,feature="test-browser-mesa"))]
     pub(super) fn complete_outputs(self,ns:u64,outputs:&[(usize,u64)]) {
         for &(start,_) in &self.inputs {
             crate::ux_trace::record(ns,57,0,start,outputs.len() as u64);

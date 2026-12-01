@@ -132,6 +132,7 @@ fn produce(host: &'static BootstrapHost) {
 }
 fn log(_:core::fmt::Arguments<'_>) {}
 pub(crate) fn initialize(cpus:usize)->Hooks {
+    arch::smp::enable_idle_timing();
     assert!(cpus>=2,"remote wake measurement needs two CPUs");
     *REMOTE_TOKEN.lock()=Some(Box::leak(Box::new(aluminos_scheduler::WaitToken::new().unwrap())));
     Hooks {service,log}
@@ -150,7 +151,7 @@ impl HomeService for Service {
         let mut i=0;
         while i<self.handles.len() {
             match self.scheduler.try_join(&mut self.handles[i]).expect("probe join") {
-                Some(Exit(0))=>{self.handles.swap_remove(i);JOINED.fetch_add(1,Ordering::Release);smp_runtime::notify_home(0);}
+                Some(Exit(0))=>{let _joined=self.handles.swap_remove(i);JOINED.fetch_add(1,Ordering::Release);smp_runtime::notify_home(0);}
                 Some(_)=>panic!("probe exit"), None=>i+=1,
             }
         }

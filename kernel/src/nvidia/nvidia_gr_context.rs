@@ -24,11 +24,6 @@ impl Context {
     pub(super) fn memory_budget(&self)->(u64,u64) { self.frames.memory_budget() }
     /// The caller reserves [base,limit) for this context. Existing mappings
     /// must not occupy the arena, including alignment gaps and unused tail.
-    pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,
-        frames:&'static crate::frame_owner::Frames,info:&[u8],engine:usize,
-        mappings:&[vm::Mapping],reserved:&[vm::Reservation],base:u64,limit:u64)->Result<Self,Error> {
-        Self::prepare_with_scratch(domain,frames,info,engine,mappings,reserved,base,limit,&[])
-    }
     pub(super) fn prepare_with_scratch(domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],engine:usize,
         mappings:&[vm::Mapping],reserved:&[vm::Reservation],base:u64,limit:u64,
@@ -100,7 +95,7 @@ impl Context {
             return Err(HostError::Invalid.into());
         }
         let physical=buffer.address().get().checked_add(memory_offset).ok_or(HostError::Invalid)?;
-        let page=vm::Page {physical,aperture:vm::Aperture::CoherentRam,kind,raw_compressed:false};
+        let page=vm::Page {kind,..vm::Page::coherent(physical)};
         // SAFETY: retained RAM extent checked above; caller holds the idle VM.
         unsafe {self.set_physical_binding(lease,offset,bytes,page,bind)}
     }
@@ -114,15 +109,23 @@ impl Context {
     pub(super) unsafe fn set_physical_binding_sized(&mut self,lease:&crate::nvidia_gpu_va::Lease,
         offset:u64,bytes:u64,page:vm::Page,bind:bool,size:vm::LeafSize)->Result<(),Error> {
         let range=self.addresses.subrange(lease,offset,bytes).map_err(|_|HostError::Denied)?;
-        if (range.start|bytes)&(size.bytes()-1)!=0 {return Err(HostError::Invalid.into());}
+        // SAFETY: the live VA lease bounds the range and the caller retains the idle VM and backing.
+        unsafe { self.set_idle_pages(range.start, bytes, page, bind, size) }
+    }
+    /// The caller owns an idle VM, the complete virtual range and its backing,
+    /// and invalidates the translation before resuming the channel.
+    pub(super) unsafe fn set_idle_pages(&mut self, start:u64, bytes:u64, page:vm::Page, bind:bool,
+        size:vm::LeafSize) -> Result<(),Error> {
+        let end=start.checked_add(bytes).ok_or(HostError::Invalid)?;
+        if bytes==0 || (start|bytes)&(size.bytes()-1)!=0 {return Err(HostError::Invalid.into());}
         let physical=page.physical;
         page.entry_for(size).map_err(|_|HostError::Invalid)?;
         vm::Page {physical:physical.checked_add(bytes-size.bytes()).ok_or(HostError::Invalid)?,..page}.entry_for(size).map_err(|_|HostError::Invalid)?;
-        if self.reserved.iter().any(|r|range.start<r.va+r.bytes && r.va<range.end) {return Err(HostError::Denied.into());}
+        if self.reserved.iter().any(|r|start<r.va+r.bytes && r.va<end) {return Err(HostError::Denied.into());}
         let root=self.root();let mut idle=IdleTables(self);
         let mut batch=vm::LeafBatch::with_size(&mut idle,root,size).map_err(|_|HostError::Invalid)?;
-        for va in (range.start..range.end).step_by(size.bytes() as usize) {
-            let page=vm::Page {physical:physical+va-range.start,..page};
+        for va in (start..end).step_by(size.bytes() as usize) {
+            let page=vm::Page {physical:physical+va-start,..page};
             batch.replace(va,if bind {None}else{Some(page)},if bind {Some(page)}else{None}).map_err(|_|HostError::Denied)?;
         }
         Ok(())
@@ -143,26 +146,6 @@ impl Context {
         self.addresses.release(lease).map_err(|_|HostError::Denied.into())
     }
     pub(super) fn root(&self)->u64 {self.tables[0].address().get()}
-    /// Caller has drained every channel using this VM and retains both old and
-    /// new backing. No submissions may resume before successful TLB invalidation.
-    pub(super) unsafe fn update_page(&mut self,va:u64,old:Option<u64>,new:Option<u64>)->Result<(),Error> {
-        // SAFETY: the caller supplies the same idle/backing guarantee.
-        unsafe {self.update_leaf(va,old.map(vm::Page::coherent),new.map(vm::Page::coherent))}
-    }
-    /// Same idle-VM and retained-backing contract as update_page, for image or
-    /// VRAM leaves. Kind/aperture changes require the same TLB invalidation.
-    pub(super) unsafe fn update_leaf(&mut self,va:u64,old:Option<vm::Page>,new:Option<vm::Page>)->Result<(),Error> {
-        if self.reserved.iter().any(|r|va>=r.va && va<r.va+r.bytes) {return Err(HostError::Denied.into());}
-        // Validate physical extents before publishing even an empty directory.
-        vm::leaf_transition(old.map_or(Ok(0),vm::Page::entry).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Invalid)?;
-        let root=self.root();
-        let mut idle=IdleTables(self);
-        let address=vm::grow_leaf(&mut idle,root,va,old.is_none() && new.is_some()).map_err(|_|HostError::Invalid)?;
-        use vm::Tables;
-        let value=vm::leaf_transition(idle.read(address).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Denied)?;
-        idle.write(address,value).map_err(|_|HostError::Denied)?;
-        Ok(())
-    }
     pub(super) fn promotion(&self,client:u32,channel:u32)->Result<[u8;560],Error> {
         if client==0 || channel==0 {return Err(HostError::Invalid.into());}
         let mut out=[0u8;560];

@@ -34,12 +34,19 @@
                 });Ok(())
             }
         }
+        pub struct Boundary;
+        impl Boundary {
+            pub fn mask(self)->Result<PrimaryIdleMask,Error>{
+                crate::model::with(|h|assert_eq!(h.borrows,0));
+                assert_eq!(host_mask_depth(),0);disable();Ok(PrimaryIdleMask)
+            }
+        }
         pub struct Runtime;
         impl Runtime {
             pub fn now_ns(&self)->Result<u64,Error>{Ok(crate::model::with(|h|h.now))}
             pub fn count(&self,_binding:&usize)->u64{crate::model::with(|h|h.sci)}
             pub fn timer_count(&self)->u64{crate::model::with(|h|h.timer)}
-            pub fn primary_idle_mask(&mut self)->Result<PrimaryIdleMask,Error>{assert_eq!(host_mask_depth(),0);disable();Ok(PrimaryIdleMask)}
+            pub fn primary_idle_boundary(&self)->Result<Boundary,Error>{Ok(Boundary)}
             pub fn arm_primary_idle(&mut self,deadline:u64)->Result<PrimaryIdlePermit,Error>{
                 assert_eq!(host_mask_depth(),1);let generation=STAMP.prepare().ok_or(Error)?;STAMP.publish(generation);
                 crate::model::with(|h|{h.arms+=1;h.compare=Some(deadline);match h.during_arm {1=>h.sci+=1,2=>{h.timer+=1;h.now=deadline;},_=>()}});

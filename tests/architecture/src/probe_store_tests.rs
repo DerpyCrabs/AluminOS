@@ -9,10 +9,8 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-#[path = "../../../arch/aarch64/paging.rs"]
-mod arm_format;
-#[path = "../../../arch/x86_64/paging.rs"]
-mod x86_format;
+use crate::arm_paging as arm_format;
+use crate::x86_paging as x86_format;
 struct Store {
     pages: Rc<RefCell<Vec<[u64; 512]>>>,
     writes: Rc<Cell<usize>>,
@@ -67,12 +65,12 @@ fn exercise<E: TableEncoder + Copy>(format: E) {
     for case in [PreCase::Capacity, PreCase::MalformedTable] {
         let pages = Rc::new(RefCell::new(vec![[0u64; 512]; 16]));
         let writes = Rc::new(Cell::new(0));
-        let store = Store {
+        let mut store = Store {
             pages: pages.clone(),
             writes: writes.clone(),
             deny_injection: false,
         };
-        let result = reject::<_, _, 16, 1>(case, store, format, manifest()).unwrap();
+        let result = reject::<_, _, 16, 1>(case, &mut store, format, manifest()).unwrap();
         assert_eq!(result.2, 1);
         match case {
             PreCase::Capacity => {
@@ -90,14 +88,18 @@ fn exercise<E: TableEncoder + Copy>(format: E) {
                 assert_eq!(pages.borrow()[0][0], 2);
             }
         }
+        // A selected diagnostic borrows the inactive boot arena. The normal
+        // builder must reconstruct and verify every reachable page in it.
+        build::<_, _, 16, 1>(store, format, manifest())
+            .unwrap().verify().unwrap();
     }
-    let store = Store {
+    let mut store = Store {
         pages: Rc::new(RefCell::new(vec![[0; 512]; 16])),
         writes: Rc::new(Cell::new(0)),
         deny_injection: true,
     };
     assert!(matches!(
-        reject::<_, _, 16, 1>(PreCase::MalformedTable, store, format, manifest()),
+        reject::<_, _, 16, 1>(PreCase::MalformedTable, &mut store, format, manifest()),
         Err(ProbeError::Injection)
     ));
 }

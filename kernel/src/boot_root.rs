@@ -9,14 +9,16 @@ pub fn capture(bytes:&[u8])->Option<()> {
 pub fn open<D:BlockDevice>(device:D,now:impl FnMut()->u64)->Result<Partition<D>,&'static str>{
     open_with_progress(device,now,||Ok(()))
 }
-pub fn open_with_progress<D:BlockDevice>(device:D,mut now:impl FnMut()->u64,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Partition<D>,&'static str>{
-    let id=ROOT.get().ok_or("missing boot root identity")?;
+pub fn open_with_progress<D:BlockDevice>(device:D,now:impl FnMut()->u64,progress:impl FnMut()->Result<(),&'static str>)->Result<Partition<D>,&'static str>{
+    open_partition(device,*ROOT.get().ok_or("missing boot root identity")?,now,progress)
+}
+pub fn open_partition<D:BlockDevice>(device:D,id:Guid,mut now:impl FnMut()->u64,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Partition<D>,&'static str>{
     let deadline=now().checked_add(5_000_000_000).ok_or("root deadline")?;
     let mut discovery=Discover::new(device).map_err(|_|"GPT admission")?;
     loop {
         progress()?;
         if let Some((device,table))=discovery.poll().map_err(|_|"GPT discovery")? {
-            let entry=table.find(*id).ok_or("boot root GUID absent")?;
+            let entry=table.find(id).ok_or("boot root GUID absent")?;
             // Linux data GUID, little-endian wire representation. Read-only,
             // hidden and no-automount attributes are not admitted as our root.
             if entry.kind!=[0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4] || entry.attributes!=0 {

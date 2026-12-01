@@ -1,14 +1,9 @@
 //! Diagnostic-only observation faults after a genuine DMA scalar read/acquire.
-//! No value can create a successful device completion. Ordinary block and all
-//! other device features compile this module/observer out entirely.
+//! No value can create a successful device completion. The device adapter installs an
+//! observer only when its matching runtime qualification is selected.
 use aluminos_virtio::{Width, queue::Layout};
 use core::sync::atomic::{AtomicU32, Ordering};
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    ShortUsed,
-    BadId,
-    Timeout,
-}
+pub(crate) use crate::browser_diagnostics::BlockFault as Kind;
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
@@ -16,15 +11,6 @@ impl Kind {
             Self::BadId => "bad-used-id",
             Self::Timeout => "timeout",
         }
-    }
-}
-pub(crate) fn selected() -> Kind {
-    if cfg!(feature = "test-block-short-used") {
-        Kind::ShortUsed
-    } else if cfg!(feature = "test-block-bad-used-id") {
-        Kind::BadId
-    } else {
-        Kind::Timeout
     }
 }
 static ACTUAL: AtomicU32 = AtomicU32::new(0);
@@ -35,10 +21,10 @@ pub(crate) struct Observer {
     kind: Kind,
 }
 impl Observer {
-    pub fn new(layout: Layout) -> Self {
+    pub fn new(layout: Layout, kind: Kind) -> Self {
         Self {
             used: layout.used,
-            kind: selected(),
+            kind,
         }
     }
     /// Caller has read this scalar from the real retained DeviceBuffer and run

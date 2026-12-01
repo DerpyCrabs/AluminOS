@@ -103,11 +103,11 @@ impl Validated<'_> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 fn cpuid(leaf: u32) -> core::arch::x86_64::CpuidResult {
     core::arch::x86_64::__cpuid(leaf)
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 fn msr(index: u32) -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: private, feature-gated architectural MSR indices only; bootstrap CPL0.
@@ -117,7 +117,7 @@ fn msr(index: u32) -> u64 {
     }
     (hi as u64) << 32 | lo as u64
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 fn capture() -> Result<State, Error> {
     let vendor = cpuid(0);
     if vendor.eax < 1
@@ -175,21 +175,10 @@ fn capture() -> Result<State, Error> {
     })
 }
 
-/// Read actual hardware and prove WB over supplied Normal mappings and ALL arena
-/// pages (allocated and spare). Bootstrap CPL0 only, same CPU, no concurrent
-/// control/MSR changes. This does not infer coverage from a sampled stack pointer.
-#[cfg(target_arch = "x86_64")]
-pub fn validate<'a>(
-    normal: &'a [Range],
-    arena: &'a [Range],
-    normal_slot: u8,
-    device_slot: u8,
-) -> Result<Validated<'a>, Error> {
-    validate_display(normal, arena, &[], normal_slot, device_slot)
-}
-
-/// As `validate`, with separately proven framebuffer coverage using PAT 5 WC.
-#[cfg(target_arch = "x86_64")]
+/// Read actual controls and verify WB over Normal mappings and the full arena,
+/// plus PAT 5 WC for the separately supplied framebuffer range. Bootstrap CPL0
+/// only, on one CPU with no concurrent control-register or MSR changes.
+#[cfg(not(test))]
 pub fn validate_display<'a>(
     normal: &'a [Range],
     arena: &'a [Range],
@@ -233,7 +222,7 @@ pub fn validate_display<'a>(
 /// control/MSR mutation, CPU migration or SMP. NMI/#MC must reach the owned fatal
 /// path. Do not re-enable interrupts. Invalid hardware resources can fault before
 /// an error can be returned; Result is not fault recovery or ownership validation.
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 pub unsafe fn activate(
     validated: &Validated<'_>,
     root: u64,
@@ -290,10 +279,10 @@ pub unsafe fn activate(
 /// Retained final-root admission capability; constructed by Active only after
 /// actual-root inspection. The complete root and all live image/stack mappings
 /// remain immutable until every admitted AP acknowledges entry.
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 #[derive(Clone)]
 pub(crate) struct SecondaryBoot { state: State }
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 impl SecondaryBoot {
     pub(super) fn capture(root: u64) -> Result<Self, Error> {
         let state = capture()?;

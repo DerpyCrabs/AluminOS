@@ -36,7 +36,7 @@ class ComposedIdle(unittest.TestCase):
         crate = work/'scheduler'
         shutil.copytree(ROOT/'kernel/scheduler', crate)
         with (crate/'Cargo.toml').open('a') as stream:
-            stream.write('\n[features]\nnative-primary-idle=[]\nnative-primary-idle-activity=["native-primary-idle"]\n[workspace]\n')
+            stream.write('\n[workspace]\n')
         source = ROOT/'kernel/src/acpi_host.rs'
         host = source.read_text()
         imports = host[host.index('use aluminos_acpi::host'):].split('\n\n', 1)[0]
@@ -58,7 +58,7 @@ class ComposedIdle(unittest.TestCase):
         tests = ROOT/'tests/desktop-media/fixtures/primary-idle-scheduler.rs'
         with (crate/'src/tests.rs').open('a') as stream: stream.write('\n'+tests.read_text())
         from test_legacy_idle import branch
-        legacy = branch((ROOT/'kernel/src/browser_guest.rs').read_text())
+        legacy = branch((ROOT/'kernel/src/primary_idle_probe.rs').read_text())
         with (crate/'src/tests.rs').open('a') as stream:
             stream.write('''
 fn production_legacy_poll(host:&BootstrapHost,scheduler:&Scheduler<'_,IdleClock>,_next_deadline:Option<u64>) {
@@ -66,7 +66,7 @@ fn production_legacy_poll(host:&BootstrapHost,scheduler:&Scheduler<'_,IdleClock>
     fn require<T,E:core::fmt::Debug>(value:Result<T,E>)->T {value.unwrap()}
 '''+legacy+'\n}\n')
         command = ['rustup','run','nightly-2026-10-26','cargo','test','--offline','--manifest-path',str(crate/'Cargo.toml'),
-                   '--features','native-primary-idle-activity','--target','aarch64-unknown-linux-gnu',
+                   '--target','aarch64-unknown-linux-gnu',
                    '-j','2','composed_idle','--','--test-threads=1']
         (work/'command.json').write_text(json.dumps(command)+'\n')
         env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT/'target/host-fixtures'))

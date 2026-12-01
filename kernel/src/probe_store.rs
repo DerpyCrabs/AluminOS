@@ -14,7 +14,7 @@ struct Control {
     failed: Cell<bool>,
 }
 struct ProbeStore<'a, S> {
-    inner: RefCell<S>,
+    inner: RefCell<&'a mut S>,
     control: &'a Control,
     capacity: usize,
 }
@@ -55,19 +55,19 @@ impl<S: TableStore> TableStore for ProbeStore<'_, S> {
     }
 }
 
-/// Consume a genuine inactive store and exercise production build/verification.
+/// Borrow a genuine inactive store and exercise production build/verification.
 /// Returns only diagnostic scalars. Even unexpected successful verification
 /// drops its owner here; no caller can activate the injected table wrapper.
 pub fn reject<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     case: PreCase,
-    store: S,
+    store: &mut S,
     encoder: E,
     manifest: Manifest<N>,
 ) -> Result<(RejectStage, RejectError, u32), ProbeError> {
     let control = Control::default();
     let capacity = match case {
         PreCase::Capacity => {
-            let needed = required_pages::<_, _, P, N>(&store, &encoder, &manifest)
+            let needed = required_pages::<_, _, P, N>(store, &encoder, &manifest)
                 .map_err(|_| ProbeError::Setup)?;
             control.injections.set(1);
             needed.checked_sub(1).ok_or(ProbeError::Setup)?

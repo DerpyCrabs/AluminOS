@@ -10,10 +10,10 @@
   },
   "dependencies": {
     "effect": "4.1.0",
-    "effectweb": "0.15.0"
+    "effectweb": "0.16.1"
   },
   "devDependencies": {
-    "@effectweb/compiler": "0.15.0",
+    "@effectweb/compiler": "0.16.1",
     "happy-dom": "21.0.4",
     "lightningcss": "1.33.0",
     "typescript": "7.0.2",

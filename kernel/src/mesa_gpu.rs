@@ -89,8 +89,7 @@ pub(crate) fn initialize(gpu:&mut RetainedDisplay)->Result<(),i32> {
             }
         }
         {let _mask=gpu.render_mask();gpu.video_verify_owned_stream().map_err(|error|status(error))?;}
-        #[cfg(feature="test-browser")] crate::browser_guest::mesa_output(b"AluminOS: NVDEC queue=shared-vm completions=2 retained-stream=verified decode=unverified\n");
-        #[cfg(not(feature="test-browser"))] crate::cxx_guest::output(b"AluminOS: NVDEC queue=shared-vm completions=2 retained-stream=verified decode=unverified\n");
+        crate::application_runtime::output(b"AluminOS: NVDEC queue=shared-vm completions=2 retained-stream=verified decode=unverified\n");
     }
     Ok(())
 }
@@ -134,14 +133,14 @@ unsafe extern "C" fn allocate_cpu_vram(owner:*mut c_void,bytes:u64,alignment:u64
 unsafe extern "C" fn sysmem_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
     let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_sysmem_capacity()} {
+    match gpu.render_sysmem_capacity() {
         Ok((size,free))=>{unsafe {total.write(size);available.write(free);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn memory_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
     let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_vram_capacity()} {
+    match gpu.render_vram_capacity() {
         Ok((size,free))=>{unsafe {total.write(size);available.write(free);}0},Err(e)=>status(e),
     }
 }
@@ -196,7 +195,7 @@ unsafe extern "C" fn begin_scanout_mode(owner:*mut c_void,id:u64,mode:u32)->i32 
 unsafe extern "C" fn poll_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_poll_scanout(id)} {
+    match gpu.render_poll_scanout(id) {
         Ok(Some(value))=>{unsafe {stamp.write(value);}0},Ok(None)=>1,Err(e)=>status(e),
     }
 }
@@ -245,7 +244,7 @@ unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
     let Ok(serial)=u32::try_from(serial) else{return -13;};
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_poll_commands(serial)} {
+    match gpu.render_poll_commands(serial) {
         Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e),
     }
 }
@@ -298,11 +297,12 @@ unsafe extern "C" fn free_va(owner:*mut c_void,id:u64)->i32 {
     let _mask=gpu.render_mask();
     match unsafe {gpu.render_free_view(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
-unsafe extern "C" {
-    fn aluminos_nvk_owned_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
-}
-#[cfg(feature="test-mesa-nvidia")]
+
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
+    unsafe extern "C" {
+        fn aluminos_nvk_owned_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
+    }
+
     // A display import owns a render mapping, not the physical scanout range.
     // Exercise cancellation, alias retention and stale handles before Vulkan.
     let surface=gpu.render_scanout_surface().expect("native scanout mode");
@@ -310,11 +310,11 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     let mut previous=0;
     let mut retained_va=0;
     for _ in 0..2 {
-        let (id,va)=gpu.render_acquire_scanout().expect("inactive scanout import");
+        let (id,va)=gpu.render_acquire_output(0).expect("inactive scanout import");
         assert!(id!=previous && va!=0);
         if retained_va!=0 {assert_eq!(va,retained_va,"cancelled scanout reuses its retained translation");}
         retained_va=va;
-        assert!(gpu.render_acquire_scanout().is_err(),"exclusive scanout producer");
+        assert!(gpu.render_acquire_output(0).is_err(),"exclusive scanout producer");
         assert!(gpu.render_memory_map(id).is_err(),"scanout has no CPU mapping");
         let (alias,_)=gpu.render_allocate_view(surface.bytes as u64,4096,0,None).expect("scanout alias");
         unsafe {gpu.render_bind_view(alias,0,surface.bytes as u64,Some((id,0)))}.expect("bind scanout alias");
@@ -328,7 +328,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     }
     let mut stamp=0;
     for _ in 0..2 {
-        let (id,_)=gpu.render_acquire_scanout().expect("scanout reacquire for flip");
+        let (id,_)=gpu.render_acquire_output(0).expect("scanout reacquire for flip");
         // Initialization already cleared both display-owned surfaces. No render
         // producer has written this import; the native completion drains GR.
         assert!(gpu.render_poll_scanout(id).is_err(),"poll before submission");
@@ -369,10 +369,8 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
 
 #[path="mesa_scene.rs"]
 mod scene;
-pub(crate) use scene::SceneRenderer;
-#[cfg(feature="test-mesa-nvidia")]
+
 pub(crate) use scene::qualify as qualify_desktop;
-#[cfg(feature="test-browser-mesa")]
 pub(crate) use scene::{OwnedRenderer,Presented};
 
 pub(crate) use scene::PublishedGpuImage;

@@ -34,6 +34,7 @@ fn main() {
     if env::var("CARGO_PKG_NAME").ok().as_deref() == Some("aluminos-mesa-native-nak") {
         // Bundle the target C implementation with the Rust dependency. The
         // final guest supplies libc, allocation and the explicit runtime hooks.
+        let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
         for (directory, library) in [
             ("target-build/src/compiler/nir", "nir"),
             ("target-build/src/compiler", "compiler"),
@@ -80,6 +81,9 @@ fn main() {
             ("target-build/src/vulkan/util", "vulkan_util"),
             ("target-compiler-rust", "compiler_rust_helpers"),
         ] {
+            // Meson builds these auxiliary archives only for the x86 ISA.
+            if target_arch != "x86_64" && matches!(library,
+                "mesa_util_clflush" | "mesa_util_clflushopt" | "isl_tiled_memcpy_sse41") { continue; }
             let whole = ["nvk", "anv_native_frontend", "vulkan_lite_runtime", "vulkan_runtime", "vulkan_instance", "vulkan_util"].contains(&library);
             let directory = work.join(if whole { "target-dispatch" } else { directory });
             let archive = directory.join(format!("lib{library}.a"));

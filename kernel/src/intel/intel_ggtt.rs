@@ -31,6 +31,7 @@ impl ScanoutSlots {
         let mask = Self::mask(bytes).expect("admitted scanout extent") << index;
         if installed { self.0 |= mask; } else { self.0 &= !mask; }
     }
+    #[cfg(test)]
     pub fn empty(&self)->bool{self.0==0}
 }
 const ADDRESS_MASK: u64 = ((1u64 << 46) - 1) & !(PAGE - 1);

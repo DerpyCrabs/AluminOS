@@ -32,7 +32,7 @@ class NativeCargoSources(unittest.TestCase):
             (source / 'child').mkdir()
             (source / 'child/mod.rs').write_text('pub fn value() -> u32 { crate::VALUE }\n')
             env = dict(os.environ, CARGO_MANIFEST_DIR=str(manifest), OUT_DIR=str(output),
-                       ALUMINOS_MESA_WORK=str(work))
+                       ALUMINOS_MESA_WORK=str(work), CARGO_CFG_TARGET_ARCH="aarch64")
             (output / 'obsolete').mkdir()
             (output / 'obsolete/mod.rs').write_text('compile_error!("stale tree");')
             (output / 'stale.rs').write_text('compile_error!("stale");')

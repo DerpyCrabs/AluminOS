@@ -2,16 +2,18 @@
 //! Pages' RW HHDM stays mapped but is inaccessible through this owner. RO is a
 //! property of the virtual view, not global physical immutability. Never execute.
 use super::*;
-use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
+use aluminos_memory::{PAGE_SIZE, VirtRange};
+#[cfg(not(test))]
+use aluminos_memory::{PhysRange, VirtAddr};
 
 /// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
 pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
 pub const RESERVATIONS_SUPPORTED: bool = true;
 /// Bounded owned journal including ancestors and base-page fallback.
-pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
 #[path = "owned_bounds.rs"]
 mod bounds;
 pub(super) use bounds::{WINDOW_START, WINDOW_END};
+#[cfg(not(test))]
 pub use bounds::MAX_PAGES;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
     range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
@@ -165,8 +167,7 @@ impl Active {
             unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, profile_clock) }?;
         }
         owner.healthy = true;
-        #[cfg(all(feature="test-browser-google", not(feature="test-mapping-benchmark")))]
-        {
+        if !crate::browser_diagnostics::measuring_memory() {
             use core::sync::atomic::{AtomicU64,Ordering};
             static MAPS: AtomicU64 = AtomicU64::new(0);
             let count=MAPS.fetch_add(1,Ordering::Relaxed)+1;
@@ -220,8 +221,7 @@ impl Active {
         // Full free metadata safely forgets only this vacant hole. It never
         // releases live reservations or weakens the physical lease contract.
         let _remembered = self.owned_ranges.release(owner.reservation)?;
-        #[cfg(all(feature="test-browser-google", not(feature="test-mapping-benchmark")))]
-        if !_remembered {
+        if !_remembered && !crate::browser_diagnostics::measuring_memory() {
             use core::sync::atomic::{AtomicU64,Ordering};
             static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
             let count=FORGOTTEN.fetch_add(1,Ordering::Relaxed)+1;

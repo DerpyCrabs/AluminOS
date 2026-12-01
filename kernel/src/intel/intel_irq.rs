@@ -47,6 +47,7 @@ pub fn arm<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
 }
 /// Drain exactly the expected RCS0 user interrupt, then restore delivery for this route.
 /// A CPU IRQ count alone does not establish that the intended engine fired.
+#[cfg(test)]
 pub fn acknowledge<B:Bus>(bus:&mut B)->Result<u32,Error<B::Fault>>{
     acknowledge_sources(bus, 0)?.render.ok_or(Error::Identity(0))
 }

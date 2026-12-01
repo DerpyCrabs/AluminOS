@@ -1,7 +1,7 @@
 //! Architecture-specific host integration of the production interrupt backend.
 use aluminos_platform::Error;
 #[path = "interrupt.rs"]
-mod interrupt;
+pub mod interrupt;
 #[path = "time.rs"]
 mod time;
 #[test]

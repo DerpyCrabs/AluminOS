@@ -1,5 +1,3 @@
-// Host fixture: no CXX large boot arena platform selection.
-mod board { pub const CXX_LARGE_BOOT_ARENA: bool = false; }
 #[path = "../../../arch/x86_64/paging.rs"] mod x86;
 #[path = "../../src/boot_memory.rs"]
 mod boot_memory;

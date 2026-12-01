@@ -40,7 +40,7 @@ impl<'c,'h> Mount<'c,'h>{
     fn creation_inode(&self,p:CreationPermissions,kind:u16,now:Timestamp)->native::Result<aluminos_ext4::CreateOptions>{
         if !self.maximum.write||[p.owner,p.group,p.other].iter().any(|g|g.read&&!self.maximum.read||g.write&&!self.maximum.write||g.execute&&!self.maximum.execute){return Err(Error::Denied)}
         let (seconds,nanoseconds)=mutation_time(now)?;
-        let generation=NEXT_GENERATION.fetch_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Exhausted)?;
+        let generation=NEXT_GENERATION.try_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Exhausted)?;
         let bits=|g:Permissions|->u16{u16::from(g.read)*4|u16::from(g.write)*2|u16::from(g.execute)};
         let mode=kind|(bits(p.owner)<<6)|(bits(p.group)<<3)|bits(p.other);
         Ok(aluminos_ext4::CreateOptions{mode,uid:self.uid,gid:self.gid,generation,seconds,nanoseconds})
@@ -240,11 +240,6 @@ impl<'c, 'h> File<'c, 'h> {
     /// Missing-file creation belongs to the serialized namespace owner, never
     /// a lookup/create retry here. Creation permissions do not change an
     /// existing inode's grants. No mutation precedes access/type validation.
-    pub fn open_existing(inner: crate::ext4_channel::File<'c, 'h>, storage: u64,
-        options: native::OpenOptions, permissions: Permissions, now: Timestamp) -> native::Result<Self> {
-        let stat=inner.metadata().map_err(error)?;
-        Self::open_with_metadata(inner,storage,options,permissions,now,stat)
-    }
     fn open_with_metadata(inner:crate::ext4_channel::File<'c,'h>,storage:u64,options:native::OpenOptions,permissions:Permissions,now:Timestamp,stat:aluminos_ext4::Metadata)->native::Result<Self>{
         if options.truncate && !options.access.writable() { return Err(Error::Denied) }
         if options.create && options.exclusive { return Err(Error::AlreadyExists) }

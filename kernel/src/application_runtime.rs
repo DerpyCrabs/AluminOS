@@ -1,15 +1,12 @@
 //! Process-wide native ABI and boot services. Applications share this owner;
 //! selecting an entry point cannot instantiate another libc or thread registry.
 use crate::{acpi_host::BootstrapHost, arch, board, frame_owner::Frames};
-#[cfg(not(feature="native-x86-kvm-wall-clock"))]
-use aluminos_acpi::host::Host;
 use alloc::boxed::Box;
 use core::{cell::UnsafeCell, fmt::Write, ptr, sync::atomic::{AtomicBool,AtomicPtr,Ordering}};
 
 pub(crate) const INITIAL_STACK_PAGES:u64=4096;
 pub(crate) type Runtime=aluminos_libc_native_runtime::activation::Runtime<crate::personality_backend::Backend,128,8192,64>;
 aluminos_libc_native_runtime::export_runtime!(RUNTIME,crate::personality_backend::Backend,128,8192,64,early_fatal);
-#[cfg(any(feature="test-browser",feature="test-cxx-threads"))]
 aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
 
 extern "C" fn early_fatal()->! {fatal("uninitialized-native-ABI")}
@@ -46,10 +43,7 @@ pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5]
 
 pub(crate) struct Services {
     pub(crate) host:&'static BootstrapHost,
-    #[cfg(not(feature="native-x86-kvm-wall-clock"))]
-    pub(crate) clock:board::network::Clock,
-    #[cfg(feature="native-x86-kvm-wall-clock")]
-    pub(crate) clock:board::network::FreshClock,
+    pub(crate) clock:board::network::SystemClock,
     pub(crate) psci:aluminos_acpi::Psci,
     console:UnsafeCell<board::Console>,
     console_busy:AtomicBool,
@@ -65,10 +59,7 @@ pub(crate) fn install(host:&'static BootstrapHost,frames:&'static Frames,
     ->Result<(),&'static str> {
     if services().is_some(){return Err("native boot services already installed");}
     let seconds=config.unix_seconds(0).map_err(|_|"native boot time")?;
-    #[cfg(feature="native-x86-kvm-wall-clock")]
-    let clock=board::network::FreshClock::with_kvm(seconds,host,frames).ok_or("native clock")?;
-    #[cfg(not(feature="native-x86-kvm-wall-clock"))]
-    let clock={let _=frames;board::network::Clock::new(seconds,host.now_ns()).ok_or("native clock")?};
+    let clock=board::network::SystemClock::start(seconds,host,frames).ok_or("native clock")?;
     let service=Box::into_raw(Box::new(Services{host,clock,psci,console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
     if SERVICES.compare_exchange(ptr::null_mut(),service,Ordering::Release,Ordering::Relaxed).is_err() {
         // SAFETY: failed publication left this allocation exclusively owned here.
@@ -96,8 +87,7 @@ pub(crate) fn fatal(reason:&str)->! {
         writeln!(c,"AluminOS: TEST FAIL").ok();c.drain().ok();
     });
     match services(){Some(s)=>board::exit(false,s.psci),None=>{
-        #[cfg(all(target_arch="x86_64",feature="test-network"))]
-        arch::tco::reset_active_trial();
+        arch::reset_active_trial();
         arch::halt()
     }}
 }
@@ -123,7 +113,7 @@ pub(crate) fn diagnostic(args:core::fmt::Arguments<'_>)->bool {
 /// Arguments must be plain diagnostic data; formatting must not reenter logging.
 pub(crate) fn log_line(args: core::fmt::Arguments<'_>) {
     if !with_console(|console| { let _ = writeln!(console, "{args}"); }) {
-        board::journal_line(args);
+        crate::boot_console::journal_line(args);
     }
 }
 

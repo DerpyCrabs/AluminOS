@@ -17,7 +17,7 @@ pub(crate) struct Channel {
     finished: AtomicBool,
     irq: Option<crate::arch::smp::ServiceIrq>,
     pending: spin::Mutex<Option<Pending>>,
-    #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool,
+    remote_notified:AtomicBool,
 }
 struct Pending { host: &'static BootstrapHost, net: Option<FixedNet>, home: usize, config: aluminos_network::Config }
 struct Job {channel:Arc<Channel>,pending:Pending}
@@ -29,7 +29,7 @@ impl Channel {
     pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
         let channel = Arc::new(Self { supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:spin::Mutex::new(None), #[cfg(feature="test-worker-panic")] remote_notified:AtomicBool::new(false) });
+            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:spin::Mutex::new(None), remote_notified:AtomicBool::new(false) });
         *channel.pending.lock()=Some(Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config});
         Ok(channel)
     }
@@ -52,8 +52,7 @@ impl Channel {
         let owner = self.owner.with(|slot|*slot);
         if let Some(owner) = owner {
             owner.notify_http();
-            #[cfg(feature="test-worker-panic")]
-            if let Some(cpu)=crate::arch::runtime::current_cpu_index().filter(|cpu|*cpu!=0){
+            if crate::browser_diagnostics::BrowserProfile::WorkerPanic.selected() && let Some(cpu)=crate::arch::runtime::current_cpu_index().filter(|cpu|*cpu!=0){
                 if !self.remote_notified.swap(true,Ordering::AcqRel){
                     crate::browser_guest::probe_response_console_hold();
                     crate::browser_guest::smp_log(format_args!("AluminOS: SMP-EXECUTOR NOTIFY source={cpu} owner=0 after-publication=true wake=ipi"));
@@ -62,8 +61,7 @@ impl Channel {
         }
     }
     fn notify_finished(&self) {
-        #[cfg(feature="test-smp-browser-owner")]
-        crate::browser_http_probe::terminal_publication(self.finished());
+        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_http_probe::terminal_publication(self.finished()); }
         self.notify_owner();
     }
     pub(crate) fn submit(&self, work: Work) -> Result<Key, Error> {
@@ -95,7 +93,6 @@ impl Channel {
         self.wake_worker();
     }
     pub(crate) fn retired(&self) -> bool { self.supervisor.with(|state| state.retired()) }
-    #[cfg(feature="test-smp-http-stress")]
     pub(crate) fn probe_retirement(&self) -> (usize, usize, bool, bool) {
         self.supervisor.with(|supervisor|
             (supervisor.active(), supervisor.pending(), supervisor.cancellation().is_some(), supervisor.retired()))
@@ -118,11 +115,9 @@ pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, f
     Some((scheduler.spawn(Box::new(stack), Box::new(tls), Task::new(move |thread| run(job, scheduler, thread))).expect("HTTP task"), channel))
 }
 fn offline(channel: &Arc<Channel>, thread: &dyn Thread, home:usize) -> Result<crate::native_http::Net,Exit> {
-    #[cfg(feature="test-browser-shell")]
     crate::wifi_network::subscribe(channel);
     loop {
         let observed = channel.epoch.load(Ordering::Acquire);
-        #[cfg(feature="test-browser-shell")]
         if let Some((device,network)) = crate::wifi_network::claim() { return Ok(crate::native_http::Net::Wifi { device, home,network }); }
         let (closed, published) = channel.supervisor.with(|supervisor| {
             let mut published = false;
@@ -143,7 +138,6 @@ fn offline(channel: &Arc<Channel>, thread: &dyn Thread, home:usize) -> Result<cr
 
 fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -> Exit {
     let Job {channel,pending:Pending{host,net,home,config}}=job;
-    #[cfg(all(feature="test-input",feature="native-smp"))]
     let net = if crate::usb_network::requested() {
         let device = crate::usb_network::attach_worker(channel.clone())
             .and_then(|_| crate::usb_network::await_device(host));
@@ -155,8 +149,6 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
             Err(_) => net.map(Into::into),
         }
     } else { net.map(Into::into) };
-    #[cfg(not(all(feature="test-input",feature="native-smp")))]
-    let net = net.map(Into::into);
     let net = match net {
         Some(net) => net,
         None => match offline(&channel, thread, home) { Ok(net) => net, Err(exit) => return exit },
@@ -166,14 +158,12 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         Ok(worker) => worker,
         Err(_) => { channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
     };
-    #[cfg(feature="test-browser-shell")]
     crate::wifi_network::subscribe(&channel);
     let mut ready_polls = 0u8;
     loop {
         let observed = channel.epoch.load(Ordering::Acquire);
         let irq_observed = channel.irq_observation();
-        #[cfg(feature="test-smp-browser-owner")]
-        if crate::browser_http_probe::panic_requested() { worker.probe_fail_next(); }
+        if crate::browser_diagnostics::BrowserProfile::owner_probe() && crate::browser_http_probe::panic_requested() { worker.probe_fail_next(); }
         let result = match worker.drive(scheduler) {
             Ok(result) => result,
             Err(_) => { drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
@@ -266,5 +256,4 @@ unsafe extern "C" fn destroy(pointer: *mut core::ffi::c_void) {
     channel.acknowledge(delivery); // final non-reentrant action, no foreign calls
 }
 
-#[cfg(all(feature="test-input",feature="native-smp"))]
 impl crate::usb_storage::RequestWake for Channel{fn request(&self){self.irq_wake();}}

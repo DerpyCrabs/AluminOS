@@ -157,9 +157,45 @@ pub extern "C" fn aluminos_audio_v1_clock(token:u64)->Clock{
     owned(token,|a|Clock{now_ns:a.host.now_ns(),submitted_frames:a.submitted.get(),completed_frames:a.completed.get(),queued_frames:if a.pending.get(){480}else{0},reserved:0}).unwrap_or_default()
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_virtio_audio_v1_home() -> i32 {
+    if AUDIO.load(Ordering::Acquire).is_null() { -1 } else { 0 }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_virtio_audio_v1_open() -> u64 {
+    let token=aluminos_audio_v1_open();
+    if token == 0 { return 0; }
+    if aluminos_audio_v1_bind(token) != OK { aluminos_audio_v1_close(token); return 0; }
+    token
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_virtio_audio_v1_clock(token:u64) -> crate::native_hda::Clock {
+    let result=aluminos_audio_v1_poll(token);
+    owned(token, |audio| {
+        let playing=audio.state.get()==Run::Playing;
+        crate::native_hda::Clock {
+            observed_ns:audio.host.now_ns(), played_frames:audio.completed.get(), next_frame:audio.submitted.get(),
+            period_frames:480, buffer_frames:480, writable:u32::from(playing && !audio.pending.get()),
+            status:if result==DEVICE {DEVICE} else if playing {OK} else {BUSY},
+        }
+    }).unwrap_or(crate::native_hda::Clock {status:DEVICE,..Default::default()})
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_virtio_audio_v1_end(token:u64) -> u32 { aluminos_audio_v1_end(token,1) }
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_virtio_audio_v1_close(token:u64) -> u32 {
+    let result=aluminos_virtio_audio_v1_end(token);
+    if result!=OK {return result;}
+    aluminos_audio_v1_close(token)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_audio_controls_requested()->u32 {
+    u32::from(crate::browser_diagnostics::BrowserProfile::AudioControls.selected())
+}
+
 /// Diagnostic-only public PlaybackStream control, dispatched by the engine task
 /// after releasing every State/native-service borrow and interrupt mask.
-#[cfg(feature="test-browser-audio-controls")]
 pub(crate) fn diagnostic_control(action:u32)->Result<(),u32> {
     if !crate::browser_guest::audio_thread_identity().is_some_and(|(_,engine)|engine) {return Err(2);}
     unsafe extern "C" {fn aluminos_audio_diagnostic_control(action:u32)->u32;}

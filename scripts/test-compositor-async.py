@@ -6,15 +6,15 @@ import tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'kernel/src/browser_services.rs').read_text()
 a=s.index('    pub(crate) fn poll_pending_output(')
-methods=s[a:s.index('    #[cfg(feature="test-browser-shell")]\n    fn output_layout(',a)]
+methods=s[a:s.index('    pub(crate) fn gpu_publication(',a)]
 a=s.index('    pub fn present_surface<')
-legacy=s[a:s.index('        let Some(body)',a)]+ '        Ok(None)\n    }\n'
-a=s.index('pub(crate) struct FrameSignals {')
-signals=s[a:s.index('#[cfg(feature="test-browser-shell")]\nstruct OutputLayout',a)]
+legacy=s[a:s.index('        let Some(body)',a)]+ '        let _=(address,registry,host,chrome_only); Ok(None)\n    }\n'
+signals='#[path="'+str(root/'kernel/src/frame_signals.rs')+'"] mod frame_signals; use frame_signals::FrameSignals;\n'
 a=s.index('struct PendingOutput {')
 pending=s[a:s.index('struct Overlay {',a)]
 fixture=r'''
 #![allow(dead_code)]
+extern crate alloc;
 use std::cell::RefCell;
 thread_local!{static EVENTS:RefCell<Vec<(u64,u64)>>=RefCell::new(vec![]);static LOGS:RefCell<Vec<String>>=RefCell::new(vec![]);}
 fn note(kind:u64,value:u64){EVENTS.with(|e|e.borrow_mut().push((kind,value)));}
@@ -52,6 +52,7 @@ impl Display {
 struct OutputLayout(u64);
 '''+signals+pending+r'''
 struct State {
+ accelerated:bool,gpu_dirty:bool,gpu_signals:FrameSignals,
  output:Option<Frame>,pending_output:Option<PendingOutput>,display:Display,
  chrome_only:bool,output_suspended:bool,output_damage:Vec<()>,layout:u64,shell_view:Option<u64>,view_id:u64,
 }
@@ -64,6 +65,7 @@ impl State {
 '''+methods+legacy+r'''
 }
 fn fresh()->State {EVENTS.with(|e|e.borrow_mut().clear());LOGS.with(|l|l.borrow_mut().clear());State {
+ accelerated:false,gpu_dirty:false,gpu_signals:FrameSignals{publications:vec![],inputs:vec![]},
  output:Some(Frame),pending_output:None,display:Display{held:None,polls:0,ready:2,fail:false,immediate:false},
  chrome_only:false,output_suspended:false,output_damage:vec![()],layout:7,shell_view:None,view_id:1,
 }}
@@ -95,13 +97,13 @@ fn main(){
  let mut s=fresh();s.output_damage.clear();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
  assert!(s.pending_output.is_none());assert_eq!(s.display.polls,0);assert_eq!(events(),[(2,0),(18,7),(14,3),(42,0)]);
  EVENTS.with(|e|e.borrow_mut().clear());
- FrameSignals {publications:vec![],inputs:vec![(100,true),(101,true)]}.complete_frame(200,77);
- assert_eq!(events(),[(42,77),(42,77)]);
+ FrameSignals {publications:vec![],inputs:vec![(100,true),(101,true)]}.complete_outputs(200,&[(0,77)]);
+ assert_eq!(events(),[(57,0),(56,0),(57,0),(56,0),(42,0),(42,0)]);
 }
 '''
 parent=root/'target/compositor-async-tests';parent.mkdir(parents=True,exist_ok=True)
 out=Path(tempfile.mkdtemp(prefix='run-',dir=parent));src=out/'async.rs';src.write_text(fixture)
-subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-shell"',str(src),'-o',str(out/'async')],check=True)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'async')],check=True)
 subprocess.run([str(out/'async')],check=True,cwd=out)
 
 # Execute the production seat accumulation/take block. Device boundaries and
@@ -138,13 +140,13 @@ source=r'''
 mod aluminos_display {pub enum PresentProgress {Pending,Complete(())}}
 struct Display;
 impl Display {fn poll_present(&mut self)->Result<aluminos_display::PresentProgress,()> {panic!("CPU display polled")}}
-struct State {gpu_pending:[Option<u64>;2],pending_output:Option<()>,display:Display}
+struct State {accelerated:bool,gpu_pending:[Option<u64>;2],pending_output:Option<()>,display:Display}
 impl State {
 fn complete_output(&mut self,_:())->Result<(),()> {panic!("GPU snapshot retired by input admission")}
 ''' + poll + r'''
 }
 fn main() {
- let mut s=State {gpu_pending:[Some(1),Some(2)],pending_output:None,display:Display};
+ let mut s=State {accelerated:true,gpu_pending:[Some(1),Some(2)],pending_output:None,display:Display};
  for slots in [[Some(1),Some(2)],[None,Some(2)],[Some(3),Some(2)],[Some(3),None]] {
   s.gpu_pending=slots;
   assert!(s.poll_pending_output().unwrap());
@@ -153,5 +155,5 @@ fn main() {
 }
 '''
 src=out/'gpu-input.rs';src.write_text(source)
-subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-mesa"',str(src),'-o',str(out/'gpu-input')],check=True)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'gpu-input')],check=True)
 subprocess.run([str(out/'gpu-input')],check=True,cwd=out)

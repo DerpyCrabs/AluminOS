@@ -136,7 +136,6 @@ impl<W: Copy + Eq> State<W> {
 /// while an entry is Writing; Arc readers prevent subsequent writer admission.
 pub struct Registry<W: Copy + Eq> { state: spin::Mutex<State<W>> }
 impl<W: Copy + Eq> Registry<W> {
-    pub fn is_empty(&self) -> bool { self.state.lock().entries.is_empty() }
     pub fn new() -> Self { Self { state: spin::Mutex::new(State::new()) } }
     pub fn create(&self, view: u64, width: u32, height: u32, writer: W) -> Result<WriteView, Error> {
         self.state.lock().create(view, width, height, writer)

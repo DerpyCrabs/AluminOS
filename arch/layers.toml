@@ -3,7 +3,7 @@ version = 1
 current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
 host_paths = [
-    "xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs",
+    "xtask", "scripts", "kernel/build.rs", "toolchains/mesa/native/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs",
     # Compile-only architecture ABI/ELF fixtures, never native runtime objects.
     "personality/libc/runtime/abi/target.c", "tests/arm-libc-stat/src/lib.rs", "tests/arm-cxx-image/fixture.S",
     # Exact retained primary-source evidence (hash/provenance in test evidence).
@@ -19,7 +19,8 @@ host_paths = [
 
 [[layer]]
 path = "kernel"
-allow = ["apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
+# The native and USB diagnostics transports authenticate commands with HMAC-SHA256.
+allow = ["hmac", "sha2", "apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -55,7 +56,8 @@ allow = ["spin"]
 # Host integration tests may combine contracts without reversing native dependencies.
 [[layer]]
 path = "tests/architecture"
-allow = ["kernel/memory", "kernel/platform", "firmware/acpi", "drivers/display", "drivers/audio", "drivers/pci", "drivers/virtio", "drivers/input", "ui/desktop", "ui/scene"]
+# Exercise the same one-time diagnostic publication used by the kernel.
+allow = ["spin", "kernel/memory", "kernel/platform", "firmware/acpi", "drivers/display", "drivers/audio", "drivers/pci", "drivers/virtio", "drivers/input", "ui/desktop", "ui/scene"]
 
 [[layer]]
 path = "services/filesystem"

@@ -2,7 +2,7 @@
 // Explicit host diagnostic exporter; all code/QMD encoding comes from NAK.
 extern crate nak_rs;
 #[path="nak_runtime_host.rs"] mod runtime_host;
-#[path="../../kernel/src/nvidia_compute_image.rs"] mod image;
+#[path="../../kernel/src/nvidia/nvidia_compute_image.rs"] mod image;
 unsafe extern "C" {
     fn aluminos_mesa_compile_noop(device:*const nak_bindings::nv_device_info)->*mut nak_bindings::nak_shader_bin;
     fn aluminos_mesa_compile_store(device:*const nak_bindings::nv_device_info,address:u64,value:u32)->*mut nak_bindings::nak_shader_bin;
@@ -31,7 +31,12 @@ fn main() {
         unsafe {nak_shader_bin_destroy(binary);}
     }
     let parsed=image::parse(&out).expect("exported image validation");
-    assert_eq!(parsed[0].qmd.len(),256);assert_eq!(parsed[1].qmd.len(),256);
+    // Exercise the guest's completion patch against every freshly generated template.
+    for (index, shader) in parsed.iter().enumerate() {
+        let mut qmd = shader.qmd.to_vec();
+        image::qmd3_release(&mut qmd, image::RESULT + 8, index as u32 + 1)
+            .expect("generated QMD admits system-visible completion");
+    }
     std::fs::write(path,&out).expect("write compiler artifact");
     println!("NAK compute image: {} bytes, sm86, exit-only shader and two compiled stores, QMD VA {:#x}",out.len(),image::QMD);
 }

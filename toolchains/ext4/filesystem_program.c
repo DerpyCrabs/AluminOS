@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Identical workload for the host reference and the native mlibc entry.
 #define _POSIX_C_SOURCE 200809L
+#ifndef ALUMINOS_WORKLOAD_ROOT
+#define ALUMINOS_WORKLOAD_ROOT "/native"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -242,26 +245,26 @@ static void exit_finalizer(void)
     // Keep an unlinked file open through finalization. The terminal owner must
     // close it and drain orphan retirement before the independent allocation
     // count/e2fsck gate. Missing atexit execution leaves a visible directory.
-    if (write(exit_file, "exit", 4) != 4 || rmdir("/native/exit-finalizer") != 0)
+    if (write(exit_file, "exit", 4) != 4 || rmdir(ALUMINOS_WORKLOAD_ROOT "/exit-finalizer") != 0)
         _Exit(1);
 }
-uint32_t aluminos_native_entry_v1(void)
+uint32_t aluminos_sqlite_ext4_entry_v1(void)
 {
-    struct stat persisted;int present=stat("/native/profile.db",&persisted);
+    struct stat persisted;int present=stat(ALUMINOS_WORKLOAD_ROOT "/profile.db",&persisted);
     if(present!=0 && errno!=ENOENT)return 1;
     uint32_t result=0;
-    if(present!=0) result=(uint32_t)filesystem_program("/native/c-program");
+    if(present!=0) result=(uint32_t)filesystem_program(ALUMINOS_WORKLOAD_ROOT "/c-program");
     int phase=0;
     if(present==0){
-        int hot=stat("/native/profile.db-journal",&persisted);
+        int hot=stat(ALUMINOS_WORKLOAD_ROOT "/profile.db-journal",&persisted);
         if(hot!=0 && errno!=ENOENT)return 1;
         phase=hot==0?2:1;
     }
-    if(!result) result=(uint32_t)database_program("/native",phase);
+    if(!result) result=(uint32_t)database_program(ALUMINOS_WORKLOAD_ROOT,phase);
     if (result) return result;
-    if (mkdir("/native/exit-finalizer",0700) != 0) return 1;
-    exit_file=open("/native/exit-open",O_RDWR|O_CREAT|O_EXCL,0600);
-    if (exit_file<0 || unlink("/native/exit-open") != 0 || atexit(exit_finalizer) != 0) return 1;
+    if (mkdir(ALUMINOS_WORKLOAD_ROOT "/exit-finalizer",0700) != 0) return 1;
+    exit_file=open(ALUMINOS_WORKLOAD_ROOT "/exit-open",O_RDWR|O_CREAT|O_EXCL,0600);
+    if (exit_file<0 || unlink(ALUMINOS_WORKLOAD_ROOT "/exit-open") != 0 || atexit(exit_finalizer) != 0) return 1;
     exit(0);
 }
 #endif

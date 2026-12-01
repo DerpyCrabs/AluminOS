@@ -143,7 +143,7 @@ struct Resources {
     irq: Stack,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 mod hardware {
     use super::*;
     use core::{
@@ -164,7 +164,7 @@ mod hardware {
     // Afterwards only CPU descriptor/stack writes occur; no Rust references to
     // the contents are exposed. There is no reset/drop/reacquisition operation.
     unsafe impl Sync for Owned {}
-    const FAULT_CPUS: usize = if cfg!(feature = "test-smp") { 64 } else { 1 };
+    const FAULT_CPUS: usize = super::super::CPU_CAPACITY;
     static OWNED: [Owned; FAULT_CPUS] = [const { Owned {
         claimed: AtomicBool::new(false),
         code: AtomicU64::new(0),
@@ -251,7 +251,6 @@ mod hardware {
         idtr: Descriptor,
         cs: u16,
         _cpu: PhantomData<*mut ()>,
-        #[cfg(feature = "test-memory")]
         probe_used: crate::memory_probe::ProbeSet,
     }
     struct Machine {
@@ -301,7 +300,6 @@ mod hardware {
         a.limit == b.limit && a.base == b.base
     }
     impl Installed {
-        #[cfg(feature = "test-memory")]
         pub(crate) fn probe(&mut self, case: crate::memory_probe::PostCase) -> Result<super::super::memory_probe::Raw, crate::memory_probe::ProbeError> {
             use crate::memory_probe::ProbeError;
             use super::super::memory_probe;
@@ -323,11 +321,11 @@ mod hardware {
                 asm!("lidt [{}]", "mov cr2, {}", in(reg) &self.idtr, in(reg) old_cr2, options(nostack,preserves_flags));
                 raw
             };
-            self.verify_current().map_err(|_| ProbeError::Restore)?;
+            self.verify_current().map_err(|_| ProbeError::Restore(None))?;
             let actual_cr2: u64;
             // SAFETY: fixed read-only CPL0 register after restoring its saved value.
             unsafe { asm!("mov {}, cr2", out(reg) actual_cr2, options(nostack,preserves_flags)); }
-            if actual_cr2 != old_cr2 { return Err(ProbeError::Restore); }
+            if actual_cr2 != old_cr2 { return Err(ProbeError::Restore(None)); }
             Ok(raw)
         }
         /// Read back hardware selectors/table pointers before root replacement.
@@ -383,7 +381,7 @@ mod hardware {
         let token=Installed {apic:core::arch::x86_64::__cpuid(1).ebx>>24,
             gdtr:Descriptor{base:storage+core::mem::offset_of!(Resources,gdt)as u64,limit:511},
             idtr:Descriptor{base:mapping_vectors(cpu)?.0,limit:4095},cs:code as u16,_cpu:PhantomData,
-            #[cfg(feature="test-memory")] probe_used:crate::memory_probe::ProbeSet::new()};
+            probe_used:crate::memory_probe::ProbeSet::new()};
         token.verify_current()
     }
     /// Reserve NMI exclusively for lock-free shootdown on the closed SMP board.
@@ -536,7 +534,6 @@ mod hardware {
             idtr: final_idt,
             cs: before.cs,
             _cpu: PhantomData,
-            #[cfg(feature = "test-memory")]
             probe_used: crate::memory_probe::ProbeSet::new(),
         };
         installed.verify_current()?;
@@ -544,9 +541,9 @@ mod hardware {
         Ok(installed)
     }
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 pub(crate) use hardware::{install_cpu,irq_stack_contains,nmi_stack_contains,mapping_vectors,verify_mapping_cpu,install_shootdown};
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 pub use hardware::{Installed, fatal_address, install_fault_resources, storage_extent};
 
 #[cfg(test)]

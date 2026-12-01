@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_gpu_vram.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_gpu_vram.rs"]
 mod vram;
 use crate::nvidia_gpu_va::Error;
 fn ranges()->[(u64,u64,bool);16] {let mut r=[(0,0,false);16];r[0]=(1<<20,2<<20,false);r[1]=(4<<20,6<<20,true);r}

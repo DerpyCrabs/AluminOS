@@ -845,6 +845,26 @@ def verify_audio_samples(left,right,frames=24000):
     return {'source_frames':len(expected),'leading_silence_frames':start,'trailing_silence_frames':len(left)-start-len(expected),'gain':gain,'max_sample_error':error,'sample_sequence_verified':True}
 
 
+def verify_virtio_audio_cycles(serial, left, right):
+    """The WAV backend concatenates submitted buffers, including any drain padding."""
+    import re
+    receipts = re.findall(r'AUDIO-CONSUMER end frames=(\d+) completed=(\d+) nonzero=(\d+)', serial)
+    if len(receipts) != 3 or len(left) != len(right):
+        raise ValueError('Expected three completed stereo playback cycles')
+    cycles = []
+    offset = 0
+    for frames, completed, nonzero in receipts:
+        frames = int(frames)
+        end = offset + frames
+        if frames != int(completed) or int(nonzero) == 0 or end > len(left):
+            raise ValueError('Playback receipt disagrees with captured frame count')
+        cycles.append(verify_audio_samples(left[offset:end], right[offset:end]))
+        offset = end
+    if offset != len(left):
+        raise ValueError('Playback capture contains frames outside the completed cycles')
+    return cycles
+
+
 def verify_audio(directory):
     """Real USB output smoke gate. Report gaps; do not claim continuity here."""
     if not audio_enabled():return None

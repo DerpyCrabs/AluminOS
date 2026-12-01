@@ -3,7 +3,7 @@ use super::{Error,RetainedBuffer,compute_image as image};
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gpu_vm as vm;
 pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer,spare:Option<RetainedBuffer>,rebound:bool,push_va:u64,domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames}
-const IMAGE:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/compute-image.bin"));
+const IMAGE:&[u8]=include_bytes!("../../../toolchains/mesa/fixtures/sm86-compute.bin");
 impl ComputeMemory {
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames)->Result<Self,Error> {
         let shaders=image::parse(IMAGE).map_err(|_|HostError::Invalid)?;
@@ -16,7 +16,7 @@ impl ComputeMemory {
         let mut qmd_image=[0u8;4096];
         for (i,s) in shaders.iter().enumerate() {
             let qmd=&mut qmd_image[i*256..(i+1)*256];qmd.copy_from_slice(s.qmd);
-            crate::nvidia_gr::qmd3_release(qmd,image::RESULT+8+i as u64*4,i as u32+1).map_err(|_|HostError::Invalid)?;
+            image::qmd3_release(qmd,image::RESULT+8+i as u64*4,i as u32+1).map_err(|_|HostError::Invalid)?;
         }
         let qmd=allocate(4096,&|out|out.copy_from_slice(&qmd_image))?;
         let result=allocate(4096,&|out|out.fill(0xa5))?;

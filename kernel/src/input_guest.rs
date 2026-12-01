@@ -63,7 +63,7 @@ impl InputSink for State {
  }
 }
 
-#[cfg(all(not(test),feature="test-input"))]
+#[cfg(not(test))]
 mod native {
  use super::*;
  use alloc::boxed::Box;
@@ -72,22 +72,30 @@ mod native {
  use crate::{acpi_host::BootstrapHost,input_device::NativeInput};
  #[derive(Debug)]
  pub enum Error { Capabilities, Allocation, Display, Input(aluminos_input::Error), Firmware, Serial, Timeout }
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Input(error) => write!(f, "input device: {error:?}"),
+            error => write!(f, "{error:?}"),
+        }
+    }
+}
  struct Mask<'a>{host:&'a BootstrapHost, token:Option<InterruptState>}
  impl<'a> Mask<'a>{fn new(host:&'a BootstrapHost)->Self{Self{host,token:Some(host.disable_interrupts())}}}
  impl Drop for Mask<'_>{fn drop(&mut self){self.host.restore_interrupts(self.token.take().expect("owned IRQ mask"));}}
  /// Permanent system scene/frame, same foreground thread as device/Host owners.
  /// No synthetic guest events: the harness injects through actual PCI devices.
- pub fn run(host:&BootstrapHost,devices:&mut [NativeInput],serial:&mut impl core::fmt::Write)->Result<(),Error>{
+ pub fn run(host:&BootstrapHost,devices:&mut [NativeInput],display:&mut dyn aluminos_display::Display,serial:&mut impl core::fmt::Write)->Result<(),Error>{
   if devices.len()!=2 || devices.iter().filter(|d|d.capabilities().keyboard).count()!=1
    || devices.iter().filter(|d|d.capabilities().absolute_pointer).count()!=1 {return Err(Error::Capabilities);}
-  let state={let _mask=Mask::new(host);Box::leak(Box::new(State::new().map_err(|_|Error::Allocation)?))};
-  {let _mask=Mask::new(host);host.present_frame(state.render()).map_err(|_|Error::Display)?;}
+  let mut state={let _mask=Mask::new(host);Box::new(State::new().map_err(|_|Error::Allocation)?)};
+  {let _mask=Mask::new(host);display.present(state.render()).map_err(|_|Error::Display)?;}
   writeln!(serial,"AluminOS: INPUT ready keyboard=1 pointer=1").map_err(|_|Error::Serial)?;
   let deadline=host.now_ns().saturating_add(60_000_000_000);
   loop {
    let mut received=0;
-   for device in devices.iter_mut(){received+=device.poll(256,state).map_err(Error::Input)?;}
-   if received!=0 {let _mask=Mask::new(host);host.present_frame(state.render()).map_err(|_|Error::Display)?;}
+   for device in devices.iter_mut(){received+=device.poll(256,&mut *state).map_err(Error::Input)?;}
+   if received!=0 {let _mask=Mask::new(host);display.present(state.render()).map_err(|_|Error::Display)?;}
    if state.complete(){
     writeln!(serial,"AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220").map_err(|_|Error::Serial)?;
     return Ok(());
@@ -98,5 +106,5 @@ mod native {
   }
  }
 }
-#[cfg(all(not(test),feature="test-input"))]
+#[cfg(not(test))]
 pub use native::run;

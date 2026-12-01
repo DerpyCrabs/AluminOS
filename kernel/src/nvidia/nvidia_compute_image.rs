@@ -33,3 +33,21 @@ pub fn parse(bytes:&[u8])->Result<[Shader<'_>;3],Error> {
 fn word(bytes:&[u8],offset:usize)->Result<u32,Error> {
     Ok(u32::from_le_bytes(bytes.get(offset..offset+4).ok_or(Error)?.try_into().map_err(|_|Error)?))
 }
+
+/// Attach an independently observable, system-visible grid completion to a
+/// NAK QMD 3.0 before publication. Hardware facts: NVIDIA MIT clc6c0qmd.h.
+/// This does not replace FIFO ownership/drain or authorize arbitrary memory.
+pub fn qmd3_release(qmd:&mut [u8],address:u64,value:u32)->Result<(),Error> {
+    if qmd.len()!=256 || address==0 || address&3!=0 || address.checked_add(4).is_none_or(|end|end>1<<40) {
+        return Err(Error);
+    }
+    let read=|word:usize|u32::from_le_bytes(qmd[word*4..word*4+4].try_into().unwrap());
+    if read(18)&255!=0x30 || (24..28).any(|word|read(word)!=0) {return Err(Error);}
+    let cwd=(read(11)&!(3<<16))|(1<<16); // CWD L1_SYSMEMBAR
+    for (word,data) in [(11,cwd),(24,address as u32),
+        (25,((address>>32) as u32)|(1<<19)|(1<<23)|(1<<30)), // FE_SYSMEMBAR, enable, one word
+        (26,value),(27,0)] {
+        qmd[word*4..word*4+4].copy_from_slice(&data.to_le_bytes());
+    }
+    Ok(())
+}

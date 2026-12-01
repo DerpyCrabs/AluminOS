@@ -154,7 +154,7 @@ impl Supervisor {
             Ok(self.entries.len() - 1)
         })();
         let index = match preparation { Ok(index) => index, Err(reason) => return Err(Rejected { reason, value: work }) };
-        let Ok(serial) = NEXT_KEY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
+        let Ok(serial) = NEXT_KEY.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
             return Err(Rejected { reason: Rejection::Exhausted, value: work });
         };
         let key = Key(serial);

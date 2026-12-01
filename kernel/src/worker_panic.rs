@@ -60,7 +60,6 @@ pub(crate) fn exercise(worker: usize, homes: &'static Homes<ClockIrq<'static>>) 
     }
     if worker == 0 { 42 } else { 0 }
 }
-#[cfg(feature="test-smp-foreign")]
 pub(crate) fn finish() {
     assert!(TERMINATED.load(Ordering::Acquire));
     // TERMINATED is published only after run_owned clears its boundary.
@@ -71,17 +70,12 @@ pub(crate) fn finish() {
 
 // Callbacks for the unchanged public-pthread fixture; real joins retain all
 // borrowed records and native failure returns through normal mlibc teardown.
-#[cfg(feature="test-worker-panic")]
 static PTHREAD_PROBE_DONE:AtomicBool=AtomicBool::new(false);
-#[cfg(feature="test-worker-panic")]
 pub(crate) fn probe_done()->bool{PTHREAD_PROBE_DONE.load(Ordering::Acquire)}
-#[cfg(feature="test-worker-panic")]
 pub(crate) fn probe_cpu()->usize{arch::runtime::current_cpu_index().expect("pthread probe home")}
-#[cfg(feature="test-worker-panic")]
 pub(crate) fn probe_work(worker:usize)->usize{
     match worker {1=>exercise(0,crate::browser_smp::homes()),2=>exercise(1,crate::browser_smp::homes()),_=>0}
 }
-#[cfg(feature="test-worker-panic")]
 pub(crate) fn probe_drive(){
     // The Browser owner has no executor work before engine entry. Yield once,
     // then let the unchanged public pthread_join park it until each child
@@ -89,7 +83,6 @@ pub(crate) fn probe_drive(){
     // to the mutex/condition fixture under round-robin TCG.
     crate::browser_smp::homes().current().expect("probe owner").yield_now();
 }
-#[cfg(feature="test-worker-panic")]
 pub(crate) fn report_pthreads(report:aluminos_libc_thread_runtime::smp_probe::Report){
     assert_eq!(arch::runtime::current_cpu_index(),Some(0));assert_eq!(report.homes,[1,2,3,1]);assert_eq!(report.sync_rounds,1024);
     assert!(report.condition_waits>0&&TERMINATED.load(Ordering::Acquire)&&PEER.load(Ordering::Acquire));assert_eq!(DROPS.load(Ordering::Acquire),1);

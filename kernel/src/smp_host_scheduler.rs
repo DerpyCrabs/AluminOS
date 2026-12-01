@@ -140,11 +140,17 @@ fn exercise(cpu: usize, host: &'static BootstrapHost, frames: &'static Frames,
 }
 pub(crate) fn run(cpu: usize, host: &'static BootstrapHost, frames: &'static Frames) {
     let shared = SHARED.lock().clone().expect("initialized native homes");
-    if exercise(cpu, host, frames, &shared).is_err() { abort(&shared); }
+    if let Err(cause) = exercise(cpu, host, frames, &shared) {
+        crate::application_runtime::log_line(format_args!("AluminOS: SMP-HOST scheduler cpu={cpu} error={cause}"));
+        abort(&shared);
+    }
 }
 pub(crate) fn finish(out: &mut impl Write) -> Result<(), &'static str> {
     if !crate::smp_request_probe::passed() || !crate::smp_operation_probe::passed() || FAILED.load(Ordering::Acquire) || JOINED.load(Ordering::Acquire) != 15
         || RECEIPTS.iter().any(|n| n.load(Ordering::Acquire) != 256) {
+        crate::application_runtime::log_line(format_args!("AluminOS: SMP-HOST scheduler requests={} operation={} failed={} joined={:#x} receipts={:?}",
+            crate::smp_request_probe::passed(), crate::smp_operation_probe::passed(), FAILED.load(Ordering::Acquire),
+            JOINED.load(Ordering::Acquire), RECEIPTS.each_ref().map(|n| n.load(Ordering::Acquire))));
         return Err("Host scheduler evidence");
     }
     writeln!(out, "AluminOS: SMP-REQUESTS PASS accepted=4 terminals=4 data=1 body-identity=retained capacity=input+output panic-drops=2 cancel=peer completion=peer stale=rejected retirement=worker+delivery").map_err(|_| "console")?;

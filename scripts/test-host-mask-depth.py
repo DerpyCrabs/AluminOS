@@ -18,7 +18,7 @@ class MaskDepth(unittest.TestCase):
                 source=(ROOT/name).read_text();legacy=name.endswith('runtime.rs')
                 begin=source.index('    pub(crate) fn '+('host_mask_depth()' if legacy else 'depth(&self)'))
                 end=source.index('\n    }',begin)+6
-                method=source[begin:end].replace('super::runtime::','')
+                method=source[begin:end].replace('super::runtime::','').replace('super::super::','crate::')
                 body=method if legacy else 'struct Local {stack:Lock} impl Local {fn check(&self)->Result<(),()>{Ok(())}'+method+'}'
                 call='host_mask_depth()' if legacy else 'Local{stack:Lock}.depth().unwrap()'
                 program=r'''
@@ -28,6 +28,9 @@ static HELD:AtomicBool=AtomicBool::new(false);
 static PENDING:AtomicBool=AtomicBool::new(false);
 static DELIVERED:AtomicUsize=AtomicUsize::new(0);
 type Error=();
+mod smp{pub fn mappings_active()->bool{super::ADMITTED.load(super::SeqCst)}}
+mod irq_local{pub fn current()->Result<SelfLocal,()>{Ok(SelfLocal)}pub struct SelfLocal;impl SelfLocal{pub fn depth(self)->Result<usize,()>{Ok(11)}}}
+static ADMITTED:AtomicBool=AtomicBool::new(false);
 struct Lock;struct Guard;
 static HOST_MASKS:Lock=Lock;
 impl Lock {fn lock(&self)->Guard {assert!(!HELD.swap(true,SeqCst));Guard}}
@@ -52,8 +55,9 @@ fn main(){
   for _ in 0..1000 {assert_eq!(CALL,7);assert_eq!(MASKED.load(SeqCst),initially_masked);assert!(!HELD.load(SeqCst));}
   assert_eq!(DELIVERED.load(SeqCst),if initially_masked{0}else{1000});
  }
+ ADMITTED_CHECK
 }
-'''.replace('HELPERS',helpers).replace('BODY',body).replace('CALL',call)
+'''.replace('HELPERS',helpers).replace('BODY',body).replace('CALL',call).replace('ADMITTED_CHECK','ADMITTED.store(true,SeqCst);assert_eq!(host_mask_depth(),11);' if legacy else '')
                 parent=ROOT/'target/host-mask-depth-tests';parent.mkdir(parents=True,exist_ok=True)
                 out=Path(tempfile.mkdtemp(prefix='run-',dir=parent));(out/'main.rs').write_text(program)
                 with (out/'build.log').open('w') as log:

@@ -1,8 +1,10 @@
 //! Concurrent production file-store operations without foreign runtime entry.
 #![forbid(unsafe_code)]
-use super::{Arc, SharedFiles, FileStore, PermissionPolicy, Timestamp, Permissions, OpenOptions, Access, WritePosition};
+use alloc::sync::Arc;
+use crate::personality_backend::{SharedFiles, FileStore, PermissionPolicy};
+use aluminos_native_services::{Timestamp, Permissions, OpenOptions, Access, WritePosition};
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::smp_frames::{barrier, ROUNDS};
+use crate::arch::smp_frames::{barrier, ROUNDS};
 static FILES: spin::Mutex<Option<Arc<SharedFiles>>> = spin::Mutex::new(None);
 static COMPLETED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static ELAPSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

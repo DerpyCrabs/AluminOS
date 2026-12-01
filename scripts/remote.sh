@@ -11,6 +11,7 @@ machine=
 qemu_pinning=
 runner_override=
 gpu_selection=
+intel_host_only=false
 usb_ethernet=
 journal_peer=
 stress_seed=
@@ -20,6 +21,7 @@ while (($#)); do
         --boot-media) boot_media=${2:?missing USB media path}; shift 2 ;;
         --stress-seed) stress_seed=${2:?missing stress seed}; shift 2 ;;
         --journal-peer) journal_peer=${2:?missing collector address:port}; shift 2 ;;
+        --host-only) intel_host_only=true; shift ;;
         --machine) machine=${2:?missing machine}; shift 2 ;;
         --usb-hub) usb_ethernet=hub; shift ;;
         --usb-ethernet)
@@ -91,12 +93,19 @@ if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_c
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
 case "$image_case:$target" in
-    primary-idle:aarch64|browser-scanout:aarch64|browser-gpu-smp:aarch64) ;;
-    primary-idle:*|browser-scanout:*|browser-gpu-smp:*) echo 'Selected profile requires aarch64' >&2; exit 2 ;;
+    browser-scanout:aarch64|browser-gpu-smp:aarch64) ;;
+    browser-scanout:*|browser-gpu-smp:*) echo 'Selected profile requires aarch64' >&2; exit 2 ;;
     audio:all|browser-audio:all|browser-gpu:all|browser-desktop-media:all|block:all|block-ro:all|block-short-used:all|block-bad-used-id:all|block-timeout:all) echo 'Selected profile requires one explicit architecture' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
-if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == browser || "$image_case" == vkquake || "$image_case" == intel-offscreen ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
+if [[ "$action" == run && "$image_case" == browser && ( "${ALUMINOS_DIAGNOSTIC:-}" == smp-deadlines || "${ALUMINOS_DIAGNOSTIC:-}" == smp-http-stress ) && ( "$gpu_selection" == virtio || "$target" == aarch64 ) ]]; then
+    # Finite virtual qualifications: 600,000 deadline samples or 10,000 TLS requests.
+    limit=1260
+    if [[ "$ALUMINOS_DIAGNOSTIC" == smp-http-stress ]]; then limit=2400; fi
+    if [[ ${#timeout} -gt 4 || "$timeout" -gt "$limit" ]]; then
+        echo "Virtual diagnostic timeout must be 1..$limit seconds" >&2; exit 2
+    fi
+elif [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == browser || "$image_case" == vkquake || "$image_case" == intel-offscreen ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
 if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
@@ -114,6 +123,11 @@ if [[ "$action" == run && "$image_case" == browser && -n ${ALUMINOS_VFIO_DRAG_SE
     fi
 fi
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
+
+if [[ "$intel_host_only" == true ]]; then
+    [[ "$action" == intel-gpu-check && "$machine" == mind ]] || { echo '--host-only requires intel-gpu-check --machine mind' >&2; exit 2; }
+    action=intel-gpu-host-check
+fi
 
 run_one() (
     local arch=$1 runner remote status=0 evidence jobs=4
@@ -170,7 +184,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -212,6 +226,9 @@ if [[ "$2" == fs-bench ]]; then
 fi
 if [[ "$2" == intel-gpu-hold || "$2" == intel-gpu-release ]]; then
     exec sudo -n python3 -B scripts/intel_gpu_probe.py "--${2#intel-gpu-}"
+fi
+if [[ "$2" == intel-gpu-host-check ]]; then
+    exec python3 -B scripts/intel_gpu_probe.py --host-only
 fi
 if [[ "$2" == intel-gpu-check || "$2" == intel-gpu-prepare || "$2" == intel-gpu-test ]]; then
     python3 -B toolchains/mesa/test_target.py
@@ -274,13 +291,15 @@ if [[ "$2" == system-check ]]; then
     python3 -B -m unittest discover -s tests/build-pipeline
     python3 -B scripts/test-system-vm.py
     python3 -B scripts/test-vfio-gpu.py
+    python3 -B tests/x86-platform/test_clock_evidence.py
+    python3 -B tests/desktop-ux/test_mesa_runtime.py
     python3 -B tests/desktop-ux/test_browser_profile.py
     python3 -B toolchains/cxx/current/test_current_runtime_recipe.py
     python3 -B toolchains/cxx/current/test_rebuild_engine.py
     python3 -B toolchains/cxx/current/test_freeze.py
     python3 -B toolchains/git/test_build.py
     cargo +nightly-2026-10-26 test -p aluminos-memory --test owned_tables partial_retirement_preserves_neighbors_and_translation_identity
-    cargo +nightly-2026-10-26 test -p xtask --bin xtask
+    cargo +nightly-2026-10-26 test -p xtask --lib --bin xtask
     exit
 fi
 cargo_command=(cargo +nightly-2026-10-26)

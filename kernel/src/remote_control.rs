@@ -22,16 +22,11 @@ struct Config {
     port: u16,
     boot_id: [u8; 16],
     key: [u8; 32],
-    #[cfg(target_arch="x86_64")]
-    reset: Option<(u16, u8)>,
-    #[cfg(target_arch="aarch64")]
-    reset: Option<bool>,
+    reset: Option<crate::arch::FirmwareReset>,
 }
 static CONFIG: spin::Once<Config> = spin::Once::new();
-#[cfg(feature="test-browser-shell")]
 static LAUNCH: spin::Mutex<Option<(u8,Vec<u8>)>> = spin::Mutex::new(None);
 
-#[cfg(feature="test-browser-shell")]
 pub(crate) fn dispatch_launch() {
     let Some((app,arguments)) = LAUNCH.lock().take() else {return;};
     let accepted = match app {
@@ -41,19 +36,15 @@ pub(crate) fn dispatch_launch() {
             unsafe { aluminos_desktop_launch_browser(url.as_ptr(), url.len()) }
         }
         2 => crate::shell_native::aluminos_shell_open_application_v1(1) != 0,
-        #[cfg(feature="test-browser-skia")]
         3 => crate::desktop_window::launch_vkquake(&arguments),
-        #[cfg(feature="test-browser-skia")]
         4 => crate::desktop_window::launch_camera(),
         _ => return,
     };
     crate::application_runtime::record(format_args!("remote launch app=Some({app}) accepted={accepted}"));
 }
 
-#[cfg(feature="test-browser-shell")]
 static POINTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-#[cfg(feature="test-browser-shell")]
 pub(crate) fn take_pointer() -> Option<(u16,u16,u8)> {
     let value=POINTER.swap(0,Ordering::AcqRel);
     (value!=0).then(||((value>>16) as u16,value as u16,((value>>32)-1) as u8))
@@ -63,10 +54,7 @@ static REBOOT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn configure(launch: &crate::boot_launch::Verified, fadt: &[u8]) {
     if let (Some(peer), Some(key)) = (launch.journal_peer, launch.journal_key) {
-        #[cfg(target_arch="x86_64")]
-        let reset = crate::arch::reset_port(fadt).ok();
-        #[cfg(target_arch="aarch64")]
-        let reset = aluminos_acpi::parse_psci(fadt).ok().filter(|p| p.compliant).map(|p| p.use_hvc);
+        let reset = crate::arch::FirmwareReset::discover(fadt);
         let mut boot_id = [0; 16];
         if crate::arch::entropy::fill(&mut boot_id).is_ok() {
             CONFIG.call_once(|| Config { port: peer.port, boot_id, key, reset });
@@ -77,9 +65,8 @@ pub(crate) fn reboot_requested() -> bool { REBOOT.load(Ordering::Acquire) }
 
 // Once a reboot is committed, bound the time allowed for the applications
 // to drain. A responsive network owner must not extend a stalled shutdown.
-#[cfg(target_arch="x86_64")]
 fn renew_trial(now_ms: u64) -> bool {
-    !reboot_requested() && crate::arch::tco::renew(now_ms.saturating_mul(1_000_000))
+    !reboot_requested() && crate::arch::renew_trial(now_ms.saturating_mul(1_000_000))
 }
 
 pub(crate) fn finish_shutdown() {
@@ -89,10 +76,7 @@ pub(crate) fn finish_shutdown() {
 pub(crate) fn reset_machine() {
     if let Some(reset) = CONFIG.get().and_then(|cfg| cfg.reset) {
         // The firmware conduit was validated during discovery.
-        #[cfg(target_arch="x86_64")]
-        unsafe { crate::arch::firmware_reset(reset.0, reset.1) };
-        #[cfg(target_arch="aarch64")]
-        unsafe { crate::arch::psci_power(reset, 0x84000009) };
+        unsafe { reset.trigger() };
     }
 }
 
@@ -204,29 +188,23 @@ impl Session {
         mac.verify_slice(&self.request[body..]).ok()?;
         let payload = match cmd {
             1 => {
-                #[cfg(feature="test-browser")]
                 let (foreground, dispatch_ms) = crate::application_runtime::foreground_status(now);
-                #[cfg(not(feature="test-browser"))]
-                let (foreground, dispatch_ms) = ("not-started", 0u64);
                 let mut status=format!("network-owner=running monotonic_ms={now} ipv4={:?} foreground={foreground} dispatch_ms={dispatch_ms}\n",
                     net.ipv4_configuration().map(|c| c.address));
-                #[cfg(feature="test-browser")]
                 {
                     use core::fmt::Write;
                     writeln!(status,"foreground-task={}",crate::browser_guest::FOREGROUND_TASK.state()).ok();
                     if let Some(site) = crate::browser_guest::FOREGROUND_TASK.last_park() { writeln!(status,"foreground-last-park={site}").ok(); }
-                    #[cfg(target_arch="x86_64")]
                     crate::browser_guest::wait_tracing::describe(&mut status);
                     let (frames,max_ns)=crate::browser_services::presented_input();
                     writeln!(status,"input-redraws-presented={frames} max-input-to-present-us={}",max_ns/1000).ok();
                 }
                 status.into_bytes()
             }
-            #[cfg(feature="test-browser-shell")]
             9 | 10 => {
                 let app=self.request[1];
                 let args=if cmd==10 {&self.request[4..body]} else {&[][..]};
-                let known=(app==4 && cfg!(feature="test-browser-skia")) || matches!(app,1|2) || (app==3 && cfg!(feature="test-vkquake"));
+                let known=matches!(app,1..=4);
                 let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (app==3 && args.last()==Some(&0) &&
                     args.iter().filter(|c| **c==0).count()<=29);
                 let mut slot=LAUNCH.lock();
@@ -234,7 +212,6 @@ impl Session {
                 else if slot.is_some() {b"busy\n".to_vec()}
                 else {*slot=Some((app,args.to_vec())); b"queued\n".to_vec()}
             }
-            #[cfg(feature="test-browser-shell")]
             15 => {
                 use core::fmt::Write;
                 let trace=&crate::ux_trace::BUFFER;
@@ -244,13 +221,9 @@ impl Session {
                 });
                 output.into_bytes()
             }
-            #[cfg(feature="test-vkquake")]
             16 => { crate::intel_application::sample_display(); b"requested Intel display samples\n".to_vec() }
-            #[cfg(all(feature="test-input",feature="test-browser-smp"))]
             17 => {crate::usb_device::request_microphone_level(); b"requested microphone level\n".to_vec()}
-            #[cfg(all(feature="test-input",feature="test-browser-smp"))]
             18 | 20 => {crate::usb_device::request_camera_frames(if cmd==18 {1} else {120}); b"requested camera frame\n".to_vec()}
-            #[cfg(feature="test-browser-shell")]
             19 => {
                 let mut samples=alloc::vec::Vec::with_capacity(256);
                 crate::ux_trace::BUFFER.recent_input_latency(|ns|samples.push(ns));
@@ -277,31 +250,8 @@ impl Session {
                 }
             }
             13 => {
-                #[cfg(all(target_arch="x86_64",feature="test-smp-host"))]
-                let sample = crate::arch::package_energy::sample();
-                #[cfg(not(all(target_arch="x86_64",feature="test-smp-host")))]
-                let sample: Option<(u32, u8)> = None;
-                let mut output = match sample {
-                    Some((ticks, exponent)) => format!("monotonic_ms={now} package_energy_ticks={ticks} energy_unit_exponent={exponent} counter_bits=32\n"),
-                    None => format!("monotonic_ms={now} package_energy=unavailable\n"),
-                };
-                #[cfg(all(target_arch="x86_64",feature="test-smp-host"))]
-                for (cpu, request) in crate::arch::hwp::requests() {
-                    use core::fmt::Write;
-                    let _ = writeln!(output, "cpu={cpu} hwp_min={} hwp_max={} hwp_desired={} hwp_epp={}",
-                        request as u8, (request >> 8) as u8, (request >> 16) as u8, (request >> 24) as u8);
-                }
-                #[cfg(all(target_arch="x86_64",feature="test-smp-host"))]
-                {
-                    use core::fmt::Write;
-                    let generation = crate::arch::hwp::request_activity();
-                    let hz = crate::arch::smp::counter_frequency();
-                    let _ = writeln!(output, "cpu_sample_request={generation} tsc_hz={}", hz.unwrap_or(0));
-                    for (cpu, sample) in crate::arch::hwp::activity() {
-                        let _ = writeln!(output, "cpu={cpu} generation={} tsc={} aperf={} mperf={}",
-                            sample.generation, sample.tsc, sample.aperf, sample.mperf);
-                    }
-                }
+                let mut output = format!("monotonic_ms={now} ");
+                crate::arch::describe_cpu_power(&mut output);
                 if let Some(gt) = crate::intel_memory::request_power_sample() {
                     use core::fmt::Write;
                     let _ = writeln!(output, "gt_sample_ns={} gt_actual_mhz={} gt_requested_mhz={} gt_limits={:#x} rc6_ticks={} rc6_tick_ns=1280",
@@ -312,13 +262,9 @@ impl Session {
             7 => {
                 let mut out = PCI.get().cloned().unwrap_or_default();
                 net.describe_connections(&mut out).ok()?;
-                #[cfg(all(feature="test-browser-shell",feature="test-browser-smp"))]
                 crate::wifi_network::describe_tx(&mut out);
-                #[cfg(all(feature="test-input",feature="test-browser-smp"))]
                 crate::usb_device::describe(&mut out);
-                #[cfg(feature="native-ext4")]
                 let _ = crate::ext4_channel::describe_io(&mut out);
-                #[cfg(not(feature="test-memory"))]
                 let _ = crate::nvme_device::describe_io(&mut out);
                 out.into_bytes()
             }
@@ -326,15 +272,13 @@ impl Session {
                 self.pending_snapshot = Some(vec![0; crate::boot_journal::SNAPSHOT_BYTES]);
                 return self.send_snapshot();
             }
-            #[cfg(all(feature="test-browser",target_arch="x86_64"))]
             21 => { crate::browser_guest::wait_tracing::arm(now); b"armed wait tracing for 120 seconds\n".to_vec() }
             3 if self.config.reset.is_some() => b"reboot\n".to_vec(),
             5 | 12 => {
                 let cursor = if self.request[9..25] == self.config.boot_id {
                     u64::from_be_bytes(self.request[1..9].try_into().ok()?)
                 } else { 0 };
-                #[cfg(target_arch="x86_64")]
-                if let Some((vector, pc, cr2)) = crate::arch::faults::terminal_exception() {
+                if let Some((vector, pc, cr2)) = crate::arch::terminal_exception() {
                     crate::boot_journal::record_reason(format_args!("CPU exception vector={vector} rip={pc:#x} cr2={cr2:#x}"));
                 }
                 let mut fault = [0;512];
@@ -343,7 +287,7 @@ impl Session {
                 let mut result = vec![0; header + 8192];
                 // A busy console leaves the cursor unchanged. Other clients,
                 // including watchdog renewals, must still get their turn.
-                let (first, count) = crate::board::console_try_read_since(cursor, &mut result[header..]).unwrap_or((cursor, 0));
+                let (first, count) = crate::boot_console::try_read_since(cursor, &mut result[header..]).unwrap_or((cursor, 0));
                 result[..8].copy_from_slice(&first.to_be_bytes());
                 result[8..24].copy_from_slice(&self.config.boot_id);
                 if cmd == 12 {
@@ -353,9 +297,7 @@ impl Session {
                 result.truncate(header + count);
                 result
             }
-            #[cfg(target_arch="x86_64")]
             6 if renew_trial(now) => b"renewed\n".to_vec(),
-            #[cfg(target_arch="x86_64")]
             11 => {
                 let expected = &self.request[1..17];
                 let same_boot = expected == [0;16] || expected == self.config.boot_id;
@@ -364,7 +306,6 @@ impl Session {
                 response.extend_from_slice(&self.config.boot_id);
                 response
             }
-            #[cfg(feature="test-browser-shell")]
             14 => {
                 let action=self.request[5];
                 if action>2 {return None;}
@@ -383,7 +324,7 @@ impl Session {
 
     fn send_snapshot(&mut self) -> Option<()> {
         let buffer = self.pending_snapshot.as_mut()?;
-        let Some(length) = crate::board::console_try_snapshot(buffer) else { return Some(()); };
+        let Some(length) = crate::boot_console::try_snapshot(buffer) else { return Some(()); };
         let buffer = self.pending_snapshot.take()?;
         self.respond(2, &buffer[..length])
     }

@@ -68,3 +68,5 @@ intel-gpu=8086:7d51-flr-v1
 intel-ats=masked-by-qemu
 firmware-guc-version=70.53.0
 firmware-guc-sha256=7794f0b6abe5fcd9c6f47035dafe2199f30a6e7d230bd5a53fbf8005a60e5911
+sound=virtio-sound-pci-modern-if-present
+sound-queues=never-initialized-before-kernel

@@ -31,18 +31,16 @@ pub struct Hooks {
 struct Mask { host:&'static BootstrapHost, saved:Option<InterruptState> }
 impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(host.disable_interrupts())} } }
 impl Drop for Mask { fn drop(&mut self) { if let Some(s)=self.saved.take(){self.host.restore_interrupts(s);} } }
-// Public Google has a separate finite metadata/stack budget. Keep the completed
-// Speedometer profile's4MiB floor/2MiB remaining admission unchanged.
-const GOOGLE_STACK_BYTES:usize=if cfg!(feature="test-browser-speedometer") {4*1024*1024} else {8*1024*1024};
-const GOOGLE_MAPPING_REMAINING:usize=if cfg!(feature="test-browser-speedometer") {2*1024*1024} else {4*1024*1024};
+fn native_stack_floor() -> usize {
+    if crate::browser_diagnostics::BrowserProfile::speedometer() { 4*1024*1024 } else { 8*1024*1024 }
+}
 pub(crate) fn admits_current_mapping_stack(bounds:Option<StackInfo>,sp:usize)->bool {
-    admits_stack(bounds,sp) && (!cfg!(feature="test-browser-google") || bounds.is_some_and(|stack|
-        stack.size>=GOOGLE_STACK_BYTES && sp.checked_sub(stack.base).is_some_and(|n|n>=GOOGLE_MAPPING_REMAINING)))
+    let floor=native_stack_floor();
+    admits_stack(bounds,sp) && bounds.is_some_and(|stack|
+        stack.size>=floor && sp.checked_sub(stack.base).is_some_and(|n|n>=floor/2))
 }
 fn stack_bytes(requested:usize)->usize {
-    // The ABI reports actual size to libc. Stronger backend headroom does not
-    // weaken the native request floor or grant authority to caller-owned memory.
-    if cfg!(feature="test-browser-google") {requested.max(GOOGLE_STACK_BYTES)} else {requested}
+    requested.max(native_stack_floor())
 }
 fn admit_mapping(stack:fn()->Option<StackInfo>)->Result<()> {
     let bounds=stack();
@@ -73,8 +71,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     // Only Copy values; no reference to scheduler-retained context, mask, Rc or
     // owned Rust local remains when upstream destructors reach ThreadExit.
     let Entry{entry,argument,tcb}=unsafe { pointer.read() };
-    #[cfg(feature="test-worker-panic")]
-    crate::browser_guest::smp_thread_entry(_thread.id(),tcb);
+    if crate::browser_diagnostics::BrowserProfile::WorkerPanic.selected() { crate::browser_guest::smp_thread_entry(_thread.id(),tcb); }
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {
@@ -179,7 +176,6 @@ impl Backend {
         }
     }
     fn tcb_diagnostic(&self,stage:&str,success:bool,detail:core::fmt::Arguments<'_>) {
-        #[cfg(feature="test-browser-google")]
         {
             // Only copy counts under the registry borrow. Output never queries
             // Host, execution context, scheduler state or retained TCB pointers.
@@ -192,8 +188,6 @@ impl Backend {
                 crate::browser_guest::native_failure(format_args!("thread-tcb stage={stage} success={success} records-used={used} quarantined={quarantined} live-handles={handles} prepared={prepared} slots={} {detail}",views.len()));
             }
         }
-        #[cfg(not(feature="test-browser-google"))]
-        let _=(stage,success,detail);
     }
     /// # Safety
     /// id is an authentic task of this scheduler, using exactly this retained
@@ -276,13 +270,6 @@ impl Backend {
         }
         Ok(count)
     }
-    /// Single-scheduler supervisor check. The caller must exclude subsequent
-    /// child construction; a successful snapshot is not an SMP stop protocol.
-    pub fn reap_quiescent_children(&self)->Result<()> {
-        if !matches!(self.scheduler,aluminos_scheduler::home::Access::Local(_)){return Err(Error::Unsupported);}
-        // SAFETY: the local supervisor excludes new child construction.
-        unsafe { self.reap_stopped_children() }
-    }
     pub fn visit_pending_children(&self, mut visit:impl FnMut(ThreadId,usize,bool,bool,bool,StackInfo,Option<usize>,&[u8])) {
         let count={let _mask=Mask::new(self.host);self.records.len()};
         for index in 0..count {
@@ -307,21 +294,7 @@ impl Backend {
         if self.records.all_unleased(|r|!r.live && !r.prepared && !r.has_handle){Ok(())}
         else {Err(Error::Busy)}
     }
-    /// # Safety
-    /// Parent has stopped the whole component: no live/saved foreign execution,
-    /// joiner, TCB/TLS pointer or destructor can access any child, including
-    /// failed construction TCBs. Initial TLS remains parent-owned. Never call
-    /// while a Runtime or foreign caller can enter these exports again.
-    pub unsafe fn reclaim_quiescent(&self)->Result<()> {
-        self.check("native-threads/reclaim_quiescent/context");admit_mapping(self.hooks.mapping_stack)?;
-        let _mask=Mask::new(self.host);
-        if self.records.views().iter().flatten().any(|r|r.live){return Err(Error::Busy);}
-        for index in 0..self.records.len() {
-            let record=self.records.remove(index);
-            if let Some(r)=record {unsafe{r.tls.reclaim();} drop(r.stack);}
-        }
-        Ok(())
-    }
+
 }
 // SAFETY: all owners are authentic; masking excludes allocator reentry; no
 // scheduler dispatch occurs during any registry borrow. Publication is deferred.
@@ -413,7 +386,9 @@ unsafe impl NativeServices for Backend {
             Err(error)=>return Err(error),
           }
         };
-        if matches!(self.scheduler,aluminos_scheduler::home::Access::Homes(_)){crate::smp_runtime::notify_home(home);}
+        if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler {
+            homes.notify_home(home).map_err(|_|Error::Denied)?;
+        }
         loop {
             self.reap()?;
             if self.records.find(|r|r.id==id).is_none(){return Ok(());}
@@ -427,8 +402,7 @@ unsafe impl NativeServices for Backend {
         // Trait callers also cannot bypass ABI policy by constructing the report.
         if entry==0 || StackRequest::new(0,request.bytes,request.guard)? != request {return Err(Error::Invalid);}
         self.with_record(tcb,|r|{
-        #[cfg(feature="test-smp-foreign")]
-        crate::smp_foreign::construction_checkpoint(r.home);
+        if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpForeign { crate::smp_foreign::construction_checkpoint(r.home); }
         if r.prepared.is_none() || r.entry.is_some(){return Err(Error::Busy);}
         if r.info.size!=stack_bytes(request.bytes) {
             let stack=self.stack(request.bytes)?;let info=stack.info();

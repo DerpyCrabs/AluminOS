@@ -6,21 +6,15 @@ class NativeLayerEnumeration(unittest.TestCase):
         import subprocess
         import tempfile
         root=Path(__file__).resolve().parents[2]
-        source=(root/'toolchains/mesa/nvk_native.c').read_text()
-        production=source[source.index('static VkResult VKAPI_CALL native_instance_layers'):]
+        mesa=root/'toolchains/mesa'
+        source=(mesa/'nvk_native.c').read_text()
+        production=source[source.index('PFN_vkVoidFunction aluminos_nvk_instance_proc'):]
         driver=r'''
-#include <stdint.h>
+#include "native_instance_proc.h"
 #include <assert.h>
-#include <string.h>
-#define VKAPI_CALL
-#define VK_SUCCESS 0
-typedef int VkResult;
-typedef void* VkInstance;
-typedef struct {unsigned sentinel;} VkLayerProperties;
-typedef void (*PFN_vkVoidFunction)(void);
-static void real_driver(void) {}
-static PFN_vkVoidFunction nvk_GetInstanceProcAddr(VkInstance instance,const char* name) {
-    assert(instance==(void*)42);
+static void VKAPI_CALL real_driver(void) {}
+static PFN_vkVoidFunction VKAPI_CALL nvk_GetInstanceProcAddr(VkInstance instance,const char* name) {
+    assert(instance==(VkInstance)42);
     return strcmp(name,"vkCreateDevice")==0 ? real_driver : 0;
 }
 '''+production+r'''
@@ -29,15 +23,15 @@ int main(void) {
     Enumerate enumerate=(Enumerate)aluminos_nvk_instance_proc(0,"vkEnumerateInstanceLayerProperties");
     assert(enumerate);
     uint32_t count=99;assert(enumerate(&count,0)==VK_SUCCESS&&count==0);
-    VkLayerProperties untouched={123};count=1;
-    assert(enumerate(&count,&untouched)==VK_SUCCESS&&count==0&&untouched.sentinel==123);
+    VkLayerProperties untouched={.specVersion=123};count=1;
+    assert(enumerate(&count,&untouched)==VK_SUCCESS&&count==0&&untouched.specVersion==123);
     assert(aluminos_nvk_instance_proc((void*)42,"vkCreateDevice")==real_driver);
     assert(!aluminos_nvk_instance_proc((void*)42,"vkNotImplemented"));
 }
 '''
         parent=root/'target/skia-layer-tests';parent.mkdir(parents=True,exist_ok=True)
         out=Path(tempfile.mkdtemp(dir=parent));(out/'test.c').write_text(driver)
-        subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',str(out/'test.c'),'-o',str(out/'test')],check=True)
+        subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-I'+str(mesa),str(out/'test.c'),'-o',str(out/'test')],check=True)
         subprocess.run([str(out/'test')],check=True)
 
 class NativeImageOwnership(unittest.TestCase):

@@ -7,8 +7,14 @@ use core::cell::Cell;
 
 #[derive(Clone,Copy,Default)]
 pub(crate) struct Stats {pub delay:u64,pub count:usize,pub p99:u64,pub max:u64,pub wfi:u64}
-pub(crate) fn run(host:&BootstrapHost,frames:&Frames,log:&dyn Fn(core::fmt::Arguments<'_>))->Result<[Stats;7],&'static str> {
+pub(crate) fn run(host:&BootstrapHost,frames:&Frames,legacy:bool,activity:bool,log:&dyn Fn(core::fmt::Arguments<'_>))->Result<[Stats;7],&'static str> {
     log(format_args!("AluminOS: PRIMARY-IDLE probe=begin"));
+    if activity {
+        host.note_primary_idle_activity();
+        let admission=host.primary_idle_activity_admission().map_err(|_|"activity admission")?;
+        if !admission.withholds_idle() {return Err("activity did not withhold idle");}
+        log(format_args!("AluminOS: PRIMARY-IDLE activity=withheld"));
+    }
     let stats=Cell::new([Stats::default();7]);
     let wfi=Cell::new(0u64);
     let event_only_done=Cell::new(false);
@@ -68,11 +74,12 @@ pub(crate) fn run(host:&BootstrapHost,frames:&Frames,log:&dyn Fn(core::fmt::Argu
         host.dispatch().unwrap_or_else(|_|crate::arch::halt());
         let event_only=matches!(run,RunResult::Idle {next_deadline:None})&&!event_only_done.get();
         if matches!(run,RunResult::Idle {..}) {
-            #[cfg(not(feature="test-primary-idle-probe-legacy"))]
-            if crate::primary_idle::try_once(host,&scheduler,events).unwrap_or_else(|e|{log(format_args!("AluminOS: PRIMARY-IDLE FAIL handoff={e:?}"));crate::arch::halt()}) {wfi.set(wfi.get()+1);}
-            #[cfg(feature="test-primary-idle-probe-legacy")]
-            if let RunResult::Idle {next_deadline}=run {
-                if next_deadline.is_none_or(|d|d>host.now_ns()) {host.stall_us(50);}
+            if !legacy && crate::primary_idle::try_once(host,&scheduler,events,activity).unwrap_or_else(|e|{log(format_args!("AluminOS: PRIMARY-IDLE FAIL handoff={e:?}"));crate::arch::halt()}) {wfi.set(wfi.get()+1);}
+            if legacy {
+                if let aluminos_scheduler::IdleReadiness::Quiescent {next_deadline} = scheduler.idle_readiness().expect("legacy scheduler readiness")
+                    && next_deadline.is_none_or(|d|d>host.now_ns()) {
+                    host.stall_us(50);
+                }
             }
         }
         if event_only {

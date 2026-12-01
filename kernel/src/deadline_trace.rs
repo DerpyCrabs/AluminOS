@@ -12,7 +12,17 @@ static TRACE:spin::Mutex<Trace>=spin::Mutex::new(Trace {
     intervals:[EMPTY;480],count:0,active:false,invalid:false,
     callbacks:0,scored_callbacks:0,total:0,scored:0,max:0,
 });
-pub(crate) fn phase(begin:bool,now:u64) {
+const fn mark_hash(name:&[u8])->u64 {
+    let mut hash=14695981039346656037u64;
+    let mut index=0;
+    while index<name.len() { hash=(hash^name[index] as u64).wrapping_mul(1099511628211); index+=1; }
+    hash
+}
+pub(crate) fn user_mark(hash:u64,now:u64) {
+    if hash==mark_hash(b"aluminos:deadline:start") {phase(true,now);}
+    if hash==mark_hash(b"aluminos:deadline:end") {phase(false,now);}
+}
+fn phase(begin:bool,now:u64) {
     let mut s=TRACE.lock();
     if begin {
         if s.active || s.count==480 {s.invalid=true;return;}

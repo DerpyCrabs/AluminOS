@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use core::{ffi::{c_char, c_void}, ptr::{self, NonNull}, sync::atomic::{AtomicI32, AtomicU64, Ordering}};
 use aluminos_libc_native_runtime::activation::{Runtime, Config, Startup, Allocator, StatPolicy, Principal};
 use aluminos_native_services::*;
-use crate::{frame_owner::{Frames, Pages}, personality_backend::NativeMapping, smp_frames::{barrier, ROUNDS}};
+use crate::{frame_owner::{Frames, Pages}, personality_backend::NativeMapping, arch::smp_frames::{barrier, ROUNDS}};
 use super::{memory::{host::HostMappings, owned::{Access, Layout}}, smp_probe::{self, Access as Probe}};
 use super::memory::owned::{OwnedReservation, RetiredReservation};
 struct Mask(Option<aluminos_acpi::host::InterruptState>);
@@ -166,8 +166,8 @@ static COMMIT_FAIL: AtomicU64 = AtomicU64::new(0);
 static COMMIT_PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static PIN_RELEASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RUNTIME_RESERVED_DONE: AtomicU64 = AtomicU64::new(0);
-unsafe extern "C" fn no_allocate(_: usize) -> *mut c_void { fail() }
-unsafe extern "C" fn no_free(_: *mut c_void) { fail() }
+extern "C" fn no_allocate(_: usize) -> *mut c_void { fail() }
+extern "C" fn no_free(_: *mut c_void) { fail() }
 pub(crate) fn initialize(frames: &'static Frames, mappings: &'static HostMappings) -> Result<()> {
     fn transferable<T: Send>() {}
     transferable::<PageOwner>(); transferable::<NativeMapping>();
@@ -402,6 +402,10 @@ fn reservation_exercise(id: usize, ticks: fn() -> u64, frequency: u64) -> core::
     barrier(id, phase + 5, ticks, frequency)
 }
 pub(crate) fn finish() -> bool {
+    let Some(runtime)=PERSONALITY.lock().take() else { return false; };
+    // SAFETY: all four workers returned, the diagnostic runtime has been
+    // detached, and no subsequent task can enter it. There are no finalizers.
+    if unsafe {runtime.retire_files_on_exit()}.is_err() {return false;}
     INITIAL_UMASK.load(Ordering::Acquire) == 1 && PREPARATION.load(Ordering::Acquire) == 3
         && RESERVED_DONE.load(Ordering::Acquire) == 4 && RESERVED.lock().iter().all(Option::is_none)
         && RUNTIME_RESERVED_DONE.load(Ordering::Acquire) == 4

@@ -123,12 +123,15 @@ pub(crate) fn deliver() -> bool {
     true
 }
 pub(crate) fn run(thread: &dyn Thread, scheduler: &Scheduler<'_, ClockIrq<'_>>,
-    host: &'static BootstrapHost, net: FixedNet, boot: &boot_https::Config, seed: u64)
+    host: &'static BootstrapHost, frames: &'static crate::frame_owner::Frames, net: FixedNet, boot: &boot_https::Config, seed: u64)
     -> Result<(), &'static str> {
     let s = shared();
-    let clock = crate::board::network::Clock::new(boot.unix_seconds(0).map_err(|_| "HTTP clock")?, host.now_ns()).ok_or("HTTP clock")?;
+    let clock = crate::board::network::SystemClock::start(boot.unix_seconds(0).map_err(|_| "HTTP clock")?, host, frames).ok_or("HTTP clock")?;
+    let anchor = host.now_ns();
+    let (unix_seconds, _) = clock.read(anchor).ok_or("HTTP clock anchor")?;
+    let read_time = move |now: u64| unix_seconds.checked_add(now.checked_sub(anchor)? / 1_000_000_000);
     let mut worker = crate::native_http::Worker::new(scheduler, host, net,
-        crate::board::network::route(seed), move |now| clock.read(now).map(|(seconds, _)| seconds), s.supervisor.clone())
+        crate::board::network::route(seed), read_time, s.supervisor.clone())
         .map_err(|_| "HTTP worker initialization")?;
     let start = host.now_ns();
     let mut caught = false;

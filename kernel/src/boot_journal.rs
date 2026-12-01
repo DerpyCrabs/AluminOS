@@ -1,8 +1,10 @@
 //! Bounded pre-allocation byte log. A snapshot returns the newest bytes in order.
 // A single completed vkQuake profile produces over 1 MiB before the network
 // owner gets another turn. Retain burst output without blocking the producer.
+#[cfg(not(test))]
 pub(crate) const CAPACITY: usize = 4 * 1024 * 1024;
 // The early echo and one-shot snapshot retain their original protocol size.
+#[cfg(not(test))]
 pub(crate) const SNAPSHOT_BYTES: usize = 16 * 1024;
 use core::{fmt::{self, Write}, sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}};
 
@@ -22,20 +24,8 @@ impl FatalRecord {
         let mut writer = FatalWriter { bytes: &self.bytes, used: 0 };
         let _ = writer.write_fmt(args);
         self.length.store(writer.used, Ordering::Release);
-        #[cfg(all(target_arch="x86_64",not(test)))]
-        {
-            let cpu = core::arch::x86_64::__cpuid(1);
-            let line = ((cpu.ebx as usize >> 8) & 255) * 8;
-            if cpu.edx & (1 << 19) != 0 && line != 0 {
-                // The aligned record owns the entire range. Preserve it in RAM
-                // for post-reset recovery even if the network owner has stopped.
-                let base = core::ptr::from_ref(self).cast::<u8>();
-                for offset in (0..core::mem::size_of::<Self>()).step_by(line) {
-                    unsafe { core::arch::x86_64::_mm_clflush(base.add(offset)); }
-                }
-                unsafe { core::arch::x86_64::_mm_mfence(); }
-            }
-        }
+        #[cfg(not(test))]
+        crate::arch::persist_record(self);
     }
 }
 struct FatalWriter<'a> { bytes: &'a [AtomicU8], used: usize }
@@ -50,6 +40,7 @@ impl Write for FatalWriter<'_> {
 }
 static FIRST_FATAL: FatalRecord = FatalRecord::new();
 /// Available even when the normal console lock is held by a stopped CPU.
+#[cfg(not(test))]
 pub(crate) fn fatal_bytes(output: &mut [u8]) -> usize {
     let count = FIRST_FATAL.length.load(Ordering::Acquire).min(output.len());
     for (dst, src) in output[..count].iter_mut().zip(&FIRST_FATAL.bytes) {
@@ -57,6 +48,7 @@ pub(crate) fn fatal_bytes(output: &mut [u8]) -> usize {
     }
     count
 }
+#[cfg(not(test))]
 #[track_caller]
 pub(crate) fn record_reason(reason: fmt::Arguments<'_>) {
     FIRST_FATAL.publish(format_args!("{reason} at {}", core::panic::Location::caller()));

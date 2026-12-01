@@ -66,6 +66,16 @@ def prepare_probe(directory):
     run('cc','-std=c11','-O2','-Wall','-Wextra','-Werror',ROOT/'scripts/native/intel_gpu_probe.c','-lvulkan','-o',probe)
     return probe
 
+def probe_host(directory):
+    if driver() != 'i915':
+        raise ValueError('host Vulkan qualification requires i915 ownership')
+    probe = directory/'gpu-probe'
+    with (directory/'host-gpu.log').open('w') as output:
+        run(probe, env=dict(os.environ,VK_DRIVER_FILES='/usr/share/vulkan/icd.d/intel_icd.json'),
+            stdout=output, stderr=subprocess.STDOUT, timeout=30)
+    return validate_serial((directory/'host-gpu.log').read_text(), guest=False)
+
+
 def image_prepare(directory):
     modules=Path('/usr/lib/modules')/os.uname().release
     for name in ('virtio_pci','virtio_blk','ext4'):
@@ -240,9 +250,7 @@ def recover(directory):
         if state['gdm']:
             run('systemctl','start','gdm.service',timeout=30)
             if not active('gdm.service'):raise RuntimeError('host display manager did not recover')
-        with (directory/'host-gpu.log').open('w') as output:
-            run(directory/'gpu-probe',env=dict(os.environ,VK_DRIVER_FILES='/usr/share/vulkan/icd.d/intel_icd.json'),stdout=output,stderr=subprocess.STDOUT,timeout=30)
-        host_gpu=validate_serial((directory/'host-gpu.log').read_text(),guest=False)
+        host_gpu=probe_host(directory)
         write_json(directory/'host-restored.json',dict(driver=driver(),gdm=active('gdm.service'),gpu=host_gpu,success=True))
 
 @contextmanager
@@ -357,11 +365,20 @@ def release_device():
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--prepare',action='store_true');parser.add_argument('--submission',choices=('guc','execlists'),default='guc');parser.add_argument('--recover',type=Path);parser.add_argument('--timeout',type=int,default=60)
-    actions=parser.add_mutually_exclusive_group();actions.add_argument('--hold',action='store_true');actions.add_argument('--release',action='store_true');opts=parser.parse_args()
+    actions=parser.add_mutually_exclusive_group();actions.add_argument('--host-only',action='store_true');actions.add_argument('--hold',action='store_true');actions.add_argument('--release',action='store_true');opts=parser.parse_args()
     if opts.recover:recover(opts.recover);return
     if not 10<=opts.timeout<=120:raise ValueError('timeout must be 10..120 seconds per cycle')
     directory=ROOT/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}';directory.mkdir(parents=True)
     print('Invocation: '+str(directory),flush=True)
+    if opts.host_only:
+        outcome = dict(success=False, scope='host i915 Vulkan buffer fill and readback')
+        try:
+            prepare_probe(directory)
+            outcome.update(gpu=probe_host(directory),success=True)
+        finally:
+            write_json(directory/'outcome.json',outcome)
+        print(json.dumps(outcome),flush=True)
+        return
     if opts.hold or opts.release:
         if os.geteuid()!=0:raise ValueError('Intel ownership requires root')
         with open('/run/lock/aluminos-vfio.lock','w') as lock:

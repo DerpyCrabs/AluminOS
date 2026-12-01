@@ -422,7 +422,6 @@ fn preserved_x86_smp_browser_pins_four_cpu_network_closure() {
     let case=ImageCase::BrowserSmp;
     let args=xtask::qemu_args_for_case(Arch::X86_64,path,path,path,case);
     assert!(case.is_smp_browser()&&case.is_preserved_browser());
-    assert_eq!(case.feature(),Some("test-browser-smp-probe"));
     assert!(!ImageCase::ALL.contains(&case));
     assert!(xtask::launch::validate_network_for_case(Arch::X86_64,case,&args).is_ok());
     assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::Browser,&args).is_err());

@@ -34,7 +34,7 @@ impl RetainedDisplay {
         pool.space.release(&allocation.lease).map_err(|_|HostError::Invalid)?;
         self.control.failed=false;Ok(true)
     }
-    #[cfg(feature="test-mesa-nvidia")]
+
     pub(crate) fn qualify_cpu_vram(&mut self)->Result<(),Error> {
         const BYTES:usize=2*65536;
         let capacity=self.render_vram_capacity()?;

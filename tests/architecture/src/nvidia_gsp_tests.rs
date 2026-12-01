@@ -1,6 +1,6 @@
-#[path="../../../kernel/src/nvidia_gsp.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_gsp.rs"]
 mod gsp;
-#[path="../../../kernel/src/nvidia_gsp_init.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_gsp_init.rs"]
 mod init;
 fn w(b:&mut [u8],o:usize,v:u32) {b[o..o+4].copy_from_slice(&v.to_le_bytes());}
 fn q(b:&mut [u8],o:usize,v:u64) {b[o..o+8].copy_from_slice(&v.to_le_bytes());}

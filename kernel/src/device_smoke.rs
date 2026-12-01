@@ -3,6 +3,7 @@
 use aluminos_acpi::{host::{Host, HostError, Width}, pci::{Interpreter,PciRoots}};
 use aluminos_pci::{CapabilityKind,VirtioCapability};
 use crate::{acpi_host::BootstrapHost,boot_launch::Verified,frame_owner::Frames,pci_guest::Inventory};
+#[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
 #[derive(Debug)]
 pub enum Error { Claim { stage: crate::pci_device::ClaimStage, source: HostError }, Capability, Native(HostError), Domain(crate::dma::Error), Frame, Reset, Data }
 impl From<HostError> for Error {fn from(e:HostError)->Self {Self::Native(e)}}

@@ -10,6 +10,38 @@ spec=importlib.util.spec_from_file_location('machine',Path(__file__).with_name('
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class MachineConfiguration(unittest.TestCase):
+    def setUp(self):
+        self.original_probe = m.nvidia_attached
+        self.attached = self.enterContext(patch.object(m, 'nvidia_attached', return_value=True))
+
+    def test_inventory_probe_distinguishes_absence_from_mismatched_pin(self):
+        with tempfile.TemporaryDirectory() as work:
+            pci = Path(work)
+            intel = pci/'0000:00:02.0'
+            intel.mkdir()
+            (intel/'vendor').write_text('0x8086')
+            self.assertFalse(self.original_probe(pci))
+            audio = pci/m.NVIDIA_AUDIO
+            audio.mkdir()
+            self.assertTrue(self.original_probe(pci))
+            audio.rmdir()
+            other = pci/'0000:03:00.0'
+            other.mkdir()
+            (other/'vendor').write_text('0x10de')
+            (other/'device').write_text('0x2531')
+            self.assertTrue(self.original_probe(pci))
+
+    def test_absent_card_uses_virtual_display_only_for_automatic_selection(self):
+        from machine_config import configuration
+        self.attached.return_value = False
+        config = configuration('mind')
+        with patch.dict(os.environ, {'ALUMINOS_VFIO_ESP':'/runner/system/esp'}, clear=True), patch('system_vm.run') as virtual, patch.object(m.subprocess, 'run') as physical:
+            m.run_system(config, 'browser', 45)
+            virtual.assert_called_once()
+            physical.assert_not_called()
+            m.run_system(config, 'browser', 45, gpu='nvidia')
+            physical.assert_called_once()
+
     def test_intel_selection_survives_sudo_and_rejects_unqualified_workflows(self):
         from machine_config import configuration
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'},clear=True),patch.object(m.subprocess,'run') as launch:
@@ -68,6 +100,26 @@ class MachineConfiguration(unittest.TestCase):
         with patch.dict(os.environ,{'ALUMINOS_NVME':'invalid'},clear=True),patch.object(m.subprocess,'run') as launch:
             with self.assertRaises(ValueError):m.run_system(configuration('mind'),'browser',45)
             launch.assert_not_called()
+
+    def test_display_releases_input_only_after_validated_screendump(self):
+        import runtime_diagnostics as diagnostics
+        from unittest.mock import Mock
+        import time
+
+        with tempfile.TemporaryDirectory() as work:
+            runner = Mock()
+            directory = Path(work)
+            read = lambda: 'AluminOS: GPU panels fenced=complete'
+            with patch.object(diagnostics.subprocess, 'run', side_effect=ValueError('bad pixels')):
+                with self.assertRaisesRegex(ValueError, 'bad pixels'):
+                    diagnostics.exercise_display(runner, 'display', read, time.monotonic()+2, directory)
+            self.assertEqual([call.args[0] for call in runner.call.call_args_list], ['screendump'])
+            runner.reset_mock()
+            with patch.object(diagnostics.subprocess, 'run') as check:
+                diagnostics.exercise_display(runner, 'display', read, time.monotonic()+2, directory)
+            check.assert_called_once()
+            self.assertEqual([call.args[0] for call in runner.call.call_args_list], ['screendump', 'input-send-event'])
+            self.assertEqual([event['data']['down'] for event in runner.call.call_args.args[1]['events']], [True,False])
 
     def test_virtual_run_uses_shared_published_system(self):
         from machine_config import configuration

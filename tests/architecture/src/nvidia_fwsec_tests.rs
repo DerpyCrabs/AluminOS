@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_fwsec.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_fwsec.rs"]
 mod fwsec;
 fn w(b:&mut [u8],o:usize,v:u32) {b[o..o+4].copy_from_slice(&v.to_le_bytes());}
 fn fixture()->(Vec<u8>,Vec<u8>) {

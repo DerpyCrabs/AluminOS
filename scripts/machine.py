@@ -7,11 +7,12 @@ import os
 import platform
 import shutil
 from pathlib import Path
+from runtime_diagnostics import BROWSER_DIAGNOSTICS, NVIDIA_DIAGNOSTICS
 import subprocess
 import sys
 import time
 from build_stage import content_digest, stage
-from machine_config import configuration
+from machine_config import configuration, NVIDIA_GPU, NVIDIA_AUDIO
 
 ROOT = Path(__file__).resolve().parents[1]
 MACHINE = os.environ.get('ALUMINOS_MACHINE', 'mind')
@@ -87,7 +88,7 @@ def build():
         output=run(application_command)
         return next(line for line in reversed(output.splitlines()) if '/manifest.json@' in line)
     selector=stage(cache/'applications.json',
-        [cxx,ROOT/'toolchains/sdl',ROOT/'toolchains/vkquake',ROOT/'apps/camera',ROOT/'personality/sdl/camera-v1.h',
+        [cxx,ROOT/'toolchains/sdl',ROOT/'toolchains/git',ROOT/'toolchains/ext4/filesystem_program.c',ROOT/'toolchains/vkquake',ROOT/'apps/camera',ROOT/'personality/sdl/camera-v1.h',
          *sorted((ROOT/'personality/sdl').glob('SDL_aluminos*')),ROOT/'personality/sdl/window-v1.h',
          ROOT/'personality/libc/patches/sdl-aluminos.patch',
          ROOT/'personality/libc/bridge',ROOT/'personality/libc/runtime/bridge',
@@ -139,7 +140,44 @@ def publish(stage):
     link.symlink_to(generation/'fat',target_is_directory=True);link.replace(current)
     print('Published system image: '+str(current),flush=True)
 
+def nvidia_attached(pci=Path('/sys/bus/pci/devices')):
+    # A partial group or a relocated card must reach VFIO preflight, which
+    # diagnoses the mismatch. Only absence selects the virtual display.
+    if (pci / NVIDIA_GPU).exists() or (pci / NVIDIA_AUDIO).exists():
+        return True
+    return any((dev / 'vendor').read_text().strip() == '0x10de'
+               and (dev / 'device').read_text().strip() == '0x2531'
+               for dev in pci.iterdir())
+
 def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journal_peer=None, boot_media=None, stress_seed=None):
+    diagnostic = os.environ.get('ALUMINOS_DIAGNOSTIC')
+    if gpu is None and config['graphics'] == 'nvidia' and application == 'browser':
+        physical = (usb_ethernet or diagnostic in NVIDIA_DIAGNOSTICS
+                    or any(value not in ('', '0') for key, value in os.environ.items()
+                           if key != 'ALUMINOS_VFIO_ESP' and key.startswith(('ALUMINOS_VFIO_', 'ALUMINOS_USB_', 'ALUMINOS_NVME', 'ALUMINOS_INTEL_GPU'))))
+        if not physical and not nvidia_attached():
+            gpu = 'virtio'
+            print('A2000 absent; using the virtual display', flush=True)
+    if diagnostic is not None and (application != 'browser' or diagnostic not in BROWSER_DIAGNOSTICS):
+        raise ValueError('unknown runtime diagnostic for application')
+    if diagnostic in NVIDIA_DIAGNOSTICS and (gpu or config["graphics"]) != "nvidia":
+        raise ValueError(f"{diagnostic} requires the NVIDIA passthrough device")
+    if diagnostic in ("display", "gpu", "audio", "browser-audio", "audio-controls", "desktop-media", "speedometer", "deadline-trace") and (gpu or config["graphics"]) != "virtio":
+        raise ValueError(f"{diagnostic} requires the virtual device configuration")
+    if diagnostic == 'ext4-namespace' and 'ALUMINOS_NAMESPACE_STEP' not in os.environ:
+        import tempfile
+        runs = ROOT/'target/xtask/logs'
+        runs.mkdir(parents=True, exist_ok=True)
+        fixture = tempfile.mkdtemp(prefix='namespace-', dir=runs)
+        try:
+            os.environ['ALUMINOS_NAMESPACE_DISK'] = fixture
+            for step in ('create', 'reopen'):
+                os.environ['ALUMINOS_NAMESPACE_STEP'] = step
+                run_system(config, application, timeout, usb_ethernet, gpu, journal_peer, boot_media, stress_seed)
+        finally:
+            os.environ.pop('ALUMINOS_NAMESPACE_STEP', None)
+            os.environ.pop('ALUMINOS_NAMESPACE_DISK', None)
+        return
     usb_image = boot_media == Path("image")
     if usb_image and application != "browser":
         raise ValueError("USB image workflow requires browser")
@@ -194,6 +232,7 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
     nvme_fixture.enabled()  # Validate runtime selection before privilege transition.
     if command[2]!='env': command.insert(2,'env')
     command.insert(3,'ALUMINOS_NVME='+os.environ.get('ALUMINOS_NVME','0'))
+    if diagnostic is not None: command.insert(3, 'ALUMINOS_DIAGNOSTIC='+diagnostic)
     command.insert(4,'ALUMINOS_INTEL_GPU='+os.environ.get('ALUMINOS_INTEL_GPU','0'))
     if os.environ.get('ALUMINOS_QEMU_PINNING'): command += ['--pinning', os.environ['ALUMINOS_QEMU_PINNING']]
     if os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1': command.append('--ext4-read-diagnostic')

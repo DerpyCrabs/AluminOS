@@ -13,7 +13,6 @@ pub const RESERVATIONS_SUPPORTED: bool = true;
 mod reservations;
 pub use reservations::{OwnedReservation, RetiredReservation};
 /// Bounded owned journal including ancestors and base-page fallback.
-pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
     range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
 }

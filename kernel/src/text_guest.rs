@@ -9,6 +9,16 @@ use aluminos_text::{Editor,TextInput};
 
 #[derive(Debug)]
 pub enum Error { Font(aluminos_font::Error), Scene(aluminos_scene::Error), Text(aluminos_text::Error), Input, Display, Serial, Firmware, Timeout }
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Font(error) => write!(f, "font: {error:?}"),
+            Self::Scene(error) => write!(f, "scene: {error:?}"),
+            Self::Text(error) => write!(f, "text: {error:?}"),
+            error => write!(f, "{error:?}"),
+        }
+    }
+}
 impl From<aluminos_font::Error> for Error {fn from(e:aluminos_font::Error)->Self{Self::Font(e)}}
 impl From<aluminos_scene::Error> for Error {fn from(e:aluminos_scene::Error)->Self{Self::Scene(e)}}
 impl From<aluminos_text::Error> for Error {fn from(e:aluminos_text::Error)->Self{Self::Text(e)}}
@@ -119,7 +129,7 @@ fn pixels(frame:&mut Frame,r:Rect,mut f:impl FnMut(&mut[u8])){
 fn fill(frame:&mut Frame,r:Rect,color:[u8;4]){pixels(frame,r,|p|p.copy_from_slice(&color));}
 fn background(frame:&mut Frame,r:Rect,color:[u8;3]){pixels(frame,r,|p|{let a=u32::from(p[3]);for c in 0..3 {p[c]=(u32::from(p[c])+(u32::from(color[c])*(255-a)+127)/255)as u8;}p[3]=255;});}
 
-#[cfg(all(not(test),feature="test-text"))]
+#[cfg(not(test))]
 mod native {
     use super::*;
     use alloc::boxed::Box;
@@ -129,19 +139,32 @@ mod native {
     struct Mask<'a>{host:&'a BootstrapHost,token:Option<InterruptState>}
     impl<'a> Mask<'a>{fn new(host:&'a BootstrapHost)->Self{Self{host,token:Some(host.disable_interrupts())}}}
     impl Drop for Mask<'_>{fn drop(&mut self){self.host.restore_interrupts(self.token.take().expect("owned mask"));}}
-    pub fn run(host:&BootstrapHost,devices:&mut[NativeInput],serial:&mut impl core::fmt::Write)->Result<(),Error>{
+    pub fn run(host:&BootstrapHost,devices:&mut[NativeInput],display:&mut dyn aluminos_display::Display,serial:&mut impl core::fmt::Write)->Result<(),Error>{
         if devices.len()!=2 || devices.iter().filter(|d|d.capabilities().keyboard).count()!=1 || devices.iter().filter(|d|d.capabilities().absolute_pointer).count()!=1{return Err(Error::Input)}
         writeln!(serial,"AluminOS: FONT begin heap-used={}",crate::HEAP.used_bytes()).map_err(|_|Error::Serial)?;
-        let state={let _mask=Mask::new(host);Box::leak(Box::new(State::new()?))};
+        let mut state={let _mask=Mask::new(host);Box::new(State::new()?)};
         writeln!(serial,"AluminOS: FONT loaded heap-used={}",crate::HEAP.used_bytes()).map_err(|_|Error::Serial)?;
-        {let _mask=Mask::new(host);host.present_frame(state.render()?).map_err(|_|Error::Display)?;}
+        {let _mask=Mask::new(host);display.present(state.render()?).map_err(|_|Error::Display)?;}
         writeln!(serial,"AluminOS: TEXT ready editors=2").map_err(|_|Error::Serial)?;
         let deadline=host.now_ns().saturating_add(60_000_000_000);let mut preedit=false;let mut pinyin=false;
+        let mut reported_focus=None;
+        let mut copy_finished=false;
         loop {
             let mut received=0;
             {let _mask=Mask::new(host);
-                for d in devices.iter_mut(){received+=d.poll(256,state).map_err(|_|Error::Input)?;}
-                if received!=0 {host.present_frame(state.render()?).map_err(|_|Error::Display)?;}
+                for d in devices.iter_mut(){received+=d.poll(256,&mut *state).map_err(|_|Error::Input)?;}
+                if received!=0 {display.present(state.render()?).map_err(|_|Error::Display)?;}
+            }
+            if !state.primary && reported_focus!=state.focused {
+                reported_focus=state.focused;
+                if let Some(editor)=reported_focus {
+                    writeln!(serial,"AluminOS: text editor focused={editor}").map_err(|_|Error::Serial)?;
+                }
+            }
+            if !copy_finished && state.source()=="café 你好" && !state.input.modifiers().control
+                && !state.editors[0].display().selection.is_empty() {
+                writeln!(serial,"AluminOS: text source selection released").map_err(|_|Error::Serial)?;
+                copy_finished=true;
             }
             if state.preedit_ready()&&!preedit {writeln!(serial,"AluminOS: TEXT preedit=acute text=caf").map_err(|_|Error::Serial)?;preedit=true;}
             if state.pinyin_ready()&&!pinyin {writeln!(serial,"AluminOS: TEXT preedit=pinyin spelling=nihao").map_err(|_|Error::Serial)?;pinyin=true;}
@@ -153,5 +176,5 @@ mod native {
         }
     }
 }
-#[cfg(all(not(test),feature="test-text"))]
+#[cfg(not(test))]
 pub use native::run;

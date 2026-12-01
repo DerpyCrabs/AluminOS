@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'kernel/src/nvidia_probe.rs').read_text()
+s=(root/'kernel/src/nvidia/nvidia_probe.rs').read_text()
 a=s.index('struct RetainedOutputIrq {')
 code=s[a:s.index('#[cfg(not(test))]\nstruct RetainedCopy {',a)].replace('#[cfg(not(test))]','')
 fixture=r'''
@@ -12,6 +12,7 @@ fixture=r'''
 use std::{cell::RefCell,marker::PhantomData};
 thread_local!{static WRITES:RefCell<Vec<(usize,u32)>>=RefCell::new(vec![]);}
 fn note(a:usize,v:u32){WRITES.with(|w|w.borrow_mut().push((a,v)));}
+mod browser_guest {pub fn native_failure(_:std::fmt::Arguments) {}}
 mod aluminos_acpi {pub mod host {#[derive(Debug)] pub enum HostError{Invalid}}}
 #[derive(Debug)] struct Error;
 impl From<aluminos_acpi::host::HostError> for Error{fn from(_:aluminos_acpi::host::HostError)->Self{Self}}

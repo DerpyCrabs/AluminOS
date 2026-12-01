@@ -1,6 +1,5 @@
 //! Production BAR transaction with fault-injected configuration, never hardware.
-#[path = "../../../kernel/src/pci_device.rs"]
-mod device;
+use crate::pci_device as device;
 use aluminos_acpi::{
     host::{HostError, Result},
     pci::{ResourceKind, Window},
@@ -30,6 +29,21 @@ impl Configuration for MsixConfig {
         if !self.ignore_write { self.bytes[offset..offset+n].copy_from_slice(&value.to_le_bytes()[..n]); }
         Ok(())
     }
+}
+#[test]
+fn polling_bus_master_requires_quiet_msix_and_command_readback() {
+    let mut config = MsixConfig::new();
+    config.put(4, 2);
+    config.put(6, 0x10);
+    config.put(0x42, 0x8002);
+    assert_eq!(admit_bus_master(&mut config), Err(HostError::Denied));
+    assert!(config.writes.is_empty());
+    config.put(0x42, 2);
+    config.ignore_write = true;
+    assert_eq!(admit_bus_master(&mut config), Err(HostError::Mapping));
+    config.ignore_write = false;
+    assert_eq!(admit_bus_master(&mut config), Ok(()));
+    assert_eq!(config.read(4, true), Ok(0x406));
 }
 #[test]
 fn msi_preparation_accepts_unmasked_intx_only_without_an_interrupt_pin() {
@@ -212,8 +226,7 @@ fn pci_device_full_translation_and_bounds() {
     assert!(bounds(16, usize::MAX, 8).is_err());
 }
 
-#[path = "../../../kernel/src/acpi_host.rs"]
-mod host_policy;
+use crate::acpi_host as host_policy;
 #[test]
 fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
     use host_policy::{DeviceBar, FunctionClaim, Span};
@@ -451,7 +464,9 @@ fn bar_access_requires_verified_decode_and_live_exclusive_claim() {
     };
     assert!(claim.accessible_bar(0).is_err());
     claim.memory_enabled = true;
-    assert!(claim.accessible_bar(0).is_ok());
+    let retained=claim.accessible_bar(0).unwrap().lease.unwrap();
+    assert_eq!(retained.get(),2);
+    assert_ne!(retained,claim.lease);
     for index in [1, 5, 6, 255] { assert!(claim.accessible_bar(index).is_err()); }
     claim.borrowed_bars = 0;
     assert!(claim.accessible_bar(0).is_err());

@@ -8,8 +8,6 @@ pub(crate) enum Error { Unadmitted, WrongCpu, ActiveMasks, ChangedVector, Token(
 pub struct Token { id: usize, _local: PhantomData<*mut ()> }
 impl Token {
     pub(crate) fn into_raw(self) -> usize { self.id }
-    #[cfg(feature="test-smp-memory")]
-    pub(crate) fn raw(&self) -> usize { self.id }
 }
 pub(crate) struct Local {
     index: u8,

@@ -1,4 +1,4 @@
-//! Bounded native x86 smoke. Real Host/Frames, no personality or guard claim.
+//! Bounded native scheduler smoke. Real Host/Frames, no personality or guard claim.
 use crate::{
     acpi_host::BootstrapHost,
     frame_owner::{self, Frames},
@@ -15,6 +15,15 @@ pub enum Error {
     Scheduler(ScheduleError),
     PanicBoundary,
     Evidence,
+}
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Frames(error) => write!(f, "frame allocation: {error:?}"),
+            Self::Scheduler(error) => write!(f, "scheduler: {error:?}"),
+            error => write!(f, "{error:?}"),
+        }
+    }
 }
 impl From<frame_owner::Error> for Error {
     fn from(value: frame_owner::Error) -> Self { Self::Frames(value) }
@@ -61,7 +70,7 @@ unsafe impl<T: Tls> Tls for Counted<'_, T> {
 ///
 /// # Safety
 /// Sole foreground CPU, authentic initialized permanent Host/Frames; outside
-/// catch_owned, every Host callback and any outer interrupt mask. x87/SSE must
+/// catch_owned, every Host callback and any outer interrupt mask. Native floating-point controls must
 /// already be initialized by PREPARE_COMPONENT_UNWIND. No nested scheduler,
 /// personality, foreign code, SMP or TLS-dependent IRQ handler may execute.
 /// The two 64 KiB stacks are real RW/NX leases but have NO guard pages. This
@@ -84,14 +93,13 @@ pub unsafe fn run(host: &BootstrapHost, frames: &Frames) -> Result<Evidence, Err
     let tls_b = Box::new(Counted(ProbeTls::allocate(frames, 0xb22b)?, &reclaimed));
     let (tp_a, tp_b) = (tls_a.thread_pointer(), tls_b.thread_pointer());
     assert_ne!(tp_a, tp_b);
-    // SAFETY: caller established x86 CPL0, FP setup and the non-unwind scope.
+    // SAFETY: caller established privileged execution, FP setup and the non-unwind scope.
     let (dispatcher_tp, dispatcher_fp) = unsafe { (context::thread_pointer(), context::Controls::read()) };
     let (progress, condition, token, tls_checks, fp_checks) =
         (&progress, &condition, &token, &tls_checks, &fp_checks);
     let scheduler = unsafe { Scheduler::new(ClockIrq::new(host), 2)? };
     let owner_id = scheduler.current_id();
-    let a_fp = context::Controls { mxcsr: 0x3f80, x87: 0x077f };
-    let b_fp = context::Controls { mxcsr: 0x5f80, x87: 0x0b7f };
+    let [a_fp, b_fp] = context::Controls::diagnostic_pair();
     let mut a = scheduler.spawn(stack_a, tls_a, Task::new(move |thread| {
         assert_ne!(thread.id(), owner_id);
         // SAFETY: this task owns installed native probe TLS and valid FP controls.
@@ -148,10 +156,11 @@ pub unsafe fn run(host: &BootstrapHost, frames: &Frames) -> Result<Evidence, Err
 
 // Only called on the controlled task stacks after the scheduler installed TLS.
 fn probe(pointer: usize, word: usize, fp: context::Controls, tls: &Cell<usize>, controls: &Cell<usize>) {
-    // SAFETY: private caller owns probe TLS; check the real MSR before FS access.
+    // SAFETY: private caller owns probe TLS; authenticate the installed thread pointer before reading its initialized word.
     unsafe {
-        assert_eq!(context::thread_pointer(), pointer);
-        assert_eq!(context::tls_word(), word);
+        let installed = context::thread_pointer();
+        assert_eq!(installed, pointer);
+        assert_eq!((installed as *const usize).read_volatile(), word);
         tls.set(tls.get() + 1);
         assert_eq!(context::Controls::read(), fp);
         controls.set(controls.get() + 1);

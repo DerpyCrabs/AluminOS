@@ -95,17 +95,11 @@ pub extern "C" fn aluminos_shell_display_v1(index:u32)->DisplayOutput {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_refresh_option_v1(output:u32, option:u32)->u32 {
-    #[cfg(feature="test-browser-mesa")]
-    {shell_owner().refresh_choices(output as usize).get(option as usize).copied().unwrap_or(0)}
-    #[cfg(not(feature="test-browser-mesa"))]
-    {let _=(output,option);0}
+    shell_owner().refresh_choices(output as usize).get(option as usize).copied().unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_refresh_select_v1(output:u32,rate:u32)->u32 {
-    #[cfg(feature="test-browser-mesa")]
-    {u32::from(shell_owner().request_refresh(output as usize,rate))}
-    #[cfg(not(feature="test-browser-mesa"))]
-    {let _=(output,rate);0}
+    u32::from(shell_owner().request_refresh(output as usize,rate))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
@@ -116,14 +110,12 @@ pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
   let Some((id,view,w,role,closing))=s.window_registry.live().nth(index as usize) else{return Window::default();};
   let Some(b)=s.desktop.bounds(w) else{return Window::default();};
   let application=u32::from(role==aluminos_desktop::shell::WindowRole::Application);
-  #[cfg(feature="test-browser-skia")]
   let application=if s.sdl_windows.native_id(w).is_some(){2}else{application};
   Window{id:id.0,view:view.0,x:b.x,y:b.y,width:b.width,height:b.height,application,closing:u32::from(closing)}
  })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_request_sdl_close_v1(id:u64)->u32 {
-    #[cfg(feature="test-browser-skia")]
     {
         let owner=shell_owner();
         owner.assert_owner();
@@ -134,8 +126,6 @@ pub extern "C" fn aluminos_shell_request_sdl_close_v1(id:u64)->u32 {
             1
         })
     }
-    #[cfg(not(feature="test-browser-skia"))]
-    {let _=id;0}
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_focus_v1(id:u64)->u32 {
@@ -160,8 +150,7 @@ pub fn start() {
  let status=unsafe {aluminos_shell_v1_start_desktop(2,html.as_ptr(),html.len())};
  crate::browser_guest::native_failure(format_args!("shell-start status={status}"));
  assert_eq!(status,0,"shell view startup");
- #[cfg(feature="test-browser-local-desktop")]
- {
+ if crate::browser_diagnostics::BrowserProfile::LocalDesktop.selected() {
   // Use the same owned native launch as the shell's application button. The
   // ordinary primary browser has no Derp installer and must remain alive.
   let result=crate::derp_native::request_root();
@@ -263,7 +252,6 @@ pub unsafe extern "C" fn aluminos_shell_schedule_retirement_v1(task:aluminos_bro
 
 unsafe extern "C" {
  fn aluminos_shell_v1_pointer(view:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32)->u32;
- fn aluminos_shell_v1_key(view:u64,down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
  fn aluminos_shell_v1_interaction_focus(view:u64,active:u32)->u32;
  fn aluminos_shell_v1_dispatch_key(view:u64,key:u32,modifiers:u32,scalar:u32,repeat:u32,event:aluminos_browser_interaction::KeyEvent)->u32;
  fn aluminos_shell_v1_resize(view:u64,width:u32,height:u32)->u32;
@@ -360,9 +348,7 @@ pub extern "C" fn aluminos_shell_open_application_v1(application:u32)->u32 {
  let owner=shell_owner();owner.assert_owner();
  let accepted=match application {
      1=>crate::derp_native::request_root().is_ok(),
-     #[cfg(feature="test-browser-skia")]
      3=>crate::desktop_window::launch_vkquake(&[]),
-     #[cfg(feature="test-browser-skia")]
      4=>crate::desktop_window::launch_camera(),
      _=>false,
  };

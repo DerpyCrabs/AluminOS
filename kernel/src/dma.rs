@@ -14,7 +14,6 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     ToDevice,
-    FromDevice,
     Bidirectional,
 }
 
@@ -75,10 +74,9 @@ pub(crate) fn mapped_extent(
 
 #[cfg(not(test))]
 pub use native::{CpuBuffer, DeviceBuffer, Domain, ImageBacking};
-#[cfg(all(not(test), feature="test-smp-host"))]
-pub(crate) use native::ItsSource;
 #[cfg(not(test))]
-mod native {
+pub(crate) mod native {
+    include!(concat!(env!("ALUMINOS_ARCH_DIR"), "/dma_service.rs"));
     use super::*;
     use crate::{board::dma::Platform, frame_owner::Pages, pci_device::Device};
     use aluminos_acpi::{
@@ -96,22 +94,6 @@ mod native {
         platform: Option<Platform<'d>>,
         namespace: NamespaceDma<'d>,
         pending: PendingDomain,
-    }
-    /// Retains the actual admitted requester and board/firmware proof. No
-    /// caller-provided address, DeviceID, or copied PendingDomain can mint this.
-    #[cfg(feature="test-smp-host")]
-    pub(crate) struct ItsSource {
-        domain: &'static Domain<'static, 'static>,
-        address: u64,
-        device_id: u32,
-    }
-    #[cfg(feature="test-smp-host")]
-    impl ItsSource {
-        pub(crate) fn check(&self, host: &crate::acpi_host::BootstrapHost) -> Result<(), Error> {
-            self.domain.check_service_source(host)
-        }
-        pub(crate) fn address(&self) -> u64 { self.address }
-        pub(crate) fn device_id(&self) -> u32 { self.device_id }
     }
     impl<'d, 'h> Domain<'d, 'h> {
         pub fn admit(device: &'d Device<'h>, platform: Platform<'d>) -> Result<Self, Error> {
@@ -180,7 +162,6 @@ mod native {
                 pending,
             })
         }
-        #[cfg(target_arch="x86_64")]
         fn requester_unit(host: &crate::acpi_host::BootstrapHost, device: &Device<'_>,
             interpreter: &aluminos_acpi::pci::Interpreter<'_>) -> Result<dma::RemappingUnit, Error> {
             let a = device.address();
@@ -202,7 +183,6 @@ mod native {
                 .map_err(|_|Error::Firmware)?;
             Ok(unit)
         }
-        #[cfg(target_arch="x86_64")]
         pub(crate) fn admit_intel_graphics(host: &crate::acpi_host::BootstrapHost, device: &'d Device<'h>,
             interpreter: &aluminos_acpi::pci::Interpreter<'_>, _: &crate::boot_launch::VerifiedIntelGpu) -> Result<Self,Error> {
             let unit = Self::requester_unit(host, device, interpreter)?;
@@ -217,7 +197,6 @@ mod native {
                     coherence: dma::Coherence::FirmwareCoherent, address_bits: Some(unit.host_address_bits),
                     obligations: dma::PendingObligations::REQUIRED } })
         }
-        #[cfg(target_arch="x86_64")]
         pub(crate) fn admit_dmar(
             host: &'static crate::acpi_host::BootstrapHost,
             device: &'static Device<'static>,
@@ -286,12 +265,8 @@ mod native {
         pub fn enable_bus_master(&self) -> Result<(), Error> {
             self.device.enable_bus_master(self).map_err(|_| Error::Device)
         }
-        pub fn requester(&self) -> aluminos_pci::Address {
-            self.device.address()
-        }
         /// Authenticate an actual still-affine PCI source before route setup.
         /// No numeric requester ID grants config or MSI programming authority.
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn check_service_source(&self,host:&crate::acpi_host::BootstrapHost)->Result<(),Error>{
             if !self.device.belongs_to(host) { return Err(Error::Device); }
             // Configuration authority must still be live. An already initialized
@@ -312,16 +287,6 @@ mod native {
         /// ITS DeviceID is interrupt evidence ONLY, never used for buffer addresses.
         pub fn evidence(&self) -> &PendingDomain {
             &self.pending
-        }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn its_source(&'static self) -> Result<ItsSource, Error>
-            where 'd: 'static, 'h: 'static {
-            let dma::Topology::ItsOnly(route) = self.pending.topology else {
-                return Err(Error::Platform);
-            };
-            Ok(ItsSource { domain: self,
-                address: self.platform.as_ref().ok_or(Error::Platform)?.its_address(route.its_identifier)?,
-                device_id: route.device_id })
         }
         /// Map the retained Image's own bytes, never a staging allocation.
         /// Global Frame storage is allocated by the permanent native heap; its
@@ -478,9 +443,6 @@ mod native {
         pub fn len(&self) -> usize {
             self.length
         }
-        pub fn direction(&self) -> Direction {
-            self.direction
-        }
         /// Replace output-only cyclic samples without exposing a Rust reference
         /// into DMA storage. Device reads are permitted; device writes are not.
         /// The audio owner must check its recycle deadline before and after this
@@ -559,32 +521,10 @@ mod native {
         /// exclusive ownership until the transfer has completed.
         pub unsafe fn write_scanout(&mut self, input: &[u8]) -> Result<(),Error> {
             if input.len() != self.length { return Err(Error::Bounds); }
-            #[cfg(target_arch="x86_64")]
-            {
-                // The WB allocation was cleaned before initial display ownership.
-                // Stream complete cache lines and order them before arming scanout.
-                self.payload_bounds(0, input.len())?;
-                if self.base.addr() % 64 != 0 || input.len() % 64 != 0 { return Err(Error::Bounds); }
-                let mut source = input.as_ptr();
-                let mut destination = self.base;
-                let end = source.wrapping_add(input.len());
-                while source != end {
-                    unsafe {
-                        core::arch::asm!(
-                            "mov {a:r}, [{src}]", "mov {b:r}, [{src}+8]",
-                            "movnti [{dst}], {a:r}", "movnti [{dst}+8], {b:r}",
-                            src=in(reg) source, dst=in(reg) destination,
-                            a=out(reg) _, b=out(reg) _, options(nostack,preserves_flags)
-                        );
-                        source = source.add(16);
-                        destination = destination.add(16);
-                    }
-                }
-                crate::arch::dma::publish();
-                Ok(())
-            }
-            #[cfg(not(target_arch="x86_64"))]
-            unsafe { self.write_owned_nonsnooping(0,input) }
+            self.payload_bounds(0, input.len())?;
+            // SAFETY: the caller owns the disjoint, retired surface in full.
+            let surface = unsafe { core::slice::from_raw_parts_mut(self.base, self.length) };
+            crate::arch::dma::write_scanout(surface, input)
         }
         /// Replace the reachable page-table prefix after context retirement.
         /// # Safety

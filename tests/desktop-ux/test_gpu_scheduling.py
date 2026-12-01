@@ -63,7 +63,7 @@ fn main() {
         out=Path(tempfile.mkdtemp(prefix='run-',dir=parent))
         (out/'main.rs').write_text(fixture.replace(' PREFIX',prefix))
         with (out/'build.log').open('w') as log:
-            subprocess.run(['rustc','--edition=2021','--cfg','feature="test-browser-mesa"','--cfg','feature="test-browser-skia"',str(out/'main.rs'),'-o',str(out/'test')],stdout=log,stderr=subprocess.STDOUT,check=True)
+            subprocess.run(['rustc','--edition=2021',str(out/'main.rs'),'-o',str(out/'test')],stdout=log,stderr=subprocess.STDOUT,check=True)
         subprocess.run([str(out/'test')],check=True)
 
 if __name__=='__main__':unittest.main()

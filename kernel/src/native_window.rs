@@ -58,7 +58,6 @@ pub fn install(provider:&'static Provider)->bool {
 pub fn uninstall(provider:&'static Provider)->bool {
  PROVIDER.compare_exchange(core::ptr::from_ref(provider).cast_mut(),core::ptr::null_mut(),Ordering::AcqRel,Ordering::Acquire).is_ok()
 }
-pub(crate) fn available() -> bool { !PROVIDER.load(Ordering::Acquire).is_null() }
 fn provider()->Option<&'static Provider>{
  // SAFETY: only immutable static providers can be installed; removal never frees them.
  unsafe{PROVIDER.load(Ordering::Acquire).as_ref()}

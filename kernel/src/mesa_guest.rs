@@ -1,11 +1,8 @@
 //! Initial single-task compiler qualification, after native libc/TLS activation.
 //! Only the NAK callback has an unwind-capable ABI; ordinary C service exports
 //! retain their fatal-on-unwind barrier. Never schedule during cleanup.
-#[cfg(feature="test-browser")]
-compile_error!("Mesa compiler qualification uses the native CXX entry");
 
 use aluminos_mesa_native_bindings as bindings;
-use alloc::boxed::Box;
 use core::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
 use crate::mesa_runtime::aluminos_mesa_compile_guard;
 use crate::personality_backend::NativeScheduler;
@@ -18,11 +15,9 @@ unsafe extern "C" {
 }
 
 pub(crate) fn run(scheduler: &'static NativeScheduler,
-    #[cfg(feature="test-mesa-nvidia")] mut gpu:crate::nvidia_probe::RetainedDisplay) {
-    #[cfg(feature="test-mesa-nvidia")]
-    if let Err(error)=crate::mesa_gpu::initialize(&mut gpu) {
-        crate::cxx_guest::output(alloc::format!("AluminOS: MESA GPU initialization failed: {error:?}\n").as_bytes());
-        panic!("Mesa retained GR create");
+    mut gpu:Option<crate::nvidia_probe::RetainedDisplay>,skia:bool) {
+    if let Some(device)=gpu.as_mut() {
+        crate::mesa_gpu::initialize(device).expect("Mesa retained GR create");
     }
     let (id, bottom, top) = scheduler.current_task_stack().expect("compiler task stack");
     crate::mesa_runtime::install_stack(bottom,top);
@@ -65,8 +60,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
         unsafe { bindings::nak_shader_bin_destroy(bin); }
     }
     aluminos_mesa_native_nil::qualification::run();
-    #[cfg(feature="test-mesa-nvidia")]
-    {
+    if let Some(mut gpu)=gpu {
         for serial in 2..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
         {let _mask=gpu.render_mask();gpu.qualify_cpu_vram().expect("Mesa BAR1 CPU/GPU roundtrip");}
         gpu.qualify_render_memory().expect("Mesa native memory resources");
@@ -77,7 +71,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
         }
         gpu.qualify_render_compressed().expect("Mesa raw-compressed VRAM ownership");
         crate::mesa_gpu::qualify(&mut gpu);
-        crate::mesa_gpu::qualify_desktop(&mut gpu);
+        crate::mesa_gpu::qualify_desktop(&mut gpu,skia);
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
         assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
         crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout\n");

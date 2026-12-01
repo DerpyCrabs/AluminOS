@@ -98,7 +98,7 @@ pub(crate) fn foreground_state_allowed(poisoned: bool, irq_depth: usize, work_de
 /// Activity-grace bookkeeping; publication grants no device or sleep authority.
 /// NoHint/Exhausted only remove this additional veto; neither grants sleep.
 /// Existing source, scheduler, timer-lease and architecture checks remain required.
-#[cfg(any(test,feature="native-primary-idle"))]
+
 #[allow(dead_code)]
 pub(crate) mod primary_idle_activity {
     use core::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
@@ -106,7 +106,7 @@ pub(crate) mod primary_idle_activity {
     pub(crate) const MAX_CHECKS:u32=4096;
     fn identity()->Option<usize> {
         static NEXT:AtomicUsize=AtomicUsize::new(1);
-        NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
+        NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
     }
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub(crate) struct InputReceipt {source:usize,generation:u64,received:u64}
@@ -439,29 +439,29 @@ pub(crate) mod primary_idle_activity {
 
 /// Original pre-drain observations. Advancing foreground `seen` cannot erase
 /// an IRQ that arrived after this receipt. These scalars grant no route access.
-#[cfg(any(test,feature="native-primary-idle"))]
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrimaryIdleEvents { registration: usize, sci: Option<u64>, timer: u64 }
-#[cfg(any(test,feature="native-primary-idle"))]
+
 impl PrimaryIdleEvents {
     fn unchanged(self,current:Self,pending:usize,irq_depth:usize,work_depth:usize,drained:bool)->bool {
         self==current && pending==0 && irq_depth==0 && work_depth==0 && drained
     }
 }
-#[cfg(any(test,feature="native-primary-idle"))]
+
 pub(crate) struct PrimaryIdleLease { owner:usize, generation:u64 }
-#[cfg(any(test,feature="native-primary-idle"))]
+
 pub(crate) struct IdleTimerState { owner:usize, generation:u64, active:Option<u64> }
-#[cfg(any(test,feature="native-primary-idle"))]
+
 impl Default for IdleTimerState {
     fn default()->Self {
         static NEXT:AtomicUsize=AtomicUsize::new(1);
-        let owner=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
+        let owner=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
             .expect("idle timer owner identities exhausted");
         Self {owner,generation:0,active:None}
     }
 }
-#[cfg(any(test,feature="native-primary-idle"))]
+
 impl IdleTimerState {
     pub(crate) fn active(&self)->bool {self.active.is_some()}
     pub(crate) fn begin(&mut self)->Result<PrimaryIdleLease> {
@@ -507,9 +507,6 @@ impl Span {
             return Err(HostError::Invalid);
         }
         Ok(Self { start, end })
-    }
-    pub fn start(self) -> u64 {
-        self.start
     }
     pub fn bytes(self) -> u64 {
         self.end - self.start
@@ -626,11 +623,8 @@ impl<T, const N: usize> Pool<T, N> {
         Ok(id)
     }
     pub(crate) fn get(&self, id: NonZeroUsize) -> Result<&T> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|(key, _)| *key == id)
-            .map(|(_, v)| v)
+        self.iter()
+            .find_map(|(key, value)| (key == id).then_some(value))
             .ok_or(HostError::Invalid)
     }
     pub(crate) fn get_mut(&mut self, id: NonZeroUsize) -> Result<&mut T> {
@@ -669,6 +663,7 @@ pub enum InitError {
     Clock,
 }
 /// Pure firmware preflight: global-lock atomics bypass Host::memory_write.
+#[cfg(test)]
 pub fn firmware_policy(fadt: &[u8], madt: &[u8]) -> core::result::Result<Option<Sci>, InitError> {
     if let Some(address) =
         aluminos_acpi::shared_firmware_address(fadt).map_err(|_| InitError::Firmware)?
@@ -837,11 +832,10 @@ impl FunctionClaim {
 #[cfg(not(test))]
 pub use native::{BootstrapHost, Config};
 #[cfg(not(test))]
-pub(crate) use native::{FunctionToken, HostHeap, RuntimeDevice};
-#[cfg(all(not(test), feature="test-smp-host"))]
-pub(crate) use native::{ItsMapping,ItsRequester};
+pub(crate) use native::{FunctionToken, RuntimeDevice};
 #[cfg(not(test))]
-mod native {
+pub(crate) mod native {
+    include!(concat!(env!("ALUMINOS_ARCH_DIR"), "/acpi_service.rs"));
     use super::*;
     use crate::{
         arch::{
@@ -909,9 +903,7 @@ mod native {
         irq: Option<Irq>,
         irq_id: usize,
         maps: alloc::vec::Vec<Option<CachedMap>>,
-        #[cfg(feature="test-smp-host")]
         its_claim: Option<Span>,
-        #[cfg(target_arch="x86_64")]
         remappers: alloc::vec::Vec<(Span, NonZeroUsize, Option<(u8,usize,u64)>)>,
         next_va: u64,
         leases: Pool<Lease, OBJECTS>,
@@ -924,9 +916,9 @@ mod native {
         work_depth: usize,
         irq_depth: usize,
         poisoned: bool,
-        #[cfg(feature="native-primary-idle")]
+
         idle_timer: IdleTimerState,
-        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
         idle_activity: primary_idle_activity::Grace,
     }
     struct HeapState {
@@ -983,7 +975,6 @@ mod native {
             restore_mask(mask).expect("Host heap mask restore");
         }
         pub(crate) fn failure(&self) -> Option<AllocationFailure> { self.state.lock().failure }
-        #[cfg(feature="test-smp-memory")]
         pub(crate) fn live_allocations(&self) -> usize { self.state.lock().allocations.len() }
     }
     /// Only the successful Host claim path can construct this affine authority.
@@ -993,7 +984,7 @@ mod native {
         state: UnsafeCell<State>,
         admission: HostAdmission,
         counter: Option<crate::arch::time::CounterReader>,
-        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
         activity: primary_idle_activity::Publication,
         heap: HostHeap,
         thread_anchor: u8,
@@ -1110,9 +1101,9 @@ mod native {
             )
             .map_err(|_| InitError::Resource)?;
             let next_va = config.aperture.start().get();
-            #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
             let activity=primary_idle_activity::Publication::new().ok_or(InitError::Capacity)?;
-            #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
             let idle_activity=activity.grace(primary_idle_activity::MAX_WINDOW_NS,primary_idle_activity::MAX_CHECKS)
                 .ok_or(InitError::Capacity)?;
             // SAFETY: Host construction permanently consumes the sole Active
@@ -1124,7 +1115,7 @@ mod native {
                 heap: HostHeap::new(heap),
                 admission: HostAdmission::new(),
                 counter: runtime.counter_reader(),
-                #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
                 activity,
                 thread_anchor: 0,
                 state: UnsafeCell::new(State {
@@ -1139,9 +1130,7 @@ mod native {
                     irq: None,
                     irq_id: 0,
                     maps: alloc::vec::Vec::new(),
-                    #[cfg(feature="test-smp-host")]
                     its_claim: None,
-                    #[cfg(target_arch="x86_64")]
                     remappers: alloc::vec::Vec::new(),
                     next_va,
                     leases: Pool::new(),
@@ -1154,9 +1143,9 @@ mod native {
                     work_depth: 0,
                     irq_depth: 0,
                     poisoned: false,
-                    #[cfg(feature="native-primary-idle")]
+
                     idle_timer: IdleTimerState::default(),
-                    #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
                     idle_activity,
                 }),
             })
@@ -1173,22 +1162,16 @@ mod native {
             self.with(|_| self.active.normal_physical(address))
                 .map_err(|_| HostError::Denied)?.ok_or(HostError::Denied)
         }
-        #[cfg(feature="test-browser")]
         pub(super) fn with_display<R>(&self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R)
             -> core::result::Result<R, crate::arch::memory::Error> {
             self.with(|_| self.active.with_display(operation))
         }
         /// Present a caller-owned frame under exclusive Host state admission.
         /// No rendering, allocation, callback, or display writer escapes this call.
-        #[cfg(any(feature = "test-input", feature = "test-browser"))]
-        pub fn present_frame(
-            &self,
-            frame: &aluminos_scene::Frame,
-        ) -> core::result::Result<(), crate::arch::memory::Error> {
-            self.with(|s| self.active.present(frame))
+        pub fn present_frame(&self, frame:&aluminos_scene::Frame) -> core::result::Result<(), aluminos_display::Error> {
+            self.with_display(|display| display.present(frame)).map_err(|_| aluminos_display::Error::Device)?
         }
         /// Native whole-allocation virtual view; all POSIX policy stays outside Host.
-        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn reserve_owned(&self, bytes: u64, alignment: u64) -> Result<crate::arch::memory::owned::OwnedReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
@@ -1196,28 +1179,25 @@ mod native {
             // table failures already poison the independently owned service.
             self.active.reserve(bytes, alignment).map_err(|_| HostError::Denied)
         }
-        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn commit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, pages: crate::frame_owner::Pages<'static>) -> Result<()> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.commit(owner, offset, pages).map_err(|_| { self.admission.poison(); HostError::Denied })
         }
-        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn decommit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64) -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.decommit(owner, offset, bytes).map_err(|_| HostError::Denied)
         }
-        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn retire_reserved(&self, owner: crate::arch::memory::owned::OwnedReservation)
             -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.retire(owner).map_err(|_| { self.admission.poison(); HostError::Denied })
         }
-        #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
+        pub(crate) fn mapping_metrics(&self) -> [u64;7] { self.active.metrics() }
         pub fn map_owned(&self, pages: crate::frame_owner::Pages<'static>,
             layout: crate::arch::memory::owned::Layout,
         ) -> Result<crate::arch::memory::owned::OwnedMapping> {
@@ -1225,27 +1205,19 @@ mod native {
             if !self.admission.shared_mapping_allowed(cpu) {
                 return Err(HostError::Denied);
             }
-            #[cfg(feature="test-browser-google")]
             let page_count=pages.range().page_count();
-            #[cfg(feature="test-browser-google")]
             let map_start=self.counter.as_ref().and_then(|clock| clock.now_ns().ok());
             let result=self.active.map(pages, layout);
-            #[cfg(feature="test-browser-google")]
             if let (Some(before),Some(after))=(map_start,self.counter.as_ref().and_then(|clock| clock.now_ns().ok())) {
                 crate::browser_guest::mapping_time(after.saturating_sub(before));
             }
-            #[cfg(feature="test-browser-google")]
             crate::browser_guest::mapping_metric(page_count,if result.is_ok(){"map"}else{"failed"});
             result.map_err(|error| {
                 self.admission.poison();
-                #[cfg(feature="test-browser")]
                 crate::browser_guest::native_failure(format_args!("owned-map error={error:?}"));
-                #[cfg(not(feature="test-browser"))]
-                let _ = error;
                 HostError::Denied
             })
         }
-        #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
         pub fn protect_owned(&self, owner: &mut crate::arch::memory::owned::OwnedMapping,
             access: crate::arch::memory::owned::Access,
         ) -> Result<()> {
@@ -1256,31 +1228,22 @@ mod native {
             let result=self.active.protect(owner, access);
             result.map_err(|error| {
                 self.admission.poison();
-                #[cfg(feature="test-browser")]
                 crate::browser_guest::native_failure(format_args!("owned-protect error={error:?}"));
-                #[cfg(not(feature="test-browser"))]
-                let _ = error;
                 HostError::Denied
             })
         }
-        #[cfg(any(feature = "test-cxx",feature="test-smp-host"))]
         pub fn unmap_owned(&self, owner: crate::arch::memory::owned::OwnedMapping,
         ) -> Result<crate::frame_owner::Pages<'static>> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) {
                 return Err(HostError::Denied);
             }
-            #[cfg(feature="test-browser-google")]
             let page_count=owner.bytes()/4096;
             let result=self.active.unmap(owner);
-            #[cfg(feature="test-browser-google")]
             if result.is_ok(){crate::browser_guest::mapping_metric(page_count,"unmap");}
             result.map_err(|error| {
                 self.admission.poison();
-                #[cfg(feature="test-browser")]
                 crate::browser_guest::native_failure(format_args!("owned-unmap error={error:?}"));
-                #[cfg(not(feature="test-browser"))]
-                let _ = error;
                 HostError::Denied
             })
         }
@@ -1350,14 +1313,14 @@ mod native {
                 self.drain_irq()?;
             }
         }
-        #[cfg(feature="native-primary-idle")]
+
         pub(crate) fn primary_idle_events(&self) -> PrimaryIdleEvents {
             self.with(|s| PrimaryIdleEvents { registration:s.irq_id,
                 sci:s.irq.as_ref().map(|i|s.runtime.count(&i.binding)), timer:s.runtime.timer_count() })
         }
         /// Foreign owner path: immutable clock capability and atomic metadata
         /// only. In particular, never call Host::now_ns's mutable-State fallback.
-        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
         pub(crate) fn note_primary_idle_activity(&self) {
             let Some(cpu)=crate::arch::runtime::current_cpu_index() else {self.activity.disable();return;};
             if cpu!=0 || !self.admission.shared_read_allowed(cpu) {self.activity.disable();return;}
@@ -1369,7 +1332,7 @@ mod native {
         }
         /// Mutable grace belongs solely to the admitted foreground dispatcher.
         /// The returned value is scalar freshness/veto metadata, not a lease.
-        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
         pub(crate) fn primary_idle_activity_admission(&self)->Result<primary_idle_activity::Admission> {
             if !self.foreground_available() {return Err(HostError::Denied);}
             self.with(|s| {
@@ -1380,11 +1343,11 @@ mod native {
                 Ok(self.activity.admit(&mut s.idle_activity,now))
             })
         }
-        #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
+
         pub(crate) fn primary_idle_activity_unchanged(&self,admission:primary_idle_activity::Admission)->bool {
             self.foreground_available() && self.activity.unchanged(admission)
         }
-        #[cfg(feature="native-primary-idle")]
+
         pub(crate) fn primary_idle_unchanged(&self, original:PrimaryIdleEvents) -> bool {
             self.with(|s| {
                 let current=PrimaryIdleEvents {registration:s.irq_id,
@@ -1393,15 +1356,15 @@ mod native {
                     s.irq.as_ref().is_none_or(|i|!i.running && i.seen==s.runtime.count(&i.binding)))
             })
         }
-        #[cfg(feature="native-primary-idle")]
+
         pub(crate) fn primary_idle_mask(&self) -> Result<crate::arch::runtime::PrimaryIdleMask> {
             if !self.foreground_available() { return Err(HostError::Denied); }
             self.with(|s| {
                 if s.irq_depth!=0 || s.work_depth!=0 || s.idle_timer.active() {return Err(HostError::Denied);}
-                s.runtime.primary_idle_mask().map_err(runtime_error)
-            })
+                s.runtime.primary_idle_boundary().map_err(runtime_error)
+            })?.mask().map_err(runtime_error)
         }
-        #[cfg(feature="native-primary-idle")]
+
         pub(crate) fn arm_primary_idle(&self,deadline:u64) -> Result<(PrimaryIdleLease,crate::arch::runtime::PrimaryIdlePermit)> {
             self.with(|s| {
                 if crate::arch::runtime::host_mask_depth()!=1 || s.idle_timer.active()
@@ -1413,7 +1376,7 @@ mod native {
                 }
             })
         }
-        #[cfg(feature="native-primary-idle")]
+
         pub(crate) fn finish_primary_idle(&self,lease:PrimaryIdleLease) -> Result<()> {
             // No mutable Host/Runtime reference spans either mask transition.
             if crate::arch::runtime::host_mask_depth()!=0 || !self.foreground_available() {return Err(HostError::Denied);}
@@ -1486,50 +1449,23 @@ mod native {
             // CPU; the State borrow has ended before interrupts can resume.
             unsafe {(&*runtime).enable_interrupts()}.map_err(runtime_error)
         }
-        #[cfg(feature="native-smp")]
         pub(crate) fn arm_idle_deadline(&self,deadline:u64)->Result<()> {
             self.with(|s|s.runtime.arm_timer(deadline).map_err(runtime_error))
         }
-        #[cfg(any(feature="test-ext4-namespace",feature="native-primary-idle",feature="test-threads",feature="test-cxx",feature="test-smp-scheduler",feature="test-smp-personality",feature="test-smp-host"))]
         pub(crate) fn scheduler_deadline(&self,deadline:Option<u64>)->Result<()> {
-            #[cfg(feature="native-smp")]
             if crate::arch::runtime::current_cpu_index().is_some_and(|cpu|cpu!=0) {
                 return crate::arch::smp::scheduler_deadline(deadline).map_err(|_|HostError::Denied);
             }
             self.with(|s| {
-                #[cfg(feature="native-primary-idle")]
+
                 if s.idle_timer.active() {return Err(HostError::Denied);}
                 match deadline {Some(ns)=>s.runtime.arm_timer(ns),None=>s.runtime.cancel_timer()}.map_err(runtime_error)
             })
         }
-        #[cfg(feature="native-smp")]
         pub(crate) fn cancel_idle_deadline(&self)->Result<()> {
             self.with(|s|s.runtime.cancel_timer().map_err(runtime_error))
         }
-        #[cfg(feature="native-smp")]
-        pub(crate) fn idle_timer_count(&self)->u64 {
-            self.with(|s|s.runtime.timer_count())
-        }
-        /// Architecture-owned native route setup only. The local mask and
-        /// primary foreground admission precede this short controller borrow;
-        /// no foreign callback, source config access, allocation wait or reentry.
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn with_service_runtime<R>(&self,operation:impl FnOnce(&mut crate::arch::runtime::Runtime)->core::result::Result<R,crate::arch::runtime::Error>)
-            ->core::result::Result<R,crate::arch::runtime::Error>{
-            if crate::arch::runtime::current_cpu_index()!=Some(0)||crate::arch::runtime::host_mask_depth()==0{return Err(crate::arch::runtime::Error::ChangedState);}
-            self.with(|s|{
-                if s.irq_depth!=0||s.work_depth!=0{return Err(crate::arch::runtime::Error::ChangedState);}
-                let result=operation(s.runtime);if result.is_err(){s.poisoned=true;}result
-            })
-        }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn take_service_redistributor(&self,
-            started: crate::arch::smp::StartedRedistributor)
-            -> Result<crate::arch::irq_boot::ServiceRedistributor> {
-            self.with(|s|s.runtime.take_service_redistributor(started).map_err(runtime_error))
-        }
         /// Read the VT-d discovery registers through the unit's retained MMIO lease.
-        #[cfg(target_arch="x86_64")]
         pub(crate) fn remapper_capabilities(&self, unit: aluminos_acpi::dma::RemappingUnit)
             -> Result<(u32, u64, u64, u32)> {
             let span = Span::new(unit.register_base, unit.register_bytes)?;
@@ -1558,7 +1494,6 @@ mod native {
         }
         /// Publish a fresh legacy translation root. Keep its tables and buffer
         /// pinned after the first register write, even on a completion timeout.
-        #[cfg(target_arch="x86_64")]
         pub(crate) fn activate_remapper(&self, unit: aluminos_acpi::dma::RemappingUnit,
             translation: crate::vtd::Translation) -> Result<core::mem::ManuallyDrop<crate::frame_owner::Pages<'static>>> {
             let span = Span::new(unit.register_base, unit.register_bytes)?;
@@ -1598,7 +1533,7 @@ mod native {
                         dst.add(1).write_volatile(src.add(1).read_volatile());
                         crate::arch::dma::publish();
                         dst.write_volatile(src.read_volatile());
-                        core::arch::x86_64::_mm_clflush(dst.cast());
+                        crate::arch::dma::clean_context_entry(dst);
                         crate::arch::dma::publish();
                     } else {
                         ((base + 0x20) as *mut u64).write_volatile(root);
@@ -1622,60 +1557,6 @@ mod native {
                     }
                     Ok(buffer)
                 }
-            })
-        }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn map_its(&'static self, source: crate::dma::ItsSource) -> Result<ItsMapping> {
-            if crate::arch::runtime::current_cpu_index()!=Some(0)
-                || crate::arch::runtime::host_mask_depth()==0 {
-                return Err(HostError::Denied);
-            }
-            source.check(self).map_err(|_|HostError::Denied)?;
-            self.with(|s| {
-                let physical=Span::new(source.address(),131072)?;
-                if s.its_claim.is_some() || s.irq_depth!=0 || s.work_depth!=0
-                    || s.maps.iter().flatten().any(|m|m.physical.overlaps(physical))
-                    || s.config.mmio.iter().chain(s.ecam.iter().flatten()).any(|r|r.overlaps(physical))
-                    || s.claimed(physical) {
-                    return Err(HostError::Denied);
-                }
-                // Reuse the existing RAM/exclusion, VA and actual page-table
-                // publication checks. The window comes only from owned proof.
-                let result=s.map_with_window(&self.active,physical.start,131072,Some(physical));
-                // Close all generic access, including the retained lease, before
-                // returning a dedicated owner. A failed attempt is never retried.
-                s.its_claim=Some(physical);
-                let lease=match result { Ok(lease)=>lease, Err(error)=>{
-                    s.poisoned=true; return Err(error);
-                }};
-                let address=s.leases.get(lease)?.pointer;
-                Ok(ItsMapping { source, address, _host:self, _lease:lease })
-            })
-        }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn add_service_requester(&self,source:crate::dma::ItsSource)
-            -> Result<crate::arch::irq_boot::ServiceRoute> {
-            if crate::arch::runtime::current_cpu_index()!=Some(0)
-                || crate::arch::runtime::host_mask_depth()==0 {return Err(HostError::Denied);}
-            source.check(self).map_err(|_|HostError::Denied)?;
-            self.with(|s| {
-                if s.irq_depth!=0 || s.work_depth!=0
-                    || s.its_claim.is_none_or(|span|span.start!=source.address()) {return Err(HostError::Denied);}
-                // This sealed receipt is created and consumed inside one masked
-                // bootstrap transaction; it cannot escape for later reuse.
-                let result=s.runtime.add_service_requester(ItsRequester{source});
-                if result.is_err() {s.poisoned=true;}
-                result.map_err(runtime_error)
-            })
-        }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn initialize_service_its(&self, mapping: ItsMapping,
-            target: crate::arch::irq_boot::ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
-            -> core::result::Result<crate::arch::irq_boot::ServiceRoute, crate::arch::runtime::Error> {
-            self.with(|s| {
-                let result=s.runtime.initialize_service_its(mapping,target,frames);
-                if result.is_err() { s.poisoned=true; }
-                result
             })
         }
         fn delay(&self, ns: u64, progress: bool) {
@@ -1898,9 +1779,7 @@ mod native {
             self.claimed_except(span, None)
         }
         fn claimed_except(&self, span: Span, except: Option<NonZeroUsize>) -> bool {
-            #[cfg(feature="test-smp-host")]
             if self.its_claim.is_some_and(|r|r.overlaps(span)) { return true; }
-            #[cfg(target_arch="x86_64")]
             if self.remappers.iter().any(|(r, _, _)| r.overlaps(span)) { return true; }
             self.devices
                 .iter()
@@ -1924,31 +1803,6 @@ mod native {
             }
             Ok(NativeConfig(self.leases.get(d.lease)?.pointer))
         }
-    }
-    /// One-shot proof checked immediately before the controller transaction.
-    /// No public constructor, clone, queue access or MMIO authority escapes.
-    #[cfg(feature="test-smp-host")]
-    pub(crate) struct ItsRequester { source:crate::dma::ItsSource }
-    #[cfg(feature="test-smp-host")]
-    impl ItsRequester {
-        pub(crate) fn address(&self)->u64 {self.source.address()}
-        pub(crate) fn device_id(&self)->u32 {self.source.device_id()}
-    }
-    /// Exclusive dedicated ITS mapping, backed by the permanently retained Host
-    /// lease/page tables and the real requester/board proof. No generic Host MMIO
-    /// operation can access this claim. Architecture consumes it into MmioRegion.
-    #[cfg(feature="test-smp-host")]
-    pub(crate) struct ItsMapping {
-        source: crate::dma::ItsSource,
-        address: usize,
-        _host: &'static BootstrapHost,
-        _lease: NonZeroUsize,
-    }
-    #[cfg(feature="test-smp-host")]
-    impl ItsMapping {
-        pub(crate) fn address(&self) -> usize { self.address }
-        pub(crate) fn physical(&self) -> u64 { self.source.address() }
-        pub(crate) fn device_id(&self) -> u32 { self.source.device_id() }
     }
     /// Immutable snapshot of authentic retained mappings. It cannot be built from
     /// addresses by a caller. Only fixed-home checked scalar MMIO is exposed.
@@ -1990,7 +1844,6 @@ mod native {
                 self.home.publish(home, cpus)
             })
         }
-        #[cfg(feature="test-smp-foreign")]
         pub(crate) fn probe_revoked(&self) -> bool {
             if crate::arch::runtime::current_cpu_index() != Some(0) { return false; }
             let token = FunctionToken(self.id);
@@ -2064,7 +1917,7 @@ mod native {
                 .then_some(crate::pci_device::ProtocolReset::PcieFlr);
             self.claim_function_inner(root, f, handoff, None, None, reset, stage)
         }
-        #[cfg(feature="test-nvidia")]
+
         pub(crate) fn claim_nvidia_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, parent: &aluminos_pci::Function,
             _proof: &crate::boot_launch::VerifiedNvidiaHandoff,
@@ -2080,7 +1933,7 @@ mod native {
             }
             self.claim_function_inner(root, f, None, Some(parent), None, None, stage)
         }
-        #[cfg(feature="test-nvidia")]
+
         pub(crate) fn claim_nvidia_audio(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, parent: &aluminos_pci::Function,
             gpu: &FunctionToken, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
@@ -2196,7 +2049,6 @@ mod native {
                     .map_err(|_| HostError::Denied)?;
                 let span = Span::new(physical, 4096)?;
                 s.devices.available()?;
-                *stage = ClaimStage::ConfigExclusivity;
                 if let Some(conflict) = s.configuration_conflict(span) {
                     *stage = conflict;
                     return Err(HostError::Denied);
@@ -2467,7 +2319,7 @@ mod native {
                 result.map(FunctionToken)
             })
         }
-        #[cfg(feature="test-nvidia")]
+
         pub(crate) fn device_nvidia_reset(&self,token:&FunctionToken)->Result<()> {
             self.with(|s| {
                 use crate::pci_device::Configuration;
@@ -2583,7 +2435,6 @@ mod native {
                 result
             })
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn device_enable_service_msi(&self, token: &FunctionToken, message: aluminos_platform::MsiMessage) -> Result<()> {
             if crate::arch::runtime::current_cpu_index() != Some(0)
                 || crate::arch::runtime::host_mask_depth() == 0 { return Err(HostError::Denied); }
@@ -2595,7 +2446,6 @@ mod native {
                 result
             })
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn device_prepare_msix(&self, token: &FunctionToken) -> Result<crate::pci_device::MsixLayout> {
             if crate::arch::runtime::current_cpu_index() != Some(0)
                 || crate::arch::runtime::host_mask_depth() == 0 { return Err(HostError::Denied); }
@@ -2611,7 +2461,6 @@ mod native {
                 result
             })
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn device_activate_msix(&self, token: &FunctionToken, layout: &crate::pci_device::MsixLayout) -> Result<()> {
             if crate::arch::runtime::current_cpu_index() != Some(0)
                 || crate::arch::runtime::host_mask_depth() == 0 { return Err(HostError::Denied); }
@@ -3161,33 +3010,31 @@ pub(crate) fn restore_mask(state: aluminos_acpi::host::InterruptState) -> Result
 /// Display-class adapter for the retained firmware mapping. Browser code owns
 /// this interface just as it owns a device-backed display; mapping admission
 /// and cache completion remain in the architecture backend.
-#[cfg(feature="test-browser")]
+#[cfg(not(test))]
 pub struct HostDisplay {
     host: &'static BootstrapHost,
-    #[cfg(target_arch="x86_64")]
     first_present: bool,
     info: aluminos_display::DisplayInfo,
     cache: aluminos_display::CachePolicy,
 }
-#[cfg(feature="test-browser")]
+#[cfg(not(test))]
 impl HostDisplay {
     fn begin_present(&mut self) {
-        #[cfg(target_arch="x86_64")]
         if core::mem::take(&mut self.first_present) { crate::boot_console::release_screen(); }
     }
 
     pub fn new(host: &'static BootstrapHost) -> core::result::Result<Self, aluminos_display::Error> {
         let (info, cache) = host.with_display(|d| (d.info(), d.cache_policy())).map_err(|_| aluminos_display::Error::Device)?;
-        Ok(Self { host, info, cache, #[cfg(target_arch="x86_64")] first_present:true })
+        Ok(Self { host, info, cache, first_present:true })
     }
 }
-#[cfg(feature="test-browser")]
+#[cfg(not(test))]
 impl aluminos_display::Display for HostDisplay {
     fn info(&self) -> aluminos_display::DisplayInfo { self.info }
     fn cache_policy(&self) -> aluminos_display::CachePolicy { self.cache }
     fn present(&mut self, frame: &aluminos_scene::Frame) -> core::result::Result<(), aluminos_display::Error> {
         self.begin_present();
-        self.host.with_display(|d| d.present(frame)).map_err(|_| aluminos_display::Error::Device)?
+        self.host.present_frame(frame)
     }
     fn present_image(&mut self, image: aluminos_scene::Image, damage: &[aluminos_display::DamageRect])
         -> core::result::Result<aluminos_display::Presentation, aluminos_display::Error> {

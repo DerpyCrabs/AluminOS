@@ -36,7 +36,7 @@ pub(super) fn run(gpu:&mut RetainedDisplay) {
         // Warm upload and pipelines before timing. Recreating windows also
         // checks that retired texture identities cannot alias new publications.
         let (scene,_)=desktop.compose_pending::<_,aluminos_scene::Error>(|s,_|s.capture_composition(w,h)).unwrap();
-        let warm=renderer.present(&scene).unwrap();drop(scene);
+        let warm=present(&mut renderer,&scene).unwrap();drop(scene);
         assert!(warm.uploaded>0);assert_eq!(warm.textures,2);
         let warmed=available(&renderer);
         for frame in 0..FRAMES {
@@ -44,11 +44,11 @@ pub(super) fn run(gpu:&mut RetainedDisplay) {
             desktop.set_bounds(a,Rect{x:((frame as u32*7)%(w-ww+1)) as i32,y:((frame as u32*3)%(h-wh+1)) as i32,width:ww,height:wh}).unwrap();
             let (scene,_)=desktop.compose_pending::<_,aluminos_scene::Error>(|s,_|s.capture_composition(w,h)).unwrap();
             let captured=now();
-            renderer.submit(&scene).unwrap();drop(scene);
+            renderer.submit_output(0,&scene).unwrap();drop(scene);
             let submitted=now();let mut polls=0;
             let result=loop {
                 polls+=1;
-                if let Some(r)=renderer.poll().unwrap() {break r;}
+                if let Some(r)=renderer.poll_output(0).unwrap() {break r;}
                 assert!(now().saturating_sub(submitted)<2_000_000_000,"benchmark frame deadline");
                 core::hint::spin_loop();
             };
@@ -67,7 +67,7 @@ pub(super) fn run(gpu:&mut RetainedDisplay) {
         let readback=available(&renderer);
         desktop.remove_window(a).unwrap();desktop.remove_window(b).unwrap();
         let (scene,_)=desktop.compose_pending::<_,aluminos_scene::Error>(|s,_|s.capture_composition(w,h)).unwrap();
-        let closed=renderer.present(&scene).unwrap();assert_eq!(closed.textures,0);assert_eq!(closed.uploaded,0);
+        let closed=present(&mut renderer,&scene).unwrap();assert_eq!(closed.textures,0);assert_eq!(closed.uploaded,0);
         drop(renderer);
         // Flush evidence between measured series, before any budget assertion.
         for s in samples.drain(..) {output(alloc::format!("AluminOS: MESA motion round={} frame={} start={} captured={} submitted={} retired={} stamp={} polls={}\n",s.round,s.frame,s.start,s.captured,s.submitted,s.retired,s.stamp,s.polls).as_bytes());}
@@ -85,4 +85,12 @@ pub(super) fn run(gpu:&mut RetainedDisplay) {
         else {settled=Some((available,after));}
     }
     output(alloc::format!("AluminOS: MESA motion-done rounds={ROUNDS} frames={FRAMES} extent={w}x{h} upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy\n").as_bytes());
+}
+
+fn present(renderer:&mut SceneRenderer<'_>,scene:&Composition)->Result<Presented,i32> {
+    renderer.submit_output(0,scene)?;
+    loop {
+        if let Some(result)=renderer.poll_output(0)? {return Ok(result);}
+        core::hint::spin_loop();
+    }
 }

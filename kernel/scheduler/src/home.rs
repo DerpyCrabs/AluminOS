@@ -34,6 +34,12 @@ impl<H: Host> Homes<H> {
         Ok(Self {slots,cpus,capacity,domain,current_cpu})
     }
     pub fn cpu_count(&self)->usize{self.cpus}
+    /// Wake the home dispatcher after publishing work outside the transfer queue.
+    pub fn notify_home(&self, cpu:usize)->Result<(),Error>{
+        if cpu>=self.cpus {return Err(Error::UnknownThread);}
+        self.domain.notify_cpu(cpu);
+        Ok(())
+    }
     fn cpu(&self) -> Result<usize, Error> { (self.current_cpu)().filter(|cpu| *cpu < self.cpus).ok_or(Error::UnknownThread) }
     /// Publish an already pinned, permanently retained home scheduler once.
     /// A sole-CPU scheduler is admitted only to the one-CPU home0 registry.
@@ -125,6 +131,10 @@ mod tests {
         let homes=Arc::new(unsafe{Homes::<ModelHost>::new(domain.clone(),2,cpu)}.unwrap());
         assert!(homes.current().is_err());
         assert!(homes.target(0).is_err());
+        let before=domain.epoch(2);
+        homes.notify_home(2).unwrap();
+        assert_ne!(before,domain.epoch(2));
+        assert_eq!(homes.notify_home(4),Err(Error::UnknownThread));
         let barrier=std::sync::Barrier::new(4);
         std::thread::scope(|scope|{
             for id in 0..4 {

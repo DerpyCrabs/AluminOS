@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_firmware.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_firmware.rs"]
 mod firmware;
 fn word(bytes:&mut [u8],offset:usize,value:u32) {bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes());}
 fn fixture()->Vec<u8> {

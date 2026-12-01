@@ -1,7 +1,7 @@
 //! Actual cross-CPU translation priming and revoked-access evidence (ADR0116).
 use core::sync::atomic::{AtomicU64, Ordering};
 use super::{memory::{owned::{Access, Layout}, host::HostMappings}, smp_probe::{self, Access as Probe}};
-use crate::{frame_owner::Frames, personality_backend::NativeMapping, smp_frames::{barrier, ROUNDS}};
+use crate::{frame_owner::Frames, personality_backend::NativeMapping, arch::smp_frames::{barrier, ROUNDS}};
 static TRANSFER: spin::Mutex<[Option<NativeMapping>; 4]> = spin::Mutex::new([const { None }; 4]);
 static ADDRESS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static INTERIORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

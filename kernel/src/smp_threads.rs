@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use aluminos_libc_native_runtime::{threads::Registry, native::{Error, TaskId}};
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::smp_frames::{barrier, ROUNDS};
+use crate::arch::smp_frames::{barrier, ROUNDS};
 static REGISTRY: Registry<4> = Registry::new();
 static COMPLETED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static ELAPSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

@@ -7,7 +7,7 @@ pub fn route(random_seed:u64)->aluminos_network::Config {
         gateway:Some([10,0,2,2]),random_seed,connect_timeout_ms:30_000}
 }
 pub fn endpoint()->aluminos_network::Endpoint {
-    aluminos_network::Endpoint {address:[10,0,2,2],port:if cfg!(feature="test-browser-desktop-media"){18444}else if cfg!(feature="test-browser-audio"){18443}else{8443}}
+    aluminos_network::Endpoint {address:[10,0,2,2],port:8443}
 }
 /// The closed v3 runner permits no reset, pause, migration, deterministic seed,
 /// replay or external TSC changes. Keep the finite fixture inside five minutes;
@@ -22,34 +22,20 @@ pub fn wall_time(stamp: u64, now_ns: u64) -> Option<(u64, u32)> {
     Some((stamp.checked_add(elapsed / 1_000_000_000)?, (elapsed % 1_000_000_000) as u32))
 }
 
-// Matches xtask::network's authenticated stamp-to-finish budgets. Browser
-// admission is a separate finite450s profile, never an unbounded wall clock.
-const OWNER_BUDGET_NS: u64 = if cfg!(feature="test-browser") {450_000_000_000} else {300_000_000_000};
-fn owner_wall_time(stamp:u64,now_ns:u64)->Option<(u64,u32)> {
-    if now_ns>OWNER_BUDGET_NS && !cfg!(feature="test-browser-local-desktop") {return None;}
-    Some((stamp.checked_add(now_ns/1_000_000_000)?,(now_ns%1_000_000_000)as u32))
-}
-/// Owned wrapper retaining the qualified reset-relative x86 clock policy.
-/// Browser uses the same450s bound independently checked by its host harness;
-/// legacy network/CXX and wall_time() continue to enforce300s.
-pub struct Clock {
-    stamp: u64,
-}
-#[cfg(feature="native-x86-kvm-wall-clock")]
 pub type FreshSource = crate::arch::wall_clock::Source<crate::frame_owner::Pages<'static>,crate::arch::wall_clock::Hardware>;
-#[cfg(feature="native-x86-kvm-wall-clock")]
-pub enum FreshClock {
+
+pub enum SystemClock {
     Kvm(KvmClock),
     Firmware { seconds:u64, origin:u64 },
 }
-#[cfg(feature="native-x86-kvm-wall-clock")]
+
 pub struct KvmClock {
     sources:crate::arch::wall_clock::Sources<crate::frame_owner::Pages<'static>,crate::arch::wall_clock::Hardware,64>,
     anchor:crate::arch::wall_clock::Anchor,
     host:&'static crate::acpi_host::BootstrapHost,
     frames:&'static crate::frame_owner::Frames,
 }
-#[cfg(feature="native-x86-kvm-wall-clock")]
+
 fn fresh_source(frames:&'static crate::frame_owner::Frames)->Result<FreshSource,crate::arch::wall_clock::Error>{
     let hardware=crate::arch::wall_clock::Hardware::discover()?;
     let pages=frames.allocate(1,1).map_err(|_|crate::arch::wall_clock::Error::InvalidMemory)?;
@@ -57,29 +43,15 @@ fn fresh_source(frames:&'static crate::frame_owner::Frames)->Result<FreshSource,
 }
 // SAFETY: authentic Pages owns contiguous zeroed Normal RW/NX RAM and its
 // permanent HHDM view. Consumed into Source; no slice/other DMA owner escapes.
-#[cfg(feature="native-x86-kvm-wall-clock")]
+
 unsafe impl crate::arch::wall_clock::Ram for crate::frame_owner::Pages<'static> {
     fn address(&self)->*mut u8 {core::ptr::with_exposed_provenance_mut(self.address())}
     fn gpa(&self)->u64 {self.range().start().get()}
     fn bytes(&self)->usize {(self.range().end().get()-self.range().start().get())as usize}
 }
-impl Clock {
-    pub fn new(stamp: u64, now_ns: u64) -> Option<Self> {
-        // Retain fresh-launch admission even for the persistent local desktop.
-        // Only later reads drop the finite diagnostic workload horizon.
-        if now_ns>OWNER_BUDGET_NS {return None;}
-        owner_wall_time(stamp, now_ns)?;
-        Some(Self { stamp })
-    }
-    pub fn read(&self, now_ns: u64) -> Option<(u64, u32)> {
-        owner_wall_time(self.stamp, now_ns)
-    }
-}
+impl SystemClock {
 
-#[cfg(feature="native-x86-kvm-wall-clock")]
-impl FreshClock {
-    #[cfg(feature="native-x86-kvm-wall-clock")]
-    pub fn with_kvm(stamp:u64,host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames)->Option<Self> {
+    pub fn start(stamp:u64,host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames)->Option<Self> {
         use aluminos_acpi::host::Host;
         if matches!(crate::arch::wall_clock::Hardware::discover(),Err(crate::arch::wall_clock::Error::Unsupported)) {
             return Some(Self::Firmware{seconds:stamp,origin:host.now_ns()});
@@ -90,7 +62,17 @@ impl FreshClock {
         let anchor=crate::arch::wall_clock::Anchor::new(stamp,initial).ok()?;
         Some(Self::Kvm(KvmClock{sources,anchor,host,frames}))
     }
-    #[cfg(feature="native-x86-kvm-wall-clock")]
+
+    pub fn read_observed(&self, now_ns:u64, report:impl FnOnce(core::fmt::Arguments<'_>))->Option<(u64,u32)> {
+        static CADENCE:crate::arch::wall_clock::Cadence=crate::arch::wall_clock::Cadence::new();
+        if matches!(self, Self::Firmware { .. }) { return self.read(now_ns); }
+        let (sample,origin)=self.fresh_sample()?;
+        let reason=CADENCE.due(sample.paired_ns.checked_sub(origin)?);
+        if reason!=0 {
+            report(format_args!("AluminOS-kvm-wall-clock source=kvm-clock-pairing status=0 unix-ns={} paired-ns={} received-ns={} origin-ns={} reason={}",sample.unix_ns,sample.paired_ns,sample.received_ns,origin,reason));
+        }
+        Some((sample.unix_ns/1_000_000_000,(sample.unix_ns%1_000_000_000) as u32))
+    }
     pub fn fresh_sample(&self)->Option<(crate::arch::wall_clock::Sample,u64)> {
         use aluminos_acpi::host::Host;
         let Self::Kvm(fresh)=self else{return None};

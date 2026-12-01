@@ -46,7 +46,11 @@ def expected(image,clean,inode_page,inode_block,inode_offset,inode_seed,mapping,
     dirty=bytearray(primary);sb=bytearray(clean)
     struct.pack_into('<I',sb,96,struct.unpack_from('<I',sb,96)[0]|4)
     struct.pack_into('<I',sb,1020,crc(0xffffffff,bytes(sb[:1020]),1020));dirty[1024:2048]=sb
-    records=tx(13,[(0,bytes(dirty)),*entries[1:]],123456789,987654321)
+    # The append stages the data payload first, then the primary superblock and
+    # inode, followed by extent, group descriptor and allocation bitmap pages.
+    # Later orphan transactions reuse only the first slots in this journal.
+    records=tx(13,[(block,b'Z'*4096),(0,bytes(dirty)),(inode_block,bytes(inode_page)),
+                   (leaf_block,bytes(leaf)),(1,bytes(descriptors)),(bitmap_block,bytes(bitmap))],123456789,987654321)
     final=bytearray(header);struct.pack_into('>II',final,24,15,0);struct.pack_into('>I',final,88,9)
     struct.pack_into('>I',final,252,0);struct.pack_into('>I',final,252,crc(0xffffffff,bytes(final[:1024]),1024))
     patches.append((mapping[0]*4096,list(final)))

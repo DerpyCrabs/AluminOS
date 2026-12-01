@@ -4,8 +4,9 @@ use core::{arch::asm, fmt::Write, sync::atomic::{AtomicBool, AtomicU64, Ordering
 use aluminos_scheduler::{context, Exit, Host, RunResult, Scheduler, SendTask, SpawnTarget, TaskTransfer, Thread, WaitResult, WaitToken, wait::{Notify, WaitDomain}};
 use crate::{frame_owner::Frames, thread_runtime::{PageStack, ProbeTls}};
 use super::{irq_local, time::CounterReader};
-const ITERATIONS: u64 = if cfg!(feature="test-smp-personality") {4096} else {1_000_000};
-#[cfg(feature="test-smp-personality")]
+fn personality() -> bool {
+    crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpPersonality
+}
 static HOMES:spin::Mutex<Option<Arc<aluminos_scheduler::home::Homes<CpuHost>>>>=spin::Mutex::new(None);
 static START: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -28,7 +29,7 @@ static SUM: AtomicU64 = AtomicU64::new(0);
 static HIST: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 struct Wake;
 impl Notify for Wake { fn notify(&self, cpu: usize) { SIGNALS[cpu].fetch_add(1, Ordering::Release); super::smp::notify_cpu(cpu); } }
-struct Shared { domain: Arc<WaitDomain>, tokens: [WaitToken; 4], sequence: AtomicU64, stamp: AtomicU64, complete: AtomicBool }
+struct Shared { iterations: u64, domain: Arc<WaitDomain>, tokens: [WaitToken; 4], sequence: AtomicU64, stamp: AtomicU64, complete: AtomicBool }
 #[derive(Clone, Copy)]
 struct CpuHost { cpu: usize, clock: CounterReader }
 fn actual_cpu() -> usize { irq_local::current().and_then(|c| c.index()).expect("scheduler CPU admission") }
@@ -53,10 +54,9 @@ impl Drop for Mask<'_> { fn drop(&mut self) { self.0.restore(self.1.take().unwra
 impl CpuHost { fn mask(&self) -> Mask<'_> { Mask(self, Some(self.disable())) } }
 pub(crate) fn initialize() -> Result<(), &'static str> {
     let tokens = [WaitToken::new().map_err(|_|"token")?, WaitToken::new().map_err(|_|"token")?, WaitToken::new().map_err(|_|"token")?, WaitToken::new().map_err(|_|"token")?];
-    let shared = Arc::new(Shared { domain: WaitDomain::new(4, 4, Arc::new(Wake)).map_err(|_|"wait domain")?, tokens,
+    let shared = Arc::new(Shared { iterations: if personality() {4096} else {1_000_000}, domain: WaitDomain::new(4, 4, Arc::new(Wake)).map_err(|_|"wait domain")?, tokens,
         sequence: AtomicU64::new(0), stamp: AtomicU64::new(0), complete: AtomicBool::new(false) });
-    #[cfg(feature="test-smp-personality")]
-    {
+    if personality() {
         // SAFETY: the fixture admits fixed CPUs; its bounded assembly handlers
         // cannot call Rust. No migration or scheduler access from exceptions.
         let homes=unsafe{aluminos_scheduler::home::Homes::new(shared.domain.clone(),4,||irq_local::current().and_then(|c|c.index()).ok())}.map_err(|_|"home registry")?;
@@ -72,8 +72,7 @@ fn abort(shared: &Shared) {
 }
 fn check_tls(cpu: usize, expected: usize, thread: &dyn Thread, id: aluminos_scheduler::ThreadId) -> bool {
     if actual_cpu() != cpu || thread.id() != id { return false; }
-    #[cfg(feature="test-smp-personality")]
-    {
+    if personality() {
         let homes=HOMES.lock().clone().unwrap();
         if homes.current().is_err() || homes.current().unwrap().current_id()!=id {return false;}
     }
@@ -110,7 +109,7 @@ fn body(thread: &dyn Thread, shared: Arc<Shared>, host: CpuHost, id: aluminos_sc
             HIST[bucket].fetch_add(1, Ordering::Relaxed);
             RECEIVED[host.cpu].fetch_add(1, Ordering::Release);
         }
-        if sequence == ITERATIONS {
+        if sequence == shared.iterations {
             shared.complete.store(true, Ordering::Release);
             for token in &shared.tokens { thread.wake(token, true); }
             break;
@@ -146,8 +145,9 @@ fn exercise(cpu: usize, frames: &'static Frames) -> Result<(), &'static str> {
     // SAFETY: actual CPU owns this pinned instance, no IRQ entry/unwind, and all
     // task/stack/TLS owners are joined off-stack before masked destruction.
     let scheduler = unsafe { Scheduler::new_on_cpu(host, 1, shared.domain.clone(), cpu) }.map_err(|_|"scheduler construct")?;
-    #[cfg(feature="test-smp-personality")]
-    let scheduler = {
+    let local;
+    let scheduler = if personality() {
+        local = None;
         // SAFETY: retain the pinned scheduler permanently like production;
         // tasks still join off-stack. No context moves or scheduler destruction.
         let scheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
@@ -157,16 +157,18 @@ fn exercise(cpu: usize, frames: &'static Frames) -> Result<(), &'static str> {
         let current=homes.current().map_err(|_|"home lookup")?;
         if !core::ptr::eq(current,scheduler){return Err("foreign scheduler selected");}
         current
+    } else {
+        local = Some(scheduler);
+        local.as_deref().expect("local scheduler")
     };
     TARGETS.lock()[cpu] = Some(scheduler.target());
     TARGET_READY.fetch_or(1 << cpu, Ordering::Release);
     if cpu == 0 {
         while TARGET_READY.load(Ordering::Acquire) != 15 { core::hint::spin_loop(); }
         for home in 0..4 {
-            #[cfg(not(feature="test-smp-personality"))]
-            let target = TARGETS.lock()[home].ok_or("spawn target absent")?;
-            #[cfg(feature="test-smp-personality")]
-            let target = HOMES.lock().as_ref().ok_or("home registry absent")?.target(home).map_err(|_|"remote spawn target")?;
+            let target = if personality() {
+                HOMES.lock().as_ref().ok_or("home registry absent")?.target(home).map_err(|_|"remote spawn target")?
+            } else { TARGETS.lock()[home].ok_or("spawn target absent")? };
             if target.cpu() != Some(home) { return Err("spawn target affinity"); }
             let prepared = target.prepare_thread().map_err(|_|"scheduler identity")?;
             let id = prepared.id(); let tag = 0xa110_0000 + home;
@@ -177,24 +179,21 @@ fn exercise(cpu: usize, frames: &'static Frames) -> Result<(), &'static str> {
             let home_host = CpuHost { cpu: home, clock: host.clock };
             let task = SendTask::new(move |thread| body(thread, shared, home_host, id, tag));
             let package = TaskTransfer::new(prepared, Box::new(stack), Box::new(tls), task);
-            #[cfg(not(feature="test-smp-personality"))]
-            {
+            if !personality() {
                 let mut inbox = INBOX.lock();
                 if inbox[home].is_some() { return Err("spawn inbox occupied"); }
                 inbox[home] = Some(package);
             }
-            #[cfg(feature="test-smp-personality")]
-            {
+            else {
                 let homes=HOMES.lock().clone().ok_or("home queue absent")?;
                 homes.submit(home,package).map_err(|_|"home submission")?;
             }
         }
     }
     let package = loop {
-        #[cfg(not(feature="test-smp-personality"))]
-        if let Some(package) = INBOX.lock()[cpu].take() { break package; }
-        #[cfg(feature="test-smp-personality")]
-        {
+        if !personality() {
+            if let Some(package) = INBOX.lock()[cpu].take() { break package; }
+        } else {
             let homes=HOMES.lock().clone().ok_or("home queue absent")?;
             if let Some(package)=homes.take().map_err(|_|"home receive")?{break package;}
         }
@@ -215,8 +214,7 @@ fn exercise(cpu: usize, frames: &'static Frames) -> Result<(), &'static str> {
     // SAFETY: dispatcher TP was zeroed during this CPU's authenticated bring-up;
     // all task contexts have returned and their TLS has been destroyed by join.
     if unsafe { context::thread_pointer() } != 0 { return Err("dispatcher TLS not restored"); }
-    #[cfg(not(feature="test-smp-personality"))]
-    { let _mask = host.mask(); drop(scheduler); }
+    { let _mask = host.mask(); drop(local); }
     let irq_after = super::smp::irq_counts(cpu);
     TIMER_IRQ[cpu].store(irq_after.0 - irq_before.0, Ordering::Release);
     SGI_IRQ[cpu].store(irq_after.1 - irq_before.1, Ordering::Release);
@@ -230,18 +228,18 @@ pub(crate) fn run(cpu: usize, frames: &'static Frames) {
 pub(crate) fn finished() -> bool { FINISHED.iter().all(|c| c.load(Ordering::Acquire)) }
 pub(crate) fn finish(out: &mut impl Write) -> Result<(), &'static str> {
     if FAILED.load(Ordering::Acquire) || !finished() { return Err("scheduler execution failed"); }
+    let iterations=SHARED.lock().as_ref().ok_or("missing scheduler state")?.iterations;
     let count: u64 = RECEIVED.iter().map(|n| n.load(Ordering::Acquire)).sum();
     let samples: u64 = HIST.iter().map(|n| n.load(Ordering::Acquire)).sum();
-    if count != ITERATIONS || samples != count || (0..4).any(|cpu| RECEIVED[cpu].load(Ordering::Acquire) != ITERATIONS / 4 || TIMED[cpu].load(Ordering::Acquire) != 1
+    if count != iterations || samples != count || (0..4).any(|cpu| RECEIVED[cpu].load(Ordering::Acquire) != iterations / 4 || TIMED[cpu].load(Ordering::Acquire) != 1
         || IDLE[cpu].load(Ordering::Acquire) == 0 || SIGNALS[cpu].load(Ordering::Acquire) == 0
         || TIMER_IRQ[cpu].load(Ordering::Acquire) == 0 || SGI_IRQ[cpu].load(Ordering::Acquire) == 0) { return Err("scheduler wake/deadline evidence"); }
     if IDLE_SGI.iter().map(|n| n.load(Ordering::Acquire)).sum::<u64>() == 0 { return Err("no observed SGI idle wake"); }
     for cpu in 0..4 { writeln!(out,"AluminOS: SMP-SCHEDULER CPU id={cpu} receipts={} timer={} wfi={} wfi-sgi={} notifications={} timer-irqs={} sgi-irqs={}",RECEIVED[cpu].load(Ordering::Acquire),TIMED[cpu].load(Ordering::Acquire),IDLE[cpu].load(Ordering::Acquire),IDLE_SGI[cpu].load(Ordering::Acquire),SIGNALS[cpu].load(Ordering::Acquire),TIMER_IRQ[cpu].load(Ordering::Acquire),SGI_IRQ[cpu].load(Ordering::Acquire)).map_err(|_|"console")?; }
     writeln!(out,"AluminOS: SMP-WAKE LATENCY count={count} min-ns={} max-ns={} sum-ns={}",MIN.load(Ordering::Relaxed),MAX.load(Ordering::Relaxed),SUM.load(Ordering::Relaxed)).map_err(|_|"console")?;
     for (bucket, n) in HIST.iter().enumerate() { if n.load(Ordering::Relaxed) != 0 { writeln!(out,"AluminOS: SMP-WAKE HIST log2-ns={bucket} count={}",n.load(Ordering::Relaxed)).map_err(|_|"console")?; } }
-    writeln!(out,"AluminOS: SMP-WAKE PASS iterations={ITERATIONS} lost=0 idle=sgi deadline=timer").map_err(|_|"console")?;
-    #[cfg(feature="test-smp-personality")]
-    {
+    writeln!(out,"AluminOS: SMP-WAKE PASS iterations={iterations} lost=0 idle=sgi deadline=timer").map_err(|_|"console")?;
+    if personality() {
         let homes=HOMES.lock().clone().ok_or("home queue absent")?;
         if (0..4).any(|cpu|homes.pending(cpu)!=Ok(0)){return Err("pending home owners");}
         writeln!(out,"AluminOS: SMP-HANDOFF PASS tasks=4 remote=3 queue=bounded epoch=published notify=sgi owners=joined").map_err(|_|"console")?;

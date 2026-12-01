@@ -8,7 +8,6 @@ const SERIAL: &str = "AluminOS: DISPLAY ready width=1024 height=768\nAluminOS: T
 #[test]
 fn display_identity_and_device() {
     assert_eq!(ImageCase::ALL.len(), 16);
-    assert_eq!(ImageCase::Display.feature(), Some("test-display"));
     assert_eq!(ImageCase::Display.id(), "display");
     for arch in [Arch::Aarch64, Arch::X86_64] {
         let args = xtask::qemu_args_for_case(
@@ -145,7 +144,6 @@ fn display_qmp_retries_scanout_then_quits_and_reaps() {
 
 #[test]
 fn gpu_launch_is_explicit_and_rejected_by_ramfb_contract() {
-    assert_eq!(ImageCase::Gpu.feature(), Some("test-gpu"));
     for arch in [Arch::Aarch64, Arch::X86_64] {
         let args = xtask::qemu_args_for_case(arch, Path::new("/fat"), Path::new("/code"), Path::new("/vars"), ImageCase::Gpu);
         assert!(xtask::launch::validate_base_for_case(arch, ImageCase::Gpu, &args).is_ok());
@@ -175,7 +173,6 @@ fn gpu_diagnostics_pin_initial_geometry_instead_of_qemu_defaults() {
 fn browser_gpu_requires_its_exact_network_and_display_contract() {
     let arch = Arch::Aarch64;
     let case = ImageCase::BrowserGpu;
-    assert_eq!(case.feature(), Some("test-browser-gpu"));
     assert!(case.is_browser() && case.is_diagnostic_browser() && case.uses_network());
     let args = xtask::qemu_args_for_case(arch, Path::new("/fat"), Path::new("/code"), Path::new("/vars"), case);
     assert!(xtask::launch::validate_network_for_case(arch, case, &args).is_ok());

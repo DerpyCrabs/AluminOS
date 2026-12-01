@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_display.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_display.rs"]
 mod display;
 use display::{Error,OutputCaps,Signal};
 

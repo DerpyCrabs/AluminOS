@@ -1,5 +1,5 @@
 //! ARM coherent DMA facade. Board admission, never the ISA, proves memory path.
-pub use crate::dma::{CpuBuffer, DeviceBuffer, Direction, Domain, Error};
+use crate::dma::Error;
 /// Called only while CpuBuffer exclusively owns initialized Normal WB pages.
 pub(crate) fn clean_owned_pages(bytes:&mut [u8])->Result<(),Error> {
     let ctr:u64;
@@ -41,4 +41,16 @@ pub fn acquire() {
 /// Conservative system completion of queue stores before Device MMIO doorbell.
 pub fn before_doorbell() {
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
+}
+
+pub(crate) fn write_scanout(surface: &mut [u8], input: &[u8]) -> Result<(), Error> {
+    if surface.len() != input.len() { return Err(Error::Bounds); }
+    surface.copy_from_slice(input);
+    clean_owned_pages(surface)
+}
+
+/// # Safety
+/// Entry points into the retained cacheable VT-d context table.
+pub(crate) unsafe fn clean_context_entry(entry: *const u64) {
+    unsafe { core::arch::asm!("dc cvac, {}", "dsb osh", in(reg) entry, options(nostack)); }
 }

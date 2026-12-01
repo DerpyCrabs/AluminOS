@@ -65,7 +65,7 @@ pub mod acpi_host {
 use acpi_host::{BootstrapHost, PrimaryIdleEvents};
 fn idle(deadline: Option<u64>) -> IdleReadiness { IdleReadiness::Quiescent { next_deadline: deadline } }
 fn run(host: &BootstrapHost, states: &[IdleReadiness]) -> Result<bool, primary_idle::Error> {
-    primary_idle::try_once(host, &Scheduler::<()>::new(states), PrimaryIdleEvents(0))
+    primary_idle::try_once(host, &Scheduler::<()>::new(states), PrimaryIdleEvents(0), true)
 }
 #[test]
 fn no_deadline_uses_bounded_legacy_poll_without_any_sleep_authority() {
@@ -77,7 +77,7 @@ fn no_deadline_uses_bounded_legacy_poll_without_any_sleep_authority() {
 fn fallback_does_not_consume_a_later_runnable_wake() {
     let host = BootstrapHost::default();
     let scheduler = Scheduler::<()>::new(&[idle(None), IdleReadiness::Runnable]);
-    assert!(!primary_idle::try_once(&host, &scheduler, PrimaryIdleEvents(0)).unwrap());
+    assert!(!primary_idle::try_once(&host, &scheduler, PrimaryIdleEvents(0), true).unwrap());
     assert_eq!(scheduler.idle_readiness().unwrap(), IdleReadiness::Runnable);
     assert_eq!(*host.log.borrow(), ["stall50"]);
 }
@@ -119,7 +119,6 @@ fn stable_deadline_still_consumes_one_permit_and_retires() {
     assert!(run(&host, &[idle(Some(100))]).unwrap());
     assert_eq!(*host.log.borrow(), ["mask", "arm", "wfi", "restore", "retire", "dispatch"]);
 }
-#[cfg(feature="native-primary-idle-activity")]
 #[test]
 fn activity_withholds_and_post_arm_activity_vetoes_without_new_sleep_authority() {
     let host = BootstrapHost::default(); host.withhold.set(true);
@@ -128,4 +127,11 @@ fn activity_withholds_and_post_arm_activity_vetoes_without_new_sleep_authority()
     host.withhold.set(false); host.activity_on_arm.set(true);
     assert!(!run(&host, &[idle(Some(100))]).unwrap());
     assert_eq!(*host.log.borrow(), ["mask", "arm", "restore", "retire", "dispatch"]);
+}
+
+#[test]
+fn runtime_deadline_policy_ignores_activity() {
+    let host=BootstrapHost::default();
+    host.withhold.set(true);
+    assert!(primary_idle::try_once(&host,&Scheduler::<()>::new(&[idle(Some(100))]),PrimaryIdleEvents(0),false).unwrap());
 }

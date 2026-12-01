@@ -91,6 +91,20 @@ class Evidence(unittest.TestCase):
         self.assertFalse(result['shutdown'])
         with self.assertRaises(ValueError):p.validate_serial(serial)
 
+    def test_host_only_runs_on_the_current_driver_without_assignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            def run(probe, *, env, stdout, stderr, timeout):
+                self.assertEqual(probe,directory/'gpu-probe')
+                self.assertEqual(env['VK_DRIVER_FILES'],'/usr/share/vulkan/icd.d/intel_icd.json')
+                stdout.write(self.serial().split('IGD GUEST')[0])
+            with patch.object(p,'driver',return_value='i915'),patch.object(p,'run',side_effect=run),patch.object(p,'syswrite') as write:
+                self.assertEqual(p.probe_host(directory)['verified_bytes'],3145728)
+                write.assert_not_called()
+            with patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'run') as command:
+                with self.assertRaisesRegex(ValueError,'i915'):p.probe_host(directory)
+                command.assert_not_called()
+
     def test_hardware_readback_and_shutdown(self):
         result=p.validate_serial(self.serial());self.assertEqual(result['verified_bytes'],3145728);self.assertTrue(result['shutdown'])
     def test_software_wrong_device_missing_duplicate_reordered_and_gpu_fault_reject(self):

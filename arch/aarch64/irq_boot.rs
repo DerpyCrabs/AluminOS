@@ -103,10 +103,8 @@ pub struct Evidence {
 }
 
 #[cfg(not(test))]
-pub use hardware::smoke;
-#[cfg(not(test))]
 pub(crate) use hardware::{Prepared, prepare};
-#[cfg(all(not(test), feature="test-smp-host"))]
+#[cfg(not(test))]
 pub(crate) use hardware::{ServiceRedistributor, ServiceRoute};
 
 /// Numeric partition check only. The mapping owner additionally requires a
@@ -426,17 +424,14 @@ mod hardware {
         // raw handoff and relinquishes RD configuration before publishing ready.
         redistributors: Option<ManuallyDrop<interrupt::MmioRegion<Claim>>>,
         primary_offset: usize,
-        #[cfg(feature="test-smp-host")]
-        service_its: Option<interrupt::Its<crate::acpi_host::ItsMapping,
+        service_its: Option<interrupt::Its<crate::acpi_host::native::ItsMapping,
             crate::frame_owner::Pages<'static>, ManuallyDrop<interrupt::MmioRegion<Claim>>>>,
-        #[cfg(feature="test-smp-host")]
         service_home: Option<usize>,
         pub(crate) clock: Clock,
         pub(crate) _timer_irq: Binding,
         pub(crate) reserved_mmio: [Range; 2],
         pub(crate) reserved_ports: &'static [Range],
     }
-    #[cfg(feature="test-smp-host")]
     pub(crate) struct ServiceRedistributor {
         pub(crate) frame: interrupt::MmioRegion<ManuallyDrop<interrupt::MmioRegion<Claim>>>,
         pub(crate) affinity: u64,
@@ -444,14 +439,12 @@ mod hardware {
     }
     /// Completed fixed-target route. Only read-only notification state and the
     /// device's MSI programming values leave the CPU0-owned controller.
-    #[cfg(feature="test-smp-host")]
     pub(crate) struct ServiceRoute {
         pub(crate) notification: super::super::smp::ServiceIrq,
         pub(crate) message: aluminos_platform::MsiMessage,
     }
-    #[cfg(feature="test-smp-host")]
     fn service_table(frames: &'static crate::frame_owner::Frames, pages: u64,
-        _proof: &crate::acpi_host::ItsMapping)
+        _proof: &crate::acpi_host::native::ItsMapping)
         -> Result<interrupt::TableMemory<crate::frame_owner::Pages<'static>>, Error> {
         let owner=frames.allocate(pages,16).map_err(|_|Error::Capacity)?;
         let physical=owner.range().start().get();
@@ -468,9 +461,8 @@ mod hardware {
         // proof. Initialization consumes all tables before publishing any pointer.
         unsafe { interrupt::TableMemory::new(owner,base,physical,len) }.map_err(Error::Mmio)
     }
-    #[cfg(feature="test-smp-host")]
     impl Prepared {
-        pub(crate) fn initialize_service_its(&mut self, mapping: crate::acpi_host::ItsMapping,
+        pub(crate) fn initialize_service_its(&mut self, mapping: crate::acpi_host::native::ItsMapping,
             target: ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
             -> Result<ServiceRoute, Error> {
             if self.service_its.is_some() { return Err(Error::AlreadyClaimed); }
@@ -509,12 +501,12 @@ mod hardware {
             let binding=alloc::boxed::Box::leak(alloc::boxed::Box::new(binding));
             let notification=super::super::smp::install_service_lpi(target.home,binding)
                 .map_err(|_|Error::Unsupported)?;
-            its.unmask(binding).map_err(Error::Binding)?;
+            its.set_enabled(binding, true).map_err(Error::Binding)?;
             self.service_its=Some(its);
             self.service_home=Some(target.home);
             Ok(ServiceRoute { notification,message })
         }
-        pub(crate) fn add_service_requester(&mut self,source:crate::acpi_host::ItsRequester)
+        pub(crate) fn add_service_requester(&mut self,source:crate::acpi_host::native::ItsRequester)
             -> Result<ServiceRoute,Error> {
             let home=self.service_home.ok_or(Error::AlreadyClaimed)?;
             let its=self.service_its.as_mut().ok_or(Error::AlreadyClaimed)?;
@@ -526,7 +518,7 @@ mod hardware {
             let (binding,message)=unsafe {its.allocate_device_msi(source.device_id())}.map_err(Error::Binding)?;
             let binding=alloc::boxed::Box::leak(alloc::boxed::Box::new(binding));
             let notification=super::super::smp::install_service_lpi(home,binding).map_err(|_|Error::Unsupported)?;
-            its.unmask(binding).map_err(Error::Binding)?;
+            its.set_enabled(binding, true).map_err(Error::Binding)?;
             Ok(ServiceRoute{notification,message})
         }
         pub(crate) fn take_service_redistributor(&mut self,
@@ -693,9 +685,7 @@ mod hardware {
                     controller,
                     redistributors: Some(region),
                     primary_offset: offset as usize,
-                    #[cfg(feature="test-smp-host")]
                     service_its: None,
-                    #[cfg(feature="test-smp-host")]
                     service_home: None,
                     clock: timer,
                     _timer_irq: binding,
@@ -706,40 +696,14 @@ mod hardware {
             ))
         }
     }
-    /// Run once, after every additive mapping/probe and before display borrowing.
-    /// Any failure is fatal for this boot; do not retry or reclaim any backing.
-    /// # Safety
-    /// Sole bootstrap CPU, no other controller/timer owners, firmware relinquished
-    /// devices; authentic complete unchanged Limine map, retained Acpi and Image
-    /// belonging to this Active. Active/image/ACPI and all fault-handler resources
-    /// must remain permanently alive even on error/unwind. No DMA/remapping owners,
-    /// no aliases of claimed MMIO, no later table/control/descriptor changes.
-    /// Original takeover controls and local masks must still hold. All image data
-    /// (including IRQ storage/stack) is retained RW/NX, text RX. Interrupt handlers
-    /// cannot call Rust, allocate, or borrow foreground state. Architecture-specific
-    /// privilege/access, counter-stability and entry requirements are below.
 
-    /// Actual nontrapping EL1t, DAIF=1111; EL2/3 permit GIC system registers and
-    /// CNTP/CNTPCT/CNTFRQ. Stable truthful CNTFRQ and physical counter epoch.
-    /// Entire interrupt::stack_extent() must be owned image RW/NX, never reused.
-    pub unsafe fn smoke(
-        active: &mut Active,
-        acpi: &Acpi,
-        image: Image,
-        entries: &[&limine::memmap::Entry],
-    ) -> Result<Evidence, Error> {
-        // SAFETY: identical caller contract; the one production preparation path
-        // performs the unchanged smoke, and its controller retains MMIO forever.
-        unsafe { prepare(active, acpi, image, entries, true).map(|(_, evidence)| evidence.expect("timer qualification requested")) }
-    }
 }
 
 // Same retained mapping used by prepare; never a physical discovery address.
-#[cfg(feature="test-smp")]
 pub(crate) const SECONDARY_GICR_VA: usize = 0x5100_0000;
 
-#[cfg(feature="test-smp-host")]
+#[cfg(not(test))]
 #[path="irq_service.rs"]
 mod service;
-#[cfg(feature="test-smp-host")]
+#[cfg(not(test))]
 pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq};

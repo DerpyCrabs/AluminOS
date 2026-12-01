@@ -28,7 +28,7 @@ impl Drop for Mask<'_> {
     }
 }
 unsafe impl NativeServices for Backend {
-    const IDLE_TRACE: bool = true;
+    fn idle_trace(&self) -> bool { true }
     fn observe(&self, event: Observation) {
         assert!(!MASKED.get(), "observer under IRQ mask/metadata transaction");
         let index = match event {

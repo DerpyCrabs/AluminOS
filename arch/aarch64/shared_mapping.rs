@@ -74,9 +74,6 @@ impl LocalMapping<'_> {
             unsafe { active.retire_reserved_inner(owner) }
         })
     }
-    pub(crate) fn map(&mut self, pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, &'static str> {
-        self.map_profiled(pages, layout, None)
-    }
     pub(crate) fn map_profiled(&mut self, pages: Pages<'static>, layout: Layout,
         clock: Option<&super::MappingProfileClock>,
     ) -> Result<OwnedMapping, &'static str> {
@@ -130,14 +127,11 @@ impl LocalMapping<'_> {
     pub(crate) fn with_display<R>(&mut self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, &'static str> {
         self.transaction(|active| active.with_display(operation))
     }
-    pub(crate) fn present(&mut self, frame: &aluminos_scene::Frame) -> Result<(), &'static str> {
-        self.transaction(|active| active.present_display(frame))
-    }
     fn transaction<R>(&mut self, operation: impl FnOnce(&mut Active) -> Result<R, &'static str>) -> Result<R, &'static str> {
         let boundary = Boundary::enter(self)?;
         // SAFETY: same CPU-local guard as before the shared-owner extraction;
         // private operations preserve ARM broadcast BBM and never expose Active.
-        let result=unsafe{self.shared.owner.with_local(ticks,|active|operation(active))}
+        let result=unsafe{self.shared.owner.with_events(ticks, |_| {}, |active|operation(active))}
             .map_err(|error|match error {owner::Error::Poisoned=>"shared mapping poisoned",owner::Error::Operation(error)=>error});
         drop(boundary);
         result

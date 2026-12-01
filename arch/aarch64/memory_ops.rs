@@ -54,3 +54,9 @@ core::arch::global_asm!(
     include_str!("memory-routines/compare-candidate.s"),
     ".popsection",
 );
+
+unsafe extern "C" {
+    pub(super) fn aluminos_arm_compare_candidate(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32;
+    pub(super) fn aluminos_arm_copy_candidate(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void;
+    pub(super) fn aluminos_arm_fill_candidate(dst: *mut core::ffi::c_void, value: core::ffi::c_int, n: usize) -> *mut core::ffi::c_void;
+}

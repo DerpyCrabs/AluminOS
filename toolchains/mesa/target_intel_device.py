@@ -78,8 +78,7 @@ def run(work, sdk, env):
     objects = []
     for path in sources:
         obj = out / (path.stem + '.o')
-        command = target_command(entry, obj, path)
-        command[1:1] = ['-I' + str(dev), '-I' + str(out)]
+        command = target_command(entry, obj, path, includes=[dev, out])
         command += ['-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]
         ninja += ['build ' + ninja_path(obj) + ': cc ' + ninja_path(path),
                   '  command = ' + shlex.join(command).replace('$', '$$')]
@@ -113,12 +112,9 @@ def run(work, sdk, env):
         # Fixture and adapter have different basenames only by directory.
         if path.parent.name == 'fixtures':
             obj = out / 'host-fixture.o'
-        command = target_command(host_entry, obj, path)
-        command[1:1] = ['-I' + str(dev), '-I' + str(out),
-                        '-I' + str(build / 'src/intel/dev'), '-I' + str(build / 'src'),
-                        '-I' + str(build / 'src/intel'),
-                        '-I' + str(source / 'src/intel'),
-                        '-I' + str(source / 'src'), '-I' + str(source / 'include')]
+        command = target_command(host_entry, obj, path, includes=[
+            dev, out, build / 'src/intel/dev', build / 'src', build / 'src/intel',
+            source / 'src/intel', source / 'src', source / 'include'])
         command += ['-UNDEBUG', '-ffunction-sections', '-fdata-sections']
         subprocess.run(command, cwd=host_entry['directory'], env=env, check=True)
         host_objects.append(obj)

@@ -627,7 +627,6 @@ mod native {
         fn aluminos_browser_entry_v1_key(down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
         fn aluminos_browser_entry_v1_pointer(kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32)->u32;
         fn aluminos_browser_entry_v1_interaction_snapshot(out:*mut Snapshot)->u32;
-        #[cfg(feature="test-browser-shell")]
         fn aluminos_shell_v1_interaction_snapshot(view:u64,out:*mut Snapshot)->u32;
     }
     /// One command per outer pump. BUSY keeps the command for the next pump.
@@ -662,15 +661,10 @@ mod native {
     pub fn overlay(owner:&BrowserOwner)->Result<(),u32> {
         let mut snapshot=Snapshot::empty();
         // SAFETY: exact C layout, writable call-local output, live owner frontend.
-        #[cfg(feature="test-browser-shell")]
         let view=match owner.active_input_view() {Some(view)=>view,None=>{owner.clear_preedit();return Ok(());}};
         let status=unsafe{
-            #[cfg(feature="test-browser-shell")]
             if view!=1 {aluminos_shell_v1_interaction_snapshot(view,&mut snapshot)}else{aluminos_browser_entry_v1_interaction_snapshot(&mut snapshot)}
-            #[cfg(not(feature="test-browser-shell"))]
-            aluminos_browser_entry_v1_interaction_snapshot(&mut snapshot)
         };
-        #[cfg(feature="test-browser-shell")]
         if status==0 {owner.observe_editor(&snapshot);}
         let result=if status==12 {Ok(())}else if status==0 {
             if snapshot.preedit.size>4096 || (snapshot.preedit.size!=0&&snapshot.preedit.data.is_null()) {Err(15)}else{

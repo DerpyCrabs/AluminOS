@@ -1,6 +1,4 @@
 //! Real x86 encoder and production permanent store. No privileged instructions.
-// Host fixture: no CXX large boot arena platform selection.
-mod board { pub const CXX_LARGE_BOOT_ARENA: bool = false; }
 #[path = "../../src/boot_memory.rs"]
 mod boot_memory;
 #[path = "../../src/boot_store.rs"]

@@ -59,12 +59,11 @@ impl Publisher{
 impl Drop for Publisher{fn drop(&mut self){DIRECTORY.withdraw(self.owner);self.notify.completion();}}
 pub(crate) fn list()->Vec<Descriptor>{crate::arch::runtime::with_local_interrupts_masked(||DIRECTORY.list())}
 pub(crate) fn claim(key:Key)->Result<Device,Error>{crate::arch::runtime::with_local_interrupts_masked(||{
-    let event=CHANGED.get().ok_or(Error::Device)?.clone();Ok(Device{client:Some(Connection::claim(&DIRECTORY,key)?),event})
+    CHANGED.get().ok_or(Error::Device)?;
+    Ok(Device{client:Some(Connection::claim(&DIRECTORY,key)?)})
 })}
-pub(crate) struct Device{client:Option<Connection>,event:Arc<Event>}
+pub(crate) struct Device{client:Option<Connection>}
 impl Device{
-    pub(crate) fn epoch(&self)->u64{self.event.snapshot()}
-    pub(crate) fn wait(&self,epoch:u64,deadline:u64){self.event.wait(epoch,deadline);}
     pub(crate) fn prepare_wait(&mut self)->Result<bool,Error>{crate::arch::runtime::with_local_interrupts_masked(||{let c=self.client.as_mut().unwrap();c.refresh(&DIRECTORY)?;c.prepare_wait()})}
 }
 impl NetworkDevice for Device{

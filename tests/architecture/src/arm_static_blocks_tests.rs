@@ -1,6 +1,5 @@
 //! Pure ARM descriptor/span tests. No register writes, activation or new unsafe.
-#[path = "../../../arch/aarch64/paging.rs"]
-mod paging;
+use crate::arm_paging as paging;
 use paging::{Context, Format, Snapshot};
 use aluminos_memory::{Manifest, Mapping, MemoryKind as K, Permissions as P, PhysAddr, PhysRange, VirtAddr, VirtRange};
 use aluminos_memory::tables::{self, Decoded, LeafAccess, TableEncoder, TableError, TableId, TableStore};

@@ -44,6 +44,19 @@ pub enum PostCase {
     ExecuteData,
     RetiredAlias,
 }
+impl PreCase {
+    pub const fn id(self) -> Case {
+        match self { Self::Capacity => Case::Capacity, Self::MalformedTable => Case::MalformedTable }
+    }
+}
+impl PostCase {
+    pub const fn id(self) -> Case {
+        match self {
+            Self::WriteText => Case::WriteText, Self::WriteRodata => Case::WriteRodata,
+            Self::ExecuteData => Case::ExecuteData, Self::RetiredAlias => Case::RetiredAlias,
+        }
+    }
+}
 /// Each finite post-activation probe can consume its authority only once.
 /// Architecture owners still verify roots and exception-state restoration per call.
 #[derive(Default)]
@@ -95,14 +108,13 @@ pub struct FaultRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     Setup,
-    WrongPhase,
     WrongError,
     Injection,
     UnexpectedSuccess,
     UnexpectedFault,
     NoFault,
     RepeatedFault,
-    Restore,
+    Restore(Option<[u64; 3]>),
     StateChanged,
 }
 
@@ -118,14 +130,13 @@ impl ProbeError {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Setup => "setup",
-            Self::WrongPhase => "wrong-phase",
             Self::WrongError => "wrong-error",
             Self::Injection => "injection",
             Self::UnexpectedSuccess => "unexpected-success",
             Self::UnexpectedFault => "unexpected-fault",
             Self::NoFault => "no-fault",
             Self::RepeatedFault => "repeated-fault",
-            Self::Restore => "restore",
+            Self::Restore(_) => "restore",
             Self::StateChanged => "state-changed",
         }
     }
@@ -154,7 +165,11 @@ pub fn failed(
     error: ProbeError,
 ) -> core::fmt::Result {
     prefix(w, arch, case)?;
-    writeln!(w, " event=fail reason={}", error.id())
+    write!(w, " event=fail reason={}", error.id())?;
+    if let ProbeError::Restore(Some([stage, expected, actual])) = error {
+        write!(w, " stage={stage} expected={expected:#x} actual={actual:#x}")?;
+    }
+    writeln!(w)
 }
 pub fn rejection(
     w: &mut impl core::fmt::Write,

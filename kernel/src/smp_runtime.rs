@@ -60,6 +60,7 @@ fn install(cpu:usize){
     READY.fetch_or(1<<cpu,Ordering::Release);
 }
 fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
+    crate::smp_host_probe::secondary(cpu,host,frames);
     install(cpu);
     let s=state();let scheduler=require(s.homes.current());
     let mut service = (s.hooks.service)(scheduler, frames);
@@ -86,20 +87,25 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
     let homes=require(unsafe{Homes::new(domain.clone(),64,arch::runtime::current_cpu_index)});
     let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Mutex::new(None)}));
     assert!(STATE.compare_exchange(ptr::null_mut(),s,Ordering::Release,Ordering::Relaxed).is_ok());
-    install(0);
+    if !crate::smp_host_probe::enabled() { install(0); }
     (hooks.log)(format_args!("AluminOS: SMP BEGIN cpus={cpus}"));
     // SAFETY: same permanent Host/roots; CPU0 retains Runtime, APs use shared
     // services and own scheduler. All roots acknowledge before application work.
     let running=require(unsafe{prepared.start_host(host,home)});
+    if crate::smp_host_probe::enabled() {
+        require(crate::smp_host_probe::primary(host, &running));
+        install(0);
+    }
     *state().primary.lock()=Some(running.primary_counter());
     let start=host.now_ns();
     while READY.load(Ordering::Acquire)!=online_mask() {
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
         core::hint::spin_loop();
     }
-    (hooks.log)(format_args!("AluminOS: SMP ONLINE cpus={cpus} mask={:#x}", READY.load(Ordering::Acquire)));
+    (hooks.log)(format_args!("AluminOS: SMP ONLINE cpus={cpus} mask={:#x}", ready_mask()));
     running
 }
+pub(crate) fn ready_mask()->u64 {READY.load(Ordering::Acquire)}
 fn online_mask()->u64 {u64::MAX >> (64 - homes().cpu_count())}
 pub(crate) fn stop_joined(){
     assert_eq!(arch::runtime::current_cpu_index(),Some(0));

@@ -1,8 +1,10 @@
 //! Concurrent production wait-identity lifetime test, without scheduler parking.
 #![forbid(unsafe_code)]
-use super::{Arc, WaitRegistry, WaitToken};
+use alloc::sync::Arc;
+use crate::personality_backend::WaitRegistry;
+use aluminos_scheduler::WaitToken;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::smp_frames::{barrier, ROUNDS};
+use crate::arch::smp_frames::{barrier, ROUNDS};
 static REGISTRY: spin::Mutex<Option<WaitRegistry>> = spin::Mutex::new(None);
 static RETAINED: spin::Mutex<[Option<Arc<WaitToken>>; 4]> = spin::Mutex::new([const { None }; 4]);
 static COMPLETED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -48,7 +50,7 @@ pub(crate) fn exercise(id: usize, ticks: fn() -> u64, frequency: u64) -> Result<
 pub(crate) fn elapsed(id: usize) -> u64 { ELAPSED[id].load(Ordering::Acquire) }
 pub(crate) fn finish() -> bool {
     let registry = REGISTRY.lock().take();
-    registry.is_some_and(|r| r.entries.iter().all(Option::is_none))
+    registry.is_some_and(|r| r.is_empty())
         && RETAINED.lock().iter().all(Option::is_none)
         && (0..4).all(|id| COMPLETED[id].load(Ordering::Acquire) == ROUNDS)
 }

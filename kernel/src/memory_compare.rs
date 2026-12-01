@@ -2,11 +2,10 @@
 use crate::{acpi_host::BootstrapHost, personality_backend::Backend};
 use aluminos_acpi::host::Host;
 use aluminos_native_services::{MappingAccess, MappingLease, NativeServices};
-use core::{fmt::Arguments, hint::black_box};
-type Compare = unsafe extern "C" fn(*const u8, *const u8, usize) -> i32;
+use core::{ffi::c_void, fmt::Arguments, hint::black_box};
+pub(crate) type Compare = unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32;
 unsafe extern "C" {
-    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
-    fn aluminos_arm_compare_candidate(a: *const u8, b: *const u8, n: usize) -> i32;
+    fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32;
 }
 const CAPACITY: usize = 17 * 4096;
 fn view(mapping: &mut impl MappingLease) -> &mut [u8] {
@@ -19,7 +18,7 @@ fn compare(f: Compare, a: &[u8], b: &[u8]) -> i32 {
     assert_eq!(a.len(), b.len());
     // SAFETY: both borrowed slices cover the complete readable ranges, including
     // aliasing and empty ranges. The actual linked symbols implement this ABI.
-    unsafe { black_box(f)(black_box(a.as_ptr()), black_box(b.as_ptr()), black_box(a.len())) }.signum()
+    unsafe { black_box(f)(black_box(a.as_ptr().cast()), black_box(b.as_ptr().cast()), black_box(a.len())) }.signum()
 }
 fn check(a: &mut [u8], b: &mut [u8]) {
     a.fill(0x80); b.fill(0x80);
@@ -42,7 +41,7 @@ fn check(a: &mut [u8], b: &mut [u8]) {
                 aa.fill(0x80); bb.fill(0x80);
                 aa[at]=0xff; bb[at]=0x7f;
                 if at+1<n { aa[n-1]=0; bb[n-1]=0xff; }
-                for f in [memcmp as Compare,aluminos_arm_compare_candidate as Compare] {
+                for f in core::iter::once(memcmp as Compare).chain(crate::arch::COMPARE_CANDIDATE) {
                     assert_eq!(compare(f,aa,bb),1);
                     assert_eq!(compare(f,bb,aa),-1);
                 }
@@ -51,7 +50,7 @@ fn check(a: &mut [u8], b: &mut [u8]) {
     }
 }
 fn check_pair(a: &mut [u8], b: &mut [u8]) {
-    for f in [memcmp as Compare, aluminos_arm_compare_candidate as Compare] {
+    for f in core::iter::once(memcmp as Compare).chain(crate::arch::COMPARE_CANDIDATE) {
         assert_eq!(compare(f,a,b),0);
         assert_eq!(compare(f,a,a),0);
         if !a.is_empty() { for at in [0,a.len()/2,a.len()-1] {
@@ -82,9 +81,9 @@ pub fn run(backend: &Backend, host: &BootstrapHost, mut emit: impl FnMut(Argumen
                     let aa=&mut a[ao..ao+n]; let bb=&mut b[bo..bo+n];
                     aa.fill(0x80); bb.fill(0x80);
                     if let Some(at)=at { aa[at]=0xff; bb[at]=0x7f; }
-                    for (name,f) in [("memcmp",memcmp as Compare),("candidate",aluminos_arm_compare_candidate as Compare)] {
+                    for (name,f) in core::iter::once(("memcmp",memcmp as Compare)).chain(crate::arch::COMPARE_CANDIDATE.map(|f|("candidate",f))) {
                         for trial in -3..11 {
-                            let function=black_box(f); let ap=aa.as_ptr(); let bp=bb.as_ptr();
+                            let function=black_box(f); let ap=aa.as_ptr().cast::<c_void>(); let bp=bb.as_ptr().cast::<c_void>();
                             let start=host.now_ns();
                             for _ in 0..iterations {
                                 // SAFETY: retained owned leases cover both n-byte

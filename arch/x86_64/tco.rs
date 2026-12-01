@@ -16,7 +16,7 @@ pub(crate) fn start_lease(now: u64, seconds: u16, port: u16, value: u8) {
 fn renew_deadline(now: u64) -> bool {
     let interval = INTERVAL.load(Ordering::Acquire);
     if interval == 0 { return false; }
-    DEADLINE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |expiry| {
+    DEADLINE.try_update(Ordering::AcqRel, Ordering::Acquire, |expiry| {
         (now < expiry).then(|| expiry.max(now.saturating_add(interval)))
     }).is_ok()
 }

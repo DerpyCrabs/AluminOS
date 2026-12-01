@@ -13,9 +13,11 @@ impl LeafSize {
     fn count(self)->u64 {match self {Self::Small4K=>512,Self::Big64K=>32}}
     fn opposite(self)->Self {match self {Self::Small4K=>Self::Big64K,Self::Big64K=>Self::Small4K}}
 }
+#[cfg(test)]
 pub const TABLE_BYTES: usize = 5 * 4096;
 pub const VA_BASE: u64 = 0x200000;
 pub const VA_LIMIT: u64 = 1<<49;
+#[cfg(test)]
 pub const VA_BYTES: u64 = VA_LIMIT-VA_BASE;
 #[derive(Debug,PartialEq,Eq)]
 pub enum Error { Bounds, Address, Overlap }
@@ -133,6 +135,7 @@ pub fn build_reserved(out:&mut [u8],root:u64,mappings:&[Mapping],reserved:&[Rese
 /// Locate a 4 KiB PTE in an existing owned tree. This does not allocate missing
 /// directories or confer authority to change a mapping. The caller must stop
 /// users of the address space and invalidate translations after publication.
+#[cfg(test)]
 pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Result<u64,Error>)->Result<usize,Error> {
     if root==0 || root&4095!=0 || bytes<4096 || bytes&4095!=0
         || root.checked_add(bytes as u64).is_none_or(|end|end>1<<40)
@@ -159,6 +162,7 @@ pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Resul
 pub struct Page {pub physical:u64,pub aperture:Aperture,pub kind:u8,pub raw_compressed:bool}
 impl Page {
     pub fn coherent(physical:u64)->Self {Self {physical,aperture:Aperture::CoherentRam,kind:0,raw_compressed:false}}
+    #[cfg(test)]
     pub fn entry(self)->Result<u64,Error> {self.entry_for(LeafSize::Small4K)}
     pub fn entry_for(self,size:LeafSize)->Result<u64,Error> {
         let (limit,flags)=match self.aperture {Aperture::Vram=>(1<<37,1),Aperture::CoherentRam=>(1<<40,13)};
@@ -169,12 +173,14 @@ impl Page {
         Ok((self.physical>>4)|flags|(u64::from(self.kind)<<56)|if self.raw_compressed {1<<36}else{0})
     }
 }
+#[cfg(test)]
 pub fn page_entry(physical:u64,aperture:Aperture)->Result<u64,Error> {
     Page {physical,aperture,kind:0,raw_compressed:false}.entry()
 }
 
 /// Compare the complete old mapping, including aperture and image kind. An
 /// equal physical address alone does not authorize replacing a different leaf.
+#[cfg(test)]
 pub fn leaf_transition(observed:u64,old:Option<Page>,new:Option<Page>)->Result<u64,Error> {
     leaf_transition_sized(observed,old,new,LeafSize::Small4K)
 }
@@ -196,6 +202,7 @@ pub fn invalidate_pdb(root:u64)->Result<[u32;3],Error> {
 
 /// Validate an idle coherent-RAM leaf transition before any store. None is an
 /// absent PTE, not physical address zero. Numeric addresses convey no ownership.
+#[cfg(test)]
 pub fn page_transition(observed:u64,old:Option<u64>,new:Option<u64>)->Result<u64,Error> {
     leaf_transition(observed,old.map(Page::coherent),new.map(Page::coherent))
 }
@@ -217,6 +224,7 @@ pub struct LeafBatch<'a,T:Tables> {
     cached:Option<(u64,u64)>,size:LeafSize,
 }
 impl<'a,T:Tables> LeafBatch<'a,T> {
+    #[cfg(test)]
     pub fn new(tables:&'a mut T,root:u64)->Result<Self,Error> {
         if root==0 || root&4095!=0 || root>=1<<40 {return Err(Error::Address);}
         Self::with_size(tables,root,LeafSize::Small4K)
@@ -253,14 +261,17 @@ impl<'a,T:Tables> LeafBatch<'a,T> {
 /// Grow a small-page path in an idle VM. On failure, the caller must keep the
 /// queue stopped: already published empty directories remain owned, not freed.
 /// This deliberately does not reclaim directories when a leaf is unmapped.
+#[cfg(test)]
 pub fn grow_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<u64,Error> {
     walk_leaf(tables,root,va,create)?.ok_or(Error::Address)
 }
 /// An absent directory is an unmapped address, distinct from malformed or
 /// foreign table storage. This read-only walk never allocates directories.
+#[cfg(test)]
 pub fn lookup_leaf(tables:&mut impl Tables,root:u64,va:u64)->Result<Option<u64>,Error> {
     walk_leaf(tables,root,va,false)
 }
+#[cfg(test)]
 fn walk_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<Option<u64>,Error> {
     walk_leaf_sized(tables,root,va,create,LeafSize::Small4K)
 }

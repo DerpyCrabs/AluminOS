@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_video.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_video.rs"]
 mod video;
 
 #[test]

@@ -26,9 +26,6 @@ impl Frames {
     pub fn submit(&mut self,frame:ShellFrame)->u64 {
         let id=self.identity();self.layout=Some((id,Arc::new(frame)));id
     }
-    pub fn capture(&mut self,view:u64,configure:u64,viewport:(u32,u32))->u64 {
-        self.capture_regions(view,configure,viewport,Vec::new())
-    }
     pub fn capture_regions(&mut self,view:u64,configure:u64,viewport:(u32,u32),regions:Vec<(u64,aluminos_scene::Rect)>)->u64 {
         assert!(view!=0 && viewport.0!=0 && viewport.1!=0,"authenticated recording viewport");
         let id=self.identity();

@@ -77,13 +77,17 @@ fn mapping_publication_checks_arena_identity_slot_expected_and_validity() {
     assert!(publication_offset(u64::MAX - 4095, 512, 4, &w, 0).is_err());
 }
 
-#[path = "../../../arch/aarch64/paging.rs"]
-mod arm_paging;
-#[path = "../../../arch/x86_64/paging.rs"]
-mod x86_paging;
+use crate::arm_paging;
+use crate::x86_paging;
 use aluminos_memory::tables::{PreparedExtension, TableEncoder, VerifiedTables, build};
 #[test]
 fn mapping_real_arena_publication_with_both_encoders_and_recovery() {
+    // Debug builds retain several by-value copies of the 8192-entry manifest
+    // while publishing a recoverable extension. Size only this test thread.
+    std::thread::Builder::new().stack_size(64 * 1024 * 1024)
+        .spawn(exercise_arenas).unwrap().join().unwrap();
+}
+fn exercise_arenas() {
     let (start, end) = crate::boot_store::arena_virtual_extent();
     // SAFETY: sole test acquires this permanent static backing exactly once;
     // numeric physical identity is synthetic. No active hardware tables are used.
@@ -129,7 +133,7 @@ fn exercise<F: TableEncoder>(mut store: crate::boot_store::Store, format: F) {
     assert!(retained.covers(old));
     assert!(store.retain_manifest(&manifest).is_err());
     assert!(retained.covers(old));
-    let v = build::<_, _, 512, 512>(store, format, manifest)
+    let v = build::<_, _, 512, {crate::boot_memory::MAP_CAPACITY}>(store, format, manifest)
         .unwrap()
         .verify()
         .unwrap();
@@ -163,16 +167,26 @@ fn exercise<F: TableEncoder>(mut store: crate::boot_store::Store, format: F) {
     // A second publication cannot overwrite the now-valid ancestor.
     assert!(unsafe { publication.publish(&[first], allocated) }.is_err());
     assert_eq!(v.inspect_roots(&roots).unwrap(), v.report());
+    let allocated=v.report().table_pages;
+    let removal=v.try_prepare_change::<64>(request,None).unwrap_or_else(|_|panic!("owned removal rejected"));
+    let v=removal.publish(|writes| {
+        // SAFETY: the change planner inspected these exact leaves in this
+        // test's exclusively owned arena; there are no CPUs walking its roots.
+        unsafe {publication.replace(writes,allocated,0)}
+    }).unwrap();
+    assert!(v.covers(old));
+    assert!(!v.covers(request));
+    assert_eq!(v.inspect_roots(&roots).unwrap().leaf_pages,1);
     println!(
         "mapping sizes: owner={} plan={} recoverable_result={}",
-        core::mem::size_of::<VerifiedTables<crate::boot_store::Store, F, 512, 512>>(),
-        core::mem::size_of::<PreparedExtension<crate::boot_store::Store, F, 512, 512, 64>>(),
+        core::mem::size_of::<VerifiedTables<crate::boot_store::Store, F, 512, {crate::boot_memory::MAP_CAPACITY}>>(),
+        core::mem::size_of::<PreparedExtension<crate::boot_store::Store, F, 512, {crate::boot_memory::MAP_CAPACITY}, 64>>(),
         core::mem::size_of::<
             Result<
-                PreparedExtension<crate::boot_store::Store, F, 512, 512, 64>,
+                PreparedExtension<crate::boot_store::Store, F, 512, {crate::boot_memory::MAP_CAPACITY}, 64>,
                 (
                     TableError,
-                    VerifiedTables<crate::boot_store::Store, F, 512, 512>
+                    VerifiedTables<crate::boot_store::Store, F, 512, {crate::boot_memory::MAP_CAPACITY}>
                 ),
             >,
         >()

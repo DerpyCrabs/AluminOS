@@ -28,7 +28,7 @@ pub struct Device<K:Copy> {owner:u64,sequence:u64,interface:Interface,requests:V
 impl<K:Copy> Device<K> {
     pub fn new(interface:Interface)->Result<Self>{
         static NEXT:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(1);
-        let owner=NEXT.fetch_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Bounds)?;
+        let owner=NEXT.try_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Bounds)?;
         let count=match interface.mode{Mode::HighSpeed=>1,Mode::SuperSpeed{streams}=>usize::from(streams.min(16).saturating_sub(1))};
         if count==0{return Err(Error::Bounds);}
         Ok(Self{owner,sequence:0,interface,requests:(0..count).map(|_|None).collect(),failed:false,luns:[false;256],used_tags:alloc::vec![false;count],recovery_token:None,recovery_broken:false})

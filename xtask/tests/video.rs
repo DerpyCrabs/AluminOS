@@ -7,7 +7,6 @@ fn inputs(key:&str)->Option<String>{match key {
 fn video_is_explicit_fixed_hardware_and_uses_normal_audio(){
     assert!(!ImageCase::ALL.contains(&ImageCase::BrowserVideo));
     assert_eq!(ImageCase::BrowserVideo.id(),"browser-video");
-    assert_eq!(ImageCase::BrowserVideo.feature(),Some("test-browser-audio-large"));
     assert!(ImageCase::BrowserVideo.uses_browser_audio());
     let mut args=xtask::qemu_args_for_case(Arch::Aarch64,std::path::Path::new("/fat"),std::path::Path::new("/code"),std::path::Path::new("/vars"),ImageCase::BrowserVideo);
     assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,ImageCase::BrowserVideo,&args).is_ok());

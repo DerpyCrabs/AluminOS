@@ -30,9 +30,7 @@ fn retained_stress_guest_revalidation() {
 #[test]
 fn network_identity_and_nonce_evidence() {
     assert_eq!(ImageCase::ALL.len(), 16);
-    assert_eq!(ImageCase::Network.feature(), Some("test-network"));
     assert!(ImageCase::Network.uses_display());
-    assert_eq!(ImageCase::Cxx.feature(), Some("test-cxx"));
     assert!(ImageCase::Cxx.uses_display());
     assert!(ImageCase::Cxx.uses_network());
     let path = std::path::Path::new("/fixture");

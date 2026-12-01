@@ -33,8 +33,9 @@ def run(work, sdk, env):
         if path.name == 'lib.rs':
             text = '#![no_std]\nextern crate alloc;\nmod runtime;\n' + text
         write_changed(out / path.name, text.encode())
-    write_changed(out / 'runtime.rs', Path(__file__).with_name('nak_runtime.rs').read_bytes() +
-                  b'\nunsafe extern "C" { pub fn roundf(x: f32) -> f32; }\n')
+    write_changed(out / 'compile_guard.rs', Path(__file__).with_name('compile_guard.rs').read_bytes())
+    write_changed(out / 'runtime.rs', b'#[path = "compile_guard.rs"] pub mod panic;\n'
+                  b'unsafe extern "C" { pub fn roundf(x: f32) -> f32; }\n')
     generate_files(['python3', str(nil / 'nil_format_table_gen.py'), '--csv', str(nil / 'nil_formats.csv'),
                     '--out-h', str(out / 'nil_format_table.h'), '--out-c', str(out / 'nil_format_table.c')],
                    [out / 'nil_format_table.h', out / 'nil_format_table.c'], env=env)

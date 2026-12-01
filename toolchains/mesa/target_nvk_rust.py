@@ -39,7 +39,7 @@ def prepare_sources(work):
             if relative.as_posix() == "video/decode/h264.rs":
                 text = adapt_h264(text)
             if relative.as_posix() == 'lib.rs':
-                text = '#![no_std]\n#[macro_use] extern crate alloc;\n' + text
+                text = '#![no_std]\nextern crate alloc;\n' + text
             write_changed(output, text.encode())
 
 

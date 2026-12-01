@@ -21,6 +21,16 @@ pub enum Error {
     Count { expected: u64, observed: u64 },
     Timeout,
 }
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Allocation(error) => write!(f, "allocation: {error:?}"),
+            Self::Runtime(error) => write!(f, "runtime: {error:?}"),
+            Self::Count { expected, observed } => write!(f, "timer count expected {expected}, observed {observed}"),
+            error => write!(f, "{error:?}"),
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Evidence {
     pub frequency_hz: u64,

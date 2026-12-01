@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Build the full no_std NAK Rust compiler for the native x86_64 C ABI."""
+"""Build the full no_std NAK Rust compiler for the selected native C ABI."""
 import json
 import hashlib
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 
 from check_nak import adapt_nak, prepare_nak
-from target_bindings import meson_strings
+from target_bindings import meson_strings, rust_target
 from target_nak_c import write_changed
 
 
@@ -66,7 +67,12 @@ def _generate_headers(source, out, env):
     subprocess.run(['python3', str(headers / 'lib_rs_gen.py'), '--out-rs', str(out / 'lib.rs'),
                     *map(str, generated)], env=env, check=True)
     for path in generated:
-        path.write_text(path.read_text().replace('std::ops::', 'core::ops::'))
+        text = path.read_text().replace('std::ops::', 'core::ops::')
+        for trait in ('Mthd', 'ArrayMthd'):
+            declaration = f'use crate::{trait};\n'
+            if not re.search(rf'\b{trait}\b', text.replace(declaration, '')):
+                text = text.replace(declaration, '')
+        path.write_text(text)
     (out / 'lib.rs').write_text('#![no_std]\n' + (out / 'lib.rs').read_text())
 
 
@@ -127,7 +133,7 @@ rustc_hash = {{ package = "aluminos-rustc-hash", path = "rustc_hash" }}
     for name in ('mesa_util', 'nvidia_headers', 'nak_latencies', 'nak_ir_proc'):
         deps += f'{name} = {{ path = "{name}" }}\n'
     manifest(out, 'aluminos-nak', deps, suffix='\n[workspace]\n[profile.release]\nopt-level = 3\npanic = "unwind"\n')
-    target = Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json'
+    target = rust_target()
     command = ['cargo', 'build', '--manifest-path', str(out / 'Cargo.toml'), '--release',
                '--message-format=json-render-diagnostics', '-Zbuild-std=core,alloc',
                '-Zbuild-std-features=', '-Zjson-target-spec', '--target', str(target)]

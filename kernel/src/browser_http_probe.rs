@@ -55,8 +55,7 @@ fn fingerprint(bytes: Bytes) -> u64 {
 }
 unsafe extern "C" fn headers(id: u64, status: u32, fields: *const Header, len: usize) {
     let owner = owner();
-    #[cfg(feature="test-smp-http-stress")]
-    if id >= 100 { stress_headers(owner, id, status); return; }
+    if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100 { stress_headers(owner, id, status); return; }
     check((id == 1 || id == 2) && status == 200 && len > 0 && len <= 128 && !fields.is_null());
     // SAFETY: authentic native header callback borrows descriptor array retained
     // by the active Capture; nested dispatch cannot destroy this active capture.
@@ -74,11 +73,10 @@ unsafe extern "C" fn headers(id: u64, status: u32, fields: *const Header, len: u
     let mut s = STATE.lock(); check(s.chunks > 0); s.nested = true;
 }
 unsafe extern "C" fn chunk(id: u64, bytes: Bytes) {
-    owner(); check((id == 1 || id == 2 || (cfg!(feature="test-smp-http-stress") && id >= 100)) && bytes.size > 0 && bytes.size <= 512 && !bytes.data.is_null());
+    owner(); check((id == 1 || id == 2 || (crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100)) && bytes.size > 0 && bytes.size <= 512 && !bytes.data.is_null());
     // SAFETY: actual retained native body delivery, synchronous borrow only.
     let bytes = unsafe { core::slice::from_raw_parts(bytes.data, bytes.size) };
-    #[cfg(feature="test-smp-http-stress")]
-    if id >= 100 { stress_chunk(id, bytes); return; }
+    if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100 { stress_chunk(id, bytes); return; }
     if id == 2 { check(PANIC.load(Ordering::Acquire) && bytes.iter().all(|b| *b == b'a')); return; }
     let mut s = STATE.lock(); check(s.headers == 1 && !s.finished && s.received + bytes.len() <= s.expected.len());
     check(bytes == &s.expected[s.received..s.received + bytes.len()]);
@@ -86,8 +84,7 @@ unsafe extern "C" fn chunk(id: u64, bytes: Bytes) {
 }
 unsafe extern "C" fn finish(id: u64, error: u32) {
     owner();
-    #[cfg(feature="test-smp-http-stress")]
-    if id >= 100 { stress_finish(id, error); return; }
+    if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100 { stress_finish(id, error); return; }
     if id == 2 {
         check(error == 8 && DESTROYED.load(Ordering::Acquire) && !FAILED.swap(true, Ordering::AcqRel)); return;
     }
@@ -112,8 +109,7 @@ pub(crate) fn exercise(owner: &'static BrowserOwner) {
     };
     while !STATE.lock().finished { owner.probe_runtime().dispatch_one(); }
     owner.probe_runtime().cancel_task(timer);
-    #[cfg(feature="test-smp-http-stress")]
-    {
+    if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() {
         // SAFETY: start copies every descriptor synchronously; the closure lends
         // only stack-owned requests, exactly as the initial request above.
         unsafe { stress(owner, |request| owner.start(request)); }
@@ -149,15 +145,11 @@ pub(crate) fn terminal_publication(published: bool) {
 
 
 // Dedicated large-run fixture: CPU0 alone consumes real owner-executor callbacks.
-#[cfg(feature="test-smp-http-stress")]
 #[derive(Clone, Copy)]
 struct StressSlot { id: u64, headers: bool, bytes: usize, done: bool }
-#[cfg(feature="test-smp-http-stress")]
 struct Stress { slots: [StressSlot;32], shutdown: bool, terminals: [bool; 32] }
-#[cfg(feature="test-smp-http-stress")]
 static STRESS: spin::Mutex<Stress> = spin::Mutex::new(Stress {
     slots: [StressSlot { id:0, headers:false, bytes:0, done:true };32], shutdown:false, terminals:[false;32] });
-#[cfg(feature="test-smp-http-stress")]
 fn stress_headers(owner: &BrowserOwner, id: u64, status: u32) {
     let mut state = STRESS.lock();
     check(!state.shutdown);
@@ -168,7 +160,6 @@ fn stress_headers(owner: &BrowserOwner, id: u64, status: u32) {
     drop(state);
     if cancel { owner.cancel(id); }
 }
-#[cfg(feature="test-smp-http-stress")]
 fn stress_chunk(id: u64, bytes: &[u8]) {
     let mut state = STRESS.lock();
     check(!state.shutdown);
@@ -182,7 +173,6 @@ fn stress_chunk(id: u64, bytes: &[u8]) {
     }
     s.bytes += bytes.len();
 }
-#[cfg(feature="test-smp-http-stress")]
 fn stress_finish(id: u64, error: u32) {
     let mut state = STRESS.lock();
     if state.shutdown {
@@ -196,7 +186,6 @@ fn stress_finish(id: u64, error: u32) {
         s.done = true;
     }
 }
-#[cfg(feature="test-smp-http-stress")]
 fn stress(owner: &BrowserOwner, mut start: impl FnMut(&Request) -> u32) {
     let began = owner.now_ms();
     for batch in (0..9968u64).step_by(32) {

@@ -9,7 +9,7 @@ import struct
 import subprocess
 
 from generated import generate_files
-from target_bindings import target_command, meson_strings
+from target_bindings import target_command, meson_strings, architecture
 from target_nak_c import write_changed, ninja_path
 from target_nvk_rust import generate_header, generate_bindings
 
@@ -21,11 +21,10 @@ def replace_once(text, old, new):
 
 
 def native_cache_header(repository, target):
-    # Native NVK currently has an x86_64 SDK/ELF contract. Do not silently
-    # compile a weaker generic fence for an unqualified architecture.
-    if target != 'x86_64':
+    if target not in ('x86_64', 'aarch64'):
         raise ValueError('native NVK cache ordering is not qualified for ' + target)
-    return repository / 'arch/x86_64/nvk_native_cache.h'
+    return repository / 'arch' / target / 'nvk_native_cache.h'
+
 
 
 def native_build_id(root, cache_header=None):
@@ -38,9 +37,9 @@ def native_build_id(root, cache_header=None):
             digest.update(path.relative_to(root).as_posix().encode() + b'\0')
             digest.update(len(data).to_bytes(8, 'little'))
             digest.update(data)
-    cache_header = cache_header or native_cache_header(Path(__file__).resolve().parents[2], 'x86_64')
+    cache_header = cache_header or native_cache_header(Path(__file__).resolve().parents[2], architecture())
     data = cache_header.read_bytes()
-    digest.update(b'arch/x86_64/nvk_native_cache.h\0')
+    digest.update(f'arch/{cache_header.parent.name}/nvk_native_cache.h\0'.encode())
     digest.update(len(data).to_bytes(8, 'little'))
     digest.update(data)
     return digest.digest()
@@ -202,12 +201,12 @@ def verify_no_kernel_winsys(symbols):
             raise ValueError('kernel winsys dependency in native NVK: ' + parts[0])
 
 
-def nvk_command(entry, output, source):
+def nvk_command(entry, output, source, includes=()):
     # The runtime entry supplies the SDK ABI/include definitions. Its extra
     # MSVC portability checks are not part of upstream NVK's compile flags.
     msvc_only = {'-Werror=pointer-arith', '-Werror=vla',
                  '-Werror=gnu-empty-initializer', '-Wgnu-pointer-arith'}
-    return [arg for arg in target_command(entry, output, source) if arg not in msvc_only]
+    return [arg for arg in target_command(entry, output, source, includes) if arg not in msvc_only]
 
 
 def run(work, sdk, env):
@@ -225,7 +224,7 @@ def run(work, sdk, env):
     write_changed(out / 'nil.h', b'#include "drm-uapi/drm_fourcc.h"\n' +
                   (work / 'target-nak-c/nil.h').read_bytes())
     generate_header(work)
-    cache_header = native_cache_header(Path(__file__).resolve().parents[2], 'x86_64')
+    cache_header = native_cache_header(Path(__file__).resolve().parents[2], architecture())
     write_changed(out / 'nvk_native_cache.h', cache_header.read_bytes())
     write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
     write_changed(out / 'nvk_native_exec_batch.h', Path(__file__).with_name('nvk_native_exec_batch.h').read_bytes())

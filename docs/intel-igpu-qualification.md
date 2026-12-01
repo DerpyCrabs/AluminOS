@@ -120,6 +120,9 @@ is not the guest's VFIO domain.
 
 The earlier Linux-only fixture remains available through `intel-gpu-prepare` and
 `intel-gpu-check`. It proves assignment/recovery, not native AluminOS rendering.
+For a live session, `scripts/remote.sh intel-gpu-check --machine mind --host-only`
+checks three 1 MiB Vulkan fills and readbacks on the active i915 device while
+the graphical session keeps ownership.
 See QEMU's [IGD assignment documentation](https://github.com/qemu/qemu/blob/master/docs/igd-assign.txt)
 and Intel's [timestamp decoding reference](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/gt/intel_gt_clock_utils.c).
 

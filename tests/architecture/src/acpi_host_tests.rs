@@ -1,8 +1,27 @@
 //! Pure production bookkeeping only: no Runtime construction, AML or hardware I/O.
-#[path = "../../../kernel/src/acpi_host.rs"]
-mod host;
+use crate::acpi_host as host;
 use aluminos_acpi::host::HostError;
 use host::*;
+#[test]
+fn remote_shared_reads_survive_cpu0_transactions_until_poison() {
+    let admission = HostAdmission::new();
+    let owner = admission.enter().unwrap();
+    assert!(admission.enter().is_none());
+    assert!(!admission.counter_read_allowed());
+    assert!(!admission.shared_read_allowed(0));
+    assert!(admission.shared_mapping_allowed(1));
+    owner.publish_foreground(false);
+    drop(owner);
+    assert!(admission.counter_read_allowed());
+    assert!(!admission.foreground_available());
+    assert!(!admission.shared_mapping_allowed(0));
+    let owner = admission.enter().unwrap();
+    owner.publish_foreground(true);
+    owner.poison();
+    drop(owner);
+    assert!(!admission.foreground_available());
+    assert!(!admission.shared_read_allowed(1));
+}
 #[test]
 fn idle_timer_generation_never_cancels_a_newer_or_active_lease() {
     let mut state=IdleTimerState::default();
@@ -38,6 +57,9 @@ fn acpi_host_extent_pool() {
     let second = pool.insert(8).unwrap();
     assert_ne!(first, second);
     assert_eq!(pool.get(first), Err(HostError::Invalid));
+    assert!(pool.get_mut(first).is_err());
+    *pool.get_mut(second).unwrap() = 12;
+    assert_eq!(pool.get(second), Ok(&12));
     pool.insert(9).unwrap();
     assert_eq!(pool.insert(10), Err(HostError::NoMemory));
     // Mask policy moved to the production CPU-local adapter; irq_tokens_tests

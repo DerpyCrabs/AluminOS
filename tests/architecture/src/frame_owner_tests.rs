@@ -1,6 +1,6 @@
 //! Tests of production numeric helpers only. No fake Active and no RAM access.
 #[path = "../../../kernel/src/frame_owner.rs"]
-mod frame_owner;
+pub mod frame_owner;
 use crate::boot_memory::Image;
 use aluminos_memory::{PAGE_SIZE, PhysAddr, PhysRange};
 use frame_owner::{Error, backing, usable_ranges};

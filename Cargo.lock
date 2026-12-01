@@ -395,6 +395,7 @@ dependencies = [
  "aluminos-platform",
  "aluminos-scene",
  "aluminos-virtio",
+ "spin 0.12.3",
 ]
 
 [[package]]

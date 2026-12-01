@@ -54,7 +54,7 @@ impl Space {
         }
         let limit=address.checked_add(bytes).filter(|v|*v<=end).ok_or(Error::Exhausted)?;
         self.regions.try_reserve(1).map_err(|_|Error::Exhausted)?;
-        let id=NEXT_ID.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Exhausted)?;
+        let id=NEXT_ID.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Exhausted)?;
         let index=self.regions.partition_point(|r|r.start<address);
         self.regions.insert(index,Region {id,start:address,end:limit});
         Ok(Lease {id,address,bytes})
@@ -71,7 +71,7 @@ impl Space {
     /// Physical mapping/backing lifetime remains the VM owner's responsibility.
     pub fn renew(&mut self,lease:&Lease)->Result<Lease,Error> {
         let region=self.regions.iter_mut().find(|r|r.id==lease.id).ok_or(Error::Foreign)?;
-        let id=NEXT_ID.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Exhausted)?;
+        let id=NEXT_ID.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Exhausted)?;
         region.id=id;
         Ok(Lease {id,address:lease.address,bytes:lease.bytes})
     }

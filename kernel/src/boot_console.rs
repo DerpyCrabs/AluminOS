@@ -61,37 +61,29 @@ impl Write for Log {
 fn with_log<R>(operation: impl FnOnce(&mut Log) -> R) -> R {
     crate::arch::runtime::with_local_interrupts_masked(|| operation(&mut LOG.lock()))
 }
-pub fn install(display: ValidatedBootDisplay) {
-    if display.info().width() >= 8 && display.info().height() >= 16 {
-        with_log(|log| log.screen = Some(Screen { display, x: 0, y: 0 }));
-    }
+pub fn set_screen(display: Option<ValidatedBootDisplay>) {
+    with_log(|log| log.screen = display.filter(|d| d.info().width() >= 8 && d.info().height() >= 16)
+        .map(|display| Screen { display, x: 0, y: 0 }));
 }
 pub(crate) fn journal_line(args: fmt::Arguments<'_>) {
     with_log(|log| { let _ = writeln!(log.journal, "{args}"); });
 }
-pub fn release_screen() { with_log(|log| log.screen = None); }
-pub fn put(byte: u8) { with_log(|log| log.put(byte)); }
+pub fn release_screen() { set_screen(None); }
+pub fn put(byte: u8) { write_bytes(core::slice::from_ref(&byte)); }
+pub(crate) fn write_bytes(bytes: &[u8]) {
+    with_log(|log| { for &byte in bytes { log.put(byte); } });
+}
 pub fn panic(info: &core::panic::PanicInfo<'_>) {
     crate::arch::runtime::with_local_interrupts_masked(|| {
         if let Some(mut log) = LOG.try_lock() { let _ = writeln!(log, "\n{info}"); }
+        persist_for_reset();
     });
 }
 
 /// Persist the journal's backing memory before a supervised firmware reset.
 /// Flushing cache lines needs no log lock and can run if its owner has failed.
 pub(crate) fn persist_for_reset() {
-    let cpu = core::arch::x86_64::__cpuid(1);
-    let line = ((cpu.ebx as usize >> 8) & 255) * 8;
-    if cpu.edx & (1 << 19) == 0 || line == 0 { return; }
-    let base = core::ptr::addr_of!(LOG).cast::<u8>();
-    let bytes = core::mem::size_of_val(&LOG);
-    for offset in (0..bytes).step_by(line) {
-        unsafe { core::arch::x86_64::_mm_clflush(base.add(offset)); }
-    }
-    unsafe {
-        core::arch::x86_64::_mm_clflush(base.add(bytes - 1));
-        core::arch::x86_64::_mm_mfence();
-    }
+    crate::arch::persist_record(&LOG);
 }
 
 pub fn snapshot(output: &mut [u8]) -> usize { with_log(|log| log.journal.snapshot(output)) }
@@ -101,25 +93,19 @@ pub(crate) fn try_snapshot(output: &mut [u8]) -> Option<usize> {
 }
 
 fn read_log(log: &mut Log, cursor: u64, bytes: &mut [u8]) -> (u64, usize) {
-    #[cfg(target_arch="x86_64")]
-    if let Some((vector, pc, cr2)) = crate::arch::faults::terminal_exception() {
+    if let Some((vector, pc, cr2)) = crate::arch::terminal_exception() {
         static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
             let _ = writeln!(log, "AluminOS: terminal exception vector={vector} rip={pc:#x} cr2={cr2:#x}");
         }
     }
-    #[cfg(all(target_arch="x86_64", feature="test-network"))]
-    if let Some(location) = crate::arch::tco::reset_location() {
+    if let Some(location) = crate::arch::reset_location() {
         static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
             let _ = writeln!(log, "AluminOS: trial reset at {location}");
         }
     }
     log.journal.read_since(cursor, bytes)
-}
-
-pub(crate) fn read_since(cursor: u64, bytes: &mut [u8]) -> (u64, usize) {
-    with_log(|log| read_log(log, cursor, bytes))
 }
 
 pub(crate) fn try_read_since(cursor: u64, bytes: &mut [u8]) -> Option<(u64,usize)> {

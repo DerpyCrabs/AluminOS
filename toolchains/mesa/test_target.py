@@ -2,6 +2,15 @@ import unittest
 from build_target import verify_machines, verify_symbols, enable_intel_compiler, INTEL_ARCHIVES, native_isl_drm
 
 
+class CompileCommand(unittest.TestCase):
+    def test_includes_follow_compiler_in_cached_host_commands(self):
+        from target_bindings import target_command, binding_c_args
+        entry = dict(arguments=['/usr/bin/ccache', 'cc', '-Iold', '-c', 'old.c', '-o', 'old.o'])
+        command = target_command(entry, 'adapter.o', 'adapter.c', includes=['native'])
+        self.assertEqual(command[:4], ['/usr/bin/ccache', 'cc', '-Inative', '-Iold'])
+        self.assertEqual(binding_c_args(command), ['-Inative', '-Iold'])
+
+
 class IntelCompilerAdmission(unittest.TestCase):
     def test_enables_native_compiler_without_linux_vulkan_or_legacy_elk(self):
         text="with_intel_vk = drivers.contains('intel')\nwith_any_intel = [\n  with_intel_vk,\n].contains(true)\n"
@@ -72,6 +81,10 @@ class TargetArchives(unittest.TestCase):
     def test_all_members_must_have_target_machine(self):
         x86 = '  Machine: Advanced Micro Devices X86-64\n'
         verify_machines(x86 * 2, 2)
+        arm = '  Machine: AArch64\n'
+        verify_machines(arm * 2, 2, 'aarch64')
+        with self.assertRaises(ValueError):
+            verify_machines(arm + x86, 2, 'aarch64')
         for text, count in [(x86, 2), ('', 0), (x86 + '  Machine: AArch64\n', 2)]:
             with self.assertRaises(ValueError):
                 verify_machines(text, count)

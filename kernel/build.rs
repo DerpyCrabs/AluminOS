@@ -15,85 +15,13 @@ fn main() {
     ).unwrap_or_else(|error| panic!("{error}"));
     nvidia_firmware();
     intel_firmware();
-    println!("cargo:rerun-if-env-changed=ALUMINOS_NAK_IMAGE");
-    if env::var_os("CARGO_FEATURE_TEST_NVIDIA_COMPUTE").is_some() {
-        let path=PathBuf::from(env::var_os("ALUMINOS_NAK_IMAGE").expect("NAK compiler artifact required"));
-        assert!(path.is_absolute());
-        println!("cargo:rerun-if-changed={}",path.display());
-        fs::copy(&path,PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("compute-image.bin")).expect("copy NAK artifact");
-    }
     derp_assets();
     derp_library();
-    let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
-    let browser = env::var_os("CARGO_FEATURE_TEST_BROWSER").is_some();
-    assert!(!browser || cxx, "browser requires native C++ runtime");
-    assert!(env::var_os("CARGO_FEATURE_TEST_BROWSER_GPU").is_none()
-        || env::var_os("CARGO_FEATURE_TEST_SMP").is_none()
-        || env::var_os("CARGO_FEATURE_TEST_BROWSER_GPU_SMP").is_some(), "GPU browser SMP requires its explicit profile");
-    assert!(env::var_os("CARGO_FEATURE_TEST_GPU").is_none()
-        || env::var_os("CARGO_FEATURE_TEST_NETWORK").is_none()
-        || env::var_os("CARGO_FEATURE_TEST_BROWSER_GPU").is_some(), "network GPU requires explicit browser GPU contract");
-    let cases = [
-        ("CAPACITY", "Capacity"),
-        ("MALFORMED_TABLE", "MalformedTable"),
-        ("WRITE_TEXT", "WriteText"),
-        ("WRITE_RODATA", "WriteRodata"),
-        ("EXECUTE_DATA", "ExecuteData"),
-        ("RETIRED_ALIAS", "RetiredAlias"),
-    ];
-    let selected: Vec<_> = cases
-        .iter()
-        .filter(|(feature, _)| {
-            env::var_os(format!("CARGO_FEATURE_TEST_MEMORY_{feature}")).is_some()
-        })
-        .collect();
-    let component_fatal = env::var_os("CARGO_FEATURE_TEST_COMPONENT_FATAL").is_some();
-    let input = env::var_os("CARGO_FEATURE_TEST_INPUT").is_some();
-    let network = env::var_os("CARGO_FEATURE_TEST_NETWORK").is_some();
-    let threads = env::var_os("CARGO_FEATURE_TEST_THREADS").is_some();
-    let display = env::var_os("CARGO_FEATURE_TEST_DISPLAY").is_some();
-    let post_group = env::var_os("CARGO_FEATURE_TEST_MEMORY_POST").is_some();
-    let probe_enabled = env::var_os("CARGO_FEATURE_TEST_MEMORY").is_some();
-    let deliberate_failure = env::var_os("CARGO_FEATURE_TEST_FAIL").is_some();
-    assert!(
-        (selected.is_empty() && !probe_enabled && !post_group)
-            || (!post_group && selected.len() == 1 && probe_enabled && !deliberate_failure)
-            || (post_group && selected.is_empty() && probe_enabled && !deliberate_failure),
-        "memory images require one focused case or the post-activation suite, and no test-fail"
-    );
-    assert!(
-        !component_fatal || (!probe_enabled && !deliberate_failure),
-        "component fatal image excludes memory and test-fail images"
-    );
-    assert!(
-        !display || (!probe_enabled && !deliberate_failure && !component_fatal),
-        "display image excludes all failure and memory probe images"
-    );
-    let selection = if post_group {
-        "const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::WriteText;\nconst SELECTED_MEMORY_CASES: &[memory_probe::Case] = &[memory_probe::Case::WriteText, memory_probe::Case::WriteRodata, memory_probe::Case::ExecuteData, memory_probe::Case::RetiredAlias];\n".into()
-    } else { selected.first().map_or_else(String::new, |(_, variant)| {
-        format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\nconst SELECTED_MEMORY_CASES: &[memory_probe::Case] = &[SELECTED_MEMORY_CASE];\n")
-    }) };
     let target = env::var("TARGET").unwrap();
-    assert!(env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_none() || env::var_os("CARGO_FEATURE_TEST_MESA").is_none(), "filesystem program cannot be replaced by Mesa entry");
-    if env::var_os("CARGO_FEATURE_NATIVE_PRIMARY_IDLE").is_some() {
-        assert!(target=="aarch64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_SMP").is_none(),
-            "primary idle requires the sole ARM CPU and retained bootstrap Runtime");
-    }
-    if env::var_os("CARGO_FEATURE_TEST_BROWSER_LOCAL_DESKTOP").is_some() {
-        assert!(target=="x86_64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_BROWSER_DESKTOP_MEDIA").is_some(), "local desktop requires the explicit x86 combined profile");
-    }
-    // The pinned ARM entry exports the legacy diagnostic observer; the
-    // original x86 entry does not. Functional shell metadata is independent.
-    println!("cargo:rustc-check-cfg=cfg(aluminos_entry_observer)");
-    if browser && target == "aarch64-unknown-none" && env::var_os("CARGO_FEATURE_SYSTEM").is_none() {
-        println!("cargo:rustc-cfg=aluminos_entry_observer");
-    }
     println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
     println!("cargo:rustc-check-cfg=cfg(aluminos_current_resources)");
-    if cxx {
-        let input_variable = if browser { "ALUMINOS_BROWSER_INPUTS" } else { "ALUMINOS_CXX_INPUTS" };
-        let inputs = PathBuf::from(env::var_os(input_variable)
+    {
+        let inputs = PathBuf::from(env::var_os("ALUMINOS_BROWSER_INPUTS")
             .expect("native image requires frozen archive inputs"));
         // Emitted only by the authenticated input freezer. Historical bundles
         // predate feature requirements and retain their ARMv8-A baseline.
@@ -125,7 +53,7 @@ fn main() {
                 println!("cargo:rustc-cfg=aluminos_current_resources");
             }
         }
-        assert!(!browser || current_count.exists(), "browser requires authenticated current-engine inputs");
+        assert!(current_count.exists(), "browser requires authenticated current-engine inputs");
         let archive_count = if current_count.exists() {
             let architecture = inputs.join("current-engine-arch.txt");
             println!("cargo:rerun-if-changed={}", architecture.display());
@@ -134,13 +62,12 @@ fn main() {
             let entry=inputs.join("current-engine-entry.txt");
             println!("cargo:rerun-if-changed={}",entry.display());
             let entry=fs::read_to_string(entry).expect("current entry kind");
-            assert_eq!(entry,if browser {"browser\n"} else if env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_some() {"vkquake\n"} else if env::var_os("CARGO_FEATURE_TEST_PROFILE_EXT4").is_some() {"ext4-profile\n"} else if env::var_os("CARGO_FEATURE_TEST_GIT_EXT4").is_some() {"ext4-git\n"} else if env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_some() {"ext4\n"} else {"probe\n"},"current entry/image mismatch");
-            if browser {
+            assert_eq!(entry,"browser\n","current entry/image mismatch");
+            {
                 let presentation=inputs.join("current-engine-presentation.txt");
                 println!("cargo:rerun-if-changed={}",presentation.display());
                 let presentation=fs::read_to_string(presentation).expect("current presentation kind");
-                let gpu=env::var_os("CARGO_FEATURE_TEST_BROWSER_MESA").is_some();
-                assert_eq!(presentation,if gpu {"gpu\n"} else {"cpu\n"},"current presentation/image mismatch");
+                assert!(matches!(presentation.as_str(),"gpu\n"|"cpu\n"),"unknown current presentation ABI");
             }
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
             assert!((1..128).contains(&count), "current engine archive count bound");
@@ -157,11 +84,9 @@ fn main() {
         }
         assert!(names[..archive_count].iter().all(|name| name.ends_with(".a")));
         assert_eq!(names[archive_count], "allocator-bridge.o");
-        if env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_some() {
-            assert!(names.contains(&"libAluminOSVkQuake.a"),"system package must contain vkQuake");
-            println!("cargo:rustc-link-arg=--undefined=aluminos_vkquake_entry_v1");
-        }
-        if browser {
+        assert!(names.contains(&"libAluminOSVkQuake.a"),"system package must contain vkQuake");
+        println!("cargo:rustc-link-arg=--undefined=aluminos_vkquake_entry_v1");
+        {
             for symbol in ["aluminos_browser_entry_v1_start", "aluminos_browser_entry_v1_navigate",
                 "aluminos_browser_entry_v1_resize", "aluminos_browser_entry_v1_pump",
                 "aluminos_browser_entry_v1_key", "aluminos_browser_entry_v1_pointer",
@@ -183,27 +108,12 @@ fn main() {
             fs::copy(&resource, &retained)
                 .expect("retain browser resources in owned kernel image");
             println!("cargo:rerun-if-changed={}", resource.display());
-        } else if env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_none() {
-            println!("cargo:rustc-link-arg=--undefined=aluminos_native_entry_v1");
         }
         for symbol in ["aluminos_libc_tcb_layout_v1", "aluminos_libc_construct_tcb_v1", "aluminos_libc_publish_initial_tls_v1", "_ZN5mlibc9init_libcEv"] {
             println!("cargo:rustc-link-arg=--undefined={symbol}");
         }
         println!("cargo:rustc-link-arg=--no-undefined");
-        if env::var_os("CARGO_FEATURE_TEST_BROWSER_AUDIO").is_some() {
-            assert!(["aarch64-unknown-none","x86_64-unknown-none"].contains(&target.as_str()),"audio consumer requires an explicit supported target");
-            if let Some(object)=env::var_os("ALUMINOS_AUDIO_PLATFORM_OBJECT") {
-                let object=PathBuf::from(object);assert!(object.is_absolute() && object.is_file());
-                println!("cargo:rustc-link-arg={}",object.display());
-                println!("cargo:rerun-if-changed={}",object.display());
-            } else {assert!(env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"),"missing frozen native audio object");}
-        }
-        if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some() {
-            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {
-                for flag in ["TEST_BROWSER_AUDIO","TEST_BROWSER_DERP","TEST_INPUT_LATENCY","TEST_PAGE_LOAD","TEST_BROWSER_SMP"] {
-                    assert!(env::var_os(format!("CARGO_FEATURE_{flag}")).is_none(),"shell input is a separate finite diagnostic");
-                }
-            }
+        {
             let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
             println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_ASSETS");
             println!("cargo:rerun-if-changed={}",PathBuf::from(&assets).display());
@@ -216,13 +126,10 @@ fn main() {
 
         }
         println!("cargo:rustc-link-arg=--start-group");
-        if current_count.exists() && env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
+        if current_count.exists() {
             for required in ["libAluminOSCurrentGPU.a", "libAluminOSCurrentCompositor.a", "libskia.a"] {
                 assert!(names.contains(&required), "current GPU qualification requires {required}");
             }
-        }
-        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() || env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {
-            assert!(current_count.exists(), "Skia requires the current engine package");
         }
         for name in &names[..archive_count] {
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());
@@ -231,12 +138,7 @@ fn main() {
         println!("cargo:rustc-link-arg={}", inputs.join(names[archive_count]).display());
         println!("cargo:rerun-if-changed={}", list.display());
     }
-    println!("cargo:rerun-if-env-changed=ALUMINOS_AUDIO_PLATFORM_OBJECT");
-    println!("cargo:rerun-if-env-changed=ALUMINOS_AUDIO_NEGATIVE");
-    println!("cargo:rerun-if-env-changed=ALUMINOS_CXX_INPUTS");
     println!("cargo:rerun-if-env-changed=ALUMINOS_BROWSER_INPUTS");
-    assert!(!threads || (target == "x86_64-unknown-none" && !input), "thread smoke is a separate x86-64 image");
-    assert!(!network || ((!input || browser || env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_some()) && !threads), "network guest is separate from input/thread smokes");
     let (arch, board) = match target.as_str() {
         "aarch64-unknown-none" => ("aarch64", "qemu-virt"),
         "x86_64-unknown-none" => ("x86_64", "qemu-q35"),
@@ -251,15 +153,11 @@ fn main() {
         .parent()
         .unwrap()
         .to_owned();
+    println!("cargo:rustc-env=ALUMINOS_ARCH_DIR={}",root.join("arch").join(arch).display());
     let arch_file = root.join(format!("arch/{arch}/mod.rs"));
     let board_file = root.join(format!("board/{board}/mod.rs"));
-    let name = if probe_enabled {
-        format!("const BOOT_ARCH_NAME: &str = {arch:?};\n")
-    } else {
-        String::new()
-    };
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("platform.rs"), format!(
-        "#[path = {arch_file:?}] mod arch;\n#[path = {board_file:?}] mod board;\nconst DELIBERATE_FAILURE: bool = {deliberate_failure};\nconst COMPONENT_FATAL: bool = {component_fatal};\nconst DISPLAY_CASE: bool = {display};\nconst PREPARE_COMPONENT_UNWIND: unsafe fn() = {unwind_init};\n{selection}{name}"
+        "#[path = {arch_file:?}] mod arch;\n#[path = {board_file:?}] mod board;\nconst PREPARE_COMPONENT_UNWIND: unsafe fn() = {unwind_init};\nconst BOOT_ARCH_NAME: &str = {arch:?};"
     )).unwrap();
     println!(
         "cargo:rustc-link-arg=-T{}",
@@ -287,7 +185,6 @@ fn derp_assets(){
         fs::write(&output,"pub const MANIFEST_SHA256:&str=\"\";\npub const ASSETS:&[(&str,&str,&[u8])]=&[];\n").unwrap();
     }else{
         assert!(values.iter().all(Option::is_some),"native frontend requires assets, manifest and explicit SHA256 together");
-        assert!(env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some(),"native derp assets require the existing desktop shell composition");
         let helper=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../apps/derp/bundle.py");
         println!("cargo:rerun-if-changed={}",helper.display());
         for index in [0,1]{println!("cargo:rerun-if-changed={}",PathBuf::from(values[index].as_ref().unwrap()).display());}
@@ -311,7 +208,7 @@ fn derp_library(){
         fs::write(&output,"pub const MANIFEST_SHA256:&str=\"\";\npub const FILES:&[(&str,&[u8])]=&[];\n").unwrap();
     }else{
         assert!(values.iter().all(Option::is_some),"native library requires files, manifest and explicit SHA256 together");
-        assert!(env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some()&&env::var_os("ALUMINOS_DERP_ASSETS").is_some(),"native library requires the explicit authenticated frontend composition");
+        assert!(env::var_os("ALUMINOS_DERP_ASSETS").is_some(),"native library requires the explicit authenticated frontend composition");
         let helper=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../apps/derp/bundle.py");
         println!("cargo:rerun-if-changed={}",helper.display());
         for index in [0,1]{println!("cargo:rerun-if-changed={}",PathBuf::from(values[index].as_ref().unwrap()).display());}
@@ -338,7 +235,6 @@ fn intel_firmware() {
 }
 
 fn nvidia_firmware() {
-    if env::var_os("CARGO_FEATURE_TEST_NVIDIA").is_none() {return;}
     let directory=PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for (kind,pin) in [("booter_load","ad36e2044f76df6d0715031acb665c20cfcc70b0611748e41391b733a0d1db50"),
         ("booter_unload","8f68eb5bc034009f5b874aa0aa5da81ecc1fdad8e892c16afd862d78cf34fdc2"),

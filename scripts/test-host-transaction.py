@@ -51,7 +51,15 @@ static HOST:BootstrapHost=BootstrapHost{admission:HostAdmission::new(),state:Uns
 fn main(){
  for initially_masked in [false,true] {
   MASKED.store(initially_masked,Ordering::SeqCst);
-  HOST.with(|state|{assert!(MASKED.load(Ordering::SeqCst));state.value+=1;});
+  assert!(HOST.admission.foreground_available());
+  HOST.with(|state|{
+   assert!(MASKED.load(Ordering::SeqCst));
+   assert!(!HOST.admission.counter_read_allowed());
+   assert!(!HOST.admission.shared_read_allowed(0));
+   assert!(HOST.admission.shared_mapping_allowed(1));
+   state.value+=1;
+  });
+  assert!(HOST.admission.shared_mapping_allowed(0));
   assert_eq!(MASKED.load(Ordering::SeqCst),initially_masked);
   let token=HOST.spinlock_lock(&Spinlock(1));assert!(MASKED.load(Ordering::SeqCst));
   HOST.spinlock_unlock(&Spinlock(1),token);

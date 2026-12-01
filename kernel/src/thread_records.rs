@@ -58,6 +58,7 @@ impl<T, V: Copy, const N: usize> Records<T, V, N> {
         self.slots.lock().slice().iter().all(|s| !s.reserved && s.view.is_none_or(&idle))
     }
     /// Quiescent owner removal: a concurrently leased record cannot be removed.
+    #[cfg(test)]
     pub fn remove(&self, index: usize) -> Option<T> {
         let mut slots = self.slots.lock();
         let slot = slots.slice_mut().get_mut(index)?;

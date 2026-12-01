@@ -85,10 +85,6 @@ impl Timings {
         Some((1<<31)|((lines as u32)<<14)|blocks as u32)
     }
 
-    pub fn refresh_millihz(&self,clock_khz:u32)->u32 {
-        let total=u64::from((self.htotal>>16)+1)*u64::from((self.vtotal>>16)+1);
-        ((u64::from(clock_khz)*1_000_000+total/2)/total) as u32
-    }
 
     /// Timing is the shared EDID parser's progressive, separate-sync contract.
     /// Clock/PHY capability and sync polarity must be admitted separately before

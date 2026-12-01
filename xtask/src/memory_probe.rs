@@ -175,74 +175,6 @@ impl ImageCase {
             Self::Memory(case) => case.id(),
         }
     }
-    pub const fn feature(self) -> Option<&'static str> {
-        match self {
-            Self::MemoryPost => Some("test-memory-post"),
-            Self::Smp => Some("test-smp"),
-            Self::SmpTopology => Some("test-smp-topology"),
-            Self::SmpRuntime => Some("test-smp-runtime"),
-            Self::SmpDeadlines => Some("test-smp-deadlines"),
-            Self::SmpMemory => Some("test-smp-memory"),
-            Self::SmpScheduler => Some("test-smp-scheduler"),
-            Self::SmpPersonality => Some("test-smp-personality"),
-            Self::SmpHost => Some("test-smp-host"),
-            Self::SmpForeign => Some("test-smp-foreign"),
-            Self::SmpBrowserOwner => Some("test-smp-browser-owner"),
-            Self::SmpHttpStress => Some("test-smp-http-stress"),
-            Self::Pass => None,
-            Self::DeliberateFail => Some("test-fail"),
-            Self::ComponentFatal => Some("test-component-fatal"),
-            Self::Display => Some("test-display"),
-            Self::Gpu => Some("test-gpu"),
-            Self::Nvidia => Some("test-nvidia"),
-            Self::NvidiaRetained => Some("test-nvidia-retained"),
-            Self::MesaNvidia => Some("test-mesa-nvidia"),
-            Self::VkQuake => Some("test-vkquake"),
-            Self::BrowserNvidia => Some("test-browser-nvidia"),
-            Self::Audio => Some("test-audio"),
-            Self::Block => Some("test-block"),
-            Self::BlockReadOnly => Some("test-block-ro"),
-            Self::Ext4Read => Some("test-ext4-read"),
-            Self::Ext4Replay => Some("test-ext4-replay"),
-            Self::Ext4Namespace => Some("test-ext4-namespace"),
-            Self::BlockShortUsed => Some("test-block-short-used"),
-            Self::BlockBadId => Some("test-block-bad-used-id"),
-            Self::BlockTimeout => Some("test-block-timeout"),
-            Self::BrowserAudio => Some("test-browser-audio"),
-            Self::BrowserVideo => Some("test-browser-audio-large"),
-            Self::BrowserDesktopMedia => Some("test-browser-desktop-media"),
-            Self::Input => Some("test-input"),
-            Self::Threads => Some("test-threads"),
-            Self::PrimaryIdle => Some("test-primary-idle-probe"),
-            Self::Text => Some("test-text"),
-            Self::Network => Some("test-network"),
-            Self::Cxx => Some("test-cxx"),
-            Self::CxxExt4 => Some("test-cxx-ext4"),
-            Self::ProfileExt4 => Some("test-profile-ext4"),
-            Self::GitExt4 => Some("test-git-ext4"),
-            Self::Browser => Some("test-browser"),
-            Self::BrowserSmp => Some("test-browser-smp-probe"),
-            Self::BrowserExt4 => Some("test-browser-ext4"),
-            Self::BrowserGoogle => Some("test-browser-google"),
-            Self::BrowserGpu => Some("test-browser-gpu"),
-            Self::BrowserGpuSmp => Some("test-browser-gpu-smp"),
-            Self::BrowserScanout => Some("test-browser-scanout"),
-            Self::BrowserSpeedometer => Some("test-browser-speedometer"),
-            Self::BrowserGoogleSmp => Some("test-browser-google-smp"),
-            Self::BrowserSpeedometerSmp => Some("test-browser-speedometer-smp"),
-            Self::MappingBenchmark => Some("test-mapping-benchmark"),
-            Self::MemoryCompare => Some("test-memory-compare"),
-            Self::OwnerLedger => Some("test-owner-ledger"),
-            Self::Memory(case) => Some(match case {
-                MemoryCase::Capacity => "test-memory-capacity",
-                MemoryCase::MalformedTable => "test-memory-malformed-table",
-                MemoryCase::WriteText => "test-memory-write-text",
-                MemoryCase::WriteRodata => "test-memory-write-rodata",
-                MemoryCase::ExecuteData => "test-memory-execute-data",
-                MemoryCase::RetiredAlias => "test-memory-retired-alias",
-            }),
-        }
-    }
     pub const fn is_preserved_browser(self)->bool {matches!(self,Self::Browser|Self::BrowserSmp)}
     pub const fn uses_smp_qemu(self)->bool {self.is_smp() || matches!(self,Self::BrowserExt4|Self::ProfileExt4|Self::CxxExt4|Self::GitExt4)}
     pub const fn is_block(self)->bool {matches!(self,Self::BrowserExt4|Self::ProfileExt4|Self::CxxExt4|Self::GitExt4|Self::Ext4Namespace|Self::Ext4Replay|Self::Ext4Read|Self::Block|Self::BlockReadOnly|Self::BlockShortUsed|Self::BlockBadId|Self::BlockTimeout)}
@@ -394,6 +326,39 @@ pub fn classify_memory_probe(arch: Arch, case: MemoryCase, serial: &str) -> Resu
     Ok(())
 }
 
+/// Verify the diagnostic in a continuing system boot. The normal runner owns
+/// browser interaction, clean shutdown and persistent-root validation.
+pub fn verify_runtime(arch: Arch, requested: &str, serial: &str) -> Result<(), String> {
+    use MemoryCase::*;
+    let all = [Capacity, MalformedTable, WriteText, WriteRodata, ExecuteData, RetiredAlias];
+    let cases = if requested == "memory-post" {
+        &all[2..]
+    } else {
+        std::slice::from_ref(all.iter().find(|case| case.id() == requested).ok_or("unknown memory diagnostic")?)
+    };
+    let mut records = serial.lines().enumerate().filter(|(_, line)| line.contains("MEMORY-PROBE"));
+    let takeover = serial.lines().position(|line| line.starts_with("AluminOS: OWNED-MEMORY ")).ok_or("missing takeover")?;
+    let reread = serial.lines().position(|line| line == "AluminOS: ACPI reread checksum=ok").ok_or("missing ACPI reread")?;
+    if takeover >= reread { return Err("invalid takeover order".into()); }
+    for &case in cases {
+        let prefix = format!("AluminOS: MEMORY-PROBE v=1 case={} arch={} phase={} event=", case.id(), arch.name(), case.phase());
+        let (first, begin) = records.next().ok_or("missing probe begin")?;
+        let (_, evidence) = records.next().ok_or("missing probe evidence")?;
+        let (last, pass) = records.next().ok_or("missing probe result")?;
+        if begin != format!("{prefix}begin") || pass != format!("{prefix}pass") { return Err("wrong probe identity or result".into()); }
+        let evidence = evidence.strip_prefix(&prefix).ok_or("wrong evidence identity")?;
+        if case.phase() == "pre" {
+            if last >= takeover { return Err("rejection after takeover".into()); }
+            verify_rejection(arch, case, evidence)?;
+        } else {
+            if first <= reread { return Err("fault before verified takeover".into()); }
+            verify_fault(arch, case, evidence)?;
+        }
+    }
+    if records.next().is_some() { return Err("unexpected extra memory probe".into()); }
+    Ok(())
+}
+
 fn fields<'a>(text: &'a str, keys: &[&str]) -> Result<Vec<&'a str>, String> {
     let tokens: Vec<_> = text.split(' ').collect();
     if tokens.len() != keys.len() {
@@ -536,7 +501,7 @@ fn verify_fault(arch: Arch, case: MemoryCase, evidence: &str) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::classify_memory_post;
+    use super::{classify_memory_post, verify_runtime};
     use crate::{classify_memory_probe, Arch, ImageCase, MemoryCase, Verdict};
 
     fn prefix(arch: Arch, case: MemoryCase) -> String {
@@ -577,6 +542,23 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn runtime_probes_confirm_takeover_order_and_reject_spliced_records() {
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            let boot = "AluminOS: OWNED-MEMORY roots=1 tables=8 leaves=4096 page-size=4096\nAluminOS: ACPI reread checksum=ok\n";
+            for case in [MemoryCase::Capacity, MemoryCase::MalformedTable] {
+                let serial = pre(arch, case);
+                assert!(verify_runtime(arch, case.id(), &format!("{serial}{boot}")).is_ok());
+                assert!(verify_runtime(arch, case.id(), &format!("{boot}{serial}")).is_err());
+            }
+            for case in MemoryCase::POST {
+                let serial = post(arch, case);
+                assert!(verify_runtime(arch, case.id(), &serial).is_ok());
+                assert!(verify_runtime(arch, case.id(), &serial.replace("fault-count=1", "fault-count=0")).is_err());
+            }
+        }
+    }
+
     #[test]
     fn rejection_requires_unchanged_roots_exact_error_and_no_activation() {
         for arch in [Arch::Aarch64, Arch::X86_64] {
@@ -928,19 +910,10 @@ mod tests {
                 }
             );
             if let ImageCase::Memory(memory) = case {
-                assert_eq!(
-                    case.feature(),
-                    Some(format!("test-memory-{}", memory.id()).as_str())
-                );
+                assert_eq!(case.id(), memory.id());
                 assert_eq!(case.requires_takeover(), memory.phase() == "post");
             }
         }
-        assert_eq!(ImageCase::Pass.feature(), None);
-        assert_eq!(ImageCase::DeliberateFail.feature(), Some("test-fail"));
-        assert_eq!(
-            ImageCase::ComponentFatal.feature(),
-            Some("test-component-fatal")
-        );
         assert!(ImageCase::Pass.requires_takeover());
         assert!(ImageCase::DeliberateFail.requires_takeover());
     }

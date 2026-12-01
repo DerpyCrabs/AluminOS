@@ -1,8 +1,6 @@
 //! Pure framebuffer descriptor and cache-contract regression tests.
-#[path = "../../../arch/aarch64/paging.rs"]
-mod arm_paging;
-#[path = "../../../arch/x86_64/paging.rs"]
-mod x86_paging;
+use crate::arm_paging;
+use crate::x86_paging;
 #[path = "../../../arch/x86_64/cache.rs"]
 mod cache;
 use aluminos_memory::{MemoryKind, Permissions, PhysAddr};

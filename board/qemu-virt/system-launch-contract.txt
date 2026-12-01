@@ -52,3 +52,5 @@ block-firmware-source-sha256=08502d1e84b1d786a9e38e231c3dfd1044e48eb6c548a63eff2
 block-qemu-reset-source-sha256=9a772b903cca961b780ca1da49a990dc6b55651900606b5a7abf7fb6ba1ecc9a
 block-mode=read-write
 block=virtio-blk-pci-modern
+sound=virtio-sound-pci-modern-if-present
+sound-queues=never-initialized-before-kernel

@@ -406,6 +406,9 @@ pub(crate) fn finished() -> bool {
     FINISHED.iter().all(|f| f.load(Ordering::Acquire))
 }
 pub(crate) fn run(cpu: usize, frames: &'static Frames) {
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpPersonality {
+        crate::smp_record_probe::run(cpu, super::smp::counter_ticks, super::smp::counter_frequency().expect("admitted CPU clock"));
+    }
     if let Err(_error) = exercise(cpu, frames) {
         FAILED.store(true, Ordering::Release);
         if let Some(shared) = SHARED.lock().clone() {
@@ -415,6 +418,9 @@ pub(crate) fn run(cpu: usize, frames: &'static Frames) {
     FINISHED[cpu].store(true, Ordering::Release);
 }
 pub(crate) fn finish(frames: &'static Frames, out: &mut impl Write) -> Result<(), &'static str> {
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpPersonality {
+        crate::smp_record_probe::report(out, super::smp::counter_frequency().ok_or("CPU clock")?)?;
+    }
     let (a, b, c) = frames.availability();
     if [a as u64, b, c] != FRAME_BASELINE.each_ref().map(|v| v.load(Ordering::Acquire)) {
         return Err("task stack/TLS backing not restored");

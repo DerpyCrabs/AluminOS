@@ -15,13 +15,14 @@ pub mod panic {
     pub fn catch_unwind<F:FnOnce()>(f:F)->std::thread::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
     }
-    pub fn begin_panic(value:Box<dyn std::any::Any+Send>)->! {std::panic::resume_unwind(value)}
+    // The unwinder can return a reason code if raising the exception fails.
+    pub fn begin_panic(value:Box<dyn std::any::Any+Send>)->i32 {std::panic::resume_unwind(value)}
 }
 mod arch {
-    pub mod interrupt {pub fn is_foreground_context()->bool {!cfg!(feature="native-smp")}}
+    pub mod interrupt {pub fn is_foreground_context()->bool {super::runtime::current_cpu_index()==Some(0)}}
     pub mod runtime {
         pub fn host_mask_depth()->usize {0}
-        pub fn current_cpu_index()->Option<usize>{Some(1)}
+        pub fn current_cpu_index()->Option<usize>{std::env::var("TEST_CPU").unwrap().parse().ok()}
         pub fn with_local_interrupts_masked<T>(f:impl FnOnce()->T)->T {f()}
     }
 }

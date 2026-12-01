@@ -188,6 +188,10 @@ pub struct Controls {
 }
 #[cfg(target_arch = "x86_64")]
 impl Controls {
+    /// Distinct rounding modes for the cooperative context-switch diagnostic.
+    pub const fn diagnostic_pair() -> [Self; 2] {
+        [Self { mxcsr: 0x3f80, x87: 0x077f }, Self { mxcsr: 0x5f80, x87: 0x0b7f }]
+    }
     /// # Safety
     /// x87/SSE control access is enabled on this CPU.
     pub unsafe fn read() -> Self {

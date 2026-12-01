@@ -35,7 +35,7 @@ run('x86-green-model.log', ['cargo','test','--release','-j','8','-p','aluminos-s
 fixture = out/'x86-layout-tests'
 run('x86-layout-compile.log', ['rustc','--edition=2024','--test','-O','tests/architecture/src/context_tests.rs','-o',str(fixture)])
 run('x86-layout.log', [str(fixture)])
-run('x86-integration-build.log', ['cargo','build','--release','-j','8','-p','aluminos-kernel','--features','test-threads','--target','x86_64-unknown-none'])
+run('x86-integration-build.log', ['cargo','build','--release','-j','8','-p','aluminos-kernel','--target','x86_64-unknown-none'])
 elf = root/'target/x86_64-unknown-none/release/aluminos-kernel'
 nm = run('x86-integration-symbols.log', ['llvm-nm',str(elf)])
 assert 'aluminos_context_switch_x86' in nm and 'aluminos_thread_start_x86' in nm

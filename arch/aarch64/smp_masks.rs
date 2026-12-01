@@ -2,7 +2,7 @@
 use core::{arch::asm, sync::atomic::{AtomicU64, Ordering}};
 use super::irq_local;
 use aluminos_acpi::host::{HostError, InterruptState};
-use crate::{acpi_host::{disable_mask, restore_mask}, smp_frames::{barrier, ROUNDS}};
+use crate::{acpi_host::{disable_mask, restore_mask}, arch::smp_frames::{barrier, ROUNDS}};
 static TOKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DONE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) fn rounds(id: usize) -> u64 { DONE[id].load(Ordering::Acquire) }

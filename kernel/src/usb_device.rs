@@ -20,7 +20,6 @@ fn backend(_:impl core::fmt::Debug)->Error {Error::Backend}
 /// output after the hardware operation has completed.
 fn record(args:core::fmt::Arguments<'_>) {
     let line = alloc::format!("AluminOS: {args}\n");
-    #[cfg(target_arch="x86_64")]
     if crate::application_runtime::services().is_none() {
         for byte in line.bytes() { crate::boot_console::put(byte); }
         return;
@@ -97,19 +96,16 @@ impl Bus for NativeBus {
     fn hid_report_rejected(&mut self,slot:u8,endpoint:u8,completion:u8,bytes:&[u8]) {record(format_args!("USB HID rejected slot={slot} endpoint={endpoint} completion={completion} bytes={bytes:02x?}"));}
     fn storage_cancelled(&mut self,id:aluminos_usb::controller::DeviceId) {record(format_args!("USB storage request cancelled device={id:?}"));}
 }
-#[cfg(feature="native-ext4")]
 struct RootNotification {
     owner:spin::Once<alloc::sync::Arc<dyn crate::usb_storage::RequestWake>>,
     event:alloc::sync::Arc<crate::completion_event::Event>,
 }
-#[cfg(feature="native-ext4")]
 impl aluminos_usb::storage_service::Notify for RootNotification {
     fn request(&self) {if let Some(owner)=self.owner.get(){owner.request();}}
     fn completion(&self) {if self.owner.get().is_some(){self.event.notify();}}
 }
 static DEVICES: spin::Mutex<alloc::vec::Vec<alloc::string::String>> = spin::Mutex::new(alloc::vec::Vec::new());
 static REQUEST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-#[cfg(feature="native-smp")]
 static OWNER_WAKES:spin::Mutex<alloc::vec::Vec<Option<alloc::sync::Weak<dyn crate::usb_storage::RequestWake>>>> =
     spin::Mutex::new(alloc::vec::Vec::new());
 
@@ -120,7 +116,6 @@ fn request_owner_wake() {
 pub(crate) fn flush_owner_wakes() {
     if !WAKE_PENDING.swap(false,core::sync::atomic::Ordering::AcqRel) {return;}
 
-    #[cfg(feature="native-smp")]
     {
         let count=crate::arch::runtime::with_local_interrupts_masked(||OWNER_WAKES.lock().len());
         for index in 0..count {
@@ -163,28 +158,24 @@ pub(crate) struct NativeUsb {
     level:Option<LevelSample>,
     camera:Option<CameraSample>,
     snapshot_index: usize, snapshot_request: usize,
-    #[cfg(feature="native-ext4")]
     root_notification:Option<alloc::sync::Arc<RootNotification>>,
     host:&'static BootstrapHost,
     has_msix:bool,
     controller:Box<Controller<NativeBus>>,
     storage:aluminos_usb::storage_service::Storage,
     diagnostic:Option<aluminos_usb::storage_diagnostic::Run>,
-    #[cfg(feature="native-smp")] publisher:Option<crate::usb_storage::Publisher>,
-    #[cfg(feature="native-smp")] network:Option<(aluminos_usb::ethernet::service::Service,crate::usb_network::Publisher)>,
-    #[cfg(feature="native-smp")] audio:Option<(aluminos_usb::audio::service::Service,crate::usb_audio::Publisher)>,
+    publisher:Option<crate::usb_storage::Publisher>,
+    network:Option<(aluminos_usb::ethernet::service::Service,crate::usb_network::Publisher)>,
+    audio:Option<(aluminos_usb::audio::service::Service,crate::usb_audio::Publisher)>,
     watching:bool,writing:bool,recovering:bool,
     reconnecting:bool,
-    #[cfg(feature="test-smp-host")]
     source:Option<crate::arch::irq_boot::ServiceSource>,
-    #[cfg(feature="test-smp-host")]
     route:Option<crate::arch::irq_boot::ServiceRoute>,
     last_counts:(u64,u64),
     last_pen:Option<(u16,bool)>,
 }
 pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend,has_msix:bool)->Result<NativeUsb> {
     let _mask=Mask::new(host);
-    #[cfg(feature="test-smp-host")]
     let source=Some(transport.service_source().map_err(|_|Error::Adapter("irq-source",0))?);
     let memory=ManuallyDrop::new(transport.allocate_dma(MEMORY_BYTES).map_err(|_|Error::Adapter("allocation",MEMORY_BYTES))?);
     transport.enable_dma().map_err(|_|Error::Adapter("bus-master",0))?;
@@ -193,19 +184,16 @@ pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend,has_m
     let mut storage=aluminos_usb::storage_service::Storage::default();storage.refresh(&mut controller)?;
     let last_counts=controller.counts();
     let snapshot_index = { let mut all = DEVICES.lock(); let index=all.len(); all.push(alloc::string::String::new()); index };
-    #[cfg(feature="native-smp")]
     {
         let mut owners=OWNER_WAKES.lock();
         if owners.len()<=snapshot_index {owners.resize_with(snapshot_index+1,||None); }
     }
     cameras::refresh(snapshot_index, &controller);
-    Ok(NativeUsb{camera:None,level:None,snapshot_index,snapshot_request:0,#[cfg(feature="native-ext4")]root_notification:None,host,has_msix,controller,storage,diagnostic:None,#[cfg(feature="native-smp")]publisher:None,#[cfg(feature="native-smp")]network:None,#[cfg(feature="native-smp")]audio:None,watching:false,writing:false,recovering:false,reconnecting:false,#[cfg(feature="test-smp-host")]source,#[cfg(feature="test-smp-host")]route:None,last_counts,last_pen:None})
+    Ok(NativeUsb{camera:None,level:None,snapshot_index,snapshot_request:0,root_notification:None,host,has_msix,controller,storage,diagnostic:None,publisher:None,network:None,audio:None,watching:false,writing:false,recovering:false,reconnecting:false,source,route:None,last_counts,last_pen:None})
 }
-#[cfg(all(target_arch="x86_64", feature="test-network"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootNetworkPhase { Startup, Recovery }
 
-#[cfg(all(target_arch="x86_64",feature="test-network"))]
 pub(crate) fn send_boot_journal(host:&BootstrapHost, peer:aluminos_network::Endpoint,
     key:Option<&[u8;32]>, seed:[u8;8],
     client_network:&mut Option<(aluminos_usb::ethernet::channel::Client,aluminos_network::Network)>,
@@ -219,7 +207,6 @@ pub(crate) fn send_boot_journal(host:&BootstrapHost, peer:aluminos_network::Endp
     result
 }
 
-#[cfg(all(target_arch="x86_64",feature="test-network"))]
 fn exchange_boot_journal(host:&BootstrapHost, peer:aluminos_network::Endpoint,
     key:Option<&[u8;32]>, seed:[u8;8],
     client_network:&mut Option<(aluminos_usb::ethernet::channel::Client,aluminos_network::Network)>,
@@ -429,7 +416,6 @@ impl NativeUsb {
         }
     }
 
-    #[cfg(all(target_arch="x86_64", feature="test-network"))]
     pub(crate) fn boot_ethernet(&mut self, peer: aluminos_network::Endpoint, key: Option<&[u8;32]>, phase: BootNetworkPhase) -> Result<Option<(aluminos_network::Config,bool)>> {
         use aluminos_usb::ethernet::{channel::Notify, service::Service};
         struct Polled;
@@ -453,8 +439,7 @@ impl NativeUsb {
                 // A failed optional journal upload cannot retire the only management
                 // interface. Only firmware reset or loss of the transport ends recovery.
                 loop {
-                    #[cfg(target_arch="x86_64")]
-                    let _ = crate::arch::tco::idle_deadline(self.host.now_ns(), None);
+                    let _ = crate::arch::idle_deadline(self.host.now_ns(), None);
                     service.advance(&mut self.controller)?;
                     network.poll(client, self.host.now_ns() / 1_000_000).map_err(backend)?;
                     if let Some(config) = network.ipv4_configuration() {
@@ -470,12 +455,10 @@ impl NativeUsb {
         service.close(&mut self.controller)?;
         result
     }
-    #[cfg(feature="native-ext4")]
     pub(crate) fn advance_boot_storage(&mut self)->core::result::Result<(),&'static str> {
         self.storage.advance(&mut self.controller);
         Ok(())
     }
-    #[cfg(feature="native-ext4")]
     pub(crate) fn mount_boot_root<T>(&mut self,console:&mut impl core::fmt::Write,mut mount:impl FnMut(crate::usb_storage::Disk,alloc::sync::Arc<crate::completion_event::Event>,&mut Self)->core::result::Result<T,&'static str>)->core::result::Result<Option<T>,&'static str> {
         let host=self.host;
         let controller=&mut self.controller;
@@ -512,12 +495,9 @@ impl NativeUsb {
         self.controller.devices()
     }
     pub(crate) fn has_ethernet(&self) -> bool { !self.controller.ethernet_devices().is_empty() }
-    #[cfg(feature="native-smp")]
     pub(crate) fn storage_owner(&self)->Option<aluminos_usb::storage_directory::Owner> {self.publisher.as_ref().map(|p|p.owner())}
-    #[cfg(feature="native-smp")]
     pub(crate) fn publish_storage(&mut self,wake:alloc::sync::Arc<dyn crate::usb_storage::RequestWake>)->Result<()> {
         if self.publisher.is_some(){return Err(Error::Busy);}
-        #[cfg(feature="native-ext4")]
         if let Some(root)=&self.root_notification {root.owner.call_once(||wake.clone());}
         let network_publisher=crate::usb_network::Publisher::new(wake.clone(),!self.controller.ethernet_devices().is_empty()).map_err(|_|Error::Backend)?;
         self.network=Some((aluminos_usb::ethernet::service::Service::new(network_publisher.notifier()),network_publisher));
@@ -529,7 +509,6 @@ impl NativeUsb {
         self.publisher=Some(crate::usb_storage::Publisher::new(wake).map_err(|_|Error::Backend)?);
         self.refresh_publication()?;record(format_args!("USB storage directory ready"));Ok(())
     }
-    #[cfg(feature="native-smp")]
     fn refresh_publication(&mut self)->Result<()> {
         if let Some(p)=self.publisher.as_ref() {
             let ids:alloc::vec::Vec<_>=self.controller.storage_devices().iter().map(|d|d.id).chain(self.controller.uas_devices().iter().map(|d|d.id)).collect();
@@ -579,17 +558,6 @@ impl NativeUsb {
         }
     }
 
-    pub(crate) fn storage_diagnostic(&mut self) {
-        let _mask=Mask::new(self.host);
-        if self.diagnostic.is_some(){return;}
-        let clients=self.take_storage();
-        if clients.is_empty(){return;}
-        match aluminos_usb::storage_diagnostic::Run::start(clients) {
-            Ok(run)=>{self.diagnostic=Some(run);record(format_args!("USB storage diagnostic started"));},
-            Err(e)=>record(format_args!("USB storage diagnostic result=FAIL error={e:?}")),
-        }
-    }
-    #[cfg(feature="native-smp")]
     pub(crate) fn storage_consumer_finished(&mut self,clients:&mut crate::usb_storage_probe::Clients) {
         let Some(publisher)=self.publisher.as_ref() else{return;};
         if self.diagnostic.is_some(){return;}
@@ -606,11 +574,9 @@ impl NativeUsb {
         }
     }
     pub(crate) fn take_storage(&mut self)->alloc::vec::Vec<(aluminos_usb::controller::DeviceId,u8,aluminos_usb::storage_service::Client)> {
-        #[cfg(feature="native-smp")]
         if let Some(p)=self.publisher.as_ref(){return p.claim_available();}
         self.storage.take_clients()
     }
-    #[cfg(feature="test-smp-host")]
     pub(crate) fn prepare_irq(&mut self, first: Option<(crate::arch::smp::ServiceDestination, &'static crate::frame_owner::Frames)>)->Result<(usize,u32)> {
         use aluminos_virtio::InterruptSetup;
         let _mask=Mask::new(self.host);
@@ -627,11 +593,8 @@ impl NativeUsb {
         self.controller.enable_interrupts()?;
         let identity=(route.notification.home(),route.notification.id());self.route=Some(route);Ok(identity)
     }
-    #[cfg(feature="test-smp-host")]
     pub(crate) fn irq(&self)->Option<crate::arch::smp::ServiceIrq> {self.route.as_ref().map(|r|r.notification)}
-    #[cfg(feature="test-smp-host")]
-    pub(crate) fn prepare_wait(&mut self)->Result<bool> {let _mask=Mask::new(self.host);Ok(self.storage.ready() || {#[cfg(feature="native-smp")]{self.network.as_ref().is_some_and(|(s,_)|s.ready()) || self.audio.as_ref().is_some_and(|(s,_)|s.ready())}#[cfg(not(feature="native-smp"))]{false}} || self.controller.prepare_wait()?)}
-    #[cfg(feature="native-smp")]
+    pub(crate) fn prepare_wait(&mut self)->Result<bool> {let _mask=Mask::new(self.host);Ok(self.storage.ready() || self.network.as_ref().is_some_and(|(s,_)|s.ready()) || self.audio.as_ref().is_some_and(|(s,_)|s.ready()) || self.controller.prepare_wait()?)}
     pub(crate) fn wait_deadline(&mut self)->Result<u64>{
         let _mask=Mask::new(self.host);let storage=self.storage.deadline(&mut self.controller)?.unwrap_or(u64::MAX);
         let network=if let Some((s,_))=&self.network{s.deadline(&mut self.controller)?.unwrap_or(u64::MAX)}else{u64::MAX};let audio=self.audio.as_ref().and_then(|(s,_)|s.deadline()).unwrap_or(u64::MAX);let capture=self.level.as_ref().map_or(u64::MAX,|s|s.deadline);
@@ -642,7 +605,7 @@ impl NativeUsb {
         let _mask=Mask::new(self.host);
         self.finish_camera(Ok(0));
         self.controller.shutdown()?;self.storage.close();
-        #[cfg(feature="native-smp")] {if let Some((s,_))=&mut self.network{s.close(&mut self.controller)?;}self.network=None;if let Some((s,_))=&mut self.audio{s.close(&mut self.controller)?;}self.audio=None;self.publisher=None;}
+        {if let Some((s,_))=&mut self.network{s.close(&mut self.controller)?;}self.network=None;if let Some((s,_))=&mut self.audio{s.close(&mut self.controller)?;}self.audio=None;self.publisher=None;}
         record(format_args!("usb-shutdown completed"));
         Ok(())
     }
@@ -656,7 +619,6 @@ impl InputSource for NativeUsb {
         let _mask=Mask::new(self.host);
         struct Observe<'a> {host:&'a BootstrapHost,sink:&'a mut dyn InputSink,pen:alloc::vec::Vec<(u16,bool)>}
         impl InputSink for Observe<'_> {fn batch(&mut self,events:&[Event]) {
-            #[cfg(feature="native-hda")]
             for event in events {
                 use aluminos_input::{Key, KeyState, MediaKey};
                 use crate::audio_session::Adjustment;
@@ -676,9 +638,8 @@ impl InputSource for NativeUsb {
         let mut observed=Observe{host:self.host,sink,pen:alloc::vec::Vec::new()};
         let result=self.controller.poll(budget,&mut observed).and_then(|n| {
             self.storage.refresh(&mut self.controller)?;
-            #[cfg(feature="native-smp")] self.refresh_publication()?;
+            self.refresh_publication()?;
             let work=self.storage.advance(&mut self.controller);
-            #[cfg(feature="native-smp")]
             let work=work+if let Some((service,publisher))=&mut self.network{
                 service.refresh(&mut self.controller)?;let before=service.errors();let count=service.advance(&mut self.controller)?;
                 for (id,error) in service.errors(){if !before.contains(&(id,error)){record(format_args!("USB network setup/session device={id:?} error={error:?}"));}}
@@ -690,7 +651,6 @@ impl InputSource for NativeUsb {
                 }
                 publisher.refresh(&ids,clients).map_err(|_|Error::Backend)?;count
             }else{0};
-            #[cfg(feature="native-smp")]
             let work=work+if let Some((service,publisher))=&mut self.audio{
                 service.refresh(&mut self.controller)?;let before=service.errors();let count=service.advance(&mut self.controller)?;
                 for (id,error) in service.errors(){if !before.contains(&(id,error)){record(format_args!("USB audio session device={id:?} error={error:?}"));}}

@@ -82,19 +82,13 @@ pub(crate) struct WidgetEvidence {pub widget:aluminos_hda::codec::Widget,pub con
 
 pub(crate) struct Device {controller:Controller<Native>,evidence:Evidence,host:&'static crate::acpi_host::BootstrapHost,route:Option<aluminos_hda::route::Route>,playable:alloc::vec::Vec<u32>}
 
-// This constructor admits the passed-through NVIDIA audio function. The HDA
-// service ABI and stream lifecycle do not require that particular device.
-#[cfg(feature="test-nvidia")]
-pub(crate) fn start(gpu:&crate::pci_device::Device<'static>,
-    inventory:&crate::pci_guest::Inventory<'static>,host:&'static crate::acpi_host::BootstrapHost,
-    interpreter:&'static aluminos_acpi::pci::Interpreter<'static>,frames:&'static crate::frame_owner::Frames,
-    proof:&crate::boot_launch::VerifiedNvidiaDma,stage:&mut crate::pci_device::ClaimStage)->Result<Device,Fault>{
-    let device=crate::pci_device::claim_nvidia_audio(gpu,inventory,stage).map_err(|_|Fault::Io)?;
+pub(crate) fn start(device:crate::pci_device::Device<'static>,
+    host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames,
+    platform:crate::board::dma::Platform<'static>)->Result<Device,Fault>{
     let device=alloc::boxed::Box::leak(alloc::boxed::Box::new(device));
     device.enable_memory().map_err(|_|Fault::Io)?;
     let mut bar=device.bar(0).map_err(|_|Fault::Io)?;
     let mask=if bar.read16(0).map_err(|_|Fault::Io)?&1!=0{(1u64<<40)-1}else{u32::MAX as u64};
-    let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,proof).map_err(|_|Fault::Io)?;
     let domain=crate::dma::Domain::admit(device,platform).map_err(|_|Fault::Io)?;
     let domain=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
     let allocate=|count|->Result<Buffer,Fault>{

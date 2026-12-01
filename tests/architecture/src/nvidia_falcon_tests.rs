@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_falcon.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_falcon.rs"]
 mod falcon;
 use aluminos_acpi::host::{HostError,Result};
 use core::cell::Cell;

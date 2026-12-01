@@ -57,16 +57,16 @@ fn raster_capture_retains_exact_layout_and_configure_until_last_reader() {
     let desktop=Desktop::new(200,140).unwrap();
     let mut frames=submissions::Frames::new();
     let old_layout=frames.submit(desktop.capture_shell_frame().unwrap());
-    let old=frames.capture(2,0,(200,140));
+    let old=frames.capture_regions(2,0,(200,140),Vec::new());
     frames.retain(old);
     let new_layout=frames.submit(desktop.capture_shell_frame().unwrap());
     assert_ne!(old_layout,new_layout);
-    let new=frames.capture(2,0,(200,140));
+    let new=frames.capture_regions(2,0,(200,140),Vec::new());
     assert_eq!(frames.get(old).unwrap().layout.as_ref().unwrap().0,old_layout);
     assert_eq!(frames.get(new).unwrap().layout.as_ref().unwrap().0,new_layout);
     frames.release(old);assert!(frames.get(old).is_some());
     frames.release(old);assert!(frames.get(old).is_none());
-    let body=frames.capture(19,123,(80,64));
+    let body=frames.capture_regions(19,123,(80,64),Vec::new());
     let capture=frames.get(body).unwrap();
     assert_eq!((capture.view,capture.configure,capture.viewport),(19,123,(80,64)));
     assert!(capture.layout.is_none(),"body work must not retain unrelated shell metadata");
@@ -75,13 +75,40 @@ fn raster_capture_retains_exact_layout_and_configure_until_last_reader() {
 }
 
 #[test]
+fn ready_rasters_keep_their_capture_when_another_view_retires() {
+    let mut frames = submissions::Frames::new();
+    let region = Rect { x: 2, y: 1, width: 3, height: 4 };
+    for view in [17, 18] {
+        let id = frames.capture_regions(view, 8, (10, 10), vec![(3, region)]);
+        let ready = submissions::Ready {
+            capture: frames.get(id).unwrap(),
+            image: image(10, 10, [view as u8, 0, 0, 255]),
+            revision: view + 20,
+        };
+        assert!(frames.publish(ready).is_none());
+        frames.release(id);
+    }
+    let retired = frames.retire(|view| view == 17);
+    let live = frames.take_ready();
+    assert!(frames.take_ready().is_empty());
+    for (frames, view) in [(retired, 18), (live, 17)] {
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.capture.view, view);
+        assert_eq!(frame.capture.regions, [(3, region)]);
+        assert_eq!(frame.image.bytes()[0], view as u8);
+        assert_eq!(frame.revision, view + 20);
+    }
+}
+
+#[test]
 fn rejected_dom_commit_invalidates_only_future_recordings() {
     let desktop=Desktop::new(200,140).unwrap();
     let mut frames=submissions::Frames::new();
     let layout=frames.submit(desktop.capture_shell_frame().unwrap());
-    let queued=frames.capture(2,0,(200,140));
+    let queued=frames.capture_regions(2,0,(200,140),Vec::new());
     frames.invalidate_layout();
-    let uncommitted=frames.capture(2,0,(200,140));
+    let uncommitted=frames.capture_regions(2,0,(200,140),Vec::new());
     assert_eq!(frames.get(queued).unwrap().layout.as_ref().unwrap().0,layout);
     assert!(frames.get(uncommitted).unwrap().layout.is_none());
     frames.release(queued);frames.release(uncommitted);

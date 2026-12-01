@@ -12,12 +12,8 @@ pub enum ClaimStage {
     TranslationEnabled { offset: usize, capability: u16, control: u32 },
     ResetReadback { id:u32, command:u32 }, ResetTranslation, RestoreBars, Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
     UsbWindow, UsbReset, NvmeWindow, NvmeReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
-    BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecExecute, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
+    BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
-
-/// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProtocolReset { Xhci, Nvme, PcieFlr }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SizedBar {
@@ -584,14 +580,14 @@ pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
 }
 
 #[cfg(not(test))]
-pub use native::{Bar, Device, claim, claim_diagnosed};
+pub use native::{Bar, Device, claim_diagnosed};
 #[cfg(not(test))]
-pub(crate) use native::WcBar;
+pub(crate) use native::{ProtocolReset, WcBar};
 #[cfg(not(test))]
 pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme};
 #[cfg(not(test))]
 pub(crate) use native::claim_intel_gpu;
-#[cfg(all(not(test),feature="test-nvidia"))]
+#[cfg(not(test))]
 pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
 #[cfg(not(test))]
 mod native {
@@ -599,6 +595,10 @@ mod native {
     use crate::{acpi_host::{BootstrapHost, FunctionToken}, pci_guest::Inventory};
     use aluminos_acpi::{host::MemoryWidth, pci::PciRoot};
     use core::marker::PhantomData;
+    /// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ProtocolReset { Xhci, Nvme, PcieFlr }
+
     /// Affine bootstrap-thread capability; dropping it never returns the function
     /// to firmware. No public constructor, numeric token, pointer or Clone.
     pub struct Device<'h> {
@@ -609,15 +609,7 @@ mod native {
         pub(crate) parent_address: Option<aluminos_pci::Address>,
         _cpu: PhantomData<*mut ()>,
     }
-    pub fn claim<'h>(
-        host: &'h BootstrapHost,
-        root: &PciRoot,
-        inventory: &Inventory<'h>,
-        index: usize,
-    ) -> Result<Device<'h>> {
-        claim_diagnosed(host, root, inventory, index, &mut ClaimStage::Inventory)
-    }
-    #[cfg(feature="test-nvidia")]
+
     pub fn claim_nvidia<'h>(host: &'h BootstrapHost, root: &PciRoot, inventory: &Inventory<'h>,
         proof: &crate::boot_launch::VerifiedNvidiaHandoff, stage: &mut ClaimStage) -> Result<Device<'h>> {
         if !inventory.belongs_to(host) { return Err(HostError::Denied); }
@@ -627,7 +619,7 @@ mod native {
         let id = host.claim_nvidia_function(root, &n.gpu, parent, proof, stage)?;
         Ok(Device { host, id, root: *root, address: n.gpu.address, parent_address: Some(parent.address), _cpu: PhantomData })
     }
-    #[cfg(feature="test-nvidia")]
+
     pub fn claim_nvidia_audio<'h>(gpu: &Device<'h>, inventory: &Inventory<'h>,
         stage: &mut ClaimStage) -> Result<Device<'h>> {
         if !inventory.belongs_to(gpu.host) { return Err(HostError::Denied); }
@@ -700,11 +692,8 @@ mod native {
         }
     }
     impl Device<'_> {
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn enable_service_msi(&self, message: aluminos_platform::MsiMessage) -> Result<()> {
             self.host.device_enable_service_msi(&self.id, message)
         }
@@ -730,7 +719,7 @@ mod native {
             if !domain.belongs_to(self) { return Err(HostError::Denied); }
             self.host.device_enable_bus_master(&self.id)
         }
-        #[cfg(feature="test-nvidia")]
+
         pub(crate) fn nvidia_reset(&self)->Result<()> {self.host.device_nvidia_reset(&self.id)}
         pub fn dma_preflight(&self) -> Result<()> {
             self.host.device_dma_preflight(&self.id)

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from target_bindings import binding_c_args, meson_strings, target_command
+from target_bindings import binding_c_args, meson_strings, rust_target, target_command
 from generated import generate_files, write_changed
 
 
@@ -22,10 +22,12 @@ def run(work, env):
     options = []
     for name in meson_strings(compiler_meson, '_compiler_binding_types'):
         options += ['--blocklist-type', name]
+    # bindgen 0.72.1 emits transmute for C boolean bitfield values. Its
+    # generated ABI definitions are also consumed by native/bindings.
     generate_files([str(bindgen), str(source / 'src/nouveau/compiler/nak_private.h'),
                     '--output', str(out / 'lib.rs'), '--use-core', '--wrap-unsafe-ops',
                     '--raw-line', '#![no_std]',
-                    '--raw-line', '#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, unused_unsafe, improper_ctypes)]',
+                    '--raw-line', '#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, unused_unsafe, improper_ctypes, unnecessary_transmutes)]',
                     '--raw-line', 'use compiler::bindings::*;',
                     '--allowlist-type', 'nak_.*', '--allowlist-var', 'NAK_.*',
                     '--allowlist-function', 'nak_.*', '--blocklist-type', 'glsl_.*',
@@ -52,7 +54,7 @@ compiler = {{ package = "aluminos-mesa-compiler", path = {str(compiler)!r} }}
 opt-level = 3
 panic = "unwind"
 '''.encode())
-    target = Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json'
+    target = rust_target()
     subprocess.run(['cargo', 'build', '--manifest-path', str(out / 'Cargo.toml'), '--release',
                     '-Zbuild-std=core,alloc', '-Zbuild-std-features=', '-Zjson-target-spec',
                     '--target', str(target)], env=dict(env, CARGO_TARGET_DIR=str(work / 'target-rust')), check=True)

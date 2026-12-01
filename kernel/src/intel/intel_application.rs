@@ -1,6 +1,6 @@
 //! Offscreen Intel session on the ordinary libc/thread/filesystem runtime.
 use aluminos_acpi::host::Host;
-use crate::intel_memory::{Retained,owner::{Provider,Operations,OPERATIONS}};
+use crate::intel_memory::{Retained,owner::{Provider,Operations}};
 use core::ffi::c_void;
 use alloc::{boxed::Box,vec::Vec};
 use aluminos_input::{InputSink,InputSource,Event};
@@ -254,13 +254,7 @@ pub(crate) fn discover_display(gpu:&Retained) -> Option<DisplayMode> {
     } else {
         // The existing VFIO fixture suppresses the OpRegion. Only that
         // qualified virtual configuration has a fixed HDMI wiring contract.
-        #[cfg(target_arch="x86_64")]
-        {
-            if core::arch::x86_64::__cpuid(1).ecx & (1 << 31) == 0 { return None; }
-            2
-        }
-        #[cfg(not(target_arch="x86_64"))]
-        return None;
+        crate::board::virtual_intel_hdmi_port()?
     };
     let base=match crate::intel_memory::read_display_edid_block(gpu,pin,0) {
         Ok(bytes)=>bytes,
@@ -459,7 +453,6 @@ impl BrowserRenderer {
             })
         }).collect();
         let scanout=crate::native_application::GameScanout::for_desktop(core::ptr::from_ref(&graphics.desktop.as_ref().unwrap().clients[1]) as usize,graphics.dispatch(),scanout);
-        #[cfg(feature="test-browser-skia")]
         let direct = scanout.display.lock().supports_direct_tile4().then(|| core::ptr::from_ref(&*scanout) as usize);
         crate::desktop_window::install(direct,graphics.desktop.as_ref().unwrap().application,graphics.snapshot,frames,timing);
         Self{graphics,session,outputs,scene:unsafe {crate::intel_scene::Renderer::new(session,slot_count as usize/2)},
@@ -558,7 +551,6 @@ impl BrowserRenderer {
     pub fn allocated_bytes(&self)->u64 {self.graphics.desktop.as_ref().unwrap().clients[0].allocated_bytes()}
     pub fn pixels(&self,index:usize)->&[u8] {self.scene.pixels(index)}
     pub fn shutdown(mut self)->Result<(usize,u64),i32> {
-        #[cfg(feature="test-browser-skia")]
         crate::desktop_window::uninstall();
         let reclaimed=self.graphics.scene_provider(|p|(p.allocation_count(),p.allocated_bytes()));
         self.scene.release_all()?;

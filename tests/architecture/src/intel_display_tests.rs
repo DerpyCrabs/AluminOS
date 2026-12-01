@@ -1,18 +1,16 @@
-#[path = "../../../kernel/src/intel_display_timing.rs"]
+#[path = "../../../kernel/src/intel/intel_display_timing.rs"]
 mod intel_display_timing;
 use intel_display_timing as timing;
 use aluminos_display::edid::Timing;
 use timing::{Error, Timings};
-#[path = "../../../kernel/src/intel_guc_firmware.rs"]
-mod intel_guc_firmware;
-#[path = "../../../kernel/src/intel_guc_upload.rs"]
-mod intel_guc_upload;
-#[path = "../../../kernel/src/intel_gmbus.rs"]
+
+use crate::intel_guc_upload;
+#[path = "../../../kernel/src/intel/intel_gmbus.rs"]
 mod gmbus;
-#[path = "../../../kernel/src/intel_display_power.rs"]
+#[path = "../../../kernel/src/intel/intel_display_power.rs"]
 mod intel_display_power;
 use intel_display_power as power;
-#[path = "../../../kernel/src/intel_c10_bus.rs"]
+#[path = "../../../kernel/src/intel/intel_c10_bus.rs"]
 mod intel_c10_bus;
 use intel_c10_bus as c10;
 
@@ -379,7 +377,11 @@ fn surface_latch_observation_releases_the_bus_while_front_buffer_is_unchanged() 
     let mut bus=messages();
     let requested=0x08001000;
     bus.wells.regs.insert(0x701ac,0x08000000);
-    let state=c10::Phy::new(&mut bus,&owner).unwrap().suspend();
+    let mut phy=c10::Phy::new(&mut bus,&owner).unwrap();
+    let writes=phy.idle_bus().wells.writes.len();
+    assert_eq!(phy.flip_primary(requested,false),Err(c10::Error::Active));
+    assert_eq!(phy.idle_bus().wells.writes.len(),writes);
+    let state=phy.suspend();
     let reads=bus.reads;
     let mut phy=state.resume(&mut bus,&owner);
     assert!(!phy.poll_surface(requested,c10::PlaneLayout::Tile4,8192).unwrap());
@@ -518,6 +520,24 @@ fn c10_post_flr_core_clock_bypass_rejects_before_lane_reset() {
         assert_eq!(c10::Phy::new(&mut m,&owner).unwrap().ready(),Err(c10::Error::CoreClock));
         assert_eq!(m.wells.writes.len(),2); // only message timers, no lanes or clocks
     }
+}
+
+#[test]
+fn cdclk_reconfiguration_preserves_an_active_transcoder() {
+    let mut io=Wells::default();
+    let power=power::Power::acquire(&mut io).unwrap();
+    io.regs.insert(0x51004,2<<29);
+    let clock=power::CoreClock::acquire(&mut io,&power).unwrap();
+    io.regs.insert(0x73008,1<<30);
+    io.writes.clear();
+    assert_eq!(clock.configure_idle_pipe(&mut io,380_000_000),Err(power::Error::Active));
+    assert!(io.writes.is_empty());
+    io.regs.insert(0x73008,0);
+    clock.configure_idle_pipe(&mut io,380_000_000).unwrap();
+    assert_eq!(io.regs[&0x46008],0x8f00b6b6);
+    assert_eq!(io.regs[&0x46000]&0x7ff,382);
+    clock.restore(&mut io).unwrap();
+    assert_eq!(io.regs[&0x46008],0);
 }
 
 #[test]
@@ -831,7 +851,7 @@ fn frame_timestamp_retries_across_vblank_and_extends_wrapped_display_time() {
     }
 }
 
-#[path = "../../../kernel/src/intel_dp_aux.rs"]
+#[path = "../../../kernel/src/intel/intel_dp_aux.rs"]
 mod dp_aux;
 
 #[test]
@@ -864,6 +884,16 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
                         (17, 0x001214c4)
                     }
                     0x90020205 => (7, 0x00777701),
+                    0x90021007 => {
+                        self.regs.insert(ctl+8, 0x000180ff);
+                        self.regs.insert(ctl+12, 0xff000000);
+                        (9,0x00018000)
+                    }
+                    0x40005000 | 0x10005000 => (1,0),
+                    0x5000500f => {
+                        for i in 2..6 {self.regs.insert(ctl+4*i,0);}
+                        (17,0)
+                    }
                     0x80010701 => {assert_eq!(self.regs[&(ctl+8)] >> 16,1); (1,0)},
                     0x80060000 | 0x80010001 | 0x80010200 | 0x80010303 => (1, 0),
                     _ => panic!("unexpected DPCD request {request:#x}"),
@@ -923,6 +953,11 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     let mut connection = port.connect(&mut bus).unwrap().unwrap();
     assert_eq!(bus.regs[&0x16f200] & 0x60, 0x60);
     assert_ne!(bus.regs[&0x16f410] & (1 << 19), 0);
+    assert_eq!(connection.pipe(),None);
+    assert!(!connection.stream_running());
+    assert!(connection.symbol_errors(&mut bus).is_err());
+    assert_eq!(port.edid_block(&mut bus,16),Err(dp_aux::Error::Size));
+    assert_eq!(port.edid_block(&mut bus,0),Ok([0;128]));
     let plan = timing::DpMode::new(monitor(),connection.link().unwrap()).unwrap();
     assert_eq!(connection.prepare_stream(&mut bus,timing::Pipe::B,&plan),Err(dp_aux::Error::Unavailable));
     assert!(!bus.regs.contains_key(&0x46144));
@@ -955,6 +990,9 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     assert_eq!(bus.regs[&0x61540],0x80040300);
     assert_eq!(bus.regs[&0x64300] >> 31,1);
     assert_eq!(connection.start_stream(&mut bus).unwrap(),8334);
+    assert_eq!(connection.pipe(),Some(timing::Pipe::B));
+    assert!(connection.stream_running());
+    assert_eq!(connection.symbol_errors(&mut bus).unwrap(),[Some(1),None,Some(1),Some(32767)]);
     assert_eq!(bus.regs[&0x71008],3<<30);
     assert!(connection.present_linear(&mut bus,&plan,4097).is_err());
     let timestamp=bus.regs[&0x71048];
@@ -1047,7 +1085,7 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     assert_eq!(alt_link,aluminos_display::displayport::Link::from_dpcd(0x14,2).unwrap());
 }
 
-#[path = "../../../kernel/src/intel_c20.rs"]
+#[path = "../../../kernel/src/intel/intel_c20.rs"]
 mod intel_c20;
 
 #[test]
@@ -1104,6 +1142,7 @@ fn c20_applies_sink_request_to_all_transmitters_before_override_enable() {
 #[test]
 fn pipe_candidates_respect_individual_hardware_disable_bits() {
     use timing::Pipe;
+    assert_eq!(Pipe::available(0).map(Pipe::index).collect::<Vec<_>>(),[0,1]);
     assert_eq!(Pipe::available(0).collect::<Vec<_>>(),[Pipe::A,Pipe::B]);
     assert_eq!(Pipe::available(1<<30).collect::<Vec<_>>(),[Pipe::B]);
     assert_eq!(Pipe::available(1<<21).collect::<Vec<_>>(),[Pipe::A]);

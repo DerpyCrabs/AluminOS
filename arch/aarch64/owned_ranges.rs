@@ -32,12 +32,17 @@ impl<const N:usize> Arena<N> {
         let mut free=Vec::new();free.try_reserve_exact(self.count).map_err(|_|"owned free metadata allocation")?;
         free.extend_from_slice(&self.free[..self.count]);self.free=Holes::Memory(free);Ok(())
     }
+    pub(super) fn reserve_holes(&mut self, additional: usize) -> Result<(), &'static str> {
+        let Holes::Memory(free) = &mut self.free else { return Err("owned ranges not promoted"); };
+        free.try_reserve_exact(additional).map_err(|_|"owned range capacity")
+    }
     fn prepare_slot(&mut self)->bool {
         if self.count<self.free.len() {return true;}
         let Holes::Memory(free)=&mut self.free else{return false;};
         if free.try_reserve(1).is_err() {return false;}
         free.push(None);true
     }
+    #[cfg(test)]
     pub(super) fn reserve(&mut self,bytes:u64)->Result<Span,&'static str> {
         self.reserve_aligned(bytes,4096)
     }

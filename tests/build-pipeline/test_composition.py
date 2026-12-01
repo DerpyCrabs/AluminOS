@@ -1,6 +1,5 @@
 """Run on Mind/Spark: python3 -m unittest discover -s tests/build-pipeline -p test_composition.py."""
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import tomllib
@@ -9,27 +8,22 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 class CompositionTests(unittest.TestCase):
-    def test_admission_matches_transitive_machine_closure(self):
-        features = tomllib.loads((ROOT/'kernel/Cargo.toml').read_text())['features']
-        closure = set()
-        def visit(name):
-            if name in closure:
-                return
-            closure.add(name)
-            for dependency in features[name]:
-                if dependency in features:
-                    visit(dependency)
-        visit('system')
-        source = (ROOT/'kernel/machine_composition.rs').read_text()
-        constants = source.split('pub const SYSTEM_FEATURES: &[&str] = &[', 1)[1].split('];', 1)[0]
-        required = set(re.findall(r'"([A-Z0-9_]+)"', constants))
-        self.assertTrue(required <= {name.upper().replace('-', '_') for name in closure})
-        self.assertNotIn('native-x86-kvm-wall-clock', closure)
-        self.assertNotIn('test-nvidia', closure)
-        self.assertIn('test-gpu', closure)
-        visit('test-browser-skia')
-        self.assertIn('test-nvidia', closure)
-        self.assertIn('test-gpu', closure)
+    def test_normal_machine_build_has_no_feature_selector(self):
+        manifest = tomllib.loads((ROOT/'kernel/Cargo.toml').read_text())
+        self.assertNotIn('features', manifest)
+        source = (ROOT/'xtask/src/main.rs').read_text()
+        image_builder = source.split('fn system_build_env(', 1)[1].split('fn run_qemu', 1)[0].split('checked(&mut cmd)?;', 1)[0]
+        self.assertNotIn('"--features"', image_builder)
+        self.assertTrue(all(not dep.get('optional', False) for dep in manifest['dependencies'].values() if isinstance(dep,dict)))
+
+    def test_audio_and_profile_storage_are_system_services(self):
+        manifest = tomllib.loads((ROOT / 'kernel/Cargo.toml').read_text())
+        self.assertNotIn('native-hda', manifest.get('features', {}))
+        self.assertNotIn('native-browser-storage', manifest.get('features', {}))
+        self.assertFalse(manifest['dependencies']['aluminos-scheduler'].get('optional', False))
+        hda = (ROOT / 'kernel/src/hda_device.rs').read_text()
+        self.assertNotIn('VerifiedNvidiaDma', hda)
+        self.assertNotIn('feature="test-nvidia"', hda)
 
     def test_real_guard_accepts_and_rejects_compositions(self):
         artifacts = ROOT/'target/composition-tests'

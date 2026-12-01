@@ -23,7 +23,7 @@ fn work() -> Work {
 }
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T { f(STATE.lock().as_mut().expect("request supervisor")) }
 pub(crate) fn initialize() -> Result<(), &'static str> {
-    let mut supervisor = Supervisor::new(4, 1, 64).map_err(|_| "request capacity")?;
+    let mut supervisor = Supervisor::new_bounded(4, 1, 64).map_err(|_| "request capacity")?;
     let mut admit = || supervisor.submit(work()).map_err(|_| "request admission");
     let keys = [admit()?, admit()?, admit()?, admit()?];
     let rejected = supervisor.submit(work()).err().ok_or("input capacity accepted")?;
@@ -115,7 +115,7 @@ pub(crate) fn passed() -> bool { DONE.load(Ordering::Acquire) && PASSED.load(Ord
 // Admission must account for a cancelled worker until it acknowledges release;
 // data capacity must also include a completion awaiting owner delivery.
 fn delayed_retirement() -> bool {
-    let mut s = Supervisor::new(1, 1, 64).unwrap();
+    let mut s = Supervisor::new_bounded(1, 1, 64).unwrap();
     let key = s.submit(work()).unwrap_or_else(|_| panic!("retirement admission"));
     let active = s.take_work().unwrap();
     assert!(s.publish(key, Data::Body(vec![1; 16])).is_ok());
@@ -126,7 +126,7 @@ fn delayed_retirement() -> bool {
     s.worker_finished(key, Terminal::Complete);
     let terminal = s.take_completion().unwrap();
     let delivered = delivered && s.complete_delivery(terminal).is_ok();
-    let mut s = Supervisor::new(1, 1, 64).unwrap();
+    let mut s = Supervisor::new_bounded(1, 1, 64).unwrap();
     let key = s.submit(work()).unwrap_or_else(|_| panic!("cancel admission"));
     let old = s.take_work().unwrap();
     assert!(s.cancel(key));

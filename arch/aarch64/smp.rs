@@ -45,6 +45,7 @@ static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
 static SMP_BOOT_STACK_TOPS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static BOOT_STACK_BOTTOMS: [AtomicUsize; MAX_CPUS] = [const {AtomicUsize::new(0)}; MAX_CPUS];
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
+pub(crate) fn before_host_release()->bool { CPUS[0].ready.load(Ordering::Acquire)==0 }
 pub(crate) fn cpu_count() -> usize {CPU_COUNT.load(Ordering::Acquire)}
 /// Permanent read-only receipt. PCI/ITS ownership is retained by setup; this
 /// grants neither queue access nor routing/reset/masking authority.
@@ -85,18 +86,14 @@ struct Boot {
     count: usize,
     irq_top: [usize; MAX_CPUS],
     roots: SecondaryBoot,
-    #[cfg(any(feature="test-smp-memory", feature="test-smp-scheduler", feature="test-smp-personality",feature="test-smp-host"))]
     frames: &'static crate::frame_owner::Frames,
-    #[cfg(feature="test-smp-memory")]
     mappings: Option<&'static super::memory::host::HostMappings>,
     redist: [usize; MAX_CPUS],
     timer_id: u32,
     timer_flags: u32,
     frequency: u64,
     primary_timer_count:u64,
-    #[cfg(feature="test-smp-host")]
     host:Option<&'static crate::acpi_host::BootstrapHost>,
-    #[cfg(feature="test-smp-host")]
     entry:Option<fn(usize,&'static crate::acpi_host::BootstrapHost,&'static crate::frame_owner::Frames)>,
 }
 static mut BOOT: MaybeUninit<Boot> = MaybeUninit::uninit();
@@ -298,8 +295,7 @@ unsafe fn local_start(id: usize, boot: Boot) -> Result<(), &'static str> {
         write32(redist,0x10100,(1<<SGI)|(1<<boot.timer_id));
         wait_register(redist,0,8,boot.frequency)?;
         asm!("msr cntp_ctl_el0,xzr","isb",options(nostack));
-        #[cfg(not(feature = "system"))]
-        {
+        if crate::browser_diagnostics::qualify_cpu_irqs() {
         let deadline=ticks()+boot.frequency/100;
         asm!("msr cntp_ctl_el0,xzr","isb","msr cntp_cval_el0,{deadline}",
             "msr cntp_ctl_el0,{one}","isb",deadline=in(reg) deadline,one=in(reg) 1u64,options(nostack));
@@ -323,22 +319,15 @@ unsafe extern "C" fn smp_ap_main(info: &limine::mp::MpInfo) -> ! {
     if unsafe { boot.roots.enter().and_then(|()|local_start(id,boot)) }.is_err() {
         CPUS[id].failed.store(1,Ordering::Release);park();
     }
-    #[cfg(feature="test-smp-host")]
     let native=boot.host.is_some();
-    #[cfg(not(feature="test-smp-host"))]
-    let native=false;
     if !native {
-    #[cfg(feature="test-smp-memory")]
-    {
-        crate::smp_frames::run(id, boot.frames, boot.mappings.expect("memory mapping owner"), ticks, boot.frequency);
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory {
+        crate::arch::smp_frames::run(id, boot.frames, boot.mappings.expect("memory mapping owner"), ticks, boot.frequency);
     }
-    #[cfg(feature="test-smp-scheduler")]
-    super::smp_scheduler::run(id, boot.frames);
-    #[cfg(feature="test-smp-personality")]
-    { crate::smp_record_probe::run(id,ticks,boot.frequency);
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpScheduler { super::smp_scheduler::run(id, boot.frames); }
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpPersonality { crate::smp_record_probe::run(id,ticks,boot.frequency);
       super::smp_scheduler::run(id,boot.frames); }
     }
-    #[cfg(feature="test-smp-host")]
     if let Some(host)=boot.host {
         while !WORK.load(Ordering::Acquire){core::hint::spin_loop();}
         (boot.entry.expect("native AP entry"))(id,host,boot.frames);
@@ -389,13 +378,11 @@ pub unsafe fn prepare(active:&Active,runtime:&Runtime,acpi:&aluminos_acpi::Acpi,
     }
     let roots = active.secondary_boot()?;
     let mut boot=Boot{count,irq_top:[0;MAX_CPUS],roots,redist:[0;MAX_CPUS],
-        #[cfg(feature="test-smp-memory")]
         mappings:None,
-        #[cfg(any(feature="test-smp-memory", feature="test-smp-scheduler", feature="test-smp-personality",feature="test-smp-host"))]
         frames: _frames,
         timer_id:timer.interrupt,timer_flags:timer.flags,frequency:runtime.frequency_hz(),primary_timer_count:runtime.timer_count(),
-        #[cfg(feature="test-smp-host")] host:None,
-        #[cfg(feature="test-smp-host")] entry:None,
+        host:None,
+        entry:None,
     };
     for (id,cpu) in ordered[..count].iter().enumerate() {
         let cpu=cpu.ok_or("missing CPU")?;
@@ -444,17 +431,22 @@ pub unsafe fn prepare(active:&Active,runtime:&Runtime,acpi:&aluminos_acpi::Acpi,
 /// all CPUs join before mutations begin. No Host calls are admitted.
 pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &aluminos_acpi::Acpi,
     _frames: &'static crate::frame_owner::Frames, out: &mut impl Write) -> Result<(), &'static str> {
-    let Prepared{mut boot,ordered,retained}=unsafe{prepare(active,runtime,acpi,_frames,256)}?;
+    let Prepared{boot,ordered,retained}=unsafe{prepare(active,runtime,acpi,_frames,256)}?;
     let count=boot.count;
     // Once APs may start, their stacks remain retained for the image lifetime.
     core::mem::forget(retained);
-    #[cfg(feature="test-smp-memory")]
     // SAFETY: sole retained owner, APs have not been released yet.
-    let mappings=alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe{
-        super::memory::host::HostMappings::new(active,runtime)?
-    }));
-    #[cfg(feature="test-smp-memory")]
-    {boot.mappings=Some(mappings);}
+    let mappings=if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory {
+        // Each CPU retains sixteen aligned leases simultaneously. A lease can
+        // split its original extent at both ends. Establish permanent allocator
+        // metadata before measuring reclamation of the workload allocations.
+        _frames.reserve_extent_slots(2 * 16 * count).map_err(|_|"frame metadata capacity")?;
+        active.reserve_diagnostic_metadata(count)?;
+        Some(&*alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
+            super::memory::host::HostMappings::new(active,runtime)?
+        })))
+    } else {None};
+    let boot = Boot { mappings, ..boot };
     writeln!(out,"AluminOS: SMP BEGIN cpus={count}").map_err(|_|"console")?;
     // No unguarded table or Host access after this point. The terminal stage owns the local
     // IRQ handoff; original Runtime is never called again, even on failure.
@@ -473,8 +465,7 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         if ticks().wrapping_sub(start)>boot.frequency*3 {return Err("per-CPU IRQ timeout");}
         core::hint::spin_loop();
     }
-    #[cfg(feature="test-smp-memory")]
-    {
+    if let Some(mappings)=boot.mappings {
         writeln!(out,"AluminOS: SMP-MEMORY BEGIN cpus=4 rounds=256").map_err(|_|"console")?;
         let baseline = _frames.availability();
         super::smp_executor::initialize();
@@ -482,51 +473,65 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         let heap_baseline = crate::HEAP.used_bytes();
         super::smp_surfaces::initialize();
         super::smp_heap::initialize()?;
-        crate::personality_backend::smp_files::initialize()?;
-        crate::personality_backend::smp_waits::initialize();
-        crate::smp_frames::initialize_ledger();
-        crate::smp_frames::initialize_clock()?;
+        crate::arch::smp_files::initialize()?;
+        crate::arch::smp_waits::initialize();
+        crate::arch::smp_frames::initialize_ledger();
+        crate::arch::smp_frames::initialize_clock()?;
         let started = ticks();
         // All APs are admitted; no root join can race table retirement.
-        crate::smp_frames::start();
-        crate::smp_frames::run(0, _frames, mappings, ticks, boot.frequency);
-        while !crate::smp_frames::finished() {
+        crate::arch::smp_frames::start();
+        crate::arch::smp_frames::run(0, _frames, mappings, ticks, boot.frequency);
+        while !crate::arch::smp_frames::finished() {
             if ticks().wrapping_sub(started) > boot.frequency * 30 { return Err("frame stress timeout"); }
             core::hint::spin_loop();
         }
-        if !crate::smp_frames::passed() || (0..4).any(|id| super::smp_memory::faults(id) != 1024 || super::smp_memory::interiors(id) != 64) || _frames.availability() != baseline { return Err("frame stress/reclamation"); }
+        if let Some((id, reason))=crate::arch::smp_frames::failure() {
+            writeln!(out,"AluminOS: SMP-MEMORY CPU failure id={id} reason={reason}").map_err(|_|"console")?;
+            return Err(reason);
+        }
+        if !crate::arch::smp_frames::passed() { return Err("frame stress completion"); }
+        if (0..4).any(|id| super::smp_memory::faults(id)!=1024 || super::smp_memory::interiors(id)!=64) {
+            return Err("cross-home memory retirement counts");
+        }
+        if !super::smp_personality::finish() { return Err("personality memory retirement"); }
+        if _frames.availability()!=baseline {
+            writeln!(out,"AluminOS: SMP-MEMORY frame baseline={baseline:?} after={:?}",_frames.availability()).map_err(|_|"console")?;
+            return Err("frame stress reclamation");
+        }
         if (0..4).any(|id| super::smp_masks::rounds(id) != 256) { return Err("local mask round count"); }
         writeln!(out,"AluminOS: SMP-MASKS PASS cpus=4 rounds=256 foreign=rejected stale=rejected lifo=checked daif=restored").map_err(|_|"console")?;
-        if !super::smp_personality::finish() { return Err("personality memory retirement"); }
         for id in 0..4 { writeln!(out,"AluminOS: SMP-PERSONALITY CPU id={id} ticks={} frequency={} unmap-faults=1024",super::smp_personality::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-PERSONALITY PASS cpus=4 anonymous=1024 maps=1024 protects=2048 unmaps=1024 pins=retired state=serialized backing=restored").map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-PREPARATION PASS allocator=cpu1 peer-wake=cpu0 pending=true extra-owners=2 retired=true").map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-RESERVATION PASS cpus=4 reserved-per-cpu=268435456 committed-per-cpu=69632 holes=fault overlap=rejected backing-failure=retry peer-retirement=true").map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-RESERVATION-RUNTIME PASS cpus=4 holes=rejected commit-failure=retry preparation-wake=true preparing-release=busy pinned-release=busy backing=restored").map_err(|_|"console")?;
-        if !crate::smp_admission::finish() { return Err("personality admission retirement"); }
+        if !crate::arch::smp_admission::finish() { return Err("personality admission retirement"); }
         writeln!(out,"AluminOS: SMP-PERSONALITY-ADMISSION PASS cpus=4 rounds=256 peer=independent reentry=rejected invalid=rejected restored=true").map_err(|_|"console")?;
-        if !crate::personality_backend::smp_waits::finish() { return Err("wait registry retirement"); }
-        for id in 0..4 { writeln!(out,"AluminOS: SMP-WAIT-IDENTITY CPU id={id} ticks={} frequency={}",crate::personality_backend::smp_waits::elapsed(id),boot.frequency).map_err(|_|"console")?; }
+        if !crate::arch::smp_waits::finish() { return Err("wait registry retirement"); }
+        for id in 0..4 { writeln!(out,"AluminOS: SMP-WAIT-IDENTITY CPU id={id} ticks={} frequency={}",crate::arch::smp_waits::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-WAIT-IDENTITY PASS cpus=4 acquisitions=2048 shared=true stale-distinct=true live=0").map_err(|_|"console")?;
         if !super::smp_executor::finish() { return Err("executor capture retirement"); }
         for id in 0..4 { writeln!(out,"AluminOS: SMP-EXECUTOR CPU id={id} ticks={} frequency={}",super::smp_executor::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-EXECUTOR PASS cpus=4 captures=1024 run=owner destroy=owner notify=1024 live=0").map_err(|_|"console")?;
-        if !crate::smp_threads::finish() { return Err("TCB registry retirement"); }
-        for id in 0..4 { writeln!(out,"AluminOS: SMP-TCBS CPU id={id} ticks={} frequency={}",crate::smp_threads::elapsed(id),boot.frequency).map_err(|_|"console")?; }
+        if !crate::arch::smp_threads::finish() { return Err("TCB registry retirement"); }
+        for id in 0..4 { writeln!(out,"AluminOS: SMP-TCBS CPU id={id} ticks={} frequency={}",crate::arch::smp_threads::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-TCBS PASS cpus=4 registrations=1024 peer-lookup=true duplicate=rejected full=rejected peer-remove=true live=0").map_err(|_|"console")?;
-        crate::personality_backend::smp_files::finish()?;
-        for id in 0..4 { writeln!(out,"AluminOS: SMP-FILES CPU id={id} ticks={} frequency={}",crate::personality_backend::smp_files::elapsed(id),boot.frequency).map_err(|_|"console")?; }
+        crate::arch::smp_files::finish()?;
+        for id in 0..4 { writeln!(out,"AluminOS: SMP-FILES CPU id={id} ticks={} frequency={}",crate::arch::smp_files::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-FILES PASS cpus=4 appends=1024 bytes=8192 records=unique intact=true owners=retired").map_err(|_|"console")?;
         if !super::smp_heap::finish() || (0..4).any(|id| super::smp_heap::rounds(id) != 256) { return Err("Host heap retirement"); }
         for id in 0..4 { writeln!(out,"AluminOS: SMP-HOST-HEAP CPU id={id} ticks={} frequency={}",super::smp_heap::elapsed(id),boot.frequency).map_err(|_|"console")?; }
         writeln!(out,"AluminOS: SMP-HOST-HEAP PASS cpus=4 rounds=256 allocations=1024 zero-size=true alignment=16 first-failure=retained live=0").map_err(|_|"console")?;
         if !super::smp_surfaces::finish() { return Err("surface quiescent destruction"); }
-        if !crate::smp_frames::finish_ledger() { return Err("allocation ledger live owners"); }
-        if (0..4).any(|id| crate::smp_frames::admission_rounds(id) != 256) { return Err("Host admission rounds"); }
+        if !crate::arch::smp_frames::finish_ledger() { return Err("allocation ledger live owners"); }
+        if (0..4).any(|id| crate::arch::smp_frames::admission_rounds(id) != 256) { return Err("Host admission rounds"); }
         writeln!(out,"AluminOS: SMP-HOST-ADMISSION PASS cpus=4 rounds=256 cpu0-reentry=rejected peer-device-independent=true callback=checked poison=global").map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-CLOCK PASS cpus=4 rounds=256 shared-reader=true peer-order=checked frequency={}",boot.frequency).map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-LEDGER PASS cpus=4 allocations=2048 wrong-size=rejected duplicate=rejected live=0").map_err(|_|"console")?;
-        if crate::HEAP.used_bytes() != heap_baseline || (0..4).any(|id| crate::smp_frames::heap_rounds(id) != 256) {
+        if (0..4).any(|id| crate::arch::smp_frames::heap_rounds(id) != 256) { return Err("heap round count"); }
+        let heap_after = crate::HEAP.used_bytes();
+        if heap_after != heap_baseline {
+            writeln!(out,"AluminOS: SMP heap usage before={heap_baseline} after={heap_after}").map_err(|_|"console")?;
             return Err("heap stress/reclamation");
         }
         if (0..4).any(|id| super::smp_surfaces::rounds(id) != 256) { return Err("surface round count"); }
@@ -534,12 +539,13 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         writeln!(out,"AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline={} restored={}",heap_baseline,crate::HEAP.used_bytes()).map_err(|_|"console")?;
         for id in 0..4 { writeln!(out,"AluminOS: SMP-FAULTS CPU id={id} unmap-faults={} interior-faults={}",super::smp_memory::faults(id),super::smp_memory::interiors(id)).map_err(|_|"console")?; }
         let metrics = mappings.metrics();
-        if metrics[0] != 8224 || metrics[6] == 0 { return Err("mapping metrics/block coverage"); }
         writeln!(out,"AluminOS: SMP-LOCK transactions={} contended={} wait-ticks={} hold-ticks={} max-wait={} max-hold={} block-leaves={} frequency={}",
             metrics[0],metrics[1],metrics[2],metrics[3],metrics[4],metrics[5],metrics[6],boot.frequency).map_err(|_|"console")?;
+        if metrics[0] != 8224 || metrics[6] == 0 { return Err("mapping metrics/block coverage"); }
+
         writeln!(out,"AluminOS: SMP-NATIVE-TRANSFER PASS owners=1024 releaser=neighbor backing=retained-until-all-cpu-faults").map_err(|_|"console")?;
         writeln!(out,"AluminOS: SMP-OWNERS PASS cpus=4 rounds={} frame-allocations=16384 maps=1024 protects=2048 unmaps=1024 backing=restored ticks={} frequency={}",
-            crate::smp_frames::ROUNDS, ticks().wrapping_sub(started), boot.frequency).map_err(|_|"console")?;
+            crate::arch::smp_frames::ROUNDS, ticks().wrapping_sub(started), boot.frequency).map_err(|_|"console")?;
         // Canonical per-CPU summary of the primary owner loop. Additional
         // personality-loop counts are checked and emitted independently above.
         for id in 0..4 {
@@ -547,8 +553,7 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         }
         writeln!(out,"AluminOS: SMP-MEMORY PASS owners=0 backing=restored").map_err(|_|"console")?;
     }
-    #[cfg(feature="test-smp-scheduler")]
-    {
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpScheduler {
         let frames_before = _frames.availability();
         let heap_before = crate::HEAP.used_bytes();
         super::smp_scheduler::initialize()?;
@@ -562,17 +567,14 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         if _frames.availability() != frames_before || crate::HEAP.used_bytes() != heap_before { return Err("scheduler ownership restoration"); }
         writeln!(out,"AluminOS: SMP-SCHEDULER PASS cpus=4 affinity=fixed tls=isolated joins=complete").map_err(|_|"console")?;
     }
-    #[cfg(feature="test-smp-personality")]
-    {
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpPersonality {
         crate::smp_record_probe::run(0,ticks,boot.frequency);
         let start=ticks();
         while !crate::smp_record_probe::finished(){
             if ticks().wrapping_sub(start)>boot.frequency*10{return Err("thread record probe timeout");}
             core::hint::spin_loop();
         }
-        if !crate::smp_record_probe::passed(){return Err("thread record reservation");}
-        for id in 0..4 {writeln!(out,"AluminOS: SMP-RECORDS CPU id={id} ticks={} frequency={}",crate::smp_record_probe::elapsed(id),boot.frequency).map_err(|_|"console")?;}
-        writeln!(out,"AluminOS: SMP-RECORDS PASS cpus=4 rounds=256 reserved=exclusive editing=visible owners=retired").map_err(|_|"console")?;
+        crate::smp_record_probe::report(out, boot.frequency)?;
         super::smp_scheduler::initialize()?;
         super::smp_scheduler::run(0,_frames);
         let start=ticks();
@@ -595,25 +597,21 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
     Ok(())
 }
 
-#[cfg(any(feature="test-smp-scheduler",feature="test-smp-personality",feature="test-smp-host"))]
 pub(crate) fn notify_cpu(cpu: usize) {
     let record = CPUS.get(cpu).expect("admitted wake CPU");
     assert_eq!(record.ready.load(Ordering::Acquire), 1);
     // SAFETY: stage1 authenticated affinity/SGI1 routing; no dispatch in IRQ.
     unsafe { send_sgi(record.affinity.load(Ordering::Acquire)); }
 }
-#[cfg(any(feature="test-smp-scheduler",feature="test-smp-personality",feature="test-smp-host"))]
 pub(crate) fn irq_counts(cpu: usize) -> (u64, u64) {
     (CPUS[cpu].timer.load(Ordering::Acquire), CPUS[cpu].sgi.load(Ordering::Acquire))
 }
 
-#[cfg(feature="test-smp-host")]
 pub struct Running {boot:Boot,primary_sgi:&'static aluminos_platform::Binding,primary_before_work:u64,_local:core::marker::PhantomData<*mut ()>}
 /// Startup evidence, not mapping authority. Only Running can construct it after
 /// the AP has completed local_start's RD writes and published readiness.
-#[cfg(feature="test-smp-host")]
+#[derive(Clone)]
 pub(crate) struct StartedRedistributor { home: usize, affinity: u64, address: usize }
-#[cfg(feature="test-smp-host")]
 impl StartedRedistributor {
     pub(crate) fn home(&self)->usize {self.home}
     pub(crate) fn into_parts(self) -> Result<(usize, u64, usize), &'static str> {
@@ -626,7 +624,6 @@ impl StartedRedistributor {
         Ok((self.home, self.affinity, self.address))
     }
 }
-#[cfg(feature="test-smp-host")]
 impl Prepared {
     /// # Safety
     /// Host now permanently owns the same Active/Runtime used by prepare.
@@ -652,8 +649,7 @@ impl Prepared {
             if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host AP admission timeout");}
             core::hint::spin_loop();
         }
-        #[cfg(not(feature = "system"))]
-        {
+        if crate::browser_diagnostics::qualify_cpu_irqs() {
             let before=binding.count();
             for cpu in &CPUS[..count]{unsafe{send_sgi(cpu.affinity.load(Ordering::Acquire));}}
             let start=ticks();
@@ -673,7 +669,6 @@ impl Prepared {
         Ok(Running{boot:self.boot,primary_sgi:alloc::boxed::Box::leak(alloc::boxed::Box::new(binding)),primary_before_work,_local:core::marker::PhantomData})
     }
 }
-#[cfg(feature="test-smp-host")]
 impl Running {
     pub(crate) fn report_start(&self,out:&mut impl Write)->Result<(),&'static str>{
         if !WORK.load(Ordering::Acquire)||STOP.load(Ordering::Acquire)!=0||self.boot.primary_timer_count==0
@@ -694,7 +689,7 @@ impl Running {
     pub fn finish(self,out:&mut impl Write)->Result<(),&'static str>{
         let count=self.boot.count;
         let start=ticks();
-        while CPUS[1..count].iter().any(|c|c.work_done.load(Ordering::Acquire)==0) || (!cfg!(feature="system") && count>1 && self.primary_sgi.count()==self.primary_before_work){
+        while CPUS[1..count].iter().any(|c|c.work_done.load(Ordering::Acquire)==0) || ((crate::browser_diagnostics::qualify_cpu_irqs()) && count>1 && self.primary_sgi.count()==self.primary_before_work){
             if ticks().wrapping_sub(start)>self.boot.frequency*10{
                 writeln!(out,"AluminOS: SMP-HOST IRQ primary-before={} primary-after={}",self.primary_before_work,self.primary_sgi.count()).ok();
                 for (id,cpu) in CPUS[..count].iter().enumerate(){writeln!(out,"AluminOS: SMP-HOST STATE cpu={id} ready={} work={} timer={} sgi={}",cpu.ready.load(Ordering::Acquire),cpu.work_done.load(Ordering::Acquire),cpu.timer.load(Ordering::Acquire),cpu.sgi.load(Ordering::Acquire)).ok();}
@@ -709,8 +704,7 @@ impl Running {
             if ticks().wrapping_sub(start)>self.boot.frequency*3{return Err("Host AP stop timeout");}
             core::hint::spin_loop();
         }
-        #[cfg(not(feature = "system"))]
-        {
+        if crate::browser_diagnostics::qualify_cpu_irqs() {
             if self.boot.primary_timer_count==0{return Err("primary timer was not verified");}
             // CPU0 retains the original Runtime's already verified timer delivery;
             // primary SGI here is counted by that unchanged primary IRQ dispatch.
@@ -724,7 +718,6 @@ impl Running {
 
 /// Current CPU's retained dispatcher stack; bounds alone confer no task identity.
 /// Caller additionally authenticates its home scheduler's dispatcher identity.
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn dispatcher_stack() -> Option<(usize,usize)> {
     let cpu=super::runtime::current_cpu_index()?;
     if cpu>=MAX_CPUS || CPUS[cpu].ready.load(Ordering::Acquire)==0 {return None;}
@@ -737,32 +730,27 @@ pub(crate) fn dispatcher_stack() -> Option<(usize,usize)> {
     (tp==0 && base!=0 && sp>=base && sp<top).then_some((base,top-base))
 }
 
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 static IDLE:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 static IDLE_SGI:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
+/// GIC timer and WFI accounting are collected for every dispatcher idle entry.
+pub(crate) fn enable_idle_timing() {}
 pub(crate) fn idle_counts(cpu:usize)->(u64,u64){
     (IDLE[cpu].load(Ordering::Acquire),IDLE_SGI[cpu].load(Ordering::Acquire))
 }
 /// WFI accounting is guest wall time, not host KVM exit attribution. A return
 /// may have several pending sources; timer and SGI observations can overlap.
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 struct IdleAccounting {
     returns: AtomicU64, elapsed: AtomicU64, late: AtomicU64, max_late: AtomicU64,
     timer: AtomicU64,
 }
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 static IDLE_ACCOUNTING: [IdleAccounting;MAX_CPUS] = [const { IdleAccounting {
     returns:AtomicU64::new(0),elapsed:AtomicU64::new(0),late:AtomicU64::new(0),
     max_late:AtomicU64::new(0),timer:AtomicU64::new(0),
 }};MAX_CPUS];
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn idle_accounting(cpu:usize)->[u64;5] {
     let s=&IDLE_ACCOUNTING[cpu];
     [&s.returns,&s.elapsed,&s.late,&s.max_late,&s.timer].map(|n|n.load(Ordering::Relaxed))
 }
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 fn account_idle(cpu:usize,entered:u64,returned:u64,deadline:Option<u64>,timer:bool) {
     let s=&IDLE_ACCOUNTING[cpu];
     let late=deadline.map_or(0,|d|returned.saturating_sub(d));
@@ -773,17 +761,12 @@ fn account_idle(cpu:usize,entered:u64,returned:u64,deadline:Option<u64>,timer:bo
 }
 // Calibration candidate: largest measured deadline class, 5000 us. Acceptance
 // and the retained WFI/spin comparison live in ADR0120 and deadlines/ evidence.
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) const SHORT_DEADLINE_SPIN_NS:u64=5_000_000;
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 static SPINS:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 static SPIN_NS:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn spin_accounting(cpu:usize)->(u64,u64) {
     (SPINS[cpu].load(Ordering::Relaxed),SPIN_NS[cpu].load(Ordering::Relaxed))
 }
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 fn spin_deadline(host:&crate::acpi_host::BootstrapHost,cpu:usize,target:u64,
     domain:&aluminos_scheduler::wait::WaitDomain,observed:u64,
     irq_observed:aluminos_platform::IrqObservations) {
@@ -798,7 +781,6 @@ fn spin_deadline(host:&crate::acpi_host::BootstrapHost,cpu:usize,target:u64,
     SPIN_NS[cpu].fetch_add(host.now_ns().saturating_sub(entered),Ordering::Relaxed);
 }
 /// Real native Host AP dispatcher idle. CPU0's device Runtime keeps its timer.
-#[cfg(feature="native-smp")]
 pub(crate) fn scheduler_deadline(deadline:Option<u64>)->Result<(), &'static str> {
     let cpu=super::runtime::current_cpu_index().ok_or("scheduler CPU")?;
     if cpu==0 || super::runtime::host_mask_depth()==0 || !WORK.load(Ordering::Acquire) {
@@ -819,7 +801,6 @@ pub(crate) fn scheduler_deadline(deadline:Option<u64>)->Result<(), &'static str>
     Ok(())
 }
 
-#[cfg(any(feature="test-smp-foreign",feature="native-smp"))]
 pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
     observed:u64,deadline:Option<u64>,irq_observed:impl Into<aluminos_platform::IrqObservations>)->Result<(),&'static str>{
     let irq_observed=irq_observed.into();
@@ -865,7 +846,6 @@ pub(crate) fn idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_schedu
 }
 
 /// CPU0 dispatcher idle with its actual Runtime-owned timer and reserved SGI.
-#[cfg(feature="native-smp")]
 pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&aluminos_scheduler::wait::WaitDomain,
     observed:u64,deadline:Option<u64>,wake:&aluminos_platform::Binding,
     irq_observed:impl Into<aluminos_platform::IrqObservations>)->Result<(),&'static str>{
@@ -906,12 +886,10 @@ pub(crate) fn primary_idle(host:&crate::acpi_host::BootstrapHost,domain:&alumino
     Ok(())
 }
 
-#[cfg(feature="native-smp")]
 static PRIMARY_ENTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Move the bootstrap dispatcher onto its real retained stack, once. The old
 /// bootstrap stack stays retained: captured borrows never outlive that backing.
 /// This does not change scheduler identity and cannot return to the old stack.
-#[cfg(feature="native-smp")]
 pub(crate) fn enter_primary<F: FnOnce() -> core::convert::Infallible>(body: F, log: fn(core::fmt::Arguments<'_>)) -> ! {
     use aluminos_scheduler::context;
     struct Entry<F> { body: F, log: fn(core::fmt::Arguments<'_>), mask: super::irq_local::Token }
@@ -954,5 +932,11 @@ pub(crate) fn enter_primary<F: FnOnce() -> core::convert::Infallible>(body: F, l
     crate::component_runtime::fatal("primary dispatcher returned to bootstrap")
 }
 
-#[cfg(feature="test-smp-host")]
 pub(crate) type ServiceDestination=StartedRedistributor;
+
+pub(crate) fn write_idle_counters(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let (spins,spin_ns)=spin_accounting(0);
+    let (wfi,sgi)=idle_counts(0);
+    let idle=idle_accounting(0);
+    write!(f," smp=true arch-idle-available=true spin={spins} spin-ns={spin_ns} wfi={wfi} wfi-return={} wfi-ns={} wfi-timer={} wfi-sgi={sgi}",idle[0],idle[1],idle[4])
+}

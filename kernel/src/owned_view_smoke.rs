@@ -29,7 +29,6 @@ pub unsafe fn run(frames: &'static Frames, active: &mut Active, runtime: &mut Ru
     if view.address() != address { return Err("owned smoke virtual reuse"); }
     let pages = runtime.unmap_owned(active, view).map_err(|_| "owned smoke final unmap")?;
     drop(pages);
-    #[cfg(feature="test-browser-google")]
     {
         let pages=frames.allocate(3,1).map_err(|_|"aligned smoke allocation")?;
         let view=runtime.map_owned(active,pages,Layout::aligned(256*1024)?).map_err(|_|"aligned smoke map")?;

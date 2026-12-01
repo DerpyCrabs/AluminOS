@@ -14,9 +14,9 @@ pub enum Error { Invalid, Bounds, Occupied, Exhausted }
 #[derive(Clone,Copy,Debug)]
 pub struct Pd0 { pub big:u64, pub small:u64 }
 #[derive(Clone,Copy,Debug)]
-pub struct Write { pub index:usize, pub expected_big:u64, pub expected_small:u64, pub new_big:u64 }
+pub struct Write { pub index:usize, pub new_big:u64 }
 #[derive(Clone,Copy,Debug)]
-pub struct LeafRange { pub va:u64, pub table:u64, pub physical:u64, pub bytes:u64 }
+pub struct LeafRange { pub table:u64, pub physical:u64, pub bytes:u64 }
 #[derive(Debug)]
 pub struct Plan { pub va:u64, pub bytes:u64, pub writes:Vec<Write>, pub leaves:Vec<LeafRange> }
 /// Only install into an absent dual PDE or remove exactly our own big PDE.
@@ -60,9 +60,8 @@ pub fn plan(entries:&[Pd0],aperture_bytes:u64,bytes:u64,alignment:u64,
         // GP100 dev_mmu.h: v2 big PDE aperture bits 2:1, volatile bit 3,
         // video address bits 32:4, giving a 256-byte table alignment.
         let new_big=(table>>4)|2;
-        let entry=entries[first+slot];
-        writes.push(Write {index:first+slot,expected_big:entry.big,expected_small:entry.small,new_big});
-        leaves.push(LeafRange {va:(first+slot) as u64*REGION,table,
+        writes.push(Write {index:first+slot,new_big});
+        leaves.push(LeafRange {table,
             physical:physical+slot as u64*REGION,bytes:REGION});
     }
     Ok(Plan {va:first as u64*REGION,bytes,writes,leaves})
@@ -91,10 +90,11 @@ mod tests {
         entries[0].big=0xdead; entries[2].small=7;
         let p=plan(&entries,256<<20,4<<20,2<<20,0x100000,0x200000,1<<30).unwrap();
         assert_eq!(p.va,3*REGION);
+        assert_eq!(p.bytes,2*REGION);
         assert_eq!(p.writes.len(),2);
         assert_eq!(p.writes[0].new_big,0x10002);
         assert_eq!(p.writes[1].new_big,0x10102);
-        assert!(p.writes.iter().all(|w|w.expected_big==0 && w.expected_small==0));
+        assert!(p.writes.iter().all(|w| entries[w.index].big == 0 && entries[w.index].small == 0));
         let leaf=leaf_table(&p.leaves[0]).unwrap();
         assert_eq!(u64::from_le_bytes(leaf[..8].try_into().unwrap())&15,1);
         assert_eq!(leaf[256..], [0;3840]);
@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(plan(&e,4<<20,2<<20,2<<20,0x100000,0x200000,0x200000).unwrap_err(),Error::Bounds);
         assert_eq!(plan(&e,4<<20,2<<20,3<<20,0x100000,0x200000,1<<30).unwrap_err(),Error::Invalid);
         for physical in [0,u64::MAX&!(LEAF-1),(1<<37)-LEAF] {
-            assert!(leaf_table(&LeafRange {va:0,table:0x100000,physical,bytes:REGION}).is_err());
+            assert!(leaf_table(&LeafRange {table:0x100000,physical,bytes:REGION}).is_err());
         }
     }
     #[test]

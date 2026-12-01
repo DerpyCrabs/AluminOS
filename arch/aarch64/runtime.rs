@@ -36,17 +36,17 @@ pub(crate) fn idle_compare_matches(control:u64,compare:u64,armed:u64)->bool {
 }
 /// Permanent sole-timer arbitration, independent of mutable Runtime borrows.
 /// Every replacement/cancel invalidates old permits, including skipped waits.
-#[cfg(any(test,feature="native-primary-idle"))]
+
 pub(crate) struct IdleArmStamp {
     next:core::sync::atomic::AtomicU64,
     armed:core::sync::atomic::AtomicU64,
 }
-#[cfg(any(test,feature="native-primary-idle"))]
+
 impl IdleArmStamp {
     pub(crate) const fn new()->Self {Self {next:core::sync::atomic::AtomicU64::new(1),armed:core::sync::atomic::AtomicU64::new(0)}}
     pub(crate) fn prepare(&self)->Option<u64> {
         use core::sync::atomic::Ordering;
-        self.next.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
+        self.next.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()
     }
     pub(crate) fn publish(&self,generation:u64) {self.armed.store(generation,core::sync::atomic::Ordering::Release);}
     pub(crate) fn invalidate(&self) {self.armed.store(0,core::sync::atomic::Ordering::Release);}
@@ -57,10 +57,10 @@ impl IdleArmStamp {
 }
 
 #[cfg(not(test))]
-pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
+pub use hardware::{Binding, Error, PortRange, Runtime};
 #[cfg(not(test))]
 pub(crate) use hardware::with_local_interrupts_masked;
-#[cfg(all(not(test), feature="native-primary-idle"))]
+#[cfg(not(test))]
 pub(crate) use hardware::{PrimaryIdleMask,PrimaryIdlePermit};
 #[cfg(not(test))]
 pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth};
@@ -74,9 +74,9 @@ mod hardware {
     use aluminos_memory::{Mapping, tables::InspectionReport};
     use aluminos_platform::{InterruptController, Polarity, Timer, Trigger};
     use core::{arch::asm, marker::PhantomData};
-    // The retained bootstrap GIC/timer can initialize only once. No second
-    // Runtime/timer owner exists in this feature's one-CPU, nonSMP composition.
-    #[cfg(feature="native-primary-idle")]
+    // The bootstrap GIC/timer is initialized once. Only CPU0 can issue
+    // permits before it transfers interrupt ownership to the SMP runtime.
+
     static IDLE_ARM:IdleArmStamp=IdleArmStamp::new();
 
     #[derive(Debug)]
@@ -90,6 +90,17 @@ mod hardware {
         InvalidRange,
         Unsupported,
     }
+    impl core::fmt::Display for Error {
+        fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Boot(error) => write!(out, "interrupt bootstrap: {error:?}"),
+                Self::OwnedMemory(error) => write!(out, "owned mapping: {error}"),
+                Self::Interrupt(error) => write!(out, "interrupt controller: {error:?}"),
+                Self::Clock(error) => write!(out, "timer: {error:?}"),
+                other => write!(out, "{other:?}"),
+            }
+        }
+    }
     /// Not cloneable or forgeable; source routing stays allocated permanently.
     pub struct Binding {
         inner: aluminos_platform::Binding,
@@ -97,16 +108,25 @@ mod hardware {
     pub type InterruptState = super::super::irq_local::Token;
     /// Affine local mask, with copied control identity only. No Runtime/controller
     /// borrow survives into WFI. The permanent exception stack owns late IRQs.
-    #[cfg(feature="native-primary-idle")]
+
+    pub(crate) struct PrimaryIdleBoundary(State);
+    impl PrimaryIdleBoundary {
+        pub(crate) fn mask(self) -> Result<PrimaryIdleMask,Error> {
+            if host_mask_depth()!=0 || !idle_controls(false) {return Err(Error::ChangedState);}
+            let token=super::super::irq_local::current().and_then(|local|local.disable())
+                .map_err(|_|Error::ChangedState)?;
+            Ok(PrimaryIdleMask {token,state:self.0})
+        }
+    }
     pub(crate) struct PrimaryIdleMask {
         token: InterruptState,
         state: State,
     }
     /// Issued only after this retained Runtime successfully armed its timer.
     /// Inert drop leaves cancellation to the separately owned Host lease.
-    #[cfg(feature="native-primary-idle")]
+
     pub(crate) struct PrimaryIdlePermit { state:State, generation:u64, compare:u64 }
-    #[cfg(feature="native-primary-idle")]
+
     impl PrimaryIdleMask {
         pub(crate) fn finish(self, permit: Option<PrimaryIdlePermit>) -> Result<(), Error> {
             if host_mask_depth()!=1 || !capture_runtime(self.state).same(self.state) || !idle_controls(true) {
@@ -127,7 +147,7 @@ mod hardware {
                 .restore(self.token).map_err(|_| Error::ChangedState) }
         }
     }
-    #[cfg(feature="native-primary-idle")]
+
     fn idle_controls(masked: bool) -> bool {
         let (daif, pmr, group, sre, hz): (u64,u64,u64,u64,u64);
         // SAFETY: initialized nontrapping EL1 CPU; read-only admission, never
@@ -136,11 +156,11 @@ mod hardware {
             "mrs {3},icc_sre_el1", "mrs {4},cntfrq_el0", out(reg) daif,out(reg) pmr,
             out(reg) group,out(reg) sre,out(reg) hz,options(nostack,preserves_flags)); }
         interrupt::is_foreground_context() && current_cpu_index()==Some(0)
-            && cpu_count()==1 && (daif & 0x80 != 0)==masked
+            && super::super::smp::before_host_release() && (daif & 0x80 != 0)==masked
             && idle_priority_admits(pmr,group,sre)
             && super::super::irq_local::current().and_then(|l|l.counter_frequency()).ok()==Some(hz)
     }
-    #[cfg(feature="native-primary-idle")]
+
     fn idle_compare()->(u64,u64) {
         let (control,compare);
         // SAFETY: initialized nontrapping EL1 timer; read-only confirmation of
@@ -169,10 +189,10 @@ mod hardware {
         pub(crate) fn allocate_primary_msi(&mut self)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
             Err(Error::Unsupported)
         }
-        /// Initialize once instead of calling irq_boot::smoke separately. Executes
-        /// the identical smoke and keeps its tested controller, clock and binding.
+        /// Initialize once and retain the controller, clock and binding returned
+        /// by irq_boot::prepare.
         /// # Safety
-        /// All irq_boot::smoke contracts apply. Permanently retain Active, Runtime,
+        /// All irq_boot::prepare contracts apply. Permanently retain Active, Runtime,
         /// image, ACPI, original fault vectors/GDT/TSS/IST and IRQ stack. No SMP,
         /// user mode, migration, register/descriptor mutation or other IRQ owner.
         /// Only this module may temporarily reload the two captured vector states.
@@ -182,10 +202,11 @@ mod hardware {
             acpi: &Acpi,
             image: Image,
             entries: &[&limine::memmap::Entry],
+            qualify_timer: bool,
         ) -> Result<(Self, Option<irq_boot::Evidence>), Error> {
             let fatal = capture();
             let (prepared, evidence) =
-                unsafe { irq_boot::prepare(active, acpi, image, entries, !cfg!(feature = "system")) }.map_err(Error::Boot)?;
+                unsafe { irq_boot::prepare(active, acpi, image, entries, qualify_timer) }.map_err(Error::Boot)?;
             let irq = capture();
             if fatal.vector() == irq.vector()
                 || fatal.roots() != irq.roots()
@@ -252,7 +273,7 @@ mod hardware {
         /// cancelled and return the original cause.
         /// A previously accepted pending interrupt cannot be retracted.
         pub fn arm_timer(&mut self, absolute_ns: u64) -> Result<(), Error> {
-            #[cfg(feature="native-primary-idle")]
+
             IDLE_ARM.invalidate();
             let _mask = LocalMask::new();
             self.check()?;
@@ -271,14 +292,11 @@ mod hardware {
             }
             Ok(())
         }
-        #[cfg(feature="native-primary-idle")]
-        pub(crate) fn primary_idle_mask(&self) -> Result<PrimaryIdleMask, Error> {
+
+        pub(crate) fn primary_idle_boundary(&self) -> Result<PrimaryIdleBoundary, Error> {
             self.check()?;
-            if host_mask_depth()!=0 || !idle_controls(false) { return Err(Error::ChangedState); }
-            let token=self.disable_interrupts();
-            Ok(PrimaryIdleMask { token, state:self.boundary.irq })
+            Ok(PrimaryIdleBoundary(self.boundary.irq))
         }
-        #[cfg(feature="native-primary-idle")]
         pub(crate) fn arm_primary_idle(&mut self,deadline:u64)->Result<PrimaryIdlePermit,Error> {
             if host_mask_depth()!=1 {return Err(Error::ChangedState);}
             let generation=IDLE_ARM.prepare().ok_or(Error::ChangedState)?;
@@ -289,7 +307,7 @@ mod hardware {
         /// Cancel the actual compare and mask its existing controller binding.
         /// Preserves the incoming local mask; already pending delivery may remain.
         pub fn cancel_timer(&mut self) -> Result<(), Error> {
-            #[cfg(feature="native-primary-idle")]
+
             IDLE_ARM.invalidate();
             let _mask = LocalMask::new();
             self.check()?;
@@ -306,7 +324,6 @@ mod hardware {
         }
         /// Exact permanent controller mapping exclusions established by prepare.
         /// Borrowed numeric ranges confer no mapping/access authority.
-        #[cfg(feature="test-smp")]
         pub(crate) fn secondary_gic_region(&self) -> Result<(usize, u64), Error> {
             self.check()?;
             // prepare retains the entire validated GICR mapping at this VA.
@@ -316,7 +333,6 @@ mod hardware {
         pub fn reserved_mmio(&self) -> &[irq_boot::Range] {
             &self.prepared.reserved_mmio
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn take_service_redistributor(&mut self,
             started: super::super::smp::StartedRedistributor)
             -> Result<irq_boot::ServiceRedistributor, Error> {
@@ -324,8 +340,7 @@ mod hardware {
             self.check()?;
             self.prepared.take_service_redistributor(started).map_err(Error::Boot)
         }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn initialize_service_its(&mut self, mapping: crate::acpi_host::ItsMapping,
+        pub(crate) fn initialize_service_its(&mut self, mapping: crate::acpi_host::native::ItsMapping,
             target: irq_boot::ServiceRedistributor, frames: &'static crate::frame_owner::Frames)
             -> Result<irq_boot::ServiceRoute, Error> {
             let _mask=LocalMask::new();
@@ -334,8 +349,7 @@ mod hardware {
             if result.is_err() { self.poisoned=true; }
             result
         }
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn add_service_requester(&mut self,source:crate::acpi_host::ItsRequester)
+        pub(crate) fn add_service_requester(&mut self,source:crate::acpi_host::native::ItsRequester)
             -> Result<irq_boot::ServiceRoute,Error> {
             let _mask=LocalMask::new();self.check()?;
             let result=self.prepared.add_service_requester(source).map_err(Error::Boot);
@@ -422,12 +436,8 @@ mod hardware {
             let guard=MappingGuard::enter(&self.boundary,active)?;
             // SAFETY: guard owns CPU mask/vectors; private Active authenticates
             // backing and reserves a vacant range without caller numeric authority.
-            #[cfg(feature = "test-browser-google")]
             let clock = self.prepared.clock.counter_reader();
-            #[cfg(feature = "test-browser-google")]
             let profile_clock = Some(&clock);
-            #[cfg(not(feature = "test-browser-google"))]
-            let profile_clock = None;
             let result=unsafe { active.map_owned_inner(pages,layout,profile_clock) }.map_err(Error::OwnedMemory);
             drop(guard);
             if result.is_err() { self.poisoned=true; }
@@ -670,9 +680,7 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
 }
 
 /// Immutable prepared topology; per-CPU admission is checked separately.
+#[cfg(not(test))]
 pub(crate) fn cpu_count() -> usize {
-    #[cfg(feature="test-smp")]
-    { super::smp::cpu_count() }
-    #[cfg(not(feature="test-smp"))]
-    { 1 }
+    super::smp::cpu_count()
 }

@@ -26,7 +26,6 @@ fn foreground()->bool {
     // The bootstrap interrupt predicate intentionally excludes secondary CPUs.
     // On them the published native home plus current_scope's task-stack proof
     // authenticates this call; IRQ stacks have no compiler admission.
-    #[cfg(feature="native-smp")]
     if arch::runtime::current_cpu_index().is_some_and(|cpu|cpu!=0) {return crate::smp_runtime::admitted();}
     arch::interrupt::is_foreground_context()
 }

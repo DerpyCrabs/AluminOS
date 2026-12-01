@@ -12,6 +12,7 @@ import random
 from pathlib import Path
 import shutil
 import socket
+from runtime_diagnostics import SMP_HTTP_DIAGNOSTICS, BENCHMARK_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, BROWSER_AUDIO_DIAGNOSTICS, block_arguments, verify_block, MESA_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_terminal
 from remote_control import decode_journal, control, query_peer, MonitorPeers, renew_boot
 import subprocess
 import sys
@@ -151,9 +152,11 @@ def validate_shutdown(serial):
         raise ValueError('guest failed during shutdown: '+failure)
 
 
-def run(root, config, application, timeout, journal_peer=None, physical_hub=False, boot_media=None, usb_image=False, stress_seed=None):
-    if not 1 <= timeout <= 300: raise ValueError('timeout must be 1..300 seconds')
+def run(root, config, application, timeout, journal_peer=None, physical_hub=False, boot_media=None, usb_image=False, stress_seed=None, workload=None):
     v = vfio_helpers(root)
+    diagnostic = v.diagnostic_request()
+    maximum = {"smp-deadlines": 1260, "smp-http-stress": 2400}.get(diagnostic, 300) if application == "browser" else 300
+    if not 1 <= timeout <= maximum: raise ValueError(f'timeout must be 1..{maximum} seconds')
     watchdog_test = application == "boot-watchdog"
     if watchdog_test: application = "browser"
     recovery_test = application == "boot-recovery"
@@ -169,10 +172,15 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
     inputs = vm_inputs(root, config["arch"], v)
     deployment = root/'target/system'/config['name']
     published = deployment/'fat'
+    if diagnostic in PROGRAM_STEPS and workload is None:
+        workload = ProgramQualification(diagnostic)
+        for _ in range(PROGRAM_STEPS[diagnostic]):
+            run(root,config,application,timeout,journal_peer,physical_hub,boot_media,usb_image,stress_seed,workload)
+        return
     directory = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     directory.mkdir(parents=True)
     print('Invocation: '+str(directory), flush=True)
-    outcome = dict(success=False, machine=config, application=application)
+    outcome = dict(success=False, machine=dict(config, graphics='virtio'), application=application)
     assignment = ExitStack()
     proc = fixture = qmp = None
     try:
@@ -194,7 +202,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             for name in ('https-root.der', 'https-nonce'): shutil.copyfile(fixture_dir/name, esp/name)
             (esp/'boot-time').write_bytes(int(time.time()).to_bytes(8, 'little'))
             v.stage_application_request(esp, 'browser' if early_boot else application)
-            v.stage_browser_url(esp, 'https://aluminos.test/system-runner')
+            v.stage_diagnostic(esp, application, diagnostic)
+            v.stage_browser_url(esp, 'https://aluminos.test/speedometer/' if diagnostic in BENCHMARK_DIAGNOSTICS else 'https://aluminos.test/system-runner')
             read_diagnostic = os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1'
             if read_diagnostic:
                 from ext4_read_diagnostic import stage_request
@@ -224,6 +233,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             usb_input.stage_network_selection(esp)
             nvme_fixture.stage_request(esp)
             volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
+            volume.workload=workload
             volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
             disk_args = volume.arguments()
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
@@ -234,8 +244,16 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             (directory/'roms').mkdir()
             shutil.copyfile(inputs['rom'], directory/'roms/vgabios-ramfb.bin')
         if not boot_media:
-            fixture_log = (directory/'https.log').open('w')
-            fixture = subprocess.Popen([sys.executable, str(root/'xtask/https_fixture.py'), 'serve_browser', str(fixture_dir)], stdout=fixture_log, stderr=subprocess.STDOUT)
+            fixture_log = assignment.enter_context((directory/'https.log').open('w'))
+            if diagnostic in BENCHMARK_DIAGNOSTICS:
+                distribution = Path('/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0')
+                command = [sys.executable, root/'toolchains/speedometer-2.0/server.py', distribution, fixture_dir, fixture_dir]
+                if diagnostic == 'deadline-trace': command.append('--deadline-trace')
+            else:
+                mode = 'serve_stress' if diagnostic == 'smp-http-stress' else 'serve_worker' if diagnostic == 'smp-foreign' else 'serve_system_desktop' if diagnostic == 'local-desktop' else 'serve_browser'
+                command = [sys.executable, root/'xtask/https_fixture.py', mode, fixture_dir]
+            requests = assignment.enter_context((fixture_dir/'requests.log').open('w')) if diagnostic in SMP_HTTP_DIAGNOSTICS else fixture_log
+            fixture = subprocess.Popen(command, stdout=requests, stderr=fixture_log)
         qmp_path = directory/'qmp.sock'
         args = [str(inputs['qemu']), '-machine', 'q35' if x86 else 'virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
                 '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce' if x86 else 'host', '-m', '8192M', '-smp', '4',
@@ -247,6 +265,15 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 *nvme_fixture.arguments(directory), *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
                 '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
                 *disk_args, '-qmp', f'unix:{qmp_path},server=on,wait=off']
+        if diagnostic == 'audio' or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+            audio_format = ',out.frequency=48000,out.channels=2,out.format=s16' if diagnostic in BROWSER_AUDIO_DIAGNOSTICS else ''
+            args += ['-audiodev', f'wav,id=audio0,path={directory}/virtio-audio.wav{audio_format}',
+                     '-device', 'virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off']
+        if diagnostic == 'gpu':
+            args += ['-vnc', f'unix:{directory}/gpu.sock']
+        args += block_arguments(directory, diagnostic)
+        if x86 and diagnostic in TERMINAL_DIAGNOSTICS:
+            args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04']
         if verify_control:
             if address != "127.0.0.1":
                 raise ValueError("virtual desktop control verification requires a loopback endpoint")
@@ -302,6 +329,22 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             deadline = time.monotonic()+timeout
             proc = subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=serial, stderr=errors)
             chronology = v.SerialChronology(directory)
+            if diagnostic in TERMINAL_DIAGNOSTICS:
+                if diagnostic == 'smp-foreign':
+                    from runtime_diagnostics import exercise_foreign_input
+                    while not qmp_path.exists():
+                        check_guest(chronology.read(), proc.poll(), fixture.poll())
+                        if time.monotonic() >= deadline: raise TimeoutError('missing QMP for SMP input')
+                        time.sleep(.02)
+                    qmp = v.QMP(qmp_path, qmp_log)
+                    exercise_foreign_input(qmp, chronology.read, deadline, fixture_dir)
+                status = proc.wait(timeout=max(1, deadline-time.monotonic()))
+                outcome.update(verify_terminal(chronology.read(), diagnostic, config['arch'], status, fixture_dir))
+                if diagnostic in MESA_DIAGNOSTICS or workload:
+                    volume.verify(directory)
+                    if workload: workload.verify(volume,directory)
+                outcome.update(success=True, shutdown=diagnostic in MESA_DIAGNOSTICS or bool(workload), root_verified=diagnostic in MESA_DIAGNOSTICS or bool(workload))
+                return
             def progress():
                 text = chronology.read()
                 check_guest(text, proc.poll(), fixture.poll() if fixture else None)
@@ -409,6 +452,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 qmp = None
                 outcome['success'] = True
                 return
+            from runtime_diagnostics import exercise_display, exercise_input
+            exercise_display(qmp, v.diagnostic_request(), progress, deadline, directory)
+            exercise_input(qmp, v.diagnostic_request(), progress, deadline)
             if verify_control:
                 while time.monotonic() < deadline:
                     try:
@@ -470,7 +516,15 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 outcome['usb_network_reconnect'] = usb_input.network_reconnect(qmp,progress,deadline,directory)
                 outcome['usb_pen'] = usb_input.verify_pen(qmp,directory,deadline,progress)
                 outcome['usb_leds'] = usb_input.verify_leds(qmp, directory, deadline, progress)
-            if boot_media:
+            if diagnostic in BENCHMARK_DIAGNOSTICS:
+                await_stage(lambda _: (fixture_dir/'qualification-ready').exists())
+                qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': 'ret'}]})
+                result = fixture_dir/'speedometer-result.json'
+                await_stage(lambda _: result.exists())
+                subprocess.run([root/'target/debug/xtask', 'verify-speedometer-result', result], check=True)
+                outcome['speedometer'] = json.loads(result.read_text())['resultsWithStatistics']
+                capture()
+            elif boot_media:
                 capture()
             else:
                 outcome['interaction'] = exercise(qmp, capture, directory,
@@ -482,6 +536,21 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     if usb_input.pointer_model()!='usb-wacom-tablet' else {'supported':False,'reason':'QEMU PenPartner vendor reports contain no wheel'})
             # The pinned QEMU exports PPM; the validated RGB captures above
             # are the authoritative scanout artifacts.
+            if diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+                nonce = (fixture_dir/'https-nonce').read_text().strip()
+                for cycle in range(1, 4):
+                    result = fixture_dir/f'usb-audio-result-{cycle}.json'
+                    await_stage(lambda text: result.exists() and text.count('AUDIO-CONSUMER end frames=') >= cycle)
+                    if json.loads(result.read_text()) != {'nonce': nonce, 'cycle': cycle, 'ended': True}:
+                        raise ValueError(f'Native playback cycle {cycle} failed')
+                    if cycle < 3:
+                        pending = fixture_dir/'audio-next.tmp'
+                        pending.write_text(json.dumps({'nonce': nonce, 'cycle': cycle + 1}))
+                        pending.replace(fixture_dir/'usb-audio-next.json')
+                if diagnostic == 'audio-controls':
+                    for key, marker in [('d', 'AUDIO-CONTROL discard-resolved'), ('f', 'AUDIO-CONTROL released')]:
+                        qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': key}]})
+                        await_stage(lambda text: marker in text)
             usb_input.exercise_audio(progress,directory,deadline)
             usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)
             if verify_control:
@@ -542,12 +611,26 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                         for key in group]})
                 text = await_stage(lambda text: 'system-shutdown completed' in text)
             validate_shutdown(text)
+            v.validate_diagnostic(text, v.diagnostic_request(), directory/'https')
             if usb_input.enabled() and not usb_input.controllers_stopped(text):
                 raise RuntimeError("USB controller shutdown was not verified")
             if usb_input.enabled():outcome['usb_service']=usb_input.verify_service(text,http=application=='browser')
             if not verify_control:
                 qmp.call('quit'); proc.wait(timeout=10)
             qmp.close(); qmp = None
+        if diagnostic == 'audio':
+            subprocess.run([sys.executable, root/'scripts/test-audio-capture.py', directory/'virtio-audio.wav'], check=True)
+        if diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+            import array
+            import wave
+            with wave.open(str(directory/'virtio-audio.wav')) as capture:
+                if (capture.getnchannels(), capture.getsampwidth(), capture.getframerate()) != (2, 2, 48000):
+                    raise ValueError('Native playback capture format mismatch')
+                samples = array.array('h', capture.readframes(capture.getnframes()))
+            if sys.byteorder != 'little': samples.byteswap()
+            left, right = samples[::2], samples[1::2]
+            outcome['browser_audio'] = usb_input.verify_virtio_audio_cycles(text, left, right)
+        verify_block(directory, diagnostic)
         outcome['usb_audio']=usb_input.verify_audio(directory)
         outcome['usb_storage']=usb_input.verify_storage(directory)
         outcome['nvme']=nvme_fixture.verify(directory, (directory/'serial.log').read_text())

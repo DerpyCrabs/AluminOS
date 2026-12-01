@@ -161,7 +161,7 @@ cargo +nightly-2026-10-26 test --offline \
   --manifest-path personality/derp-desktop/Cargo.toml --tests \
   --target-dir target/derp-tests -j8
 cargo +nightly-2026-10-26 test --offline \
-  --manifest-path tests/browser-services/Cargo.toml --features test-browser-shell \
+  --manifest-path tests/browser-services/Cargo.toml \
   --target-dir target/derp-tests -j8
 python3 -B apps/derp/tests/native_bundle.py
 ```
@@ -385,7 +385,7 @@ The first close-flush negative aborted in its test callback; the fixture now
 records that error and asserts outside the callback. Both runs remain retained.
 Reproduce host suites with `cargo test --manifest-path personality/derp-desktop/Cargo.toml
 --target-dir target/derp-retarget -j6` and `cargo test --manifest-path
-tests/browser-services/Cargo.toml --features test-browser-shell --test
+tests/browser-services/Cargo.toml --test
 request_admission --target-dir target/derp-retarget-common -j6` on allocated Spark3.
 
 Clipboard output now copies directly from the validated native snapshot into

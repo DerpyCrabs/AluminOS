@@ -7,3 +7,6 @@ edition = "2024"
 aluminos-memory = { path = "../../kernel/memory" }
 aluminos-scene = { path = "../../ui/scene" }
 aluminos-platform = { path = "../../kernel/platform" }
+
+[lints.rust]
+warnings = "deny"

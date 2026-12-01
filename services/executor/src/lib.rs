@@ -42,10 +42,10 @@ pub enum Observation {
 pub unsafe trait NativeServices: Sync {
     /// Default-disabled bounded observer. Called outside metadata/mask guards;
     /// must not allocate, schedule, call foreign code, reenter or unwind.
-    const IDLE_TRACE: bool = false;
+    fn idle_trace(&self) -> bool { false }
     fn observe(&self, _event: Observation) {}
     /// Opt-in diagnostic observer, compiled out for ordinary backends.
-    const TIMER_TRACE: bool = false;
+    fn timer_trace(&self) -> bool { false }
     fn timer_trace_now_ns(&self) -> u64 { self.now_ns() }
     /// Called after run returns, using the timestamp taken immediately before
     /// its invocation. Must be bounded, non-scheduling and non-reentrant.
@@ -145,7 +145,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         }
     }
     fn observe(&self, event: Observation) {
-        if B::IDLE_TRACE { self.backend.observe(event); }
+        if self.backend.idle_trace() { self.backend.observe(event); }
     }
     fn changed(&self, publication: Publication) {
         if self.epoch.fetch_add(1, Ordering::Release) == u64::MAX {
@@ -192,7 +192,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         let token = self.state(|s| {
             let full = if native { s.native_owned == self.native_capacity }
                 else { !self.memory_backed_foreign && s.owned - s.native_owned == N - self.native_capacity };
-            let capture = Capture { task, native, timer: (B::TIMER_TRACE || B::IDLE_TRACE) && timer };
+            let capture = Capture { task, native, timer };
             if full { return Err(capture); }
             let admitted=if !self.memory_backed_foreign {s.queue.enqueue(capture,due)}
                 else if native {s.queue.enqueue_reserved(capture,due,self.native_capacity)}
@@ -260,16 +260,18 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
         let mut callback_ns = 0;
         let mut timer_late_ns = 0;
         if run {
-            let start = if B::TIMER_TRACE && capture.timer { self.backend.timer_trace_now_ns() } else { 0 };
-            let callback_start = if B::IDLE_TRACE { self.backend.now_ns() } else { 0 };
+            let trace_timer = capture.timer && self.backend.timer_trace();
+            let trace_idle = self.backend.idle_trace();
+            let start = if trace_timer { self.backend.timer_trace_now_ns() } else { 0 };
+            let callback_start = if trace_idle { self.backend.now_ns() } else { 0 };
             unsafe {
                 (capture.task.run.unwrap())(capture.task.capture);
             }
-            if B::IDLE_TRACE {
+            if trace_idle {
                 callback_ns = self.backend.now_ns().saturating_sub(callback_start);
                 if capture.timer { timer_late_ns = callback_start.saturating_sub(due); }
             }
-            if B::TIMER_TRACE && capture.timer { self.backend.timer_dispatched(due,start); }
+            if trace_timer { self.backend.timer_dispatched(due,start); }
         }
         unsafe {
             (capture.task.destroy.unwrap())(capture.task.capture);

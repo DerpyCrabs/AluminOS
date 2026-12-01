@@ -126,7 +126,7 @@ pub(crate) fn exercise(o:&'static BrowserOwner){
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024"));
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SYNC-WAITS count={}",report.condition_waits));
     let start=o.now_ms();
-    while browser_smp::reaped()!=4{
+    while REAPED.load(Ordering::Acquire)!=4{
         if o.now_ms().saturating_sub(start)>5_000{browser_guest::smp_fatal();}
         browser_smp::homes().current().unwrap().yield_now();
     }
@@ -138,7 +138,9 @@ pub(crate) fn exercise(o:&'static BrowserOwner){
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify={} waits={}",NOTIFY.load(Ordering::Acquire),WAITS.load(Ordering::Acquire)));
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true"));
     crate::browser_http_probe::exercise(o);
-    #[cfg(not(feature="test-smp-http-stress"))]
-    crate::browser_http_probe::failure(o);
+    if !crate::browser_diagnostics::BrowserProfile::HttpStress.selected() { crate::browser_http_probe::failure(o); }
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"));
 }
+
+static REAPED:core::sync::atomic::AtomicUsize=core::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn record_reaped(count:usize) { REAPED.fetch_add(count,Ordering::Release); }

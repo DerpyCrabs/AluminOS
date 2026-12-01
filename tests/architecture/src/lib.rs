@@ -1,6 +1,13 @@
 //! Host-only integration of production architectural predicates and boot contracts.
 extern crate alloc;
 #[cfg(test)]
+#[path = "../../../arch/aarch64/paging.rs"]
+pub mod arm_paging;
+#[cfg(test)]
+#[path = "../../../arch/x86_64/paging.rs"]
+pub mod x86_paging;
+
+#[cfg(test)]
 mod intel_guc_tests;
 #[cfg(test)]
 mod intel_display_tests;
@@ -12,7 +19,7 @@ mod ext4_read_contract;
 mod arm;
 #[cfg(test)]
 #[path = "../../../kernel/src/boot_memory.rs"]
-mod boot_memory;
+pub mod boot_memory;
 #[cfg(test)]
 #[path = "../../../kernel/src/boot_store.rs"]
 mod boot_store;
@@ -21,7 +28,7 @@ mod boot_store;
 mod heap_tests;
 #[cfg(test)]
 #[path = "../../../kernel/src/memory_probe.rs"]
-mod memory_probe;
+pub mod memory_probe;
 #[cfg(test)]
 #[path = "../../../kernel/src/probe_store.rs"]
 mod probe_store;
@@ -30,7 +37,7 @@ mod probe_store_tests;
 #[cfg(test)]
 mod display_tests;
 #[cfg(test)]
-mod frame_owner_tests;
+pub mod frame_owner_tests;
 #[cfg(test)]
 mod mapping_tests;
 #[cfg(test)]
@@ -41,14 +48,14 @@ mod x86;
 mod interrupt_tests;
 
 #[cfg(test)]
-mod irq_boot_tests;
+pub mod irq_boot_tests;
 
 #[cfg(test)]
 #[path = "../../../arch/aarch64/interrupt_host.rs"]
 mod arm_interrupt_tests;
 #[cfg(test)]
 #[path = "../../../arch/x86_64/interrupt_host.rs"]
-mod x86_interrupt_tests;
+pub mod x86_interrupt_tests;
 
 #[cfg(test)]
 mod runtime_tests;
@@ -67,17 +74,17 @@ mod pci_device_tests;
 mod dma_owner_tests;
 
 #[cfg(test)]
-mod context_tests;
+pub mod context_tests;
 
 #[cfg(test)]
 #[path = "../../../kernel/src/pci_device.rs"]
-mod pci_device;
+pub mod pci_device;
 #[cfg(test)]
 mod input_handoff_tests;
 
 #[cfg(test)]
 #[path = "../../../arch/x86_64/entropy.rs"]
-mod entropy;
+pub mod entropy;
 
 #[cfg(test)]
 mod arm_static_blocks_tests;
@@ -100,6 +107,9 @@ mod nvidia_probe_tests;
 #[path="../../../kernel/src/shared_mappings.rs"]
 mod shared_mappings;
 
+#[cfg(test)]
+#[path = "../../../kernel/src/browser_diagnostics.rs"]
+mod browser_diagnostics;
 #[cfg(test)]
 mod block_fault_tests;
 
@@ -144,7 +154,7 @@ mod nvidia_display_tests;
 mod nvidia_compute_image_tests;
 
 #[cfg(test)]
-#[path="../../../kernel/src/nvidia_gpu_va.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_gpu_va.rs"]
 mod nvidia_gpu_va;
 #[cfg(test)]
 mod nvidia_gpu_vram_tests;
@@ -161,8 +171,6 @@ mod audio_session;
 #[path="../../../kernel/src/service_publication.rs"]
 mod service_publication;
 
-#[cfg(test)]
-mod board {pub const CXX_LARGE_BOOT_ARENA:bool=false;}
 
 #[cfg(test)]
 #[path = "../../../kernel/src/shutdown_chord.rs"]
@@ -175,3 +183,31 @@ mod boot_journal;
 #[cfg(test)]
 #[path = "../../../kernel/src/vtd.rs"]
 mod vtd;
+
+#[cfg(test)]
+#[path = "../../../board/qemu-q35/dma.rs"]
+mod q35_dma;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/acpi_host.rs"]
+pub mod acpi_host;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/nvidia/nvidia_gpu_vm.rs"]
+mod nvidia_gpu_vm;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/intel/intel_guc_firmware.rs"]
+mod intel_guc_firmware;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/intel/intel_guc_upload.rs"]
+mod intel_guc_upload;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/pci_guest.rs"]
+pub mod pci_guest;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/dma.rs"]
+pub mod dma;

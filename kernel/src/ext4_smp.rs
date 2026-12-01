@@ -2,13 +2,18 @@
 use alloc::{boxed::Box,vec::Vec};
 use core::sync::atomic::{AtomicUsize,Ordering};
 use aluminos_scheduler::{Exit,JoinHandle,Scheduler,SendTask,TaskTransfer};
-use crate::{acpi_host::BootstrapHost,frame_owner::Frames,thread_runtime::{ClockIrq,PageStack,ProbeTls},smp_runtime::{self,HomeService,Hooks}};
+use crate::{frame_owner::Frames,thread_runtime::{ClockIrq,PageStack,ProbeTls},smp_runtime::{self,HomeService}};
 static OPEN:AtomicUsize=AtomicUsize::new(0);
 static PHASE:AtomicUsize=AtomicUsize::new(0);
 static JOINED:AtomicUsize=AtomicUsize::new(0);
 static OPERATIONS:AtomicUsize=AtomicUsize::new(0);
-struct Home { scheduler:&'static Scheduler<'static,ClockIrq<'static>>, handles:Vec<JoinHandle> }
-fn service(scheduler:&'static Scheduler<'static,ClockIrq<'static>>,_:&'static Frames)->Box<dyn HomeService>{Box::new(Home{scheduler,handles:Vec::with_capacity(2)})}
+pub(crate) struct Home { scheduler:&'static Scheduler<'static,ClockIrq<'static>>, handles:Vec<JoinHandle> }
+impl Home {
+    pub(crate) fn new(scheduler:&'static Scheduler<'static,ClockIrq<'static>>) -> Self { Self {scheduler,handles:Vec::new()} }
+}
+static ACTIVE: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn active()->bool { ACTIVE.load(Ordering::Acquire) }
+
 impl HomeService for Home {
     fn before_run(&mut self){
         while let Some(task)=smp_runtime::homes().take().expect("ext4 home queue") {
@@ -28,6 +33,7 @@ impl HomeService for Home {
 pub fn completed()->bool{JOINED.load(Ordering::Acquire)==2}
 pub fn submit(channel:&'static crate::ext4_channel::Channel<'static>,frames:&'static Frames){
     use aluminos_native_services::{Access,Permissions,ComponentId,FileLockKind as K,Error as E,WritePosition,Timestamp};
+    ACTIVE.store(true,Ordering::Release);
     for index in 0..2usize {
         let home=index+1;
         let prepared=smp_runtime::homes().target(home).unwrap().prepare_thread().unwrap();
@@ -71,20 +77,7 @@ pub fn submit(channel:&'static crate::ext4_channel::Channel<'static>,frames:&'st
     }
 }
 pub fn report(out:&mut impl core::fmt::Write){
+    ACTIVE.store(false,Ordering::Release);
     assert!(completed());assert_eq!(OPERATIONS.load(Ordering::Acquire),32);
     writeln!(out,"AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2").unwrap();
-}
-pub fn run(prepared:crate::arch::smp::Prepared,device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,host:&'static BootstrapHost,frames:&'static Frames,mut console:crate::board::Console,psci:aluminos_acpi::Psci)->!{
-    let hooks=Hooks{service,log:|_|{}};
-    // SAFETY: boot owns unreleased MP/Host resources; no application tasks yet.
-    let running=unsafe{smp_runtime::start(prepared,host,hooks)};
-    smp_runtime::enter_primary(move||{
-        use core::fmt::Write;
-        let result=crate::ext4_guest::run(device,host,frames,&mut console);
-        if let Err(error)=result{writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
-        smp_runtime::stop_joined();
-        let success=result.is_ok()&&running.finish(&mut console).is_ok();
-        writeln!(console,"AluminOS: TEST {}",if success{"PASS"}else{"FAIL"}).ok();
-        console.drain().ok();crate::board::exit(success,psci)
-    })
 }

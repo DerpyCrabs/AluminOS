@@ -17,13 +17,12 @@ fn device_id(kind: DeviceKind) -> u16 {
 /// Borrowed, distinct authentication: no numeric ID or input proof grants net.
 #[cfg(not(test))]
 #[derive(Clone, Copy)]
+#[allow(dead_code, reason = "The lifetime retains each typed firmware handoff proof through the reset transaction")]
 pub(crate) enum FirmwareHandoff<'a> {
     Input(&'a crate::boot_launch::VerifiedInputHandoff),
-    #[cfg(feature="test-block")]
+
     Block(&'a crate::boot_launch::VerifiedBlockHandoff),
-    #[cfg(feature="test-audio")]
     Sound(&'a crate::boot_launch::VerifiedSoundHandoff),
-    #[cfg(feature="test-gpu")]
     Gpu(&'a crate::boot_launch::VerifiedGpuHandoff),
     Network(&'a crate::boot_launch::VerifiedNetworkHandoff),
 }
@@ -32,11 +31,9 @@ impl FirmwareHandoff<'_> {
     fn kind(self) -> DeviceKind {
         match self {
             Self::Input(_) => DeviceKind::Input,
-            #[cfg(feature="test-block")]
+
             Self::Block(_) => DeviceKind::Block,
-            #[cfg(feature="test-audio")]
             Self::Sound(_) => DeviceKind::Sound,
-            #[cfg(feature="test-gpu")]
             Self::Gpu(_) => DeviceKind::Gpu,
             Self::Network(_) => DeviceKind::Network,
         }
@@ -50,11 +47,9 @@ impl FirmwareHandoff<'_> {
     pub(crate) fn stage(self) -> crate::pci_device::ClaimStage {
         match self {
             Self::Input(_) => crate::pci_device::ClaimStage::InputReset,
-            #[cfg(feature="test-block")]
+
             Self::Block(_) => crate::pci_device::ClaimStage::BlockReset,
-            #[cfg(feature="test-audio")]
             Self::Sound(_) => crate::pci_device::ClaimStage::SoundReset,
-            #[cfg(feature="test-gpu")]
             Self::Gpu(_) => crate::pci_device::ClaimStage::GpuReset,
             Self::Network(_) => crate::pci_device::ClaimStage::NetworkReset,
         }
@@ -204,7 +199,7 @@ pub(crate) fn reset_for(c: &mut impl Configuration, f: &Function, kind: DeviceKi
     for _ in 0..1024 {
         let readback=c.read8(cfg+16)?;
         if readback == 0 {
-            #[cfg(all(feature="test-block",not(test)))]
+            #[cfg(not(test))]
             if kind==DeviceKind::Block { BLOCK_RESET_STATUS.store(0x10000 | (u32::from(initial_status)<<8) | u32::from(readback),core::sync::atomic::Ordering::Release); }
             return Ok(());
         }
@@ -300,9 +295,9 @@ pub fn claim_network<'h>(
 
 // Diagnostic observations only; never used to mint a handoff or DMA authority.
 // Exact block profile admits one modern1042 requester, before runtime service.
-#[cfg(all(feature="test-block",not(test)))]
+#[cfg(not(test))]
 static BLOCK_RESET_STATUS:core::sync::atomic::AtomicU32=core::sync::atomic::AtomicU32::new(0);
-#[cfg(all(feature="test-block",not(test)))]
+#[cfg(not(test))]
 pub(crate) fn block_status_observation()->Option<(u8,u8)>{
     let value=BLOCK_RESET_STATUS.load(core::sync::atomic::Ordering::Acquire);
     (value&0x10000!=0).then_some(((value>>8) as u8,value as u8))

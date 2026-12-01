@@ -12,12 +12,7 @@ use core::{
 // Finite bootstrap configuration: default 512 MiB RAM plus image aliases.
 // Exact builder preflight rejects configurations that exceed this arena.
 // The bootstrap arena bounds actual page tables, including image aliases.
-pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp", feature = "test-mesa-nvidia", feature = "test-vkquake")) {
-    8192
-} else if cfg!(feature = "test-nvidia") || (crate::board::CXX_LARGE_BOOT_ARENA && cfg!(all(feature="test-cxx", not(feature="test-browser"), not(feature="test-mesa")))) {
-    // The 1 GiB device and complete C++ engine guests retain image/firmware aliases.
-    1024
-} else { 512 };
+pub const TABLE_PAGES: usize = 8192;
 #[repr(C, align(4096))]
 struct Pages<const P: usize>(UnsafeCell<[[u64; 512]; P]>);
 struct Storage<const P: usize> {
@@ -187,6 +182,7 @@ pub(crate) const OWNED_EXTENSION_WRITES: usize = crate::arch::paging::OWNED_JOUR
 
 /// Numeric admission only. Authentication of Pages / all-RAM exclusion remains
 /// an explicit unsafe architecture caller obligation, not a manifest inference.
+#[cfg(test)]
 pub(crate) fn extension_allowed(
     retained: &crate::boot_memory::BootManifest,
     mapping: aluminos_memory::Mapping,
@@ -318,6 +314,7 @@ impl Publication {
     /// call and performs architecture maintenance afterward even on error.
     /// All entries must be previously invalid and the plan must have passed
     /// production encoder inspection; this boundary checks identity, not encoding.
+    #[cfg(test)]
     pub(crate) unsafe fn publish(
         &mut self,
         writes: &[aluminos_memory::tables::ExtensionWrite],
@@ -370,6 +367,7 @@ impl Publication {
     /// this call; caller must invalidate even on error and verify actual root
     /// before releasing any backing. The architecture authenticates descriptor
     /// format and hardware-updated bits; this storage boundary proves neither.
+    #[cfg(test)]
     pub(crate) unsafe fn replace(
         &mut self,
         writes: &[aluminos_memory::tables::ExtensionWrite],

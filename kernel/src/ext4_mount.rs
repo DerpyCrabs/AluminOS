@@ -11,16 +11,21 @@ use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::Na
 type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
 type Device<T=Transport>=aluminos_block::cache::Cache<aluminos_block::partition::Partition<T>>;
 type Owner<T=Transport>=aluminos_ext4::owner::Owner<Device<T>>;
-pub fn mount<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize)->Result<Owner<T>,&'static str>{
-    mount_with_progress(device,host,cache_bytes,||Ok(()))
+pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnostic)->usize {
+    // Program qualification exercises eviction against its historical 64 KiB
+    // clean-cache budget while ordinary applications retain their working set.
+    if matches!(diagnostic,crate::browser_diagnostics::Diagnostic::Program(_)) {65536}
+    else {aluminos_block::cache::DEFAULT_CLEAN_BYTES}
 }
-fn mount_with_progress<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Owner<T>,&'static str>{
+pub fn mount<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,clean_bytes:usize)->Result<Owner<T>,&'static str>{
+    mount_with_progress(device,host,cache_bytes,clean_bytes,||Ok(()))
+}
+fn mount_with_progress<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,clean_bytes:usize,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Owner<T>,&'static str>{
     if device.geometry().read_only{return Err("ext4 read-only transport")}
     let device=crate::boot_root::open_with_progress(device,||host.now_ns(),&mut progress)?;
     let transfer_bytes=device.max_transfer_sectors() as usize*aluminos_block::SECTOR_BYTES;
-    let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),aluminos_block::cache::DEFAULT_CLEAN_BYTES).map_err(|_|"ext4 block cache admission")?;
+    let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),clean_bytes).map_err(|_|"ext4 block cache admission")?;
     let mut recovery_deadline = host.now_ns().saturating_add(60_000_000_000);
-    #[cfg(target_arch="x86_64")]
     let mut last_renewal = host.now_ns();
     let mut progress_error = None;
     let device = aluminos_ext4::recover_for_mount(device, |completed| {
@@ -29,9 +34,8 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:u
             recovery_deadline = now.saturating_add(60_000_000_000);
             // Recovery owns the bootstrap thread before network supervision
             // starts. Only completed disk operations may renew its trial lease.
-            #[cfg(target_arch="x86_64")]
             if now.saturating_sub(last_renewal) >= 1_000_000_000 {
-                crate::arch::tco::renew(now);
+                crate::arch::renew_trial(now);
                 last_renewal = now;
             }
         }
@@ -43,7 +47,6 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:u
         Ok(())
     }).map_err(|error| {
         let message = alloc::format!("AluminOS: ext4 journal recovery failed {error:?} progress={progress_error:?}\n");
-        #[cfg(target_arch="x86_64")]
         if crate::application_runtime::services().is_none() {
             for byte in message.bytes() { crate::boot_console::put(byte); }
         }
@@ -70,14 +73,6 @@ pub struct Running<T:BlockDevice+'static=Transport> {
     task:aluminos_scheduler::JoinHandle,
 }
 impl<T:BlockDevice+'static> Running<T>{
-    /// Called under the bootstrap mask; only allocates and queues a task.
-    pub fn start(owner:Owner<T>,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler)->Result<Self,&'static str>{
-        Self::start_clients(owner,host,frames,scheduler,None)
-    }
-    pub fn start_clients(owner:Owner<T>,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
-        clients:Option<&'static crate::personality_backend::NativeSchedulerAccess>)->Result<Self,&'static str>{
-        Self::start_with_event(owner,host,frames,scheduler,clients,None)
-    }
     fn start_with_event(owner:Owner<T>,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
         clients:Option<&'static crate::personality_backend::NativeSchedulerAccess>,event:Option<alloc::sync::Arc<crate::completion_event::Event>>)->Result<Self,&'static str>{
         // Retain all owners normally until the scheduler has accepted the task.
@@ -115,22 +110,18 @@ impl<T:BlockDevice+'static> Running<T>{
     }
     fn release(self,host:&BootstrapHost)->Result<aluminos_block::cache::Stats,&'static str>{
         let _mask=crate::ext4_channel::Mask::new(host);
-        #[cfg(feature="test-cxx")]
         crate::application_runtime::diagnostic(format_args!("ext4-owner io-waits={}",self.service.io_waits()));
-        #[cfg(feature="test-cxx")]
         {
             let (steps,replies)=self.service.channel().local_counts();
             crate::application_runtime::diagnostic(format_args!("ext4-inline steps={steps} replies={replies}"));
         }
         let owner=self.service.take_owner().map_err(|_|"ext4 sealed owner")?;
-        #[cfg(feature="test-cxx")]
         let reads=owner.read_stats();
         let session=owner.into_session().map_err(|_|"ext4 final session")?;
         let device=session.release().map_err(|_|"ext4 dirty final mount")?;
         let stats=device.stats();
         let device=device.into_inner().map_err(|_|"ext4 dirty block cache")?;
         drop(device);
-        #[cfg(feature="test-cxx")]
         crate::application_runtime::diagnostic(format_args!(
             "ext4-read-progress started={} peak-active={} cache-shared-bytes={} cache-assembly-bytes={} cache-adopted-bytes={} device-read-bytes={} peak-device-reads={}",
             reads.started,reads.peak_active,stats.cache_shared_bytes,stats.cache_assembly_bytes,
@@ -159,24 +150,22 @@ type RootDevice = Box<dyn BlockDevice>;
 enum RootWake {
     NvmePolled,
     Virtio(crate::block_device::Wake),
-    #[cfg(all(feature="test-input",feature="native-smp"))]
     Usb(alloc::sync::Arc<crate::completion_event::Event>),
 }
 pub struct MountedRoot(Owner<RootDevice>,RootWake);
 impl MountedRoot {
-    pub fn mount(device:Transport,source:crate::arch::irq_boot::ServiceSource,host:&'static BootstrapHost)->Result<Self,&'static str> {
+    pub fn mount(device:Transport,source:crate::arch::irq_boot::ServiceSource,host:&'static BootstrapHost,clean_bytes:usize)->Result<Self,&'static str> {
         let (device,wake)=crate::block_device::NativeBlock::new(device,source,host);
-        mount(Box::new(device) as RootDevice,host,65536).map(|owner|Self(owner,RootWake::Virtio(wake)))
+        mount(Box::new(device) as RootDevice,host,65536,clean_bytes).map(|owner|Self(owner,RootWake::Virtio(wake)))
     }
-    #[cfg(all(feature="test-input",feature="native-smp"))]
-    pub(crate) fn mount_usb(usb:&mut crate::usb_device::NativeUsb,host:&BootstrapHost,console:&mut impl core::fmt::Write)->Result<Option<Self>,&'static str>{
+    pub(crate) fn mount_usb(usb:&mut crate::usb_device::NativeUsb,host:&BootstrapHost,clean_bytes:usize,console:&mut impl core::fmt::Write)->Result<Option<Self>,&'static str>{
         usb.mount_boot_root(console,|client,event,controller| {
-            mount_with_progress(Box::new(client) as RootDevice,host,65536,||controller.advance_boot_storage())
+            mount_with_progress(Box::new(client) as RootDevice,host,65536,clean_bytes,||controller.advance_boot_storage())
                 .map(|owner|Self(owner,RootWake::Usb(event)))
         })
     }
     pub(crate) fn mount_nvme(devices: &mut alloc::vec::Vec<crate::nvme_device::NativeNvme>,
-        host: &BootstrapHost, console: &mut impl core::fmt::Write) -> Result<Option<Self>, &'static str> {
+        host: &BootstrapHost, clean_bytes:usize, console: &mut impl core::fmt::Write) -> Result<Option<Self>, &'static str> {
         use aluminos_nvme::block::Device;
         let mut selected = None;
         for (index, device) in devices.iter_mut().enumerate() {
@@ -193,7 +182,7 @@ impl MountedRoot {
         }
         let Some((index, namespace)) = selected else { return Ok(None); };
         let device = Device::new(devices.remove(index).controller, namespace).map_err(|_| "NVMe root device")?;
-        let owner = mount(Box::new(device) as RootDevice, host, 65536)?;
+        let owner = mount(Box::new(device) as RootDevice, host, 65536,clean_bytes)?;
         writeln!(console, "AluminOS: mounted NVMe root namespace={namespace}").ok();
         Ok(Some(Self(owner, RootWake::NvmePolled)))
     }
@@ -210,7 +199,6 @@ impl MountedRoot {
                 crate::block_device::configure(&wake,event.clone(),target,frames);
                 Some(event)
             }
-            #[cfg(all(feature="test-input",feature="native-smp"))]
             RootWake::Usb(event)=>Some(event),
         };
         let running=Running::start_with_event(self.0,host,frames,scheduler,Some(clients),event)?;
@@ -224,7 +212,6 @@ pub struct NativeRoot {
     clients:&'static crate::personality_backend::NativeSchedulerAccess,
 }
 impl NativeRoot {
-    #[cfg(any(feature="test-cxx-threads",feature="test-browser"))]
     pub fn read_diagnostic(&self)->crate::ext4_read_diagnostic::Binding {
         crate::ext4_read_diagnostic::Binding{channel:self.running.service.channel(),clients:self.clients}
     }

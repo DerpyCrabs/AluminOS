@@ -1,7 +1,6 @@
 //! Intel SDM253668-085US Table5-18, exercised through the actual owned builder.
 #![forbid(unsafe_code)]
-#[path = "../../../arch/x86_64/paging.rs"]
-mod paging;
+use crate::x86_paging as paging;
 use paging::{Format, Snapshot};
 use aluminos_memory::{tables::*, *};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};

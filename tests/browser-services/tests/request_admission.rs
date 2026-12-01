@@ -1,4 +1,3 @@
-#![cfg(feature="test-browser-shell")]
 //! Actual State::start composition; only remote transport/owner are stand-ins.
 extern crate alloc;
 use aluminos_browser_services::{IdMap,Bytes};

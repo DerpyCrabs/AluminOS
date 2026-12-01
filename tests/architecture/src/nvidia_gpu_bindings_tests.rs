@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_gpu_bindings.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_gpu_bindings.rs"]
 mod bindings;
 use bindings::{Bindings,Mapping};
 

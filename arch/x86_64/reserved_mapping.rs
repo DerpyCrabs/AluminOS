@@ -27,7 +27,6 @@ pub struct OwnedReservation {
 impl OwnedReservation {
     pub fn address(&self) -> u64 { self.span.start() }
     pub fn bytes(&self) -> u64 { self.span.end() - self.span.start() }
-    pub fn committed_bytes(&self) -> u64 { self.committed.iter().map(Commitment::bytes).sum() }
     /// Pins may span adjacent committed extents, never a vacant gap.
     pub fn contains_committed(&self, offset: u64, bytes: u64) -> bool {
         let Some(end) = offset.checked_add(bytes) else { return false; };

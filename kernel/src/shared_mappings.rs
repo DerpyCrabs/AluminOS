@@ -50,6 +50,7 @@ impl<T> SharedMappings<T> {
     /// invalidation must make progress under that boundary. The private operation
     /// must not expose owner references/CPU-local internals, reenter, switch tasks,
     /// or unwind across partial publication. No IRQ/foreign caller is admitted.
+    #[cfg(test)]
     pub(crate) unsafe fn with_local<R, E>(
         &self,
         ticks: fn() -> u64,
@@ -153,6 +154,9 @@ mod tests {
             Ok(4000)
         );
         assert_eq!(owner.metrics()[0], 4001);
+        owner.add_blocks(2);
+        owner.add_blocks(3);
+        assert_eq!(owner.metrics()[6], 5);
     }
     #[test]
     fn failed_publication_quarantines_every_later_transaction() {

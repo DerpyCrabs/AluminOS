@@ -217,6 +217,7 @@ pub(crate) fn request_root() -> Result<(), Error> {
     }
     enqueue_open(Target::new("", Kind::Directory, false)?)
 }
+#[cfg(test)]
 pub(crate) fn request_reopen_last() -> Result<(), Error> {
     request_reopen_observed(None,&mut ReopenObservation::default())
 }

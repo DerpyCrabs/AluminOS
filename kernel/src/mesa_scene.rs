@@ -87,15 +87,12 @@ impl<'a> SceneRenderer<'a> {
         }
         Ok(gpu_retired_count)
     }
-    pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
-    pub(crate) fn output_extents(&self)->&[(u32,u32)] {&self.extents}
     pub(crate) fn render_ready(&mut self)->Result<bool,i32> {
         if self.failed {return Err(-4);}
         match unsafe {aluminos_nvk_scene_render_ready(self.native.as_ptr())} {
             0=>Ok(true),1=>Ok(false),error=>{self.failed=true;Err(error)},
         }
     }
-    pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.submit_output(0,scene)}
     /// One output frame; GPU readers retire before another frame can record,
     /// but display retirement remains independent for every output.
     pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {
@@ -112,7 +109,6 @@ impl<'a> SceneRenderer<'a> {
             Err(error)=>{self.failed=true;Err(error)},
         }
     }
-    pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {self.poll_output(0)}
     pub(crate) fn poll_output(&mut self,index:usize)->Result<Option<Presented>,i32> {
         if self.failed {return Err(-4);}
         if self.pending.get(index).is_none_or(|p|p.is_none()) {return Err(-13);}
@@ -121,12 +117,6 @@ impl<'a> SceneRenderer<'a> {
             0=>{let mut result=self.pending[index].take().unwrap();result.stamp=stamp;Ok(Some(result))},
             1=>Ok(None),error=>{self.failed=true;Err(error)},
         }
-    }
-    // Qualification convenience only. Production executor must yield between
-    // bounded observations instead of holding browser state across retirement.
-    pub(crate) fn present(&mut self,scene:&Composition)->Result<Presented,i32> {
-        self.submit(scene)?;
-        loop {if let Some(result)=self.poll()? {return Ok(result);} core::hint::spin_loop();}
     }
     fn present_inner(&mut self,index:usize,scene:&Composition)->Result<Presented,i32> {
         self.collect_gpu_images()?;
@@ -200,10 +190,8 @@ impl Drop for SceneRenderer<'_> {
     }
 }
 
-#[cfg(feature="test-mesa-nvidia")]
-pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
-    #[cfg(feature="test-skia-nvidia")]
-    {
+pub(crate) fn qualify(gpu:&mut RetainedDisplay,skia:bool) {
+    if skia {
         unsafe extern "C" {fn aluminos_skia_qualify(scene:*mut c_void,owner:*mut c_void,
             receive:unsafe extern "C" fn(*mut c_void,*const PublishedGpuImage,u32)->i32)->i32;}
         let mut renderer=SceneRenderer::new(gpu).expect("Skia native Vulkan session");
@@ -219,7 +207,6 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     benchmark::run(gpu);
 }
 
-#[cfg(feature="test-mesa-nvidia")]
 fn qualify_outputs(gpu:&mut RetainedDisplay) {
     use aluminos_scene::{Color,Content,Frame,Node,Point,Rect,Scene};
     unsafe extern "C" {fn aluminos_nvk_scene_readback_output(scene:*mut c_void,index:u32,out:*mut u8,bytes:usize,stride:usize)->i32;}
@@ -229,7 +216,7 @@ fn qualify_outputs(gpu:&mut RetainedDisplay) {
     // sessions; subsequent frames below exercise that same device after teardown.
     assert!(unsafe {aluminos_nvk_scene_qualify_borrowed(renderer.native.as_ptr())},"application-device compositor pixels and teardown");
     crate::cxx_guest::output(b"AluminOS: borrowed-device compositor pixel verification passed\n");
-    let extents=renderer.output_extents().to_vec();let count=extents.len();
+    let extents=renderer.extents.clone();let count=extents.len();
     let mut x=0;let mut viewports=Vec::new();
     for &(width,height) in &extents {viewports.push(Rect{x,y:0,width,height});x+=width as i32;}
     let mut scene=Scene::new();
@@ -270,7 +257,6 @@ fn qualify_outputs(gpu:&mut RetainedDisplay) {
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop-outputs count={count} rounds=12 overlap={overlaps} upload-bytes={uploaded} textures=shared pixels=verified\n").as_bytes());
 }
 
-#[cfg(feature="test-skia-nvidia")]
 unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const PublishedGpuImage,format:u32)->i32 {
     use aluminos_scene::{Content,Node,Point,Scene};
     // SAFETY: synchronous qualification callback; the caller lends this exact
@@ -283,13 +269,13 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
     };
     let mut scene=Scene::new();
     let id=scene.insert(None,Node {content:Content::GpuImage(image),..Node::group()}).unwrap();
-    let (width,height)=renderer.extent();assert!(width>=128&&height>=96);
+    let (width,height)=(renderer.width,renderer.height);assert!(width>=128&&height>=96);
     assert!(format==37||format==44);
     let mut foreign_domain=GpuImageDomain::default();
     let (foreign,_)=foreign_domain.publish(80,64,PixelFormat::Rgba8Premultiplied).unwrap();
     let mut foreign_scene=Scene::new();
     foreign_scene.insert(None,Node{content:Content::GpuImage(foreign),..Node::group()}).unwrap();
-    assert_eq!(renderer.submit(&foreign_scene.capture_composition(width,height).unwrap()),Err(-13));
+    assert_eq!(renderer.submit_output(0,&foreign_scene.capture_composition(width,height).unwrap()),Err(-13));
     assert!(!renderer.failed && renderer.pending.iter().all(Option::is_none),"foreign publication must not poison the renderer");
     let mut pixels=alloc::vec![0u32;width as usize*height as usize];
     unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
@@ -308,11 +294,11 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
             assert_eq!(renderer.collect_gpu_images().unwrap(),0,"publication released exactly once");
         }
         let packet=scene.capture_composition(width,height).unwrap();
-        renderer.submit(&packet).expect("retained Skia image submission");
+        renderer.submit_output(0,&packet).expect("retained Skia image submission");
         drop(packet); // The backend keeps GPU resources through retirement.
         assert_eq!(renderer.collect_gpu_images(),Err(-13),"never release during an in-flight frame");
         assert_eq!(renderer.gpu_images.len(),if frame<2 {1}else{0});
-        let result=loop {if let Some(result)=renderer.poll().expect("Skia scene retirement") {break result;}core::hint::spin_loop();};
+        let result=loop {if let Some(result)=renderer.poll_output(0).expect("Skia scene retirement") {break result;}core::hint::spin_loop();};
         assert_eq!(result.uploaded,0,"GPU publications must not upload CPU pixels");
         assert_eq!(renderer.collect_gpu_images().unwrap(),0,"live scene publication stays reusable");
         check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),pixels.as_mut_ptr().cast(),pixels.len()*4,width as usize*4)}).expect("Skia final scanout oracle");
@@ -329,7 +315,6 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
     0
 }
 
-#[cfg(feature="test-mesa-nvidia")]
 fn qualify_frames(gpu:&mut RetainedDisplay) {
     use aluminos_scene::{Color,CpuRenderer,Frame,Rect};
     unsafe extern "C" {
@@ -337,7 +322,7 @@ fn qualify_frames(gpu:&mut RetainedDisplay) {
         fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
     let budget=gpu.render_vram_capacity().expect("desktop budget");
     let mut renderer=SceneRenderer::new(gpu).expect("desktop Vulkan owner");
-    let (w,h)=renderer.extent();
+    let (w,h)=(renderer.width,renderer.height);
     let mut desktop=aluminos_desktop::Desktop::new(w,h).expect("native desktop");
     let ww=(w/3).max(64).min(w);let wh=(h/3).max(64).min(h);
     let first=Rect{x:0,y:0,width:ww,height:wh};
@@ -379,14 +364,14 @@ fn qualify_frames(gpu:&mut RetainedDisplay) {
         // No Desktop borrow survives the handoff into Mesa. The immutable
         // packet retains upload inputs only until submit has copied them.
         let result = {
-            renderer.submit(&scene).expect("native desktop GPU submission");
+            renderer.submit_output(0,&scene).expect("native desktop GPU submission");
             let mut serial=0;let mut refs=0;
             check(unsafe {aluminos_nvk_scene_pending_submission(renderer.native.as_ptr(),&mut serial,&mut refs)}).expect("submitted GPU ownership");
             assert!(serial!=0 && refs!=0,"QueueSubmit must retain commands before GPU retirement");
-            assert_eq!(renderer.submit(&scene).unwrap_err(),-13,"pending scene must not resubmit");
+            assert_eq!(renderer.submit_output(0,&scene).unwrap_err(),-13,"pending scene must not resubmit");
             drop(scene); // GPU execution may still be pending; CPU inputs are no longer borrowed.
             loop {
-                if let Some(result)=renderer.poll().expect("native desktop GPU retirement") {break result;}
+                if let Some(result)=renderer.poll_output(0).expect("native desktop GPU retirement") {break result;}
                 core::hint::spin_loop();
             }
         };
@@ -403,24 +388,21 @@ fn qualify_frames(gpu:&mut RetainedDisplay) {
     crate::cxx_guest::output(b"AluminOS: MESA desktop-transient frames=2 clipped=verified motion=zero-upload clear=reclaimed\n");
     crate::cxx_guest::output(b"AluminOS: MESA desktop-handoff frames=5 producer=independent inputs=released-before-retirement\n");
     crate::cxx_guest::output(b"AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll\n");
-    assert_eq!(renderer.poll().unwrap_err(),-13,"scene completion consumed once");
+    assert_eq!(renderer.poll_output(0).unwrap_err(),-13,"scene completion consumed once");
     drop(renderer);
     assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"desktop VRAM restoration");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frames=5 upload-bytes={total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1\n").as_bytes());
 }
 
-#[cfg(feature="test-mesa-nvidia")]
 #[path="mesa_scene_benchmark.rs"]
 mod benchmark;
 
 /// Stable native owner plus its exclusive C session. The box allocation stays
 /// fixed when this Rust wrapper moves; session destruction precedes GPU release.
-#[cfg(feature="test-browser-mesa")]
 pub(crate) struct OwnedRenderer {
     renderer:Option<SceneRenderer<'static>>,
     gpu:Option<alloc::boxed::Box<RetainedDisplay>>,
 }
-#[cfg(feature="test-browser-mesa")]
 impl OwnedRenderer {
     pub(crate) fn restore_queue(&mut self)->Result<(),i32>{
         unsafe extern "C"{fn aluminos_nvk_scene_restore_queue(scene:*mut c_void)->i32;}
@@ -436,7 +418,6 @@ impl OwnedRenderer {
     }
     pub(crate) fn new(mut gpu:alloc::boxed::Box<RetainedDisplay>)->Result<Self,i32> {
         initialize(&mut gpu)?;
-        #[cfg(feature="test-browser-skia")]
         let (info,mode)={
             let info=gpu.render_info().map_err(status)?;
             let (_,_,timing)=gpu.render_output_mode(0).map_err(status)?;
@@ -447,7 +428,6 @@ impl OwnedRenderer {
         // SAFETY: private box stays allocated and inaccessible for the entire
         // session. Drop explicitly ends its borrow before dropping the box.
         let renderer=SceneRenderer::new(unsafe {&mut *ptr})?;
-        #[cfg(feature="test-browser-skia")]
         {
             unsafe extern "C" {fn aluminos_nvk_scene_owner(scene:*mut c_void)->*mut c_void;}
             let owner=unsafe{aluminos_nvk_scene_owner(renderer.native.as_ptr())};
@@ -455,12 +435,10 @@ impl OwnedRenderer {
         }
         Ok(Self {renderer:Some(renderer),gpu:Some(gpu)})
     }
-    pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit(scene)}
     pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene)}
     pub(crate) fn poll_output(&mut self,index:usize)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll_output(index)}
     pub(crate) fn render_ready(&mut self)->Result<bool,i32> {self.renderer.as_mut().ok_or(-13)?.render_ready()}
 
-    pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll()}
     pub(crate) fn collect_gpu_images(&mut self)->Result<usize,i32> {
         self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()
     }
@@ -493,7 +471,6 @@ impl OwnedRenderer {
     /// Caller has retired the last frame. End the C borrow before returning
     /// exclusive ownership for native firmware shutdown.
     pub(crate) fn into_device(mut self)->alloc::boxed::Box<RetainedDisplay> {
-        #[cfg(feature="test-browser-skia")]
         crate::desktop_window::uninstall();
         drop(self.renderer.take());
         self.gpu.take().expect("native compositor owner")
@@ -520,7 +497,6 @@ impl OwnedRenderer {
         Ok(observed)
     }
 }
-#[cfg(feature="test-browser-mesa")]
 impl Drop for OwnedRenderer {
     fn drop(&mut self) {
         // End the C session before its borrowed native allocation is released.

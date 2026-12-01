@@ -164,7 +164,7 @@ class BrowserCycles(unittest.TestCase):
                 for name in ('usb-hotplug','usb-typing','usb-leds'):
                     (directory/(name+'.json')).write_text('{"verified":true}')
                 volume=Mock(read_diagnostic=False,profile=False)
-                with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'),patch.object(v,'validate_browser_gpu_stop',return_value=True),patch.object(usb_input,'enabled',return_value=True),patch.object(usb_input,'verify_storage',return_value=None),patch.object(usb_input,'pointer_model',return_value='usb-mouse'):
+                with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'),patch.object(v,'validate_browser_gpu_stop',return_value=True),patch.object(usb_input,'enabled',return_value=True),patch.object(usb_input,'verify_storage',return_value=None),patch.object(usb_input,'pointer_model',return_value='usb-mouse'):
                     if serial==good:v.run_cycle(directory,90,native_probe='browser',root_volume=volume)
                     else:
                         with self.assertRaises(RuntimeError):v.run_cycle(directory,90,native_probe='browser',root_volume=volume)
@@ -455,12 +455,32 @@ class AssignmentTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as error:v.main()
                 self.assertEqual(error.exception.code,2);preflight.assert_not_called()
 
+    def test_terminal_result_must_match_requested_diagnostic(self):
+        for requested, returned, accepted in (
+            (None, {'diagnostic':'nvidia-inventory'}, False),
+            ('nvidia-inventory', None, False),
+            ('nvidia-inventory', {'diagnostic':'nvidia-retained'}, False),
+            ('nvidia-retained', {'diagnostic':'nvidia-retained','guest_exit_status':33}, True),
+        ):
+            with self.subTest(requested=requested,returned=returned), tempfile.TemporaryDirectory() as tmp:
+                directory=Path(tmp)
+                with patch.object(v,'diagnostic_request',return_value=requested),patch.object(v,'vm',return_value=returned),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
+                    if accepted:
+                        v.run_cycle(directory,90,native_probe='browser')
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            v.run_cycle(directory,90,native_probe='browser')
+                outcome=json.loads((directory/'outcome.json').read_text())
+                self.assertEqual(outcome['success'],accepted)
+                if accepted:
+                    self.assertFalse(outcome['ext4_volume_verified'])
+
     def test_damaged_root_volume_fails_cycle_outcome(self):
         with tempfile.TemporaryDirectory() as temporary:
             out=Path(temporary)
             volume=Mock(profile=False)
             volume.verify.side_effect=RuntimeError('damaged volume')
-            with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
+            with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
                 with self.assertRaisesRegex(RuntimeError,'damaged volume'):
                     v.run_cycle(out,90,None,'browser',None,1,root_volume=volume)
             self.assertFalse(json.loads((out/'outcome.json').read_text())['success'])
@@ -473,7 +493,7 @@ class AssignmentTests(unittest.TestCase):
         video += '\n'+self.video_snapshot_markers()
         for text,accepted in [('',False),(marker,False),(video+'\n'+marker,True)]:
             out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
-            with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
+            with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
                 if accepted:v.run_cycle(out,180,native_probe='mesa',require_skia=True)
                 else:
                     with self.assertRaises(RuntimeError):v.run_cycle(out,180,native_probe='mesa',require_skia=True)
@@ -1002,6 +1022,38 @@ class AssignmentTests(unittest.TestCase):
         for bad in [row(1000,999),row(10,10),good.replace('image-copies=0','image-copies=1'),good.replace('teardown=verified','teardown=failed')]:
             with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_game_direct(bad,969)
 
+    def test_foreign_input_reports_guest_failure_before_waiting_for_qmp(self):
+        from runtime_diagnostics import exercise_input
+        from time import monotonic
+        qmp=Mock()
+        with patch('runtime_diagnostics.subprocess.check_output', return_value=b'[]'):
+            with self.assertRaisesRegex(ValueError,'SMP-FOREIGN error="input baseline"'):
+                exercise_input(qmp,'input',lambda:'AluminOS: SMP-FOREIGN error="input baseline"\n',monotonic()+1)
+        qmp.call.assert_not_called()
+
+    def test_network_diagnostic_requires_this_boot_response(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            nonce = 'a' * 32
+            (fixture/'https-nonce').write_text(nonce)
+            receipt = 'AluminOS: HTTPS verified host=aluminos.test path=/aluminos nonce='+nonce
+            v.validate_diagnostic(receipt, 'network', fixture)
+            for serial in ('', receipt[:-1]+'b', receipt+'\n'+receipt):
+                with self.subTest(serial=serial), self.assertRaises(ValueError):
+                    v.validate_diagnostic(serial, 'network', fixture)
+
+    def test_browser_diagnostic_request_is_closed_and_unique(self):
+        with tempfile.TemporaryDirectory() as directory:
+            esp=Path(directory)
+            (esp/'limine.conf').write_text('kernel\n')
+            for application, diagnostic in [('vkquake','owner-ledger'),('browser','bad')]:
+                with self.assertRaises(ValueError): v.stage_diagnostic(esp,application,diagnostic)
+            v.stage_diagnostic(esp,'browser','owner-ledger')
+            self.assertEqual((esp/'diagnostic-request').read_bytes(),b'owner-ledger\n')
+            self.assertEqual((esp/'limine.conf').read_text(),'kernel\n'+v.DIAGNOSTIC_MODULE)
+            with self.assertRaises(ValueError): v.stage_diagnostic(esp,'browser','owner-ledger')
+            with self.assertRaises(ValueError): v.validate_diagnostic('AluminOS: OWNER-LEDGER PASS','owner-ledger')
+
     def test_runtime_application_request_never_replaces_kernel_or_resources(self):
         with tempfile.TemporaryDirectory() as tmp:
             esp=Path(tmp)
@@ -1043,7 +1095,8 @@ class AssignmentTests(unittest.TestCase):
         memory='AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied'
         outputs='AluminOS: NVIDIA retained-outputs count=2 rounds=12 overlap=12 duplicate=denied pending-free=denied stale=denied reacquire=independent'
         audio='AluminOS: HDA retained restarts=2 pcm=refilled stopped=true'
-        good=audio+'\n'+outputs+'\n'+memory+'\n'+line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
+        vram='AluminOS: NVIDIA retained-vram views=verified tiled=verified raw-compressed=verified'
+        good=audio+'\n'+outputs+'\n'+vram+'\n'+memory+'\n'+line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
         v.validate_retained_result(33,good)
         v.validate_retained_result(33,good.replace('count=2 rounds=12 overlap=12','count=1 rounds=12 overlap=0'))
         for code,text in [(33,good.replace(audio,'')),(33,good+'\n'+audio),(33,good.replace(outputs,'')),(33,good+'\n'+outputs),
@@ -1053,7 +1106,7 @@ class AssignmentTests(unittest.TestCase):
                           (33,good+'AluminOS: TEST FAIL'),(33,good.replace(gr,'')),(33,good+'\n'+gr),
                           (33,good.replace(gr+'\n','').replace(stop,gr+'\n'+stop)),
                           (33,good.replace('frames=1026','frames=2')),
-                          (33,good.replace(memory,'')),(33,good+'\n'+memory),
+                          (33,good.replace(memory,'')),(33,good+'\n'+memory),(33,good.replace(vram,'')),(33,good+'\n'+vram),
                           (33,good.replace('1920x1280','0x1280')),
                           (33,good.replace('verified lifetime','pending lifetime')),
                           (33,good.replace(upload,'')),(33,good+'\n'+upload),

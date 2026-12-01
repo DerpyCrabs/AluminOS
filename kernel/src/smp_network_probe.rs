@@ -43,6 +43,7 @@ pub(crate) fn initialize(net: NativeNet, config: &boot_https::Config) -> Result<
     Ok(())
 }
 pub(crate) struct Primary {
+    display:Box<dyn aluminos_display::Display>,
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
     state: crate::input_guest::State,
     announced: bool,
@@ -51,12 +52,12 @@ pub(crate) struct Primary {
     presents: u64,
 }
 impl Primary {
-    pub(crate) fn new(host: &'static BootstrapHost, devices: alloc::vec::Vec<crate::input_device::NativeInput>)
+    pub(crate) fn new(host: &'static BootstrapHost, devices: alloc::vec::Vec<crate::input_device::NativeInput>,mut display:Box<dyn aluminos_display::Display>)
         -> Result<Self, &'static str> {
         let _mask = crate::virtio_device::Mask::new(host);
         let mut state = crate::input_guest::State::new().map_err(|_| "input scene")?;
-        host.present_frame(state.render()).map_err(|_| "input baseline")?;
-        Ok(Self { devices, state, announced: false, complete: false, batches: 0, presents: 0 })
+        display.present(state.render()).map_err(|_| "input baseline")?;
+        Ok(Self { display, devices, state, announced: false, complete: false, batches: 0, presents: 0 })
     }
     fn poll(&mut self, host: &'static BootstrapHost) -> bool {
         use aluminos_input::InputSource;
@@ -75,7 +76,7 @@ impl Primary {
         if received != 0 {
             self.batches += received as u64;
             let _mask = crate::virtio_device::Mask::new(host);
-            if host.present_frame(self.state.render()).is_err() { return false; }
+            if self.display.present(self.state.render()).is_err() { return false; }
             self.presents += 1;
         }
         if self.state.complete() {
@@ -107,7 +108,7 @@ pub(crate) fn exercise(cpu: usize, host: &'static BootstrapHost, frames: &'stati
             let stack = PageStack::allocate(frames, 256).expect("HTTP task stack");
             let tls = ProbeTls::allocate(frames, HOME).expect("HTTP task TLS");
             scheduler.spawn(Box::new(stack), Box::new(tls), Task::new(move |thread| {
-                match crate::smp_http_probe::run(thread, scheduler, host, work.net, &work.boot, work.seed) {
+                match crate::smp_http_probe::run(thread, scheduler, host, frames, work.net, &work.boot, work.seed) {
                     Ok(()) => Exit(42),
                     Err(e) => { crate::smp_foreign::diagnostic(format_args!("AluminOS: SMP-HTTP FAIL {e}")); Exit(1) }
                 }

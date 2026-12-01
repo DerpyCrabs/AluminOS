@@ -1,3 +1,4 @@
+#[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../../arch/x86_64/interrupt.rs"]
 mod interrupt;

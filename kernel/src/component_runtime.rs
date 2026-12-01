@@ -17,7 +17,6 @@ static FATAL: AtomicPtr<FatalContext> = AtomicPtr::new(ptr::null_mut());
 /// The bootstrap unwind boundary is global, so native task switching must stay
 /// outside it until panic and fatal-sink ownership become task-local.
 pub fn native_threads_allowed() -> bool {
-    #[cfg(feature="test-smp-host")]
     if crate::native_operation::active() { return false; }
     !BOUNDARY.load(Ordering::SeqCst)
         && !PANICKING.load(Ordering::SeqCst)
@@ -37,11 +36,8 @@ impl Drop for Scope {
 }
 
 pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    #[cfg(feature="native-mesa")]
     crate::mesa_runtime::panic_if_active();
-    #[cfg(feature="test-smp-host")]
     crate::native_operation::panic_if_active();
-    #[cfg(any(feature="test-browser",feature="test-cxx"))]
     if !BOUNDARY.load(Ordering::SeqCst) {
         if let Some(location)=info.location() {
             crate::application_runtime::with_console(|console| {
@@ -81,14 +77,13 @@ pub fn fatal(reason: &str) -> ! {
         console.drain().ok();
         board::exit(false, context.psci);
     }
-    #[cfg(all(target_arch="x86_64",feature="test-network"))]
-    crate::arch::tco::reset_active_trial();
+    crate::arch::reset_active_trial();
     crate::arch::halt()
 }
 
 // Private and monomorphic: no public generic catch that could resume borrowed
 // mutable component state or run arbitrary code with console access.
-fn catch_owned(console: &mut board::Console, psci: aluminos_acpi::Psci, drops: &Cell<usize>) {
+fn catch_owned(console: &mut board::Console, psci: aluminos_acpi::Psci, drops: &Cell<usize>, fatal_drop: bool) {
     let mut context = FatalContext { console, psci };
     assert!(FATAL.load(Ordering::SeqCst).is_null());
     FATAL.store(&mut context, Ordering::SeqCst);
@@ -102,7 +97,7 @@ fn catch_owned(console: &mut board::Console, psci: aluminos_acpi::Psci, drops: &
         fs.create_dir("/component").unwrap();
         fs.create_file("/component/owned").unwrap();
         fs.write("/component/owned", 0, &[0x5a; 8192]).unwrap();
-        nested(fs, drops);
+        nested(fs, drops, fatal_drop);
     });
     // The exception wrapper is released by catch_unwind; release its owned
     // payload before measuring the heap or allowing another panic to unwind.
@@ -119,28 +114,28 @@ impl Drop for Guard<'_> {
         self.0.set(self.0.get() + 1);
     }
 }
-struct FatalDrop;
+struct FatalDrop(bool);
 impl Drop for FatalDrop {
     fn drop(&mut self) {
-        if crate::COMPONENT_FATAL {
+        if self.0 {
             panic!("deliberate destructor panic");
         }
     }
 }
 #[inline(never)]
-fn nested(fs: RamFilesystem, drops: &Cell<usize>) {
+fn nested(fs: RamFilesystem, drops: &Cell<usize>, fatal_drop: bool) {
     let _middle = Guard(drops);
-    innermost(fs, drops);
+    innermost(fs, drops, fatal_drop);
 }
 #[inline(never)]
-fn innermost(mut fs: RamFilesystem, drops: &Cell<usize>) {
+fn innermost(mut fs: RamFilesystem, drops: &Cell<usize>, fatal_drop: bool) {
     let _inner = Guard(drops);
-    let _fatal = FatalDrop;
+    let _fatal = FatalDrop(fatal_drop);
     assert_eq!(fs.metadata("/component/owned").unwrap().len, 8192);
     panic!("deliberate owned filesystem panic");
 }
 
-pub fn smoke(console: &mut board::Console, psci: aluminos_acpi::Psci) {
+pub fn smoke(console: &mut board::Console, psci: aluminos_acpi::Psci, fatal_drop: bool) {
     // A separately owned service survives both failed component generations.
     let mut sentinel = RamFilesystem::new(128);
     sentinel.create_file("/sentinel").unwrap();
@@ -149,7 +144,7 @@ pub fn smoke(console: &mut board::Console, psci: aluminos_acpi::Psci) {
     for cycle in 1..=2 {
         let drops = Cell::new(0);
         let before = crate::HEAP.used_bytes();
-        catch_owned(console, psci, &drops);
+        catch_owned(console, psci, &drops, fatal_drop);
         assert_eq!(drops.get(), 3);
         assert_eq!(crate::HEAP.used_bytes(), before);
         // Restart with a fresh owned tree and exercise the complete CRUD path.

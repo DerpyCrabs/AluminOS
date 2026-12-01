@@ -12,6 +12,3 @@ pub struct Verified(());
 pub fn authenticate(module: &[u8]) -> Option<Verified> {
     (module == IMAGE_BYTES).then_some(Verified(()))
 }
-impl Verified {
-    pub fn bytes(&self) -> &'static [u8] { IMAGE_BYTES }
-}

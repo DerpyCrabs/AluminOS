@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-source = (root / 'kernel/src/nvidia_probe.rs').read_text()
+source = (root / 'kernel/src/nvidia/nvidia_probe.rs').read_text()
 owner = source.index('impl RetainedCopy {')
 a = source.index('    fn scanout_targets(', owner)
 plan = source[a:source.index('    fn prepare(', a)]

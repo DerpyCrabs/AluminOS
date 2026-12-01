@@ -11,6 +11,7 @@
 #include "KernelHttpBackend.h"
 #include "OwnerHttpBackend.h"
 #include "NativePlaybackStream.h"
+extern "C" uint32_t aluminos_speedometer_requested();
 extern "C" int aluminos_thread_v1_creation_home(size_t,size_t*);
 #ifdef ALUMINOS_CURRENT_DESKTOP
 extern "C" bool aluminos_gpu_v1_available();
@@ -133,7 +134,7 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
         auto text=title.to_utf8();AluminOS::native_diagnostic("AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
     };
     view.on_url_change = [publish](auto const&) { publish(); };
-    view.on_loading_state_change = [publish, id, started = Optional<MonotonicTime> {}](bool loading) mutable {
+    view.on_loading_state_change = [publish, id, &view, started = Optional<MonotonicTime> {}](bool loading) mutable {
         auto now = MonotonicTime::now();
         if (loading && !started.has_value()) {
             started = now;
@@ -142,6 +143,16 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
         } else if (!loading && started.has_value()) {
             auto elapsed_ms = (now - *started).to_milliseconds();
             started.clear();
+            if (aluminos_speedometer_requested()) {
+                view.run_javascript(MUST(String::from_utf8(R"JS(
+                    if (location.href === 'https://aluminos.test/speedometer/' && !document.getElementById('aluminos-result-observer')) {
+                        const observer = document.createElement('script');
+                        observer.id = 'aluminos-result-observer';
+                        observer.src = '/qualification-observer.js';
+                        document.head.appendChild(observer);
+                    }
+                )JS"sv)));
+            }
             AluminOS::native_diagnostic("AluminOS: browser view=%llu loading-finished elapsed_ms=%lld\n",
                 static_cast<unsigned long long>(id), static_cast<long long>(elapsed_ms));
         }
@@ -499,7 +510,12 @@ extern "C" uint32_t aluminos_desktop_runtime_v1_start(u32 width, u32 height, u64
         // The runner pins buffer=6144; this is not a USB-wide latency guarantee.
         aluminos_usb_audio_v1_submit, aluminos_usb_audio_v1_end, aluminos_usb_audio_v1_close, true, 1536
     };
-    AluminOS::install_native_audio_backend(&audio_backend, &usb_audio_backend);
+    static AluminOS::NativeAudioBackend const virtio_audio_backend {
+        aluminos_virtio_audio_v1_home, aluminos_thread_v1_creation_home,
+        aluminos_virtio_audio_v1_open, aluminos_audio_v1_begin, aluminos_virtio_audio_v1_clock,
+        aluminos_audio_v1_submit, aluminos_virtio_audio_v1_end, aluminos_virtio_audio_v1_close, true, 0
+    };
+    AluminOS::install_native_audio_backend(&audio_backend, &usb_audio_backend, &virtio_audio_backend, aluminos_audio_controls_requested() != 0);
     auto manager = AluminOS::create_kernel_browser_loop_manager();
     if (manager.is_error()) return ALUMINOS_BROWSER_ENTRY_ENGINE;
     Core::EventLoopManager::install(*manager.value());

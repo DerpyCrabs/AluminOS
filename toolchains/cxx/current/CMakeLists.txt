@@ -197,6 +197,7 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_SERVICES=1)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWebView AluminOSCurrentWebContent)
     add_library(AluminOSCurrentStorageProbe STATIC fixtures/storage.cpp fixtures/EventLoop.cpp)
+    target_compile_definitions(AluminOSCurrentStorageProbe PRIVATE aluminos_profile_ext4_entry_v1=aluminos_native_entry_v1)
     target_link_libraries(AluminOSCurrentStorageProbe PRIVATE AluminOSNativeEventLoop LibWebView)
     # The same service fixtures can run in a short Cxx VM without initializing
     # the GPU or repeating the immutable-scene benchmark.
@@ -257,6 +258,15 @@ if(ALUMINOS_CURRENT_BROWSER)
             target_sources(AluminOSCurrentBrowserEntry PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/derp-desktop/${unit}.cpp")
         endforeach()
         if(ALUMINOS_CURRENT_DESKTOP)
+            # The packaged GPU also exports the runtime Skia qualification entry.
+            # Its page and WebContent checks use the same compositor and resources.
+            target_sources(AluminOSCurrentBrowserEntry PRIVATE fixtures/storage.cpp
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../ext4/filesystem_program.c" "${CMAKE_CURRENT_SOURCE_DIR}/../../git/entry.c")
+            target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE _GNU_SOURCE=1 ALUMINOS_WORKLOAD_ROOT="/native/fs-qualification")
+            target_sources(AluminOSCurrentGPU PRIVATE fixtures/EventLoop.cpp fixtures/resources.cpp
+                fixtures/page.cpp fixtures/render.cpp fixtures/webcontent.cpp)
+            target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_RENDER=1 ALUMINOS_CURRENT_COMPOSITOR_SERVICE=1)
+            target_link_libraries(AluminOSCurrentGPU PRIVATE AluminOSCurrentWebContent LibWebView)
             target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE ALUMINOS_CURRENT_DESKTOP=1)
             target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentGPU)
         endif()

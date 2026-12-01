@@ -42,7 +42,7 @@ def adapt(source):
     index = max((i + 1 for i, line in enumerate(lines) if line.startswith('//!')), default=0)
     lines.insert(index, '#[allow(unused_imports)]\nuse alloc::{boxed::Box, vec::Vec};\n')
     if marker:
-        tests = tests.replace('{', '{\n    #[allow(unused_imports)]\n    use std::{prelude::rust_2021::*, eprintln};', 1)
+        tests = tests.replace('{', '{\n    #[allow(unused_imports)]\n    use std::{prelude::rust_2021::*, eprintln, panic};', 1)
     return ''.join(lines) + marker + tests
 
 

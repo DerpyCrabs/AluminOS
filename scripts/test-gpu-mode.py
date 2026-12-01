@@ -71,6 +71,28 @@ def wait_marker(serial, marker):
     raise TimeoutError(marker)
 
 
+def verify_modes(vnc, out, call):
+    assert exact(vnc,12)==b'RFB 003.008\n'
+    vnc.sendall(b'RFB 003.008\n')
+    security=exact(vnc, exact(vnc,1)[0]); assert 1 in security
+    vnc.sendall(b'\x01'); assert exact(vnc,4)==b'\0'*4
+    vnc.sendall(b'\x01')
+    header=exact(vnc,24); exact(vnc,struct.unpack('>I',header[20:])[0])
+    vnc.sendall(struct.pack('>BBHi',2,0,1,-308)) # ExtendedDesktopSize
+    results=[]
+    for width,height in [(800,600),(1280,720),(640,480),(1024,768)]:
+        start=time.monotonic_ns()
+        vnc.sendall(struct.pack('>BBHHBBIHHHHI',251,0,width,height,1,0,0,0,0,width,height,0))
+        wait_marker(out/'serial.log',f'GPU mode width={width} height={height} fenced=complete')
+        path=out/f'{width}x{height}.ppm'
+        call('screendump',{'filename':str(path)})
+        data=path.read_bytes(); fields=data.split(b'\n',3)
+        assert fields[:3]==[b'P6',f'{width} {height}'.encode(),b'255'],fields[:3]
+        assert fields[3]==bytes([40,80,120])*(width*height), 'rendered pixels differ'
+        results.append({'width':width,'height':height,'request_to_checked_ns':time.monotonic_ns()-start})
+    (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('boot',type=Path);parser.add_argument('out',type=Path)
     parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');options=parser.parse_args()
@@ -121,25 +143,7 @@ def main():
                     call('cont')
                     wait_marker(out/'serial.log','DISPLAY ready')
                     with connect(vnc_path, process) as vnc:
-                        assert exact(vnc,12)==b'RFB 003.008\n'
-                        vnc.sendall(b'RFB 003.008\n')
-                        security=exact(vnc, exact(vnc,1)[0]); assert 1 in security
-                        vnc.sendall(b'\x01'); assert exact(vnc,4)==b'\0'*4
-                        vnc.sendall(b'\x01')
-                        header=exact(vnc,24); exact(vnc,struct.unpack('>I',header[20:])[0])
-                        vnc.sendall(struct.pack('>BBHi',2,0,1,-308)) # ExtendedDesktopSize
-                        results=[]
-                        for width,height in [(800,600),(1280,720),(640,480),(1024,768)]:
-                            start=time.monotonic_ns()
-                            vnc.sendall(struct.pack('>BBHHBBIHHHHI',251,0,width,height,1,0,0,0,0,width,height,0))
-                            wait_marker(out/'serial.log',f'GPU mode width={width} height={height} fenced=complete')
-                            path=out/f'{width}x{height}.ppm'
-                            call('screendump',{'filename':str(path)})
-                            data=path.read_bytes(); fields=data.split(b'\n',3)
-                            assert fields[:3]==[b'P6',f'{width} {height}'.encode(),b'255'],fields[:3]
-                            assert fields[3]==bytes([40,80,120])*(width*height), 'rendered pixels differ'
-                            results.append({'width':width,'height':height,'request_to_checked_ns':time.monotonic_ns()-start})
-                        (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
+                        verify_modes(vnc, out, call)
                     call('quit')
                     assert process.wait(timeout=10)==0
                     transcript.close()

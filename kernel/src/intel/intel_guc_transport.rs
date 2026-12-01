@@ -6,6 +6,7 @@
 //! and release head only after copying a complete message into owned storage.
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 pub const DESCRIPTOR_BYTES: usize = 64;
 pub const MAX_MESSAGE_WORDS: usize = 256;
 
@@ -17,6 +18,7 @@ pub struct Descriptor { pub head: u32, pub tail: u32, pub status: u32 }
 
 impl Descriptor {
     /// Read only protocol fields. Reserved descriptor bytes are not host state.
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != DESCRIPTOR_BYTES { return Err(Error::Bounds); }
         let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());

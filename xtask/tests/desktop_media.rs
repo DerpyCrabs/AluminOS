@@ -26,49 +26,9 @@ fn current_manifest_replaces_archive_candidates_without_weakening_audio_pins() {
 }
 
 #[test]
-fn deadline_policy_preserves_explicit_controls_and_closed_admission() {
-    use xtask::desktop_media::idle_policy_feature as select;
-    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,None,false).unwrap(),None);
-    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some("legacy"),false).unwrap(),None);
-    assert!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some("deadline"),false).is_err());
-    for value in ["", "1", "Deadline", "deadline; true", "deadline\n"] {
-        assert!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some(value),false).is_err());
-    }
-    for case in [ImageCase::Browser,ImageCase::BrowserAudio,ImageCase::BrowserSpeedometerSmp] {
-        assert!(select(Arch::Aarch64,case,Some("deadline"),false).is_err());
-    }
-    assert_eq!(select(Arch::Aarch64,ImageCase::BrowserGpu,Some("deadline"),true).unwrap(),Some("native-primary-idle"));
-    assert!(select(Arch::X86_64,ImageCase::BrowserDesktopMedia,Some("deadline"),false).is_err());
-    assert_eq!(select(Arch::Aarch64,ImageCase::PrimaryIdle,Some("legacy"),false).unwrap(),Some("test-primary-idle-probe-legacy"));
-    assert_eq!(select(Arch::Aarch64,ImageCase::PrimaryIdle,Some("deadline"),false).unwrap(),None);
-    assert!(ImageCase::PrimaryIdle.uses_display());
-    assert!(!ImageCase::PrimaryIdle.is_browser());
-    assert!(!ImageCase::PrimaryIdle.uses_network());
-    assert!(!ImageCase::PrimaryIdle.is_smp());
-}
-
-#[test]
-fn activity_policy_is_default_only_for_non_smp_arm_gpu() {
-    use xtask::desktop_media::idle_policy_feature as select;
-    for (case,latency) in [(ImageCase::BrowserGpu,true),(ImageCase::BrowserGpu,false)] {
-        assert_eq!(select(Arch::Aarch64,case,Some("deadline-activity"),latency).unwrap(),Some("native-primary-idle-activity"));
-        assert_eq!(select(Arch::Aarch64,case,None,latency).unwrap(),Some("native-primary-idle-activity"));
-        assert_eq!(select(Arch::Aarch64,case,Some("deadline"),latency).unwrap(),Some("native-primary-idle"));
-        assert!(select(Arch::X86_64,case,Some("deadline-activity"),latency).is_err());
-    }
-    for case in [ImageCase::BrowserDesktopMedia,ImageCase::PrimaryIdle,ImageCase::Browser,ImageCase::BrowserAudio,ImageCase::BrowserSpeedometerSmp] {
-        assert!(select(Arch::Aarch64,case,Some("deadline-activity"),false).is_err());
-    }
-    for value in ["activity","Deadline-activity","deadline-activity\n","deadline-activity; true"] {
-        assert!(select(Arch::Aarch64,ImageCase::BrowserDesktopMedia,Some(value),false).is_err());
-    }
-}
-
-#[test]
 fn desktop_media_defaults_to_four_cpus_and_eight_gib() {
     let case=ImageCase::BrowserDesktopMedia;
     assert_eq!(case.id(),"browser-desktop-media");
-    assert_eq!(case.feature(),Some("test-browser-desktop-media"));
     assert!(case.uses_browser_audio() && case.uses_gpu() && case.uses_network());
     assert!(case.is_smp() && case.is_smp_browser());
     assert!(!ImageCase::ALL.contains(&case));
@@ -146,59 +106,15 @@ fn idle_counters_are_default_disabled_and_only_explicit_arm_combined() {
 }
 
 #[test]
-fn idle_default_and_explicit_legacy_cover_every_image_case_and_isa() {
-    use xtask::desktop_media::idle_policy_feature as select;
-    use ImageCase::*;
-    let cases=[Smp,SmpTopology,SmpRuntime,SmpDeadlines,SmpMemory,SmpScheduler,SmpPersonality,SmpHost,SmpForeign,
-        SmpBrowserOwner,SmpHttpStress,Pass,DeliberateFail,ComponentFatal,Display,Gpu,Audio,Block,
-        BlockReadOnly,BlockShortUsed,BlockBadId,BlockTimeout,BrowserAudio,BrowserVideo,BrowserDesktopMedia,Input,
-        Threads,PrimaryIdle,Text,Network,Cxx,Browser,BrowserSmp,BrowserGoogle,BrowserGpu,BrowserGpuSmp,BrowserScanout,
-        BrowserSpeedometer,BrowserGoogleSmp,BrowserSpeedometerSmp,MappingBenchmark,MemoryCompare,OwnerLedger];
-    for arch in [Arch::Aarch64,Arch::X86_64] {
-        for case in cases.into_iter().chain(ImageCase::ALL) {
-            let expected=if arch==Arch::Aarch64 && case==BrowserGpu {Some("native-primary-idle-activity")}else{None};
-            assert_eq!(select(arch,case,None,false).unwrap(),expected,"{arch:?} {case:?}");
-            let legacy=if arch==Arch::Aarch64 && case==PrimaryIdle {Some("test-primary-idle-probe-legacy")}else{None};
-            assert_eq!(select(arch,case,Some("legacy"),false).unwrap(),legacy,"{arch:?} {case:?}");
-        }
-    }
-}
-
-#[test]
-fn idle_default_reaches_actual_kernel_feature_closure_without_changing_legacy() {
-    use xtask::desktop_media::idle_policy_feature as select;
-    let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let output=root.join("target/idle-policy-metadata").join(format!("{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    std::fs::create_dir_all(&output).unwrap();
-    for case in [ImageCase::BrowserGpu,ImageCase::BrowserDesktopMedia] {
-        let mut default_features:Option<std::collections::BTreeSet<String>>=None;
-        for (name,selection) in [("default",None),("legacy",Some("legacy"))] {
-            let mut features=vec![format!("aluminos-kernel/{}",case.feature().unwrap())];
-            if let Some(feature)=select(Arch::Aarch64,case,selection,false).unwrap() {features.push(format!("aluminos-kernel/{feature}"));}
-            let args=["metadata","--offline","--format-version=1","--filter-platform=aarch64-unknown-none","--no-default-features","--features",&features.join(",")];
-            let cargo=std::env::var_os("CARGO").unwrap_or_else(||"cargo".into());
-            let result=std::process::Command::new(cargo).args(args).current_dir(root).output().unwrap();
-            let stem=format!("{}-{name}",case.id());
-            std::fs::write(output.join(format!("{stem}.json")),&result.stdout).unwrap();
-            std::fs::write(output.join(format!("{stem}.stderr")),&result.stderr).unwrap();
-            std::fs::write(output.join(format!("{stem}-args.json")),serde_json::to_vec(&args).unwrap()).unwrap();
-            assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
-            let graph:serde_json::Value=serde_json::from_slice(&result.stdout).unwrap();
-            let kernel=graph["packages"].as_array().unwrap().iter().find(|p|p["name"]=="aluminos-kernel").unwrap();
-            let node=graph["resolve"]["nodes"].as_array().unwrap().iter().find(|node|node["id"]==kernel["id"]).unwrap();
-            let active=node["features"].as_array().unwrap();
-            let feature_set:std::collections::BTreeSet<String>=active.iter().map(|v|v.as_str().unwrap().to_owned()).collect();
-            if name=="default" {default_features=Some(feature_set);} else {
-                let default=default_features.as_ref().unwrap();
-                assert!(feature_set.difference(default).next().is_none());
-                let expected:Vec<_>=if case==ImageCase::BrowserGpu {vec!["native-primary-idle","native-primary-idle-activity"]}else{vec![]};
-                assert_eq!(default.difference(&feature_set).map(String::as_str).collect::<Vec<_>>(),expected);
-            }
-            for feature in ["native-primary-idle","native-primary-idle-activity"] {
-                assert_eq!(active.iter().any(|f|f==feature),name=="default" && case==ImageCase::BrowserGpu,"{stem} {feature}");
-            }
-            assert!(!active.iter().any(|f|f=="test-primary-idle-probe"||f=="test-primary-idle-probe-legacy"));
-            assert_eq!(active.iter().any(|f|f=="test-browser-smp"),case==ImageCase::BrowserDesktopMedia);
-        }
-    }
+fn kernel_exposes_no_application_or_diagnostic_build_variants() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--locked", "--offline", "--no-deps", "--format-version=1"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let kernel = graph["packages"].as_array().unwrap().iter()
+        .find(|package| package["name"] == "aluminos-kernel").unwrap();
+    assert!(kernel["features"].as_object().unwrap().is_empty(), "{}", kernel["features"]);
 }

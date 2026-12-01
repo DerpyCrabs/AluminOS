@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from runtime_diagnostics import SMP_HTTP_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, block_arguments, verify_block, BROWSER_DIAGNOSTICS, NVIDIA_DIAGNOSTICS, MESA_DIAGNOSTICS, MEMORY_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_restart, verify_terminal
 import signal
 import socket
 import subprocess
@@ -21,8 +22,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'xtask'))
 from qemu_affinity import apply as apply_affinity, verify as verify_affinity
 from qemu_affinity import normalize_scheduler, verify_scheduler
 
-GPU = '0000:04:00.0'
-AUDIO = '0000:04:00.1'
+from machine_config import NVIDIA_GPU as GPU, NVIDIA_AUDIO as AUDIO
 PCI = Path('/sys/bus/pci/devices')
 BROWSER_CODE = Path('/home/crab/Projects/AluminOS-mind/target/qemu-bundle/firmware/CODE.fd')
 BROWSER_QEMU = BROWSER_CODE.parents[1]/'bin/qemu-system-x86_64'
@@ -320,6 +320,95 @@ def stage_application_request(esp, application):
 
 
 
+DIAGNOSTIC_MODULE = ('    module_path: boot():/diagnostic-request\n'
+                     '    module_string: aluminos-diagnostic-v1\n')
+
+def diagnostic_request():
+    value = os.environ.get('ALUMINOS_DIAGNOSTIC')
+    if value is not None and value not in BROWSER_DIAGNOSTICS:
+        raise ValueError('unknown runtime diagnostic')
+    return value
+
+def stage_diagnostic(esp, application, diagnostic):
+    if diagnostic is None:
+        return
+    if application != 'browser' or diagnostic not in BROWSER_DIAGNOSTICS:
+        raise ValueError('unsupported application diagnostic')
+    config = esp/'limine.conf'
+    request = esp/'diagnostic-request'
+    text = config.read_text()
+    if request.exists() or 'aluminos-diagnostic-v1' in text:
+        raise ValueError('duplicate diagnostic request')
+    request.write_text(diagnostic+'\n')
+    config.write_text(text+DIAGNOSTIC_MODULE)
+
+def validate_diagnostic(serial, diagnostic, fixture=None):
+    if diagnostic == 'threads':
+        receipts = [line for line in serial.splitlines() if line.startswith('AluminOS: THREADS')]
+        if receipts != ['AluminOS: THREADS threads=2 yields=2 parks=2 wakes=1 joins=2 reclaimed=4 tls=6 fp=6 restored=true']:
+            raise ValueError('incomplete scheduler context-switch evidence')
+    profile_evidence = {
+        'deadline-trace': (r'DEADLINE-TRACE diagnostic=true valid=true phases=480 active=false callbacks=[1-9]\d*',),
+        'audio': (r'AUDIO tone retired=24', r'AUDIO discard reopened=1 cycles=6', r'AUDIO rate=48000 channels=2 frames=11520 completed=24'),
+        'worker-panic': (r'SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits=[1-9]\d* joins=4',
+                         r'SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4',
+                         r'SMP-RESPONSE-CONSOLE PASS owner=0 peer=2 contended=true headers=retained'),
+        'idle-counters': (r'native-idle version=1 seq=[0-9]+ ns=[0-9]+ overflow=false dropped=0',),
+        'input-latency': (r'physical-input ns=\d+ events=', r'input-latency stage=paint-complete ns=\d+'),
+        'page-load': (r'page-load-paint ns=\d+ count=[1-9]\d*',),
+        'local-desktop': (r'shell-local-desktop root=Ok\(\(\)\)',),
+        'shell-input': (r'physical-input ns=\d+ events=', r'input-dispatch command='),
+    }
+    for marker in profile_evidence.get(diagnostic, ()):
+        if not re.search(marker, serial):
+            raise ValueError(f'missing {diagnostic} evidence matching {marker}')
+    if diagnostic == 'network':
+        nonce = (fixture/'https-nonce').read_text().strip()
+        if not re.fullmatch('[0-9a-f]{32}', nonce):
+            raise ValueError('invalid HTTPS fixture nonce')
+        prefix = 'AluminOS: HTTPS verified '
+        receipts = [line for line in serial.splitlines() if line.startswith(prefix)]
+        if receipts != [prefix+'host=aluminos.test path=/aluminos nonce='+nonce]:
+            raise ValueError('missing or conflicting authenticated network response')
+    if diagnostic == 'pass':
+        lines = serial.splitlines()
+        for marker in ('FRAMES allocate/write/release/reuse=ok', 'MAPPINGS add/reject/recover/readback=ok',
+                       'OWNED-VA cycles=16 address-reuse=verified guards=inspected',
+                       'OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok', 'OWNED-VIEWS aligned=262144 bytes=12288 read/write/unmap/reuse=ok'):
+            if lines.count('AluminOS: '+marker) != 1:
+                raise ValueError('incomplete bootstrap diagnostic: '+marker)
+        if sum(line.startswith('AluminOS: RUNTIME frequency=') and line.endswith(' roots=unchanged') for line in lines) != 1:
+            raise ValueError('missing runtime timer and alias evidence')
+    if diagnostic in ('primary-idle','primary-idle-legacy','primary-idle-activity'):
+        import runpy
+        oracle=runpy.run_path(str(Path(__file__).resolve().parents[1]/'tests/desktop-media/primary_idle_oracle.py'))
+        oracle['probe'](serial,'legacy' if diagnostic=='primary-idle-legacy' else 'deadline',runtime=True)
+        if diagnostic=='primary-idle-activity' and serial.splitlines().count('AluminOS: PRIMARY-IDLE activity=withheld')!=1:
+            raise ValueError('activity policy failed to withhold idle')
+    if diagnostic == 'smp-host':
+        xtask = Path(__file__).resolve().parents[1] / 'target/debug/xtask'
+        subprocess.run([xtask, 'verify-smp-host', os.uname().machine], input=serial, text=True, check=True)
+    if diagnostic in MEMORY_DIAGNOSTICS:
+        xtask = Path(__file__).resolve().parents[1] / 'target/debug/xtask'
+        subprocess.run([xtask, 'verify-memory-diagnostic', os.uname().machine, diagnostic],
+                       input=serial, text=True, check=True)
+    if diagnostic == 'component-restart':
+        verify_restart(serial)
+    if diagnostic == 'compare-scanout' and not re.search(r'gpu-scanout shell=2 pixels=[1-9]\d* verified=1',serial):
+        raise ValueError('scanout pixel verification missing')
+    if diagnostic in ('memory-compare','mapping-benchmark'):
+        marker='AluminOS: '+diagnostic.upper()+' PASS'
+        if serial.splitlines().count(marker)!=1:
+            raise ValueError('incomplete '+diagnostic+' diagnostic')
+    if diagnostic == 'owner-ledger':
+        expected = ['AluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32',
+                    'AluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true',
+                    'AluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true',
+                    'AluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true',
+                    'AluminOS: OWNER-LEDGER PASS']
+        if [line for line in serial.splitlines() if line.startswith('AluminOS: OWNER-LEDGER')] != expected:
+            raise ValueError('owner ledger diagnostic did not complete')
+
 BROWSER_URL_MODULE = ('    module_path: boot():/browser-url\n'
                       '    module_string: aluminos-browser-url-v1\n')
 
@@ -362,7 +451,7 @@ CONTROL_MODULES = ''.join(f'    module_path: boot():/{name}\n    module_string: 
                           for name in ('journal-peer', 'journal-key'))
 
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None):
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None, diagnostic=None):
     """Closed system image with separately admitted optional Intel ownership."""
     network = browser or mesa
     import intel_gpu_fixture
@@ -389,6 +478,13 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
         files_expected.append('application-request')
         if (esp/'application-request').read_bytes() != (application+'\n').encode():
             raise RuntimeError('Application request mismatch')
+    if diagnostic is not None:
+        if application != 'browser' or diagnostic not in BROWSER_DIAGNOSTICS:
+            raise RuntimeError('invalid diagnostic request')
+        expected += DIAGNOSTIC_MODULE
+        files_expected.append('diagnostic-request')
+        if (esp/'diagnostic-request').read_text() != diagnostic+'\n':
+            raise RuntimeError('diagnostic request mismatch')
     if browser_url is not None:
         if application != 'browser':raise RuntimeError('URL requires browser application')
         expected += BROWSER_URL_MODULE
@@ -568,6 +664,7 @@ def deployment_paths(esp):
 class SystemVolume:
     """One deployment root, with uncommitted state retained in invocation evidence."""
     def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False,usb_root=False,deployment=None):
+        self.workload=None
         self.usb_root=usb_root
         self.read_diagnostic=read_diagnostic
         sys.path.insert(0,str(root/'toolchains/ext4'))
@@ -635,7 +732,7 @@ class SystemVolume:
     def prepare_boot(self,esp,directory,boot_arch="BOOTX64.EFI"):
         self.check_identity()
         self.verified=False
-        root_input=self.path
+        root_input=self.workload.prepare(self.root,self.path,directory) if self.workload else self.path
         if self.game:
             from system_root_store import stage_command
             root_input=directory/'runtime-root.raw'
@@ -1628,6 +1725,8 @@ def validate_retained_result(code, serial):
         raise RuntimeError('Invalid independent output overlap evidence')
     gr = 'AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting'
     memory = 'AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied'
+    if lines.count('AluminOS: NVIDIA retained-vram views=verified tiled=verified raw-compressed=verified') != 1:
+        raise RuntimeError('Missing retained virtual-address and VRAM qualification')
     if lines.count(memory) != 1:
         raise RuntimeError('Missing retained memory resource evidence')
     if lines.count(gr) != 1:
@@ -1901,7 +2000,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         # Native probes require the real isa-debug-exit process status.
         # -no-shutdown keeps recent QEMU alive after that shutdown request.
-        if browser: args += ['-no-shutdown']
+        if browser and diagnostic_request() not in TERMINAL_DIAGNOSTICS: args += ['-no-shutdown']
         frozen = directory/'esp'
         # Independent CoW snapshot: no writable alias to the published image,
         # and no repeated userspace copy of the 300+ MiB kernel on Btrfs.
@@ -1944,6 +2043,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     if system:
         application='intel-offscreen' if intel else 'vkquake' if game else 'browser'
         stage_application_request(esp,application)
+        diagnostic=diagnostic_request()
+        args += block_arguments(directory, diagnostic)
+        stage_diagnostic(esp,application,diagnostic)
         browser_url=('https://www.google.com/' if usb_ethernet else 'https://aluminos.test/browser') if browser else None
         if browser_url is not None:stage_browser_url(esp,browser_url)
         read_diagnostic=bool(root_volume is not None and root_volume.read_diagnostic)
@@ -1955,7 +2057,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         nvme_fixture.stage_request(esp)
         import intel_gpu_fixture
         peer = stage_control(esp, args, journal_peer) if journal_peer else None
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer,diagnostic=diagnostic)
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
@@ -1974,13 +2076,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         proc = None
         try:
             if network and not game and not usb_ethernet:
-                fixture_log = (fixture_path/'server.stderr.log').open('w')
-                try:
+                with ExitStack() as logs:
+                    fixture_log = logs.enter_context((fixture_path/'server.stderr.log').open('w'))
+                    requests = logs.enter_context((fixture_path/'requests.log').open('w')) if diagnostic in SMP_HTTP_DIAGNOSTICS else fixture_log
                     fixture_environment=dict(os.environ)
                     if video_stability:fixture_environment['ALUMINOS_VIDEO_STABILITY_MANIFEST']=str(video_stability)
-                    fixture = subprocess.Popen(['python3',str(fixture_script),'serve_browser' if browser else 'serve',str(fixture_path)], stdout=fixture_log,stderr=fixture_log,env=fixture_environment)
-                finally:
-                    fixture_log.close()
+                    fixture = subprocess.Popen(['python3',str(fixture_script),'serve_stress' if diagnostic == 'smp-http-stress' else 'serve_worker' if browser and diagnostic == 'smp-foreign' else 'serve_system_desktop' if browser and diagnostic == 'local-desktop' else 'serve_browser' if browser else 'serve',str(fixture_path)], stdout=requests,stderr=fixture_log,env=fixture_environment)
                 deadline = time.monotonic()+5
                 while not (fixture_path/'ready').exists():
                     if fixture.poll() is not None or time.monotonic()>deadline:
@@ -2009,6 +2110,29 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             qmp.call('cont')
             chronology.mark('qmp-cont-completed')
             deadline = time.monotonic()+seconds
+            if browser:
+                from runtime_diagnostics import exercise_display, exercise_input
+                exercise_display(qmp, diagnostic, lambda: checked_native_serial(chronology.read()), deadline, directory)
+                exercise_input(qmp, diagnostic, lambda: checked_native_serial(chronology.read()), deadline)
+            if browser and diagnostic == 'smp-foreign':
+                from runtime_diagnostics import exercise_foreign_input
+                exercise_foreign_input(qmp, chronology.read, deadline, fixture_path)
+            if browser and diagnostic in TERMINAL_DIAGNOSTICS:
+                status = proc.wait(timeout=seconds)
+                if diagnostic in NVIDIA_DIAGNOSTICS:
+                    serial=chronology.read()
+                    if diagnostic in ('nvidia-inventory','nvidia-compute'):
+                        validate_native_result(status,serial,require_nak=diagnostic=='nvidia-compute')
+                    elif diagnostic=='nvidia-retained':
+                        validate_retained_result(status,serial)
+                    else:
+                        motion=validate_mesa_result(status,serial)
+                        (directory/'compositor-motion.json').write_text(json.dumps(motion,indent=2))
+                        if diagnostic=='skia-nvidia':
+                            validate_skia_result(serial)
+                            validate_skia_video_result(serial)
+                    return dict(diagnostic=diagnostic,guest_exit_status=status)
+                return verify_terminal(chronology.read(), diagnostic, 'x86_64', status, fixture_path)
             if browser or game:
                 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
                 from trace_reader import Collector
@@ -2222,6 +2346,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 peer=classify_peer_dma((directory/'qemu.stderr.log').read_text(),inventory)
                 (directory/'dma-map-limitations.json').write_text(json.dumps(peer,indent=2))
                 validate_browser_startup(serial)
+                validate_diagnostic(serial, diagnostic, fixture_path)
+                verify_block(directory, diagnostic)
                 validate_browser_gpu_stop(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
                 validate_browser_input(serial[injected_at:])
@@ -2449,9 +2575,22 @@ def native_probe_kind(mode):
 
 
 def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None, usb_ethernet=None, journal_peer=None):
-    outcome = {'success': False, 'kind': native_probe_kind(native_probe)}
+    diagnostic = diagnostic_request() if native_probe == 'browser' else None
+    outcome = {'success': False, 'kind': diagnostic if diagnostic in TERMINAL_DIAGNOSTICS else native_probe_kind(native_probe)}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume, usb_ethernet, journal_peer)
+        terminal = vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume, usb_ethernet, journal_peer)
+        if diagnostic in TERMINAL_DIAGNOSTICS:
+            if not isinstance(terminal,dict) or terminal.get('diagnostic') != diagnostic:
+                raise RuntimeError('missing or mismatched terminal diagnostic result')
+            require_reserved(preflight())
+            dma_environment()
+            if diagnostic in MESA_DIAGNOSTICS or diagnostic in PROGRAM_STEPS:
+                root_volume.verify(directory)
+                if diagnostic in PROGRAM_STEPS: root_volume.workload.verify(root_volume,directory)
+            outcome.update(terminal, success=True, shutdown=diagnostic in MESA_DIAGNOSTICS or diagnostic in PROGRAM_STEPS, ext4_volume_verified=diagnostic in MESA_DIAGNOSTICS or diagnostic in PROGRAM_STEPS)
+            return
+        if terminal is not None:
+            raise RuntimeError('unexpected terminal diagnostic result')
         if native_probe in ('browser','game','intel'):
             root_volume.verify(directory)
             outcome['ext4_volume_verified'] = True
@@ -2559,6 +2698,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
                 outcome['success']=False
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
+            f'Selected guest diagnostic {diagnostic}. Its serial validator and exit status determine the result in outcome.json.\n' if diagnostic in TERMINAL_DIAGNOSTICS else
             'Acceptance scope: native Intel ANV instance/device/queue, two GPU-rendered offscreen triangles with full pixel comparison, owner allocation retirement, ordinary shutdown and root verification. See outcome.json for actual success. Physical display presentation is not exercised.\n' if native_probe == 'intel' else
             'Acceptance scope: native vkQuake timedemo completion, application GPU shutdown and disposable ext4 volume consistency. Rendered pixels, physical audio, interactive control and comparative performance still require separate verification.\n' if native_probe == 'game' else
             'Acceptance scope: native NVK Vulkan instance/device lifecycle, H264 hardware decode with exact NV12 pixel comparison, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, four direct tiled flips per device generation with full logical image readback and restoration of the previous pitch surface (physical visual correctness unverified), native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
@@ -2614,6 +2754,8 @@ def main():
     if opts.ext4_read_diagnostic and not (opts.browser or opts.game_assets):p.error("ext4-read-diagnostic requires the ordinary browser or game system root")
     try: cycles=gpu_cycle_count(opts.browser or opts.intel_offscreen,opts.browser_observe,opts.cycles,mesa=opts.native_mesa)
     except ValueError as error:p.error(str(error))
+    if opts.browser and diagnostic_request() in PROGRAM_STEPS:
+        cycles=PROGRAM_STEPS[diagnostic_request()]
     if opts.browser_profile and (not opts.browser or cycles!=2 or opts.browser_observe or opts.browser_video or opts.browser_scroll or opts.browser_windows or opts.browser_animation):p.error('browser-profile requires exclusive browser mode and exactly two cycles')
     if opts.require_skia and not opts.native_mesa:p.error('require-skia requires native-mesa')
     if opts.browser_observe and not opts.browser:p.error('browser-observe requires browser mode')
@@ -2710,6 +2852,7 @@ def main():
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
                 root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic,usb_root=opts.usb_root,deployment=deployment) if opts.game_assets or opts.browser or opts.intel_offscreen else None
+                if diagnostic_request() in PROGRAM_STEPS: root_volume.workload=ProgramQualification(diagnostic_request())
                 if opts.game_assets:root_volume.observe=opts.game_observe
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
@@ -2725,7 +2868,7 @@ def main():
             outcomes=[json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)]
             result['gpu_rendering_tested'] = gpu_cycles_verified(outcomes,expected=cycles,presentation=False)
             result['gpu_presentation_tested'] = gpu_cycles_verified(outcomes,expected=cycles)
-            if root_volume is not None:
+            if root_volume is not None and diagnostic_request() not in TERMINAL_DIAGNOSTICS:
                 publish_verified_root(root_volume,outcomes,cycles)
             result['passed'] = True
         except Exception as e:

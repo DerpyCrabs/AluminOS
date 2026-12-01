@@ -27,8 +27,8 @@ H.264 decoding passed two short silent-clip cycles with pixel validation in
 broader media coverage and sustained 720p120 performance remain unfinished.
 
 The native driver uses R615 firmware interfaces and original encoders based on
-NVIDIA's MIT definitions. Implementation entry points include
-`kernel/src/nvidia_gsp_init.rs`, `nvidia_gpu_vm.rs`, `nvidia_gr_channel.rs`,
+NVIDIA's MIT definitions. Implementation entry points in `kernel/src/nvidia/` include
+`nvidia_gsp_init.rs`, `nvidia_gpu_vm.rs`, `nvidia_gr_channel.rs`,
 `nvidia_display.rs` and `nvidia_dp.rs`. Display discovery and mode selection use
 the connected display's capabilities; do not hardcode a monitor's EDID or timing.
 

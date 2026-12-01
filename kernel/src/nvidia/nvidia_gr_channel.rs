@@ -12,9 +12,9 @@ pub(super) struct Channel {
     entries:alloc::vec::Vec<[u32;2]>,
     memory:alloc::vec::Vec<gr_context::Memory>,vram:alloc::vec::Vec<Vram>,views:alloc::vec::Vec<View>,
     retained_scanout:alloc::vec::Vec<Vram>,
-    #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
+    probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
-    #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
+    compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,engine_serial:u32,issued:u32,produced:u64,retired:u64,pending:[Option<Pending>;8],pending_head:usize,pending_len:usize,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
 struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize,kind:u8}
@@ -22,7 +22,7 @@ struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gp
 struct Pending {next:u32,end:u64,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
     pub(super) fn memory_budget(&self)->(u64,u64) { self.context.memory_budget() }
-    #[cfg(feature="test-mesa-nvidia")]
+
     pub(super) fn residency(&self)->(usize,usize,usize,u64,u64) {
         (self.memory.len(),self.vram.len(),self.views.len(),self.context.storage().1,
             self.memory.iter().map(|m|m.buffer.len() as u64).sum())
@@ -33,13 +33,13 @@ impl Channel {
     pub(super) fn prepare(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
-        instance:u64,class:gr::Class)->Result<Self,Error> {
-        Self::prepare_with_scratch(device,host,domain,frames,info,method_bytes,instance,class,&[])
+        instance:u64,class:gr::Class,probe_compute:bool)->Result<Self,Error> {
+        Self::prepare_with_scratch(device,host,domain,frames,info,method_bytes,instance,class,&[],probe_compute)
     }
     pub(super) fn prepare_with_scratch(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
-        instance:u64,class:gr::Class,scratch:&[(u16,u64,u64)])->Result<Self,Error> {
+        instance:u64,class:gr::Class,scratch:&[(u16,u64,u64)],probe_compute:bool)->Result<Self,Error> {
         if method_bytes==0 || method_bytes>1<<20 || instance==0 || instance&65535!=0
             || instance.checked_add(8192).is_none_or(|end|end>1<<37) {return Err(HostError::Invalid.into());}
         let allocate=|bytes:usize|->Result<RetainedBuffer,Error> {
@@ -53,8 +53,8 @@ impl Channel {
             vm::Mapping {va:ce::PUSH,physical:commands.address().get(),bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:Self::FENCE,physical:commands.address().get()+8192,bytes:4096,aperture:vm::Aperture::CoherentRam},
         ];
-        #[cfg(feature="test-nvidia-compute")]
-        let compute=if class==gr::Class::Compute {
+
+        let compute=if probe_compute && class==gr::Class::Compute {
             let memory=super::compute_memory::ComputeMemory::prepare(domain,frames)?;
             mappings.extend_from_slice(&memory.mappings());Some(memory)
         }else{None};
@@ -68,9 +68,9 @@ impl Channel {
         let context=gr_context::Context::prepare_with_scratch(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38,scratch)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
-            #[cfg(feature="test-nvidia-compute")] probe_alias:None,
+            probe_alias:None,
             put:0,serial:0,engine_serial:0,issued:0,produced:0,retired:0,pending:core::array::from_fn(|_|None),pending_head:0,pending_len:0,external_busy:false,wake_completion:false,failed:false,windows,
-            #[cfg(feature="test-nvidia-compute")] compute})
+            compute})
     }
     pub(super) fn graphics_storage(&self)->(usize,u64) {
         assert_eq!(self.class,gr::Class::Graphics);
@@ -288,28 +288,28 @@ impl Channel {
     /// An ordered completion submission. Compute waits for shader idle first.
     /// No caller spins here; storage remains immutable until poll completes.
     pub(super) fn begin_completion(&mut self)->Result<(),Error> {self.begin(&[])}
-    #[cfg(feature="test-nvidia-compute")]
+
     pub(super) fn begin_probe(&mut self,index:usize)->Result<(),Error> {
         let pushes=self.compute.as_ref().ok_or(HostError::Invalid)?.pushes(index)?;
         self.begin_stream(&pushes)
     }
-    #[cfg(feature="test-nvidia-compute")]
+
     pub(super) fn verify_probe(&self,completed:usize)->Result<(),Error> {
         if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
     }
-    #[cfg(feature="test-nvidia-compute")]
+
     pub(super) fn rebind_probe(&mut self)->Result<(),Error> {
         if self.failed || self.pending_len!=0 || self.external_busy || self.serial==0 {return Err(HostError::Denied.into());}
         let (va,old,new)=self.compute.as_mut().ok_or(HostError::Invalid)?.replacement()?;
         self.failed=true;
         // SAFETY: this owner has one drained channel, retains both allocations,
         // and remains poisoned if invalidation fails. Teardown still uses FLR.
-        unsafe {self.context.update_page(va,Some(old),None)?;}
+        unsafe {self.context.set_idle_pages(va,4096,vm::Page::coherent(old),false,vm::LeafSize::Small4K)?;}
         self.invalidate_vm()?;
         // No GPU submission is admitted while the VA is absent. Requiring a
         // zero old PTE also checks that unmap actually removed the old mapping.
-        unsafe {self.context.update_page(va,None,Some(new))?;}
+        unsafe {self.context.set_idle_pages(va,4096,vm::Page::coherent(new),true,vm::LeafSize::Small4K)?;}
         // Request the engine's 40-bit command range above the original tree.
         // The allocator excludes all initial mappings and GR/window arenas.
         let alias=self.context.allocate_va(4096,4096,(1<<39)..(1<<40),None)?;
@@ -331,7 +331,7 @@ impl Channel {
         self.compute.as_mut().ok_or(HostError::Invalid)?.commit_replacement(new_va);
         self.failed=false;Ok(())
     }
-    #[cfg(feature="test-nvidia-compute")]
+
     pub(super) fn recycle_probe_alias(&mut self)->Result<(),Error> {
         if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         self.failed=true;
@@ -584,7 +584,7 @@ impl Channel {
     /// Caller has revoked every RM/firmware/channel reference by final reset.
     pub(super) unsafe fn reclaim_quiesced(self) {
         // SAFETY: caller proves quiescence for all allocations of this channel.
-        #[cfg(feature="test-nvidia-compute")]
+
         if let Some(compute)=self.compute {unsafe {compute.reclaim_quiesced();}}
         // SAFETY: the same verified requester quiescence covers all resources.
         for memory in self.memory {unsafe {drop(memory.buffer.reclaim_quiesced());}}

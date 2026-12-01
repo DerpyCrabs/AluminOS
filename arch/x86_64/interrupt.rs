@@ -1,7 +1,7 @@
 //! Primary LAPIC (CPUID-selected xAPIC/x2APIC) and retained IOAPIC ownership.
 //! See INTERRUPTS.md for installation and native SMP handoff contracts.
 use aluminos_platform::{Error, MsiMessage, Polarity, Trigger};
-#[cfg(target_arch="x86_64")]
+#[cfg(not(test))]
 #[path="preemption.rs"]
 pub mod preemption;
 pub fn foreground_context_matches(installed_cpu: usize, current_cpu: usize, irq_depth: usize) -> bool {
@@ -48,7 +48,7 @@ pub fn ioapic_redirection(vector: u8, trigger: Trigger, polarity: Polarity, mask
         | if masked { 1 << 16 } else { 0 }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
 mod hardware {
     use super::*;
     use aluminos_platform::{Binding, InterruptController, OrderingBackend};
@@ -229,7 +229,6 @@ aluminos_irq_stubs:
         bound: [bool; 256],
     }
     impl<L, I> Controller<L, I> {
-        #[cfg(feature="test-smp")]
         pub(crate) fn secondary_region(&self) -> (usize,u64) {
             (self.lapic.virtual_base(),self.lapic.physical())
         }
@@ -379,7 +378,6 @@ aluminos_irq_stubs:
                 msi_message(self.apic, v as u8)?,
             ))
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn allocate_msi_to(&mut self,destination:u8)->Result<(Binding,MsiMessage),Error>{
             if destination==255{return Err(Error::Unsupported);}
             let (binding,_)=self.allocate_msi()?;
@@ -521,11 +519,10 @@ aluminos_irq_stubs:
         }
     }
     pub type MmioRegion<O> = aluminos_platform::MmioRegion<O, Barrier>;
-    pub type TableMemory<O> = aluminos_platform::TableMemory<O, Barrier>;
 }
-#[cfg(target_arch = "x86_64")]
-pub use hardware::{Barrier, Controller, MmioRegion, TableMemory, disable_local, enable_local, is_foreground_context};
-#[cfg(target_arch = "x86_64")]
+#[cfg(not(test))]
+pub use hardware::{Barrier, Controller, MmioRegion, disable_local, enable_local, is_foreground_context};
+#[cfg(not(test))]
 pub(crate) use hardware::{read_msr, write_msr, has_rdtscp, fast_cpu_identity};
 
 #[cfg(test)]

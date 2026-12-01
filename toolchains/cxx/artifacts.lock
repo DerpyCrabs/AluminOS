@@ -5,6 +5,7 @@
 b63dc6d6210752eb1eb42d28549346bb3543951bfbd014152eec648f5dbad4a7 source compiler-rt-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/compiler-rt-19.1.1.src.tar.xz
 8745857ecb4b1b6ae51f96b7c6085b7b7e6fb3c82310739b355e5d76e30e8724 deb clang-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/clang-19_19.1.1-1ubuntu1~24.04.2_arm64.deb
 f1a867213143cdbef8ed5f7e1afdb3d24cad32d2eccb461b498160aca1ba7022 deb libllvm19.deb https://ports.ubuntu.com/ubuntu-ports/pool/main/l/llvm-toolchain-19/libllvm19_19.1.1-1ubuntu1~24.04.2_arm64.deb
+2c1f236c3e80e4f4d47c78f5feb111b173a94d5e5ce98722af600925469005e6 deb libclang1-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang1-19_19.1.1-1ubuntu1~24.04.2_arm64.deb
 0328224fc2ec2bee72c353f9a2bcafcb077dba087ce02b5d5f3c76ce51015d27 deb libclang-cpp19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang-cpp19_19.1.1-1ubuntu1~24.04.2_arm64.deb
 54ee0775d1c199456a119e5b7ae76822556883428e005c0a9b8fe8789f022260 deb libclang-common-19-dev.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/libclang-common-19-dev_19.1.1-1ubuntu1~24.04.2_arm64.deb
 6972c2d7da896e155594be3920cd3c6aa058192b8dcd93278b60fe30edadce95 deb llvm-19.deb https://ports.ubuntu.com/ubuntu-ports/pool/universe/l/llvm-toolchain-19/llvm-19_19.1.1-1ubuntu1~24.04.2_arm64.deb

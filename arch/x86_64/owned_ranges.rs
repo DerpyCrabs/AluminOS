@@ -38,6 +38,7 @@ impl<const N:usize> Arena<N> {
         if free.try_reserve(1).is_err() {return false;}
         free.push(None);true
     }
+    #[cfg(test)]
     pub(super) fn reserve(&mut self,bytes:u64)->Result<Span,&'static str> {
         self.reserve_aligned(bytes,4096)
     }

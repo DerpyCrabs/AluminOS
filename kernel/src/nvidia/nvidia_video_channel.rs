@@ -155,7 +155,6 @@ impl RetainedDisplay {
     }
     pub fn video_poll_completion(&mut self)->Result<bool,Error> {
         let result=self.poll_video_queue();
-        #[cfg(feature="test-browser-skia")]
         if result.is_err() {self.report_engine_fault()?;}
         result
     }

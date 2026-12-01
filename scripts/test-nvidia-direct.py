@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
-source=(root/'kernel/src/nvidia_direct_scanout.rs').read_text()
+source=(root/'kernel/src/nvidia/nvidia_direct_scanout.rs').read_text()
 methods=source[source.index('    pub unsafe fn render_begin_direct('):source.rfind('\n}')]
 a=methods.index('    fn direct_failure(');b=methods.index('    pub fn render_unregister_direct',a)
 methods=methods[:a]+'    fn direct_failure(&self,_:usize,error:Error)->Error {error}\n'+methods[b:]

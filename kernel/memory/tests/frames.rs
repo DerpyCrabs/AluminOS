@@ -127,6 +127,9 @@ fn every_drop_order_at_full_metadata_capacity_recovers_the_whole_run() {
 #[test]
 fn memory_backed_metadata_preserves_live_indices_beyond_former_extent_limit() {
     let pool=NumericFramePool::<0>::memory_backed(&[range(1,4096)],&[range(3000,2)]).unwrap();
+    let baseline=pool.availability();
+    pool.reserve_extent_slots(128).unwrap();
+    assert_eq!(pool.availability(),baseline);
     let mut leases=(0..1500).map(|_|Some(pool.allocate(1,1).unwrap())).collect::<Vec<_>>();
     for (index,lease) in leases.iter().enumerate() {assert_eq!(lease.as_ref().unwrap().range(),range(index as u64+1,1));}
     // Punch separated holes; old leases remain authentic across repeated growth.

@@ -166,11 +166,12 @@ def deadline_diagnostic(data):
     end = b"        self._writeMark(suite.name + '.' + test.name + '-async-end');"
     if data.count(start) != 1 or data.count(end) != 1:
         raise ValueError('diagnostic boundary source mismatch')
-    return data.replace(start, b"    globalThis.__aluminos_deadline_phase(1);\n" + start).replace(
-        end, end + b"\n        globalThis.__aluminos_deadline_phase(0);")
+    return data.replace(start, b"    performance.mark('aluminos:deadline:start');\n" + start).replace(
+        end, end + b"\n        performance.mark('aluminos:deadline:end');")
 
 
 def serve(root, tls_directory, log_directory, blank_page=False, deadline_trace=False):
+    observer = Path(__file__).with_name('result-observer.js')
     root, files = authenticate(root)  # Authenticate all bytes before socket bind.
     shared, shared_files = authenticate_shared(root)
     tls_directory, log_directory = Path(tls_directory), Path(log_directory)
@@ -228,6 +229,13 @@ def serve(root, tls_directory, log_directory, blank_page=False, deadline_trace=F
             if self.headers.get_all('Host') != ['aluminos.test']:
                 self.respond(400)
                 return
+            if self.path == '/qualification-observer.js':
+                self.respond(200,observer.read_bytes(),'text/javascript')
+                return
+            if self.path == '/qualification-ready':
+                (log_directory/'qualification-ready').write_text('focused\n')
+                self.respond(200)
+                return
             try:
                 relative, data, sha = read_request(root_fd, files, shared_fd, shared_files, self.path)
             except (ValueError, UnicodeError):
@@ -240,6 +248,29 @@ def serve(root, tls_directory, log_directory, blank_page=False, deadline_trace=F
                 if diagnostic is not None and relative == 'resources/benchmark-runner.js':
                     data, sha = diagnostic, digest(diagnostic)
                 self.respond(200, data, content_type(relative), relative, sha)
+        def do_POST(self):
+            self.request_begin_ns = time.monotonic_ns()
+            if self.path != '/qualification-result' or self.headers.get_all('Host') != ['aluminos.test'] or self.headers.get_all('Origin') != ['https://aluminos.test']:
+                self.respond(403)
+                return
+            try:
+                length = int(self.headers['Content-Length'])
+                if not 0 < length <= 1024*1024: raise ValueError()
+                data = self.rfile.read(length)
+                if len(data) != length: raise ValueError()
+                json.loads(data)
+            except (TypeError, ValueError):
+                self.respond(400)
+                return
+            with lock:
+                result = log_directory/'speedometer-result.json'
+                if result.exists(): accepted = False
+                else:
+                    pending = result.with_suffix('.tmp')
+                    pending.write_bytes(data)
+                    pending.replace(result)
+                    accepted = True
+            self.respond(200 if accepted else 409)
         do_HEAD = do_GET
     class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = False

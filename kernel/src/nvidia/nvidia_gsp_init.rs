@@ -496,6 +496,7 @@ pub fn video_allocation(instance:u8)->Result<[u8;12]> {
 }
 
 /// Request contiguous, GPU-cacheable local memory with forced alignment.
+#[cfg(test)]
 pub fn vram_request(bytes:u64,alignment:u64)->Result<[u8;128]> {
     if bytes==0 || bytes&4095!=0 || alignment<4096 || !alignment.is_power_of_two() || bytes>1<<40 || alignment>1<<40 {
         return Err(Error::Address);

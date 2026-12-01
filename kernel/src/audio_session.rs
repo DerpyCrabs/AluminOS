@@ -46,7 +46,7 @@ impl OutputVolume {
 
     pub(crate) fn adjust(&self, change: Adjustment) {
         use core::sync::atomic::Ordering::Relaxed;
-        let _ = self.0.fetch_update(Relaxed, Relaxed, |state| {
+        let _ = self.0.try_update(Relaxed, Relaxed, |state| {
             let level = state & !Self::MUTED;
             Some(match change {
                 Adjustment::Louder => (level + 5).min(100),
@@ -73,7 +73,7 @@ impl OutputVolume {
 #[cfg(test)]
 #[test]
 fn master_volume_restores_level_after_mute_and_preserves_input() {
-    let volume = OutputVolume::new();
+    let volume = &OUTPUT_VOLUME;
     let pcm = [i16::MIN, i16::MAX];
     let mut scratch = [0; 2];
     assert_eq!(volume.period(&pcm, &mut scratch).as_ptr(), pcm.as_ptr());

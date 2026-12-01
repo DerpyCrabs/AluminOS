@@ -1,7 +1,7 @@
 //! Exercise the production Host heap bridge; foreign access stays in architecture.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::{acpi_host::{HostHeap, AllocationFailureReason}, smp_frames::{barrier, ROUNDS}};
+use crate::{acpi_host::{native::HostHeap, AllocationFailureReason}, arch::smp_frames::{barrier, ROUNDS}};
 static HEAP: spin::Mutex<Option<Arc<HostHeap>>> = spin::Mutex::new(None);
 static ELAPSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COMPLETED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

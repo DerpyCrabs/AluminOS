@@ -33,7 +33,7 @@ class Diagnostics(unittest.TestCase):
         spec.loader.exec_module(policy)
         source = (ROOT / "kernel/src/browser_guest.rs").read_text()
         masked = policy.code_only(source)
-        start = source.index("pub(crate) fn response_diagnostic(")
+        start = source.index("pub(crate) fn native_response_diagnostic(")
         brace = masked.index("{", start)
         depth, end = 1, brace + 1
         while depth:
@@ -45,43 +45,56 @@ class Diagnostics(unittest.TestCase):
         harness = archive / "response.rs"
         harness.write_text('''
 use std::fmt::Write;
-use std::sync::atomic::{AtomicUsize,Ordering};
+use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
+static RESPONSE_CONSOLE_HELD:AtomicBool=AtomicBool::new(false);
+static RESPONSE_CONSOLE_ACTIVE:AtomicBool=AtomicBool::new(false);
+static RESPONSE_CONSOLE_CONTENDED:AtomicBool=AtomicBool::new(false);
+static RESPONSE_CONSOLE_RELEASED:AtomicBool=AtomicBool::new(false);
+fn response_console_wait(_: &AtomicBool)->bool {panic!("unexpected contention probe")}
+fn smp_log(_: std::fmt::Arguments<'_>) {panic!("unexpected probe log")}
 static CONSOLE:AtomicUsize=AtomicUsize::new(0);
+#[path="''' + str(ROOT / "kernel/src/memory_probe.rs") + '''"]
+mod memory_probe;
 #[path="''' + str(ROOT / "kernel/src/browser_diagnostics.rs") + '''"]
 mod browser_diagnostics;
-mod aluminos_browser_services {
-    pub enum Completion {
-        Headers {cpp:u64,status:u16,fields:Vec<()>},
-        Body {cpp:u64,bytes:Vec<u8>}, Finish {cpp:u64,error:u32}
+mod aluminos_http { pub mod worker {
+    pub enum Data { Headers{status:u16,fields:Vec<()>}, Body(Vec<u8>) }
+    #[derive(Debug)] pub enum Terminal {Http(u32)}
+    pub enum Output {Data(Data),Terminal(Terminal)}
+}}
+mod browser_http {
+    pub fn terminal_error(t:&super::aluminos_http::worker::Terminal)->u32 {
+        match t {super::aluminos_http::worker::Terminal::Http(code)=>*code}
     }
 }
+fn fatal()->!{panic!("console write failed")}
 static RECORDS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn foreground_console(f:impl FnOnce(&mut String)) {
     CONSOLE.fetch_add(1,Ordering::Relaxed); f(&mut RECORDS.lock().unwrap());
 }
 ''' + source[start:end] + '''
 fn main() {
-    use aluminos_browser_services::Completion;
-    let body=Completion::Body{cpp:7,bytes:vec![0;1378]};
-    for chunk in 1..=588 {response_diagnostic(&body, chunk * 1378);}
+    use aluminos_http::worker::{Output,Data,Terminal};
+    let profile=std::env::args().nth(1).unwrap();
+    let module=format!("{profile}\n");
+    browser_diagnostics::Diagnostic::parse((profile!="normal").then_some(module.as_bytes())).unwrap().activate_browser_profile();
+    let body=Output::Data(Data::Body(vec![0;1378]));
+    for chunk in 1..=588 {native_response_diagnostic(7,chunk * 1378,&body);}
     assert_eq!(CONSOLE.load(Ordering::Relaxed), 0);
-    response_diagnostic(&Completion::Headers{cpp:7,status:200,fields:vec![()]}, 0);
-    response_diagnostic(&Completion::Finish{cpp:7,error:9}, 588 * 1378);
+    native_response_diagnostic(7,0,&Output::Data(Data::Headers{status:200,fields:vec![()]}));
+    native_response_diagnostic(7,588*1378,&Output::Terminal(Terminal::Http(9)));
     assert_eq!(CONSOLE.load(Ordering::Relaxed), 2);
     let records = RECORDS.lock().unwrap();
     assert!(records.contains(&format!("id=7 bytes={}", 588 * 1378)));
     assert!(records.contains("id=7 finish=9"));
 }
 ''')
-        for name, features in [("local", ["test-browser-local-desktop"]),
-                               ("explicit", ["test-browser-local-desktop", "test-page-load"]),
-                               ("nonlocal", [])]:
-            command = ["rustup", "run", "nightly-2026-10-26", "rustc", "--edition=2024",
-                       str(harness), "-o", str(archive / name)]
-            for feature in features:
-                command += ["--cfg", f'feature="{feature}"']
-            subprocess.run(command, check=True, capture_output=True, text=True)
-            subprocess.run([str(archive / name)], check=True, timeout=10)
+        binary = archive / "response"
+        command = ["rustup", "run", "nightly-2026-10-26", "rustc", "--edition=2024",
+                   str(harness), "-o", str(binary)]
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        for profile in ["local-desktop", "page-load", "normal"]:
+            subprocess.run([str(binary), profile], check=True, timeout=10)
 
     def test_actual_logs_skip_formatting_and_uart_in_ordinary_local_profile(self):
         spec = importlib.util.spec_from_file_location("arch_policy", ROOT / "scripts/arch-check.py")
@@ -105,6 +118,8 @@ static LOGS:AtomicUsize=AtomicUsize::new(0);
 static FORMATS:AtomicUsize=AtomicUsize::new(0);
 static CLOCKS:AtomicUsize=AtomicUsize::new(0);
 static LATENCY:AtomicUsize=AtomicUsize::new(0);
+#[path="''' + str(ROOT / "kernel/src/memory_probe.rs") + r'''"]
+mod memory_probe;
 #[path="''' + str(ROOT / "kernel/src/browser_diagnostics.rs") + r'''"]
 mod browser_diagnostics;
 mod browser_guest {
@@ -141,7 +156,11 @@ fn error_path() {
 ''' + rejection + r'''
 }
 fn main() {
-    let expected=std::env::args().nth(1).unwrap()=="verbose";
+    let profile=std::env::args().nth(1).unwrap();
+    let module=format!("{profile}\n");
+    let selection=if profile=="normal"{None}else{Some(module.as_bytes())};
+    browser_diagnostics::Diagnostic::parse(selection).unwrap().activate_browser_profile();
+    let expected=profile!="local-desktop";
     assert_eq!(browser_diagnostics::verbose_diagnostics(),expected);
     let owner=Owner{host:Host};owner.run(false);
     assert_eq!(LOGS.load(Ordering::Relaxed),if expected {4} else {0});
@@ -150,32 +169,21 @@ fn main() {
     owner.run(true); // Busy commands keep the existing no-log behavior.
     assert_eq!(LOGS.load(Ordering::Relaxed),if expected {7} else {0});
     assert_eq!(FORMATS.load(Ordering::Relaxed),if expected {3} else {0});
-    assert_eq!(LATENCY.load(Ordering::Relaxed),if cfg!(feature="test-input-latency") {2} else {0});
+    assert_eq!(LATENCY.load(Ordering::Relaxed),if profile=="input-latency" {2} else {0});
     error_path(); // Genuine rejection remains observable in every profile.
     assert_eq!(LOGS.load(Ordering::Relaxed),if expected {8} else {1});
     println!("PASS actual production profile/log blocks: verbose={expected}");
 }
 ''')
-        named = ["test-browser-shell-input", "test-input-latency", "test-page-load",
-                 "test-browser-speedometer", "test-mapping-benchmark", "test-memory-compare",
-                 "test-owner-ledger", "test-browser-idle-counters"]
-        profiles = [("nonlocal", [], True), ("local", ["test-browser-local-desktop"], False)]
-        profiles += [(name, ["test-browser-local-desktop", name], True) for name in named]
-        commands = []
-        for label, features, verbose in profiles:
-            binary = archive / label
-            command = ["rustup", "run", "nightly-2026-10-26", "rustc", "--edition=2024",
-                       "-A", "dead_code", "-O", str(harness), "-o", str(binary)]
-            for feature in features:
-                command += ["--cfg", f'feature="{feature}"']
-            commands.append(command)
-            with (archive / (label + "-build.log")).open("w") as log:
-                subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
-            with (archive / (label + "-run.log")).open("w") as log:
-                subprocess.run([str(binary), "verbose" if verbose else "quiet"], check=True,
-                               stdout=log, stderr=subprocess.STDOUT, timeout=10)
-        (archive / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
-        self.assertEqual(len(profiles), 10)
+        binary = archive / "diagnostics"
+        command = ["rustup", "run", "nightly-2026-10-26", "rustc", "--edition=2024",
+                   "-A", "dead_code", "-O", str(harness), "-o", str(binary)]
+        with (archive / "build.log").open("w") as log:
+            subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
+        for profile in ["normal", "local-desktop", "shell-input", "input-latency", "page-load"]:
+            with (archive / (profile + "-run.log")).open("w") as log:
+                subprocess.run([str(binary), profile], check=True, stdout=log, stderr=subprocess.STDOUT, timeout=10)
+        (archive / "commands.json").write_text(json.dumps(command, indent=2) + "\n")
 
 
 if __name__ == "__main__":

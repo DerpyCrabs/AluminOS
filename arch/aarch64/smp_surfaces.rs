@@ -1,7 +1,7 @@
 //! Exercise the actual foreign surface registry using admitted CPU identities.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::{native_surfaces::{Registry, WriteView, Error}, smp_frames::{barrier, ROUNDS}};
+use crate::{native_surfaces::{Registry, WriteView, Error}, arch::smp_frames::{barrier, ROUNDS}};
 use aluminos_scene::SurfaceError;
 static REGISTRY: spin::Mutex<Option<Arc<Registry<usize>>>> = spin::Mutex::new(None);
 static ADDRESSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -11,7 +11,7 @@ pub(crate) fn initialize() {
 }
 pub(crate) fn finish() -> bool {
     let registry = REGISTRY.lock().take();
-    let valid = registry.as_ref().is_some_and(|r| Arc::strong_count(r) == 1 && r.is_empty());
+    let valid = registry.as_ref().is_some_and(|r| Arc::strong_count(r) == 1 && (0..4).all(|id| r.image(id as u64, ADDRESSES[id].load(Ordering::Acquire) as usize).is_err()));
     drop(registry);
     valid
 }

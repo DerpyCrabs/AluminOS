@@ -4,7 +4,6 @@ use super::*;
 fn browser_case_contract() {
     let case = ImageCase::Browser;
     assert_eq!(case.id(), "browser");
-    assert_eq!(case.feature(), Some("test-browser"));
     assert!(case.uses_display() && case.uses_network());
     assert!(!ImageCase::ALL.contains(&case));
     assert_eq!(limine_config(Arch::X86_64, case),

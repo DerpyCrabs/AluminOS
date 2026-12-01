@@ -1,5 +1,5 @@
 //! Actual native I/O on the explicit disposable modern test disk only.
-use crate::virtio_device::Backend;
+use crate::{browser_diagnostics::BlockMode, virtio_device::Backend};
 use aluminos_block::{BlockDevice, Completion, Error};
 use aluminos_virtio::block::Driver;
 use core::fmt::Write;
@@ -15,6 +15,7 @@ fn read(d: &mut Driver<Backend>, sector: u64) -> Result<[u8; 512], &'static str>
 }
 pub fn run(
     d: Driver<Backend>,
+    mode: BlockMode,
     frames: &crate::frame_owner::Frames,
     out: &mut impl Write,
 ) -> Result<(), &'static str> {
@@ -25,7 +26,7 @@ pub fn run(
     }
     writeln!(out,"AluminOS: BLOCK handoff initial-status={initial_status} reset-readback={reset_readback} boot1001=unclaimed").map_err(|_|"console")?;
     let geometry = d.geometry();
-    if geometry.sectors != 128 || geometry.read_only != cfg!(feature = "test-block-ro") {
+    if geometry.sectors != 128 || geometry.read_only != (mode != BlockMode::ReadWrite) {
         return Err("test disk geometry");
     }
     writeln!(
@@ -34,17 +35,11 @@ pub fn run(
         geometry.sectors, geometry.read_only
     )
     .map_err(|_| "console")?;
-    #[cfg(feature = "test-block-fault")]
-    {
-        run_fault(d, frames, out)
-    }
-    #[cfg(not(feature = "test-block-fault"))]
-    {
-        let _ = frames;
-        run_normal(d, out)
+    match mode {
+        BlockMode::Fault(kind) => run_fault(d, frames, out, kind),
+        _ => run_normal(d, out),
     }
 }
-#[cfg(not(feature = "test-block-fault"))]
 fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'static str> {
     let geometry = d.geometry();
     for sector in [0, geometry.sectors - 1] {
@@ -159,16 +154,15 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
     Ok(())
 }
 
-#[cfg(feature = "test-block-fault")]
 fn run_fault(
     mut d: Driver<Backend>,
     frames: &crate::frame_owner::Frames,
     out: &mut impl Write,
+    kind: crate::block_fault::Kind,
 ) -> Result<(), &'static str> {
     let before = frames.availability();
     d.try_read(0, 1).map_err(|_| "fault read submit")?;
     let result = d.wait_completion(100_000);
-    let kind = crate::block_fault::selected();
     let expected = if matches!(kind, crate::block_fault::Kind::Timeout) {
         Error::Timeout
     } else {

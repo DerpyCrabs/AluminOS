@@ -5,9 +5,9 @@
 //! Deliberate violations below are fault injection to check fail-closed behavior,
 //! not examples satisfying the production admission contract.
 #[path = "../../../arch/aarch64/paging.rs"]
-mod arm;
+pub mod arm;
 #[path = "../../../arch/x86_64/paging.rs"]
-mod x86;
+pub mod x86;
 use aluminos_memory::tables::*;
 use aluminos_memory::{
     Manifest, Mapping, MemoryKind, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
@@ -386,6 +386,8 @@ fn promoted<F:TableEncoder+Copy>(f:F) {
     let initial=mapping(0x1000,0x100000,1,Permissions::ReadWrite);
     let (mut owner,mut store)=fixture(f,64,initial);
     owner.enable_memory_backed_metadata().unwrap();
+    owner.reserve_intentions(8).unwrap();
+    assert_eq!(owner.audit().unwrap().leaf_pages,1);
     let request=|index:u64|mapping(0x10000000+index*8192,0x20000000+index*4096,1,Permissions::ReadWrite);
     for index in 0..8193 {
         let plan=owner.prepare_extension::<8>(request(index)).unwrap();

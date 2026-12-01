@@ -10,9 +10,3 @@ core::arch::global_asm!(
     ".set memcpy,aluminos_x86_memcpy",
     options(att_syntax),
 );
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    /// Standard memcpy extent, lifetime, nonoverlap and SysV DF obligations.
-    pub fn aluminos_x86_memcpy(dst: *mut u8, src: *const u8, bytes: usize) -> *mut u8;
-}

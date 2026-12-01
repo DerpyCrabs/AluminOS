@@ -117,10 +117,8 @@ python3 ui/shell-web/build.py
 ```
 
 Dependencies, intermediate sources and production assets go under ignored
-`target/shell-web/`; there is no source-tree node_modules or dist. The exact
-EffectWeb0.15 runtime distribution matches the reference project's built runtime
-at `63059f896401ad14179f814899977cd016246610`; compiler0.15 and Effect4.1 are pinned
-in package-lock.json. The reference project is read-only.
+`target/shell-web/`; there is no source-tree node_modules or dist. The shell uses the published EffectWeb runtime and compiler at 0.16.1.
+Their tarball integrity and the Effect 4.1.0 dependency are pinned in package-lock.json. The reference project is read-only.
 
 ARM verification on spark-2 uses the dedicated root
 `~/Projects/AluminOS-shell-web-parent`. Four geometry regressions verify exact

@@ -13,19 +13,28 @@ pub mod storage_diagnostic {
         pub fn retired(&mut self)->Result<(),Failure>{self.step()}
         pub fn write_watch(&mut self)->Result<(),Failure>{self.step()}
         pub fn watch(&mut self)->Result<(),Failure>{self.step()}
-        pub fn start(clients:Vec<u8>)->Result<Self,Failure>{if clients==[1]{Ok(Self{fail:false,calls:0})}else{Err(Failure)}}
-        pub fn saved(clients:Vec<u8>)->Result<Self,Failure>{Self::start(clients)}
+        pub fn start(clients:Vec<(u8,u8,u8)>)->Result<Self,Failure>{if clients==[(1,0,1)]{Ok(Self{fail:false,calls:0})}else{Err(Failure)}}
+        pub fn saved(clients:Vec<u8>)->Result<Self,Failure>{Self::start(clients.into_iter().map(|client|(1,0,client)).collect())}
     }
 }
-struct NativeUsb {host:(),diagnostic:Option<storage_diagnostic::Run>,clients:Vec<u8>,watching:bool,writing:bool,recovering:bool,reconnecting:bool}
+mod usb_storage_probe {
+    pub(crate) type Clients=Vec<(super::Key,u8)>;
+}
+#[derive(Clone,Copy)]
+struct Key {device:u8,lun:u8}
+struct Publisher(u8);
+impl Publisher {fn owns(&self,key:Key)->bool{self.0==key.device}}
+struct NativeUsb {publisher:Option<Publisher>,host:(),diagnostic:Option<storage_diagnostic::Run>,clients:Vec<u8>,watching:bool,writing:bool,recovering:bool,reconnecting:bool}
 impl NativeUsb {
-    fn new()->Self{Self{host:(),diagnostic:None,clients:vec![],watching:false,writing:false,recovering:false,reconnecting:false}}
+    fn new()->Self{Self{publisher:Some(Publisher(1)),host:(),diagnostic:None,clients:vec![],watching:false,writing:false,recovering:false,reconnecting:false}}
     fn take_storage(&mut self)->Vec<u8>{std::mem::take(&mut self.clients)}
     // NATIVE_METHODS
 }
 #[test]fn commands_target_only_retained_diagnostic_even_after_disk_disappears(){
-    let mut keyboard=NativeUsb::new();let mut disk=NativeUsb::new();disk.clients=vec![1];
-    for owner in [&mut keyboard,&mut disk]{owner.storage_diagnostic();}
+    let mut keyboard=NativeUsb::new();let mut disk=NativeUsb::new();keyboard.publisher=Some(Publisher(2));
+    let mut clients=vec![(Key{device:1,lun:0},1)];
+    for owner in [&mut keyboard,&mut disk]{owner.storage_consumer_finished(&mut clients);}
+    assert!(clients.is_empty());
     assert!(keyboard.diagnostic.is_none());assert!(disk.diagnostic.is_some());
     for command in [NativeUsb::storage_timeout_probe,NativeUsb::storage_watch,NativeUsb::storage_write_watch,NativeUsb::storage_reconnect]{
         RECORDS.lock().unwrap().clear();
@@ -43,6 +52,6 @@ impl NativeUsb {
         assert_eq!(RECORDS.lock().unwrap().len(),1);assert!(RECORDS.lock().unwrap()[0].contains("rejected"));
         disk.diagnostic.as_mut().unwrap().fail=false;
     }
-    RECORDS.lock().unwrap().clear();keyboard.storage_diagnostic();
+    RECORDS.lock().unwrap().clear();keyboard.storage_consumer_finished(&mut vec![(Key{device:2,lun:0},2)]);
     assert!(RECORDS.lock().unwrap()[0].contains("result=FAIL"));
 }

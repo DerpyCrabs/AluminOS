@@ -56,7 +56,7 @@ impl Chrome {
   if let Some(range)=preedit {if let Some(r)=line.metrics.underline_rect(range){pixels(&mut line.frame,r,|p|p.copy_from_slice(&[40,80,180,255]));}}
   if self.focused {if let Some(x)=line.metrics.caret_x(caret){let h=line.frame.height();pixels(&mut line.frame,Rect{x,y:0,width:2,height:h},|p|p.copy_from_slice(&[0,0,0,255]));}}
   let mut output=Frame::new(width,24,width as usize*4).map_err(|_|())?;
-  let bg=if self.invalid {[255,220,220]}else{[255,255,255]};
+  let bg=if self.invalid() {[255,220,220]}else{[255,255,255]};
   for y in 0..24usize {for x in 0..width as usize {
    let n=y*output.stride()+x*4;let mut p=[bg[0],bg[1],bg[2],255];
    if y<(line.frame.height()as usize) {

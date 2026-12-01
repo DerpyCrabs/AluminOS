@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-source = (ROOT / 'kernel/src/nvidia_gr_context.rs').read_text()
+source = (ROOT / 'kernel/src/nvidia/nvidia_gr_context.rs').read_text()
 lookup = source[source.index("impl IdleTables<'_> {"):source.index('impl vm::Tables for IdleTables')]
 fixture = r'''
 use std::collections::BTreeMap;

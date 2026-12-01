@@ -78,6 +78,7 @@ pub struct Memory {
     pub geometry: ggtt::Geometry,
 }
 
+#[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
 #[derive(Debug)]
 pub enum Error {
     Io(HostError), Geometry{gmch:u16,bar:u64}, Platform(dma::Error), Domain(dma::Error),
@@ -107,9 +108,9 @@ pub enum Error {
     Owner{stage:u32,status:i32},
     Completion{expected:u32,low:u32,high:u32,batch:u32,context_tail:u32,ct_head:u32,ct_tail:u32,g2h:[u32;10],registers:[u32;8]},
     Irq(crate::intel_irq::Error<Fault>),
-    IrqCount(u64),
 }
 impl From<HostError> for Error {fn from(e:HostError)->Self{Self::Io(e)}}
+#[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
 #[derive(Debug)]
 pub enum Fault {
     Io(HostError), Readback{offset:u64,expected:u64,observed:u64},
@@ -232,12 +233,9 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             let platform=crate::board::dma::Platform::from_intel_contract(interpreter,proof).map_err(Error::Platform)?;
             dma::Domain::admit(device,platform).map_err(Error::Domain)
         };
-        #[cfg(target_arch="x86_64")]
         let admitted = if interpreter.dma_tables().map_err(|_|Error::Domain(dma::Error::Firmware))?.dmar.is_some() {
             dma::Domain::admit_intel_graphics(host,device,interpreter,proof).map_err(Error::Domain)?
         } else { direct_domain()? };
-        #[cfg(not(target_arch="x86_64"))]
-        let admitted = direct_domain()?;
         let domain=Box::leak(Box::new(admitted));
         let allocate_cpu=|count:u64|->Result<dma::CpuBuffer<'static,'static,'static,'static>,Error>{
             let pages=frames.allocate(count,1).map_err(|_|HostError::NoMemory)?;
@@ -877,7 +875,6 @@ struct RcsIo<'a,'r>{
     queue:&'a mut crate::intel_guc_ct::Queue,
     registers:&'a mut Registers<'r>,route:&'a crate::pci_device::MsiRoute,
     send:&'a mut [u32],recv:&'a mut [u32],out:&'a mut [u32],
-    #[cfg(feature="native-smp")]
     irq_event:Option<&'a crate::completion_event::Event>,
     interrupts:&'a mut crate::intel_irq::Interrupts,
     first:bool,resume:bool,
@@ -926,7 +923,6 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     }
     fn now_ns(&mut self)->u64{self.registers.now_ns()}
     fn relax(&mut self){core::hint::spin_loop();}
-    #[cfg(feature="native-smp")]
     fn wait_irq(&mut self,_baseline:u64,deadline:u64){
         if let Some(event)=self.irq_event {
             let observed=event.snapshot();
@@ -978,7 +974,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
-                #[cfg(feature="native-smp")] irq_event:None,
+                irq_event:None,
                 first:index==0,resume:true};
             let value=0x51c0ffee+index as u64;
             let result=memory.rcs_queue.execute(&mut io,0x101000+index as u64*64,0x07400000,value);
@@ -1014,7 +1010,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
-                #[cfg(feature="native-smp")] irq_event:None,
+                irq_event:None,
                 first:false,resume:false};
             let sequence=(1u64<<32)+index+1;
             let receipt=memory.rcs_queue.execute(&mut io,0x101080,0x07400000,sequence)
@@ -1033,7 +1029,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
-                #[cfg(feature="native-smp")] irq_event:None,
+                irq_event:None,
                 first:false,resume:false};
             let first=stream.sequence+1;
             memory.rcs_queue.submit_prefix(&mut io,0x101000,0x07400040,first)
@@ -1505,13 +1501,6 @@ impl BrowserScanout {
         }
     }
 
-    pub fn present(&mut self,frame:&[u8],immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
-        use crate::intel_c10_bus::Error;
-        if frame.len()!=display_timing::SCANOUT_BYTES {return Err(Error::Address);}
-        unsafe {self.output.surfaces[self.back].write_scanout(frame)}
-            .map_err(|e|Error::Io(Fault::Dma(e)))?;
-        self.flip(self.back,immediate)
-    }
     pub fn flip(&mut self,slot:usize,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         use crate::intel_c10_bus::Error;
         if slot!=self.back {return Err(Error::Active);}

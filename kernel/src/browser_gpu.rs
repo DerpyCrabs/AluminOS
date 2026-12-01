@@ -52,15 +52,12 @@ impl Renderer {
     fn render_ready(&mut self)->Result<bool,i32> {
         match self {Self::Nvidia(r)=>r.render_ready(),Self::Intel(_,_)=>Ok(true)}
     }
-    #[cfg(feature="test-browser-skia")]
     fn collect_gpu_images(&mut self)->Result<(),i32> {
         match self {Self::Nvidia(r)=>r.collect_gpu_images().map(|_|()),Self::Intel(r,_)=>r.scene.collect()}
     }
-    #[cfg(feature="test-browser-skia")]
     unsafe fn skia_context(&mut self,out:*mut core::ffi::c_void)->Result<(),i32> {
         match self {Self::Nvidia(r)=>unsafe{r.skia_context(out)},Self::Intel(r,_)=>unsafe{r.skia_context(out)}}
     }
-    #[cfg(feature="test-browser-skia")]
     unsafe fn import_gpu_image(&mut self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32> {
         match self {Self::Nvidia(r)=>unsafe{r.import_gpu_image(image)},Self::Intel(r,_)=>unsafe{r.scene.import(image)}}
     }
@@ -158,19 +155,15 @@ pub(crate) struct Backend {
     snapshot:Option<Vec<u8>>,
     native_snapshot_after:Option<u64>,
     final_snapshot:Option<Vec<u8>>,
-    #[cfg(feature="test-browser-skia")]
     painting:Option<Painting>,
-    #[cfg(feature="test-browser-skia")]
     painted:u64,
 }
-#[cfg(feature="test-browser-skia")]
 struct Painting {
     image:crate::mesa_gpu::PublishedGpuImage,
     capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,
     revision:u64,
     polls:u64,
 }
-#[cfg(feature="test-browser-skia")]
 impl Backend {
     pub(crate) unsafe fn skia_context(&mut self,out:*mut core::ffi::c_void)->Result<(),i32> {
         unsafe {self.renderer.as_mut().ok_or(-13)?.skia_context(out)}
@@ -259,7 +252,6 @@ impl Backend {
         }
     }
     pub(crate) fn can_compose(&mut self)->Result<bool,i32> {
-        #[cfg(feature="test-browser-skia")]
         if crate::desktop_window::suspend_scanout(||{
             if self.painting.is_some() || self.pending.iter().any(|p|*p){return Ok(false);}
             match self.renderer.as_mut().ok_or(-13)?{
@@ -267,10 +259,10 @@ impl Backend {
                 Renderer::Intel(_,_)=>Ok(true),
             }
         })?{return Ok(false);}
-        #[cfg(feature="test-browser-skia")] if self.painting.is_some() {return Ok(false);}
+        if self.painting.is_some() {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.render_ready()
     }
-    pub(crate) fn new(device:Device,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
+    pub(crate) fn new(device:Device,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,final_snapshot:None,painting:None,painted:0}}
     pub(crate) fn start(&mut self)->Result<&'static str,i32> {
         if self.renderer.is_some() {return Err(-13);}
         let (renderer,driver)=match self.device.take().ok_or(-13)? {
@@ -335,7 +327,6 @@ impl Backend {
     }
     pub(crate) fn shutdown(&mut self)->Result<(usize,u64),i32> {
         if self.pending.iter().any(|p|*p) {return Err(-13);}
-        #[cfg(feature="test-browser-skia")]
         if self.painting.is_some() {return Err(-13);}
         {
             if self.final_snapshot.is_some() {return Err(-13);}
@@ -347,7 +338,6 @@ impl Backend {
             // owns no GPU resources and never runs in the ordinary frame path.
             self.final_snapshot=Some(pixels);
         }
-        #[cfg(feature="test-browser-skia")]
         {
             unsafe extern "C" {fn aluminos_gpu_renderer_shutdown();}
             // Drop pool/root context references before the shared VkDevice.

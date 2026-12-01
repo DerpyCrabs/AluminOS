@@ -5,7 +5,8 @@ import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'kernel/src/native_application.rs').read_text()
-code=s[s.index('#[derive(Default)]\nstruct ScreenClaim'):s.index('struct Screen {')]
+start=s.index('#[derive(Default)]\nstruct ScreenClaim')
+code=s[start:s.index('\n}',s.index('impl ScreenClaim {',start))+2]
 disconnect=s[s.index('unsafe extern "C" fn disconnect('):s.index('unsafe extern "C" fn create_image(')]
 code+='''
 use core::ffi::c_void;
@@ -37,22 +38,22 @@ code+='''
 }
 '''
 guest=(root/'kernel/src/cxx_guest.rs').read_text()
-start=guest.index('let deadline=if cfg!(feature="test-vkquake")')
+start=guest.index('let deadline=qualification.then')
 end=guest.index(';',start)+1
 deadline=guest[start:end]
 code+='''
 #[test] fn interactive_lifetime_is_not_the_qualification_timeout() {
  struct Host;impl Host{fn now_ns(&self)->u64{10}}
  let host=Host;
+ for qualification in [false,true] {
 '''+deadline+'''
- if cfg!(feature="test-vkquake") {assert_eq!(deadline,None);}
- else {assert_eq!(deadline,Some(120_000_000_010));}
- assert_eq!(deadline.is_some_and(|end|150_000_000_000>=end),!cfg!(feature="test-vkquake"));
+  assert_eq!(deadline,qualification.then_some(120_000_000_010u64));
+  assert_eq!(deadline.is_some_and(|end|150_000_000_000>=end),qualification);
+ }
 }
 '''
 out=root/'target/native-output-tests';out.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(dir=out) as d:
  p=Path(d);(p/'test.rs').write_text(code)
- for cfg in ([],['--cfg','feature="test-vkquake"']):
-  subprocess.run(['rustc','--edition=2024','--test',*cfg,str(p/'test.rs'),'-o',str(p/'test')],check=True)
-  subprocess.run([str(p/'test')],check=True)
+ subprocess.run(['rustc','--edition=2024','--test',str(p/'test.rs'),'-o',str(p/'test')],check=True)
+ subprocess.run([str(p/'test')],check=True)

@@ -2,12 +2,11 @@
 use crate::{acpi_host::BootstrapHost, personality_backend::Backend};
 use aluminos_acpi::host::Host;
 use aluminos_native_services::{MappingAccess, MappingLease, NativeServices};
-use core::{ffi::c_int, fmt::Arguments, hint::black_box};
+use core::{ffi::{c_int, c_void}, fmt::Arguments, hint::black_box};
 
-type FillFn = unsafe extern "C" fn(*mut u8, c_int, usize) -> *mut u8;
+pub(crate) type FillFn = unsafe extern "C" fn(*mut c_void, c_int, usize) -> *mut c_void;
 unsafe extern "C" {
-    fn memset(dst: *mut u8, value: c_int, n: usize) -> *mut u8;
-    fn aluminos_arm_fill_candidate(dst: *mut u8, value: c_int, n: usize) -> *mut u8;
+    fn memset(dst: *mut c_void, value: c_int, n: usize) -> *mut c_void;
 }
 const PAGE: usize = 4096;
 const MAX: usize = 16 * 1024 * 1024;
@@ -22,7 +21,7 @@ fn view(mapping: &mut impl MappingLease) -> &mut [u8] {
 }
 
 fn fill(function: FillFn, destination: &mut [u8], value: c_int) {
-    let expected = destination.as_mut_ptr();
+    let expected = destination.as_mut_ptr().cast::<c_void>();
     // SAFETY: the exclusive borrowed slice covers the complete writable range;
     // the linked C memset symbol accepts this ABI and returns its destination.
     let returned = unsafe { black_box(function)(expected, black_box(value), black_box(destination.len())) };
@@ -64,16 +63,16 @@ pub fn run(backend: &Backend, host: &BootstrapHost, mut emit: impl FnMut(Argumen
     {
         let bytes = view(&mut mapping);
         correctness(bytes, memset as FillFn);
-        correctness(bytes, aluminos_arm_fill_candidate as FillFn);
+        if let Some(candidate)=crate::arch::FILL_CANDIDATE {correctness(bytes,candidate);}
         for n in [64, 256, 4096, 65536, 1048576, MAX] {
             let iterations = (MAX / n).min(4096);
             for offset in [0, 1, 3] {
                 let start_dst = PAGE + offset;
                 for value in [0, 0xa5] {
-                    for (name, candidate) in [("memset", memset as FillFn), ("candidate", aluminos_arm_fill_candidate as FillFn)] {
+                    for (name, candidate) in core::iter::once(("memset",memset as FillFn)).chain(crate::arch::FILL_CANDIDATE.map(|f|("candidate",f))) {
                     for trial in -3..21 {
                         bytes.fill(CANARY);
-                        let destination = bytes[start_dst..start_dst + n].as_mut_ptr();
+                        let destination = bytes[start_dst..start_dst + n].as_mut_ptr().cast::<c_void>();
                         let function = black_box(candidate);
                         let mut returned = destination;
                         let start = host.now_ns();

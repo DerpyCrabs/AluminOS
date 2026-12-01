@@ -13,7 +13,7 @@ static OBSERVED: AtomicU64 = AtomicU64::new(0);
 unsafe impl NativeServices for Clock {
     // IDLE_TRACE remains the default false even though timer tracing is enabled.
     fn observe(&self, _: aluminos_executor::Observation) { panic!("default-disabled observer called"); }
-    const TIMER_TRACE: bool = true;
+    fn timer_trace(&self) -> bool { true }
     fn timer_dispatched(&self, due:u64, start:u64) {
         assert_eq!(due,start);
         assert_eq!(FIRED.load(Ordering::Relaxed),start);

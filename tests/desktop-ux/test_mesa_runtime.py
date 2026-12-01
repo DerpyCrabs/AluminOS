@@ -18,9 +18,9 @@ class NativeCompilerScopes(unittest.TestCase):
             (out / 'production.rs').write_text(production)
             fixture = Path(__file__).with_name('fixtures') / 'mesa_runtime.rs'
             (out / 'test.rs').write_text(fixture.read_text())
-            for features in ([], ['--cfg', 'feature="native-smp"']):
-                subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', '--test', *features, str(out / 'test.rs'), '-o', str(out / 'test')], check=True)
-                subprocess.run([str(out / 'test')], check=True, timeout=15)
+            subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', '--test', str(out / 'test.rs'), '-o', str(out / 'test')], check=True)
+            for cpu in ['0', '1']:
+                subprocess.run([str(out / 'test')], env=dict(os.environ, TEST_CPU=cpu), check=True, timeout=15)
 
 
 if __name__ == '__main__':

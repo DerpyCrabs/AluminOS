@@ -38,9 +38,6 @@ mod native {
         /// Keep the launch/memory path immutable for all domains, including leaks.
         /// Authentic interpreter must belong to that boot, with retained tables.
         pub unsafe fn from_boot_contract(interpreter: &'a Interpreter<'_>) -> Result<Self, Error> {
-            // Physical-GPU admission requires its separate VFIO proof.
-            // It must never mint the emulated-device DMA authority below.
-            if cfg!(feature = "test-nvidia") && !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) { return Err(Error::Platform); }
             // DmaTables is public numeric evidence, so never accept one from caller.
             let tables = interpreter.dma_tables().map_err(|_| Error::Firmware)?;
             // IVRS is not covered by evaluate(); reject even if DMAR/VIOT absent.
@@ -57,14 +54,14 @@ mod native {
             ) {
                 return Err(Error::Platform);
             }
-            if cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) && !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
+            if !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
                 .any(|line|line==b"emulated-dma=direct-coherent-root-pci-v2") {return Err(Error::Platform);}
             Ok(Self { tables, vfio_a2000: false, vfio_intel: false })
         }
         /// The sealed launch proof binds QEMU's direct guest-physical DMA path
         /// to the isolated A2000 group under the host IOMMU. No guest remapper,
         /// migration, RAM hotplug or firmware reconfiguration is admitted.
-        #[cfg(feature="test-nvidia")]
+
         pub(crate) fn from_vfio_contract(interpreter:&'a Interpreter<'_>,
             _: &crate::boot_launch::VerifiedNvidiaDma) -> Result<Self,Error> {
             let tables=interpreter.dma_tables().map_err(|_|Error::Firmware)?;
@@ -103,7 +100,7 @@ mod native {
                 device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?) {
                 return Err(Error::Platform);
             }
-            if !self.vfio_a2000 && !self.vfio_intel && cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {
+            if !self.vfio_a2000 && !self.vfio_intel {
                 let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
                 if !super::ui_emulated_endpoint(address.bus,id) {
                     let class = device.config_read(8,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)? >> 8;
@@ -117,8 +114,6 @@ mod native {
             Ok(())
         }
         // Conservative supported software aperture, not a hardware width claim.
-        #[cfg(feature="test-smp-host")]
-        pub(crate) fn its_address(&self,_:u32)->Result<u64,Error>{Err(Error::Platform)}
         pub(crate) fn address_bits(&self) -> u8 {
             40
         }
@@ -126,7 +121,7 @@ mod native {
             &self.tables
         }
         pub(crate) fn aperture(&self) -> (u64, u64) {
-            (0, if self.vfio_a2000 && !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {1u64<<30} else {1u64<<40})
+            (0, 1u64<<40)
         }
         pub(crate) fn default_coherence(&self) -> Option<bool> {
             Some(true)
@@ -145,7 +140,7 @@ mod native {
 /// Root-bus emulated devices using the q35 coherent DMA domain. Physical
 /// graphics functions require their own assignment and DMA contracts.
 pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
-    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1050|0x1052)) || matches!(id,0x000d1b36|0x00101b36))
+    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1050|0x1052|0x1059)) || matches!(id,0x000d1b36|0x00101b36))
 }
 
 /// Both functions are authenticated members of the pinned VFIO group.

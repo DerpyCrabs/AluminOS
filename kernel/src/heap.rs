@@ -405,12 +405,12 @@ unsafe impl GlobalAlloc for BootstrapHeap {
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         // GlobalAlloc requires a live allocation from this instance with its
         // original layout. No references to client bytes are formed here.
-        let base = self.arena.0.get() as usize;
+        let (start, end) = self.arena_virtual_extent();
         let address = pointer as usize;
         if let Some(count) = units(layout) {
             self.with_state(|state| {
-                if address >= base && address - base < ARENA_BYTES {
-                    let first = (address - base) / UNIT;
+                if (start..end).contains(&(address as u64)) {
+                    let first = (address - start as usize) / UNIT;
                     mark(&mut state.used, first, count, false);
                     BOOT_SHAPE.refresh(&mut state.index, &state.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
                     return;

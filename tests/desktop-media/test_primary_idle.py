@@ -25,6 +25,16 @@ class NativeIdleControls(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe(wrong, 'deadline')
 
+    def test_runtime_requires_event_only_and_before_release_completion(self):
+        begin='AluminOS: PRIMARY-IDLE probe=begin\n'
+        event='AluminOS: PRIMARY-IDLE event-only polls=8 wake=1 wfi=0\n'
+        end='AluminOS: PRIMARY-IDLE completed before-ap-release=true\nAluminOS: SMP BEGIN cpus=4\n'
+        raw=serial().removesuffix('AluminOS: TEST PASS\n')
+        self.assertEqual(probe(begin+event+raw+end, 'deadline',runtime=True)['classes'][0]['count'],1000)
+        for incomplete in (begin+raw+end,begin+event+raw,raw+end,begin+event+event+raw+end):
+            with self.assertRaises(ValueError):
+                probe(incomplete,'deadline',runtime=True)
+
     def test_predeclared_thresholds_do_not_accept_cpu_gain_as_timing(self):
         a = probe(serial('legacy'), 'legacy')
         good = probe(serial(late=1_000_000), 'deadline')

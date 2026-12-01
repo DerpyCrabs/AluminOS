@@ -419,6 +419,7 @@ impl Surface {
         let bytes=((u64::from(pitch)*u64::from(height)+4095)&!4095) as usize;
         Ok(Self {width,height,pitch,bytes})
     }
+    #[cfg(test)]
     pub fn paint(self,out:&mut [u8])->Result<(),Error> {self.paint_frame(out,false)}
     pub fn paint_frame(self,out:&mut [u8],alternate:bool)->Result<(),Error> {
         if out.len()!=self.bytes {return Err(Error::Length);}
@@ -454,6 +455,7 @@ impl BlockLinearSurface {
         if bytes<minimum || bytes%alignment!=0 {return Err(Error::Resources);}
         Ok(Self {width,height,row_bytes,block_height,bytes})
     }
+    #[cfg(test)]
     pub fn bytes(self)->u64 {self.bytes}
     pub fn methods(self,context:u32)->Result<[(u32,u32);7],Error> {
         if context==0 {return Err(Error::Identity);}
@@ -704,6 +706,7 @@ fn present_surface_methods(methods:[(u32,u32);7],notifier:u32,offset:u32,window:
 
 /// Same non-tearing window update, requesting a channel-awaken interrupt.
 /// The caller must own and service the display interrupt source before use.
+#[cfg(test)]
 pub fn present_window_awaken(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32)->Result<[u32;25],Error> {
     let mut words=present_window(surface,context,notifier,offset,window)?;
     words[18]|=1; // NVC57E SET_NOTIFIER_CONTROL.MODE = WRITE_AWAKEN.

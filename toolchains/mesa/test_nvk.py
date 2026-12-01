@@ -42,8 +42,10 @@ class NativeNvkSources(unittest.TestCase):
             before = native_build_id(source, header)
             header.write_text('changed fence')
             self.assertNotEqual(before, native_build_id(source, header))
+            arm_header = native_cache_header(root, 'aarch64')
+            self.assertEqual(arm_header.parent.name, 'aarch64')
             with self.assertRaisesRegex(ValueError, 'not qualified'):
-                native_cache_header(root, 'aarch64')
+                native_cache_header(root, 'riscv64')
 
 
 

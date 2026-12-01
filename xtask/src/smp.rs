@@ -3,8 +3,15 @@ pub fn validate(serial: &str) -> Result<(), String> {
     validate_topology(serial,4)
 }
 pub fn validate_topology(serial: &str, cpus: usize) -> Result<(), String> {
+    validate_topology_with_admission(serial, cpus, false)
+}
+fn validate_topology_with_admission(serial: &str, cpus: usize, online: bool) -> Result<(), String> {
     if !(2..=64).contains(&cpus) {return Err("unsupported CPU count".into());}
     let mut expected = vec![format!("AluminOS: SMP BEGIN cpus={cpus}")];
+    if online {
+        let mask = u64::MAX >> (64 - cpus);
+        expected.push(format!("AluminOS: SMP ONLINE cpus={cpus} mask={mask:#x}"));
+    }
     for cpu in 0..cpus {
         expected.push(format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"));
     }
@@ -63,6 +70,15 @@ pub fn validate_memory(serial: &str) -> Result<(), String> {
             return Err(format!("missing or duplicate shared-service evidence: {marker}"));
         }
     }
+    let mut heap = serial.lines().filter(|line| line.starts_with("AluminOS: SMP-HEAP "));
+    let (baseline, restored) = heap.next().and_then(|line| line.strip_prefix(
+        "AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline="))
+        .and_then(|fields| fields.split_once(" restored=")).ok_or("missing SMP heap reclamation")?;
+    let baseline: u64 = baseline.parse().map_err(|_| "invalid baseline heap usage")?;
+    let restored: u64 = restored.parse().map_err(|_| "invalid restored heap usage")?;
+    if heap.next().is_some() || restored != baseline || baseline == 0 {
+        return Err("invalid SMP heap reclamation".into());
+    }
     Ok(())
 }
 fn memory_markers() -> Vec<String> {
@@ -99,6 +115,7 @@ mod memory_tests {
         assert!(validate_memory(&(boot.clone()+"AluminOS: TEST PASS\n")).is_err());
         let mut markers=memory_markers();
         markers.extend(service_markers().map(str::to_owned));
+        markers.push("AluminOS: SMP-HEAP PASS cpus=4 rounds=256 allocations=2048 alignment=256 baseline=4096 restored=4096".into());
         let valid=boot.clone()+&markers.join("\n")+"\nAluminOS: TEST PASS\n";
         assert!(validate_memory(&valid).is_ok());
         for index in 0..markers.len() {
@@ -107,7 +124,7 @@ mod memory_tests {
             let mut duplicate=markers.clone();duplicate.insert(index,markers[index].clone());
             assert!(validate_memory(&(boot.clone()+&duplicate.join("\n")+"\n")).is_err());
         }
-        for (from,to) in [("unmap-faults=1024","unmap-faults=1023"),("backing=restored","backing=leaked"),("owners=0","owners=1")] {
+        for (from,to) in [("unmap-faults=1024","unmap-faults=1023"),("backing=restored","backing=leaked"),("owners=0","owners=1"),("restored=4096","restored=4112")] {
             assert!(validate_memory(&valid.replace(from,to)).is_err());
         }
     }
@@ -116,15 +133,15 @@ mod memory_tests {
 /// Stage3 requires real scheduler execution, remote wake/idle and a million
 /// completed wake iterations. Bring-up alone is an intentional red observation.
 pub fn validate_scheduler(serial: &str) -> Result<(), String> {
+    validate_arm_scheduler(serial, 1_000_000, "AluminOS: SMP-SCHEDULER PASS cpus=4 affinity=fixed tls=isolated joins=complete")
+}
+
+fn validate_arm_scheduler(serial: &str, iterations: u64, supervisor: &str) -> Result<(), String> {
     validate(serial)?;
-    let required = [
-        "AluminOS: SMP-TRANSFER PASS tasks=4 remote=3 creator=cpu0 owners=send home=fixed",
-        "AluminOS: SMP-SCHEDULER PASS cpus=4 affinity=fixed tls=isolated joins=complete",
-        "AluminOS: SMP-WAKE PASS iterations=1000000 lost=0 idle=sgi deadline=timer",
-    ];
-    for marker in required {
+    let wake = format!("AluminOS: SMP-WAKE PASS iterations={iterations} lost=0 idle=sgi deadline=timer");
+    for marker in ["AluminOS: SMP-TRANSFER PASS tasks=4 remote=3 creator=cpu0 owners=send home=fixed", supervisor, &wake] {
         if serial.lines().filter(|line| *line == marker).count() != 1 {
-            return Err(format!("missing or duplicate stage3 evidence: {marker}"));
+            return Err(format!("missing or duplicate scheduler evidence: {marker}"));
         }
     }
     let numbers = |line: &str, prefix: &str, keys: &[&str]| -> Result<Vec<u64>, String> {
@@ -140,7 +157,7 @@ pub fn validate_scheduler(serial: &str) -> Result<(), String> {
     let mut idle_sgi = 0u64;
     for (cpu, line) in cpu_lines.iter().enumerate() {
         let v = numbers(line, "AluminOS: SMP-SCHEDULER CPU ", &["id", "receipts", "timer", "wfi", "wfi-sgi", "notifications", "timer-irqs", "sgi-irqs"])?;
-        if v[0] != cpu as u64 || v[1] != 250_000 || v[2] != 1 || v[3] == 0 || v[4] > v[3]
+        if v[0] != cpu as u64 || v[1] != iterations / 4 || v[2] != 1 || v[3] == 0 || v[4] > v[3]
             || v[5] == 0 || v[6] == 0 || v[7] == 0 || v[4] > v[7] {
             return Err("inconsistent scheduler CPU evidence".into());
         }
@@ -150,7 +167,7 @@ pub fn validate_scheduler(serial: &str) -> Result<(), String> {
     let latencies: Vec<_> = serial.lines().filter(|l| l.starts_with("AluminOS: SMP-WAKE LATENCY ")).collect();
     if latencies.len() != 1 { return Err("missing or duplicate wake latency".into()); }
     let v = numbers(latencies[0], "AluminOS: SMP-WAKE LATENCY ", &["count", "min-ns", "max-ns", "sum-ns"])?;
-    if v[0] != 1_000_000 || v[1] > v[2] || (v[3] as u128) < v[0] as u128 * v[1] as u128
+    if v[0] != iterations || v[1] > v[2] || (v[3] as u128) < v[0] as u128 * v[1] as u128
         || (v[3] as u128) > v[0] as u128 * v[2] as u128 {
         return Err("inconsistent wake latency".into());
     }
@@ -200,6 +217,31 @@ mod scheduler_tests {
 
 /// Stage4 starts red: scheduler execution alone does not establish native
 /// foreign entry, owner-only executor dispatch or secondary panic completion.
+pub fn validate_personality_records(serial: &str, arch: crate::Arch) -> Result<(), String> {
+    match arch {
+        crate::Arch::X86_64 => validate_x86_scheduler(serial)?,
+        crate::Arch::Aarch64 => {
+            validate_arm_scheduler(serial, 4096, "AluminOS: SMP-HOMES PASS cpus=4 current=authenticated remote=target-only replacement=rejected owners=joined")?;
+            if serial.lines().filter(|line| *line == "AluminOS: SMP-HANDOFF PASS tasks=4 remote=3 queue=bounded epoch=published notify=sgi owners=joined").count() != 1 {
+                return Err("missing native home submission and join".into());
+            }
+        }
+    }
+    let mut records = serial.lines().filter(|line| line.starts_with("AluminOS: SMP-RECORDS "));
+    for cpu in 0..4 {
+        let prefix = format!("AluminOS: SMP-RECORDS CPU id={cpu} ticks=");
+        let row = records.next().and_then(|line| line.strip_prefix(&prefix));
+        let (ticks, frequency) = row.and_then(|line| line.split_once(" frequency=")).ok_or("missing CPU record timing")?;
+        if [ticks, frequency].iter().any(|value| !matches!(value.parse::<u64>(), Ok(1..))) {
+            return Err("invalid CPU record timing".into());
+        }
+    }
+    if records.next() != Some("AluminOS: SMP-RECORDS PASS cpus=4 rounds=256 reserved=exclusive editing=visible owners=retired") || records.next().is_some() {
+        return Err("missing or duplicate record ownership verdict".into());
+    }
+    Ok(())
+}
+
 pub fn validate_personality(serial: &str) -> Result<(), String> {
     validate(serial)?;
     for marker in [
@@ -235,14 +277,28 @@ mod personality_tests {
 
 /// Production Host must survive secondary admission, retain CPU0 device runtime,
 /// and serve shared native operations on all admitted CPUs.
-pub fn validate_host(serial:&str)->Result<(),String>{
-    validate(serial)?;
+pub fn validate_host(serial:&str, arch:super::Arch)->Result<(),String>{
+    let topology: String = serial.lines().filter(|line| ["AluminOS: SMP BEGIN ", "AluminOS: SMP CPU ", "AluminOS: SMP PASS "]
+        .iter().any(|prefix| line.starts_with(prefix))).map(|line| format!("{line}\n")).collect();
+    validate(&topology)?;
+    let lease = "AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected";
+    if serial.lines().filter(|line| *line == lease).count() != usize::from(arch == super::Arch::Aarch64) {
+        return Err("unexpected ARM redistributor lease evidence".into());
+    }
+    if arch == super::Arch::X86_64 {
+        for cpu in 0..4 {
+            let prefix = format!("AluminOS: X86-SMP CPU id={cpu} ");
+            if serial.lines().filter(|line| line.starts_with(&prefix) && line.ends_with(" irq-stack=private")).count() != 1 {
+                return Err("missing or duplicate x86 private IRQ stack evidence".into());
+            }
+        }
+    }
     for marker in [
         "AluminOS: SMP-REQUESTS PASS accepted=4 terminals=4 data=1 body-identity=retained capacity=input+output panic-drops=2 cancel=peer completion=peer stale=rejected retirement=worker+delivery",
         "AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 success=2 unwind-peers=0,1,3 terminal=42 joined=4",
         "AluminOS: SMP-HOST PASS cpus=4 shared=real primary-runtime=retained",
         "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered",
-        "AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected stopped=rejected",
+        "AluminOS: SMP-HOST service destination home=2 stopped=rejected",
         "AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4",
     ]{
         if serial.lines().filter(|l|*l==marker).count()!=1{return Err(format!("missing or duplicate Host SMP evidence: {marker}"));}
@@ -261,33 +317,38 @@ pub fn validate_host(serial:&str)->Result<(),String>{
 #[cfg(test)]
 mod host_tests{
     use super::*;
+    fn arm(s:&str)->Result<(),String>{validate_host(s,crate::Arch::Aarch64)}
     #[test]
     fn host_requires_real_primary_and_each_secondary_service_record(){
         let mut s="AluminOS: SMP BEGIN cpus=4\n".to_owned();
         for id in 0..4{s+=&format!("AluminOS: SMP CPU id={id} online=true timer=true sgi=true\n");}
         s+="AluminOS: SMP PASS cpus=4\n";
-        assert!(validate_host(&s).is_err());
+        assert!(arm(&s).is_err());
         s+="AluminOS: SMP-HOST PASS cpus=4 shared=real primary-runtime=retained\nAluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered\n";
-        assert!(validate_host(&s).is_err());
+        assert!(arm(&s).is_err());
         for id in 0..4{s+=&format!("AluminOS: SMP-HOST CPU id={id} rounds=64 maps=64 protects=128 unmaps=64 ns=1000\n");}
-        assert!(validate_host(&s).is_err());
+        assert!(arm(&s).is_err());
         s+="AluminOS: SMP-REQUESTS PASS accepted=4 terminals=4 data=1 body-identity=retained capacity=input+output panic-drops=2 cancel=peer completion=peer stale=rejected retirement=worker+delivery\n";
         s+="AluminOS: SMP-OPERATION PASS home=2 caught=1 drops=1 success=2 unwind-peers=0,1,3 terminal=42 joined=4\n";
         s+="AluminOS: SMP-HOST-SCHEDULER PASS cpus=4 receipts=1024 home=authenticated tls=restored joined=4\n";
-        s+="AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected stopped=rejected\n";
-        assert!(validate_host(&s).is_ok());
-        assert!(validate_host(&s.replace("ns=1000","ns=0")).is_err());
-        assert!(validate_host(&s.replace("maps=64","maps=63")).is_err());
+        s+="AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected\nAluminOS: SMP-HOST service destination home=2 stopped=rejected\n";
+        assert!(arm(&s).is_ok());
+        let mut x86 = s.replace("AluminOS: SMP-HOST RD-LEASE PASS home=2 bytes=65536 duplicate=rejected\n", "");
+        assert!(validate_host(&x86,crate::Arch::X86_64).is_err());
+        for cpu in 0..4 { x86 += &format!("AluminOS: X86-SMP CPU id={cpu} apic={cpu} timer=1 ipi=1 mode=xapic irq-stack=private\n"); }
+        assert!(validate_host(&x86,crate::Arch::X86_64).is_ok());
+        assert!(arm(&s.replace("ns=1000","ns=0")).is_err());
+        assert!(arm(&s.replace("maps=64","maps=63")).is_err());
         for line in s.lines().filter(|l|l.starts_with("AluminOS: SMP-HOST")){
-            assert!(validate_host(&s.replace(&format!("{line}\n"),"")).is_err());
-            assert!(validate_host(&(s.clone()+line+"\n")).is_err());
+            assert!(arm(&s.replace(&format!("{line}\n"),"")).is_err());
+            assert!(arm(&(s.clone()+line+"\n")).is_err());
         }
     }
 }
 
 /// Focused immutable-archive image, never a full browser acceptance run.
 pub fn validate_foreign(serial:&str)->Result<(),String>{
-    validate(serial)?;
+    validate_topology_with_admission(serial, 4, true)?;
     for marker in [
         "AluminOS: SMP-HTTP PASS worker=3 owner=0 manager=real output=bounded delayed-delivery=held",
         "AluminOS: SMP-HTTP-CANCEL PASS live=1 pending=true header-held=true terminal=owner manager-retired=true",
@@ -341,7 +402,7 @@ mod foreign_tests{
     use super::*;
     #[test]
     fn foreign_gate_requires_each_actual_worker_home_and_distinct_tls(){
-        let mut serial="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        let mut serial="AluminOS: SMP BEGIN cpus=4\nAluminOS: SMP ONLINE cpus=4 mask=0xf\n".to_owned();
         for cpu in 0..4{serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
         serial+="AluminOS: SMP PASS cpus=4\nAluminOS: SMP-PTHREAD PASS affinity=fixed tls=isolated joins=complete\nAluminOS: SMP-FOREIGN PASS owner=1 workers=2,3 archives=unchanged\nAluminOS: SMP-FOREIGN CONSTRUCTION leases=4 peer-reap=skipped\nAluminOS: SMP-EXECUTOR PASS owner=1 tasks=64 retired=64 ordering=fifo parked=true wake=sgi\nAluminOS: SMP-EXECUTOR IDLE wfi=64 sgi=64\n";
         assert!(validate_foreign(&serial).is_err());
@@ -370,7 +431,7 @@ pub fn validate_browser_owner(serial:&str)->Result<(),String>{
 }
 fn validate_browser_owner_mode(serial: &str, stress: bool) -> Result<(), String> {
     crate::owner_ledger::validate(serial)?;
-    validate(serial)?;
+    validate_topology_with_admission(serial, 4, true)?;
     let marker="AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained";
     if serial.lines().filter(|line|*line==marker).count()!=1{return Err("missing or duplicate real SMP BrowserOwner evidence".into());}
     for required in [
@@ -423,7 +484,7 @@ mod browser_owner_tests {
     use super::validate_browser_owner;
     #[test]
     fn boot_and_ledger_do_not_substitute_for_actual_owner_execution(){
-        let mut serial=String::from("AluminOS: SMP BEGIN cpus=4\n");
+        let mut serial=String::from("AluminOS: SMP BEGIN cpus=4\nAluminOS: SMP ONLINE cpus=4 mask=0xf\n");
         for cpu in 0..4{serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
         serial+="AluminOS: SMP PASS cpus=4\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n";
         assert!(validate_browser_owner(&serial).is_err());
@@ -449,7 +510,7 @@ mod browser_owner_tests {
 
 /// Application-independent runtime: two real Send tasks per discovered home.
 pub fn validate_runtime(serial: &str, cpus: usize) -> Result<(), String> {
-    validate_topology(serial, cpus)?;
+    validate_topology_with_admission(serial, cpus, true)?;
     let mut expected = Vec::new();
     for cpu in 0..cpus {
         expected.push(format!("AluminOS: SMP-RUNTIME PREEMPT id={cpu} no-yield=true integer=true fp=true"));
@@ -467,7 +528,8 @@ mod runtime_tests {
     #[test]
     fn runtime_requires_each_home_and_complete_retirement() {
         for cpus in [2,3,4,8] {
-            let mut serial=format!("AluminOS: SMP BEGIN cpus={cpus}\n");
+            let mask = u64::MAX >> (64 - cpus);
+            let mut serial=format!("AluminOS: SMP BEGIN cpus={cpus}\nAluminOS: SMP ONLINE cpus={cpus} mask={mask:#x}\n");
             for cpu in 0..cpus {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
             serial+=&format!("AluminOS: SMP PASS cpus={cpus}\n");
             assert!(validate_runtime(&serial,cpus).is_err());
@@ -519,7 +581,7 @@ pub fn validate_http_stress(serial: &str) -> Result<(), String> {
 
 /// Reject incomplete/malformed deadline evidence; values are real guest ns.
 pub fn validate_deadlines(serial: &str, cpus: usize) -> Result<(), String> {
-    validate_topology(serial,cpus)?;
+    validate_topology_with_admission(serial, cpus, true)?;
     let rows: Vec<_> = serial.lines().filter(|s|s.starts_with("AluminOS: DEADLINE ")).collect();
     if rows.len()!=7 || rows[6]!="AluminOS: DEADLINE PASS samples=600000 owner=0 producer=1 early=0" {
         return Err("missing or duplicate deadline evidence".into());
@@ -552,7 +614,7 @@ mod deadline_tests {
     use super::*;
     #[test]
     fn rejects_missing_classes_samples_and_unparked_remote() {
-        let mut serial="AluminOS: SMP BEGIN cpus=4\n".to_owned();
+        let mut serial="AluminOS: SMP BEGIN cpus=4\nAluminOS: SMP ONLINE cpus=4 mask=0xf\n".to_owned();
         for cpu in 0..4 {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
         serial+="AluminOS: SMP PASS cpus=4\n";
         assert!(validate_deadlines(&serial,4).is_err());

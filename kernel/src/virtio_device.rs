@@ -128,21 +128,18 @@ mod native {
         device: &'static Device<'static>,
         domain: &'static Domain<'static, 'static>,
         frames: &'static Frames,
-        #[cfg(target_arch="x86_64")]
         translated_buffer: Option<DeviceBuffer<'static,'static,'static,'static>>,
         bars: [Option<ManuallyDrop<Bar<'static>>>; 6],
         runtime: Option<Arc<RuntimeDevice>>,
-        #[cfg(feature="test-input-latency")]
-        image_map_profile: Option<(u64,u64,usize)>,
-        #[cfg(feature="test-smp-host")]
+        pub(crate) block_fault: Option<crate::block_fault::Kind>,
+
+            image_map_profile: Option<(u64,u64,usize)>,
         msix: Option<crate::pci_device::MsixLayout>,
     }
     impl Backend {
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn service_source(&self) -> Result<crate::arch::irq_boot::ServiceSource, Error> {
             crate::arch::irq_boot::service_source(self.domain).map_err(|_|Error::Backend)
         }
-        #[cfg(feature="test-smp-host")]
         pub(crate) fn enable_service_msi(&self, route: &crate::arch::irq_boot::ServiceRoute) -> Result<(), Error> {
             self.device.enable_service_msi(route.message).map_err(|_| Error::Backend)
         }
@@ -151,7 +148,6 @@ mod native {
         pub(crate) fn allocate_dma(&mut self, bytes:usize) -> Result<DeviceBuffer<'static,'static,'static,'static>,Error> {
             if self.runtime().is_some() || bytes==0 {return Err(Error::Backend);}
             let _mask=Mask::new(self.host);
-            #[cfg(target_arch="x86_64")]
             if let Some(buffer) = self.translated_buffer.take() {
                 return if bytes <= buffer.len() { Ok(buffer) } else { Err(Error::Bounds) };
             }
@@ -178,8 +174,7 @@ mod native {
     }
     pub(crate) struct Memory {
         buffer:ManuallyDrop<DeviceBuffer<'static,'static,'static,'static>>,
-        #[cfg(feature="test-block-fault")]
-        observer:crate::block_fault::Observer,
+        observer: Option<crate::block_fault::Observer>,
     }
 
     /// The sole boot thread must own the passed Device. All borrowed backing
@@ -203,14 +198,11 @@ mod native {
             let domain = Domain::admit(device, platform).map_err(|_| Error::Backend)?;
             Ok(Box::leak(Box::new(domain)))
         };
-        #[cfg(target_arch="x86_64")]
         let (domain, translated_buffer) = if interpreter.dma_tables().map_err(|_|Error::Backend)?.dmar.is_some()
             {
             let (domain, buffer) = Domain::admit_dmar(host, device, frames, interpreter).map_err(|_|Error::Backend)?;
             (domain, Some(buffer))
         } else { (direct()?, None) };
-        #[cfg(not(target_arch="x86_64"))]
-        let domain = direct()?;
         // Missing BARs remain absent. A required BAR that failed native admission
         // causes core capability discovery to fail; no numeric mapping is made.
         let bars =
@@ -221,10 +213,11 @@ mod native {
             domain,
             frames,
             bars,
-            #[cfg(target_arch="x86_64")] translated_buffer,
+            translated_buffer,
             runtime: None,
-            #[cfg(feature="test-input-latency")] image_map_profile:None,
-            #[cfg(feature="test-smp-host")]
+            block_fault: None,
+
+            image_map_profile:None,
             msix: None,
         };
         interrupts_disabled(|o, w| backend.config_read(o, w))?;
@@ -238,33 +231,31 @@ mod native {
     // coherent DMA barrier. There is no alternate pixel writer or DMA alias.
     unsafe impl aluminos_virtio::gpu::SurfaceTransport for Backend {
         fn flush_stamp(&self) -> Option<u64> {
-            if cfg!(feature="test-input-latency") { Some(self.host.now_ns()) } else { None }
+            if crate::browser_diagnostics::BrowserProfile::InputLatency.selected() { Some(self.host.now_ns()) } else { None }
         }
         fn record_flush(&mut self, stamp: u64, resource: u32, rect: aluminos_virtio::gpu::Rect) {
             // Report mapping only after the flush fences, so this diagnostic
             // does not add serial output before the measured host endpoint.
-            #[cfg(feature="test-input-latency")]
+
             if let Some((begin,end,entries))=self.image_map_profile.take() {
                 crate::browser_guest::latency_record(format_args!("input-latency stage=dma-image-map begin-ns={begin} end-ns={end} entries={entries} resource={resource}"));
             }
-            #[cfg(feature="test-input-latency")]
+
             crate::browser_guest::latency_record(format_args!("input-latency stage=flush-issued ns={stamp} resource={resource} rect={},{},{},{}",rect.x,rect.y,rect.width,rect.height));
-            let _ = (stamp, resource, rect);
         }
         type Backing = crate::dma::ImageBacking<'static, 'static, 'static>;
         fn map_image(&mut self, image: aluminos_scene::Image) -> Result<Self::Backing, Error> {
             let _mask = Mask::new(self.host);
-            #[cfg(feature="test-input-latency")]
-            let begin=self.host.now_ns();
+
+            let begin=self.flush_stamp();
             let result=self.domain.map_image(self.host, image).map_err(|_| Error::Backend);
-            #[cfg(feature="test-input-latency")]
-            { self.image_map_profile=result.as_ref().ok().map(|backing|
+
+            if let Some(begin)=begin { self.image_map_profile=result.as_ref().ok().map(|backing|
                 (begin,self.host.now_ns(),aluminos_virtio::gpu::Backing::entries(backing).len())); }
             result
         }
     }
 
-    #[cfg(feature="test-smp-host")]
     impl aluminos_virtio::InterruptSetup for Backend {
         type Route = crate::arch::irq_boot::ServiceRoute;
         fn prepare_interrupts(&mut self, route: &Self::Route) -> Result<u16, Error> {
@@ -377,8 +368,7 @@ mod native {
                 return Err(Error::Bounds);
             }
             let buffer = Memory {buffer:ManuallyDrop::new(self.allocate_dma(layout.bytes)?),
-                #[cfg(feature="test-block-fault")]
-                observer:crate::block_fault::Observer::new(layout),
+                observer: self.block_fault.map(|kind| crate::block_fault::Observer::new(layout, kind)),
             };
             if buffer.address() % 16 != 0
                 || buffer.len() < layout.bytes
@@ -410,13 +400,10 @@ mod native {
                 // whole scalar bounds/alignment were checked before either half.
                 unsafe { self.buffer.read_u16(o) }.map_err(|_| Error::Backend)
             })?;
-            #[cfg(feature="test-block-fault")]
-            {
-                // Faults affect only observed metadata, after real DMA read and
-                // acquisition. SplitQueue also retains its normal acquire.
-                self.acquire();return Ok(self.observer.after_acquire(offset,width,actual));
+            if let Some(observer) = &mut self.observer {
+                crate::arch::dma::acquire();
+                return Ok(observer.after_acquire(offset, width, actual));
             }
-            #[cfg(not(feature="test-block-fault"))]
             Ok(actual)
         }
         fn write(&mut self, offset: usize, width: Width, value: u64) -> Result<(), Error> {

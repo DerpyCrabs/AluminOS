@@ -59,7 +59,7 @@ impl Applications{
             let next=if effect==Effect::Move{Some(mutation.moved(&entry.target)?)}else{None};
             changes.push(Change{id:entry.id,before,phase:entry.phase,next});
         }
-        let owner=if self.path_owner!=0{self.path_owner}else{NEXT_OWNER.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::Exhausted)?};
+        let owner=if self.path_owner!=0{self.path_owner}else{NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|value|value.checked_add(1)).map_err(|_|Error::Exhausted)?};
         self.path_owner=owner;Ok(ApplicationUpdate{owner,mutation,changes})
     }
     fn accepts_path_change(&self,update:&ApplicationUpdate)->bool{

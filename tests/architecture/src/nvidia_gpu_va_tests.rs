@@ -1,5 +1,4 @@
-#[path="../../../kernel/src/nvidia_gpu_va.rs"]
-mod va;
+use crate::nvidia_gpu_va as va;
 use va::{Space,Error};
 const BASE:u64=0x200000;
 #[test]

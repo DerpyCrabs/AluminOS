@@ -16,10 +16,41 @@
 namespace AluminOS {
 static NativeAudioBackend const* backend;
 static NativeAudioBackend const* usb_backend;
-void install_native_audio_backend(NativeAudioBackend const* value, NativeAudioBackend const* usb) { backend = value; usb_backend = usb; }
+static NativeAudioBackend const* virtio_backend;
+static bool diagnostic_controls;
+static Mutex diagnostic_mutex;
+static RefPtr<Audio::PlaybackStream> diagnostic_stream;
+void install_native_audio_backend(NativeAudioBackend const* value, NativeAudioBackend const* usb, NativeAudioBackend const* virtio, bool controls)
+{
+    backend = value;
+    usb_backend = usb;
+    virtio_backend = virtio;
+    diagnostic_controls = controls;
+}
+extern "C" uint32_t aluminos_audio_diagnostic_control(uint32_t action)
+{
+    RefPtr<Audio::PlaybackStream> stream;
+    {
+        MutexLocker lock(diagnostic_mutex);
+        if (!diagnostic_stream) return 2;
+        if (action == 2) swap(stream, diagnostic_stream);
+        else stream = diagnostic_stream;
+    }
+    if (action == 2) {
+        native_diagnostic("AUDIO-CONTROL released\n");
+        return 0;
+    }
+    if (action != 1) return 3;
+    native_diagnostic("AUDIO-CONTROL discard-request\n");
+    stream->discard_buffer_and_suspend()
+        ->when_resolved([] { native_diagnostic("AUDIO-CONTROL discard-resolved\n"); })
+        .when_rejected([](auto&&) { native_diagnostic("AUDIO-CONTROL discard-rejected\n"); });
+    return 0;
+}
 static NativeAudioBackend const* selected_backend()
 {
     if (usb_backend && usb_backend->home() >= 0) return usb_backend;
+    if (virtio_backend && virtio_backend->home() >= 0 && (!backend || backend->home() < 0)) return virtio_backend;
     return backend;
 }
 Audio::AudioDeviceEnumeration native_audio_devices()
@@ -27,7 +58,9 @@ Audio::AudioDeviceEnumeration native_audio_devices()
     Audio::AudioDeviceEnumeration devices;
     auto* selected = selected_backend();
     if (!selected || selected->home() < 0) return devices;
-    if (selected->completion_clock)
+    if (selected == virtio_backend)
+        devices.outputs.append({ "native-virtio-audio", "VirtIO audio", "native-virtio-audio", 48000, 2, true });
+    else if (selected->completion_clock)
         devices.outputs.append({ "native-usb-audio", "USB audio", "native-usb-audio", 48000, 2, true });
     else
         devices.outputs.append({ "native-display-audio", "Display audio", "native-display-audio", 48000, 2, true });
@@ -272,6 +305,10 @@ NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(Out
     if (!backend) return PlaybackStream::CreatePromise::rejected(Error::from_string_literal("No native audio device"));
     auto stream = adopt_ref(*new AluminOS::NativePlaybackStream(*backend, move(callback)));
     if (!stream->start(initial)) return PlaybackStream::CreatePromise::rejected(Error::from_string_literal("Native audio device is unavailable or busy"));
+    if (AluminOS::diagnostic_controls) {
+        MutexLocker lock(AluminOS::diagnostic_mutex);
+        AluminOS::diagnostic_stream = stream;
+    }
     return PlaybackStream::CreatePromise::resolved(move(stream));
 }
 }

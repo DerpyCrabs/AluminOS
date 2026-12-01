@@ -8,7 +8,7 @@ use aluminos_scheduler::{Task,Thread,JoinHandle,Exit};
 use aluminos_usb::{Error,storage_directory::Owner,input_queue::Queue};
 use crate::{completion_event::{self,Registration},usb_device::NativeUsb,usb_storage::RequestWake,usb_storage_probe::Clients};
 fn masked<T>(f:impl FnOnce()->T)->T{crate::arch::runtime::with_local_interrupts_masked(f)}
-pub(crate) enum Command {Led(Led,bool),Timeout,Reconnect,WriteWatch,Watch,Diagnostic,Clients(Clients)}
+pub(crate) enum Command {Led(Led,bool),Timeout,Reconnect,WriteWatch,Watch,Clients(Clients)}
 struct State {capabilities:Capabilities,input:Queue,commands:VecDeque<Command>,failed:bool}
 struct Shared {state:spin::Mutex<State>,event:Arc<completion_event::Event>,stop:AtomicBool,notify:Option<Arc<dyn RequestWake>>}
 impl RequestWake for Shared {fn request(&self){self.event.notify();}}
@@ -103,7 +103,6 @@ fn run(device:&mut NativeUsb,shared:&Shared,thread:&dyn Thread)->Result<(),Error
                 Command::Led(led,on)=>{match device.set_led(led,on){Ok(())|Err(aluminos_input::Error::Unsupported)=>{},Err(_)=>return Err(Error::Controller)}},
                 Command::Timeout=>device.storage_timeout_probe(),Command::Reconnect=>device.storage_reconnect(),
                 Command::WriteWatch=>device.storage_write_watch(),Command::Watch=>device.storage_watch(),
-                Command::Diagnostic=>device.storage_diagnostic(),
                 Command::Clients(mut clients)=>{device.storage_consumer_finished(&mut clients);masked(||drop(clients));},
             }
         }

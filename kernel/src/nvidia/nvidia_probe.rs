@@ -20,13 +20,14 @@ mod gr_channel;
 #[cfg(not(test))]
 #[path="nvidia_video_channel.rs"]
 mod video_channel;
-#[cfg(all(not(test),feature="test-nvidia-compute"))]
+#[cfg(not(test))]
 #[path="nvidia_compute_image.rs"]
 mod compute_image;
-#[cfg(all(not(test),feature="test-nvidia-compute"))]
+#[cfg(not(test))]
 #[path="nvidia_compute_memory.rs"]
 mod compute_memory;
 
+#[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
 #[derive(Debug)]
 pub enum Error {
     #[cfg(not(test))]
@@ -127,7 +128,7 @@ pub struct Evidence {
     pub copy_irq:u32,
     pub gr_completions:u32,
     pub gr_submissions:u32,
-    #[cfg(feature="test-nvidia-compute")] pub compute_stores:u32,
+    pub compute_stores:u32,
     pub fault_wait:(u32,u64),
     pub displays:(u32,u32),
     pub display_engine:(u32,u8,u8),
@@ -220,13 +221,15 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     *stage=crate::pci_device::ClaimStage::DmaAdmission;
-    if !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) && launch.platform(interpreter).is_ok() {return Err(HostError::Denied.into());}
     let dma_proof=launch.nvidia_dma().ok_or(HostError::Denied)?;
     let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof).map_err(|_|HostError::Denied)?;
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
     let domain:&'static crate::dma::Domain<'static,'static>=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
     drop(pmc);
-    let mut hda_device=Some(crate::hda_device::start(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?);
+    let audio=crate::pci_device::claim_nvidia_audio(device,inventory,stage)?;
+    let audio_platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof)
+        .map_err(|_|HostError::Denied)?;
+    let mut hda_device=Some(crate::hda_device::start(audio,host,frames,audio_platform).map_err(Error::Hda)?);
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -931,6 +934,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         }
         let mut copy=RetainedCopy::prepare(device,host,domain,frames,&mut queues,&mut tx_head,&mut tail,&mut sequence,
             client,device_handle,subdevice_handle,vaspace_handle,memory_extent.0+65536,&targets)?;
+        copy.verify_every_upload = launch.diagnostic == crate::browser_diagnostics::Diagnostic::NvidiaRetained;
         copy.initialize_scanouts()?;
         Some(copy)
     } else {None};
@@ -1091,8 +1095,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
                 };
                 return Ok(Started::Display(RetainedDisplay {startup:([startup_firmware-startup_prom,startup_display-startup_firmware,aluminos_acpi::host::Host::now_ns(host)-startup_display],vbios.bytes.len()),audio:hda_device.take(),
-                    #[cfg(feature="native-mesa")] completion_event:None,
-                    #[cfg(feature="native-hda")] audio_retirement:None,
+                    completion_event:None,
+                    audio_retirement:None,
                     shutdown,display_instance,display_table,direct_images:alloc::vec::Vec::new(),next_direct_context:0xc9000000,bar1_root,cpu_vram:None,framebuffer_bytes:layout.fb,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
@@ -1256,7 +1260,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle,root)?;
     let mut work_token=0;let mut copy_irq=0;let mut fault_events=0;let mut fault_wait=(0,0);let mut gr_completions=0;let mut gr_submissions=0;
-    #[cfg(feature="test-nvidia-compute")] let mut compute_stores=0;
+    let mut compute_stores=0;
     for (fault,gr) in [(true,None),(false,None),
         (false,Some(crate::nvidia_gr::Class::Graphics)),(false,Some(crate::nvidia_gr::Class::Compute))] {
         let engine=if gr.is_some() {crate::nvidia_gsp_init::ChannelEngine::Graphics}
@@ -1293,7 +1297,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             let subcontexts=u32::from_le_bytes(gr_info[8..12].try_into().unwrap());
             crate::nvidia_gr::include_subcontext_headers(&mut info,&pdb,subcontexts,0).map_err(|_|HostError::Invalid)?;
             let context=gr_channel::Channel::prepare(device,host,domain,frames,&info,method_bytes,
-                memory_extent.0+65536,gr.unwrap())?;
+                memory_extent.0+65536,gr.unwrap(),launch.diagnostic == crate::browser_diagnostics::Diagnostic::NvidiaCompute)?;
             let context_root=context.root();
             let promote=context.promotion(client,channel)?;
             // Keep the whole owner even after the channel is freed: firmware
@@ -1399,8 +1403,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         }
                         if channel.completed()!=514 || channel.poll().is_ok() {return Err(HostError::Invalid.into());}
                         gr_submissions+=channel.completed();
-                        #[cfg(feature="test-nvidia-compute")]
-                        if gr==Some(crate::nvidia_gr::Class::Compute) {
+
+                        if launch.diagnostic == crate::browser_diagnostics::Diagnostic::NvidiaCompute && gr==Some(crate::nvidia_gr::Class::Compute) {
                             channel.verify_probe(0)?;
                             for i in 0..compute_image::COUNT {
                                 channel.begin_probe(i)?;
@@ -1556,7 +1560,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Started::Probe(Evidence { hda, inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, #[cfg(feature="test-nvidia-compute")] compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations, cadence }))
+    Ok(Started::Probe(Evidence { hda, inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations, cadence }))
 }
 
 #[cfg(not(test))]
@@ -2290,13 +2294,10 @@ enum PendingScanout {
 #[cfg(not(test))]
 impl ScanoutDisplay<'_,'_,'_,'_,'_> {
     fn observe(&self,kind:u64,detail:u64) {
-        #[cfg(feature="test-browser")]
         {
             use aluminos_acpi::host::Host;
             crate::ux_trace::record(self.commands.host.now_ns(),kind,u64::from(self.window),self.serial+1,detail);
         }
-        #[cfg(not(feature="test-browser"))]
-        let _=(kind,detail);
     }
     fn describe_source(&self) {
         if self.serial!=0 {return;}
@@ -2330,7 +2331,7 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         self.submit_surface_mode(next,None,mode)
     }
     fn submit_surface_mode(&mut self,next:usize,tiled:Option<(crate::nvidia_display::BlockLinearSurface,u32)>,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
-        use aluminos_acpi::host::{Host,HostError};
+        use aluminos_acpi::host::Host;
         if let Some(copy)=self.copy.as_deref() {
             for (i,ns) in copy.timings.iter().enumerate() {self.observe(30+i as u64,*ns);}
         }
@@ -2393,7 +2394,6 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         if damage.is_empty() {return Ok(aluminos_display::Presentation {copied_bytes:0});}
         // Full inactive surface for now. The retained path stages directly in
         // owned DMA memory; the finite probe preserves its PRAMIN oracle.
-        #[cfg(feature="test-browser")]
         self.observe(25,crate::ux_trace::frame_revision());
         let mut result=if let Some(copy)=self.copy.as_deref_mut() {
             let surface=self.surface;copy.stage(surface,|bytes|surface.stage_image(bytes,&image))?
@@ -2419,7 +2419,6 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
     fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
     fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
         if self.failed || self.pending.is_some() {return Err(aluminos_display::Error::Device);}
-        #[cfg(feature="test-browser")]
         self.observe(25,crate::ux_trace::frame_revision());
         if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(surface,|bytes|surface.stage_frame(bytes,frame))?;}
         else {self.surface.stage_frame(&mut self.staging,frame)?;}
@@ -2509,7 +2508,6 @@ impl RetainedOutputIrq {
         if regs.read32(bank*4)?&bit!=0 {
             regs.write32(bank*4,bit)?;let _=regs.read32(bank*4)?;
             if !self.render_logged {
-                #[cfg(feature="test-browser")]
                 crate::browser_guest::native_failure(format_args!("render-irq-delivered vector={vector} count={}",self.route.binding.count()));
                 self.render_logged=true;
             }
@@ -2529,7 +2527,6 @@ impl RetainedOutputIrq {
         let mut regs=device.bar_window(0,0xb81000,4096)?;
         regs.write32(bank*4,bit)?;let _=regs.read32(bank*4)?;
         if !self.display_logged {
-            #[cfg(feature="test-browser")]
             crate::browser_guest::native_failure(format_args!("scanout-irq-pending vector={} window={window} count={}",self.display_vector,self.route.binding.count()));
             self.display_logged=true;
         }
@@ -2544,7 +2541,6 @@ impl RetainedOutputIrq {
         let _=regs.read32(bank*4)?;
         let count=self.route.binding.count();
         if !self.logged && count!=0 {
-            #[cfg(feature="test-browser")]
             crate::browser_guest::native_failure(format_args!("copy-irq-delivered vector={} count={count}",self.vector));
             self.logged=true;
         }
@@ -2553,12 +2549,13 @@ impl RetainedOutputIrq {
 }
 #[cfg(not(test))]
 struct RetainedCopy {
+    verify_every_upload: bool,
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer, data:Option<RetainedBuffer>, readback:Option<RetainedBuffer>,
     _methods:RetainedBuffer,_tables:RetainedBuffer,irq:RetainedOutputIrq,
     rm_handles:[u32;4],
-    instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],pending:Option<PendingCopy>,
+    instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,timings:[u64;4],pending:Option<PendingCopy>,
     surface:crate::nvidia_display::Surface,
     scanouts:alloc::vec::Vec<(crate::nvidia_display::Surface,(u64,u64),u64)>,
 }
@@ -2665,8 +2662,8 @@ impl RetainedCopy {
             Error::DisplayIrqTable {count,entry,categories}
         })?;
         let irq=RetainedOutputIrq::prepare(device,domain,vector,display_vector)?;
-        Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,rm_handles:[group,context,channel,copy],
-            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,scanouts})
+        Ok(Self {verify_every_upload:false,device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,rm_handles:[group,context,channel,copy],
+            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,timings:[0;4],pending:None,surface,scanouts})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
         let mut bus=self.device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
@@ -2726,7 +2723,7 @@ impl RetainedCopy {
         Ok(())
     }
     fn begin_upload(&mut self,extent:(u64,u64))->Result<(),Error> {
-        self.begin_upload_surface(self.surface,extent,self.verified==0 || !cfg!(feature="test-browser-nvidia"))
+        self.begin_upload_surface(self.surface,extent,self.verified==0 || self.verify_every_upload)
     }
     fn begin_upload_surface(&mut self,surface:crate::nvidia_display::Surface,extent:(u64,u64),verify:bool)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
@@ -2808,9 +2805,8 @@ impl RetainedCopy {
             self.verified+=1;
         }
         let end=self.host.now_ns();
-        let elapsed=end.checked_sub(start).ok_or(HostError::Internal)?;
-        self.timings=[submitted-start,fenced-submitted,drained-fenced,end-drained];
-        self.total_ns+=elapsed;self.max_ns=self.max_ns.max(elapsed);
+        let elapsed=|later:u64,earlier:u64|later.checked_sub(earlier).ok_or(HostError::Internal);
+        self.timings=[elapsed(submitted,start)?,elapsed(fenced,submitted)?,elapsed(drained,fenced)?,elapsed(end,drained)?];
         self.put=next;self.serial=serial;self.failed=false;Ok(true)
     }
 
@@ -2880,7 +2876,6 @@ impl RetainedControl {
         check_rm_reply(&reply,&pending.request)?;
         let sequence=self.sequence.checked_add(1).ok_or(HostError::Invalid)?;
         self.demand.acknowledged(pending.started).map_err(Error::DisplayCaps)?;
-        #[cfg(feature="test-browser")]
         {
             crate::ux_trace::record(end,34,0,0,end-pending.started);
             crate::ux_trace::record(end,39,0,0,pending.poll_ns);
@@ -2903,8 +2898,8 @@ enum PendingPresentation {
 pub struct RetainedDisplay {
     startup:([u64;3],usize),
     audio:Option<crate::hda_device::Device>,
-    #[cfg(feature="native-mesa")] completion_event:Option<crate::completion_event::Registration>,
-    #[cfg(feature="native-hda")] audio_retirement:Option<crate::native_hda::Retirement>,
+    completion_event:Option<crate::completion_event::Registration>,
+    audio_retirement:Option<crate::native_hda::Retirement>,
     bar1_root:Option<u64>,
     cpu_vram:Option<retained_render::CpuVram>,
     framebuffer_bytes:u64,
@@ -2925,21 +2920,18 @@ pub struct RetainedDisplay {
 }
 #[cfg(not(test))]
 impl RetainedDisplay {
-    #[cfg(feature="native-mesa")]
     pub(crate) fn completion_event(&mut self)->Option<alloc::sync::Arc<crate::completion_event::Event>> {
         if self.completion_event.is_none() {
             self.completion_event=Some(crate::completion_event::Registration::new(0,self.copy.irq.route.binding.source())?);
         }
         Some(self.completion_event.as_ref()?.event())
     }
-    #[cfg(feature="native-mesa")]
     pub(crate) fn interrupt_event(&mut self)->Option<alloc::sync::Arc<crate::completion_event::Event>> {
         self.completion_event()?;
         Some(self.completion_event.as_ref()?.interrupt_event())
     }
     /// Drain owned interrupt latches independently of receipt polling. A late
     /// IRQ must not remain asserted after its request has already retired.
-    #[cfg(feature="native-mesa")]
     pub(crate) fn service_completion_interrupts(&mut self)->Result<u32,Error> {
         let result=(|| {
             let mut windows=0u32;
@@ -2967,7 +2959,6 @@ impl RetainedDisplay {
         if result.is_err(){self.control.failed=true;}
         result
     }
-    #[cfg(feature="native-hda")]
     pub(crate) fn install_audio(&mut self,admission:crate::native_hda::Admission,report:crate::native_hda::Report)->Result<(),Error>{
         let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;
         self.audio_retirement=Some(crate::native_hda::install(audio,admission,report).map_err(Error::Hda)?);
@@ -2980,8 +2971,8 @@ impl RetainedDisplay {
         Ok(())
     }
     pub fn startup_timing(&self)->([u64;3],usize) {self.startup}
-    pub fn copy_evidence(&self)->(u32,u32,u64,u64) {
-        (self.copy.serial,self.copy.verified,self.copy.total_ns,self.copy.max_ns)
+    pub fn copy_evidence(&self)->(u32,u32,u64) {
+        (self.copy.serial,self.copy.verified,self.copy.timings.iter().sum())
     }
     fn primary<T>(&mut self,run:impl FnOnce(&mut ScanoutDisplay<'_,'static,'static,'static,'static>)->T)->T {self.with_output(0,run)}
     // Internal callers obtain index from a validated output or its owned lease.

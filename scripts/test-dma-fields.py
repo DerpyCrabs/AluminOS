@@ -30,6 +30,7 @@ fn main() {
   assert_eq!(b.read_u64(8).unwrap(),0x0123456789abcdef);
   assert_eq!(WRITES.with(Cell::get),1);assert_eq!(READS.with(Cell::get),1);
   assert_eq!(std::slice::from_raw_parts(b.base.add(8),8),[0xef,0xcd,0xab,0x89,0x67,0x45,0x23,1]);
+  b.write_u32(4,0x12345678).unwrap();assert_eq!(b.read_u32(4).unwrap(),0x12345678);
   b.write_u16(0,0x1234).unwrap();assert_eq!(b.read_u16(0).unwrap(),0x1234);
   b.write_u64(24,u64::MAX).unwrap();assert_eq!(b.read_u64(24).unwrap(),u64::MAX);
   let before=storage;
@@ -38,7 +39,7 @@ fn main() {
    assert_eq!(b.write_u64(offset,0),Err(Error::Bounds));
   }
   assert_eq!(storage,before);
-  assert_eq!(WRITES.with(Cell::get),3);assert_eq!(READS.with(Cell::get),3);
+  assert_eq!(WRITES.with(Cell::get),4);assert_eq!(READS.with(Cell::get),4);
  }
 }
 '''

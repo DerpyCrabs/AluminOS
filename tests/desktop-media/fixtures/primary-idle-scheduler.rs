@@ -16,7 +16,7 @@ fn idle_composition(deadline:Option<u64>)->(Rc<Pin<Box<Scheduler<'static,IdleClo
 }
 fn handoff(host:&BootstrapHost,scheduler:&Scheduler<'_,IdleClock>)->bool {
     let receipt=host.primary_idle_events();host.dispatch().unwrap();
-    primary_idle::try_once(host,scheduler,receipt).unwrap()
+    primary_idle::try_once(host,scheduler,receipt,true).unwrap()
 }
 #[test]
 fn composed_idle_existing_legacy_poll_is_busy_while_deadline_handoff_waits() {
@@ -47,7 +47,7 @@ fn composed_idle_actual_foreground_input_and_network_work_wake_once() {
 #[test]
 fn composed_idle_queued_work_without_runnable_wake_vetoes_until_drained() {
     let (scheduler,_,host)=idle_composition(Some(10_000_000));let receipt=host.primary_idle_events();host.queue(||());
-    assert!(!primary_idle::try_once(&host,&scheduler,receipt).unwrap());
+    assert!(!primary_idle::try_once(&host,&scheduler,receipt,true).unwrap());
     assert!(handoff(&host,&scheduler));
 }
 #[test]

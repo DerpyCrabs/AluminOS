@@ -69,8 +69,11 @@ impl HostMappings {
 
     pub(crate) fn map(&self, pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, Error> {
         self.transaction(|active| {
+            let blocks = active.report().block_leaves;
             // SAFETY: exclusive owner, authenticated local boundary, real Pages.
-            unsafe { active.map_owned_inner(pages, layout) }.map_err(Error::OwnedMemory)
+            let mapping = unsafe { active.map_owned_inner(pages, layout) }.map_err(Error::OwnedMemory)?;
+            self.active.add_blocks((active.report().block_leaves - blocks) as u64);
+            Ok(mapping)
         })
     }
     pub(crate) fn protect(&self, owner: &mut OwnedMapping, access: Access) -> Result<(), Error> {
@@ -98,10 +101,6 @@ impl HostMappings {
         self.transaction(|active| active.with_display(operation).map_err(Error::OwnedMemory))
             .map_err(|_| super::Error::Input("display mapping transaction"))
     }
-    pub(crate) fn present(&self, frame: &aluminos_scene::Frame) -> Result<(), super::Error> {
-        self.transaction(|active| active.present_display(frame).map_err(Error::OwnedMemory))
-            .map_err(|_| super::Error::Input("display mapping transaction"))
-    }
     /// # Safety
     /// Caller authenticates permanent MMIO backing/aperture and excludes all RAM.
     pub(crate) unsafe fn extend(&self, mapping: Mapping) -> Result<InspectionReport, Error> {
@@ -113,8 +112,5 @@ impl HostMappings {
 }
 
 fn mapping_event(event:owner::Event) {
-    #[cfg(feature="test-x86-smp-memory")]
     crate::arch::smp::mapping_event(matches!(event,owner::Event::Acquired));
-    #[cfg(not(feature="test-x86-smp-memory"))]
-    let _=event;
 }

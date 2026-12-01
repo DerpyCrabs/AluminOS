@@ -1,12 +1,10 @@
 //! Architecture-specific host integration of the production interrupt backend.
 use aluminos_platform::Error;
-#[cfg(target_arch = "aarch64")]
-#[path = "interrupt.rs"]
-mod arm_interrupt;
-#[cfg(target_arch = "aarch64")]
+#[path = "its_fields.rs"]
+mod its_fields;
 #[test]
 fn its_command_fields_and_rejections() {
-    use arm_interrupt::{mapd, mapti};
+    use its_fields::{mapd, mapti};
     assert_eq!(
         mapd(0x1234, 0x34560000, 5),
         Ok([0x1234_00000008, 4, 0x8000_0000_3456_0000, 0])
@@ -24,10 +22,9 @@ fn its_command_fields_and_rejections() {
         assert_eq!(mapti(0, 0, intid), Err(Error::InvalidInterrupt));
     }
 }
-#[cfg(target_arch = "aarch64")]
 #[test]
 fn table_policy_arm_rejects_unsupported_its_extents() {
-    use arm_interrupt::its_table_extent_is_valid as valid;
+    use its_fields::its_table_extent_is_valid as valid;
     assert!(valid(0x10000, 0x20000, 65536));
     assert!(valid(0x10000, (1u64 << 48) - 65536, 65536));
     for (base, physical, len) in [
@@ -45,10 +42,9 @@ fn table_policy_arm_rejects_unsupported_its_extents() {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
 #[test]
 fn its_target_uses_authenticated_destination_not_bootstrap_cpu() {
-    use arm_interrupt::its_target_address as target;
+    use its_fields::its_target_address as target;
     // Aff3/Aff2/Aff1/Aff0 packing and Processor_Number are independent.
     let affinity = 0x12_0034_5678u64;
     let rdtyper = (0x1234_5678u64 << 32) | (37 << 8) | 1;

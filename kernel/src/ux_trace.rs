@@ -181,7 +181,7 @@ mod tests {
     }
     #[test]
     fn paint_observation_excludes_service_switches_and_cannot_be_reassigned() {
-        let observation=TaskObservation::new();
+        let observation=&PAINT_TASK;
         assert!(!observation.contains(0));assert!(!observation.contains(7));
         assert_eq!(observation.select(0),Err(()));
         assert_eq!(observation.select(14),Ok(()));
@@ -231,6 +231,19 @@ mod tests {
         let mut stages=std::vec::Vec::new();
         TRACE.recent_input_stages(|a,b|stages.push((a,b)));
         assert_eq!(stages,[(4,4)]);
+    }
+    #[test]
+    fn published_frame_retains_model_revision_and_scanout_state() {
+        record(8, 10, 0, 0, 0);
+        let model = revision();
+        assert_ne!(model, 0);
+        let previous = enter_frame(model);
+        assert_eq!(frame_revision(), model);
+        assert_eq!(enter_frame(previous), model);
+        record(9, 46, 0, 0, 0);
+        assert!(scanout_started());
+        let virtual_base = core::ptr::from_ref(&BUFFER) as u64 - 4096;
+        assert_eq!(location(8192, virtual_base), (12288, core::mem::size_of::<Buffer>()));
     }
     #[test]
     fn stable_layout_and_wrap_have_no_stale_committed_records() {

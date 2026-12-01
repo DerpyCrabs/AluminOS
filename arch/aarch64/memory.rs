@@ -21,34 +21,27 @@ use crate::{
 use aluminos_acpi::{AcpiMemoryRegion, SerialKind, SerialPort};
 use aluminos_memory::{
     Manifest, Mapping, MemoryKind, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
-    tables::{InspectionReport, VerifiedTables, build},
+    tables::{InspectionReport, VerifiedTables},
 };
+#[cfg(not(test))]
+use aluminos_memory::tables::build;
 use core::arch::asm;
 
 // Observations use only the already-initialized runtime clock. Bootstrap
 // extensions pass None; no timer is constructed or raw counter read added here.
-#[cfg(feature="test-browser-google")]
+#[cfg(not(test))]
 type MappingProfileClock = super::time::CounterReader;
-#[cfg(not(feature="test-browser-google"))]
-type MappingProfileClock = ();
+#[cfg(not(test))]
 fn mapping_profile_start(clock: Option<&MappingProfileClock>) -> Option<u64> {
-    #[cfg(feature = "test-browser-google")]
-    { clock.and_then(|clock| clock.now_ticks().ok()) }
-    #[cfg(not(feature = "test-browser-google"))]
-    {
-        let _ = clock;
-        None
-    }
+    clock.and_then(|clock| clock.now_ticks().ok())
 }
+#[cfg(not(test))]
 fn mapping_profile_end(clock: Option<&MappingProfileClock>, stage: u8, started: Option<u64>) {
-    #[cfg(feature = "test-browser-google")]
     if let (Some(clock), Some(started)) = (clock, started) {
         if let Ok(now) = clock.now_ticks() {
-            crate::browser_guest::mapping_phase(stage, now.wrapping_sub(started), clock.frequency());
+            mapping_phase(stage, now.wrapping_sub(started), clock.frequency());
         }
     }
-    #[cfg(not(feature = "test-browser-google"))]
-    let _ = (clock, stage, started);
 }
 
 #[path = "mapping_owner.rs"]
@@ -71,7 +64,7 @@ pub struct Active {
     // Each successfully mapped owner contributes at least one intention.
     // Match the Google profile's admitted working set instead of discarding
     // retired holes after128 entries and growing VA/page-table highwater.
-    owned_ranges: owned_ranges::Arena<{ if cfg!(feature="test-browser-google") {MAP_CAPACITY} else {128} }>,
+    owned_ranges: owned_ranges::Arena<MAP_CAPACITY>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
     _final_tables: Option<FinalTables>,
@@ -81,12 +74,12 @@ pub struct Active {
     _transition_tables: TransitionTables,
     report: InspectionReport,
     roots: [u64; 2],
-    #[cfg(feature = "test-memory")]
-    probe_state: State,
-    #[cfg(feature = "test-memory")]
     probe_used: crate::memory_probe::ProbeSet,
 }
 impl Active {
+    // The current page-table policy has no write-combining RAM mapping.
+    pub fn contains_wc_ram(&self, _range: aluminos_memory::PhysRange, _hhdm: u64) -> bool { false }
+
     /// Numeric metadata promotion only; call after the authentic heap is ready.
     /// Retained boot intentions, hardware tables and journals stay unchanged.
     pub(crate) fn enable_memory_backed_metadata(&mut self)->Result<(),&'static str> {
@@ -95,6 +88,12 @@ impl Active {
         self.owned_ranges.enable_memory_backed()
     }
 
+    pub(super) fn reserve_diagnostic_metadata(&mut self, homes: usize) -> Result<(), &'static str> {
+        // Each worker can commit both ends of a reservation and leave alignment padding.
+        self._final_tables.as_mut().ok_or("mapping owner poisoned")?
+            .reserve_intentions(2 * homes).map_err(|_|"mapping intention capacity")?;
+        self.owned_ranges.reserve_holes(2 * homes)
+    }
     pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)->Option<aluminos_memory::PhysAddr> {
         self._final_tables.as_ref()?.normal_physical_extent(address,bytes)
     }
@@ -175,6 +174,7 @@ fn invalidate_mapping(range: VirtRange) {
     }
 }
 
+#[cfg(not(test))]
 impl Active {
     /// Add bounded RW/NX pages without replacing any existing mapping.
     /// Returns the fresh post-publication report. Preflight failures retain the
@@ -224,7 +224,6 @@ impl Active {
         let allocated = tables.report().table_pages;
         let started = mapping_profile_start(profile_clock);
         let plan = tables.prepare_extension::<W>(mapping).map_err(|error| {
-            #[cfg(feature="test-browser-google")]
             crate::browser_guest::native_failure(format_args!("ARM incremental preflight error={error:?} tables={allocated}"));
             let _=error;
             "ARM extension preflight rejected"
@@ -322,13 +321,12 @@ impl State {
             && other.sp & 15 == 0
     }
 }
-#[cfg(feature = "test-memory")]
 impl Active {
     pub(super) fn begin_probe(&mut self, case: crate::memory_probe::PostCase) -> Result<State, crate::memory_probe::ProbeError> {
         use crate::memory_probe::ProbeError;
         self.probe_used.claim(case)?;
         let state = capture();
-        if !state.same_controls(self.probe_state) || state.daif != 0x3c0 || format(state).is_err() {
+        if !state.same_controls(self.mapping_state) || state.daif != 0x3c0 || format_display(state, self.display.is_some()).is_err() {
             return Err(ProbeError::StateChanged);
         }
         self._final_tables
@@ -342,7 +340,7 @@ impl Active {
         use crate::memory_probe::ProbeError;
         let state = capture();
         if !state.same_controls(before) {
-            return Err(ProbeError::Restore);
+            return Err(ProbeError::Restore(None));
         }
         self._final_tables
             .as_ref()
@@ -503,18 +501,13 @@ pub(super) struct Prepared {
     vectors: u64,
 }
 // Shared production input validation, with no arena acquisition or activation.
-pub(super) fn prepare(
-    manifest: BootManifest,
-    image: Image,
-    port: SerialPort,
-) -> Result<Prepared, &'static str> {
-    prepare_display(manifest, image, port, None)
-}
+#[cfg(not(test))]
 fn prepare_display(
     mut manifest: BootManifest,
     image: Image,
     port: SerialPort,
     display: Option<aluminos_display::ValidatedBootDisplay>,
+    post_probe: bool,
 ) -> Result<Prepared, &'static str> {
     check_display(&manifest, display)?;
     let before = capture();
@@ -536,9 +529,10 @@ fn prepare_display(
         image.virtual_end,
         None,
     )?;
-    #[cfg(feature = "test-memory")]
-    for (start, end, permission) in super::memory_probe::image_extents() {
-        image_span(&manifest, image, start, end, Some(permission))?;
+    if post_probe {
+        for (start, end, permission) in super::memory_probe::image_extents() {
+            image_span(&manifest, image, start, end, Some(permission))?;
+        }
     }
     let (start, end, entry, vectors) = {
         // Address-only linked symbols, no references or dereferences.
@@ -634,37 +628,16 @@ fn prepare_display(
 /// handle at DEVICE_VA with the legacy mapper, and never invokes that mapper or
 /// dereferences discarded lower pointers again. No allocation, IRQ or SMP work
 /// may occur; do not unmask interrupts without a permanent vector policy.
+#[cfg(not(test))]
 pub unsafe fn takeover(
     manifest: BootManifest,
     image: Image,
-    port: SerialPort,
-) -> Result<Active, &'static str> {
-    // SAFETY: forwards the unchanged takeover contract with no display resource.
-    unsafe { takeover_inner(manifest, image, port, None) }
-}
-
-/// Take ownership of a validated boot framebuffer as well as the retained image.
-/// # Safety
-/// All `takeover` obligations apply. The display must describe the authentic
-/// exclusively owned loader framebuffer reservation, with no surviving writer or
-/// conflicting inherited alias. Its page mapping must already be in the manifest.
-/// Register/cache-maintenance access must remain nontrapping on the sole CPU.
-pub unsafe fn takeover_display(
-    manifest: BootManifest,
-    image: Image,
-    port: SerialPort,
-    display: aluminos_display::ValidatedBootDisplay,
-) -> Result<Active, &'static str> {
-    // SAFETY: forwards the caller's authentic exclusive framebuffer ownership.
-    unsafe { takeover_inner(manifest, image, port, Some(display)) }
-}
-
-unsafe fn takeover_inner(
-    manifest: BootManifest,
-    image: Image,
-    port: SerialPort,
+    port: Option<aluminos_acpi::SerialPort>,
     display: Option<aluminos_display::ValidatedBootDisplay>,
+    probe: Option<(crate::memory_probe::PreCase, &mut crate::board::Console)>,
+    post_probe: bool,
 ) -> Result<Active, &'static str> {
+    let port = port.ok_or("PL011 console required")?;
     let Prepared {
         before,
         encoder,
@@ -673,7 +646,7 @@ unsafe fn takeover_inner(
         low_entry,
         low_vectors,
         vectors,
-    } = prepare_display(manifest, image, port, display)?;
+    } = prepare_display(manifest, image, port, display, post_probe)?;
     let display_resource = display
         .map(|d| super::display::Resource::prepare(d, before.mair))
         .transpose()?;
@@ -682,6 +655,17 @@ unsafe fn takeover_inner(
     let mut store =
         unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }
             .map_err(|_| "ARM final store acquisition")?;
+    if let Some((case, console)) = probe {
+        let id = case.id();
+        crate::memory_probe::begin(console, crate::BOOT_ARCH_NAME, id).map_err(|_| "probe logging")?;
+        let evidence = super::memory_probe::reject_before_activation(case, &mut store, encoder.with_static_blocks().with_owned_blocks(), manifest.clone())
+            .map_err(|error| {
+                crate::memory_probe::failed(console, crate::BOOT_ARCH_NAME, id, error).ok();
+                "inactive memory rejection diagnostic"
+            })?;
+        crate::memory_probe::rejection(console, crate::BOOT_ARCH_NAME, &evidence.record()).map_err(|_| "probe logging")?;
+        crate::memory_probe::passed(console, crate::BOOT_ARCH_NAME, id).map_err(|_| "probe logging")?;
+    }
     let publication = store.publication();
     let retained = store
         .retain_manifest(&manifest)
@@ -690,7 +674,6 @@ unsafe fn takeover_inner(
     // permissions. This is the ARM platform policy, independent of applications.
     // The transition and all owned mutations stay 4 KiB.
     let final_encoder = encoder.with_static_blocks().with_owned_blocks();
-    #[cfg(feature="test-browser-google")]
     let final_encoder = final_encoder.with_canonical_leaf_runs();
     let final_tables =
         build::<_, _, { boot_store::TABLE_PAGES }, MAP_CAPACITY>(store, final_encoder, manifest)
@@ -770,9 +753,6 @@ unsafe fn takeover_inner(
         _transition_tables: transition_tables,
         report,
         roots: after.roots,
-        #[cfg(feature = "test-memory")]
-        probe_state: after,
-        #[cfg(feature = "test-memory")]
         probe_used: crate::memory_probe::ProbeSet::new(),
     })
 }
@@ -928,7 +908,6 @@ mod tests {
 
 /// Immutable handoff to secondary CPUs; source owners remain permanently retained.
 /// No mapping mutation is permitted until every joining CPU acknowledges entry.
-#[cfg(feature="test-smp")]
 #[derive(Clone, Copy)]
 pub(crate) struct SecondaryBoot {
     expected: State,
@@ -938,7 +917,6 @@ pub(crate) struct SecondaryBoot {
     low_vectors: u64,
     retained: &'static BootManifest,
 }
-#[cfg(feature="test-smp")]
 impl Active {
     pub(crate) fn secondary_boot(&self) -> Result<SecondaryBoot, Error> {
         if self._final_tables.is_none() { return Err("poisoned secondary roots"); }
@@ -953,7 +931,6 @@ impl Active {
         })
     }
 }
-#[cfg(feature="test-smp")]
 impl SecondaryBoot {
     /// # Safety
     /// Authentic Limine AP, image-owned stack and enabled SIMD, IRQs masked.
@@ -981,3 +958,30 @@ impl SecondaryBoot {
 #[cfg(not(test))]
 #[path = "host_mapping.rs"]
 pub(crate) mod host;
+
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(test))]
+static MAPPING_PHASE_TOTAL:[AtomicU64;4]=[const {AtomicU64::new(0)};4];
+#[cfg(not(test))]
+static MAPPING_PHASE_COUNT:[AtomicU64;4]=[const {AtomicU64::new(0)};4];
+#[cfg(not(test))]
+pub(crate) fn mapping_profile_report() {
+    for stage in 0..4 {
+        crate::browser_guest::native_failure(format_args!("mapping-profile stage={stage} count={} total-ns={}",
+            MAPPING_PHASE_COUNT[stage].load(Ordering::Relaxed), MAPPING_PHASE_TOTAL[stage].load(Ordering::Relaxed)));
+    }
+}
+/// Read-only timing observations from the authenticated ARM timer owner.
+#[cfg(not(test))]
+fn mapping_phase(stage:u8,ticks:u64,hz:u64) {
+
+    let index=usize::from(stage);
+    if index>=MAPPING_PHASE_TOTAL.len() || hz==0 {return;}
+    let ns=(u128::from(ticks)*1_000_000_000/u128::from(hz)).min(u128::from(u64::MAX)) as u64;
+    let total=MAPPING_PHASE_TOTAL[index].fetch_add(ns,Ordering::Relaxed)+ns;
+    let count=MAPPING_PHASE_COUNT[index].fetch_add(1,Ordering::Relaxed)+1;
+    if crate::browser_diagnostics::verbose_diagnostics() && !crate::browser_diagnostics::measuring_memory() && count%64==0 {
+        crate::browser_guest::native_failure(format_args!("mapping-phase stage={stage} count={count} total-ns={total} last-ns={ns}"));
+    }
+}

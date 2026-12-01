@@ -1,17 +1,13 @@
 //! Browser composition over the application-independent native SMP runtime.
 #![forbid(unsafe_code)]
 use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::{AtomicU64, Ordering};
 use aluminos_scheduler::{Scheduler, JoinHandle, Exit};
 use crate::{frame_owner::Frames, thread_runtime::ClockIrq, smp_runtime::{HomeService, Hooks}};
 pub(crate) use crate::smp_runtime::{homes, admitted, dispatcher_stack, notify_home, stop_joined, epoch, primary_idle};
-static REAPED: AtomicU64 = AtomicU64::new(0);
-pub(crate) fn reaped() -> u64 { REAPED.load(Ordering::Acquire) }
 pub(crate) fn hooks() -> Hooks { Hooks { service, log: crate::browser_guest::smp_log } }
 struct InputWake {
     owner: &'static crate::browser_owner::BrowserOwner,
     irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>,
-    #[cfg(feature="test-browser-shell")]
     display:Option<(usize,aluminos_platform::IrqSource)>,
 }
 static INPUT: spin::Mutex<Option<InputWake>> = spin::Mutex::new(None);
@@ -20,12 +16,11 @@ pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     assert!(!irqs.is_empty());
     assert!(irqs.iter().all(|irq|irq.home()==irqs[0].home()));
     let home=irqs[0].home();
-    #[cfg(feature="test-browser-shell")]
     let display=owner.display_wake_source();
     {
         let mut input=INPUT.lock();
         assert!(input.is_none());
-        *input=Some(InputWake {owner,irqs,#[cfg(feature="test-browser-shell")] display});
+        *input=Some(InputWake {owner,irqs,display});
     }
     notify_home(home);
 }
@@ -34,6 +29,7 @@ pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
 /// Call before publishing terminal context or stopping native producers.
 pub(crate) fn detach_input() { *INPUT.lock()=None; }
 struct Services {
+    namespace: crate::ext4_smp::Home,
     scheduler: &'static Scheduler<'static, ClockIrq<'static>>,
     frames: &'static Frames,
     http: Option<(JoinHandle, Arc<crate::browser_http::Channel>)>,
@@ -41,11 +37,10 @@ struct Services {
     irq_logged: bool,
     input_seen: alloc::vec::Vec<Option<aluminos_platform::IrqObservation>>,
     input_logged: alloc::vec::Vec<bool>,
-    #[cfg(feature="test-browser-shell")]
     display_seen:Option<aluminos_platform::IrqObservation>,
 }
 pub(crate) fn service(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Box<dyn HomeService> {
-    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:alloc::vec::Vec::new(), input_logged:alloc::vec::Vec::new(),#[cfg(feature="test-browser-shell")] display_seen:None })
+    Box::new(Services { namespace:crate::ext4_smp::Home::new(scheduler), scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:alloc::vec::Vec::new(), input_logged:alloc::vec::Vec::new(),display_seen:None })
 }
 impl HomeService for Services {
     fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> {
@@ -55,7 +50,6 @@ impl HomeService for Services {
         let mut result:aluminos_platform::IrqObservations=self.irq_observation().into();
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
         if let Some(input)=INPUT.lock().as_ref() {
-            #[cfg(feature="test-browser-shell")]
             if let Some((target,source))=input.display {if target==home {assert!(result.add(source.observe()));}}
             for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
                 assert!(result.add(irq.observe()));
@@ -64,12 +58,12 @@ impl HomeService for Services {
         result
     }
     fn before_run(&mut self) {
+        if crate::ext4_smp::active() {self.namespace.before_run();return;}
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
         let mut delivered=alloc::vec::Vec::new();
         {
             let input=INPUT.lock();
             if let Some(input)=input.as_ref() {
-                #[cfg(feature="test-browser-shell")]
                 if let Some((target,source))=input.display {
                     if target==home {
                         let current=source.observe();
@@ -113,8 +107,9 @@ impl HomeService for Services {
         crate::browser_guest::smp_drain();
     }
     fn after_run(&mut self) {
+        if crate::ext4_smp::active() {self.namespace.after_run();return;}
         let cpu = self.scheduler.target().cpu().expect("browser scheduler home");
-        #[cfg(feature="test-smp-browser-owner")] crate::browser_http_probe::progress(cpu);
+        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_http_probe::progress(cpu); }
         if let Some((handle, _)) = self.http.as_mut() {
             if let Some(exit) = self.scheduler.try_join(handle).expect("HTTP join") {
                 if exit != Exit(0) && exit != Exit(42) { crate::browser_guest::smp_fatal(); }
@@ -122,6 +117,7 @@ impl HomeService for Services {
                 self.http = None;
             }
         }
-        REAPED.fetch_add(crate::browser_guest::smp_reap() as u64, Ordering::Release);
+        let reaped=crate::browser_guest::smp_reap();
+        if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_smp_probe::record_reaped(reaped); }
     }
 }

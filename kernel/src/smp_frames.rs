@@ -22,6 +22,8 @@ pub fn initialize_clock() -> Result<(), &'static str> {
 }
 static START: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
+static FAILURE: spin::Mutex<Option<(usize, &'static str)>> = spin::Mutex::new(None);
+pub fn failure() -> Option<(usize, &'static str)> { *FAILURE.lock() }
 static PHASE: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 static HEAP_ROUNDS: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 static DONE: [AtomicBool; CPUS] = [const { AtomicBool::new(false) }; CPUS];
@@ -51,7 +53,10 @@ pub(crate) fn barrier(id: usize, phase: u64, ticks: fn() -> u64, frequency: u64)
 }
 pub fn run(id: usize, frames: &'static Frames, local: &HostMappings, ticks: fn() -> u64, frequency: u64) {
     let result = exercise(id, frames, local, ticks, frequency);
-    if result.is_err() { FAILED.store(true, Ordering::Release); }
+    if let Err(reason) = result {
+        FAILURE.lock().get_or_insert((id, reason));
+        FAILED.store(true, Ordering::Release);
+    }
     DONE[id].store(true, Ordering::Release);
 }
 fn exercise(id: usize, frames: &'static Frames, local: &HostMappings, ticks: fn() -> u64, frequency: u64) -> Result<(), &'static str> {
@@ -124,11 +129,11 @@ fn exercise(id: usize, frames: &'static Frames, local: &HostMappings, ticks: fn(
     crate::arch::smp_masks::exercise(id, ticks, frequency)?;
     admission_exercise(id, ticks, frequency)?;
     crate::arch::smp_heap::exercise(id, ticks, frequency)?;
-    crate::personality_backend::smp_files::exercise(id, ticks, frequency)?;
-    crate::smp_threads::exercise(id, ticks, frequency)?;
+    crate::arch::smp_files::exercise(id, ticks, frequency)?;
+    crate::arch::smp_threads::exercise(id, ticks, frequency)?;
     crate::arch::smp_executor::exercise(id, ticks, frequency)?;
-    crate::personality_backend::smp_waits::exercise(id, ticks, frequency)?;
-    crate::smp_admission::exercise(id, ticks, frequency)?;
+    crate::arch::smp_waits::exercise(id, ticks, frequency)?;
+    crate::arch::smp_admission::exercise(id, ticks, frequency)?;
     crate::arch::smp_personality::exercise(id, ticks, frequency)
 }
 fn pattern(id: usize, round: u64, item: usize) -> u8 {

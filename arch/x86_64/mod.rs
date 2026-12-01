@@ -1,16 +1,11 @@
 //! x86-64 bootstrap. Architectural port access stays here.
 /// Representational ceiling; online CPU count is discovered separately.
 pub(crate) const CPU_CAPACITY: usize = 64;
-#[cfg(feature = "test-cxx")]
 pub mod cxx_image;
-#[cfg(feature = "test-cxx")]
 pub mod personality_tls;
-#[cfg(not(feature = "test-memory"))]
 pub mod dma;
 pub mod boot_state;
-#[cfg(feature="test-network")]
 pub(crate) mod tco;
-#[cfg(feature="test-network")]
 use crate::boot_console::persist_for_reset;
 use core::arch::{asm, global_asm};
 global_asm!(
@@ -103,40 +98,101 @@ pub mod paging;
 pub mod transition;
 pub mod faults;
 pub mod memory;
-#[cfg(feature = "test-memory")]
 pub mod memory_probe;
 pub const BOOT_PAGING_MODE: limine::paging::PagingMode = limine::paging::PagingMode::X86_64_4LVL;
 
 pub mod unwind;
-#[cfg(feature = "test-cxx")]
 mod native_math;
 
 pub mod interrupt;
-#[cfg(feature="test-smp-host")]
 pub(crate) mod package_energy;
-#[cfg(feature="test-smp-host")]
 pub(crate) mod hwp;
 pub use interrupt::preemption;
 pub mod time;
-#[cfg(feature="native-x86-kvm-wall-clock")]
+
 pub mod wall_clock;
 pub mod irq_boot;
 pub mod runtime;
 
-#[cfg(feature = "test-network")]
 pub mod entropy;
 
 // Goal1c topology/retirement core; terminal AP admission is feature-gated below.
 mod smp_topology;
 mod shootdown;
 
-#[cfg(feature = "test-smp")]
 pub mod smp;
 
-#[cfg(feature = "test-smp")]
 pub(crate) mod irq_local;
-#[cfg(feature = "test-smp-scheduler")]
 pub(crate) mod smp_scheduler;
 
-#[cfg(feature="test-smp-runtime")]
 pub(crate) mod smp_retirement;
+
+pub(crate) const FRAME_POINTER_REGISTER: i32 = 6;
+
+/// # Safety
+/// The two aligned words at frame must be readable in the current stack.
+pub(crate) unsafe fn read_frame_record(frame: usize) -> (usize, usize) {
+    let (next, pc);
+    unsafe {
+        core::arch::asm!("mov {next}, [{frame}]", "mov {pc}, [{frame}+8]",
+            next=out(reg) next, pc=out(reg) pc, frame=in(reg) frame,
+            options(readonly, nostack, preserves_flags));
+    }
+    (next, pc)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FirmwareReset(u16, u8);
+impl FirmwareReset {
+    pub(crate) fn discover(fadt: &[u8]) -> Option<Self> {
+        reset_port(fadt).ok().map(|(port, value)| Self(port, value))
+    }
+    pub(crate) unsafe fn trigger(self) {
+        unsafe { firmware_reset(self.0, self.1) }
+    }
+}
+pub(crate) use faults::terminal_exception;
+pub(crate) use tco::{renew as renew_trial, reset_active_trial, reset_location, idle_deadline};
+pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let sample = package_energy::sample();
+    match sample {
+        Some((energy, units)) => { let _ = writeln!(output, "package_energy_ticks={energy} energy_unit_exponent={units} counter_bits=32"); }
+        None => output.push_str("package_energy=unavailable\n"),
+    }
+    {
+        for (cpu, request) in hwp::requests() {
+            let _ = writeln!(output, "cpu={cpu} hwp_min={} hwp_max={} hwp_desired={} hwp_epp={}",
+                request as u8, (request >> 8) as u8, (request >> 16) as u8, (request >> 24) as u8);
+        }
+        let generation = hwp::request_activity();
+        let hz = smp::counter_frequency().unwrap_or(0);
+        let _ = writeln!(output, "cpu_sample_request={generation} tsc_hz={hz}");
+        for (cpu, sample) in hwp::activity() {
+            let _ = writeln!(output, "cpu={cpu} generation={} tsc={} aperf={} mperf={}",
+                sample.generation, sample.tsc, sample.aperf, sample.mperf);
+        }
+    }
+}
+
+/// Make writes to this retained object visible in RAM before a firmware reset.
+pub(crate) fn persist_record<T>(record: &T) {
+    let base = core::ptr::from_ref(record).cast::<u8>();
+    let bytes = core::mem::size_of::<T>();
+    if bytes == 0 { return; }
+    let cpu = core::arch::x86_64::__cpuid(1);
+    let line = ((cpu.ebx as usize >> 8) & 255) * 8;
+    if cpu.edx & (1 << 19) == 0 || line == 0 { return; }
+    // SAFETY: all flushed addresses are within the live record.
+    unsafe {
+        for offset in (0..bytes).step_by(line) {
+            core::arch::x86_64::_mm_clflush(base.add(offset));
+        }
+        core::arch::x86_64::_mm_clflush(base.add(bytes - 1));
+        core::arch::x86_64::_mm_mfence();
+    }
+}
+
+pub(crate) const COMPARE_CANDIDATE:Option<crate::memory_compare::Compare>=None;
+pub(crate) const COPY_CANDIDATE:Option<crate::memory_primitives::CopyFn>=None;
+pub(crate) const FILL_CANDIDATE:Option<crate::memory_fill::FillFn>=None;

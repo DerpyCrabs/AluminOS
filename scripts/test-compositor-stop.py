@@ -6,7 +6,7 @@ import tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'kernel/src/browser_owner.rs').read_text()
 a=s.index('    pub(crate) fn request_compositor_stop(')
-methods=s[a:s.index('    fn poll_input(',a)]
+methods=s[a:s.index('    pub(crate) fn application_time(',a)]
 a=s.index('pub extern "C" fn aluminos_compositor_v1_tick()')
 tick=s[a:s.index('/// # Safety',a)]
 fixture='#[path="'+str(root/'kernel/src/compositor_deadline.rs')+'"] mod compositor_deadline;\n'+r'''
@@ -14,13 +14,14 @@ use std::{cell::RefCell,sync::atomic::{AtomicU64,Ordering}};
 thread_local!{static EVENTS:RefCell<Vec<&'static str>>=const{RefCell::new(Vec::new())};}
 fn note(s:&'static str){EVENTS.with(|e|e.borrow_mut().push(s));}
 fn events()->Vec<&'static str>{EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))}
-struct Gpu{pending:bool,extra_pending:bool,ready:bool,failed:bool,stopped:bool}
+struct Gpu{pending:bool,extra_pending:bool,painting:bool,ready:bool,failed:bool,stopped:bool}
 impl Gpu {
  fn poll(&mut self)->Result<Option<(usize,)>,()>{
   note("poll");if self.failed{return Err(());}
   if self.pending && self.ready {self.pending=false;Ok(Some((0,)))}else if self.extra_pending && self.ready {self.extra_pending=false;Ok(Some((1,)))}else{Ok(None)}
  }
  fn retirement_ready(&mut self)->Result<bool,()>{Ok(!self.pending && !self.extra_pending)}
+ fn drain_painting(&mut self)->Result<bool,()>{note("paint-drain");Ok(!self.painting)}
  fn shutdown(&mut self)->Result<(usize,u64),()>{
   assert!(!self.pending && !self.stopped);self.stopped=true;note("shutdown");Ok((8,4096))
  }
@@ -50,7 +51,7 @@ impl Owner {
 '''+methods+r'''
 }
 fn owner(pending:bool)->Owner{Owner{compositor_stop:AtomicU64::new(0),compositor:AtomicU64::new(9),compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),
- compositor_wait:Wait,wake:Wake,host:Host,gpu:RefCell::new(Gpu{pending,extra_pending:false,ready:false,failed:false,stopped:false}),state:RefCell::new(State{pending,extra_pending:false})}}
+ compositor_wait:Wait,wake:Wake,host:Host,gpu:RefCell::new(Gpu{pending,extra_pending:false,painting:false,ready:false,failed:false,stopped:false}),state:RefCell::new(State{pending,extra_pending:false})}}
 thread_local!{static OWNER:Owner=owner(true);}
 struct Services;impl Services{fn get(&self)->&'static Owner{OWNER.with(|o|unsafe{&*(o as *const Owner)})}}
 static SERVICES:Services=Services;
@@ -63,16 +64,19 @@ fn main(){
  assert!(!o.compositor_stopped());assert_eq!(aluminos_compositor_v1_tick(),1);
  assert_eq!(events(),["poll","wait"]);assert!(o.state.borrow().pending);
  o.gpu.borrow_mut().ready=true;assert_eq!(aluminos_compositor_v1_tick(),2);
- assert_eq!(events(),["poll","ack","shutdown","proof","compiler-release"]);assert!(o.compositor_stopped());
+ assert_eq!(events(),["poll","ack","paint-drain","shutdown","proof","compiler-release"]);assert!(o.compositor_stopped());
  assert_eq!(aluminos_compositor_v1_tick(),2);assert!(events().is_empty());
  o.request_compositor_stop();events();assert!(o.compositor_stopped());
  let empty=owner(false);empty.request_compositor_stop();events();assert!(empty.retire_compositor());
- assert_eq!(events(),["poll","shutdown","proof","compiler-release"]);
+ assert_eq!(events(),["poll","paint-drain","shutdown","proof","compiler-release"]);
+ let paint=owner(false);paint.gpu.borrow_mut().painting=true;paint.request_compositor_stop();events();
+ assert!(!paint.retire_compositor());assert_eq!(events(),["poll","paint-drain"]);assert!(!paint.compositor_stopped());
+ paint.gpu.borrow_mut().painting=false;assert!(paint.retire_compositor());assert_eq!(events(),["poll","paint-drain","shutdown","proof","compiler-release"]);
  let dual=owner(true);dual.gpu.borrow_mut().extra_pending=true;dual.state.borrow_mut().extra_pending=true;
  dual.gpu.borrow_mut().ready=true;dual.request_compositor_stop();events();
  assert!(!dual.retire_compositor());assert!(!dual.gpu.borrow().stopped);
  assert_eq!(events(),["poll","ack"]);assert!(dual.state.borrow().extra_pending);
- assert!(dual.retire_compositor());assert_eq!(events(),["poll","ack","shutdown","proof","compiler-release"]);
+ assert!(dual.retire_compositor());assert_eq!(events(),["poll","ack","paint-drain","shutdown","proof","compiler-release"]);
  let failed=owner(true);failed.gpu.borrow_mut().failed=true;failed.request_compositor_stop();events();
  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||failed.retire_compositor())).is_err());
  assert_eq!(events(),["poll"]);assert!(!failed.compositor_stopped());assert!(failed.state.borrow().pending);
@@ -80,7 +84,7 @@ fn main(){
 '''
 outroot=root/'target/compositor-stop-tests';outroot.mkdir(parents=True,exist_ok=True)
 out=Path(tempfile.mkdtemp(dir=outroot));src=out/'stop.rs';src.write_text(fixture)
-subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-mesa"',str(src),'-o',str(out/'stop')],check=True)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'stop')],check=True)
 subprocess.run([str(out/'stop')],check=True)
 print('Compositor stop: drain, acknowledgement, idempotence and quarantine passed')
 # Exercise consuming ownership transfer separately: C must lose its borrowed
@@ -89,6 +93,7 @@ s=(root/'kernel/src/mesa_scene.rs').read_text()
 a=s.index('    pub(crate) fn into_device(');into=s[a:s.index('    /// Diagnostic only:',a)]
 a=s.index('impl Drop for OwnedRenderer');drop=s[a:]
 s=(root/'kernel/src/browser_gpu.rs').read_text();a=s.index('    pub(crate) fn shutdown(');shutdown=s[a:s.index('    fn observe(',a)]
+a=s.index('    fn shutdown(self)'); renderer_shutdown=s[a:s.index('\n}',a)]
 fixture=r'''
 extern crate alloc;
 use std::cell::RefCell;
@@ -98,32 +103,39 @@ fn events()->Vec<&'static str>{EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut(
 struct Session;impl Drop for Session{fn drop(&mut self){note("session");}}
 struct RetainedDisplay;impl Drop for RetainedDisplay{fn drop(&mut self){note("device");}}
 struct Evidence{reclaimed_buffers:usize,reclaimed_bytes:u64}
-static HOST_MASKED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
-struct HostMask;
-impl Drop for HostMask {fn drop(&mut self){HOST_MASKED.store(false,std::sync::atomic::Ordering::Release);}}
+
 impl RetainedDisplay{
- fn render_mask(&self)->HostMask {assert!(!HOST_MASKED.swap(true,std::sync::atomic::Ordering::AcqRel));HostMask}
- fn shutdown(self)->Result<Evidence,()>{assert!(!HOST_MASKED.load(std::sync::atomic::Ordering::Acquire),"dispatch worker joins require scheduling");note("shutdown");Ok(Evidence{reclaimed_buffers:3,reclaimed_bytes:4096})}
+ fn shutdown(self)->Result<Evidence,()>{note("shutdown");Ok(Evidence{reclaimed_buffers:3,reclaimed_bytes:4096})}
 }
 mod browser_guest {pub fn native_failure(_:std::fmt::Arguments<'_>) {}}
+mod desktop_window {pub fn uninstall(){super::note("uninstall");}}
+#[unsafe(no_mangle)] extern "C" fn aluminos_gpu_renderer_shutdown(){note("pool-shutdown");}
 struct OwnedRenderer{renderer:Option<Session>,gpu:Option<Box<RetainedDisplay>>}
 impl OwnedRenderer{
  fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32>{note("capture");Ok((1,1,vec![1,2,3,4]))}
 
 '''+into+'}\n'+drop+r'''
-struct Backend{pending:Vec<bool>,renderer:Option<OwnedRenderer>,device:Option<Box<RetainedDisplay>>,expected:Vec<Option<()>>,snapshot:Option<()>,final_snapshot:Option<Vec<u8>>,serials:[u64;2]}
+struct Intel;
+impl Intel{fn shutdown(self)->Result<(usize,u64),i32>{note("intel-shutdown");Ok((2,256))}}
+enum Renderer{Nvidia(OwnedRenderer),Intel(Intel,())}
+impl Renderer{
+ fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32>{match self{Self::Nvidia(r)=>r.capture_scanout(),Self::Intel(..)=>Ok((1,1,vec![0;4]))}}
+'''+renderer_shutdown+r'''
+}
+struct Backend{painting:Option<()>,pending:Vec<bool>,renderer:Option<Renderer>,device:Option<Box<RetainedDisplay>>,expected:Vec<Option<()>>,snapshot:Option<()>,final_snapshot:Option<Vec<u8>>,serials:[u64;2]}
 impl Backend{
 '''+shutdown+r'''
 }
-fn backend(pending:bool)->Backend{Backend{pending:vec![pending,false],renderer:Some(OwnedRenderer{renderer:Some(Session),gpu:Some(Box::new(RetainedDisplay))}),device:None,expected:vec![None,None],snapshot:Some(()),final_snapshot:None,serials:[1,0]}}
+fn backend(pending:bool)->Backend{Backend{painting:None,pending:vec![pending,false],renderer:Some(Renderer::Nvidia(OwnedRenderer{renderer:Some(Session),gpu:Some(Box::new(RetainedDisplay))})),device:None,expected:vec![None,None],snapshot:Some(()),final_snapshot:None,serials:[1,0]}}
 fn main(){
  let mut b=backend(true);assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());
  b.pending=vec![false,true];assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());
- b.pending.fill(false);assert_eq!(b.shutdown(),Ok((3,4096)));assert_eq!(events(),["capture","session","shutdown","device"]);assert!(b.snapshot.is_some());assert_eq!(b.final_snapshot.as_deref(),Some(&[1,2,3,4][..]));
+ b.pending.fill(false);assert_eq!(b.shutdown(),Ok((3,4096)));assert_eq!(events(),["capture","pool-shutdown","uninstall","session","shutdown","device"]);assert!(b.snapshot.is_some());assert_eq!(b.final_snapshot.as_deref(),Some(&[1,2,3,4][..]));
  assert_eq!(b.shutdown(),Err(-13));drop(b);assert!(events().is_empty());
- let mut b=Backend{pending:vec![false,false],renderer:None,device:Some(Box::new(RetainedDisplay)),expected:vec![None,None],snapshot:None,final_snapshot:None,serials:[0,0]};
+ let mut b=Backend{painting:None,pending:vec![false,false],renderer:None,device:Some(Box::new(RetainedDisplay)),expected:vec![None,None],snapshot:None,final_snapshot:None,serials:[0,0]};
  assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());assert!(b.device.is_some());drop(b);assert_eq!(events(),["device"]);
- let b=backend(false);drop(b);assert_eq!(events(),["session","device"]);
+ let mut b=backend(false);drop(b.renderer.take());assert_eq!(events(),["session","device"]);
+ b.renderer=Some(Renderer::Intel(Intel,()));assert_eq!(b.shutdown(),Ok((2,256)));assert_eq!(events(),["pool-shutdown","intel-shutdown"]);
 }
 '''
 src=out/'ownership.rs';src.write_text(fixture)

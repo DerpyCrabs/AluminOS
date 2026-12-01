@@ -33,6 +33,9 @@ class TargetAbi(unittest.TestCase):
                 sdk = Path(temporary)
                 compiler = sdk/'host/usr/lib/llvm-19/bin'
                 compiler.mkdir(parents=True)
+                library = compiler.parent/"lib"
+                library.mkdir()
+                (library/"libclang.so.19").write_bytes(b"existing bindgen library")
                 for name in ('clang', 'clang++', 'llvm-ar', 'llvm-nm', 'llvm-readelf', 'ld.lld'):
                     (compiler/name).write_text('existing native compiler')
                 (sdk/'bootstrap-runtime.complete').write_text(f'LLVM 19.1.1 and {host} runtime recipes completed\n')

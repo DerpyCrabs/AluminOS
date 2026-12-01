@@ -9,6 +9,11 @@ pub fn verify(offset:usize,bytes:&[u8])->bool {
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[test] fn fixture_name_matches_host_preparation() {
+        let host = include_str!("../../scripts/ext4_read_diagnostic.py");
+        let name = PATH.strip_prefix('/').unwrap();
+        assert!(host.lines().any(|line| line == alloc::format!("NAME='{name}'")));
+    }
     #[test] fn request_is_exact_and_optional(){assert_eq!(requested(None),Some(false));assert_eq!(requested(Some(b"pattern-v1\n")),Some(true));for bad in [b"".as_slice(),b"pattern-v1",b"pattern-v2\n",b"pattern-v1\n\0"]{assert_eq!(requested(Some(bad)),None);}}
     #[test] fn chunks_are_independently_positioned_and_bounded(){let bytes:alloc::vec::Vec<_>=(8190..16381).map(pattern).collect();assert!(verify(8190,&bytes));assert!(!verify(8191,&bytes));assert!(!verify(0,&[]));assert!(!verify(usize::MAX,&bytes));assert!(!verify(LENGTH,&[pattern(LENGTH)]));let mut corrupt=bytes;corrupt[4096]^=1;assert!(!verify(8190,&corrupt));}
 }

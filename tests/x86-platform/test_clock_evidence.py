@@ -9,15 +9,16 @@ def block(text,anchor):
   if not depth:return text[start:end+1]
  raise ValueError(anchor)
 source=(ROOT/'kernel/src/browser_guest.rs').read_text();wall=block(source,'fn wall()');clock=(ROOT/'arch/x86_64/wall_clock.rs').read_text()
+observation=block((ROOT/'board/qemu-q35/network.rs').read_text(),'pub fn read_observed(')
 cadence=block(clock,'pub struct Cadence')+'\n'+block(clock,'impl Cadence')
 output=ROOT/'target/clock-evidence';output.mkdir(parents=True,exist_ok=True);out=Path(tempfile.mkdtemp(prefix='actual-wall-',dir=output))
-fixture=(ROOT/'tests/x86-platform/fixtures/clock-evidence.rs').read_text().replace('/* CADENCE */',cadence).replace('/* WALL */',wall)
+fixture=(ROOT/'tests/x86-platform/fixtures/clock-evidence.rs').read_text().replace('/* CADENCE */',cadence).replace('/* WALL */',wall).replace('/* OBSERVATION */',observation)
 (out/'fixture.rs').write_text(fixture)
 commands=[]
 def run(argv,name,check=True):
  commands.append(argv)
  with(out/name).open('wb')as f:return subprocess.run(argv,stdout=f,stderr=subprocess.STDOUT,check=check)
-run(['rustc','--edition=2024','--cfg','feature="native-x86-kvm-wall-clock"','-A','dead_code',str(out/'fixture.rs'),'-o',str(out/'fixture')],'compile.log')
+run(['rustc','--edition=2024','-A','dead_code',str(out/'fixture.rs'),'-o',str(out/'fixture')],'compile.log')
 run([str(out/'fixture'),'ok'],'success.log')
 for case in ('busy','writefail'):
  assert run([str(out/'fixture'),case],case+'.log',check=False).returncode!=0

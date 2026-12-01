@@ -13,7 +13,7 @@ mod board {
 use board::network::FreshClock as Clock;
 struct Host;
 impl Host { fn now_ns(&self) -> u64 { NOW.load(Ordering::Relaxed) } }
-impl Clock { fn read(&self, _: u64) -> Option<(u64, u32)> { panic!("expected paired clock") } }
+impl Clock { /* OBSERVATION */ fn read(&self, _: u64) -> Option<(u64, u32)> { panic!("expected paired clock") } }
 static NOW:AtomicU64=AtomicU64::new(0);
 static SOURCE_ACTIVE:AtomicBool=AtomicBool::new(false);
 impl Clock {fn fresh_sample(&self)->Option<(Sample,u64)>{SOURCE_ACTIVE.store(true,Ordering::Relaxed);let delta=NOW.load(Ordering::Relaxed);let sample=Sample{unix_ns:1_000_000_000_000+delta,paired_ns:7_000_000_000+delta,received_ns:7_000_000_001+delta};SOURCE_ACTIVE.store(false,Ordering::Relaxed);Some((sample,7_000_000_000))}}

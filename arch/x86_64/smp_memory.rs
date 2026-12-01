@@ -18,13 +18,9 @@ static PHASE: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
 static ADDRESSES: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
 static BASELINE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static COUNTS: [[AtomicU64; 8]; CAPACITY] = [const { [const { AtomicU64::new(0) }; 8] }; CAPACITY];
-static NEGATIVE: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
 static FIRST_OWNER: AtomicU64 = AtomicU64::new(u64::MAX);
 static FIRST_WAITER: AtomicBool = AtomicBool::new(false);
 pub(super) fn lock_event(cpu: usize, acquired: bool) {
-    if cfg!(feature = "test-x86-smp-memory-negative") {
-        return;
-    }
     if !acquired {
         // A waiter may arrive before the successful owner's observer publishes
         // FIRST_OWNER (simultaneous hardware). Its real CAS failure must still
@@ -39,7 +35,7 @@ pub(super) fn lock_event(cpu: usize, acquired: bool) {
         // its actual masked lock wait. This forces a known-point interleaving.
         while !FIRST_WAITER.load(Ordering::Acquire) {
             if ticks().wrapping_sub(start) > 5_000_000_000 {
-                super::park();
+                super::park_after_failure();
             }
             core::hint::spin_loop();
         }
@@ -71,17 +67,18 @@ fn barrier(cpu: usize, phase: u64, boot: &Boot) -> Result<(), &'static str> {
 }
 pub(super) fn initialize(boot: &Boot) {
     assert!(!STARTED.swap(true, Ordering::AcqRel));
+    // One simultaneously live mapped lease per CPU, with up to two extent splits.
+    boot.frames.reserve_extent_slots(2 * boot.count).expect("frame metadata capacity");
+    let heap=crate::acpi_host::native::HostHeap::new(&crate::HEAP);
+    assert!(heap.allocate(usize::MAX).is_err());
+    assert_eq!(heap.live_allocations(),0);
     let (a, b, c) = boot.frames.availability();
     for (slot, value) in BASELINE.iter().zip([a as u64, b, c]) {
         slot.store(value, Ordering::Release);
     }
 }
 pub(super) fn run(cpu: usize, boot: &Boot) {
-    let result = if cfg!(feature = "test-x86-smp-memory-negative") {
-        negative(cpu, boot)
-    } else {
-        stress(cpu, boot)
-    };
+    let result = stress(cpu, boot);
     if result.is_err() {
         FAILED.store(true, Ordering::Release);
         CPUS[cpu].failed.store(200, Ordering::Release);
@@ -101,7 +98,7 @@ fn stress(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
         pages.as_bytes_mut()[0] = value;
         counts[0].fetch_add(1, Ordering::Relaxed);
         let mut owner = boot
-            .maps
+            .memory_maps()
             .map(pages, Layout::Guarded)
             .map_err(|_| "stress map")?;
         counts[1].fetch_add(1, Ordering::Relaxed);
@@ -118,7 +115,7 @@ fn stress(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             counts[4].fetch_add(1, Ordering::Relaxed);
         }
         barrier(cpu, phase + 2, boot)?;
-        boot.maps
+        boot.memory_maps()
             .protect(&mut owner, Permission::ReadOnly)
             .map_err(|_| "stress RO")?;
         counts[2].fetch_add(1, Ordering::Relaxed);
@@ -130,7 +127,7 @@ fn stress(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             counts[5].fetch_add(1, Ordering::Relaxed);
         }
         barrier(cpu, phase + 4, boot)?;
-        boot.maps
+        boot.memory_maps()
             .protect(&mut owner, Permission::ReadWrite)
             .map_err(|_| "stress RW")?;
         counts[2].fetch_add(1, Ordering::Relaxed);
@@ -142,7 +139,7 @@ fn stress(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             counts[6].fetch_add(1, Ordering::Relaxed);
         }
         barrier(cpu, phase + 6, boot)?;
-        let retired = ManuallyDrop::new(boot.maps.unmap(owner).map_err(|_| "stress unmap")?);
+        let retired = ManuallyDrop::new(boot.memory_maps().unmap(owner).map_err(|_| "stress unmap")?);
         counts[3].fetch_add(1, Ordering::Relaxed);
         barrier(cpu, phase + 7, boot)?;
         for address in addresses[..boot.count].iter().copied() {
@@ -158,63 +155,7 @@ fn stress(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
     }
     Ok(())
 }
-fn negative(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
-    let mut owner = None;
-    let mut backing = None;
-    if cpu == 0 {
-        let mut pages = boot.frames.allocate(1, 1).map_err(|_| "negative frames")?;
-        pages.as_bytes_mut()[0] = 0x73;
-        let mapped = boot
-            .maps
-            .map(pages, Layout::Guarded)
-            .map_err(|_| "negative map")?;
-        ADDRESSES[0].store(mapped.address(), Ordering::Release);
-        owner = Some(mapped);
-    }
-    barrier(cpu, 1, boot)?;
-    let address = ADDRESSES[0].load(Ordering::Acquire);
-    if observed(address, false)? != Access::Value(0x73) {
-        return fail();
-    }
-    barrier(cpu, 2, boot)?;
-    if cpu == 0 {
-        // Compiled only into the explicitly selected negative image. Peers do
-        // no independent mapping or CR3 reload between priming and the oracle.
-        CPUS[2].skip_tlb.store(1, Ordering::Release);
-        backing = Some(ManuallyDrop::new(
-            boot.maps
-                .unmap(owner.take().unwrap())
-                .map_err(|_| "negative unmap")?,
-        ));
-    }
-    barrier(cpu, 3, boot)?;
-    let result = observed(address, false)?;
-    NEGATIVE[cpu].store(
-        match result {
-            Access::Value(v) => u64::from(v) + 1,
-            Access::TranslationFault => 0x10000,
-            Access::ProtectionFault => 0x20000,
-        },
-        Ordering::Release,
-    );
-    barrier(cpu, 4, boot)?;
-    // Even successful peer faults cannot permit reclamation in a deliberately
-    // broken backend. Retain the complete backing lease until terminal exit.
-    drop(backing);
-    Ok(())
-}
 pub(super) fn report(boot: &Boot, out: &mut impl Write) -> Result<(), &'static str> {
-    if cfg!(feature = "test-x86-smp-memory-negative") {
-        let (epoch, ack) = boot.tlb.slots(2);
-        let detected = !FAILED.load(Ordering::Acquire)
-            && NEGATIVE[2].load(Ordering::Acquire) == 0x74
-            && [0, 1, 3]
-                .iter()
-                .all(|&cpu| NEGATIVE[cpu].load(Ordering::Acquire) == 0x10000)
-            && epoch.load(Ordering::Acquire) == ack.load(Ordering::Acquire);
-        writeln!(out,"AluminOS: X86-MEM NEGATIVE detected={detected} cpu=2 expected=translation-fault observed={} ack=completed backing=retained",if NEGATIVE[2].load(Ordering::Acquire)==0x74{"read"}else{"other"}).map_err(|_|"console")?;
-        return Err("deliberately skipped shootdown image");
-    }
     if FAILED.load(Ordering::Acquire) {
         return Err("concurrent owned-memory/fault gate failed");
     }
@@ -250,7 +191,7 @@ pub(super) fn report(boot: &Boot, out: &mut impl Write) -> Result<(), &'static s
         "AluminOS: X86-MEM WAIT nmi-while-locked={waits} forced-interleaving=true"
     )
     .map_err(|_| "console")?;
-    let metrics = boot.maps.metrics();
+    let metrics = boot.memory_maps().metrics();
     writeln!(out,"AluminOS: X86-MEM PASS cpus={} rounds={ROUNDS} backing=restored owner=shared transactions={} contended={}",boot.count,metrics[0],metrics[1]).map_err(|_|"console")?;
     Ok(())
 }

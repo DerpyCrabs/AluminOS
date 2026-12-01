@@ -11,7 +11,11 @@ import sqlite3
 from namespace_oracle import prepare as prepare_journal
 
 
+WORKLOAD_ROOT = '/native'
+
+
 def debugfs(image, query, write=False):
+    query = query.replace(' /native', ' '+WORKLOAD_ROOT)
     result = subprocess.run(['debugfs', *(['-w'] if write else []), '-R', query, str(image)], capture_output=True, check=True)
     return result.stdout
 
@@ -60,7 +64,7 @@ def git_command(step):
               ['/bin/git','--git-dir=/native/repository','--work-tree=/native','checkout-index','--all','--prefix=/native/checkout/'],
               ['/bin/git','--git-dir=/native/repository','--work-tree=/native/checkout','status','--porcelain=v1','--untracked-files=all']]
     if step not in range(len(commands)):raise ValueError('invalid Git step')
-    return b'\0'.join(a.encode() for a in commands[step])+b'\0'
+    return b'\0'.join(a.replace('/native', WORKLOAD_ROOT).encode() for a in commands[step])+b'\0'
 
 
 def prepare_git_command(image,step):
@@ -77,9 +81,16 @@ def prepare_git_command(image,step):
 
 def verify(before, after, git=False, step=None, sqlite_step=None, profile_step=None):
     fsck(after)
-    for name in ['/extent-probe', '/lost+found/nested', '/orphan-a', '/orphan-b']:
-        if debugfs(before, 'cat '+name) != debugfs(after, 'cat '+name):
-            raise ValueError('C workload modified unrelated file '+name)
+    if WORKLOAD_ROOT == '/native':
+        for name in ['/extent-probe', '/lost+found/nested', '/orphan-a', '/orphan-b']:
+            if debugfs(before, 'cat '+name) != debugfs(after, 'cat '+name):
+                raise ValueError('C workload modified unrelated file '+name)
+    else:
+        # The full deployment also passes SystemVolume.verify on every boot.
+        for directory in ('/home', '/home/browser', '/tmp'):
+            original = debugfs(before, 'ls -p '+directory)
+            if not original or original != debugfs(after, 'ls -p '+directory):
+                raise ValueError('C workload modified deployment directory '+directory)
     for name in ['/', '/lost+found', *([] if git or sqlite_step in (0,1) or profile_step==0 else ['/native'])]:
         if debugfs(before, 'ls -p '+name) != debugfs(after, 'ls -p '+name):
             raise ValueError('C workload left namespace changes at '+name)
@@ -181,6 +192,17 @@ def verify(before, after, git=False, step=None, sqlite_step=None, profile_step=N
 
 
 if __name__ == '__main__':
-    if sys.argv[1] == '--prepare': prepare(Path(sys.argv[2]))
+    if '--system' in sys.argv:
+        sys.argv.remove('--system')
+        WORKLOAD_ROOT = '/native/fs-qualification'
+    if sys.argv[1] == '--prepare-system':
+        image = Path(sys.argv[2])
+        if 'Type: directory' in debugfs(image, 'stat /native').decode():
+            raise ValueError('filesystem qualification directory already exists in deployment')
+        debugfs(image, 'mkdir /native', True)
+        for field,value in [('uid',1000),('gid',1000),('mode','040700')]:
+            debugfs(image, f'set_inode_field /native {field} {value}', True)
+        fsck(image)
+    elif sys.argv[1] == '--prepare': prepare(Path(sys.argv[2]))
     elif sys.argv[1] == '--git-command': prepare_git_command(Path(sys.argv[2]),int(sys.argv[3]))
     else: verify(Path(sys.argv[1]), Path(sys.argv[2]), git=sys.argv[3:4]==['--git'],step=int(sys.argv[4]) if sys.argv[3:4]==['--git'] and len(sys.argv)>4 else None,sqlite_step=int(sys.argv[4]) if sys.argv[3:4]==['--sqlite'] else None,profile_step=int(sys.argv[4]) if sys.argv[3:4]==['--profile'] else None)

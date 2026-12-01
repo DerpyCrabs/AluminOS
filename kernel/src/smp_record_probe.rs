@@ -52,3 +52,11 @@ pub(crate) fn run(id:usize,ticks:fn()->u64,frequency:u64){
 pub(crate) fn elapsed(id:usize)->u64{ELAPSED[id].load(Ordering::Acquire)}
 pub(crate) fn finished()->bool{DONE.iter().all(|v|v.load(Ordering::Acquire))}
 pub(crate) fn passed()->bool{finished()&&!FAILED.load(Ordering::Acquire)&&RECORDS.views().iter().all(Option::is_none)}
+
+pub(crate) fn report(out: &mut impl core::fmt::Write, frequency: u64) -> Result<(), &'static str> {
+    if !passed() { return Err("thread record reservation"); }
+    for id in 0..4 {
+        writeln!(out,"AluminOS: SMP-RECORDS CPU id={id} ticks={} frequency={frequency}",elapsed(id)).map_err(|_|"console")?;
+    }
+    writeln!(out,"AluminOS: SMP-RECORDS PASS cpus=4 rounds=256 reserved=exclusive editing=visible owners=retired").map_err(|_|"console")
+}

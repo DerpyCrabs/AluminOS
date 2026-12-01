@@ -139,6 +139,9 @@ def main():
         archives += [build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
         if a.probe == 'full' or (a.probe == 'browser' and desktop):
             archives.append(build/'libAluminOSCurrentGPU.a')
+            if a.probe == 'browser':
+                run('git-build', [sys.executable, ROOT/'toolchains/git/build.py'])
+                archives.append(ROOT/'target/git-port/git-2.56.0/libAluminOSGit.a')
     if 'ALUMINOS_CURRENT_BROWSER:UNINITIALIZED=ON' in (build/'CMakeCache.txt').read_text() or 'ALUMINOS_CURRENT_BROWSER:BOOL=ON' in (build/'CMakeCache.txt').read_text():
         archives += [build/'libAluminOSCurrentWebContent.a',build/'libAluminOSCurrentImageDecoders.a']
         archives += [sdk/f'sysroots/{architecture()}/usr/lib'/n for n in ('libavif.a','libdav1d.a','libwebp.a','libwebpdecoder.a','libwebpdemux.a','libwebpmux.a','libsharpyuv.a','libSDL3.a')]

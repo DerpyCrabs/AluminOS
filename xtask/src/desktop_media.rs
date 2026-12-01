@@ -25,24 +25,6 @@ pub fn idle_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>)->
         _=>Err("idle counters require explicit ARM browser-desktop-media and selector 0 or 1".into()),
     }
 }
-/// Focused non-SMP ARM GPU images use the bounded activity policy.
-/// The ordinary desktop always uses the common SMP idle scheduler.
-/// An explicit legacy selection retains the polling control for comparisons.
-pub fn idle_policy_feature(arch:crate::Arch,case:crate::ImageCase,value:Option<&str>,_latency:bool)->Result<Option<&'static str>,String>{
-    use crate::{Arch,ImageCase};
-    if case==ImageCase::BrowserDesktopMedia {
-        return match value {None|Some("legacy")=>Ok(None),_=>Err("desktop uses the common SMP idle scheduler".into())};
-    }
-    match value {
-        Some("legacy") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(Some("test-primary-idle-probe-legacy")),
-        None if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu=>Ok(Some("native-primary-idle-activity")),
-        None|Some("legacy")=>Ok(None),
-        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::PrimaryIdle=>Ok(None),
-        Some("deadline") if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu=>Ok(Some("native-primary-idle")),
-        Some("deadline-activity") if arch==Arch::Aarch64 && case==ImageCase::BrowserGpu=>Ok(Some("native-primary-idle-activity")),
-        _=>Err("native idle policy requires ARM: legacy/deadline for GPU or native-probe; deadline-activity for GPU".into()),
-    }
-}
 pub fn validate_origin(value:&str)->Result<(),String>{
     if value==ORIGIN || value==format!("{ORIGIN}/") {Ok(())}else{Err("desktop media requires explicit http://127.0.0.1:31983 origin".into())}
 }

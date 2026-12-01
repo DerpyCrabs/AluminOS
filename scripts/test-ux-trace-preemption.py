@@ -42,7 +42,8 @@ subprocess.run([str(out/'trace')],check=True)
 # Exercise the real console guard with a pending local successor. Its serial
 # critical section must finish before that successor can acquire the same lock.
 source=(root/'kernel/src/application_runtime.rs').read_text()
-a=source.index('fn with_console(');console=source[a:source.index('\npub(crate) fn fatal(',a)]
+start = source.index('fn with_console(')
+console = source[start:source.index('\n}', start) + 2]
 fixture=r'''
 #![allow(dead_code)]
 use std::{cell::UnsafeCell,sync::atomic::{AtomicBool,AtomicUsize,Ordering}};

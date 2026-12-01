@@ -9,6 +9,21 @@ static BOTTOMS: [AtomicUsize; CAPACITY] = [const { AtomicUsize::new(0) }; CAPACI
 static PRIMARY_ENTERED: AtomicBool = AtomicBool::new(false);
 static IDLE: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
 static IDLE_IPI: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
+static MEASURE_IDLE: AtomicBool = AtomicBool::new(false);
+static IDLE_TIMING: [[AtomicU64; 5]; CAPACITY] =
+    [const { [const { AtomicU64::new(0) }; 5] }; CAPACITY];
+
+pub(crate) fn enable_idle_timing() { MEASURE_IDLE.store(true, Ordering::Release); }
+pub(crate) fn idle_counts(cpu: usize) -> (u64, u64) {
+    (IDLE[cpu].load(Ordering::Acquire), IDLE_IPI[cpu].load(Ordering::Acquire))
+}
+pub(crate) fn idle_accounting(cpu: usize) -> [u64; 5] {
+    core::array::from_fn(|i| IDLE_TIMING[cpu][i].load(Ordering::Relaxed))
+}
+// x86 arms its local timer and halts even for short deadlines.
+pub(crate) const SHORT_DEADLINE_SPIN_NS: u64 = 0;
+pub(crate) fn spin_accounting(_: usize) -> (u64, u64) { (0, 0) }
+
 pub(super) fn work_started() -> bool {
     WORK.load(Ordering::Acquire)
 }
@@ -27,7 +42,6 @@ pub(crate) struct Running {
 pub(crate) struct ServiceDestination {
     home: usize,
 }
-pub(crate) type StartedRedistributor = ServiceDestination;
 impl ServiceDestination {
     pub(crate) fn home(&self) -> usize {
         self.home
@@ -99,6 +113,7 @@ pub(crate) unsafe fn prepare(
         .secondary_lapic_region()
         .map_err(|_| "LAPIC mapping")?;
     let boot = Boot {
+        maps: None,
         roots: active.secondary_boot()?,
         count: mp.len(),
         lapic,
@@ -196,8 +211,7 @@ impl Prepared {
             }
             core::hint::spin_loop();
         }
-        #[cfg(not(feature = "system"))]
-        {
+        if crate::browser_diagnostics::qualify_cpu_irqs() {
             let before = wake.count();
             for cpu in 0..boot.count {
                 unsafe { notify(0, cpu, boot) }?;
@@ -312,15 +326,13 @@ impl Running {
             if CPUS[cpu].failed.load(Ordering::Acquire) != 0 {
                 return Err("native CPU failed");
             }
-            #[cfg(not(feature = "system"))]
-            writeln!(
+            if crate::browser_diagnostics::qualify_cpu_irqs() { writeln!(
                 out,
                 "AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"
             )
-            .map_err(|_| "console")?;
+            .map_err(|_| "console")?; }
         }
-        #[cfg(not(feature = "system"))]
-        {
+        if crate::browser_diagnostics::qualify_cpu_irqs() {
             writeln!(
                 out,
                 "AluminOS: SMP-HOST-IRQ PASS primary-sgi=delivered secondary-timers=delivered"
@@ -328,10 +340,11 @@ impl Running {
             .map_err(|_| "console")?;
             writeln!(out, "AluminOS: SMP PASS cpus={}", self.boot.count).map_err(|_| "console")?;
         }
+        writeln!(out, "AluminOS: SMP-HOST stopped cpus={}", self.boot.count)
+            .map_err(|_| "console")?;
         Ok(())
     }
 }
-#[cfg(feature = "native-smp")]
 pub(crate) fn dispatcher_stack() -> Option<(usize, usize)> {
     let cpu = current_cpu_index()?;
     // SAFETY: read this admitted CPU's real FS base; no dereference/TCB inference.
@@ -350,7 +363,6 @@ impl Drop for HostMask<'_> {
         self.0.restore_interrupts(self.1.take().unwrap());
     }
 }
-#[cfg(feature = "native-smp")]
 fn idle_inner(
     host: &BootstrapHost,
     domain: &aluminos_scheduler::wait::WaitDomain,
@@ -369,7 +381,6 @@ fn idle_inner(
         return Err("idle dispatcher admission");
     }
     super::super::hwp::sample_if_requested(cpu);
-    #[cfg(feature="test-network")]
     let deadline = super::super::tco::idle_deadline(host.now_ns(), deadline);
     let mask = HostMask(host, Some(host.disable_interrupts()));
     if domain.epoch(cpu) != observed || !irq_observed.is_current() {
@@ -395,6 +406,7 @@ fn idle_inner(
             super::super::interrupt::write_msr(0x6e0, target.unwrap_or(0));
         }
     }
+    let timing = MEASURE_IDLE.load(Ordering::Acquire).then(|| (host.now_ns(), super::irq_counts(cpu).0));
     let before = CPUS[cpu].ipi.load(Ordering::Acquire);
     IDLE[cpu].fetch_add(1, Ordering::Release);
     // SAFETY: token spans epoch recheck and real deadline. STI shadow closes the
@@ -403,12 +415,21 @@ fn idle_inner(
         asm!("sti", "hlt", "cli", options(nostack));
     }
     drop(mask);
+    if let Some((entered, timer)) = timing {
+        let returned = host.now_ns();
+        let late = deadline.map_or(0, |d| returned.saturating_sub(d));
+        let [returns, elapsed, total_late, max_late, timers] = &IDLE_TIMING[cpu];
+        returns.fetch_add(1, Ordering::Relaxed);
+        elapsed.fetch_add(returned.saturating_sub(entered), Ordering::Relaxed);
+        total_late.fetch_add(late, Ordering::Relaxed);
+        max_late.fetch_max(late, Ordering::Relaxed);
+        if super::irq_counts(cpu).0 != timer { timers.fetch_add(1, Ordering::Relaxed); }
+    }
     if CPUS[cpu].ipi.load(Ordering::Acquire) > before {
         IDLE_IPI[cpu].fetch_add(1, Ordering::Release);
     }
     Ok(())
 }
-#[cfg(feature = "native-smp")]
 pub(crate) fn idle(
     host: &BootstrapHost,
     domain: &aluminos_scheduler::wait::WaitDomain,
@@ -418,7 +439,6 @@ pub(crate) fn idle(
 ) -> Result<(), &'static str> {
     idle_inner(host, domain, observed, deadline, irqs.into(), false)
 }
-#[cfg(feature = "native-smp")]
 pub(crate) fn primary_idle(
     host: &BootstrapHost,
     domain: &aluminos_scheduler::wait::WaitDomain,
@@ -429,7 +449,6 @@ pub(crate) fn primary_idle(
 ) -> Result<(), &'static str> {
     idle_inner(host, domain, observed, deadline, irqs.into(), true)
 }
-#[cfg(feature = "native-smp")]
 pub(crate) fn enter_primary<F: FnOnce() -> core::convert::Infallible>(
     body: F,
     log: fn(core::fmt::Arguments<'_>),

@@ -47,10 +47,10 @@ def app_server_origin(value):
         raise ValueError('invalid application server origin') from error
 
 
-def serve_desktop_client(directory, port=18444):
+def serve_desktop_client(directory, port=18444, shell_input=False):
     """Host gateway to an existing server; this does not run a guest-owned server."""
     origin = app_server_origin(os.environ.get('ALUMINOS_APP_SERVER', DEFAULT_APP_SERVER))
-    serve(directory, handshake_timeout=None, port=port, app_server=origin)
+    serve(directory, handshake_timeout=None, port=port, app_server=origin, shell_input=shell_input)
 
 
 def derp_origin(value):
@@ -115,7 +115,8 @@ def native_audio_tone(frames=24000):
 
 
 def usb_audio_fixture_enabled():
-    return os.environ.get('ALUMINOS_USB_AUDIO')=='1' or os.environ.get('ALUMINOS_USB_COMPOSITE') in ('audio-storage','audio-storage-pair')
+    return (os.environ.get('ALUMINOS_DIAGNOSTIC') in ('browser-audio','audio-controls','desktop-media') or os.environ.get('ALUMINOS_USB_AUDIO')=='1'
+            or os.environ.get('ALUMINOS_USB_COMPOSITE') in ('audio-storage','audio-storage-pair'))
 
 
 def usb_audio_script(nonce):
@@ -799,12 +800,13 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     # SO_REUSEPORT: an active competing fixture must still fail to bind.
     class Threads(http.server.ThreadingHTTPServer):
         daemon_threads = True
+        request_queue_size = 32
     class Server(Threads if stress_gate or proxy_enabled else http.server.HTTPServer):
         allow_reuse_address = True
         def get_request(self):
             sock, address = super().get_request()
             sock.settimeout(handshake_timeout)
-            if proxy_enabled:
+            if proxy_enabled or stress_gate:
                 return sock,address
             return self.handshake(sock),address
         def handshake(self,sock):
@@ -815,9 +817,9 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 sock.close()
                 raise
         def process_request_thread(self,request,address):
-            # Proxy connections may be long-lived SSE or slow handshakes. Both
-            # belong to their own thread so accept remains available to peers.
-            if proxy_enabled:
+            # A stalled handshake must not block acceptance of the other
+            # connections in the same 32-client stress batch or proxy session.
+            if proxy_enabled or stress_gate:
                 try:
                     request=self.handshake(request)
                 except Exception:
@@ -843,4 +845,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_system_desktop':lambda d:serve_desktop_client(d,port=8443,shell_input=True), 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])

@@ -11,3 +11,6 @@ aluminos-net = { path = "../net" }
 aluminos-memory = { path = "../../kernel/memory" }
 aluminos-scene = { path = "../../ui/scene" }
 aluminos-display = { path = "../display" }
+
+[lints.rust]
+warnings = "deny"

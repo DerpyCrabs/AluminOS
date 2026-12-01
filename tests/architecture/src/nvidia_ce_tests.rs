@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_ce.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_ce.rs"]
 mod ce;
 
 #[test]
@@ -39,6 +39,7 @@ fn nvidia_ce_round_trip_uses_virtual_addresses_and_releases_fence_last() {
 #[test]
 fn nvidia_ce_gpfifo_bounds_address_and_word_count() {
     let words=ce::round_trip(0x1c7b5).unwrap();
+    assert!(ce::FIFO + 4096 <= ce::PUSH);
     let entry=ce::entry(ce::PUSH,words.len()).unwrap();
     assert_eq!(u64::from(entry[0])|(u64::from(entry[1]&255)<<32),ce::PUSH);
     assert_eq!((entry[1]>>10)&0x1fffff,words.len() as u32);

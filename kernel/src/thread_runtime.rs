@@ -45,7 +45,6 @@ unsafe impl Host for ClockIrq<'_> {
         crate::completion_event::service(self.cpu);
     }
     fn task_running(&self,running:bool) {
-        #[cfg(feature="native-mesa")]
         if crate::mesa_runtime::panicking() { crate::component_runtime::fatal("mesa-unwind-schedule"); }
         self.check_home();
         preemption::task_running(self.host,running);
@@ -75,9 +74,6 @@ impl<'a> PageStack<'a> {
             bottom,
             top,
         })
-    }
-    pub fn byte_len(&self) -> usize {
-        self.top - self.bottom
     }
 }
 // SAFETY: authentic exclusive Pages lease retained until this owner is dropped;

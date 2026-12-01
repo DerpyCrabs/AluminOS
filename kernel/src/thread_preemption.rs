@@ -24,7 +24,6 @@ extern "C" fn prepare()->u32 {
         if let Some(scheduler)=current(){scheduler.defer_preemption();}
         return 0;
     }
-    #[cfg(feature="native-mesa")]
     if crate::mesa_runtime::panicking() {
         if let Some(scheduler)=current(){scheduler.defer_preemption();}
         return 0;
@@ -50,7 +49,6 @@ pub(crate) fn register(scheduler:&'static Local) {
 
 pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
     if current().is_none() {return;}
-    #[cfg(feature="test-browser-nvidia")]
     if crate::ux_trace::scanout_started() {
         let task=current().expect("retained scheduler").current_id().get();
         if crate::ux_trace::PAINT_TASK.contains(task) {
@@ -64,7 +62,6 @@ pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
 /// Cleanup has finished and the compiler exception has been consumed. A timer
 /// may have fired while unwinding was deliberately non-preemptible; yielding
 /// here renews the normal slice instead of losing preemption indefinitely.
-#[cfg(feature="native-mesa")]
 pub(crate) fn compiler_unwind_finished() {
     if let Some(scheduler)=current() {scheduler.yield_now();}
 }

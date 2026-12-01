@@ -12,19 +12,14 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 const CAPACITY: usize = super::CPU_CAPACITY;
-#[cfg(feature = "test-x86-smp-memory")]
 #[path = "smp_memory.rs"]
 mod memory_gate;
-#[cfg(feature = "test-smp-host")]
 #[path = "smp_host.rs"]
 mod native;
-#[cfg(any(feature = "test-x86-smp-memory", feature = "test-smp-runtime"))]
 #[path = "smp_probe.rs"]
 pub(super) mod probe;
-#[cfg(feature = "test-smp-host")]
-pub(crate) use native::{Prepared, Running, ServiceDestination, StartedRedistributor, prepare};
-#[cfg(feature = "native-smp")]
-pub(crate) use native::{dispatcher_stack, enter_primary, idle, primary_idle};
+pub(crate) use native::{Prepared, Running, ServiceDestination, prepare};
+pub(crate) use native::{dispatcher_stack, enter_primary, idle, primary_idle, enable_idle_timing, idle_counts, idle_accounting, spin_accounting, SHORT_DEADLINE_SPIN_NS};
 const TIMER: u8 = 240;
 const IPI: u8 = 241;
 #[used]
@@ -46,7 +41,7 @@ struct Cpu {
     tlb_ack: AtomicU64,
     root: AtomicU64,
     nmi: AtomicU64,
-    skip_tlb: AtomicU64,
+    _reserved: u64,
     index: AtomicU64,
     nmi_sp: AtomicU64,
     fault_address: AtomicU64,
@@ -76,7 +71,7 @@ impl Cpu {
             tlb_ack: AtomicU64::new(0),
             root: AtomicU64::new(0),
             nmi: AtomicU64::new(0),
-            skip_tlb: AtomicU64::new(0),
+            _reserved: 0,
             index: AtomicU64::new(0),
             nmi_sp: AtomicU64::new(0),
             fault_address: AtomicU64::new(0),
@@ -100,9 +95,7 @@ static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static NMI_PROBE: AtomicBool = AtomicBool::new(false);
 static NMI_TURN: AtomicUsize = AtomicUsize::new(0);
 static NMI_MASKED: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
-#[cfg(feature = "test-x86-smp-memory")]
 static MEMORY_WORK: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "test-x86-smp-memory")]
 static MEMORY_DONE: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
 static ALL_ADMITTED: AtomicBool = AtomicBool::new(false);
 static PREPARED_COUNT: AtomicUsize = AtomicUsize::new(1);
@@ -115,32 +108,19 @@ struct Boot {
     hz: u64,
     root: u64,
     tlb: &'static super::shootdown::Shootdown,
-    #[cfg(feature = "test-x86-smp-memory")]
-    maps: &'static super::memory::host::HostMappings,
-    #[cfg(any(
-        feature = "test-x86-smp-memory",
-        feature = "test-smp-scheduler",
-        feature = "test-smp-host"
-    ))]
+    maps: Option<&'static super::memory::host::HostMappings>,
     frames: &'static crate::frame_owner::Frames,
-    #[cfg(feature = "test-smp-host")]
     host: Option<&'static crate::acpi_host::BootstrapHost>,
-    #[cfg(feature = "test-smp-host")]
     entry: Option<
         fn(usize, &'static crate::acpi_host::BootstrapHost, &'static crate::frame_owner::Frames),
     >,
     primary_timer: u64,
 }
 impl Boot {
+    fn memory_maps(&self) -> &'static super::memory::host::HostMappings { self.maps.expect("SMP memory diagnostic owner") }
     fn native_primary(&self, cpu: usize) -> bool {
-        #[cfg(feature = "test-smp-host")]
         {
             cpu == 0 && self.host.is_some()
-        }
-        #[cfg(not(feature = "test-smp-host"))]
-        {
-            let _ = cpu;
-            false
         }
     }
 }
@@ -205,7 +185,6 @@ const _: () = {
     assert!(core::mem::offset_of!(Cpu, tlb_ack) == 80);
     assert!(core::mem::offset_of!(Cpu, root) == 88);
     assert!(core::mem::offset_of!(Cpu, nmi) == 96);
-    assert!(core::mem::offset_of!(Cpu, skip_tlb) == 104);
     assert!(core::mem::offset_of!(Cpu, index) == 112);
     assert!(core::mem::offset_of!(Cpu, nmi_sp) == 120);
     assert!(core::mem::offset_of!(Cpu, fault_address) == 128);
@@ -374,11 +353,10 @@ x86_smp_nmi:
     cmp qword ptr gs:[160],0
     je 6f
     lock inc qword ptr gs:[168]
-6:  cmp qword ptr gs:[104],0
-    jne 4f
+6:
     // PGE/PCIDE are forbidden: reload invalidates the entire admitted context.
     mov cr3,rcx
-4:  // Release ACK only after architectural completion. Explicit fence keeps
+    // Release ACK only after architectural completion. Explicit fence keeps
     // this backend's contract independent of relying on a relaxed TSO access.
     mfence
     mov [rdx],rax
@@ -399,7 +377,6 @@ fn ticks() -> u64 {
 #[track_caller]
 fn park_after_failure() -> ! {
     crate::boot_journal::record_reason(format_args!("SMP failure"));
-    #[cfg(feature="test-network")]
     super::tco::reset_active_trial();
     super::halt()
 }
@@ -431,7 +408,6 @@ unsafe fn local_write(cpu: usize, reg: usize, value: u32) {
 /// Safety: private stack, owned fault resources and frozen root installed; IF=0.
 /// CPU0 terminally transfers its old Runtime's local IRQ/timer programming here.
 unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
-    #[cfg(feature="test-smp-host")]
     super::hwp::configure(cpu);
     CPUS[cpu].lapic.store(boot.lapic as u64, Ordering::Release);
     let features = core::arch::x86_64::__cpuid(1);
@@ -486,7 +462,6 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             local_write(cpu, 0x80, 0);
         }
         // SAFETY: local_start follows the final root transition on each CPU.
-        #[cfg(feature="test-smp-host")]
         if cpu!=0 {CPUS[cpu].base_reads.store(aluminos_scheduler::context::admit_base_reads(), Ordering::Release);}
         // No SWAPGS: all admitted execution is CPL0, no GS-based foreign TLS.
         // Never repurpose FS; ADR0059 retains it for mlibc TCB/context switches.
@@ -558,11 +533,10 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             // offsets or migration are allowed by the pinned deadline launch.
             super::interrupt::write_msr(
                 0x6e0,
-                if cfg!(feature="system") { 0 } else { ticks().checked_add(boot.hz / 100).ok_or("deadline overflow")? },
+                if !crate::browser_diagnostics::qualify_cpu_irqs() { 0 } else { ticks().checked_add(boot.hz / 100).ok_or("deadline overflow")? },
             );
         }
         CPUS[cpu].ready.store(1, Ordering::Release);
-        #[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
         super::irq_local::admit(cpu).map_err(|_| "local token admission")?;
         asm!("sti", options(nostack));
     }
@@ -621,7 +595,6 @@ unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
         CPUS[cpu].failed.store(1, Ordering::Release);
         park_after_failure();
     }
-    #[cfg(feature = "test-smp-host")]
     if let Some(host) = boot.host {
         while !native::work_started() {
             core::hint::spin_loop();
@@ -645,12 +618,10 @@ unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
                 core::hint::spin_loop();
             }
         }
-        #[cfg(feature = "test-x86-smp-memory")]
         if MEMORY_WORK.load(Ordering::Acquire) && !MEMORY_DONE[cpu].load(Ordering::Acquire) {
             memory_gate::run(cpu, boot);
             MEMORY_DONE[cpu].store(true, Ordering::Release);
         }
-        #[cfg(feature = "test-smp-scheduler")]
         if super::smp_scheduler::started() && !super::smp_scheduler::cpu_finished(cpu) {
             // The scheduler owns its idle mask/deadline; initial dispatcher IF=1.
             unsafe {
@@ -712,12 +683,13 @@ pub unsafe fn exercise(
         .map_err(|_| "LAPIC mapping")?;
     let roots = active.secondary_boot()?;
     let root = active.roots()[0];
-    #[cfg(feature = "test-x86-smp-memory")]
     // SAFETY: consume authentic unique Active before AP release; root mutation
     // remains closed until every CPU joins and NMI retirement is qualified.
-    let maps = alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
-        super::memory::host::HostMappings::new(active, runtime)
-    }?));
+    let maps = if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory {
+        Some(&*alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
+            super::memory::host::HostMappings::new(active, runtime)
+        }?)))
+    } else {None};
     let boot = Boot {
         roots,
         count: mp.len(),
@@ -726,20 +698,12 @@ pub unsafe fn exercise(
         hz: runtime.frequency_hz(),
         root,
         primary_timer: runtime.timer_count(),
-        #[cfg(feature = "test-smp-host")]
         host: None,
-        #[cfg(feature = "test-smp-host")]
         entry: None,
         tlb: alloc::boxed::Box::leak(alloc::boxed::Box::new(super::shootdown::Shootdown::new(
             mp.len(),
         ))),
-        #[cfg(feature = "test-x86-smp-memory")]
         maps,
-        #[cfg(any(
-            feature = "test-x86-smp-memory",
-            feature = "test-smp-scheduler",
-            feature = "test-smp-host"
-        ))]
         frames,
     };
     let mut ordered = [None; CAPACITY];
@@ -754,10 +718,7 @@ pub unsafe fn exercise(
         if cpu != 0 {
             let mut pages = frames
                 .allocate(
-                    if cfg!(any(
-                        feature = "test-x86-smp-memory",
-                        feature = "test-smp-scheduler"
-                    )) {
+                    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory || matches!(crate::browser_diagnostics::selected(), crate::browser_diagnostics::Diagnostic::SmpScheduler | crate::browser_diagnostics::Diagnostic::SmpPersonality) {
                         256
                     } else {
                         16
@@ -883,8 +844,7 @@ pub unsafe fn exercise(
     unsafe {
         asm!("sti", options(nostack));
     }
-    #[cfg(feature = "test-x86-smp-memory")]
-    {
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory {
         memory_gate::initialize(boot);
         MEMORY_WORK.store(true, Ordering::Release);
         for cpu in 1..boot.count {
@@ -903,8 +863,7 @@ pub unsafe fn exercise(
             core::hint::spin_loop();
         }
     }
-    #[cfg(feature = "test-smp-scheduler")]
-    {
+    if matches!(crate::browser_diagnostics::selected(), crate::browser_diagnostics::Diagnostic::SmpScheduler | crate::browser_diagnostics::Diagnostic::SmpPersonality) {
         super::smp_scheduler::initialize(boot.frames)?;
         for cpu in 1..boot.count {
             unsafe { notify(0, cpu, boot) }?;
@@ -963,10 +922,8 @@ pub unsafe fn exercise(
         .map_err(|_| "console")?;
     }
     writeln!(out, "AluminOS: SMP PASS cpus={}", boot.count).map_err(|_| "console")?;
-    #[cfg(feature = "test-x86-smp-memory")]
-    memory_gate::report(boot, out)?;
-    #[cfg(feature = "test-smp-scheduler")]
-    super::smp_scheduler::finish(boot.frames, out)?;
+    if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory { memory_gate::report(boot, out)?; }
+    if matches!(crate::browser_diagnostics::selected(), crate::browser_diagnostics::Diagnostic::SmpScheduler | crate::browser_diagnostics::Diagnostic::SmpPersonality) { super::smp_scheduler::finish(boot.frames, out)?; }
     Ok(())
 }
 
@@ -975,10 +932,7 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
         return Some(0);
     }
     // SAFETY: admitted CPL0 MSR; only compare numeric addresses, no dereference.
-    #[cfg(feature="test-smp-host")]
     let address = unsafe { aluminos_scheduler::context::base_read::<true>() as u64 };
-    #[cfg(not(feature="test-smp-host"))]
-    let address = unsafe { super::interrupt::read_msr(0xc0000101) };
     CPUS.iter().position(|cpu| {
         cpu as *const Cpu as u64 == address && cpu.ready.load(Ordering::Acquire) != 0
     })
@@ -1029,6 +983,7 @@ fn flush_cpu(cpu: usize, boot: &Boot) {
     );
 }
 
+pub(crate) fn before_host_release()->bool { !PUBLISHED.load(Ordering::Acquire) }
 pub(crate) fn mappings_active() -> bool {
     ALL_ADMITTED.load(Ordering::Acquire)
 }
@@ -1106,7 +1061,6 @@ pub(crate) unsafe fn invalidate(root: u64) {
     flush_cpu(cpu, boot);
 }
 
-#[cfg(feature = "test-x86-smp-memory")]
 pub(crate) fn mapping_event(acquired: bool) {
     if !MEMORY_WORK.load(Ordering::Acquire) {
         return;
@@ -1141,7 +1095,6 @@ pub(crate) fn counter_frequency() -> Option<u64> {
 pub(crate) fn counter_ticks() -> u64 {
     ticks()
 }
-#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
 pub(crate) fn notify_cpu(target: usize) {
     let source = current_cpu_index().expect("notification source CPU");
     // SAFETY: all destinations joined the permanent shared root/IRQ admission;
@@ -1154,14 +1107,12 @@ pub(crate) fn notify_cpu(target: usize) {
         park_after_failure();
     }
 }
-#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
 pub(crate) fn irq_counts(cpu: usize) -> (u64, u64) {
     (
         CPUS[cpu].timer.load(Ordering::Acquire),
         CPUS[cpu].ipi.load(Ordering::Acquire),
     )
 }
-#[cfg(any(feature = "test-smp-scheduler", feature = "test-smp-host"))]
 pub(crate) fn arm_local_deadline(target: u64) {
     let cpu = current_cpu_index().expect("deadline CPU");
     assert!(irq_vector_current(cpu));
@@ -1172,7 +1123,6 @@ pub(crate) fn arm_local_deadline(target: u64) {
         super::interrupt::write_msr(0x6e0, target.max(1));
     }
 }
-#[cfg(feature="native-smp")]
 pub(crate) fn scheduler_deadline(deadline:Option<u64>)->Result<(), &'static str> {
     let cpu=current_cpu_index().ok_or("scheduler CPU")?;
     if cpu==0 || !irq_vector_current(cpu) || super::runtime::host_mask_depth()==0 {
@@ -1192,13 +1142,11 @@ pub(crate) fn cpu_count() -> usize {
 }
 
 /// Permanent read-only receipt for a real destination-specific LAPIC MSI route.
-#[cfg(feature = "test-smp-host")]
 #[derive(Clone, Copy)]
 pub(crate) struct ServiceIrq {
     home: usize,
     binding: &'static aluminos_platform::Binding,
 }
-#[cfg(feature = "test-smp-host")]
 impl ServiceIrq {
     pub(crate) fn source(&self)->aluminos_platform::IrqSource {self.binding.source()}
     pub(crate) fn home(self) -> usize {
@@ -1217,7 +1165,6 @@ impl ServiceIrq {
         self.binding.observe()
     }
 }
-#[cfg(feature = "test-smp-host")]
 pub(crate) fn install_service_msi(
     home: usize,
     binding: &'static aluminos_platform::Binding,
@@ -1243,7 +1190,12 @@ pub(crate) fn install_service_msi(
     Ok(ServiceIrq { home, binding })
 }
 
-#[cfg(feature = "test-smp-host")]
 pub(crate) fn native_destination(home: usize) -> Result<ServiceDestination, &'static str> {
     native::destination(home)
+}
+
+pub(crate) fn write_idle_counters(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let (halts, ipis) = idle_counts(0);
+    let [returns, elapsed, _, _, timers] = idle_accounting(0);
+    write!(f, " smp=true arch-idle-available=true hlt={halts} hlt-return={returns} hlt-ns={elapsed} hlt-timer={timers} hlt-ipi={ipis}")
 }

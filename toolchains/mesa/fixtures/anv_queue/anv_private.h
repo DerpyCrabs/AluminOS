@@ -32,6 +32,7 @@ struct anv_cmd_buffer {
 };
 struct aluminos_anv_owner;
 struct anv_instance { struct aluminos_anv_owner *native_owner; bool native_worker_access; };
+#define SUPPORT_INTEL_INTEGRATED_GPUS 1
 struct anv_physical_device { struct anv_instance *instance; struct { bool need_flush; } memory; };
 struct anv_device { struct vk_device vk; struct anv_physical_device *physical; struct anv_bo *trivial_batch_bo; };
 struct anv_queue_family { unsigned engine_class; };

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
+spin = { version = "=0.12.3", default-features = false, features = ["once"] }
 aluminos-memory = { path = "../../kernel/memory" }
 aluminos-acpi = { path = "../../firmware/acpi" }
 aluminos-display = { path = "../../drivers/display" }

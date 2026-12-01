@@ -5,16 +5,16 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-source = (root / 'kernel/src/nvidia_gr_channel.rs').read_text()
+source = (root / 'kernel/src/nvidia/nvidia_gr_channel.rs').read_text()
 pending = source[source.index('struct Pending {'):source.index('\n', source.index('struct Pending {'))]
 methods = source[source.index('    pub(super) fn poll(&mut self)'):source.index('    pub(super) fn completed(')]
-gr = (root / 'kernel/src/nvidia_gr.rs').read_text()
+gr = (root / 'kernel/src/nvidia/nvidia_gr.rs').read_text()
 fifo_start = gr.index('pub fn fifo_passed(')
 fifo = gr[fifo_start:gr.index('\n}', fifo_start)+2]
 fixture = r'''
 #![allow(dead_code)]
 use std::cell::Cell;
-#[path="'''+str(root / 'kernel/src/nvidia_ce.rs')+r'''"] mod ce;
+#[path="'''+str(root / 'kernel/src/nvidia/nvidia_ce.rs')+r'''"] mod ce;
 #[derive(Debug,PartialEq)] enum HostError {Denied,Invalid,Mapping}
 #[derive(Debug)] enum Error {Host(HostError),GrQueue {class:u32,serial:u32,draining:bool,value:u32,fences:[u32;3],get:u32,next:u32,source:ce::PollError}}
 impl From<HostError> for Error {fn from(e:HostError)->Self{Self::Host(e)}}

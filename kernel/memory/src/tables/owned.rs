@@ -54,6 +54,10 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         self.ready()?;
         self.verified.tables.manifest.enable_memory_backed().map_err(TableError::Manifest)
     }
+    pub fn reserve_intentions(&mut self, additional: usize) -> Result<(), TableError> {
+        self.ready()?;
+        self.verified.tables.manifest.reserve_intentions(additional).map_err(TableError::Manifest)
+    }
     fn address(&self,id:TableId) -> Result<PhysAddr,TableError> {
         if id.0>=self.capacity { return Err(TableError::Allocation); }
         self.base.get().checked_add((id.0 as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?).map(PhysAddr::new).ok_or(TableError::Allocation)

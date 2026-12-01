@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MIT
+#ifndef ALUMINOS_WORKLOAD_ROOT
+#define ALUMINOS_WORKLOAD_ROOT "/native"
+#endif
 #include "EventLoop.h"
 #include <AluminOSNativeRuntime/NativeStorageProfile.h>
 #include <LibCore/EventLoop.h>
@@ -13,10 +16,10 @@
 static uint32_t qualify(bool write)
 {
     using AluminOS::NativeStorageProfile;
-    auto opened = NativeStorageProfile::create_persistent("/native/profile-a");
+    auto opened = NativeStorageProfile::create_persistent(ALUMINOS_WORKLOAD_ROOT "/profile-a");
     CHECK(!opened.is_error());
     auto profile = opened.release_value();
-    auto isolated = NativeStorageProfile::create_persistent("/native/profile-b");
+    auto isolated = NativeStorageProfile::create_persistent(ALUMINOS_WORKLOAD_ROOT "/profile-b");
     CHECK(!isolated.is_error());
     auto other = isolated.release_value();
     CHECK(profile->id() != other->id());
@@ -48,23 +51,23 @@ static uint32_t qualify(bool write)
     // dirty entries and stop their timers before the event loop is destroyed.
     return 0;
 }
-extern "C" uint32_t aluminos_native_entry_v1()
+extern "C" uint32_t aluminos_profile_ext4_entry_v1()
 {
     install_probe_event_loop();
     Core::EventLoop loop;
     CHECK(AluminOS::NativeStorageProfile::create_persistent("relative").is_error());
-    CHECK(mkdir("/native/not-private", 0755) == 0);
-    CHECK(AluminOS::NativeStorageProfile::create_persistent("/native/not-private").is_error());
-    CHECK(rmdir("/native/not-private") == 0);
+    CHECK(mkdir(ALUMINOS_WORKLOAD_ROOT "/not-private", 0755) == 0);
+    CHECK(AluminOS::NativeStorageProfile::create_persistent(ALUMINOS_WORKLOAD_ROOT "/not-private").is_error());
+    CHECK(rmdir(ALUMINOS_WORKLOAD_ROOT "/not-private") == 0);
     struct stat state {};
-    int exists = stat("/native/profile-a/Storage.db", &state);
+    int exists = stat(ALUMINOS_WORKLOAD_ROOT "/profile-a/Storage.db", &state);
     CHECK(exists == 0 || errno == ENOENT);
     if (auto error = qualify(exists != 0)) return error;
     // Reopen in the same guest too, after all stores have released their DB.
     if (auto error = qualify(false)) return error;
     if (exists == 0) {
-        CHECK(unlink("/native/profile-a/Storage.db") == 0 && rmdir("/native/profile-a") == 0);
-        CHECK(unlink("/native/profile-b/Storage.db") == 0 && rmdir("/native/profile-b") == 0);
+        CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-a/Storage.db") == 0 && rmdir(ALUMINOS_WORKLOAD_ROOT "/profile-a") == 0);
+        CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-b/Storage.db") == 0 && rmdir(ALUMINOS_WORKLOAD_ROOT "/profile-b") == 0);
     }
     fprintf(stderr,"current-storage: cookies=verified local-storage=verified hsts=verified profile-isolation=verified origin-isolation=verified phase=%s\n",exists == 0 ? "reopened" : "persisted");
     return 0;

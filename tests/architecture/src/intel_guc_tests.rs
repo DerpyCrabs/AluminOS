@@ -1,19 +1,16 @@
-#[path = "../../../kernel/src/intel_guc_transport.rs"]
+#[path = "../../../kernel/src/intel/intel_guc_transport.rs"]
 mod ct;
 use ct::*;
-#[path = "../../../kernel/src/intel_gpu.rs"]
+#[path = "../../../kernel/src/intel/intel_gpu.rs"]
 mod gpu;
-#[path = "../../../board/qemu-q35/dma.rs"]
-mod q35;
-#[path = "../../../kernel/src/intel_guc_firmware.rs"]
-mod intel_guc_firmware;
+use crate::q35_dma as q35;
+use crate::intel_guc_firmware;
 use intel_guc_firmware as firmware;
-#[path = "../../../kernel/src/intel_guc_upload.rs"]
-mod upload;
+use crate::intel_guc_upload as upload;
 use upload as intel_guc_upload;
-#[path = "../../../kernel/src/intel_gt.rs"]
+#[path = "../../../kernel/src/intel/intel_gt.rs"]
 mod gt;
-#[path = "../../../kernel/src/intel_ggtt.rs"]
+#[path = "../../../kernel/src/intel/intel_ggtt.rs"]
 mod ggtt;
 
 #[test]
@@ -31,7 +28,7 @@ fn ggtt_readback_waits_for_exact_value_without_rewriting() {
     assert_eq!(ggtt::await_readback(1,||Ok::<_,()>(0),||times.next().unwrap()),Err(ggtt::ReadbackError::Clock));
     assert_eq!(ggtt::await_readback(1,||Err(7),||0),Err(ggtt::ReadbackError::Io(7)));
 }
-#[path = "../../../kernel/src/intel_guc_boot.rs"]
+#[path = "../../../kernel/src/intel/intel_guc_boot.rs"]
 mod boot;
 #[test]
 fn rcs_ads_admission_preserves_private_storage_and_disables_automatic_reset(){
@@ -93,16 +90,16 @@ fn rcs_registration_has_single_engine_no_multi_lrc_queue(){
         assert!(lrc::registration(id,addr).is_err());
     }
 }
-#[path = "../../../kernel/src/intel_guc_mmio.rs"]
+#[path = "../../../kernel/src/intel/intel_guc_mmio.rs"]
 mod mmio;
-#[path = "../../../kernel/src/intel_hwconfig.rs"]
+#[path = "../../../kernel/src/intel/intel_hwconfig.rs"]
 mod hwconfig;
 use hwconfig as intel_hwconfig;
-#[path = "../../../kernel/src/intel_topology.rs"]
+#[path = "../../../kernel/src/intel/intel_topology.rs"]
 mod topology;
-#[path = "../../../kernel/src/intel_ppgtt.rs"]
+#[path = "../../../kernel/src/intel/intel_ppgtt.rs"]
 mod ppgtt;
-#[path = "../../../kernel/src/intel_lrc.rs"]
+#[path = "../../../kernel/src/intel/intel_lrc.rs"]
 mod lrc;
 #[test]
 fn intel_lrc_restores_rcs_ring_and_full_pml4_address(){
@@ -304,11 +301,11 @@ fn intel_topology_rejects_unreadable_empty_and_over_capacity_fuses(){
         assert_eq!(topology::inspect(0x7d51,raw,limits),Err(topology::Error::Capacity));
     }
 }
-#[path = "../../../kernel/src/intel_guc_ct_setup.rs"]
+#[path = "../../../kernel/src/intel/intel_guc_ct_setup.rs"]
 mod ct_setup;
 use ct_setup as intel_guc_ct_setup;
 use ct as intel_guc_transport;
-#[path = "../../../kernel/src/intel_guc_ct.rs"]
+#[path = "../../../kernel/src/intel/intel_guc_ct.rs"]
 mod ct_queue;
 
 struct CtModel{ram:Vec<u32>,writes:Vec<(usize,u32)>,notifications:usize,reply:Option<(u16,u32)>,clock:u64,tick:u64,fail_write:Option<usize>}
@@ -457,6 +454,8 @@ fn ctb_registration_stops_at_every_failure_without_replay_or_enable() {
 #[test]
 fn hwconfig_validates_lengths_capacities_and_unknown_keys() {
     let encode=|words:&[u32]|words.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<u8>>();
+    assert!(boot::LOG_BASE+boot::LOG_BYTES as u64<=hwconfig::GGTT);
+    assert!(hwconfig::GGTT+hwconfig::MAX_BYTES as u64<=lrc::GGTT);
     let words=[1,1,1,99,2,0x1234,0x5678,2,1,8,3,1,16];
     let bytes=encode(&words);
     assert_eq!(hwconfig::inspect(&bytes),Ok(hwconfig::Summary{entries:4,max_slices:1,max_dss:8,max_eus_per_dss:16}));
@@ -748,25 +747,25 @@ fn ggtt_batch_rejects_overflow_overlap_and_guard_page() {
     assert_eq!(validate(g, &[Mapping { gpu: g.address_bytes() - 4096, dma: (1 << 46) - 4096, bytes: 4096, pat: 0 }]), Ok(()));
 }
 
-struct WakeBus {request:u32,now:u64,stuck:bool,fail_read:bool,writes:Vec<(u32,u32)>,reads:usize}
+struct WakeBus {registers:(u32,u32),request:u32,now:u64,stuck:bool,fail_read:bool,writes:Vec<(u32,u32)>,reads:usize}
 impl upload::Bus for WakeBus {
     type Fault=();
     fn read(&mut self,r:u32)->Result<u32,()> {
-        if r==gt::ACK {return Ok(if self.stuck{0}else{self.request});}
+        if r==self.registers.1 {return Ok(if self.stuck{0}else{self.request});}
         assert_eq!(self.request&1,1,"register access without acknowledged wake");
         self.reads+=1;
         if self.fail_read {return Err(());}
         Ok(r)
     }
     fn write(&mut self,r:u32,v:u32)->Result<(),()> {
-        assert_eq!(r,gt::REQUEST);assert_eq!(v>>16,1);
+        assert_eq!(r,self.registers.0);assert_eq!(v>>16,1);
         self.writes.push((r,v));self.request=(self.request&!1)|(v&1);Ok(())
     }
     fn publish(&mut self){}
     fn now_ns(&mut self)->u64{self.now+=1_000_000;self.now}
     fn relax(&mut self){}
 }
-fn wake_bus()->WakeBus{WakeBus{request:0x80,now:0,stuck:false,fail_read:false,writes:vec![],reads:0}}
+fn wake_bus()->WakeBus{WakeBus{registers:(gt::REQUEST,gt::ACK),request:0x80,now:0,stuck:false,fail_read:false,writes:vec![],reads:0}}
 #[test]
 fn media_pat_programs_tile_local_entries_without_multicast() {
     let mut bus = MmioBus::new(&[]);
@@ -795,6 +794,15 @@ fn intel_forcewake_preserves_other_agents_and_releases_after_register_reads() {
     assert_eq!(gt::inspect(&mut bus),Ok(gt::Snapshot{status:0xc000,wopcm_size:0xc050,wopcm_offset:0xc340,dma_control:0xc314}));
     assert_eq!(bus.writes,vec![(gt::REQUEST,0x10000),(gt::REQUEST,0x10001),(gt::REQUEST,0x10000)]);
     assert_eq!(bus.request,0x80);assert_eq!(bus.reads,4);
+}
+#[test]
+fn video_progress_snapshot_releases_vdbox_forcewake() {
+    let mut bus=wake_bus();
+    bus.registers=(0xa540,0xd50);
+    assert_eq!(gt::vcs_progress(&mut bus).unwrap(),
+        [0x1c0030,0x1c0034,0x1c0038,0x1c0074,0x1c005c,0x1c0068]);
+    assert_eq!(bus.request,0x80);
+    assert_eq!(bus.reads,6);
 }
 #[test]
 fn render_wake_remains_held_across_queue_operations() {
@@ -1249,7 +1257,7 @@ fn rcs_start_orders_hwsp_mode_and_posting_read_and_stops_on_fault(){
     }
 }
 
-#[path = "../../../kernel/src/intel_irq.rs"]
+#[path = "../../../kernel/src/intel/intel_irq.rs"]
 mod intel_irq;
 struct IrqBus{reads:std::collections::VecDeque<(u32,u32)>,writes:Vec<(u32,u32)>,clock:u64,tick:u64,fail:Option<usize>}
 impl upload::Bus for IrqBus{
@@ -1517,7 +1525,7 @@ fn ppgtt_updates_restore_zero_mapping_after_unbind(){
 }
 
 use lrc as intel_lrc;
-#[path = "../../../kernel/src/intel_rcs.rs"]
+#[path = "../../../kernel/src/intel/intel_rcs.rs"]
 mod rcs;
 struct RcsModel {
     ring:[u32;1024],previous:Option<core::ops::Range<usize>>,
@@ -1536,7 +1544,7 @@ impl RcsModel {
     }
 }
 impl rcs::Io for RcsModel {
-    type Error=u8;type Scheduled=();
+    type Error=u8;type Scheduled=u32;
     fn publish(&mut self,p:&rcs::Packet)->Result<(),u8>{
         self.step_call("publish")?;
         let current=p.start..p.start+p.words.len()*4;
@@ -1552,10 +1560,10 @@ impl rcs::Io for RcsModel {
         if p.tail<self.last_tail{self.wraps+=1;}
         self.last_tail=p.tail;self.previous=Some(current);Ok(())
     }
-    fn kick(&mut self)->Result<(),u8>{
+    fn kick(&mut self)->Result<u32,u8>{
         self.step_call("kick")?;
         if self.complete{self.fence=self.fence_override.unwrap_or(self.expected);self.count+=1+self.extra_irq;}
-        Ok(())
+        Ok(self.last_tail)
     }
     fn fence(&mut self)->Result<u64,u8>{self.step_call("fence")?;Ok(self.fence)}
     fn irq_count(&mut self)->Result<u64,Self::Error>{Ok(self.count)}
@@ -1587,7 +1595,11 @@ fn rcs_submission_returns_before_completion_and_retirement_owns_the_ring_slot(){
     assert_eq!(io.calls,["publish","kick"]);
     assert_eq!(q.last_sequence(),None);
     assert_eq!(q.submit(&mut io,0x102000,0x7400000,2),Err(rcs::Error::Protocol(rcs::Failure::Pending)));
-    assert_eq!(q.retire(&mut io).unwrap().sequence,1);
+    assert_eq!(q.pending_sequence(),Some(1));
+    let receipt=q.retire(&mut io).unwrap();
+    assert_eq!(receipt.sequence,1);
+    assert_eq!(receipt.scheduled,receipt.tail);
+    assert_eq!(q.pending_sequence(),None);
     assert_eq!(q.last_sequence(),Some(1));
     assert_eq!(q.retire(&mut io).unwrap_err(),rcs::Error::Protocol(rcs::Failure::Idle));
     assert_eq!(io.calls,["publish","kick","fence","wait_irq","fence","ack"]);

@@ -141,6 +141,19 @@ static VkResult execute_and_signal(struct anv_queue *queue, struct anv_bo *root,
 }
 
 
+static bool
+needs_host_cache_flush(const struct anv_physical_device *physical)
+{
+#ifdef SUPPORT_INTEL_INTEGRATED_GPUS
+   return physical->memory.need_flush;
+#else
+   /* ANV rejects non-coherent host-visible memory during device discovery
+    * when its integrated GPU cache-maintenance path is unavailable. */
+   (void)physical;
+   return false;
+#endif
+}
+
 VkResult
 aluminos_anv_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
    const struct vk_sync_wait *waits, uint32_t cmd_count,
@@ -154,7 +167,7 @@ aluminos_anv_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
     * Reject unsupported work before changing chains or publishing GPU work. */
    if (!queue->family || (queue->family->engine_class != INTEL_ENGINE_CLASS_RENDER &&
                           queue->family->engine_class != INTEL_ENGINE_CLASS_VIDEO) ||
-       perf || utrace || device->physical->memory.need_flush)
+       perf || utrace || needs_host_cache_flush(device->physical))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    if (cmd_count && !cmds) return VK_ERROR_UNKNOWN;
    VkResult result = validate_syncs(queue, wait_count, waits, signal_count, signals);
@@ -209,7 +222,7 @@ aluminos_anv_queue_exec_async(struct anv_async_submit *submit, uint32_t wait_cou
    struct anv_device *device = queue->device;
    if (submit->use_companion_rcs || !queue->family ||
        (queue->family->engine_class != INTEL_ENGINE_CLASS_RENDER &&
-                          queue->family->engine_class != INTEL_ENGINE_CLASS_VIDEO) || device->physical->memory.need_flush)
+                          queue->family->engine_class != INTEL_ENGINE_CLASS_VIDEO) || needs_host_cache_flush(device->physical))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    VkResult result = validate_syncs(queue, wait_count, waits, signal_count, signals);
    if (result != VK_SUCCESS) return result;

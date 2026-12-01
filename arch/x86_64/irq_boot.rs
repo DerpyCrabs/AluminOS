@@ -18,7 +18,6 @@ pub enum Error {
     Binding(aluminos_platform::Error),
     Mmio(aluminos_platform::Error),
     Madt(aluminos_acpi::Error),
-    Gtdt(aluminos_acpi::Error),
     Hardware,
     Timeout,
     UnexpectedDelivery,
@@ -105,8 +104,6 @@ pub struct Evidence {
     pub roots: [u64; 2],
 }
 
-#[cfg(not(test))]
-pub use hardware::smoke;
 #[cfg(not(test))]
 pub(crate) use hardware::{Prepared, prepare};
 
@@ -502,52 +499,14 @@ mod hardware {
             ))
         }
     }
-    /// Run once, after every additive mapping/probe and before display borrowing.
-    /// Any failure is fatal for this boot; do not retry or reclaim any backing.
-    /// # Safety
-    /// Sole bootstrap CPU, no other controller/timer owners, firmware relinquished
-    /// devices; authentic complete unchanged Limine map, retained Acpi and Image
-    /// belonging to this Active. Active/image/ACPI and all fault-handler resources
-    /// must remain permanently alive even on error/unwind. No DMA/remapping owners,
-    /// no aliases of claimed MMIO, no later table/control/descriptor changes.
-    /// Original takeover controls and local masks must still hold. All image data
-    /// (including IRQ storage/stack) is retained RW/NX, text RX. Interrupt handlers
-    /// cannot call Rust, allocate, or borrow foreground state. Architecture-specific
-    /// privilege/access, counter-stability and entry requirements are below.
 
-    /// CPL0, IF=0, no red zone, permanent fatal exception IDT/GDT/TSS/IST; truthful
-    /// CPUID.15 and invariant TSC deadline hardware, no migration/TSC adjustment.
-    /// PCAT_COMPAT authorizes exclusive mask writes to both legacy PIC data ports;
-    /// if absent, firmware supplies no active legacy PIC. No general port authority.
-    pub unsafe fn smoke(
-        active: &mut Active,
-        acpi: &Acpi,
-        image: Image,
-        entries: &[&limine::memmap::Entry],
-    ) -> Result<Evidence, Error> {
-        // SAFETY: identical caller contract; the one production preparation path
-        // performs the unchanged smoke, and its controller retains MMIO forever.
-        unsafe { prepare(active, acpi, image, entries, true).map(|(_, evidence)| evidence.expect("timer qualification requested")) }
-    }
 }
 
-/// Compatibility type for the shared legacy ITS entry. No value can exist on
-/// this architecture: all corresponding operations explicitly reject the call.
-#[cfg(feature="test-smp-host")]
-pub(crate) struct ServiceRedistributor {pub(crate) home:usize,pub(crate) affinity:u64,pub(crate) frame:NoRedistributor}
-#[cfg(feature="test-smp-host")]
-pub(crate) enum NoRedistributor {}
-#[cfg(feature="test-smp-host")]
-impl NoRedistributor {
-    pub(crate) fn virtual_base(&self)->usize{match *self{}}
-    pub(crate) fn len(&self)->usize{match *self{}}
-    pub(crate) fn physical(&self)->u64{match *self{}}
-}
-#[cfg(feature="test-smp-host")]
+#[cfg(not(test))]
 pub(crate) struct ServiceRoute {pub(crate) notification:super::smp::ServiceIrq,pub(crate) message:aluminos_platform::MsiMessage}
 
-#[cfg(feature="test-smp-host")]
+#[cfg(not(test))]
 #[path="irq_service.rs"]
 mod service;
-#[cfg(feature="test-smp-host")]
+#[cfg(not(test))]
 pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq};

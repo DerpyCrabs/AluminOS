@@ -1,4 +1,4 @@
-#[path="../../../kernel/src/nvidia_vbios.rs"]
+#[path="../../../kernel/src/nvidia/nvidia_vbios.rs"]
 mod vbios;
 fn w(b:&mut [u8],o:usize,v:u32) {b[o..o+4].copy_from_slice(&v.to_le_bytes());}
 fn s(b:&mut [u8],o:usize,v:u16) {b[o..o+2].copy_from_slice(&v.to_le_bytes());}

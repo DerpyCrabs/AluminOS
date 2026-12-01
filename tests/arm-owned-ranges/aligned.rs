@@ -4,6 +4,17 @@
 mod arm;
 const PAGE: u64 = 4096;
 #[test]
+fn heap_backed_holes_preserve_and_extend_the_fixed_list() {
+    let mut arena = arm::Arena::<1>::new(PAGE, 16 * PAGE);
+    let spans: Vec<_> = (0..5).map(|_| arena.reserve(PAGE).unwrap()).collect();
+    assert!(arena.release(spans[0]).unwrap());
+    arena.enable_memory_backed().unwrap();
+    arena.reserve_holes(8).unwrap();
+    assert!(arena.release(spans[2]).unwrap());
+    assert_eq!(arena.reserve(PAGE).unwrap(), spans[0]);
+    assert_eq!(arena.reserve(PAGE).unwrap(), spans[2]);
+}
+#[test]
 fn split_prefix_suffix_reuse_and_exact_retirement() {
     let mut arena = arm::Arena::<8>::new(PAGE, 0x100000);
     let hole = arena.reserve(15 * PAGE).unwrap();

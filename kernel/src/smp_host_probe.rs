@@ -6,6 +6,11 @@ use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 const ROUNDS:u64=64;
 static PHASE:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
 static DONE:[AtomicBool;4]=[const{AtomicBool::new(false)};4];
+static FRAMES: spin::Once<&'static Frames> = spin::Once::new();
+static MAPPED: AtomicU64 = AtomicU64::new(0);
+static START_MAPPING: AtomicBool = AtomicBool::new(false);
+static START_TASKS: AtomicBool = AtomicBool::new(false);
+static RELEASE: AtomicBool = AtomicBool::new(false);
 static FAILED:AtomicBool=AtomicBool::new(false);
 static ELAPSED:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
 struct Mask(&'static BootstrapHost,Option<InterruptState>);
@@ -39,13 +44,75 @@ fn exercise(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames)->Resul
     }
     Ok(())
 }
-pub(crate) fn run(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
+pub(crate) fn initialize(cpus: usize, frames: &'static Frames) -> Result<(), &'static str> {
+    if cpus != DONE.len() { return Err("Host diagnostic requires four CPUs"); }
+    crate::smp_host_scheduler::initialize()?;
+    FRAMES.call_once(|| frames);
+    Ok(())
+}
+pub(crate) fn enabled() -> bool { FRAMES.get().is_some() }
+pub(crate) fn secondary(cpu:usize, host:&'static BootstrapHost, frames:&'static Frames) {
+    if !enabled() { return; }
+    run(cpu, host, frames);
+    while !RELEASE.load(Ordering::Acquire) { core::hint::spin_loop(); }
+}
+pub(crate) fn primary(host: &'static BootstrapHost, running:&crate::arch::smp::Running) -> Result<(), &'static str> {
+    let Some(&frames) = FRAMES.get() else { return Ok(()); };
+    if running.service_destination(0).is_ok() || running.service_destination(usize::MAX).is_ok() {
+        return Err("invalid service destination admitted");
+    }
+    let baseline = frames.availability();
+    let transactions = host.mapping_metrics()[0];
+    START_MAPPING.store(true, Ordering::Release);
+    mapping_work(0, host, frames);
+    let joined = host.now_ns();
+    while MAPPED.load(Ordering::Acquire) != 15 {
+        if host.now_ns().saturating_sub(joined) > 10_000_000_000 { return Err("Host mapping join"); }
+        core::hint::spin_loop();
+    }
+    if FAILED.load(Ordering::Acquire) || frames.availability() != baseline { return Err("Host mapping restoration"); }
+    // Each admitted home maps, protects twice, and unmaps in every round.
+    if host.mapping_metrics()[0].saturating_sub(transactions) < ROUNDS * 4 * DONE.len() as u64 {
+        return Err("missing shared mapping transactions");
+    }
+    START_TASKS.store(true, Ordering::Release);
+    scheduler_work(0, host, frames);
+    let start = host.now_ns();
+    while !DONE.iter().all(|v| v.load(Ordering::Acquire)) {
+        if host.now_ns().saturating_sub(start) > 5_000_000_000 { return Err("Host diagnostic join"); }
+        core::hint::spin_loop();
+    }
+    if FAILED.load(Ordering::Acquire) { return Err("native Host work/restoration"); }
+    host.dispatch().map_err(|_|"retained primary Runtime")?;
+    let mut report = alloc::string::String::new();
+    {
+        let out = &mut report;
+        use core::fmt::Write;
+        running.report_start(out)?;
+        crate::smp_host_scheduler::finish(out)?;
+        for cpu in 0..4 {
+            writeln!(out,"AluminOS: SMP-HOST CPU id={cpu} rounds=64 maps=64 protects=128 unmaps=64 ns={}",ELAPSED[cpu].load(Ordering::Acquire)).map_err(|_|"console")?;
+        }
+        writeln!(out,"AluminOS: SMP-HOST PASS cpus=4 shared=real primary-runtime=retained").map_err(|_|"console")?;
+    }
+    for line in report.lines() { crate::application_runtime::log_line(format_args!("{line}")); }
+    RELEASE.store(true,Ordering::Release);
+    Ok(())
+}
+fn run(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames) {
+    while !START_MAPPING.load(Ordering::Acquire) { core::hint::spin_loop(); }
+    mapping_work(cpu,host,frames);
+    while !START_TASKS.load(Ordering::Acquire) { core::hint::spin_loop(); }
+    scheduler_work(cpu,host,frames);
+}
+fn mapping_work(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     let start=host.now_ns();
     if exercise(cpu,host,frames).is_err(){FAILED.store(true,Ordering::Release);}
-    crate::smp_host_scheduler::run(cpu,host,frames);
     ELAPSED[cpu].store(host.now_ns().saturating_sub(start),Ordering::Release);
+    MAPPED.fetch_or(1 << cpu, Ordering::Release);
+}
+fn scheduler_work(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
+    crate::smp_host_scheduler::run(cpu,host,frames);
     DONE[cpu].store(true,Ordering::Release);
     if cpu!=0{crate::arch::smp::notify_cpu(0);}
 }
-pub(crate) fn passed()->bool{!FAILED.load(Ordering::Acquire)&&DONE.iter().all(|v|v.load(Ordering::Acquire))}
-pub(crate) fn elapsed(cpu:usize)->u64{ELAPSED[cpu].load(Ordering::Acquire)}

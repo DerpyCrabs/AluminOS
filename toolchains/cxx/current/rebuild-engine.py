@@ -25,7 +25,7 @@ def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
             '--target', 'AluminOSCurrentLoopProbe' if loop else 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry',
             '--jobs', '8', '--graphics', '--web', '--page', '--gpu-page', '--browser',
             '--skia-build', str(work/'build-skia')]
-    if not cpu_browser and architecture() == 'x86_64':
+    if not cpu_browser:
         argv.append('--desktop')
     return argv
 
@@ -85,7 +85,7 @@ def desktop_browser_package(root, produce, command_identity):
                         sdk/'host-browser',sdk/'link-driver',sdk/f'build/{architecture()}-libc/libc.a'])
     if dependency is None: raise RuntimeError('desktop browser SDK is incomplete')
     return stage(root/'target/system'/os.environ.get('ALUMINOS_MACHINE', 'mind')/'stages/browser.json',
-        [root/'toolchains/cxx',root/'personality/libc/bridge',
+        [root/'toolchains/cxx', root/'toolchains/git', root/'toolchains/ext4/filesystem_program.c',root/'personality/libc/bridge',
          root/'personality/libc/runtime/bridge',root/'personality/libc/include',
          root/'personality/libc/sysdeps',root/'personality/browser-shell',
          root/'scripts/build_stage.py'], produce,

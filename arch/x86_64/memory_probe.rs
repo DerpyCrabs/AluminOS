@@ -12,19 +12,15 @@ pub(super) fn accepts(case: PostCase, vector: u64, pc: u64, address: u64,
         && status == expected_status(case) && count == 1
 }
 #[cfg(not(test))]
-pub use hardware::{FaultEvidence, RejectionEvidence, reject_before_activation, run_after_activation};
+pub use hardware::{ reject_before_activation, run_after_activation};
 #[cfg(not(test))]
 pub(super) use hardware::{Raw, current_root, image_extents, handler_address, execute};
 #[cfg(not(test))]
 mod hardware {
     use super::*;
-    use shared::{Case, PreCase, ProbeError, RejectionRecord, FaultRecord};
-    use crate::{boot_memory::{BootManifest, Image, MAP_CAPACITY}, boot_store};
+    use shared::{ PreCase, ProbeError, RejectionRecord, FaultRecord};
+    use crate::{boot_memory::BootManifest, boot_store};
     use core::arch::{asm, global_asm};
-    fn case_id(case: PostCase) -> Case {
-        match case { PostCase::WriteText => Case::WriteText, PostCase::WriteRodata => Case::WriteRodata,
-            PostCase::ExecuteData => Case::ExecuteData, PostCase::RetiredAlias => Case::RetiredAlias }
-    }
     pub struct RejectionEvidence { record: RejectionRecord }
     impl RejectionEvidence {
         pub fn record(&self) -> RejectionRecord {
@@ -38,7 +34,7 @@ mod hardware {
     impl FaultEvidence {
         pub fn record(&self) -> FaultRecord {
             let r = &self.raw;
-            FaultRecord { case: case_id(self.case), vector: 14, pc: r.pc, address: r.address,
+            FaultRecord { case: self.case.id(), vector: 14, pc: r.pc, address: r.address,
                 status: r.status, expected_pc: r.expected_pc, expected_address: r.expected_address,
                 expected_status: expected_status(self.case), status_mask: u64::MAX,
                 fault_count: r.count as u32, restored: true }
@@ -54,18 +50,12 @@ mod hardware {
             options(nostack,preserves_flags)); }
         [cr0, cr3, cr4, (hi as u64) << 32 | lo as u64]
     }
-    /// # Safety
-    /// Same authentic boot image, sole CPL0 CPU, IF=0, reserved arena and live
-    /// stack/descriptor obligations as memory::takeover. No concurrent mutation.
-    pub unsafe fn reject_before_activation(case: PreCase, manifest: BootManifest, image: Image,
-        port: aluminos_acpi::SerialPort) -> Result<RejectionEvidence, ProbeError> {
-        let selected = match case { PreCase::Capacity => Case::Capacity, PreCase::MalformedTable => Case::MalformedTable };
-        if selected != crate::SELECTED_MEMORY_CASE { return Err(ProbeError::WrongPhase); }
+    pub fn reject_before_activation(case: PreCase, store: &mut boot_store::Store,
+        encoder: crate::arch::paging::Format, manifest: BootManifest) -> Result<RejectionEvidence, ProbeError> {
+        let selected = case.id();
         let before = controls();
-        let prepared = super::super::memory::prepare(manifest, image, port).map_err(|_| ProbeError::Setup)?;
-        // SAFETY: caller's production takeover obligations and shared preparation.
-        let store = unsafe { boot_store::take(image.physical, image.virtual_start, image.virtual_end) }.map_err(|_| ProbeError::Setup)?;
-        let result = crate::probe_store::reject::<_, _, {boot_store::TABLE_PAGES}, MAP_CAPACITY>(case, store, prepared.format, prepared.manifest);
+        let result = crate::probe_store::reject::<_, _, {boot_store::TABLE_PAGES}, {crate::boot_memory::MAP_CAPACITY}>(
+            case, store, encoder, manifest);
         let after = controls();
         if before != after { return Err(ProbeError::StateChanged); }
         let (stage, error, injection_count) = result?;
@@ -74,11 +64,10 @@ mod hardware {
             activation_calls: 0, injection_count } })
     }
     pub fn run_after_activation(active: &mut super::super::memory::Active, case: PostCase) -> Result<FaultEvidence, ProbeError> {
-        if !crate::SELECTED_MEMORY_CASES.contains(&case_id(case)) { return Err(ProbeError::WrongPhase); }
         active.check_probe()?;
         let before = controls();
         let raw = active.probe(case)?;
-        if before != controls() { return Err(ProbeError::Restore); }
+        if before != controls() { return Err(ProbeError::Restore(None)); }
         active.check_probe()?;
         if raw.count == 0 { return Err(ProbeError::NoFault); }
         if raw.count != 1 { return Err(ProbeError::RepeatedFault); }

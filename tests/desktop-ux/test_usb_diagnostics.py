@@ -16,7 +16,7 @@ def method(source,name):
 class Diagnostics(unittest.TestCase):
     def test_broadcast_commands_ignore_unselected_owner_and_preserve_selected_failures(self):
         source=(ROOT/'kernel/src/usb_device.rs').read_text()
-        methods='\n'.join(method(source,n) for n in ('storage_timeout_probe','storage_reconnect','storage_write_watch','storage_watch','storage_diagnostic'))
+        methods='\n'.join(method(source,n) for n in ('storage_timeout_probe','storage_reconnect','storage_write_watch','storage_watch','storage_consumer_finished'))
         fixture=(Path(__file__).with_name('fixtures')/'usb_diagnostics.rs').read_text().replace('// NATIVE_METHODS',methods)
         parent=ROOT/'target/usb-diagnostic-tests';parent.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as tmp:

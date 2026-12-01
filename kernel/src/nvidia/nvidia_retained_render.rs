@@ -5,10 +5,12 @@ use crate::nvidia_gsp_init as wire;
 // Use the console owned by the active runtime; the retained driver is shared
 // by browser, native applications and the standalone device qualification.
 fn render_output(bytes:&[u8]) {
-    #[cfg(feature="test-cxx")] crate::application_runtime::output(bytes);
-    #[cfg(not(feature="test-cxx"))] let _=bytes;
+    if crate::application_runtime::services().is_some() {
+        crate::application_runtime::output(bytes);
+    } else {
+        crate::boot_console::write_bytes(bytes);
+    }
 }
-#[cfg(feature="test-cxx")]
 fn render_diagnostic(args:core::fmt::Arguments<'_>) {
     crate::application_runtime::diagnostic(args);
 }
@@ -63,15 +65,13 @@ impl RetainedDisplay {
     pub(crate) fn render_mask(&self)->impl Drop+use<> {
         struct Mask {
             host:&'static crate::acpi_host::BootstrapHost,saved:Option<aluminos_acpi::host::InterruptState>,
-            #[cfg(feature="test-browser-nvidia")] started:u64,
-            #[cfg(feature="test-browser-nvidia")] caller:&'static core::panic::Location<'static>,
+            started:u64,
+            caller:&'static core::panic::Location<'static>,
         }
         impl Drop for Mask {
             fn drop(&mut self) {
-                #[cfg(feature="test-browser-nvidia")]
                 let elapsed=self.host.now_ns().saturating_sub(self.started);
                 if let Some(saved)=self.saved.take() {self.host.restore_interrupts(saved);}
-                #[cfg(feature="test-browser-nvidia")]
                 if elapsed>=2_000_000 {
                     render_diagnostic(format_args!("gpu-native-critical ns={elapsed} at={}:{}",self.caller.file(),self.caller.line()));
                 }
@@ -80,8 +80,8 @@ impl RetainedDisplay {
         let host=self.copy.host;
         let saved=Some(host.disable_interrupts());
         Mask {host,saved,
-            #[cfg(feature="test-browser-nvidia")] started:host.now_ns(),
-            #[cfg(feature="test-browser-nvidia")] caller:core::panic::Location::caller(),
+            started:host.now_ns(),
+            caller:core::panic::Location::caller(),
         }
     }
     pub fn create_render_queue(&mut self)->Result<(),Error> {
@@ -168,7 +168,7 @@ impl RetainedDisplay {
             scratch.push((region.id,physical,bytes));
         }
         let mut channel=gr_channel::Channel::prepare_with_scratch(self.copy.device,self.copy.host,self.shutdown.domain,self.shutdown.frames,
-            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics,&scratch)?;
+            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics,&scratch,false)?;
         bind_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
             &mut self.control.sequence,client,device,VA,channel.root())?;
         let mut params=[0u8;28];params[8..12].copy_from_slice(&VA.to_le_bytes());params[12..16].copy_from_slice(&wire::ChannelEngine::Graphics.rm_type().to_le_bytes());
@@ -215,7 +215,7 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.memory_budget())
     }
-    #[cfg(feature="test-mesa-nvidia")]
+
     pub fn render_residency(&self)->Result<(usize,usize,usize,u64,u64),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.residency())
@@ -227,7 +227,7 @@ impl RetainedDisplay {
     pub fn render_memory_info(&mut self)->Result<wire::RenderMemory,Error> {
         let reply=self.render_control(self.control.subdevice,0x20801303,&wire::render_memory_request())?;
         let result=wire::render_memory(&reply).map_err(Error::GspInit);
-        #[cfg(feature="test-mesa")]
+
         if result.is_err() {render_output(alloc::format!("AluminOS: MESA invalid FB info: {:02x?}\n",&reply[..reply.len().min(36)]).as_bytes());}
         result
     }
@@ -351,8 +351,6 @@ impl RetainedDisplay {
     /// Import only the inactive, display-owned primary surface into the render
     /// VM. Its physical storage remains owned by the display through release,
     /// including after it becomes the active scanout. No CPU mapping exists.
-    pub fn render_acquire_scanout(&mut self)->Result<(u64,u64),Error> {self.render_acquire_output(0)}
-    /// Acquire one output independently of leases and pending flips on others.
     pub fn render_acquire_output(&mut self,index:usize)->Result<(u64,u64),Error> {
         if self.direct_images.iter().any(|image|image.output==index) {return Err(HostError::Denied.into());}
         if self.control.failed || self.presentation.is_some()
@@ -642,7 +640,6 @@ impl RetainedDisplay {
         // remains pending and can wake the owner after this bounded poll.
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial);
-        #[cfg(feature="test-browser-skia")]
         if result.is_err() {self.report_engine_fault()?;}
         result
     }
@@ -650,7 +647,6 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.progress();
-        #[cfg(feature="test-browser-skia")]
         if result.is_err() {self.report_engine_fault()?;}
         result
     }
@@ -660,11 +656,9 @@ impl RetainedDisplay {
         // remains pending and can wake the owner after this bounded poll.
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_engine_serial(serial);
-        #[cfg(feature="test-browser-skia")]
         if result.is_err() {self.report_engine_fault()?;}
         result
     }
-    #[cfg(feature="test-browser-skia")]
     pub(super) fn report_engine_fault(&mut self)->Result<(),Error> {
         // The channel is already quarantined. Observe any queued firmware
         // fault event once; never resume work after consuming this evidence.
@@ -681,7 +675,7 @@ impl RetainedDisplay {
         }
         Ok(())
     }
-    #[cfg(feature="test-nvidia-retained")]
+
     pub fn qualify_render_outputs(&mut self)->Result<(usize,u32),Error> {
         let count=self.render_output_count();
         if count==0 || self.render_output_surface(count).is_ok() || self.render_acquire_output(count).is_ok() {return Err(HostError::Invalid.into());}
@@ -732,7 +726,7 @@ impl RetainedDisplay {
         }
         Ok((count,overlaps))
     }
-    #[cfg(feature="test-nvidia-retained")]
+
     pub fn qualify_render_memory(&mut self)->Result<(),Error> {
         for bytes in [4096,12288,69632].into_iter().cycle().take(12) {
             let id=self.render_allocate_memory(bytes,65536)?;
@@ -759,7 +753,7 @@ impl RetainedDisplay {
         // Leave one live allocation: verified requester teardown must reclaim it.
         self.render_allocate_memory(8192,4096)?;Ok(())
     }
-    #[cfg(feature="test-nvidia-retained")]
+
     pub fn qualify_render_views(&mut self)->Result<(),Error> {
         let a=self.render_allocate_memory(8192,4096)?;let b=self.render_allocate_memory(4096,4096)?;
         let commands=self.render_allocate_memory(4096,4096)?;
@@ -795,7 +789,7 @@ impl RetainedDisplay {
         }
         Ok(())
     }
-    #[cfg(feature="test-nvidia-retained")]
+
     pub fn qualify_render_vram(&mut self)->Result<(),Error> {
         let before=self.render.as_ref().ok_or(HostError::Invalid)?.heap.capacity();
         let commands=self.render_allocate_memory(3*65536,65536)?;
@@ -825,10 +819,9 @@ impl RetainedDisplay {
                 // Transfer every byte through real local memory, then fetch through
                 // an independent VA binding. No CPU BAR mapping participates.
                 for (source,destination) in [(ram+65536,va+offset),((if offset==0 {alias}else{va})+offset,ram+131072)] {
-                    let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {
-                        source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1},None).map_err(|_|HostError::Invalid)?;
-                    for (i,&word) in words[2..].iter().enumerate() {
-                        let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+                    let words=crate::nvidia_ce::copy_methods(4,crate::nvidia_ce::CopyRect {
+                        source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1}).map_err(|_|HostError::Invalid)?;
+                    for (i,word) in words.into_iter().enumerate() {
                         unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
                     }
                     unsafe {self.render_submit_memory(commands,0,60)?;}
@@ -858,12 +851,11 @@ impl RetainedDisplay {
                 for i in 0..16384usize {
                     unsafe {cpu.add(131072).cast::<u32>().add(i).write_volatile(0xa5a5a5a5);}
                 }
-                let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {
+                let words=crate::nvidia_ce::copy_methods(4,crate::nvidia_ce::CopyRect {
                     source:va+offset,destination:ram+131072,source_pitch:65536,
-                    destination_pitch:65536,row_bytes:65536,rows:1},None)
+                    destination_pitch:65536,row_bytes:65536,rows:1})
                     .map_err(|_|HostError::Invalid)?;
-                for (i,&word) in words[2..].iter().enumerate() {
-                    let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+                for (i,word) in words.into_iter().enumerate() {
                     unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
                 }
                 unsafe {self.render_submit_memory(commands,0,60)?;}
@@ -888,13 +880,13 @@ impl RetainedDisplay {
         // Only the final live allocation remains. Query accounting must reflect
         // its existence; do not advertise physical capacity as allocatable heap.
         if before.0!=after.0 || before.1.checked_sub(after.1)!=Some(65536) {
-            #[cfg(feature="test-mesa")]
+
             render_output(alloc::format!("AluminOS: MESA VRAM accounting before={before:?} after={after:?}\n").as_bytes());
             return Err(HostError::Invalid.into());
         }
         Ok(())
     }
-    #[cfg(feature="test-nvidia-retained")]
+
     pub fn qualify_render_compressed(&mut self)->Result<(),Error> {
         let before=self.render_vram_capacity()?;
         let commands=self.render_allocate_memory(3*65536,65536)?;
@@ -916,10 +908,9 @@ impl RetainedDisplay {
                     }
                     let transfers=[(ram+65536,va+offset),(va+offset,ram+131072)];
                     for &(source,destination) in &transfers[if phase==0 {1}else{0}..] {
-                        let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {
-                            source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1},None).map_err(|_|HostError::Invalid)?;
-                        for (i,&word) in words[2..].iter().enumerate() {
-                            let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+                        let words=crate::nvidia_ce::copy_methods(4,crate::nvidia_ce::CopyRect {
+                            source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1}).map_err(|_|HostError::Invalid)?;
+                        for (i,word) in words.into_iter().enumerate() {
                             unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
                         }
                         unsafe {self.render_submit_memory(commands,0,60)?;}
@@ -937,15 +928,14 @@ impl RetainedDisplay {
         render_output(b"AluminOS: MESA raw-compressed allocation kind=8 page=65536 tag=1 logical-copy=verified physical-reuse=verified scrub=verified compression-ratio=unmeasured\n");
         Ok(())
     }
-    #[cfg(feature="test-nvidia-retained")]
+
     fn verify_view_copy(&mut self,commands:u64,command_address:u64,source:u64,expected:u32)->Result<(),Error> {
         let (va,cpu,_)=self.render_memory_map(commands)?;
-        let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {source,destination:va+512,
-            source_pitch:4,destination_pitch:4,row_bytes:4,rows:1},None).map_err(|_|HostError::Invalid)?;
+        let words=crate::nvidia_ce::copy_methods(4,crate::nvidia_ce::CopyRect {source,destination:va+512,
+            source_pitch:4,destination_pitch:4,row_bytes:4,rows:1}).map_err(|_|HostError::Invalid)?;
         // Copy is already bound on subchannel 4 by the native queue. Retain
         // that queried engine ID; only upload geometry and launch methods.
-        for (i,&word) in words[2..].iter().enumerate() {
-            let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+        for (i,word) in words.into_iter().enumerate() {
             unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
         }
         unsafe {cpu.add(512).cast::<u32>().write_volatile(0xa5a5a5a5);}

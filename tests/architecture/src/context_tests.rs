@@ -1,6 +1,6 @@
 //! Layout checks only; actual privileged context execution belongs in the guest.
 #[path = "../../../arch/x86_64/context.rs"]
-mod x86;
+pub mod x86;
 #[test]
 fn assembly_offsets_match_rust_layout() {
     use core::mem::{align_of, offset_of, size_of};

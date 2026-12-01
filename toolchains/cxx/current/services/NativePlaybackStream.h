@@ -21,6 +21,6 @@ struct NativeAudioBackend {
     // alone does not drain this queue. Zero for a hardware presentation clock.
     uint32_t drain_padding_frames { 0 };
 };
-void install_native_audio_backend(NativeAudioBackend const*, NativeAudioBackend const* usb = nullptr);
+void install_native_audio_backend(NativeAudioBackend const*, NativeAudioBackend const* usb = nullptr, NativeAudioBackend const* virtio = nullptr, bool controls = false);
 Audio::AudioDeviceEnumeration native_audio_devices();
 }

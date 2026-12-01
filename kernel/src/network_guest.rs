@@ -110,7 +110,7 @@ impl Ciphertext {
     }
 }
 
-#[cfg(all(not(test), feature = "test-network"))]
+#[cfg(not(test))]
 mod native {
     use super::*;
     use alloc::{string::String, vec};
@@ -171,39 +171,12 @@ mod native {
         Error::Network
     }
 
-    trait ObservedDevice: aluminos_net::NetworkDevice {
-        fn diagnostic(&self) -> [u64; 3];
-    }
-    impl ObservedDevice for NativeNet {
-        fn diagnostic(&self) -> [u64; 3] { NativeNet::diagnostic(self) }
-    }
-    impl ObservedDevice for crate::net_device::FixedNet {
-        fn diagnostic(&self) -> [u64; 3] { crate::net_device::FixedNet::diagnostic(self) }
-    }
-    #[cfg(feature="test-smp-foreign")]
-    pub(crate) fn run_fixed(
-        host: &BootstrapHost, device: &mut crate::net_device::FixedNet, boot: &boot_https::Config,
-        route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
-        wall_time: impl Fn(u64, u64) -> Option<(u64, u32)>, serial: &mut impl core::fmt::Write,
-    ) -> Result<(), Error> {
-        run_device(host, device, boot, route, endpoint, wall_time, serial, false)
-    }
     /// Sole boot-thread caller. Routing, endpoint, entropy-derived route seed,
     /// trusted modules and qualified wall-clock anchor are caller authorities.
     pub fn run(
         host: &BootstrapHost, device: &mut NativeNet, boot: &boot_https::Config,
         route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
         wall_time: impl Fn(u64, u64) -> Option<(u64, u32)>, serial: &mut impl core::fmt::Write,
-    ) -> Result<(), Error> {
-        run_device(host, device, boot, route, endpoint, wall_time, serial, true)
-    }
-    // The focused SMP path is the only caller that omits primary Host dispatch;
-    // CPU0 services it concurrently. This is not a recoverable TLS panic scope.
-    fn run_device(
-        host: &BootstrapHost, device: &mut impl ObservedDevice, boot: &boot_https::Config,
-        route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
-        wall_time: impl Fn(u64, u64) -> Option<(u64, u32)>, serial: &mut impl core::fmt::Write,
-        primary: bool,
     ) -> Result<(), Error> {
         let start = host.now_ns();
         let stamp = boot.unix_seconds(0).map_err(|_| Error::Clock)?;
@@ -283,14 +256,11 @@ mod native {
                     .map_err(|_| Error::Serial)?;
                 return Ok(());
             }
-            if primary { host.dispatch().map_err(|_| Error::Firmware)?; }
+            host.dispatch().map_err(|_| Error::Firmware)?;
             host.stall_us(50);
         }
         Err(Error::Timeout)
     }
 }
-#[cfg(all(not(test), feature = "test-network"))]
+#[cfg(not(test))]
 pub use native::run;
-
-#[cfg(all(not(test), feature="test-smp-foreign"))]
-pub(crate) use native::run_fixed;

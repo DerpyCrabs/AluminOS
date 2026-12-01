@@ -14,7 +14,7 @@ const MAX_PHDRS: usize = 16;
 const MAX_SHDRS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Header, Bounds, Layout, Tls, Relocations, Changed, AlreadyAttempted, ReturnedAddress, Callbacks }
+pub enum Error { Header, Bounds, Layout, Tls, Relocations, Changed, AlreadyAttempted, Callbacks }
 
 /// Actual linker symbol *addresses*, not reads of the bytes at those addresses.
 /// The absolute __tls_alignment symbol is likewise its numeric address/value.
@@ -167,6 +167,7 @@ pub fn prepare(file: &[u8], image: Image, symbols: Symbols) -> Result<Prepared, 
 
 impl Prepared {
     pub fn initialized(&self) -> &[u8] { &self.initialized[..self.initialized_len] }
+    #[cfg(test)]
     pub fn relocation_count(&self) -> usize { self.rela_len/24 }
 
     /// Pure preflight; usable for negative controls without granting execution

@@ -108,7 +108,7 @@ impl<B:Bus> Controller<B> {
     }
     fn initialize_inner(mut bus:B,network_selection:crate::ethernet::Selection,reset_proved:bool)->Result<Self> {
         static NEXT_CONTROLLER:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(1);
-        let identity=NEXT_CONTROLLER.fetch_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Bounds)?;
+        let identity=NEXT_CONTROLLER.try_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Bounds)?;
         let base=bus.base();
         if base%4096!=0 || base.checked_add(MEMORY_BYTES as u64).is_none() {return Err(Error::Bounds);}
         let cap=bus.read_reg(0)?;
