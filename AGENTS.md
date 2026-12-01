@@ -1,5 +1,18 @@
 # Repository instructions
 
+## Choose the verification target
+
+- For a physical Intel display issue, use Mind with the Intel GPU. For a device
+  probe use `scripts/remote.sh intel-gpu-check --machine mind`. To verify a
+  visible application defect, also exercise the affected application and display
+  path. The `intel-gpu-test` action runs software tests even on a Spark.
+- For a change to a shared OS workflow, exercise that workflow on Mind (x86_64)
+  and an available Spark (aarch64) from the same revision. Select the machine
+  from the runner inventory and the application at runtime.
+- When diagnosing a previous run, start with
+  `target/remote-evidence/<runner>/latest.json`. Confirm the report belongs to
+  the affected run and inspect its linked evidence before scheduling another boot.
+
 ## Tests and generated artifacts
 
 - Implement regression tests for changed behavior and verify the requested
