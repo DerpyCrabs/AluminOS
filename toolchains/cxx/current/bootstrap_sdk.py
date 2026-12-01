@@ -105,7 +105,10 @@ def ensure_host_compiler(here, sdk, jobs):
         stamp = sdk/'bootstrap-runtime.complete'
         # Adopt the previous successful SDK once, without rebuilding installed
         # LLVM merely because the outer build-stage schema changed.
-        if not prior_receipt and stamp.exists() and stamp.read_text().strip() == f'LLVM 19.1.1 and {host} runtime recipes completed' and all((compiler/name).is_file() for name in ('clang','clang++','llvm-ar','llvm-nm','llvm-readelf','ld.lld')):
+        # Bindgen loads libclang's C ABI from the same LLVM installation.
+        has_libclang = any(path.is_file() for name in ('libclang.so*', 'libclang-19.so*')
+                           for path in (compiler.parent/'lib').glob(name))
+        if not prior_receipt and has_libclang and stamp.exists() and stamp.read_text().strip() == f'LLVM 19.1.1 and {host} runtime recipes completed' and all((compiler/name).is_file() for name in ('clang','clang++','llvm-ar','llvm-nm','llvm-readelf','ld.lld')):
             env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/f'host/usr/lib/{host}-linux-gnu'))
             version = subprocess.check_output([compiler/'clang', '--version'], env=env, text=True)
             targets = subprocess.check_output([compiler/'clang', '--print-targets'], env=env, text=True)
@@ -118,6 +121,29 @@ def ensure_host_compiler(here, sdk, jobs):
     stage(receipt, [], produce, lambda _: [sdk/'host/usr'], dependency=profile)
 
 
+def select_sdk(target, requested=None):
+    default = target / 'current-sdk'
+    legacy = target / 'ladybird-upgrade/current-sdk'
+    sdk = (requested or default).resolve()
+    if any(c.isspace() for c in str(sdk)):
+        raise ValueError('SDK path must not contain whitespace')
+    if requested is None and legacy.is_dir() and not legacy.is_symlink() and not default.is_symlink():
+        # Older runners keep their populated SDK at the legacy path. Only an
+        # empty bootstrap directory can be replaced without losing artifacts.
+        if default.is_dir() and not any(default.iterdir()):
+            default.rmdir()
+        if not default.exists():
+            default.symlink_to(legacy, target_is_directory=True)
+            return legacy.resolve()
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    if legacy.resolve() != sdk and (legacy.exists() or legacy.is_symlink()):
+        raise ValueError(f'Conflicting SDK at {legacy}')
+    sdk.mkdir(parents=True, exist_ok=True)
+    if legacy.resolve() != sdk:
+        legacy.symlink_to(sdk, target_is_directory=True)
+    return sdk
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk', type=Path)
@@ -128,16 +154,10 @@ def main():
     if not 1 <= args.jobs <= 8:
         parser.error('jobs must be 1..8')
     here = Path(__file__).resolve().parent.parent
-    sdk = (args.sdk or here.parents[1] / 'target/current-sdk').resolve()
-    if any(c.isspace() for c in str(sdk)):
-        parser.error('SDK path must not contain whitespace')
-    sdk.mkdir(parents=True, exist_ok=True)
-    canonical = here.parents[1] / 'target/ladybird-upgrade/current-sdk'
-    canonical.parent.mkdir(parents=True, exist_ok=True)
-    if canonical.resolve() != sdk:
-        if canonical.exists() or canonical.is_symlink():
-            parser.error(f'Conflicting SDK at {canonical}')
-        canonical.symlink_to(sdk, target_is_directory=True)
+    try:
+        sdk = select_sdk(here.parents[1] / 'target', args.sdk)
+    except ValueError as error:
+        parser.error(str(error))
     os.environ.update(CXX_WORK=str(sdk), CXX_JOBS=str(args.jobs))
     os.environ.pop('LD_LIBRARY_PATH', None)
     os.environ['PYTHONPATH'] = str(sdk / 'host/python')

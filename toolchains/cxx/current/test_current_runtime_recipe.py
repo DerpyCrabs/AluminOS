@@ -8,9 +8,32 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frg_reactivation import recipe, flags
 from target import architecture
+from bootstrap_sdk import select_sdk
 
 
 class CurrentRecipeTests(unittest.TestCase):
+    def test_reuses_populated_legacy_sdk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            legacy = target / 'ladybird-upgrade/current-sdk'
+            legacy.mkdir(parents=True)
+            (legacy / 'receipt').write_text('preserved')
+            default = target / 'current-sdk'
+            default.mkdir()
+            self.assertEqual(select_sdk(target), legacy)
+            self.assertEqual(select_sdk(target), legacy)
+            self.assertEqual((default / 'receipt').read_text(), 'preserved')
+
+    def test_preserves_two_distinct_caches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            for name in ('current-sdk', 'ladybird-upgrade/current-sdk'):
+                cache = target / name
+                cache.mkdir(parents=True)
+                (cache / 'receipt').write_text(name)
+            with self.assertRaisesRegex(ValueError, 'Conflicting SDK'):
+                select_sdk(target)
+
     def test_current_arguments_and_duplicate_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
