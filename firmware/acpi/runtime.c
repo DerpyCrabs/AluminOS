@@ -3,12 +3,79 @@
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 #include <uacpi/resources.h>
+#include <uacpi/event.h>
+#include <uacpi/tables.h>
 #include <uacpi/namespace.h>
 #include <uacpi/acpi.h>
 #include <stdint.h>
 extern int aluminos_pci_open(uint16_t, uint8_t, uint8_t, uint8_t, void **);
 uacpi_status uacpi_kernel_pci_device_open(uacpi_pci_address a, uacpi_handle *out)
 { return aluminos_pci_open(a.segment, a.bus, a.device, a.function, out); }
+/* Each sensor is optional. Unknown firmware fields stay UINT32_MAX. */
+struct native_power {
+    uint32_t ac_online, battery_flags, battery_mv, temperature_dk, fixed_button_latched;
+};
+
+static uacpi_iteration_decision read_adapter(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    (void)depth;
+    struct native_power *out = user;
+    uacpi_u64 value;
+    if (uacpi_eval_simple_integer(node, "_PSR", &value) == UACPI_STATUS_OK && value <= 1) {
+        out->ac_online = (uint32_t)value;
+        if (value) return UACPI_ITERATION_DECISION_BREAK;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_iteration_decision read_battery(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    (void)depth;
+    struct native_power *out = user;
+    uacpi_object *bst = UACPI_NULL;
+    if (uacpi_eval_simple_package(node, "_BST", &bst) != UACPI_STATUS_OK)
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    uacpi_object_array fields;
+    uacpi_u64 state, voltage;
+    if (uacpi_object_get_package(bst, &fields) == UACPI_STATUS_OK && fields.count == 4 &&
+        uacpi_object_get_integer(fields.objects[0], &state) == UACPI_STATUS_OK && state < UINT32_MAX) {
+        out->battery_flags = (uint32_t)state;
+        if (uacpi_object_get_integer(fields.objects[3], &voltage) == UACPI_STATUS_OK && voltage < UINT32_MAX)
+            out->battery_mv = (uint32_t)voltage;
+    }
+    uacpi_object_unref(bst);
+    return out->battery_flags == UINT32_MAX ? UACPI_ITERATION_DECISION_CONTINUE : UACPI_ITERATION_DECISION_BREAK;
+}
+
+static uacpi_iteration_decision read_temperature(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    (void)depth;
+    struct native_power *out = user;
+    uacpi_u64 relative;
+    uacpi_status status = uacpi_eval_simple_integer(node, "_RTV", &relative);
+    if (status != UACPI_STATUS_NOT_FOUND && (status != UACPI_STATUS_OK || relative))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    uacpi_u64 value;
+    if (uacpi_eval_simple_integer(node, "_TMP", &value) == UACPI_STATUS_OK && value && value < UINT32_MAX &&
+        (out->temperature_dk == UINT32_MAX || value > out->temperature_dk))
+        out->temperature_dk = (uint32_t)value;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+void aluminos_uacpi_sample_power(struct native_power *out)
+{
+    *out = (struct native_power){UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    uacpi_find_devices("ACPI0003", read_adapter, out);
+    uacpi_find_devices("PNP0C0A", read_battery, out);
+    uacpi_namespace_for_each_child(uacpi_namespace_root(), read_temperature, UACPI_NULL,
+        UACPI_OBJECT_THERMAL_ZONE_BIT, UACPI_MAX_DEPTH_ANY, out);
+    struct acpi_fadt *fadt;
+    uacpi_event_info info;
+    if (uacpi_table_fadt(&fadt) == UACPI_STATUS_OK && !(fadt->flags & (ACPI_HW_REDUCED_ACPI | ACPI_PWR_BUTTON)) &&
+        uacpi_fixed_event_info(UACPI_FIXED_EVENT_POWER_BUTTON, &info) == UACPI_STATUS_OK)
+        out->fixed_button_latched = !!(info & UACPI_EVENT_INFO_HW_STATUS);
+}
+
 int aluminos_uacpi_start(void)
 {
     uacpi_status s = uacpi_initialize(UACPI_FLAG_BAD_CSUM_FATAL |

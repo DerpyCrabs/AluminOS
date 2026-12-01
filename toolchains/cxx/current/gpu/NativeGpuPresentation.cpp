@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "NativeGpuPresentation.h"
 #include <AK/RefCounted.h>
+#include <AK/Atomic.h>
 
 namespace AluminOS {
 struct NativeGpuPresentation::LeaseState final : RefCounted<LeaseState> {
@@ -62,6 +63,7 @@ void NativeGpuPresentation::allocate(Web::CompositorContextId context, Vector<i3
     auto& buffers = m_surfaces.find(context)->value;
     // Reallocation replaces the catalog; consumer leases retain old images.
     buffers.clear();
+    m_previous.remove(context);
     for (size_t i = 0; i < ids.size(); ++i) {
         VERIFY(surfaces[i]->skia_backend_context() == m_backend.ptr());
         VERIFY(!buffers.contains(ids[i]));
@@ -81,6 +83,7 @@ void NativeGpuPresentation::unbind(Web::CompositorContextId context)
     m_backend->assert_owner();
     VERIFY(!m_stopped);
     m_surfaces.remove(context);
+    m_previous.remove(context);
     m_unbind(context);
 }
 void NativeGpuPresentation::present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale)
@@ -105,7 +108,14 @@ void NativeGpuPresentation::present_with_capture(Web::CompositorContextId contex
     image->owner = lease;
     image->poll_ready = Lease::poll;
     image->release = Lease::release;
-    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture), (*surface)->native_video_samples}))
+    static Atomic<u64> next_publication { 1 };
+    auto publication = next_publication.fetch_add(1);
+    VERIFY(publication);
+    auto previous = m_previous.get(context).value_or(0);
+    // Advance even when admission drops a frame: a later reader must repaint
+    // the whole body if its pixels predate the producer's damage history.
+    m_previous.set(context, publication);
+    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture), (*surface)->native_video_samples, previous, publication}))
         image->release(image->owner);
 }
 void NativeGpuPresentation::shutdown()

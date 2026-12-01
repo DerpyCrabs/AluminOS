@@ -10,6 +10,8 @@ struct aluminos_nvk_scanout {
    struct aluminos_nvk_scanout_info info;
    VkBuffer buffer;
    VkDeviceMemory memory;
+   bool initialized;
+   uint32_t dirty_first, dirty_end;
 };
 /* Slot mappings live until pool destroy; lease is a distinct write token. */
 struct aluminos_nvk_scanout_pool {

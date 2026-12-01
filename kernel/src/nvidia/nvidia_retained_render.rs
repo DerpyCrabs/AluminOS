@@ -26,6 +26,10 @@ fn pool_error(error:scanout_pool::Error)->Error {
     (match error {scanout_pool::Error::Invalid=>HostError::Invalid,scanout_pool::Error::Busy=>HostError::Denied}).into()
 }
 
+fn publish_budget(heap: &crate::nvidia_gpu_vram::Arena) {
+    let (managed_bytes, free_bytes) = heap.capacity();
+    crate::VRAM_BUDGET.with(|budget| *budget = Some(aluminos_native_services::VramBudget { managed_bytes, free_bytes }));
+}
 pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scratch_vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,scanout:alloc::vec::Vec<ScanoutLease>,pools:alloc::vec::Vec<scanout_pool::Pool>,next_pool:u64,next_pool_lease:u64,scrub_commands:Option<u64>}
 pub(super) struct RenderBacking {
     heap:crate::nvidia_gpu_vram::Arena,
@@ -89,7 +93,9 @@ impl RetainedDisplay {
         self.control.finish(self.copy.device,self.copy.host)?;
         let result=self.prepare_render();
         if result.is_err() {self.control.failed=true;}
-        self.render=Some(result?);
+        let render = result?;
+        publish_budget(&render.heap);
+        self.render=Some(render);
         Ok(())
     }
     fn prepare_render(&mut self)->Result<Render,Error> {
@@ -308,6 +314,7 @@ impl RetainedDisplay {
         let handle=render.next_vram;
         if handle>=0xc8000000 {return Err(HostError::NoMemory.into());}
         let lease=if kind==0 {render.heap.allocate(bytes,alignment)}else{render.heap.allocate_compression_capable(bytes,alignment)}.map_err(|_|HostError::NoMemory)?;
+        publish_budget(&render.heap);
         let physical=lease.address();let allocation_bytes=lease.bytes();
         render.next_vram+=1;
         // c7 is reserved for render memory registrations. Retain physical
@@ -585,7 +592,8 @@ impl RetainedDisplay {
             let render=self.render.as_mut().unwrap();
             let index=render.vram.iter().position(|(h,_)|*h==handle).ok_or(HostError::Invalid)?;
             let (_,lease)=render.vram.swap_remove(index);
-            render.heap.release(&lease).map_err(|_|HostError::Invalid)?;return Ok(());
+            render.heap.release(&lease).map_err(|_|HostError::Invalid)?;
+            publish_budget(&render.heap);return Ok(());
         }
         // SAFETY: pass the caller's lifetime guarantee to the retained channel.
         unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_memory(id)}
@@ -963,6 +971,7 @@ impl RetainedDisplay {
             let render=self.render.as_mut().unwrap();
             let (_,lease)=render.vram.pop().unwrap();
             render.heap.release(&lease).map_err(|_|HostError::Invalid)?;
+            publish_budget(&render.heap);
         }
         self.close_cpu_vram()?;
         // Scratch stays reserved through reset, even after RM aliases retire.
@@ -971,6 +980,8 @@ impl RetainedDisplay {
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
         }
         for object in [MEMORY,VA] {self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,object).map_err(Error::GspInit)?)?;}
-        self.render.as_mut().unwrap().live=false;Ok(())
+        self.render.as_mut().unwrap().live=false;
+        crate::VRAM_BUDGET.with(|budget| *budget = None);
+        Ok(())
     }
 }

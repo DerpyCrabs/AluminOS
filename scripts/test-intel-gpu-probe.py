@@ -167,7 +167,7 @@ class Assignment(unittest.TestCase):
                 events.append(('recover',path))
                 if recovery_error:raise RuntimeError('recovery failure')
             error=None
-            with patch.object(p,'inspect',return_value={'gdm':True}),patch.object(p,'run',side_effect=run),patch.object(p,'syswrite',side_effect=write),patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'recover',side_effect=recover):
+            with patch.object(p,'VBT',directory/'host.vbt'),patch.object(p,'inspect',return_value={'gdm':True}),patch.object(p,'run',side_effect=run),patch.object(p,'syswrite',side_effect=write),patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'recover',side_effect=recover):
                 try:
                     with p.assigned(directory,30):
                         events.append(('body',))
@@ -235,7 +235,7 @@ class RetainedOwnership(unittest.TestCase):
     def test_held_vm_failure_keeps_guard_and_vfio_cleanup_without_host_mutations(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp);(directory/'gpu-probe').touch()
-            with patch.object(p,'inspect',return_value=dict(gdm=False,retain_vfio=True)),patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'run') as run,patch.object(p,'syswrite') as write:
+            with patch.object(p,'VBT',directory/'host.vbt'),patch.object(p,'inspect',return_value=dict(gdm=False,retain_vfio=True)),patch.object(p,'driver',return_value='vfio-pci'),patch.object(p,'run') as run,patch.object(p,'syswrite') as write:
                 with self.assertRaisesRegex(RuntimeError,'guest failed'):
                     with p.assigned(directory,30):raise RuntimeError('guest failed')
                 write.assert_not_called()
@@ -285,7 +285,25 @@ class NativeFixture(unittest.TestCase):
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}),patch.object(fixture,'_active',None):
             with self.assertRaises(RuntimeError):fixture.arguments()
             with patch.object(fixture,'_active',Path('/owned')):
-                self.assertEqual(fixture.arguments(),['-device','vfio-pci,host=0000:00:02.0,bus=pcie.0,addr=0x6,x-igd-opregion=off,rombar=0,ats=off'])
+                self.assertEqual(fixture.arguments(),['-device','vfio-pci,host=0000:00:02.0,bus=pcie.0,addr=0x6,x-igd-opregion=on,rombar=0,ats=off'])
+
+    def test_stage_wiring_transfers_assigned_board_vbt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'ALUMINOS_INTEL_GPU': '1'}):
+            owner = Path(tmp)
+            esp = owner/'esp'
+            esp.mkdir()
+            config = esp/'limine.conf'
+            config.write_text('/AluminOS\n')
+            with patch.object(fixture, '_active', owner):
+                (owner/'intel.vbt').write_bytes(b'invalid')
+                with self.assertRaises(ValueError):
+                    fixture.stage_wiring(esp)
+                self.assertEqual(config.read_text(), '/AluminOS\n')
+                data = b'$VBT' + bytes(32)
+                (owner/'intel.vbt').write_bytes(data)
+                fixture.stage_wiring(esp)
+                self.assertEqual((esp/'intel.vbt').read_bytes(), data)
+                self.assertIn('module_string: aluminos-intel-vbt-v1', config.read_text())
 
     def test_missing_qemu_fails_before_assignment(self):
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}),patch.object(fixture,'QEMU',Path('/missing/qemu')),patch.object(p,'assigned') as assign:

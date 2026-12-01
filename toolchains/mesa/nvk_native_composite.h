@@ -40,4 +40,7 @@ VkResult aluminos_nvk_target_create(VkDevice, const VkPhysicalDeviceMemoryProper
 void aluminos_nvk_target_destroy(VkDevice, struct aluminos_nvk_target *);
 VkResult aluminos_nvk_compositor_record_target(VkDevice, VkCommandBuffer,
    const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *, const struct aluminos_nvk_draw *, uint32_t);
+VkResult aluminos_nvk_compositor_record_rows(VkDevice, VkCommandBuffer,
+   const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *,
+   const struct aluminos_nvk_draw *, uint32_t count, uint32_t first, uint32_t end);
 #endif

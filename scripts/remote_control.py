@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21}
+COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22}
 
 
 APPLICATIONS = {"ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4}
@@ -29,7 +29,7 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         except (OSError, EOFError) as exc:
             raise ChallengeUnavailable("peer did not send the challenge") from exc
         op = bytes([COMMANDS[command]])
-        body = op + (cursor.to_bytes(8, "big") + boot_id if command in ("follow", "journal") else b"")
+        body = op + (cursor.to_bytes(8, "big") + boot_id if command in ("follow", "journal", "video-events") else b"")
         if command == "pointer":
             x, y, action = pointer
             body += x.to_bytes(2, "big") + y.to_bytes(2, "big") + bytes([action])
@@ -209,6 +209,34 @@ if __name__ == "__main__":
         response = query_peer(paths.peers[0], key, "launch", application=args.application, arguments=arguments)
         sys.stdout.buffer.write(response)
         sys.exit(0 if response == b"queued\n" else 1)
+    if args.command == "video-events":
+        import json
+        import struct
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1] / "tests/desktop-ux"))
+        from trace_reader import KINDS
+        cursor, identity = 0, bytes(16)
+        while True:
+            try:
+                payload = paths.query("video-events", cursor, identity)
+            except (OSError, EOFError) as error:
+                print(f"video trace connection lost: {error}", file=sys.stderr, flush=True)
+                time.sleep(.25)
+                continue
+            if len(payload) < 32 or (len(payload) - 32) % 48:
+                raise ValueError("invalid video trace page")
+            oldest, next_cursor = struct.unpack_from("<QQ", payload, 16)
+            if identity != bytes(16) and (payload[:16] != identity or cursor < oldest or next_cursor < cursor):
+                raise ValueError("video trace discontinuity")
+            identity = payload[:16]
+            for seq, ns, kind, view, operation, detail in struct.iter_unpack("<6Q", payload[32:]):
+                print(json.dumps(dict(sequence=seq, guest_ns=ns, kind=KINDS[kind],
+                                      view=view, operation=operation, detail=detail)))
+            sys.stdout.flush()
+            # Drain a full page immediately. Otherwise let events accumulate
+            # between authenticated TCP connections, as the VM sampler does.
+            if len(payload) < 32 + 300 * 48:
+                time.sleep(.25)
+            cursor = next_cursor
     if args.command == "supervise":
         initial = None
         while True:

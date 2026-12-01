@@ -20,12 +20,13 @@ unsafe extern "C" {
     fn aluminos_nvk_scene_import(scene:*mut c_void,image:*const PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_create(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_destroy(scene:*mut c_void)->i32;
+    fn aluminos_nvk_scene_try_direct(scene:*mut c_void,index:u32,surface:*mut c_void)->i32;
     fn aluminos_nvk_scene_begin_output(scene:*mut c_void,index:u32)->i32;
     fn aluminos_nvk_scene_render_ready(scene:*mut c_void)->i32;
     fn aluminos_nvk_scene_surface(scene:*mut c_void,width:u32,height:u32,format:u32,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_release(scene:*mut c_void,surface:*mut c_void)->i32;
     fn aluminos_nvk_scene_upload(scene:*mut c_void,surface:*mut c_void,pixels:*const u8,bytes:usize,stride:usize,copied:*mut u64)->i32;
-    fn aluminos_nvk_scene_submit(scene:*mut c_void,draws:*const Draw,count:u32)->i32;
+    fn aluminos_nvk_scene_submit_rows(scene:*mut c_void,draws:*const Draw,count:u32,first:u32,end:u32)->i32;
     fn aluminos_nvk_scene_poll_output(scene:*mut c_void,index:u32,stamp:*mut u64)->i32;
 }
 fn check(status:i32)->Result<(),i32> {if status==0 {Ok(())}else{Err(status)}}
@@ -57,9 +58,10 @@ impl<'a> SceneRenderer<'a> {
     }
     /// Caller retains producer ownership on every error, including NOT_READY.
     /// On success the C session owns it until all scene leases and GPU work retire.
-    /// SAFETY: image/callbacks obey the same-device lifetime contract above.
+    /// SAFETY: producer callbacks retain the image and backing until release.
     pub(crate) unsafe fn import_gpu_image(&mut self,image:&PublishedGpuImage)->Result<GpuImage,i32> {
-        if self.failed || !self.render_ready()? {return Err(-13);}
+        if self.failed {return Err(-13);}
+        if !self.render_ready()? {return Err(1);}
         let format=match image.format {37=>PixelFormat::Rgba8Premultiplied,44=>PixelFormat::Bgra8Premultiplied,_=>return Err(-11)};
         // Allocate publication metadata before transferring producer ownership.
         let (publication,retirement)=self.gpu_domain.publish(image.width,image.height,format).map_err(|_|-1)?;
@@ -79,10 +81,13 @@ impl<'a> SceneRenderer<'a> {
         // No submitted frame remains here. Weak leases cannot run foreign
         // destructors under UI locks; all resource release happens on this task.
         let gpu_retired:Vec<_>=self.gpu_images.iter().filter_map(|(&id,image)|image.retirement.retired().then_some(id)).collect();
-        let gpu_retired_count=gpu_retired.len();
+        let mut gpu_retired_count=0;
         for id in gpu_retired {
             let image=&self.gpu_images[&id];
-            check(unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),image.native.as_ptr())})?;
+            let status=unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),image.native.as_ptr())};
+            if status==1 { continue; }
+            check(status)?;
+            gpu_retired_count+=1;
             self.gpu_images.remove(&id);
         }
         Ok(gpu_retired_count)
@@ -96,6 +101,10 @@ impl<'a> SceneRenderer<'a> {
     /// One output frame; GPU readers retire before another frame can record,
     /// but display retirement remains independent for every output.
     pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {
+        self.submit_rows(index,scene,aluminos_scene::damage_rows::DamageRows::Full)
+    }
+    fn submit_rows(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32>{
+        let range=rows.range(scene.extent().1).ok_or(-13)?;
         if self.failed {return Err(-4);}
         if self.extents.get(index)!=Some(&scene.extent()) || self.pending[index].is_some() {return Err(-13);}
         if !self.render_ready()? {return Err(1);}
@@ -104,7 +113,7 @@ impl<'a> SceneRenderer<'a> {
                 if !self.gpu_domain.owns(image) || !self.gpu_images.contains_key(&image.serial()) {return Err(-13);}
             }
         }
-        match self.present_inner(index,scene) {
+        match self.present_inner(index,scene,range) {
             Ok(result)=>{self.pending[index]=Some(result);Ok(())},
             Err(error)=>{self.failed=true;Err(error)},
         }
@@ -114,12 +123,27 @@ impl<'a> SceneRenderer<'a> {
         if self.pending.get(index).is_none_or(|p|p.is_none()) {return Err(-13);}
         let mut stamp=0;
         match unsafe {aluminos_nvk_scene_poll_output(self.native.as_ptr(),index as u32,&mut stamp)} {
-            0=>{let mut result=self.pending[index].take().unwrap();result.stamp=stamp;Ok(Some(result))},
+            0=>{
+                let mut result=self.pending[index].take().unwrap();
+                result.stamp=stamp;
+                // The flip may have released the last display reader of a
+                // closed swapchain. Wake its producer even on a static desktop.
+                if self.render_ready()? { self.collect_gpu_images()?; }
+                Ok(Some(result))
+            },
             1=>Ok(None),error=>{self.failed=true;Err(error)},
         }
     }
-    fn present_inner(&mut self,index:usize,scene:&Composition)->Result<Presented,i32> {
+    fn present_inner(&mut self,index:usize,scene:&Composition,rows:core::ops::Range<u32>)->Result<Presented,i32> {
         self.collect_gpu_images()?;
+        if let Some(image)=scene.direct_scanout_image() {
+            let surface=self.gpu_images.get(&image.serial()).ok_or(-13)?.native;
+            match unsafe {aluminos_nvk_scene_try_direct(self.native.as_ptr(),index as u32,surface.as_ptr())} {
+                0=>return Ok(Presented{stamp:0,uploaded:0,textures:self.gpu_images.len()+self.textures.len(),draws:0}),
+                -8 | -11 => (), // unsupported allocation or display format
+                error=>return Err(error),
+            }
+        }
         let mut retired=Vec::new();
         for (&id,t) in &self.textures {
             let image=scene.image_info(id);
@@ -176,7 +200,7 @@ impl<'a> SceneRenderer<'a> {
             }
             self.draws.push(native);
         }
-        check(unsafe {aluminos_nvk_scene_submit(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32)})?;
+        check(unsafe {aluminos_nvk_scene_submit_rows(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32,rows.start,rows.end)})?;
         Ok(Presented {stamp:0,uploaded,textures:self.textures.len()+self.gpu_images.len(),draws:self.draws.len()})
     }
 }
@@ -435,7 +459,7 @@ impl OwnedRenderer {
         }
         Ok(Self {renderer:Some(renderer),gpu:Some(gpu)})
     }
-    pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene)}
+    pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit_rows(index,scene,rows)}
     pub(crate) fn poll_output(&mut self,index:usize)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll_output(index)}
     pub(crate) fn render_ready(&mut self)->Result<bool,i32> {self.renderer.as_mut().ok_or(-13)?.render_ready()}
 

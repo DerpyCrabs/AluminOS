@@ -70,7 +70,10 @@ fn renew_trial(now_ms: u64) -> bool {
 }
 
 pub(crate) fn finish_shutdown() {
-    if reboot_requested() { reset_machine(); }
+    if reboot_requested() {
+        crate::boot_console::persist_for_reset();
+        reset_machine();
+    }
 }
 
 pub(crate) fn reset_machine() {
@@ -172,7 +175,7 @@ impl Session {
         }
         if self.request.len() + bytes.len() > 4+4096+32 { return None; }
         self.request.extend(bytes);
-        let body = match *self.request.first()? { 14 => 6, 5 | 12 => 25, 11 => 17, 9 => 2, 10 => {
+        let body = match *self.request.first()? { 14 => 6, 5 | 12 | 22 => 25, 11 => 17, 9 => 2, 10 => {
             if self.request.len()<4 {return Some(());}
             let size=u16::from_be_bytes([self.request[2],self.request[3]]) as usize;
             if size>4096 {return None;}
@@ -281,6 +284,19 @@ impl Session {
             2 => {
                 self.pending_snapshot = Some(vec![0; crate::boot_journal::SNAPSHOT_BYTES]);
                 return self.send_snapshot();
+            }
+            22 => {
+                let cursor = if self.request[9..25] == self.config.boot_id {
+                    u64::from_be_bytes(self.request[1..9].try_into().ok()?)
+                } else { 0 };
+                let mut payload = vec![0; 32];
+                payload[..16].copy_from_slice(&self.config.boot_id);
+                let (oldest,next) = crate::ux_trace::BUFFER.video_events(cursor, |row| {
+                    for word in row { payload.extend_from_slice(&word.to_le_bytes()); }
+                });
+                payload[16..24].copy_from_slice(&oldest.to_le_bytes());
+                payload[24..32].copy_from_slice(&next.to_le_bytes());
+                payload
             }
             21 => { crate::browser_guest::wait_tracing::arm(now); b"armed wait tracing for 120 seconds\n".to_vec() }
             3 if self.config.reset.is_some() => b"reboot\n".to_vec(),

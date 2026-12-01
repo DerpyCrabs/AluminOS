@@ -289,7 +289,10 @@ def validate_dma_environment(state):
 
 def dma_environment():
     import gzip
-    group = (PCI/GPU/'iommu_group').resolve(strict=True)
+    import intel_gpu_fixture
+    intel = intel_gpu_fixture.enabled()
+    device = intel_gpu_fixture.ownership.PCI if intel else PCI/GPU
+    group = (device/'iommu_group').resolve(strict=True)
     unsafe = Path('/sys/module/vfio/parameters/enable_unsafe_noiommu_mode')
     if unsafe.exists():
         noiommu = 'disabled' if unsafe.read_text().strip() == 'N' else 'enabled'
@@ -298,8 +301,15 @@ def dma_environment():
         noiommu = 'disabled' if '# CONFIG_VFIO_NOIOMMU is not set' in config.splitlines() else 'unknown'
     state = {'group_type': (group/'type').read_text().strip(),
              'unsafe_interrupts': Path('/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts').read_text().strip(),
-             'noiommu': noiommu, 'iommu': str((PCI/GPU/'iommu').resolve(strict=True))}
-    validate_dma_environment(state)
+             'noiommu': noiommu, 'iommu': str((device/'iommu').resolve(strict=True))}
+    if intel:
+        ownership = intel_gpu_fixture.ownership
+        ownership.check_live_identity(device)
+        if ownership.driver() != 'vfio-pci' or sorted(p.name for p in (group/'devices').iterdir()) != [ownership.DEVICE]:
+            raise RuntimeError('Intel GPU assignment changed')
+        ownership.validate_dma(dict(state, default_domain=state['group_type']))
+    else:
+        validate_dma_environment(state)
     return state
 
 
@@ -341,6 +351,36 @@ def stage_diagnostic(esp, application, diagnostic):
         raise ValueError('duplicate diagnostic request')
     request.write_text(diagnostic+'\n')
     config.write_text(text+DIAGNOSTIC_MODULE)
+
+def measure_static_desktop(read_serial, deadline, directory):
+    pattern = re.compile(r'^.*graphics-idle seq=(\d+) ns=(\d+) submits=(\d+) flips=(\d+)$', re.M)
+    def records():
+        text = read_serial()
+        return pattern.findall(text[:text.rfind('\n')+1])
+    initial = records()
+    previous = int(initial[-1][0]) if initial else 0
+    start = None
+    while time.monotonic() < deadline:
+        for record in records():
+            seq, ns, submits, flips = map(int, record)
+            if seq <= previous:
+                continue
+            if previous and seq != previous + 1:
+                raise RuntimeError('missing graphics idle snapshot')
+            previous = seq
+            if start is None:
+                if not submits or not flips:
+                    continue
+                start = ns, submits, flips
+            elapsed = ns - start[0]
+            delta = dict(elapsed_ns=elapsed, gpu_submits=submits-start[1], page_flips=flips-start[2])
+            if submits != start[1] or flips != start[2] or elapsed >= 60_000_000_000:
+                (directory/'static-desktop.json').write_text(json.dumps(delta,indent=2))
+                if submits != start[1] or flips != start[2]:
+                    raise RuntimeError(f'static desktop issued graphics work: {delta}')
+                return
+        time.sleep(.2)
+    raise RuntimeError('no complete 60-second graphics idle interval before timeout')
 
 def validate_diagnostic(serial, diagnostic, fixture=None):
     if diagnostic == 'threads':
@@ -467,7 +507,7 @@ def stage_sntp(esp):
     return address
 
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None, diagnostic=None, sntp=None):
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None, diagnostic=None, sntp=None, intel_vbt=None):
     """Closed system image with separately admitted optional Intel ownership."""
     network = browser or mesa
     import intel_gpu_fixture
@@ -490,6 +530,11 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
     if application is not None:
         if not browser or application not in ('browser','vkquake','intel-offscreen'):
             raise RuntimeError('Unsupported system application request')
+        if intel_vbt is not None:
+            if (esp/'intel.vbt').read_bytes() != intel_vbt:
+                raise RuntimeError('Intel VBT differs from the assigned device')
+            expected += intel_gpu_fixture.WIRING_MODULE
+            files_expected.append('intel.vbt')
         expected += APPLICATION_MODULE
         files_expected.append('application-request')
         if (esp/'application-request').read_bytes() != (application+'\n').encode():
@@ -2045,12 +2090,16 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     qmp_path = Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
     args = base_arguments(directory,qmp_path)
     observation_qmp=qmp_path.with_suffix('.observe.sock')
+    import intel_gpu_fixture
+    if browser_video and intel_gpu_fixture.enabled():
+        args += ['-audiodev', f'wav,id=videoaudio,timer-period=1000,path={directory}/hda.wav,out.frequency=48000,out.channels=2,out.format=s16',
+                 '-device', 'ich9-intel-hda,id=azalia', '-device', 'hda-output,bus=azalia.0,audiodev=videoaudio']
     if browser_observe:
         # Allow the operator to send normal seat input while the validator
         # retains its own independent event stream and QMP connection.
         args += ['-qmp',f'unix:{observation_qmp},server=on,wait=off']
-    require_hda = any(arg.startswith(f'vfio-pci,host={AUDIO},') for arg in args)
-    video_options = {} if video_stability else {'require_hda': require_hda}
+    require_hda = 'ich9-intel-hda,id=azalia' in args or any(arg.startswith(f'vfio-pci,host={AUDIO},') for arg in args)
+    video_options = {'seconds': json.loads(Path(video_stability).read_text())['seconds']} if video_stability else {'require_hda': require_hda}
     browser = native_probe == 'browser'
     mesa = native_probe == 'mesa'
     game = native_probe == 'game'
@@ -2103,6 +2152,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                  '-device', 'virtio-blk-pci,drive=esp']
     if system:
         application='intel-offscreen' if intel else 'vkquake' if game else 'browser'
+        import intel_gpu_fixture
+        intel_vbt = intel_gpu_fixture.stage_wiring(esp)
         stage_application_request(esp,application)
         diagnostic=diagnostic_request()
         args += block_arguments(directory, diagnostic)
@@ -2119,7 +2170,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         import intel_gpu_fixture
         peer = stage_control(esp, args, journal_peer) if journal_peer else None
         sntp = stage_sntp(esp)
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer,diagnostic=diagnostic,sntp=sntp)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer,diagnostic=diagnostic,sntp=sntp,intel_vbt=intel_vbt)
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
@@ -2255,6 +2306,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             if not nvme_fixture.probe_ready(serial) or not drag_ready(trace.layouts.current):
                                 time.sleep(.01)
                                 continue
+                            if diagnostic == 'idle-counters':
+                                measure_static_desktop(chronology.read,deadline,directory)
                             if usb_input.enabled():
                                 exercise_usb_with_trace(qmp,trace,chronology.read,deadline,directory)
                             injected_at=len(serial)
@@ -2317,7 +2370,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             drag_cutoff=layout['sequence']
                             from importlib import import_module
                             video_run=import_module('browser_video_stability' if video_stability else 'browser_video').run
-                            video_result=video_run(qmp,trace,drag.summary(),directory,deadline,**video_options)
+                            run_options = {} if video_stability else video_options
+                            video_result=video_run(qmp,trace,drag.summary(),directory,deadline,**run_options)
                         if video_result is not None:
                             if not browser_observe:
                                 from browser_profile import shutdown
@@ -2435,7 +2489,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     (directory/'browser-video-scanouts.json').write_text(json.dumps(scanouts,indent=2))
                     (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial,**video_options),indent=2))
                     if video_stability:
-                        stability=module.measurements(scanouts,serial)
+                        stability=module.measurements(scanouts,serial,**video_options)
                         (directory/'browser-video-stability.json').write_text(json.dumps(stability,indent=2))
                         if not stability['verified']:raise ValueError('; '.join(stability['failures']))
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
@@ -2637,6 +2691,7 @@ def native_probe_kind(mode):
 
 
 def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None, usb_ethernet=None, journal_peer=None):
+    import intel_gpu_fixture
     diagnostic = diagnostic_request() if native_probe == 'browser' else None
     outcome = {'success': False, 'kind': diagnostic if diagnostic in TERMINAL_DIAGNOSTICS else native_probe_kind(native_probe)}
     try:
@@ -2644,7 +2699,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         if diagnostic in TERMINAL_DIAGNOSTICS:
             if not isinstance(terminal,dict) or terminal.get('diagnostic') != diagnostic:
                 raise RuntimeError('missing or mismatched terminal diagnostic result')
-            require_reserved(preflight())
+            if not intel_gpu_fixture.enabled(): require_reserved(preflight())
             dma_environment()
             verify_root = diagnostic in MESA_DIAGNOSTICS or diagnostic in SMP_ROOT_DIAGNOSTICS or diagnostic in PROGRAM_STEPS
             if verify_root:
@@ -2664,10 +2719,15 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
                 outcome['ext4_profile_verified']=profile['phase']
                 outcome['ext4_shutdown_verified']=profile['lifecycle']['verified']
                 outcome['ext4_profile_pixels_verified']=profile['pixels']['verified']
+        if video_stability and json.loads(Path(video_stability).read_text())['seconds'] == 300:
+            serial = (directory/'serial.log').read_text()
+            if not re.search(r'^AluminOS: VIDEO device retired decoders=0 pools=0 snapshot-bytes=0$', serial, re.M):
+                raise ValueError('missing video device teardown or retained decoder snapshots')
+            outcome['video_snapshots_released'] = True
         if require_skia:
             outcome['skia_vulkan_verified']=validate_skia_result((directory/'serial.log').read_text())
             outcome['gpu_video_sampling_verified']=validate_skia_video_result((directory/'serial.log').read_text())
-        require_reserved(preflight())
+        if not intel_gpu_fixture.enabled(): require_reserved(preflight())
         if native_probe:
             dma_environment()
         outcome['success'] = True
@@ -2782,7 +2842,7 @@ def main():
     p.add_argument('--ext4-read-diagnostic', action='store_true', help='qualify concurrent shared-root clients before application entry')
     p.add_argument('--browser-profile', action='store_true', help='write/read persistent ext4 profile across two orderly desktop shutdowns')
     p.add_argument('--browser-video', action='store_true', help='play real H264 and verify final GPU pixels; requires shutdown qualification image')
-    p.add_argument('--video-stability', type=Path, help='authenticated 180-second fixture manifest; requires browser-video and one cycle')
+    p.add_argument('--video-stability', type=Path, help='authenticated long-playback fixture manifest; requires browser-video and one cycle')
     p.add_argument('--browser-scroll', action='store_true', help='wheel through viewport-relative bands and verify final GPU pixels; requires shutdown qualification image')
     p.add_argument('--browser-animation', action='store_true', help='navigate to owned rAF workload and require browser publication during interaction')
     p.add_argument('--drag-seconds', type=int, help='continuous browser window interaction within each cycle')

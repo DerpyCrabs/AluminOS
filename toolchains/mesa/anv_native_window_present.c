@@ -2,13 +2,14 @@
 /* A window owns each publication until its compositor retires the sampled
  * image. Receipts belong to individual slots, even when frames are skipped. */
 extern VkResult aluminos_desktop_frame_publish(uint64_t window, const void *chain, bool mailbox,
-                                              const struct aluminos_nvk_published_image *image);
+                                              const struct aluminos_nvk_published_image *image, const VkRectLayerKHR *rectangles, uint32_t count);
 extern void aluminos_desktop_frame_retire(uint64_t window, const void *chain);
 struct desktop_chain {
    uint64_t window, serial;
    bool mailbox;
    VkDevice device;
    VkQueue queue;
+   VkResult (*allocate)(VkDevice,const VkImageCreateInfo *,VkImage *,VkDeviceMemory *);
    struct desktop_slot *slots;
    mtx_t mutex;
    struct u_cnd_monotonic changed;
@@ -17,6 +18,9 @@ struct desktop_slot {
    struct desktop_slot *next;
    struct desktop_chain *chain;
    VkImage image;
+   VkFormat format;
+   VkExtent3D extent;
+   VkDeviceMemory memory;
    VkFence fence;
    uint64_t serial;
    bool retained;
@@ -35,7 +39,33 @@ static void desktop_release(void *owner)
    u_cnd_monotonic_broadcast(&s->chain->changed);
    mtx_unlock(&s->chain->mutex);
 }
-static VkResult desktop_submit(void *context,VkQueue queue,VkImage image,uint64_t *receipt)
+/* Native WSI accepts only VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR. The alpha
+ * bits in those images are unspecified, including when a producer clears to 0. */
+bool aluminos_desktop_opaque_image(const struct aluminos_nvk_published_image *publication)
+{
+   return publication->poll_ready == desktop_ready && publication->release == desktop_release;
+}
+static VkResult nvk_window_allocate(VkDevice device, const VkImageCreateInfo *info,
+                                    VkImage *image, VkDeviceMemory *memory)
+{
+   if (info->format == VK_FORMAT_B8G8R8A8_UNORM) {
+      VkResult result = aluminos_nvk_swapchain_image_create_scanout(device,info,image,memory);
+      if (result != VK_ERROR_FORMAT_NOT_SUPPORTED) return result;
+   }
+   return aluminos_nvk_swapchain_image_create(device,info,image,memory);
+}
+/* Only our retained NVK slot can lend a swapchain allocation. Other GPU
+ * publications may use a different owner layout. */
+VkDeviceMemory aluminos_desktop_nvk_backing(const struct aluminos_nvk_published_image *publication)
+{
+   if (publication->poll_ready!=desktop_ready || publication->release!=desktop_release)
+      return VK_NULL_HANDLE;
+   struct desktop_slot *s=publication->owner;
+   if (!s || s->image!=publication->image || s->chain->allocate!=nvk_window_allocate)
+      return VK_NULL_HANDLE;
+   return s->memory;
+}
+static VkResult desktop_submit_region(void *context,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region)
 {
    struct desktop_chain *c = context;
    struct desktop_slot *s = c->slots;
@@ -46,17 +76,21 @@ static VkResult desktop_submit(void *context,VkQueue queue,VkImage image,uint64_
    VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
    if (r==VK_SUCCESS) r=vk->QueueSubmit(queue,1,&submit,s->fence);
    if (r!=VK_SUCCESS) return r;
-   const struct vk_image *im=&anv_image_from_handle(image)->vk;
-   struct aluminos_nvk_published_image publication = {image,im->format,im->extent.width,
-      im->extent.height,s,desktop_ready,desktop_release};
+   struct aluminos_nvk_published_image publication = {image,s->format,s->extent.width,
+      s->extent.height,s,desktop_ready,desktop_release};
    mtx_lock(&c->mutex);
    s->retained=true;
    s->serial=++c->serial;
    *receipt=s->serial;
    mtx_unlock(&c->mutex);
-   r=aluminos_desktop_frame_publish(c->window,c,c->mailbox,&publication);
+   r=aluminos_desktop_frame_publish(c->window,c,c->mailbox,&publication,region ? region->pRectangles : NULL,
+                                   region ? region->rectangleCount : 0);
    if (r!=VK_SUCCESS) desktop_release(s);
    return r;
+}
+static VkResult desktop_submit(void *context,VkQueue queue,VkImage image,uint64_t *receipt)
+{
+   return desktop_submit_region(context,queue,image,receipt,NULL);
 }
 static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
 {
@@ -78,25 +112,33 @@ static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
 }
 static VkResult desktop_poll(void *context,uint64_t serial) { return desktop_wait(context,serial,0); }
 
+static VkResult anv_window_allocate(VkDevice device,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
+{
+   struct anv_image *allocation;
+   VkResult r=create_tiled_image(anv_device_from_handle(device),info,&allocation);
+   if (r!=VK_SUCCESS) return r;
+   *image=anv_image_to_handle(allocation);
+   r=aluminos_wsi_bind_image_memory(device,*image,false,memory);
+   if (r!=VK_SUCCESS) anv_DestroyImage(device,*image,NULL);
+   return r;
+}
 static VkResult desktop_allocate(void *context,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
 {
    struct desktop_chain *c=context;
-   struct anv_image *allocation;
-   struct anv_device *device=anv_device_from_handle(c->device);
-   VkResult r=create_tiled_image(device,info,&allocation);
+   VkResult r=c->allocate(c->device,info,image,memory);
    if (r!=VK_SUCCESS) return r;
-   *image=anv_image_to_handle(allocation);
-   r=aluminos_wsi_bind_image_memory(c->device,*image,false,memory);
-   if (r!=VK_SUCCESS) {anv_DestroyImage(c->device,*image,NULL);return r;}
    struct desktop_slot *s=calloc(1,sizeof(*s));
    VkFenceCreateInfo fence={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-   r=s?device->vk.dispatch_table.CreateFence(c->device,&fence,NULL,&s->fence):VK_ERROR_OUT_OF_HOST_MEMORY;
+   r=s?vk_device_from_handle(c->device)->dispatch_table.CreateFence(c->device,&fence,NULL,&s->fence):VK_ERROR_OUT_OF_HOST_MEMORY;
    if (r!=VK_SUCCESS) {
       free(s);
       aluminos_nvk_swapchain_image_destroy(c->device,*image,*memory);
       return r;
    }
+   s->memory=*memory;
    s->image=*image;
+   s->format=info->format;
+   s->extent=info->extent;
    s->chain=c;
    s->next=c->slots;
    c->slots=s;
@@ -129,7 +171,7 @@ static VkResult desktop_disconnect(void *context)
    free(c);
    return VK_SUCCESS;
 }
-VkResult aluminos_anv_window_presenter(uint64_t window,VkDevice device,const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *out)
+VkResult aluminos_desktop_window_presenter(bool intel,uint64_t window,VkDevice device,const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *out)
 {
    struct desktop_chain *c=calloc(1,sizeof(*c));
    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -137,11 +179,12 @@ VkResult aluminos_anv_window_presenter(uint64_t window,VkDevice device,const VkS
    if (u_cnd_monotonic_init(&c->changed)!=thrd_success) {
       mtx_destroy(&c->mutex);free(c);return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
+   c->allocate=intel ? anv_window_allocate : nvk_window_allocate;
    c->device=device;
    c->window=window;
    c->mailbox=info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR;
    vk_device_from_handle(device)->dispatch_table.GetDeviceQueue(device,0,0,&c->queue);
-   *out=(struct aluminos_wsi_consumer){.context=c,.submit=desktop_submit,.poll=desktop_poll,
+   *out=(struct aluminos_wsi_consumer){.context=c,.submit=desktop_submit,.submit_region=desktop_submit_region,.poll=desktop_poll,
       .disconnect=desktop_disconnect,.create_image=desktop_allocate,.destroy_image=desktop_free,
       .prepare_destroy=desktop_retire,.wait_retired=desktop_wait};
    return VK_SUCCESS;

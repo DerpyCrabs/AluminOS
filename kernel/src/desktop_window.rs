@@ -112,7 +112,6 @@ pub extern "C" fn aluminos_desktop_sdl_start()->bool {
     match e {
         Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
         Endpoint::Nvidia{owner,info,mode}=>{
-            if !claim_scanout(){SDL_ACTIVE.store(false,Ordering::Release);return false;}
             crate::native_application::start_nvidia_desktop(owner as *mut c_void,info,mode,shell_owner().application_frames())
         }
     }
@@ -129,7 +128,7 @@ pub extern "C" fn aluminos_desktop_sdl_stop(){
 }
 
 enum Update {
-    Fullscreen(u64,bool), Resume, Frame(u64,usize,PublishedGpuImage),Retire(u64,usize),Close(u64),
+    Fullscreen(u64,bool), Resume, Frame(u64,usize,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),Retire(u64,usize),Close(u64),
 }
 // Fence polling and release run on the compositor, and the WSI holds each slot
 // until its release and fence completion. No producer stack address is queued.
@@ -140,19 +139,31 @@ fn push(update:Update){
     shell_owner().notify_compositor();
 }
 pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled));}
-pub(crate) fn close(id:u64){push(Update::Close(id));}
+pub(crate) fn close(id:u64){WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id));push(Update::Close(id));}
+#[repr(C)]
+struct PresentRect { x:i32, y:i32, width:u32, height:u32, layer:u32 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:bool,image:*const PublishedGpuImage)->i32 {
+unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:bool,image:*const PublishedGpuImage,rectangles:*const PresentRect,count:u32)->i32 {
     if image.is_null() || chain==0 || id==0{return -3;}
-    let frame=Update::Frame(id,chain,unsafe{image.read()});
+    // Zero rectangles denotes full damage in VK_KHR_incremental_present.
+    let damage = if count == 0 || count > 64 || rectangles.is_null() {
+        None
+    } else {
+        let regions = unsafe { core::slice::from_raw_parts(rectangles, count as usize) };
+        if regions.iter().any(|r| r.layer != 0) { return -3; }
+        Some(regions.iter().map(|r| Rect{x:r.x,y:r.y,width:r.width,height:r.height}).collect())
+    };
+    let image = unsafe {image.read()};
     let displaced=UPDATES.with(|updates| {
-        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_)) if *w==id && *c==chain){
+        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_,_)) if *w==id && *c==chain){
             updates.pop_back()
         }else{None};
-        updates.push_back(frame);
+        // A skipped frame may contain changes outside this publication.
+        let damage = if previous.is_some() { None } else { damage };
+        updates.push_back(Update::Frame(id,chain,image,damage));
         previous
     });
-    if let Some(Update::Frame(_,_,old))=displaced {unsafe{(old.release)(old.owner)};}
+    if let Some(Update::Frame(_,_,old,_))=displaced {unsafe{(old.release)(old.owner)};}
     shell_owner().notify_compositor();
     0
 }
@@ -170,6 +181,37 @@ impl Windows {
     }
 }
 static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
+static WINDOW_INPUT:LocalLock<VecDeque<crate::native_window::Input>>=LocalLock::new(VecDeque::new());
+pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)->crate::browser_input::Dispatch {
+    use crate::{browser_input::{Command,Dispatch},native_window::Input};
+    let mut event=Input{window:id,..Default::default()};
+    match command {
+        Command::ViewFocus{active,..}=>{event.kind=5;event.flags=u32::from(active);}
+        Command::ViewKey{key,state,..}=>{
+            if state==aluminos_input::KeyState::Repeat{return Dispatch::Completed;}
+            event.kind=1;event.code=crate::native_application::scancode(key);
+            event.flags=u32::from(state==aluminos_input::KeyState::Pressed);
+        }
+        Command::ViewPointer{kind:kind @ (0|1),button,..}=>{
+            event.kind=3;event.flags=u32::from(kind==0);
+            event.code=match button {1=>1,2=>3,4=>2,8=>4,16=>5,_=>return Dispatch::Rejected(3)};
+        }
+        Command::ViewPointer{kind:2,x,y,..}=>{event.kind=2;event.x=x as f32;event.y=y as f32;}
+        Command::ViewPointer{kind:4|6,dx,dy,..}=>{event.kind=4;event.x=dx as f32/120.;event.y=-(dy as f32)/120.;}
+        Command::ViewResize{width,height,..}=>{event.kind=7;event.geometry.width=width;event.geometry.height=height;}
+        _=>return Dispatch::Completed,
+    }
+    WINDOW_INPUT.with(|queue|{
+        if event.kind==2 && let Some(last)=queue.back_mut() && last.kind==2 && last.window==id {
+            *last=event;
+        }else{
+            if queue.len()>=256{return Dispatch::Busy;}
+            queue.push_back(event);
+        }
+        Dispatch::Completed
+    })
+}
+pub(crate) fn next_window_input()->Option<crate::native_window::Input>{WINDOW_INPUT.with(VecDeque::pop_front)}
 pub(crate) fn request_close(id:u64) {
     CLOSE_REQUESTS.with(|state| state.insert(id));
 }
@@ -192,16 +234,16 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             SCANOUT.store(DESKTOP,Ordering::Release);
             owner.state(|s|{s.desktop.invalidate_all();s.render()});
         }
-        Update::Frame(id,chain,image)=>{
+        Update::Frame(id,chain,image,damage)=>{
             let width=image.width;
             let height=image.height;
             let imported=owner.import_window_image(&image);
             if let Err(1)=imported {
-                UPDATES.with(|state| state.push_front(Update::Frame(id,chain,image)));
+                UPDATES.with(|state| state.push_front(Update::Frame(id,chain,image,damage)));
                 return false;
             }
             let frame=match imported {
-                Ok(frame)=>frame,
+                Ok(frame)=>frame.with_opaque_alpha(),
                 Err(error)=>{
                     unsafe{(image.release)(image.owner)};
                     crate::application_runtime::record(format_args!("desktop window={id} import error={error}"));
@@ -223,7 +265,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
                     (w,chain)
                 });
                 entry.1=chain;
-                s.desktop.set_configured_gpu_content(entry.0,frame,0,None).expect("SDL image");
+                s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()).expect("SDL image");
                 s.render();
             });
         }

@@ -121,6 +121,7 @@ VkResult aluminos_nvk_direct_begin(struct nvkmd_dev *,uint32_t,uint32_t,VkPresen
 VkResult aluminos_nvk_direct_poll(struct nvkmd_dev *,uint32_t,uint64_t *);
 VkResult aluminos_nvk_direct_unregister(struct nvkmd_dev *,uint32_t);
 VkResult aluminos_nvk_pool_open(struct nvkmd_dev *,uint32_t,uint64_t *,uint32_t *);
+VkResult aluminos_nvk_import_window_memory(struct nvkmd_dev *,struct nvkmd_mem *,struct nvkmd_mem **);
 VkResult aluminos_nvk_pool_import(struct nvkmd_dev *,uint64_t,uint32_t,struct nvkmd_mem **);
 VkResult aluminos_nvk_pool_acquire(struct nvkmd_dev *,uint64_t,uint64_t *,uint32_t *);
 VkResult aluminos_nvk_pool_begin(struct nvkmd_dev *,uint64_t,uint32_t);

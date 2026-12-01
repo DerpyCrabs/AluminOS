@@ -44,6 +44,12 @@ static VkResult wait_retired(void *p,uint64_t receipt,uint64_t timeout) {
    if(o->wait_result==VK_SUCCESS)o->completed=receipt;
    return o->wait_result;
 }
+static VkResult consume_region(void *p,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region) {
+   assert(region && region->rectangleCount == 1);
+   const VkRectLayerKHR *r = region->pRectangles;
+   assert(r->offset.x == 7 && r->offset.y == 11 && r->extent.width == 16 && r->extent.height == 32 && !r->layer);
+   return consume(p,queue,image,receipt);
+}
 static VkResult connect(void *p,VkDevice device,const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *out) {
    assert(device && info->minImageCount==2);connections++;
    *out=(struct aluminos_wsi_consumer){.context=p,.submit=consume,.poll=poll,.disconnect=disconnect};
@@ -78,6 +84,11 @@ int main(void) {
    assert(nvk_QueuePresentKHR(q,&present)==VK_ERROR_INITIALIZATION_FAILED);
    assert(results[0]==VK_ERROR_INITIALIZATION_FAILED && results[1]==VK_SUCCESS && wait_batches==1);
    assert(!owners[0].submitted && owners[1].submitted==1);indices[0]=valid;
+   VkRectLayerKHR rect = {.offset={7,11},.extent={16,32}};
+   VkPresentRegionKHR region = {.rectangleCount=1,.pRectangles=&rect};
+   VkPresentRegionsKHR regions = {.sType=VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR,.swapchainCount=1,.pRegions=&region};
+   present.pNext=&regions;
+   swapchain(chains[0])->consumer.submit_region=consume_region;
    present.swapchainCount=1;
    assert(nvk_QueuePresentKHR(q,&present)==VK_SUCCESS && owners[0].submitted==1 && wait_batches==2);
    uint32_t index=99;

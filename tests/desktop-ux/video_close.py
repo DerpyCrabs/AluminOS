@@ -63,7 +63,10 @@ def run(qmp,trace,serial,directory,deadline,require_hda=True):
     click(x+w-20,y+18,opened['output'])
     def closed(layout):
         if not layout or set(layout['windows'])!=set(original):return None
-        try: proof=retirement(serial()[offset:],browser_view,require_hda)
+        closed_serial = serial()[offset:]
+        if require_hda and 'native-audio teardown worker-exit healthy=0' in closed_serial:
+            raise ValueError('HDA playback worker failed during video close')
+        try: proof=retirement(closed_serial,browser_view,require_hda)
         except ValueError:return None
         if tuple(layout['windows'][primary])!=tuple(original[primary]):raise ValueError('primary geometry changed during secondary retirement')
         return proof

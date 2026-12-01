@@ -30,6 +30,8 @@ mod ext4_libc;
 mod ext4_abi;
 mod ext4_local;
 mod ext4_channel;
+static VRAM_BUDGET: local_lock::LocalLock<Option<aluminos_native_services::VramBudget>> =
+    local_lock::LocalLock::new(None);
 mod ext4_mount;
 mod block_device;
 mod ext4_read_contract;
@@ -55,7 +57,7 @@ mod browser_guest;
 mod ux_trace;
 mod browser_idle_counters;
 mod browser_idle;
-mod browser_audio;
+mod native_virtio_audio;
 mod native_hda;
 mod audio_session;
 mod copy_profile;
@@ -846,7 +848,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 writeln!(console, "AluminOS: PCI input functions={} modern-regions=complete", namespace.input_functions).expect("serial failed");
             }
             if diagnostic == browser_diagnostics::Diagnostic::Audio {
-                let audio=namespace.audio.as_mut().expect("native sound device");
+                let (audio,_)=namespace.audio.as_mut().expect("native sound device");
                 use aluminos_audio::{Playback,QueuedPlayback};
                 let now_ns=||aluminos_acpi::host::Host::now_ns(host);
                 audio.begin().expect("PCM begin");
@@ -942,6 +944,18 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 }),
                 _=>None,
             };
+            if let Some(hda)=namespace.hda.take() {
+                let admission: native_hda::Admission=if native.is_some(){
+                    || smp_runtime::homes().current().ok().map(|home|home.current_id())
+                }else{browser_guest::audio_worker};
+                let report: native_hda::Report = if native.is_some() {
+                    |args| application_runtime::record(format_args!("HDA {args}"))
+                } else {
+                    browser_guest::audio_record
+                };
+                native_hda::install_platform(hda,admission,report)
+                    .expect("platform HDA output");
+            }
             if let Some(native)=native {
                 // SAFETY: this is the shared boot image and its retained host, device,
                 // filesystem and SMP owners, before entering any native application.
@@ -952,7 +966,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 let mut seed = [0u8; 8];
                 arch::entropy::fill(&mut seed).expect("browser hardware entropy unavailable");
                 let proof = launch.as_ref().expect("browser launch proof");
-                crate::native_usb_audio::install(|| browser_guest::audio_thread_identity().and_then(|(id,engine)| (!engine).then_some(id)));
+                crate::native_usb_audio::install(browser_guest::audio_worker);
                 // Report classified physical RAM, not a fabricated host-memory
                 // size or the currently free frame count. Non-RAM holes and
                 // framebuffer/MMIO reservations are excluded.
@@ -965,7 +979,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                         .and_then(|pages| total.checked_add(pages))
                 }).expect("classified physical page count");
                 let nvidia_device=|mut gpu:alloc::boxed::Box<nvidia_probe::RetainedDisplay>| {
-                    gpu.install_audio(|| browser_guest::audio_thread_identity().and_then(|(id,engine)| (!engine).then_some(id)),browser_guest::audio_record).expect("NVIDIA audio owner");
+                    gpu.install_audio(browser_guest::audio_worker,browser_guest::audio_record).expect("NVIDIA audio owner");
                     gpu
                 };
                 let gpu=if let Some(mut intel)=namespace.intel.take() {
@@ -1002,7 +1016,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     namespace.wifi.take(),
                     namespace.inputs.take().expect("browser native inputs"),
                     core::mem::take(&mut namespace.nvme),
-                    board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
+                    board::network::route(u64::from_le_bytes(seed)), proof.fixture_endpoint.unwrap_or_else(board::network::endpoint),
                     physical_pages, display,
                     gpu,
                     namespace.audio.take(),

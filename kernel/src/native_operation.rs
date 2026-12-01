@@ -75,13 +75,6 @@ fn persist_failure(scheduler: &dyn Thread, release: impl FnOnce()) {
         crate::application_runtime::diagnostic(format_args!("fault log write failed: {error:?}"));
     }
 }
-/// Prepare one worker-owned period before borrowing the hardware. A failed
-/// operation discards the copied samples and leaves the stream closable.
-pub(crate) fn prepare_pcm<const N: usize>(samples: [i16; N], volume: bool) -> Option<([i16; N], u64)> {
-    let scheduler = crate::smp_runtime::homes().current().ok()?;
-    run_owned(scheduler, move || crate::audio_session::prepare_pcm(samples, volume)).ok()
-}
-
 /// Called before the legacy global panic state is touched. Any failure outside
 /// a qualified scope continues through that legacy handler, unchanged.
 pub(crate) fn panic_if_active(info: &core::panic::PanicInfo<'_>) {

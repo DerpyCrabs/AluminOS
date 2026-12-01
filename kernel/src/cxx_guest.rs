@@ -397,6 +397,7 @@ pub(crate) unsafe fn run(
             // SAFETY: this filesystem program has one application task; its
             // entry and finalizers returned and no further file calls follow.
             require(unsafe{runtime.retire_files()});
+            crate::native_hda::stop_platform().expect("platform HDA shutdown");
             require(crate::nvme_service::stop_all(nvme_running));
             Exit(result as usize)
         })));

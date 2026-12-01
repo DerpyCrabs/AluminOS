@@ -182,7 +182,7 @@ def browser_audio_observation_page():
 def browser_video_stability_page():
     return b'''<!doctype html><meta charset="utf-8"><title>Continuous GPU video</title>
 <style>body{margin:0;background:#18232d}button{position:absolute;left:24px;top:16px;width:160px;height:48px}video{position:absolute;left:24px;top:80px;width:320px;height:180px}video:fullscreen{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:black}</style>
-<button id="play">Play 180 seconds</button><video id="media" preload="auto" src="/browser-video-stability.mp4"></video>
+<button id="play">Play fullscreen</button><video id="media" preload="auto" src="/browser-video-stability.mp4"></video>
 <script>
 const media=document.getElementById('media'),marked=new Set();
 function mark(n){if(!marked.has(n)){marked.add(n);performance.mark('aluminos.video.'+n)}}
@@ -445,7 +445,7 @@ def stress_server(directory):
     serve(directory, stress_gate=True)
 
 
-def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False, video=False, app_server=None):
+def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False, video=False, app_server=None, bind_address="127.0.0.1"):
     if app_server is not None:
         app_server = app_server_origin(app_server)
     directory = Path(directory)
@@ -860,7 +860,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(directory / 'server.pem', directory / 'server.key')
-    with Server(('127.0.0.1', port), Handler) as server:
+    with Server((bind_address, port), Handler) as server:
         (directory / 'ready').write_text(f'{os.getpid()}\n')
         server.serve_forever(poll_interval=0.05)
 

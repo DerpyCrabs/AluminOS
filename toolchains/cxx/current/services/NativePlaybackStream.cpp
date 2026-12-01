@@ -27,8 +27,16 @@ void install_native_audio_backend(NativeAudioBackend const* value, NativeAudioBa
     virtio_backend = virtio;
     diagnostic_controls = controls;
 }
+// Owned by the engine loop that handles diagnostic keys and shutdown.
+static RefPtr<Audio::PlaybackStream> diagnostic_tone;
+static uint32_t tone_control(uint32_t);
+void stop_diagnostic_tone()
+{
+    diagnostic_tone.clear();
+}
 extern "C" uint32_t aluminos_audio_diagnostic_control(uint32_t action)
 {
+    if (action >= 3) return diagnostic_controls ? tone_control(action) : 2;
     RefPtr<Audio::PlaybackStream> stream;
     {
         MutexLocker lock(diagnostic_mutex);
@@ -60,15 +68,14 @@ Audio::AudioDeviceEnumeration native_audio_devices()
     if (!selected || selected->home() < 0) return devices;
     if (selected == virtio_backend)
         devices.outputs.append({ "native-virtio-audio", "VirtIO audio", "native-virtio-audio", 48000, 2, true });
-    else if (selected->completion_clock)
+    else if (selected == usb_backend)
         devices.outputs.append({ "native-usb-audio", "USB audio", "native-usb-audio", 48000, 2, true });
     else
         devices.outputs.append({ "native-display-audio", "Display audio", "native-display-audio", 48000, 2, true });
     return devices;
 }
 
-// The physical device grants one exclusive worker lease. A second platform
-// stream is rejected explicitly; there is no silent null-output substitution.
+// Each worker owns a mixer input and its playback clock.
 class NativePlaybackStream final : public Audio::PlaybackStream {
     enum class WorkerPhase : unsigned { Starting, Commands, Control, Completion, IdleWait, Clock, Callback, Submit, TimedWait, Closing, Exited };
     using Promise = Core::ThreadedPromise<void>;
@@ -129,16 +136,22 @@ private:
     NonnullRefPtr<Promise> command(Operation operation, double volume = 1)
     {
         auto promise = Promise::create();
-        MutexLocker lock(m_mutex);
-        if (m_failed || m_stopping) complete(promise, false);
-        else { m_commands.append({ operation, promise, volume }); m_wake.signal(); }
+        {
+            MutexLocker lock(m_mutex);
+            if (!m_failed && !m_stopping) {
+                m_commands.append({ operation, promise, volume });
+                m_wake.signal();
+                return promise;
+            }
+        }
+        complete(promise, false);
         return promise;
     }
     bool begin()
     {
         if (m_running) return true;
         m_token = m_api.open();
-        if (!m_token || m_api.begin(m_token)) return false;
+        if (!m_token || m_api.set_level(m_token, m_gain, m_gain == 0) || m_api.begin(m_token)) return false;
         m_running = true;
         m_last_data = 0;
         return true;
@@ -149,6 +162,8 @@ private:
         if (m_api.close(m_token)) return false;
         m_token = 0;
         m_running = false;
+        m_period_staged = false;
+        m_staged_data_frames = 0;
         m_last_data = 0;
         return true;
     }
@@ -178,7 +193,8 @@ private:
                 finish_drains(healthy);
                 break;
             case Operation::Volume:
-                m_volume = isfinite(command.volume) ? clamp(command.volume, 0.0, 1.0) : 0.0;
+                m_gain = isfinite(command.volume) ? static_cast<u8>(clamp(command.volume, 0.0, 1.0) * 100 + 0.5) : 0;
+                if (m_running) healthy = m_api.set_level(m_token, m_gain, m_gain == 0) == 0;
                 break;
             }
             complete(command.promise, healthy);
@@ -226,33 +242,42 @@ private:
             auto clock = m_api.clock(m_token);
             if (clock.status || clock.period_frames != geometry.period_frames || clock.buffer_frames != geometry.buffer_frames
                 || clock.next_frame < clock.played_frames || (!m_api.completion_clock && clock.next_frame < clock.buffer_frames)) { healthy = false; break; }
-            if (!m_playing && native_audio_drain_ready(clock.played_frames, clock.next_frame, m_last_data, m_api.drain_padding_frames, m_api.completion_clock)) {
+            if (!m_playing && !m_period_staged && native_audio_drain_ready(clock.played_frames, clock.next_frame, m_last_data, m_api.drain_padding_frames, m_api.completion_clock)) {
                 healthy = end();
                 finish_drains(healthy);
                 continue;
             }
             // A queued drain submits only its bounded silence tail, then waits
             // for every admitted period. Refilling forever would never empty it.
-            if (clock.writable && (m_playing || !m_api.completion_clock
+            if (clock.writable && (m_period_staged || m_playing || !m_api.completion_clock
                     || !native_audio_drain_complete(clock.next_frame, m_last_data, m_api.drain_padding_frames))) {
-                m_pcm.span().fill(0);
-                if (m_playing) {
+                if (!m_period_staged) {
+                    m_pcm.span().fill(0);
+                    m_staged_data_frames = 0;
+                }
+                if (!m_period_staged && m_playing) {
                     m_phase.store(WorkerPhase::Callback);
                     auto at = MonotonicTime {} + AK::Duration::from_nanoseconds(clock.observed_ns)
                         + AK::Duration::from_time_units(clock.next_frame - clock.played_frames, 1, 48000);
                     auto samples = m_callback(m_float.span(), at);
                     if (samples.size() > m_float.size() || samples.size() % 2) { healthy = false; break; }
                     for (size_t i = 0; i < samples.size(); ++i) {
-                        double value = samples[i] * m_volume;
+                        double value = samples[i];
                         m_pcm[i] = isfinite(value) ? static_cast<i16>(clamp(value, -1.0, 1.0) * 32767) : 0;
                     }
-                    if (!samples.is_empty()) m_last_data = clock.next_frame + samples.size() / 2;
+                    m_staged_data_frames = samples.size() / 2;
                 }
                 // Drain the device FIFO as well as the transfer ring: accepted
                 // silence displaces all remaining source frames before alt zero.
                 m_phase.store(WorkerPhase::Submit);
-                healthy = m_api.submit(m_token, m_pcm.data(), m_pcm.size()) == 0;
-                continue;
+                auto status = m_api.submit(m_token, m_pcm.data(), m_pcm.size());
+                if (status == 0) {
+                    if (m_staged_data_frames) m_last_data = clock.next_frame + m_staged_data_frames;
+                    m_period_staged = false;
+                    continue;
+                }
+                if (status != 1) { healthy = false; break; }
+                m_period_staged = true;
             }
             auto wake_frame = m_api.completion_clock ? clock.played_frames + max<u32>(1, clock.period_frames / 4)
                                                      : clock.next_frame - clock.buffer_frames + clock.period_frames;
@@ -266,12 +291,13 @@ private:
         AluminOS::native_diagnostic( "native-audio teardown worker-close token=%llu\n", static_cast<unsigned long long>(m_token));
         if (m_token && m_api.close(m_token)) healthy = false;
         finish_drains(healthy);
+        Vector<Command> abandoned;
         {
             MutexLocker lock(m_mutex);
             m_failed = true;
-            for (auto& command : m_commands) complete(command.promise, false);
-            m_commands.clear();
+            abandoned = move(m_commands);
         }
+        for (auto& command : abandoned) complete(command.promise, false);
         if (!healthy) m_loop.deferred_invoke([notification = m_notification] {
             if (auto* stream = notification->stream; stream && stream->on_output_lost) stream->on_output_lost();
         });
@@ -279,6 +305,8 @@ private:
         AluminOS::native_diagnostic( "native-audio teardown worker-exit healthy=%u\n", healthy);
         return 0;
     }
+    bool m_period_staged { false };
+    size_t m_staged_data_frames { 0 };
     NativeAudioBackend m_api;
     Atomic<WorkerPhase> m_phase { WorkerPhase::Starting };
     AudioDataRequestCallback m_callback;
@@ -292,11 +320,50 @@ private:
     // Worker-only after start().
     bool m_playing { false }, m_running { false };
     u64 m_token { 0 }, m_last_data { 0 };
-    double m_volume { 1 };
+    u8 m_gain { 100 };
     Vector<float> m_float;
     Vector<i16> m_pcm;
     Vector<NonnullRefPtr<Promise>> m_drains;
 };
+static uint32_t tone_control(uint32_t action)
+{
+    if (action == 3) {
+        auto* output = selected_backend();
+        if (!output || diagnostic_tone) return 2;
+        // A 1 kHz in-phase square wave is distinguishable in a stereo capture
+        // from the browser fixture's 440 Hz opposite-channel signal.
+        auto tone = adopt_ref(*new NativePlaybackStream(*output,
+            [phase = 0u](Span<float> samples, MonotonicTime) mutable -> ReadonlySpan<float> {
+                for (size_t i = 0; i < samples.size(); i += 2) {
+                    samples[i] = samples[i + 1] = phase < 24 ? 0.125f : -0.125f;
+                    phase = (phase + 1) % 48;
+                }
+                return samples;
+            }));
+        if (!tone->start(Audio::OutputState::Playing)) return 2;
+        diagnostic_tone = move(tone);
+        native_diagnostic("AUDIO-MIX tone started frequency=1000 gain=100\n");
+        return 0;
+    }
+    if (!diagnostic_tone) return 2;
+    if (action == 4) {
+        diagnostic_tone->set_volume(0.5)
+            ->when_resolved([] { native_diagnostic("AUDIO-MIX tone gain=50\n"); })
+            .when_rejected([](auto&&) { native_diagnostic("AUDIO-MIX tone gain rejected\n"); });
+        return 0;
+    }
+    if (action == 5) {
+        diagnostic_tone->drain_buffer_and_suspend()
+            ->when_resolved([] {
+                stop_diagnostic_tone();
+                native_diagnostic("AUDIO-MIX tone joined\n");
+            })
+            .when_rejected([](auto&&) { native_diagnostic("AUDIO-MIX tone drain rejected\n"); });
+        return 0;
+    }
+    return 3;
+}
+
 }
 namespace Audio {
 NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(OutputState initial, u32, PlaybackStream::AudioDataRequestCallback callback)

@@ -12,6 +12,7 @@ namespace AluminOS {
 namespace {
 Atomic<u64> next_id { 1 };
 Atomic<size_t> pool_count { 0 };
+Atomic<u64> snapshot_bytes { 0 };
 template<typename T> T device_proc(aluminos_skia_context const& native, char const* name)
 {
     auto function = reinterpret_cast<T>(native.device_proc(native.device, name));
@@ -62,11 +63,15 @@ struct NativeVideoFramePool::Slot {
         if (fence) VK(DestroyFence)(m_native.device, fence, nullptr);
         if (command) VK(FreeCommandBuffers)(m_native.device, pool, 1, &command);
         if (image.image) VK(DestroyImage)(m_native.device, image.image, nullptr);
-        if (image.memory) VK(FreeMemory)(m_native.device, image.memory, nullptr);
+        if (image.memory) {
+            VK(FreeMemory)(m_native.device, image.memory, nullptr);
+            snapshot_bytes.fetch_sub(image.allocation_size);
+        }
     }
 };
 NativeVideoFramePool::NativeVideoFramePool(aluminos_skia_context const& native, NonnullRefPtr<Core::WeakEventLoopReference> loop)
     : m_native(native), m_loop(move(loop)), m_owner(pthread_self()) { pool_count.fetch_add(1); }
+u64 NativeVideoFramePool::live_snapshot_bytes() { return snapshot_bytes.load(); }
 size_t NativeVideoFramePool::live_pools() { return pool_count.load(); }
 void NativeVideoFramePool::assert_owner() const { VERIFY(pthread_equal(pthread_self(), m_owner)); }
 void NativeVideoFramePool::retire_copy(Slot& slot)
@@ -121,6 +126,7 @@ ErrorOr<NonnullOwnPtr<NativeVideoFramePool::Slot>> NativeVideoFramePool::create_
     allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = type;
     if (VK(AllocateMemory)(m_native.device, &allocation, nullptr, &image.memory) != VK_SUCCESS) return Error::from_errno(ENOMEM);
     image.allocation_size = requirements.size;
+    snapshot_bytes.fetch_add(image.allocation_size);
     if (VK(BindImageMemory)(m_native.device, image.image, image.memory, 0) != VK_SUCCESS) return Error::from_errno(EIO);
     slot->pool = m_commands;
     VkCommandBufferAllocateInfo command { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };

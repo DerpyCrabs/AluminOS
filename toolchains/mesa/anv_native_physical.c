@@ -77,6 +77,7 @@ aluminos_anv_enumerate(struct vk_instance *base)
       device->vk.supported_features.computeFullSubgroups = true;
    }
    device->vk.supported_extensions.KHR_swapchain = true;
+   device->vk.supported_extensions.KHR_incremental_present = true;
    device->queue.family_count = 1;
    device->queue.families[0] = (struct anv_queue_family){
       .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,

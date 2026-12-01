@@ -266,6 +266,9 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
   command=>(None,command),
  };
  let window=match command {Command::ViewPointer{window,..}|Command::ViewKey{window,..}|Command::ViewFocus{window,..}=>window,Command::ViewResize{window,..}=>Some(window),_=>return None};
+ if let Some(window)=window && let Some(id)=owner.state(|s|s.sdl_windows.native_id(window)) {
+  return Some(Ok(crate::desktop_window::route_window_command(id,command)));
+ }
  let view=owner.state(|s| if let Some(view)=surface {s.accepts_view(view).then_some(view)}else{match window {Some(window)=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,v,_,_,_)|v.0),None=>s.shell_view}});
  let Some(view)=view else{return Some(Ok(Dispatch::Rejected(2)));};
  // A down/move/wheel measured against a retained pre-resize frame cannot

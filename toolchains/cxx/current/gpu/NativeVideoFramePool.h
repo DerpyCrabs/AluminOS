@@ -23,6 +23,7 @@ public:
     void release(size_t);
     void set_slot_freed_callback(Function<void()> callback) { assert_owner(); m_available = move(callback); }
     static size_t live_pools();
+    static u64 live_snapshot_bytes();
 private:
     struct Slot;
     void assert_owner() const;

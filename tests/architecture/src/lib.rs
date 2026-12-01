@@ -165,6 +165,16 @@ mod gpu_output_poll_tests;
 mod gpu_presentations_tests;
 
 #[cfg(test)]
+mod smp_runtime {
+    pub fn ready_mask() -> u64 { 0b101 }
+
+    #[test]
+    fn audio_worker_uses_online_secondary_cpu() {
+        assert_eq!(super::audio_session::worker_home(), Some(2));
+    }
+}
+
+#[cfg(test)]
 #[path = "../../../kernel/src/audio_session.rs"]
 mod audio_session;
 

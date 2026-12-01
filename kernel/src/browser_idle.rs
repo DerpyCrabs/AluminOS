@@ -2,8 +2,24 @@
 #![forbid(unsafe_code)]
 use crate::browser_idle_counters::{Counter, Counters, NAMES};
 pub(crate) static COUNTERS:Counters=Counters::new();
+use core::sync::atomic::{AtomicU64, Ordering};
+static GPU_SUBMITS:AtomicU64=AtomicU64::new(0);
+static PAGE_FLIPS:AtomicU64=AtomicU64::new(0);
+
+pub(crate) fn gpu_submit() {
+    if crate::browser_diagnostics::BrowserProfile::IdleCounters.selected() {
+        GPU_SUBMITS.fetch_add(1,Ordering::Relaxed);
+    }
+}
+pub(crate) fn page_flip() {
+    if crate::browser_diagnostics::BrowserProfile::IdleCounters.selected() {
+        PAGE_FLIPS.fetch_add(1,Ordering::Relaxed);
+    }
+}
 pub(crate) fn report(now:u64) {
     let Some(snapshot)=COUNTERS.snapshot(now) else{return;};
+    crate::browser_guest::native_failure(format_args!("graphics-idle seq={} ns={} submits={} flips={}",
+        snapshot.sequence,now,GPU_SUBMITS.load(Ordering::Relaxed),PAGE_FLIPS.load(Ordering::Relaxed)));
     // Called by the primary dispatcher outside service/queue/mask borrows.
     // One bounded line per native second; no per-callback console reporting.
     struct Arch;

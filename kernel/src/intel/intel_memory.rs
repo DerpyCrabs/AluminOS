@@ -1538,6 +1538,7 @@ impl BrowserScanout {
             if start.is_none() {
                 let mode=&sink.modes[sink.selected];
                 sink.connection.as_mut().ok_or(Error::Active)?.arm_surface(&mut bus,mode,base,PlaneLayout::Tile4,pitch,immediate)?;
+                crate::browser_idle::page_flip();
                 *start=Some(now);
             }
             return Ok(bus.read(live).map_err(Error::Io)? & 0xfffff000 == base);
@@ -1546,6 +1547,7 @@ impl BrowserScanout {
         let result=(||{
             if start.is_none(){
                 phy.arm_surface(base,PlaneLayout::Tile4,pitch,immediate)?;
+                crate::browser_idle::page_flip();
                 *start=Some(now);
             }
             phy.poll_surface(base,PlaneLayout::Tile4,pitch)

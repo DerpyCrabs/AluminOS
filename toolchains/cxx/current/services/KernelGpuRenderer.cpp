@@ -12,7 +12,6 @@ u32 aluminos_gpu_v1_live(u64);
 void aluminos_gpu_v1_notify();
 void aluminos_gpu_v1_paint_begin(u64, u64);
 void aluminos_gpu_v1_video_sample(u64, u64, u64, i64, i64, i64, i64, u64, u32);
-u32 aluminos_gpu_v1_publish(u64, u64, aluminos_nvk_published_image const*);
 }
 namespace {
 struct Renderer {
@@ -45,7 +44,8 @@ extern "C" void aluminos_gpu_renderer_start()
             aluminos_gpu_v1_paint_begin(frame.capture->view, ++renderer->frames);
             for (auto const& video : frame.video_samples)
                 aluminos_gpu_v1_video_sample(frame.capture->view,renderer->frames,video.id,video.timestamp_ns,video.duration_ns,video.sampled_ns,video.clock_ns,video.clock_epoch,video.clock_flags);
-            return aluminos_gpu_v1_publish(frame.capture->id, frame.capture->revision, &frame.image) != 0;
+            return aluminos_gpu_v1_publish(frame.capture->id, frame.capture->revision, &frame.image,
+                frame.previous_publication, frame.publication, frame.damage.x(), frame.damage.y(), frame.damage.width(), frame.damage.height()) != 0;
         },
         [] { aluminos_gpu_v1_notify(); },
     });

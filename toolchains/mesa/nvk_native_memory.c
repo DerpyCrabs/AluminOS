@@ -66,6 +66,7 @@ struct native_memory {
    struct nvkmd_va address;
    struct aluminos_nvk_memory allocation;
    struct native_slab *slab;
+   struct nvkmd_mem *source;
    uint64_t slab_offset;
    bool scanout, tiled;
    struct native_memory *garbage_next;
@@ -339,6 +340,12 @@ VkResult aluminos_nvk_pending_submission(struct nvkmd_dev *dev, uint64_t *serial
 static void free_memory(struct nvkmd_mem *m)
 {
    struct native_device *d = device(m->dev);
+   if (memory(m)->source) {
+      nvkmd_mem_unref(memory(m)->source);
+      simple_mtx_destroy(&m->map_mutex);
+      free(memory(m));
+      return;
+   }
    if (!d->irq_started && !memory(m)->slab) {
       /* Synchronous component users have no independently retained worker. */
       if (enter_idle(d)==VK_SUCCESS) {
@@ -621,7 +628,7 @@ VkResult aluminos_nvk_direct_register(struct nvkmd_mem *base,uint32_t output,con
 {
    struct native_device *d=device(base->dev);
    struct native_memory *m=memory(base);
-   if (!context || !info || m->slab || m->scanout || m->tiled || m->allocation.cpu || info->size>base->size_B)
+   if (!context || !info || m->slab || (m->source && memory(m->source)->slab) || m->scanout || m->tiled || m->allocation.cpu || info->size>base->size_B)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    *context=0;
    if (!d->callbacks.direct_register) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1252,6 +1259,35 @@ static void destroy_device(struct nvkmd_dev *dev)
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
 static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .alloc_tiled_mem = allocate_tiled_memory, .alloc_va = allocate_address, .create_ctx = create_context };
+/* Both Vulkan devices must dispatch into the very same retained hardware VM.
+ * A consumer wrapper participates in its own queue's reference tracking. Only
+ * the producer owns the backing and may eventually free the allocation. */
+VkResult aluminos_nvk_import_window_memory(struct nvkmd_dev *dst, struct nvkmd_mem *src,
+                                          struct nvkmd_mem **out)
+{
+   *out=NULL;
+   if (!src || src->ops!=&memory_ops || dst->ops!=&device_ops ||
+       device(src->dev)->owner!=device(dst)->owner || src->dev==dst ||
+       !src->va || !(src->flags & NVKMD_MEM_VRAM) || memory(src)->scanout ||
+       memory(src)->source)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   if (device(dst)->lost || device(src->dev)->lost) return VK_ERROR_DEVICE_LOST;
+   struct native_memory *m=calloc(1,sizeof(*m));
+   if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   nvkmd_mem_init(dst,&m->base,&memory_ops,src->flags,src->size_B,4096);
+   m->allocation=memory(src)->allocation;
+   m->slab_offset=memory(src)->slab_offset;
+   m->tiled=memory(src)->tiled;
+   m->address=*src->va;
+   m->address.dev=dst;
+   m->base.va=&m->address;
+   m->source=nvkmd_mem_ref(src);
+   simple_mtx_lock(&dst->mems_mutex);
+   list_addtail(&m->base.link,&dst->mems);
+   simple_mtx_unlock(&dst->mems_mutex);
+   *out=&m->base;
+   return VK_SUCCESS;
+}
 static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *log, struct nvkmd_dev **out)
 {
    *out = NULL; struct native_physical *p = (struct native_physical *)pdev;

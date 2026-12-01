@@ -9,9 +9,11 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 /// This private token cannot be constructed by application components.
 pub struct Verified {
     pub(crate) watchdog_seconds: Option<u16>,
+    pub(crate) fixture_endpoint: Option<aluminos_network::Endpoint>,
     pub(crate) journal_peer: Option<aluminos_network::Endpoint>,
     pub(crate) journal_key: Option<[u8;32]>,
     pub(crate) wifi_profile: spin::Mutex<Option<aluminos_network::wifi::PersonalProfile>>,
+    pub(crate) intel_wiring: Option<[Option<aluminos_display::intel_vbt::Connector>; 32]>,
     input_handoff: bool,
     pub(crate) diagnostic:crate::browser_diagnostics::Diagnostic,
     application:crate::application::Application,
@@ -79,15 +81,18 @@ pub fn capture() -> Option<Verified> {
     };
     let resources = crate::browser_resources::authenticate(unique("aluminos-browser-resources-v1")?)?;
     crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;
-    let journal_peer = {
-        let mut peers = modules.iter().filter(|m| m.cmdline()=="aluminos-journal-peer-v1");
+    let optional_endpoint = |name:&str| {
+        let mut peers = modules.iter().filter(|m| m.cmdline()==name);
         let peer = if let Some(module) = peers.next() {
             let [a,b,c,d,hi,lo] = *<&[u8;6]>::try_from(module.data()).ok()?;
             Some(aluminos_network::Endpoint { address:[a,b,c,d], port:u16::from_be_bytes([hi,lo]) })
         } else { None };
         if peers.next().is_some() { return None; }
-        peer
+        Some(peer)
     };
+    let journal_peer = optional_endpoint("aluminos-journal-peer-v1")?;
+    let fixture_endpoint = optional_endpoint("aluminos-https-peer-v1")?;
+    if fixture_endpoint.is_some_and(|peer| peer.port == 0 || peer.address == [0;4]) { return None; }
     let journal_key = {
         let mut keys=modules.iter().filter(|m|m.cmdline()=="aluminos-journal-key-v1");
         let key=match keys.next() {Some(m)=>Some(m.data().try_into().ok()?),None=>None};
@@ -115,11 +120,22 @@ pub fn capture() -> Option<Verified> {
     let wifi_profile = unique("aluminos-wifi-profile-v1")
         .and_then(aluminos_network::wifi::PersonalProfile::from_config)
         .and_then(|(profile, auto)| auto.then_some(profile));
+    let mut vbts = modules.iter().filter(|module| module.cmdline() == "aluminos-intel-vbt-v1");
+    let intel_wiring = if let Some(module) = vbts.next() {
+        let mut wiring = [None; 32];
+        for (index, connector) in aluminos_display::intel_vbt::connectors(module.data())?.enumerate() {
+            *wiring.get_mut(index)? = Some(connector);
+        }
+        if vbts.next().is_some() { return None; }
+        Some(wiring)
+    } else { None };
     Some(Verified {
+        intel_wiring,
         wifi_profile: spin::Mutex::new(wifi_profile),
         watchdog_seconds,
         journal_key,
         journal_peer,
+        fixture_endpoint,
         application,diagnostic,
         resources,
         browser_url,

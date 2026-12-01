@@ -1,5 +1,5 @@
 //! Connector wiring published by Intel firmware in BDB General Definitions.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Connector {
     pub device_type: u16,
     pub dvo_port: u8,

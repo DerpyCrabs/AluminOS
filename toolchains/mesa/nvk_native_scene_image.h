@@ -3,6 +3,7 @@
 #define ALUMINOS_NVK_NATIVE_SCENE_IMAGE_H
 #include <vulkan/vulkan.h>
 #include <stddef.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -32,9 +33,16 @@ struct aluminos_nvk_published_image {
    VkResult (*poll_ready)(void *);
    void (*release)(void *);
 };
+/* previous=0 declares a full publication without incremental history. */
+uint32_t aluminos_gpu_v1_publish(uint64_t capture, uint64_t revision,
+    const struct aluminos_nvk_published_image *, uint64_t previous, uint64_t publication,
+    int32_t x, int32_t y, int32_t width, int32_t height);
+bool aluminos_desktop_opaque_image(const struct aluminos_nvk_published_image *);
+VkDeviceMemory aluminos_desktop_nvk_backing(const struct aluminos_nvk_published_image *);
 VkResult aluminos_nvk_scene_import(struct aluminos_nvk_scene*,const struct aluminos_nvk_published_image*,struct aluminos_nvk_surface**);
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene*);
 VkResult aluminos_nvk_scene_release(struct aluminos_nvk_scene*,struct aluminos_nvk_surface*);
+VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *,const struct aluminos_nvk_scene_draw *,uint32_t,uint32_t,uint32_t);
 VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene*,const struct aluminos_nvk_scene_draw*,uint32_t);
 VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene*,uint64_t*);
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene*,void*,size_t,size_t);

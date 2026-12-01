@@ -34,6 +34,65 @@ pub enum Error {
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// Cumulative successful transfers across the named subsystem since boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoBytes { pub read: u64, pub written: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramBudget { pub managed_bytes: u64, pub free_bytes: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuClock {
+    pub observed_ns: u64,
+    pub actual_mhz: u32,
+    pub requested_mhz: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerReading {
+    pub observed_ns: u64,
+    pub ac_online: Option<bool>,
+    pub battery_flags: Option<u32>,
+    pub battery_millivolts: Option<u32>,
+    pub hottest_zone_decikelvin: Option<u32>,
+    pub fixed_button_latched: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemResources {
+    pub managed_ram_bytes: u64,
+    pub free_ram_bytes: u64,
+    pub heap_used_bytes: usize,
+    pub heap_capacity_bytes: usize,
+    /// File data delivered to clients, including cache hits.
+    pub ext4: IoBytes,
+    /// Completed NVMe command payloads across the system.
+    pub nvme: IoBytes,
+    /// Firmware-delegated device-local memory, while the render owner is live.
+    pub dedicated_vram: Option<VramBudget>,
+    /// Latest graphics-owner observation. The next sample is requested asynchronously.
+    pub intel_gt_clock: Option<GpuClock>,
+    pub firmware_power: Option<PowerReading>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTime {
+    pub cpu: usize,
+    pub observed_ns: u64,
+    pub idle_ns: u64,
+}
+
+impl CpuTime {
+    /// Percentage of elapsed time outside the dispatcher's idle wait.
+    pub fn busy_percent_since(self, previous: Self) -> Option<u8> {
+        if self.cpu != previous.cpu { return None; }
+        let elapsed = self.observed_ns.checked_sub(previous.observed_ns)?;
+        let idle = self.idle_ns.checked_sub(previous.idle_ns)?;
+        let busy = elapsed.checked_sub(idle)?;
+        Some((u128::from(busy) * 100).checked_div(u128::from(elapsed))? as u8)
+    }
+}
+
 macro_rules! identity {
     ($name:ident) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +307,8 @@ unsafe impl ReservationLease for NoReservation {
 /// CompareMismatch, interruption/expiry are real errors. Backend implementation
 /// must establish acquire/release ordering and pin the futex mapping until return.
 pub unsafe trait NativeServices {
+    fn system_resources(&self) -> Result<SystemResources> { Err(Error::Unsupported) }
+    fn cpu_time(&self, _cpu: usize) -> Result<CpuTime> { Err(Error::Unsupported) }
     /// IRQ mask guard restores exactly the previous state on Drop.
     type Mask<'a>
     where
@@ -436,4 +497,21 @@ unsafe impl MappingLease for UnavailableMapping {
     fn base(&self)->NonNull<u8>{match *self {}}
     fn bytes(&self)->usize{match *self {}}
     fn access(&self)->MappingAccess{match *self {}}
+}
+
+
+#[cfg(test)]
+mod resource_tests {
+    use super::CpuTime;
+
+    #[test]
+    fn cpu_load_requires_a_monotonic_interval_on_the_same_cpu() {
+        let start = CpuTime { cpu: 1, observed_ns: 10, idle_ns: 4 };
+        let end = CpuTime { observed_ns: 110, idle_ns: 29, ..start };
+        assert_eq!(end.busy_percent_since(start), Some(75));
+        assert_eq!(start.busy_percent_since(start), None);
+        assert_eq!(start.busy_percent_since(end), None);
+        assert_eq!(CpuTime { cpu: 0, ..end }.busy_percent_since(start), None);
+        assert_eq!(CpuTime { idle_ns: 110, ..end }.busy_percent_since(start), None);
+    }
 }

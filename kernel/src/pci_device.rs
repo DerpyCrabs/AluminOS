@@ -390,7 +390,7 @@ pub(crate) fn reset_nvme(mmio:&mut impl Configuration, mut now:impl FnMut()->Res
 
 /// HDA 1.0a global reset, retaining the unresolved resource reservation.
 pub(crate) fn reset_hda(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
-    if mmio.read(0,false)?>>24 != 1 {return Err(HostError::Unsupported);}
+    if mmio.read8(3)? != 1 {return Err(HostError::Unsupported);}
     let control=mmio.read(8,false)?;
     mmio.write(8,false,control&!0x101)?;
     let start=now()?;
@@ -582,9 +582,9 @@ pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
 #[cfg(not(test))]
 pub use native::{Bar, Device, claim_diagnosed};
 #[cfg(not(test))]
-pub(crate) use native::{ProtocolReset, WcBar};
+pub(crate) use native::{ProtocolReset, WcBar, RetainedBar};
 #[cfg(not(test))]
-pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme};
+pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme,claim_hda};
 #[cfg(not(test))]
 pub(crate) use native::claim_intel_gpu;
 #[cfg(not(test))]
@@ -597,7 +597,7 @@ mod native {
     use core::marker::PhantomData;
     /// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum ProtocolReset { Xhci, Nvme, PcieFlr }
+    pub(crate) enum ProtocolReset { Xhci, Nvme, Hda, PcieFlr }
 
     /// Affine bootstrap-thread capability; dropping it never returns the function
     /// to firmware. No public constructor, numeric token, pointer or Clone.
@@ -634,6 +634,12 @@ mod native {
         if !inventory.belongs_to(host) {return Err(HostError::Denied);}
         let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
         let id=host.claim_xhci_function(root,function,proof,stage)?;
+        Ok(Device{host,id,root:*root,address:function.address,parent_address:None,_cpu:PhantomData})
+    }
+    pub(crate) fn claim_hda<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,stage:&mut ClaimStage)->Result<Device<'h>> {
+        if !inventory.belongs_to(host) {return Err(HostError::Denied);}
+        let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
+        let id=host.claim_hda_function(root,function,stage)?;
         Ok(Device{host,id,root:*root,address:function.address,parent_address:None,_cpu:PhantomData})
     }
     pub(crate) fn claim_nvme<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,parent:Option<&aluminos_pci::Function>,stage:&mut ClaimStage)->Result<Device<'h>> {
@@ -797,6 +803,32 @@ mod native {
             if self.release {
                 self.host.device_release_bar(self.id, self.index);
             }
+        }
+    }
+    /// MMIO for a controller whose exclusive driver moves between CPUs.
+    /// Keeping the original borrow pins the mapping until bootstrap teardown.
+    pub(crate) struct RetainedBar<'d> { lease: Bar<'d>, base: usize }
+    impl<'d> Bar<'d> {
+        /// # Safety
+        /// The controller owner must exclude reset, decode changes and BAR
+        /// remapping through the last access, and drop this borrow on CPU0.
+        pub(crate) unsafe fn into_retained(self) -> Result<RetainedBar<'d>> {
+            let base=self.host.retained_bar_base(self.id,self.index,self.offset,self.length)?;
+            Ok(RetainedBar {lease:self,base})
+        }
+    }
+    impl RetainedBar<'_> {
+        pub(crate) fn access(&mut self, offset:usize, w:MemoryWidth, value:Option<u64>)->Result<u64> {
+            let bytes=match w {MemoryWidth::U8=>1,MemoryWidth::U16=>2,MemoryWidth::U32=>4,MemoryWidth::U64=>8};
+            bounds(self.lease.length,offset,bytes)?;
+            let address=self.base.checked_add(offset).ok_or(HostError::Invalid)?;
+            if address%bytes!=0 {return Err(HostError::Invalid);}
+            let pointer=address as *mut u8;
+            // SAFETY: the retained exclusive mapping contains the aligned access.
+            unsafe {match value {
+                Some(v)=>{crate::acpi_host::write_mmio(pointer,w,v);Ok(0)}
+                None=>Ok(crate::acpi_host::read_mmio(pointer,w)),
+            }}
         }
     }
     impl Bar<'_> {

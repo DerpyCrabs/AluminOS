@@ -84,6 +84,29 @@ impl Buffer {
             }
         });
     }
+    /// Return committed media, layout and presentation records after the cursor.
+    /// A page never exports memory-address diagnostics from the shared ring.
+    pub fn video_events(&self, cursor:u64, mut visit:impl FnMut([u64;6])) -> (u64,u64) {
+        let last = self.sequence.load(Ordering::Acquire);
+        let oldest = last.saturating_sub(CAPACITY as u64);
+        let mut next = cursor.max(oldest);
+        let mut count = 0;
+        while next < last && count < 300 {
+            let seq = next + 1;
+            let record = &self.records[((seq - 1) % CAPACITY as u64) as usize];
+            if record.begin.load(Ordering::SeqCst) != seq { break; }
+            let kind = record.kind.load(Ordering::SeqCst);
+            let row = [seq, record.ns.load(Ordering::SeqCst), kind, record.view.load(Ordering::SeqCst),
+                record.operation.load(Ordering::SeqCst), record.detail.load(Ordering::SeqCst)];
+            if record.end.load(Ordering::SeqCst) != seq { break; }
+            if matches!(kind, 18..=24 | 44..=46 | 58..=66) {
+                visit(row);
+                count += 1;
+            }
+            next = seq;
+        }
+        (oldest,next)
+    }
     fn recent(&self, kind:u64, limit:usize, visit:impl FnMut(u64,u64,u64,u64,u64)) {
         Self::read_records(&self.records, &self.sequence, kind, limit, visit);
     }
@@ -163,7 +186,7 @@ fn record_inner(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
 }
 pub fn location(image_physical:u64,image_virtual:u64)->(u64,usize) {
     let address=&BUFFER as *const Buffer as u64;
-    (image_physical.checked_add(address.checked_sub(image_virtual).expect("trace in kernel image")).expect("trace physical address"),core::mem::size_of::<Buffer>())
+    (image_physical.checked_add(address.checked_sub(image_virtual).expect("trace in kernel image")).expect("trace physical address"),core::mem::offset_of!(Buffer, input_sequence))
 }
 #[cfg(test)]
 mod tests {
@@ -188,6 +211,16 @@ mod tests {
         for task in [0,7,8,18] {assert!(!observation.contains(task));}
         assert!(observation.contains(14));assert_eq!(observation.select(7),Err(()));
         assert!(observation.contains(14));
+    }
+    #[test]
+    fn video_pages_exclude_address_events_and_resume_from_last_examined_slot() {
+        static TRACE:Buffer=Buffer::new();
+        TRACE.append(1,35,0,9,0xdeadbeef);
+        for i in 0..301 { TRACE.append(i,63,i,2,3); }
+        let mut count = 0;
+        assert_eq!(TRACE.video_events(0, |row| { assert_eq!(row[2],63); count+=1; }), (0,301));
+        assert_eq!(count,300);
+        assert_eq!(TRACE.video_events(301, |row| assert_eq!(row[0],302)), (0,302));
     }
     #[test]
     fn presents_skip_uncommitted_and_unrelated_events() {
@@ -243,7 +276,7 @@ mod tests {
         record(9, 46, 0, 0, 0);
         assert!(scanout_started());
         let virtual_base = core::ptr::from_ref(&BUFFER) as u64 - 4096;
-        assert_eq!(location(8192, virtual_base), (12288, core::mem::size_of::<Buffer>()));
+        assert_eq!(location(8192, virtual_base), (12288, 48 + CAPACITY * 56));
     }
     #[test]
     fn stable_layout_and_wrap_have_no_stale_committed_records() {

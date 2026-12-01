@@ -374,6 +374,17 @@ mod routing {
     use aluminos_network::Endpoint;
 
     #[test]
+    fn boot_fixture_accepts_a_lan_peer_and_rejects_an_empty_transport() {
+        let mut fixture = Route { server_name: "aluminos.test".into(), authority: b"aluminos.test".to_vec(),
+            endpoint: Endpoint { address: [192,0,2,10], port: 18443 } };
+        assert!(super::browser_route::valid_fixture(&fixture));
+        fixture.endpoint.port = 0;
+        assert!(!super::browser_route::valid_fixture(&fixture));
+        fixture.endpoint.port = 443;
+        fixture.endpoint.address = [0;4];
+        assert!(!super::browser_route::valid_fixture(&fixture));
+    }
+    #[test]
     fn every_public_origin_keeps_its_name_authority_and_port() {
         let fixture = Route { server_name: "aluminos.test".into(), authority: b"aluminos.test".to_vec(),
             endpoint: Endpoint { address: [10,0,2,2], port: 8443 } };

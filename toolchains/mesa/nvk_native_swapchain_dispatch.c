@@ -19,6 +19,7 @@ struct native_swapchain {
    struct aluminos_wsi_consumer consumer;
    struct aluminos_wsi_chain *chain;
    mtx_t mutex;
+   const VkPresentRegionKHR *region; /* borrowed under mutex during chain_present */
 };
 static struct native_swapchain *swapchain(VkSwapchainKHR handle) {return (void *)(uintptr_t)handle;}
 static VkResult create_image(void *context,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
@@ -38,6 +39,8 @@ static VkResult submit_image(void *context,VkQueue queue,VkImage image,uint32_t 
    (void)waits;
    if (count) return VK_ERROR_INITIALIZATION_FAILED; /* QueuePresent consumes the batch waits exactly once. */
    struct native_swapchain *s=context;
+   if (s->consumer.submit_region)
+      return s->consumer.submit_region(s->consumer.context,queue,image,receipt,s->region);
    return s->consumer.submit(s->consumer.context,queue,image,receipt);
 }
 static VkResult poll_image(void *context,uint64_t receipt)
@@ -188,7 +191,11 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
    struct vk_device *device=vk_queue_from_handle(queue)->base.device;
    VkDevice handle=vk_device_to_handle(device);
    VkResult overall=VK_SUCCESS;
-   if (info->pNext) return VK_ERROR_FEATURE_NOT_PRESENT;
+   const VkPresentRegionsKHR *regions = info->pNext;
+   if (regions && (regions->sType != VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR || regions->pNext))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (regions && (regions->swapchainCount != info->swapchainCount || !regions->pRegions))
+      return VK_ERROR_INITIALIZATION_FAILED;
    if (info->waitSemaphoreCount) {
       VkPipelineStageFlags *stages=calloc(info->waitSemaphoreCount,sizeof(*stages));
       if (!stages) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -204,7 +211,9 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
       VkResult result=submit_result<0 ? submit_result : VK_ERROR_INITIALIZATION_FAILED;
       if (submit_result>=0 && s->device==handle) {
          mtx_lock(&s->mutex);
+         s->region = regions ? &regions->pRegions[i] : NULL;
          result=aluminos_wsi_chain_present(s->chain,queue,info->pImageIndices[i],0,NULL);
+         s->region = NULL;
          mtx_unlock(&s->mutex);
       }
       if (info->pResults) info->pResults[i]=result;

@@ -24,6 +24,30 @@ static READY:AtomicU64=AtomicU64::new(0);
 static STOP:AtomicBool=AtomicBool::new(false);
 static FINISHED:AtomicU64=AtomicU64::new(0);
 static DISPATCHERS:[AtomicU64;arch::CPU_CAPACITY]=[const{AtomicU64::new(0)};arch::CPU_CAPACITY];
+#[derive(Default)]
+struct IdleTime { completed_ns: u64, entered_ns: Option<u64> }
+static IDLE: [crate::local_lock::LocalLock<IdleTime>; arch::CPU_CAPACITY] =
+    [const { crate::local_lock::LocalLock::new(IdleTime { completed_ns: 0, entered_ns: None }) }; arch::CPU_CAPACITY];
+
+fn idle_wait(cpu: usize, host: &BootstrapHost, wait: impl FnOnce()) {
+    IDLE[cpu].with(|time| time.entered_ns = Some(host.now_ns()));
+    wait();
+    IDLE[cpu].with(|time| {
+        if let Some(start) = time.entered_ns.take() {
+            time.completed_ns += host.now_ns().saturating_sub(start);
+        }
+    });
+}
+
+pub(crate) fn cpu_time(cpu: usize, host: &BootstrapHost) -> Option<aluminos_native_services::CpuTime> {
+    let time = IDLE.get(cpu)?;
+    if ready_mask() & (1u64.checked_shl(cpu as u32)?) == 0 { return None; }
+    Some(time.with(|time| {
+        let observed_ns = host.now_ns();
+        let ongoing = time.entered_ns.map_or(0, |start| observed_ns.saturating_sub(start));
+        aluminos_native_services::CpuTime { cpu, observed_ns, idle_ns: time.completed_ns + ongoing }
+    }))
+}
 struct Wake;
 impl Notify for Wake { fn notify(&self,cpu:usize){arch::smp::notify_cpu(cpu);} }
 fn state()->&'static State {
@@ -71,7 +95,9 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
         service.before_run();
         let result=require(scheduler.run(1));
         service.after_run();
-        if let RunResult::Idle{next_deadline}=result && observed_all {require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed));}
+        if let RunResult::Idle{next_deadline}=result && observed_all {
+            idle_wait(cpu, host, || { require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed)); });
+        }
     }
     FINISHED.fetch_or(1<<cpu,Ordering::Release);
     arch::smp::notify_cpu(0);
@@ -125,7 +151,7 @@ pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>,irq_observed:impl I
     let mut irq_observed=irq_observed.into();
     if !irq_observed.merge(crate::completion_event::observations(0)){return;}
     crate::completion_event::service(0);
-    require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake,irq_observed));
+    idle_wait(0, s.host, || { require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake,irq_observed)); });
 }
 
 /// Enter the primary dispatcher on the same owned-stack contract as APs.

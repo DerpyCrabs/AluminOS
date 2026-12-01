@@ -25,6 +25,7 @@ public:
         aluminos_nvk_published_image image;
         RefPtr<NativeFrameCapture> capture;
         Vector<Gfx::PaintingSurface::NativeVideoSample> video_samples;
+        u64 previous_publication { 0 }, publication { 0 };
     };
     NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend>, Function<bool(Frame const&)> admit, Function<void(Web::CompositorContextId)> unbind, Function<void()> stop);
     ~NativeGpuPresentation() override;
@@ -43,6 +44,7 @@ private:
     Function<void()> m_stop;
     HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
     NonnullRefPtr<LeaseState> m_leases;
+    HashMap<Web::CompositorContextId, u64> m_previous;
     bool m_stopped { false };
 };
 }

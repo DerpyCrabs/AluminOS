@@ -34,6 +34,7 @@ pub fn cursor_image()->Result<Image,Error> {
 pub struct WindowId(NodeId);
 #[derive(Clone)]
 struct Window {
+    gpu_publication: u64,
     configure: u64,
     decoration_view: Option<u64>,
     decoration_configure:u64,
@@ -343,7 +344,7 @@ impl Desktop {
         content.position.y = 36;
         content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - 36 });
         let content = self.scene.insert(Some(id.0), content)?;
-        self.windows.push(Window { configure:0, decoration_view:None, decoration_configure:0, decoration_extent:None, decoration_regions:Vec::new(), id, bounds, fullscreen_restore:None, content, title, title_content: None, resize_handle: None });
+        self.windows.push(Window { gpu_publication:0, configure:0, decoration_view:None, decoration_configure:0, decoration_extent:None, decoration_regions:Vec::new(), id, bounds, fullscreen_restore:None, content, title, title_content: None, resize_handle: None });
         self.scene.raise(self.shell_overlay)?;
         self.scene.raise(self.cursor)?;
         self.invalidate(bounds);
@@ -657,6 +658,17 @@ impl Desktop {
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
+    /// Damage describes the change from one particular immutable publication.
+    /// A discarded or superseded predecessor requires repainting the full body.
+    pub fn publish_gpu_damage(&mut self, id: WindowId, image: GpuImage, configure: u64,
+        previous: u64, publication: u64, rect: Rect) -> Result<(), Error> {
+        let index = self.windows.iter().position(|w| w.id == id).ok_or(Error::InvalidNode)?;
+        let contiguous = previous != 0 && self.windows[index].gpu_publication == previous;
+        self.set_configured_gpu_content(id, image, configure,
+            contiguous.then_some(core::slice::from_ref(&rect)))?;
+        self.windows[index].gpu_publication = publication;
+        Ok(())
+    }
     /// Publish an immutable GPU body without mapping or comparing its pixels.
     /// Damage is in content coordinates; None means the whole body. A shape or
     /// storage change always invalidates the body, including newly exposed pixels.
@@ -676,7 +688,9 @@ impl Desktop {
         };
         node.content=Content::GpuImage(image);
         self.scene.update(window.content,node)?;
-        self.windows.iter_mut().find(|w|w.id==id).expect("GPU content window").configure=configure;
+        let window=self.windows.iter_mut().find(|w|w.id==id).expect("GPU content window");
+        window.configure=configure;
+        window.gpu_publication=0;
         if let Some(damage)=prepared {self.damage=damage;}
         Ok(())
     }
@@ -969,6 +983,14 @@ impl Desktop {
     }
     /// The retained scene as prepared by compose_pending. Reading it for another
     /// output must not consume damage belonging to the next desktop update.
+    pub fn capture_output(&self, viewport:Rect) -> Result<aluminos_scene::composition::Composition, Error> {
+        let mut frame = self.scene.capture_viewport(viewport)?;
+        if let Some(window) = self.windows.iter().find(|w| Some(w.id) == self.focused
+            && w.fullscreen_restore.is_some() && w.bounds == viewport) {
+            frame.select_direct_scanout(window.content);
+        }
+        Ok(frame)
+    }
     pub fn prepared_scene(&self) -> &Scene {
         &self.scene
     }

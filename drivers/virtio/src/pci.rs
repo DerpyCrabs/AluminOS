@@ -443,6 +443,7 @@ impl<T: Transport> Modern<T> {
 }
 
 impl<T: crate::gpu::SurfaceTransport> Modern<T> {
+    pub(crate) fn record_command(&mut self, scanout_flush: bool) { self.backend.record_command(scanout_flush); }
     pub(crate) fn flush_stamp(&self) -> Option<u64> { self.backend.flush_stamp() }
     pub(crate) fn record_flush(&mut self, stamp: u64, resource: u32, rect: crate::gpu::Rect) {
         self.backend.record_flush(stamp, resource, rect);

@@ -181,6 +181,25 @@ impl MountedRoot {
             }
         }
         let Some((index, namespace)) = selected else { return Ok(None); };
+        let selected_device=&mut devices[index];
+        let ns=*selected_device.namespaces.iter().find(|ns|ns.id()==namespace).ok_or("NVMe root namespace")?;
+        if selected_device.controller.max_transfer_bytes().map_err(|_|"NVMe transfer limit")? >= 16384
+            && ns.sectors()>=32 && 4096%ns.block_bytes()==0 {
+            use aluminos_nvme::{Error,controller::Operation};
+            let data=aluminos_nvme::diagnostic::verify_list_read(|sector,sectors|{
+                selected_device.controller.submit_read(&ns,sector,sectors)?;
+                loop {
+                    if let Some(done)=selected_device.controller.poll_io()? {
+                        if done.operation!=Operation::Read || done.namespace!=namespace || done.sector!=sector || done.status!=0 {
+                            return Err(Error::Completion);
+                        }
+                        return Ok(done.data);
+                    }
+                    core::hint::spin_loop();
+                }
+            }).map_err(|_|"NVMe root PRP-list read mismatch or I/O error")?;
+            writeln!(console,"AluminOS: NVMe root PRP-list verified namespace={namespace} bytes={}",data.len()).ok();
+        }
         let device = Device::new(devices.remove(index).controller, namespace).map_err(|_| "NVMe root device")?;
         let owner = mount(Box::new(device) as RootDevice, host, 65536,clean_bytes)?;
         writeln!(console, "AluminOS: mounted NVMe root namespace={namespace}").ok();

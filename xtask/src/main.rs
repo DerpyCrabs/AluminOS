@@ -1266,9 +1266,7 @@ fn host_checks(root: &Path) -> Result<()> {
     }
     checked(Command::new("python3").arg("-B").arg(root.join("scripts/test-boot-archive.py")))?;
     checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
-    for script in ["test-freeze.py","test-period.py","test-capture.py"] {
-        checked(Command::new("python3").arg(root.join("personality/browser-audio").join(script)))?;
-    }
+    checked(Command::new("python3").arg(root.join("tests/desktop-media/test_pcm_capture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
     checked(Command::new("python3").arg(root.join("scripts/test-threads.py")).arg("--fixtures"))?;

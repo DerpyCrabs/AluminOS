@@ -32,7 +32,7 @@ struct vk_physical_device {
    struct {bool synchronization2, timelineSemaphore, samplerYcbcrConversion, independentBlend,
                 sampleRateShading, multiDrawIndirect, fillModeNonSolid, samplerAnisotropy,
                 shaderStorageImageExtendedFormats, shaderInt8, shaderFloat16, subgroupSizeControl, computeFullSubgroups;} supported_features;
-   struct {bool KHR_swapchain, KHR_video_queue, KHR_video_decode_queue, KHR_video_decode_h264,
+   struct {bool KHR_incremental_present, KHR_swapchain, KHR_video_queue, KHR_video_decode_queue, KHR_video_decode_h264,
                 KHR_synchronization2, KHR_timeline_semaphore, KHR_shader_float16_int8, EXT_subgroup_size_control;} supported_extensions;
 };
 struct vk_physical_device_dispatch_table { int initialized; };
@@ -135,6 +135,7 @@ int main(void)
       assert(!d->memory.types[0].dynamic_visible && d->memory.types[1].dynamic_visible);
       assert(d->memory.default_buffer_mem_types == 1 && d->memory.dynamic_visible_mem_types == 2);
       assert(d->vk.supported_extensions.KHR_swapchain);
+      assert(d->vk.supported_extensions.KHR_incremental_present);
       assert(d->vk.supported_features.shaderFloat16 && d->vk.supported_features.computeFullSubgroups);
       assert(d->vk.supported_features.shaderStorageImageExtendedFormats && d->vk.supported_features.multiDrawIndirect);
       assert(d->queue.family_count == (instance.native_vcs_ready ? 2u : 1u) && d->queue.families[0].queueCount == 1 && d->queue.families[0].queueFlags == 7);

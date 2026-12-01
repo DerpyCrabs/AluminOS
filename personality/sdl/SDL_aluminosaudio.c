@@ -7,16 +7,20 @@
 /* SDL converts to stereo 48 kHz S16 in periods sized for the selected sink. */
 struct PlaybackSink {
     int frames;
+    int32_t (*home)(void);
     uint64_t (*open)(void);
     uint32_t (*begin)(uint64_t);
     AluminOSAudioClock (*clock)(uint64_t);
     uint32_t (*submit)(uint64_t, const int16_t *, size_t);
     uint32_t (*close)(uint64_t);
 };
-static const struct PlaybackSink hda = {1024, aluminos_hda_v1_open, aluminos_hda_v1_begin,
+static const struct PlaybackSink hda = {1024, aluminos_hda_v1_home, aluminos_hda_v1_open, aluminos_hda_v1_begin,
     aluminos_hda_v1_clock, aluminos_hda_v1_submit, aluminos_hda_v1_close};
-static const struct PlaybackSink usb = {480, aluminos_usb_audio_v1_open, aluminos_usb_audio_v1_begin,
+static const struct PlaybackSink usb = {480, aluminos_usb_audio_v1_home, aluminos_usb_audio_v1_open, aluminos_usb_audio_v1_begin,
     aluminos_usb_audio_v1_clock, aluminos_usb_audio_v1_submit, aluminos_usb_audio_v1_close};
+static const struct PlaybackSink virtio = {480, aluminos_virtio_audio_v1_home,
+    aluminos_virtio_audio_v1_open, aluminos_virtio_audio_v1_begin, aluminos_virtio_audio_v1_clock,
+    aluminos_virtio_audio_v1_submit, aluminos_virtio_audio_v1_close};
 struct SDL_PrivateAudioData {
     SDL_Thread *thread;
     uint64_t token;
@@ -39,13 +43,20 @@ static bool NativeOpen(SDL_AudioDevice *device)
     device->spec.format = SDL_AUDIO_S16;
     device->spec.freq = 48000;
     device->spec.channels = 2;
-    int32_t home = aluminos_usb_audio_v1_home();
-    device->hidden->sink = home >= 0 ? &usb : &hda;
-    if (home < 0) home = aluminos_hda_v1_home();
+    const struct PlaybackSink *outputs[] = { &usb, &hda, &virtio };
+    int32_t home = -1;
+    for (size_t i = 0; i < sizeof(outputs) / sizeof(outputs[0]); ++i) {
+        home = outputs[i]->home();
+        if (home >= 0) {
+            device->hidden->sink = outputs[i];
+            break;
+        }
+    }
+    if (home < 0) return SDL_SetError("AluminOS playback device unavailable");
     device->sample_frames = device->hidden->sink->frames;
     SDL_UpdatedAudioDeviceFormat(device);
     size_t previous;
-    if (home < 0 || aluminos_thread_v1_creation_home((size_t)home, &previous)) {
+    if (aluminos_thread_v1_creation_home((size_t)home, &previous)) {
         return SDL_SetError("AluminOS audio device placement unavailable");
     }
     device->hidden->thread = SDL_CreateThread(NativeThread, "AluminOS audio", device);

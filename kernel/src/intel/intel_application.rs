@@ -503,6 +503,7 @@ impl BrowserRenderer {
             0
         })};
         if status!=0{return Err(-4);}
+        crate::browser_idle::page_flip();
         self.dirty_rows[slot]=aluminos_scene::damage_rows::DamageRows::Clean;
         self.next_slot[index] ^= 1;
         Ok(())

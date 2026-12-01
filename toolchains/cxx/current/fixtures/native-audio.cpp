@@ -50,9 +50,20 @@ AluminOSAudioClock clock(u64 token)
     expected_at.store(now + ((next_frame - played) * 1000000000 + 24000) / 48000);
     return { now, played, next_frame, period, capacity, played >= next_frame - capacity + period ? 1u : 0u, 0 };
 }
+bool busy_once = true;
+unsigned callbacks_at_busy;
 u32 submit(u64 token, i16 const* data, size_t count)
 {
     assert_owner(); VERIFY(token == 7 && running.load() && count == period * 2);
+    if (busy_once && data[0]) {
+        busy_once = false;
+        callbacks_at_busy = callbacks.load();
+        return 1;
+    }
+    if (callbacks_at_busy) {
+        VERIFY(callbacks_at_busy == callbacks.load());
+        callbacks_at_busy = 0;
+    }
     // Every callback produces this pattern, or a drain produces silence.
     if (data[0]) {
         VERIFY(data[0] == 16383 && data[1] == -16383 && data[2] == 0 && data[3] == 32767);
@@ -60,6 +71,13 @@ u32 submit(u64 token, i16 const* data, size_t count)
     }
     else for (size_t i = 0; i < count; ++i) VERIFY(data[i] == 0);
     next_frame += period; submissions.fetch_add(1); return 0;
+}
+Atomic<u8> gain;
+u32 set_level(u64 token, u8 percent, bool muted)
+{
+    assert_owner(); VERIFY(token == 7 && muted == (percent == 0));
+    gain.store(percent);
+    return 0;
 }
 u32 end(u64 token)
 {
@@ -93,7 +111,7 @@ bool control(NonnullRefPtr<Core::ThreadedPromise<void>> promise)
 }
 u32 current_native_audio_probe()
 {
-    static AluminOS::NativeAudioBackend const api { home, creation_home, open_device, begin, clock, submit, end, close };
+    static AluminOS::NativeAudioBackend const api { home, creation_home, open_device, begin, clock, submit, set_level, end, close };
     service = pthread_self();
     AluminOS::install_native_audio_backend(&api);
     VERIFY(!AluminOS::native_audio_devices().outputs.is_empty());
@@ -113,6 +131,7 @@ u32 current_native_audio_probe()
         if (!await([&] { return stream || failed; }) || failed || owned.load() || running.load()) return 270;
         auto before = callbacks.load();
         if (!control(stream->resume()) || !await([&] { return callbacks.load() > before + 2; })) return 272;
+        if (!control(stream->set_volume(0.25)) || gain.load() != 25) return 279;
         // Exclusive active leases must report busy, not synthesize another device.
         bool busy = false;
         auto second = Audio::create_platform_playback_stream(Audio::OutputState::Playing, 40,

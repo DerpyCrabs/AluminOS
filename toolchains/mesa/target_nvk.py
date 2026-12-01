@@ -83,7 +83,7 @@ def adapt(name, text):
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
         if name.endswith('.c'):
             text = replace_once(text, '      .KHR_swapchain = true,', '')
-            text = replace_once(text, '   struct vk_features supported_features;', '   supported_extensions.KHR_swapchain = true;\n   struct vk_features supported_features;')
+            text = replace_once(text, '   struct vk_features supported_features;', '   supported_extensions.KHR_swapchain = true;\n   supported_extensions.KHR_incremental_present = true;\n   struct vk_features supported_features;')
             text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')
             for include in ('nvkmd/nouveau/nvkmd_nouveau.h', 'vk_drm_syncobj.h'):
                 text = replace_once(text, '#include "' + include + '"\n', '')

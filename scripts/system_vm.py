@@ -28,7 +28,7 @@ def vfio_helpers(root):
     return module
 
 
-def vm_inputs(root, arch, vfio):
+def vm_inputs(root, arch, vfio, diagnostic=None):
     home = Path.home()
     inputs = {
         'qemu': home/'qemu-arm-net/build/qemu-system-aarch64',
@@ -40,6 +40,17 @@ def vm_inputs(root, arch, vfio):
     if arch == 'x86_64':
         inputs = dict(qemu=vfio.BROWSER_QEMU, slirp=vfio.BROWSER_SLIRP, code=vfio.BROWSER_CODE,
                       vars=Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'))
+    elif diagnostic == 'audio' or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+        # QEMU 8.2 PCM_INFO needs the pinned used-length correction. Use the
+        # network-capable build for both standalone and browser sound.
+        import hashlib
+        pins = dict(line.split('=', 1) for line in (root/'xtask/dependencies.txt').read_text().splitlines()
+                    if line and not line.startswith('#'))
+        inputs['qemu'] = Path(os.environ.get('ALUMINOS_AUDIO_QEMU',
+            root/'target/audio-qemu-network/build/qemu-system-aarch64'))
+        with inputs['qemu'].open('rb') as binary:
+            if hashlib.file_digest(binary, 'sha256').hexdigest() != pins['qemu_arm_browser_audio_binary']:
+                raise ValueError('ARM PCM QEMU binary does not match the pinned build')
     for path in inputs.values():
         if not path.is_file():
             raise FileNotFoundError(path)
@@ -169,7 +180,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
     verify_control = application == "browser" and journal_peer is not None
     early_boot = application in ('boot-console', 'boot-network')
     x86 = config["arch"] == "x86_64"
-    inputs = vm_inputs(root, config["arch"], v)
+    inputs = vm_inputs(root, config["arch"], v, diagnostic)
     deployment = root/'target/system'/config['name']
     published = deployment/'fat'
     if diagnostic in PROGRAM_STEPS and workload is None:
@@ -541,12 +552,23 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             # are the authoritative scanout artifacts.
             if diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
                 nonce = (fixture_dir/'https-nonce').read_text().strip()
+                def audio_key(key, marker, count=1):
+                    qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': key}]})
+                    await_stage(lambda text: text.count(marker) >= count)
+
                 for cycle in range(1, 4):
                     result = fixture_dir/f'usb-audio-result-{cycle}.json'
-                    await_stage(lambda text: result.exists() and text.count('AUDIO-CONSUMER end frames=') >= cycle)
+                    await_stage(lambda text: result.exists())
+                    if diagnostic == 'audio-controls' and cycle > 1:
+                        audio_key('n', 'AUDIO-MIX tone joined', cycle - 1)
+                    await_stage(lambda text: text.count('AUDIO-CONSUMER end frames=') >= cycle)
                     if json.loads(result.read_text()) != {'nonce': nonce, 'cycle': cycle, 'ended': True}:
                         raise ValueError(f'Native playback cycle {cycle} failed')
                     if cycle < 3:
+                        if diagnostic == 'audio-controls':
+                            audio_key('m', 'AUDIO-MIX tone started', cycle)
+                            if cycle == 2:
+                                audio_key('j', 'AUDIO-MIX tone gain=50')
                         pending = fixture_dir/'audio-next.tmp'
                         pending.write_text(json.dumps({'nonce': nonce, 'cycle': cycle + 1}))
                         pending.replace(fixture_dir/'usb-audio-next.json')
@@ -554,6 +576,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     for key, marker in [('d', 'AUDIO-CONTROL discard-resolved'), ('f', 'AUDIO-CONTROL released')]:
                         qmp.call('send-key', {'keys': [{'type': 'qcode', 'data': key}]})
                         await_stage(lambda text: marker in text)
+            if diagnostic == 'idle-counters':
+                v.measure_static_desktop(chronology.read, deadline, directory)
             usb_input.exercise_audio(progress,directory,deadline)
             usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)
             if verify_control:
@@ -632,7 +656,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 samples = array.array('h', capture.readframes(capture.getnframes()))
             if sys.byteorder != 'little': samples.byteswap()
             left, right = samples[::2], samples[1::2]
-            outcome['browser_audio'] = usb_input.verify_virtio_audio_cycles(text, left, right)
+            outcome['browser_audio'] = usb_input.verify_virtio_audio_cycles(text, left, right, mixed=diagnostic == 'audio-controls')
         verify_block(directory, diagnostic)
         outcome['usb_audio']=usb_input.verify_audio(directory)
         outcome['usb_storage']=usb_input.verify_storage(directory)

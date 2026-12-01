@@ -139,10 +139,7 @@ impl BrowserOwner {
             host,
             saved: Some(saved),
         };
-        if inputs.route.server_name != "aluminos.test"
-            || inputs.route.authority != b"aluminos.test"
-            || inputs.route.endpoint.address != crate::board::network::endpoint().address
-            || inputs.route.endpoint.port != crate::board::network::endpoint().port
+        if !crate::browser_route::valid_fixture(&inputs.route)
             || inputs.roots.is_empty()
             || inputs.view_id == 0
         {
@@ -425,11 +422,11 @@ impl BrowserOwner {
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
         if self.gpu.is_some() {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};}
-        if self.gpu.is_some() && let Some((image,capture,revision))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
+        if self.gpu.is_some() && let Some((image,capture,revision,damage))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-painting import error={error}"));self.die()
         }) {
             gpu_progress=true;
-            self.state(|s|s.adopt_gpu_image(image,&capture,revision)).unwrap_or_else(|_|self.die());
+            self.state(|s|s.adopt_gpu_image(image,&capture,revision,damage)).unwrap_or_else(|_|self.die());
         }
         let progressed;
         let ready=self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die()));
@@ -629,12 +626,21 @@ impl BrowserOwner {
             crate::browser_guest::request_shutdown();
             return Ok(Dispatch::Completed);
         }
+        if crate::browser_diagnostics::BrowserProfile::AudioControls.selected() {
+            let key = match command {
+                Command::Key{key,state,..} | Command::ViewKey{key,state,..} |
+                Command::SurfaceKey{key,state,..} => Some((key,state)),
+                _ => None,
+            };
+            if let Some((aluminos_input::Key::Us(key @ ('d'|'f'|'m'|'j'|'n')),state))=key {
+                if state != aluminos_input::KeyState::Pressed {return Ok(Dispatch::Completed);}
+                self.assert_owner();
+                let action=match key {'d'=>1,'f'=>2,'m'=>3,'j'=>4,'n'=>5,_=>unreachable!()};
+                return crate::native_virtio_audio::diagnostic_control(action).map(|()|Dispatch::Completed);
+            }
+        }
         if let Some(result)=crate::shell_native::dispatch(self,command) {return result;}
         if let Some(result)=self.chrome_handoff() {return result;}
-        if crate::browser_diagnostics::BrowserProfile::AudioControls.selected() && let Command::Key{key:aluminos_input::Key::Us(key @ ('d'|'f')),state:aluminos_input::KeyState::Pressed,..}=command {
-            self.assert_owner();
-            return crate::browser_audio::diagnostic_control(if key=='d'{1}else{2}).map(|()|Dispatch::Completed);
-        }
         let active=self.state(|s|s.chrome.focused());
         if command==Command::AddressFocus {
             if !active {
@@ -1240,11 +1246,22 @@ pub extern "C" fn aluminos_ux_trace_v1_record(kind:u64,view:u64,operation:u64,de
     }
 }
 
+static TRACE_PAGE_VIEWS: crate::local_lock::LocalLock<alloc::collections::BTreeMap<u64, u64>> =
+    crate::local_lock::LocalLock::new(alloc::collections::BTreeMap::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_trace_page_view(page: u64, view: u64) {
+    TRACE_PAGE_VIEWS.with(|views| {
+        if view == 0 { views.remove(&page); } else { views.insert(page, view); }
+    });
+}
+
 /// User Timing belongs to the WebContent task, not the shell owner. The
 /// recorder only reads the shared monotonic clock and writes bounded scalars;
 /// it never borrows the browser model or invokes a foreign callback.
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_user_timing_v1_record(view:u64,name_hash:u64) {
+pub extern "C" fn aluminos_user_timing_v1_record(page:u64,name_hash:u64) {
+    let Some(view) = TRACE_PAGE_VIEWS.with(|views| views.get(&page).copied()) else { return };
     let owner=SERVICES.get();owner.check();
     let now=owner.host.now_ns();
     if crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() {
@@ -1441,13 +1458,16 @@ pub extern "C" fn aluminos_gpu_v1_video_sample(view:u64,frame:u64,video:u64,time
     owner.with_gpu(|gpu|gpu.observe_video_sample(view,frame,video,timestamp,duration,sampled,clock,epoch,flags)).unwrap_or_else(|_|owner.die());
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*const crate::mesa_gpu::PublishedGpuImage)->u32 {
+pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*const crate::mesa_gpu::PublishedGpuImage,
+    previous:u64,publication:u64,x:i32,y:i32,width:i32,height:i32)->u32 {
+    let damage=crate::browser_gpu::PaintDamage { previous, publication,
+        rect:aluminos_scene::Rect{x,y,width:width.max(0) as u32,height:height.max(0) as u32} };
     let owner=SERVICES.get();
     let capture={let _mask=owner.irq_mask();owner.shell_frames.lock().get(id).unwrap_or_else(||owner.die())};
     // The C++ producer lends the descriptor and transfers its one owner reference
     // on success. Only this authenticated GPU task may consume the callbacks.
     let image=unsafe {image.read()};
-    owner.with_gpu(|gpu|gpu.accept_painting(image,capture,revision)).unwrap_or_else(|_|owner.die());
+    owner.with_gpu(|gpu|gpu.accept_painting(image,capture,revision,damage)).unwrap_or_else(|_|owner.die());
     1
 }
 

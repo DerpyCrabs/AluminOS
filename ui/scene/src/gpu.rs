@@ -17,7 +17,7 @@ impl GpuImageDomain {
         if width == 0 || height == 0 { return Err(Error::InvalidFrame); }
         let serial=self.next;
         self.next=self.next.checked_add(1).ok_or(Error::IdExhausted)?;
-        let image=GpuImage { publication:Arc::new(Publication { domain:self.identity.clone(), serial, format }), x:0, y:0, width, height };
+        let image=GpuImage { publication:Arc::new(Publication { domain:self.identity.clone(), serial, format }), x:0, y:0, width, height, opaque:false };
         let retirement=GpuImageRetirement(Arc::downgrade(&image.publication));
         Ok((image,retirement))
     }
@@ -28,12 +28,15 @@ struct Publication { domain:Arc<()>, serial:u64, format:PixelFormat }
 /// Cloning retains the same immutable publication. No arbitrary callback runs
 /// when the last lease is dropped under a scene/UI lock.
 #[derive(Clone, Debug)]
-pub struct GpuImage { publication:Arc<Publication>, x:u32, y:u32, width:u32, height:u32 }
+pub struct GpuImage { publication:Arc<Publication>, x:u32, y:u32, width:u32, height:u32, opaque:bool }
 impl PartialEq for GpuImage {
-    fn eq(&self,other:&Self)->bool { Arc::ptr_eq(&self.publication,&other.publication) && (self.x,self.y,self.width,self.height)==(other.x,other.y,other.width,other.height) }
+    fn eq(&self,other:&Self)->bool { Arc::ptr_eq(&self.publication,&other.publication) && self.opaque==other.opaque && (self.x,self.y,self.width,self.height)==(other.x,other.y,other.width,other.height) }
 }
 impl Eq for GpuImage {}
 impl GpuImage {
+    /// Use when the backend samples alpha as one for the entire image.
+    pub fn with_opaque_alpha(mut self) -> Self { self.opaque=true; self }
+    pub fn is_opaque(&self) -> bool { self.opaque }
     /// Valid only after the backend checks its domain with GpuImageDomain::owns.
     pub fn serial(&self)->u64 {self.publication.serial}
     pub fn width(&self)->u32 {self.width}
@@ -46,7 +49,7 @@ impl GpuImage {
     pub fn region(&self,x:u32,y:u32,width:u32,height:u32)->Result<Self> {
         if width==0 || height==0 || x>self.width || y>self.height
             || width>self.width-x || height>self.height-y {return Err(Error::InvalidFrame);}
-        Ok(Self {publication:self.publication.clone(),x:self.x+x,y:self.y+y,width,height})
+        Ok(Self {publication:self.publication.clone(),x:self.x+x,y:self.y+y,width,height,opaque:self.opaque})
     }
 }
 /// Weak metadata cannot keep the image alive or acquire a new reader after

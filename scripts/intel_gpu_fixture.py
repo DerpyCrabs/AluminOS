@@ -38,7 +38,23 @@ def assignment(out, seconds):
 def arguments():
     if not enabled():return []
     if _active is None:raise RuntimeError('Intel arguments require active ownership')
-    return ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=off,rombar=0,ats=off']
+    return ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=on,rombar=0,ats=off']
+
+WIRING_MODULE = '    module_path: boot():/intel.vbt\n    module_string: aluminos-intel-vbt-v1\n'
+
+def stage_wiring(esp):
+    if not enabled():
+        return
+    if _active is None:
+        raise RuntimeError('missing Intel ownership for display wiring')
+    data = (_active/'intel.vbt').read_bytes()
+    if not data.startswith(b'$VBT') or not 32 <= len(data) <= 65535:
+        raise ValueError('invalid host Intel VBT')
+    (esp/'intel.vbt').write_bytes(data)
+    with (esp/'limine.conf').open('a') as config:
+        config.write(WIRING_MODULE)
+    return data
+
 
 def started(process):
     if not enabled():return

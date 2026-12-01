@@ -22,6 +22,23 @@ def motion_fixture():
     rows.append('AluminOS: MESA motion-done rounds=4 frames=300 extent=1920x1080 upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy')
     return '\n'.join(rows)
 
+class StaticDesktop(unittest.TestCase):
+    def test_graphics_receipts_cover_the_entire_interval(self):
+        for final, success in [((8, 3), True), ((9, 3), False), ((8, 4), False)]:
+            with self.subTest(final=final), tempfile.TemporaryDirectory() as tmp:
+                rows = (f'graphics-idle seq=10 ns=10000000000 submits=8 flips=3\n'
+                        f'graphics-idle seq=11 ns=70000000000 submits={final[0]} flips={final[1]}\n')
+                read = Mock(side_effect=['', rows])
+                with patch.object(v.time, 'monotonic', return_value=0):
+                    if success:
+                        v.measure_static_desktop(read, 100, Path(tmp))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'issued graphics work'):
+                            v.measure_static_desktop(read, 100, Path(tmp))
+                measured = json.loads((Path(tmp)/'static-desktop.json').read_text())
+                self.assertEqual(measured, dict(elapsed_ns=60000000000,
+                    gpu_submits=final[0]-8, page_flips=final[1]-3))
+
 class EthernetDiscovery(unittest.TestCase):
     def test_controller_of_nested_hub(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -812,6 +829,7 @@ class AssignmentTests(unittest.TestCase):
                 with path.open('wb') as stream:
                     stream.write(payload);stream.truncate(134217728)
             volume=v.SystemVolume.__new__(v.SystemVolume)
+            volume.fault_sequence=None
             volume.path=original;volume.identity=volume._identity()
             volume.root=Path(v.__file__).resolve().parents[1]
             volume.boot_path=root/'disk';volume.manifest=root/'manifest'

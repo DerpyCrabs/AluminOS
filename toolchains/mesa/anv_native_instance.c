@@ -497,6 +497,7 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
    VkImageViewCreateInfo info = {.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image=foreign ? p->alias_image : image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=image->format,
       .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+   if (aluminos_desktop_opaque_image(image)) info.components.a = VK_COMPONENT_SWIZZLE_ONE;
    if (result == VK_SUCCESS) result = vk->CreateImageView(s->device, &info, NULL, &p->view);
    if (result == VK_SUCCESS) {
       struct aluminos_nvk_texture texture = {.view=p->view, .layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -659,9 +660,9 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
       TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &d->texture->texture, &d->texture->descriptor));
       draws[i].texture = d->texture->descriptor;
    }
-   TRY(aluminos_nvk_compositor_record_target(device, cmd, &s->compositor, target, draws, count));
+   TRY(aluminos_nvk_compositor_record_rows(device, cmd, &s->compositor, target, draws, count, first_row, first_row+row_count));
    result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot/2].frames[slot%2].buffer,first_row,row_count);
-   if(result!=VK_SUCCESS)return result;
+   if(result!=VK_SUCCESS){free(draws);return result;}
    *output = s->outputs[slot/2].frames[slot%2].mapped;
 done:
    if (result != VK_SUCCESS) {

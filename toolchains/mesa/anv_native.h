@@ -20,7 +20,7 @@ VkResult aluminos_anv_create_instance(struct aluminos_anv_owner *,
                                      const VkInstanceCreateInfo *,
                                      const VkAllocationCallbacks *, VkInstance *);
 struct aluminos_wsi_consumer;
-VkResult aluminos_anv_window_presenter(uint64_t, VkDevice, const VkSwapchainCreateInfoKHR *, struct aluminos_wsi_consumer *);
+VkResult aluminos_desktop_window_presenter(bool, uint64_t, VkDevice, const VkSwapchainCreateInfoKHR *, struct aluminos_wsi_consumer *);
 void *aluminos_anv_output_create(const void *scanout);
 void aluminos_anv_output_destroy(void *context);
 VkResult aluminos_anv_wsi_presenter(const void *,VkDevice,uint32_t,const VkSwapchainCreateInfoKHR *,struct aluminos_wsi_consumer *);

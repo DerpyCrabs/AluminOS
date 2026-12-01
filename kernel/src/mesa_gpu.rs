@@ -177,20 +177,20 @@ unsafe extern "C" fn present_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
     match unsafe {gpu.render_present_scanout(id)} {
-        Ok(value)=>{unsafe {stamp.write(value);}0},Err(e)=>status(e),
+        Ok(value)=>{crate::browser_idle::page_flip();unsafe {stamp.write(value);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn begin_scanout(owner:*mut c_void,id:u64)->i32 {
     // SAFETY: Vulkan caller completed producer writes and retains exclusive use.
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_begin_scanout(id)} {Ok(())=>0,Err(e)=>status(e)}
+    match unsafe {gpu.render_begin_scanout(id)} {Ok(())=>{crate::browser_idle::page_flip();0},Err(e)=>status(e)}
 }
 unsafe extern "C" fn begin_scanout_mode(owner:*mut c_void,id:u64,mode:u32)->i32 {
     let mode=match mode {0=>crate::nvidia_display::PresentMode::Immediate,2=>crate::nvidia_display::PresentMode::Fifo,_=>return -3};
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_begin_scanout_mode(id,mode)} {Ok(())=>0,Err(e)=>status(e)}
+    match unsafe {gpu.render_begin_scanout_mode(id,mode)} {Ok(())=>{crate::browser_idle::page_flip();0},Err(e)=>status(e)}
 }
 unsafe extern "C" fn poll_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
@@ -237,7 +237,7 @@ unsafe fn begin_engine(owner:*mut c_void,execs:*const Execute,count:u32,serial:*
         unsafe {gpu.video_begin_commands(&pushes)}.and_then(|()|gpu.video_pending_serial().ok_or(aluminos_acpi::host::HostError::Invalid.into()))
     }else{unsafe {gpu.render_begin_commands(&pushes)}};
     match result {
-        Ok(value)=>{unsafe {serial.write(u64::from(value))};0},Err(e)=>status(e),
+        Ok(value)=>{crate::browser_idle::gpu_submit();unsafe {serial.write(u64::from(value))};0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
@@ -410,7 +410,7 @@ unsafe extern "C" fn pool_acquire(owner:*mut c_void,token:u64,lease:*mut u64,slo
 unsafe extern "C" fn pool_begin(owner:*mut c_void,lease:u64,mode:u32)->i32 {
     let mode=match mode {0=>crate::nvidia_display::PresentMode::Immediate,2=>crate::nvidia_display::PresentMode::Fifo,_=>return -3};
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
-    match unsafe {gpu.render_pool_begin(lease,mode)} {Ok(())=>0,Err(e)=>status(e)}
+    match unsafe {gpu.render_pool_begin(lease,mode)} {Ok(())=>{crate::browser_idle::page_flip();0},Err(e)=>status(e)}
 }
 unsafe extern "C" fn pool_poll(owner:*mut c_void,lease:u64,stamp:*mut u64)->i32 {
     if stamp.is_null() {return -13;}
@@ -442,7 +442,7 @@ unsafe extern "C" fn direct_begin(owner:*mut c_void,index:u32,context:u32,mode:u
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
     // SAFETY: the presenter has completed the producer fence and retains the
     // image without writes through retirement by a later display flip.
-    match unsafe {gpu.render_begin_direct(index as usize,context,mode)} {Ok(())=>0,Err(e)=>status(e)}
+    match unsafe {gpu.render_begin_direct(index as usize,context,mode)} {Ok(())=>{crate::browser_idle::page_flip();0},Err(e)=>status(e)}
 }
 unsafe extern "C" fn direct_poll(owner:*mut c_void,index:u32,stamp:*mut u64)->i32 {
     if stamp.is_null() {return -13;}

@@ -35,7 +35,7 @@
          remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
          return {};
      }
-@@ -315,7 +319,15 @@
+@@ -315,13 +319,21 @@
          return {};
      }
      auto& back_store = render_target->surface;
@@ -52,6 +52,13 @@
      remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
  
      return PreparedFrame {
+         .rendered_surface = &back_store,
+         .bitmap_id = render_target->bitmap_id,
+-        .damage_rect = damage_rect,
++        .damage_rect = raster_damage_rect(damage_rect),
+         .device_pixel_ratio = m_device_pixel_ratio,
+     };
+ }
 --- a/Services/Compositor/ContextState.h
 +++ b/Services/Compositor/ContextState.h
 @@ -67,7 +67,12 @@

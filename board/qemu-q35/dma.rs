@@ -140,7 +140,7 @@ mod native {
 /// Root-bus emulated devices using the q35 coherent DMA domain. Physical
 /// graphics functions require their own assignment and DMA contracts.
 pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
-    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1050|0x1052|0x1059)) || matches!(id,0x000d1b36|0x00101b36))
+    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1050|0x1052|0x1059)) || matches!(id,0x000d1b36|0x00101b36|0x293e8086))
 }
 
 /// Both functions are authenticated members of the pinned VFIO group.

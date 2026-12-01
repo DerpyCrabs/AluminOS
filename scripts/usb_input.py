@@ -845,7 +845,7 @@ def verify_audio_samples(left,right,frames=24000):
     return {'source_frames':len(expected),'leading_silence_frames':start,'trailing_silence_frames':len(left)-start-len(expected),'gain':gain,'max_sample_error':error,'sample_sequence_verified':True}
 
 
-def verify_virtio_audio_cycles(serial, left, right):
+def verify_virtio_audio_cycles(serial, left, right, mixed=False):
     """The WAV backend concatenates submitted buffers, including any drain padding."""
     import re
     receipts = re.findall(r'AUDIO-CONSUMER end frames=(\d+) completed=(\d+) nonzero=(\d+)', serial)
@@ -858,7 +858,28 @@ def verify_virtio_audio_cycles(serial, left, right):
         end = offset + frames
         if frames != int(completed) or int(nonzero) == 0 or end > len(left):
             raise ValueError('Playback receipt disagrees with captured frame count')
-        cycles.append(verify_audio_samples(left[offset:end], right[offset:end]))
+        l, r = left[offset:end], right[offset:end]
+        if mixed and cycles:
+            # The browser source has opposite channel polarity. The independent
+            # test worker has equal channels. Recover both at each sample time.
+            browser = [(a - b) / 2 for a, b in zip(l, r)]
+            report = verify_audio_samples(browser, [-v for v in browser])
+            if abs(report['gain'] - cycles[0]['gain']) * 8192 > 4:
+                raise ValueError('Changing test tone gain changed the browser channel')
+            start = report['leading_silence_frames']
+            stop = start + report['source_frames']
+            tone = [(a + b) / 2 for a, b in zip(l[start:stop], r[start:stop])]
+            amplitude = 4095 if len(cycles) == 1 else 2047
+            if any(abs(abs(v) - amplitude) > 2 for v in tone):
+                raise ValueError('Concurrent test tone missing or at incorrect mixer gain')
+            edges = [i for i in range(1,len(tone)) if (tone[i] > 0) != (tone[i-1] > 0)]
+            if not edges or edges[0] > 24 or len(tone)-edges[-1] > 24 or any(b-a != 24 for a,b in zip(edges,edges[1:])):
+                raise ValueError('Concurrent 1 kHz PCM tone has a phase discontinuity')
+            report['overlap_frames'] = len(tone)
+            report['test_tone_gain_percent'] = 100 if len(cycles) == 1 else 50
+        else:
+            report = verify_audio_samples(l, r)
+        cycles.append(report)
         offset = end
     if offset != len(left):
         raise ValueError('Playback capture contains frames outside the completed cycles')

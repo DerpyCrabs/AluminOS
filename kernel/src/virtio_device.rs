@@ -230,6 +230,12 @@ mod native {
     // the Image and permanent domain, and publishes via the architecture's
     // coherent DMA barrier. There is no alternate pixel writer or DMA alias.
     unsafe impl aluminos_virtio::gpu::SurfaceTransport for Backend {
+        fn record_command(&mut self, scanout_flush: bool) {
+            crate::browser_idle::gpu_submit();
+            if scanout_flush {
+                crate::browser_idle::page_flip();
+            }
+        }
         fn flush_stamp(&self) -> Option<u64> {
             if crate::browser_diagnostics::BrowserProfile::InputLatency.selected() { Some(self.host.now_ns()) } else { None }
         }

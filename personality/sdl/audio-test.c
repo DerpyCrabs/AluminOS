@@ -7,7 +7,7 @@
 #include <string.h>
 
 extern AudioBootStrap ALUMINOSAUDIO_bootstrap;
-static bool usb_available;
+static bool usb_available, hda_available = true;
 static bool worker, active, refuse_open, fail_begin, fail_submit, fail_clock;
 static uint64_t now, writable_at;
 static unsigned submitted, closed, logged;
@@ -18,7 +18,7 @@ static unsigned created,joined,iterations;
 static SDL_AudioDriverImpl *driver;
 struct SDL_Thread {int (*entry)(void *);void *argument;};
 static SDL_Thread *latest_thread;
-int32_t aluminos_hda_v1_home(void) {return 0;}
+int32_t aluminos_hda_v1_home(void) {return hda_available ? 0 : -1;}
 int aluminos_thread_v1_creation_home(size_t home,size_t *previous) {*previous=placement;placement=home;return 0;}
 SDL_Thread *SDL_CreateThread(int (*entry)(void *),const char *name,void *argument) {
     (void)name;assert(placement==0);
@@ -65,6 +65,24 @@ uint32_t aluminos_usb_audio_v1_submit(uint64_t token,const int16_t *pcm,size_t c
     assert(active && token==8 && count==960); memcpy(received,pcm,count*sizeof(*pcm)); return 0;
 }
 uint32_t aluminos_usb_audio_v1_close(uint64_t token) { assert(active && token==8); active=false; return 0; }
+
+int32_t aluminos_virtio_audio_v1_home(void) { return 0; }
+uint64_t aluminos_virtio_audio_v1_open(void) {
+    assert(!usb_available && !hda_available && worker && !active);
+    active = true;
+    return 9;
+}
+uint32_t aluminos_virtio_audio_v1_begin(uint64_t token) { assert(active && token == 9); return 0; }
+AluminOSAudioClock aluminos_virtio_audio_v1_clock(uint64_t token) {
+    assert(active && token == 9);
+    return (AluminOSAudioClock){.period_frames=480, .buffer_frames=480, .writable=1};
+}
+uint32_t aluminos_virtio_audio_v1_submit(uint64_t token, const int16_t *pcm, size_t count) {
+    assert(active && token == 9 && count == 960);
+    memcpy(received, pcm, count * sizeof(*pcm));
+    return 0;
+}
+uint32_t aluminos_virtio_audio_v1_close(uint64_t token) { assert(active && token == 9); active=false; return 0; }
 
 static SDL_AudioDevice start(SDL_AudioDriverImpl *impl) {
     SDL_AudioDevice d={0}; worker=false;
@@ -113,5 +131,12 @@ int main(void) {
     ((int16_t *)buffer)[959]=123;
     assert(impl.PlayDevice(&d,buffer,bytes) && received[959]==123);
     finish(&impl,&d);
+    usb_available = hda_available = false;
+    d = start(&impl);
+    buffer = impl.GetDeviceBuf(&d, &bytes);
+    assert(d.sample_frames == 480 && bytes == 1920 && impl.WaitDevice(&d));
+    ((int16_t *)buffer)[959] = -321;
+    assert(impl.PlayDevice(&d, buffer, bytes) && received[959] == -321);
+    finish(&impl, &d);
     puts("SDL audio: ownership, PCM delivery, backpressure, shutdown and failure retirement verified");
 }

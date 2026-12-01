@@ -14,10 +14,21 @@
 #include <LibMediaCodecs/VideoSurface.h>
 #include <errno.h>
 #include <stdio.h>
+#include <unistd.h>
 
 namespace AluminOS {
 namespace {
 using namespace Media;
+// Send a lifecycle record in one console write so other CPUs cannot
+// interleave output between the format conversions.
+template<typename... Args>
+void log_video_record(char const* format, Args... args)
+{
+    char line[160];
+    int length = snprintf(line, sizeof(line), format, args...);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(line))
+        (void)write(STDERR_FILENO, line, static_cast<size_t>(length));
+}
 struct Device {
     aluminos_skia_context native;
     NonnullRefPtr<Core::WeakEventLoopReference> loop;
@@ -105,7 +116,7 @@ public:
             m_codec = nullptr;
             m_snapshots = nullptr;
         }));
-        fprintf(stderr, "AluminOS: VIDEO native-decoder closed frames=%zu backend=vulkan upload=0\n", m_output_frames);
+        log_video_record("AluminOS: VIDEO native-decoder closed frames=%zu backend=vulkan upload=0\n", m_output_frames);
         active_decoders.fetch_sub(1);
     }
     bool initialize(ReadonlyBytes data)
@@ -239,6 +250,11 @@ void remove_native_video_device()
     MutexLocker lock(device_mutex);
     VERIFY(active_decoders.load() == 0);
     VERIFY(NativeVideoFramePool::live_pools() == 0);
+    VERIFY(NativeVideoFramePool::live_snapshot_bytes() == 0);
+    if (installed_device.has_value())
+        log_video_record("AluminOS: VIDEO device retired decoders=%zu pools=%zu snapshot-bytes=%llu\n",
+            active_decoders.load(), NativeVideoFramePool::live_pools(),
+            static_cast<unsigned long long>(NativeVideoFramePool::live_snapshot_bytes()));
     installed_device.clear();
 }
 ReadonlySpan<Media::VideoDecoderRegistration> native_video_decoders()

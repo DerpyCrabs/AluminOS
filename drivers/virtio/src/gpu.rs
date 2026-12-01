@@ -276,6 +276,7 @@ pub unsafe trait SurfaceTransport: Transport {
     fn map_image(&mut self, image: Image) -> Result<Self::Backing, Error>;
     /// Optional boot-clock diagnostics. Capture before encoding the flush request;
     /// report after its fence so serial logging does not precede host observation.
+    fn record_command(&mut self, _scanout_flush: bool) {}
     fn flush_stamp(&self) -> Option<u64> { None }
     fn record_flush(&mut self, _stamp: u64, _resource: u32, _rect: Rect) {}
 
@@ -333,7 +334,9 @@ impl<T: SurfaceTransport> ScanoutDevice<T> {
     }
     fn nodata(&mut self, kind: u32, payload: &[u32], budget: usize) -> Result<(), Error> {
         self.driver
-            .command(kind, payload, 0x1100, &mut [0; HEADER_WORDS], budget)
+            .command(kind, payload, 0x1100, &mut [0; HEADER_WORDS], budget)?;
+        self.driver.transport.record_command(kind == 0x104);
+        Ok(())
     }
     pub fn attach(&mut self, image: Image, budget: usize) -> Result<ResourceId, Error> {
         if self.driver.failed {

@@ -16,7 +16,7 @@ void aluminos_gpu_v1_notify();
 void aluminos_gpu_v1_paint_begin(u64 view, u64 frame);
 // Takes publication ownership on success, even if the window closed meanwhile.
 // The native task polls producer readiness before import or cancellation.
-u32 aluminos_gpu_v1_publish(u64 capture, u64 revision, aluminos_nvk_published_image const*);
+
 }
 namespace {
 struct Work {
@@ -152,7 +152,7 @@ extern "C" bool aluminos_gpu_renderer_pump()
     }
     auto publication = backend->publish(*surface);
     VERIFY(publication.has_value());
-    VERIFY(aluminos_gpu_v1_publish(work->capture.id(), work->revision, &publication.value()));
+    VERIFY(aluminos_gpu_v1_publish(work->capture.id(), work->revision, &publication.value(), 0, 0, 0, 0, 0, 0));
     return true;
 }
 

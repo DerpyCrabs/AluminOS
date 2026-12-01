@@ -63,7 +63,7 @@ impl Renderer {
     }
     fn submit_output(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {
         match self {
-            Self::Nvidia(r)=>r.submit_output(index,scene),
+            Self::Nvidia(r)=>r.submit_output(index,scene,rows),
             Self::Intel(r,pending)=>{
                 let pending=pending.get_mut(index).ok_or(-13)?;
                 if pending.is_some() {return Err(-13);}
@@ -158,7 +158,12 @@ pub(crate) struct Backend {
     painting:Option<Painting>,
     painted:u64,
 }
+#[derive(Clone,Copy)]
+pub(crate) struct PaintDamage {
+    pub previous:u64, pub publication:u64, pub rect:aluminos_scene::Rect,
+}
 struct Painting {
+    damage:PaintDamage,
     image:crate::mesa_gpu::PublishedGpuImage,
     capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,
     revision:u64,
@@ -199,12 +204,12 @@ impl Backend {
     /// The dedicated GPU task accepts exactly one producer submission. Its
     /// ownership survives window closure until readiness is observed.
     pub(crate) fn accept_painting(&mut self,image:crate::mesa_gpu::PublishedGpuImage,
-        capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,revision:u64)->Result<(),i32> {
+        capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,revision:u64,damage:PaintDamage)->Result<(),i32> {
         if self.painting.is_some() {return Err(-13);}
         self.observe_paint(51,capture.view,self.painted.checked_add(1).ok_or(-13)?,0);
-        self.painting=Some(Painting{image,capture,revision,polls:0});Ok(())
+        self.painting=Some(Painting{image,capture,revision,damage,polls:0});Ok(())
     }
-    pub(crate) fn poll_painting(&mut self)->Result<Option<(aluminos_scene::GpuImage,alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,u64)>,i32> {
+    pub(crate) fn poll_painting(&mut self)->Result<Option<(aluminos_scene::GpuImage,alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,u64,PaintDamage)>,i32> {
         if !crate::desktop_window::scanout_requested() && let Some(Renderer::Intel(renderer,_)) = &mut self.renderer {
             renderer.service_power_sample();
         }
@@ -225,7 +230,7 @@ impl Backend {
                     crate::browser_guest::native_failure(format_args!("gpu-painting backend=ganesh-vulkan frame={} view={} extent={}x{} publication=imported readback=0 upload=0",
                         self.painted,painting.capture.view,image.width(),image.height()));
                 }
-                Ok(Some((image,painting.capture,painting.revision)))
+                Ok(Some((image,painting.capture,painting.revision,painting.damage)))
             },
             Err(1)=>Ok(None),
             Err(error)=>{

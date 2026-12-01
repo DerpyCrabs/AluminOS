@@ -202,7 +202,30 @@ impl PciRoots {
 pub struct Interpreter<'a> {
     acpi: &'a mut Acpi,
 }
+#[repr(C)]
+#[derive(Default)]
+struct RawPower { ac: u32, battery: u32, millivolts: u32, decikelvin: u32, button: u32 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerReading {
+    pub ac_online: Option<bool>,
+    pub battery_flags: Option<u32>,
+    pub battery_millivolts: Option<u32>,
+    pub hottest_zone_decikelvin: Option<u32>,
+    pub fixed_button_latched: Option<bool>,
+}
+
+impl From<RawPower> for PowerReading {
+    fn from(raw: RawPower) -> Self {
+        let known = |n| (n != u32::MAX).then_some(n);
+        Self { ac_online: known(raw.ac).map(|n| n != 0),
+            battery_flags: known(raw.battery), battery_millivolts: known(raw.millivolts),
+            hottest_zone_decikelvin: known(raw.decikelvin), fixed_button_latched: known(raw.button).map(|n| n != 0) }
+    }
+}
+
 unsafe extern "C" {
+    fn aluminos_uacpi_sample_power(power: *mut RawPower);
     fn aluminos_uacpi_start() -> i32;
     fn aluminos_uacpi_roots(out: *mut RawRoot, capacity: usize, count: *mut usize, diagnostic: *mut RootDiagnostic) -> i32;
 }
@@ -232,6 +255,16 @@ impl Acpi {
         }
         Ok(Interpreter { acpi: self })
     }
+}
+/// # Safety
+/// Call on the installed host's sleepable foreground CPU after namespace initialization.
+/// Serialize with other callers sampling the firmware namespace.
+pub unsafe fn sample_power() -> PowerReading {
+    let mut reading = RawPower::default();
+    // SAFETY: caller provides the initialized interpreter context. The C
+    // implementation writes all fields before returning and retains no pointer.
+    unsafe { aluminos_uacpi_sample_power(&mut reading) };
+    reading.into()
 }
 impl Interpreter<'_> {
     /// Query the retained, initialized firmware table inventory. Absence is
@@ -364,6 +397,18 @@ mod tests {
         };
         r
     }
+    #[test]
+    fn unavailable_power_measurements_stay_distinct_from_zero() {
+        let reading = PowerReading::from(RawPower {
+            ac: 0, battery: 0, millivolts: u32::MAX, decikelvin: 2982, button: u32::MAX,
+        });
+        assert_eq!(reading.ac_online, Some(false));
+        assert_eq!(reading.battery_flags, Some(0));
+        assert_eq!(reading.battery_millivolts, None);
+        assert_eq!(reading.hottest_zone_decikelvin, Some(2982));
+        assert_eq!(reading.fixed_button_latched, None);
+    }
+
     #[test]
     fn namespace_evidence_is_bound_and_validated() {
         let mut r = root();

@@ -13,9 +13,17 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn io_bytes() -> aluminos_native_services::IoBytes {
+    aluminos_native_services::IoBytes {
+        read: READ_BYTES.load(Ordering::Relaxed),
+        written: WRITTEN_BYTES.load(Ordering::Relaxed),
+    }
+}
+
 pub(crate) fn describe_io(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let bytes = io_bytes();
     writeln!(out, "ext4 client-read-bytes={} client-written-bytes={}",
-        READ_BYTES.load(Ordering::Relaxed), WRITTEN_BYTES.load(Ordering::Relaxed))
+        bytes.read, bytes.written)
 }
 
 // Bounded read envelopes: request ID, file offset and byte count, never file data.

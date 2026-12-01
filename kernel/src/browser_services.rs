@@ -738,7 +738,11 @@ impl State {
         };
         let composed = host.now_ns();
         let copies_before = aluminos_display::debug_copy_bytes();
-        let result = self.display.present_image(whole.clone(), &damage).map_err(|_| ())?;
+        let result = if damage.is_empty() {
+            aluminos_display::Presentation { copied_bytes: 0 }
+        } else {
+            self.display.present_image(whole.clone(), &damage).map_err(|_| ())?
+        };
         let copied = aluminos_display::debug_copy_bytes().wrapping_sub(copies_before);
         if copied != result.copied_bytes { return Err(()); }
         self.desktop.set_content(self.window, registry.image(view, address).map_err(|_| ())?
@@ -875,7 +879,7 @@ impl State {
                 x: 0, y: 0, width: viewport.width, height: viewport.height,
             }]).map_err(|_| ())?;
         }
-        let frame = scene.capture_viewport(viewport).map_err(|_| ())?;
+        let frame = self.desktop.capture_output(viewport).map_err(|_| ())?;
         self.gpu_verification_requested|=expected.is_some();
         self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));let rows=core::mem::replace(&mut self.gpu_needed[index],aluminos_scene::damage_rows::DamageRows::Clean);self.gpu_next=(index+1)%count;
         Ok(Some((index,frame,expected,self.gpu_frame[index],rows)))
@@ -966,7 +970,7 @@ impl State {
         self.accepts_view(view) && (self.window_for_view(view).is_some() || self.shell_view==Some(view) || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some())
     }
     pub(crate) fn adopt_gpu_image(&mut self,image:aluminos_scene::GpuImage,
-        capture:&crate::browser_owner::shell_frames::Capture,revision:u64)->Result<bool,()> {
+        capture:&crate::browser_owner::shell_frames::Capture,revision:u64,damage:crate::browser_gpu::PaintDamage)->Result<bool,()> {
         let view=capture.view;
         if !self.gpu_content_enabled(view) {return Ok(false);}
         // Current Ladybird may retain oversized backing stores across resize.
@@ -988,7 +992,7 @@ impl State {
         }
         if !self.apply_content_configure(view,capture)? {return Ok(false);}
         let configure=self.applied_configure(view);
-        self.desktop.set_configured_gpu_content(self.window_for_view(view).ok_or(())?,image,configure,None).map_err(|_|())?;
+        self.desktop.publish_gpu_damage(self.window_for_view(view).ok_or(())?,image,configure,damage.previous,damage.publication,damage.rect).map_err(|_|())?;
         self.scanout=None;self.native_content=true;
         self.gpu_publication(view,revision);
         Ok(true)

@@ -440,7 +440,7 @@ pub fn classify_audio(code:Option<i32>,serial:&str,timed_out:bool,lifecycle:&cra
         || lifecycle.rejected_event || lifecycle.shutdowns!=["host-qmp-quit"]
         || !display.quit_requested || !display.quit_acknowledged || !display.screenshot_checked {return Err("native audio requires clean device/guest/QMP completion".into());}
     if serial.contains("Audio output is not available for this platform") {return Err("upstream native audio platform is unavailable (negative control)".into());}
-    if !serial.contains("AUDIO-CONSUMER owner-guard engine=denied stale=denied tokens=nonreused") {return Err("missing actual engine-owner audio guard proof".into());}
+    if !serial.contains("AUDIO-CONSUMER owner-guard engine=denied") || !serial.contains("AUDIO-CONSUMER retired stale=denied tokens=nonreused") {return Err("missing actual engine-owner audio guard proof".into());}
     let mut end=false;
     for line in serial.lines() {
         if let Some(fields)=line.strip_prefix("AluminOS: browser-native AUDIO-CONSUMER end ") {

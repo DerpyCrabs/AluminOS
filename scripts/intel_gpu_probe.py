@@ -18,6 +18,7 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 DEVICE='0000:00:02.0'
 PCI=Path('/sys/bus/pci/devices')/DEVICE
+VBT=Path('/sys/kernel/debug/dri')/DEVICE/'i915_vbt'
 HOLD=Path('/run/aluminos-intel-hold.json')
 
 def held_directory():
@@ -265,6 +266,10 @@ def assigned(directory, maximum_seconds):
     if not isinstance(maximum_seconds,int) or not 1<=maximum_seconds<=600:
         raise ValueError('Intel ownership duration must be 1..600 seconds')
     if not (directory/'gpu-probe').is_file():prepare_probe(directory)
+    held = held_directory()
+    vbt = held/'intel.vbt' if held else VBT
+    if vbt.is_file():
+        shutil.copyfile(vbt, directory/'intel.vbt')
     state=inspect();state['started']=int(time.time());write_json(directory/'host-before.json',state)
     unit=f'aluminos-igd-recover-{os.getpid()}'
     # No host mutation may precede a successfully armed independent guard.

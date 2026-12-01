@@ -501,19 +501,19 @@ extern "C" uint32_t aluminos_desktop_runtime_v1_start(u32 width, u32 height, u64
     static AluminOS::NativeAudioBackend const audio_backend {
         aluminos_hda_v1_home, aluminos_thread_v1_creation_home,
         aluminos_hda_v1_open, aluminos_hda_v1_begin, aluminos_hda_v1_clock,
-        aluminos_hda_v1_submit, aluminos_hda_v1_end, aluminos_hda_v1_close
+        aluminos_hda_v1_submit, aluminos_hda_v1_set_level, aluminos_hda_v1_end, aluminos_hda_v1_close, true, 0
     };
     static AluminOS::NativeAudioBackend const usb_audio_backend {
         aluminos_usb_audio_v1_home, aluminos_thread_v1_creation_home,
         aluminos_usb_audio_v1_open, aluminos_usb_audio_v1_begin, aluminos_usb_audio_v1_clock,
         // Supported QEMU usb-audio profile: 32 packets of stereo S16 at 48kHz.
         // The runner pins buffer=6144; this is not a USB-wide latency guarantee.
-        aluminos_usb_audio_v1_submit, aluminos_usb_audio_v1_end, aluminos_usb_audio_v1_close, true, 1536
+        aluminos_usb_audio_v1_submit, aluminos_usb_audio_v1_set_level, aluminos_usb_audio_v1_end, aluminos_usb_audio_v1_close, true, 1536
     };
     static AluminOS::NativeAudioBackend const virtio_audio_backend {
         aluminos_virtio_audio_v1_home, aluminos_thread_v1_creation_home,
-        aluminos_virtio_audio_v1_open, aluminos_audio_v1_begin, aluminos_virtio_audio_v1_clock,
-        aluminos_audio_v1_submit, aluminos_virtio_audio_v1_end, aluminos_virtio_audio_v1_close, true, 0
+        aluminos_virtio_audio_v1_open, aluminos_virtio_audio_v1_begin, aluminos_virtio_audio_v1_clock,
+        aluminos_virtio_audio_v1_submit, aluminos_virtio_audio_v1_set_level, aluminos_virtio_audio_v1_end, aluminos_virtio_audio_v1_close, true, 0
     };
     AluminOS::install_native_audio_backend(&audio_backend, &usb_audio_backend, &virtio_audio_backend, aluminos_audio_controls_requested() != 0);
     auto manager = AluminOS::create_kernel_browser_loop_manager();
@@ -668,6 +668,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
 {
     aluminos_browser_v1_assert_owner_thread();
     if(!root || root->closed)return ALUMINOS_BROWSER_ENTRY_STATE;
+    AluminOS::stop_diagnostic_tone();
     root->closed=true;root->documents.clear();root->shell_installers.clear();
     native_diagnostic("AluminOS: shutdown requesting frontend stop\n");
     root->shared->stopping.store(true);root->frontend->request_stop();

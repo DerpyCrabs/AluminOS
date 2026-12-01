@@ -832,7 +832,7 @@ impl FunctionClaim {
 #[cfg(not(test))]
 pub use native::{BootstrapHost, Config};
 #[cfg(not(test))]
-pub(crate) use native::{FunctionToken, RuntimeDevice};
+pub(crate) use native::{FunctionToken, RuntimeDevice, read as read_mmio, write as write_mmio};
 #[cfg(not(test))]
 pub(crate) mod native {
     include!(concat!(env!("ALUMINOS_ARCH_DIR"), "/acpi_service.rs"));
@@ -1955,6 +1955,13 @@ pub(crate) mod native {
             }
             self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Xhci),stage)
         }
+        pub(crate) fn claim_hda_function(&self, root:&aluminos_acpi::pci::PciRoot,
+            f:&aluminos_pci::Function, stage:&mut crate::pci_device::ClaimStage)->Result<FunctionToken> {
+            if (f.class,f.subclass,f.programming_interface)!=(4,3,0) || f.address.bus!=root.base_bus() {
+                return Err(HostError::Unsupported);
+            }
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Hda),stage)
+        }
         pub(crate) fn claim_nvme_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, parent:Option<&aluminos_pci::Function>, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             if f.class != 1 || f.subclass != 8 || f.programming_interface != 2 {
@@ -2144,15 +2151,19 @@ pub(crate) mod native {
                         *stage=ClaimStage::RestoreBars;
                         crate::pci_device::restore_reset_bars(&mut c,&f.bars)?;
                     }
-                    if let Some(kind @ (crate::pci_device::ProtocolReset::Xhci | crate::pci_device::ProtocolReset::Nvme)) = protocol_reset {
+                    if let Some(kind @ (crate::pci_device::ProtocolReset::Xhci | crate::pci_device::ProtocolReset::Nvme | crate::pci_device::ProtocolReset::Hda)) = protocol_reset {
                         // Both protocols have their reset registers in BAR0's
                         // first page. Stop firmware DMA before resource sizing;
                         // quarantine unresolved root windows on any failure.
                         *stage=match kind {crate::pci_device::ProtocolReset::Xhci=>ClaimStage::UsbWindow,
                             crate::pci_device::ProtocolReset::Nvme=>ClaimStage::NvmeWindow,
+                            crate::pci_device::ProtocolReset::Hda=>ClaimStage::SoundReset,
                             crate::pci_device::ProtocolReset::PcieFlr=>return Err(HostError::Invalid)};
-                        if f.bars[0]&15!=4 {return Err(HostError::Denied);}
-                        let bus=u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32);
+                        let bus=match f.bars[0]&15 {
+                            4=>u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32),
+                            0 if kind==crate::pci_device::ProtocolReset::Hda=>u64::from(f.bars[0]),
+                            _=>return Err(HostError::Denied),
+                        };
                         let reset_bar=crate::pci_device::SizedBar {bus,bytes:4096};
                         if let Some(parent)=parent_config.as_mut() { crate::pci_device::bridge_covers(parent,reset_bar,false)?; }
                         let physical=Span::new(translate(reset_bar,root.windows())?,4096)?;
@@ -2171,6 +2182,9 @@ pub(crate) mod native {
                             crate::pci_device::ProtocolReset::Xhci=>{
                                 *stage=ClaimStage::UsbReset;
                                 crate::pci_device::reset_xhci(&mut mmio,f.vendor_id,||s.runtime.now_ns().map_err(runtime_error))?;
+                            }
+                            crate::pci_device::ProtocolReset::Hda=>{
+                                crate::pci_device::reset_hda(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
                             }
                             crate::pci_device::ProtocolReset::Nvme=>{
                                 *stage=ClaimStage::NvmeReset;
@@ -2543,6 +2557,17 @@ pub(crate) mod native {
                 s.devices.get_mut(token.0).expect("retained WC device").release_bar(index);
             });
         }
+        /// Resolve a live BAR borrow on its bootstrap owner. The caller must
+        /// keep that borrow and the PCI function configured for every access.
+        pub(crate) fn retained_bar_base(&self, token:&FunctionToken, index:u8, offset:u64, length:u64) -> Result<usize> {
+            self.with(|s| {
+                let b=s.devices.get(token.0)?.accessible_bar(index)?;
+                let lease=s.leases.get(b.lease.ok_or(HostError::Denied)?)?;
+                let count=usize::try_from(length).map_err(|_|HostError::Invalid)?;
+                let within=bar_window_offset(b.physical,lease.physical,offset,count)?;
+                lease.pointer.checked_add(within).ok_or(HostError::Invalid)
+            })
+        }
         pub(crate) fn device_access(
             &self,
             token: &FunctionToken,
@@ -2581,7 +2606,7 @@ pub(crate) mod native {
             MemoryWidth::U64 => 8,
         }
     }
-    unsafe fn read(p: *mut u8, w: MemoryWidth) -> u64 {
+    pub(crate) unsafe fn read(p: *mut u8, w: MemoryWidth) -> u64 {
         let value = unsafe {
             match w {
                 MemoryWidth::U8 => p.read_volatile() as u64,
@@ -2593,7 +2618,7 @@ pub(crate) mod native {
         Barrier::acquire();
         value
     }
-    unsafe fn write(p: *mut u8, w: MemoryWidth, v: u64) {
+    pub(crate) unsafe fn write(p: *mut u8, w: MemoryWidth, v: u64) {
         Barrier::publish();
         unsafe {
             match w {

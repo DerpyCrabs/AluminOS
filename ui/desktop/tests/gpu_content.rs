@@ -67,3 +67,42 @@ fn delayed_gpu_shell_and_decoration_preserve_current_window_geometry() {
     desktop.remove_window(window).unwrap();drop(chrome);assert!(!retired.retired());
     drop(packet);assert!(retired.retired());
 }
+
+#[test]
+fn gpu_damage_is_relative_to_the_last_adopted_publication() {
+    let mut domain = GpuImageDomain::default();
+    let mut desktop = Desktop::new(400, 240).unwrap();
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let window = desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap();
+    let dirty = Rect { x: 3, y: 2, width: 5, height: 4 };
+    let mut publish = |previous, serial, rect| {
+        let (image, _) = domain.publish(100, 64, PixelFormat::Rgba8Premultiplied).unwrap();
+        desktop.publish_gpu_damage(window, image, 1, previous, serial, rect).unwrap();
+        desktop.compose_pending::<_, Error>(|_, _| Ok(())).unwrap().1
+    };
+    publish(0, 1, dirty);
+    assert_eq!(publish(1, 2, dirty), vec![Rect { x: 13, y: 78, ..dirty }]);
+    assert_eq!(publish(3, 4, dirty), vec![Rect { x: 10, y: 76, width: 100, height: 64 }]);
+    assert!(publish(4, 5, Rect { width: 0, height: 0, ..dirty }).is_empty());
+}
+
+#[test]
+fn opaque_fullscreen_swapchain_covers_background_without_hiding_overlays() {
+    let (image,_) = GpuImageDomain::default().publish(400,240,PixelFormat::Bgra8Premultiplied).unwrap();
+    let mut desktop = Desktop::new(400,240).unwrap();
+    let bounds = Rect{x:0,y:0,width:400,height:240};
+    let window = desktop.add_window(bounds,Color::rgba(0,0,0,255)).unwrap();
+    desktop.set_fullscreen(window,true).unwrap();
+    desktop.set_configured_gpu_content(window,image.clone(),1,None).unwrap();
+    let blended = desktop.capture_output(bounds).unwrap();
+    assert!(blended.direct_scanout_image().is_none());
+    assert!(blended.draws().len() > 1);
+    desktop.set_configured_gpu_content(window,image.with_opaque_alpha(),2,None).unwrap();
+    let opaque = desktop.capture_output(bounds).unwrap();
+    assert!(opaque.direct_scanout_image().is_some());
+    assert_eq!(opaque.draws().len(),1);
+    desktop.add_window(Rect{x:15,y:25,width:120,height:100},Color::rgba(0,0,0,255)).unwrap();
+    let covered = desktop.capture_output(bounds).unwrap();
+    assert!(covered.direct_scanout_image().is_none());
+    assert!(covered.draws().len() > 1);
+}

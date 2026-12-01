@@ -9,6 +9,8 @@
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 
+extern "C" void aluminos_trace_page_view(u64 page, u64 view) __attribute__((weak));
+
 namespace AluminOS {
 NativeBrowser::NativeBrowser(Core::EventLoop& loop, Optional<ByteString> binary_path)
     : WebView::Application(move(binary_path)), m_loop(loop)
@@ -72,6 +74,7 @@ NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size, b
 {
     VERIFY(native_id && !size.is_empty());
     initialize_tab(displayed ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
+    if (aluminos_trace_page_view) aluminos_trace_page_view(page().id().value(), native_id);
     handle_resize();
 }
 AluminOSShell::ViewMetadata NativeBrowserView::metadata() const
@@ -109,6 +112,7 @@ void NativeBrowserView::retire(NonnullRefPtr<NativeRetirement> retirement)
 }
 NativeBrowserView::~NativeBrowserView()
 {
+    if (aluminos_trace_page_view) aluminos_trace_page_view(page().id().value(), 0);
     // ViewImplementation retires UI bookkeeping. This embedding shares one
     // WebContent across tabs, so process exit cannot retire the removed page.
     // Discard its renderer state explicitly while the IPC endpoint is live.

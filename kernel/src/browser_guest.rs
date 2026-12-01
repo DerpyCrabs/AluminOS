@@ -18,6 +18,14 @@ pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
     if !context_ok() || arch::runtime::current_cpu_index()!=Some(0){return None;}
     let id=current_scheduler().current_id();Some((id,id==initial().id))
 }
+pub(crate) fn audio_worker() -> Option<ThreadId> {
+    if !context_ok() { return None; }
+    // current_stack authenticates the calling native thread in the component
+    // registry. Exclude the initial engine task even on a single-core system.
+    children()?.current_stack().ok()?;
+    let id = current_scheduler().current_id();
+    (id != initial().id).then_some(id)
+}
 fn context_ok() -> bool {
     thread_context().is_ok()
 }
@@ -437,7 +445,7 @@ struct Boot {
     physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
     gpu:Option<crate::browser_gpu::Device>,
-    audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,
+    audio:Option<crate::native_virtio_audio::Device>,
     running:arch::smp::Running,
 }
 struct Entry { boot: Option<Boot> }
@@ -461,7 +469,7 @@ fn setup(boot: Boot) -> Started {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
         fatal();
     }
-    if let Some(audio)=audio { crate::browser_audio::install(host,audio); }
+    if let Some(audio)=audio { crate::native_virtio_audio::install(host,audio); }
     stage("resources");
     if crate::browser_smp::homes().cpu_count()>2 {
         let mut destination=Some(require(running.service_destination(2)));
@@ -528,7 +536,7 @@ fn setup(boot: Boot) -> Started {
     require(unsafe {children.register_initial(initial().id,initial().stack,initial().tls)});
     if CHILDREN.compare_exchange(ptr::null_mut(),children as *const _ as *mut _,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     require(THREADS.install(children));
-    crate::browser_audio::probe_engine_guard();
+    crate::native_virtio_audio::probe_engine_guard();
     stage("browser-owner");
     let route = crate::browser_services::network_config(route);
     let http = require(crate::browser_http::Channel::launch(host, device, route,
@@ -724,6 +732,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             finalize_libc();
             let stats=require(started.disk_running.stop_from_thread(services().unwrap().host,current_scheduler()));
             native_failure(format_args!("ext4-shutdown completed handles=0 requests=0 dirty=0 device-writes={} flushes={}",stats.device_writes,stats.flushes));
+            crate::native_hda::stop_platform().expect("platform HDA shutdown");
             started.owner.stop_usb_services();
             require(crate::nvme_service::stop_all(started.nvme_running));
             {
@@ -805,7 +814,7 @@ pub unsafe fn run(
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
     gpu:Option<crate::browser_gpu::Device>,
-    audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,
+    audio:Option<crate::native_virtio_audio::Device>,
     smp_prepared:arch::smp::Prepared,
 ) -> ! {
     assert!(INITIAL_URL.get().is_none(),"browser URL already installed");

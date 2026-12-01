@@ -229,7 +229,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let audio=crate::pci_device::claim_nvidia_audio(device,inventory,stage)?;
     let audio_platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof)
         .map_err(|_|HostError::Denied)?;
-    let mut hda_device=Some(crate::hda_device::start(audio,host,frames,audio_platform).map_err(Error::Hda)?);
+    let mut hda_device=Some(crate::hda_device::start(audio,host,frames,crate::hda_device::DmaSetup::Platform(audio_platform)).map_err(Error::Hda)?);
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -2960,6 +2960,7 @@ impl RetainedDisplay {
         result
     }
     pub(crate) fn install_audio(&mut self,admission:crate::native_hda::Admission,report:crate::native_hda::Report)->Result<(),Error>{
+        if crate::native_hda::installed() {return Ok(());}
         let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;
         self.audio_retirement=Some(crate::native_hda::install(audio,admission,report).map_err(Error::Hda)?);
         Ok(())

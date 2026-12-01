@@ -124,6 +124,7 @@ fn dma_owner_board_contract_inventory_fails_closed() {
 
 #[test]
 fn nvidia_ui_emulated_dma_excludes_gpu_other_buses_and_unlisted_devices() {
+    assert!(q35::ui_emulated_endpoint(0,0x293e8086));
     assert!(q35::ui_emulated_endpoint(0,0x000d1b36));
     assert!(q35::ui_emulated_endpoint(0,0x00101b36));
     assert!(q35::ui_emulated_endpoint(0,0x10411af4));
@@ -134,7 +135,7 @@ fn nvidia_ui_emulated_dma_excludes_gpu_other_buses_and_unlisted_devices() {
     for bus in [0,1,2,255] {for id in [0x253110de,0x228e10de,0xffffffff,0x10410000,0x58458086,0x00111b36] {
         assert!(!q35::ui_emulated_endpoint(bus,id));
     }}
-    for bus in [1,2,255] {for id in [0x10591af4,0x10501af4,0x10411af4,0x10421af4,0x10521af4,0x000d1b36,0x00101b36] {assert!(!q35::ui_emulated_endpoint(bus,id));}}
+    for bus in [1,2,255] {for id in [0x293e8086,0x10591af4,0x10501af4,0x10411af4,0x10421af4,0x10521af4,0x000d1b36,0x00101b36] {assert!(!q35::ui_emulated_endpoint(bus,id));}}
 }
 
 #[test]

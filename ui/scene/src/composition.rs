@@ -65,9 +65,27 @@ pub struct Composition {
     height: u32,
     images: Vec<(DrawId, ImageInfo)>,
     draws: Vec<OwnedDraw>,
+    direct_scanout: bool,
 }
 impl Composition {
     pub fn extent(&self) -> (u32, u32) { (self.width, self.height) }
+    /// The desktop nominates the focused fullscreen window's content node.
+    /// Only an uncropped, output-sized, opaque publication can replace this
+    /// entire composition. A visible overlay adds another draw and revokes it.
+    pub fn select_direct_scanout(&mut self, content: NodeId) {
+        self.direct_scanout = match self.draws.as_slice() {
+            [OwnedDraw { id, destination, source: OwnedSource::GpuImage { image, x:0, y:0 } }] =>
+                id.node == content && image.is_opaque() && image.origin() == (0,0)
+                && (image.width(), image.height()) == self.extent()
+                && *destination == (DrawRect {x:0, y:0, width:self.width, height:self.height}),
+            _ => false,
+        };
+    }
+    pub fn direct_scanout_image(&self) -> Option<&GpuImage> {
+        if self.direct_scanout && let OwnedSource::GpuImage {image,..} = &self.draws[0].source {
+            Some(image)
+        } else { None }
+    }
     pub fn image_info(&self, id: DrawId) -> Option<ImageInfo> {
         self.images.binary_search_by_key(&id, |(id, _)| *id).ok().map(|i| self.images[i].1)
     }
@@ -98,7 +116,7 @@ impl Scene {
     pub fn capture_viewport(&self, viewport: crate::Rect) -> Result<Composition> {
         let crate::Rect {width,height,..}=viewport;
         if width == 0 || height == 0 { return Err(Error::InvalidFrame); }
-        let mut frame = Composition { width, height, images: Vec::new(), draws: Vec::new() };
+        let mut frame = Composition { width, height, images: Vec::new(), draws: Vec::new(), direct_scanout: false };
         // BTreeMap node order plus increasing slots keeps this table sorted.
         for (&node, entry) in &self.nodes {
             let mut image = |slot, image: &Image| -> Result<()> {
@@ -132,7 +150,7 @@ impl Scene {
             let opaque = match draw.source {
                 Source::Solid(color) => color.a == 255,
                 Source::Image { image, .. } => image.is_opaque(),
-                Source::GpuImage { .. } => false,
+                Source::GpuImage { image, .. } => image.is_opaque(),
             };
             if opaque {
                 let cover = draw.destination;

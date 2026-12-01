@@ -195,6 +195,16 @@ VkResult aluminos_nvk_compositor_record_target(VkDevice device, VkCommandBuffer 
    const struct aluminos_nvk_compositor *c, const struct aluminos_nvk_target *t,
    const struct aluminos_nvk_draw *draws, uint32_t count)
 {
+   return aluminos_nvk_compositor_record_rows(device,cmd,c,t,draws,count,0,t->height);
+}
+
+/* The attachment is transient between passes. Only these rows are copied
+ * out afterwards. The scanout slot retains every row outside the copy. */
+VkResult aluminos_nvk_compositor_record_rows(VkDevice device, VkCommandBuffer cmd,
+   const struct aluminos_nvk_compositor *c, const struct aluminos_nvk_target *t,
+   const struct aluminos_nvk_draw *draws, uint32_t count, uint32_t first, uint32_t end)
+{
+   if (first >= end || end > t->height) return VK_ERROR_INITIALIZATION_FAILED;
    if (count && !draws) return VK_ERROR_UNKNOWN;
    for (uint32_t i = 0; i < count; i++) {
       const struct aluminos_nvk_draw *d = &draws[i];
@@ -211,15 +221,16 @@ VkResult aluminos_nvk_compositor_record_target(VkDevice device, VkCommandBuffer 
    }
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    VkClearValue clear = { .color = { .float32 = {0, 0, 0, 0} } };
+   VkRect2D area={.offset={0,(int32_t)first},.extent={t->width,end-first}};
    VkRenderPassBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-      .renderPass = c->pass, .framebuffer = t->framebuffer, .renderArea = { .extent = {t->width, t->height} },
+      .renderPass = c->pass, .framebuffer = t->framebuffer, .renderArea = area,
       .clearValueCount = 1, .pClearValues = &clear };
    vk->CmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
    VkViewport viewport={.width=t->width,.height=t->height,.minDepth=0,.maxDepth=1};
-   VkRect2D scissor={.extent={t->width,t->height}};
-   vk->CmdSetViewport(cmd,0,1,&viewport);vk->CmdSetScissor(cmd,0,1,&scissor);
+   vk->CmdSetViewport(cmd,0,1,&viewport);vk->CmdSetScissor(cmd,0,1,&area);
    for (uint32_t i = 0; i < count; i++) {
       const struct aluminos_nvk_draw *d = &draws[i];
+      if (d->y >= end || d->y+d->height <= first) continue;
       struct { float rect[4]; int32_t offset[4]; float color[4]; } push = {
          .rect = {2.0f * d->x / t->width - 1, 2.0f * d->y / t->height - 1,
                   2.0f * d->width / t->width, 2.0f * d->height / t->height},

@@ -212,6 +212,8 @@ pub(crate) mod native {
             let id = device.config_read(0, Width::U32).map_err(|_|Error::Device)?;
             let bytes = if class == 0x0c0330 {
                 aluminos_usb::controller::MEMORY_BYTES
+            } else if class == 0x040300 {
+                crate::hda_device::DMA_BYTES
             } else if class == 0x010802 {
                 aluminos_nvme::controller::DMA_BYTES
             } else if id == 0x1042_1af4 {

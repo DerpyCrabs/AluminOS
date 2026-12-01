@@ -424,7 +424,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             None if defer=>queue.poll(&mut io),
             None=>queue.retire(&mut io).map(Some),
         };
-        if submission.is_some() && result.is_ok() { memory.scheduled = true; }
+        if submission.is_some() && result.is_ok() { crate::browser_idle::gpu_submit(); memory.scheduled = true; }
         super::sample_if_requested(&mut bus);
         // Sample on the submitting home while it still owns the BAR window.
         // MTL_MIRROR_TARGET_WP1 reports the actual GT ratio even under a

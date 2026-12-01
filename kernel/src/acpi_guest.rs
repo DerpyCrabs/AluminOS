@@ -7,7 +7,35 @@ use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resou
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[allow(dead_code, reason = "The derived Debug implementation reports the full native failure payload")]
 #[derive(Debug)]
-pub enum Error { WifiFirmware(aluminos_iwlwifi::firmware::Error), Root(&'static str), Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Block(aluminos_virtio::Error), Usb(aluminos_usb::Error), Nvme(aluminos_nvme::Error), Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
+pub enum Error { Hda(aluminos_hda::controller::Fault), WifiFirmware(aluminos_iwlwifi::firmware::Error), Root(&'static str), Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Block(aluminos_virtio::Error), Usb(aluminos_usb::Error), Nvme(aluminos_nvme::Error), Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
+static POWER: crate::local_lock::LocalLock<Option<aluminos_native_services::PowerReading>> =
+    crate::local_lock::LocalLock::new(None);
+static SAMPLING_POWER: spin::Mutex<()> = spin::Mutex::new(());
+
+fn publish_power(host: &BootstrapHost, power: aluminos_acpi::pci::PowerReading) {
+    let observed_ns = host.now_ns();
+    POWER.with(|cached| *cached = Some(aluminos_native_services::PowerReading {
+        observed_ns, ac_online: power.ac_online, battery_flags: power.battery_flags,
+        battery_millivolts: power.battery_millivolts, hottest_zone_decikelvin: power.hottest_zone_decikelvin,
+        fixed_button_latched: power.fixed_button_latched,
+    }));
+}
+
+pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_services::PowerReading> {
+    let cached = POWER.with(|value| *value)?;
+    if crate::arch::runtime::current_cpu_index() != Some(0)
+        || crate::arch::runtime::host_mask_depth() != 0
+        || !crate::arch::interrupt::is_foreground_context()
+        || host.now_ns().saturating_sub(cached.observed_ns) < 1_000_000_000 {
+        return Some(cached);
+    }
+    // A concurrent request can read the previous sample while AML sleeps.
+    let Some(_sampling) = SAMPLING_POWER.try_lock() else { return Some(cached) };
+    // SAFETY: the boot sample proves namespace initialization. Only the host's
+    // foreground CPU enters AML, and the sampling guard serializes refreshes.
+    publish_power(host, unsafe { aluminos_acpi::pci::sample_power() });
+    POWER.with(|value| *value)
+}
 pub struct WifiBoot {
     pending_scan: Option<(usize,u64,u8)>,
     pub(crate) tx_sequence: u16,
@@ -45,7 +73,7 @@ impl WifiBoot {
     }
 }
 
-pub struct Evidence {pub wifi:Option<WifiBoot>,pub discovered_root:Option<crate::ext4_mount::MountedRoot>,pub intel:Option<crate::intel_memory::Retained>,pub nvme:Vec<crate::nvme_device::NativeNvme>,pub block_source:Option<crate::arch::irq_boot::ServiceSource>,pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,pub nvidia:Option<crate::nvidia_probe::Evidence>,pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,pub fixture:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
+pub struct Evidence {pub hda:Option<crate::hda_device::Device>,pub wifi:Option<WifiBoot>,pub discovered_root:Option<crate::ext4_mount::MountedRoot>,pub intel:Option<crate::intel_memory::Retained>,pub nvme:Vec<crate::nvme_device::NativeNvme>,pub block_source:Option<crate::arch::irq_boot::ServiceSource>,pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,pub nvidia:Option<crate::nvidia_probe::Evidence>,pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,pub fixture:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,pub audio:Option<crate::native_virtio_audio::Device>,pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
 impl Evidence {
     pub(crate) fn take_display(&mut self,host:&'static BootstrapHost)->alloc::boxed::Box<dyn aluminos_display::Display> {
         if let Some(virtio)=self.gpu.take() {alloc::boxed::Box::new(virtio)}
@@ -144,7 +172,14 @@ pub unsafe fn start(
         let irq=host.disable_interrupts();
         let interpreter:&'static aluminos_acpi::pci::Interpreter<'static>=Box::leak(Box::new(interpreter));
         host.restore_interrupts(irq);
-        let mut evidence=Evidence {wifi:None,discovered_root:None,intel:None,nvme:Vec::new(),block_source:None,nvidia_display:None,nvidia:None,block:None,fixture:None,audio:None,gpu:None,network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, inputs:None};
+        // Power AML may sleep; defer a masked bootstrap sample to the first
+        // sleepable foreground refresh.
+        let power = if crate::arch::runtime::host_mask_depth() == 0
+            && crate::arch::interrupt::is_foreground_context() {
+            aluminos_acpi::pci::sample_power()
+        } else { Default::default() };
+        publish_power(host, power);
+        let mut evidence=Evidence {hda:None,wifi:None,discovered_root:None,intel:None,nvme:Vec::new(),block_source:None,nvidia_display:None,nvidia:None,block:None,fixture:None,audio:None,gpu:None,network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, inputs:None};
         for root in roots.iter() {
             let dma=root.namespace_dma();
             evidence.dma_nodes+=dma.examined_nodes();
@@ -175,7 +210,9 @@ pub unsafe fn start(
             host.pci_close(config);
             let address = result.map_err(Error::Native)?;
             writeln!(console, "AluminOS: Intel firmware ASLS={address:#x}").ok();
-            if address == 0 { None } else {
+            if address == 0 {
+                launch.intel_wiring.as_ref().map(|wiring| Ok(wiring.iter().flatten().copied().collect()))
+            } else {
                 let wiring = crate::intel_memory::firmware_connectors(host, address);
                 writeln!(console, "AluminOS: Intel firmware connector wiring={wiring:?}").ok();
                 Some(wiring)
@@ -441,6 +478,23 @@ pub unsafe fn start(
         stage(console,host,&mut previous,"network-ready");
         let initialize_devices = || -> Result<(), Error> {
         nvme_ready?;
+        if probe_devices {
+            for (index,function) in inventory.functions().iter().enumerate() {
+                if (function.class,function.subclass,function.programming_interface)!=(4,3,0){continue;}
+                let Some(root)=roots.iter().find(|r| r.segment()==function.address.segment &&
+                    r.base_bus()==function.address.bus) else{continue};
+                let mut stage=crate::pci_device::ClaimStage::Inventory;
+                let pci=crate::pci_device::claim_hda(host,root,&inventory,index,&mut stage)
+                    .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
+                let hda=crate::hda_device::start(pci,host,frames,crate::hda_device::DmaSetup::Discovered(interpreter,launch)).map_err(Error::Hda)?;
+                if hda.default_output().is_some(){
+                    writeln!(console,"AluminOS: HDA output ready pci={:04x}:{:04x}",function.vendor_id,function.device_id).ok();
+                    evidence.hda=Some(hda);
+                    break;
+                }
+                hda.stop().map_err(Error::Hda)?;
+            }
+        }
         let has_display = |vendor| inventory.functions().iter().any(|f| f.class == 3 && f.vendor_id == vendor);
         if crate::intel_gpu::discover(inventory.functions()).is_some() {
             crate::boot_console::release_screen();
@@ -592,6 +646,7 @@ pub unsafe fn start(
         }
         stage(console,host,&mut previous,"graphics-probed");
 
+
         {
             use crate::browser_diagnostics::{BlockMode, Diagnostic};
             let mut fixture = matches!(launch.diagnostic, Diagnostic::Block(_) | Diagnostic::Ext4Read | Diagnostic::Ext4Replay | Diagnostic::Ext4Namespace).then_some(launch.diagnostic);
@@ -660,8 +715,9 @@ pub unsafe fn start(
                 let device=crate::pci_device::claim_handoff(host,root,&inventory,index,
                     crate::input_handoff::FirmwareHandoff::Sound(&proof),&mut stage)
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
-                let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
-                evidence.audio=Some(aluminos_virtio::sound::Driver::initialize(backend,100_000_000).map_err(Error::Input)?);
+                let mut backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
+                let runtime=backend.runtime_candidate().map_err(Error::Input)?;
+                evidence.audio=Some((aluminos_virtio::sound::Driver::initialize(backend,100_000_000).map_err(Error::Input)?,runtime));
             }
             if launch.diagnostic == crate::browser_diagnostics::Diagnostic::Audio && evidence.audio.is_none(){return Err(Error::MissingDevice);}
         }

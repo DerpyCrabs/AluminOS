@@ -172,6 +172,36 @@ class Usb(unittest.TestCase):
         with self.assertRaises(ValueError):
             usb_input.verify_virtio_audio_cycles(receipts,left,right)
 
+    def test_mixer_requires_two_continuous_sources_with_independent_gain(self):
+        import math
+        frames = 24000
+        clip = [int(round(8192 * math.sin(2 * math.pi * 440 * i / 48000)) *
+                    (.5 * (1 - math.cos(2 * math.pi * i / 960)) if i < 480 else 1))
+                for i in range(frames)]
+        receipts = f'AUDIO-CONSUMER end frames={frames} completed={frames} nonzero=47000\n' * 3
+        for fault in (None, 'sequential', 'gap', 'phase', 'gain', 'master'):
+            left, right = [], []
+            for cycle, amplitude in enumerate((0, 4095, 2047)):
+                for i, browser in enumerate(clip):
+                    phase = i + (1 if fault == 'phase' and i >= 12480 else 0)
+                    tone = amplitude if phase % 48 < 24 else -amplitude
+                    if cycle == 2:
+                        if fault == 'sequential' or (fault == 'gap' and 4800 <= i < 5280):
+                            tone = 0
+                        elif fault == 'gain':
+                            tone *= 2
+                        elif fault == 'master':
+                            browser //= 2
+                    left.append(browser + tone)
+                    right.append(-browser + tone)
+            with self.subTest(fault=fault):
+                if fault is None:
+                    reports = usb_input.verify_virtio_audio_cycles(receipts, left, right, mixed=True)
+                    self.assertEqual([r['overlap_frames'] for r in reports[1:]], [frames, frames])
+                else:
+                    with self.assertRaises(ValueError):
+                        usb_input.verify_virtio_audio_cycles(receipts, left, right, mixed=True)
+
     def test_audio_navigation_wait_requires_fresh_success(self):
         with tempfile.TemporaryDirectory() as temporary,patch.dict(os.environ,ALUMINOS_USB_INPUT='1',ALUMINOS_USB_AUDIO='1'):
             directory=Path(temporary);(directory/'https').mkdir();nonce='b'*32

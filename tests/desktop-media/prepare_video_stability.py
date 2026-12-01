@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an uninterrupted 180-second 720p60 H264/AAC qualification stream."""
+"""Build an uninterrupted 720p60 H264/AAC qualification stream."""
 import argparse
 from fractions import Fraction
 import hashlib
@@ -23,7 +23,7 @@ def verify_timeline(frames, seconds=180):
     return dict(frames=len(stamps), first_pts=str(stamps[0]), last_pts=str(stamps[-1]))
 
 
-def prepare(output, encoder, probe):
+def prepare(output, encoder, probe, seconds=180):
     root = Path(__file__).resolve().parents[2]
     output = output.resolve()
     if not output.is_relative_to(root / 'target'):
@@ -44,24 +44,24 @@ def prepare(output, encoder, probe):
     # timeline; the browser neither loops nor seeks nor recreates its decoder.
     run([str(encoder), '-nostdin', '-v', 'error', '-n', '-stream_loop', '-1',
          '-i', str(source), '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
-         '-t', '180', '-frames:v', '10800', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
+         '-t', str(seconds), '-frames:v', str(seconds * 60), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
          '-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-map_metadata', '-1',
          '-movflags', '+faststart', str(video)], output / 'encode.log')
     run([str(probe), '-v', 'error', '-select_streams', 'v:0', '-show_frames',
          '-show_entries', 'frame=best_effort_timestamp_time,width,height', '-of', 'json',
          str(video)], output / 'video-frames.json')
-    timeline = verify_timeline(json.loads((output / 'video-frames.json').read_text())['frames'])
+    timeline = verify_timeline(json.loads((output / 'video-frames.json').read_text())['frames'], seconds)
     run([str(encoder), '-nostdin', '-v', 'error', '-i', str(video), '-map', '0:a:0',
          '-ar', '48000', '-ac', '2', '-f', 's16le', '-'], output / 'audio.s16')
     audio = (output / 'audio.s16').read_bytes()
     # AAC may pad its final 1024-sample block. Require continuous nonzero PCM
     # in every second, including the final complete second.
     count = len(audio) // 4
-    if not 180 * 48000 <= count < 180 * 48000 + 1024:
+    if not seconds * 48000 <= count < seconds * 48000 + 1024:
         raise ValueError('audio duration differs from the video timeline')
-    if any(not any(audio[i*192000:(i+1)*192000]) for i in range(180)):
+    if any(not any(audio[i*192000:(i+1)*192000]) for i in range(seconds)):
         raise ValueError('audio contains an entire silent second')
-    result = dict(schema=1, seconds=180, fps=60, width=1280, height=720,
+    result = dict(schema=1, seconds=seconds, fps=60, width=1280, height=720,
                   media='video.mp4', sha256=hashlib.sha256(video.read_bytes()).hexdigest(),
                   bytes=video.stat().st_size, timeline=timeline, final_rgb=catalog['final_rgb'],
                   video_source_sha256=catalog['sha256'], audio_frames=count,
@@ -77,5 +77,6 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--encoder', type=Path, required=True)
     parser.add_argument('--probe', type=Path, required=True)
+    parser.add_argument('--seconds', type=int, choices=(180, 300), default=180)
     args = parser.parse_args()
-    prepare(args.output, args.encoder, args.probe)
+    prepare(args.output, args.encoder, args.probe, args.seconds)

@@ -701,13 +701,29 @@ fn sibling_bridge_authority_requires_exact_healthy_function_and_retained_parent(
 
 #[test]
 fn hda_global_reset_requires_readback_and_link_reset_interval() {
+    struct Registers(MsixConfig);
+    impl Configuration for Registers {
+        fn read8(&mut self, offset: usize) -> Result<u8> {
+            assert_eq!(offset, 3);
+            self.0.read8(offset)
+        }
+        fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+            assert_eq!((offset, short), (8, false));
+            self.0.read(offset, short)
+        }
+        fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+            assert_eq!((offset, short), (8, false));
+            self.0.write(offset, short, value)
+        }
+    }
     for ignored in [false,true] {
         let mut mmio=MsixConfig::new();mmio.put(0,1<<24);mmio.put(8,0x101);
         mmio.ignore_write=ignored;
         let mut ns=0;
+        let mut mmio=Registers(mmio);
         let result=reset_hda(&mut mmio,||{ns+=10_000;Ok(ns)});
         assert_eq!(result,if ignored{Err(HostError::Timeout)}else{Ok(())});
-        assert_eq!(mmio.writes,[(8,0)]);assert!(ns>=100_000);
+        assert_eq!(mmio.0.writes,[(8,0)]);assert!(ns>=100_000);
     }
     let mut mmio=MsixConfig::new();
     assert_eq!(reset_hda(&mut mmio,||Ok(0)),Err(HostError::Unsupported));

@@ -11,7 +11,7 @@ with socket.socket(socket.AF_UNIX) as peer:
     send({'return':{},'id':'caps'})
     assert json.loads(reader.readline())['execute']=='cont'
     send({'return':{},'id':'start'})
-    evidence='AluminOS: browser-native AUDIO-CONSUMER owner-guard engine=denied stale=denied tokens=nonreused\nAluminOS: browser-native AUDIO-CONSUMER begin worker=20\nAluminOS: browser-native AUDIO-CONSUMER end frames=24480 completed=24480 nonzero=47920\n'
+    evidence='AluminOS: browser-native AUDIO-CONSUMER owner-guard engine=denied\nAluminOS: browser-native AUDIO-CONSUMER retired stale=denied tokens=nonreused\nAluminOS: browser-native AUDIO-CONSUMER begin worker=20\nAluminOS: browser-native AUDIO-CONSUMER end frames=24480 completed=24480 nonzero=47920\n'
     completed=mode!='stale'
     Path(serial).write_text(evidence if completed else '')
     clicked=False;captures=0

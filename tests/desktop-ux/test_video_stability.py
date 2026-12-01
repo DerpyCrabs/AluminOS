@@ -3,15 +3,25 @@ from browser_video_stability import measurements,validate_hardware,validate_full
 from browser_video import MARKS
 
 class Stability(unittest.TestCase):
-    def data(self):
+    def data(self, seconds=180):
         frames=[dict(media_ns=i*10**9//60,retirement_observed_ns=10**9+i*10**9//60,
-                     video=i,audio_advancing=True,observed_av_lag_ns=40000000) for i in range(10800)]
-        serial='\n'.join(f'AluminOS: browser-native video-memory ns={i*10**9} heap=100000 mapped=200000 sysmem=300000 vram=400000' for i in range(1,182))
-        return dict(frames=frames,media_duration_ns=179983333333,distinct_decoded_frames=10800),serial
+                     video=i,audio_advancing=True,observed_av_lag_ns=40000000) for i in range(seconds*60)]
+        serial='\n'.join(f'AluminOS: browser-native video-memory ns={i*10**9} heap=100000 mapped=200000 sysmem=300000 vram=400000' for i in range(1,seconds+2))
+        return dict(frames=frames,media_duration_ns=frames[-1]['media_ns'],distinct_decoded_frames=len(frames)),serial
     def test_continuous_clock_and_memory_plateau(self):
         data,serial=self.data();out=measurements(data,serial)
         self.assertTrue(out['verified']);self.assertEqual(len(out['windows']),16)
         self.assertEqual(out['av_lag_drift_ns'],0)
+    def test_five_minutes_requires_memory_coverage_between_endpoints(self):
+        data,serial=self.data(300)
+        result=measurements(data,serial,300)
+        self.assertTrue(result['verified'])
+        self.assertEqual(len(result['windows']),28)
+        gap='\n'.join(line for line in serial.splitlines()
+                      if not 135*10**9<=int(line.split('ns=')[1].split()[0])<140*10**9)
+        with self.assertRaisesRegex(ValueError,'insufficient memory observations'):
+            measurements(data,gap,300)
+
     def test_rejects_drift_skipped_frames_and_growth(self):
         for kind in ('drift','lag','frames','growth','silent-clock','missing-memory','short'):
             data,serial=self.data()
@@ -43,5 +53,15 @@ class Stability(unittest.TestCase):
         self.assertEqual(validate_hardware(source)['decoded_frames'],10800)
         for bad in (source+source,source.replace('frames=10800','frames=240'),source.replace('healthy=true','healthy=false'),source.replace('upload=0','upload=1')):
             with self.assertRaises(ValueError):validate_hardware(bad)
+
+    def test_physical_usb_requires_completed_transfers_and_continuous_clock(self):
+        source = ('AluminOS: VIDEO native-decoder closed frames=18000 backend=vulkan upload=0\n'
+                  'AluminOS: browser-native USB audio timing periods=30000 first_submit_ns=1 last_complete_ns=300000000001 max_idle_ns=0 underruns=0 restarts=0 first_restart_packets=0 clock=transfer\n'
+                  'AluminOS: browser-native USB audio closed submitted=14400000 completed=14400000 nonzero=28000000 result=0 clock=transfer\n')
+        self.assertEqual(validate_hardware(source,300,'usb')['audio_played'],14400000)
+        drained=source.replace('underruns=0','underruns=1').replace('first_restart_packets=0','first_restart_packets=0 first_empty_packets=Some(300000)')
+        validate_hardware(drained,300,'usb')
+        for bad in (drained.replace('Some(300000)','Some(299999)'),drained.replace('restarts=0','restarts=1'),source.replace('underruns=0','underruns=1'),source.replace('completed=14400000','completed=1440')):
+            with self.assertRaises(ValueError):validate_hardware(bad,300,'usb')
 
 if __name__=='__main__':unittest.main()

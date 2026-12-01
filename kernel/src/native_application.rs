@@ -8,13 +8,17 @@ use crate::native_window::{Geometry,Output,Input,Provider,Proc};
 #[derive(Default)]
 struct ScreenClaim {window:u64,device:usize,users:usize}
 impl ScreenClaim {
- fn acquire(&mut self,window:u64,device:usize)->bool {
-  if window==0 || device==0 || self.users==usize::MAX || (self.users!=0 && (self.window!=window || self.device!=device)){return false;}
-  self.window=window;self.device=device;self.users+=1;true
+ fn acquire(&mut self,window:u64,device:usize,exclusive:bool)->bool {
+  if window==0 || device==0 || self.users==usize::MAX {return false;}
+  if self.users>0 && (exclusive!=(self.window!=0) ||
+      (exclusive && (self.window!=window || self.device!=device))) {return false;}
+  if exclusive {self.window=window;self.device=device;}
+  self.users+=1;
+  true
  }
  fn release(&mut self){assert!(self.users>0);self.users-=1;if self.users==0{self.window=0;self.device=0;}}
 }
-enum Presenter { Nvidia, Intel(*mut c_void), Desktop{ output:*mut c_void } }
+enum Presenter { Nvidia, Intel(*mut c_void), Desktop{ output:*mut c_void, intel:bool } }
 pub(crate) struct GameScanout { output:*mut c_void, dispatch:*mut c_void, client:Option<usize>, pub(crate) display:spin::Mutex<crate::intel_memory::BrowserScanout> }
 impl GameScanout {
  pub(crate) fn for_desktop(client:usize,dispatch:*mut c_void,display:crate::intel_memory::BrowserScanout)->Box<Self>{
@@ -34,7 +38,7 @@ struct Screen {
 }
 impl Screen {
  fn claimed(&self)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().users!=0)}
- fn acquire(&self,window:u64,device:usize)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().acquire(window,device))}
+ fn acquire(&self,window:u64,device:usize,exclusive:bool)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().acquire(window,device,exclusive))}
  fn release(&self){crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().release());}
 }
 struct Window {id:u64,screen:spin::Mutex<Arc<Screen>>,geometry:spin::Mutex<crate::native_window::WindowBounds>,closed:AtomicBool,relative:AtomicBool}
@@ -125,11 +129,11 @@ pub(crate) fn start_intel(gpu:Box<crate::intel_memory::Retained>,inputs:Vec<crat
 }
 pub(crate) fn start_desktop(scanout:Option<usize>,owner:*mut c_void,snapshot:crate::intel_application::Snapshot,mode:Output,frames:&'static crate::frame_owner::Frames) {
  let output=scanout.map_or(core::ptr::null_mut(), |context| unsafe { aluminos_anv_output_create(context as *const c_void) });
- let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output},immediate_present:false});
+ let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output,intel:true},immediate_present:false});
  install(Graphics::Desktop{owner,snapshot,output},&INTEL_PROVIDER,alloc::vec![screen],Vec::new(),frames);
 }
 pub(crate) fn start_nvidia_desktop(owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo,mode:Output,frames:&'static crate::frame_owner::Frames){
- let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Nvidia,immediate_present:true});
+ let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output:core::ptr::null_mut(),intel:false},immediate_present:false});
  install(Graphics::NvidiaDesktop{owner,info},&WINDOW_PROVIDER,alloc::vec![screen],Vec::new(),frames);
 }
 fn install(gpu:Graphics,provider:&'static Provider,screens:Vec<Arc<Screen>>,inputs:Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
@@ -251,11 +255,11 @@ unsafe extern "C" fn window_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geom
  let s=state();let Some(w)=window(s,id)else{return 0;};let Some(screen)=s.screens.get(output as usize).cloned()else{return 0;};
  let enabled=enabled!=0;
  if enabled {
-     if w.output().claimed(){return 0;}
+     if !matches!(w.output().presenter,Presenter::Desktop{..}) && w.output().claimed(){return 0;}
      w.set_output(screen.clone());
  }
  crate::arch::runtime::with_local_interrupts_masked(||w.geometry.lock().output=enabled.then_some(screen.mode.geometry));
- if matches!(s.gpu,Some(Graphics::Desktop{..})){crate::desktop_window::fullscreen(id,enabled);}
+ if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::fullscreen(id,enabled);}
  unsafe{g.write(w.bounds())};1
 }
 extern "C" fn window_visible(id:u64,visible:i32)->i32 {
@@ -265,7 +269,7 @@ extern "C" fn window_visible(id:u64,visible:i32)->i32 {
 extern "C" fn window_title(id:u64,_:*const c_char)->i32 {i32::from(window(state(),id).is_some())}
 extern "C" fn window_relative(id:u64,enabled:i32)->i32 {let Some(w)=window(state(),id)else{return 0;};w.relative.store(enabled!=0,Ordering::Release);1}
 extern "C" fn window_destroy(id:u64){let s=state();
- if matches!(s.gpu,Some(Graphics::Desktop{..})){crate::desktop_window::close(id);}
+ if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::close(id);}
  if let Some(w)=window(s,id){w.closed.store(true,Ordering::Release);}s.windows.retain(|w|w.id!=id);if s.visible==Some(id){s.visible=None;}}
 unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_count(p.cast::<Window>())};0}
 unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
@@ -285,15 +289,17 @@ unsafe extern "C" fn wait_retired(p:*mut c_void,receipt:u64,timeout:u64)->i32 {l
 unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:*mut Consumer)->i32 {
  let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}
  let screen=w.output();let g=w.bounds();if !matches!(screen.presenter,Presenter::Desktop{..}) && (g.width!=screen.mode.geometry.width || g.height!=screen.mode.geometry.height){return -3;}
- if !screen.acquire(w.id,d as usize){return -1000000001;}
+ let direct_desktop=w.fullscreen() && matches!(screen.presenter,Presenter::Desktop{output,..} if !output.is_null());
+ let exclusive=direct_desktop || !matches!(screen.presenter,Presenter::Desktop{..});
+ if !screen.acquire(w.id,d as usize,exclusive){return -1000000001;}
  let index=screen.index;
  let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{match screen.presenter {
-  Presenter::Desktop{output} if w.fullscreen() && !output.is_null()=>{
+  Presenter::Desktop{output,..} if direct_desktop=>{
    if !crate::desktop_window::claim_or_hold_scanout(){-3}else{aluminos_anv_wsi_presenter(output.cast(),d,index,info,inner.as_mut_ptr())}
   }
-  Presenter::Desktop{..}=>{
-   unsafe extern "C" {fn aluminos_anv_window_presenter(window:u64,device:*mut c_void,info:*const c_void,out:*mut Consumer)->i32;}
-   aluminos_anv_window_presenter(w.id,d,info,inner.as_mut_ptr())
+  Presenter::Desktop{intel,..}=>{
+   unsafe extern "C" {fn aluminos_desktop_window_presenter(intel:bool,window:u64,device:*mut c_void,info:*const c_void,out:*mut Consumer)->i32;}
+   aluminos_desktop_window_presenter(intel,w.id,d,info,inner.as_mut_ptr())
   }
   Presenter::Nvidia=>aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr()),
   Presenter::Intel(context)=>aluminos_anv_wsi_presenter(context.cast(),d,index,info,inner.as_mut_ptr()),
@@ -316,7 +322,7 @@ unsafe extern "C" fn surface_owner(id:u64,out:*mut c_void)->i32 {
  let mailbox_present=u32::from(!direct_fullscreen && matches!(w.output().presenter,Presenter::Desktop{..}));
  unsafe{out.write(SurfaceOwner{owner:Arc::into_raw(w).cast_mut().cast(),retain,release,snapshot,connect,immediate_present,mailbox_present})};0
 }
-fn scancode(key:Key)->u32 {match key {
+pub(crate) fn scancode(key:Key)->u32 {match key {
  Key::Us(c)=>match c.to_ascii_lowercase(){'a'..='z'=>4+c.to_ascii_lowercase() as u32-'a' as u32,'1'..='9'=>30+c as u32-'1' as u32,'0'=>39,' '=>44,'-'=>45,'='=>46,'['=>47,']'=>48,'\\'=>49,';'=>51,'\''=>52,'`'=>53,','=>54,'.'=>55,'/'=>56,_=>0},
  Key::Enter=>40,Key::Escape=>41,Key::Backspace=>42,Key::Tab=>43,Key::CapsLock=>57,Key::Function(n) if (1..=12).contains(&n)=>57+n as u32,
  Key::ScrollLock=>71,Key::Insert=>73,Key::Home=>74,Key::PageUp=>75,Key::Delete=>76,Key::End=>77,Key::PageDown=>78,Key::Right=>79,Key::Left=>80,Key::Down=>81,Key::Up=>82,Key::NumLock=>83,
@@ -329,6 +335,18 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
          unsafe{out.write(Input{window:w.id,kind:6,..Default::default()})};
          return 1;
      }
+ }
+ while let Some(mut event)=crate::desktop_window::next_window_input(){
+     let Some(w)=window(s,event.window) else{continue;};
+     if event.kind==7 {
+         crate::arch::runtime::with_local_interrupts_masked(||{
+             let mut bounds=w.geometry.lock();
+             bounds.windowed.width=event.geometry.width;
+             bounds.windowed.height=event.geometry.height;
+             event.geometry=bounds.current();
+         });
+     }
+     unsafe{out.write(event)};return 1;
  }
  if s.events.is_empty(){let mut batch=Batch(Vec::new());
  if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::poll_input(&mut batch);}
