@@ -66,9 +66,10 @@ fn run(device:&mut NativeNvme,shared:&Shared,interrupt:Arc<Event>,frames:&'stati
     let mut deadline_wakes=0u64;
     // Read-only startup probe covers both capacity edges of every namespace.
     // It runs through real I/O queues and the scheduler's IRQ/deadline wait.
+    let qualifies_large_read = device.controller.max_transfer_bytes()? >= 16384;
     for ns in device.namespaces.clone() {
         let sectors=ns.block_bytes()/512;
-        for sector in [0,ns.sectors()-u64::from(sectors)] {
+        let mut read=|sector:u64,sectors:u32|->Result<alloc::vec::Vec<u8>> {
             masked(||device.controller.submit_read(&ns,sector,sectors))?;
             loop {
                 let before_irq=interrupt.snapshot();
@@ -76,10 +77,8 @@ fn run(device:&mut NativeNvme,shared:&Shared,interrupt:Arc<Event>,frames:&'stati
                 if shared.stop.load(Ordering::Acquire) {return Err(Error::Busy);}
                 if let Some(c)=masked(||device.controller.poll_io())? {
                     if c.status!=0 || c.namespace!=ns.id() || c.sector!=sector || c.operation!=Operation::Read
-                        || c.data.len()!=ns.block_bytes() as usize {return Err(Error::Completion);}
-                    let hash=c.data.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
-                    crate::application_runtime::record(format_args!("NVMe read namespace={} sector={} bytes={} fnv64={hash:016x}",ns.id(),sector,c.data.len()));
-                    break;
+                        || c.data.len()!=sectors as usize*512 {return Err(Error::Completion);}
+                    return Ok(c.data);
                 }
                 if masked(||device.controller.prepare_wait())? {continue;}
                 let deadline=device.controller.wait_deadline()?.unwrap_or(u64::MAX);
@@ -88,6 +87,20 @@ fn run(device:&mut NativeNvme,shared:&Shared,interrupt:Arc<Event>,frames:&'stati
                 if interrupt.snapshot()!=before_irq {irq_wakes+=1;}
                 else if !shared.stop.load(Ordering::Acquire) {deadline_wakes+=1;}
             }
+        };
+        let report=|sector:u64,data:&[u8]| {
+            let hash=data.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+            crate::application_runtime::record(format_args!("NVMe read namespace={} sector={} bytes={} fnv64={hash:016x}",ns.id(),sector,data.len()));
+        };
+        for sector in [0,ns.sectors()-u64::from(sectors)] {
+            report(sector,&read(sector,sectors)?);
+        }
+        // Compare a four-page list transfer with independent direct-PRP reads
+        // before publishing the namespace to writers. Keep small namespaces
+        // and controllers with a lower MDTS usable.
+        if qualifies_large_read && ns.sectors()>=32 && 8%sectors==0 {
+            let large=aluminos_nvme::diagnostic::verify_list_read(read)?;
+            report(0,&large);
         }
     }
     crate::application_runtime::record(format_args!("NVMe IRQ waits={waits} irq-wakes={irq_wakes} other-wakes={deadline_wakes} notifications={}",interrupt.snapshot().wrapping_sub(irq_start)));

@@ -42,9 +42,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn io_bytes() -> aluminos_native_services::IoBytes {
+    aluminos_native_services::IoBytes {
+        read: READ_BYTES.load(Ordering::Relaxed),
+        written: WRITTEN_BYTES.load(Ordering::Relaxed),
+    }
+}
+
 pub(crate) fn describe_io(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let bytes = io_bytes();
     writeln!(out, "nvme completed-read-bytes={} completed-written-bytes={}",
-        READ_BYTES.load(Ordering::Relaxed), WRITTEN_BYTES.load(Ordering::Relaxed))
+        bytes.read, bytes.written)
 }
 
 impl Bus for NativeBus {

@@ -33,6 +33,17 @@ pub fn verify(nsid:u32,cycle:u8,slot:usize,bytes:&[u8])->bool {
     bytes.len()==BYTES && bytes.iter().enumerate().all(|(i,&b)|b==((nsid as usize*17+cycle as usize*29+slot*7+i)%251) as u8)
 }
 
+/// Compare one PRP-list transfer with independent direct-PRP reads of the
+/// same LBAs. The namespace owner must exclude concurrent writers.
+pub fn verify_list_read(mut read:impl FnMut(u64,u32)->Result<alloc::vec::Vec<u8>>)->Result<alloc::vec::Vec<u8>> {
+    let large=read(0,32)?;
+    if large.len()!=16384 {return Err(Error::Completion);}
+    for (page,expected) in large.chunks_exact(4096).enumerate() {
+        if read(page as u64*8,8)?.as_slice()!=expected {return Err(Error::Completion);}
+    }
+    Ok(large)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

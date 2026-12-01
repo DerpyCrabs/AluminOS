@@ -150,9 +150,9 @@ def verify(directory, serial):
                 raise ValueError('NVMe final contents or adjacent data differ')
         elif digest != record['sha256']:
             raise ValueError('NVMe read-only probe changed media')
-        for sector in (0, (SIZE - block) // 512):
-            data = b''.join(pattern(nsid, sector + i) for i in range(block // 512))
-            marker = f'NVMe read namespace={nsid} sector={sector} bytes={block} fnv64={fnv64(data)}'
+        for sector, length in ((0, block), ((SIZE - block) // 512, block), (0, 16384)):
+            data = b''.join(pattern(nsid, sector + i) for i in range(length // 512))
+            marker = f'NVMe read namespace={nsid} sector={sector} bytes={length} fnv64={fnv64(data)}'
             if serial.splitlines().count('AluminOS: browser-native ' + marker) != 1:
                 raise ValueError('NVMe edge read missing or incorrect: ' + marker)
     previous = -1
@@ -201,7 +201,7 @@ def verify(directory, serial):
     if len(irq) != 1 or not valid_irq_counts((irq[0][0],irq[0][1],irq[0][3])) or int(irq[0][2]) != 0 or irq[0][0] != irq[0][1]:
         raise ValueError('NVMe IRQ wakeup evidence missing or timer-only')
     for marker in ('NVMe probe result=PASS namespaces=2', 'NVMe shutdown result=Ok(()) service=Ok(())',
-                   'NVMe DMA released bytes=53248', 'NVMe service joined=1 result=PASS', 'system-shutdown completed'):
+                   'NVMe DMA released bytes=299008', 'NVMe service joined=1 result=PASS', 'system-shutdown completed'):
         positions = [i for i, line in enumerate(serial.splitlines()) if line == 'AluminOS: browser-native ' + marker]
         if len(positions) != 1 or positions[0] <= previous:
             raise ValueError('NVMe lifecycle missing or unordered: ' + marker)

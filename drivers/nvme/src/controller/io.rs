@@ -121,7 +121,19 @@ impl<B: Bus> Controller<B> {
         let result = (|| {
             let offset = PAYLOAD + owner * IO_PAYLOAD_BYTES;
             if operation != Operation::Flush {
-                let (first, second) = crate::wire::direct_prps(self.bus().dma_base() + offset as u64, range.bytes)?;
+                let base = self.bus().dma_base();
+                let first = base + offset as u64;
+                let second = if range.bytes <= 2 * PAGE {
+                    crate::wire::direct_prps(first, range.bytes)?.1
+                } else {
+                    // The list shares its payload owner's lifetime through CQ retirement.
+                    let list = PRP_LISTS + owner * PAGE;
+                    for page in 1..range.bytes.div_ceil(PAGE) {
+                        let address = first + (page * PAGE) as u64;
+                        self.bus().write_bytes(list + (page - 1) * 8, &address.to_le_bytes())?;
+                    }
+                    base + list as u64
+                };
                 submission.command.set_prps(first, second);
             }
             if operation == Operation::Write { self.bus().write_bytes(offset, data)?; }

@@ -33,14 +33,14 @@ class Fixture(unittest.TestCase):
             self.assertTrue(any('nsid=9,logical_block_size=4096' in x for x in args))
             lines = []
             for nsid, block in f.FORMATS:
-                for sector in (0, (f.SIZE-block)//512):
+                for sector, length in ((0, block), ((f.SIZE-block)//512, block), (0, 16384)):
                     with (directory/f'nvme-{nsid}.raw').open('rb') as stream:
                         stream.seek(sector*512)
-                        data = stream.read(block)
-                    lines.append(f'NVMe read namespace={nsid} sector={sector} bytes={block} fnv64={f.fnv64(data)}')
+                        data = stream.read(length)
+                    lines.append(f'NVMe read namespace={nsid} sector={sector} bytes={length} fnv64={f.fnv64(data)}')
             lines += ['NVMe IRQ waits=4 irq-wakes=4 other-wakes=0 notifications=4',
                       'NVMe probe result=PASS namespaces=2', 'NVMe shutdown result=Ok(()) service=Ok(())',
-                      'NVMe DMA released bytes=53248', 'NVMe service joined=1 result=PASS', 'system-shutdown completed']
+                      'NVMe DMA released bytes=299008', 'NVMe service joined=1 result=PASS', 'system-shutdown completed']
             serial = '\n'.join('AluminOS: browser-native '+line for line in lines)
             self.assertTrue(f.verify(directory, serial)['media_unchanged'])
             for bad in (serial.replace('fnv64=', 'bad='), serial.replace(lines[-2], ''), serial+'\nAluminOS: browser-native '+lines[0],
@@ -56,9 +56,9 @@ class Fixture(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,ALUMINOS_NVME='write'), patch.object(f,'SIZE',1048576):
             directory=Path(tmp);f.arguments(directory);lines=[]
             for nsid,block in f.FORMATS:
-                for sector in (0,(f.SIZE-block)//512):
-                    data=b''.join(f.pattern(nsid,sector+i) for i in range(block//512))
-                    lines.append(f'NVMe read namespace={nsid} sector={sector} bytes={block} fnv64={f.fnv64(data)}')
+                for sector, length in ((0, block), ((f.SIZE-block)//512, block), (0, 16384)):
+                    data=b''.join(f.pattern(nsid,sector+i) for i in range(length//512))
+                    lines.append(f'NVMe read namespace={nsid} sector={sector} bytes={length} fnv64={f.fnv64(data)}')
                 with (directory/f'nvme-{nsid}.raw').open('r+b') as stream:
                     stream.seek(641*512)
                     stream.write(bytes((nsid*19+i*7)%251 for i in range(9*512)))
@@ -74,7 +74,7 @@ class Fixture(unittest.TestCase):
                     'NVMe retirement result=PASS pending=1 joined-exit=1 stale-claims=0 namespaces=0',
                     'NVMe clients result=PASS namespaces=2 reads=12 writes=2 flushes=2 reclaims=2',
                     'NVMe probe result=PASS namespaces=2','NVMe shutdown result=Ok(()) service=Ok(())',
-                    'NVMe DMA released bytes=53248','NVMe service joined=1 result=PASS','system-shutdown completed']
+                    'NVMe DMA released bytes=299008','NVMe service joined=1 result=PASS','system-shutdown completed']
             serial='\n'.join('AluminOS: browser-native '+line for line in lines)
             self.assertEqual(f.verify(directory,serial)['write_cycles'],32)
             fast=serial.replace('waits=200 irq-wakes=200','waits=0 irq-wakes=0').replace('waits=300 irq-wakes=300','waits=0 irq-wakes=0').replace('waits=4 irq-wakes=4','waits=0 irq-wakes=0')
@@ -83,7 +83,7 @@ class Fixture(unittest.TestCase):
             with self.assertRaises(ValueError):f.verify(directory,serial.replace('offsets=8','offsets=1'))
             with self.assertRaises(ValueError):f.verify(directory,serial.replace('reclaims=2','reclaims=0'))
             with self.assertRaises(ValueError):f.verify(directory,serial.replace('joined-exit=1','joined-exit=0'))
-            with self.assertRaises(ValueError):f.verify(directory,serial.replace('NVMe DMA released bytes=53248','NVMe DMA released bytes=0'))
+            with self.assertRaises(ValueError):f.verify(directory,serial.replace('NVMe DMA released bytes=299008','NVMe DMA released bytes=0'))
             with patch.dict(os.environ,ALUMINOS_NVME='fault'):
                 with self.assertRaisesRegex(ValueError,'fault/recovery'):f.verify(directory,serial)
                 recovery='AluminOS: browser-native NVMe recovery namespace=1 reset=PASS namespaces=2 replayed=0'
