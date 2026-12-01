@@ -8,9 +8,9 @@ pub trait Notify:Send+Sync{fn request(&self);fn completion(&self);}
 #[derive(Clone,Copy,PartialEq,Eq)]enum Run{Idle,Starting,Running,Stopping,Closed}
 /// Controller-owner observations, not speaker presentation timestamps.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub struct Timing{pub periods:u64,pub first_submit_ns:Option<u64>,pub last_complete_ns:Option<u64>,pub max_idle_ns:u64,pub underruns:u64,pub restarts:u64,pub first_restart_packets:u64}
+pub struct Timing{pub periods:u64,pub first_submit_ns:Option<u64>,pub last_complete_ns:Option<u64>,pub max_idle_ns:u64,pub underruns:u64,pub restarts:u64,pub first_restart_packets:u64,pub first_empty_packets:Option<u64>}
 pub const MAX_PERIODS:usize=3;
-struct State{run:Run,queued:VecDeque<Vec<u8>>,pending:usize,depth:usize,complete:VecDeque<Completion>,timing:Timing}
+struct State{run:Run,queued:VecDeque<Vec<u8>>,pending:usize,depth:usize,complete:VecDeque<(Completion,u64)>,timing:Timing}
 struct Shared{state:spin::Mutex<State>,notify:Arc<dyn Notify>}
 impl Shared{
  fn close(&self){let changed={let mut s=self.state.lock();let changed=s.run!=Run::Closed;s.run=Run::Closed;s.queued.clear();s.pending=0;s.complete.clear();changed};if changed{self.notify.request();self.notify.completion();}}
@@ -66,7 +66,7 @@ impl Session{
    self.jobs.pop_front();
    let now=c.bus_mut().now_ns();let underruns=c.audio_underruns(self.device.id)?.saturating_sub(self.underrun_base);let restarts=c.audio_restarts(self.device.id)?;
    {let mut s=self.shared.state.lock();if s.run==Run::Running{
-    s.complete.push_back(Completion{frames:480,latency_frames:0});s.timing.periods+=1;s.timing.last_complete_ns=Some(now);s.timing.underruns=underruns;s.timing.restarts=restarts;s.timing.first_restart_packets=c.audio_first_restart_packets(self.device.id)?;
+    s.complete.push_back((Completion{frames:480,latency_frames:0},now));s.timing.periods+=1;s.timing.last_complete_ns=Some(now);s.timing.underruns=underruns;s.timing.restarts=restarts;s.timing.first_restart_packets=c.audio_first_restart_packets(self.device.id)?;
    }}
    self.shared.notify.completion();work+=1;
   }
@@ -98,6 +98,7 @@ impl Session{
  fn stop<B:Bus>(&mut self,c:&mut Controller<B>)->Result<()>{
   if let Ok(n)=c.audio_underruns(self.device.id){self.shared.state.lock().timing.underruns=n.saturating_sub(self.underrun_base);}
   if let Ok(n)=c.audio_restarts(self.device.id){self.shared.state.lock().timing.restarts=n;}
+  if let Ok(n)=c.audio_first_empty_packets(self.device.id){self.shared.state.lock().timing.first_empty_packets=n;}
   if let Ok(n)=c.audio_first_restart_packets(self.device.id){self.shared.state.lock().timing.first_restart_packets=n;}
   if self.running{match c.stop_audio(self.device.id){Ok(())|Err(Error::Disconnected)=>{},Err(e)=>return Err(e)}self.running=false;}
   for job in &mut self.jobs{while let Some(token)=job.tokens.front().copied(){
@@ -112,6 +113,11 @@ impl Session{
 impl Drop for Session{fn drop(&mut self){self.shared.close();}}
 impl Drop for Client{fn drop(&mut self){self.shared.close();}}
 impl Client{
+ /// Return the receipt and its controller-owner observation as a single sample.
+ pub fn poll_timed_period(&mut self)->core::result::Result<Option<(Completion,u64)>,PcmError>{
+  let mut s=self.shared.state.lock();if s.run==Run::Closed{return Err(PcmError::Device);}
+  let result=s.complete.pop_front();if result.is_some(){s.pending-=1;}Ok(result)
+ }
  pub fn set_queue_depth(&mut self,depth:usize)->core::result::Result<(),PcmError>{
   if !(1..=MAX_PERIODS).contains(&depth){return Err(PcmError::InvalidPeriod);}
   let mut s=self.shared.state.lock();if s.run!=Run::Idle || s.pending!=0{return Err(PcmError::Busy);}s.depth=depth;Ok(())
@@ -139,7 +145,6 @@ impl QueuedPlayback for Client{
   }self.shared.notify.request();Ok(())
  }
  fn poll_period(&mut self)->core::result::Result<Option<Completion>,PcmError>{
-  let mut s=self.shared.state.lock();if s.run==Run::Closed{return Err(PcmError::Device);}
-  let result=s.complete.pop_front();if result.is_some(){s.pending-=1;}Ok(result)
+  Ok(self.poll_timed_period()?.map(|(receipt,_)|receipt))
  }
 }

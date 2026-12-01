@@ -56,11 +56,16 @@ pub struct Position {pub frames:u64,pub observed_ns:u64}
 
 /// Extends LPIB only while observation intervals exclude an entire ring lap.
 /// A lost interval poisons the clock: elapsed wall time cannot invent samples.
-pub struct LinkClock {bytes:u32,fifo:u32,last:u32,time:u64,total:u64,failed:bool}
+pub struct LinkClock {bytes:u32,fifo:u32,last:u32,time:u64,credit:u64,burst:u64,total:u64,failed:bool}
 impl LinkClock {
     pub fn after_reset(bytes:u32,fifo:u32,now:u64)->Result<Self,Fault>{
+        Self::with_granularity(bytes, fifo, now, 0)
+    }
+    pub fn with_granularity(bytes:u32,fifo:u32,now:u64,granularity:u32)->Result<Self,Fault>{
+        if granularity >= bytes { return Err(Fault::Address); }
+        let burst = u64::from(fifo.max(granularity)) + u64::from(Format::FRAME_BYTES);
         if bytes==0 || bytes%Format::FRAME_BYTES!=0 || fifo>=bytes {return Err(Fault::Address);}
-        Ok(Self{bytes,fifo,last:0,time:now,total:0,failed:false})
+        Ok(Self{bytes,fifo,last:0,time:now,credit:burst*1_000_000_000,burst,total:0,failed:false})
     }
     pub fn observe(&mut self,position:u32,now:u64)->Result<Position,Fault>{
         if self.failed{return Err(Fault::Failed);}
@@ -72,11 +77,19 @@ impl LinkClock {
         if position>self.bytes || now<self.time{return Err(Fault::Io);}
         let elapsed=now-self.time;
         let possible=(u128::from(elapsed)*u128::from(Format::RATE)*u128::from(Format::FRAME_BYTES)).div_ceil(1_000_000_000)
-            +u128::from(self.fifo)+u128::from(Format::FRAME_BYTES);
+            +u128::from(self.burst);
         if possible>=u128::from(self.bytes){return Err(Fault::Timeout(0x84));}
         let current=position%self.bytes;
         let delta=(u64::from(current)+u64::from(self.bytes)-u64::from(self.last))%u64::from(self.bytes);
-        if u128::from(delta)>possible{return Err(Fault::Io);}
+        // A controller can report a completed block in one register update.
+        // Bound both the burst and sustained rate without rounding each poll.
+        let earned = u128::from(elapsed) * u128::from(Format::RATE) * u128::from(Format::FRAME_BYTES);
+        let available = u128::from(self.credit) + earned;
+        let consumed = u128::from(delta) * 1_000_000_000;
+        if consumed > available {
+            return Err(Fault::PositionJump { bytes:delta, elapsed_ns:elapsed, fifo:self.fifo });
+        }
+        self.credit = (available - consumed).min(u128::from(self.burst) * 1_000_000_000) as u64;
         self.total=self.total.checked_add(delta).ok_or(Fault::Io)?;
         self.last=current;self.time=now;
         Ok(Position{frames:self.total/u64::from(Format::FRAME_BYTES),observed_ns:now})

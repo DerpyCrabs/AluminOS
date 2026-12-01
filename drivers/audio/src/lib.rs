@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 //! Direct native PCM output, independent of device protocols and personalities.
+pub mod mixer;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub sample_rate: u32,

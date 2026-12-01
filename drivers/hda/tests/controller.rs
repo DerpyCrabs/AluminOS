@@ -33,7 +33,8 @@ impl Transport for Io {
         if r==0x48 && self.registers[0x4c]&2!=0 {
             assert!(self.now>=621_000);
             assert!(self.published);self.published=false;
-            assert_eq!(self.registers[0x5c],2);
+            assert_eq!(self.registers[0x5c],3);
+            assert_eq!(self.registers[0x5d] & 1, 0, "previous reply still pending");
             assert_eq!(self.registers[8]&0x101,1);
             self.registers[0x4a]=v;
             if !self.state.no_reply.get() {
@@ -162,7 +163,7 @@ fn stuck_pcm_quarantines_all_dma_even_when_command_rings_could_stop() {
 fn underrun_invalidates_clock_but_keeps_stop_available() {
     let state=Rc::new(Observe::default());let mut c=playback(state.clone());
     c.start_output(1).unwrap();state.stream_fault.set(true);
-    assert_eq!(c.output_position(),Err(Fault::Io));
+    assert!(matches!(c.output_position(),Err(Fault::StreamState {status, ..}) if status & 0x18 != 0));
     assert_eq!(c.output_position(),Err(Fault::Failed));
     // Stream failure must not poison the separate command ring. Shutdown
     // still needs codec verbs to detach its converter and HDMI/DP route.

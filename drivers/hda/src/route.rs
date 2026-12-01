@@ -1,18 +1,53 @@
-//! A discovered digital pin/converter route, with explicit stereo channel mapping.
+//! Discovered direct analog and digital pin/converter routes.
 use crate::{codec::{self,Verbs,Widget},Command,controller::Fault,pcm::Format};
 #[derive(Clone,Copy,Debug)]
-pub struct Route {codec:u8,pin:u8,converter:u8,selector:u8}
+pub struct Route {codec:u8,pin:u8,converter:u8,selector:u8, intermediate:Option<Intermediate>,analog:Option<AnalogOutput>}
+#[derive(Clone, Copy, Debug)]
+struct AnalogOutput { pin_amp:Option<u8>, dac_amp:Option<u8>, eapd:bool, headphone:bool }
+#[derive(Clone,Copy,Debug)]
+struct Intermediate {
+    node:u8, select:bool, input:u8, input_gain:Option<u8>, output_gain:Option<u8>,
+}
+fn amp_gain(bus:&mut impl Verbs,widget:Widget,input:bool)->Result<Option<u8>,Fault>{
+    let capability=if input {1<<1} else {1<<2};
+    if widget.capabilities & capability==0 {return Ok(None);}
+    let node=if widget.capabilities & (1<<3)!=0 {widget.node} else {widget.group};
+    let parameter=if input {0x0d} else {0x12};
+    Ok(Some((bus.execute(Command::parameter(widget.codec,node,parameter)?)? & 0x7f) as u8))
+}
 impl Route {
     pub fn discover(bus:&mut impl Verbs,pin:Widget,converter:Widget)->Result<Self,Fault>{
-        if pin.kind()!=4 || !pin.digital() || pin.pin_caps&(1<<4)==0
-            || converter.kind()!=0 || !converter.digital() || converter.capabilities&1==0
+        Self::discover_via(bus,pin,None,converter)
+    }
+    pub fn discover_via(bus:&mut impl Verbs,pin:Widget,via:Option<Widget>,converter:Widget)->Result<Self,Fault>{
+        if pin.kind()!=4 || pin.pin_caps&(1<<4)==0
+            || converter.kind()!=0 || converter.digital()!=pin.digital() || converter.capabilities&1==0
             || pin.codec!=converter.codec || pin.group!=converter.group
             || converter.formats&1==0 || converter.pcm&((1<<6)|(1<<17))!=((1<<6)|(1<<17)) {
             return Err(Fault::Unsupported);
         }
         let list=codec::connections(bus,&pin)?;
-        let selector=list.nodes().iter().position(|&n|n==converter.node).ok_or(Fault::Unsupported)?;
-        Ok(Self{codec:pin.codec,pin:pin.node,converter:converter.node,selector:selector as u8})
+        let target=via.map_or(converter.node,|w|w.node);
+        let selector=list.nodes().iter().position(|&n|n==target).ok_or(Fault::Unsupported)?;
+        let intermediate=if let Some(w)=via {
+            if pin.digital() || w.digital() || w.codec!=pin.codec || w.group!=pin.group || !matches!(w.kind(),2|3) {
+                return Err(Fault::Unsupported);
+            }
+            let connections=codec::connections(bus,&w)?;
+            let input=connections.nodes().iter().position(|&n|n==converter.node).ok_or(Fault::Unsupported)?;
+            let input_gain=amp_gain(bus,w,true)?;
+            if input_gain.is_some() && input>15 {return Err(Fault::Unsupported);}
+            Some(Intermediate{node:w.node,select:w.kind()==3,input:input as u8,input_gain,
+                output_gain:amp_gain(bus,w,false)?})
+        }else{None};
+        let analog = if pin.digital() { None } else {
+            // Fixed speaker, line-out and headphone pins may drive a DAC directly.
+            let device = (pin.configuration >> 20) & 15;
+            if pin.configuration >> 30 == 1 || device > 2 { return Err(Fault::Unsupported); }
+            Some(AnalogOutput { pin_amp: amp_gain(bus,pin,false)?, dac_amp: amp_gain(bus,converter,false)?,
+                eapd: pin.pin_caps & (1 << 16) != 0, headphone: device == 2 && pin.pin_caps & 8 != 0 })
+        };
+        Ok(Self{codec:pin.codec,pin:pin.node,converter:converter.node,selector:selector as u8,intermediate,analog})
     }
     fn set(self,bus:&mut impl Verbs,node:u8,verb:u16,value:u8)->Result<(),Fault>{
         bus.execute(Command::verb8(self.codec,node,verb,value)?)?;Ok(())
@@ -23,7 +58,34 @@ impl Route {
     /// Caller has powered the function group and both widgets to D0. The packet
     /// is supplied by the display transport, since HDMI and DP differ on the wire.
     pub fn configure(self,bus:&mut impl Verbs,tag:u8,packet:&[u8])->Result<(),Fault>{
-        if !(1..=15).contains(&tag) || packet.is_empty() || packet.len()>32{return Err(Fault::Unsupported);}
+        if !(1..=15).contains(&tag) { return Err(Fault::Unsupported); }
+        if let Some(output) = self.analog {
+            self.disable(bus)?;
+            self.set(bus, self.pin, 0x701, self.selector)?;
+            if let Some(w)=self.intermediate {
+                if w.select {self.set(bus,w.node,0x701,w.input)?;}
+                if let Some(gain)=w.input_gain {
+                    bus.execute(Command::verb16(self.codec,w.node,3,0x7000|(u16::from(w.input)<<8)|u16::from(gain))?)?;
+                }
+                if let Some(gain)=w.output_gain {
+                    bus.execute(Command::verb16(self.codec,w.node,3,0xb000|u16::from(gain))?)?;
+                }
+            }
+            bus.execute(Command::verb16(self.codec, self.converter, 2, Format::WIRE)?)?;
+            self.set(bus, self.converter, 0x706, tag << 4)?;
+            for (node, gain) in [(self.pin, output.pin_amp), (self.converter, output.dac_amp)] {
+                if let Some(gain) = gain {
+                    bus.execute(Command::verb16(self.codec, node, 3, 0xb000 | u16::from(gain))?)?;
+                }
+            }
+            if output.eapd {
+                let current = self.get(bus, self.pin, 0xf0c, 0)? as u8;
+                self.set(bus, self.pin, 0x70c, current | 2)?;
+            }
+            self.set(bus, self.pin, 0x707, if output.headphone { 0xc0 } else { 0x40 })?;
+            return Ok(());
+        }
+        if packet.is_empty() || packet.len()>32{return Err(Fault::Unsupported);}
         if self.get(bus,self.pin,0xf09,0)?&0xc0000000!=0xc0000000{return Err(Fault::Unsupported);}
         let size=self.get(bus,self.pin,0xf2e,0)?;
         if size>31 || size+1<(packet.len() as u32){return Err(Fault::Unsupported);}
@@ -55,6 +117,10 @@ impl Route {
         Ok(())
     }
     pub fn disable(self,bus:&mut impl Verbs)->Result<(),Fault>{
+        if self.analog.is_some() {
+            self.set(bus,self.pin,0x707,0)?;
+            return self.set(bus,self.converter,0x706,0);
+        }
         self.set(bus,self.pin,0x730,0)?;
         self.set(bus,self.pin,0x732,0)?;
         self.set(bus,self.pin,0x707,0)?;

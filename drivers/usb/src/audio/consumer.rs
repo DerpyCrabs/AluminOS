@@ -30,6 +30,9 @@ impl<W:Wait> Consumer<W>{
  pub fn end(&mut self,timeout_ns:u64)->Result<(),Error>{self.control(timeout_ns,false)}
  pub fn format(&self)->Format{self.format}
  pub fn set_queue_depth(&mut self,depth:usize)->Result<(),Error>{self.wait.access(||self.client.as_mut().ok_or(Error::Device)?.set_queue_depth(depth))}
+ pub fn poll_timed_period(&mut self)->Result<Option<(Completion,u64)>,Error>{
+  self.wait.access(||self.client.as_mut().ok_or(Error::Device)?.poll_timed_period())
+ }
  pub fn timing(&self)->Result<super::session::Timing,Error>{self.wait.access(||Ok(self.client.as_ref().ok_or(Error::Device)?.timing()))}
  pub fn prepare_wait(&self)->Result<bool,Error>{self.wait.access(||self.client.as_ref().ok_or(Error::Device)?.prepare_wait())}
  pub fn wait_period(&mut self,timeout_ns:u64)->Result<Completion,Error>{

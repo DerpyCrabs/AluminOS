@@ -28,8 +28,25 @@ fn time_never_synthesizes_played_samples_and_ambiguous_lap_poisoned() {
     assert_eq!(clock.observe(384,142_000_000),Err(Fault::Failed));
 }
 #[test]
+fn polling_between_batched_lpib_updates_does_not_invalidate_progress() {
+    let mut clock = LinkClock::with_granularity(19200, 256, 0, 1920).unwrap();
+    for ms in 1..10 {
+        assert_eq!(clock.observe(0, ms * 1_000_000).unwrap().frames, 0);
+    }
+    assert_eq!(clock.observe(1920, 10_000_000).unwrap().frames, 480);
+}
+#[test]
+fn codec_prefill_is_available_once_and_replenished_at_wire_rate() {
+    let mut clock = LinkClock::with_granularity(16384, 256, 0, 8192).unwrap();
+    assert_eq!(clock.observe(8192, 0).unwrap().frames, 2048);
+    assert_eq!(clock.observe(8384, 1_000_000).unwrap().frames, 2096);
+    assert!(matches!(clock.observe(9000, 1_000_000), Err(Fault::PositionJump { .. })));
+}
+#[test]
 fn reject_reset_backwards_time_and_impossible_position() {
-    for (position,time) in [(19201,1_000_000),(19000,1_000_000),(0,0)] {
+    let mut clock = LinkClock::after_reset(19200,256,1).unwrap();
+    assert_eq!(clock.observe(19000,1_000_000),Err(Fault::PositionJump { bytes:19000, elapsed_ns:999999, fifo:256 }));
+    for (position,time) in [(19201,1_000_000),(0,0)] {
         let mut clock=LinkClock::after_reset(19200,256,1).unwrap();
         assert_eq!(clock.observe(position,time),Err(Fault::Io));
     }

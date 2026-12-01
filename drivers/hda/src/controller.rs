@@ -3,7 +3,7 @@ use crate::{Command, Commands, Event, Responses};
 use core::mem::ManuallyDrop;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fault { Io, Address, Unsupported, Timeout(u16), Protocol(crate::Error), Failed }
+pub enum Fault { PositionJump { bytes:u64, elapsed_ns:u64, fifo:u32 }, StreamState { status:u32, control:u32 }, Io, Address, Unsupported, Timeout(u16), Protocol(crate::Error), Failed }
 impl From<crate::Error> for Fault { fn from(e:crate::Error)->Self {Self::Protocol(e)} }
 
 #[derive(Clone, Copy)]
@@ -121,7 +121,8 @@ impl<T:Transport> Controller<T> {
         self.write(0x4d,Width::U8,1)?;
         self.write(0x5d,Width::U8,5)?;
         self.io.publish();
-        self.write(0x5c,Width::U8,2)?; // RIRB before the first possible CORB reply.
+        // Latch response status for polling. INTCTL remains masked.
+        self.write(0x5c,Width::U8,3)?;
         self.write(0x4c,Width::U8,2)
     }
     pub fn execute(&mut self,command:Command)->Result<u32,Fault>{
@@ -144,6 +145,7 @@ impl<T:Transport> Controller<T> {
             if let Some(index)=self.responses.next(write,status&4!=0)? {
                 self.io.acquire();
                 let (value,extended)=self.io.read_response(index)?;
+                self.write(0x5d, Width::U8, 1)?;
                 match self.commands.response(value,extended)? {
                     Event::Reply(value)=>return Ok(value),
                     // GCTL.UNSOL is off: such a response means initialization
@@ -188,6 +190,9 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
     /// Start the first dedicated output engine; its index comes from GCAP, not PCI ID.
     /// Codec routing must already select the same nonzero stream tag and PCM format.
     pub fn start_output(&mut self,tag:u8)->Result<(),Fault>{
+        self.start_output_with_buffer(tag, 0)
+    }
+    fn start_output_with_buffer(&mut self,tag:u8,codec_buffer:u32)->Result<(),Fault>{
         if !self.healthy{return Err(Fault::Failed);}
         if self.output.is_some(){return Err(Fault::Protocol(crate::Error::Busy));}
         if !(1..=15).contains(&tag){return Err(Fault::Unsupported);}
@@ -202,11 +207,11 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
         let base=0x80+0x20*((caps>>8)&15) as u16;
         // Retain stop responsibility before the first possible hardware mutation.
         self.output=Some(base);
-        let result=self.configure_output(base,tag,layout);
+        let result=self.configure_output(base,tag,layout,codec_buffer);
         if result.is_err(){self.healthy=false;self.clock=None;}
         result
     }
-    fn configure_output(&mut self,base:u16,tag:u8,layout:crate::pcm::Layout)->Result<(),Fault>{
+    fn configure_output(&mut self,base:u16,tag:u8,layout:crate::pcm::Layout,codec_buffer:u32)->Result<(),Fault>{
         self.write(base,Width::U8,0)?;self.wait_bits(base,Width::U8,2,0)?;
         self.write(base,Width::U8,1)?;self.wait_bits(base,Width::U8,1,1)?;
         self.write(base,Width::U8,0)?;self.wait_bits(base,Width::U8,1,0)?;
@@ -216,13 +221,13 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
         self.write(base+12,Width::U16,u32::from(layout.periods-1))?;
         self.write(base+18,Width::U16,u32::from(crate::pcm::Format::WIRE))?;
         let fifo=self.read(base+16,Width::U16)?;
-        crate::pcm::LinkClock::after_reset(layout.bytes()?,fifo,self.io.now_ns())?;
+        crate::pcm::LinkClock::with_granularity(layout.bytes()?,fifo,self.io.now_ns(),codec_buffer)?;
         self.fifo=fifo;
         for index in 0..layout.periods {self.io.write_descriptor(index,layout.descriptor(index)?)?;}
         self.write(base+24,Width::U32,layout.bdl as u32)?;
         self.write(base+28,Width::U32,(layout.bdl>>32) as u32)?;
         self.io.publish();
-        self.clock=Some(crate::pcm::LinkClock::after_reset(layout.bytes()?,fifo,self.io.now_ns())?);
+        self.clock=Some(crate::pcm::LinkClock::with_granularity(layout.bytes()?,fifo,self.io.now_ns(),codec_buffer)?);
         self.write(base,Width::U8,2)?;
         self.wait_bits(base,Width::U8,2,2)
     }
@@ -241,7 +246,10 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
     /// Start continuous output from a fully initialized ring. Unlike the static
     /// probe, every consumed period must be replaced before its next fetch.
     pub fn start_stream(&mut self,tag:u8)->Result<(),Fault>{
-        self.start_output(tag)?;
+        self.start_buffered_stream(tag, 0)
+    }
+    pub fn start_buffered_stream(&mut self,tag:u8,codec_buffer:u32)->Result<(),Fault>{
+        self.start_output_with_buffer(tag, codec_buffer)?;
         let layout=self.io.playback_layout();
         match crate::pcm::Refill::new(layout.period_bytes,layout.periods,self.fifo) {
             Ok(refill)=>{self.refill=Some(refill);Ok(())},
@@ -268,7 +276,11 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
         if !self.healthy{return Err(Fault::Failed);}
         let result=(||{
             let base=self.output.ok_or(Fault::Failed)?;
-            if self.read(base+3,Width::U8)?&0x18!=0 || self.read(base,Width::U8)?&2==0{return Err(Fault::Io);}
+            let status = self.read(base+3,Width::U8)?;
+            let control = self.read(base,Width::U8)?;
+            if status & 0x18 != 0 || control & 2 == 0 {
+                return Err(Fault::StreamState { status, control });
+            }
             let position=self.read(base+4,Width::U32)?;
             let now=self.io.now_ns();
             let position=self.clock.as_mut().ok_or(Fault::Failed)?.observe(position,now)?;

@@ -8,7 +8,7 @@ pub(super) fn arena(slot:u8)->usize {AUDIO_DMA+usize::from(slot)*0x9000}
 pub struct AudioDevice{pub id:DeviceId,pub profile:Profile}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct AudioToken{controller:u64,id:DeviceId,sequence:u64}
-pub(super) struct Audio{volume_at_open:[Option<i16>;9],mute_at_open:Option<bool>,pub(super) profile:Profile,ring:Producer,used:u32,running:bool,failed:bool,halted:bool,underruns:u64,submitted:bool,empty:bool,restarts:u64,completed_packets:u64,first_restart_packets:u64,signal_packets:u64,peak:u16}
+pub(super) struct Audio{volume_at_open:[Option<i16>;9],mute_at_open:Option<bool>,pub(super) profile:Profile,ring:Producer,used:u32,running:bool,stopping:bool,failed:bool,halted:bool,underruns:u64,first_empty_packets:Option<u64>,submitted:bool,empty:bool,restarts:u64,completed_packets:u64,first_restart_packets:u64,signal_packets:u64,peak:u16}
 pub(super) struct Wait{token:AudioToken,pub slot:u8,pub endpoint:u8,address:u64,buffer:usize,bytes:u16,peak:u16,pub retiring:bool,pub result:Option<Result<u16>>}
 impl<B:Bus> Controller<B>{
     pub(super) fn describe_playback(audio: &Audio, out: &mut impl core::fmt::Write) -> core::fmt::Result {
@@ -28,7 +28,7 @@ impl<B:Bus> Controller<B>{
         let region=arena(slot);for offset in (0..0x9000).step_by(0x1000){self.bus.write_bytes(region+offset,&[0;0x1000])?;}
         let ring=Producer::new(self.bus.base()+region as u64,ENTRIES)?;
         self.configure_iso(slot,profile.endpoint,&ring)?;
-        self.slots[usize::from(slot)].as_mut().unwrap().audio=Some(Audio{volume_at_open:[None;9],mute_at_open:None,profile,ring,used:0,running:false,failed:false,halted:false,underruns:0,submitted:false,empty:false,restarts:0,completed_packets:0,first_restart_packets:0,signal_packets:0,peak:0});Ok(())
+        self.slots[usize::from(slot)].as_mut().unwrap().audio=Some(Audio{volume_at_open:[None;9],mute_at_open:None,profile,ring,used:0,running:false,stopping:false,failed:false,halted:false,underruns:0,first_empty_packets:None,submitted:false,empty:false,restarts:0,completed_packets:0,first_restart_packets:0,signal_packets:0,peak:0});Ok(())
     }
     pub(super) fn configure_iso(&mut self,slot:u8,ep:crate::configuration::Endpoint,ring:&Producer)->Result<()> {
         let high_speed=self.slots[usize::from(slot)].as_ref().ok_or(Error::Disconnected)?.speed==3;
@@ -96,7 +96,7 @@ impl<B:Bus> Controller<B>{
         let a=self.slots[usize::from(id.slot)].as_mut().unwrap().audio.as_mut().unwrap();
         a.mute_at_open = mute_at_open;
         a.volume_at_open = volumes;
-        a.running=true;a.submitted=false;a.empty=false;a.restarts=0;a.completed_packets=0;a.first_restart_packets=0;a.signal_packets=0;a.peak=0;Ok(())
+        a.first_empty_packets=None;a.running=true;a.submitted=false;a.empty=false;a.restarts=0;a.completed_packets=0;a.first_restart_packets=0;a.signal_packets=0;a.peak=0;Ok(())
     }
     pub fn submit_audio(&mut self,id:DeviceId,pcm:&[u8])->Result<AudioToken>{
         let token=self.queue_audio(id,pcm)?;self.kick_audio(id)?;Ok(token)
@@ -130,8 +130,21 @@ impl<B:Bus> Controller<B>{
     }
     pub fn audio_first_restart_packets(&self,id:DeviceId)->Result<u64>{Ok(self.audio_slot(id)?.first_restart_packets)}
     pub fn audio_restarts(&self,id:DeviceId)->Result<u64>{Ok(self.audio_slot(id)?.restarts)}
+    pub fn audio_first_empty_packets(&self,id:DeviceId)->Result<Option<u64>>{Ok(self.audio_slot(id)?.first_empty_packets)}
     pub fn audio_underruns(&self,id:DeviceId)->Result<u64>{Ok(self.audio_slot(id)?.underruns)}
     pub(super) fn audio_event(&mut self,event:Trb)->Result<()>{
+        // A stopped event can identify the empty dequeue position after the
+        // final packet. It is not a receipt and does not release DMA ownership.
+        if matches!(event.completion(), 26..=28) {
+            let audio = self.slots[usize::from(event.slot())].as_ref().and_then(|slot| slot.audio.as_ref());
+            let base = self.bus.base() + arena(event.slot()) as u64;
+            if audio.is_some_and(|a| a.stopping && a.profile.endpoint.context_index() == event.endpoint())
+                && event.control & 4 == 0 && event.parameter % 16 == 0
+                && (base..base + (ENTRIES * 16) as u64).contains(&event.parameter) {
+                return Ok(());
+            }
+            return Err(Error::Completion);
+        }
         // xHCI 4.10.3.1: an Isoch OUT ring-empty event names the dequeue
         // position, not a completed TD. It must never retire a packet buffer.
         if event.completion()==14{
@@ -139,6 +152,7 @@ impl<B:Bus> Controller<B>{
             let already_resumed=self.audio_wait.iter().any(|p|p.slot==event.slot() && p.endpoint==event.endpoint() && p.address==event.parameter && !p.retiring && p.result.is_none());
             let a=self.slots[usize::from(event.slot())].as_mut().and_then(|s|s.audio.as_mut()).ok_or(Error::Completion)?;
             if event.endpoint()!=a.profile.endpoint.context_index() || !a.running || event.control&4!=0 || event.status&0xffffff!=0 || event.parameter<base || event.parameter>=base+(ENTRIES*16) as u64 || event.parameter%16!=0{return Err(Error::Completion);}
+            a.first_empty_packets.get_or_insert(a.completed_packets);
             a.underruns=a.underruns.checked_add(1).ok_or(Error::Completion)?;
             // Events retain FIFO order, but host publication may have already
             // filled the formerly empty dequeue position before we drain them.
@@ -175,6 +189,7 @@ impl<B:Bus> Controller<B>{
         if self.stopped{return Ok(());}// Whole-controller halt is already a DMA fence.
         let a=self.audio_slot(id)?;let profile=a.profile;let halted=a.halted;
         if !a.running{return Ok(());}
+        self.slots[usize::from(id.slot)].as_mut().unwrap().audio.as_mut().unwrap().stopping=true;
         for p in self.audio_wait.iter_mut().filter(|p|p.token.id==id){p.retiring=true;p.result=None;}
         let result=(||{
             let flags=u32::from(id.slot)<<24|u32::from(profile.endpoint.context_index())<<16;
@@ -183,7 +198,7 @@ impl<B:Bus> Controller<B>{
             let ring=Producer::new(self.bus.base()+region as u64,ENTRIES)?;self.bus.publish();
             self.command(Trb::new(16,ring.dequeue(),0,flags))?;
             self.control(id.slot,profile.select(false),&mut[])?;
-            let a=self.slots[usize::from(id.slot)].as_mut().unwrap().audio.as_mut().unwrap();a.ring=ring;a.used=0;a.running=false;a.failed=false;a.halted=false;
+            let a=self.slots[usize::from(id.slot)].as_mut().unwrap().audio.as_mut().unwrap();a.ring=ring;a.used=0;a.running=false;a.stopping=false;a.failed=false;a.halted=false;
             for p in self.audio_wait.iter_mut().filter(|p|p.token.id==id){p.result=Some(Err(Error::Cancelled));}Ok(())
         })();if result.is_err(){self.failed=true;}result
     }

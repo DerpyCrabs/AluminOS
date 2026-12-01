@@ -1408,6 +1408,22 @@ fn stream_controller()->Controller<Model>{
  assert_eq!(c.bus_mut().audio_packets.len(),1056);for (i,p) in c.bus_mut().audio_packets[..32].iter().enumerate(){assert_eq!(p,&vec![i as u8;192]);}
  c.stop_audio(d.id).unwrap();assert!(c.bus_mut().resets.contains(&(15,2)));assert!(c.bus_mut().resets.contains(&(16,2)));c.start_audio(d.id).unwrap();c.stop_audio(d.id).unwrap();c.shutdown().unwrap();
 }
+#[test]
+fn drained_audio_stop_accepts_controller_dequeue_event_without_pending_token() {
+    let mut model = Model::new();
+    model.audio = true;
+    let mut controller = Controller::initialize(model).unwrap();
+    let id = controller.audio_devices()[0].id;
+    controller.start_audio(id).unwrap();
+    let token = controller.submit_audio(id, &[3; 192]).unwrap();
+    assert_eq!(controller.poll_audio(token), Ok(Some(192)));
+    let dequeue = controller.bus_mut().audio_ring;
+    controller.bus_mut().emit(Trb::new(32, dequeue, 27 << 24, (1 << 24) | (2 << 16)));
+    controller.stop_audio(id).unwrap();
+    controller.start_audio(id).unwrap();
+    controller.stop_audio(id).unwrap();
+    controller.shutdown().unwrap();
+}
 #[test]fn audio_stop_cancels_pending_after_fence_and_restart_waits_for_retirement(){
  let mut model=Model::new();model.audio=true;model.bulk_code=0;let mut c=Controller::initialize(model).unwrap();let id=c.audio_devices()[0].id;c.start_audio(id).unwrap();
  let token=c.submit_audio(id,&[7;192]).unwrap();c.bus_mut().late_bulk=true;c.stop_audio(id).unwrap();assert_eq!(c.start_audio(id),Err(Error::Busy));
@@ -1602,7 +1618,16 @@ impl aluminos_usb::audio::consumer::Wait for &PcmWait{
  assert_eq!(client.try_write_period(&[44;960]),Err(PcmError::Busy));
  let bytes=c.bus_mut().audio_packets.concat();assert_eq!(bytes.len(),5760);
  for (n,value) in [11i16,22,33].iter().enumerate(){assert!(bytes[n*1920..(n+1)*1920].chunks_exact(2).all(|b|b==value.to_le_bytes()));}
- for _ in 0..3{assert_eq!(client.poll_period().unwrap().unwrap().frames,480);}assert_eq!(client.poll_period(),Ok(None));
+ let last_completed = client.timing().last_complete_ns.unwrap();
+ let mut previous = None;
+ for _ in 0..3 {
+     let (receipt, observed) = client.poll_timed_period().unwrap().unwrap();
+     assert_eq!(receipt.frames, 480);
+     assert!(previous.is_none_or(|earlier| earlier < observed));
+     previous = Some(observed);
+ }
+ assert_eq!(previous, Some(last_completed));
+ assert_eq!(client.poll_period(), Ok(None));
  // Uncompleted queued DMA is cancelled as a group; no partial success leaks.
  c.bus_mut().bulk_code=0;for _ in 0..3{client.try_write_period(&[44;960]).unwrap();}assert_eq!(s.advance(&mut c),Ok(30));
  let _=client.end();s.advance(&mut c).unwrap();assert_eq!(client.poll_period(),Ok(None));
