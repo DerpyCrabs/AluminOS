@@ -1,10 +1,40 @@
-//! Short shared Rust state transactions that cannot strand a local lock owner.
-//! No callback into foreign code, wait, scheduler operation or escaping borrow.
+//! Shared Rust state transactions protected against local preemption.
 #![forbid(unsafe_code)]
-pub(crate) struct LocalLock<T>(spin::Mutex<T>);
+#[cfg(debug_assertions)]
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) struct LocalLock<T> {
+    inner: spin::Mutex<T>,
+    #[cfg(debug_assertions)]
+    entrants: AtomicU64,
+}
+
 impl<T> LocalLock<T> {
-    pub(crate) fn new(value:T)->Self {Self(spin::Mutex::new(value))}
-    pub(crate) fn with<R>(&self, operation:impl FnOnce(&mut T)->R)->R {
-        crate::arch::runtime::with_local_interrupts_masked(|| operation(&mut self.0.lock()))
+    pub(crate) const fn new(value: T) -> Self {
+        Self {
+            inner: spin::Mutex::new(value),
+            #[cfg(debug_assertions)]
+            entrants: AtomicU64::new(0),
+        }
     }
+
+    pub(crate) fn with<R>(&self, operation: impl FnOnce(&mut T) -> R) -> R {
+        crate::arch::runtime::with_local_interrupts_masked(|| {
+            #[cfg(debug_assertions)]
+            let _entry = crate::arch::runtime::current_cpu_index().map(|cpu| {
+                let bit = 1u64 << cpu;
+                assert_eq!(self.entrants.fetch_or(bit, Ordering::Relaxed) & bit, 0,
+                    "recursive IRQ-masked lock acquisition on CPU {cpu}");
+                Entry(&self.entrants, bit)
+            });
+            operation(&mut self.inner.lock())
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+struct Entry<'a>(&'a AtomicU64, u64);
+#[cfg(debug_assertions)]
+impl Drop for Entry<'_> {
+    fn drop(&mut self) { self.0.fetch_and(!self.1, Ordering::Relaxed); }
 }

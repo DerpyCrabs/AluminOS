@@ -42,6 +42,7 @@ pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5]
 }
 
 pub(crate) struct Services {
+    pub(crate) frames: &'static Frames,
     pub(crate) host:&'static BootstrapHost,
     pub(crate) clock:board::network::SystemClock,
     pub(crate) psci:aluminos_acpi::Psci,
@@ -60,7 +61,7 @@ pub(crate) fn install(host:&'static BootstrapHost,frames:&'static Frames,
     if services().is_some(){return Err("native boot services already installed");}
     let seconds=config.unix_seconds(0).map_err(|_|"native boot time")?;
     let clock=board::network::SystemClock::start(seconds,host,frames).ok_or("native clock")?;
-    let service=Box::into_raw(Box::new(Services{host,clock,psci,console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
+    let service=Box::into_raw(Box::new(Services{host,frames,clock,psci,console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
     if SERVICES.compare_exchange(ptr::null_mut(),service,Ordering::Release,Ordering::Relaxed).is_err() {
         // SAFETY: failed publication left this allocation exclusively owned here.
         unsafe {drop(Box::from_raw(service));}

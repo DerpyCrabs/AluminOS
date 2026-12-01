@@ -11,6 +11,18 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 
 
+# Host implementation of the boot selection cell used by browser_diagnostics.
+BOOT_CELL = """
+extern crate self as spin;
+pub struct Once<T>(std::sync::OnceLock<T>);
+impl<T> Once<T> {
+    pub const fn new() -> Self { Self(std::sync::OnceLock::new()) }
+    pub fn call_once(&self, init: impl FnOnce() -> T) -> &T { self.0.get_or_init(init) }
+    pub fn get(&self) -> Option<&T> { self.0.get() }
+}
+"""
+
+
 def guarded_block(source, masked, marker, guard):
     position = source.index(marker)
     start = masked.rfind(guard, 0, position)
@@ -43,7 +55,7 @@ class Diagnostics(unittest.TestCase):
         output.mkdir(parents=True, exist_ok=True)
         archive = Path(tempfile.mkdtemp(prefix="run-", dir=output))
         harness = archive / "response.rs"
-        harness.write_text('''
+        harness.write_text(BOOT_CELL + '''
 use std::fmt::Write;
 use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
 static RESPONSE_CONSOLE_HELD:AtomicBool=AtomicBool::new(false);
@@ -112,7 +124,7 @@ fn main() {
         root.mkdir(parents=True, exist_ok=True)
         archive = Path(tempfile.mkdtemp(prefix="run-", dir=root))
         harness = archive / "diagnostics.rs"
-        harness.write_text(r'''
+        harness.write_text(BOOT_CELL + r'''
 use std::sync::atomic::{AtomicUsize,Ordering};
 static LOGS:AtomicUsize=AtomicUsize::new(0);
 static FORMATS:AtomicUsize=AtomicUsize::new(0);

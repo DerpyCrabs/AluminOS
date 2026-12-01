@@ -241,6 +241,7 @@ impl FirmwareReset {
         unsafe { psci_power(self.0, 0x84000009) }
     }
 }
+pub(crate) fn describe_terminal_frame(_: &mut impl core::fmt::Write) {}
 pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> { None }
 pub(crate) fn renew_trial(_now_ns: u64) -> bool { false }
 pub(crate) fn reset_active_trial() {}

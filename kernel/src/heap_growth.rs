@@ -2,9 +2,9 @@
 //! No numeric ownership constructors, lifetime casts, or OOM callbacks.
 extern crate alloc;
 
-use self::alloc::vec::Vec;
+use self::alloc::boxed::Box;
 use crate::{
-    frame_owner::{self, Frames, Pages},
+    frame_owner::{self, Frames},
     heap::{BootstrapHeap, GrowError, Region},
 };
 use aluminos_memory::PAGE_SIZE;
@@ -13,6 +13,30 @@ use aluminos_memory::PAGE_SIZE;
 pub enum Error {
     Heap(GrowError),
     Frames(frame_owner::Error),
+}
+
+/// Explicit admission for large byte buffers. Callers hold no allocator or
+/// frame-pool lock. Both paths use the same initialized kernel heap.
+pub(crate) fn ensure_bytes(frames: &'static Frames, bytes: usize) -> Result<(), Error> {
+    let layout = core::alloc::Layout::array::<u8>(bytes).map_err(|_| Error::Heap(GrowError::InvalidRange))?;
+    crate::arch::runtime::with_local_interrupts_masked(|| {
+        if crate::HEAP.can_allocate(layout) { return Ok(()); }
+        // SAFETY: frames is a retained kernel owner. This is an explicit task
+        // admission point outside GlobalAlloc, with local interrupts masked.
+        unsafe { grow(&crate::HEAP, frames, bytes, true) }
+    })
+}
+
+/// Retry the actual reservation once. A concurrent allocator may consume
+/// freshly published space before the requesting task resumes.
+pub(crate) fn byte_buffer(bytes: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut buffer = alloc::vec::Vec::new();
+    if buffer.try_reserve_exact(bytes).is_err() {
+        ensure_bytes(crate::application_runtime::services()?.frames, bytes).ok()?;
+        buffer.try_reserve_exact(bytes).ok()?;
+    }
+    buffer.resize(bytes, 0);
+    Some(buffer)
 }
 
 /// Add page-rounded storage for a nonzero byte request to the existing allocator.
@@ -36,12 +60,14 @@ pub unsafe fn grow(
     heap: &'static BootstrapHeap,
     frames: &'static Frames,
     bytes: usize,
+    reclaimable: bool,
 ) -> Result<(), Error> {
     let page = PAGE_SIZE as usize;
     let bytes=crate::heap::growth_bytes(bytes).map_err(Error::Heap)?;
     if !heap.has_growth_slot() {
         return Err(Error::Heap(if heap.capacity_bytes()==0 {GrowError::NotReady} else {GrowError::Capacity}));
     }
+    crate::heap::grown_capacity(heap.capacity_bytes(), bytes).map_err(Error::Heap)?;
     let count=(bytes/page) as u64;
     let (_,free,largest)=frames.availability();
     if count>free || count>largest {
@@ -49,21 +75,13 @@ pub unsafe fn grow(
     }
     // Fallible owner storage and bitmap preparation use the existing heap,
     // outside its lock. Keeping the actual Pages token also keeps its lease.
-    let mut retained = Vec::<Pages<'static>>::new();
-    retained
-        .try_reserve_exact(1)
-        .map_err(|_| Error::Heap(GrowError::Metadata))?;
     let mut pages = frames
         .allocate((bytes / page) as u64, 1)
         .map_err(Error::Frames)?;
     let backing = pages.as_bytes_mut();
-    let region = Region::prepare(backing.as_mut_ptr(), backing.len()).map_err(Error::Heap)?;
-    retained.push(pages);
-    // SAFETY: the genuine Pages token owns the pointer's initialized RAM, with
-    // no remaining slice borrows. On failure retained drops normally; on success
-    // forget below keeps the token and its storage permanently, without another
-    // allocation, callback, fallible operation, or unwind point after publication.
-    unsafe { heap.publish(region) }.map_err(Error::Heap)?;
-    core::mem::forget(retained);
-    Ok(())
+    let mut region = Region::prepare(backing.as_mut_ptr(), backing.len()).map_err(Error::Heap)?;
+    region.retain(Box::try_new(pages).map_err(|_| Error::Heap(GrowError::Metadata))?, reclaimable);
+    // SAFETY: the descriptor now owns the exclusive Pages token. It releases
+    // the lease only after removal under the heap lock, or on rejection.
+    unsafe { heap.publish(region) }.map_err(Error::Heap)
 }

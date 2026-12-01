@@ -1138,10 +1138,26 @@ fn clock_protocol_checks(root:&Path)->Result<()> {
 fn host_checks(root: &Path) -> Result<()> {
     // The metadata checks run offline, including features not built by xtask itself.
     checked(Command::new("rustup").args(["run", TOOLCHAIN, "cargo", "fetch", "--locked"]).current_dir(root))?;
+    let heap_tests = root.join("target/heap-host-tests");
+    checked(Command::new("rustc").args(["--edition=2024", "--test", "tests/heap/tests.rs", "-o"])
+        .arg(&heap_tests).current_dir(root))?;
+    checked(&mut Command::new(heap_tests))?;
+    checked(Command::new("python3").arg(root.join("scripts/test-completion-event.py")))?;
+    checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"])
+        .arg(root.join("services/http/Cargo.toml")).current_dir(root))?;
+    for manifest in ["tests/foreign-context/Cargo.toml", "tests/browser-surfaces/Cargo.toml"] {
+        checked(Command::new("cargo").args(["test", "--offline", "--manifest-path", manifest]).current_dir(root))?;
+    }
+    for script in ["tests/board-network-clock/test_clock.py", "tests/desktop-ux/test_native_usb_audio.py",
+                   "tests/desktop-ux/test_native_hda.py"] {
+        checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+    }
     derp_host_checks(root)?;
     presentation_handoff_checks(root)?;
     checked(
         Command::new("rustup")
+            // Debug boot-memory tests retain several full 8192-entry manifests on the stack.
+            .env("RUST_MIN_STACK", "33554432")
             .args([
                 "run",
                 TOOLCHAIN,

@@ -173,17 +173,17 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,self.id,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow,None)) }
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
     pub fn snapshot_directory(&self) -> Result<DirectorySnapshot<'h>, Error> {
-        let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Some(Vec::new()), length: 0 };
+        let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Vec::new(), length: 0 };
         let mut cursor = None;
         loop {
             // Bound both retained names and traversal of sparse/deleted leaves.
-            if snapshot.pages.as_ref().unwrap().len() == 128 { return Err(Error::Io(aluminos_block::Error::Resources)) }
+            if snapshot.pages.len() == 128 { return Err(Error::Io(aluminos_block::Error::Resources)) }
             let page = self.read_directory(cursor)?;
             cursor = page.next();
             snapshot.length += page.entries().len();
             {
                 let _mask = Mask::new(self.channel.host);
-                let pages = snapshot.pages.as_mut().unwrap();
+                let pages = &mut snapshot.pages;
                 pages.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
                 pages.push(page);
             }
@@ -239,11 +239,11 @@ impl Drop for DirectoryPage<'_> {
 /// Immutable owned pages; no copied names or borrowed inode/cache storage.
 /// A mutation between pages invalidates the session cursor and fails the whole
 /// snapshot instead of returning a mixture of directory generations.
-pub struct DirectorySnapshot<'a> { host: &'a BootstrapHost, pages: Option<Vec<DirectoryPage<'a>>>, length: usize }
+pub struct DirectorySnapshot<'a> { host: &'a BootstrapHost, pages: Vec<DirectoryPage<'a>>, length: usize }
 impl DirectorySnapshot<'_> {
     pub fn len(&self) -> usize { self.length }
     pub fn entry(&self, mut index: usize) -> Option<&DirectoryEntry> {
-        for page in self.pages.as_ref()? {
+        for page in &self.pages {
             if index < page.entries().len() { return page.entries().get(index) }
             index -= page.entries().len();
         }
@@ -251,7 +251,7 @@ impl DirectorySnapshot<'_> {
     }
 }
 impl Drop for DirectorySnapshot<'_> {
-    fn drop(&mut self) { let _mask = Mask::new(self.host); drop(self.pages.take()); }
+    fn drop(&mut self) { let _mask = Mask::new(self.host); drop(core::mem::take(&mut self.pages)); }
 }
 
 pub(super) trait LocalProgress {
@@ -316,9 +316,17 @@ impl<'a> Channel<'a> {
         if let Some(observation)=&observation{observation.edge(84);}
         let mut completed=false;
         if let Some(owner)=self.local_progress.get(){
+            let mut ticket_error = None;
             completed=aluminos_ext4::service_progress::inline_ready(thread.scheduler_id()==self.home,
-                ||{let _mask=Mask::new(self.host);self.mailbox.lock().ready(ticket).expect("ext4 live ticket")},
+                || {
+                    let _mask = Mask::new(self.host);
+                    match self.mailbox.lock().ready(ticket) {
+                        Ok(ready) => ready,
+                        Err(error) => { ticket_error = Some(error); true }
+                    }
+                },
                 ||{let progressed=owner.ready_step(thread);if progressed{self.local_steps.fetch_add(1,Ordering::Relaxed);}progressed});
+            if let Some(error) = ticket_error { return Err(error); }
             if completed{self.local_replies.fetch_add(1,Ordering::Relaxed);}
             if completed{if let Some(observation)=&mut observation{observation.completion=2;}}
         }
@@ -342,7 +350,8 @@ impl<'a> Channel<'a> {
             self.waits.fetch_add(1, Ordering::Relaxed);
             // wait() masks compare+registration. Never consume a result in the
             // predicate; an early publication makes the condition false.
-            thread.wait(&self.replies, None, &mut || !self.mailbox.lock().ready(ticket).expect("ext4 live ticket"));
+            // An invalid ticket must also leave the wait; take() reports its error.
+            thread.wait(&self.replies, None, &mut || matches!(self.mailbox.lock().ready(ticket), Ok(false)));
         }
     }
     /// Sole device owner calls this outside all filesystem locks.
@@ -394,8 +403,11 @@ impl<'a> Channel<'a> {
                 if mailbox.publish(reply).is_err() { crate::component_runtime::fatal("ext4 reply identity"); }
                 if let Some(index) = retirement.slots.iter().position(|s| matches!(s, Some(Lease::Submitted(_, id)) if *id == ticket)) {
                     let Some(Lease::Submitted(file, _)) = retirement.slots[index] else { unreachable!() };
-                    let result = mailbox.take(ticket).expect("retired ticket").expect("retired completion");
-                    let error = match result { Ok(SessionEvent::Closed(actual)) if actual == file => None, Err(error) => Some(error), _ => Some(Error::Corrupt) };
+                    let error = match mailbox.take(ticket) {
+                        Ok(Some(Ok(SessionEvent::Closed(actual)))) if actual == file => None,
+                        Err(error) | Ok(Some(Err(error))) => Some(error),
+                        _ => Some(Error::Corrupt),
+                    };
                     if retirement.error.is_none() { retirement.error = error; }
                     retirement.slots[index] = None;
                 }

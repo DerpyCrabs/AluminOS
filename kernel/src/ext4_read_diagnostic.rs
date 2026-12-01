@@ -62,15 +62,17 @@ fn work(run:&Run)->*mut c_void {
     let close=channel.close(thread,file);
     if result.is_ok() && close.is_ok(){ptr::null_mut()}else{3usize as *mut c_void}
 }
-pub fn run(binding:Binding) {
-    if !REQUESTED.swap(false,Ordering::AcqRel){return;}
+pub fn run(binding:Binding) { run_during(binding, || ()); }
+pub fn run_during(binding:Binding, workload: impl FnOnce()) -> bool {
+    if !REQUESTED.swap(false,Ordering::AcqRel){workload(); return false;}
     let homes=match binding.clients {aluminos_scheduler::home::Access::Homes(h)=>h,_=>{
-        crate::application_runtime::diagnostic(format_args!("ext4-smp-read unsupported=local"));return;
+        crate::application_runtime::diagnostic(format_args!("ext4-smp-read unsupported=local"));workload();return false;
     }};
-    if homes.cpu_count()<2 {crate::application_runtime::diagnostic(format_args!("ext4-smp-read unsupported=single-home"));return;}
-    let Ok(thread)=binding.clients.current() else{return};
+    if homes.cpu_count()<2 {crate::application_runtime::diagnostic(format_args!("ext4-smp-read unsupported=single-home"));workload();return false;}
+    let Ok(thread)=binding.clients.current() else{workload();return false};
     let host=crate::application_runtime::services().unwrap().host;
-    let state={let _mask=crate::ext4_channel::Mask::new(host); Arc::new(Run{binding,ready:AtomicUsize::new(0),start:AtomicBool::new(false),cancel:AtomicBool::new(false),homes:AtomicUsize::new(0),changed:WaitToken::new().expect("diagnostic wait token")})};
+    let Ok(changed) = WaitToken::new() else { workload(); return false };
+    let state={let _mask=crate::ext4_channel::Mask::new(host); Arc::new(Run{binding,ready:AtomicUsize::new(0),start:AtomicBool::new(false),cancel:AtomicBool::new(false),homes:AtomicUsize::new(0),changed})};
     let mut handles=[ptr::null_mut();2];let mut passed=true;
     let created=crate::ext4_read_contract::admit(|index| {
         let arg=Arc::into_raw(state.clone());
@@ -91,6 +93,7 @@ pub fn run(binding:Binding) {
         thread.wait(&state.changed,Some(deadline),&mut ||state.ready.load(Ordering::Acquire)!=created);
     }
     state.cancel.store(!passed,Ordering::Release);state.start.store(true,Ordering::Release);thread.wake(&state.changed,true);
+    workload();
     let joined=crate::ext4_read_contract::join_all(created,|index| {
         let handle=handles[index];
         let mut result=ptr::null_mut();
@@ -109,6 +112,7 @@ pub fn run(binding:Binding) {
     passed &= joined==created && created==2 && observed.count_ones()>=2;
     crate::application_runtime::diagnostic(format_args!("ext4-smp-read result={} clients={created} homes={observed:#x} joined={joined}",if passed{"PASS"}else{"FAIL"}));
     let _mask=crate::ext4_channel::Mask::new(host);drop(state);
+    passed
 }
 
 /// Host source-inclusion seam: execute the exact production worker without

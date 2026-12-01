@@ -398,6 +398,16 @@ mod production {
     impl Drop for IrqMask<'_> {
         fn drop(&mut self) { if let Some(saved) = self.saved.take() { self.host.restore_interrupts(saved); } }
     }
+    /// Scheduler registry guards borrow the local interrupt mask so a task
+    /// cannot restore preemption while retaining a registry lock.
+    struct RegistryLock<T>(spin::Mutex<T>);
+    impl<T> RegistryLock<T> {
+        fn new(value: T) -> Self { Self(spin::Mutex::new(value)) }
+        fn get_mut(&mut self) -> &mut T { self.0.get_mut() }
+        fn lock<'a>(&'a self, _mask: &'a IrqMask<'_>) -> spin::MutexGuard<'a, T> {
+            self.0.lock()
+        }
+    }
     /// Non-cloneable assignment authority, consumed by the component backend.
     pub struct AssignedComponentId(ComponentId);
     impl AssignedComponentId {
@@ -498,8 +508,8 @@ mod production {
         vm: Option<VmAdmission>,
         files: ManuallyDrop<Arc<SharedFiles>>,
         disk:Option<crate::ext4_native::Mount<'static,'static>>,
-        waits: spin::Mutex<WaitRegistry>,
-        tasks: spin::Mutex<Vec<Option<TaskName>>>,
+        waits: RegistryLock<WaitRegistry>,
+        tasks: RegistryLock<Vec<Option<TaskName>>>,
     }
     impl Backend {
         pub(crate) fn benchmark_guarded_mapping(&self,count:usize)->Result<NativeMapping> {
@@ -535,7 +545,7 @@ mod production {
             Ok(Self { host, frames, scheduler, component, hooks, vm: None,
                 disk:None,
                 files: ManuallyDrop::new(Arc::new(SharedFiles { store: spin::Mutex::new(FileStore::new(max_file_len, policy, now)?) })),
-                waits: spin::Mutex::new(WaitRegistry::new()), tasks: spin::Mutex::new(Vec::new()) })
+                waits: RegistryLock::new(WaitRegistry::new()), tasks: RegistryLock::new(Vec::new()) })
         }
         /// Install before publishing any capabilities. The retained service and
         /// scheduler must outlive this backend. No RAM fallback follows errors.
@@ -636,7 +646,7 @@ mod production {
             self.check(); let _mask = IrqMask::new(self.host);
             if name.contains(&0) { return Err(Error::NameTooLong); }
             let id = TaskId::assigned(u32::try_from(native.get()).map_err(|_| Error::Overflow)?)?;
-            let mut tasks = self.tasks.lock();
+            let mut tasks = self.tasks.lock(&_mask);
             if tasks.iter().flatten().any(|t| t.id == id) { return Err(Error::AlreadyExists); }
             let mut bytes=Vec::new();bytes.try_reserve_exact(name.len()).map_err(|_|Error::Exhausted)?;bytes.extend_from_slice(name);
             let entry=TaskName { id, native, name: bytes, length: name.len(), foreign };
@@ -648,7 +658,7 @@ mod production {
         /// Parent has joined this task off-stack and removed its TCB registry.
         pub unsafe fn unregister_joined_task(&self, native: ThreadId) -> Result<()> {
             self.check(); let _mask = IrqMask::new(self.host);
-            let mut tasks = self.tasks.lock();
+            let mut tasks = self.tasks.lock(&_mask);
             let slot = tasks.iter_mut().find(|t| t.as_ref().is_some_and(|t| t.native == native)).ok_or(Error::Missing)?;
             *slot = None; Ok(())
         }
@@ -658,7 +668,7 @@ mod production {
         /// TCB registration; no execution or future publication remains possible.
         pub unsafe fn unregister_unstarted_task(&self,native:ThreadId)->Result<()> {
             self.check(); let _mask=IrqMask::new(self.host);
-            let mut tasks=self.tasks.lock();
+            let mut tasks=self.tasks.lock(&_mask);
             let slot=tasks.iter_mut().find(|t|t.as_ref().is_some_and(|t|t.native==native)).ok_or(Error::Missing)?;
             *slot=None; Ok(())
         }
@@ -1030,13 +1040,13 @@ mod production {
         fn task_id(&self) -> TaskId {
             self.check(); let _mask = IrqMask::new(self.host);
             let native = self.scheduler().current_id();
-            let tasks = self.tasks.lock();
+            let tasks = self.tasks.lock(&_mask);
             tasks.iter().flatten().find(|t| t.native == native).map(|t| t.id).unwrap_or_else(|| backend_failure!(self.hooks.fatal))
         }
         fn set_task_name(&self, task: TaskId, name: &[u8]) -> Result<()> {
             self.check();
             let _mask = IrqMask::new(self.host);
-            let mut tasks = self.tasks.lock();
+            let mut tasks = self.tasks.lock(&_mask);
             let t = tasks.iter_mut().flatten().find(|t| t.id == task).ok_or(Error::Missing)?;
             t.name.try_reserve(name.len().saturating_sub(t.name.len())).map_err(|_| Error::Exhausted)?;
             t.name.clear();
@@ -1046,7 +1056,7 @@ mod production {
         }
         fn task_name(&self, task: TaskId, out: &mut [u8]) -> Result<usize> {
             self.check(); let _mask = IrqMask::new(self.host);
-            let tasks = self.tasks.lock();
+            let tasks = self.tasks.lock(&_mask);
             let t = tasks.iter().flatten().find(|t| t.id == task).ok_or(Error::Missing)?;
             copy_output(&t.name[..t.length], out)
         }
@@ -1064,7 +1074,7 @@ mod production {
             let address = word as *const AtomicI32 as usize;
             let token = {
                 let _mask = IrqMask::new(self.host);
-                self.waits.lock().acquire(address)?
+                self.waits.lock(&_mask).acquire(address)?
             };
             // Arc pins token outside registry lock; C caller pins word mapping.
             // Single CPU cooperative execution: no task runs in the gap; IRQ
@@ -1078,7 +1088,7 @@ mod production {
             let result = self.scheduler().wait(&token, deadline, &mut || word.load(Ordering::Acquire) == expected);
             {
                 let _mask = IrqMask::new(self.host);
-                self.waits.lock().release(address);
+                self.waits.lock(&_mask).release(address);
                 drop(token);
             }
             fence(Ordering::Acquire);
@@ -1086,7 +1096,7 @@ mod production {
         }
         fn wake(&self, word: &AtomicI32, wake: Wake) -> Result<usize> {
             self.check(); let _mask = IrqMask::new(self.host);
-            let token = self.waits.lock().find(word as *const AtomicI32 as usize);
+            let token = self.waits.lock(&_mask).find(word as *const AtomicI32 as usize);
             fence(Ordering::Release);
             Ok(token.map_or(0, |token| self.scheduler().wake(&token, wake == Wake::All)))
         }
@@ -1096,7 +1106,7 @@ mod production {
             let allowed = {
                 let _mask = IrqMask::new(self.host);
                 let native = self.scheduler().current_id();
-                self.tasks.lock().iter().flatten().any(|t| t.native == native && t.foreign)
+                self.tasks.lock(&_mask).iter().flatten().any(|t| t.native == native && t.foreign)
             };
             if !allowed { backend_failure!(self.hooks.fatal); }
             // All backend locals here are Copy; no guard or reference to registry

@@ -2,7 +2,7 @@
 use alloc::sync::{Arc, Weak};
 use aluminos_net::MacAddress;
 use aluminos_usb::ethernet::channel::{self, Client, Notify, Owner};
-use crate::browser_http::Channel;
+use crate::{browser_http::Channel, local_lock::LocalLock};
 
 #[derive(Clone, Copy)]
 struct TxStats {
@@ -13,24 +13,25 @@ struct TxStats {
     last_rate: Option<u32>,
     last_failure: Option<u8>,
 }
-static TX: spin::Mutex<TxStats> = spin::Mutex::new(TxStats {
+static TX: LocalLock<TxStats> = LocalLock::new(TxStats {
     packets: 0, failures: 0, retries: 0, airtime_us: 0, last_rate: None, last_failure: None,
 });
 pub(crate) fn observe_tx(report: aluminos_iwlwifi::context::TxReport) {
-    let mut stats = TX.lock();
-    stats.packets += 1;
-    stats.retries += u64::from(report.retries);
-    stats.airtime_us += u64::from(report.airtime_us);
-    if matches!(report.status, 1 | 2) {
-        stats.last_rate = Some(report.rate_flags);
-    } else {
-        stats.failures += 1;
-        stats.last_failure = Some(report.status);
-    }
+    TX.with(|stats| {
+        stats.packets += 1;
+        stats.retries += u64::from(report.retries);
+        stats.airtime_us += u64::from(report.airtime_us);
+        if matches!(report.status, 1 | 2) {
+            stats.last_rate = Some(report.rate_flags);
+        } else {
+            stats.failures += 1;
+            stats.last_failure = Some(report.status);
+        }
+    });
 }
 pub(crate) fn describe_tx(out: &mut alloc::string::String) {
     use core::fmt::Write;
-    let stats = *TX.lock();
+    let stats = TX.with(|stats| *stats);
     if stats.packets != 0 {
         let _ = writeln!(out, "wifi tx-completed={} failed={} retries={} airtime-us={} last-rate-flags={:x?} last-failure={:x?}",
             stats.packets, stats.failures, stats.retries, stats.airtime_us, stats.last_rate, stats.last_failure);
@@ -38,8 +39,8 @@ pub(crate) fn describe_tx(out: &mut alloc::string::String) {
 }
 
 type Handoff = (Client, Option<alloc::boxed::Box<aluminos_network::Network>>);
-static CLIENT: spin::Mutex<Option<Handoff>> = spin::Mutex::new(None);
-static WORKER: spin::Mutex<Option<Weak<Channel>>> = spin::Mutex::new(None);
+static CLIENT: LocalLock<Option<Handoff>> = LocalLock::new(None);
+static WORKER: LocalLock<Option<Weak<Channel>>> = LocalLock::new(None);
 
 static PENDING: aluminos_usb::ethernet::deferred::Deferred = aluminos_usb::ethernet::deferred::Deferred::new();
 struct Direct;
@@ -47,12 +48,12 @@ impl Notify for Direct {
     fn request(&self) {
         // During boot the caller polls the AX211 directly. SMP notification
         // becomes necessary once the network worker has subscribed.
-        if WORKER.lock().as_ref().is_some_and(|w|w.strong_count()!=0) {
+        if WORKER.with(|slot| slot.as_ref().is_some_and(|w| w.strong_count() != 0)) {
             crate::browser_smp::notify_home(0);
         }
     }
     fn completion(&self) {
-        let worker = WORKER.lock().as_ref().and_then(Weak::upgrade);
+        let worker = WORKER.with(|slot| slot.as_ref().and_then(Weak::upgrade));
         if let Some(worker) = worker { worker.irq_wake(); }
     }
 }
@@ -64,13 +65,22 @@ impl Notify for Wake {
 }
 pub(crate) fn publish(mac: [u8; 6]) -> Owner {
     let (owner, client) = channel::pair(MacAddress(mac), Arc::new(Wake));
-    let old = CLIENT.lock().replace((client,None));
+    let old = CLIENT.with(|slot| slot.replace((client, None)));
     drop(old);
     Wake.completion();
     owner
 }
-pub(crate) fn subscribe(worker: &Arc<Channel>) { *WORKER.lock() = Some(Arc::downgrade(worker)); }
-pub(crate) fn claim() -> Option<Handoff> { CLIENT.lock().take() }
+pub(crate) fn subscribe(worker: &Arc<Channel>) { WORKER.with(|slot| *slot = Some(Arc::downgrade(worker))); }
+pub(crate) fn claim() -> Option<Handoff> { CLIENT.with(Option::take) }
+
+// A losing handoff may own TCP sockets and notify on drop. Retire it only
+// after releasing the publication lock.
+fn restore(handoff: Handoff) {
+    let mut candidate = Some(handoff);
+    CLIENT.with(|slot| {
+        if slot.is_none() { *slot = candidate.take(); }
+    });
+}
 
 pub(crate) fn early_journal(
     host: &crate::acpi_host::BootstrapHost,
@@ -101,9 +111,9 @@ pub(crate) fn early_journal(
     if let Some((client,network))=transport {
         // The DHCP client and management listener belong to the link even
         // when the collector disconnects or the upload times out.
-        CLIENT.lock().get_or_insert((client,Some(alloc::boxed::Box::new(network))));
+        restore((client, Some(alloc::boxed::Box::new(network))));
     } else if let Some(client)=available {
-        CLIENT.lock().get_or_insert((client,None));
+        restore((client, None));
     } else if radio.association.is_none() {
         if let Some(profile)=radio.profile.take() {crate::shell_native::autoconnect(profile);}
     }

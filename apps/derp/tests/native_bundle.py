@@ -74,7 +74,7 @@ class KernelLibraryInputs(unittest.TestCase):
         self.case=tempfile.TemporaryDirectory(dir=self.out);self.addCleanup(self.case.cleanup);self.root=Path(self.case.name);self.files=self.root/'files';self.files.mkdir();(self.files/'note.txt').write_bytes(b'native');self.manifest=self.root/'manifest.json';self.sha=bundle.freeze(self.files,self.manifest,library=True)
     def run_build(self,values):
         env={key:value for key,value in os.environ.items() if not key.startswith('ALUMINOS_DERP_') and key!='CARGO_FEATURE_TEST_BROWSER_SHELL'};env.update({'OUT_DIR':str(self.root),'CARGO_MANIFEST_DIR':str(ROOT/'kernel')});env.update(values);return subprocess.run([str(self.binary)],env=env,capture_output=True,text=True)
-    def inputs(self):return {'ALUMINOS_DERP_LIBRARY':str(self.files),'ALUMINOS_DERP_LIBRARY_MANIFEST':str(self.manifest),'ALUMINOS_DERP_LIBRARY_SHA256':self.sha,'ALUMINOS_DERP_ASSETS':'explicit-frontend','CARGO_FEATURE_TEST_BROWSER_SHELL':'1'}
+    def inputs(self):return {'ALUMINOS_DERP_LIBRARY':str(self.files),'ALUMINOS_DERP_LIBRARY_MANIFEST':str(self.manifest),'ALUMINOS_DERP_LIBRARY_SHA256':self.sha,'ALUMINOS_DERP_ASSETS':'explicit-frontend'}
     def test_absent_library_keeps_empty_table(self):
         result=self.run_build({});self.assertEqual(result.returncode,0,result.stderr);self.assertIn('FILES:&[(&str,&[u8])]=&[]',(self.root/'derp-library.rs').read_text())
     def test_each_partial_input_and_missing_composition_reject(self):

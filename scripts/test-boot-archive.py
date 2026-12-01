@@ -72,6 +72,9 @@ class BootArchiveTest(unittest.TestCase):
             identity = bytes(range(16))
             archive.select(identity)
             header = (65536).to_bytes(8, 'big') + identity
+            trace = b'x' * 1024
+            self.assertEqual(decode_journal(header + len(trace).to_bytes(2, 'big') + trace),
+                             (header, trace))
             result, fault = decode_journal(header + b'\0\x05fatal' + b'older messages')
             self.assertEqual(result, header + b'older messages')
             archive.fatal(fault)

@@ -1,3 +1,4 @@
+#![cfg(test)]
 extern crate alloc;
 #[path="../../../kernel/src/text_guest.rs"]
 mod guest;

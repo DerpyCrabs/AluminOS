@@ -9,6 +9,11 @@ pub fn endpoint() -> aluminos_network::Endpoint {
 /// The authenticated prelaunch timestamp bounds stale/mismatched clock inputs.
 /// Actual time comes from KVM PTP, never the ARM counter's unspecified epoch.
 pub fn wall_time(stamp: u64, _now_ns: u64) -> Option<(u64, u32)> {
+    if !HVC.load(core::sync::atomic::Ordering::Acquire) {
+        let &(seconds, origin) = RTC.get()?;
+        let elapsed = _now_ns.checked_sub(origin)?;
+        return Some((seconds.checked_add(elapsed / 1_000_000_000)?, (elapsed % 1_000_000_000) as u32));
+    }
     let ns = crate::arch::wall_clock::unix_nanos().ok()?;
     let seconds = ns / 1_000_000_000;
     (seconds.checked_sub(stamp)? <= 300)
@@ -36,11 +41,41 @@ impl Clock {
     }
 }
 
-pub type SystemClock = Clock;
+static RTC: spin::Once<(u64, u64)> = spin::Once::new();
+static HVC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const PL031_BASE: u64 = 0x0901_0000;
+pub(crate) fn rtc_resource(fadt: &[u8]) -> Option<crate::acpi_resources::Resource> {
+    aluminos_acpi::parse_psci(fadt).ok()?;
+    // The QEMU virt board fixes the RTC page alongside its PL011.
+    Some(crate::acpi_resources::Resource { start: PL031_BASE, bytes: 4096, space: crate::acpi_resources::Space::Memory })
+}
+
+pub(crate) fn capture_rtc(host: &crate::acpi_host::BootstrapHost, fadt: &[u8]) {
+    use aluminos_acpi::host::Host;
+    HVC.store(aluminos_acpi::parse_psci(fadt).is_ok_and(|p| p.compliant && p.use_hvc),
+        core::sync::atomic::Ordering::Release);
+    let sample = host.read_board_rtc(PL031_BASE);
+    if let Some(seconds) = sample { RTC.call_once(|| (seconds, host.now_ns())); }
+}
+
+pub enum SystemClock { Ptp(Clock), Rtc { seconds: u64, origin: u64 }, Boot { seconds: u64, origin: u64 } }
 impl SystemClock {
     pub fn start(stamp:u64,host:&'static crate::acpi_host::BootstrapHost,_frames:&'static crate::frame_owner::Frames)->Option<Self> {
         use aluminos_acpi::host::Host;
-        Self::new(stamp,host.now_ns())
+        if HVC.load(core::sync::atomic::Ordering::Acquire) {
+            if let Some(clock) = Clock::new(stamp,host.now_ns()) { return Some(Self::Ptp(clock)); }
+        }
+        Some(match RTC.get().copied() {
+            Some((seconds, origin)) => Self::Rtc { seconds, origin },
+            None => Self::Boot { seconds: stamp, origin: host.now_ns() },
+        })
+    }
+    pub fn read(&self, now_ns: u64) -> Option<(u64, u32)> {
+        match self {
+            Self::Ptp(clock) => clock.read(now_ns).or_else(|| crate::native_http::fallback_time(now_ns, RTC.get().copied())),
+            Self::Rtc { seconds, origin } | Self::Boot { seconds, origin } =>
+                crate::native_http::fallback_time(now_ns, Some((*seconds, *origin))),
+        }
     }
     pub fn read_observed(&self,now_ns:u64,_report:impl FnOnce(core::fmt::Arguments<'_>))->Option<(u64,u32)> {
         self.read(now_ns)

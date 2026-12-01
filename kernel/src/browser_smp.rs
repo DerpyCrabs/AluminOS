@@ -10,24 +10,23 @@ struct InputWake {
     irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>,
     display:Option<(usize,aluminos_platform::IrqSource)>,
 }
-static INPUT: spin::Mutex<Option<InputWake>> = spin::Mutex::new(None);
+static INPUT: crate::local_lock::LocalLock<Option<InputWake>> = crate::local_lock::LocalLock::new(None);
 pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>) {
     assert!(!irqs.is_empty());
     assert!(irqs.iter().all(|irq|irq.home()==irqs[0].home()));
     let home=irqs[0].home();
     let display=owner.display_wake_source();
-    {
-        let mut input=INPUT.lock();
+    INPUT.with(|input| {
         assert!(input.is_none());
         *input=Some(InputWake {owner,irqs,display});
-    }
+    });
     notify_home(home);
 }
 /// Serialize with the short Rust-only notification. No reference to the owner
 /// leaves this lock; after return a late device IRQ cannot enter its executor.
 /// Call before publishing terminal context or stopping native producers.
-pub(crate) fn detach_input() { *INPUT.lock()=None; }
+pub(crate) fn detach_input() { drop(INPUT.with(Option::take)); }
 struct Services {
     namespace: crate::ext4_smp::Home,
     scheduler: &'static Scheduler<'static, ClockIrq<'static>>,
@@ -49,20 +48,20 @@ impl HomeService for Services {
     fn irq_observations(&self) -> aluminos_platform::IrqObservations {
         let mut result:aluminos_platform::IrqObservations=self.irq_observation().into();
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
-        if let Some(input)=INPUT.lock().as_ref() {
+        INPUT.with(|input| {
+            let Some(input) = input.as_ref() else { return };
             if let Some((target,source))=input.display {if target==home {assert!(result.add(source.observe()));}}
             for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
                 assert!(result.add(irq.observe()));
             }
-        }
+        });
         result
     }
     fn before_run(&mut self) {
         if crate::ext4_smp::active() {self.namespace.before_run();return;}
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
         let mut delivered=alloc::vec::Vec::new();
-        {
-            let input=INPUT.lock();
+        INPUT.with(|input| {
             if let Some(input)=input.as_ref() {
                 if let Some((target,source))=input.display {
                     if target==home {
@@ -86,7 +85,7 @@ impl HomeService for Services {
                     }
                 }
             }
-        }
+        });
         for (index,id,count,local) in delivered {
                 crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
         }

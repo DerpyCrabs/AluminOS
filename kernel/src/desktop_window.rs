@@ -2,6 +2,7 @@
 //! reference until imported or rejected. Only the compositor edits its scene.
 use alloc::collections::{BTreeMap,VecDeque};
 use core::ffi::c_void;
+use crate::local_lock::LocalLock;
 use aluminos_scheduler::Thread;
 use crate::mesa_gpu::PublishedGpuImage;
 use crate::native_window::{Geometry,Output};
@@ -19,21 +20,21 @@ enum Endpoint {
 }
 // The compositor owns immutable HWCONFIG until all application workers join.
 unsafe impl Send for Endpoint {}
-static ENDPOINT:spin::Mutex<Option<Endpoint>>=spin::Mutex::new(None);
+static ENDPOINT:LocalLock<Option<Endpoint>>=LocalLock::new(None);
 pub(crate) fn install(scanout:Option<usize>,owner:*mut c_void,snapshot:crate::intel_application::Snapshot,
     frames:&'static crate::frame_owner::Frames,timing:aluminos_display::edid::Timing) {
     let mode=Output{geometry:Geometry{x:0,y:0,width:timing.width,height:timing.height},refresh:timing.refresh_millihz().unwrap()};
-    crate::arch::runtime::with_local_interrupts_masked(||{
-        assert!(ENDPOINT.lock().replace(Endpoint::Intel{scanout,owner:owner as usize,snapshot,frames,mode}).is_none());
+    ENDPOINT.with(|endpoint| {
+        assert!(endpoint.replace(Endpoint::Intel{scanout,owner:owner as usize,snapshot,frames,mode}).is_none());
     });
 }
 pub(crate) fn install_nvidia(owner:usize,info:crate::nvidia_gsp_init::RenderInfo,mode:Output){
-    crate::arch::runtime::with_local_interrupts_masked(||{
-        assert!(ENDPOINT.lock().replace(Endpoint::Nvidia{owner,info,mode}).is_none());
+    ENDPOINT.with(|endpoint| {
+        assert!(endpoint.replace(Endpoint::Nvidia{owner,info,mode}).is_none());
     });
 }
-pub(crate) fn uninstall(){crate::arch::runtime::with_local_interrupts_masked(||ENDPOINT.lock().take());}
-fn endpoint()->Option<Endpoint>{crate::arch::runtime::with_local_interrupts_masked(||*ENDPOINT.lock())}
+pub(crate) fn uninstall(){ENDPOINT.with(Option::take);}
+fn endpoint()->Option<Endpoint>{ENDPOINT.with(|endpoint| *endpoint)}
 use core::sync::atomic::{AtomicU8,Ordering};
 const DESKTOP:u8=0;
 const REQUESTED:u8=1;
@@ -45,12 +46,11 @@ struct FullscreenSeat {
     reports: aluminos_usb::input_queue::Queue,
     keys: crate::shutdown_chord::Keys,
 }
-static INPUT:spin::Mutex<Option<FullscreenSeat>>=spin::Mutex::new(None);
+static INPUT:LocalLock<Option<FullscreenSeat>>=LocalLock::new(None);
 
 pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_input::Event>>){
     if batches.is_empty() || SCANOUT.load(Ordering::Acquire)!=EXCLUSIVE{return;}
-    let shutdown=crate::arch::runtime::with_local_interrupts_masked(||{
-        let mut focus=INPUT.lock();
+    let shutdown=INPUT.with(|focus| {
         if SCANOUT.load(Ordering::Acquire)!=EXCLUSIVE{return false;}
         let seat=focus.get_or_insert_with(Default::default);
         let mut shutdown=false;
@@ -64,9 +64,10 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
 }
 
 pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
-    crate::arch::runtime::with_local_interrupts_masked(||{
-        if let Some(seat)=INPUT.lock().as_mut(){seat.reports.drain(aluminos_usb::input_queue::MAX_BATCHES,sink);}
-    });
+    let reports = INPUT.with(|focus| focus.as_mut().map(|seat| core::mem::take(&mut seat.reports)));
+    if let Some(mut reports) = reports {
+        reports.drain(aluminos_usb::input_queue::MAX_BATCHES + 1, sink);
+    }
 }
 pub(crate) fn scanout_requested()->bool{SCANOUT.load(Ordering::Acquire)!=DESKTOP}
 pub(crate) fn suspend_scanout(mut retired:impl FnMut()->Result<bool,i32>)->Result<bool,i32>{
@@ -121,7 +122,7 @@ pub extern "C" fn aluminos_desktop_sdl_start()->bool {
 pub extern "C" fn aluminos_desktop_sdl_stop(){
     crate::native_application::stop();
     if SCANOUT.compare_exchange(EXCLUSIVE,RESTORING,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-        crate::arch::runtime::with_local_interrupts_masked(||INPUT.lock().take());
+        INPUT.with(Option::take);
         push(Update::Resume);
     }
     SDL_ACTIVE.store(false,Ordering::Release);
@@ -133,9 +134,9 @@ enum Update {
 // Fence polling and release run on the compositor, and the WSI holds each slot
 // until its release and fence completion. No producer stack address is queued.
 unsafe impl Send for Update {}
-static UPDATES:spin::Mutex<VecDeque<Update>>=spin::Mutex::new(VecDeque::new());
+static UPDATES:LocalLock<VecDeque<Update>>=LocalLock::new(VecDeque::new());
 fn push(update:Update){
-    crate::arch::runtime::with_local_interrupts_masked(||UPDATES.lock().push_back(update));
+    UPDATES.with(|state| state.push_back(update));
     shell_owner().notify_compositor();
 }
 pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled));}
@@ -144,8 +145,7 @@ pub(crate) fn close(id:u64){push(Update::Close(id));}
 unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:bool,image:*const PublishedGpuImage)->i32 {
     if image.is_null() || chain==0 || id==0{return -3;}
     let frame=Update::Frame(id,chain,unsafe{image.read()});
-    let displaced=crate::arch::runtime::with_local_interrupts_masked(||{
-        let mut updates=UPDATES.lock();
+    let displaced=UPDATES.with(|updates| {
         let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_)) if *w==id && *c==chain){
             updates.pop_back()
         }else{None};
@@ -169,15 +169,15 @@ impl Windows {
         self.mapped.iter().find_map(|(&id,&(w,_))|(w==window).then_some(id))
     }
 }
-static CLOSE_REQUESTS:spin::Mutex<alloc::collections::BTreeSet<u64>>=spin::Mutex::new(alloc::collections::BTreeSet::new());
+static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
 pub(crate) fn request_close(id:u64) {
-    crate::arch::runtime::with_local_interrupts_masked(||CLOSE_REQUESTS.lock().insert(id));
+    CLOSE_REQUESTS.with(|state| state.insert(id));
 }
 pub(crate) fn take_close(id:u64)->bool {
-    crate::arch::runtime::with_local_interrupts_masked(||CLOSE_REQUESTS.lock().remove(&id))
+    CLOSE_REQUESTS.with(|state| state.remove(&id))
 }
 pub(crate) fn tick(owner:&BrowserOwner)->bool {
-    let Some(update)=crate::arch::runtime::with_local_interrupts_masked(||UPDATES.lock().pop_front()) else{return false};
+    let Some(update)=UPDATES.with(|state| state.pop_front()) else{return false};
     match update {
         Update::Fullscreen(id,enabled)=>owner.state(|s|{
             let windows=&mut s.sdl_windows;
@@ -197,7 +197,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             let height=image.height;
             let imported=owner.import_window_image(&image);
             if let Err(1)=imported {
-                crate::arch::runtime::with_local_interrupts_masked(||UPDATES.lock().push_front(Update::Frame(id,chain,image)));
+                UPDATES.with(|state| state.push_front(Update::Frame(id,chain,image)));
                 return false;
             }
             let frame=match imported {

@@ -1,7 +1,7 @@
 //! Exercise the actual foreign surface registry using admitted CPU identities.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::{native_surfaces::{Registry, WriteView, Error}, arch::smp_frames::{barrier, ROUNDS}};
+use crate::{native_surfaces::{Registry, WriteView, Layout, Prepared, Error}, arch::smp_frames::{barrier, ROUNDS}};
 use aluminos_scene::SurfaceError;
 static REGISTRY: spin::Mutex<Option<Arc<Registry<usize>>>> = spin::Mutex::new(None);
 static ADDRESSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -18,7 +18,9 @@ pub(crate) fn finish() -> bool {
 pub(crate) fn rounds(id: usize) -> u64 { COMPLETED[id].load(Ordering::Acquire) }
 pub(crate) fn exercise(id: usize, ticks: fn() -> u64, frequency: u64) -> Result<(), &'static str> {
     let registry = REGISTRY.lock().clone().ok_or("surface registry absent")?;
-    let view = registry.create(id as u64, 16, 16, id).map_err(|_| "surface create")?;
+    let layout = Layout { width: 16, height: 16, x: 0, y: 0 };
+    let prepared = Prepared::new(16, 16, layout).map_err(|_| "surface allocation")?;
+    let view = registry.install(id as u64, prepared, id).map_err(|_| "surface create")?;
     registry.bind(view.handle, id + 1, id).map_err(|_| "surface bind")?;
     ADDRESSES[id].store(view.pixels as u64, Ordering::Release);
     for round in 0..ROUNDS {

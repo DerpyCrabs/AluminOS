@@ -18,7 +18,7 @@ pub(crate) struct Hooks {
     pub service: fn(&'static Scheduler<'static, ClockIrq<'static>>, &'static Frames) -> Box<dyn HomeService>,
     pub log: fn(core::fmt::Arguments<'_>),
 }
-struct State { hooks: Hooks, host:&'static BootstrapHost, homes:Homes<ClockIrq<'static>>, domain:Arc<WaitDomain>, primary:spin::Mutex<Option<&'static aluminos_platform::Binding>> }
+struct State { hooks: Hooks, host:&'static BootstrapHost, homes:Homes<ClockIrq<'static>>, domain:Arc<WaitDomain>, primary:spin::Once<&'static aluminos_platform::Binding> }
 static STATE:AtomicPtr<State>=AtomicPtr::new(ptr::null_mut());
 static READY:AtomicU64=AtomicU64::new(0);
 static STOP:AtomicBool=AtomicBool::new(false);
@@ -51,7 +51,7 @@ fn install(cpu:usize){
     let s=state();
     // SAFETY: current admitted fixed CPU, real Host, no foreign execution yet;
     // handlers count only, no context switch or unwind under scheduler locks.
-    let scheduler=require(unsafe{Scheduler::new_on_cpu(ClockIrq::new(s.host),64,s.domain.clone(),cpu)});
+    let scheduler=require(unsafe{Scheduler::new_on_cpu(ClockIrq::new(s.host),256,s.domain.clone(),cpu)});
     // SAFETY: preserve pinning by retaining the allocation permanently.
     let scheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
     require(s.homes.install(scheduler));
@@ -81,11 +81,12 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
 /// task, mutable device borrow or concurrent mapping mutation during AP join.
 pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapHost,hooks:Hooks)->arch::smp::Running {
     let cpus=prepared.cpu_count();
-    let domain=require(WaitDomain::new(256,cpus,Arc::new(Wake)));
+    crate::HEAP.enable_cpu_slabs(cpus);
+    let domain=require(WaitDomain::new(2048,cpus,Arc::new(Wake)));
     // SAFETY: fixed architecture CPU identity, counter-only IRQs never call
     // Homes; every scheduler remains pinned and only its home dereferences it.
-    let homes=require(unsafe{Homes::new(domain.clone(),64,arch::runtime::current_cpu_index)});
-    let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Mutex::new(None)}));
+    let homes=require(unsafe{Homes::new(domain.clone(),256,arch::runtime::current_cpu_index)});
+    let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Once::new()}));
     assert!(STATE.compare_exchange(ptr::null_mut(),s,Ordering::Release,Ordering::Relaxed).is_ok());
     if !crate::smp_host_probe::enabled() { install(0); }
     (hooks.log)(format_args!("AluminOS: SMP BEGIN cpus={cpus}"));
@@ -96,7 +97,7 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
         require(crate::smp_host_probe::primary(host, &running));
         install(0);
     }
-    *state().primary.lock()=Some(running.primary_counter());
+    state().primary.call_once(|| running.primary_counter());
     let start=host.now_ns();
     while READY.load(Ordering::Acquire)!=online_mask() {
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
@@ -120,7 +121,7 @@ pub(crate) fn stop_joined(){
 
 pub(crate) fn epoch()->u64{state().domain.epoch(0)}
 pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>,irq_observed:impl Into<aluminos_platform::IrqObservations>){
-    let s=state();let wake=(*s.primary.lock()).expect("primary wake publication");
+    let s=state();let wake=*s.primary.get().expect("primary wake publication");
     let mut irq_observed=irq_observed.into();
     if !irq_observed.merge(crate::completion_event::observations(0)){return;}
     crate::completion_event::service(0);

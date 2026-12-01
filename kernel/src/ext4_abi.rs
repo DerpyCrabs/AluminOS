@@ -30,9 +30,9 @@ unsafe extern "C" fn free(pointer:*mut c_void){
     unsafe{let base=pointer.cast::<u8>().sub(16);let length=base.cast::<usize>().read();
         if FIXTURE.get().anon_free(base.cast(),length)!=0{fatal()}}
 }
-static FAILURE:spin::Mutex<Option<&'static str>>=spin::Mutex::new(None);
-pub fn failure()->Option<&'static str>{*FAILURE.lock()}
-macro_rules! checked {($call:expr)=>{{let code=$call;if code==0{Ok(())}else{*FAILURE.lock()=Some(stringify!($call));Err(n::Error::Io)}}};}
+static FAILURE:crate::local_lock::LocalLock<Option<&'static str>>=crate::local_lock::LocalLock::new(None);
+pub fn failure()->Option<&'static str>{FAILURE.with(|failure| *failure)}
+macro_rules! checked {($call:expr)=>{{let code=$call;if code==0{Ok(())}else{FAILURE.with(|failure| *failure=Some(stringify!($call)));Err(n::Error::Io)}}};}
 
 pub fn qualify(backend:&'static Backend,channel:&Channel<'_>,thread:&dyn Thread)->n::Result<()>{
     let runtime={let _mask=backend.mask();

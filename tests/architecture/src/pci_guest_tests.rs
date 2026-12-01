@@ -65,7 +65,6 @@ fn pci_guest_bounds_roots_windows_and_empty_input() {
     assert!(project_root(0, 0, (0..17).map(|n| bus(n, 1))).is_err());
     let root = project_root(0, 0, [bus(0, 1)].into_iter()).unwrap();
     assert_eq!(validate_roots(&[root; 17]), Err(PreflightError::Capacity));
-    assert_eq!(MAX_FUNCTIONS, 128);
 }
 #[test]
 fn pci_guest_width_address_conversion_preserves_values_and_bounds() {

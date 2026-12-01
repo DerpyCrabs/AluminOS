@@ -3,7 +3,7 @@
 extern crate alloc;
 pub mod flow;
 use alloc::{
-    string::{String, ToString},
+    string::String,
     vec::Vec,
 };
 use core::{
@@ -109,10 +109,12 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
     })?;
     let explicit_port=authority.contains(&b':');
     let (server_name,port)=parsed.into_parts();
-    let mut canonical_authority = server_name.as_bytes().to_vec();
+    let mut canonical_authority = String::new();
+    canonical_authority.try_reserve(server_name.len() + 6).map_err(|_| Error::Other)?;
+    canonical_authority.push_str(&server_name);
     if explicit_port {
-        canonical_authority.push(b':');
-        canonical_authority.extend_from_slice(port.to_string().as_bytes());
+        use core::fmt::Write;
+        write!(canonical_authority, ":{port}").map_err(|_| Error::Other)?;
     }
     let suffix = rest[end..].split(|b| *b == b'#').next().unwrap();
     let mut path = Vec::new();
@@ -124,7 +126,7 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
     Ok((
         ParsedOrigin {
             server_name,
-            authority: canonical_authority,
+            authority: canonical_authority.into_bytes(),
             port,
         },
         path,

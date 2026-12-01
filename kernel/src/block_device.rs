@@ -5,9 +5,12 @@ use alloc::sync::Arc;
 use aluminos_block::{BlockDevice,Completion,Error,Geometry};
 use crate::{acpi_host::BootstrapHost,completion_event::{Event,Registration}};
 pub(crate) struct Setup {event:Option<Arc<Event>>,target:Option<crate::arch::smp::ServiceDestination>,frames:Option<&'static crate::frame_owner::Frames>}
-pub(crate) type Wake=Arc<spin::Mutex<Setup>>;
+pub(crate) type Wake=Arc<crate::local_lock::LocalLock<Setup>>;
 pub(crate) fn configure(wake:&Wake,event:Arc<Event>,target:crate::arch::smp::ServiceDestination,frames:&'static crate::frame_owner::Frames){
-    let mut setup=wake.lock();assert!(setup.event.is_none());setup.event=Some(event);setup.target=Some(target);setup.frames=Some(frames);
+    wake.with(|setup| {
+        assert!(setup.event.is_none());
+        setup.event=Some(event);setup.target=Some(target);setup.frames=Some(frames);
+    });
 }
 pub(crate) struct NativeBlock {
     driver:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
@@ -20,7 +23,7 @@ pub(crate) struct NativeBlock {
 }
 impl NativeBlock {
     pub(crate) fn new(driver:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,source:crate::arch::irq_boot::ServiceSource,host:&'static BootstrapHost)->(Self,Wake){
-        let wake=Arc::new(spin::Mutex::new(Setup{event:None,target:None,frames:None}));
+        let wake=Arc::new(crate::local_lock::LocalLock::new(Setup{event:None,target:None,frames:None}));
         (Self{driver,host,source:Some(source),route:None,registration:None,wake:wake.clone(),failed:false},wake)
     }
     fn arm(&mut self)->Result<bool,Error>{
@@ -29,16 +32,20 @@ impl NativeBlock {
         if self.route.is_none(){
             // Mount admission may poll before schedulers exist. The production
             // service installs its shared request/IRQ event before publication.
-            let (event,target,frames)={let mut setup=self.wake.lock();
-                (setup.event.clone().ok_or(Error::Unsupported)?,setup.target.take().ok_or(Error::Device)?,setup.frames.ok_or(Error::Device)?)};
+            let (event,target,frames)=self.wake.with(|setup| {
+                let event = setup.event.clone().ok_or(Error::Unsupported)?;
+                let frames = setup.frames.ok_or(Error::Device)?;
+                let target = setup.target.take().ok_or(Error::Device)?;
+                Ok::<_, Error>((event, target, frames))
+            })?;
             let source=self.source.take().ok_or(Error::Device)?;
             let route=crate::arch::irq_boot::prepare_service_irq(self.host,source,target,frames).map_err(|_|Error::Device)?;
             // Retain the route before enabling any source. Failure is terminal;
             // the DMA owner is never reset/reused by this adapter.
-            self.route=Some(route);
-            let irq=self.route.as_ref().unwrap().notification;
+            let route=self.route.insert(route);
+            let irq=route.notification;
             self.registration=Some(Registration::with_event(irq.home(),irq.source(),event).ok_or(Error::Resources)?);
-            self.driver.enable_interrupts(self.route.as_ref().unwrap()).map_err(|_|Error::Device)?;
+            self.driver.enable_interrupts(route).map_err(|_|Error::Device)?;
         }
         self.driver.prepare_wait()
     }

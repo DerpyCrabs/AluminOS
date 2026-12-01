@@ -151,7 +151,7 @@ impl FirmwareReset {
         unsafe { firmware_reset(self.0, self.1) }
     }
 }
-pub(crate) use faults::terminal_exception;
+pub(crate) use faults::{describe_terminal_frame, terminal_exception};
 pub(crate) use tco::{renew as renew_trial, reset_active_trial, reset_location, idle_deadline};
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     use core::fmt::Write;

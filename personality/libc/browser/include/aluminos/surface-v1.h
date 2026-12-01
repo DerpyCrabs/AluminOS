@@ -22,6 +22,8 @@ typedef struct {
     uint32_t width, height;
     size_t stride;
 } AluminosSurfaceWriteView;
+/* On rejected geometry, stale view, or insufficient memory, create returns
+ * an all-zero view. Only bind or write a surface with a nonzero handle. */
 AluminosSurfaceWriteView aluminos_surface_v1_create(uint64_t view, uint32_t width, uint32_t height);
 /* Bind an immutable, unique producer identity; never dereferenced by the OS. */
 void aluminos_surface_v1_bind(uint64_t handle, uintptr_t producer);

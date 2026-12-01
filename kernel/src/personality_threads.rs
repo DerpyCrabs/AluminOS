@@ -179,7 +179,7 @@ impl Backend {
         {
             // Only copy counts under the registry borrow. Output never queries
             // Host, execution context, scheduler state or retained TCB pointers.
-            let views=self.records.views();
+            let views={ let _mask=Mask::new(self.host); self.records.views() };
             let used=views.iter().flatten().count();
             let handles=views.iter().flatten().filter(|r|r.has_handle).count();
             let prepared=views.iter().flatten().filter(|r|r.prepared).count();
@@ -382,18 +382,25 @@ unsafe impl NativeServices for Backend {
           };
           match released {
             Ok(value)=>break value,
-            Err(Error::Busy) if self.host.now_ns()<deadline=>{self.scheduler().wait(&self.reclaimed,Some(deadline),&mut ||self.records.leased(|r|r.tcb==tcb));},
+            Err(Error::Busy) if self.host.now_ns()<deadline=>{self.scheduler().wait(&self.reclaimed,Some(deadline),&mut || {
+                let _mask=Mask::new(self.host);
+                self.records.leased(|r|r.tcb==tcb)
+            });},
             Err(error)=>return Err(error),
           }
         };
         if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler {
             homes.notify_home(home).map_err(|_|Error::Denied)?;
         }
+        let still_registered = || {
+            let _mask=Mask::new(self.host);
+            self.records.find(|r|r.id==id).is_some()
+        };
         loop {
             self.reap()?;
-            if self.records.find(|r|r.id==id).is_none(){return Ok(());}
+            if !still_registered(){return Ok(());}
             if self.host.now_ns()>=deadline{return Err(Error::Busy);}
-            self.scheduler().wait(&self.reclaimed,Some(deadline),&mut ||self.records.find(|r|r.id==id).is_some());
+            self.scheduler().wait(&self.reclaimed,Some(deadline),&mut || still_registered());
         }
     }
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack> {

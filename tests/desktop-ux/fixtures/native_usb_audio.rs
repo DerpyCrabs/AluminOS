@@ -13,7 +13,8 @@ mod arch{pub mod runtime{
  pub fn current_cpu_index()->Option<usize>{Some(crate::CPU.load(crate::Ordering::Relaxed) as usize)}
  pub fn with_local_interrupts_masked<T>(f:impl FnOnce()->T)->T{crate::MASK.fetch_add(1,crate::Ordering::Relaxed);let v=f();crate::MASK.fetch_sub(1,crate::Ordering::Relaxed);v}
 }}
-mod native_operation{pub fn active()->bool{crate::ACTIVE.load(crate::Ordering::Relaxed)}}
+#[path="@ROOT@/kernel/src/local_lock.rs"] mod local_lock;
+mod native_operation{pub fn prepare_pcm<const N:usize>(samples:[i16;N],volume:bool)->Option<([i16;N],u64)>{Some(crate::audio_session::prepare_pcm(samples,volume))}pub fn active()->bool{crate::ACTIVE.load(crate::Ordering::Relaxed)}}
 mod application_runtime{
  pub struct Host;impl crate::host::Host for Host{fn now_ns(&self)->u64{100}}
  pub struct Services{pub host:&'static Host}static SERVICES:Services=Services{host:&Host};
@@ -31,17 +32,17 @@ mod usb_audio{
  pub struct Device{generation:u64,pending:usize}
  pub struct Timing{pub periods:u64,pub first_submit_ns:Option<u64>,pub last_complete_ns:Option<u64>,pub max_idle_ns:u64,pub underruns:u64,pub restarts:u64,pub first_restart_packets:u64}
  pub fn list()->Vec<Descriptor>{let generation=GENERATION.load(Ordering::Relaxed);vec![Descriptor{key:generation,format:Format{channels:2,sample_rate:48000,period_frames:480},available:CLAIMED.load(Ordering::Relaxed)!=generation}]}
- pub fn claim(_: &'static application_runtime::Host,key:u64)->Result<Device,Error>{assert_ne!(CLAIMED.swap(key,Ordering::Relaxed),key);Ok(Device{generation:key,pending:0})}
+ pub fn claim(_: &'static application_runtime::Host,key:u64)->Result<Device,Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"claim under session lock");assert_ne!(CLAIMED.swap(key,Ordering::Relaxed),key);Ok(Device{generation:key,pending:0})}
  impl Device{
   pub fn set_queue_depth(&mut self,depth:usize)->Result<(),Error>{assert_eq!(depth,3);Ok(())}
-  pub fn timing(&self)->Result<Timing,Error>{Ok(Timing{periods:0,first_submit_ns:None,last_complete_ns:None,max_idle_ns:0,underruns:0,restarts:0,first_restart_packets:0})}
+  pub fn timing(&self)->Result<Timing,Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"timing under session lock");Ok(Timing{periods:0,first_submit_ns:None,last_complete_ns:None,max_idle_ns:0,underruns:0,restarts:0,first_restart_packets:0})}
   pub fn prepare_wait(&self)->Result<bool,Error>{if self.generation!=GENERATION.load(Ordering::Relaxed){Err(Error::Device)}else{Ok(self.pending<3)}}
   pub fn begin(&mut self,_:u64)->Result<(),Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"begin waited under mask");self.prepare_wait().map(|_|())}
   pub fn end(&mut self,_:u64)->Result<(),Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"end waited under mask");self.pending=0;if FAIL_STOP.load(Ordering::Relaxed){Err(Error::Device)}else{Ok(())}}
  }
  impl QueuedPlayback for Device{
-  fn try_write_period(&mut self,samples:&[i16])->Result<(),Error>{assert!(MASK.load(Ordering::Relaxed)>0);self.prepare_wait()?;if self.pending>=3{return Err(Error::Busy);}assert!(samples.iter().all(|&s|s==12));self.pending+=1;Ok(())}
-  fn poll_period(&mut self)->Result<Option<Completion>,Error>{self.prepare_wait()?;if self.pending>0 && RECEIPT.swap(false,Ordering::Relaxed){self.pending-=1;Ok(Some(Completion{frames:480,latency_frames:0}))}else{Ok(None)}}
+  fn try_write_period(&mut self,samples:&[i16])->Result<(),Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"submit under session lock");self.prepare_wait()?;if self.pending>=3{return Err(Error::Busy);}assert!(samples.iter().all(|&s|s==12));self.pending+=1;Ok(())}
+  fn poll_period(&mut self)->Result<Option<Completion>,Error>{assert_eq!(MASK.load(Ordering::Relaxed),0,"poll under session lock");self.prepare_wait()?;if self.pending>0 && RECEIPT.swap(false,Ordering::Relaxed){self.pending-=1;Ok(Some(Completion{frames:480,latency_frames:0}))}else{Ok(None)}}
  }
 }
 #[path="@ROOT@/kernel/src/audio_session.rs"]mod audio_session;

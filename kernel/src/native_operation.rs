@@ -50,19 +50,41 @@ where F: FnOnce() -> T + Send + 'static, T: Send + 'static {
         Ok(value) => Ok(value),
         Err(payload) => { drop(payload); Err(Failed) },
     };
-    b.panicking.store(false, Ordering::Release);
-    b.task.store(0, Ordering::Release);
-    assert_eq!(scheduler.current_id(), id, "native operation task changed");
-    // The operation and panic-payload destructors have returned, and the scope
-    // no longer excludes task switches. No borrowed operation state or mask
-    // crosses this explicit scheduling boundary.
-    assert_eq!(arch::runtime::host_mask_depth(),0,"native operation exit masked");
+    let release = || {
+        b.panicking.store(false, Ordering::Release);
+        b.task.store(0, Ordering::Release);
+        assert_eq!(scheduler.current_id(), id, "native operation task changed");
+        assert_eq!(arch::runtime::host_mask_depth(), 0, "native operation exit masked");
+    };
+    if result.is_err() {
+        persist_failure(scheduler, release);
+    } else {
+        release();
+    }
     if scheduler.take_deferred_preemption(){scheduler.yield_now();}
     result
 }
+// Keep the journal page off the ordinary operation's stack. Once the boundary
+// is released another task on this CPU can panic while ext4 is writing.
+#[cold]
+#[inline(never)]
+fn persist_failure(scheduler: &dyn Thread, release: impl FnOnce()) {
+    let record = crate::fault_log::take();
+    release();
+    if let Err(error) = record.and_then(|record| crate::fault_log::flush(scheduler, record)) {
+        crate::application_runtime::diagnostic(format_args!("fault log write failed: {error:?}"));
+    }
+}
+/// Prepare one worker-owned period before borrowing the hardware. A failed
+/// operation discards the copied samples and leaves the stream closable.
+pub(crate) fn prepare_pcm<const N: usize>(samples: [i16; N], volume: bool) -> Option<([i16; N], u64)> {
+    let scheduler = crate::smp_runtime::homes().current().ok()?;
+    run_owned(scheduler, move || crate::audio_session::prepare_pcm(samples, volume)).ok()
+}
+
 /// Called before the legacy global panic state is touched. Any failure outside
 /// a qualified scope continues through that legacy handler, unchanged.
-pub(crate) fn panic_if_active() {
+pub(crate) fn panic_if_active(info: &core::panic::PanicInfo<'_>) {
     let Some(b) = current().filter(|b| b.task.load(Ordering::Acquire) != 0) else { return; };
     let sp = aluminos_scheduler::context::stack_pointer();
     if sp < b.bottom.load(Ordering::Acquire) || sp >= b.top.load(Ordering::Acquire)
@@ -70,6 +92,7 @@ pub(crate) fn panic_if_active() {
         || b.panicking.swap(true, Ordering::AcqRel) {
         crate::component_runtime::fatal("native-operation-recursive-masked-or-wrong-stack");
     }
+    crate::fault_log::capture(info);
     let _ = unwinding::panic::begin_panic(Box::new("owned native operation failed"));
     crate::component_runtime::fatal("native-operation-unwind-returned");
 }

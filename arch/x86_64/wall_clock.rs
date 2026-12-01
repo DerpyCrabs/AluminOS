@@ -187,3 +187,66 @@ impl Cadence {
         reason
     }
 }
+
+/// Sample a battery-backed MC146818 in UTC. Require two complete equal
+/// snapshots outside the update interval, including status and century.
+pub fn cmos_seconds(century: Option<u8>, mut read: impl FnMut(u8) -> Option<u8>) -> Option<u64> {
+    fn number(raw: u8, binary: bool) -> Option<u32> {
+        if binary { return Some(u32::from(raw)); }
+        let (hi, lo) = (raw >> 4, raw & 15);
+        (hi < 10 && lo < 10).then_some(u32::from(hi) * 10 + u32::from(lo))
+    }
+    let mut previous = None;
+    for _ in 0..128 {
+        if read(0x0a)? & 0x80 != 0 { continue; }
+        if read(0x0d)? & 0x80 == 0 { return None; }
+        let sample = [read(0x0b)?, read(0)?, read(2)?, read(4)?, read(7)?, read(8)?, read(9)?,
+            match century { Some(register) => read(register)?, None => 0 }];
+        if read(0x0a)? & 0x80 != 0 { previous = None; continue; }
+        if previous.replace(sample) != Some(sample) { continue; }
+        let [status, second, minute, raw_hour, day, month, year, high] = sample;
+        if status & 0x80 != 0 { return None; }
+        let binary = status & 4 != 0;
+        let second = number(second, binary)?;
+        let minute = number(minute, binary)?;
+        let hour = if status & 2 != 0 { number(raw_hour, binary)? } else {
+            let hour = number(raw_hour & 0x7f, binary)?;
+            if !(1..=12).contains(&hour) { return None; }
+            hour % 12 + if raw_hour & 0x80 != 0 { 12 } else { 0 }
+        };
+        let year = number(year, binary)?;
+        if year > 99 { return None; }
+        let year = if century.is_some() { number(high, binary)? * 100 + year }
+            else if year < 70 { 2000 + year } else { 1900 + year };
+        if !(1970..=9999).contains(&year) || hour > 23 || minute > 59 || second > 59 { return None; }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let months = [31, 28 + u32::from(leap), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let month = number(month, binary)?.checked_sub(1)? as usize;
+        let day = number(day, binary)?;
+        if day == 0 || day > *months.get(month)? { return None; }
+        let leap_days = |y: u32| y / 4 - y / 100 + y / 400;
+        let days = (year - 1970) * 365 + leap_days(year - 1) - leap_days(1969)
+            + months[..month].iter().sum::<u32>() + day - 1;
+        return Some(u64::from(days) * 86400 + u64::from(hour * 3600 + minute * 60 + second));
+    }
+    None
+}
+
+#[cfg(test)]
+mod cmos_tests {
+    use super::*;
+    #[test]
+    fn leap_day_bcd_pm_and_invalid_battery() {
+        let mut bytes = [0; 128];
+        for (reg, value) in [(0xd, 0x80), (4, 0x92), (7, 0x29), (8, 2), (9, 0x24), (0x32, 0x20)] {
+            bytes[reg] = value;
+        }
+        let sample = |regs: &[u8; 128]| cmos_seconds(Some(0x32), |reg| Some(regs[reg as usize]));
+        assert_eq!(sample(&bytes), Some(1_709_208_000));
+        bytes[9] = 0x23;
+        assert_eq!(sample(&bytes), None);
+        bytes[9] = 0x24;
+        bytes[0xd] = 0;
+        assert_eq!(sample(&bytes), None);
+    }
+}

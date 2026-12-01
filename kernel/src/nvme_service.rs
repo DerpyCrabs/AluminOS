@@ -7,9 +7,10 @@ use aluminos_scheduler::{Task,Thread,JoinHandle,Exit};
 use crate::{completion_event::{Event,Registration},nvme_device::NativeNvme};
 fn masked<T>(f:impl FnOnce()->T)->T {crate::arch::runtime::with_local_interrupts_masked(f)}
 static WRITE_REQUESTED:AtomicBool=AtomicBool::new(false);
-static FAULT_REQUESTED:spin::Mutex<Option<aluminos_nvme::diagnostic::Fault>>=spin::Mutex::new(None);
+static FAULT_REQUESTED:crate::local_lock::LocalLock<Option<aluminos_nvme::diagnostic::Fault>>=crate::local_lock::LocalLock::new(None);
 pub(crate) fn capture(bytes:Option<&[u8]>)->Option<()> {
-    *FAULT_REQUESTED.lock()=aluminos_nvme::diagnostic::fault(bytes);
+    let fault = aluminos_nvme::diagnostic::fault(bytes);
+    FAULT_REQUESTED.with(|requested| *requested = fault);
     WRITE_REQUESTED.store(aluminos_nvme::diagnostic::requested(bytes)?,Ordering::Release);Some(())
 }
 struct Shared {stop:AtomicBool,event:Arc<Event>}
@@ -90,7 +91,7 @@ fn run(device:&mut NativeNvme,shared:&Shared,interrupt:Arc<Event>,frames:&'stati
         }
     }
     crate::application_runtime::record(format_args!("NVMe IRQ waits={waits} irq-wakes={irq_wakes} other-wakes={deadline_wakes} notifications={}",interrupt.snapshot().wrapping_sub(irq_start)));
-    let fault=*FAULT_REQUESTED.lock();
+    let fault=FAULT_REQUESTED.with(|requested| *requested);
     if WRITE_REQUESTED.load(Ordering::Acquire) {
         if fault==Some(aluminos_nvme::diagnostic::Fault::Flush) {flush_fault_probe(device,shared,&interrupt)?;}
         write_probe(device,shared,&interrupt)?;
@@ -336,7 +337,7 @@ fn retirement_probe(device:&mut NativeNvme,shared:&Shared,frames:&'static crate:
     use aluminos_acpi::host::Host;
     use crate::nvme_storage::{Publisher,Probe};
     let mut publisher=Publisher::new(&device.namespaces,device.controller.max_transfer_bytes()?,shared.event.clone()).map_err(block_error)?;
-    let descriptors=crate::nvme_storage::list();
+    let descriptors=crate::nvme_storage::list().map_err(block_error)?;
     if descriptors.len()!=2 {return Err(Error::Completion);}
     let key=descriptors[0].key;
     let host=crate::application_runtime::services().ok_or(Error::Controller)?.host;
@@ -351,7 +352,7 @@ fn retirement_probe(device:&mut NativeNvme,shared:&Shared,frames:&'static crate:
     // This is the same close-before-join path as a failed service loop. A real
     // joined Exit(1), not a join error, proves the blocked client was awakened.
     let exit=retire_clients(publisher,Some(consumer))?;
-    if !taken || exit!=Some(Exit(1)) || !crate::nvme_storage::list().is_empty() {return Err(Error::Completion);}
+    if !taken || exit!=Some(Exit(1)) || !crate::nvme_storage::list().map_err(block_error)?.is_empty() {return Err(Error::Completion);}
     if !matches!(crate::nvme_storage::claim(key),Err(aluminos_block::Error::Device)) {return Err(Error::Completion);}
     crate::application_runtime::record(format_args!("NVMe retirement result=PASS pending=1 joined-exit=1 stale-claims=0 namespaces=0"));
     Ok(())

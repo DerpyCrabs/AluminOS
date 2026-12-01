@@ -11,17 +11,20 @@ impl Notify for Notification{fn request(&self){self.owner.request();}fn completi
 pub(crate) struct Publisher{owner:Owner,notify:Arc<Notification>}
 impl Publisher{
  pub(crate) fn new(wake:Arc<dyn RequestWake>)->Result<Self,Error>{
-  let event=CHANGED.call_once(||Event::new().expect("USB audio event")).clone();
-  Ok(Self{owner:DIRECTORY.register()?,notify:Arc::new(Notification{owner:wake,event})})
+  let (event, owner) = crate::arch::runtime::with_local_interrupts_masked(|| {
+      let event = CHANGED.try_call_once(|| Event::new().ok_or(Error::Busy))?.clone();
+      Ok::<_, Error>((event, DIRECTORY.register()?))
+  })?;
+  Ok(Self{owner,notify:Arc::new(Notification{owner:wake,event})})
  }
  pub(crate) fn notifier(&self)->Arc<dyn Notify>{self.notify.clone()}
  pub(crate) fn refresh(&self,ids:&[DeviceId],clients:Vec<(DeviceId,Client)>)->Result<(),Error>{
-  let removed=DIRECTORY.retain(self.owner,ids);let changed=removed || !clients.is_empty();
-  for (id,client) in clients{DIRECTORY.publish(self.owner,id,client)?;}
+  let removed=crate::arch::runtime::with_local_interrupts_masked(|| DIRECTORY.retain(self.owner,ids));let changed=removed || !clients.is_empty();
+  for (id,client) in clients{crate::arch::runtime::with_local_interrupts_masked(|| DIRECTORY.publish(self.owner,id,client))?;}
   if changed{self.notify.completion();}Ok(())
  }
 }
-impl Drop for Publisher{fn drop(&mut self){DIRECTORY.withdraw(self.owner);self.notify.completion();}}
+impl Drop for Publisher{fn drop(&mut self){crate::arch::runtime::with_local_interrupts_masked(|| DIRECTORY.withdraw(self.owner));self.notify.completion();}}
 
 /// Channel operations take short interrupt masks; control/completion waits run
 /// on the caller's foreground task after those masks have been released.

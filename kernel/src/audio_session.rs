@@ -56,33 +56,42 @@ impl OutputVolume {
         });
     }
 
-    pub(crate) fn period<'a>(&self, samples: &'a [i16], scratch: &'a mut [i16]) -> &'a [i16] {
-        let level = self.0.load(core::sync::atomic::Ordering::Relaxed);
-        if level == 100 { return samples; }
-        let output = &mut scratch[..samples.len()];
-        if level & Self::MUTED != 0 { output.fill(0); }
-        else {
-            for (dst, src) in output.iter_mut().zip(samples) {
-                *dst = (i32::from(*src) * i32::from(level) / 100) as i16;
+
+}
+
+pub(crate) fn prepare_pcm<const N: usize>(samples: [i16; N], volume: bool) -> ([i16; N], u64) {
+    OUTPUT_VOLUME.prepare(samples, volume)
+}
+
+impl OutputVolume {
+    fn prepare<const N: usize>(&self, mut samples: [i16; N], apply: bool) -> ([i16; N], u64) {
+        if apply {
+            let level = self.0.load(core::sync::atomic::Ordering::Relaxed);
+            if level & Self::MUTED != 0 {
+                samples.fill(0);
+            } else if level != 100 {
+                for sample in &mut samples {
+                    *sample = (i32::from(*sample) * i32::from(level) / 100) as i16;
+                }
             }
         }
-        output
+        let nonzero = samples.iter().filter(|&&sample| sample != 0).count() as u64;
+        (samples, nonzero)
     }
 }
 
 #[cfg(test)]
 #[test]
 fn master_volume_restores_level_after_mute_and_preserves_input() {
-    let volume = &OUTPUT_VOLUME;
+    let volume = OutputVolume::new();
     let pcm = [i16::MIN, i16::MAX];
-    let mut scratch = [0; 2];
-    assert_eq!(volume.period(&pcm, &mut scratch).as_ptr(), pcm.as_ptr());
+    assert_eq!(volume.prepare(pcm, true), (pcm, 2));
     volume.adjust(Adjustment::Quieter);
-    assert_eq!(volume.period(&pcm, &mut scratch), &[-31129, 31128]);
+    assert_eq!(volume.prepare(pcm, true).0, [-31129, 31128]);
     volume.adjust(Adjustment::ToggleMute);
-    assert_eq!(volume.period(&pcm, &mut scratch), &[0, 0]);
+    assert_eq!(volume.prepare(pcm, true).0, [0, 0]);
     volume.adjust(Adjustment::ToggleMute);
-    assert_eq!(volume.period(&pcm, &mut scratch), &[-31129, 31128]);
+    assert_eq!(volume.prepare(pcm, true).0, [-31129, 31128]);
     volume.adjust(Adjustment::Louder);
-    assert_eq!(volume.period(&pcm, &mut scratch), &pcm);
+    assert_eq!(volume.prepare(pcm, true).0, pcm);
 }

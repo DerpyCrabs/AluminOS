@@ -216,6 +216,7 @@ impl NativeRoot {
         crate::ext4_read_diagnostic::Binding{channel:self.running.service.channel(),clients:self.clients}
     }
     pub fn binding(&self,maximum:aluminos_native_services::Permissions)->crate::ext4_native::Mount<'static,'static> {
+        crate::fault_log::install(self.running.service.channel());
         crate::ext4_native::Mount::new(self.running.service.channel(),self.clients,1,1000,1000,maximum)
     }
     pub fn stop_from_thread(self,host:&BootstrapHost,thread:&dyn Thread)->Result<aluminos_block::cache::Stats,&'static str> {

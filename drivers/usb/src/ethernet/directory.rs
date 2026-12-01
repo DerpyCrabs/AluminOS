@@ -18,6 +18,7 @@ impl Directory{
     pub fn publish(&self,owner:Owner,device:DeviceId,client:Client)->Result<(),Error>{
         let mut s=self.state.lock();let key=Key{owner,device};
         if s.entries.iter().any(|e|e.key==key){return Err(Error::Busy);}
+        s.entries.try_reserve(1).map_err(|_| Error::Busy)?;
         s.entries.push(Entry{key,mac:client.mac_address(),client:Some(client)});Ok(())
     }
     pub fn list(&self)->Vec<Descriptor>{self.state.lock().entries.iter().map(|e|Descriptor{key:e.key,mac:e.mac,available:e.client.is_some()}).collect()}
@@ -27,9 +28,18 @@ impl Directory{
     /// Unclaimed clients are dropped outside the directory lock: their request
     /// and completion notifiers may reenter discovery.
     pub fn retain(&self,owner:Owner,devices:&[DeviceId])->bool{
-        let removed={let mut s=self.state.lock();let mut removed=Vec::new();let mut index=0;
-            while index<s.entries.len(){if s.entries[index].key.owner==owner && !devices.contains(&s.entries[index].key.device){removed.push(s.entries.remove(index));}else{index+=1;}}removed};
-        !removed.is_empty()
+        let mut changed = false;
+        loop {
+            let removed = {
+                let mut state = self.state.lock();
+                let index = state.entries.iter().position(|entry|
+                    entry.key.owner == owner && !devices.contains(&entry.key.device));
+                index.map(|i| state.entries.remove(i))
+            };
+            let Some(entry) = removed else { return changed };
+            changed = true;
+            drop(entry);
+        }
     }
     pub fn withdraw(&self,owner:Owner)->bool{self.retain(owner,&[])}
 }

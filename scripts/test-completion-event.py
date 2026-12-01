@@ -11,6 +11,7 @@ extern crate self as spin;
 use std::sync::atomic::{AtomicU64,AtomicUsize,Ordering};
 pub struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T>{pub const fn new(v:T)->Self{Self(std::sync::Mutex::new(v))}pub fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}}
+pub const IRQ_OBSERVATION_CAPACITY:usize=64;
 static IRQS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 #[derive(Clone,Copy)]pub struct IrqSource(usize);
 #[derive(Clone,Copy)]pub struct IrqObservation(usize,u64);
@@ -63,7 +64,9 @@ code+=r'''
  let closed=e.snapshot();IRQS[0].fetch_add(1,Ordering::Release);service(0);assert_eq!(e.snapshot(),closed);
  e.wait(closed,u64::MAX);drop(shared);assert!(observations(0).is_current());
  // Capacity and release are explicit; no unbounded IRQ work allocation.
- let mut all=Vec::new();for _ in 0..8{all.push(Registration::new(0,IrqSource(1)).unwrap());}
+ let mut all=Vec::new();for _ in 0..64{all.push(Registration::new(0,IrqSource(1)).unwrap());}
+ IRQS[1].fetch_add(1,Ordering::Release);service(0);
+ assert!(all.iter().all(|r|r.event().snapshot()==1));
  assert!(Registration::new(0,IrqSource(1)).is_none());all.pop();assert!(Registration::new(0,IrqSource(1)).is_some());
  assert!(Registration::new(4,IrqSource(0)).is_none());
 }

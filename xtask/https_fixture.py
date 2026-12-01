@@ -425,6 +425,26 @@ window.inputLatency={sequence:0,keys:0,wheels:0,scrolls:0,scrollTop:0};
 </script><meta name="fixture-nonce" content="''' + nonce + '">').encode()
 
 
+STRESS_SUITES = ('TLS_AES_128_GCM_SHA256', 'TLS_AES_256_GCM_SHA384',
+                 'TLS_CHACHA20_POLY1305_SHA256')
+
+
+def stress_server(directory):
+    # Python versions without SSLContext.set_ciphersuites still honor
+    # OpenSSL's process-local TLS 1.3 system_default at library startup.
+    suite = os.environ.get('ALUMINOS_STRESS_CIPHER', STRESS_SUITES[0])
+    if suite not in STRESS_SUITES:
+        raise ValueError('unsupported stress cipher')
+    config = (Path(directory) / 'stress-openssl.cnf').resolve()
+    if os.environ.get('OPENSSL_CONF') != str(config):
+        config.write_text('openssl_conf=init\n[init]\nssl_conf=ssl\n[ssl]\n'
+                          'system_default=policy\n[policy]\nMinProtocol=TLSv1.3\n'
+                          f'Ciphersuites={suite}\n')
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]],
+                  dict(os.environ, OPENSSL_CONF=str(config)))
+    serve(directory, stress_gate=True)
+
+
 def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, port=8443, shell_input=False, video=False, app_server=None):
     if app_server is not None:
         app_server = app_server_origin(app_server)
@@ -439,6 +459,12 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     if audio_codec not in ('wav','flac'):raise ValueError('unsupported audio fixture codec')
     if video and hashlib.sha256((directory/'native-motion.mp4').read_bytes()).hexdigest()!='0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9':
         raise ValueError('video fixture identity mismatch')
+    if stress_gate:
+        stress_suite = os.environ.get('ALUMINOS_STRESS_CIPHER', STRESS_SUITES[0])
+        def record_overlap():
+            print(f'TLS STRESS parallel=32 suite={stress_suite} nonce={nonce}', flush=True)
+        first_batch = threading.Barrier(32, action=record_overlap, timeout=25)
+        overlap_complete = threading.Event()
     navigation_visit=0
     navigation_lock=threading.Lock()
     proxy_enabled = app_server is not None or os.environ.get('ALUMINOS_DERP_ORIGIN') is not None
@@ -744,6 +770,12 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             if self.path.startswith("/stress") and not stress_gate:
                 self.send_error(400)
                 return
+            if stress_gate and self.path in ('/stress', '/stress-cancel'):
+                if self.connection.version() != 'TLSv1.3' or self.connection.cipher()[0] != stress_suite:
+                    raise ValueError('unexpected negotiated stress cipher')
+                if not overlap_complete.is_set():
+                    first_batch.wait()
+                    overlap_complete.set()
             if self.path == '/stress-pending' and self.headers.get_all('Host') == ['aluminos.test']:
                 print(f'PENDING nonce={nonce}', flush=True)
                 self.close_connection = True
@@ -845,4 +877,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_system_desktop':lambda d:serve_desktop_client(d,port=8443,shell_input=True), 'serve_worker': lambda d: serve(d, True), 'serve_stress': lambda d: serve(d, stress_gate=True), 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_system_desktop':lambda d:serve_desktop_client(d,port=8443,shell_input=True), 'serve_worker': lambda d: serve(d, True), 'serve_stress': stress_server, 'dates': dates}[sys.argv[1]](sys.argv[2])

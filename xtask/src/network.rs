@@ -11,7 +11,10 @@ pub fn verify_https(serial: &str, server: &str, nonce: &str) -> Result<(), Strin
     verify_https_before(serial, server, nonce, crate::display::READY)
 }
 pub fn verify_owner_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
-    let suffix = format!("GET /smp-panic host=aluminos.test nonce={nonce}\nPARTIAL /smp-panic chunks=512 nonce={nonce}\n");
+    if serial.lines().filter(|line| *line == "AluminOS: SMP-HTTP-RECOVERY PASS failed=4 replacement=5 bytes=54").count() != 1 {
+        return Err("missing HTTP manager recovery".into());
+    }
+    let suffix = format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\nGET /smp-panic host=aluminos.test nonce={nonce}\nPARTIAL /smp-panic chunks=512 nonce={nonce}\n");
     let server = server.strip_suffix(&suffix).ok_or("missing actual owner panic request")?;
     verify_https_before(serial, server, nonce, "AluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true")
 }
@@ -335,7 +338,13 @@ pub fn verify_shared_https(serial: &str, server: &str, nonce: &str) -> Result<()
 pub fn verify_stress_https(serial: &str, server: &str, nonce: &str) -> Result<(), String> {
     let mut baseline = String::new();
     let mut counts = [0usize; 5];
+    let suites = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"];
+    let mut overlap = 0;
     for line in server.lines() {
+        if suites.iter().any(|suite| line == format!("TLS STRESS parallel=32 suite={suite} nonce={nonce}")) {
+            overlap += 1;
+            continue;
+        }
         let records = [format!("GET /stress host=aluminos.test nonce={nonce}"),
             format!("STRESS RESPONSE 200 nonce={nonce}"),
             format!("GET /stress-cancel host=aluminos.test nonce={nonce}"),
@@ -344,6 +353,7 @@ pub fn verify_stress_https(serial: &str, server: &str, nonce: &str) -> Result<()
         if let Some(i) = records.iter().position(|record| record == line) { counts[i] += 1; }
         else { baseline.push_str(line); baseline.push('\n'); }
     }
+    if overlap != 1 { return Err("missing or ambiguous TLS concurrency evidence".into()); }
     if counts[..4] != [8971,8971,997,997] || counts[4] > 32 {
         return Err(format!("incomplete actual stress HTTPS requests: {counts:?}"));
     }

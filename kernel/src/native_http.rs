@@ -11,6 +11,37 @@ fn admitted(home: usize) -> bool {
     crate::arch::runtime::current_cpu_index() == Some(home)
         && crate::native_operation::active() && crate::arch::runtime::host_mask_depth() == 0
 }
+static TIME_SERVER: spin::Once<[u8; 4]> = spin::Once::new();
+static NETWORK_TIME: crate::local_lock::LocalLock<Option<(u64, u64)>> = crate::local_lock::LocalLock::new(None);
+
+pub(crate) fn configure_time_server(server: [u8; 4]) { TIME_SERVER.call_once(|| server); }
+
+fn ntp_cookie() -> Option<u64> {
+    let mut bytes = [0; 8];
+    crate::arch::entropy::fill(&mut bytes).ok()?;
+    Some(u64::from_ne_bytes(bytes))
+}
+
+fn publish_time(unix_ms: u64, now_ms: u64) {
+    NETWORK_TIME.with(|anchor| *anchor = Some((unix_ms, now_ms)));
+}
+
+pub(crate) fn fallback_time(now_ns: u64, anchor: Option<(u64, u64)>) -> Option<(u64, u32)> {
+    let now_ms = now_ns / 1_000_000;
+    if TIME_SERVER.get().is_some() {
+        let sample = NETWORK_TIME.with(|anchor| *anchor);
+        if let Some((unix_ms, received)) = sample
+            && let Some(elapsed) = now_ms.checked_sub(received).filter(|n| *n <= 7_200_000)
+            && let Some(ms) = unix_ms.checked_add(elapsed) {
+            return Some((ms / 1000, ((ms % 1000) * 1_000_000 + now_ns % 1_000_000) as u32));
+        }
+    }
+    let (seconds, origin) = anchor?;
+    let elapsed = now_ns.checked_sub(origin)?;
+    Some((seconds.checked_add(elapsed / 1_000_000_000)?, (elapsed % 1_000_000_000) as u32))
+}
+
+
 struct Clock { home: usize, host: &'static BootstrapHost, read_time: Box<dyn Fn(u64) -> Option<u64> + Send + Sync> }
 impl core::fmt::Debug for Clock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str("NativeHttpClock") }
@@ -18,7 +49,8 @@ impl core::fmt::Debug for Clock {
 impl TimeSource for Clock {
     fn unix_time(&self) -> Option<u64> {
         if !admitted(self.home) { return None; }
-        (self.read_time)(self.host.now_ns())
+        let now = self.host.now_ns();
+        (self.read_time)(now).or_else(|| fallback_time(now, None).map(|time| time.0))
     }
 }
 #[derive(Debug)]
@@ -37,15 +69,14 @@ pub(crate) enum Net {
 impl From<FixedNet> for Net{fn from(net:FixedNet)->Self{Self::Virtio(net)}}
 impl Net{
     fn start_network(&mut self,config:aluminos_network::Config,now:u64)->Result<aluminos_network::Network,Failed> {
-        if let Self::Wifi {network,..}=self && let Some(network)=network.take() {
-            return Ok(*network);
-        }
         let mut network = match self {
-            Net::Wifi { .. } => aluminos_network::Network::new_dhcp(config, self, now),
-            Net::Virtio(_) => aluminos_network::Network::new(config, self, now),
-            Net::Usb { .. } => aluminos_network::Network::new_dhcp(config, self, now),
-        }.map_err(|_| Failed)?;
-        crate::remote_control::attach(&mut network);
+            Self::Wifi { network, .. } if network.is_some() => *network.take().ok_or(Failed)?,
+            Self::Virtio(_) => aluminos_network::Network::new(config, self, now).map_err(|_| Failed)?,
+            Self::Wifi { .. } | Self::Usb { .. } => aluminos_network::Network::new_dhcp(config, self, now).map_err(|_| Failed)?,
+        };
+        network.set_tcp_buffer_allocator(crate::heap_growth::byte_buffer);
+        if let Some(&peer) = TIME_SERVER.get() { network.enable_sntp(peer, ntp_cookie, publish_time).map_err(|_| Failed)?; }
+        if !network.has_service() { crate::remote_control::attach(&mut network); }
         Ok(network)
     }
     fn home(&self)->usize{match self{Self::Virtio(n)=>n.home(),Self::Wifi{home,..}=>*home,Self::Usb{home,..}=>*home}}
@@ -91,7 +122,7 @@ impl Drop for Witness {
     }
 }
 enum Operation {
-    Control, Admit(Submission), Cancel(Key), Pause(Key, bool), Poll,
+    Control, Cancel(Key), Pause(Key, bool), Poll,
     Panic,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +187,6 @@ impl Worker {
         }
         let previous_address = owned.engine.network_mut().ipv4_configuration().map(|c|c.address);
         let clock = self.clock;
-        let tls = self.tls;
         let now = self.host.now_ns() / 1_000_000;
         let result = crate::native_operation::run_owned(scheduler, move || {
             let secondary_deadline = (|| -> Result<Option<u64>, Failed> {
@@ -208,7 +238,6 @@ impl Worker {
                 }
             }
             match operation {
-                Operation::Admit(submission) => engine.accept(submission, clock, tls, now),
                 Operation::Cancel(key) => engine.cancel(key),
                 Operation::Pause(key, paused) => engine.pause_response(key, paused),
                 Operation::Control => owned.engine.network_mut().poll(&mut owned.net, now).map_err(|_| aluminos_http::engine::Error::Failed),
@@ -237,6 +266,53 @@ impl Worker {
         self.owned = Some(owned);
         Ok(())
     }
+    /// Admission only mutates the primary Manager. Retain the transport outside
+    /// the unwind boundary so recovery cannot resume a partially updated driver.
+    fn admit(&mut self, scheduler: &Scheduler<'_, ClockIrq<'_>>, submission: Submission) -> Result<usize, Failed> {
+        let mut owned = self.owned.take().ok_or(Failed)?;
+        let now = self.host.now_ns() / 1_000_000;
+        let clock = self.clock;
+        let tls = self.tls;
+        let mut engine = owned.engine;
+        let accepted = crate::native_operation::run_owned(scheduler, move || {
+            engine.accept(submission, clock, tls, now).map_err(|_| Failed)?;
+            if crate::browser_http_probe::take_admission_panic() {
+                panic!("injected HTTP admission failure");
+            }
+            Ok::<_, Failed>(engine)
+        });
+        let mut published = 0;
+        owned.engine = match accepted {
+            Ok(Ok(engine)) => engine,
+            _ => {
+                let standby = owned.secondary.as_ref().map(|(engine, _)| engine);
+                published = self.supervisor.with(|supervisor|
+                    supervisor.manager_retired(|key| standby.is_some_and(|engine| engine.owns(key))));
+                let mut net = owned.net;
+                // A peer may still retain TCP state for the discarded manager.
+                // Replaying both the ephemeral port cursor and initial sequence
+                // generator can make the replacement SYN look like a retransmit.
+                let mut seed = [0; 8];
+                crate::arch::entropy::fill(&mut seed).map_err(|_| Failed)?;
+                let mut next = u64::from_ne_bytes(seed);
+                if (next ^ owned.config.random_seed) & 0x3fff == 0 { next ^= 0x2000; }
+                owned.config.random_seed = next;
+                let config = owned.config;
+                let (engine, net) = crate::native_operation::run_owned(scheduler, move || {
+                    let network = net.start_network(config, now)?;
+                    Ok::<_, Failed>((Engine::new(network), net))
+                }).map_err(|_| Failed)??;
+                owned.net = net;
+                owned.paths[0] = Default::default();
+                owned.comparing = false;
+                engine
+            }
+        };
+        owned.poll_at = Some(now);
+        self.owned = Some(owned);
+        Ok(published)
+    }
+
     /// Cancel has priority even while output is blocked. Each iteration does at
     /// most one cancel, one admission/poll and64 output transfers. No scheduling
     /// here; the caller notifies peers only after this function releases locks.
@@ -263,6 +339,7 @@ impl Worker {
         while let Some((key, paused)) = supervisor.with(|state| state.take_response_control()) {
             self.operate(scheduler, Operation::Pause(key, paused))?;
         }
+        let mut recovered = 0;
         let ready = self.owned.as_ref().ok_or(Failed)?.engine.ready();
         if ready {
             let allow = {
@@ -275,8 +352,11 @@ impl Worker {
                 !owned.comparing && !(discovered && owned.secondary.is_some())
             };
             let submission = if allow { supervisor.with(|state| state.take_work()) } else { None };
-            let operation = submission.map_or(Operation::Poll, Operation::Admit);
-            self.operate(scheduler, operation)?;
+            if let Some(submission) = submission {
+                recovered = self.admit(scheduler, submission)?;
+            } else {
+                self.operate(scheduler, Operation::Poll)?;
+            }
         }
         if !ready && self.background_network_active() { self.operate(scheduler, Operation::Control)?; }
         supervisor.with(|state| {
@@ -287,6 +367,7 @@ impl Worker {
                 flushed.published += other.published;
                 flushed.blocked |= other.blocked;
             }
+            flushed.published += recovered;
             Ok(flushed)
         })
     }

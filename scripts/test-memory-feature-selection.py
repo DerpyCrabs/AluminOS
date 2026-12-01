@@ -36,7 +36,8 @@ class Selection(unittest.TestCase):
             with self.subTest(features=features):
                 result = self.run_case(features)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('system is missing capability SYSTEM', result.stderr)
+                self.assertTrue(any(f'kernel build feature {feature} would change the system image'
+                                    in result.stderr for feature in features), result.stderr)
 
 if __name__ == '__main__':
     unittest.main()

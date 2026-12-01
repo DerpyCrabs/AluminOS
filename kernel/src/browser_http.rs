@@ -16,12 +16,12 @@ pub(crate) struct Channel {
     token: WaitToken,
     finished: AtomicBool,
     irq: Option<crate::arch::smp::ServiceIrq>,
-    pending: spin::Mutex<Option<Pending>>,
+    pending: crate::local_lock::LocalLock<Option<Pending>>,
     remote_notified:AtomicBool,
 }
 struct Pending { host: &'static BootstrapHost, net: Option<FixedNet>, home: usize, config: aluminos_network::Config }
 struct Job {channel:Arc<Channel>,pending:Pending}
-static JOB: spin::Mutex<Option<Job>> = spin::Mutex::new(None);
+static JOB: crate::local_lock::LocalLock<Option<Job>> = crate::local_lock::LocalLock::new(None);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
 impl Channel {
     /// Prepare the channel before BrowserOwner construction. Publish its worker
@@ -29,14 +29,19 @@ impl Channel {
     pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
         let channel = Arc::new(Self { supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:spin::Mutex::new(None), remote_notified:AtomicBool::new(false) });
-        *channel.pending.lock()=Some(Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config});
+            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:crate::local_lock::LocalLock::new(None), remote_notified:AtomicBool::new(false) });
+        let pending = Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config};
+        channel.pending.with(|slot| *slot = Some(pending));
         Ok(channel)
     }
     pub(crate) fn start(self:&Arc<Self>)->Result<(),()> {
         if crate::arch::runtime::current_cpu_index()!=Some(0){return Err(());}
-        let pending=self.pending.lock().take().ok_or(())?;let home=pending.home;
-        {let mut job=JOB.lock();if job.is_some(){return Err(());}*job=Some(Job{channel:self.clone(),pending});}
+        let pending=self.pending.with(Option::take).ok_or(())?;let home=pending.home;
+        JOB.with(|job| {
+            if job.is_some() { return Err(()); }
+            *job = Some(Job { channel: self.clone(), pending });
+            Ok(())
+        })?;
         crate::application_runtime::record(format_args!("HTTP worker job published home={home}"));
         crate::browser_smp::notify_home(home);Ok(())
     }
@@ -103,11 +108,10 @@ impl Channel {
     pub(crate) fn irq_counts(&self) -> Option<(usize, u64, u64)> { self.irq.map(|i| (i.home(), i.count(), i.delivered())) }
 }
 pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Option<(JoinHandle, Arc<Channel>)> {
-    let job = {
-        let mut pending = JOB.lock();
+    let job = JOB.with(|pending| {
         if crate::arch::runtime::current_cpu_index() != Some(pending.as_ref()?.pending.home) { return None; }
-        pending.take()?
-    };
+        pending.take()
+    })?;
     let _mask = crate::virtio_device::Mask::new(job.pending.host);
     let stack = PageStack::allocate(frames, 256).expect("HTTP stack");
     let tls = ProbeTls::allocate(frames, job.pending.home).expect("HTTP TLS");
@@ -161,6 +165,7 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
     crate::wifi_network::subscribe(&channel);
     let mut ready_polls = 0u8;
     loop {
+        crate::fault_log::observe_terminal(thread);
         let observed = channel.epoch.load(Ordering::Acquire);
         let irq_observed = channel.irq_observation();
         if crate::browser_diagnostics::BrowserProfile::owner_probe() && crate::browser_http_probe::panic_requested() { worker.probe_fail_next(); }

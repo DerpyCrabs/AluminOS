@@ -129,7 +129,7 @@ allow = ["drivers/net", "smoltcp", "aes-kw", "hmac", "pbkdf2", "sha1", "zeroize"
 
 [[layer]]
 path = "services/tls"
-allow = ["rustls", "chacha20poly1305", "sha2", "rsa", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom", "ml-kem"]
+allow = ["rustls", "aes-gcm", "chacha20poly1305", "sha2", "rsa", "hmac", "x25519-dalek", "p256", "p384", "zeroize", "spin", "rcgen", "getrandom", "ml-kem"]
 
 [[layer]]
 path = "tests/boot-https"

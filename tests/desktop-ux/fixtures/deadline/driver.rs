@@ -1,5 +1,7 @@
 use std::{cell::{Cell,RefCell},rc::Rc};
 #[derive(Debug,PartialEq)] enum Error {Clock(()),Interrupt(())}
+use std::sync::atomic::{AtomicU64, Ordering};
+static IDLE_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {static IF:Cell<bool>=const{Cell::new(true)};}
 struct LocalMask(bool);
 impl LocalMask {fn new()->Self{Self(IF.replace(false))}}
@@ -32,7 +34,9 @@ fn main(){
  for (fail_arm,fail_unmask) in [(false,false),(true,false),(false,true)] {
   let d=Rc::new(RefCell::new(Device{masked:true,fail_arm,fail_unmask,..Default::default()}));
   let mut runtime=Runtime{prepared:Prepared{clock:Clock(d.clone()),controller:Controller(d.clone()),_timer_irq:()}};
+  IDLE_GENERATION.store(1, Ordering::Release);
   let result=runtime.arm_timer(0);
+  assert_eq!(IDLE_GENERATION.load(Ordering::Acquire), 0);
   assert!(IF.get(),"caller's interrupt state must be restored");
   let d=d.borrow();
   if fail_arm || fail_unmask {assert!(result.is_err());assert!(!d.armed);assert!(d.masked);}

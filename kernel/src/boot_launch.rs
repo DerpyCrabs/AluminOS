@@ -106,6 +106,12 @@ pub fn capture() -> Option<Verified> {
             None => None,
         }
     };
+    let mut peers = modules.iter().filter(|module| module.cmdline() == "aluminos-sntp-v1");
+    if let Some(peer) = peers.next() {
+        let server: [u8; 4] = peer.data().try_into().ok()?;
+        if peers.next().is_some() || server[0] == 0 || server[0] >= 224 || server[0] == 127 { return None; }
+        crate::native_http::configure_time_server(server);
+    }
     let wifi_profile = unique("aluminos-wifi-profile-v1")
         .and_then(aluminos_network::wifi::PersonalProfile::from_config)
         .and_then(|(profile, auto)| auto.then_some(profile));

@@ -7,7 +7,6 @@ use aluminos_acpi::{
 };
 use aluminos_pci::{Address, BusWindow, Root, Width};
 
-pub const MAX_FUNCTIONS: usize = 128;
 const MAX_ROOTS: usize = 16;
 const MAX_WINDOWS: usize = 16;
 
@@ -285,8 +284,7 @@ mod native {
     /// All roots are globally preflighted before allocation or native PCI I/O.
     /// On error, prior records are discarded under the IRQ mask; Enumeration
     /// preserves cause/address/counters, never presents a partial scan as success.
-    /// The returned inventory is capped at 128 records; a 129th present function
-    /// produces Limit, not truncation. Native capacity/read errors remain errors.
+    /// Storage grows with discovered functions under the enumerator’s bus/read limits.
     pub fn run<'h>(
         host: &'h BootstrapHost,
         acpi: &Acpi,
@@ -313,28 +311,26 @@ mod native {
         // locals and closes native PCI leases before this guard restores IRQs.
         let _mask = IrqMask::new(host);
         let mut functions = Vec::new();
-        functions
-            .try_reserve_exact(MAX_FUNCTIONS)
-            .map_err(|_| Error::NoMemory)?;
         let mut reader = NativeReader {
             host,
             acpi,
             roots,
             device: None,
         };
-        let summary = aluminos_pci::enumerate(
+        let summary = aluminos_pci::try_enumerate(
             &mut reader,
             &scan_roots[..count],
-            Limits {
-                functions: MAX_FUNCTIONS,
-                ..Limits::default()
-            },
+            Limits::default(),
             |function| {
-                // enumerate's limit precedes callback; reserve prevents allocation.
+                functions.try_reserve(1).map_err(|_| aluminos_pci::Error::VisitorCapacity)?;
                 functions.push(*function);
+                Ok(())
             },
         )
-        .map_err(Error::Enumeration)?;
+        .map_err(|failure| match failure.error {
+            aluminos_pci::Error::VisitorCapacity => Error::NoMemory,
+            _ => Error::Enumeration(failure),
+        })?;
         drop(reader); // No native handle survives into returned inventory.
         Ok(Inventory {
             host,

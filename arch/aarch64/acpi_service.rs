@@ -1,5 +1,20 @@
 // Included in the native kernel owner to retain private capability fields.
 impl BootstrapHost {
+    pub(crate) fn read_board_rtc(&self, physical: u64) -> Option<u64> {
+        use crate::pci_device::Configuration;
+        self.with(|s| {
+            let span = Span::new(physical, 4096).ok()?;
+            if s.claimed(span) || s.irq_depth != 0 { return None; }
+            let lease = s.map(&self.active, physical, 4096).ok()?;
+            let result = s.leases.get(lease).ok().and_then(|mapped| {
+                let mut registers = NativeConfig(mapped.pointer);
+                crate::arch::wall_clock::pl031_seconds(|offset| registers.read(offset, false).ok())
+            });
+            s.leases.remove(lease).ok()?;
+            result
+        })
+    }
+
     pub(crate) fn idle_timer_count(&self)->u64 {
         self.with(|s|s.runtime.timer_count())
     }

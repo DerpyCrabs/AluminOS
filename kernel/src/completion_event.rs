@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 use alloc::sync::{Arc,Weak};
 use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
-use aluminos_platform::{IrqSource,IrqObservation,IrqObservations};
+use aluminos_platform::{IrqSource,IrqObservation,IrqObservations,IRQ_OBSERVATION_CAPACITY};
 use aluminos_scheduler::{Thread,WaitToken};
 
 pub(crate) struct Event {epoch:AtomicU64,closed:AtomicBool,token:WaitToken}
@@ -27,7 +27,7 @@ impl Event {
     fn close(&self) {self.closed.store(true,Ordering::Release);self.notify();}
 }
 struct Entry {event:Weak<Event>,interrupt:Weak<Event>,home:usize,source:IrqSource,seen:IrqObservation}
-static EVENTS:spin::Mutex<[Option<Entry>;8]>=spin::Mutex::new([const{None};8]);
+static EVENTS:spin::Mutex<[Option<Entry>;IRQ_OBSERVATION_CAPACITY]>=spin::Mutex::new([const{None};IRQ_OBSERVATION_CAPACITY]);
 /// The device owns registration; waiters own only an independent notification.
 /// Dropping registration removes the producer and wakes retained waiters before
 /// device storage can disappear. No raw device pointer reaches a waiter.
@@ -76,7 +76,7 @@ pub(crate) fn observations(home:usize)->IrqObservations {
 }
 pub(crate) fn service(home:usize) {
     let pending=crate::arch::runtime::with_local_interrupts_masked(||{
-        let mut entries=EVENTS.lock();let mut pending:[Option<(Arc<Event>,Arc<Event>)>;8]=[const{None};8];
+        let mut entries=EVENTS.lock();let mut pending:[Option<(Arc<Event>,Arc<Event>)>;IRQ_OBSERVATION_CAPACITY]=[const{None};IRQ_OBSERVATION_CAPACITY];
         for (index,entry) in entries.iter_mut().flatten().filter(|entry|entry.home==home).enumerate() {
             let now=entry.source.observe();
             if !entry.seen.is_current(){pending[index]=entry.event.upgrade().zip(entry.interrupt.upgrade());}

@@ -335,9 +335,23 @@ extern "C" fn trace_exit(ctx: &unwinding::abi::UnwindContext<'_>, data: *mut c_v
     trace.count += 1;
     UnwindReasonCode::NO_REASON
 }
-fn capture_trace() -> ExitTrace {
+fn unwind_trace() -> ExitTrace {
         let mut trace = ExitTrace { pcs: [0; 20], count: 0, last_frame: 0 };
         unwinding::abi::_Unwind_Backtrace(trace_exit, core::ptr::from_mut(&mut trace).cast());
+        trace
+}
+/// Only use unwind metadata here. Looking up the registered application stack
+/// would acquire runtime state that may already be held by the failing task.
+pub(crate) fn write_fault_trace(output: &mut impl core::fmt::Write) {
+    let trace = unwind_trace();
+    let sp = aluminos_scheduler::context::stack_pointer();
+    let _ = write!(output, "sp={sp:#x} backtrace=");
+    for pc in &trace.pcs[..trace.count] {
+        let _ = write!(output, " {pc:#x}");
+    }
+}
+fn capture_trace() -> ExitTrace {
+        let mut trace = unwind_trace();
         // Some native objects retain SysV frame records without unwind tables.
         // Only follow aligned, ascending frames inside this registered stack.
         if let Some(stack) = mapping_stack() {
@@ -369,7 +383,9 @@ pub(crate) mod wait_tracing {
     }
     pub(crate) struct TraceGuard(usize);
     impl Drop for TraceGuard {
-        fn drop(&mut self) { SLOTS[self.0].lock().take(); }
+        fn drop(&mut self) {
+            crate::arch::runtime::with_local_interrupts_masked(|| SLOTS[self.0].lock().take());
+        }
     }
     pub(crate) fn enter(name:&[u8],word:usize,expected:i32) -> Option<TraceGuard> {
         let index = match name {
@@ -379,7 +395,9 @@ pub(crate) mod wait_tracing {
             _ => return None,
         };
         let trace = capture_trace();
-        *SLOTS[index].lock() = Some((word,expected,trace));
+        crate::arch::runtime::with_local_interrupts_masked(|| {
+            *SLOTS[index].lock() = Some((word,expected,trace));
+        });
         Some(TraceGuard(index))
     }
     pub(crate) fn describe(out:&mut alloc::string::String) {
@@ -571,7 +589,9 @@ fn initialize_libc(started:&Started){
     stage("constructors");
     require(unsafe {started.runtime.initialize(started.preinit,started.init)});
 
-    crate::ext4_read_diagnostic::run(started.disk_running.read_diagnostic());
+    if !crate::browser_diagnostics::BrowserProfile::HttpStress.selected() {
+        crate::ext4_read_diagnostic::run(started.disk_running.read_diagnostic());
+    }
 }
 fn finalize_libc() {
     wait_for_departed_children();
@@ -623,7 +643,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             require(crate::owner_ledger_smoke::run(started.backend, RUNTIME.get(), crate::application_runtime::log_line));
         }
         initialize_libc(&started);
-        crate::browser_smp_probe::exercise(started.owner);
+        crate::browser_smp_probe::exercise(started.owner, started.disk_running.read_diagnostic());
         started.owner.shutdown();
         started.owner.probe_runtime().request_quit();
         let start = services.host.now_ns();

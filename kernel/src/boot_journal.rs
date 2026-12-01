@@ -9,20 +9,24 @@ pub(crate) const SNAPSHOT_BYTES: usize = 16 * 1024;
 use core::{fmt::{self, Write}, sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}};
 
 // Separate storage from the console lock: a failure can interrupt its owner.
+pub(crate) const FATAL_BYTES: usize = 1024;
 #[repr(C, align(64))]
 struct FatalRecord {
-    bytes: [AtomicU8; 512],
+    bytes: [AtomicU8; FATAL_BYTES],
     length: AtomicUsize,
     claimed: AtomicBool,
 }
 impl FatalRecord {
     const fn new() -> Self {
-        Self { bytes: [const { AtomicU8::new(0) }; 512], length: AtomicUsize::new(0), claimed: AtomicBool::new(false) }
+        Self { bytes: [const { AtomicU8::new(0) }; FATAL_BYTES], length: AtomicUsize::new(0), claimed: AtomicBool::new(false) }
     }
     fn publish(&self, args: fmt::Arguments<'_>) {
+        self.publish_with(|writer| { let _ = writer.write_fmt(args); });
+    }
+    fn publish_with(&self, fill: impl FnOnce(&mut FatalWriter<'_>)) {
         if self.claimed.swap(true, Ordering::AcqRel) { return; }
         let mut writer = FatalWriter { bytes: &self.bytes, used: 0 };
-        let _ = writer.write_fmt(args);
+        fill(&mut writer);
         self.length.store(writer.used, Ordering::Release);
         #[cfg(not(test))]
         crate::arch::persist_record(self);
@@ -52,6 +56,20 @@ pub(crate) fn fatal_bytes(output: &mut [u8]) -> usize {
 #[track_caller]
 pub(crate) fn record_reason(reason: fmt::Arguments<'_>) {
     FIRST_FATAL.publish(format_args!("{reason} at {}", core::panic::Location::caller()));
+}
+/// Publish the reason before walking the stack so a secondary fault in the
+/// unwinder still leaves the original failure available to the reset observer.
+#[cfg(not(test))]
+pub(crate) fn record_panic(info: &core::panic::PanicInfo<'_>) {
+    FIRST_FATAL.publish_with(|writer| {
+        // Reserve half the record for registers and the bounded unwind trace.
+        let mut reason = FatalWriter { bytes: &writer.bytes[..512], used: 0 };
+        let _ = writeln!(reason, "{info}");
+        writer.used = reason.used;
+        FIRST_FATAL.length.store(writer.used, Ordering::Release);
+        crate::arch::persist_record(&FIRST_FATAL);
+        crate::browser_guest::write_fault_trace(writer);
+    });
 }
 pub(crate) struct Journal<const N: usize> {
     bytes: [u8; N],

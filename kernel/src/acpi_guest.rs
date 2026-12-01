@@ -75,7 +75,8 @@ unsafe fn install_host(
     display:Option<aluminos_display::ValidatedBootDisplay>,
 )->Result<&'static BootstrapHost,Error> {
     let mut mmio=Vec::new(); let mut ports=Vec::new();
-    for request in fixed_resources(acpi.fadt()).map_err(|_|Error::Resources)?.into_iter().flatten() {
+    for request in fixed_resources(acpi.fadt()).map_err(|_|Error::Resources)?.into_iter().flatten()
+        .chain(crate::board::network::rtc_resource(acpi.fadt())) {
         let value=span(request.start,request.bytes)?;
         match request.space {
             Space::Port=>ports.push(value),
@@ -129,6 +130,7 @@ pub unsafe fn start(
     // SAFETY: same permanent boot ownership contract as this entry. Keep the
     // large construction frame out of the interpreter/mapping call chain.
     let host=unsafe {install_host(heap,active,runtime,acpi,shared,image,entries,display)?};
+    crate::board::network::capture_rtc(host, acpi.fadt());
     stage(console,host,&mut previous,"host-installed");
     unsafe {
         let reset=crate::arch::FirmwareReset::discover(acpi.fadt());

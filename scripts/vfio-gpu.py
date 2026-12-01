@@ -6,7 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
-from runtime_diagnostics import SMP_HTTP_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, block_arguments, verify_block, BROWSER_DIAGNOSTICS, NVIDIA_DIAGNOSTICS, MESA_DIAGNOSTICS, MEMORY_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_restart, verify_terminal
+from runtime_diagnostics import SMP_ROOT_DIAGNOSTICS, SMP_HTTP_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, block_arguments, verify_block, BROWSER_DIAGNOSTICS, NVIDIA_DIAGNOSTICS, MESA_DIAGNOSTICS, MEMORY_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_restart, verify_terminal
 import signal
 import socket
 import subprocess
@@ -451,7 +451,23 @@ CONTROL_MODULES = ''.join(f'    module_path: boot():/{name}\n    module_string: 
                           for name in ('journal-peer', 'journal-key'))
 
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None, diagnostic=None):
+SNTP_MODULE = '    module_path: boot():/sntp-server\n    module_string: aluminos-sntp-v1\n'
+
+def stage_sntp(esp):
+    peer = os.environ.get('ALUMINOS_SNTP_SERVER')
+    if not peer:
+        return None
+    from ipaddress import IPv4Address
+    address = IPv4Address(peer).packed
+    if address[0] in (0, 127) or address[0] >= 224:
+        raise ValueError('ALUMINOS_SNTP_SERVER requires a unicast IPv4 address')
+    (esp/'sntp-server').write_bytes(address)
+    with (esp/'limine.conf').open('a') as config:
+        config.write(SNTP_MODULE)
+    return address
+
+
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, network_selection="auto", nvme_request=None, control_peer=None, diagnostic=None, sntp=None):
     """Closed system image with separately admitted optional Intel ownership."""
     network = browser or mesa
     import intel_gpu_fixture
@@ -517,6 +533,11 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
         files_expected.extend(('journal-key', 'journal-peer'))
         if (esp/'journal-peer').read_bytes() != control_peer or (esp/'journal-key').stat().st_size != 32:
             raise RuntimeError('invalid desktop control modules')
+    if sntp is not None:
+        expected += SNTP_MODULE
+        files_expected.append('sntp-server')
+        if (esp/'sntp-server').read_bytes() != sntp:
+            raise RuntimeError('SNTP peer does not match the runtime selection')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     files = sorted(p.relative_to(esp).as_posix() for p in esp.rglob('*') if p.is_file())
@@ -661,6 +682,33 @@ def deployment_paths(esp):
     return esp.resolve(strict=True), esp.parent.resolve(strict=True)
 
 
+def fault_records(image):
+    import zlib
+    from browser_volume import debug
+    info = debug(image, 'stat /kernel-faults')
+    if not info.strip():
+        return {}
+    size = re.search(rb'\bSize:\s*(\d+)', info)
+    if b'Type: regular' not in info or not size or int(size[1]) > 8 * 4096:
+        raise ValueError('invalid kernel fault ring inode')
+    data = debug(image, 'cat /kernel-faults')
+    if len(data) != int(size[1]):
+        raise ValueError('invalid kernel fault ring length')
+    records = {}
+    for slot in range(len(data) // 4096):
+        page = data[slot*4096:(slot+1)*4096]
+        sequence = int.from_bytes(page[8:16], 'little')
+        length = int.from_bytes(page[16:20], 'little')
+        crc = int.from_bytes(page[20:24], 'little')
+        payload = page[24:24+length]
+        if not sequence or (sequence-1) % 8 != slot or not 0 < length <= 4096-24:
+            continue
+        if ((page[:8] == b'ALUMFLT2' and zlib.crc32(page[8:16] + payload) == crc)
+                or (page[:8] == b'ALUMFLT1' and crc == 0)):
+            records[sequence] = payload
+    return records
+
+
 class SystemVolume:
     """One deployment root, with uncommitted state retained in invocation evidence."""
     def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False,usb_root=False,deployment=None):
@@ -748,6 +796,9 @@ class SystemVolume:
                 root_input=directory/'runtime-root.raw'
                 copy_owned(self.path,root_input)
             install(root_input,directory,debug,run)
+        self.fault_sequence = None
+        if diagnostic_request() == 'smp-browser-owner':
+            self.fault_sequence = max(fault_records(root_input), default=0)
         path=directory/'boot-disk.raw'
         result=run('python3',str(self.root/'toolchains/boot/image.py'),
                    '--fat',str(esp),'--root',str(root_input),'--output',str(path),'--arch',boot_arch,capture_output=True)
@@ -790,6 +841,16 @@ class SystemVolume:
         from browser_volume import verify,verify_profile
         from system_root_store import retire_command
         verify(extracted,self.files)
+        if self.fault_sequence is not None:
+            records = fault_records(extracted)
+            fresh = [record for seq, record in records.items() if seq > self.fault_sequence
+                     and b'injected real HTTP owner failure' in record.partition(b'\njournal:')[0]]
+            if len(fresh) != 1:
+                raise ValueError('expected one new persisted HTTP worker panic')
+            trace, _, journal = fresh[0].partition(b'\njournal:\n')
+            if not re.search(rb'sp=0x[1-9a-f][0-9a-f]* backtrace= 0x[1-9a-f][0-9a-f]*', trace) or not journal:
+                raise ValueError('persisted HTTP panic lacks stack evidence or journal')
+            (directory/'kernel-fault-record.log').write_bytes(fresh[0])
         if self.profile:verify_profile(extracted,self.nonce)
         if self.game:
             if (directory/'game-screenshot.json').is_file():
@@ -2057,7 +2118,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         nvme_fixture.stage_request(esp)
         import intel_gpu_fixture
         peer = stage_control(esp, args, journal_peer) if journal_peer else None
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer,diagnostic=diagnostic)
+        sntp = stage_sntp(esp)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,network_selection=network_mode,nvme_request=nvme_fixture.request_payload(),control_peer=peer,diagnostic=diagnostic,sntp=sntp)
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
@@ -2584,10 +2646,11 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
                 raise RuntimeError('missing or mismatched terminal diagnostic result')
             require_reserved(preflight())
             dma_environment()
-            if diagnostic in MESA_DIAGNOSTICS or diagnostic in PROGRAM_STEPS:
+            verify_root = diagnostic in MESA_DIAGNOSTICS or diagnostic in SMP_ROOT_DIAGNOSTICS or diagnostic in PROGRAM_STEPS
+            if verify_root:
                 root_volume.verify(directory)
                 if diagnostic in PROGRAM_STEPS: root_volume.workload.verify(root_volume,directory)
-            outcome.update(terminal, success=True, shutdown=diagnostic in MESA_DIAGNOSTICS or diagnostic in PROGRAM_STEPS, ext4_volume_verified=diagnostic in MESA_DIAGNOSTICS or diagnostic in PROGRAM_STEPS)
+            outcome.update(terminal, success=True, shutdown=verify_root, ext4_volume_verified=verify_root)
             return
         if terminal is not None:
             raise RuntimeError('unexpected terminal diagnostic result')
@@ -2851,7 +2914,7 @@ def main():
                     run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning,opts.game_vsync,bool(opts.game_gpu_timing),intel_gpu_fixture)
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
-                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic,usb_root=opts.usb_root,deployment=deployment) if opts.game_assets or opts.browser or opts.intel_offscreen else None
+                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic or diagnostic_request() == 'smp-http-stress',usb_root=opts.usb_root,deployment=deployment) if opts.game_assets or opts.browser or opts.intel_offscreen else None
                 if diagnostic_request() in PROGRAM_STEPS: root_volume.workload=ProgramQualification(diagnostic_request())
                 if opts.game_assets:root_volume.observe=opts.game_observe
                 for i in range(cycles):
@@ -2868,7 +2931,7 @@ def main():
             outcomes=[json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)]
             result['gpu_rendering_tested'] = gpu_cycles_verified(outcomes,expected=cycles,presentation=False)
             result['gpu_presentation_tested'] = gpu_cycles_verified(outcomes,expected=cycles)
-            if root_volume is not None and diagnostic_request() not in TERMINAL_DIAGNOSTICS:
+            if root_volume is not None and diagnostic_request() not in TERMINAL_DIAGNOSTICS - SMP_ROOT_DIAGNOSTICS:
                 publish_verified_root(root_volume,outcomes,cycles)
             result['passed'] = True
         except Exception as e:

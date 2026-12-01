@@ -15,6 +15,9 @@ pub(crate) static TERMINAL_FAULT: core::sync::atomic::AtomicBool = core::sync::a
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 static FAULT_VECTOR: AtomicU64 = AtomicU64::new(0);
 static FAULT_PC: AtomicU64 = AtomicU64::new(0);
+static FAULT_FRAME_SP: AtomicU64 = AtomicU64::new(0);
+static FAULT_BP: AtomicU64 = AtomicU64::new(0);
+static FAULT_FLAGS: AtomicU64 = AtomicU64::new(0);
 static FAULT_ADDRESS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REPORT_TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -22,6 +25,16 @@ pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
     let vector = FAULT_VECTOR.load(AtomicOrdering::Acquire);
     (vector != 0).then(|| (vector, FAULT_PC.load(AtomicOrdering::Relaxed),
                            FAULT_ADDRESS.load(AtomicOrdering::Relaxed)))
+}
+
+/// The entry stack can be an IST stack. Report the address of the hardware
+/// frame explicitly so postmortem tools do not mistake it for the old RSP.
+pub(crate) fn describe_terminal_frame(output: &mut impl core::fmt::Write) {
+    if FAULT_VECTOR.load(AtomicOrdering::Acquire) != 0 {
+        let _ = write!(output, " frame_sp={:#x} rbp={:#x} rflags={:#x}",
+            FAULT_FRAME_SP.load(AtomicOrdering::Relaxed), FAULT_BP.load(AtomicOrdering::Relaxed),
+            FAULT_FLAGS.load(AtomicOrdering::Relaxed));
+    }
 }
 
 const GDT_ENTRIES: usize = 64;
@@ -187,6 +200,7 @@ mod hardware {
         \name:
             mov edi, \vector
             mov rsi, [rsp + \pc_offset]
+            mov rcx, [rsp + \pc_offset + 16]
             jmp 1f
         .endm
         exception aluminos_x86_ud, 6, 0
@@ -198,6 +212,9 @@ mod hardware {
         xchg byte ptr [rip + {fault}], al
         test al, al
         jnz 2f
+        mov [rip + {frame_sp}], rsp
+        mov [rip + {bp}], rbp
+        mov [rip + {flags}], rcx
         mov [rip + {pc}], rsi
         mov rsi, cr2
         mov [rip + {address}], rsi
@@ -234,6 +251,7 @@ mod hardware {
         .size aluminos_x86_fatal, .-aluminos_x86_fatal
     "#, fault = sym super::TERMINAL_FAULT, reset = sym super::TRIAL_RESET,
         pc = sym super::FAULT_PC, address = sym super::FAULT_ADDRESS,
+        frame_sp = sym super::FAULT_FRAME_SP, bp = sym super::FAULT_BP, flags = sym super::FAULT_FLAGS,
         vector = sym super::FAULT_VECTOR, ticks = sym super::REPORT_TICKS
     );
     unsafe extern "C" {

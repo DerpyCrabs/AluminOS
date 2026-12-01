@@ -18,7 +18,7 @@ class RemoteCaseTests(unittest.TestCase):
         self.binary = self.root/'bin'
         self.binary.mkdir(parents=True)
         for name in ['scripts/remote.sh', 'xtask/report.py', 'xtask/cpu-profiles.txt', 'scripts/machine.py', 'scripts/machine_config.py', 'scripts/machines.json',
-                     'scripts/build_stage.py', 'scripts/runner-spans.py']:
+                     'scripts/build_stage.py', 'scripts/runner-spans.py', 'scripts/runtime_diagnostics.py', 'scripts/evidence.filter']:
             destination=self.root/name
             destination.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(SOURCE/name,destination)
@@ -93,7 +93,7 @@ else:
             path.write_text(name)
         (self.root/'artifacts/reference/link').symlink_to(self.root/'outside-reference')
         result = self.invoke('build', '--machine', 'mind')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         deployed = self.runners/'mind'
         for name in kept:
             self.assertEqual((deployed/name).read_text(), name)
@@ -120,7 +120,7 @@ else:
     def test_machine_build_publishes_complete_image(self):
         env=dict(self.build_env(),ALUMINOS_X86_SMP_NEGATIVE='0')
         result=self.invoke('build','--machine','mind',env=env)
-        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(result.returncode,0,result.stdout + result.stderr)
         published = self.runners/'mind/target/system/mind/fat'
         self.assertTrue(published.is_symlink())
         self.assertEqual((published/'BOOTX64.EFI').read_text(), 'complete machine image')
@@ -141,7 +141,7 @@ else:
 
     def test_machine_build_owns_inputs_without_environment_selectors(self):
         result=self.invoke('build','--machine','mind')
-        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(result.returncode,0,result.stdout + result.stderr)
         self.assertTrue((self.runners/'mind/target/system/mind/fat/BOOTX64.EFI').is_file())
 
 
@@ -151,7 +151,7 @@ else:
         env=self.build_env()
         env['ALUMINOS_SHELL_ASSETS']=f"/runner/assets with spaces/$(touch {marker}) 'quoted'"
         result=self.invoke('build','--machine','mind',env=env)
-        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(result.returncode,0,result.stdout + result.stderr)
         self.assertFalse(marker.exists())
 
 if __name__=='__main__':unittest.main()

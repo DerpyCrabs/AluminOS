@@ -13,8 +13,8 @@ pub(crate) struct WifiRequest {
     pub bssid: [u8; 6],
     pub profile: aluminos_network::wifi::PersonalProfile,
 }
-static WIFI_REQUEST: spin::Mutex<Option<WifiRequest>> = spin::Mutex::new(None);
-pub(crate) fn take_wifi_request() -> Option<WifiRequest> { WIFI_REQUEST.lock().take() }
+static WIFI_REQUEST: crate::local_lock::LocalLock<Option<WifiRequest>> = crate::local_lock::LocalLock::new(None);
+pub(crate) fn take_wifi_request() -> Option<WifiRequest> { WIFI_REQUEST.with(Option::take) }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_shell_wifi_connect_v1(index: u32, password: *const u8, length: usize) -> u32 {
@@ -25,16 +25,17 @@ pub unsafe extern "C" fn aluminos_shell_wifi_connect_v1(index: u32, password: *c
     // The shell binding lends a live immutable UTF-8 string for this call.
     let password = unsafe { core::slice::from_raw_parts(password, length) };
     let Ok(profile) = aluminos_network::wifi::PersonalProfile::new(&net.ssid[..usize::from(net.length)], password) else { return 0 };
-    let mut request = WIFI_REQUEST.lock();
-    if request.is_some() { return 0; }
-    *request = Some(WifiRequest { bssid: net.bssid, profile });
-    1
+    WIFI_REQUEST.with(|request| {
+        if request.is_some() { return 0; }
+        *request = Some(WifiRequest { bssid: net.bssid, profile });
+        1
+    })
 }
 
 pub(crate) fn autoconnect(profile: aluminos_network::wifi::PersonalProfile) {
     if let Some(network) = WIFI_NETWORKS.get().and_then(|networks| networks.iter().find(|net|
         net.personal != 0 && &net.ssid[..usize::from(net.length)] == profile.ssid())) {
-        *WIFI_REQUEST.lock() = Some(WifiRequest { bssid: network.bssid, profile });
+        drop(WIFI_REQUEST.with(|slot| slot.replace(WifiRequest { bssid: network.bssid, profile })));
     }
 }
 

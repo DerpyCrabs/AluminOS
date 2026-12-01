@@ -42,7 +42,7 @@ pub struct BrowserOwner {
     frames: &'static crate::frame_owner::Frames,
     wake: ExecutorWake,
     hooks: Hooks,
-    state: spin::Mutex<State>,
+    state: crate::local_lock::LocalLock<State>,
     gpu:Option<core::cell::UnsafeCell<crate::browser_gpu::Backend>>,
     // Snapshot before moving the device to its exclusive compositor owner.
     display_irq:Option<(usize,aluminos_platform::IrqSource)>,
@@ -171,7 +171,7 @@ impl BrowserOwner {
             frames,
             wake,
             hooks,
-            state: spin::Mutex::new(state),
+            state: crate::local_lock::LocalLock::new(state),
             gpu,
             display_irq,
             output_timing,
@@ -338,21 +338,7 @@ impl BrowserOwner {
     /// This is explicit desktop resource growth, never an allocator hook.
     pub(crate) fn ensure_heap(&self, bytes: usize) -> Result<(),()> {
         self.check();
-        let layout=core::alloc::Layout::from_size_align(bytes,1).map_err(|_|())?;
-        let _mask=self.irq_mask();
-        if crate::HEAP.can_allocate(layout) {return Ok(());}
-        let used=crate::HEAP.used_bytes();let capacity=crate::HEAP.capacity_bytes();
-        let (_,free,largest)=self.frames.availability();
-        // SAFETY: constructor retains genuine Frames and unchanged mappings;
-        // this CPU holds its local IRQ mask. Heap publication and frame leases
-        // use cross-CPU exclusion; other CPUs may allocate concurrently.
-        // No allocator/Host lock is held. Growth never calls foreign code,
-        // yields or reenters; an incoming service Frame remains owned until
-        // consume_frame completes and invokes its separate release callback.
-        let result=unsafe {crate::heap_growth::grow(&crate::HEAP,self.frames,bytes)};
-        let fits=result.is_ok() && crate::HEAP.can_allocate(layout);
-        crate::browser_guest::native_failure(format_args!("heap-demand bytes={bytes} used={used} capacity={capacity} frames-free={free} frames-largest={largest} growth={result:?} new-capacity={} fits={fits}",crate::HEAP.capacity_bytes()));
-        if fits {Ok(())} else {Err(())}
+        crate::heap_growth::ensure_bytes(self.frames, bytes).map_err(|_| ())
     }
     /// Runtime must have been constructed with precisely this owner. Immutable
     /// one-time activation after both objects are immortal, before ABI exports.
@@ -795,8 +781,7 @@ impl BrowserOwner {
     pub(crate) fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         self.assert_state_context();
         let _mask = self.irq_mask();
-        let mut s = self.state.lock();
-        f(&mut s)
+        self.state.with(f)
     }
     fn surfaces<R>(&self, operation: &str, f: impl FnOnce(&crate::native_surfaces::Registry<ThreadId>) -> Result<R, crate::native_surfaces::Error>) -> R {
         self.check();
@@ -837,7 +822,7 @@ impl BrowserOwner {
     }
     pub(crate) fn start_http_service(&self) {
         self.assert_owner();
-        let http={let _mask=self.irq_mask();self.state.lock().http_channel()};
+        let http=self.state(|state| state.http_channel());
         http.start().unwrap_or_else(|_|self.die());
     }
     pub(crate) fn start_usb_services(&'static self) {
@@ -879,7 +864,17 @@ impl BrowserOwner {
         let _mask=self.irq_mask();
         match result {
             Ok(mut clients)=>{
-                if !cancel {for device in &mut self.inputs.lock().devices {device.storage_consumer_finished(&mut clients);}}
+                if !cancel {
+                    let mut failure = None;
+                    for device in &mut self.inputs.lock().devices {
+                        if let Err(error) = device.storage_consumer_finished(&mut clients) {
+                            failure = Some(error);
+                        }
+                    }
+                    if let Some(error) = failure {
+                        crate::application_runtime::record(format_args!("USB storage diagnostic result=FAIL handoff={error:?}"));
+                    }
+                }
                 drop(clients);
             },
             Err(e) if !cancel=>{crate::application_runtime::record(format_args!("USB storage diagnostic result=FAIL consumer={e:?}"));},
@@ -1132,12 +1127,10 @@ aluminos_browser_interaction::export_browser_interaction!(INTERACTION,BrowserOwn
 pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32) -> crate::native_surfaces::WriteView {
     let owner = SERVICES.get();
     owner.assert_owner();
-    if !owner.state(|s| s.accepts_view(view)) { owner.die(); }
-    // The frozen adapter can acknowledge an obsolete bitmap ID without
-    // presenting it during backing-store replacement. Retire the scene's old
-    // reader before creating the new stores; preserve its pixels independently.
-    // Owner-only State and its allocator mask exclude presentation/reentry.
-    owner.state(|s| s.replace_backing_stores(view,|bytes|owner.ensure_heap(bytes)).unwrap_or_else(|_| owner.die()));
+    use crate::native_surfaces::WriteView;
+    if width == 0 || height == 0 || !owner.state(|s| s.accepts_view(view)) {
+        return WriteView::UNAVAILABLE;
+    }
     {
         let _mask = owner.irq_mask();
         crate::browser_guest::native_failure(format_args!("surface-create view={view} width={width} height={height} heap-used={} heap-capacity={}", crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()));
@@ -1147,23 +1140,27 @@ pub extern "C" fn aluminos_surface_v1_create(view: u64, width: u32, height: u32)
     // registry lock. Pixel-copy paths already admit their own heap demand;
     // zero-copy producer surfaces must do the same on initial creation/resize.
     let (storage_width,storage_height)=layout.map(|l|(l.width,l.height)).unwrap_or((width,height));
-    let bytes=(storage_width as usize).checked_mul(storage_height as usize)
-        .and_then(|n|n.checked_mul(4)).filter(|&n|n>0 && n<=aluminos_browser_services::PIXEL_ADDRESS_LIMIT)
-        .unwrap_or_else(||owner.die());
-    owner.ensure_heap(bytes).unwrap_or_else(|_|owner.die());
+    let Some(bytes) = (storage_width as usize).checked_mul(storage_height as usize)
+        .and_then(|n| n.checked_mul(4)).filter(|&n| n <= aluminos_browser_services::PIXEL_ADDRESS_LIMIT)
+        else { return WriteView::UNAVAILABLE };
+    if owner.ensure_heap(bytes).is_err() { return WriteView::UNAVAILABLE; }
+    // Preserve the last visible pixels before retiring its retained reader.
+    if owner.state(|s| s.replace_backing_stores(view, |n| owner.ensure_heap(n))).is_err() {
+        return WriteView::UNAVAILABLE;
+    }
     {
         if let Some(layout) = layout {
             crate::browser_guest::native_failure(format_args!("surface-layout output={}x{} body={},{} {}x{} stride={}",
                 layout.width, layout.height, layout.x, layout.y, width, height, layout.width as usize * 4));
         }
     }
-    owner.surfaces("create", |s| {
-        let writer = owner.wake.current_id().unwrap_or_else(|_|owner.die());
-        match layout {
-            Some(layout) => s.create_in(view, width, height, layout, writer),
-            None => s.create(view, width, height, writer),
-        }
-    })
+    let writer = owner.wake.current_id().unwrap_or_else(|_| owner.die());
+    let layout = layout.unwrap_or(crate::native_surfaces::Layout { width, height, x: 0, y: 0 });
+    let Ok(scheduler) = crate::smp_runtime::homes().current() else { return WriteView::UNAVAILABLE };
+    let prepared = crate::native_operation::run_owned(scheduler, move ||
+        crate::native_surfaces::Prepared::new(width, height, layout));
+    let Ok(Ok(prepared)) = prepared else { return WriteView::UNAVAILABLE };
+    owner.surfaces.install(view, prepared, writer).unwrap_or(WriteView::UNAVAILABLE)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_surface_v1_bind(handle: u64, producer: usize) {

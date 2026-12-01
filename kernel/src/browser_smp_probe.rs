@@ -113,7 +113,7 @@ fn drive(){
     assert!(wfi>=64 && sgi>0);
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-IDLE wfi={wfi} sgi={sgi}"));
 }
-pub(crate) fn exercise(o:&'static BrowserOwner){
+pub(crate) fn exercise(o:&'static BrowserOwner, readers:crate::ext4_read_diagnostic::Binding){
     o.assert_owner();assert_eq!(cpu(),0);
     assert!(OWNER.compare_exchange(ptr::null_mut(),core::ptr::from_ref(o).cast_mut(),Ordering::Release,Ordering::Relaxed).is_ok());
     let placement=crate::thread_affinity::Placement::new(browser_smp::homes().cpu_count(),0).unwrap();
@@ -137,7 +137,7 @@ pub(crate) fn exercise(o:&'static BrowserOwner){
     for id in 0..4{browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128",report.homes[id],report.tls[id],report.identities[id]));}
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify={} waits={}",NOTIFY.load(Ordering::Acquire),WAITS.load(Ordering::Acquire)));
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true"));
-    crate::browser_http_probe::exercise(o);
+    crate::browser_http_probe::exercise(o, readers);
     if !crate::browser_diagnostics::BrowserProfile::HttpStress.selected() { crate::browser_http_probe::failure(o); }
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"));
 }

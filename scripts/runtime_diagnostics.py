@@ -11,6 +11,7 @@ MEMORY_DIAGNOSTICS = frozenset(("capacity", "malformed-table", "write-text", "wr
 NVIDIA_DIAGNOSTICS = frozenset(("nvidia-inventory", "nvidia-retained", "nvidia-compute", "mesa-nvidia", "skia-nvidia"))
 MESA_DIAGNOSTICS = frozenset(("mesa-compiler", "mesa-nvidia", "skia-nvidia"))
 NEGATIVE_DIAGNOSTICS = frozenset(("component-fatal", "fail"))
+SMP_ROOT_DIAGNOSTICS = frozenset(("smp-browser-owner", "smp-http-stress"))
 SMP_HTTP_DIAGNOSTICS = frozenset(("smp-foreign", "smp-browser-owner", "smp-http-stress"))
 PROGRAM_STEPS = {"cxx-ext4": 3, "profile-ext4": 2, "git-ext4": 7}
 TERMINAL_DIAGNOSTICS = frozenset(PROGRAM_STEPS) | NVIDIA_DIAGNOSTICS | MESA_DIAGNOSTICS | NEGATIVE_DIAGNOSTICS | {"smp", "smp-memory", "smp-topology", "smp-browser-owner", "smp-http-stress", "smp-foreign", "smp-personality", "smp-scheduler", "smp-runtime", "smp-deadlines"}

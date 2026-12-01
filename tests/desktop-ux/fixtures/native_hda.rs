@@ -12,6 +12,7 @@ mod arch {pub mod runtime {
  pub fn current_cpu_index()->Option<usize>{Some(crate::CPU.load(crate::Ordering::Relaxed) as usize)}
  pub fn with_local_interrupts_masked<R>(f:impl FnOnce()->R)->R{f()}
 }}
+mod native_operation {pub fn prepare_pcm<const N:usize>(samples:[i16;N],volume:bool)->Option<([i16;N],u64)>{Some(crate::audio_session::prepare_pcm(samples,volume))}}
 mod hda_device {
  use crate::controller::Fault;
  pub const PERIOD_FRAMES:u32=1024;pub const PERIODS:u8=4;pub const PERIOD_SAMPLES:usize=2048;

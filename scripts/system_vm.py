@@ -12,7 +12,7 @@ import random
 from pathlib import Path
 import shutil
 import socket
-from runtime_diagnostics import SMP_HTTP_DIAGNOSTICS, BENCHMARK_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, BROWSER_AUDIO_DIAGNOSTICS, block_arguments, verify_block, MESA_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_terminal
+from runtime_diagnostics import SMP_ROOT_DIAGNOSTICS, SMP_HTTP_DIAGNOSTICS, BENCHMARK_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, BROWSER_AUDIO_DIAGNOSTICS, block_arguments, verify_block, MESA_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_terminal
 from remote_control import decode_journal, control, query_peer, MonitorPeers, renew_boot
 import subprocess
 import sys
@@ -204,7 +204,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             v.stage_application_request(esp, 'browser' if early_boot else application)
             v.stage_diagnostic(esp, application, diagnostic)
             v.stage_browser_url(esp, 'https://aluminos.test/speedometer/' if diagnostic in BENCHMARK_DIAGNOSTICS else 'https://aluminos.test/system-runner')
-            read_diagnostic = os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1'
+            read_diagnostic = diagnostic == 'smp-http-stress' or os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1'
             if read_diagnostic:
                 from ext4_read_diagnostic import stage_request
                 stage_request(esp)
@@ -234,6 +234,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             nvme_fixture.stage_request(esp)
             volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
             volume.workload=workload
+            v.stage_sntp(esp)
             volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
             disk_args = volume.arguments()
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
@@ -340,10 +341,12 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     exercise_foreign_input(qmp, chronology.read, deadline, fixture_dir)
                 status = proc.wait(timeout=max(1, deadline-time.monotonic()))
                 outcome.update(verify_terminal(chronology.read(), diagnostic, config['arch'], status, fixture_dir))
-                if diagnostic in MESA_DIAGNOSTICS or workload:
+                verify_root = diagnostic in MESA_DIAGNOSTICS or diagnostic in SMP_ROOT_DIAGNOSTICS or bool(workload)
+                if verify_root:
                     volume.verify(directory)
                     if workload: workload.verify(volume,directory)
-                outcome.update(success=True, shutdown=diagnostic in MESA_DIAGNOSTICS or bool(workload), root_verified=diagnostic in MESA_DIAGNOSTICS or bool(workload))
+                if diagnostic in SMP_ROOT_DIAGNOSTICS: volume.commit()
+                outcome.update(success=True, shutdown=verify_root, root_verified=verify_root)
                 return
             def progress():
                 text = chronology.read()

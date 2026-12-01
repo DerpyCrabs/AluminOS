@@ -492,11 +492,11 @@ mod browser_owner_tests {
         for id in 0..4{serial+=&format!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128\n",1+id%3,100+id,200+id);}
         assert!(validate_browser_owner(&serial).is_ok());
         let stress_marker="AluminOS: SMP-HTTP-STRESS PASS requests=10000 complete=8971 cancelled=997 shutdown=32 terminals=10000 owner=0";
-        let stress=serial.replace("AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",stress_marker)
+        let stress=String::from("AluminOS: SMP-HTTP-EXT4 PASS batch=0 readers=2 joined=2\nAluminOS: SMP-HTTP-HEAP warm=100 peak=300 retired=110\n")+&serial.replace("AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",stress_marker)
             .replace("SMP-HTTP-WORKER joined cpu=2 exit=42","SMP-HTTP-WORKER joined cpu=2 exit=0");
         assert!(super::validate_http_stress(&stress).is_ok());
         assert!(super::validate_http_stress(&serial).is_err());
-        for (old,new) in [("terminals=10000","terminals=9999"),("cancelled=997","cancelled=0"),("shutdown=32","shutdown=0"),("exit=0","exit=42")] {
+        for (old,new) in [("readers=2 joined=2","readers=2 joined=1"),("peak=300","peak=110"),("terminals=10000","terminals=9999"),("cancelled=997","cancelled=0"),("shutdown=32","shutdown=0"),("exit=0","exit=42")] {
             assert!(super::validate_http_stress(&stress.replace(old,new)).is_err());
         }
         assert!(super::validate_http_stress(&(stress.clone()+stress_marker+"\n")).is_err());
@@ -575,6 +575,21 @@ pub fn validate_http_stress(serial: &str) -> Result<(), String> {
     }
     if serial.contains("SMP-HTTP-OWNER-PANIC") || serial.contains("exit=42") {
         return Err("stress profile unexpectedly took panic path".into());
+    }
+    let ext4 = "AluminOS: SMP-HTTP-EXT4 PASS batch=0 readers=2 joined=2";
+    if serial.lines().filter(|line| *line == ext4).count() != 1 {
+        return Err("missing or duplicate concurrent ext4 reader evidence".into());
+    }
+    let mut samples = serial.lines().filter_map(|line| line.strip_prefix("AluminOS: SMP-HTTP-HEAP "));
+    let sample = samples.next().ok_or("missing stress heap sample")?;
+    let mut fields = sample.split_whitespace();
+    let mut value = |key| fields.next().and_then(|field| field.strip_prefix(key))
+        .and_then(|bytes| bytes.parse::<usize>().ok()).ok_or("invalid stress heap sample");
+    let warm = value("warm=")?;
+    let peak = value("peak=")?;
+    let retired = value("retired=")?;
+    if samples.next().is_some() || fields.next().is_some() || warm == 0 || retired == 0 || peak <= warm || peak <= retired {
+        return Err("stress workload did not demonstrate heap recovery".into());
     }
     validate_browser_owner_mode(serial, true)
 }

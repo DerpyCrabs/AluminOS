@@ -125,6 +125,12 @@ mod arch {
     pub mod runtime {
         use std::cell::Cell;
         std::thread_local! {static MASKED:Cell<bool>=const{Cell::new(false)};}
+        pub fn current_cpu_index() -> Option<usize> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            std::thread_local! { static CPU: usize = NEXT.fetch_add(1, Ordering::Relaxed); }
+            Some(CPU.with(|cpu| *cpu))
+        }
         pub fn masked()->bool {MASKED.get()}
         pub fn with_local_interrupts_masked<R>(operation:impl FnOnce()->R)->R {
             struct Restore(bool);
@@ -158,4 +164,14 @@ fn local_lock_masks_before_access_and_releases_before_restoring_interrupts() {
         });});}
     });
     assert_eq!(state.with(|value|*value),4002);
+}
+
+#[test]
+fn recursive_state_entry_is_diagnosed_before_spinning() {
+    let state = local_lock::LocalLock::new(0);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.with(|_| state.with(|_| ()));
+    }));
+    assert!(result.is_err());
+    state.with(|value| *value = 1);
 }

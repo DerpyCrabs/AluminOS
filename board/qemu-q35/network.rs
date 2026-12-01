@@ -24,6 +24,27 @@ pub fn wall_time(stamp: u64, now_ns: u64) -> Option<(u64, u32)> {
 
 pub type FreshSource = crate::arch::wall_clock::Source<crate::frame_owner::Pages<'static>,crate::arch::wall_clock::Hardware>;
 
+static RTC: spin::Once<(u64, u64)> = spin::Once::new();
+pub(crate) fn rtc_resource(fadt: &[u8]) -> Option<crate::acpi_resources::Resource> {
+    // FADT IA-PC boot flags bit 5 declares the CMOS RTC absent.
+    aluminos_acpi::parse_psci(fadt).ok()?;
+    if fadt[109] & 0x20 != 0 { return None; }
+    Some(crate::acpi_resources::Resource { start: 0x70, bytes: 2, space: crate::acpi_resources::Space::Port })
+}
+
+pub(crate) fn capture_rtc(host: &crate::acpi_host::BootstrapHost, fadt: &[u8]) {
+    use aluminos_acpi::host::{Host, Width};
+    if rtc_resource(fadt).is_none() { return; }
+    let Ok(range) = host.io_map(0x70, 2) else { return; };
+    let century = (0x0e..0x80).contains(&fadt[108]).then_some(fadt[108]);
+    let sample = crate::arch::wall_clock::cmos_seconds(century, |reg| {
+        host.io_write(&range, 0, Width::U8, u32::from(reg)).ok()?;
+        host.io_read(&range, 1, Width::U8).ok().map(|value| value as u8)
+    });
+    host.io_unmap(range);
+    if let Some(seconds) = sample { RTC.call_once(|| (seconds, host.now_ns())); }
+}
+
 pub enum SystemClock {
     Kvm(KvmClock),
     Firmware { seconds:u64, origin:u64 },
@@ -54,19 +75,26 @@ impl SystemClock {
     pub fn start(stamp:u64,host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames)->Option<Self> {
         use aluminos_acpi::host::Host;
         if matches!(crate::arch::wall_clock::Hardware::discover(),Err(crate::arch::wall_clock::Error::Unsupported)) {
-            return Some(Self::Firmware{seconds:stamp,origin:host.now_ns()});
+            let (seconds, origin) = RTC.get().copied().unwrap_or_else(|| (stamp, host.now_ns()));
+            return Some(Self::Firmware { seconds, origin });
         }
         let sources=crate::arch::wall_clock::Sources::new();
         let cpu=crate::arch::runtime::current_cpu_index()?;
-        let initial=sources.sample(cpu,||fresh_source(frames)).ok()?;
-        let anchor=crate::arch::wall_clock::Anchor::new(stamp,initial).ok()?;
+        let anchor = match sources.sample(cpu, || fresh_source(frames))
+            .and_then(|initial| crate::arch::wall_clock::Anchor::new(stamp, initial)) {
+            Ok(anchor) => anchor,
+            Err(_) => {
+                let (seconds, origin) = RTC.get().copied()?;
+                return Some(Self::Firmware { seconds, origin });
+            }
+        };
         Some(Self::Kvm(KvmClock{sources,anchor,host,frames}))
     }
 
     pub fn read_observed(&self, now_ns:u64, report:impl FnOnce(core::fmt::Arguments<'_>))->Option<(u64,u32)> {
         static CADENCE:crate::arch::wall_clock::Cadence=crate::arch::wall_clock::Cadence::new();
         if matches!(self, Self::Firmware { .. }) { return self.read(now_ns); }
-        let (sample,origin)=self.fresh_sample()?;
+        let Some((sample,origin)) = self.fresh_sample() else { return crate::native_http::fallback_time(now_ns, RTC.get().copied()); };
         let reason=CADENCE.due(sample.paired_ns.checked_sub(origin)?);
         if reason!=0 {
             report(format_args!("AluminOS-kvm-wall-clock source=kvm-clock-pairing status=0 unix-ns={} paired-ns={} received-ns={} origin-ns={} reason={}",sample.unix_ns,sample.paired_ns,sample.received_ns,origin,reason));
@@ -89,11 +117,11 @@ impl SystemClock {
         result
     }
     pub fn read(&self,now_ns:u64)->Option<(u64,u32)> {
-        if let Self::Firmware{seconds,origin}=self {
-            let elapsed=now_ns.checked_sub(*origin)?;
-            return Some((seconds.checked_add(elapsed/1_000_000_000)?,(elapsed%1_000_000_000) as u32))
+        match self {
+            Self::Firmware { seconds, origin } => crate::native_http::fallback_time(now_ns, Some((*seconds, *origin))),
+            Self::Kvm(_) => self.fresh_sample()
+                .map(|(sample, _)| (sample.unix_ns / 1_000_000_000, (sample.unix_ns % 1_000_000_000) as u32))
+                .or_else(|| crate::native_http::fallback_time(now_ns, RTC.get().copied())),
         }
-        let (sample,_)=self.fresh_sample()?;
-        Some((sample.unix_ns/1_000_000_000,(sample.unix_ns%1_000_000_000)as u32))
     }
 }

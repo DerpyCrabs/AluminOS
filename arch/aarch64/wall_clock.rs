@@ -90,3 +90,17 @@ fn decode(registers: [u64; 4]) -> Result<u64, Error> {
 #[cfg(test)]
 #[path = "../../tests/arm-wall-clock/protocol.rs"]
 mod tests;
+
+/// ARM PrimeCell PL031. Authenticate the peripheral and PrimeCell IDs
+/// before accepting the UTC seconds in RTCDR. PID2 contains a revision nibble.
+pub fn pl031_seconds(mut read: impl FnMut(usize) -> Option<u32>) -> Option<u64> {
+    for (offset, expected, mask) in [
+        (0xfe0, 0x31, 0xff), (0xfe4, 0x10, 0xff), (0xfe8, 0x04, 0x0f),
+        (0xfec, 0x00, 0xff), (0xff0, 0x0d, 0xff), (0xff4, 0xf0, 0xff),
+        (0xff8, 0x05, 0xff), (0xffc, 0xb1, 0xff),
+    ] {
+        if read(offset)? & mask != expected { return None; }
+    }
+    let seconds = read(0)?;
+    (seconds != 0).then_some(u64::from(seconds))
+}

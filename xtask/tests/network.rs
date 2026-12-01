@@ -196,7 +196,8 @@ fn stress_requires_actual_complete_and_cancelled_fixture_exchanges() {
     let baseline=format!("GET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\n");
     let complete=format!("GET /stress host=aluminos.test nonce={nonce}\nSTRESS RESPONSE 200 nonce={nonce}\n");
     let cancel=format!("GET /stress-cancel host=aluminos.test nonce={nonce}\nPARTIAL /stress-cancel chunks=512 nonce={nonce}\n");
-    let valid=baseline.clone()+&complete.repeat(8971)+&cancel.repeat(997);
+    let overlap=format!("TLS STRESS parallel=32 suite=TLS_AES_128_GCM_SHA256 nonce={nonce}\n");
+    let valid=baseline.clone()+&overlap+&complete.repeat(8971)+&cancel.repeat(997);
     assert!(xtask::network::verify_stress_https(&serial,&valid,nonce).is_ok());
     for invalid in [baseline.clone(),baseline+&complete.repeat(8971)+&cancel.repeat(996),valid.clone()+&cancel,valid.replace(nonce,"wrong-nonce")] {
         assert!(xtask::network::verify_stress_https(&serial,&invalid,nonce).is_err());

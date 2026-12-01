@@ -1,18 +1,19 @@
-//! Bootstrap heap with permanently owned, explicitly published growth regions.
+//! Bootstrap heap with owned, explicitly published growth regions.
 //! Metadata uses acquire/release exclusion with local preemption masked.
 //! No IRQ/fault/reentrant allocation or scheduling while holding metadata.
 //! Parallel consumers require the shared-root startup contract in ADR0116.
 extern crate alloc;
-use self::alloc::vec::Vec;
+use self::alloc::{boxed::Box, vec::Vec};
 #[path = "heap_index.rs"]
 mod heap_index;
 use heap_index::{Node, Shape};
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+const MAX_HEAP_BYTES: usize = 1024 * 1024 * 1024;
 pub const ARENA_BYTES: usize = 8 * 1024 * 1024;
 const PAGE: usize = 4096;
 const UNIT: usize = 16;
@@ -23,6 +24,87 @@ const BOOT_SHAPE: Shape = match Shape::new(UNITS) { Some(shape) => shape, None =
 
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; ARENA_BYTES]>);
+const SLAB_HOMES: usize = 64;
+const SIZE_CLASSES: usize = 9; // 16, 32, ..., 4096 bytes
+const SLAB_BYTES: usize = SLAB_HOMES * SIZE_CLASSES * PAGE;
+const SLAB_WORDS: usize = PAGE / UNIT / 64;
+
+#[repr(align(4096))]
+struct SlabStorage(UnsafeCell<[u8; SLAB_BYTES]>);
+#[repr(align(64))]
+struct HomeSlabs {
+    used: [[AtomicU64; SLAB_WORDS]; SIZE_CLASSES],
+}
+
+struct SmallAllocations {
+    storage: SlabStorage,
+    homes: [HomeSlabs; SLAB_HOMES],
+    online: AtomicUsize,
+    current_cpu: fn() -> Option<usize>,
+}
+impl SmallAllocations {
+    const fn new(current_cpu: fn() -> Option<usize>) -> Self {
+        Self {
+            storage: SlabStorage(UnsafeCell::new([0; SLAB_BYTES])),
+            homes: [const { HomeSlabs {
+                used: [const { [const { AtomicU64::new(0) }; SLAB_WORDS] }; SIZE_CLASSES],
+            } }; SLAB_HOMES],
+            online: AtomicUsize::new(0),
+            current_cpu,
+        }
+    }
+
+    fn class(&self, layout: Layout) -> Option<(usize, usize)> {
+        let n = layout.size().max(layout.align()).max(UNIT);
+        if n > PAGE || self.online.load(Ordering::Acquire) == 0 { return None; }
+        let cpu = (self.current_cpu)()?;
+        if cpu >= self.online.load(Ordering::Relaxed) { return None; }
+        Some((cpu, (n.next_power_of_two() / UNIT).ilog2() as usize))
+    }
+
+    fn slot(&self, layout: Layout, reserve: bool) -> Option<*mut u8> {
+        let (cpu, class) = self.class(layout)?;
+        let size = UNIT << class;
+        let slots = PAGE / size;
+        for (index, word) in self.homes[cpu].used[class][..slots.div_ceil(64)].iter().enumerate() {
+            let valid = u64::MAX >> (64 - slots.min(64));
+            let mut used = word.load(Ordering::Relaxed);
+            loop {
+                let free = !used & valid;
+                if free == 0 { break; }
+                let bit = free.trailing_zeros() as usize;
+                if reserve {
+                    match word.compare_exchange_weak(used, used | (1 << bit), Ordering::Acquire, Ordering::Relaxed) {
+                        Ok(_) => {}
+                        Err(now) => { used = now; continue; }
+                    }
+                }
+                let page = (cpu * SIZE_CLASSES + class) * PAGE;
+                return Some(self.storage.0.get().cast::<u8>().wrapping_add(page + (64 * index + bit) * size));
+            }
+        }
+        None
+    }
+
+    fn release(&self, pointer: *mut u8) -> bool {
+        let offset = (pointer as usize).wrapping_sub(self.storage.0.get() as usize);
+        if offset >= SLAB_BYTES { return false; }
+        let page = offset / PAGE;
+        let class = page % SIZE_CLASSES;
+        let slot = (offset % PAGE) / (UNIT << class);
+        self.homes[page / SIZE_CLASSES].used[class][slot / 64].fetch_and(!(1 << (slot % 64)), Ordering::Release);
+        true
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.homes[..self.online.load(Ordering::Acquire)].iter().map(|home| {
+            home.used.iter().enumerate().map(|(class, words)| {
+                let slots: usize = words.iter().map(|w| w.load(Ordering::Relaxed).count_ones() as usize).sum();
+                slots * (UNIT << class)
+            }).sum::<usize>()
+        }).sum()
+    }
+}
 struct State {
     attempted: bool,
     ready: bool,
@@ -40,6 +122,7 @@ impl State {
 /// Declare as a static with `#[global_allocator]`; initialize after takeover.
 /// The arena never escapes as a Rust reference and is never reclaimed on drop.
 pub struct BootstrapHeap {
+    small: SmallAllocations,
     arena: Arena,
     locked: AtomicBool,
     state: UnsafeCell<State>,
@@ -57,6 +140,7 @@ pub enum InitError {
 impl BootstrapHeap {
     pub const fn new() -> Self {
         Self {
+            small: SmallAllocations::new(|| None),
             arena: Arena(UnsafeCell::new([0; ARENA_BYTES])),
             locked: AtomicBool::new(false),
             state: UnsafeCell::new(State {
@@ -68,6 +152,21 @@ impl BootstrapHeap {
                 capacity: ARENA_BYTES,
             }),
         }
+    }
+
+    pub const fn with_cpu_identity(current_cpu: fn() -> Option<usize>) -> Self {
+        let mut heap = Self::new();
+        heap.small.current_cpu = current_cpu;
+        heap
+    }
+
+    pub fn enable_cpu_slabs(&self, cpus: usize) {
+        assert!((1..=SLAB_HOMES).contains(&cpus));
+        self.with_state(|state| {
+            assert!(state.ready && self.small.online.load(Ordering::Relaxed) == 0);
+            state.capacity += cpus * SIZE_CLASSES * PAGE;
+            self.small.online.store(cpus, Ordering::Release);
+        });
     }
 
     /// Numeric bounds for coverage checks, never an ownership capability.
@@ -114,7 +213,7 @@ impl BootstrapHeap {
     /// through this heap. Compare recovery baselines after growth preparation.
     pub fn used_bytes(&self) -> usize {
         self.with_state(|state| {
-            occupied_bytes(&state.used)
+            self.small.used_bytes() + occupied_bytes(&state.used)
                 + state
                     .regions()
                     .map(|r| occupied_bytes(&r.used))
@@ -130,6 +229,7 @@ impl BootstrapHeap {
     /// Read-only contiguous-fit query; it never reserves or changes a bitmap.
     /// The owner must prevent intervening allocations before using this result.
     pub fn can_allocate(&self, layout: Layout) -> bool {
+        if self.small.slot(layout, false).is_some() { return true; }
         let base=self.arena.0.get() as usize;
         self.with_state(|state| state.ready && (
             BOOT_SHAPE.find(&state.index,&state.used,base,layout).is_some()
@@ -148,8 +248,8 @@ impl BootstrapHeap {
     /// On rejection metadata is released only AFTER the lock has been released.
     ///
     /// # Safety
-    /// On success the caller must permanently retain the authentic exclusive
-    /// backing owner. The pointer must originate from that owner, whose normal
+    /// The region must retain its exclusive backing owner, or the caller must
+    /// guarantee that the backing is permanent. The pointer must originate from that owner, whose normal
     /// WB RW/NX bytes remain mapped, initialized and free of external aliases.
     /// On rejection no backing is accessed, and the owner may be released.
     /// Local interrupts must be masked, with no ISR/fault allocation, allocator
@@ -185,10 +285,7 @@ impl BootstrapHeap {
             {
                 return Err(GrowError::Overlap);
             }
-            let capacity = state
-                .capacity
-                .checked_add(region.bytes)
-                .ok_or(GrowError::Capacity)?;
+            let capacity = grown_capacity(state.capacity, region.bytes)?;
             let mut region=pending.take().ok_or(GrowError::InvalidRange)?;
             region[0].next=state.regions.take();
             state.regions=Some(region);
@@ -235,6 +332,11 @@ pub enum GrowError {
     Metadata,
 }
 
+/// Shared by the preflight and publication under the allocator lock.
+pub(crate) fn grown_capacity(current: usize, bytes: usize) -> Result<usize, GrowError> {
+    current.checked_add(bytes).filter(|total| *total <= MAX_HEAP_BYTES).ok_or(GrowError::Capacity)
+}
+
 /// Checked page rounding for explicit demand; grants no backing authority.
 pub(crate) fn growth_bytes(bytes: usize) -> Result<usize,GrowError> {
     bytes.checked_add(PAGE-1).map(|bytes|bytes/PAGE*PAGE)
@@ -251,6 +353,9 @@ pub(crate) struct Region {
     shape: Option<Shape>,
     index: Vec<Node>,
     next: Option<Vec<Region>>,
+    owner: Option<Box<dyn Send>>,
+    reclaimable: bool,
+    allocated_units: usize,
 }
 impl Region {
     pub(crate) fn prepare(base: *mut u8, bytes: usize) -> Result<Self, GrowError> {
@@ -278,7 +383,12 @@ impl Region {
             index.resize(shape.node_count(), Node::EMPTY);
             shape.rebuild(&mut index, &used);
         }
-        Ok(Self { base, bytes, used, shape, index, next:None })
+        Ok(Self { base, bytes, used, shape, index, next:None, owner: None, reclaimable: false, allocated_units: 0 })
+    }
+
+    pub(crate) fn retain(&mut self, owner: Box<dyn Send>, reclaimable: bool) {
+        self.owner = Some(owner);
+        self.reclaimable = reclaimable;
     }
 
     #[cfg(test)]
@@ -379,6 +489,7 @@ fn reserve_indexed(used: &mut [usize], index: &mut [Node], shape: Shape, base: u
 // operations or allocations occur on this path. Default zeroed/realloc are valid.
 unsafe impl GlobalAlloc for BootstrapHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if let Some(slot) = self.small.slot(layout, true) { return slot; }
         let base = self.arena.0.get().cast::<u8>();
         self.with_state(|state| {
             if !state.ready {
@@ -394,6 +505,7 @@ unsafe impl GlobalAlloc for BootstrapHeap {
                     None => reserve(&mut region.used, region.bytes / UNIT, region.base as usize, layout),
                 };
                 if let Some(offset) = offset {
+                    region.allocated_units += layout.size().max(1).div_ceil(UNIT);
                     return region.base.wrapping_add(offset);
                 }
                 current=region.next.as_mut().map(|r|&mut r[0]);
@@ -403,20 +515,22 @@ unsafe impl GlobalAlloc for BootstrapHeap {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        if self.small.release(pointer) { return; }
         // GlobalAlloc requires a live allocation from this instance with its
         // original layout. No references to client bytes are formed here.
         let (start, end) = self.arena_virtual_extent();
         let address = pointer as usize;
         if let Some(count) = units(layout) {
-            self.with_state(|state| {
+            let retired = self.with_state(|state| {
                 if (start..end).contains(&(address as u64)) {
                     let first = (address - start as usize) / UNIT;
                     mark(&mut state.used, first, count, false);
                     BOOT_SHAPE.refresh(&mut state.index, &state.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
-                    return;
+                    return None;
                 }
-                let mut current=state.regions.as_mut().map(|r|&mut r[0]);
-                while let Some(region)=current {
+                let mut link = &mut state.regions;
+                while link.is_some() {
+                    let region = &mut link.as_mut()?[0];
                     let base = region.base as usize;
                     if address >= base && address - base < region.bytes {
                         let first = (address - base) / UNIT;
@@ -424,11 +538,21 @@ unsafe impl GlobalAlloc for BootstrapHeap {
                         if let Some(shape) = region.shape {
                             shape.refresh(&mut region.index, &region.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
                         }
-                        return;
+                        region.allocated_units -= count;
+                        if region.reclaimable && region.allocated_units == 0 {
+                            state.capacity -= region.bytes;
+                            let mut retired = link.take()?;
+                            *link = retired[0].next.take();
+                            return Some(retired);
+                        }
+                        return None;
                     }
-                    current=region.next.as_mut().map(|r|&mut r[0]);
+                    link = &mut link.as_mut()?[0].next;
                 }
+                None
             });
+            // Descriptor buffers can themselves reside in another heap region.
+            drop(retired);
         }
     }
 }

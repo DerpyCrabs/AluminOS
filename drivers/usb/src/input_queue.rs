@@ -3,6 +3,19 @@ use alloc::{collections::VecDeque,vec::Vec};
 use aluminos_input::{Axis,Event,InputSink};
 pub const MAX_BATCHES:usize=64;
 pub const MAX_EVENTS:usize=256;
+pub enum Report {
+    Resynchronize,
+    Events(Vec<Event>, Option<u64>),
+}
+impl Report {
+    pub fn deliver(self, sink: &mut dyn InputSink) {
+        match self {
+            Self::Resynchronize => sink.batch(&[Event::Resynchronize]),
+            Self::Events(events, Some(ns)) => sink.batch_at(&events, ns),
+            Self::Events(events, None) => sink.batch(&events),
+        }
+    }
+}
 #[derive(Default)]
 pub struct Queue {batches:VecDeque<(Vec<Event>, Option<u64>)>,events:usize,lost:bool,closed:bool}
 impl Queue {
@@ -25,6 +38,7 @@ impl Queue {
         if let Some(ns) = observed_ns {
             *first_ns = Some(first_ns.map_or(ns, |first| first.min(ns)));
         }
+        if last.try_reserve(merged_len.saturating_sub(last.len())).is_err() {return false;}
         self.events = retained;
         last.clear();
         for (axis,delta) in [Axis::X,Axis::Y].into_iter().zip(axes) {
@@ -43,19 +57,32 @@ impl Queue {
             self.batches.clear();self.events=0;self.lost=true;
         }
         if events.len()>MAX_EVENTS {return;}
-        self.events+=events.len();self.batches.push_back((events.to_vec(),observed_ns));
+        let mut batch = Vec::new();
+        if batch.try_reserve_exact(events.len()).is_err() || self.batches.try_reserve(1).is_err() {
+            self.batches.clear();
+            self.events = 0;
+            self.lost = true;
+            return;
+        }
+        batch.extend_from_slice(events);
+        self.events += batch.len();
+        self.batches.push_back((batch, observed_ns));
     }
     /// Budget counts complete reports; never split a key/pointer report.
     pub fn drain(&mut self,budget:usize,sink:&mut dyn InputSink)->usize {
-        if budget==0{return 0;}
-        let mut count=0;
-        if self.lost {sink.batch(&[Event::Resynchronize]);self.lost=false;count+=1;}
-        while count<budget {
-            let Some((batch,stamp))=self.batches.pop_front() else{break;};
-            self.events-=batch.len();
-            if let Some(ns)=stamp {sink.batch_at(&batch,ns);} else {sink.batch(&batch);}
-            count+=1;
-        }count
+        let mut count = 0;
+        while count < budget {
+            let Some(report) = self.pop() else { break };
+            report.deliver(sink);
+            count += 1;
+        }
+        count
+    }
+    pub fn pop(&mut self) -> Option<Report> {
+        if core::mem::take(&mut self.lost) { return Some(Report::Resynchronize) }
+        let (events, stamp) = self.batches.pop_front()?;
+        self.events -= events.len();
+        Some(Report::Events(events, stamp))
     }
     /// One final release/reset receipt, then no new input may be published.
     pub fn close(&mut self){if !self.closed {self.batches.clear();self.events=0;self.lost=true;self.closed=true;}}

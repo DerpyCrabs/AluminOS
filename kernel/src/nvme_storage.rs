@@ -10,8 +10,16 @@ pub(crate) struct Key {pub owner:u64,pub namespace:u32}
 #[derive(Clone,Copy)]
 pub(crate) struct Descriptor {pub key:Key,pub geometry:Geometry,pub available:bool}
 struct Entry {key:Key,geometry:Geometry,client:Option<Client>,event:Arc<Event>}
-struct Directory {next:u64,entries:Vec<Entry>}
-static DIRECTORY:spin::Mutex<Directory>=spin::Mutex::new(Directory{next:1,entries:Vec::new()});
+struct Controller { owner: u64, entries: Vec<Entry> }
+struct Directory { next: u64, controllers: Vec<Controller> }
+impl Directory {
+    fn find(&mut self, key: Key) -> Option<&mut Entry> {
+        self.controllers.iter_mut().find(|c| c.owner == key.owner)?
+            .entries.iter_mut().find(|entry| entry.key == key)
+    }
+}
+static DIRECTORY: crate::local_lock::LocalLock<Directory> =
+    crate::local_lock::LocalLock::new(Directory { next: 1, controllers: Vec::new() });
 struct Notification {owner:Arc<Event>,client:Arc<Event>}
 impl Notify for Notification {
     fn request(&self){self.owner.notify();}
@@ -20,21 +28,33 @@ impl Notify for Notification {
 pub(crate) struct Publisher {owner:u64,servers:Vec<(u32,Server)>,cursor:usize}
 impl Publisher {
     pub(crate) fn new(namespaces:&[Namespace],max_bytes:usize,request:Arc<Event>)->Result<Self,Error> {masked(||{
-        let owner={let mut d=DIRECTORY.lock();let id=d.next;d.next=d.next.checked_add(1).ok_or(Error::Resources)?;id};
-        let mut publisher=Self{owner,servers:Vec::new(),cursor:0};
-        publisher.servers.try_reserve_exact(namespaces.len()).map_err(|_|Error::Resources)?;
-        DIRECTORY.lock().entries.try_reserve(namespaces.len()).map_err(|_|Error::Resources)?;
+        let owner = DIRECTORY.with(|directory| {
+            let id = directory.next;
+            directory.next = id.checked_add(1).ok_or(Error::Resources)?;
+            Ok::<_, Error>(id)
+        })?;
+        let mut servers = Vec::new();
+        let mut entries = Vec::new();
+        servers.try_reserve_exact(namespaces.len()).map_err(|_| Error::Resources)?;
+        entries.try_reserve_exact(namespaces.len()).map_err(|_| Error::Resources)?;
         for ns in namespaces {
             let event=Event::new().ok_or(Error::Resources)?;
-            let factor=ns.block_bytes() as usize/512;
-            let max=(max_bytes/512/factor*factor).checked_sub(factor-1).ok_or(Error::Bounds)?;
+            let factor = ns.block_bytes() as usize / 512;
+            let blocks = (max_bytes / 512).checked_div(factor).ok_or(Error::Bounds)?;
+            let sectors = (blocks * factor).checked_sub(factor - 1).ok_or(Error::Bounds)?;
+            let max = u32::try_from(sectors).map_err(|_| Error::Bounds)?;
             let geometry=Geometry{sectors:ns.sectors(),read_only:ns.read_only()};
             let notify=Arc::new(Notification{owner:request.clone(),client:event.clone()});
-            let (client,server)=channel::pair(geometry,max as u32,4,notify)?;
-            publisher.servers.push((ns.id(),server));
-            DIRECTORY.lock().entries.push(Entry{key:Key{owner,namespace:ns.id()},geometry,client:Some(client),event});
+            let (client,server)=channel::pair(geometry,max,4,notify)?;
+            servers.push((ns.id(),server));
+            entries.push(Entry{key:Key{owner,namespace:ns.id()},geometry,client:Some(client),event});
         }
-        Ok(publisher)
+        DIRECTORY.with(|directory| {
+            directory.controllers.try_reserve(1).map_err(|_| Error::Resources)?;
+            directory.controllers.push(Controller { owner, entries: core::mem::take(&mut entries) });
+            Ok::<_, Error>(())
+        })?;
+        Ok(Self { owner, servers, cursor: 0 })
     })}
     pub(crate) fn take(&mut self)->Option<(u32,Work)> {masked(||{
         for _ in 0..self.servers.len() {
@@ -53,16 +73,32 @@ impl Publisher {
 }
 impl Drop for Publisher {
     fn drop(&mut self){masked(||{
-        for (_,server) in &mut self.servers {server.close(Error::Device);}
-        DIRECTORY.lock().entries.retain(|e|e.key.owner!=self.owner);
+        let retired = DIRECTORY.with(|directory| {
+            let index = directory.controllers.iter().position(|c| c.owner == self.owner)?;
+            Some(directory.controllers.remove(index))
+        });
+        for (_,server) in &mut self.servers { server.close(Error::Device); }
+        drop(retired);
     });}
 }
-pub(crate) fn list()->Vec<Descriptor> {masked(||DIRECTORY.lock().entries.iter().map(|e|
-    Descriptor{key:e.key,geometry:e.geometry,available:e.client.is_some()}).collect())}
-pub(crate) fn claim(key:Key)->Result<Disk,Error> {masked(||{
-    let mut directory=DIRECTORY.lock();let e=directory.entries.iter_mut().find(|e|e.key==key).ok_or(Error::Device)?;
-    Ok(Disk{key,client:Some(e.client.take().ok_or(Error::Busy)?),event:e.event.clone()})
-})}
+pub(crate) fn list() -> Result<Vec<Descriptor>, Error> {
+    DIRECTORY.with(|directory| {
+        let mut descriptors = Vec::new();
+        for controller in &directory.controllers {
+            descriptors.try_reserve(controller.entries.len()).map_err(|_| Error::Resources)?;
+            descriptors.extend(controller.entries.iter().map(|e| Descriptor {
+                key: e.key, geometry: e.geometry, available: e.client.is_some(),
+            }));
+        }
+        Ok(descriptors)
+    })
+}
+pub(crate) fn claim(key:Key)->Result<Disk,Error> {
+    DIRECTORY.with(|directory| {
+        let entry = directory.find(key).ok_or(Error::Device)?;
+        Ok(Disk { key, client:Some(entry.client.take().ok_or(Error::Busy)?), event:entry.event.clone() })
+    })
+}
 pub(crate) struct Disk {key:Key,client:Option<Client>,event:Arc<Event>}
 impl Disk {
     pub(crate) fn epoch(&self)->u64 {self.event.snapshot()}
@@ -71,13 +107,14 @@ impl Disk {
 }
 impl Drop for Disk {
     fn drop(&mut self){masked(||{
-        let client=self.client.take().unwrap();
-        if client.idle() {
-            if let Some(e)=DIRECTORY.lock().entries.iter_mut().find(|e|e.key==self.key && e.client.is_none()) {
-                e.client=Some(client);return;
-            }
+        if self.client.as_ref().is_some_and(Client::idle) {
+            DIRECTORY.with(|directory| {
+                if let Some(entry) = directory.find(self.key).filter(|e| e.client.is_none()) {
+                    entry.client = self.client.take();
+                }
+            });
         }
-        drop(client);
+        drop(self.client.take());
     });}
 }
 impl BlockDevice for Disk {
@@ -137,7 +174,7 @@ impl Probe {
     }
 }
 fn probe_clients()->Result<(),Error> {
-    let descriptors=list();if descriptors.len()!=2 {return Err(Error::Device);}
+    let descriptors=list()?;if descriptors.len()!=2 {return Err(Error::Device);}
     for descriptor in descriptors {
         if !descriptor.available || descriptor.geometry.sectors!=16384 {return Err(Error::Device);}
         {
@@ -187,7 +224,7 @@ fn client_completion(disk:&mut Disk)->Result<Completion,Error> {
 // The runner injects EIO into precisely this operation. The client must observe an
 // error, remain closed, and an independent namespace must work after reset.
 fn probe_fault(fault:aluminos_nvme::diagnostic::Fault,cancel_gate:Option<&Event>)->Result<(),Error> {
-    let descriptors=list();
+    let descriptors=list()?;
     let failed=descriptors.iter().find(|d|d.key.namespace==1).ok_or(Error::Device)?;
     let other=descriptors.iter().find(|d|d.key.namespace==9).ok_or(Error::Device)?;
     let mut disk=claim(failed.key)?;

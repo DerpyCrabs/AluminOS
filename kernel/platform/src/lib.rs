@@ -74,8 +74,12 @@ impl IrqObservation {
 }
 /// Bounded read-only idle predicate for independently routed device interrupts.
 /// Adding an observation never replaces an older snapshot of the same route.
-#[derive(Clone, Copy, Default)]
-pub struct IrqObservations { entries: [Option<IrqObservation>; 8] }
+pub const IRQ_OBSERVATION_CAPACITY: usize = 64;
+#[derive(Clone, Copy)]
+pub struct IrqObservations { entries: [Option<IrqObservation>; IRQ_OBSERVATION_CAPACITY] }
+impl Default for IrqObservations {
+    fn default() -> Self { Self { entries: [None; IRQ_OBSERVATION_CAPACITY] } }
+}
 impl IrqObservations {
     pub fn add(&mut self, observation: IrqObservation) -> bool {
         if self.entries.iter().flatten().any(|old| old.id == observation.id) { return false; }
@@ -110,29 +114,29 @@ mod observation_tests {
     fn idle_set_checks_each_source_and_rejects_replacement_or_overflow() {
         let mut observations = IrqObservations::default();
         assert!(observations.is_current());
-        for id in 16360..16368 {
+        for id in 16000..16064 {
             IRQ_COUNTS[id].store(0, Ordering::Release);
             assert!(observations.add(Binding { id: id as u32 }.observe()));
         }
         assert!(observations.is_current());
-        for id in 16360..16368 {
+        for id in 16000..16064 {
             IRQ_COUNTS[id].store(1, Ordering::Release);
             assert!(!observations.is_current());
             assert!(!observations.add(Binding { id: id as u32 }.observe()));
             assert!(!observations.is_current());
             IRQ_COUNTS[id].store(0, Ordering::Release);
         }
-        assert!(!observations.add(Binding { id: 16368 }.observe()));
+        assert!(!observations.add(Binding { id: 16064 }.observe()));
         assert!(observations.is_current());
     }
     #[test]
     fn merging_idle_sources_preserves_older_epochs_and_reports_capacity() {
         let mut first=IrqObservations::default();
-        for id in 16340..16348 {IRQ_COUNTS[id].store(0,Ordering::Release);assert!(first.add(Binding{id:id as u32}.observe()));}
-        IRQ_COUNTS[16340].store(1,Ordering::Release);
-        let duplicate=Some(Binding{id:16340}.observe()).into();
+        for id in 16100..16164 {IRQ_COUNTS[id].store(0,Ordering::Release);assert!(first.add(Binding{id:id as u32}.observe()));}
+        IRQ_COUNTS[16100].store(1,Ordering::Release);
+        let duplicate=Some(Binding{id:16100}.observe()).into();
         assert!(first.merge(duplicate));assert!(!first.is_current());
-        assert!(!first.merge(Some(Binding{id:16348}.observe()).into()));
+        assert!(!first.merge(Some(Binding{id:16164}.observe()).into()));
     }
     #[test]
     fn source_receipt_observes_new_deliveries_without_owning_the_route() {

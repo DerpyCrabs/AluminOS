@@ -144,6 +144,40 @@ fn region(bytes: usize) -> heap::Region {
 }
 
 #[test]
+fn demand_region_returns_owned_pages_only_after_last_free() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    #[repr(align(4096))]
+    struct Pages([u8; 8192]);
+    impl Drop for Pages {
+        fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }
+    }
+
+    static HEAP: BootstrapHeap = BootstrapHeap::new();
+    ready(&HEAP);
+    let mut pages = Box::new(Pages([0; 8192]));
+    let mut region = heap::Region::prepare(pages.0.as_mut_ptr(), pages.0.len()).unwrap();
+    region.retain(pages, true);
+    let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+    let page = Layout::from_size_align(4096, 4096).unwrap();
+    unsafe {
+        let bootstrap = HEAP.alloc(full);
+        assert!(!bootstrap.is_null());
+        HEAP.publish(region).unwrap();
+        let a = HEAP.alloc(page);
+        let b = HEAP.alloc(page);
+        assert!(!a.is_null() && !b.is_null() && a != b);
+        HEAP.dealloc(a, page);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        HEAP.dealloc(b, page);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES);
+        assert!(HEAP.alloc(page).is_null());
+        HEAP.dealloc(bootstrap, full);
+    }
+}
+
+#[test]
 fn growth_font_sized_allocations_and_recovery() {
     static HEAP: BootstrapHeap = BootstrapHeap::new();
     ready(&HEAP);
@@ -355,5 +389,47 @@ fn explicit_growth_rounds_demand_and_rejects_unrepresentable_extents() {
     assert_eq!(heap::growth_bytes(largest),Ok(largest));
     for bytes in [0,largest+1,isize::MAX as usize,usize::MAX] {
         assert_eq!(heap::growth_bytes(bytes),Err(heap::GrowError::InvalidRange));
+    }
+}
+
+#[test]
+fn aggregate_heap_limit_bounds_concurrent_growth_publication() {
+    let limit = 1024 * 1024 * 1024;
+    assert_eq!(heap::grown_capacity(limit - 4096, 4096), Ok(limit));
+    assert_eq!(heap::grown_capacity(limit, 4096), Err(heap::GrowError::Capacity));
+    assert_eq!(heap::grown_capacity(usize::MAX, 4096), Err(heap::GrowError::Capacity));
+}
+
+#[test]
+fn cpu_slab_is_aligned_reusable_across_homes_and_falls_back_when_full() {
+    use std::cell::Cell;
+    thread_local! { static CPU: Cell<usize> = const { Cell::new(0) }; }
+    static HEAP: BootstrapHeap = BootstrapHeap::with_cpu_identity(|| Some(CPU.get()));
+    ready(&HEAP);
+    HEAP.enable_cpu_slabs(2);
+    let whole = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+    let page = Layout::from_size_align(3000, 4096).unwrap();
+    unsafe {
+        let a = HEAP.alloc(page);
+        let fallback = HEAP.alloc(page);
+        let (start, end) = HEAP.arena_virtual_extent();
+        assert!(!(start..end).contains(&(a as u64)));
+        assert!((start..end).contains(&(fallback as u64)));
+        HEAP.dealloc(fallback, page);
+        let main = HEAP.alloc(whole);
+        assert!(!main.is_null());
+        CPU.set(1);
+        let b = HEAP.alloc(page);
+        assert!(!b.is_null() && a != b);
+        assert_eq!((a as usize % 4096, b as usize % 4096), (0, 0));
+        HEAP.dealloc(a, page);
+        assert!(!HEAP.can_allocate(page));
+        CPU.set(0);
+        assert!(HEAP.can_allocate(page));
+        assert_eq!(HEAP.alloc(page), a);
+        HEAP.dealloc(a, page);
+        HEAP.dealloc(b, page);
+        HEAP.dealloc(main, whole);
+        assert_eq!(HEAP.used_bytes(), 0);
     }
 }

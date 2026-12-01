@@ -11,6 +11,12 @@ mod board {
     }
 }
 use board::network::FreshClock as Clock;
+static RTC: std::sync::OnceLock<(u64,u64)> = std::sync::OnceLock::new();
+mod native_http {
+    pub fn fallback_time(_: u64, _: Option<(u64,u64)>) -> Option<(u64,u32)> {
+        panic!("paired clock fixture unexpectedly used fallback")
+    }
+}
 struct Host;
 impl Host { fn now_ns(&self) -> u64 { NOW.load(Ordering::Relaxed) } }
 impl Clock { /* OBSERVATION */ fn read(&self, _: u64) -> Option<(u64, u32)> { panic!("expected paired clock") } }

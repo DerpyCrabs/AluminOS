@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-#![feature(alloc_error_handler)]
+#![feature(alloc_error_handler, allocator_ext)]
 
 #[cfg(not(panic = "unwind"))]
 compile_error!("component recovery requires -Cpanic=unwind and rebuilt core/alloc");
@@ -40,6 +40,7 @@ mod block_fault;
 mod boot_console;
 mod vtd;
 mod boot_journal;
+mod fault_log;
 mod system_power;
 mod boot_display;
 mod boot_https;
@@ -148,7 +149,7 @@ mod net_device;
 mod input_handoff;
 mod input_guest;
 #[global_allocator]
-static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::new();
+static HEAP: heap::BootstrapHeap = heap::BootstrapHeap::with_cpu_identity(arch::runtime::current_cpu_index);
 mod memory_probe;
 mod probe_store;
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker, request::*};
@@ -526,7 +527,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             // not provide storage to Rust Vec/Arc allocations.
             // Recovery currently bounds captured journal + replay output at 64 + 16 MiB.
             let growth = 128 * 1024 * 1024;
-            unsafe { heap_growth::grow(&HEAP, frames, growth) }
+            unsafe { heap_growth::grow(&HEAP, frames, growth, false) }
                 .expect("owned heap growth");
             writeln!(console, "AluminOS: HEAP capacity={} growth={growth}", HEAP.capacity_bytes()).expect("serial failed");
         }

@@ -25,10 +25,10 @@ struct Config {
     reset: Option<crate::arch::FirmwareReset>,
 }
 static CONFIG: spin::Once<Config> = spin::Once::new();
-static LAUNCH: spin::Mutex<Option<(u8,Vec<u8>)>> = spin::Mutex::new(None);
+static LAUNCH: crate::local_lock::LocalLock<Option<(u8,Vec<u8>)>> = crate::local_lock::LocalLock::new(None);
 
 pub(crate) fn dispatch_launch() {
-    let Some((app,arguments)) = LAUNCH.lock().take() else {return;};
+    let Some((app,arguments)) = LAUNCH.with(Option::take) else {return;};
     let accepted = match app {
         1 => {
             unsafe extern "C" { fn aluminos_desktop_launch_browser(url: *const u8, length: usize) -> bool; }
@@ -207,10 +207,20 @@ impl Session {
                 let known=matches!(app,1..=4);
                 let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (app==3 && args.last()==Some(&0) &&
                     args.iter().filter(|c| **c==0).count()<=29);
-                let mut slot=LAUNCH.lock();
-                if !known || !valid {b"invalid application or arguments\n".to_vec()}
-                else if slot.is_some() {b"busy\n".to_vec()}
-                else {*slot=Some((app,args.to_vec())); b"queued\n".to_vec()}
+                let mut arguments = Vec::new();
+                let reply: &[u8] = if !known || !valid {
+                    b"invalid application or arguments\n"
+                } else if arguments.try_reserve_exact(args.len()).is_err() {
+                    b"busy\n"
+                } else {
+                    arguments.extend_from_slice(args);
+                    LAUNCH.with(|slot| {
+                        if slot.is_some() { return &b"busy\n"[..] }
+                        *slot = Some((app, arguments));
+                        &b"queued\n"[..]
+                    })
+                };
+                reply.to_vec()
             }
             15 => {
                 use core::fmt::Write;
@@ -281,7 +291,7 @@ impl Session {
                 if let Some((vector, pc, cr2)) = crate::arch::terminal_exception() {
                     crate::boot_journal::record_reason(format_args!("CPU exception vector={vector} rip={pc:#x} cr2={cr2:#x}"));
                 }
-                let mut fault = [0;512];
+                let mut fault = [0; crate::boot_journal::FATAL_BYTES];
                 let length = if cmd == 12 { crate::boot_journal::fatal_bytes(&mut fault) } else { 0 };
                 let header = if cmd == 12 { 26 + length } else { 24 };
                 let mut result = vec![0; header + 8192];

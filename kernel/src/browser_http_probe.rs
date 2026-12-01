@@ -5,6 +5,11 @@ use crate::{browser_guest, browser_owner::BrowserOwner};
 use core::{ffi::c_void, ptr, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 struct State { owner: Option<&'static BrowserOwner>, expected: [u8; 54], received: usize, headers: usize, chunks: usize, finished: bool, nested: bool }
 static STATE: spin::Mutex<State> = spin::Mutex::new(State { owner: None, expected: [0;54], received: 0, headers: 0, chunks: 0, finished: false, nested: false });
+static ADMISSION_PANIC: AtomicBool = AtomicBool::new(false);
+static ADMISSION_FAILED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn take_admission_panic() -> bool {
+    ADMISSION_PANIC.swap(false, Ordering::AcqRel)
+}
 static PANIC: AtomicBool = AtomicBool::new(false);
 static DESTROYED: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
@@ -56,13 +61,13 @@ fn fingerprint(bytes: Bytes) -> u64 {
 unsafe extern "C" fn headers(id: u64, status: u32, fields: *const Header, len: usize) {
     let owner = owner();
     if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100 { stress_headers(owner, id, status); return; }
-    check((id == 1 || id == 2) && status == 200 && len > 0 && len <= 128 && !fields.is_null());
+    check(matches!(id, 1 | 5 | 6) && status == 200 && len > 0 && len <= 128 && !fields.is_null());
     // SAFETY: authentic native header callback borrows descriptor array retained
     // by the active Capture; nested dispatch cannot destroy this active capture.
     let fields = unsafe { core::slice::from_raw_parts(fields, len) };
     let digest = || fields.iter().fold(0u64, |n, h| n.wrapping_add(fingerprint(h.name)).wrapping_add(fingerprint(h.value)));
     let before = digest();
-    if id == 2 {
+    if id == 6 {
         check(!PANIC.swap(true, Ordering::AcqRel));
         while !FAILED.load(Ordering::Acquire) { owner.probe_runtime().dispatch_one(); }
         check(digest() == before); return;
@@ -73,11 +78,11 @@ unsafe extern "C" fn headers(id: u64, status: u32, fields: *const Header, len: u
     let mut s = STATE.lock(); check(s.chunks > 0); s.nested = true;
 }
 unsafe extern "C" fn chunk(id: u64, bytes: Bytes) {
-    owner(); check((id == 1 || id == 2 || (crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100)) && bytes.size > 0 && bytes.size <= 512 && !bytes.data.is_null());
+    owner(); check((matches!(id, 1 | 5 | 6) || (crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100)) && bytes.size > 0 && bytes.size <= 512 && !bytes.data.is_null());
     // SAFETY: actual retained native body delivery, synchronous borrow only.
     let bytes = unsafe { core::slice::from_raw_parts(bytes.data, bytes.size) };
     if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100 { stress_chunk(id, bytes); return; }
-    if id == 2 { check(PANIC.load(Ordering::Acquire) && bytes.iter().all(|b| *b == b'a')); return; }
+    if id == 6 { check(PANIC.load(Ordering::Acquire) && bytes.iter().all(|b| *b == b'a')); return; }
     let mut s = STATE.lock(); check(s.headers == 1 && !s.finished && s.received + bytes.len() <= s.expected.len());
     check(bytes == &s.expected[s.received..s.received + bytes.len()]);
     s.received += bytes.len(); s.chunks += 1;
@@ -85,11 +90,15 @@ unsafe extern "C" fn chunk(id: u64, bytes: Bytes) {
 unsafe extern "C" fn finish(id: u64, error: u32) {
     owner();
     if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() && id >= 100 { stress_finish(id, error); return; }
-    if id == 2 {
+    if id == 4 {
+        check(error == 8 && !ADMISSION_FAILED.swap(true, Ordering::AcqRel));
+        return;
+    }
+    if id == 6 {
         check(error == 8 && DESTROYED.load(Ordering::Acquire) && !FAILED.swap(true, Ordering::AcqRel)); return;
     }
     let mut s = STATE.lock();
-    check(id == 1 && error == 0 && !s.finished && s.nested && s.received == s.expected.len());
+    check(matches!(id, 1 | 5) && error == 0 && !s.finished && s.nested && s.received == s.expected.len());
     s.finished = true;
 }
 unsafe extern "C" fn expired(_: *mut c_void) {
@@ -97,7 +106,7 @@ unsafe extern "C" fn expired(_: *mut c_void) {
 }
 unsafe extern "C" fn release(_: *mut c_void) { owner(); }
 pub(crate) fn callbacks() -> Callbacks { Callbacks { headers, chunk, finish } }
-pub(crate) fn exercise(owner: &'static BrowserOwner) {
+pub(crate) fn exercise(owner: &'static BrowserOwner, readers: crate::ext4_read_diagnostic::Binding) {
     owner.assert_owner(); { let mut s = STATE.lock(); check(s.owner.replace(owner).is_none()); }
     let request = Request { id: 1, method: Bytes::from_slice(b"GET"), url: Bytes::from_slice(b"https://aluminos.test/aluminos"),
         body: Bytes::from_slice(b""), headers: ptr::null(), header_count: 0, cache_mode: 0 };
@@ -112,7 +121,7 @@ pub(crate) fn exercise(owner: &'static BrowserOwner) {
     if crate::browser_diagnostics::BrowserProfile::HttpStress.selected() {
         // SAFETY: start copies every descriptor synchronously; the closure lends
         // only stack-owned requests, exactly as the initial request above.
-        unsafe { stress(owner, |request| owner.start(request)); }
+        unsafe { stress(owner, readers, |request| owner.start(request)); }
     }
     let s = STATE.lock();
     let nonce = core::str::from_utf8(&s.expected[21..53]).expect("boot nonce");
@@ -122,18 +131,33 @@ pub(crate) fn exercise(owner: &'static BrowserOwner) {
 }
 
 pub(crate) fn failure(owner: &'static BrowserOwner) {
-    let request = Request { id: 2, method: Bytes::from_slice(b"GET"), url: Bytes::from_slice(b"https://aluminos.test/smp-panic"),
-        body: Bytes::from_slice(b""), headers: ptr::null(), header_count: 0, cache_mode: 0 };
-    // SAFETY: same authentic owner, copied request and static no-payload timer
-    // contracts as the successful exchange. No pointer leaves this call.
-    unsafe {
-        let timer = owner.probe_runtime().enqueue_after(15_000, Task { capture: ptr::null_mut(), run: Some(expired), destroy: Some(release) });
-        check(owner.start(&request) == 0);
-        while !FAILED.load(Ordering::Acquire) { owner.probe_runtime().dispatch_one(); }
-        owner.probe_runtime().cancel_task(timer);
-        let rejected = Request { id: 3, ..request };
-        check(owner.start(&rejected) != 0);
+    {
+        let mut state = STATE.lock();
+        state.headers = 0;
+        state.received = 0;
+        state.chunks = 0;
+        state.finished = false;
+        state.nested = false;
     }
+    let request = |id, url: &'static [u8]| {
+        let request = Request { id, method: Bytes::from_slice(b"GET"), url: Bytes::from_slice(url),
+            body: Bytes::from_slice(b""), headers: ptr::null(), header_count: 0, cache_mode: 0 };
+        // SAFETY: descriptors refer exclusively to static bytes and are copied synchronously.
+        unsafe { owner.start(&request) }
+    };
+    ADMISSION_PANIC.store(true, Ordering::Release);
+    // SAFETY: both watchdog callbacks are static and take no payload.
+    let timer = unsafe { owner.probe_runtime().enqueue_after(30_000, Task {
+        capture: ptr::null_mut(), run: Some(expired), destroy: Some(release) }) };
+    check(request(4, b"https://aluminos.test/aluminos") == 0);
+    while !ADMISSION_FAILED.load(Ordering::Acquire) { owner.probe_runtime().dispatch_one(); }
+    check(request(5, b"https://aluminos.test/aluminos") == 0);
+    while !STATE.lock().finished { owner.probe_runtime().dispatch_one(); }
+    browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-RECOVERY PASS failed=4 replacement=5 bytes=54"));
+    check(request(6, b"https://aluminos.test/smp-panic") == 0);
+    while !FAILED.load(Ordering::Acquire) { owner.probe_runtime().dispatch_one(); }
+    owner.probe_runtime().cancel_task(timer);
+    check(request(7, b"https://aluminos.test/smp-panic") != 0);
     browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true"));
 }
 
@@ -150,6 +174,7 @@ struct StressSlot { id: u64, headers: bool, bytes: usize, done: bool }
 struct Stress { slots: [StressSlot;32], shutdown: bool, terminals: [bool; 32] }
 static STRESS: spin::Mutex<Stress> = spin::Mutex::new(Stress {
     slots: [StressSlot { id:0, headers:false, bytes:0, done:true };32], shutdown:false, terminals:[false;32] });
+static HEAP_PEAK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 fn stress_headers(owner: &BrowserOwner, id: u64, status: u32) {
     let mut state = STRESS.lock();
     check(!state.shutdown);
@@ -158,6 +183,10 @@ fn stress_headers(owner: &BrowserOwner, id: u64, status: u32) {
     s.headers = true;
     let cancel = (id - 100) % 10 == 0;
     drop(state);
+    // Sample one warmed batch and the final batch outside the callback lock.
+    if (132..164).contains(&id) || (10036..10068).contains(&id) {
+        HEAP_PEAK.fetch_max(crate::HEAP.used_bytes(), Ordering::Relaxed);
+    }
     if cancel { owner.cancel(id); }
 }
 fn stress_chunk(id: u64, bytes: &[u8]) {
@@ -186,8 +215,9 @@ fn stress_finish(id: u64, error: u32) {
         s.done = true;
     }
 }
-fn stress(owner: &BrowserOwner, mut start: impl FnMut(&Request) -> u32) {
+fn stress(owner: &BrowserOwner, readers: crate::ext4_read_diagnostic::Binding, mut start: impl FnMut(&Request) -> u32) {
     let began = owner.now_ms();
+    let mut warm = 0;
     for batch in (0..9968u64).step_by(32) {
         for index in batch..(batch + 32).min(9968) {
             let id = index + 100;
@@ -197,10 +227,18 @@ fn stress(owner: &BrowserOwner, mut start: impl FnMut(&Request) -> u32) {
                 body: Bytes::from_slice(b""), headers: ptr::null(), header_count: 0, cache_mode: 0 };
             check(start(&request) == 0);
         }
-        let began_batch = owner.now_ms();
-        while !STRESS.lock().slots.iter().all(|s| s.done) {
-            check(owner.now_ms().saturating_sub(began_batch) < 30_000);
-            owner.probe_runtime().dispatch_one();
+        let dispatch = || {
+            let began_batch = owner.now_ms();
+            while !STRESS.lock().slots.iter().all(|s| s.done) {
+                check(owner.now_ms().saturating_sub(began_batch) < 30_000);
+                owner.probe_runtime().dispatch_one();
+            }
+        };
+        if batch == 0 {
+            check(crate::ext4_read_diagnostic::run_during(readers, dispatch));
+            browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-EXT4 PASS batch=0 readers=2 joined=2"));
+        } else {
+            dispatch();
         }
         // A cancellation callback can precede worker acknowledgment. All
         // callbacks have returned here, but a full next batch needs retirement,
@@ -217,8 +255,13 @@ fn stress(owner: &BrowserOwner, mut start: impl FnMut(&Request) -> u32) {
             }
             browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-STRESS retired batch={} elapsed-ms={}", batch, owner.now_ms()-began_retirement));
         }
+        if batch == 0 { warm = crate::HEAP.used_bytes(); }
         if batch % 1024 == 0 { browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-STRESS progress={} elapsed-ms={}", (batch+32).min(9968), owner.now_ms()-began)); }
     }
+    let retired = crate::HEAP.used_bytes();
+    let peak = HEAP_PEAK.load(Ordering::Relaxed);
+    browser_guest::smp_log(format_args!("AluminOS: SMP-HTTP-HEAP warm={warm} peak={peak} retired={retired}"));
+    check(peak > warm && peak > retired);
     STRESS.lock().shutdown = true;
     // No dispatch between admissions and shutdown: all32 accepted IDs are
     // pending owner delivery, whether queued or already admitted remotely.

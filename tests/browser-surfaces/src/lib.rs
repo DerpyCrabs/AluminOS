@@ -1,5 +1,20 @@
 extern crate alloc;
 #[cfg(test)]
+mod arch {
+    pub mod runtime {
+        pub fn with_local_interrupts_masked<T>(operation: impl FnOnce() -> T) -> T { operation() }
+        pub fn current_cpu_index() -> Option<usize> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            std::thread_local! { static CPU: usize = NEXT.fetch_add(1, Ordering::Relaxed); }
+            Some(CPU.with(|cpu| *cpu))
+        }
+    }
+}
+#[cfg(test)]
+#[path="../../../kernel/src/local_lock.rs"]
+mod local_lock;
+#[cfg(test)]
 #[path="../../../kernel/src/native_surfaces.rs"]
 mod surfaces;
 #[cfg(test)]

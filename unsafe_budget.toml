@@ -166,7 +166,7 @@ version = 1
 "arch/aarch64/memory_probe.rs" = 4
 "arch/x86_64/memory_probe.rs" = 6
 "kernel/src/heap.rs" = 7
-"tests/heap/tests.rs" = 14 # Genuine retained backing for fragmented fit-query/growth regression.
+"tests/heap/tests.rs" = 16 # Owned backing, region reclamation and remote slab frees via GlobalAlloc.
 "tests/heap/freestanding.rs" = 0
 "ui/scene/src/lib.rs" = 0
 "ui/desktop/tests/shell_frame.rs" = 0
@@ -327,7 +327,7 @@ version = 1
 "drivers/virtio/tests/net.rs" = 4
 
 # Reviewed in audits/2026-10-26-heap-font-source.md.
-"kernel/src/heap_growth.rs" = 2
+"kernel/src/heap_growth.rs" = 3 # Move shared masked demand-growth admission here from BrowserOwner.
 "ui/font/src/lib.rs" = 0
 "ui/font/tests/raster.rs" = 0
 "ui/font/examples/allocation.rs" = 5
@@ -345,6 +345,7 @@ version = 1
 "xtask/tests/text.rs" = 0
 
 # Reviewed in audits/2026-10-26-network-service-source.md.
+"services/network/src/sntp.rs" = 0
 "services/network/src/wifi.rs" = 0
 "services/network/src/reachability.rs" = 0
 "services/network/src/lib.rs" = 0
@@ -419,7 +420,7 @@ version = 1
 "personality/browser-services/src/lib.rs" = 39 # ADR0137: current native boundary inventory.
 "kernel/src/browser_services.rs" = 18 # ADR0137: current native boundary inventory.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 65 # ADR0137: current native boundary inventory.
+"kernel/src/browser_owner.rs" = 64 # ADR0137: current native boundary inventory.
 "kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
@@ -638,7 +639,7 @@ version = 1
 "services/http/tests/support/engine.rs" = 0
 
 # ADR0118 authenticated owner HTTP response fixture.
-"kernel/src/browser_http_probe.rs" = 11
+"kernel/src/browser_http_probe.rs" = 12 # Static watchdog task and synchronous native request descriptors.
 
 "kernel/src/deadline_probe.rs" = 6 # Native deadline measurement callbacks/Host adapter.
 
@@ -1106,6 +1107,7 @@ version = 1
 "arch/x86_64/tco.rs" = 12
 "kernel/src/boot_console.rs" = 2
 "kernel/src/boot_journal.rs" = 0
+"kernel/src/fault_log.rs" = 0
 "kernel/src/desktop_window.rs" = 14
 "kernel/src/frame_signals.rs" = 0
 "kernel/src/intel/intel_application.rs" = 37

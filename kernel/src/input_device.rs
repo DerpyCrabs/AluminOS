@@ -102,7 +102,14 @@ pub enum NativeInput {
 }
 #[cfg(not(test))]
 impl NativeInput {
-    pub(crate) fn storage_consumer_finished(&mut self,clients:&mut crate::usb_storage_probe::Clients) {match self {Self::Usb(d)=>d.storage_consumer_finished(clients),Self::UsbService(d)=>d.clients(clients),_=>{}}}
+    pub(crate) fn storage_consumer_finished(&mut self, clients: &mut crate::usb_storage_probe::Clients) -> Result<(), aluminos_input::Error> {
+        match self {
+            Self::Usb(d) => d.storage_consumer_finished(clients),
+            Self::UsbService(d) => return d.clients(clients),
+            _ => {}
+        }
+        Ok(())
+    }
     pub(crate) fn storage_timeout_probe(&mut self) {match self {Self::Usb(d)=>d.storage_timeout_probe(),Self::UsbService(d)=>d.command(crate::usb_service::Command::Timeout).expect("USB command admission"),_=>{}}}
     pub(crate) fn storage_reconnect(&mut self) {match self {Self::Usb(d)=>d.storage_reconnect(),Self::UsbService(d)=>d.command(crate::usb_service::Command::Reconnect).expect("USB command admission"),_=>{}}}
     pub(crate) fn storage_write_watch(&mut self) {match self {Self::Usb(d)=>d.storage_write_watch(),Self::UsbService(d)=>d.command(crate::usb_service::Command::WriteWatch).expect("USB command admission"),_=>{}}}

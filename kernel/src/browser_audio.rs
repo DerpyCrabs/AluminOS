@@ -90,14 +90,19 @@ pub extern "C" fn aluminos_audio_v1_begin(token:u64)->u32{
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_audio_v1_submit(token:u64,samples:*const i16,count:usize)->u32{
     if samples.is_null() || samples as usize%2!=0 || count!=960{return INVALID;}
+    match owned(token, |a| (a.state.get(), a.pending.get())) {
+        Some((Run::Playing, false)) => (),
+        Some((Run::Playing, true)) => return BUSY,
+        _ => return DEVICE,
+    }
+    // SAFETY: exact authenticated platform ABI above. Copy before scheduling.
+    let period = unsafe { samples.cast::<[i16; 960]>().read() };
+    let Some((samples, nonzero)) = crate::native_operation::prepare_pcm(period, false) else { return DEVICE };
     owned(token,|a|{
         if a.state.get()!=Run::Playing{return DEVICE;}
         if a.pending.get(){return BUSY;}
-        // SAFETY: exact authenticated platform ABI above; no callback or yield
-        // spans this borrow, and Driver copies into its own retained DMA queue.
-        let samples=unsafe {core::slice::from_raw_parts(samples,count)};
-        match a.driver.borrow_mut().try_write_period(samples){
-            Ok(())=>{a.pending.set(true);a.submitted.set(a.submitted.get()+480);a.nonzero.set(a.nonzero.get()+samples.iter().filter(|&&v|v!=0).count() as u64);OK},
+        match a.driver.borrow_mut().try_write_period(&samples){
+            Ok(())=>{a.pending.set(true);a.submitted.set(a.submitted.get()+480);a.nonzero.set(a.nonzero.get()+nonzero);OK},
             Err(aluminos_audio::Error::Busy)=>BUSY,
             Err(_)=>{a.state.set(Run::Failed);DEVICE}
         }

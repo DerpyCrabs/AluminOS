@@ -38,12 +38,13 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
     // these leaves must be published, not initialized in unreachable new pages.
     manifest.insert(mapping(BASE+0x1fe000,0x600000,1,Permissions::ReadWrite)).unwrap();
     manifest.insert(mapping(BASE+0x3ff000,0x601000,1,Permissions::ReadWrite)).unwrap();
-    let retained_manifest=manifest.clone();
+    let mut retained_manifest = boot_memory::BootManifest::new();
+    for mapping in manifest.iter() { retained_manifest.insert(*mapping).unwrap(); }
     // Cross a PT boundary, so publication includes real ancestor writes.
     let added=mapping(BASE+0x1ff000,0x100000,chunk,Permissions::ReadWrite);
-    assert!(boot_store::extension_allowed(&manifest,added).is_err());
-    boot_store::extension_allowed_bounded::<256>(&manifest,added).unwrap();
-    assert!(boot_store::extension_allowed_bounded::<257>(&manifest,added).is_err());
+    assert!(boot_store::extension_allowed(&retained_manifest,added).is_err());
+    boot_store::extension_allowed_bounded::<256>(&retained_manifest,added).unwrap();
+    assert!(boot_store::extension_allowed_bounded::<257>(&retained_manifest,added).is_err());
     let tables=build::<_,_,512,512>(store,format,manifest).unwrap().verify().unwrap();
     let allocated=tables.report().table_pages;
     let plan=tables.try_prepare_extension::<256>(added).ok().unwrap();
@@ -66,7 +67,7 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
 }
 
 #[inline(never)]
-fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut publication:boot_store::Publication,retained:Mapping,retained_manifest:&Manifest<512>,root:PhysAddr) {
+fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut publication:boot_store::Publication,retained:Mapping,retained_manifest:&boot_memory::BootManifest,root:PhysAddr) {
     // Exercise owners beyond the former fixed ceilings through the same
     // bounded journals, including unaligned bases and both absent guard pages.
     // These finite fixture sizes are not allocation policy.

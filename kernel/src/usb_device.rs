@@ -104,10 +104,13 @@ impl aluminos_usb::storage_service::Notify for RootNotification {
     fn request(&self) {if let Some(owner)=self.owner.get(){owner.request();}}
     fn completion(&self) {if self.owner.get().is_some(){self.event.notify();}}
 }
-static DEVICES: spin::Mutex<alloc::vec::Vec<alloc::string::String>> = spin::Mutex::new(alloc::vec::Vec::new());
+struct PublishedDevice {
+    snapshot: alloc::string::String,
+    wake: Option<alloc::sync::Weak<dyn crate::usb_storage::RequestWake>>,
+}
+static DEVICES: crate::local_lock::LocalLock<alloc::vec::Vec<PublishedDevice>> =
+    crate::local_lock::LocalLock::new(alloc::vec::Vec::new());
 static REQUEST: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-static OWNER_WAKES:spin::Mutex<alloc::vec::Vec<Option<alloc::sync::Weak<dyn crate::usb_storage::RequestWake>>>> =
-    spin::Mutex::new(alloc::vec::Vec::new());
 
 static WAKE_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 fn request_owner_wake() {
@@ -117,10 +120,10 @@ pub(crate) fn flush_owner_wakes() {
     if !WAKE_PENDING.swap(false,core::sync::atomic::Ordering::AcqRel) {return;}
 
     {
-        let count=crate::arch::runtime::with_local_interrupts_masked(||OWNER_WAKES.lock().len());
+        let count=DEVICES.with(|devices|devices.len());
         for index in 0..count {
-            let owner=crate::arch::runtime::with_local_interrupts_masked(||
-                OWNER_WAKES.lock().get(index).and_then(Option::as_ref).and_then(alloc::sync::Weak::upgrade));
+            let owner=DEVICES.with(|devices|
+                devices.get(index)?.wake.as_ref()?.upgrade());
             if let Some(owner)=owner {owner.request();}
         }
     }
@@ -129,8 +132,8 @@ pub(crate) fn flush_owner_wakes() {
 pub(crate) fn describe(out: &mut alloc::string::String) {
     REQUEST.fetch_add(1, core::sync::atomic::Ordering::Release);
     request_owner_wake();
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        for snapshot in DEVICES.lock().iter() { out.push_str(snapshot); }
+    DEVICES.with(|devices| {
+        for device in devices.iter() { out.push_str(&device.snapshot); }
     });
 }
 static LEVEL_REQUEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -183,11 +186,12 @@ pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend,has_m
     let mut controller=Box::new(Controller::from_reset_handoff(NativeBus{host,backend:transport,memory},selection)?);
     let mut storage=aluminos_usb::storage_service::Storage::default();storage.refresh(&mut controller)?;
     let last_counts=controller.counts();
-    let snapshot_index = { let mut all = DEVICES.lock(); let index=all.len(); all.push(alloc::string::String::new()); index };
-    {
-        let mut owners=OWNER_WAKES.lock();
-        if owners.len()<=snapshot_index {owners.resize_with(snapshot_index+1,||None); }
-    }
+    let snapshot_index = DEVICES.with(|devices| {
+        devices.try_reserve(1).map_err(|_| Error::Backend)?;
+        let index = devices.len();
+        devices.push(PublishedDevice { snapshot: alloc::string::String::new(), wake: None });
+        Ok::<usize, Error>(index)
+    })?;
     cameras::refresh(snapshot_index, &controller);
     Ok(NativeUsb{camera:None,level:None,snapshot_index,snapshot_request:0,root_notification:None,host,has_msix,controller,storage,diagnostic:None,publisher:None,network:None,audio:None,watching:false,writing:false,recovering:false,reconnecting:false,source,route:None,last_counts,last_pen:None})
 }
@@ -503,9 +507,7 @@ impl NativeUsb {
         self.network=Some((aluminos_usb::ethernet::service::Service::new(network_publisher.notifier()),network_publisher));
         let audio_publisher=crate::usb_audio::Publisher::new(wake.clone()).map_err(|_|Error::Backend)?;
         self.audio=Some((aluminos_usb::audio::service::Service::new(audio_publisher.notifier()),audio_publisher));
-        crate::arch::runtime::with_local_interrupts_masked(||{
-            OWNER_WAKES.lock()[self.snapshot_index]=Some(alloc::sync::Arc::downgrade(&wake));
-        });
+        DEVICES.with(|devices|devices[self.snapshot_index].wake=Some(alloc::sync::Arc::downgrade(&wake)));
         self.publisher=Some(crate::usb_storage::Publisher::new(wake).map_err(|_|Error::Backend)?);
         self.refresh_publication()?;record(format_args!("USB storage directory ready"));Ok(())
     }
@@ -679,7 +681,8 @@ impl InputSource for NativeUsb {
             let mut snapshot = alloc::format!("usb-owner={} sample_ms={}\n",self.snapshot_index,self.host.now_ns()/1_000_000);
             self.controller.describe(&mut snapshot).ok();
             writeln!(snapshot,"poll={result:?}").ok();
-            DEVICES.lock()[self.snapshot_index] = snapshot;
+            let previous = DEVICES.with(|devices|core::mem::replace(&mut devices[self.snapshot_index].snapshot, snapshot));
+            drop(previous);
             self.snapshot_request = requested;
         }
         if counts!=self.last_counts || result.is_err() { cameras::refresh(self.snapshot_index, &self.controller); }

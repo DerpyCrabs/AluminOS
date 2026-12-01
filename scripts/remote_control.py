@@ -163,7 +163,7 @@ def decode_journal(payload):
     if len(payload) < 26:
         raise ValueError("incomplete journal header")
     size = int.from_bytes(payload[24:26], "big")
-    if size > 512 or len(payload) < 26 + size:
+    if size > 1024 or len(payload) < 26 + size:
         raise ValueError("invalid terminal record length")
     return payload[:24] + payload[26 + size:], payload[26:26 + size]
 

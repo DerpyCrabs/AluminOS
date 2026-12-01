@@ -93,14 +93,14 @@ pub extern "C" fn aluminos_hda_v1_clock(token:u64)->Clock {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_hda_v1_submit(token:u64,samples:*const i16,count:usize)->u32 {
     if samples.is_null() || samples as usize%2!=0 || count!=crate::hda_device::PERIOD_SAMPLES{return INVALID;}
+    if owned(token, |a| a.playing.get()) != Some(true) { return DEVICE; }
+    // SAFETY: authenticated native worker lends a fixed period for this call.
+    let period = unsafe { samples.cast::<[i16; crate::hda_device::PERIOD_SAMPLES]>().read() };
+    let Some((samples, nonzero)) = crate::native_operation::prepare_pcm(period, true) else { return DEVICE };
     owned(token,|a|{
         if !a.playing.get(){return DEVICE;}
-        // SAFETY: admitted native ABI above, with authenticated worker ownership.
-        let samples=unsafe {core::slice::from_raw_parts(samples,count)};
-        let mut scratch = [0i16; crate::hda_device::PERIOD_SAMPLES];
-        let samples = crate::audio_session::OUTPUT_VOLUME.period(samples, &mut scratch);
-        match a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.write(samples)) {
-            Ok(true)=>{a.submitted.set(a.submitted.get()+count as u64/2);a.nonzero.set(a.nonzero.get()+samples.iter().filter(|sample|**sample!=0).count() as u64);OK},Ok(false)=>BUSY,Err(_)=>{a.failed.set(true);DEVICE},
+        match a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.write(&samples)) {
+            Ok(true)=>{a.submitted.set(a.submitted.get()+count as u64/2);a.nonzero.set(a.nonzero.get()+nonzero);OK},Ok(false)=>BUSY,Err(_)=>{a.failed.set(true);DEVICE},
         }
     }).unwrap_or(DEVICE)
 }

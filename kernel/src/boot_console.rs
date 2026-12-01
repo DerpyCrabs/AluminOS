@@ -96,7 +96,9 @@ fn read_log(log: &mut Log, cursor: u64, bytes: &mut [u8]) -> (u64, usize) {
     if let Some((vector, pc, cr2)) = crate::arch::terminal_exception() {
         static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-            let _ = writeln!(log, "AluminOS: terminal exception vector={vector} rip={pc:#x} cr2={cr2:#x}");
+            let _ = write!(log, "AluminOS: terminal exception vector={vector} rip={pc:#x} cr2={cr2:#x}");
+            crate::arch::describe_terminal_frame(log);
+            let _ = writeln!(log);
         }
     }
     if let Some(location) = crate::arch::reset_location() {
