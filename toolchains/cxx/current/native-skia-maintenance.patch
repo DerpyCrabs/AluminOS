@@ -1,8 +1,32 @@
 --- a/Services/Compositor/SkiaBackendContext.h
 +++ b/Services/Compositor/SkiaBackendContext.h
-@@ -75,3 +75,3 @@
--private:
--    void perform_post_flush_cleanup();
+@@ -76,8 +76,10 @@
+     virtual VulkanContext const& vulkan_context() = 0;
+     virtual Direct3DContext& direct3d_context() { VERIFY_NOT_REACHED(); }
+ 
 +protected:
 +    virtual void perform_post_flush_cleanup();
++
+ private:
+-    void perform_post_flush_cleanup();
+ 
+     RefPtr<Core::Timer> m_idle_cleanup_timer;
  };
+--- a/Services/Compositor/SkiaBackendContext.cpp
++++ b/Services/Compositor/SkiaBackendContext.cpp
+@@ -162,6 +162,7 @@
+     s_last_deferred_cleanup = now;
+     context->performDeferredCleanup(skia_deferred_cleanup_resource_age);
+ 
++#ifndef AK_OS_ALUMINOS
+     if (!m_idle_cleanup_timer) {
+         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
+             auto& context = *sk_context();
+@@ -170,6 +171,7 @@
+         });
+     }
+     m_idle_cleanup_timer->restart();
++#endif
+ 
+     size_t resource_bytes = 0;
+     context->getResourceCacheUsage(nullptr, &resource_bytes);

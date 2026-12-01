@@ -1,9 +1,9 @@
 --- a/Libraries/LibMediaCodecs/VideoSurface.h
 +++ b/Libraries/LibMediaCodecs/VideoSurface.h
-@@ -15,6 +15,10 @@
- #include <LibIPC/Forward.h>
+@@ -16,6 +16,10 @@
  #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
  #include <LibMediaCodecs/Export.h>
+ #include <LibMediaCodecs/Subsampling.h>
 +
 +#ifdef AK_OS_ALUMINOS
 +#    include <AluminOSNativeRuntime/NativeVideoSurface.h>
@@ -11,7 +11,7 @@
  
  #ifdef AK_OS_MACOS
  #    include <LibCore/IOSurface.h>
-@@ -60,7 +64,17 @@
+@@ -62,7 +66,17 @@
      Gfx::LinuxDmaBufHandle const& dma_buf() const { return m_dma_buf; }
  #endif
  

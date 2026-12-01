@@ -310,4 +310,4 @@ allow = []
 
 [[layer]]
 path = "toolchains/cxx/current/native-runtime"
-allow = ["toolchains/cxx/current/LibJS/Rust", "toolchains/cxx/current/LibRegex/Rust", "toolchains/cxx/current/LibTextCodec/Rust", "toolchains/cxx/current/LibUnicode/Rust", "toolchains/cxx/current/LibGfx/Rust", "toolchains/cxx/current/LibURL/Rust", "toolchains/cxx/current/LibWeb/Bindings/Rust", "toolchains/cxx/current/LibWeb/ContentBlocker/Rust", "toolchains/cxx/current/LibWasm/Engine"]
+allow = ["toolchains/cxx/Services/Compositor/Rust", "toolchains/cxx/current/LibImageDecoders/Rust", "toolchains/cxx/current/LibIPC/Rust", "toolchains/cxx/current/LibDNS/Rust", "toolchains/cxx/current/LibXML/Rust", "toolchains/cxx/current/LibGC/Rust", "toolchains/cxx/current/LibJS/Rust", "toolchains/cxx/current/LibRegex/Rust", "toolchains/cxx/current/LibTextCodec/Rust", "toolchains/cxx/current/LibUnicode/Rust", "toolchains/cxx/current/LibGfx/Rust", "toolchains/cxx/current/LibURL/Rust", "toolchains/cxx/current/LibWeb/Bindings/Rust", "toolchains/cxx/current/LibWeb/ContentBlocker/Rust", "toolchains/cxx/current/LibWasm/Engine"]

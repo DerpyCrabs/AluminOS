@@ -38,6 +38,20 @@ class Resources(unittest.TestCase):
                 self.assertEqual(member.mode, 0o644)
                 self.assertEqual(archive.extractfile(member).read(), files[member.name])
 
+    def test_derpbird_blocker_resources_and_click_template(self):
+        files = r.derpbird_resources(*self.archive({
+            'native/Resources/DerpBirdClickToLoad.html': b'click',
+            'third_party/ublock-resources/resources/blank.js': b'script',
+            'third_party/ublock-resources/LICENSE.txt': b'license',
+            'native/Qt/main.cpp': b'source',
+        }))
+        self.assertEqual(files, {
+            'res/ladybird/derpbird/DerpBirdClickToLoad.html': b'click',
+            'res/ladybird/templates/derpbird-click-to-load.html': b'click',
+            'res/ladybird/ublock-resources/resources/blank.js': b'script',
+            'res/ladybird/ublock-resources/LICENSE.txt': b'license',
+        })
+
     def test_tampered_source(self):
         archive, digest = self.archive({'LICENSE': b'license'})
         archive.write_bytes(b'tampered')

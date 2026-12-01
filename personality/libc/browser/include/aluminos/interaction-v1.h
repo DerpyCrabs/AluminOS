@@ -106,6 +106,11 @@ AluminosInteractionResult aluminos_browser_v1_interaction_cancel(AluminosInterac
  * Read-only editors must not issue Cut/Paste. Unset Paste leaves preedit intact.
  */
 AluminosInteractionResult aluminos_browser_v1_interaction_command(AluminosInteractionSession, uint32_t command, AluminosInteractionOwnedText selection);
+/* Platform clipboard callbacks run on the native owner after WebContent's
+ * activation checks. Write copies UTF-8 synchronously. Read calls receive once for a set
+ * value (including empty) and zero times for an unset clipboard. */
+void aluminos_browser_v1_clipboard_write(size_t, void *context, void (*copy)(void *, uint8_t *, size_t));
+void aluminos_browser_v1_clipboard_read(void *context, void (*receive)(void *, const uint8_t *, size_t));
 /* Additive frontend results. 1..4 remain the system statuses above. */
 enum AluminosInteractionFrontendStatus {
     ALUMINOS_INTERACTION_PASSTHROUGH = 10,

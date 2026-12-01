@@ -1,0 +1,277 @@
+--- a/Libraries/LibGC/PrimitiveStorage.h
++++ b/Libraries/LibGC/PrimitiveStorage.h
+@@ -6,7 +6,9 @@
+ 
+ #pragma once
+ 
++#include <AK/AtomicRefCounted.h>
+ #include <AK/ByteBuffer.h>
++#include <AK/RefPtr.h>
+ #include <AK/Error.h>
+ #include <AK/Mutex.h>
+ #include <AK/Noncopyable.h>
+@@ -20,6 +22,31 @@
+ namespace GC {
+ 
+ using PrimitiveStorageHandle = ExternalEntityTableHandle;
++
++// Shared by the buffers of one page. Storage handles keep the account alive
++// across transfers and release their charge when the last owner frees them.
++class GC_API NativeStorageBudget final : public AtomicRefCounted<NativeStorageBudget> {
++public:
++    static constexpr size_t limit = 64 * MiB;
++    static void set_active(NativeStorageBudget*);
++    static bool admits(size_t bytes);
++    bool exceeded() const { return m_exceeded.load(); }
++    bool should_measure_live_objects(u64 allocated)
++    {
++        if (allocated < m_until_measurement) {
++            m_until_measurement -= allocated;
++            return false;
++        }
++        m_until_measurement = limit;
++        return true;
++    }
++    void measured_live_objects(size_t bytes) { m_until_measurement = max(limit - min(bytes, limit), size_t { 4 * MiB }); }
++    u64 m_until_measurement { limit }; // Accessed only by the WebContent owner.
++private:
++    friend class PrimitiveStorage;
++    Atomic<bool> m_exceeded { false };
++    size_t m_committed { 0 }; // Protected by PrimitiveStorage::m_mutex.
++};
+ 
+ class GC_API PrimitiveStorage : private ExternalEntityTable {
+     AK_MAKE_NONCOPYABLE(PrimitiveStorage);
+@@ -147,11 +163,14 @@
+         Vector<u16> m_small_slabs_with_free_slots[13];
+     };
+ 
++    friend class NativeStorageBudget;
+     struct Entry {
++        RefPtr<NativeStorageBudget> budget;
+         size_t size { 0 };
+         Allocator::Allocation allocation;
+     };
+ 
++    static void account_commit(Entry&, size_t previous);
+     PrimitiveStorageHandle install_allocation(Allocator::Allocation, size_t size);
+     Entry* entry_for(PrimitiveStorageHandle);
+     Entry const* entry_for(PrimitiveStorageHandle) const;
+--- a/Libraries/LibGC/PrimitiveStorage.cpp
++++ b/Libraries/LibGC/PrimitiveStorage.cpp
+@@ -399,6 +399,40 @@
+     return m_cage_base + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
+ }
+ 
++static thread_local NativeStorageBudget* s_active_budget;
++
++void NativeStorageBudget::set_active(NativeStorageBudget* budget)
++{
++    s_active_budget = budget;
++}
++
++bool NativeStorageBudget::admits(size_t bytes)
++{
++    if (!s_active_budget) return true;
++    MutexLocker lock { PrimitiveStorage::the().m_mutex };
++    if (bytes <= limit - min(limit, s_active_budget->m_committed))
++        return true;
++    s_active_budget->m_exceeded.store(true);
++    return false;
++}
++
++extern "C" GC_API bool gc_native_storage_admits(size_t bytes)
++{
++    return NativeStorageBudget::admits(bytes);
++}
++
++void PrimitiveStorage::account_commit(Entry& entry, size_t previous)
++{
++    if (!entry.budget)
++        return;
++    auto& budget = *entry.budget;
++    VERIFY(budget.m_committed >= previous);
++    budget.m_committed -= previous;
++    budget.m_committed += entry.allocation.committed_size;
++    if (budget.m_committed > NativeStorageBudget::limit)
++        budget.m_exceeded.store(true);
++}
++
+ ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_allocate(size_t size, ZeroFillNewBytes zero_fill_new_bytes)
+ {
+     MutexLocker locker { m_mutex };
+@@ -425,6 +459,8 @@
+     auto& entry = m_entries[handle.index];
+     entry.size = size;
+     entry.allocation = move(allocation);
++    entry.budget = s_active_budget;
++    account_commit(entry, 0);
+ 
+     return handle;
+ }
+@@ -517,7 +553,9 @@
+         return Error::from_errno(EINVAL);
+ 
+     if (new_size <= entry->allocation.capacity) {
++        auto previous = entry->allocation.committed_size;
+         TRY(m_allocator.resize(entry->allocation, entry->size, new_size, zero_fill_new_bytes));
++        account_commit(*entry, previous);
+         entry->size = new_size;
+         return {};
+     }
+@@ -548,7 +586,9 @@
+         return Error::from_errno(EINVAL);
+ 
+     if (new_capacity <= entry->allocation.capacity) {
++        auto previous = entry->allocation.committed_size;
+         TRY(m_allocator.resize(entry->allocation, entry->size, new_size, zero_fill_new_bytes));
++        account_commit(*entry, previous);
+         entry->size = new_size;
+         return {};
+     }
+@@ -560,9 +600,11 @@
+ {
+     VERIFY(new_size <= new_capacity);
+     auto allocation = TRY(m_allocator.reallocate(entry.allocation, entry.size, new_size, new_capacity, zero_fill_new_bytes, force_large));
++    auto previous = entry.allocation.committed_size;
+     m_allocator.deallocate(entry.allocation);
+     entry.allocation = move(allocation);
+     entry.size = new_size;
++    account_commit(entry, previous);
+     return {};
+ }
+ 
+@@ -573,6 +615,11 @@
+     if (!entry)
+         return;
+ 
++    if (entry->budget) {
++        VERIFY(entry->budget->m_committed >= entry->allocation.committed_size);
++        entry->budget->m_committed -= entry->allocation.committed_size;
++        entry->budget = nullptr;
++    }
+     m_allocator.deallocate(entry->allocation);
+     entry->size = 0;
+     free_entry(handle, primitive_storage_tag);
+--- a/Libraries/LibJS/Rust/src/gc/capi.rs
++++ b/Libraries/LibJS/Rust/src/gc/capi.rs
+@@ -96,6 +96,8 @@
+ unsafe extern "C" {
+     pub safe fn gc_get_layout(layout: &mut GCLayout, layout_size: usize);
+     pub safe fn gc_heap_region_base() -> usize;
++    #[cfg(target_os = "aluminos")]
++    pub safe fn gc_native_storage_admits(bytes: usize) -> bool;
+     pub safe fn gc_primitive_storage_cage_base() -> usize;
+ 
+     pub fn gc_heap_create(
+--- a/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
++++ b/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
+@@ -1453,6 +1453,10 @@
+ pub const MAX_ARRAY_BUFFER_BYTE_LENGTH: usize = 1 << 32;
+ 
+ fn exceeds_max_array_buffer_byte_length(size: usize, capacity: Option<usize>) -> bool {
++    #[cfg(target_os = "aluminos")]
++    if !crate::gc::capi::gc_native_storage_admits(size) {
++        return true;
++    }
+     capacity.unwrap_or(size).max(size) > MAX_ARRAY_BUFFER_BYTE_LENGTH
+ }
+ 
+--- a/Libraries/LibWeb/Page/Page.h
++++ b/Libraries/LibWeb/Page/Page.h
+@@ -21,6 +21,7 @@
+ #include <LibAudio/Forward.h>
+ #include <LibCompositing/Types.h>
+ #include <LibCore/Forward.h>
++#include <LibGC/PrimitiveStorage.h>
+ #include <LibGC/Root.h>
+ #include <LibGC/Weak.h>
+ #include <LibGfx/Cursor.h>
+@@ -310,6 +311,12 @@
+     void set_window_position(DevicePixelPoint position) { m_window_position = position; }
+ 
+     DevicePixelSize window_size() const { return m_window_size; }
++    GC::NativeStorageBudget& native_storage_budget()
++    {
++        if (!m_native_storage_budget)
++            m_native_storage_budget = adopt_ref(*new GC::NativeStorageBudget);
++        return *m_native_storage_budget;
++    }
+     void set_window_size(DevicePixelSize size) { m_window_size = size; }
+ 
+     void did_complete_window_rect_request(u64 completion_id);
+@@ -640,6 +647,7 @@
+     NonnullRefPtr<PageHoverLink> m_hover_link { PageHoverLink::create() };
+ 
+     DevicePixelPoint m_window_position {};
++    RefPtr<GC::NativeStorageBudget> m_native_storage_budget;
+     DevicePixelSize m_window_size {};
+     GC::Ptr<GC::Function<void(DevicePixelRect, u64)>> m_window_rect_observer;
+ 
+--- a/Libraries/LibGC/Heap.h
++++ b/Libraries/LibGC/Heap.h
+@@ -199,6 +199,7 @@
+     bool is_gc_deferred() const { return m_gc_deferrals > 0; }
+ 
+     FunctionTable& function_table() { return m_function_table; }
++    u64 total_allocated_bytes() const { return m_total_allocated_bytes; }
+     bool is_incremental_sweep_active() const { return m_incremental_sweep_active; }
+ 
+     // Sweeps the block now if the incremental sweep has yet to, as the sweep timer would.
+--- a/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
++++ b/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
+@@ -1106,6 +1106,13 @@
+         };
+         if let Some(owner) = owner_of_aliased_storage {
+             return owner.try_resize(vm, new_size, zero_fill_new_bytes);
++        }
++
++        #[cfg(target_os = "aluminos")]
++        if new_size > self.byte_length()
++            && !crate::gc::capi::gc_native_storage_admits(new_size - self.byte_length())
++        {
++            return Err(OutOfMemory);
+         }
+ 
+         let old_external_memory_size = self.external_memory_size();
+--- a/Libraries/LibGC/Heap.h
++++ b/Libraries/LibGC/Heap.h
+@@ -188,6 +188,7 @@
+     // Per allocator: its blocks, its live cells and bytes, and per class the live cells and the edges to cells they
+     // visit. Finishes any pending sweep first.
+     AK::JsonObject census();
++    size_t live_bytes_matching(AK::Function<bool(Cell&)> const&);
+ 
+     void register_sweep_callback(AK::Function<void()>);
+ 
+--- a/Libraries/LibGC/Heap.cpp
++++ b/Libraries/LibGC/Heap.cpp
+@@ -1689,6 +1689,28 @@
+     }
+ };
+ 
++size_t Heap::live_bytes_matching(AK::Function<bool(Cell&)> const& matches)
++{
++    collect_garbage();
++    finish_pending_incremental_sweep();
++    give_back_local_free_lists();
++    size_t bytes = 0;
++    for (auto& allocator : m_all_cell_allocators) {
++        auto const& type = allocator.type_info();
++        allocator.for_each_block([&](HeapBlock& block) {
++            for_each_allocated_cell(block, [&](Cell* cell) {
++                if (!matches(*cell))
++                    return;
++                bytes += allocator.cell_size();
++                if (type.external_memory_size)
++                    bytes += type.external_memory_size(cell);
++            });
++            return IterationDecision::Continue;
++        });
++    }
++    return bytes;
++}
++
+ AK::JsonObject Heap::census()
+ {
+     VERIFY(!m_collecting_garbage);

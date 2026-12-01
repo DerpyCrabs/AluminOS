@@ -166,6 +166,11 @@ mod tests {
             release: Some(release),
         }
     }
+    fn clipboard_command(session: Session, command: u32, text: Option<&[u8]>) -> Result {
+        let value = text.map(selection).unwrap_or_else(empty);
+        // SAFETY: selection and empty both transfer valid fixture-owned storage.
+        unsafe { aluminos_browser_v1_interaction_command(session, command, value) }
+    }
     fn key(s: Session, k: u32, label: u32, modifiers: u32) -> Result {
         aluminos_browser_v1_interaction_key(
             s,
@@ -237,27 +242,25 @@ mod tests {
         );
         assert_eq!(ok(key(s, 2, 0, 0))[0].1, 1);
         error(
-            unsafe { aluminos_browser_v1_interaction_command(s, 3, empty()) },
+            clipboard_command(s, 3, None),
             4,
         );
         assert_eq!(ok(key(s, 1, 'e' as u32, 0))[0], (s, 2, 0, "é".into()));
         ok(key(s, 2, 0, 0));
         assert!(
-            ok(unsafe {
-                aluminos_browser_v1_interaction_command(s, 1, selection("clipboard 🦀".as_bytes()))
-            })
+            ok(clipboard_command(s, 1, Some("clipboard 🦀".as_bytes())))
             .is_empty()
         );
         assert_eq!(ok(aluminos_browser_v1_interaction_commit(s))[0].3, "´"); // Copy preserves preedit.
         ok(key(s, 2, 0, 0));
-        let paste = ok(unsafe { aluminos_browser_v1_interaction_command(s, 3, empty()) });
+        let paste = ok(clipboard_command(s, 3, None));
         assert_eq!(paste.iter().map(|e| e.1).collect::<Vec<_>>(), [3, 4]);
         assert_eq!(paste[1].3, "clipboard 🦀");
         ok(key(s, 2, 0, 0));
-        let cut = ok(unsafe { aluminos_browser_v1_interaction_command(s, 2, selection(b"")) });
+        let cut = ok(clipboard_command(s, 2, Some(b"")));
         assert_eq!(cut.iter().map(|e| e.1).collect::<Vec<_>>(), [3, 6]);
         assert_eq!(
-            ok(unsafe { aluminos_browser_v1_interaction_command(s, 3, empty()) })[0].3,
+            ok(clipboard_command(s, 3, None))[0].3,
             ""
         );
         assert_eq!(ok(key(s, 1, 'x' as u32, 4))[0].2, 2);
@@ -267,7 +270,7 @@ mod tests {
         assert_eq!(read(f.cancelled)[0], (s, 3, 0, "".into()));
         assert_eq!(aluminos_browser_v1_interaction_is_current(s), 0);
         error(
-            unsafe { aluminos_browser_v1_interaction_command(s, 1, selection(b"stale")) },
+            clipboard_command(s, 1, Some(b"stale")),
             1,
         );
         assert_eq!(RELEASES.load(Ordering::Relaxed), 3);
@@ -315,6 +318,26 @@ mod tests {
         let f = aluminos_browser_v1_interaction_focus(0, 0);
         assert_eq!(f.has_session, 0);
         read(f.cancelled);
+        // A platform copy can originate in a selection outside an editor.
+        // The next editor and the platform reader share the system value.
+        extern "C" fn copy_text(_: *mut core::ffi::c_void, out: *mut u8, size: usize) {
+            assert!(!masked() && BACKEND.interaction.try_lock().is_ok());
+            let bytes = "A你好".as_bytes();
+            assert_eq!(size, bytes.len());
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, size) };
+        }
+        extern "C" fn receive_text(context: *mut core::ffi::c_void, data: *const u8, size: usize) {
+            assert!(!masked() && BACKEND.interaction.try_lock().is_ok());
+            let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+            output.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
+        }
+        aluminos_browser_v1_clipboard_write("A你好".len(), std::ptr::null_mut(), copy_text);
+        let mut output = Vec::<u8>::new();
+        aluminos_browser_v1_clipboard_read(std::ptr::from_mut(&mut output).cast(), receive_text);
+        assert_eq!(output, "A你好".as_bytes());
+        let next = aluminos_browser_v1_interaction_focus(1, 21).session;
+        let pasted = ok(clipboard_command(next, 3, None));
+        assert_eq!(pasted, vec![(next, 4, 0, "A你好".into())]);
         assert!(ALLOCS.load(Ordering::Relaxed) > 0);
     }
     #[test]

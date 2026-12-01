@@ -366,6 +366,35 @@ impl<B: NativeServices> Runtime<B> {
         }
         processed.unwrap_or_else(|| self.backend.fatal())
     }
+
+    pub fn write_clipboard(&self, size: usize, context: *mut c_void, copy: extern "C" fn(*mut c_void, *mut u8, usize)) {
+        let _call = self.enter();
+        let mut bytes = {
+            let _mask = self.backend.enter_native();
+            alloc::vec![0; size]
+        };
+        copy(context, bytes.as_mut_ptr(), bytes.len());
+        let _mask = self.backend.enter_native();
+        if let Ok(text) = String::from_utf8(bytes) {
+            self.backend.with_interaction(|i| i.clipboard().set(text));
+        }
+    }
+
+    pub fn read_clipboard(&self, context: *mut c_void, receive: extern "C" fn(*mut c_void, *const u8, usize)) {
+        let _call = self.enter();
+        let text = {
+            let _mask = self.backend.enter_native();
+            self.backend.with_interaction(|i| i.clipboard().paste())
+        };
+        if let Some(text) = text {
+            // The receiver copies into its own allocator before returning.
+            receive(context, text.as_ptr(), text.len());
+            let _mask = self.backend.enter_native();
+            drop(text);
+        }
+    }
+
+
 }
 unsafe extern "C" fn release_batch<B: NativeServices>(owner: *mut c_void) {
     // Authentic owner returned by batch, consumed exactly once by the caller.
@@ -449,6 +478,16 @@ macro_rules! export_browser_interaction {
             s: $crate::Session,
         ) -> $crate::Result {
             $slot.get().cancel(s)
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v1_clipboard_write(size: usize, context: *mut core::ffi::c_void,
+            copy: extern "C" fn(*mut core::ffi::c_void, *mut u8, usize)) {
+            $slot.get().write_clipboard(size, context, copy)
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v1_clipboard_read(context: *mut core::ffi::c_void,
+            receive: extern "C" fn(*mut core::ffi::c_void, *const u8, usize)) {
+            $slot.get().read_clipboard(context, receive)
         }
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_browser_v1_interaction_command(

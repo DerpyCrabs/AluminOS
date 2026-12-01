@@ -6,6 +6,9 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibWeb/Loader/LoadRequest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -26,7 +29,9 @@ uint32_t current_loader_probe()
     RefPtr<Requests::WebSocket> socket;
     RefPtr<Requests::Request> direct;
     {
-        Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
+        Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
+        auto& agent = Web::HTML::surrounding_agent();
+        agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
         ScopeGuard shutdown = [] { Web::Bindings::shutdown_main_thread_vm(); };
         auto& heap = Web::Bindings::main_thread_vm().heap();
         Web::ResourceLoader::initialize(heap);
@@ -35,7 +40,7 @@ uint32_t current_loader_probe()
         socket = client->websocket_connect(URL::Parser::basic_parse("wss://example.invalid/shutdown"sv).value(), {}, {}, {}, {}, *headers);
         socket->on_open = [capture = GC::make_root(GC::create_function(heap, [] {})), &callbacks] { ++callbacks; };
         client->resolve_host("example.invalid", [capture = GC::make_root(GC::create_function(heap, [] {})), &callbacks](Vector<ByteString>) { ++callbacks; });
-        direct = client->start_request("GET", URL::Parser::basic_parse("https://example.invalid/direct"sv).value());
+        direct = client->start_request("GET", URL::Parser::basic_parse("https://example.invalid/direct"sv).value(), HTTP::Cookie::SameSiteContext::same_site());
         direct->on_requires_network = [capture = GC::make_root(GC::create_function(heap, [] {})), &callbacks] { ++callbacks; };
         Web::LoadRequest request(headers);
         request.set_url(URL::Parser::basic_parse("https://example.invalid/owner-shutdown"sv));

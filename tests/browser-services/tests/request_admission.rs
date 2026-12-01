@@ -59,7 +59,7 @@ impl NativeId{fn get(self)->u64{self.0}}
 struct Manager(usize);impl Manager{fn active(&self)->usize{self.0}}
 struct AdmissionState{stopped:bool,mapping:IdMap<ResourceId>,local:Option<Local<ResourceVolume>>,route:Route,roots:Vec<Vec<u8>>,public_roots:Vec<Vec<u8>>,manager:Manager}
 impl AdmissionState{
-    fn begin(&mut self,_destination:Destination,_request:aluminos_http::client::Request,_roots:Vec<Vec<u8>>,_now:u64,streamed:bool)->Result<NativeId,Error>{assert!(!streamed);self.manager.0+=1;Ok(NativeId(self.manager.0 as u64))}
+    fn begin(&mut self,_destination:Destination,_request:aluminos_http::client::Request,_roots:Vec<Vec<u8>>,_now:u64,streamed:bool,policy:bool)->Result<NativeId,Error>{assert!(!streamed);assert!(!policy);self.manager.0+=1;Ok(NativeId(self.manager.0 as u64))}
 }
 fn error(_: &Error)->u32{8}
 include!(concat!(env!("OUT_DIR"),"/production_admission.rs"));

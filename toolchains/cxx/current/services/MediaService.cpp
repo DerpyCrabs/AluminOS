@@ -2,6 +2,7 @@
 #include "MediaService.h"
 #include "../gpu/NativeVideoDecoder.h"
 #include <LibMedia/DecoderRegistrations.h>
+#include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
 #include <LibAudio/ClientConnection.h>
 #include <LibMedia/PlaybackManager.h>
 #include <MediaServer/ConnectionFromClient.h>
@@ -14,6 +15,7 @@ namespace {
 pthread_once_t codecs_once = PTHREAD_ONCE_INIT;
 void install_codecs()
 {
+    MUST(Media::FFmpeg::load_bundled_ffmpeg());
     Media::install_video_decoders({ native_video_decoders(), Media::ffmpeg_video_decoders() });
     Media::install_audio_decoders({ Media::audio_decoders() });
 }

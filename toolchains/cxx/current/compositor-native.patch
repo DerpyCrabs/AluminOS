@@ -1,11 +1,11 @@
 --- a/Services/Compositor/PaintingSurface.cpp
 +++ b/Services/Compositor/PaintingSurface.cpp
-@@ -148,7 +148,7 @@
+@@ -193,7 +193,7 @@
          // NB: Dynamic MSAA lets Skia render complex antialiased paths on the GPU instead of
          //     rasterizing coverage masks on the CPU and uploading them as textures.
-         SkSurfaceProps surface_properties { SkSurfaceProps::kDynamicMSAA_Flag, kUnknown_SkPixelGeometry };
--        auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, &surface_properties);
-+        auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, kTopLeft_GrSurfaceOrigin, &surface_properties);
+         auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDynamicMSAA_Flag, text_antialiasing == TextAntialiasing::LCD);
+-        auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, &properties);
++        auto surface = SkSurfaces::RenderTarget(context->sk_context(), skgpu::Budgeted::kNo, image_info, 0, kTopLeft_GrSurfaceOrigin, &properties);
          if (surface)
-             return adopt_ref(*new PaintingSurface(make<Impl>(context, size, surface, nullptr)));
+             return adopt_impl(size, make<Impl>(context, surface, nullptr));
          dbgln("Unable to create GPU surface for size {}x{}, falling back to CPU", size.width(), size.height());

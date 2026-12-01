@@ -142,6 +142,16 @@ unsafe fn bytes<'a>(b: Bytes) -> Result<&'a [u8], Error> {
     }
     Ok(unsafe { core::slice::from_raw_parts(b.data, b.size) })
 }
+/// # Safety
+/// The caller supplies a readable host descriptor for the duration of this call.
+pub unsafe fn copy_proxy_endpoint(host: Bytes, port: u16) -> Result<(String, u16), Error> {
+    if port == 0 || host.size == 0 || host.size > 253 { return Err(Error::Other); }
+    let name = core::str::from_utf8(unsafe { bytes(host)? }).map_err(|_| Error::Other)?;
+    let mut owned = String::new();
+    owned.try_reserve_exact(name.len()).map_err(|_| Error::Other)?;
+    owned.push_str(name);
+    Ok((owned, port))
+}
 fn owned_bytes(value:&[u8])->Result<Vec<u8>,Error> {
     let mut result=Vec::new();result.try_reserve_exact(value.len()).map_err(|_|Error::Other)?;
     result.extend_from_slice(value);Ok(result)
@@ -266,7 +276,8 @@ pub unsafe trait Services: Sync {
     unsafe fn start(&self, r: *const Request) -> u32;
     fn cancel(&self, id: u64);
     /// Opt-in streaming starts paused. Unsupported backends fail before admission.
-    unsafe fn start_streamed(&self, _r: *const Request) -> u32 { 7 }
+    unsafe fn start_streamed(&self, _r: *const Request, _proxy: Option<(String, u16)>, _policy: bool) -> u32 { 7 }
+    fn allow_destination(&self, _id: u64) -> u32 { 7 }
     fn pause_response(&self, _id: u64, _paused: bool) -> u32 { 7 }
     unsafe fn present(&self, f: Frame);
 }
@@ -319,7 +330,24 @@ macro_rules! export_browser_services {
         }
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_browser_v2_request_start_streamed(r: *const $crate::Request) -> u32 {
-            unsafe { $crate::Services::start_streamed($slot.get(), r) }
+            unsafe { $crate::Services::start_streamed($slot.get(), r, None, false) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_browser_v2_request_start_http_proxy(r: *const $crate::Request, host: $crate::Bytes, port: u16) -> u32 {
+            let Ok(proxy) = (unsafe { $crate::copy_proxy_endpoint(host, port) }) else { return 8; };
+            unsafe { $crate::Services::start_streamed($slot.get(), r, Some(proxy), false) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_browser_v2_request_start_with_policy(r: *const $crate::Request, host: $crate::Bytes, port: u16) -> u32 {
+            let proxy = if port == 0 && host.size == 0 { None } else {
+                let Ok(proxy) = (unsafe { $crate::copy_proxy_endpoint(host, port) }) else { return 8; };
+                Some(proxy)
+            };
+            unsafe { $crate::Services::start_streamed($slot.get(), r, proxy, true) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v2_allow_destination(id: u64) -> u32 {
+            $crate::Services::allow_destination($slot.get(), id)
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v2_response_pause(id: u64, paused: u32) -> u32 {

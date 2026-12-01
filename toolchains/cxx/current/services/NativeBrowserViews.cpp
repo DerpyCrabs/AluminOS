@@ -54,7 +54,7 @@ ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixe
     if (capture) MUST(view->configure_frame(capture.release_nonnull()));
     // Start the real navigation directly. An intermediate srcdoc navigation
     // would race it and could incorrectly acquire trusted shell bindings.
-    view->load(url);
+    view->load_from_browser_ui(url);
     return view;
 }
 ErrorOr<NativeBrowserView*> NativeBrowserViews::open_document(u64 id, Web::DevicePixelSize size, URL::URL const& url, String const& html, RefPtr<NativeFrameCapture> capture, RefPtr<NativeStorageProfile> storage)

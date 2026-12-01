@@ -1,0 +1,185 @@
+--- a/AK/Rust/src/waiter_list.rs
++++ b/AK/Rust/src/waiter_list.rs
+@@ -85,6 +85,12 @@
+         lists()
+             .iter()
+             .any(|waiting| matches!(&waiting.waiter, Waiter::Blocking(waiter) if Arc::ptr_eq(waiter, self)))
++    }
++
++    /// The owner has unwound its interrupted script and left every blocking wait.
++    #[cfg(target_os = "aluminos")]
++    pub fn resume_after_script_interrupt(&self) {
++        self.is_interrupted.store(false, Ordering::SeqCst);
+     }
+ 
+     /// Ends the wait of this agent with AtomicWaitResult::Interrupted, and every later one at once. Any thread may call
+--- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+@@ -565,6 +565,9 @@
+     pub jit_native_stack_limit: AtomicUsize,
+     /// Set once script on this VM has to stop for good (see request_interrupt()). Any thread may set it.
+     interrupt_requested: AtomicBool,
++    // Serializes a document interrupt with permanent agent shutdown. The latter always wins.
++    #[cfg(target_os = "aluminos")]
++    permanent_interrupt: Mutex<bool>,
+     /// This agent's node in the WaiterLists, which Atomics.wait() and memory.atomic.wait sleep on.
+     agent_waiter: Arc<AgentWaiter>,
+     pub(crate) async_wait_agent: std::sync::OnceLock<Arc<crate::runtime::async_wait::AsyncWaitAgent>>,
+@@ -765,6 +768,8 @@
+             },
+             jit_native_stack_limit: AtomicUsize::new(0),
+             interrupt_requested: AtomicBool::new(false),
++            #[cfg(target_os = "aluminos")]
++            permanent_interrupt: Mutex::new(false),
+             agent_waiter: AgentWaiter::new(),
+             async_wait_agent: std::sync::OnceLock::new(),
+             next_async_wait_id: Cell::new(1),
+@@ -1001,6 +1006,39 @@
+     /// run code fails at once, which is what makes the places in native code that catch exceptions harmless. They can
+     /// only ever try to run more code.
+     pub fn request_interrupt(&self) {
++        #[cfg(target_os = "aluminos")]
++        let mut permanent = self.permanent_interrupt.lock().unwrap_or_else(PoisonError::into_inner);
++        #[cfg(target_os = "aluminos")]
++        { *permanent = true; }
++        self.stop_script_dispatch();
++    }
++
++    #[cfg(target_os = "aluminos")]
++    pub fn interrupt_native_script(&self) {
++        let _guard = self.permanent_interrupt.lock().unwrap_or_else(PoisonError::into_inner);
++        self.stop_script_dispatch();
++    }
++
++    /// Called only on the VM owner, after the interrupted entry and its nested entries unwind.
++    #[cfg(target_os = "aluminos")]
++    pub fn resume_after_native_script(&self) {
++        let permanent = self.permanent_interrupt.lock().unwrap_or_else(PoisonError::into_inner);
++        if *permanent || !self.interrupt_requested() {
++            return;
++        }
++        let word = self.wasm_stack_limit_word.lock().unwrap_or_else(PoisonError::into_inner);
++        // SAFETY: the owner clears this registration before destroying the store.
++        if let Some(word) = unsafe { word.as_ref() } {
++            // invoke_slots installs its real limit at the next outermost Wasm entry.
++            word.store(0, Ordering::Relaxed);
++        }
++        self.agent_waiter.resume_after_script_interrupt();
++        self.jit_native_stack_limit.store(self.native_stack_limit() + JIT_NATIVE_STACK_HEADROOM, Ordering::Relaxed);
++        self.interrupt_requested.store(false, Ordering::SeqCst);
++        self.update_dispatch_tables();
++    }
++
++    fn stop_script_dispatch(&self) {
+         self.interrupt_requested.store(true, Ordering::SeqCst);
+         self.jit_native_stack_limit.store(usize::MAX, Ordering::Relaxed);
+         fence(Ordering::SeqCst);
+--- a/Libraries/LibJS/Rust/src/embedding/vm.rs
++++ b/Libraries/LibJS/Rust/src/embedding/vm.rs
+@@ -263,6 +263,26 @@
+     unsafe { vm_from_abi(vm) }.request_interrupt();
+ }
+ 
++/// Interrupts the current script entry on a live native VM. Any thread may call this.
++///
++/// # Safety
++/// The caller keeps the VM alive until it returns.
++#[cfg(target_os = "aluminos")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn js_vm_interrupt_native_script(vm: *mut JSVM) {
++    unsafe { vm_from_abi(vm) }.interrupt_native_script();
++}
++
++/// Resumes the owner after every interrupted execution context unwound.
++///
++/// # Safety
++/// The caller owns the live VM and the interrupted script has returned.
++#[cfg(target_os = "aluminos")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn js_vm_resume_after_native_script(vm: *mut JSVM) {
++    unsafe { vm_from_abi(vm) }.resume_after_native_script();
++}
++
+ /// Whether js_vm_request_interrupt() was called on the VM. Any thread may call this.
+ ///
+ /// # Safety
+--- a/Libraries/LibJS/Runtime/VM.h
++++ b/Libraries/LibJS/Runtime/VM.h
+@@ -179,6 +179,10 @@
+     // that ran it, and nothing runs on this VM anymore. Native code sees a thrown exception, and whatever it tries to
+     // run next throws one as well. Any thread may call this, as long as the VM stays alive until it returns.
+     void request_interrupt();
++#ifdef AK_OS_ALUMINOS
++    void interrupt_native_script();
++    void resume_after_native_script();
++#endif
+     [[nodiscard]] bool interrupt_requested() const;
+ 
+     // Whether the thread of this VM sleeps in Atomics.wait() or memory.atomic.wait, on the list that a notify takes it
+--- a/Libraries/LibJS/Runtime/VM.cpp
++++ b/Libraries/LibJS/Runtime/VM.cpp
+@@ -464,6 +464,20 @@
+     js_vm_request_interrupt(vm_abi(*this));
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++extern "C" void js_vm_interrupt_native_script(JSVM*);
++extern "C" void js_vm_resume_after_native_script(JSVM*);
++void VM::interrupt_native_script()
++{
++    js_vm_interrupt_native_script(vm_abi(*this));
++}
++
++void VM::resume_after_native_script()
++{
++    js_vm_resume_after_native_script(vm_abi(*this));
++}
++#endif
++
+ bool VM::interrupt_requested() const
+ {
+     return js_vm_interrupt_requested(vm_abi(*this));
+--- a/Libraries/LibWeb/HTML/Scripting/Environments.h
++++ b/Libraries/LibWeb/HTML/Scripting/Environments.h
+@@ -223,6 +223,8 @@
+ WEB_API RunScriptDecision can_run_script(EnvironmentSettingsObject const&);
+ bool is_scripting_enabled(EnvironmentSettingsObject const&);
+ bool is_scripting_disabled(EnvironmentSettingsObject const&);
++using NativeScriptObserver = void (*)(DOM::Document*, bool entering);
++WEB_API void set_native_script_observer(NativeScriptObserver);
+ void prepare_to_run_script(EnvironmentSettingsObject&);
+ void clean_up_after_running_script(EnvironmentSettingsObject const&);
+ WEB_API void prepare_to_run_callback(EnvironmentSettingsObject&);
+--- a/Libraries/LibWeb/HTML/Scripting/Environments.cpp
++++ b/Libraries/LibWeb/HTML/Scripting/Environments.cpp
+@@ -207,10 +207,21 @@
+ }
+ 
+ // https://html.spec.whatwg.org/multipage/webappapis.html#prepare-to-run-script
++static thread_local NativeScriptObserver s_native_script_observer;
++
++void set_native_script_observer(NativeScriptObserver observer)
++{
++    s_native_script_observer = observer;
++}
++
+ void prepare_to_run_script(EnvironmentSettingsObject& settings)
+ {
+     // 1. Push settings's realm execution context onto the JavaScript execution context stack; it is now the running JavaScript execution context.
+     settings.realm().vm().push_execution_context(settings.realm_execution_context());
++    if (s_native_script_observer) {
++        auto* window = window_from_global_object(settings.global_object());
++        s_native_script_observer(window ? &window->associated_document() : nullptr, true);
++    }
+ 
+     // FIXME: 2. Add settings to the surrounding agent's event loop's currently running task's script evaluation environment settings object set.
+ }
+@@ -229,6 +240,8 @@
+     // 3. If the JavaScript execution context stack is now empty, perform a microtask checkpoint. (If this runs scripts, these algorithms will be invoked reentrantly.)
+     if (!vm.has_running_execution_context())
+         current_event_loop().perform_a_microtask_checkpoint();
++    if (s_native_script_observer)
++        s_native_script_observer(nullptr, false);
+ }
+ 
+ static JS::ExecutionContext* top_most_script_having_execution_context(JS::VM& vm)

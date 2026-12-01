@@ -10,7 +10,7 @@
 +#endif
  
  private:
-     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>);
+     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
 --- a/Services/Compositor/ConnectionFromClient.cpp
 +++ b/Services/Compositor/ConnectionFromClient.cpp
 @@ -28,8 +28,35 @@

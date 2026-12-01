@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "derpbird.h"
 #include "../services/NativeBrowser.h"
 #include "../../../../personality/derp-desktop/ScriptValues.h"
 #include "../../../../personality/derp-desktop/SurfaceDocument.h"
@@ -304,6 +305,14 @@ uint32_t current_browser_probe()
     network_binding_calls.store(0);
     auto application_url = URL::Parser::basic_parse("https://example.invalid/second-native"sv).value();
     VERIFY(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,URL::about_srcdoc()).is_error());
+    auto chrome = URL::Parser::basic_parse("about:derpbird"sv).value();
+    auto chrome_bindings = MUST(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,chrome));
+    VERIFY(chrome_bindings->allows(chrome));
+    for (auto spelling : { "about:derpbird?app"sv, "about:derpbird#app"sv, "about:derpbird-other"sv }) {
+        auto other = URL::Parser::basic_parse(spelling).value();
+        VERIFY(!chrome_bindings->allows(other));
+        VERIFY(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,other).is_error());
+    }
     auto app_bindings = MUST(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,application_url));
     auto other_path = MUST(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,
         URL::Parser::basic_parse("https://example.invalid/different"sv).value()));
@@ -346,9 +355,18 @@ uint32_t current_browser_probe()
             []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; }, {}, backend, network_loop, conflicting);
         VERIFY(invalid(WebView::ProcessType::WebContent, {}, {}).error().code() == EDEADLK);
     }
-    WebView::Process::set_native_factory(AluminOS::browser_service_factory(fixture_font_provider(), *compositor_loop,
+    unsigned web_content_starts = 0;
+    auto factory = AluminOS::browser_service_factory(fixture_font_provider(), *compositor_loop,
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
-        [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, backend, network_loop, os_loop));
+        [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, backend, network_loop, os_loop);
+    WebView::Process::set_native_factory([&](WebView::ProcessType type, Core::ProcessSpawnOptions const& options,
+        IPC::TransportHandle handle) -> ErrorOr<WebView::Process::OwnedHandle> {
+        auto component = TRY(factory(type, options, move(handle)));
+        if (type == WebView::ProcessType::WebContent) {
+            ++web_content_starts;
+        }
+        return component;
+    });
     ScopeGuard reset = [] { WebView::Process::set_native_factory({}); };
     auto frontend = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
         auto ui_owner = AK::ThreadID::current();
@@ -365,7 +383,7 @@ uint32_t current_browser_probe()
                 VERIFY(native_document_calls == 1);
                 Web::HTML::TemporaryExecutionContext context(*static_cast<JS::FunctionObject&>(*retained_binding.value()).realm());
                 auto& vm = Web::Bindings::main_thread_vm();
-                auto* stale_window = Web::Bindings::window_from_global_object(vm.global_object());
+                auto* stale_window = Web::HTML::window_from_global_object(vm.global_object());
                 VERIFY(stale_window && !AluminOSDerp::source_document(vm,&stale_window->associated_document()).has_value());
                 auto result = JS::call(Web::Bindings::main_thread_vm(), JS::Value(&*retained_binding.value()), JS::js_undefined());
                 VERIFY(result.is_error());
@@ -435,7 +453,7 @@ uint32_t current_browser_probe()
                 screen120 = value == "native-screen-120"sv;
                 screen60 = value == "native-screen-60"sv;
             };
-            view.load(URL::Parser::basic_parse("https://example.invalid/native-frontend"sv).value());
+            view.traversable().navigate(URL::Parser::basic_parse("https://example.invalid/native-frontend"sv).value());
             auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [&] { timeout = true; });
             auto poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
             deadline->start(); poll->start();
@@ -714,6 +732,9 @@ uint32_t current_browser_probe()
                 while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
                 VERIFY(!timeout && retired->outcome().value() == 0);
             }
+            auto starts = web_content_starts;
+            qualify_derpbird_engine(views);
+            VERIFY(web_content_starts == starts + 1);
             RefPtr<WebView::WebContentPage> survivor_page = survivor.page();
             views.clear();
             VERIFY(!survivor_page->is_open());

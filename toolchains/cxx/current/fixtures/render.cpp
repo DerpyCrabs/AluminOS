@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include <Compositor/DisplayListPlayerSkia.h>
-#include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/PaintingSurface.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <stdio.h>
@@ -24,43 +21,26 @@ static uint64_t now_ns()
 class NativeSkiaBackend;
 #endif
 
-uint32_t current_render_probe(Compositing::DisplayList const& list,
-    Compositing::AccumulatedVisualContextTree const& tree,
-    Compositing::DisplayListResourceStorage const& resources,
-    Compositing::ScrollStateSnapshot const& scroll, [[maybe_unused]] NativeSkiaBackend* backend)
+uint32_t current_render_probe(NonnullRefPtr<Gfx::PaintingSurface> surface)
 {
-    auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, {128, 64}));
-    for (int y = 0; y < 64; ++y)
-        for (int x = 0; x < 128; ++x)
-            bitmap->set_pixel(x, y, Gfx::Color::Transparent);
-    auto surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap);
+    auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, surface->size()));
 #ifdef ALUMINOS_CURRENT_GPU_PAGE
-    if (!backend) return 57;
-    surface = Gfx::PaintingSurface::create_with_size({128, 64}, Gfx::BitmapFormat::RGBA8888,
-        Gfx::AlphaType::Premultiplied, backend);
-    if (!surface->skia_backend_context()) return 58;
-    surface->canvas().clear(SK_ColorTRANSPARENT);
-#endif
-    Compositor::DisplayListRasterCache cache;
-    Compositor::DisplayListPlayerSkia player;
-    player.execute(list, tree, resources, cache, scroll, surface, nullptr, nullptr);
-#ifdef ALUMINOS_CURRENT_GPU_PAGE
-    // Exercise the asynchronous production publication boundary. Only this
-    // finite pixel oracle polls and reads back; the renderer retains GPU images.
-    auto publication = backend->publish(surface);
-    if (!publication.has_value()) return 59;
-    ScopeGuard release = [&] { publication->release(publication->owner); };
-    auto deadline = now_ns() + 2000000000;
-    for (;;) {
-        auto result = publication->poll_ready(publication->owner);
-        if (result == VK_SUCCESS) break;
-        if (result != VK_NOT_READY || now_ns() >= deadline) return 60;
-        sched_yield();
+    if (auto* backend = static_cast<NativeSkiaBackend*>(surface->skia_backend_context().ptr())) {
+        // Exercise the asynchronous production publication boundary. Only this
+        // finite pixel oracle polls and reads back; the renderer retains GPU images.
+        auto publication = backend->publish(surface);
+        if (!publication.has_value()) return 59;
+        ScopeGuard release = [&] { publication->release(publication->owner); };
+        auto deadline = now_ns() + 2000000000;
+        for (;;) {
+            auto result = publication->poll_ready(publication->owner);
+            if (result == VK_SUCCESS) break;
+            if (result != VK_NOT_READY || now_ns() >= deadline) return 60;
+            sched_yield();
+        }
     }
-    surface->read_into_bitmap(*bitmap);
-#else
-    player.flush(*surface);
 #endif
+    surface->read_into_bitmap(*bitmap);
     auto background = Gfx::Color(12, 34, 56);
     if (bitmap->get_pixel(85, 30) != background) return 54;
     unsigned text_pixels = 0;
@@ -74,8 +54,10 @@ uint32_t current_render_probe(Compositing::DisplayList const& list,
     for (auto byte : png.bytes()) fprintf(stderr, "%02x", byte);
     fprintf(stderr, "\n");
 #ifdef ALUMINOS_CURRENT_GPU_PAGE
-    gpu_page_verified = true;
-    fprintf(stderr, "current-render: gpu=ganesh-vulkan text-pixels=%u background=verified readback=qualification\n", text_pixels);
+    if (surface->skia_backend_context()) {
+        gpu_page_verified = true;
+        fprintf(stderr, "current-render: gpu=ganesh-vulkan text-pixels=%u background=verified readback=qualification\n", text_pixels);
+    }
 #endif
     return 0;
 }

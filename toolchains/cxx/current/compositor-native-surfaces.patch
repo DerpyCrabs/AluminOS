@@ -1,93 +1,355 @@
---- a/Services/Compositor/BackingStoreManager.h
-+++ b/Services/Compositor/BackingStoreManager.h
-@@ -33,6 +33,8 @@
-     struct Publication {
-         Vector<i32> bitmap_ids;
-         Vector<Gfx::SharedImage> shared_images;
-+        // Same-address-space presentation retains surfaces instead of exporting memory.
-+        Vector<NonnullRefPtr<Gfx::PaintingSurface>> native_surfaces;
-     };
-     struct RenderTarget {
-         Gfx::PaintingSurface& surface;
-@@ -48,6 +50,7 @@
-     enum class GpuSharing {
-         Disallowed,
-         Allowed,
-+        NativeSurfaces,
-     };
- 
-     BackingStoreManager() = default;
---- a/Services/Compositor/BackingStoreManager.cpp
-+++ b/Services/Compositor/BackingStoreManager.cpp
-@@ -174,6 +174,30 @@
-     m_backing_store_size = allocation.size;
-     m_initial_backing_store_count = buffer_count;
-     m_backing_stores.ensure_capacity(buffer_count);
+--- a/Services/Compositor/Rust/src/backing_stores.rs
++++ b/Services/Compositor/Rust/src/backing_stores.rs
+@@ -48,6 +48,15 @@
+     SharedGpuImage,
+     /// A surface the window server of the remote layer that shows the context shows by itself.
+     ShownByWindowServer,
++    /// The in-process presentation retains the painting surface itself.
++    NativeSurface,
++}
 +
-+    if (should_publish && gpu_sharing == GpuSharing::NativeSurfaces) {
-+        Vector<NonnullRefPtr<Gfx::PaintingSurface>> surfaces;
-+        surfaces.ensure_capacity(buffer_count);
-+        for (auto bitmap_id : allocation.bitmap_ids) {
-+            auto surface = Gfx::PaintingSurface::create_with_size(allocation.size,
-+                Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context);
-+            if (surface->skia_backend_context() != skia_backend_context.ptr()) {
-+                m_backing_stores.clear();
-+                invalidate();
-+                return {};
-+            }
-+            surfaces.append(surface);
-+            m_backing_stores.append({
-+                .surface = move(surface),
-+                .published_shared_image_buffer = nullptr,
-+                .bitmap_id = bitmap_id,
-+                .state = BufferState::Available,
-+                .accumulated_damage = { {}, allocation.size },
-+            });
-+        }
-+        // No initial front buffer: none has been drawn or handed to presentation.
-+        return Publication { .bitmap_ids = allocation.bitmap_ids, .native_surfaces = move(surfaces) };
-+    }
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum PublishedStoreMode {
++    Bitmap,
++    SharedGpuImage,
++    NativeSurface,
+ }
  
-     if (!should_publish) {
-         for (size_t i = 0; i < buffer_count; ++i) {
+ /// The memory of a store that is shared with the presentation, which is C++ and which the store owns.
+@@ -361,7 +370,7 @@
+         &mut self,
+         allocation: Allocation,
+         publication: StorePublication,
+-        shares_gpu_images: bool,
++        mode: PublishedStoreMode,
+         factory: &mut dyn StoreFactory,
+     ) -> AllocationOutcome {
+         self.stores.clear();
+@@ -403,7 +412,16 @@
+                 })
+             }
+             StorePublication::Published => {
+-                if shares_gpu_images
++                if mode == PublishedStoreMode::NativeSurface {
++                    return match self.allocate_published(&allocation, StoreKind::NativeSurface, factory) {
++                        Some(publication) => AllocationOutcome::ForViewer(publication),
++                        None => {
++                            self.invalidate();
++                            AllocationOutcome::Failed
++                        }
++                    };
++                }
++                if mode == PublishedStoreMode::SharedGpuImage
+                     && let Some(publication) = self.allocate_published(&allocation, StoreKind::SharedGpuImage, factory)
+                 {
+                     return AllocationOutcome::ForViewer(publication);
+@@ -429,7 +449,7 @@
+     ) -> Option<Publication> {
+         let mut shared_images = Vec::with_capacity(allocation.bitmap_ids.len());
+         for (index, &bitmap_id) in allocation.bitmap_ids.iter().enumerate() {
+-            let state = if index == 0 {
++            let state = if index == 0 && kind != StoreKind::NativeSurface {
+                 StoreState::Presented
+             } else {
+                 StoreState::Available
+@@ -689,7 +709,7 @@
+                 return None;
+             }
+             let shares_memory = kind == StoreKind::SharedBitmap;
+-            let published = matches!(kind, StoreKind::SharedBitmap | StoreKind::SharedGpuImage);
++            let published = matches!(kind, StoreKind::SharedBitmap | StoreKind::SharedGpuImage | StoreKind::NativeSurface);
+             Some(NewStore {
+                 surface: surface_for_testing(size, 0),
+                 window_server_surface: None,
+@@ -721,7 +741,7 @@
+     fn allocated(publication: StorePublication, shares_gpu_images: bool) -> (BackingStores, AllocationOutcome) {
+         let mut stores = BackingStores::default();
+         let allocation = stores.resize_if_needed(VIEWPORT, false, publication).unwrap();
+-        let outcome = stores.allocate(allocation, publication, shares_gpu_images, &mut factory(None));
++        let outcome = stores.allocate(allocation, publication, if shares_gpu_images { PublishedStoreMode::SharedGpuImage } else { PublishedStoreMode::Bitmap }, &mut factory(None));
+         (stores, outcome)
+     }
+ 
+@@ -754,13 +774,28 @@
+                 height: 306
+             }
+         );
+-        stores.allocate(allocation, StorePublication::Unpublished, false, &mut factory(None));
++        stores.allocate(allocation, StorePublication::Unpublished, PublishedStoreMode::Bitmap, &mut factory(None));
+         let a_bit_larger = IntSize { width: 150, height: 80 };
+         assert!(
+             stores
+                 .resize_if_needed(a_bit_larger, true, StorePublication::Unpublished)
+                 .is_none()
+         );
++    }
++
++    #[test]
++    fn native_surfaces_are_reusable_only_after_presentation_releases_them() {
++        let mut stores = BackingStores::default();
++        let allocation = stores.resize_if_needed(VIEWPORT, false, StorePublication::Published).unwrap();
++        let outcome = stores.allocate(allocation, StorePublication::Published, PublishedStoreMode::NativeSurface, &mut factory(None));
++        let AllocationOutcome::ForViewer(publication) = outcome else { panic!("native publication failed") };
++        assert_eq!(publication.bitmap_ids.len(), 2);
++        assert_eq!(render_into_every_available_store(&mut stores), publication.bitmap_ids);
++        let first = publication.bitmap_ids[0];
++        assert!(stores.acquire_render_target().is_none());
++        assert!(stores.release_store(first));
++        assert!(!stores.release_store(first));
++        assert_eq!(stores.acquire_render_target().unwrap().0, first);
+     }
+ 
+     #[test]
+@@ -783,7 +818,7 @@
+         let outcome = stores.allocate(
+             allocation,
+             StorePublication::Published,
+-            true,
++            PublishedStoreMode::SharedGpuImage,
+             &mut factory(Some(StoreKind::SharedGpuImage)),
+         );
+         assert!(matches!(outcome, AllocationOutcome::ForViewer(_)));
+@@ -799,7 +834,7 @@
+         let outcome = stores.allocate(
+             allocation,
+             StorePublication::ShownInRemoteLayer,
+-            false,
++            PublishedStoreMode::Bitmap,
+             &mut factory(Some(StoreKind::ShownByWindowServer)),
+         );
+         assert!(matches!(outcome, AllocationOutcome::Failed));
+--- a/Services/Compositor/Rust/src/presenting/mod.rs
++++ b/Services/Compositor/Rust/src/presenting/mod.rs
+@@ -407,11 +407,18 @@
+         else {
+             return StoreResizeOutcome::Unchanged;
+         };
+-        let shares_gpu_images = env.has_gpu && gpu_sharing_allowed;
++        use crate::backing_stores::PublishedStoreMode;
++        let mode = if presentation_id.is_some_and(|id| env.raster.accepts_native_surfaces(id)) {
++            PublishedStoreMode::NativeSurface
++        } else if env.has_gpu && gpu_sharing_allowed {
++            PublishedStoreMode::SharedGpuImage
++        } else {
++            PublishedStoreMode::Bitmap
++        };
+         let outcome =
+             match self
+                 .backing_stores
+-                .allocate(allocation, publication, shares_gpu_images, &mut |kind, size| {
++                .allocate(allocation, publication, mode, &mut |kind, size| {
+                     env.raster
+                         .create_store(env.context_id, kind, size, env.window_server_showing_context())
+                 }) {
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -380,6 +380,7 @@
+     /// Makes a store of the context, writing what it made. Answers false where none could be made.
+     /// Arguments: the context, the kind and size of the store, the window server that shows it, if one does, and where
+     /// the store is written.
++    pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
+     /// them, and the stores with their images, which it takes over.
+@@ -760,6 +761,11 @@
+         paint(&mut painter);
+         // SAFETY: The host outlives this, and the painting began above.
+         unsafe { (self.0.end_painting)(self.host()) };
++    }
++
++    pub fn accepts_native_surfaces(&self, presentation: u64) -> bool {
++        // SAFETY: the raster host owns the presentation registry.
++        unsafe { (self.0.accepts_native_surfaces)(self.host(), presentation) }
+     }
+ 
+     pub fn create_store(
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
-@@ -40,6 +40,10 @@
- public:
-     virtual ~CompositorStateClient() = default;
+@@ -43,6 +43,8 @@
  
-+    // A same-address-space client can retain these GPU surfaces directly. It
-+    // releases each presented buffer only after its consumers finish sampling.
+     virtual PresentationId presentation_id() const = 0;
+     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
 +    virtual bool accepts_native_surfaces() const { return false; }
 +    virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
      virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
      // The stores join the ones allocated last, and leave them again once retired.
      virtual void did_add_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
+--- a/Services/Compositor/BackingStoreFactory.cpp
++++ b/Services/Compositor/BackingStoreFactory.cpp
+@@ -186,6 +186,12 @@
+             .shared_image_buffer = nullptr,
+             .shared_image = {},
+         };
++    case RustFFI::StoreKind::NativeSurface: {
++        auto surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, Gfx::PaintingSurface::TextAntialiasing::LCD));
++        if (surface->skia_backend_context() != skia_backend_context.ptr())
++            return Error::from_string_literal("Native GPU surface allocation failed");
++        return NewBackingStore { .surface = move(surface), .window_server_surface = nullptr, .shared_image_buffer = nullptr, .shared_image = {} };
++    }
+     case RustFFI::StoreKind::SharedBitmap:
+         return create_shared_bitmap_backing_store(size, skia_backend_context);
+     case RustFFI::StoreKind::SharedGpuImage:
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -1928,6 +1928,8 @@
- {
-     if (auto const* context = context_if_present(context_id); context && context->presents_from_cpu_memory())
-         return BackingStoreManager::GpuSharing::Disallowed;
-+    if (auto* presentation = presentation_for_context(context_id); presentation && presentation->accepts_native_surfaces())
-+        return BackingStoreManager::GpuSharing::NativeSurfaces;
- #ifdef USE_DIRECTX
-     // Shared Direct3D textures can only be opened by the presentation if it presents on the same adapter.
-     auto* presentation = presentation_for_context(context_id);
-@@ -2113,7 +2115,12 @@
-     VERIFY(presentation);
-     VERIFY(context.presents_to_client());
+@@ -994,7 +994,7 @@
+ struct SharedImageToPublish {
+     AK_ALLOC_WITH_KMALLOC;
  
--    presentation->did_allocate_backing_stores(context_id, move(publication.bitmap_ids), move(publication.shared_images));
--}
--
--}
-+    if (!publication.native_surfaces.is_empty()) {
-+        VERIFY(presentation->accepts_native_surfaces());
-+        presentation->did_allocate_native_backing_stores(context_id, move(publication.bitmap_ids), move(publication.native_surfaces));
-+    } else {
-+        presentation->did_allocate_backing_stores(context_id, move(publication.bitmap_ids), move(publication.shared_images));
+-    Gfx::SharedImage image;
++    Variant<Gfx::SharedImage, NonnullRefPtr<Gfx::PaintingSurface>> image;
+ };
+ 
+ }
+@@ -1008,6 +1008,10 @@
+         return false;
+     }
+     auto store = store_or_error.release_value();
++    if (kind == RustFFI::StoreKind::NativeSurface) {
++        new_store.shared_image = make<SharedImageToPublish>(store.surface).leak_ptr();
++        new_store.destroy_shared_image = [](void* image) { (void)adopt_own(*static_cast<SharedImageToPublish*>(image)); };
 +    }
+     new_store.surface = &store.surface.leak_ref();
+     if (store.window_server_surface)
+         new_store.window_server_surface = &store.window_server_surface.release_nonnull().leak_ref();
+@@ -1026,15 +1030,23 @@
+ void CompositorState::publish_stores(PresentationId presentation_id, Web::CompositorContextId context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images)
+ {
+     Vector<Gfx::SharedImage> shared_images;
++    Vector<NonnullRefPtr<Gfx::PaintingSurface>> native_surfaces;
+     shared_images.ensure_capacity(images.size());
+     for (auto* image : images) {
+         auto owned_image = adopt_own(*static_cast<SharedImageToPublish*>(image));
+-        shared_images.unchecked_append(move(owned_image->image));
++        owned_image->image.visit(
++            [&](Gfx::SharedImage& image) { shared_images.unchecked_append(move(image)); },
++            [&](NonnullRefPtr<Gfx::PaintingSurface>& surface) { native_surfaces.append(move(surface)); });
+     }
+     auto* presentation = presentation_if_present(presentation_id);
+     if (!presentation)
+         return;
+     Vector<i32> ids { bitmap_ids };
++    if (!native_surfaces.is_empty()) {
++        VERIFY(!added && shared_images.is_empty() && ids.size() == native_surfaces.size());
++        presentation->did_allocate_native_backing_stores(context_id, move(ids), move(native_surfaces));
++        return;
++    }
+     if (added)
+         presentation->did_add_backing_stores(context_id, move(ids), move(shared_images));
+     else
+@@ -1621,6 +1633,10 @@
+         .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
+         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text); },
+         .end_painting = [](void* host) { state_of(host).end_painting(); },
++        .accepts_native_surfaces = [](void* host, u64 id) {
++            auto* client = state_of(host).presentation_if_present(PresentationId { id });
++            return client && client->accepts_native_surfaces();
++        },
+         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, void* window_server, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, static_cast<WindowServer*>(window_server), *new_store); },
+         .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
+         .retire_published_stores = [](void* host, u64 presentation_id, u64 context_id, ReadonlySpan<i32> bitmap_ids) { state_of(host).retire_published_stores(PresentationId { presentation_id }, Context { context_id }, bitmap_ids); },
+--- a/Services/Compositor/PaintingSurface.h
++++ b/Services/Compositor/PaintingSurface.h
+@@ -109,6 +109,8 @@
+     void set_on_flush(Function<void(PaintingSurface&)>);
+     void flush();
+ 
++    bool has_single_owner() const;
++
+     void ref() const;
+     void unref() const;
+ 
+--- a/Services/Compositor/PaintingSurface.cpp
++++ b/Services/Compositor/PaintingSurface.cpp
+@@ -367,6 +367,11 @@
+         impl().on_flush(*this);
+ }
+ 
++bool PaintingSurface::has_single_owner() const
++{
++    return Compositor::RustFFI::compositor_painting_surface_has_single_owner(this);
 +}
 +
+ void PaintingSurface::ref() const
+ {
+     Compositor::RustFFI::compositor_painting_surface_retain(this);
+--- a/Services/Compositor/Rust/src/surfaces/painting_surface.rs
++++ b/Services/Compositor/Rust/src/surfaces/painting_surface.rs
+@@ -116,6 +116,15 @@
+     unsafe { Rc::decrement_strong_count(surface) };
+ }
+ 
++/// # Safety
++/// The caller owns a reference to this live surface and runs on its compositor thread.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn compositor_painting_surface_has_single_owner(surface: *const PaintingSurface) -> bool {
++    // SAFETY: The caller keeps its reference. This temporary borrows the Rc handle and never drops it.
++    let borrowed = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(surface) });
++    Rc::strong_count(&borrowed) == 1
 +}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn compositor_painting_surface_skia_surface(surface: &PaintingSurface) -> *mut c_void {
+     surface.skia_surface.as_ptr()
+--- a/Services/Compositor/Rust/src/backing_stores.rs
++++ b/Services/Compositor/Rust/src/backing_stores.rs
+@@ -265,6 +265,60 @@
+ // A store shown on screen is let go of when the next one is shown, but on macOS the window server is handed the surface
+ // itself, and keeps reading it until it has composited the replacement. A third store lets the compositor keep
+ // rendering through that window instead of waiting for it.
++
++// The hardware qualification calls the same backing-store allocator as a live context.
++#[unsafe(no_mangle)]
++pub extern "C" fn compositor_probe_stores_create() -> *mut BackingStores {
++    Box::into_raw(Box::default())
++}
++
++/// # Safety
++/// The caller returns its unique handle once, on the compositor thread.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn compositor_probe_stores_destroy(stores: *mut BackingStores) {
++    drop(unsafe { Box::from_raw(stores) });
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn compositor_probe_stores_allocate(
++    stores: &mut BackingStores, size: IntSize, owner: *mut c_void,
++    create: extern "C" fn(*mut c_void, IntSize, &mut FfiNewStore) -> bool,
++    publish: extern "C" fn(*mut c_void, i32, *mut c_void),
++) -> bool {
++    let publication = StorePublication::Published;
++    let Some(allocation) = stores.resize_if_needed(size, false, publication) else { return false };
++    let mut factory = |kind, size| {
++        assert_eq!(kind, StoreKind::NativeSurface);
++        let mut store = FfiNewStore::default();
++        if !create(owner, size, &mut store) { return None; }
++        // SAFETY: The native factory transfers one retained reference for each field.
++        unsafe { NewStore::adopt(store) }
++    };
++    let AllocationOutcome::ForViewer(result) =
++        stores.allocate(allocation, publication, PublishedStoreMode::NativeSurface, &mut factory)
++    else { return false };
++    for (id, image) in result.bitmap_ids.into_iter().zip(result.shared_images) {
++        publish(owner, id, image.into_raw());
++    }
++    true
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn compositor_probe_stores_acquire(stores: &mut BackingStores, id: &mut i32) -> *const PaintingSurface {
++    let Some((bitmap, surface)) = stores.acquire_render_target() else { return std::ptr::null() };
++    *id = bitmap;
++    PaintingSurface::into_ffi(surface)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn compositor_probe_stores_complete(stores: &mut BackingStores, id: i32) { stores.complete_rendering(id); }
++
++#[unsafe(no_mangle)]
++pub extern "C" fn compositor_probe_stores_release(stores: &mut BackingStores, id: i32) -> bool { stores.release_store(id) }
++
++#[unsafe(no_mangle)]
++pub extern "C" fn compositor_probe_stores_available(stores: &BackingStores) -> bool { stores.has_available_store() }
++
+ fn backing_store_count_for(publication: StorePublication) -> usize {
+     if cfg!(target_os = "macos") && publication != StorePublication::Unpublished {
+         return 3;

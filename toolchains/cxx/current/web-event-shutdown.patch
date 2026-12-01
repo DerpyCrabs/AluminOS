@@ -14,7 +14,7 @@
      void post_event(EventReceiver*, Core::Event::Type);
 --- a/Libraries/LibCore/ThreadEventQueue.cpp
 +++ b/Libraries/LibCore/ThreadEventQueue.cpp
-@@ -148,6 +148,23 @@
+@@ -165,6 +165,23 @@
      return events.size();
  }
  
@@ -35,36 +35,59 @@
 +}
 +#endif
 +
- bool ThreadEventQueue::has_pending_events() const
+ bool ThreadEventQueue::is_processing_nested() const
  {
-     MutexLocker locker(m_private->mutex);
---- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-+++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-@@ -31,6 +31,10 @@
- #include <LibWeb/Bindings/HostDefined.h>
- #include <LibWeb/Bindings/Intrinsics.h>
- #include <LibWeb/Bindings/MainThreadVM.h>
-+#ifdef AK_OS_ALUMINOS
-+#    include <LibCore/ThreadEventQueue.h>
-+#    include <LibWeb/Loader/ResourceLoader.h>
-+#endif
- #include <LibWeb/Bindings/MutationRecord.h>
- #include <LibWeb/Bindings/PlatformObject.h>
- #include <LibWeb/Bindings/PrincipalHostDefined.h>
-@@ -739,11 +743,16 @@
-     auto& loop = HTML::main_thread_event_loop();
-     VERIFY(!loop.has_rendering_update_in_flight());
-     VERIFY(!loop.has_frame_in_flight());
-+    ResourceLoader::shutdown();
-+    // Platform deferred invocations retain GC::Roots. Cancel them before the
-+    // terminal exhaustive collection invalidates their cells and VM pointers.
-+    Core::ThreadEventQueue::current().discard_pending_events();
-     // Document finalizers unregister from the agent's event loop. JS::VM's
-     // destructor drops that agent before destroying its heap, so finish all
-     // Web cells while both the agent and the main-thread lookup are alive.
-     vm.heap().collect_garbage(GC::Heap::CollectionType::CollectEverything);
-     aluminos_web_stage_threads_shutdown();
-+    Core::ThreadEventQueue::current().discard_pending_events();
-     main_thread_vm_ptr() = nullptr;
-     main_thread_similar_origin_window_agent_ptr() = nullptr;
+     return m_private->processing_depth > 1;
+--- a/Libraries/LibWeb/Platform/EventLoopPlugin.cpp
++++ b/Libraries/LibWeb/Platform/EventLoopPlugin.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
++#include <AK/HashMap.h>
+ #include <AK/Function.h>
+ #include <LibCore/EventLoop.h>
+ #include <LibJS/Runtime/VM.h>
+@@ -47,20 +48,42 @@
+     });
  }
+ 
++#ifdef AK_OS_ALUMINOS
++// A hosted VM may retire inside a batch already taken by Core's event loop.
++// Keep its heap roots on the agent thread, never in the batch itself.
++static thread_local HashMap<u64, GC::Root<GC::Function<void()>>> s_pending_invocations;
++static thread_local u64 s_next_invocation;
++#endif
+ static thread_local bool s_discard_deferred_invocations_on_this_thread { false };
+ 
+ void EventLoopPlugin::set_discard_deferred_invocations_on_this_thread(bool discard)
+ {
+     s_discard_deferred_invocations_on_this_thread = discard;
++#ifdef AK_OS_ALUMINOS
++    if (discard)
++        s_pending_invocations.clear();
++#endif
+ }
+ 
+ void EventLoopPlugin::deferred_invoke(GC::Root<GC::Function<void()>> function)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (s_discard_deferred_invocations_on_this_thread)
++        return;
++    auto id = ++s_next_invocation;
++    VERIFY(id);
++    s_pending_invocations.set(id, move(function));
++    Core::deferred_invoke([id] {
++        if (auto callback = s_pending_invocations.take(id); callback.has_value())
++            callback.value()->function()();
++    });
++#else
+     Core::deferred_invoke([function = move(function)]() {
+         if (s_discard_deferred_invocations_on_this_thread)
+             return;
+         function->function()();
+     });
++#endif
+ }
+ 
+ void EventLoopPlugin::quit()

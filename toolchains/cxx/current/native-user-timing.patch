@@ -1,36 +1,48 @@
---- a/Libraries/LibWeb/HighResolutionTime/Performance.cpp
-+++ b/Libraries/LibWeb/HighResolutionTime/Performance.cpp
-@@ -23,6 +23,13 @@
- #include <LibWeb/PerformanceTimeline/EntryTypes.h>
- #include <LibWeb/PerformanceTimeline/EventNames.h>
+--- a/Libraries/LibWeb/Bindings/Rust/src/high_resolution_time/performance.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/high_resolution_time/performance.rs
+@@ -31,6 +31,8 @@
+ use crate::user_timing::performance_measure::{DOMStringOrDouble, PerformanceMeasure, PerformanceMeasureOptions};
  
-+#ifdef AK_OS_ALUMINOS
-+#    include <LibWeb/Page/Page.h>
-+// Optional observation-only host hook. Component probes need no UX recorder;
-+// the desktop supplies a bounded scalar sink valid on WebContent workers.
-+extern "C" void aluminos_user_timing_v1_record(u64, u64) __attribute__((weak));
-+#endif
+ unsafe extern "C" {
++    #[cfg(target_os = "aluminos")]
++    fn web_aluminos_record_mark(page: u64, name: usize);
+     fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
+     fn web_high_resolution_time_get_time_origin_timestamp(global_object: *mut c_void) -> f64;
+ }
+@@ -166,6 +168,12 @@
+ 
+         // 3. Add entry to the performance entry buffer.
+         timeline.add_performance_entry(vm, &AnyPerformanceEntry::PerformanceMark(entry), false);
 +
- namespace Web::HighResolutionTime {
- 
- GC_DEFINE_ALLOCATOR(Performance);
-@@ -111,6 +118,19 @@
- 
-     // 3. Add entry to the performance entry buffer.
-     window_or_worker().add_performance_entry(entry);
-+
-+#ifdef AK_OS_ALUMINOS
-+    if (auto* window = HTML::window_from_global_object(relevant_global_object()); window && aluminos_user_timing_v1_record) {
-+        // Worker-global marks have no window/view identity.
-+        auto name = mark_name.to_well_formed_utf8();
-+        u64 hash = 14695981039346656037ULL;
-+        for (auto byte : name.bytes_as_string_view()) {
-+            hash ^= static_cast<u8>(byte);
-+            hash *= 1099511628211ULL;
++        #[cfg(target_os = "aluminos")]
++        if let Some(window) = self.window() {
++            let name = AnyPerformanceEntry::PerformanceMark(entry).name();
++            unsafe { web_aluminos_record_mark(window.page_id(), name.raw_identity()) };
 +        }
-+        aluminos_user_timing_v1_record(window->associated_document().page().client().id().value(), hash);
-+    }
-+#endif
  
-     // 4. Return entry.
-     return entry;
+         // 4. Return entry.
+         Ok(entry)
+--- a/Libraries/LibWeb/HighResolutionTime/TimeOrigin.cpp
++++ b/Libraries/LibWeb/HighResolutionTime/TimeOrigin.cpp
+@@ -151,3 +151,21 @@
+ }
+ 
+ }
++
++#ifdef AK_OS_ALUMINOS
++#    include <AK/Utf16String.h>
++
++extern "C" void aluminos_user_timing_v1_record(u64, u64) __attribute__((weak));
++extern "C" void web_aluminos_record_mark(u64 page, FlatPtr raw_name)
++{
++    if (!aluminos_user_timing_v1_record)
++        return;
++    auto name = Utf16String::from_raw(raw_name).to_well_formed_utf8();
++    u64 hash = 14695981039346656037ULL;
++    for (auto byte : name.bytes_as_string_view()) {
++        hash ^= static_cast<u8>(byte);
++        hash *= 1099511628211ULL;
++    }
++    aluminos_user_timing_v1_record(page, hash);
++}
++#endif

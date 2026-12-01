@@ -1,19 +1,26 @@
 --- a/Libraries/LibWebView/Application.h
 +++ b/Libraries/LibWebView/Application.h
-@@ -255,7 +255,7 @@
-     ErrorOr<Core::GeolocationProvider::WatchId, Core::GeolocationError> start_watching_geolocation_position(Core::GeolocationProvider::SuccessCallback on_success, Core::GeolocationProvider::ErrorCallback on_error);
-     void stop_watching_geolocation_position(Core::GeolocationProvider::WatchId);
+@@ -265,7 +265,7 @@
  
+     virtual TabProcesses tab_processes() const;
+     bool tabs_may_share_processes() const;
 -    ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
 +    virtual ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
      struct ChildFrameWebContentProcess {
          NonnullRefPtr<WebContentClient> client;
          Web::PageId page_id { 0 };
+@@ -273,5 +273,5 @@
+     // For what may share a process with no page. It ends once nothing keeps it.
+     ErrorOr<NonnullRefPtr<WebContentClient>> launch_web_content_process_without_page(BrowsingSession&);
+-    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
++    virtual ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state);
+ 
+     MediaSessionCoordinator& media_session_coordinator() { return m_media_session_coordinator; }
 --- a/Services/WebContent/WebContentServer.ipc
 +++ b/Services/WebContent/WebContentServer.ipc
-@@ -71,6 +71,7 @@
- {
+@@ -80,6 +80,7 @@
      set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
+     release_memory() =|
      [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) =|
 +    [NotRouted] create_native_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) =|
      [NotRouted] create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) =|
@@ -21,14 +28,14 @@
      insert_remote_navigable(Web::PageId page_id, Web::HTML::RemoteNavigableDescriptor navigable) =|
 --- a/Services/WebContent/ConnectionFromClient.h
 +++ b/Services/WebContent/ConnectionFromClient.h
-@@ -103,6 +103,7 @@
- 
+@@ -117,6 +117,7 @@
      virtual void set_font_service(IPC::TransportHandle, IPC::File catalog, u64 catalog_size, u64 generation) override;
+     virtual void release_memory() override;
      virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) override;
 +    virtual void create_native_top_level_page(Web::PageId, Web::HTML::CrossProcessId, Web::HTML::SessionHistoryEntryDescriptor, Web::HTML::CrossProcessId, Web::HTML::VisibilityState) override;
      virtual void create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) override;
      virtual void create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) override;
-     virtual void continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType>, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation) override;
+     virtual void continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation) override;
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
 @@ -165,6 +165,20 @@
@@ -52,3 +59,83 @@
  void ConnectionFromClient::create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables)
  {
      auto& page = m_page_host->create_page(page_id);
+--- a/Libraries/LibWebView/ViewImplementation.cpp
++++ b/Libraries/LibWebView/ViewImplementation.cpp
+@@ -5132,7 +5132,11 @@
+         PrepareForNextNavigation,
+     };
+ 
++#ifdef AK_OS_ALUMINOS
++    auto recovery_mode = RecoveryMode::Restore;
++#else
+     auto recovery_mode = RecoveryMode::ShowOverlay;
++#endif
+     if (auto const& headless_mode = Application::browser_options().headless_mode; headless_mode.has_value())
+         recovery_mode = *headless_mode == HeadlessMode::Test ? RecoveryMode::PrepareForNextNavigation : RecoveryMode::Restore;
+ 
+--- a/Libraries/LibWebView/ViewImplementation.h
++++ b/Libraries/LibWebView/ViewImplementation.h
+@@ -208,6 +208,8 @@
+     // what the UI decides for the tab. A page that displays the tab gets its viewport and focus on top of that.
+     virtual void prepare_page_for_navigable(WebContentPage&);
+     void prepare_page_for_tab(WebContentPage&);
++    virtual void did_change_display_page() { }
++    virtual void will_restore_after_crash() { }
+     void did_change_display_page(Badge<CanonicalNavigable>, RefPtr<WebContentPage> previous_page);
+     void did_cancel_loading(Badge<CanonicalNavigable>, bool canceled_navigation);
+     void did_stop_loading(Badge<CanonicalTraversable>, bool stopped_navigation);
+--- a/Libraries/LibWebView/ViewImplementation.cpp
++++ b/Libraries/LibWebView/ViewImplementation.cpp
+@@ -4426,6 +4426,7 @@
+ 
+     if (previous_page && &previous_page->client() != &page.client() && on_web_content_process_change_for_cross_site_navigation)
+         on_web_content_process_change_for_cross_site_navigation();
++    did_change_display_page();
+     dump_session_history("display-page-changed"sv);
+ }
+ 
+--- a/Libraries/LibWebView/ViewImplementation.cpp
++++ b/Libraries/LibWebView/ViewImplementation.cpp
+@@ -5163,6 +5163,7 @@
+     // the restored page would grow to the limit again.
+     auto restores_page = !crashed_repeatedly && crash_reason != WebContentCrashReason::ExceededMemoryLimit;
+     if (recovery_mode == RecoveryMode::Restore && restores_page) {
++        will_restore_after_crash();
+         recover_current_session_history_entry_with_history_operation();
+     } else if (recovery_mode == RecoveryMode::ShowOverlay) {
+         traversable().abandon_history_operations();
+--- a/Libraries/LibWebView/WebContentClient.h
++++ b/Libraries/LibWebView/WebContentClient.h
+@@ -222,6 +222,9 @@
+     Web::CompositorContextId compositor_context_id_for_page(WebContentPage const&);
+     Web::CompositorContextId allocate_compositor_context(Web::PageId page_id, Web::PagePresentationRegistration);
+     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
++#ifdef AK_OS_ALUMINOS
++    void set_native_application_owner(bool retained) { m_native_application_owner = retained; }
++#endif
+     bool has_requested_close() const { return m_requested_close; }
+     void close_server_if_unused();
+ 
+@@ -288,6 +291,9 @@
+     IsPrivate m_is_private { IsPrivate::No };
+     RefPtr<BrowsingSession> m_session;
+     RequestServerSiteBindings m_request_server_site_bindings;
++#ifdef AK_OS_ALUMINOS
++    bool m_native_application_owner { false };
++#endif
+     bool m_requested_close { false };
+     bool m_rejected_ipc { false };
+     bool m_exceeded_memory_limit { false };
+--- a/Libraries/LibWebView/WebContentClient.cpp
++++ b/Libraries/LibWebView/WebContentClient.cpp
+@@ -705,6 +705,10 @@
+ 
+ void WebContentClient::close_server_if_unused()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (m_native_application_owner)
++        return;
++#endif
+     if (m_requested_close)
+         return;
+ 

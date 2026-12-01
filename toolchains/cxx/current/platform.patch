@@ -83,8 +83,8 @@
  #elif defined(AK_OS_LINUX)
 --- a/AK/kmalloc.cpp
 +++ b/AK/kmalloc.cpp
-@@ -8,12 +8,12 @@
- #include <AK/Platform.h>
+@@ -12,12 +12,12 @@
+ #include <AK/StdLibExtras.h>
  #include <AK/kmalloc.h>
  
 -#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(HAS_THREAD_SANITIZER)
@@ -98,21 +98,22 @@
  #else
  #    include <mimalloc.h>
  #    ifdef AK_OS_MACOS
-@@ -21,9 +21,11 @@
+@@ -25,9 +25,11 @@
  #    endif
  #endif
  
 -#ifdef AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED
-+#ifdef AK_USE_SYSTEM_ALLOCATOR
- 
+-
 -#    ifdef AK_OS_MACOS
++#ifdef AK_USE_SYSTEM_ALLOCATOR
++
 +#    if defined(AK_OS_ALUMINOS)
 +#        include <aluminos/native.h>
 +#    elif defined(AK_OS_MACOS)
  #        include <malloc/malloc.h>
  #    else
  #        include <malloc.h>
-@@ -69,7 +71,9 @@
+@@ -73,7 +75,9 @@
  
  size_t ak_kmalloc_usable_size(void const* ptr)
  {

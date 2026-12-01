@@ -466,16 +466,24 @@ impl State {
         }
     }
     pub unsafe fn start(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64) -> u32 {
-        unsafe { self.start_inner(owner, request, now, false) }
+        unsafe { self.start_inner(owner, request, now, false, None, false) }
     }
-    pub unsafe fn start_streamed(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64) -> u32 {
-        unsafe { self.start_inner(owner, request, now, true) }
+    pub unsafe fn start_streamed(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64, proxy: Option<(alloc::string::String, u16)>, policy: bool) -> u32 {
+        unsafe { self.start_inner(owner, request, now, true, proxy, policy) }
+    }
+    pub fn allow_destination(&mut self, cpp: u64) -> u32 {
+        match self.mapping.native(cpp) {
+            Some(ResourceId::Remote(key)) if self.http.allow_destination(key) => 0,
+            _ => 6,
+        }
     }
     pub fn pause_response(&mut self, cpp: u64, paused: bool) -> u32 {
-        {
-            let Some(ResourceId::Remote(native)) = self.mapping.native(cpp) else { return 6; };
-            if self.http.pause_response(native, paused) { 0 } else { 6 }
-        }
+        let accepted = match self.mapping.native(cpp) {
+            Some(ResourceId::Remote(key)) => self.http.pause_response(key, paused),
+            Some(ResourceId::Local(key)) => self.local.as_mut().is_some_and(|route| route.pause_response(key, paused)),
+            None => false,
+        };
+        if accepted { 0 } else { 6 }
     }
     unsafe fn start_inner(
         &mut self,
@@ -483,8 +491,9 @@ impl State {
         r: &aluminos_browser_services::Request,
         now: u64,
         streamed: bool,
+        proxy: Option<(alloc::string::String, u16)>,
+        policy: bool,
     ) -> u32 {
-        let _ = streamed;
         if self.stopped{return 7;}
         if let Err(error)=self.mapping.admit(r.id){return error as u32;}
         let (origin, request) = match unsafe { aluminos_browser_services::copy_request_with_origin(r) } {
@@ -492,11 +501,11 @@ impl State {
             Err(e) => return e as u32,
         };
         if origin.server_name==aluminos_derp_desktop::web_route::HOST&&origin.port==443 {
-            if streamed { return 7; } // Local routes need their own pull/credit adapter.
             if let Some(generation)=crate::derp_native::local_generation(){
                 if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
                     return match crate::derp_native::try_with_local_windows(generation,|windows|local.start_with_windows(generation,&request,windows)){
                         Ok(Ok(key))=>{
+                            if streamed && !local.pause_response(key, true) { owner.die(); }
                             self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());
                             if crate::browser_diagnostics::verbose_diagnostics() {
                                 crate::browser_guest::native_failure(format_args!("derp-local admission cpp={} generation={} method={} path={} key={key:?}",r.id,generation.0,core::str::from_utf8(&request.method).unwrap_or("<non-utf8>"),core::str::from_utf8(&request.path).unwrap_or("<non-utf8>")));
@@ -508,9 +517,15 @@ impl State {
                 }else{return 7;}
             }
         }
-        let (destination, fixture) = crate::browser_route::destination(origin, &self.route);
+        let (destination, fixture) = match proxy {
+            Some((proxy_host, proxy_port)) => (Destination::HttpProxy {
+                server_name: origin.server_name, authority: origin.authority, port: origin.port,
+                proxy_host, proxy_port, dns_server: [10, 0, 2, 3],
+            }, false),
+            None => crate::browser_route::destination(origin, &self.route),
+        };
         let roots = if fixture { &self.roots } else { &self.public_roots };
-        let result = self.begin(destination, request, roots.clone(), now, streamed);
+        let result = self.begin(destination, request, roots.clone(), now, streamed, policy);
         match result {
             Ok(native) => {
                 self.mapping
@@ -525,9 +540,9 @@ impl State {
         }
     }
     fn begin(&mut self, destination: Destination, request: aluminos_http::client::Request,
-        roots: Vec<Vec<u8>>, now: u64, streamed: bool) -> Result<NativeId, Error> {
+        roots: Vec<Vec<u8>>, now: u64, streamed: bool, policy: bool) -> Result<NativeId, Error> {
         { let _ = now; let work = Work { destination, request, roots, limits: self.limits };
-          if streamed { self.http.submit_streamed(work) } else { self.http.submit(work) } }
+          if streamed { self.http.submit_streamed(work, policy) } else { self.http.submit(work) } }
     }
     pub(crate) fn native_completions(&mut self, owner: &'static BrowserOwner) -> Vec<aluminos_executor::Task> {
         let mut tasks = Vec::new();

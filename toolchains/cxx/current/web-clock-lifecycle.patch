@@ -25,30 +25,36 @@
      // Owned by the clock thread.
 --- a/Libraries/LibWeb/Compositor/RenderClock.cpp
 +++ b/Libraries/LibWeb/Compositor/RenderClock.cpp
-@@ -94,11 +94,32 @@
-     return static_cast<PointerAnswer>(Layout::RustFFI::clock_ticks_pointer_rests_on_moving_content(m_ticks));
+@@ -62,11 +62,38 @@
+         Layout::RustFFI::clock_ticks_release(m_ticks);
  }
  
 +#ifdef AK_OS_ALUMINOS
 +static RenderClock* s_native_clock;
 +void RenderClock::stop_native_owner()
 +{
-+    if (!s_native_clock || s_native_clock->m_native_stopped) return;
++    if (!s_native_clock || s_native_clock->m_native_stopped)
++        return;
 +    VERIFY(s_native_clock->invoke_on_clock_thread([] { Core::EventLoop::current().quit(0); }));
 +    VERIFY(!s_native_clock->m_thread->join().is_error());
 +    s_native_clock->m_native_stopped = true;
 +}
++
 +void RenderClock::shutdown_native_owner()
 +{
 +    stop_native_owner();
-+    delete exchange(s_native_clock, nullptr);
++    if (auto* clock = exchange(s_native_clock, nullptr)) {
++        RustFFI::render_clock_lanes_destroy(&clock->m_lanes);
++        delete clock;
++    }
 +}
 +#endif
 +
  RenderClock& RenderClock::the()
  {
 +#ifdef AK_OS_ALUMINOS
-+    if (!s_native_clock) s_native_clock = new RenderClock;
++    if (!s_native_clock)
++        s_native_clock = new RenderClock;
 +    return *s_native_clock;
 +#else
      // The clock lives as long as the process, which ends with its thread still waiting for ticks.
@@ -58,28 +64,21 @@
  }
  
  RenderClock::RenderClock()
---- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-+++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-@@ -34,6 +34,7 @@
- #ifdef AK_OS_ALUMINOS
- #    include <LibCore/ThreadEventQueue.h>
- #    include <LibWeb/Loader/ResourceLoader.h>
-+#    include <LibWeb/Compositor/RenderClock.h>
- #endif
- #include <LibWeb/Bindings/MutationRecord.h>
- #include <LibWeb/Bindings/PlatformObject.h>
-@@ -755,12 +756,14 @@
-     // Platform deferred invocations retain GC::Roots. Cancel them before the
-     // terminal exhaustive collection invalidates their cells and VM pointers.
-     Core::ThreadEventQueue::current().discard_pending_events();
-+    Compositor::RenderClock::stop_native_owner();
-     aluminos_web_indexed_db_shutdown();
-     aluminos_web_wasm_shutdown();
-     // Document finalizers unregister from the agent's event loop. JS::VM's
-     // destructor drops that agent before destroying its heap, so finish all
-     // Web cells while both the agent and the main-thread lookup are alive.
-     vm.heap().collect_garbage(GC::Heap::CollectionType::CollectEverything);
-+    Compositor::RenderClock::shutdown_native_owner();
-     aluminos_web_stage_threads_shutdown();
-     Core::ThreadEventQueue::current().discard_pending_events();
-     main_thread_vm_ptr() = nullptr;
+--- a/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
++++ b/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
+@@ -289,6 +289,15 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn render_clock_lanes_create() -> *mut RenderClockLanes {
+     Box::into_raw(Box::default())
++}
++
++/// # Safety
++///
++/// The clock thread must have joined and the pointer must come from render_clock_lanes_create.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn render_clock_lanes_destroy(lanes: *mut RenderClockLanes) {
++    // SAFETY: The caller has stopped the clock and transfers its unique allocation.
++    drop(unsafe { Box::from_raw(lanes) });
+ }
+ 
+ /// # Safety

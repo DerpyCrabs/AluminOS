@@ -1,19 +1,20 @@
 --- a/Services/MediaServer/ConnectionFromClient.h
 +++ b/Services/MediaServer/ConnectionFromClient.h
-@@ -36,6 +36,10 @@
+@@ -36,6 +36,11 @@
      ~ConnectionFromClient() override;
  
      virtual void die() override;
 +#ifdef AK_OS_ALUMINOS
 +    static void start_native_service(Function<void()>);
 +    static void stop_native_service();
++    static void submit_native_job(Function<void()>);
 +#endif
  
      // Controller only: asks the Browser for this server's connection to the AudioServer.
      ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();
 --- a/Services/MediaServer/ConnectionFromClient.cpp
 +++ b/Services/MediaServer/ConnectionFromClient.cpp
-@@ -25,8 +25,15 @@
+@@ -26,8 +26,15 @@
  
  namespace Commands = Media::MediaSourceExtensions::Commands;
  
@@ -31,9 +32,9 @@
  
  static int allocate_client_id()
  {
-@@ -43,10 +50,41 @@
- 
- ConnectionFromClient::~ConnectionFromClient() = default;
+@@ -50,13 +57,56 @@
+     }
+ }
  
 +#ifdef AK_OS_ALUMINOS
 +void ConnectionFromClient::start_native_service(Function<void()> disconnected)
@@ -43,20 +44,18 @@
 +    s_native_jobs = make<Threading::ThreadPool>();
 +}
 +
++void ConnectionFromClient::submit_native_job(Function<void()> job)
++{
++    VERIFY(s_native_jobs);
++    s_native_jobs->submit(move(job));
++}
++
 +void ConnectionFromClient::stop_native_service()
 +{
 +    s_native_disconnect = nullptr;
-+    // All connections belong to this component's loop. Retire sessions before
-+    // joining jobs, and join jobs before the loop can release queued replies.
-+    auto connections = move(*s_connections);
-+    s_connections->clear();
-+    for (auto& entry : connections) {
-+        auto& connection = *entry.value;
-+        connection.shutdown();
-+        connection.m_playback_sessions.clear();
-+        connection.m_media_streams.clear();
-+        connection.m_video_presentation_connection = nullptr;
-+        connection.m_video_decoder_server_transport_requests.clear();
++    while (!s_connections->is_empty()) {
++        auto connection = s_connections->begin()->value;
++        connection->shutdown();
 +    }
 +    s_native_jobs = nullptr;
 +}
@@ -64,16 +63,34 @@
 +
  void ConnectionFromClient::die()
  {
+     auto connection = s_connections->take(client_id());
 +#ifdef AK_OS_ALUMINOS
-+    if (s_native_disconnect) s_native_disconnect();
-+#else
-     s_connections->remove(client_id());
-     Core::Process::terminate_immediately(0);
++    // Pending source initialization owns a connection reference and can be
++    // waiting for input. Wake it before releasing sessions or joining jobs.
++    for (auto& entry : m_media_streams) {
++        entry.value->set_data_request_callback(nullptr);
++        entry.value->make_missing_data_permanently_unavailable();
++    }
++    m_playback_sessions.clear();
++    m_media_streams.clear();
++    m_video_presentation_connection = nullptr;
++    m_video_decoder_server_transport_requests.clear();
 +#endif
+     // A renderer can be connected while the previous one is going away, and the server must stay up for it.
+     auto a_renderer_remains = any_of(*s_connections, [](auto const& entry) { return entry.value->m_role == Role::Renderer; });
+-    if (m_role == Role::Controller || !a_renderer_remains)
++    if (m_role == Role::Controller || !a_renderer_remains) {
++#ifdef AK_OS_ALUMINOS
++        if (s_native_disconnect)
++            s_native_disconnect();
++#else
+         Core::Process::terminate_immediately(0);
++#endif
++    }
  }
  
  ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
-@@ -177,6 +215,15 @@
+@@ -193,6 +243,15 @@
  void ConnectionFromClient::request_file_media_support(u64 request_id, String type, String subtype, Optional<String> codecs_parameter)
  {
      auto& main_thread_event_loop = Core::EventLoop::current();
@@ -89,7 +106,7 @@
      auto thread = Threading::Thread::construct("MediaSupport"sv, [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, type = move(type), subtype = move(subtype), codecs_parameter = move(codecs_parameter)] mutable -> intptr_t {
          auto info = file_media_support_for(move(type), move(subtype), move(codecs_parameter));
          main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, info = move(info)] {
-@@ -187,11 +234,21 @@
+@@ -203,11 +262,21 @@
      });
      thread->start();
      thread->detach();
@@ -111,7 +128,7 @@
      auto thread = Threading::Thread::construct("Capabilities"sv, [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, codecs_parameter = move(codecs_parameter)] mutable -> intptr_t {
          auto capabilities = decoder_capabilities_for_codecs(codecs_parameter);
          main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, capabilities] {
-@@ -202,6 +259,7 @@
+@@ -218,6 +287,7 @@
      });
      thread->start();
      thread->detach();
@@ -119,7 +136,7 @@
  }
  
  struct DecodedAudioSamples {
-@@ -249,7 +307,12 @@
+@@ -265,7 +335,12 @@
      }
  
      auto& main_thread_event_loop = Core::EventLoop::current();
@@ -137,7 +154,7 @@
 +++ b/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp
 @@ -13,6 +13,23 @@
  #include "DisplayingVideoSink.h"
-
+ 
  namespace Media {
 +
 +#ifdef AK_OS_ALUMINOS
@@ -156,11 +173,12 @@
 +static_assert(!native_frame_due(-400'000, native_frame_margin_ns(16'666'667), true));
 +static_assert(native_frame_due(-3'000'000, native_frame_margin_ns(16'666'667), true));
 +#endif
-
+ 
  ErrorOr<NonnullRefPtr<DisplayingVideoSink>> DisplayingVideoSink::try_create(MediaTimeReader time_reader)
  {
-@@ -60,4 +60,13 @@
-         if (!m_is_ticking && m_seek_status == SeekStatus::None && !m_seek_resolution_is_pending_frame_at_target)
+@@ -75,6 +92,15 @@
+         }();
+         if (!is_ticking() && !status_may_change)
              return;
 +#ifdef AK_OS_ALUMINOS
 +        // Once the compositor is driving this sink, decoder queue wakes must
@@ -173,7 +191,8 @@
 +#endif
          update(MonotonicTime::now());
      });
-@@ -167,8 +184,17 @@
+     if (m_ticking != VideoSinkTicking::Undecided) {
+@@ -241,8 +267,17 @@
          }
          if (m_seek_status != SeekStatus::None)
              break;
@@ -188,15 +207,15 @@
              break;
 +        auto late_threshold = m_next_frame->conservative_end();
 +#endif
-
+ 
          if (last_passed_timestamp.has_value() && last_passed_timestamp.value() > m_next_frame->timestamp()) {
              m_next_frame.clear();
-@@ -183,7 +209,7 @@
-
+@@ -257,7 +292,7 @@
+ 
          // Skip presenting frames that are late, unless we're resolving a seek. Seeks should always resolve with a
          // frame regardless of whether it is late.
 -        if (!seek_resolved_during_this_update && current_time > m_next_frame->conservative_end()) {
 +        if (!seek_resolved_during_this_update && current_time > late_threshold) {
              auto next = m_input->peek();
              last_status = next.status;
-             if (!is_terminal(last_status)) {
+             m_input_checkpoint = next.checkpoint;

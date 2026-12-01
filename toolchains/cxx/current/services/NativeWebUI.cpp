@@ -2,6 +2,7 @@
 #include "NativeWebUI.h"
 #include "NativeBrowser.h"
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/SessionHistory.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibURL/URL.h>
@@ -15,8 +16,34 @@ ErrorOr<void> NativeBrowserView::attach_native_bindings(NonnullRefPtr<NativeDocu
     auto document = traversable().active_document().id();
     if (m_native_bindings_document == document) return Error::from_errno(EALREADY);
     m_native_bindings_document = document;
+    m_trusted_history_entry = traversable().session_history().current_entry().identity();
+    m_trusted_bindings = bindings;
     page().client().async_install_native_document_bindings(page().id(), document, move(bindings));
     return {};
+}
+void NativeBrowserView::will_restore_after_crash()
+{
+    if (!m_trusted_bindings || m_trusted_history_entry != traversable().session_history().current_entry().identity())
+        return;
+    m_pending_binding_restore = page().id();
+    if (m_has_binding_restore_listener)
+        return;
+    NavigationListener listener;
+    listener.on_load_finish = [this](auto const&) {
+        if (traversable().has_page_standing_in_for_lost_document())
+            return;
+        auto restored_page = exchange(m_pending_binding_restore, Optional<Web::PageId> {});
+        if (!restored_page.has_value() || !m_trusted_bindings || page().id() != *restored_page
+            || m_trusted_history_entry != traversable().session_history().current_entry().identity())
+            return;
+        auto bindings = move(m_trusted_bindings);
+        if (!bindings->allows(url()))
+            return;
+        // The recovered page has its own document identity and one-shot grant.
+        (void)attach_native_bindings(bindings->for_recovered_document());
+    };
+    add_navigation_listener(move(listener));
+    m_has_binding_restore_listener = true;
 }
 NativeWebUI::NativeWebUI(WebView::WebContentClient& client, Web::PageId page, NonnullOwnPtr<IPC::Transport> transport,
     Web::HTML::CrossProcessId document, Handler handler)

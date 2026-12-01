@@ -26,7 +26,7 @@
  Messages::AudioServerControl::ConnectNewClientResponse ControlConnection::connect_new_client(u64 tab_id)
 --- a/Services/AudioServer/Tabs.h
 +++ b/Services/AudioServer/Tabs.h
-@@ -29,6 +29,11 @@
+@@ -30,6 +30,11 @@
  class Tabs {
  public:
      static Tabs& the();
@@ -36,8 +36,8 @@
 +    static void stop_native_service();
 +#endif
  
-     // Decides what every tab's devices are; headless instances discard their mix into a null stream and capture from a
-     // null input device.
+     Tabs();
+ 
 --- a/Services/AudioServer/Tabs.cpp
 +++ b/Services/AudioServer/Tabs.cpp
 @@ -22,10 +22,41 @@
@@ -81,8 +81,8 @@
 +#endif
  }
  
- void Tabs::set_control_connection(ControlConnection& connection)
-@@ -50,6 +81,10 @@
+ Tabs::Tabs()
+@@ -58,6 +89,10 @@
          return promise;
      }
  
@@ -93,7 +93,7 @@
      auto shared_callback = make_ref_counted<SharedDataRequestCallback>(move(callback));
      auto make_data_request_callback = [shared_callback] {
          return [shared_callback](Span<float> buffer, MonotonicTime buffer_starts_playing_at) {
-@@ -68,6 +103,7 @@
+@@ -76,6 +111,7 @@
          promise->resolve(Audio::NullPlaybackStream::create(state, target_latency_ms, make_data_request_callback()));
      });
      return promise;
@@ -104,7 +104,7 @@
 --- a/Services/AudioServer/ServerConnection.h
 +++ b/Services/AudioServer/ServerConnection.h
 @@ -28,6 +28,9 @@
-     using CapturePermissionRequest = Function<void(ByteString const& device_id, Function<void(bool allowed)> on_decided)>;
+     using CapturePermissionRequest = Function<void(ByteString const& device_id, PlaybackGroupId, Function<void(bool allowed)> on_decided)>;
  
      virtual ~ServerConnection() override;
 +#ifdef AK_OS_ALUMINOS

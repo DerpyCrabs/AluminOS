@@ -7,7 +7,7 @@ namespace {
 class CompositorService final : public ComponentService {
 public:
     CompositorService(NonnullOwnPtr<IPC::Transport> transport, RefPtr<Gfx::SkiaBackendContext> backend, NativePresentationFactory presentation)
-        : m_connection(Compositor::ConnectionFromClient::construct(move(transport), move(backend)))
+        : m_connection(Compositor::ConnectionFromClient::construct(move(transport), move(backend), false))
     {
         m_connection->create_native_presentation = move(presentation);
         m_connection->on_native_disconnect = [exit = NativeComponent::exit_handler()] { exit(0); };

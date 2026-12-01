@@ -88,9 +88,14 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
         // There is one main-thread Web VM per native address space. Reject a
         // second launch instead of racing its global heap and platform plugins.
         auto web_options = TRY(parse_web_content_options(options.arguments));
-        bool expected = false;
-        if (!state->web_active.compare_exchange_strong(expected, true)) return Error::from_errno(EBUSY);
-        NativeComponent::Initializer initialize = [handle = move(handle), &fonts, lease = make<WebLease>(state), web_options]() mutable -> NativeComponent::InitResult {
+        NativeComponent::Initializer initialize = [handle = move(handle), &fonts, state, web_options]() mutable -> NativeComponent::InitResult {
+            // Hosted startup and teardown run on the same event loop. The UI can
+            // observe a disconnected transport while that owner is still joining
+            // the old VM's workers. Acquire the VM here, after queued teardown.
+            bool expected = false;
+            if (!state->web_active.compare_exchange_strong(expected, true))
+                return Error::from_errno(EBUSY);
+            auto lease = make<WebLease>(state);
             auto service = TRY(create_web_content_service(move(handle), fonts, web_options));
             return make<OwnedWebContent>(move(lease), move(service));
         };

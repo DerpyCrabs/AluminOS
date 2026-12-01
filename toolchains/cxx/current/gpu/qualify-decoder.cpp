@@ -55,11 +55,11 @@ int current_native_decoder_probe(NativeSkiaBackend& backend, aluminos_skia_conte
                 Media::FrameFlags::Keyframe, MUST(AK::FixedArray<u8>::create(ReadonlyBytes(h264_red_annexb))));
             if (decoder->receive_coded_data(input, Media::DecodeIntent::Output).is_error()) { work.error = 272; return nullptr; }
             decoder->signal_end_of_stream();
-            auto frame = decoder->take_next_output(cicp);
+            auto frame = decoder->take_next_output(Media::ColorMetadata { .cicp = cicp });
             if (i == 8) {
                 if (!frame.is_error() || frame.error().category() != Media::DecoderErrorCategory::TryAgain) { work.error = 273; return nullptr; }
                 (void)work.frames.take_last();
-                frame = decoder->take_next_output(cicp);
+                frame = decoder->take_next_output(Media::ColorMetadata { .cicp = cicp });
             }
             if (frame.is_error() || frame.value()->timestamp() != time || !frame.value()->surface()) { work.error = 274; return nullptr; }
             work.frames.append(frame.release_value());

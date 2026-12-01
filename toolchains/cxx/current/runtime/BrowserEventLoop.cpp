@@ -34,8 +34,9 @@ private:
 class Manager final : public Core::EventLoopManager {
     struct Timer final : RefCounted<Timer> {
         Timer(Core::EventReceiver& r, intptr_t id, u64 interval, bool repeat)
-            : receiver(r), id(id), interval(interval), repeat(repeat) { }
+            : receiver(r), generation(r.timer_generation()), id(id), interval(interval), repeat(repeat) { }
         WeakPtr<Core::EventReceiver> receiver;
+        u64 generation;
         intptr_t id;
         u64 interval, token { 0 };
         bool repeat, active { true };
@@ -115,7 +116,7 @@ private:
             auto receiver = timer->receiver.strong_ref();
             if (!timer->active || !receiver) { capture.manager.unregister_timer(timer->id); return; }
             if (!timer->repeat) capture.manager.unregister_timer(timer->id);
-            Core::TimerEvent event;
+            Core::TimerEvent event(timer->generation);
             receiver->dispatch_event(event);
             if (timer->active && timer->repeat) capture.manager.arm(timer);
         }, [](void* opaque) {

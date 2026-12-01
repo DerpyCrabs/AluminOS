@@ -4,7 +4,7 @@
 #include "NativeGpuFrameQueue.h"
 #include "NativeGpuRenderer.h"
 #include <AK/ScopeGuard.h>
-#include <Compositor/BackingStoreManager.h>
+#include <Compositor/CompositorCoreRustFFI.h>
 #include <LibGfx/Bitmap.h>
 #include <core/SkCanvas.h>
 #include <time.h>
@@ -12,6 +12,55 @@
 #include <stdio.h>
 
 namespace {
+namespace FFI = Compositor::RustFFI;
+class ProbeStores {
+    AK_MAKE_NONCOPYABLE(ProbeStores);
+public:
+    explicit ProbeStores(NativeSkiaBackend& backend) : m_backend(backend) { }
+    ~ProbeStores() { FFI::compositor_probe_stores_destroy(m_stores); }
+    struct Publication {
+        Vector<i32> bitmap_ids;
+        Vector<NonnullRefPtr<Gfx::PaintingSurface>> native_surfaces;
+    };
+    Optional<Publication> allocate(Gfx::IntSize size)
+    {
+        struct Context { NativeSkiaBackend& backend; Publication buffers; } context { m_backend, {} };
+        auto ok = FFI::compositor_probe_stores_allocate(m_stores, size, &context,
+            [](void* opaque, Gfx::IntSize size, FFI::FfiNewStore* store) {
+                auto& context = *static_cast<Context*>(opaque);
+                auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888,
+                    Gfx::AlphaType::Premultiplied, context.backend, {}, Gfx::PaintingSurface::TextAntialiasing::LCD);
+                if (surface.is_error()) return false;
+                auto owned = surface.release_value();
+                if (owned->skia_backend_context() != &context.backend) return false;
+                owned->ref();
+                store->surface = owned.ptr();
+                store->shared_image = &owned.leak_ref();
+                store->destroy_shared_image = [](void* image) { static_cast<Gfx::PaintingSurface*>(image)->unref(); };
+                return true;
+            }, [](void* opaque, i32 id, void* image) {
+                auto& buffers = static_cast<Context*>(opaque)->buffers;
+                buffers.bitmap_ids.append(id);
+                buffers.native_surfaces.append(adopt_ref(*static_cast<Gfx::PaintingSurface*>(image)));
+            });
+        if (!ok) return {};
+        return move(context.buffers);
+    }
+    struct Target { i32 bitmap_id; NonnullRefPtr<Gfx::PaintingSurface> surface; };
+    Optional<Target> acquire_render_target()
+    {
+        i32 id;
+        auto* surface = FFI::compositor_probe_stores_acquire(m_stores, &id);
+        if (!surface) return {};
+        return Target { id, adopt_ref(*const_cast<Gfx::PaintingSurface*>(surface)) };
+    }
+    void complete_rendering(i32 id) { FFI::compositor_probe_stores_complete(m_stores, id); }
+    bool release_buffer(i32 id) { return FFI::compositor_probe_stores_release(m_stores, id); }
+    bool has_available_buffer() const { return FFI::compositor_probe_stores_available(m_stores); }
+private:
+    NativeSkiaBackend& m_backend;
+    FFI::BackingStores* m_stores { FFI::compositor_probe_stores_create() };
+};
 unsigned capture_releases;
 void release_capture(u64 id) { VERIFY(id >= 1 && id <= 8); ++capture_releases; }
 u64 now_ns()
@@ -42,10 +91,8 @@ bool pixels(NativeSkiaBackend& backend, Gfx::PaintingSurface& surface, Gfx::Colo
 }
 void presentation_probe(NativeSkiaBackend& backend)
 {
-    using Manager = Compositor::BackingStoreManager;
     using Frame = AluminOS::NativeGpuPresentation::Frame;
-    Manager stores;
-    RefPtr<Gfx::SkiaBackendContext> device = backend;
+    ProbeStores stores(backend);
     Web::CompositorContextId context { 1 };
     Vector<Frame> readers;
     bool reject = false;
@@ -80,17 +127,15 @@ void presentation_probe(NativeSkiaBackend& backend)
         stores.release_buffer(bitmap); // Retired generations deliberately no-op.
     });
     auto allocate = [&](Gfx::IntSize size) {
-        auto allocation = stores.resize_backing_stores_if_needed(size, Compositing::WindowResizingInProgress::No, true);
-        VERIFY(allocation.has_value());
-        auto buffers = stores.allocate_backing_stores(*allocation, device, true, Manager::GpuSharing::NativeSurfaces);
-        VERIFY(buffers.has_value() && buffers->shared_images.is_empty());
+        auto buffers = stores.allocate(size);
+        VERIFY(buffers.has_value());
         presentation.allocate(context, move(buffers->bitmap_ids), move(buffers->native_surfaces));
     };
     auto submit = [&] {
-        auto target = stores.acquire_render_target({{}, {32, 16}});
+        auto target = stores.acquire_render_target();
         VERIFY(target.has_value());
-        target->surface.canvas().clear(SK_ColorBLUE);
-        stores.complete_rendering(target->bitmap_id, true);
+        target->surface->canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id);
         auto capture = AluminOS::NativeFrameCapture::adopt(++captures, 7, captures, 32, 16, release_capture);
         presentation.present_with_capture(context, {0, 0, 32, 16}, {1, 2, 3, 4}, target->bitmap_id, 1.0, move(capture));
     };
@@ -174,19 +219,16 @@ void renderer_probe(NativeSkiaBackend& backend)
     });
     OwnPtr<AluminOS::NativePresentation> presentation = MUST(renderer.create_presentation(81));
     VERIFY(renderer.create_presentation(81).is_error());
-    Compositor::BackingStoreManager stores;
-    auto allocation = stores.resize_backing_stores_if_needed({32,16}, Compositing::WindowResizingInProgress::No, true);
-    VERIFY(allocation.has_value());
-    auto buffers = stores.allocate_backing_stores(*allocation, RefPtr<Gfx::SkiaBackendContext>(backend), true,
-        Compositor::BackingStoreManager::GpuSharing::NativeSurfaces);
+    ProbeStores stores(backend);
+    auto buffers = stores.allocate({32,16});
     VERIFY(buffers.has_value());
     presentation->allocate(Web::CompositorContextId {91}, move(buffers->bitmap_ids), move(buffers->native_surfaces));
     presentation->set_release_callback([&](auto, i32 bitmap) { ++releases; stores.release_buffer(bitmap); });
     auto submit = [&](u64 revision) {
-        auto target = stores.acquire_render_target({{}, {32,16}});
+        auto target = stores.acquire_render_target();
         VERIFY(target.has_value());
-        target->surface.canvas().clear(SK_ColorBLUE);
-        stores.complete_rendering(target->bitmap_id, true);
+        target->surface->canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id);
         presentation->present_with_capture(Web::CompositorContextId {91}, {0,0,32,16}, {0,0,32,16}, target->bitmap_id, 1,
             AluminOS::NativeFrameCapture::adopt(revision,91,revision,32,16,[](u64) {}));
     };
@@ -221,11 +263,8 @@ void queued_presentation_probe(NativeSkiaBackend& backend)
 {
     using Frame = AluminOS::NativeGpuPresentation::Frame;
     AluminOS::NativeGpuFrameQueue queue(2);
-    Compositor::BackingStoreManager stores;
-    auto allocation = stores.resize_backing_stores_if_needed({32, 16}, Compositing::WindowResizingInProgress::No, true);
-    VERIFY(allocation.has_value());
-    auto buffers = stores.allocate_backing_stores(*allocation, RefPtr<Gfx::SkiaBackendContext>(backend), true,
-        Compositor::BackingStoreManager::GpuSharing::NativeSurfaces);
+    ProbeStores stores(backend);
+    auto buffers = stores.allocate({32, 16});
     VERIFY(buffers.has_value());
     unsigned released = 0;
     AluminOS::NativeGpuPresentation presentation(backend, [&](Frame const& frame) { return queue.admit(17, frame); },
@@ -233,10 +272,10 @@ void queued_presentation_probe(NativeSkiaBackend& backend)
     presentation.set_release_callback([&](auto, i32 bitmap) { ++released; stores.release_buffer(bitmap); });
     presentation.allocate(Web::CompositorContextId { 7 }, move(buffers->bitmap_ids), move(buffers->native_surfaces));
     auto submit = [&](u64 view, u64 revision) {
-        auto target = stores.acquire_render_target({{}, {32, 16}});
+        auto target = stores.acquire_render_target();
         VERIFY(target.has_value());
-        target->surface.canvas().clear(SK_ColorBLUE);
-        stores.complete_rendering(target->bitmap_id, true);
+        target->surface->canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id);
         auto capture = AluminOS::NativeFrameCapture::adopt(revision, view, revision, 32, 16, [](u64) { });
         presentation.present_with_capture(Web::CompositorContextId { 7 }, {0,0,32,16}, {0,0,32,16}, target->bitmap_id, 1.0, move(capture));
     };
@@ -272,21 +311,18 @@ void detached_presentation_probe(NativeSkiaBackend& backend)
     Optional<aluminos_nvk_published_image> reader;
     unsigned stopped = 0;
     {
-        Compositor::BackingStoreManager stores;
-        auto allocation = stores.resize_backing_stores_if_needed({32, 16}, Compositing::WindowResizingInProgress::No, true);
-        VERIFY(allocation.has_value());
-        auto buffers = stores.allocate_backing_stores(*allocation, RefPtr<Gfx::SkiaBackendContext>(backend), true,
-            Compositor::BackingStoreManager::GpuSharing::NativeSurfaces);
+        ProbeStores stores(backend);
+        auto buffers = stores.allocate({32, 16});
         VERIFY(buffers.has_value());
         AluminOS::NativeGpuPresentation presentation(backend, [&](auto const& frame) {
             VERIFY(!reader.has_value()); reader = frame.image; return true;
         }, [](auto) { }, [&] { ++stopped; });
         presentation.set_release_callback([](auto, auto) { VERIFY_NOT_REACHED(); });
         presentation.allocate(Web::CompositorContextId { 8 }, move(buffers->bitmap_ids), move(buffers->native_surfaces));
-        auto target = stores.acquire_render_target({{}, {32, 16}});
+        auto target = stores.acquire_render_target();
         VERIFY(target.has_value());
-        target->surface.canvas().clear(SK_ColorBLUE);
-        stores.complete_rendering(target->bitmap_id, true);
+        target->surface->canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id);
         presentation.present(Web::CompositorContextId { 8 }, {0, 0, 32, 16}, {0, 0, 32, 16}, target->bitmap_id, 1.0);
         presentation.shutdown(); presentation.shutdown();
         VERIFY(stopped == 1 && backend.publication_count() == 1);
@@ -307,42 +343,37 @@ void detached_presentation_probe(NativeSkiaBackend& backend)
 int current_native_backing_probe(NativeSkiaBackend& backend)
 {
     renderer_probe(backend);
-    using Manager = Compositor::BackingStoreManager;
-    Manager stores;
+    ProbeStores stores(backend);
     RefPtr<Gfx::SkiaBackendContext> context = backend;
-    auto allocation = stores.resize_backing_stores_if_needed({63, 31}, Compositing::WindowResizingInProgress::No, true);
-    if (!allocation.has_value()) return 70;
-    auto first = stores.allocate_backing_stores(*allocation, context, true, Manager::GpuSharing::NativeSurfaces);
-    if (!first.has_value() || first->native_surfaces.size() != 2 || !first->shared_images.is_empty()) return 71;
+    auto first = stores.allocate({63, 31});
+    if (!first.has_value() || first->native_surfaces.size() != 2) return 71;
     for (auto const& surface : first->native_surfaces)
         if (surface->skia_backend_context() != context.ptr()) return 72;
-    auto a = stores.acquire_render_target({{}, {63, 31}});
+    auto a = stores.acquire_render_target();
     if (!a.has_value()) return 73;
-    a->surface.canvas().clear(SK_ColorRED);
-    if (!pixels(backend, a->surface, Gfx::Color::Red)) return 74;
-    stores.complete_rendering(a->bitmap_id, true);
-    auto b = stores.acquire_render_target({{}, {63, 31}});
+    a->surface->canvas().clear(SK_ColorRED);
+    if (!pixels(backend, *a->surface, Gfx::Color::Red)) return 74;
+    stores.complete_rendering(a->bitmap_id);
+    auto b = stores.acquire_render_target();
     if (!b.has_value() || b->bitmap_id == a->bitmap_id) return 75;
-    b->surface.canvas().clear(SK_ColorBLUE);
-    if (!pixels(backend, b->surface, Gfx::Color::Blue)) return 76;
-    stores.complete_rendering(b->bitmap_id, true);
-    if (stores.has_available_buffer() || stores.acquire_render_target({{}, {63, 31}}).has_value()) return 77;
+    b->surface->canvas().clear(SK_ColorBLUE);
+    if (!pixels(backend, *b->surface, Gfx::Color::Blue)) return 76;
+    stores.complete_rendering(b->bitmap_id);
+    if (stores.has_available_buffer() || stores.acquire_render_target().has_value()) return 77;
     if (!stores.release_buffer(a->bitmap_id) || stores.release_buffer(a->bitmap_id)) return 78;
-    auto reused = stores.acquire_render_target({{}, {63, 31}});
-    if (!reused.has_value() || &reused->surface != &a->surface) return 79;
-    stores.complete_rendering(reused->bitmap_id, true);
+    auto reused = stores.acquire_render_target();
+    if (!reused.has_value() || reused->surface.ptr() != a->surface.ptr()) return 79;
+    stores.complete_rendering(reused->bitmap_id);
     // The client still owns both old surfaces while the window is resized.
-    allocation = stores.resize_backing_stores_if_needed({97, 53}, Compositing::WindowResizingInProgress::No, true);
-    if (!allocation.has_value()) return 80;
-    auto second = stores.allocate_backing_stores(*allocation, context, true, Manager::GpuSharing::NativeSurfaces);
-    if (!second.has_value() || second->native_surfaces.size() != 2 || !second->shared_images.is_empty()) return 81;
+    auto second = stores.allocate({97, 53});
+    if (!second.has_value() || second->native_surfaces.size() != 2) return 81;
     if (stores.release_buffer(a->bitmap_id) || stores.release_buffer(b->bitmap_id)) return 82;
-    if (!pixels(backend, a->surface, Gfx::Color::Red) || !pixels(backend, b->surface, Gfx::Color::Blue)) return 83;
-    auto resized = stores.acquire_render_target({{}, {97, 53}});
-    if (!resized.has_value() || resized->surface.size() != Gfx::IntSize(97, 53)) return 84;
-    resized->surface.canvas().clear(SK_ColorGREEN);
-    if (!pixels(backend, resized->surface, Gfx::Color(0, 255, 0))) return 85;
-    stores.complete_rendering(resized->bitmap_id, true);
+    if (!pixels(backend, *a->surface, Gfx::Color::Red) || !pixels(backend, *b->surface, Gfx::Color::Blue)) return 83;
+    auto resized = stores.acquire_render_target();
+    if (!resized.has_value() || resized->surface->size() != Gfx::IntSize(97, 53)) return 84;
+    resized->surface->canvas().clear(SK_ColorGREEN);
+    if (!pixels(backend, *resized->surface, Gfx::Color(0, 255, 0))) return 85;
+    stores.complete_rendering(resized->bitmap_id);
     if (!stores.release_buffer(resized->bitmap_id) || backend.publication_count()) return 86;
     fprintf(stderr, "current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified\n");
     presentation_probe(backend);

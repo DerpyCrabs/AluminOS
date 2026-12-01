@@ -122,7 +122,7 @@ impl Drop for Witness {
     }
 }
 enum Operation {
-    Control, Cancel(Key), Pause(Key, bool), Poll,
+    Control, Cancel(Key), Allow(Key), Pause(Key, bool), Poll,
     Panic,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,13 +232,14 @@ impl Worker {
                 Ok(next.into_iter().chain(standby.poll_at(now).map_err(|_| Failed)?).min())
             })()?;
             let mut engine = &mut owned.engine;
-            if let Operation::Cancel(key) | Operation::Pause(key, _) = &operation {
+            if let Operation::Cancel(key) | Operation::Allow(key) | Operation::Pause(key, _) = &operation {
                 if let Some((standby, _)) = &mut owned.secondary {
                     if standby.owns(*key) { engine = standby; }
                 }
             }
             match operation {
                 Operation::Cancel(key) => engine.cancel(key),
+                Operation::Allow(key) => engine.allow_destination(key),
                 Operation::Pause(key, paused) => engine.pause_response(key, paused),
                 Operation::Control => owned.engine.network_mut().poll(&mut owned.net, now).map_err(|_| aluminos_http::engine::Error::Failed),
                 Operation::Poll => owned.engine.poll(&mut owned.net, now),
@@ -335,6 +336,9 @@ impl Worker {
         if let Some(key) = cancel {
             self.operate(scheduler, Operation::Cancel(key))?;
             supervisor.with(|state| state.worker_finished(key, Terminal::Cancelled));
+        }
+        while let Some(key) = supervisor.with(|s| s.take_destination_control()) {
+            self.operate(scheduler, Operation::Allow(key))?;
         }
         while let Some((key, paused)) = supervisor.with(|state| state.take_response_control()) {
             self.operate(scheduler, Operation::Pause(key, paused))?;

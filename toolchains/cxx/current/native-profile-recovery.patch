@@ -1,0 +1,134 @@
+--- a/Libraries/LibWebView/CanonicalTraversable.h
++++ b/Libraries/LibWebView/CanonicalTraversable.h
+@@ -193,6 +193,8 @@
+     static StringView browser_history_traversal_stage_to_string(BrowserHistoryTraversalDiagnostic::Stage);
+ 
+ private:
++    friend class WebContentPage;
++    RefPtr<AluminOS::NativeStorageProfile> m_native_storage_profile;
+     ViewImplementation* m_view { nullptr };
+     void session_history_changed();
+     void check_if_unloading_is_canceled(ApplyHistoryStep&, Vector<Web::HTML::CrossProcessId> navigables_that_need_before_unload, NonnullRefPtr<CanonicalSessionHistoryEntry> target_entry, Web::HTML::UserNavigationInvolvement user_involvement_for_navigate_event, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete);
+--- a/Libraries/LibWebView/WebContentPage.h
++++ b/Libraries/LibWebView/WebContentPage.h
+@@ -200,6 +200,8 @@
+     CookieJar& cookie_jar() const;
+ 
+ private:
++    friend class CanonicalTraversable;
++    ErrorOr<void> connect_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile>);
+     RefPtr<AluminOS::NativeStorageProfile> m_native_storage_profile;
+     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult);
+     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -403,8 +403,19 @@
+ 
+ ErrorOr<void> WebContentPage::set_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile> profile)
+ {
+-    if (m_native_storage_profile || traversable().has_uncommitted_navigation()
++    if (traversable().m_native_storage_profile || traversable().has_uncommitted_navigation()
+         || !traversable().active_document().is_initial_about_blank()) return Error::from_errno(EINVAL);
++    TRY(connect_native_storage_profile(profile));
++    traversable().m_native_storage_profile = move(profile);
++    return {};
++}
++
++ErrorOr<void> WebContentPage::connect_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile> profile)
++{
++    if (m_native_storage_profile == profile.ptr())
++        return {};
++    if (m_native_storage_profile)
++        return Error::from_errno(EINVAL);
+     TRY(client().connect_native_storage_profile(profile));
+     m_native_storage_profile = move(profile);
+     async_set_native_storage_profile(m_native_storage_profile->id());
+--- a/Libraries/LibWebView/CanonicalTraversable.cpp
++++ b/Libraries/LibWebView/CanonicalTraversable.cpp
+@@ -495,6 +495,8 @@
+         represent_group_in(*host);
+     }
+     auto& page = *host->page(page_id);
++    if (m_native_storage_profile)
++        TRY(page.connect_native_storage_profile(*m_native_storage_profile));
+     give_stand_in_its_opener(page);
+     view->prepare_page_for_tab(page);
+     return page;
+--- a/Libraries/LibWebView/WebContentPage.h
++++ b/Libraries/LibWebView/WebContentPage.h
+@@ -78,6 +78,7 @@
+     virtual ~WebContentPage() override;
+ 
+     WebContentClient& client() const;
++    Optional<int> native_profile_client_id() const;
+     Web::PageId id() const { return m_id; }
+     WebContentClient* routed_connection() const { return m_is_open ? m_client.ptr() : nullptr; }
+     virtual WebContentServerProxy* routed_proxy() const override;
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -2871,6 +2871,13 @@
+         });
+ }
+ 
++Optional<int> WebContentPage::native_profile_client_id() const
++{
++    if (!m_native_storage_profile)
++        return {};
++    return client().native_profile_client_id(m_native_storage_profile->id());
++}
++
+ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
+ {
+     auto navigable = population_worker_navigable(navigable_id);
+@@ -2941,7 +2948,7 @@
+     }
+     ongoing_navigation->url = ongoing_navigation->history_entry->url;
+ 
+-    acquiring_loader->acquire_response_body(client(), [page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id = move(navigation_id)](bool succeeded) {
++    acquiring_loader->acquire_response_body(*this, [page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id = move(navigation_id)](bool succeeded) {
+         // The page may have closed while the body was fetched; its navigation then has nothing left to finish.
+         if (!page->is_open())
+             return;
+--- a/Libraries/LibWebView/NavigationLoader.h
++++ b/Libraries/LibWebView/NavigationLoader.h
+@@ -74,7 +74,7 @@
+ 
+     void refuse_made_up_local_file_urls(WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult&) const;
+     void did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult, CanonicalNavigable const& target);
+-    void acquire_response_body(WebContentClient const& population_worker, Function<void(bool)> completion_steps);
++    void acquire_response_body(WebContentPage const& source_page, Function<void(bool)> completion_steps);
+     void obtain_the_response_policies(CanonicalNavigable const&);
+     void check_the_responses_adherence_to_its_embedder_policy(CanonicalNavigable const&);
+     // Moves the response to the document host's RequestServer for its top-level site, if different.
+--- a/Libraries/LibWebView/NavigationLoader.cpp
++++ b/Libraries/LibWebView/NavigationLoader.cpp
+@@ -403,7 +403,7 @@
+     m_result->navigation_params = Web::HTML::NavigationParamsNullOrError { "Blocked by Cross-Origin-Embedder-Policy"_utf16 };
+ }
+ 
+-void NavigationLoader::acquire_response_body(WebContentClient const& population_worker, Function<void(bool)> completion_steps)
++void NavigationLoader::acquire_response_body(WebContentPage const& source_page, Function<void(bool)> completion_steps)
+ {
+     VERIFY(m_result.has_value());
+     VERIFY(!m_response_body_request);
+@@ -428,7 +428,8 @@
+         did_acquire(!reports_an_http_response_of_its_own());
+         return;
+     }
+-    if (!response_body_was_fetched_by(*body_handle, population_worker)) {
++    if (source_page.native_profile_client_id() != body_handle->request_server_client_id
++        && !response_body_was_fetched_by(*body_handle, source_page.client())) {
+         did_acquire(false);
+         return;
+     }
+--- a/Libraries/LibWebView/CanonicalTraversable.cpp
++++ b/Libraries/LibWebView/CanonicalTraversable.cpp
+@@ -1433,7 +1433,7 @@
+     changing_navigable->population = ChangingNavigable::AcquiringResponseBody { loader };
+     loader->refuse_made_up_local_file_urls(source_page.client(), result);
+     loader->did_finish_navigation_params_creation(move(result), changing_navigable->navigable());
+-    loader->acquire_response_body(source_page.client(), [this, operation_id, navigable_id](bool succeeded) {
++    loader->acquire_response_body(source_page, [this, operation_id, navigable_id](bool succeeded) {
+         auto* operation = find_history_operation(operation_id);
+         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
+         if (!changing_navigable)

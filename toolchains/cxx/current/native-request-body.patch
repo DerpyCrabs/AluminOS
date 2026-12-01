@@ -1,9 +1,9 @@
 --- a/Services/RequestServer/RequestClient.ipc
 +++ b/Services/RequestServer/RequestClient.ipc
-@@ -9,6 +9,9 @@
- endpoint RequestClient
- {
+@@ -15,6 +15,9 @@
+     query_response_header_policy(u64 request_id, u64 generation, bool background, Vector<HTTP::Header> response_headers, String ip_addresses) =|
      request_requires_network(u64 request_id) =|
+     request_upload_progress(u64 request_id, u64 bytes_sent) =|
 +    // Native shared chunks: at most four outstanding, each no larger than 64 KiB.
 +    // Sender relinquishes write access until the complete chunk is consumed.
 +    native_body_chunk(u64 request_id, Core::AnonymousBuffer bytes, u32 length) =|
@@ -12,9 +12,9 @@
      request_cached_body_file_available(u64 request_id, IPC::File fd, u64 offset, u64 size) =|
 --- a/Services/RequestServer/RequestServer.ipc
 +++ b/Services/RequestServer/RequestServer.ipc
-@@ -20,6 +20,7 @@
-     start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id) =|
-     adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease) =|
+@@ -24,6 +24,7 @@
+     // owner_client_id: the client a UI process client expects to hold the lease
+     adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id) =|
      release_request_transfer_lease(int source_client_id, u64 source_request_id) =|
 +    native_body_consumed(u64 request_id) =|
      stop_request(u64 request_id) => (bool success)
@@ -30,17 +30,25 @@
      void release_request_transfer_lease(Badge<Request>, Request&, RequestTransferLeaseKey);
      void release_request_transfer_lease(RequestTransferLeaseKey);
      void ensure_connection(URL::URL const&, RequestServer::CacheLevel);
-@@ -83,6 +84,7 @@
-     virtual void die() override;
+@@ -84,6 +85,7 @@
  
      virtual void request_requires_network(u64 request_id) override;
+     virtual void request_upload_progress(u64 request_id, u64 bytes_sent) override;
 +    virtual void native_body_chunk(u64 request_id, Core::AnonymousBuffer, u32 length) override;
      virtual void request_started(u64 request_id, IPC::File) override;
      virtual void request_body_file_available(u64 request_id, IPC::File, u64 offset, u64 size) override;
      virtual void request_cached_body_file_available(u64 request_id, IPC::File, u64 offset, u64 size) override;
 --- a/Libraries/LibRequests/RequestClient.cpp
 +++ b/Libraries/LibRequests/RequestClient.cpp
-@@ -234,6 +234,21 @@
+@@ -33,7 +33,6 @@
+ }
+ 
+ RequestClient::~RequestClient() = default;
+-
+ 
+ #ifdef AK_OS_ALUMINOS
+ void RequestClient::shutdown_for_owner()
+@@ -210,6 +209,21 @@
      }
  }
  
@@ -62,7 +70,7 @@
  void RequestClient::request_started(u64 request_id, IPC::File response_file)
  {
      auto request = m_requests.get(request_id);
-@@ -276,6 +291,13 @@
+@@ -252,6 +266,13 @@
      if (!request)
          return;
  
@@ -87,16 +95,16 @@
  #include <AK/MemoryStream.h>
  #include <AK/OwnPtr.h>
  #include <AK/RefCounted.h>
-@@ -144,6 +146,8 @@
+@@ -168,6 +170,8 @@
+     void did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, String ip_addresses);
      void did_transfer(Badge<RequestClient>);
  
-     RefPtr<Core::Notifier>& write_notifier(Badge<RequestClient>) { return m_write_notifier; }
 +    bool receive_native_body(Badge<RequestClient>, Core::AnonymousBuffer, u32 length);
 +    u64 native_received_bytes() const { return m_native_received_bytes; }
      void set_request_fd(Badge<RequestClient>, int fd);
      void set_request_body_file(Badge<RequestClient>, int fd, u64 offset, u64 size);
      void set_request_cached_body_file(Badge<RequestClient>, int fd, u64 offset, u64 size);
-@@ -152,6 +156,15 @@
+@@ -179,6 +183,15 @@
      Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
  
      void attach_read_stream();
@@ -114,10 +122,18 @@
      void account_body_delivery(size_t byte_count);
 --- a/Libraries/LibRequests/Request.cpp
 +++ b/Libraries/LibRequests/Request.cpp
-@@ -110,8 +110,10 @@
+@@ -89,7 +89,6 @@
+ 
+     return had_active_request;
+ }
+-
+ 
+ #ifdef AK_OS_ALUMINOS
+ void Request::stop_for_owner_shutdown()
+@@ -113,8 +112,10 @@
      m_body_delivery_paused = paused;
      if (m_internal_stream_data && m_internal_stream_data->read_notifier)
-         m_internal_stream_data->read_notifier->set_enabled(!m_body_delivery_paused);
+         m_internal_stream_data->read_notifier->set_enabled(m_response_headers_delivered && !m_body_delivery_paused);
 -    if (!m_body_delivery_paused)
 +    if (!m_body_delivery_paused) {
          schedule_file_backed_delivery();
@@ -126,7 +142,7 @@
  }
  
  void Request::account_body_delivery(size_t byte_count)
-@@ -373,6 +375,8 @@
+@@ -386,6 +387,8 @@
  
  void Request::defer_teardown()
  {
@@ -135,19 +151,19 @@
      if (m_internal_stream_data && m_internal_stream_data->read_notifier)
          m_internal_stream_data->read_notifier->set_enabled(false);
      m_mode = Mode::Unknown;
-@@ -390,9 +394,11 @@
+@@ -405,9 +408,11 @@
  
      m_internal_stream_data = make<InternalStreamData>();
      m_internal_stream_data->on_data_available = move(on_data_available);
 +#ifndef AK_OS_ALUMINOS
      m_internal_stream_data->read_notifier = Core::Notifier::construct(fd(), Core::Notifier::Type::Read);
-     m_internal_stream_data->read_notifier->set_enabled(!m_body_delivery_paused);
+     m_internal_stream_data->read_notifier->set_enabled(m_response_headers_delivered && !m_body_delivery_paused);
      attach_read_stream();
 +#endif
  
      auto user_on_finish = move(on_finish);
      on_finish = [this](auto total_size, auto const& timing_info, auto network_error) {
-@@ -417,9 +423,9 @@
+@@ -432,9 +437,9 @@
          NonnullRefPtr protector { *this };
  
          auto has_received_all_reported_bytes = m_internal_stream_data->request_done && m_internal_stream_data->delivered_size >= m_internal_stream_data->total_size;
@@ -159,7 +175,7 @@
              m_internal_stream_data->read_notifier = nullptr;
              m_internal_stream_data->read_stream = nullptr;
              // The request has finished for its owner, so a stop or transfer that follows has nothing left to report.
-@@ -430,6 +436,9 @@
+@@ -445,6 +450,9 @@
          }
      };
  
@@ -169,7 +185,7 @@
      m_internal_stream_data->read_notifier->on_activation = [this]() {
          static constexpr size_t buffer_size = 256 * KiB;
          // NB: The buffer lives on the heap, as a thread_local array this large would be static TLS that every thread
-@@ -481,6 +490,67 @@
+@@ -496,6 +504,67 @@
          if (m_internal_stream_data->request_done)
              m_internal_stream_data->on_finish();
      };
@@ -192,7 +208,7 @@
 +
 +void Request::schedule_native_body()
 +{
-+    if (!m_internal_stream_data || m_native_body_stopped || m_native_body_scheduled
++    if (!m_response_headers_delivered || !m_internal_stream_data || m_native_body_stopped || m_native_body_scheduled
 +        || m_native_body_delivering || m_body_delivery_paused || m_native_body.is_empty()) return;
 +    m_native_body_scheduled = true;
 +    Core::deferred_invoke([self = NonnullRefPtr(*this)] {

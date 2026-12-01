@@ -1,3 +1,4 @@
+import hashlib
 import difflib
 import io
 from pathlib import Path
@@ -6,9 +7,31 @@ import tarfile
 import tempfile
 import unittest
 from patch_tree import apply_patches
+from prepare import retain_previous_engine
 
 
 class PatchedSource(unittest.TestCase):
+    def test_engine_upgrade_preserves_patched_sources_and_cached_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            archive = work / 'ladybird.tar.gz'
+            archive.write_bytes(b'old upstream')
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            tree = work / 'ladybird'
+            tree.mkdir()
+            (tree / '.aluminos-source-sha256').write_text(digest)
+            (tree / 'port.cpp').write_text('patched engine')
+            retain_previous_engine(work, digest)
+            self.assertTrue(tree.is_dir())
+            replacement = '1' * 64
+            retain_previous_engine(work, replacement)
+            retain_previous_engine(work, replacement)
+            retained = work / 'retired-sources' / digest
+            self.assertEqual((retained / 'ladybird/port.cpp').read_text(), 'patched engine')
+            self.assertEqual((retained / archive.name).read_bytes(), b'old upstream')
+            self.assertFalse(tree.exists())
+            self.assertFalse(archive.exists())
+
     def test_overlapping_patch_updates_do_not_rewrite_unchanged_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

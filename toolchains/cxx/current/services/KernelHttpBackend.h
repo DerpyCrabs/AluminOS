@@ -13,6 +13,9 @@ public:
         uint32_t (*start)(AluminosBrowserRequest const*);
         uint32_t (*pause)(uint64_t, uint32_t);
         void (*cancel)(uint64_t);
+        uint32_t (*start_http_proxy)(AluminosBrowserRequest const*, AluminosBrowserBytes, uint16_t) { nullptr };
+        uint32_t (*start_with_policy)(AluminosBrowserRequest const*, AluminosBrowserBytes, uint16_t) { nullptr };
+        uint32_t (*allow_destination)(uint64_t) { nullptr };
     };
     explicit KernelHttpBackend(Driver);
     struct Observation {
@@ -24,6 +27,7 @@ public:
     void set_observer(Function<Observation(u64 page, u64 request, URL::URL const&)> observer) { m_observer = move(observer); }
     bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
     ErrorOr<NonnullOwnPtr<NativeHttpOperation>> start(NativeHttpRequest const&, NativeHttpCallbacks) override;
+    static void destination(u64, AluminosBrowserBytes const*, size_t, uint8_t const*, size_t);
     static void headers(u64, u32, AluminosBrowserHeader const*, size_t);
     static void body(u64, AluminosBrowserBytes);
     static void finish(u64, u32);

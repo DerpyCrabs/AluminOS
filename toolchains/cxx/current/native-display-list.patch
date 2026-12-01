@@ -61,222 +61,503 @@
  Attachment Attachment::from_native_buffer(Core::AnonymousBuffer buffer)
  {
      Attachment value;
---- a/Libraries/LibCompositing/DisplayList/DisplayList.h
-+++ b/Libraries/LibCompositing/DisplayList/DisplayList.h
-@@ -77,6 +77,10 @@
- 
-     // Taken at send time: the async scrolling metadata is restamped on every send.
-     Properties properties() const;
+--- a/Libraries/LibIPC/RawAttachment.h
++++ b/Libraries/LibIPC/RawAttachment.h
+@@ -18,8 +18,16 @@
+ struct RawAttachment {
+     int value;
+     u32 disposition;
 +#ifdef AK_OS_ALUMINOS
-+    // Copies frame properties, shares only immutable storage with its root owner.
-+    NonnullRefPtr<DisplayList> native_snapshot() const;
++    void* native { nullptr };
++    void (*drop_native)(void*) { nullptr };
 +#endif
- 
-     u64 compatible_visual_context_tree_structural_epoch() const { return m_compatible_visual_context_tree_structural_epoch; }
-     u64 id() const { return m_id; }
-@@ -127,6 +131,9 @@
-     u64 m_id { 0 };
-     // One strong reference to the Rust storage, which owns the tape.
-     void const* m_storage { nullptr };
+ };
 +#ifdef AK_OS_ALUMINOS
-+    RefPtr<DisplayList const> m_native_storage_owner;
-+#endif
-     Optional<Gfx::Color> m_surface_clear_color;
-     Gfx::Color m_root_group_color { Gfx::Color::Transparent };
-     Optional<AsyncScrollingMetadata> m_async_scrolling_metadata;
---- a/Libraries/LibCompositing/DisplayList/DisplayList.cpp
-+++ b/Libraries/LibCompositing/DisplayList/DisplayList.cpp
-@@ -34,8 +34,20 @@
- 
- DisplayList::~DisplayList()
- {
-+#ifdef AK_OS_ALUMINOS
-+    if (m_native_storage_owner) return;
-+#endif
-     RustFFI::display_list_storage_release(m_storage);
- }
-+
-+#ifdef AK_OS_ALUMINOS
-+NonnullRefPtr<DisplayList> DisplayList::native_snapshot() const
-+{
-+    auto snapshot = adopt_received_storage(properties(), m_storage);
-+    snapshot->m_native_storage_owner = m_native_storage_owner ? m_native_storage_owner.ptr() : this;
-+    return snapshot;
-+}
-+#endif
- 
- NonnullRefPtr<DisplayList> DisplayList::create(AccumulatedVisualContextTree const& visual_context_tree)
- {
-@@ -238,6 +250,10 @@
- template<>
- ErrorOr<void> encode(Encoder& encoder, Compositing::DisplayList const& display_list)
- {
-+#ifdef AK_OS_ALUMINOS
-+    TRY(encoder.encode(u8 { 1 }));
-+    return encoder.append_attachment(Attachment::from_native_value(NativeValueOf<NonnullRefPtr<Compositing::DisplayList>>::create(display_list.native_snapshot())));
++static_assert(sizeof(RawAttachment) == 8 + 2 * sizeof(void*));
 +#else
-     TRY(encoder.encode(display_list.properties()));
-     TRY(encoder.encode_size(display_list.tape_size()));
-     TRY(encoder.encode_size(display_list.run_count()));
-@@ -245,6 +261,7 @@
-     Compositing::RustFFI::display_list_storage_write_packed(display_list.rust_handle(), packed.data());
-     TRY(encoder.append(packed.data(), packed.size()));
-     return {};
+ static_assert(sizeof(RawAttachment) == 8, "RawAttachment of libipc_rust is written to match this by hand");
 +#endif
- }
  
- template<>
-@@ -256,6 +273,10 @@
- template<>
- ErrorOr<NonnullRefPtr<Compositing::DisplayList>> decode(Decoder& decoder)
- {
+ Vector<Attachment> adopt_raw_attachments(ReadonlySpan<RawAttachment>);
+ Vector<RawAttachment> release_raw_attachments(Vector<Attachment>);
+--- a/Libraries/LibIPC/RawAttachment.cpp
++++ b/Libraries/LibIPC/RawAttachment.cpp
+@@ -9,10 +9,30 @@
+ 
+ namespace IPC {
+ 
 +#ifdef AK_OS_ALUMINOS
-+    if (TRY(decoder.decode<u8>()) != 1 || decoder.attachments().is_empty()) return Error::from_errno(EINVAL);
-+    return NativeValueOf<NonnullRefPtr<Compositing::DisplayList>>::take(TRY(decoder.attachments().dequeue().take_native_value()));
-+#else
-     auto properties = TRY(decoder.decode<Compositing::DisplayList::Properties>());
-     auto tape_size = TRY(decoder.decode_size());
-     auto run_count = TRY(decoder.decode_size());
-@@ -265,6 +286,7 @@
-         return {};
-     }));
-     return Compositing::DisplayList::adopt_received_storage(move(properties), storage);
--}
--
--}
++// Rust moves one boxed, type-checked value with the message. An unread attachment
++// destroys that box when the transport drops the message.
++class RustAttachment final : public AtomicRefCounted<RustAttachment> {
++public:
++    explicit RustAttachment(RawAttachment value) : m_value(value) { }
++    ~RustAttachment() { if (m_value.native) m_value.drop_native(m_value.native); }
++    RawAttachment release() { return exchange(m_value, RawAttachment { -1, 0 }); }
++private:
++    RawAttachment m_value;
++};
 +#endif
-+}
 +
-+}
---- a/Services/Compositor/CompositorWebContentServer.ipc
-+++ b/Services/Compositor/CompositorWebContentServer.ipc
-@@ -33,7 +33,7 @@
-     stop_presenting_to_client(Web::CompositorContextId context_id) =|
-     destroy_context(Web::CompositorContextId context_id) =|
- 
--    update_display_list(Web::CompositorContextId context_id, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot) =|
-+    update_display_list(Web::CompositorContextId context_id, NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot) =|
-     update_display_list_resources(Web::CompositorContextId context_id, Compositing::DisplayListResourceTransaction resource_transaction) =|
-     update_visual_context_tree(Web::CompositorContextId context_id, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction) =|
-     update_scroll_state(Web::CompositorContextId context_id, Compositing::ScrollStateSnapshot scroll_state_snapshot, Compositing::KeyboardScrollState keyboard_scroll_state) =|
-@@ -54,7 +54,7 @@
-     commit_placeholder_canvas(Compositing::CanvasId canvas_id, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean) =|
-     get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect) => (Gfx::ShareableBitmap pixels, bool origin_clean)
- 
--    rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap) => (bool success)
-+    rasterize_display_list(NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap) => (bool success)
- 
-     create_webgl_context(Compositing::WebGL::WebGLVersion webgl_version, Gfx::IntSize size, bool depth, bool stencil, bool antialias) => (bool success, Compositing::CanvasId canvas_id, Vector<String> supported_extensions)
-     webgl_set_command_buffer(Compositing::CanvasId canvas_id, Core::AnonymousBuffer command_buffer) =|
---- a/Services/Compositor/ConnectionFromWebContent.h
-+++ b/Services/Compositor/ConnectionFromWebContent.h
-@@ -50,7 +50,7 @@
-     virtual void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>) override;
-     virtual void stop_presenting_to_client(Web::CompositorContextId) override;
-     virtual void destroy_context(Web::CompositorContextId) override;
--    virtual void update_display_list(Web::CompositorContextId, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Compositing::ScrollStateSnapshot) override;
-+    virtual void update_display_list(Web::CompositorContextId, NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Compositing::ScrollStateSnapshot) override;
-     virtual void update_visual_context_tree(Web::CompositorContextId, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction) override;
-     virtual void update_scroll_state(Web::CompositorContextId, Compositing::ScrollStateSnapshot, Compositing::KeyboardScrollState) override;
-     virtual void update_display_list_resources(Web::CompositorContextId, Compositing::DisplayListResourceTransaction) override;
-@@ -63,7 +63,7 @@
-     virtual void release_placeholder_canvas(Compositing::CanvasId) override;
-     virtual void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean) override;
-     virtual Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse get_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect) override;
--    virtual Messages::CompositorWebContentServer::RasterizeDisplayListResponse rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Gfx::ShareableBitmap target_bitmap) override;
-+    virtual Messages::CompositorWebContentServer::RasterizeDisplayListResponse rasterize_display_list(NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Gfx::ShareableBitmap target_bitmap) override;
- 
-     virtual Messages::CompositorWebContentServer::CreateWebglContextResponse create_webgl_context(Compositing::WebGL::WebGLVersion webgl_version, Gfx::IntSize size, bool depth, bool stencil, bool antialias) override;
-     virtual void webgl_set_command_buffer(Compositing::CanvasId canvas_id, Core::AnonymousBuffer command_buffer) override;
---- a/Services/Compositor/ConnectionFromWebContent.cpp
-+++ b/Services/Compositor/ConnectionFromWebContent.cpp
-@@ -248,19 +248,14 @@
-     return enabled;
- }
- 
--void ConnectionFromWebContent::update_display_list(Web::CompositorContextId context_id, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot)
-+void ConnectionFromWebContent::update_display_list(Web::CompositorContextId context_id, NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot)
+ Vector<Attachment> adopt_raw_attachments(ReadonlySpan<RawAttachment> raw_attachments)
  {
-     auto timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
--    auto display_list = Compositing::DisplayList::create_from_shared_buffer(move(display_list_properties), move(display_list_buffer), tape_size, run_count);
--    if (display_list.is_error()) {
--        dbgln("Compositor: Rejecting display list from WebContent: {}", display_list.error());
--        did_misbehave("WebContent published a display list its shared buffer does not hold");
--        return;
--    }
-+    auto tape_size = display_list->tape_size();
-     auto adopt_time = timer.elapsed_time();
-     if (!context_is_owned_by_this_connection(context_id))
-         return;
--    m_compositor_state->update_display_list(context_id, display_list.release_value(), move(visual_context_tree), move(resource_transaction), move(scroll_state_snapshot));
-+    m_compositor_state->update_display_list(context_id, move(display_list), move(visual_context_tree), move(resource_transaction), move(scroll_state_snapshot));
-     if (display_list_timing_enabled())
-         dbgln("DISPLAY_LIST_RECEIVE bytes={} adopt={} µs install={} µs", tape_size, adopt_time.to_microseconds(), (timer.elapsed_time() - adopt_time).to_microseconds());
- }
-@@ -358,17 +353,11 @@
-     return m_canvas_host.read_back_pixels(canvas_id, rect, alpha_type, color_space);
- }
- 
--Messages::CompositorWebContentServer::RasterizeDisplayListResponse ConnectionFromWebContent::rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap)
--{
--    auto display_list = Compositing::DisplayList::create_from_shared_buffer(move(display_list_properties), move(display_list_buffer), tape_size, run_count);
--    if (display_list.is_error()) {
--        dbgln("Compositor: Rejecting display list to rasterize from WebContent: {}", display_list.error());
--        did_misbehave("WebContent asked to rasterize a display list its shared buffer does not hold");
--        return false;
--    }
-+Messages::CompositorWebContentServer::RasterizeDisplayListResponse ConnectionFromWebContent::rasterize_display_list(NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap)
-+{
-     if (!target_bitmap.is_valid())
-         return false;
--    if (auto result = Compositor::rasterize_display_list(*display_list.value(), visual_context_tree, move(resource_transaction), *target_bitmap.bitmap()); result.is_error()) {
-+    if (auto result = Compositor::rasterize_display_list(*display_list, visual_context_tree, move(resource_transaction), *target_bitmap.bitmap()); result.is_error()) {
-         dbgln("Compositor: Not rasterizing display list from WebContent: {}", result.error());
-         return false;
+     Vector<Attachment> attachments;
+     for (auto const& raw : raw_attachments) {
++#ifdef AK_OS_ALUMINOS
++        if (raw.native) {
++            auto owner = adopt_ref(*new RustAttachment(raw));
++            attachments.append(Attachment::from_native_value(NativeValueOf<decltype(owner)>::create(move(owner))));
++            continue;
++        }
++#endif
+ #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+         auto disposition = static_cast<Core::MachPort::MessageRight>(raw.disposition);
+         auto right = Core::MachPort::PortRight::Send;
+@@ -32,6 +52,13 @@
+ {
+     Vector<RawAttachment> raw;
+     for (auto& attachment : attachments) {
++#ifdef AK_OS_ALUMINOS
++        if (auto native = attachment.take_native_value(); !native.is_error()) {
++            auto owner = NativeValueOf<NonnullRefPtr<RustAttachment>>::take(native.release_value());
++            raw.append(owner.is_error() ? RawAttachment { -1, 0 } : owner.value()->release());
++            continue;
++        }
++#endif
+ #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+         auto disposition = to_underlying(attachment.message_right());
+         raw.append({ static_cast<int>(attachment.release_mach_port().release()), disposition });
+--- a/Libraries/LibIPC/Rust/src/attachment.rs
++++ b/Libraries/LibIPC/Rust/src/attachment.rs
+@@ -42,13 +42,13 @@
      }
---- a/Libraries/LibWeb/Compositor/CompositorConnection.cpp
-+++ b/Libraries/LibWeb/Compositor/CompositorConnection.cpp
-@@ -184,22 +184,14 @@
-     if (!post_resource_additions_in_batches(context_id, update.resource_transaction))
-         return false;
- 
--    // The tape and run table go over in a fresh shared buffer that the Compositor takes ownership of;
--    // this process keeps no mapping once the message is posted.
-     auto& display_list = *update.display_list;
-     auto timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
--    auto shared_tape_buffer = display_list.copy_to_shared_buffer();
--    if (shared_tape_buffer.is_error()) {
--        dbgln("WebContent: Could not place a {} byte display list in shared memory: {}", display_list.tape_size(), shared_tape_buffer.error());
--        return true;
--    }
--    auto copy_time = timer.elapsed_time();
--
--    auto encoded_message = MUST(Messages::CompositorWebContentServer::UpdateDisplayList::static_encode(context_id, shared_tape_buffer.value(), display_list.tape_size(), display_list.run_count(), display_list.properties(), update.visual_context_tree, update.resource_transaction, update.scroll_state_snapshot));
-+    // Native IPC snapshots properties and retains immutable command storage.
-+    auto encoded_message = MUST(Messages::CompositorWebContentServer::UpdateDisplayList::static_encode(context_id, update.display_list, update.visual_context_tree, update.resource_transaction, update.scroll_state_snapshot));
-     if (!post(encoded_message))
-         return false;
-     if (display_list_timing_enabled())
--        dbgln("DISPLAY_LIST_PUBLISH bytes={} copy={} µs encode+post={} µs", display_list.tape_size(), copy_time.to_microseconds(), (timer.elapsed_time() - copy_time).to_microseconds());
-+        dbgln("DISPLAY_LIST_PUBLISH bytes={} immutable-share=1 encode+post={} µs", display_list.tape_size(), timer.elapsed_time().to_microseconds());
-     return true;
  }
  
-@@ -454,16 +446,8 @@
+-#[cfg(all(unix, not(target_vendor = "apple")))]
++#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "aluminos")))]
+ #[derive(Debug)]
+ pub struct Attachment {
+     fd: OwnedFd,
+ }
  
-     // The compositor draws straight into the target, so it has to be memory both processes can map.
-     VERIFY(target->anonymous_buffer().is_valid());
--    auto shared_tape_buffer = display_list.copy_to_shared_buffer();
--    if (shared_tape_buffer.is_error()) {
--        dbgln("WebContent: Could not place a {} byte display list to rasterize in shared memory: {}", display_list.tape_size(), shared_tape_buffer.error());
--        return false;
--    }
-     auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::RasterizeDisplayList>(
--        shared_tape_buffer.release_value(),
--        display_list.tape_size(),
--        display_list.run_count(),
--        display_list.properties(),
-+        display_list.native_snapshot(),
-         visual_context_tree,
-         move(resource_transaction),
-         Gfx::ShareableBitmap { move(target), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap });
+-#[cfg(all(unix, not(target_vendor = "apple")))]
++#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "aluminos")))]
+ impl Attachment {
+     pub fn from_fd(fd: OwnedFd) -> std::io::Result<Self> {
+         Ok(Self { fd })
+@@ -63,11 +63,68 @@
+     }
+ }
+ 
+-#[cfg(all(unix, not(target_vendor = "apple")))]
++#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "aluminos")))]
+ impl From<OwnedFd> for Attachment {
+     fn from(fd: OwnedFd) -> Self {
+         Self { fd }
+     }
++}
++
++#[cfg(target_os = "aluminos")]
++#[derive(Debug)]
++pub struct OwnedFd(i32);
++
++#[cfg(target_os = "aluminos")]
++#[allow(unsafe_code)]
++impl OwnedFd {
++    /// # Safety
++    /// The caller transfers ownership of a live kernel descriptor.
++    pub unsafe fn from_raw(fd: i32) -> Self { Self(fd) }
++
++    pub fn into_raw(self) -> i32 { core::mem::ManuallyDrop::new(self).0 }
++
++    pub fn try_clone(&self) -> std::io::Result<Self> {
++        unsafe extern "C" { fn dup(fd: i32) -> i32; }
++        // SAFETY: self owns the descriptor throughout duplication.
++        let fd = unsafe { dup(self.0) };
++        if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(Self(fd)) }
++    }
++}
++
++#[cfg(target_os = "aluminos")]
++#[allow(unsafe_code)]
++impl Drop for OwnedFd {
++    fn drop(&mut self) {
++        unsafe extern "C" { fn close(fd: i32) -> i32; }
++        // SAFETY: drop consumes the sole owner of this descriptor.
++        unsafe { close(self.0); }
++    }
++}
++
++#[cfg(target_os = "aluminos")]
++#[derive(Debug)]
++pub enum Attachment {
++    Descriptor(OwnedFd),
++    Native(std::sync::Arc<dyn std::any::Any + Send + Sync>),
++    Invalid,
++}
++
++#[cfg(target_os = "aluminos")]
++impl Attachment {
++    pub fn from_fd(fd: OwnedFd) -> std::io::Result<Self> { Ok(Self::Descriptor(fd)) }
++
++    pub fn into_fd(self) -> std::io::Result<OwnedFd> {
++        match self {
++            Self::Descriptor(fd) => Ok(fd),
++            _ => Err(std::io::ErrorKind::InvalidData.into()),
++        }
++    }
++
++}
++
++#[cfg(target_os = "aluminos")]
++impl From<OwnedFd> for Attachment {
++    fn from(fd: OwnedFd) -> Self { Self::Descriptor(fd) }
+ }
+ 
+ #[cfg(windows)]
+--- a/Libraries/LibIPC/Rust/src/cpp_connection.rs
++++ b/Libraries/LibIPC/Rust/src/cpp_connection.rs
+@@ -23,6 +23,10 @@
+ pub struct RawAttachment {
+     value: c_int,
+     disposition: u32,
++    #[cfg(target_os = "aluminos")]
++    native: *mut c_void,
++    #[cfg(target_os = "aluminos")]
++    drop_native: Option<unsafe extern "C" fn(*mut c_void)>,
+ }
+ 
+ impl RawAttachment {
+@@ -30,6 +34,15 @@
+     ///
+     /// The raw attachment must hand over one owned descriptor or Mach right.
+     unsafe fn into_attachment(self) -> Attachment {
++        #[cfg(target_os = "aluminos")]
++        if !self.native.is_null() {
++            // SAFETY: the C++ owner only unwraps boxes created by from_attachment.
++            return unsafe { *Box::from_raw(self.native.cast::<Attachment>()) };
++        } else if self.value < 0 {
++            return Attachment::Invalid;
++        } else {
++            Attachment::Descriptor(unsafe { crate::attachment::OwnedFd::from_raw(self.value) })
++        }
+         #[cfg(target_vendor = "apple")]
+         {
+             use crate::mach::{
+@@ -67,6 +80,10 @@
+                 let owned = Self {
+                     value: attachment.value,
+                     disposition: attachment.disposition,
++                    #[cfg(target_os = "aluminos")]
++                    native: attachment.native,
++                    #[cfg(target_os = "aluminos")]
++                    drop_native: attachment.drop_native,
+                 };
+                 // SAFETY: The caller hands over what each raw attachment names.
+                 unsafe { owned.into_attachment() }
+@@ -75,6 +92,16 @@
+     }
+ 
+     pub fn from_attachment(attachment: Attachment) -> Self {
++        #[cfg(target_os = "aluminos")]
++        if !matches!(attachment, Attachment::Descriptor(_)) {
++            unsafe extern "C" fn drop_box(ptr: *mut c_void) {
++                // SAFETY: one owner either returns the box to Rust or destroys it here.
++                drop(unsafe { Box::from_raw(ptr.cast::<Attachment>()) });
++            }
++            return Self { value: -1, disposition: 0, native: Box::into_raw(Box::new(attachment)).cast(), drop_native: Some(drop_box) };
++        } else {
++            Self { value: attachment.into_fd().unwrap().into_raw(), disposition: 0, native: std::ptr::null_mut(), drop_native: None }
++        }
+         #[cfg(target_vendor = "apple")]
+         {
+             let (port, disposition) = attachment.into_mach_port();
+@@ -92,6 +119,10 @@
+                     .expect("a Unix attachment is a descriptor")
+                     .into_raw_fd(),
+                 disposition: 0,
++                #[cfg(target_os = "aluminos")]
++                native: std::ptr::null_mut(),
++                #[cfg(target_os = "aluminos")]
++                drop_native: None,
+             }
+         }
+         #[cfg(windows)]
+@@ -191,6 +222,9 @@
+ }
+ 
+ const _: () = {
++    #[cfg(target_os = "aluminos")]
++    assert!(size_of::<RawAttachment>() == 8 + 2 * size_of::<usize>());
++    #[cfg(not(target_os = "aluminos"))]
+     assert!(size_of::<RawAttachment>() == 8);
+     assert!(size_of::<RawMessage<'_>>() == 7 * size_of::<usize>());
+     assert!(size_of::<FfiThreadSafeMessagePoster>() == 4 * size_of::<usize>());
+--- a/Libraries/LibCompositing/Rust/src/ipc_types.rs
++++ b/Libraries/LibCompositing/Rust/src/ipc_types.rs
+@@ -98,13 +98,70 @@
+     }
+ }
+ 
++#[cfg(target_os = "aluminos")]
++#[derive(Debug)]
++pub struct DisplayListChunkPayload(pub Arc<Vec<Arc<crate::display_list::chunks::Chunk>>>);
++
++#[cfg(target_os = "aluminos")]
++impl Encode for DisplayListChunkPayload {
++    fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
++        encoder.append_attachment(libipc_rust::Attachment::Native(self.0.clone()));
++        Ok(())
++    }
++}
++
++#[cfg(target_os = "aluminos")]
++impl Decode for DisplayListChunkPayload {
++    const MIN_ENCODED_SIZE: usize = 0;
++    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
++        if let libipc_rust::Attachment::Native(value) = decoder.take_attachment()?
++            && let Ok(chunks) = value.downcast() {
++            return Ok(Self(chunks));
++        }
++        Err(DecodeError::InvalidValue("expected native display list chunks"))
++    }
++}
++
++#[cfg(not(target_os = "aluminos"))]
++pub type DisplayListChunkPayload = Core_AnonymousBuffer;
++
++/// Exercises the actual sender, C++ transport attachment and receiving wire type.
++#[cfg(target_os = "aluminos")]
++#[allow(unsafe_code)]
++#[unsafe(no_mangle)]
++pub extern "C" fn aluminos_display_list_attachment_probe(
++    relay: extern "C" fn(&mut libipc_rust::cpp_connection::RawAttachment),
++) -> bool {
++    use crate::display_list::chunks::Chunk;
++    use libipc_rust::cpp_connection::RawAttachment;
++    let chunk = Arc::new(Chunk::default());
++    let weak = Arc::downgrade(&chunk);
++    let mut payload = DisplayListChunkPayload(Arc::new(vec![chunk]));
++    for _ in 0..512 {
++        let mut encoder = Encoder::new();
++        if encoder.encode(&payload).is_err() { return false; }
++        drop(payload);
++        let (bytes, mut attachments) = encoder.finish();
++        let mut raw = RawAttachment::from_attachment(attachments.pop().unwrap());
++        relay(&mut raw);
++        // SAFETY: the fixture transfers the single raw attachment back to us.
++        let attachments = unsafe { RawAttachment::take_all(std::slice::from_ref(&raw)) };
++        let mut decoder = Decoder::new(&bytes, attachments);
++        let Ok(next) = decoder.decode::<DisplayListChunkPayload>() else { return false };
++        if decoder.remaining_attachments() != 0 || !decoder.is_at_end() || Arc::as_ptr(&next.0[0]) != weak.as_ptr() { return false; }
++        payload = next;
++    }
++    drop(payload);
++    weak.upgrade().is_none()
++}
++
+ /// `Compositing::DisplayList`: a display list on its way to the compositor. It names its chunks in paint order, and
+ /// carries the records and runs of those the compositor does not keep packed in shared memory, which the compositor
+ /// copies out of it, with what travels beside them.
+ #[derive(Debug, Encode, Decode)]
+ pub struct SharedDisplayList {
+     pub chunks_in_paint_order: Vec<ChunkId>,
+-    pub packed_chunks: Core_AnonymousBuffer,
++    pub packed_chunks: DisplayListChunkPayload,
+     /// The size of each chunk packed, in the order they are packed.
+     pub packed_chunk_sizes: Vec<PackedChunkSize>,
+     pub properties: Compositing_DisplayListProperties,
+--- a/Libraries/LibWeb/Rust/src/painting/presentation.rs
++++ b/Libraries/LibWeb/Rust/src/painting/presentation.rs
+@@ -670,12 +670,12 @@
+     }
+ 
+     /// The chunks of `chunks_as_sent` the compositor does not keep, once each.
+-    fn new_chunks<'a>(&self, chunks_as_sent: &'a [Arc<Chunk>]) -> Vec<&'a Chunk> {
++    fn new_chunks<'a>(&self, chunks_as_sent: &'a [Arc<Chunk>]) -> Vec<Arc<Chunk>> {
+         let mut named = std::collections::HashSet::new();
+         chunks_as_sent
+             .iter()
+             .filter(|chunk| !self.kept.keeps(chunk.id) && named.insert(chunk.id))
+-            .map(|chunk| &**chunk)
++            .cloned()
+             .collect()
+     }
+ 
+--- a/Libraries/LibWeb/Rust/src/painting/rasterize.rs
++++ b/Libraries/LibWeb/Rust/src/painting/rasterize.rs
+@@ -156,7 +156,7 @@
+         return RasterizationOutcome::NotRasterized;
+     }
+     // The list goes whole, as chunks named by what the compositor replays.
+-    let chunks: Vec<Chunk> = chunks_of(&display_list.bytes, &display_list.command_runs, &display_list.chunks)
++    let chunks: Vec<Arc<Chunk>> = chunks_of(&display_list.bytes, &display_list.command_runs, &display_list.chunks)
+         .map(|(chunk, records, runs)| {
+             let chunk_start = chunk.byte_end - records.len() as u32;
+             let runs = runs
+@@ -166,10 +166,9 @@
+                     ..*run
+                 })
+                 .collect();
+-            Chunk::named(records.to_vec(), runs)
++            Arc::new(Chunk::named(records.to_vec(), runs))
+         })
+         .collect();
+-    let chunks: Vec<&Chunk> = chunks.iter().collect();
+     let properties = Compositing_DisplayListProperties {
+         id: allocate_display_list_id(),
+         compatible_visual_context_tree_structural_epoch: tree.structural_epoch,
+--- a/Libraries/LibWeb/Rust/src/paint_stage.rs
++++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
+@@ -118,17 +118,27 @@
+     pub(crate) fn share_display_list(
+         &self,
+         chunks_in_paint_order: Vec<ChunkId>,
+-        new_chunks: &[&Chunk],
++        new_chunks: &[std::sync::Arc<Chunk>],
+         properties: Compositing_DisplayListProperties,
+         async_scrolling_metadata: Option<Compositing_AsyncScrollingMetadata>,
+     ) -> Option<SharedDisplayList> {
+-        let packed_chunks = self.shared_buffer_with(packed_size_of_chunks(new_chunks), |destination| {
+-            write_packed_chunks(new_chunks, destination);
+-        })?;
++        #[cfg(target_os = "aluminos")]
++        let (packed_chunks, packed_chunk_sizes) = (
++            libcompositing_rust::ipc_types::DisplayListChunkPayload(std::sync::Arc::new(new_chunks.to_vec())),
++            Vec::new(),
++        );
++        #[cfg(not(target_os = "aluminos"))]
++        let (packed_chunks, packed_chunk_sizes) = {
++            let chunks: Vec<&Chunk> = new_chunks.iter().map(AsRef::as_ref).collect();
++            let packed = self.shared_buffer_with(packed_size_of_chunks(&chunks), |destination| {
++                write_packed_chunks(&chunks, destination);
++            })?;
++            (packed, chunks.iter().map(|chunk| PackedChunkSize::of(chunk)).collect())
++        };
+         Some(SharedDisplayList {
+             chunks_in_paint_order,
+             packed_chunks,
+-            packed_chunk_sizes: new_chunks.iter().map(|chunk| PackedChunkSize::of(chunk)).collect(),
++            packed_chunk_sizes,
+             properties,
+             async_scrolling_metadata,
+         })
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -1003,6 +1003,15 @@
+ 
+     /// Copies the chunks packed in the shared memory they were sent in, whose sizes `sizes` lists, out, checks each copy
+     /// and names it by what it holds.
++    #[cfg(target_os = "aluminos")]
++    pub fn receive_display_list_chunks(
++        &self, chunks: libcompositing_rust::ipc_types::DisplayListChunkPayload, sizes: &[PackedChunkSize],
++    ) -> Result<Vec<ListChunk>, &'static str> {
++        if !sizes.is_empty() { return Err("unexpected packed sizes for native chunks"); }
++        Ok(chunks.0.iter().map(ListChunk::of_chunk_made_in_this_process).collect())
++    }
++
++    #[cfg(not(target_os = "aluminos"))]
+     pub fn receive_display_list_chunks(
+         &self,
+         buffer: Core_AnonymousBuffer,
+--- a/Libraries/LibIPC/Rust/src/wire.rs
++++ b/Libraries/LibIPC/Rust/src/wire.rs
+@@ -13,6 +13,9 @@
+ #[cfg(windows)]
+ use crate::transport_windows::OwnedDescriptor;
+ use std::collections::VecDeque;
++#[cfg(target_os = "aluminos")]
++use crate::attachment::OwnedFd as OwnedDescriptor;
++
+ #[cfg(unix)]
+ use std::os::fd::OwnedFd as OwnedDescriptor;
+ 
+@@ -643,7 +646,7 @@
+ impl Encode for File {
+     fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+         let fd = self.0.try_clone().map_err(EncodeError::Attachment)?;
+-        #[cfg(unix)]
++        #[cfg(any(unix, target_os = "aluminos"))]
+         encoder.append_attachment(Attachment::from_fd(fd).map_err(EncodeError::Attachment)?);
+         #[cfg(windows)]
+         encoder.append_attachment(Attachment::from_descriptor(fd));
+@@ -651,7 +654,7 @@
+     }
+ 
+     fn encode_owned(self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+-        #[cfg(unix)]
++        #[cfg(any(unix, target_os = "aluminos"))]
+         encoder.append_attachment(Attachment::from_fd(self.0).map_err(EncodeError::Attachment)?);
+         #[cfg(windows)]
+         encoder.append_attachment(Attachment::from_descriptor(self.0));
+@@ -664,7 +667,7 @@
+         let attachment = decoder.take_attachment()?;
+         #[cfg(windows)]
+         return Ok(Self(attachment.into_descriptor()));
+-        #[cfg(unix)]
++        #[cfg(any(unix, target_os = "aluminos"))]
+         Ok(Self(
+             attachment
+                 .into_fd()
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -1082,7 +1082,7 @@
+         };
+         #[cfg(unix)]
+         let descriptor = std::os::fd::IntoRawFd::into_raw_fd(file.0);
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         let descriptor = file.0.into_raw();
+         let mut data = std::ptr::null_mut();
+         let mut mapped_size = 0;
+--- a/Libraries/LibWeb/Rust/src/paint_stage.rs
++++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
+@@ -178,6 +178,7 @@
+ 
+     /// Shared memory of `size` bytes that `write` fills, as a message carries it, or none where it cannot be made. The
+     /// memory is sealed where the platform supports it, so the receiver cannot be faulted by the file shrinking.
++    #[cfg(not(target_os = "aluminos"))]
+     fn shared_buffer_with(&self, size: usize, write: impl FnOnce(&mut [u8])) -> Option<Core_AnonymousBuffer> {
+         if size == 0 {
+             return Some(Core_AnonymousBuffer { shared_memory: None });
+--- a/Libraries/LibWeb/Bindings/Rust/src/html/structured_serialize/transfer_record.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/html/structured_serialize/transfer_record.rs
+@@ -61,6 +61,9 @@
+     #[cfg(windows)]
+     // SAFETY: The caller hands the descriptor over.
+     let descriptor = unsafe { libipc_rust::transport_windows::OwnedDescriptor::from_raw(raw) };
++    #[cfg(target_os = "aluminos")]
++    // SAFETY: The caller transfers ownership of this descriptor into the file.
++    let descriptor = unsafe { libipc_rust::attachment::OwnedFd::from_raw(raw) };
+     File(descriptor)
+ }
+ 
+@@ -125,7 +128,7 @@
+             let File(descriptor) = decoder.decode::<File>()?;
+             #[cfg(unix)]
+             let raw = std::os::fd::IntoRawFd::into_raw_fd(descriptor);
+-            #[cfg(windows)]
++            #[cfg(any(windows, target_os = "aluminos"))]
+             let raw = descriptor.into_raw();
+             // SAFETY: File hands its descriptor over to the shared-memory owner.
+             let memory = SharedMemory {
+@@ -153,7 +156,7 @@
+             .map(|File(descriptor)| {
+                 #[cfg(unix)]
+                 let raw = std::os::fd::IntoRawFd::into_raw_fd(descriptor);
+-                #[cfg(windows)]
++                #[cfg(any(windows, target_os = "aluminos"))]
+                 let raw = descriptor.into_raw();
+                 // SAFETY: File hands its descriptor over to the lifeline.
+                 SharedStorePin::Lifeline(unsafe { lifeline_from_raw_descriptor(raw) })
+--- a/Libraries/LibWeb/Bindings/Rust/src/compositor_connection.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/compositor_connection.rs
+@@ -198,5 +198,8 @@
+     #[cfg(windows)]
+     // SAFETY: C++ hands over a descriptor of its own.
+     let descriptor = unsafe { libipc_rust::transport_windows::OwnedDescriptor::from_raw(descriptor) };
++    #[cfg(target_os = "aluminos")]
++    // SAFETY: The caller transfers ownership of this descriptor into the file.
++    let descriptor = unsafe { libipc_rust::attachment::OwnedFd::from_raw(descriptor) };
+     File(descriptor)
+ }

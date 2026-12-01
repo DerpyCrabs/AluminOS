@@ -1,75 +1,127 @@
 --- a/Libraries/LibGC/BlockAllocator.cpp
 +++ b/Libraries/LibGC/BlockAllocator.cpp
-@@ -32,6 +32,11 @@
- #    include <unistd.h>
- #endif
- 
-+#if defined(AK_OS_ALUMINOS)
+@@ -17,10 +17,26 @@
+ #include <LibGC/BlockDescriptor.h>
+ #include <LibGC/HeapBlock.h>
+ #include <LibGC/HeapRegion.h>
++#ifdef AK_OS_ALUMINOS
 +#    include <aluminos/runtime-v1.h>
 +#    include <AluminOSNativeRuntime/GcMapping.h>
 +#endif
-+
+ 
  extern "C" {
  GC_API FlatPtr js_heap_region_base = 0;
  }
-@@ -59,6 +63,11 @@
++
++#ifdef AK_OS_ALUMINOS
++extern "C" int aluminos_gc_commit(void* address, size_t size)
++{
++    return AluminOS::gc_commit(address, size);
++}
++
++extern "C" int aluminos_gc_decommit(void* address, size_t size)
++{
++    return AluminOS::gc_decommit(address, size);
++}
++#endif
+ 
+ namespace GC {
+ 
+@@ -38,6 +54,11 @@
      HeapRegion()
      {
          static_assert(sizeof(FlatPtr) >= sizeof(u64));
-+#if defined(AK_OS_ALUMINOS)
++#ifdef AK_OS_ALUMINOS
 +        void* reservation = nullptr;
-+        VERIFY(aluminos_libc_v1_AnonReserve(size, size, &reservation) == 0);
++        VERIFY(!aluminos_libc_v1_AnonReserve(size, size, &reservation));
 +        auto aligned_start = reinterpret_cast<FlatPtr>(reservation);
 +#else
          Checked<size_t> reservation_size = size;
          reservation_size += size;
          VERIFY(!reservation_size.has_overflow());
-@@ -82,6 +91,7 @@
+@@ -61,6 +82,7 @@
          (void)tail_size;
  #endif
  
 +#endif
-         m_base = reinterpret_cast<u8*>(aligned_start);
-         VERIFY(reinterpret_cast<FlatPtr>(m_base) % size == 0);
-         publish_base(reinterpret_cast<FlatPtr>(m_base));
-@@ -169,7 +179,11 @@
-         VERIFY(m_next_chunk_offset >= FIRST_CHUNK_OFFSET);
-         VERIFY(m_next_chunk_offset <= LAST_CHUNK_OFFSET);
-         auto* chunk = m_base + m_next_chunk_offset;
-+#if !defined(AK_OS_ALUMINOS)
-         MUST(Core::System::commit_memory(chunk, CHUNK_SIZE, Core::System::MemoryTag::GarbageCollector));
-+#endif
-+        // AluminOS commits individual blocks when handed to the allocator;
-+        // unused slots consume VA only and need no speculative physical pages.
-         m_next_chunk_offset += CHUNK_SIZE;
-         return chunk;
-     }
-@@ -189,7 +203,12 @@
+         m_base = aligned_start;
+         VERIFY(m_base % size == 0);
+         // NB: The guards at either end of the region are never committed.
+--- a/Libraries/LibGC/Rust/src/os.rs
++++ b/Libraries/LibGC/Rust/src/os.rs
+@@ -10,7 +10,60 @@
  
- static void madvise_block_for_decommit(void* block)
- {
--#if defined(AK_OS_WINDOWS)
-+#if defined(AK_OS_ALUMINOS)
-+    auto error = AluminOS::gc_decommit(block, HeapBlock::BLOCK_SIZE);
-+    if (error)
-+        warnln("AluminOS: GC decommit error={} bytes={}", error, HeapBlock::BLOCK_SIZE);
-+    VERIFY(error == 0);
-+#elif defined(AK_OS_WINDOWS)
-     // NB: DiscardVirtualMemory() validates its range with VirtualQuery(), which makes the kernel check every page in
-     //     the run of identical pages that starts at the block. All chunks are committed back to back in one
-     //     reservation, so that run is the whole committed heap. MEM_RESET drops the contents without that walk, and
-@@ -486,7 +502,10 @@
+ use core::ptr::NonNull;
  
-     ASAN_UNPOISON_MEMORY_REGION(block, HeapBlock::BLOCK_SIZE);
-     LSAN_REGISTER_ROOT_REGION(block, HeapBlock::BLOCK_SIZE);
--#if defined(MADV_FREE_REUSE) && defined(MADV_FREE_REUSABLE)
-+#if defined(AK_OS_ALUMINOS)
-+    if (needs_madvise_reuse)
-+        VERIFY(AluminOS::gc_commit(block, HeapBlock::BLOCK_SIZE) == 0);
-+#elif defined(MADV_FREE_REUSE) && defined(MADV_FREE_REUSABLE)
-     if (needs_madvise_reuse) {
-         if (madvise(block, HeapBlock::BLOCK_SIZE, MADV_FREE_REUSE) < 0) {
-             perror("madvise(MADV_FREE_REUSE)");
+-#[cfg(unix)]
++#[cfg(target_os = "aluminos")]
++mod platform {
++    use core::ptr::{self, NonNull};
++
++    unsafe extern "C" {
++        fn aluminos_libc_v1_AnonReserve(size: usize, alignment: usize, out: *mut *mut core::ffi::c_void) -> i32;
++        fn aluminos_libc_v1_AnonRelease(address: *mut core::ffi::c_void, size: usize) -> i32;
++        fn aluminos_gc_commit(address: *mut core::ffi::c_void, size: usize) -> i32;
++        fn aluminos_gc_decommit(address: *mut core::ffi::c_void, size: usize) -> i32;
++    }
++
++    const PAGE_SIZE: usize = 4096;
++
++    pub fn reserve_zeroed(size: usize) -> Option<NonNull<u8>> {
++        let extent = size.checked_next_multiple_of(PAGE_SIZE)?;
++        let mut address = ptr::null_mut();
++        // SAFETY: address receives a fresh reservation owned by the caller.
++        let error = unsafe { aluminos_libc_v1_AnonReserve(extent, PAGE_SIZE, &mut address) };
++        if error == 0 { NonNull::new(address.cast::<u8>()) } else { None }
++    }
++
++    pub unsafe fn release(address: NonNull<u8>, size: usize) {
++        let extent = size.next_multiple_of(PAGE_SIZE);
++        // SAFETY: Same base and rounded length as the original reservation.
++        assert_eq!(unsafe { aluminos_libc_v1_AnonRelease(address.as_ptr().cast(), extent) }, 0);
++    }
++
++    pub unsafe fn commit_reserved_zeroed(address: NonNull<u8>, size: usize) {
++        // Descriptor batches occupy entire pages. Evacuation scratch arrays
++        // commit a fresh reservation whose last page can be partially used.
++        unsafe { commit(address, size.next_multiple_of(PAGE_SIZE)) };
++    }
++
++    pub unsafe fn commit(address: NonNull<u8>, size: usize) {
++        assert_eq!(unsafe { aluminos_gc_commit(address.as_ptr().cast(), size) }, 0);
++    }
++
++    pub unsafe fn discard(address: NonNull<u8>, size: usize) {
++        assert_eq!(unsafe { aluminos_gc_decommit(address.as_ptr().cast(), size) }, 0);
++    }
++
++    pub unsafe fn return_to_system(address: NonNull<u8>, size: usize) {
++        unsafe { discard(address, size) };
++    }
++
++    pub unsafe fn reuse(address: NonNull<u8>, size: usize) {
++        unsafe { commit(address, size) };
++    }
++
++    pub unsafe fn populate(_: NonNull<u8>, _: usize) {}
++    pub unsafe fn mark_reusable(_: NonNull<u8>, _: usize) {}
++}
++
++#[cfg(all(unix, not(target_os = "aluminos")))]
+ mod platform {
+     use core::ptr::NonNull;
+ 
+--- a/Libraries/LibGC/Rust/src/block_pool.rs
++++ b/Libraries/LibGC/Rust/src/block_pool.rs
+@@ -79,6 +79,8 @@
+         );
+         let chunk = self.base + chunks.next_chunk_offset;
+         // SAFETY: The chunk is within the reserved region, past every chunk committed so far.
++        // The native OS backs a slot when allocate_block hands it out.
++        #[cfg(not(target_os = "aluminos"))]
+         unsafe { os::commit(block_pointer(chunk), CHUNK_SIZE) };
+         // NB: Every block of a committed chunk has a descriptor backed by memory, so that any address in the committed
+         //     part of the region can be looked up.
 --- a/Libraries/LibCore/System.cpp
 +++ b/Libraries/LibCore/System.cpp
 @@ -1,3 +1,7 @@
@@ -80,7 +132,7 @@
  /*
   * Copyright (c) 2021-2022, Andreas Kling <andreas@ladybird.org>
   * Copyright (c) 2021-2022, Kenneth Myhra <kennethmyhra@serenityos.org>
-@@ -162,7 +166,13 @@
+@@ -184,7 +188,13 @@
  
  ErrorOr<void*> reserve_address_space(size_t size, MemoryTag tag)
  {
@@ -95,7 +147,24 @@
      // On macOS, reserving address space that may later become accessible costs time in proportion to its size, while
      // a reservation that can never become accessible costs nothing. Committing memory maps over the reservation, which
      // replaces its protections, so the reservation itself never needs to become accessible.
-@@ -195,10 +205,18 @@
+@@ -210,17 +220,35 @@
+ ErrorOr<void*> allocate_anonymous_memory(size_t size, MemoryTag tag)
+ {
++#if defined(AK_OS_ALUMINOS)
++    auto* address = TRY(reserve_address_space(size, tag));
++    auto committed = commit_memory(address, size, tag);
++    if (committed.is_error()) {
++        MUST(release_address_space(address, size));
++        return committed.release_error();
++    }
++    return address;
++#else
+     auto* ptr = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, mmap_anonymous_fd(tag), 0);
+     if (ptr == MAP_FAILED)
+         return Error::from_syscall("mmap"sv, errno);
+     return ptr;
++#endif
+ }
  
  ErrorOr<void> commit_memory(void* address, size_t size, MemoryTag tag)
  {
@@ -114,7 +183,7 @@
  }
  
  ErrorOr<void> protect_memory_readonly(void* address, size_t size)
-@@ -212,6 +230,13 @@
+@@ -234,6 +252,13 @@
  
  ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag tag)
  {
@@ -128,15 +197,12 @@
      if (size == 0)
          return {};
  
-@@ -224,6 +249,7 @@
+@@ -246,13 +271,21 @@
          return Error::from_syscall("mmap"sv, errno);
      VERIFY(ptr == address);
      return {};
 +#endif
  }
- 
- ErrorOr<void> map_shared_memory_fixed(void* address, size_t size, int fd)
-@@ -237,9 +263,16 @@
  
  ErrorOr<void> release_address_space(void* address, size_t size)
  {
@@ -153,7 +219,7 @@
  }
  
  ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int options, [[maybe_unused]] AllowSealing allow_sealing)
-@@ -880,7 +913,10 @@
+@@ -893,7 +926,10 @@
  ErrorOr<ByteString> current_executable_path()
  {
      char path[4096] = {};
@@ -165,3 +231,45 @@
      auto ret = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
      // Ignore error if it wasn't a symlink
      if (ret == -1 && errno != EINVAL)
+--- a/AK/Rust/src/region.rs
++++ b/AK/Rust/src/region.rs
+@@ -9,6 +9,39 @@
+ use core::ffi::CStr;
+ use core::num::NonZeroUsize;
+ use core::ptr::NonNull;
++
++#[cfg(all(target_os = "aluminos", not(miri)))]
++mod system {
++    use core::ffi::CStr;
++    use core::ptr::{self, NonNull};
++
++    unsafe extern "C" {
++        fn aluminos_libc_v1_AnonReserve(size: usize, alignment: usize, out: *mut *mut core::ffi::c_void) -> i32;
++        fn aluminos_libc_v1_AnonRelease(address: *mut core::ffi::c_void, size: usize) -> i32;
++        fn aluminos_gc_commit(address: *mut core::ffi::c_void, size: usize) -> i32;
++        fn aluminos_gc_decommit(address: *mut core::ffi::c_void, size: usize) -> i32;
++    }
++
++    pub fn page_size() -> usize { 4096 }
++
++    pub fn reserve(size: usize, _: &CStr) -> NonNull<u8> {
++        let mut address = ptr::null_mut();
++        assert_eq!(unsafe { aluminos_libc_v1_AnonReserve(size, page_size(), &mut address) }, 0);
++        NonNull::new(address.cast::<u8>()).expect("anonymous reservation must have a base address")
++    }
++
++    pub unsafe fn commit(address: NonNull<u8>, size: usize) {
++        assert_eq!(unsafe { aluminos_gc_commit(address.as_ptr().cast(), size) }, 0);
++    }
++
++    pub unsafe fn decommit(address: NonNull<u8>, size: usize, _: &CStr) {
++        assert_eq!(unsafe { aluminos_gc_decommit(address.as_ptr().cast(), size) }, 0);
++    }
++
++    pub unsafe fn release(address: NonNull<u8>, size: usize) {
++        assert_eq!(unsafe { aluminos_libc_v1_AnonRelease(address.as_ptr().cast(), size) }, 0);
++    }
++}
+ 
+ /// What the system does for a region. Addresses and sizes are multiples of the page size.
+ #[cfg(all(unix, not(miri)))]

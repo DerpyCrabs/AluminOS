@@ -31,7 +31,7 @@ inline JS::ThrowCompletionOr<JS::Value> promise(JS::VM& vm, bool success, JS::Va
 // page ID is not an OS view ID. Carry the full document identity across awaits.
 inline Optional<Web::HTML::CrossProcessId> source_document(JS::VM& vm, GC::Ptr<Web::DOM::Document> bound)
 {
-    auto* window = Web::Bindings::window_from_global_object(vm.global_object());
+    auto* window = Web::HTML::window_from_global_object(vm.global_object());
     if (!window || !bound || !bound->is_fully_active() || &window->associated_document() != bound.ptr()) return {};
     return bound->id();
 }

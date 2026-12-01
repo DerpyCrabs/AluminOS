@@ -98,14 +98,16 @@ void check_frontend(Observed& observed)
     unsigned phase = 0, retrieved = 0, stored = 0, bodies = 0;
     bool headers = false, finished = false, cancelled = false, failed = false;
     RefPtr<Requests::Request> request;
-    control->on_retrieve_http_cookie = [&](int client_id, auto const& cookie_url, auto const& partition) {
+    control->on_retrieve_http_cookie = [&](int client_id, auto const& cookie_url, auto const& partition, HTTP::Cookie::SameSiteContext same_site) {
+        VERIFY(same_site.status == HTTP::Cookie::SameSiteStatus::SameSite);
         VERIFY(client_id == id && cookie_url == url && partition.has_value() && partition->top_level_site == site);
         ++retrieved;
         if (phase == 3) { VERIFY(request->stop()); cancelled = true; return String {}; }
         VERIFY(phase == 1 && observed.starts.load() == 0);
         return "session=from-ui"_string;
     };
-    control->on_store_response_cookies_and_hsts_policy = [&](int client_id, auto const& cookie_url, auto const& partition, auto const& cookies, auto const& hsts) {
+    control->on_store_response_cookies_and_hsts_policy = [&](int client_id, auto const& cookie_url, auto const& partition, HTTP::Cookie::SameSiteContext same_site, auto const& cookies, auto const& hsts) {
+        VERIFY(same_site.status == HTTP::Cookie::SameSiteStatus::SameSite);
         VERIFY(client_id == id && cookie_url == url && partition.has_value() && partition->top_level_site == site);
         VERIFY(hsts.has_value() && hsts->max_age == AK::Duration::from_seconds(3600) && hsts->include_sub_domains);
         if (phase == 1) VERIFY(cookies.size() == 1 && cookies[0].name == "session"sv && cookies[0].value == "next"sv && cookies[0].http_only_attribute_present);
@@ -120,7 +122,7 @@ void check_frontend(Observed& observed)
     };
     auto fetch = [&](ByteString method, HTTP::Cookie::IncludeCredentials credentials) {
         headers = finished = failed = false; bodies = 0;
-        request = client->start_request(method, url, {}, {}, HTTP::CacheMode::NoStore, credentials,
+        request = client->start_request(method, url, HTTP::Cookie::SameSiteContext::same_site(), {}, {}, HTTP::CacheMode::NoStore, credentials,
             Requests::RequestClient::TransferLease::No, {}, Requests::RequestClient::CacheMissNotification::No, 0, key);
         request->set_unbuffered_request_callbacks([&](auto...) { VERIFY(stored == phase); headers = true; },
             [&](Requests::ResponseData data) { VERIFY(headers && data.bytes().size() == 5 && data.bytes()[0] == 3 && data.bytes()[4] == 5); ++bodies; },

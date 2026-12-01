@@ -1,129 +1,115 @@
 --- a/Libraries/LibGC/BlockAllocator.cpp
 +++ b/Libraries/LibGC/BlockAllocator.cpp
-@@ -41,6 +41,10 @@
+@@ -129,6 +129,14 @@
+     return *region;
  }
  
- namespace GC {
-+#if defined(AK_OS_ALUMINOS)
-+static Atomic<size_t> s_live_blocks { 0 };
-+static Atomic<bool> s_shutdown { false };
-+#endif
- 
- // Every BlockAllocator takes 2 MiB chunks from one process-wide reserved
- // region, and carves 16 KiB HeapBlock slots out of those chunks.
-@@ -265,6 +269,9 @@
-     void request_prepared_chunk();
- 
-     DecommitWorker();
-+#if defined(AK_OS_ALUMINOS)
-+    void stop();
-+#endif
- 
- private:
-     void run();
-@@ -276,6 +283,9 @@
-     Vector<BlockAllocator*> m_pending;
-     bool m_kicked { false };
-     bool m_chunk_requested { false };
-+#if defined(AK_OS_ALUMINOS)
-+    bool m_stopping { false };
-+#endif
- 
-     static Atomic<DecommitWorker*> s_the;
- };
-@@ -306,9 +316,34 @@
-         return static_cast<intptr_t>(0);
-     });
-     m_thread->start();
-+#if !defined(AK_OS_ALUMINOS)
-     m_thread->detach();
-+#endif
-     s_the.store(this, AK::MemoryOrder::memory_order_release);
- }
-+
-+#if defined(AK_OS_ALUMINOS)
-+void DecommitWorker::stop()
-+{
-+    {
-+        MutexLocker locker(m_mutex);
-+        m_stopping = true;
-+        m_kicked = true; // Drain all pending blocks before leaving the worker.
-+    }
-+    m_cv.signal();
-+    VERIFY(!m_thread->join().is_error());
-+    m_thread = nullptr;
-+}
-+
++#ifdef AK_OS_ALUMINOS
++extern "C" void aluminos_gc_join_worker();
 +void BlockAllocator::shutdown_background_worker()
 +{
-+    VERIFY(s_live_blocks.load() == 0);
-+    if (s_shutdown.exchange(true))
-+        return;
-+    if (auto* worker = DecommitWorker::the_if_started())
-+        worker->stop();
++    aluminos_gc_join_worker();
 +}
 +#endif
- 
- void DecommitWorker::register_pending(BlockAllocator& a)
++
+ void BlockAllocator::wake_decommit_worker_async()
  {
-@@ -347,8 +382,13 @@
-         bool chunk_requested = false;
-         {
-             MutexLocker locker(m_mutex);
--            while (!m_kicked && !m_chunk_requested)
-+            while (!m_kicked && !m_chunk_requested) {
-+#if defined(AK_OS_ALUMINOS)
-+                if (m_stopping)
-+                    return;
-+#endif
-                 m_cv.wait();
-+            }
-             chunk_requested = exchange(m_chunk_requested, false);
-             if (m_kicked) {
-                 m_kicked = false;
-@@ -416,6 +456,9 @@
- BlockAllocator::BlockAllocator()
-     : m_worker_cv(m_mutex)
- {
-+#if defined(AK_OS_ALUMINOS)
-+    VERIFY(!s_shutdown.load());
-+#endif
- }
- 
- BlockAllocator::~BlockAllocator()
-@@ -515,12 +558,20 @@
- #else
-     (void)needs_madvise_reuse;
- #endif
-+#if defined(AK_OS_ALUMINOS)
-+    VERIFY(!s_shutdown.load());
-+    s_live_blocks.fetch_add(1);
-+#endif
-     return block;
- }
- 
- void BlockAllocator::deallocate_block(void* block, DeferDecommit defer_decommit)
- {
-     VERIFY(block);
-+#if defined(AK_OS_ALUMINOS)
-+    VERIFY(!s_shutdown.load());
-+    VERIFY(s_live_blocks.fetch_sub(1) > 0);
-+#endif
- 
-     // Fast path: bookkeep only. The actual madvise is deferred to the
-     // global decommit worker, which the GC kicks at the end of sweep.
+     FFI::rust_gc_wake_decommit_worker();
 --- a/Libraries/LibGC/BlockAllocator.h
 +++ b/Libraries/LibGC/BlockAllocator.h
-@@ -30,6 +30,12 @@
+@@ -41,6 +41,9 @@
      void deallocate_block(void*, DeferDecommit = DeferDecommit::Yes);
  
      size_t block_count();
-+#if defined(AK_OS_ALUMINOS)
-+    // Terminal component shutdown, after all heaps returned their blocks.
-+    // No future allocation is allowed. The process-wide allocator stays retained.
-+    // Drains and joins the worker before runtime finalizers and task retirement.
++#ifdef AK_OS_ALUMINOS
 +    static void shutdown_background_worker();
 +#endif
  
-     static FlatPtr heap_region_start();
-     static FlatPtr heap_region_end();
+     // How many blocks are back in the pool after their pages went back to the system. Tests wait on it.
+     size_t returned_block_count_for_testing();
+--- a/Libraries/LibGC/Rust/src/block_pool.rs
++++ b/Libraries/LibGC/Rust/src/block_pool.rs
+@@ -64,6 +64,13 @@
+     next_unused_block: usize,
+     unused_blocks_end: usize,
+ }
++
++#[cfg(target_os = "aluminos")]
++static LIVE_BLOCKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
++#[cfg(target_os = "aluminos")]
++static SHUT_DOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
++#[cfg(target_os = "aluminos")]
++static WORKER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+ 
+ static REGION: OnceLock<Region> = OnceLock::new();
+ 
+@@ -166,6 +173,11 @@
+ 
+ impl BlockPool {
+     pub(crate) fn allocate_block(&self) -> usize {
++        #[cfg(target_os = "aluminos")]
++        {
++            assert!(!SHUT_DOWN.load(Ordering::Acquire));
++            LIVE_BLOCKS.fetch_add(1, Ordering::Relaxed);
++        }
+         let (block, needs_reuse) = {
+             let mut state = lock(&self.state);
+             if let Some(block) = state.freshly_freed.pop() {
+@@ -187,6 +199,8 @@
+     }
+ 
+     fn deallocate_block(self: &Arc<Self>, block: usize, defer_decommit: bool) {
++        #[cfg(target_os = "aluminos")]
++        assert!(LIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed) > 0);
+         sanitizer::poison(block, BLOCK_SIZE);
+         sanitizer::unregister_root_region(block, BLOCK_SIZE);
+         let needs_registering = {
+@@ -244,10 +258,14 @@
+                 }),
+                 condition: Condvar::new(),
+             }));
+-            std::thread::Builder::new()
++            let thread = std::thread::Builder::new()
+                 .name("DecommitWorker".into())
+                 .spawn(move || abort_on_panic(|| worker.run()))
+                 .expect("start the decommit worker");
++            #[cfg(target_os = "aluminos")]
++            { *lock(&WORKER_THREAD) = Some(thread); }
++            #[cfg(not(target_os = "aluminos"))]
++            drop(thread);
+             worker
+         })
+     }
+@@ -281,6 +299,12 @@
+             {
+                 let mut state = lock(&self.state);
+                 while !state.kicked && !state.chunk_requested {
++                    #[cfg(target_os = "aluminos")]
++                    if SHUT_DOWN.load(Ordering::Acquire) {
++                        if state.pending.is_empty() { return; }
++                        state.kicked = true;
++                        break;
++                    }
+                     // NB: Collections may never come again, and what is on the list must not wait for one. Each block
+                     //     only takes a few rounds of this, after which the list is empty and this thread sleeps for
+                     //     good.
+@@ -529,3 +553,19 @@
+ pub extern "C" fn rust_gc_set_cold_block_age_in_milliseconds(milliseconds: u64) -> u64 {
+     COLD_BLOCK_AGE_IN_MILLISECONDS.swap(milliseconds, Ordering::Relaxed)
+ }
++
++/// Called after every native WebContent heap has retired.
++#[cfg(target_os = "aluminos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn aluminos_gc_join_worker() {
++    abort_on_panic(|| {
++        assert_eq!(LIVE_BLOCKS.load(Ordering::Acquire), 0);
++        if SHUT_DOWN.swap(true, Ordering::AcqRel) { return; }
++        if let Some(worker) = DecommitWorker::the_if_started() {
++            worker.kick();
++            if let Some(thread) = lock(&WORKER_THREAD).take() {
++                thread.join().expect("join GC decommit worker");
++            }
++        }
++    });
++}

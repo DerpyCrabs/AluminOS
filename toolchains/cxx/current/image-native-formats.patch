@@ -25,3 +25,31 @@
  
  template<>
  constexpr bool AllocatedWithSystemAllocator<wuffs_gif__decoder> = true;
+--- a/Libraries/LibImageDecoders/Rust/Cargo.toml
++++ b/Libraries/LibImageDecoders/Rust/Cargo.toml
+@@ -12,10 +12,12 @@
+ 
+ [dependencies]
+ ak = { path = "../../../AK/Rust" }
+-jxl = "0.7.4"
+ ladybird_allocator = { path = "../../RustAllocator", optional = true }
+ png = "0.18"
+ rustc-demangle = "0.1"
++
++[target.'cfg(not(target_os = "aluminos"))'.dependencies]
++jxl = "0.7.4"
+ 
+ [build-dependencies]
+ cbindgen = "0.29"
+--- a/Libraries/LibImageDecoders/Rust/src/lib.rs
++++ b/Libraries/LibImageDecoders/Rust/src/lib.rs
+@@ -21,7 +21,9 @@
+ pub mod ico;
+ pub use ico::*;
+ 
++#[cfg(not(target_os = "aluminos"))]
+ pub mod jpeg_xl;
++#[cfg(not(target_os = "aluminos"))]
+ pub use jpeg_xl::*;
+ 
+ pub mod png;

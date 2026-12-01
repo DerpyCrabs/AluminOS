@@ -4,7 +4,7 @@
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum BrowserProfile { Normal, LocalDesktop, ShellInput, InputLatency, PageLoad, IdleCounters, WorkerPanic, AudioControls, Speedometer, DeadlineTrace, SmpOwner, HttpStress }
+pub(crate) enum BrowserProfile { Normal, DerpBirdEngine, LocalDesktop, ShellInput, InputLatency, PageLoad, IdleCounters, WorkerPanic, AudioControls, Speedometer, DeadlineTrace, SmpOwner, HttpStress }
 static PROFILE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(BrowserProfile::Normal as u8);
 
 impl BrowserProfile {
@@ -54,6 +54,7 @@ impl Diagnostic {
             Some(b"ext4-read\n") => Some(Self::Ext4Read),
             Some(b"ext4-replay\n") => Some(Self::Ext4Replay),
             Some(b"local-desktop\n") => Some(Self::Browser(BrowserProfile::LocalDesktop)),
+            Some(b"derpbird-engine\n") => Some(Self::Browser(BrowserProfile::DerpBirdEngine)),
             Some(b"shell-input\n") => Some(Self::Browser(BrowserProfile::ShellInput)),
             Some(b"input-latency\n") => Some(Self::Browser(BrowserProfile::InputLatency)),
             Some(b"speedometer\n") => Some(Self::Browser(BrowserProfile::Speedometer)),

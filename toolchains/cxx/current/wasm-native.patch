@@ -32,11 +32,10 @@
  }
 --- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
 +++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
-@@ -54,6 +54,29 @@
- 
- // The reservation is only accessed through the memory that owns it.
+@@ -330,6 +330,29 @@
+ // The reservation is only accessed through the memory that owns it, or is that of a shared memory.
  unsafe impl Send for MemoryInstance {}
-+
+ 
 +#[cfg(target_os = "aluminos")]
 +mod platform {
 +    use std::ffi::c_void;
@@ -59,6 +58,45 @@
 +        assert_eq!(unsafe { aluminos_libc_v1_AnonRelease(address.cast(), size) }, 0);
 +    }
 +}
- 
++
  #[cfg(unix)]
  mod platform {
+     pub unsafe fn reserve(size: usize) -> *mut u8 {
+--- a/Libraries/LibWasm/Engine/src/runtime/jit.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/jit.rs
+@@ -62,7 +62,7 @@
+     pub threads: u32,
+ }
+ 
+-#[cfg(wasm_interpreter)]
++#[cfg(all(wasm_interpreter, not(target_os = "aluminos")))]
+ impl Options {
+     fn compile_options(self) -> libwasm_jit::Options {
+         libwasm_jit::Options {
+@@ -427,7 +427,7 @@
+ }
+ 
+ /// Appends a line for code at `address` to the process's perf map.
+-#[cfg(wasm_interpreter)]
++#[cfg(all(wasm_interpreter, not(target_os = "aluminos")))]
+ fn write_perf_map_entry(address: u64, size: usize, name: &str) {
+     let _ = ak::perf_map::write_perf_map_entry(address as usize, size, name);
+ }
+@@ -668,7 +668,7 @@
+     }
+ }
+ 
+-#[cfg(wasm_interpreter)]
++#[cfg(all(wasm_interpreter, not(target_os = "aluminos")))]
+ mod native {
+     use super::{CODE_RANGES, CallShape, shapes, slot_bits};
+     use crate::abi::{ExecutionContext, FUNCTION_KIND_COMPILED, FunctionHeader, OPCODE_TRAP_FROM_NATIVE};
+@@ -1891,7 +1891,7 @@
+ 
+ // NB: The interface of the native module, for targets without a code generator, where the JIT is off and most of it
+ //     goes unused.
+-#[cfg(not(wasm_interpreter))]
++#[cfg(any(not(wasm_interpreter), target_os = "aluminos"))]
+ #[allow(dead_code)]
+ mod native {
+     use crate::abi::ExecutionContext;

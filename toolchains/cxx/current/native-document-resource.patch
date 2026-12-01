@@ -1,6 +1,6 @@
 --- a/Libraries/LibWeb/HTML/LocalNavigable.cpp
 +++ b/Libraries/LibWeb/HTML/LocalNavigable.cpp
-@@ -2159,6 +2159,7 @@
+@@ -2251,6 +2251,7 @@
  // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-from-a-srcdoc-resource
  static GC::Ref<NavigationParams> create_navigation_params_from_a_srcdoc_resource(
      DocumentResource const& document_resource,
@@ -8,24 +8,21 @@
      Optional<URL::Origin> const& origin,
      Variant<SerializedPolicyContainer, DocumentState::Client> const& history_policy_container_variant,
      Optional<URL::URL> const& about_base_url,
-@@ -2181,7 +2182,16 @@
+@@ -2273,7 +2274,13 @@
      //    header list: (`Content-Type`, `text/html`)
      //    body: the UTF-8 encoding of documentResource, as a body
      auto response = Fetch::Infrastructure::Response::create();
 +#ifdef AK_OS_ALUMINOS
-+    // Native browser UI may supply trusted embedded HTML at its granted HTTPS
-+    // URL. Keep that URL through history/population instead of silently making
-+    // it srcdoc. Web srcdoc navigations still retain their inherited origin.
 +    VERIFY(resource_url == URL::about_srcdoc() || (resource_url.scheme() == "https"sv && !resource_url.serialized_host().is_empty()));
 +    response->url_list().append(resource_url);
 +#else
 +    (void)resource_url;
      response->url_list().append(URL::about_srcdoc());
 +#endif
-     response->header_list()->append({ "Content-Type"sv, "text/html"sv });
-     auto document_resource_utf8 = MUST(document_resource.get<Utf16String>().utf16_view().to_utf8());
-     response->set_body(Fetch::Infrastructure::byte_sequence_as_response_body(document_resource_utf8.bytes()));
-@@ -2925,6 +2935,7 @@
+     // AD-HOC: Label the body as UTF-8, matching other engines. Otherwise the encoding sniffing algorithm may decode it
+     //         with another encoding.
+     response->header_list()->append({ "Content-Type"sv, "text/html;charset=utf-8"sv });
+@@ -3070,6 +3077,7 @@
          if (document_state.resource.has<Utf16String>()) {
              wrap_navigation_params(create_navigation_params_from_a_srcdoc_resource(
                  document_state.resource,
@@ -33,3 +30,128 @@
                  document_state.origin,
                  document_state.history_policy_container,
                  document_state.about_base_url,
+--- a/Libraries/LibWebView/CanonicalNavigable.cpp
++++ b/Libraries/LibWebView/CanonicalNavigable.cpp
+@@ -132,6 +132,17 @@
+ // NB: This is a navigation from the browser's UI, whose sourceDocument is null.
+ void CanonicalNavigable::navigate(URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (url.scheme() == "https"sv && document_resource.has<Utf16String>()) {
++        auto body = document_resource.get<Utf16String>();
++        auto request = prepare_navigation(move(url), move(document_resource), history_handling);
++        auto id = request.navigation_id;
++        begin_navigation(move(request));
++        if (auto pending = navigation_with_id(id))
++            pending->native_document = move(body);
++        return;
++    }
++#endif
+     begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling));
+ }
+ 
+--- a/Libraries/LibWebView/CanonicalNavigation.h
++++ b/Libraries/LibWebView/CanonicalNavigation.h
+@@ -83,6 +83,9 @@
+         return adopt_ref(*new CanonicalNavigation(move(start)));
+     }
+ 
++#ifdef AK_OS_ALUMINOS
++    Optional<Utf16String> native_document;
++#endif
+     URL::URL url;
+     Utf16String navigation_id;
+     // The navigation to make again if the user stops this one and reloads, or a crash cuts it short. Kept from the start
+--- a/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
++++ b/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
+@@ -77,6 +77,9 @@
+ 
+     // Whether the UI process populated local file content for this document state.
+     bool held_local_file_content { false };
++#ifdef AK_OS_ALUMINOS
++    Optional<Tuple<URL::URL, Utf16String>> native_document;
++#endif
+ 
+ private:
+     explicit CanonicalDocumentState(Web::HTML::CrossProcessId);
+--- a/Libraries/LibWebView/NavigationLoader.h
++++ b/Libraries/LibWebView/NavigationLoader.h
+@@ -50,6 +50,9 @@
+     }
+ 
+     ~NavigationLoader();
++#ifdef AK_OS_ALUMINOS
++    Optional<Tuple<URL::URL, Utf16String>> native_document;
++#endif
+ 
+     struct ResponseDocument {
+         // Created for inline content that doesn't have a DOM: the error page for a failed navigation.
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -2888,6 +2888,13 @@
+     population_request.target_snapshot_params.sandboxing_flags |= navigable->snapshot_target_snapshot_params().sandboxing_flags;
+     ongoing_navigation->history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_session_history_entry_descriptor(population_request.history_entry, 0)));
+     ongoing_navigation->state = CanonicalNavigation::CreatingNavigationParams { NavigationLoader::create(move(population_request), NavigationLoader::MayReadLocalFile::Yes) };
++#ifdef AK_OS_ALUMINOS
++    if (ongoing_navigation->native_document.has_value()) {
++        auto& admitted = ongoing_navigation->history_entry->document_state->native_document;
++        admitted = Tuple { ongoing_navigation->url, *ongoing_navigation->native_document };
++        ongoing_navigation->loader()->native_document = admitted;
++    }
++#endif
+     async_create_navigation_params(ongoing_navigation->loader()->request());
+ 
+     // Requesting navigation params starts the fetch, so a view's top-level population begins its recorded
+--- a/Libraries/LibWebView/CanonicalTraversable.cpp
++++ b/Libraries/LibWebView/CanonicalTraversable.cpp
+@@ -1415,6 +1415,9 @@
+         ? NavigationLoader::MayReadLocalFile::Yes
+         : NavigationLoader::MayReadLocalFile::No;
+     auto loader = NavigationLoader::create(move(request), may_read_local_file);
++#ifdef AK_OS_ALUMINOS
++    loader->native_document = changing_navigable->target_entry->document_state->native_document;
++#endif
+     changing_navigable->population = ChangingNavigable::CreatingNavigationParams { loader };
+     source_page.owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
+     source_page.async_create_history_navigation_params(operation_id, loader->request(), allow_POST);
+--- a/Libraries/LibWebView/NavigationLoader.cpp
++++ b/Libraries/LibWebView/NavigationLoader.cpp
+@@ -547,6 +547,16 @@
+     // AD-HOC: WebDriver BiDi provides the responses of the requests it intercepts, which the process running a request
+     //         reports with the body that WebDriver gave it. The Hub saw that body when it routed the command, so the
+     //         process must report exactly those bytes.
++#ifdef AK_OS_ALUMINOS
++    // Only the canonical UI navigation can supply these bytes and their URL.
++    // A renderer's history descriptor never grants authority for an inline HTTPS response.
++    if (native_document.has_value()) {
++        auto const& url = native_document->get<0>();
++        auto original_body = native_document->get<1>().to_utf8();
++        auto const* body = navigation_params->response.body.get_pointer<ByteBuffer>();
++        return !body || !reported_urls_match_the_response_url(url) || body->bytes() != original_body.bytes();
++    }
++#endif
+     if (!m_response_provided_by_webdriver.has_value())
+         return true;
+     auto const& provided = *m_response_provided_by_webdriver;
+--- a/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
++++ b/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
+@@ -5,6 +5,8 @@
+  */
+ 
+ #pragma once
++
++#include <AK/Tuple.h>
+ 
+ #include <AK/HashMap.h>
+ #include <AK/NonnullRefPtr.h>
+--- a/Libraries/LibWebView/NavigationLoader.h
++++ b/Libraries/LibWebView/NavigationLoader.h
+@@ -5,6 +5,8 @@
+  */
+ 
+ #pragma once
++
++#include <AK/Tuple.h>
+ 
+ #include <AK/ByteBuffer.h>
+ #include <AK/Error.h>

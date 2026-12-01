@@ -49,6 +49,29 @@ def upstream(archive, expected):
     return files
 
 
+def derpbird_resources(archive, expected):
+    files = {}
+    prefixes = {
+        'native/Resources/': 'res/ladybird/derpbird/',
+        'third_party/ublock-resources/': 'res/ladybird/ublock-resources/',
+    }
+    with tarfile.open(fileobj=io.BytesIO(checked(archive, expected))) as source:
+        for member in source:
+            parts = PurePosixPath(member.name).parts
+            relative = '/'.join(parts[1:])
+            if member.isdir():
+                continue
+            for prefix, destination in prefixes.items():
+                if relative.startswith(prefix):
+                    name = destination + relative[len(prefix):]
+                    if not member.isfile() or '..' in parts or name in files:
+                        raise ValueError('Invalid DerpBird resource: ' + member.name)
+                    files[name] = source.extractfile(member).read()
+    files['res/ladybird/templates/derpbird-click-to-load.html'] = files[
+        'res/ladybird/derpbird/DerpBirdClickToLoad.html']
+    return files
+
+
 def write_bundle(files, output):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w', format=tarfile.USTAR_FORMAT) as archive:
@@ -95,6 +118,14 @@ def liberation_fonts(archive, expected):
 def build(work, output):
     expected, filename, _ = (HERE/'source.lock').read_text().split()
     files = upstream(work/filename, expected)
+    for line in (HERE/'dependencies.lock').read_text().splitlines():
+        if line and not line.startswith('#'):
+            expected, filename, _ = line.split()
+            if filename == 'derpbird.tar.gz':
+                files.update(derpbird_resources(work/filename, expected))
+                break
+    else:
+        raise ValueError('Missing DerpBird source pin')
     files['res/fonts.conf'] = (HERE/'fonts.conf').read_bytes()
     for line in (HERE/'data.lock').read_text().splitlines():
         expected, filename, _ = line.split()

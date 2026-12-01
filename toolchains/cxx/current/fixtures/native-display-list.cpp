@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
-#include <LibCompositing/DisplayList/DisplayList.h>
+#include <LibIPC/Message.h>
+#include <LibIPC/RawAttachment.h>
 #include <LibIPC/NativeValue.h>
-#include <AluminOSNativeRuntime/NativeFrameBatch.h>
+#include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+#include <AluminOSNativeRuntime/NativeRetirementIPC.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Transport.h>
@@ -9,60 +11,61 @@
 
 namespace { unsigned capture_releases[2]; void release_capture(u64 id) { VERIFY(id == 1 || id == 2); ++capture_releases[id-1]; } }
 
-uint32_t current_native_display_list_probe()
+extern "C" bool aluminos_display_list_attachment_probe(void (*relay)(IPC::RawAttachment*));
+
+static void relay_chunk_attachment(IPC::RawAttachment* raw)
 {
-    using List = Compositing::DisplayList;
     auto pair = MUST(IPC::Transport::create_paired());
     auto receiver = MUST(pair.remote_handle.create_transport());
-    List::Properties properties { .id = 17, .compatible_visual_context_tree_structural_epoch = 4,
-        .surface_clear_color = Gfx::Color::Red, .root_group_color = Gfx::Color::Blue };
-    RefPtr<List> source = MUST(List::create_from_shared_buffer(properties, {}, 0, 0));
-    capture_releases[0] = capture_releases[1] = 0;
-    source->set_native_frame_capture(AluminOS::NativeFrameCapture::adopt(1, 7, 11, 1280, 720, release_capture));
-    auto storage = source->rust_handle();
-    IPC::MessageBuffer message;
-    IPC::Encoder encoder(message);
-    MUST(encoder.encode(*source));
+    auto message = IPC::adopt_encoded_message({}, { raw, 1 });
     MUST(message.transfer_message(*pair.local));
-    // Properties may change on the producer after send, but the receiving
-    // frame must keep the exact snapshot; the shared tape itself is immutable.
-    source->set_surface_clear_color(Gfx::Color::Green);
-    source->set_root_group_color(Gfx::Color::White);
-    source->set_native_frame_capture(AluminOS::NativeFrameCapture::adopt(2, 7, 12, 640, 480, release_capture));
-    source = nullptr;
-    RefPtr<List> received;
+    bool received = false;
     receiver->read_as_many_messages_as_possible_without_blocking([&](auto&& incoming) {
-        FixedMemoryStream stream(incoming.bytes.bytes());
-        IPC::Decoder decoder(stream, incoming.attachments);
-        received = MUST(decoder.decode<NonnullRefPtr<List>>());
+        Vector<IPC::Attachment> attachments;
+        attachments.append(incoming.attachments.dequeue());
         VERIFY(incoming.attachments.is_empty());
+        auto result = IPC::release_raw_attachments(move(attachments));
+        *raw = result[0];
+        received = true;
     });
-    if (!received || received->rust_handle() != storage || received->id() != 17
-        || received->compatible_visual_context_tree_structural_epoch() != 4
-        || received->surface_clear_color() != Gfx::Color::Red || received->root_group_color() != Gfx::Color::Blue) return 176;
-    auto capture = received->native_frame_capture();
-    if (!capture || capture->id != 1 || capture->view != 7 || capture->revision != 11
-        || capture->width != 1280 || capture->height != 720 || capture_releases[0]) return 181;
-    capture = nullptr;
-    // Relaying snapshots must flatten ownership to the original storage owner.
-    for (unsigned i = 0; i < 512; ++i) received = received->native_snapshot();
-    if (received->rust_handle() != storage || received->tape_size() || received->run_count()) return 177;
-    if (received->native_frame_capture()->id != 1) return 182;
-    received = nullptr;
-    if (capture_releases[0] != 1 || capture_releases[1] != 1) return 183;
-    {
-        Web::Compositor::CompositorFrame frame;
-        frame.context_id = Web::CompositorContextId { 7 };
-        frame.native_capture = AluminOS::NativeFrameCapture::adopt(1, 7, 13, 640, 480, release_capture);
-        frame.present_viewport_rect = Gfx::IntRect(0,0,640,480);
-        auto batch = AluminOS::NativeFrameBatch::create(move(frame));
-        auto restored = MUST(batch->take());
-        if (!batch->take().is_error() || restored.context_id.value() != 7
-            || !restored.native_capture || restored.native_capture->revision != 13
-            || *restored.present_viewport_rect != Gfx::IntRect(0,0,640,480)) return 184;
-        if (capture_releases[0] != 1) return 185;
+    VERIFY(received);
+}
+
+uint32_t current_native_display_list_probe()
+{
+    if (!aluminos_display_list_attachment_probe(relay_chunk_attachment)) return 176;
+    auto pair = MUST(IPC::Transport::create_paired());
+    auto receiver = MUST(pair.remote_handle.create_transport());
+    for (bool commit : { false, true }) {
+        unsigned delivered = 0;
+        auto releases_before = capture_releases[0];
+        {
+            IPC::Transport::FrameBatch batch(*pair.local);
+            for (u32 sequence = 0; sequence < 2; ++sequence) {
+                IPC::MessageBuffer part;
+                IPC::Encoder part_encoder(part);
+                RefPtr<AluminOS::NativeFrameCapture> token = AluminOS::NativeFrameCapture::adopt(1, 7, sequence + 13, 640, 480, release_capture);
+                MUST(part_encoder.encode(sequence));
+                MUST(part_encoder.encode(token));
+                MUST(part.transfer_message(*pair.local));
+                receiver->read_as_many_messages_as_possible_without_blocking([&](auto&&) { ++delivered; });
+                if (delivered || capture_releases[0] != releases_before) return 184;
+            }
+            if (commit) {
+                MUST(batch.commit());
+                if (!batch.commit().is_error()) return 185;
+            }
+        }
+        receiver->read_as_many_messages_as_possible_without_blocking([&](auto&& incoming) {
+            FixedMemoryStream stream(incoming.bytes.bytes());
+            IPC::Decoder decoder(stream, incoming.attachments);
+            VERIFY(MUST(decoder.decode<u32>()) == delivered);
+            auto token = MUST(decoder.decode<RefPtr<AluminOS::NativeFrameCapture>>());
+            VERIFY(token && token->revision == delivered + 13);
+            ++delivered;
+        });
+        if (delivered != (commit ? 2u : 0u) || capture_releases[0] != releases_before + 2) return 186;
     }
-    if (capture_releases[0] != 2) return 186;
     for (unsigned failure = 0; failure < 3; ++failure) {
         IPC::MessageBuffer bad;
         IPC::Encoder bad_encoder(bad);
@@ -73,7 +76,7 @@ uint32_t current_native_display_list_probe()
         receiver->read_as_many_messages_as_possible_without_blocking([&](auto&& incoming) {
             FixedMemoryStream stream(incoming.bytes.bytes());
             IPC::Decoder decoder(stream, incoming.attachments);
-            rejected = decoder.decode<NonnullRefPtr<List>>().is_error();
+            rejected = decoder.decode<RefPtr<AluminOS::NativeFrameCapture>>().is_error();
         });
         if (!rejected) return 178;
     }
@@ -92,8 +95,15 @@ uint32_t current_native_display_list_probe()
     MUST(cancelled.transfer_message(*pair.local));
     retained = nullptr;
     if (released) return 179;
+    auto retirement = AluminOS::NativeRetirement::create(7);
+    IPC::MessageBuffer barrier;
+    IPC::Encoder barrier_encoder(barrier);
+    MUST(barrier_encoder.encode(retirement));
+    MUST(barrier.transfer_message(*pair.local));
+    if (retirement->outcome().has_value()) return 187;
     receiver->close(); // Release reenters the same channel: no channel mutex held.
+    if (retirement->outcome() != EPIPE) return 188;
     if (released != 1) return 180;
-    fprintf(stderr, "current-native-display-list: tape=shared properties=send-snapshot producer-release=survived relay=512 missing-and-wrong-attachments=rejected cancelled-payload=released-outside-lock\n");
+    fprintf(stderr, "current-native-display-list: chunks=shared producer-release=survived relay=512 missing-and-wrong-attachments=rejected cancelled-payload=released-outside-lock\n");
     return 0;
 }

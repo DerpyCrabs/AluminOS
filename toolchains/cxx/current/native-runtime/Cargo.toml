@@ -10,10 +10,16 @@ crate-type = ["staticlib"]
 [features]
 default = []
 graphics = ["dep:libgfx_rust", "dep:liburl_rust"]
-web = ["graphics", "dep:libweb_bindings_rust", "dep:libweb_content_blocker_rust", "dep:libwasm_engine"]
+web = ["graphics", "dep:libdns_rust", "dep:libxml_rust", "dep:compositor_core", "dep:libimagedecoders_rust", "dep:libipc_rust", "dep:libweb_bindings_rust", "dep:libweb_content_blocker_rust", "dep:libwasm_engine"]
 jit = ["libjs_rust/jit"]
 
 [dependencies]
+compositor_core = { path = "../../Services/Compositor/Rust", features = ["allocator"], optional = true }
+libimagedecoders_rust = { path = "../LibImageDecoders/Rust", features = ["allocator"], optional = true }
+libipc_rust = { path = "../LibIPC/Rust", features = ["allocator", "cpp_transport"], optional = true }
+libdns_rust = { path = "../LibDNS/Rust", features = ["allocator"], optional = true }
+libxml_rust = { path = "../LibXML/Rust", features = ["allocator"], optional = true }
+libgc_rust = { path = "../LibGC/Rust", features = ["allocator"] }
 libjs_rust = { path = "../LibJS/Rust", default-features = false, features = ["allocator"] }
 libregex_rust = { path = "../LibRegex/Rust", default-features = false, features = ["allocator"] }
 libtextcodec_rust = { path = "../LibTextCodec/Rust", default-features = false, features = ["allocator"] }
@@ -22,4 +28,4 @@ libgfx_rust = { path = "../LibGfx/Rust", default-features = false, features = ["
 liburl_rust = { path = "../LibURL/Rust", default-features = false, features = ["allocator"], optional = true }
 libweb_bindings_rust = { path = "../LibWeb/Bindings/Rust", default-features = false, features = ["allocator"], optional = true }
 libweb_content_blocker_rust = { path = "../LibWeb/ContentBlocker/Rust", default-features = false, features = ["allocator"], optional = true }
-libwasm_engine = { path = "../LibWasm/Engine", default-features = false, features = ["allocator"], optional = true }
+libwasm_engine = { path = "../LibWasm/Engine", default-features = false, features = ["allocator", "capi"], optional = true }

@@ -24,9 +24,11 @@ public:
     struct Inbox {
         Vector<NonnullOwnPtr<TransportNative::Message>> messages;
         RefPtr<ReadHook> hook;
+        Function<void(ReadonlyBytes)> observer;
         size_t bytes { 0 };
         size_t attachment_count { 0 };
         bool open { true };
+        bool interrupted { false };
     };
     Mutex mutex;
     ConditionVariable readable { mutex };
@@ -55,6 +57,9 @@ public:
         mutex.lock();
         auto& own = inbox[side];
         own.open = false;
+        own.observer = {};
+        auto& peer = inbox[side ^ 1];
+        if (peer.observer) peer.observer({});
         if (own.hook) { VERIFY(own.hook->owner.is_current_thread()); own.hook->active = false; own.hook = nullptr; }
         discarded = move(own.messages);
         own.bytes = 0;
@@ -94,38 +99,134 @@ void TransportNative::set_up_read_hook(Function<void()> callback)
         channel.notify(side);
     channel.mutex.unlock();
 }
+void TransportNative::set_incoming_message_observer(Function<void(ReadonlyBytes)> observer)
+{
+    VERIFY(m_endpoint);
+    auto& channel = *m_endpoint->channel;
+    MutexLocker lock(channel.mutex);
+    auto& inbox = channel.inbox[m_endpoint->side];
+    inbox.observer = move(observer);
+    if (!inbox.observer) return;
+    for (auto const& message : inbox.messages)
+        inbox.observer(message->bytes.bytes());
+    if (!channel.inbox[m_endpoint->side ^ 1].open)
+        inbox.observer({});
+}
+static thread_local TransportNative::FrameBatch* active_batch;
+
+TransportNative::FrameBatch::FrameBatch(TransportNative& transport)
+    : m_channel(transport.m_endpoint->channel)
+    , m_sender(transport.m_endpoint->side)
+{
+    VERIFY(!active_batch);
+    active_batch = this;
+}
+
+TransportNative::FrameBatch::~FrameBatch()
+{
+    if (!m_finished) {
+        VERIFY(active_batch == this);
+        active_batch = nullptr;
+    }
+}
+
+static bool fits_inbox(size_t bytes, size_t messages, size_t attachments,
+    size_t queued_bytes, size_t queued_messages, size_t queued_attachments)
+{
+    return bytes <= maximum_queued_bytes - queued_bytes
+        && messages <= maximum_queued_messages - queued_messages
+        && attachments <= MAX_MESSAGE_FD_COUNT - queued_attachments;
+}
+
+ErrorOr<void> TransportNative::FrameBatch::commit()
+{
+    if (m_finished)
+        return Error::from_errno(EINVAL);
+    VERIFY(active_batch == this);
+    active_batch = nullptr;
+    m_finished = true;
+    auto peer = m_sender ^ 1;
+    MutexLocker lock(m_channel->mutex);
+    auto& destination = m_channel->inbox[peer];
+    if (!destination.open || !m_channel->inbox[m_sender].open)
+        return Error::from_errno(EPIPE);
+    if (!fits_inbox(m_bytes, m_messages.size(), m_attachments,
+            destination.bytes, destination.messages.size(), destination.attachment_count))
+        return Error::from_errno(ENOBUFS);
+    TRY(destination.messages.try_ensure_capacity(destination.messages.size() + m_messages.size()));
+    for (auto& message : m_messages) {
+        if (destination.observer) destination.observer(message->bytes.bytes());
+        destination.messages.unchecked_append(move(message));
+    }
+    destination.bytes += m_bytes;
+    destination.attachment_count += m_attachments;
+    m_channel->notify(peer);
+    return {};
+}
+
 ErrorOr<void> TransportNative::post_message(MessageDataType data, Vector<Attachment>& attachments)
 {
     if (!m_endpoint) return Error::from_errno(EPIPE);
     auto& channel = *m_endpoint->channel;
     auto peer = m_endpoint->side ^ 1;
-    channel.mutex.lock();
-    ScopeGuard unlock = [&] { channel.mutex.unlock(); };
-    auto& destination = channel.inbox[peer];
-    if (!destination.open) return Error::from_errno(EPIPE);
-    if (attachments.size() > MAX_MESSAGE_FD_COUNT - destination.attachment_count) return Error::from_errno(ENOBUFS);
-    if (data.size() > maximum_queued_bytes - destination.bytes || destination.messages.size() >= maximum_queued_messages)
-        return Error::from_errno(ENOBUFS);
+    auto size = data.size();
+    auto count = attachments.size();
+    auto* batch = active_batch;
+    bool stage = batch && batch->m_channel.ptr() == &channel && batch->m_sender == m_endpoint->side;
     Vector<u8> bytes;
     bytes.extend(move(data));
     auto message = make<Message>();
     message->bytes = ReceivedMessageBytes::from_vector(move(bytes));
-    destination.attachment_count += attachments.size();
-    for (auto& attachment : attachments) message->attachments.enqueue(move(attachment));
+    for (auto& attachment : attachments)
+        message->attachments.enqueue(move(attachment));
     attachments.clear();
-    destination.bytes += message->bytes.bytes().size();
-    destination.messages.append(move(message));
+    if (stage) {
+        if (!fits_inbox(size, 1, count, batch->m_bytes, batch->m_messages.size(), batch->m_attachments))
+            return Error::from_errno(ENOBUFS);
+        TRY(batch->m_messages.try_append(move(message)));
+        batch->m_bytes += size;
+        batch->m_attachments += count;
+        return {};
+    }
+    MutexLocker lock(channel.mutex);
+    auto& destination = channel.inbox[peer];
+    if (!destination.open) return Error::from_errno(EPIPE);
+    if (!fits_inbox(size, 1, count, destination.bytes, destination.messages.size(), destination.attachment_count))
+        return Error::from_errno(ENOBUFS);
+    TRY(destination.messages.try_append(move(message)));
+    if (destination.observer) destination.observer(destination.messages.last()->bytes.bytes());
+    destination.attachment_count += count;
+    destination.bytes += size;
     channel.notify(peer);
     return {};
 }
-void TransportNative::wait_until_readable()
+void TransportNative::wait_until_readable(Optional<MonotonicTime> deadline)
 {
     if (!m_endpoint) return;
     auto& channel = *m_endpoint->channel;
     auto side = m_endpoint->side;
     channel.mutex.lock();
-    while (channel.inbox[side].messages.is_empty() && channel.inbox[side ^ 1].open)
-        channel.readable.wait();
+    auto& inbox = channel.inbox[side];
+    while (inbox.messages.is_empty() && channel.inbox[side ^ 1].open && !inbox.interrupted) {
+        if (!deadline.has_value()) {
+            channel.readable.wait();
+            continue;
+        }
+        auto now = MonotonicTime::now();
+        if (now >= *deadline)
+            break;
+        (void)channel.readable.wait_for(*deadline - now);
+    }
+    inbox.interrupted = false;
+    channel.mutex.unlock();
+}
+void TransportNative::interrupt_wait_until_readable()
+{
+    if (!m_endpoint) return;
+    auto& channel = *m_endpoint->channel;
+    channel.mutex.lock();
+    channel.inbox[m_endpoint->side].interrupted = true;
+    channel.readable.broadcast();
     channel.mutex.unlock();
 }
 TransportNative::ShouldShutdown TransportNative::read_as_many_messages_as_possible_without_blocking(Function<void(Message&&)>&& callback)
@@ -149,6 +250,7 @@ ErrorOr<TransportHandle> TransportNative::release_for_transfer()
     if (!m_endpoint) return Error::from_errno(EBADF);
     auto& channel = *m_endpoint->channel;
     channel.mutex.lock();
+    channel.inbox[m_endpoint->side].observer = {};
     auto& hook = channel.inbox[m_endpoint->side].hook;
     if (hook) { VERIFY(hook->owner.is_current_thread()); hook->active = false; hook = nullptr; }
     channel.mutex.unlock();

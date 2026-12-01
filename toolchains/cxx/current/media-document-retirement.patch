@@ -2,15 +2,15 @@
 +++ b/Libraries/LibWeb/DOM/DocumentObserver.h
 @@ -30,6 +30,9 @@
      [[nodiscard]] GC::Ptr<GC::Function<void()>> document_became_inactive() const { return m_document_became_inactive; }
-     void set_document_became_inactive(Function<void()>);
+     void set_document_became_inactive(GC::Ptr<GC::Function<void()>>);
  
-+    [[nodiscard]] GC::Ptr<GC::Function<void()>> document_will_be_destroyed() const { return m_document_will_be_destroyed; }
-+    void set_document_will_be_destroyed(Function<void()>);
++    GC::Ptr<GC::Function<void()>> document_will_be_destroyed() const { return m_document_will_be_destroyed; }
++    void set_document_will_be_destroyed(GC::Ptr<GC::Function<void()>> callback) { m_document_will_be_destroyed = callback; }
 +
      [[nodiscard]] GC::Ptr<GC::Function<void()>> document_completely_loaded() const { return m_document_completely_loaded; }
-     void set_document_completely_loaded(Function<void()>);
+     void set_document_completely_loaded(GC::Ptr<GC::Function<void()>>);
  
-@@ -57,6 +60,7 @@
+@@ -60,6 +63,7 @@
      GC::Ref<Document> m_document;
      GC::Ptr<GC::Function<void()>> m_document_became_active;
      GC::Ptr<GC::Function<void()>> m_document_became_inactive;
@@ -28,24 +28,9 @@
      visitor.visit(m_document_completely_loaded);
      visitor.visit(m_document_readiness_observer);
      visitor.visit(m_document_visibility_state_observer);
-@@ -85,6 +86,14 @@
-         m_document_became_inactive = nullptr;
- }
- 
-+void DocumentObserver::set_document_will_be_destroyed(Function<void()> callback)
-+{
-+    if (callback)
-+        m_document_will_be_destroyed = GC::create_function(GC::Heap::the(), move(callback));
-+    else
-+        m_document_will_be_destroyed = nullptr;
-+}
-+
- void DocumentObserver::set_document_completely_loaded(Function<void()> callback)
- {
-     if (callback)
 --- a/Libraries/LibWeb/DOM/Document.cpp
 +++ b/Libraries/LibWeb/DOM/Document.cpp
-@@ -6668,6 +6668,12 @@
+@@ -6539,6 +6539,12 @@
          });
      }
  
@@ -58,40 +43,38 @@
      // 3. Set document's salvageable state to false.
      m_salvageable = false;
  
-@@ -6825,7 +6831,9 @@
+@@ -6699,7 +6705,9 @@
  
      // AD-HOC: We avoid allocating a DocumentLifecycleState in case there's no child navigables.
      if (child_navigables.is_empty()) {
 -        HTML::queue_global_task(HTML::Task::Source::NavigationAndTraversal, relevant_global_object(*this), finish_callback);
 +        // Destruction must run after the navigable has become inactive. A task
 +        // tied to this document would then remain permanently unselected.
-+        HTML::queue_a_task(HTML::Task::Source::NavigationAndTraversal, *HTML::relevant_agent(relevant_global_object(*this)).event_loop, nullptr, finish_callback);
++        HTML::queue_a_task(HTML::Task::Source::NavigationAndTraversal, nullptr, nullptr, finish_callback);
          return;
      }
  
-@@ -6845,7 +6853,7 @@
+@@ -6719,7 +6727,7 @@
              continue;
          }
  
 -        queue_global_task(HTML::Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window),
-+        HTML::queue_a_task(HTML::Task::Source::NavigationAndTraversal, *HTML::relevant_agent(HTML::relevant_global_object(*active_window)).event_loop, nullptr,
-             GC::create_function(GC::Heap::the(), [child_navigable, increment_destroyed] {
++        HTML::queue_a_task(HTML::Task::Source::NavigationAndTraversal, nullptr, nullptr,
+             GC::create_function(GC::Heap::the(), GC::captures(child_navigable, increment_destroyed), [](auto& child_navigable, auto& increment_destroyed) {
                  // 1. Destroy a document and its descendants given childNavigable's active document and incrementDestroyed.
                  if (auto active_document = child_navigable->active_document())
 --- a/Libraries/LibWeb/HTML/HTMLMediaElement.cpp
 +++ b/Libraries/LibWeb/HTML/HTMLMediaElement.cpp
-@@ -260,6 +260,14 @@
-         update_pending_activity();
-     });
+@@ -276,6 +276,12 @@
+         self.update_pending_activity();
+     }));
  
-+    m_document_observer->set_document_will_be_destroyed([this]() {
-+        // A closed document cannot resume playback. Release the remote player
-+        // and its decoder/audio stream without waiting for a later GC cycle.
-+        m_source_element_selector = nullptr;
-+        m_remote_fetch_data.clear();
-+        forget_media_resource_specific_tracks();
-+    });
++    m_document_observer->set_document_will_be_destroyed(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
++        self.m_source_element_selector = nullptr;
++        self.m_remote_fetch_data.clear();
++        self.forget_media_resource_specific_tracks();
++    }));
 +
-     m_document_observer->set_document_became_active([this]() {
+     m_document_observer->set_document_became_active(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
          // AD-HOC: Now that the document is active again, let the stream notify us when to start fetching again, unless
          //         the download is suspended.

@@ -9,7 +9,7 @@
      "Libraries/LibCompress/Rust",
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -129,6 +129,21 @@
+@@ -129,6 +129,27 @@
  dependencies = [
   "libc",
   "pkg-config",
@@ -19,7 +19,12 @@
 +name = "aluminos_native_runtime"
 +version = "0.1.0"
 +dependencies = [
++ "compositor_core",
++ "libdns_rust",
++ "libgc_rust",
 + "libgfx_rust",
++ "libimagedecoders_rust",
++ "libipc_rust",
 + "libjs_rust",
 + "libregex_rust",
 + "libtextcodec_rust",
@@ -28,6 +33,18 @@
 + "libwasm_engine",
 + "libweb_bindings_rust",
 + "libweb_content_blocker_rust",
++ "libxml_rust",
  ]
  
  [[package]]
+--- a/Services/Compositor/Rust/Cargo.toml
++++ b/Services/Compositor/Rust/Cargo.toml
+@@ -6,7 +6,7 @@
+ publish = false
+ 
+ [lib]
+-crate-type = ["staticlib"]
++crate-type = ["staticlib", "rlib"]
+ 
+ [features]
+ default = []

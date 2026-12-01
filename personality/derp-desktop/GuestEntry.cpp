@@ -21,7 +21,7 @@
 #include <aluminos/browser-v1.h>
 namespace {
 enum class Producer : uint32_t { NeverStarted=0, Running=1, Draining=2 };
-struct AppProducer { Producer phase; URL::URL origin; u64 runtime; bool attached=false; bool unmounting=false; bool closed=false; };
+struct AppProducer { Producer phase; URL::URL origin; u64 runtime; bool attached=false; bool unmount_requested=false; bool unmounting=false; bool closed=false; };
 struct AppRuntime { URL::URL origin; bool obsolete=false; bool closed=false; bool ready=false; };
 HashMap<u64,AppRuntime> runtimes;
 u64 current_runtime=0;
@@ -49,62 +49,81 @@ AluminOSShell::ViewProfile const& profile()
 JS::ThrowCompletionOr<JS::Value> runtime_bridge(u64 id,JS::VM& vm)
 {
     auto document=GC::make_root(AluminOSShell::active_document(id));
-    auto entry=runtimes.find(id);
-    if (!document || entry==runtimes.end() || !same_origin(document->url(),entry->value.origin))
-        return vm.throw_completion<JS::TypeError>("Runtime document is unavailable"sv);
+    bool valid = false;
+    if (document) {
+        auto url = document->url();
+        AluminOSShell::run_on_desktop([&] {
+            auto entry = runtimes.find(id);
+            valid = entry != runtimes.end() && same_origin(url, entry->value.origin);
+        });
+    }
+    if (!valid)
+        return vm.throw_completion<JS::TypeError>(u"Runtime document is unavailable"sv);
     return document->window()->principal_realm().global_object().get(key("derpRuntime"sv));
 }
 JS::ThrowCompletionOr<void> mount_surface(u64 view,JS::VM& vm)
 {
-    auto entry=producers.find(view);
-    if (entry==producers.end() || !entry->value.attached || entry->value.phase!=Producer::Running) return {};
-    auto runtime=runtimes.find(entry->value.runtime);
-    if (runtime==runtimes.end() || !runtime->value.ready) {
-        dbgln("derp-runtime pending host={} view={}",entry->value.runtime,view);
-        return {};
-    }
-    auto bridge=TRY(runtime_bridge(entry->value.runtime,vm));
+    auto document = GC::make_root(AluminOSShell::active_document(view));
+    if (!document) return {};
+    auto url = document->url();
+    u64 runtime_id = 0;
+    AluminOSShell::run_on_desktop([&] {
+        auto entry = producers.find(view);
+        if (entry == producers.end() || !entry->value.attached || entry->value.phase != Producer::Running
+            || !same_origin(url, entry->value.origin)) return;
+        auto runtime = runtimes.find(entry->value.runtime);
+        if (runtime != runtimes.end() && runtime->value.ready) runtime_id = entry->value.runtime;
+    });
+    if (!runtime_id) return {};
+    auto bridge = TRY(runtime_bridge(runtime_id, vm));
     if (!bridge.is_object()) return {};
     auto callback=TRY(bridge.as_object().get(key("_mount"sv)));
     if (!callback.is_function()) return {}; // Host module is still loading.
-    auto document=GC::make_root(AluminOSShell::active_document(view));
-    if (!document || !same_origin(document->url(),entry->value.origin))
-        return vm.throw_completion<JS::TypeError>("Surface document changed origin"sv);
     // Use the web-visible identity shared by defaultView, window and event.view.
     auto window=document->default_view();
-    if (!window) return vm.throw_completion<JS::TypeError>("Surface window is unavailable"sv);
+    if (!window) return vm.throw_completion<JS::TypeError>(u"Surface window is unavailable"sv);
     TRY(JS::call(vm,callback,JS::js_undefined(),&window->object()));
-    dbgln("derp-runtime mounted host={} view={}",entry->value.runtime,view);
+    dbgln("derp-runtime mounted host={} view={}",runtime_id,view);
     return {};
 }
 JS::ThrowCompletionOr<JS::Value> register_runtime(u64 id,JS::VM& vm)
 {
     auto bridge=TRY(runtime_bridge(id,vm));
     if (!bridge.is_object() || !vm.argument(0).is_function() || !vm.argument(1).is_function() || !vm.argument(2).is_function())
-        return vm.throw_completion<JS::TypeError>("Expected runtime mount, unmount and shutdown callbacks"sv);
+        return vm.throw_completion<JS::TypeError>(u"Expected runtime mount, unmount and shutdown callbacks"sv);
     auto previous=TRY(bridge.as_object().get(key("_mount"sv)));
-    if (!previous.is_undefined()) return vm.throw_completion<JS::TypeError>("Runtime already registered"sv);
+    if (!previous.is_undefined()) return vm.throw_completion<JS::TypeError>(u"Runtime already registered"sv);
     bridge.as_object().define_direct_property(key("_mount"sv),vm.argument(0),JS::default_attributes);
     bridge.as_object().define_direct_property(key("_unmount"sv),vm.argument(1),JS::default_attributes);
     bridge.as_object().define_direct_property(key("_shutdown"sv),vm.argument(2),JS::default_attributes);
-    runtimes.find(id)->value.ready=true;
     Vector<u64> pending;
-    for (auto const& entry:producers) if(entry.value.runtime==id && entry.value.attached) pending.append(entry.key);
+    AluminOSShell::run_on_desktop([&] {
+        auto runtime = runtimes.find(id);
+        if (runtime == runtimes.end()) return;
+        runtime->value.ready = true;
+        for (auto const& entry : producers)
+            if (entry.value.runtime == id && entry.value.attached) pending.append(entry.key);
+    });
     for (auto view:pending) TRY(mount_surface(view,vm));
     dbgln("derp-runtime ready host={} surfaces={}",id,pending.size());
     return JS::js_undefined();
 }
 JS::ThrowCompletionOr<JS::Value> attach_surface(u64 view,JS::VM& vm)
 {
-    auto entry=producers.find(view);
-    auto document=GC::make_root(AluminOSShell::active_document(view));
-    if (entry==producers.end() || entry->value.phase!=Producer::Running || !document
-        || &document->window()->principal_realm().global_object()!=&vm.global_object()
-        || !same_origin(document->url(),entry->value.origin)
-        || document->url().serialize_path()!="/desktop-surface.html"sv)
-        return vm.throw_completion<JS::TypeError>("Invalid app surface document"sv);
-    if (entry->value.attached) return vm.throw_completion<JS::TypeError>("Surface already attached"sv);
-    entry->value.attached=true;
+    auto document = GC::make_root(AluminOSShell::active_document(view));
+    if (!document || &document->window()->principal_realm().global_object() != &vm.global_object()
+        || document->url().serialize_path() != "/desktop-surface.html"sv)
+        return vm.throw_completion<JS::TypeError>(u"Invalid app surface document"sv);
+    auto url = document->url();
+    bool attached = false;
+    AluminOSShell::run_on_desktop([&] {
+        auto entry = producers.find(view);
+        if (entry == producers.end() || entry->value.phase != Producer::Running || entry->value.attached
+            || !same_origin(url, entry->value.origin)) return;
+        entry->value.attached = true;
+        attached = true;
+    });
+    if (!attached) return vm.throw_completion<JS::TypeError>(u"Surface unavailable or already attached"sv);
     TRY(mount_surface(view,vm));
     return JS::js_undefined();
 }
@@ -120,29 +139,33 @@ void install_surface(JS::Realm& realm,JS::Object& global,u64 id)
     static AluminOSShell::Method const methods[]={{"attach"sv,0,attach_surface}};
     AluminOSShell::install_bindings(realm,global,id,"derpSurface"sv,methods);
 }
-JS::ThrowCompletionOr<void> unmount_surface(u64 view,JS::VM& vm)
+JS::ThrowCompletionOr<bool> unmount_surface(u64 view,JS::VM& vm)
 {
-    auto entry=producers.find(view);VERIFY(entry!=producers.end());
-    auto bridge=TRY(runtime_bridge(entry->value.runtime,vm));
-    if (!bridge.is_object()) return {};
+    u64 runtime_id = 0;
+    AluminOSShell::run_on_desktop([&] {
+        auto entry = producers.find(view);
+        if (entry != producers.end()) runtime_id = entry->value.runtime;
+    });
+    if (!runtime_id) return false;
+    auto bridge = TRY(runtime_bridge(runtime_id, vm));
+    if (!bridge.is_object()) return false;
     auto callback=TRY(bridge.as_object().get(key("_unmount"sv)));
-    if (!callback.is_function()) return {}; // No app code mounted yet.
+    if (!callback.is_function()) return false; // No app code mounted yet.
     auto document=GC::make_root(AluminOSShell::active_document(view));
-    if (!document) return {};
+    if (!document) return false;
     auto window=document->default_view();
-    if (!window) return vm.throw_completion<JS::TypeError>("Surface window is unavailable"sv);
+    if (!window) return vm.throw_completion<JS::TypeError>(u"Surface window is unavailable"sv);
     auto result=TRY(JS::call(vm,callback,JS::js_undefined(),&window->object()));
     if (!result.is_object() || !is<JS::Promise>(result.as_object()))
-        return vm.throw_completion<JS::TypeError>("Runtime unmount must return a Promise"sv);
+        return vm.throw_completion<JS::TypeError>(u"Runtime unmount must return a Promise"sv);
     vm.global_object().define_direct_property(key("_derpUnmount"sv),result,JS::default_attributes);
-    entry->value.unmounting=true;
-    return {};
+    return true;
 }
 u32 start_unmount(u64 view,JS::VM& vm)
 {
     auto result=unmount_surface(view,vm);
     if(result.is_error()) { dbgln("derp-runtime unmount failed view={}: {}",view,result.error().value().to_utf16_string_without_side_effects().to_utf8());return 6; }
-    return 0;
+    return result.value() ? 1 : 0;
 }
 u32 unmount_ready(u64,JS::VM& vm)
 {
@@ -165,12 +188,12 @@ JS::ThrowCompletionOr<u32> shutdown_runtime(u64 id,JS::VM& vm)
     if(pending.is_undefined()) {
         pending=TRY(JS::call(vm,callback,JS::js_undefined()));
         if(!pending.is_object() || !is<JS::Promise>(pending.as_object()))
-            return vm.throw_completion<JS::TypeError>("Runtime shutdown must return a Promise"sv);
+            return vm.throw_completion<JS::TypeError>(u"Runtime shutdown must return a Promise"sv);
         bridge.as_object().define_direct_property(key("_shutdownPending"sv),pending,JS::default_attributes);
     }
     auto& promise=as<JS::Promise>(pending.as_object());
     if(promise.state()==JS::Promise::State::Rejected)
-        return vm.throw_completion<JS::TypeError>("Runtime shutdown rejected"sv);
+        return vm.throw_completion<JS::TypeError>(u"Runtime shutdown rejected"sv);
     return promise.state()==JS::Promise::State::Fulfilled?1u:0u;
 }
 u32 poll_shutdown(u64 id,JS::VM& vm)
@@ -246,11 +269,11 @@ extern "C" uint32_t aluminos_derp_v1_stop(uint64_t view)
 {
     aluminos_browser_v1_assert_owner_thread();
     auto producer=producers.find(view);if (producer==producers.end()) return 2;
-    if (producer->value.phase==Producer::Running && producer->value.attached) {
-        auto status=aluminos_shell_v1_invoke(view,start_unmount);
-        if(status) return status;
+    if (producer->value.phase == Producer::Running && producer->value.attached) {
+        producer->value.phase = Producer::Draining;
+        producer->value.unmount_requested = true;
+        return 0;
     }
-    if(producer->value.unmounting) {producer->value.phase=Producer::Draining;return 0;}
     auto status=aluminos_shell_v1_close(view);
     // An initialization failure may already own a pending producer retirement.
     if (status && !(status==2 && producer->value.phase==Producer::Draining)) return status;
@@ -261,11 +284,22 @@ extern "C" uint32_t aluminos_derp_v1_quiescent(uint64_t view)
 {
     aluminos_browser_v1_assert_owner_thread();
     auto producer=producers.find(view);if (producer==producers.end() || producer->value.phase!=Producer::Draining) return 2;
-    if(!producer->value.closed && producer->value.unmounting) {
-        auto ready=aluminos_shell_v1_invoke(view,unmount_ready);
-        if(ready!=1) return 0;
-        if(aluminos_shell_v1_close(view)) return 0;
-        producer->value.closed=true;
+    if (producer->value.unmount_requested) {
+        auto result = aluminos_shell_v1_invoke(view, start_unmount);
+        if (result == ALUMINOS_INTERACTION_BUSY) return 0;
+        if (result > 1) return result;
+        producer->value.unmount_requested = false;
+        producer->value.unmounting = result == 1;
+    }
+    if (!producer->value.closed) {
+        if (producer->value.unmounting) {
+            auto result = aluminos_shell_v1_invoke(view, unmount_ready);
+            if (!result || result == ALUMINOS_INTERACTION_BUSY) return 0;
+            if (result != 1) return result;
+            producer->value.unmounting = false;
+        }
+        if (aluminos_shell_v1_close(view)) return 0;
+        producer->value.closed = true;
     }
     return aluminos_shell_v1_stopped(view);
 }

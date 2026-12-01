@@ -1,5 +1,7 @@
 // Execute extracted production binding functions with a deterministic JS API
 // facade. Real frontend SDK compilation separately checks the engine API/ABI.
+
+#include <tuple>
 #include <cassert>
 #include <cstdint>
 #include <functional>
@@ -48,7 +50,9 @@ struct VM {
     Object* global=nullptr;Realm realm;std::vector<Value> arguments;
     struct {std::string then="then";} names;
     Object& global_object(){return *global;}Realm* current_realm(){return &realm;}Value argument(size_t i){return i<arguments.size()?arguments[i]:Value{};}
-    template<class T>ThrowCompletionOr<Value> throw_completion(StringView message){return Error{std::string(message)};}
+    template<class T>ThrowCompletionOr<Value> throw_completion(std::u16string_view message) {
+        return Error{std::string(message.begin(), message.end())};
+    }
 };
 struct PrimitiveString {static Value create(VM&,StringView value){return String(value);}static Value create(VM&,String const& value){return value;}};
 struct NativeFunction:Object {
@@ -76,6 +80,17 @@ struct JSONObject {static ThrowCompletionOr<Optional<String>> stringify_impl(VM&
 template<class T>bool is(JS::Object& object){return dynamic_cast<T*>(&object);}
 template<class T>T& as(JS::Object& object){return static_cast<T&>(object);}
 namespace GC {
+struct Heap {
+    static Heap& the() { static Heap heap; return heap; }
+};
+template<class... Values>
+auto captures(Values... values) { return std::make_tuple(values...); }
+template<class Captures, class Callback>
+auto create_function(Heap&, Captures values, Callback callback) {
+    return [values, callback](JS::VM& vm) {
+        return std::apply([&](auto... arguments) { return callback(arguments..., vm); }, values);
+    };
+}
 template<class T> struct Ptr {
     T* value;
     T* ptr() const { return value; }
@@ -98,7 +113,7 @@ struct Window : JS::Object {
     DOM::Document& associated_document() { return document; }
 };
 }
-namespace Web::Bindings {
+namespace Web::HTML {
 Web::HTML::Window* window_from_global_object(JS::Object& global) { return dynamic_cast<Web::HTML::Window*>(&global); }
 }
 namespace AluminOSShell {

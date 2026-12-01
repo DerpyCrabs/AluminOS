@@ -3,6 +3,7 @@
 #include "Profile.h"
 #include "ViewMetadata.h"
 #include <AK/String.h>
+#include <AK/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibWeb/Forward.h>
 #include <aluminos/interaction-v1.h>
@@ -54,7 +55,11 @@ extern "C" uint32_t aluminos_shell_v1_interaction_snapshot(uint64_t view,Alumino
 // borrow/mask first, owns any payload, and supplies a static callback.
 extern "C" uint32_t aluminos_shell_v1_invoke(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));
 
-namespace AluminOSShell { GC::Ptr<Web::DOM::Document> active_document(u64 view); }
+namespace AluminOSShell {
+GC::Ptr<Web::DOM::Document> active_document(u64 view);
+bool run_on_desktop(Function<void()>);
+u32 post_document_event(u64 view, Function<u32(u64, JS::VM&)>, Function<void(u32)> completed = {});
+}
 
 // Trusted application bootstrap: normal document/history lifecycle with an
 // embedded HTML resource, no network fetch. Never exposed to browser script.

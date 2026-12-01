@@ -19,6 +19,6 @@ AluminOSDerp::FeedResult aluminos_derp_v1_feed_drain(uint64_t,uint64_t,uint64_t)
 AluminOSDerp::FeedResult aluminos_derp_v1_feed_publish(uint64_t,uint64_t,uint64_t,AluminOSDerp::FeedEvent);
 void aluminos_derp_v1_feed_request_started(uint64_t,uint64_t);
 void aluminos_derp_v1_feed_request_finished(uint64_t,uint64_t);
-uint32_t aluminos_derp_v1_feed_deliver(uint64_t,uint64_t,uint64_t,uint32_t,AluminOSDerp::FeedEvent);
+uint32_t aluminos_derp_v1_feed_deliver(uint64_t,uint64_t,uint64_t,uint32_t,AluminOSDerp::FeedEvent,void (*)(uint64_t,uint32_t),uint64_t);
 void aluminos_derp_v1_feed_cancel(uint64_t);
 }

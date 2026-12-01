@@ -1,13 +1,29 @@
 //! Owner-local app feed adapter. Observer callbacks only update scalar ownership.
 use super::*;
-use aluminos_derp::feed::{Broker,LeaseId,Producer,StopToken,Delivery,Message,requests::Requests};
+use aluminos_derp::feed::{Broker,Producer,StopToken,Delivery,Message,requests::Requests};
 use aluminos_derp_desktop::feed::{Command,Reply};
 
 pub(super) struct State {
-    broker:RefCell<Broker>,requests:RefCell<Requests>,drains:RefCell<Vec<Drain>>,pump:Cell<bool>,
+    broker:RefCell<Broker>,requests:RefCell<Requests>,drains:RefCell<Vec<Drain>>,pump:Cell<bool>,pending:RefCell<Option<PendingDelivery>>,
 }
+struct PendingDelivery {
+    sequence: u32,
+    delivery: Delivery,
+    submitted: bool,
+}
+// The WebContent thread only publishes a scalar result. Registry and lease
+// transitions stay on the desktop owner. Zero means no completion is pending.
+static RECEIPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static NEXT_SEQUENCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+extern "C" fn completed(sequence: u64, status: u32) {
+    use core::sync::atomic::Ordering;
+    let pending = sequence << 32 | u64::from(u32::MAX);
+    let result = sequence << 32 | u64::from(status);
+    let _ = RECEIPT.compare_exchange(pending, result, Ordering::Release, Ordering::Relaxed);
+}
+
 struct Drain {token:StopToken,queued:bool,cancelled:bool}
-impl State {pub(super) fn new()->Self {Self{broker:RefCell::new(Broker::memory_backed()),requests:RefCell::new(Requests::default()),drains:RefCell::new(Vec::new()),pump:Cell::new(false)}}}
+impl State {pub(super) fn new()->Self {Self{broker:RefCell::new(Broker::memory_backed()),requests:RefCell::new(Requests::default()),drains:RefCell::new(Vec::new()),pump:Cell::new(false),pending:RefCell::new(None)}}}
 fn feed()-> &'static State {&state().feed}
 pub(super) fn command(view:ViewId,command:Command)->Result<Reply,Error>{
     let f=feed();
@@ -68,7 +84,7 @@ pub extern "C" fn aluminos_derp_v1_feed_request_finished(view:u64,request:u64){
     feed().requests.borrow_mut().finished(ViewId(view),request);
 }
 unsafe extern "C" {
-    fn aluminos_derp_v1_feed_deliver(view:u64,channel:u64,epoch:u64,kind:u32,event:aluminos_derp_desktop::feed::EventInput)->u32;
+    fn aluminos_derp_v1_feed_deliver(view:u64,channel:u64,epoch:u64,kind:u32,event:aluminos_derp_desktop::feed::EventInput, completed:extern "C" fn(u64,u32), sequence:u64)->u32;
     fn aluminos_derp_v1_feed_cancel(request:u64);
 }
 fn empty()->aluminos_derp_desktop::Bytes {aluminos_derp_desktop::Bytes{data:ptr::null(),size:0}}
@@ -82,28 +98,72 @@ fn input(delivery:&Delivery)->aluminos_derp_desktop::feed::EventInput {
         }}
     }input
 }
-pub(super) fn pump(){
-    let delivery={let _mask=owner().irq_mask();feed().broker.borrow_mut().take_delivery()};
-    if let Some(delivery)=delivery {
-        let (epoch,kind)=match delivery.message(){Message::Start(lease)=>(lease.0,0),Message::Stop(token)=>(token.producer().lease.0,1),Message::Data{subscription,..}=>(subscription.0,2)};
-        let current={
-            let _mask=owner().irq_mask();let f=feed();
-            let mut valid=f.broker.borrow().is_current(&delivery);
-            if valid&&kind==0 {
-                let p=Producer{view:delivery.view(),channel:delivery.channel(),lease:LeaseId(epoch)};
-                if f.requests.borrow_mut().expect(p).is_err(){f.broker.borrow_mut().quarantine(delivery.view());valid=false;}
-            }valid
-        };
-        if current {
-            crate::browser_guest::native_failure(format_args!("derp-feed delivery view={} channel={} epoch={} kind={kind}",delivery.view().0,delivery.channel().0,epoch));
-            // SAFETY: typed borrowed UTF-8 lives through this synchronous owner
-            // realm call. No native borrow/mask or GC pointer crosses it.
-            let status=unsafe{aluminos_derp_v1_feed_deliver(delivery.view().0,delivery.channel().0,epoch,kind,input(&delivery))};
-            if status!=0 {let _mask=owner().irq_mask();let f=feed();let producer=f.broker.borrow().producer();f.broker.borrow_mut().quarantine(delivery.view());if let Some(p)=producer{f.broker.borrow_mut().quarantine(p.view);}crate::browser_guest::native_failure(format_args!("derp-feed delivery view={} status={status} quarantined",delivery.view().0));}
-        }
-        let _mask=owner().irq_mask();drop(delivery);
+fn finish_delivery() {
+    use core::sync::atomic::Ordering;
+    let _mask = owner().irq_mask();
+    let f = feed();
+    let mut slot = f.pending.borrow_mut();
+    let Some(pending) = slot.as_ref() else { return };
+    let receipt = RECEIPT.load(Ordering::Acquire);
+    if receipt >> 32 != u64::from(pending.sequence) || receipt as u32 == u32::MAX { return; }
+    let status = receipt as u32;
+    if status != 0 && f.broker.borrow().is_current(&pending.delivery) {
+        let view = pending.delivery.view();
+        let producer = f.broker.borrow().producer();
+        f.broker.borrow_mut().quarantine(view);
+        if let Some(p) = producer { f.broker.borrow_mut().quarantine(p.view); }
+        crate::browser_guest::native_failure(format_args!("derp-feed delivery view={} status={status} quarantined",view.0));
     }
-    let _mask=owner().irq_mask();feed().pump.set(false);
+    slot.take();
+}
+
+pub(super) fn pump() {
+    use core::sync::atomic::Ordering;
+    let f = feed();
+    let pending = {
+        let _mask = owner().irq_mask();
+        let retry = f.pending.borrow_mut().take();
+        retry.or_else(|| {
+            let delivery = f.broker.borrow_mut().take_delivery()?;
+            if let Message::Start(lease) = delivery.message() {
+                let producer = Producer { view: delivery.view(), channel: delivery.channel(), lease: *lease };
+                if f.requests.borrow_mut().expect(producer).is_err() {
+                    f.broker.borrow_mut().quarantine(delivery.view());
+                    return None;
+                }
+            }
+            let sequence = NEXT_SEQUENCE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .unwrap_or_else(|_| owner().die());
+            Some(PendingDelivery { sequence, delivery, submitted: false })
+        })
+    };
+    if let Some(mut pending) = pending {
+        let d = &pending.delivery;
+        let current = { let _mask = owner().irq_mask(); f.broker.borrow().is_current(d) };
+        if current {
+            let (epoch, kind) = match d.message() {
+                Message::Start(lease) => (lease.0, 0),
+                Message::Stop(stop) => (stop.producer().lease.0, 1),
+                Message::Data { subscription, .. } => (subscription.0, 2),
+            };
+            let sequence = u64::from(pending.sequence);
+            RECEIPT.store(sequence << 32 | u64::from(u32::MAX), Ordering::Release);
+            // The embedding copies borrowed event strings before returning.
+            let status = unsafe { aluminos_derp_v1_feed_deliver(d.view().0,d.channel().0,epoch,kind,input(d),completed,sequence) };
+            if status == 0 {
+                crate::browser_guest::native_failure(format_args!(
+                    "derp-feed delivery view={} channel={} epoch={} kind={kind}", d.view().0, d.channel().0, epoch));
+            }
+            pending.submitted = status != 12; // ALUMINOS_INTERACTION_BUSY is pre-admission.
+
+            if pending.submitted && status != 0 { completed(sequence, status); }
+            let _mask = owner().irq_mask();
+            *f.pending.borrow_mut() = Some(pending);
+        }
+    }
+    finish_delivery();
+    let _mask = owner().irq_mask();
+    f.pump.set(false);
 }
 pub(super) fn drain(token:StopToken){
     let ids={let _mask=owner().irq_mask();let f=feed();
@@ -137,6 +197,7 @@ pub(super) fn fence(token:StopToken){
     }else if let Some(d)=f.drains.borrow_mut().iter_mut().find(|d|d.token==token){d.queued=false;}
 }
 pub(super) fn poll(){
+    finish_delivery();
     let drain={let _mask=owner().irq_mask();let f=feed();
         for view in f.requests.borrow().poisoned_views(){f.broker.borrow_mut().quarantine(view);}
         f.drains.borrow().iter().find(|d|!d.queued).map(|d|(d.token,d.cancelled))
@@ -145,7 +206,10 @@ pub(super) fn poll(){
         let job=if cancelled {Job::FeedFence(token)}else{Job::FeedDrain(token)};
         if enqueue(job).is_ok(){let _mask=owner().irq_mask();if let Some(d)=feed().drains.borrow_mut().iter_mut().find(|d|d.token==token){d.queued=true;}}
     }
-    let ready={let _mask=owner().irq_mask();!feed().pump.get()&&feed().broker.borrow().has_delivery()};
+    let ready={let _mask=owner().irq_mask();!feed().pump.get() && match feed().pending.borrow().as_ref() {
+        Some(pending) => !pending.submitted,
+        None => feed().broker.borrow().has_delivery(),
+    }};
     if ready&&enqueue(Job::FeedPump).is_ok(){let _mask=owner().irq_mask();feed().pump.set(true);}
 }
 
@@ -153,5 +217,5 @@ pub(super) fn poll(){
 
 /// Called only after all prior-generation app producers have natively retired.
 pub(super) fn reset_after_retirement(){
-    let f=feed();*f.broker.borrow_mut()=Broker::memory_backed();*f.requests.borrow_mut()=Requests::default();f.drains.borrow_mut().clear();f.pump.set(false);
+    let f=feed();*f.broker.borrow_mut()=Broker::memory_backed();*f.requests.borrow_mut()=Requests::default();f.drains.borrow_mut().clear();f.pending.borrow_mut().take();f.pump.set(false);
 }

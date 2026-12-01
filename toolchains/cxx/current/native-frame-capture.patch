@@ -1,174 +1,197 @@
---- a/Libraries/LibCompositing/DisplayList/DisplayList.h
-+++ b/Libraries/LibCompositing/DisplayList/DisplayList.h
-@@ -6,6 +6,10 @@
-  */
- 
- #pragma once
-+#include <AK/Platform.h>
-+#ifdef AK_OS_ALUMINOS
-+#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
-+#endif
- 
- #include <AK/AtomicRefCounted.h>
- #include <AK/Error.h>
-@@ -80,6 +84,8 @@
- #ifdef AK_OS_ALUMINOS
-     // Copies frame properties, shares only immutable storage with its root owner.
-     NonnullRefPtr<DisplayList> native_snapshot() const;
-+    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture) { m_native_frame_capture = move(capture); }
-+    RefPtr<AluminOS::NativeFrameCapture> native_frame_capture() const { return m_native_frame_capture; }
- #endif
- 
-     u64 compatible_visual_context_tree_structural_epoch() const { return m_compatible_visual_context_tree_structural_epoch; }
-@@ -133,6 +139,7 @@
-     void const* m_storage { nullptr };
- #ifdef AK_OS_ALUMINOS
-     RefPtr<DisplayList const> m_native_storage_owner;
-+    RefPtr<AluminOS::NativeFrameCapture> m_native_frame_capture;
- #endif
-     Optional<Gfx::Color> m_surface_clear_color;
-     Gfx::Color m_root_group_color { Gfx::Color::Transparent };
---- a/Libraries/LibCompositing/DisplayList/DisplayList.cpp
-+++ b/Libraries/LibCompositing/DisplayList/DisplayList.cpp
-@@ -44,6 +44,7 @@
- NonnullRefPtr<DisplayList> DisplayList::native_snapshot() const
- {
-     auto snapshot = adopt_received_storage(properties(), m_storage);
-+    snapshot->m_native_frame_capture = m_native_frame_capture;
-     snapshot->m_native_storage_owner = m_native_storage_owner ? m_native_storage_owner.ptr() : this;
-     return snapshot;
- }
---- a/Services/Compositor/ContextPresenter.h
-+++ b/Services/Compositor/ContextPresenter.h
-@@ -5,6 +5,10 @@
-  */
- 
- #pragma once
-+#include <AK/Platform.h>
-+#ifdef AK_OS_ALUMINOS
-+#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
-+#endif
- 
- #include <AK/Function.h>
- #include <AK/HashMap.h>
-@@ -51,6 +55,9 @@
- };
- 
- struct PreparedFrame {
-+#ifdef AK_OS_ALUMINOS
-+    RefPtr<AluminOS::NativeFrameCapture> native_capture;
-+#endif
-     Gfx::PaintingSurface* rendered_surface { nullptr };
-     i32 bitmap_id { 0 };
-     Gfx::IntRect damage_rect;
---- a/Services/Compositor/ContextState.cpp
-+++ b/Services/Compositor/ContextState.cpp
-@@ -2133,7 +2133,12 @@
-     update_scrollbar_visibility();
-     auto stretched_scroll_state_snapshot = scroll_state_snapshot_stretched_by_elastic_overscrolls();
-     auto const& presented_scroll_state_snapshot = stretched_scroll_state_snapshot.has_value() ? *stretched_scroll_state_snapshot : m_scroll_state_snapshot;
--    return m_presenter.prepare_frame(display_list_player, pending_frame, frame_content(presented_scroll_state_snapshot, composited_context_resolver));
-+    auto frame = m_presenter.prepare_frame(display_list_player, pending_frame, frame_content(presented_scroll_state_snapshot, composited_context_resolver));
-+#ifdef AK_OS_ALUMINOS
-+    if (frame.has_value() && m_scene.display_list())
-+        frame->native_capture = m_scene.display_list()->native_frame_capture();
-+#endif
-+    return frame;
- }
- 
- bool ContextState::present_synchronously(DisplayListPlayerSkia& display_list_player, CompositedContextResolver const* composited_context_resolver)
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
-@@ -5,6 +5,10 @@
-  */
- 
- #pragma once
-+#include <AK/Platform.h>
-+#ifdef AK_OS_ALUMINOS
-+#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
-+#endif
- 
- #include <AK/DoublyLinkedList.h>
- #include <AK/HashMap.h>
-@@ -50,6 +54,9 @@
-     virtual void did_add_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
-     virtual void did_retire_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids) = 0;
-     virtual void did_present_frame(Web::CompositorContextId, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio) = 0;
-+#ifdef AK_OS_ALUMINOS
-+    virtual void did_present_native_frame(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, RefPtr<AluminOS::NativeFrameCapture>) { did_present_frame(context, content, damage, bitmap, scale); }
-+#endif
-     // The compositor performed the event's whole default action, so the UI hears nothing more about it.
-     virtual void did_consume_input_event(Web::CompositorContextId, u64 event_id) = 0;
-     // No context could take the event; the UI sends it to WebContent itself.
-@@ -184,6 +191,9 @@
-     CompositorState(RefPtr<Gfx::SkiaBackendContext>);
- 
-     struct PendingAsyncPresent {
-+#ifdef AK_OS_ALUMINOS
-+        RefPtr<AluminOS::NativeFrameCapture> native_capture;
-+#endif
-         PendingAsyncPresent(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio)
-             : context_id(context_id)
-             , viewport_rect(viewport_rect)
---- a/Services/Compositor/CompositorState.cpp
-+++ b/Services/Compositor/CompositorState.cpp
-@@ -1536,6 +1536,9 @@
- 
-     m_pending_async_presents.append(context_id, pending_frame.viewport_rect, prepared_frame->damage_rect, prepared_frame->bitmap_id, prepared_frame->device_pixel_ratio);
-     auto* pending_present = &m_pending_async_presents.last();
-+#ifdef AK_OS_ALUMINOS
-+    pending_present->native_capture = move(prepared_frame->native_capture);
-+#endif
-     pending_present->publish_to_presentation = presentation_for_context(context_id) != nullptr;
- 
-     auto& event_loop = Core::EventLoop::current();
-@@ -1809,7 +1812,11 @@
-             data.set("damage_height"sv, damage.height());
-             log->event("frame"sv, move(data));
-         }
-+#ifdef AK_OS_ALUMINOS
-+        presentation->did_present_native_frame(context_id, pending_present.viewport_rect, pending_present.damage_rect, pending_present.bitmap_id, pending_present.device_pixel_ratio, pending_present.native_capture);
-+#else
-         presentation->did_present_frame(context_id, pending_present.viewport_rect, pending_present.damage_rect, pending_present.bitmap_id, pending_present.device_pixel_ratio);
-+#endif
-     }
-     resize_backing_stores_if_needed(context_id, *context);
-     if (auto parent_context_id = context->parent_context_id(); parent_context_id.has_value()) {
---- a/Services/Compositor/ConnectionFromPresentation.h
-+++ b/Services/Compositor/ConnectionFromPresentation.h
 @@ -5,6 +5,7 @@
   */
  
  #pragma once
-+#include <AK/Platform.h>
- #ifdef AK_OS_ALUMINOS
- #    include <Compositor/NativePresentation.h>
- #endif
-@@ -60,6 +61,7 @@
++#include <AluminOSNativeRuntime/NativeFrameCapture.h>
+ 
+ #include <AK/HashMap.h>
+ #include <AK/HashTable.h>
+@@ -43,7 +44,7 @@
+ 
+     virtual PresentationId presentation_id() const = 0;
+     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
+-    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) { VERIFY_NOT_REACHED(); }
++    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double, RefPtr<AluminOS::NativeFrameCapture>) { VERIFY_NOT_REACHED(); }
+     virtual void did_unbind_native_context(Web::CompositorContextId) { }
+     virtual bool accepts_native_surfaces() const { return false; }
+     virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
+@@ -179,6 +180,10 @@
+     virtual Optional<OverlayLabel> shape_overlay_label(Web::CompositorContextId, Optional<StringView> font_family, float font_size_in_points, double device_pixel_ratio, StringView text) override;
+ 
+     // What the compositor keeps of a context to paint and present its frames.
++public:
++    void update_native_frame_capture(Web::CompositorContextId, RefPtr<AluminOS::NativeFrameCapture>);
++
++private:
+     struct PresentedContext {
+         AK_MAKE_NONCOPYABLE(PresentedContext);
+         AK_MAKE_NONMOVABLE(PresentedContext);
+@@ -189,6 +194,7 @@
+         PresentedContext(CompositorStateWebContentClient&, OwnedCanvasSurfaces);
+ 
+         CompositorStateWebContentClient& web_content_client;
++        RefPtr<AluminOS::NativeFrameCapture> native_capture;
+         ContextRasterTargets raster_targets;
+     };
+ 
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -941,6 +941,12 @@
+     if (!presented_context_if_present(context_id))
+         return;
+     m_core.presented_store_released(context_id, bitmap_id);
++}
++
++void CompositorState::update_native_frame_capture(Web::CompositorContextId id, RefPtr<AluminOS::NativeFrameCapture> capture)
++{
++    if (auto* context = presented_context_if_present(id))
++        context->native_capture = move(capture);
+ }
+ 
+ CompositorState::PresentedContext* CompositorState::presented_context_if_present(Web::CompositorContextId context_id)
+@@ -1641,10 +1647,20 @@
+             if (auto* client = state_of(host).presentation_if_present(PresentationId { id }))
+                 client->did_unbind_native_context(Context { context });
+         },
+-        .present_native_frame = [](void* host, u64 id, u64 context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale) {
++        .retain_frame_capture = [](void* host, u64 id) -> void* {
++            auto* context = state_of(host).presented_context_if_present(Context { id });
++            if (!context || !context->native_capture)
++                return nullptr;
++            context->native_capture->ref();
++            return context->native_capture.ptr();
++        },
++        .release_frame_capture = [](void* capture) {
++            static_cast<AluminOS::NativeFrameCapture*>(capture)->unref();
++        },
++        .present_native_frame = [](void* host, u64 id, u64 context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, void* capture) {
+             auto* client = state_of(host).presentation_if_present(PresentationId { id });
+             VERIFY(client && client->accepts_native_surfaces());
+-            client->present_native_frame(Context { context }, content, damage, bitmap, scale);
++            client->present_native_frame(Context { context }, content, damage, bitmap, scale, static_cast<AluminOS::NativeFrameCapture*>(capture));
+         },
+         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, void* window_server, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, static_cast<WindowServer*>(window_server), *new_store); },
+         .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
+--- a/Services/Compositor/ConnectionFromPresentation.h
++++ b/Services/Compositor/ConnectionFromPresentation.h
+@@ -55,7 +55,7 @@
      void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) override;
      void did_unbind_native_context(Web::CompositorContextId) override;
      void close_native_presentation();
-+    virtual void did_present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double, RefPtr<AluminOS::NativeFrameCapture>) override;
+-    void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) override;
++    void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double, RefPtr<AluminOS::NativeFrameCapture>) override;
      OwnPtr<AluminOS::NativePresentation> m_native_presentation;
  #endif
  };
 --- a/Services/Compositor/ConnectionFromPresentation.cpp
 +++ b/Services/Compositor/ConnectionFromPresentation.cpp
-@@ -148,6 +148,17 @@
-     async_did_retire_backing_stores(context_id, move(bitmap_ids));
+@@ -67,10 +67,10 @@
+     VERIFY(m_native_presentation);
+     m_native_presentation->allocate(context, move(ids), move(surfaces));
  }
- 
-+#ifdef AK_OS_ALUMINOS
-+void ConnectionFromPresentation::did_present_native_frame(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, RefPtr<AluminOS::NativeFrameCapture> capture)
-+{
-+    if (m_native_presentation) {
-+        m_native_presentation->present_with_capture(context, content, damage, bitmap, scale, move(capture));
-+        return;
-+    }
-+    did_present_frame(context, content, damage, bitmap, scale);
-+}
-+#endif
-+
- void ConnectionFromPresentation::did_present_frame(Web::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio)
+-void ConnectionFromPresentation::present_native_frame(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale)
++void ConnectionFromPresentation::present_native_frame(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, RefPtr<AluminOS::NativeFrameCapture> capture)
  {
- #ifdef AK_OS_ALUMINOS
+     VERIFY(m_native_presentation);
+-    m_native_presentation->present(context, content, damage, bitmap, scale);
++    m_native_presentation->present_with_capture(context, content, damage, bitmap, scale, move(capture));
+ }
+ #endif
+ 
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -382,7 +382,9 @@
+     /// the store is written.
+     pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
+     pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
+-    pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64),
++    pub retain_frame_capture: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
++    pub release_frame_capture: unsafe extern "C" fn(*mut c_void),
++    pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64, *mut c_void),
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
+     /// them, and the stores with their images, which it takes over.
+@@ -656,6 +658,19 @@
+ 
+ pub struct RasterHost(FfiRasterHost);
+ 
++/// A reference to the immutable UI capture retained when the frame was prepared.
++pub struct FrameCapture {
++    ptr: std::ptr::NonNull<c_void>,
++    release: unsafe extern "C" fn(*mut c_void),
++}
++
++impl Drop for FrameCapture {
++    fn drop(&mut self) {
++        // SAFETY: retain_frame_capture transfers one native reference to this owner.
++        unsafe { (self.release)(self.ptr.as_ptr()) }
++    }
++}
++
+ impl RasterHost {
+     /// # Safety
+     ///
+@@ -775,9 +790,16 @@
+         unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
+     }
+ 
+-    pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64) {
++    pub fn retain_frame_capture(&self, context: CompositorContextId) -> Option<FrameCapture> {
++        // SAFETY: the host resolves this context and retains its live capture.
++        let ptr = unsafe { (self.0.retain_frame_capture)(self.host(), context.0) };
++        Some(FrameCapture { ptr: std::ptr::NonNull::new(ptr)?, release: self.0.release_frame_capture })
++    }
++
++    pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64, capture: Option<&FrameCapture>) {
++        let capture = capture.map_or(std::ptr::null_mut(), |capture| capture.ptr.as_ptr());
+         // SAFETY: the live presentation owns the published stores for this context.
+-        unsafe { (self.0.present_native_frame)(self.host(), presentation, context.0, content, damage, bitmap, scale) }
++        unsafe { (self.0.present_native_frame)(self.host(), presentation, context.0, content, damage, bitmap, scale, capture) }
+     }
+ 
+     pub fn create_store(
+--- a/Services/Compositor/Rust/src/core/presenting.rs
++++ b/Services/Compositor/Rust/src/core/presenting.rs
+@@ -36,6 +36,7 @@
+     viewport_rect: IntRect,
+     damage_rect: IntRect,
+     bitmap_id: i32,
++    capture: Option<crate::raster_host::FrameCapture>,
+     device_pixel_ratio: f64,
+     was_cancelled: bool,
+     was_delivered: bool,
+@@ -55,6 +56,7 @@
+     viewport_rect: IntRect,
+     damage_rect: IntRect,
+     bitmap_id: i32,
++    capture: Option<crate::raster_host::FrameCapture>,
+     device_pixel_ratio: f64,
+     publish_to_presentation: bool,
+     shows_in_remote_layer: bool,
+@@ -479,6 +481,7 @@
+             context_id,
+             viewport_rect: pending_frame.viewport_rect,
+             damage_rect: prepared_frame.damage_rect,
++            capture: self.raster.retain_frame_capture(context_id),
+             bitmap_id: prepared_frame.bitmap_id,
+             device_pixel_ratio: prepared_frame.device_pixel_ratio,
+             was_cancelled: false,
+@@ -518,6 +521,7 @@
+             context_id: present.context_id,
+             viewport_rect: present.viewport_rect,
+             damage_rect: present.damage_rect,
++            capture: present.capture.take(),
+             bitmap_id: present.bitmap_id,
+             device_pixel_ratio: present.device_pixel_ratio,
+             publish_to_presentation: present.publish_to_presentation,
+@@ -598,7 +602,7 @@
+         } else if presents_to_client && let Some(presentation) = presentation {
+             log_presented_frame();
+             if self.raster.accepts_native_surfaces(presentation.0) {
+-                self.raster.present_native_frame(presentation.0, context_id, delivery.viewport_rect, delivery.damage_rect, delivery.bitmap_id, delivery.device_pixel_ratio);
++                self.raster.present_native_frame(presentation.0, context_id, delivery.viewport_rect, delivery.damage_rect, delivery.bitmap_id, delivery.device_pixel_ratio, delivery.capture.as_ref());
+             } else {
+                 self.host.post_to_presentation(
+                     presentation,

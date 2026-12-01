@@ -101,7 +101,14 @@ struct Source final : AtomicRefCounted<Source> {
                 self->deliver(it->value.route, [status, headers = move(headers)](auto& callbacks) mutable { callbacks.headers(status, move(headers)); });
             },
             [self, id](ReadonlyBytes bytes) { self->body(id, bytes); },
-            [self, id](auto error) { self->finish(id, error); }
+            [self, id](auto error) { self->finish(id, error); },
+            [self, id](Vector<URL::URL> aliases, Vector<String> addresses) {
+                auto it = self->entries.find(id);
+                if (it == self->entries.end() || it->value.terminal) return;
+                self->deliver(it->value.route, [aliases = move(aliases), addresses = move(addresses)](auto& callbacks) mutable {
+                    callbacks.destination(move(aliases), move(addresses));
+                });
+            }
         });
         if (operation.is_error()) { finish(id, Requests::NetworkError::Unknown); return; }
         entries.find(id)->value.operation = operation.release_value();
@@ -140,6 +147,16 @@ public:
     Operation(NonnullRefPtr<OwnerHttpState> state, u64 id) : m_state(move(state)), m_id(id) { }
     ~Operation() override { cancel(); }
     void cancel() override { m_state->cancel(m_id); }
+    void allow_destination() override
+    {
+        VERIFY(m_state->owner.is_current_thread());
+        if (!m_state->routes.contains(m_id)) return;
+        m_state->source->post([id = m_id](Source& source) {
+            auto it = source.entries.find(id);
+            if (it != source.entries.end() && !it->value.terminal)
+                it->value.operation->allow_destination();
+        });
+    }
     void pause(bool paused) override
     {
         VERIFY(m_state->owner.is_current_thread());
@@ -183,7 +200,7 @@ ErrorOr<NonnullOwnPtr<NativeHttpOperation>> OwnerHttpBackend::start(NativeHttpRe
     if (!supports_protocol(request.url.scheme())) return Error::from_errno(ENOTSUP);
     if (m_state->routes.size() >= 64) return Error::from_errno(EBUSY);
     if (m_state->next == NumericLimits<u64>::max()) return Error::from_errno(EOVERFLOW);
-    NativeHttpRequest owned { request.method, request.url, request.headers, TRY(ByteBuffer::copy(request.body)), request.cache_mode, request.network_isolation_key, request.originating_page_id };
+    NativeHttpRequest owned { request.method, request.url, request.headers, TRY(ByteBuffer::copy(request.body)), request.cache_mode, request.network_isolation_key, request.originating_page_id, request.proxy, request.requires_destination_policy };
     auto id = m_state->next++;
     auto route = adopt_ref(*new Route(id, move(callbacks)));
     m_state->routes.set(id, route);

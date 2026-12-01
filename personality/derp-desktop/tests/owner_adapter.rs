@@ -432,7 +432,7 @@ extern "C" fn aluminos_derp_v1_forget(view: u64) {
     FORGOTTEN.with(|v| v.borrow_mut().push(view));
 }
 #[unsafe(no_mangle)]
-extern "C" fn aluminos_derp_v1_feed_deliver(view:u64,channel:u64,epoch:u64,kind:u32,_:aluminos_derp_desktop::feed::EventInput)->u32 {
+extern "C" fn aluminos_derp_v1_feed_deliver(view:u64,channel:u64,epoch:u64,kind:u32,_:aluminos_derp_desktop::feed::EventInput, completed:extern "C" fn(u64,u32),sequence:u64)->u32 {
     foreign();
     FEED_DELIVERIES.with(|d|d.borrow_mut().push((view,channel,epoch,kind)));
     if kind==0 {
@@ -442,6 +442,7 @@ extern "C" fn aluminos_derp_v1_feed_deliver(view:u64,channel:u64,epoch:u64,kind:
     }else if kind==1 {
         assert_eq!(adapter::aluminos_derp_v1_feed_drain(view,channel,epoch).accepted,1);
     }
+    completed(sequence,0);
     0
 }
 #[unsafe(no_mangle)]

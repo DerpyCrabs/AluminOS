@@ -1,9 +1,10 @@
 --- a/Services/Compositor/ConnectionFromClient.h
 +++ b/Services/Compositor/ConnectionFromClient.h
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,10 @@
   */
  
  #pragma once
++#include <AK/Platform.h>
 +#ifdef AK_OS_ALUMINOS
 +#    include <Compositor/NativePresentation.h>
 +#endif
@@ -20,10 +21,10 @@
  
 --- a/Services/Compositor/ConnectionFromClient.cpp
 +++ b/Services/Compositor/ConnectionFromClient.cpp
-@@ -100,6 +100,10 @@
-         .gpu_presentation_adapter_luid = gpu_presentation_adapter_luid,
+@@ -71,6 +71,10 @@
      };
      auto connection = ConnectionFromPresentation::construct(move(paired_transport.local), m_compositor_state, capabilities);
+     auto presentation_id = connection->presentation_id().value();
 +#ifdef AK_OS_ALUMINOS
 +    if (create_native_presentation)
 +        connection->set_native_presentation(create_native_presentation(presentation_id));
@@ -33,10 +34,11 @@
      });
 --- a/Services/Compositor/ConnectionFromPresentation.h
 +++ b/Services/Compositor/ConnectionFromPresentation.h
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,10 @@
   */
  
  #pragma once
++#include <AK/Platform.h>
 +#ifdef AK_OS_ALUMINOS
 +#    include <Compositor/NativePresentation.h>
 +#endif
@@ -53,14 +55,15 @@
  
      void set_on_death(Function<void()> on_death) { m_on_death = move(on_death); }
  
-@@ -49,6 +55,12 @@
- 
+@@ -44,6 +50,13 @@
      NonnullRefPtr<CompositorState> m_compositor_state;
+     PresentationId m_presentation_id;
      Function<void()> m_on_death;
 +#ifdef AK_OS_ALUMINOS
 +    bool accepts_native_surfaces() const override { return !!m_native_presentation; }
 +    void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) override;
 +    void close_native_presentation();
++    void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) override;
 +    OwnPtr<AluminOS::NativePresentation> m_native_presentation;
 +#endif
  };
@@ -68,7 +71,15 @@
  }
 --- a/Services/Compositor/ConnectionFromPresentation.cpp
 +++ b/Services/Compositor/ConnectionFromPresentation.cpp
-@@ -77,17 +77,47 @@
+@@ -6,6 +6,7 @@
+ 
+ #include <Compositor/ConnectionFromPresentation.h>
+ #include <LibIPC/Transport.h>
++#include <LibCore/EventLoop.h>
+ 
+ namespace Compositor {
+ 
+@@ -18,16 +19,55 @@
  
  ConnectionFromPresentation::~ConnectionFromPresentation()
  {
@@ -88,13 +99,16 @@
      if (auto on_death = move(m_on_death))
          on_death();
  }
- 
++
 +#ifdef AK_OS_ALUMINOS
 +void ConnectionFromPresentation::set_native_presentation(NonnullOwnPtr<AluminOS::NativePresentation> presentation)
 +{
 +    VERIFY(!m_native_presentation);
 +    presentation->set_release_callback([this](Web::CompositorContextId context, i32 bitmap) {
-+        if (is_bound_to(context)) m_compositor_state->presented_bitmap_ready_to_paint(context, bitmap);
++        Core::deferred_invoke([self = NonnullRefPtr { *this }, context, bitmap] {
++            if (self->is_bound_to(context))
++                self->m_compositor_state->presented_bitmap_ready_to_paint(context, bitmap);
++        });
 +    });
 +    m_native_presentation = move(presentation);
 +}
@@ -111,12 +125,17 @@
 +    VERIFY(m_native_presentation);
 +    m_native_presentation->allocate(context, move(ids), move(surfaces));
 +}
++void ConnectionFromPresentation::present_native_frame(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale)
++{
++    VERIFY(m_native_presentation);
++    m_native_presentation->present(context, content, damage, bitmap, scale);
++}
 +#endif
 +
+ 
  bool ConnectionFromPresentation::is_bound_to(Web::CompositorContextId context_id) const
  {
-     return m_compositor_state->presentation_for_context(context_id) == this;
-@@ -105,11 +135,23 @@
+@@ -46,6 +86,12 @@
  
  void ConnectionFromPresentation::did_retire_backing_stores(Web::CompositorContextId context_id, Vector<i32> bitmap_ids)
  {
@@ -129,27 +148,94 @@
      async_did_retire_backing_stores(context_id, move(bitmap_ids));
  }
  
- void ConnectionFromPresentation::did_present_frame(Web::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio)
- {
-+#ifdef AK_OS_ALUMINOS
-+    if (m_native_presentation) {
-+        m_native_presentation->present(context_id, content_rect, damage_rect, bitmap_id, device_pixel_ratio);
-+        return;
-+    }
-+#endif
-     async_did_present_frame(context_id, content_rect, damage_rect, bitmap_id, device_pixel_ratio);
- }
+--- a/Services/Compositor/CompositorState.h
++++ b/Services/Compositor/CompositorState.h
+@@ -43,6 +43,7 @@
  
-@@ -169,6 +211,12 @@
- 
- void ConnectionFromPresentation::presented_bitmap_ready_to_paint(Web::CompositorContextId context_id, i32 bitmap_id)
- {
-+#ifdef AK_OS_ALUMINOS
-+    if (m_native_presentation) {
-+        did_misbehave("Only the native presentation owns its buffer release capability");
-+        return;
+     virtual PresentationId presentation_id() const = 0;
+     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
++    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) { VERIFY_NOT_REACHED(); }
+     virtual bool accepts_native_surfaces() const { return false; }
+     virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
+     virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -1636,6 +1636,11 @@
+         .accepts_native_surfaces = [](void* host, u64 id) {
+             auto* client = state_of(host).presentation_if_present(PresentationId { id });
+             return client && client->accepts_native_surfaces();
++        },
++        .present_native_frame = [](void* host, u64 id, u64 context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale) {
++            auto* client = state_of(host).presentation_if_present(PresentationId { id });
++            VERIFY(client && client->accepts_native_surfaces());
++            client->present_native_frame(Context { context }, content, damage, bitmap, scale);
+         },
+         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, void* window_server, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, static_cast<WindowServer*>(window_server), *new_store); },
+         .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -381,6 +381,7 @@
+     /// Arguments: the context, the kind and size of the store, the window server that shows it, if one does, and where
+     /// the store is written.
+     pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
++    pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64),
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
+     /// them, and the stores with their images, which it takes over.
+@@ -766,6 +767,11 @@
+     pub fn accepts_native_surfaces(&self, presentation: u64) -> bool {
+         // SAFETY: the raster host owns the presentation registry.
+         unsafe { (self.0.accepts_native_surfaces)(self.host(), presentation) }
 +    }
-+#endif
-     if (!is_bound_to(context_id))
-         return;
-     m_compositor_state->presented_bitmap_ready_to_paint(context_id, bitmap_id);
++
++    pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64) {
++        // SAFETY: the live presentation owns the published stores for this context.
++        unsafe { (self.0.present_native_frame)(self.host(), presentation, context.0, content, damage, bitmap, scale) }
+     }
+ 
+     pub fn create_store(
+--- a/Services/Compositor/Rust/src/core/presenting.rs
++++ b/Services/Compositor/Rust/src/core/presenting.rs
+@@ -597,16 +597,20 @@
+             self.raster.release_store_later(context_id, delivery.bitmap_id);
+         } else if presents_to_client && let Some(presentation) = presentation {
+             log_presented_frame();
+-            self.host.post_to_presentation(
+-                presentation,
+-                compositor_presentation_client::messages::DidPresentFrame {
+-                    context_id,
+-                    content_rect: delivery.viewport_rect,
+-                    damage_rect: delivery.damage_rect,
+-                    bitmap_id: delivery.bitmap_id,
+-                    device_pixel_ratio: delivery.device_pixel_ratio,
+-                },
+-            );
++            if self.raster.accepts_native_surfaces(presentation.0) {
++                self.raster.present_native_frame(presentation.0, context_id, delivery.viewport_rect, delivery.damage_rect, delivery.bitmap_id, delivery.device_pixel_ratio);
++            } else {
++                self.host.post_to_presentation(
++                    presentation,
++                    compositor_presentation_client::messages::DidPresentFrame {
++                        context_id,
++                        content_rect: delivery.viewport_rect,
++                        damage_rect: delivery.damage_rect,
++                        bitmap_id: delivery.bitmap_id,
++                        device_pixel_ratio: delivery.device_pixel_ratio,
++                    },
++                );
++            }
+         }
+         self.resize_backing_stores_if_needed(context_id, now);
+         self.schedule_pending_present_frame_if_unblocked(context_id, now);
+--- a/Services/Compositor/Rust/src/core/messages.rs
++++ b/Services/Compositor/Rust/src/core/messages.rs
+@@ -1087,6 +1087,9 @@
+     }
+ 
+     fn presented_bitmap_ready_to_paint(&mut self, message: PresentedBitmapReadyToPaint) -> Result<(), Misbehavior> {
++        if self.core.raster.accepts_native_surfaces(self.presentation_id.0) {
++            return Err(Misbehavior("Only the native presentation may release its buffers"));
++        }
+         if self.core.is_bound_to(message.context_id, self.presentation_id) {
+             self.core
+                 .presented_store_released(message.context_id, message.bitmap_id, self.now);

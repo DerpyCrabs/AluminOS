@@ -47,7 +47,7 @@ if __name__ == "__main__":
         "-DALUMINOS_CURRENT_WEB=" + ("ON" if args.web else "OFF"),
         "-DALUMINOS_CURRENT_PAGE=" + ("ON" if args.page else "OFF"),
         "-DALUMINOS_CURRENT_GPU_PAGE=" + ("ON" if args.gpu_page else "OFF"),
-        "-DALUMINOS_CURRENT_BROWSER=" + ("ON" if args.browser else "OFF"),
+        "-DALUMINOS_CURRENT_BROWSER=" + ("ON" if args.browser or args.skia_build else "OFF"),
         "-DALUMINOS_CURRENT_DESKTOP=" + ("ON" if args.desktop else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]

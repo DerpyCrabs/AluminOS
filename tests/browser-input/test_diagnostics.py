@@ -70,7 +70,8 @@ mod memory_probe;
 #[path="''' + str(ROOT / "kernel/src/browser_diagnostics.rs") + '''"]
 mod browser_diagnostics;
 mod aluminos_http { pub mod worker {
-    pub enum Data { Headers{status:u16,fields:Vec<()>}, Body(Vec<u8>) }
+    pub struct DestinationAnswer { pub addresses: Vec<[u8; 4]> }
+    pub enum Data { Headers{status:u16,fields:Vec<()>}, Destination(DestinationAnswer), Body(Vec<u8>) }
     #[derive(Debug)] pub enum Terminal {Http(u32)}
     pub enum Output {Data(Data),Terminal(Terminal)}
 }}
@@ -95,10 +96,12 @@ fn main() {
     assert_eq!(CONSOLE.load(Ordering::Relaxed), 0);
     native_response_diagnostic(7,0,&Output::Data(Data::Headers{status:200,fields:vec![()]}));
     native_response_diagnostic(7,588*1378,&Output::Terminal(Terminal::Http(9)));
-    assert_eq!(CONSOLE.load(Ordering::Relaxed), 2);
+    native_response_diagnostic(8,0,&Output::Data(Data::Destination(aluminos_http::worker::DestinationAnswer{addresses:vec![[127,0,0,1]]})));
+    assert_eq!(CONSOLE.load(Ordering::Relaxed), 3);
     let records = RECORDS.lock().unwrap();
     assert!(records.contains(&format!("id=7 bytes={}", 588 * 1378)));
     assert!(records.contains("id=7 finish=9"));
+    assert!(records.contains("id=8 destination-addresses=1"));
 }
 ''')
         binary = archive / "response"

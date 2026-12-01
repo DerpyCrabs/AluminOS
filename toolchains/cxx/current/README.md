@@ -1,6 +1,6 @@
 # Current Ladybird port
 
-`source.lock` pins Ladybird `51ef0d743ceca25863847f8cea208c1c6f7031ce`.
+`source.lock` pins the DerpBird engine fork at `032f4b1c8cc1bdc69983c5973b328384054903ed`.
 The same current engine, shell and native runtime build for x86_64 and aarch64.
 Compiler ABI and graphics backend are separate inputs. Mind uses NVIDIA
 passthrough; Sparks use ARM KVM and virtual graphics. The January engine and

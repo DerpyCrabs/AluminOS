@@ -1,8 +1,8 @@
 --- a/Services/Compositor/SkiaBackendContext.h
 +++ b/Services/Compositor/SkiaBackendContext.h
-@@ -64,6 +64,10 @@
-     void check_async_work_completion();
-     size_t resource_cache_bytes() const;
+@@ -71,6 +71,10 @@
+     // texture over an IOSurface aborts the process, rather than failing.
+     bool can_hold_texture_of_size(IntSize) const;
      virtual GrDirectContext* sk_context() const = 0;
 +#ifdef AK_OS_ALUMINOS
 +    // Only the matching native device may sample a decoded image lease.
@@ -13,7 +13,7 @@
      virtual VulkanContext const& vulkan_context() = 0;
 --- a/Services/Compositor/VideoFrameSkia.cpp
 +++ b/Services/Compositor/VideoFrameSkia.cpp
-@@ -26,7 +26,7 @@
+@@ -31,7 +31,7 @@
  
  namespace Compositor {
  
@@ -22,7 +22,7 @@
  sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const&, Media::CodingIndependentCodePoints, Gfx::SkiaBackendContext&)
  {
      return nullptr;
-@@ -257,6 +257,12 @@
+@@ -262,6 +262,12 @@
  
  static sk_sp<SkImage> image_for_video_surface(Media::VideoFrame const& frame, Media::VideoSurface const& surface, Gfx::SkiaBackendContext& skia_backend_context)
  {
@@ -35,54 +35,90 @@
      auto sender_id = frame.storage()->sender_id();
      VideoSurfaceImageKey key { sender_id, surface.id() };
  
-@@ -290,6 +296,7 @@
+@@ -295,6 +301,7 @@
          cached_image->shown_frame_id = frame.id();
      }
      return cached_image->image;
 +#endif
  }
  
- static Gfx::ColorSpace color_space_of(Media::VideoFrame const& frame)
+ static bool frame_holds_high_dynamic_range(Media::VideoFrame const& frame)
 --- a/Services/Compositor/PaintingSurface.h
 +++ b/Services/Compositor/PaintingSurface.h
-@@ -11,4 +11,5 @@
+@@ -8,6 +8,7 @@
+ 
+ #include <AK/Function.h>
+ #include <AK/Noncopyable.h>
++#include <AK/Vector.h>
  #include <AK/NonnullOwnPtr.h>
  #include <AK/RefPtr.h>
-+#include <AK/Vector.h>
- #include <Compositor/SkiaBackendContext.h>
- #include <LibGfx/Color.h>
-@@ -53,4 +54,10 @@
-
-     Function<void(PaintingSurface&)> on_flush;
-+#ifdef AK_OS_ALUMINOS
-+    // Metadata for the video resources selected into this immutable raster.
-+    // Empty for a raster without video; repeated frames retain their identity.
-+    struct NativeVideoSample { u64 id; i64 timestamp_ns; i64 duration_ns; i64 sampled_ns; i64 clock_ns; u64 clock_epoch; u32 clock_flags; };
-+    Vector<NativeVideoSample> native_video_samples;
-+#endif
-
-     // A surface whose pixels are in the color space, which is sRGB unless one is given.
---- a/Services/Compositor/ContextPresenter.cpp
-+++ b/Services/Compositor/ContextPresenter.cpp
-@@ -330,4 +330,18 @@
- #endif
-     remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
-+#ifdef AK_OS_ALUMINOS
-+    back_store.native_video_samples.clear_with_capacity();
-+    for (auto const& [id, handle] : m_scene.video_sink_handles()) {
-+        auto sink = m_scene.resource_storage().video_sink(Compositing::VideoSinkResourceId { id });
-+        if (!sink) continue;
-+        auto video = sink->current_frame();
-+        if (video) {
-+            auto now = MonotonicTime::now();
-+            auto clock = sink->native_time_state(now);
-+            u32 flags = u32(clock.native_audio_driven) | (u32(clock.native_progression == Media::MediaTimeProgression::Advancing) << 1);
-+            back_store.native_video_samples.append({video->id(), video->timestamp().to_nanoseconds(), video->duration().to_nanoseconds(), now.nanoseconds(), clock.time.to_nanoseconds(), clock.native_epoch, flags});
-+        }
-+    }
-+#endif
-
-     return PreparedFrame {
+ #include <AK/kmalloc.h>
+@@ -56,6 +57,17 @@
+         TopLeft,
+         BottomLeft,
+     };
++
++    struct NativeVideoSample {
++        u64 id;
++        i64 timestamp_ns;
++        i64 duration_ns;
++        i64 sampled_ns;
++        i64 clock_ns;
++        u64 clock_epoch;
++        u32 clock_flags;
++    };
++    Vector<NativeVideoSample>& native_video_samples();
+ 
+     enum class TextAntialiasing {
+         Grayscale,
+--- a/Services/Compositor/PaintingSurface.cpp
++++ b/Services/Compositor/PaintingSurface.cpp
+@@ -45,7 +45,13 @@
+     RefPtr<Bitmap> bitmap;
+     bool wraps_shared_image { false };
+     Function<void(PaintingSurface&)> on_flush {};
++    Vector<NativeVideoSample> native_video_samples {};
+ };
++
++Vector<PaintingSurface::NativeVideoSample>& PaintingSurface::native_video_samples()
++{
++    return impl().native_video_samples;
++}
+ 
+ void PaintingSurface::destroy_impl(void* impl)
+ {
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -1643,7 +1643,28 @@
+             return state_of(host).build_sublayers(Context { context_id }, sublayers);
+         },
+         .destroy_sublayers = [](void* sublayers) { delete static_cast<Vector<RemoteSublayer>*>(sublayers); },
+-        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
++        .submit_frame = [](void* host, u64 id, Gfx::PaintingSurface const* surface) {
++            auto& state = state_of(host);
++            auto* target = const_cast<Gfx::PaintingSurface*>(surface);
++            if (target) {
++                auto& samples = target->native_video_samples();
++                samples.clear_with_capacity();
++                auto& context = state.presented_context(Context { id });
++                auto now = MonotonicTime::now();
++                for (auto handle : context.raster_targets.drawn_video_sinks()) {
++                    auto* sink = state.video_sink_state(context.web_content_client, handle);
++                    if (!sink || !sink->sink)
++                        continue;
++                    auto frame = sink->sink->current_frame();
++                    if (!frame)
++                        continue;
++                    auto clock = sink->sink->native_time_state(now);
++                    auto flags = u32(clock.native_audio_driven) | (u32(clock.native_progression == Media::MediaTimeProgression::Advancing) << 1);
++                    samples.append({ frame->id(), frame->timestamp().to_nanoseconds(), frame->duration().to_nanoseconds(), now.nanoseconds(), clock.time.to_nanoseconds(), clock.native_epoch, flags });
++                }
++            }
++            return state.submit_frame(target);
++        },
+         .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
+         .create_window_server = [](void*, RustFFI::FfiCppObject* window_server) {
+             auto created = WindowServer::try_create_for_presentation();
 --- a/Libraries/LibMedia/MediaTime.h
 +++ b/Libraries/LibMedia/MediaTime.h
 @@ -159,4 +159,9 @@

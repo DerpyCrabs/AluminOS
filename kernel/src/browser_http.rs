@@ -74,10 +74,15 @@ impl Channel {
         if result.is_ok() { self.wake_worker(); }
         result
     }
-    pub(crate) fn submit_streamed(&self, work: Work) -> Result<Key, Error> {
-        let result = self.supervisor.with(|state| state.submit_streamed(work)).map_err(|_| Error::Capacity);
+    pub(crate) fn submit_streamed(&self, work: Work, policy: bool) -> Result<Key, Error> {
+        let result = self.supervisor.with(|state| if policy { state.submit_with_policy(work) } else { state.submit_streamed(work) }).map_err(|_| Error::Capacity);
         if result.is_ok() { self.wake_worker(); }
         result
+    }
+    pub(crate) fn allow_destination(&self, key: Key) -> bool {
+        let changed = self.supervisor.with(|state| state.allow_destination(key));
+        if changed { self.wake_worker(); }
+        changed
     }
     pub(crate) fn pause_response(&self, key: Key, paused: bool) -> bool {
         let changed = self.supervisor.with(|state| state.pause_response(key, paused));
@@ -245,6 +250,10 @@ unsafe extern "C" fn deliver(pointer: *mut core::ffi::c_void) {
     // native buffers/descriptors only for this call; no lock or IRQ mask spans it.
     unsafe {
         match &capture.delivery.as_ref().expect("HTTP lease").completion().output {
+            Output::Data(Data::Destination(answer)) => {
+                let aliases: Vec<_> = answer.aliases.iter().map(|name| aluminos_browser_services::Bytes::from_slice(name.as_bytes())).collect();
+                aluminos_browser_v2_destination(capture.cpp, aliases.as_ptr(), aliases.len(), answer.addresses.as_ptr().cast(), answer.addresses.len());
+            }
             Output::Data(Data::Headers { status, .. }) => (callbacks.headers)(capture.cpp, u32::from(*status), capture.headers.as_ptr(), capture.headers.len()),
             Output::Data(Data::Body(bytes)) => (callbacks.chunk)(capture.cpp, aluminos_browser_services::Bytes::from_slice(bytes)),
             Output::Terminal(terminal) => (callbacks.finish)(capture.cpp, terminal_error(terminal)),
@@ -262,3 +271,7 @@ unsafe extern "C" fn destroy(pointer: *mut core::ffi::c_void) {
 }
 
 impl crate::usb_storage::RequestWake for Channel{fn request(&self){self.irq_wake();}}
+
+unsafe extern "C" {
+    fn aluminos_browser_v2_destination(id: u64, aliases: *const aluminos_browser_services::Bytes, count: usize, addresses: *const u8, address_count: usize);
+}

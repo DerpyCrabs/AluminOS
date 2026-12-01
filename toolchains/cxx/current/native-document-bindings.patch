@@ -25,17 +25,23 @@
      virtual void connect_to_test_endpoint(IPC::TransportHandle handle) override;
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -12,1 +12,2 @@
+@@ -9,6 +9,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+ 
 +#include <LibWeb/DOM/Event.h>
  #include <AK/Debug.h>
-@@ -475,6 +475,21 @@
-     }
+ #include <AK/JsonArray.h>
+ #include <AK/JsonObject.h>
+@@ -223,6 +224,22 @@
+     });
  }
  
 +void ConnectionFromClient::install_native_document_bindings(Web::PageId page_id, Web::HTML::CrossProcessId document_id, NonnullRefPtr<AluminOS::NativeDocumentBindings> bindings)
 +{
 +#ifdef AK_OS_ALUMINOS
 +    if (auto page = this->page(page_id); page.has_value()) {
++        if (!page->page().has_local_traversable()) return;
 +        auto document = page->page().local_traversable()->active_document();
 +        if (!document || document->id() != document_id || !bindings->allows(document->url()) || !document->is_fully_active()) return;
 +        auto& realm = document->window()->principal_realm();
@@ -47,6 +53,6 @@
 +#endif
 +}
 +
- void ConnectionFromClient::connect_to_native_web_ui(Web::PageId page_id, Web::HTML::CrossProcessId document_id, IPC::TransportHandle handle)
+ void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
  {
- #ifdef AK_OS_ALUMINOS
+     auto* font_provider = MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));

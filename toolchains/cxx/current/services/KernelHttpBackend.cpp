@@ -4,6 +4,7 @@
 #include <AK/RefCounted.h>
 #include <AK/ThreadID.h>
 #include <LibCore/EventLoop.h>
+#include <LibURL/Parser.h>
 #include <errno.h>
 
 namespace AluminOS {
@@ -11,10 +12,11 @@ namespace {
 enum class Phase { Active, Terminal, Cancelled };
 struct State final : RefCounted<State> {
     AK_ALLOC_WITH_KMALLOC;
-    State(u64 identity, KernelHttpBackend::Driver value, NativeHttpCallbacks hooks)
-        : id(identity), driver(value), callbacks(move(hooks)) { }
+    State(u64 identity, KernelHttpBackend::Driver value, URL::URL const& origin, NativeHttpCallbacks hooks)
+        : id(identity), driver(value), url(origin), callbacks(move(hooks)) { }
     u64 id;
     KernelHttpBackend::Driver driver;
+    URL::URL url;
     NativeHttpCallbacks callbacks;
     Phase phase { Phase::Active };
     KernelHttpBackend::Observation observation;
@@ -66,6 +68,14 @@ public:
         m_state->driver.cancel(m_state->id);
         m_state->finish_observation();
     }
+    void allow_destination() override
+    {
+        assert_owner();
+        if (m_state->phase != Phase::Active) return;
+        auto status = m_state->driver.allow_destination(m_state->id);
+        if (status && status != ALUMINOS_BROWSER_NETWORK_CANCELLED)
+            KernelHttpBackend::finish(m_state->id, status);
+    }
     void pause(bool paused) override
     {
         assert_owner();
@@ -101,6 +111,10 @@ ErrorOr<NonnullOwnPtr<NativeHttpOperation>> KernelHttpBackend::start(NativeHttpR
 {
     assert_owner();
     m_driver.assert_owner();
+    if (request.requires_destination_policy && (!m_driver.start_with_policy || !m_driver.allow_destination))
+        return Error::from_errno(ENOTSUP);
+    if (request.proxy.has_value() && (!m_driver.start_http_proxy || request.proxy->type != HTTP::Proxy::Type::HTTP || !request.proxy->userinfo.is_empty()))
+        return Error::from_errno(ENOTSUP);
     if (!supports_protocol(request.url.scheme())) return Error::from_errno(ENOTSUP);
     if (next_id == NumericLimits<u64>::max()) return Error::from_errno(EOVERFLOW);
     auto id = ++next_id;
@@ -114,9 +128,13 @@ ErrorOr<NonnullOwnPtr<NativeHttpOperation>> KernelHttpBackend::start(NativeHttpR
     // fresh TCP connection and has no response cache or cookie jar. Passing the
     // isolation key through a future ABI can enable partitioned ticket reuse;
     // dropping the key must never enable the legacy unpartitioned TLS cache.
-    auto state = adopt_ref(*new State(id, m_driver, move(callbacks)));
+    auto state = adopt_ref(*new State(id, m_driver, request.url, move(callbacks)));
     active.set(id, state);
-    auto status = m_driver.start(&native);
+    auto status = request.requires_destination_policy
+        ? m_driver.start_with_policy(&native, request.proxy.has_value() ? borrow(request.proxy->host) : AluminosBrowserBytes {}, request.proxy.has_value() ? request.proxy->port : 0)
+        : request.proxy.has_value()
+        ? m_driver.start_http_proxy(&native, borrow(request.proxy->host), request.proxy->port)
+        : m_driver.start(&native);
     if (status) {
         active.remove(id);
         state->phase = Phase::Cancelled;
@@ -124,6 +142,29 @@ ErrorOr<NonnullOwnPtr<NativeHttpOperation>> KernelHttpBackend::start(NativeHttpR
     }
     if (m_observer) state->observation = m_observer(request.originating_page_id, id, request.url);
     return make<Operation>(move(state));
+}
+void KernelHttpBackend::destination(u64 id, AluminosBrowserBytes const* names, size_t count, uint8_t const* ips, size_t ip_count)
+{
+    auto state = lookup(id);
+    if (!state) return;
+    Vector<URL::URL> aliases;
+    Vector<String> addresses;
+    for (size_t i = 0; i < count; ++i) {
+        auto host = URL::Parser::parse_host(StringView(reinterpret_cast<char const*>(names[i].data), names[i].size));
+        if (!host.has_value()) {
+            state->driver.cancel(id);
+            finish(id, ALUMINOS_BROWSER_NETWORK_DNS);
+            return;
+        }
+        auto url = state->url;
+        url.set_host(*host);
+        aliases.append(move(url));
+    }
+    for (size_t i = 0; i < ip_count; ++i) {
+        auto ip = ips + 4 * i;
+        addresses.append(MUST(String::formatted("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])));
+    }
+    state->callbacks.destination(move(aliases), move(addresses));
 }
 void KernelHttpBackend::headers(u64 id, u32 status, AluminosBrowserHeader const* headers, size_t count)
 {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebView/Application.h>
 #include "../../../../personality/browser-shell/ViewMetadata.h"
 #include <AluminOSNativeRuntime/NativeFrameCapture.h>
@@ -16,13 +17,14 @@ public:
     static ErrorOr<NonnullOwnPtr<NativeBrowser>> create(Main::Arguments const&, Core::EventLoop&, Optional<ByteString> binary_path = {});
     ~NativeBrowser() override;
     ErrorOr<NonnullRefPtr<WebView::WebContentPage>> open_page_for_new_tab(WebView::IsPrivate) override;
+    ErrorOr<ChildFrameWebContentProcess> launch_child_frame_web_content_process(WebView::IsPrivate, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) override;
 private:
     NativeBrowser(Core::EventLoop&, Optional<ByteString> binary_path);
     Core::EventLoop& create_platform_event_loop() override { return m_loop; }
     bool should_coordinate_browser_process() const override { return false; }
     bool should_use_os_geolocation() const override { return false; }
     bool supports_spare_web_content_process() const override { return false; }
-    WebView::SiteIsolationMode default_site_isolation_mode() const override;
+    WebView::TabProcesses tab_processes() const override;
     void create_platform_options(WebView::BrowserOptions&, WebView::RequestServerOptions&, WebView::WebContentOptions&) override;
     Core::EventLoop& m_loop;
     RefPtr<WebView::WebContentClient> m_shared_client;
@@ -34,6 +36,10 @@ public:
     NativeBrowserView(u64 native_id, Web::DevicePixelSize, bool displayed = true);
     bool displayed() const { return m_displayed; }
     ~NativeBrowserView() override;
+    Function<void(u64 previous_page, u64 current_page)> on_page_replaced;
+    Function<void(ByteString)> on_clipboard_write;
+    Function<void(u64)> on_clipboard_read;
+    void finish_clipboard_read(u64 request, Optional<ByteString>);
     void resize(Web::DevicePixelSize);
     void retire(NonnullRefPtr<NativeRetirement>);
     AluminOSShell::ViewMetadata metadata() const;
@@ -47,6 +53,18 @@ public:
     Gfx::IntPoint to_content_position(Gfx::IntPoint point) const override { return point; }
     Gfx::IntPoint to_widget_position(Gfx::IntPoint point) const override { return point; }
 private:
+    void did_change_display_page() override;
+    void will_restore_after_crash() override;
+    RefPtr<NativeDocumentBindings> m_trusted_bindings;
+    Optional<Web::HTML::SessionHistoryEntryIdentity> m_trusted_history_entry;
+    Optional<Web::PageId> m_pending_binding_restore;
+    bool m_has_binding_restore_listener { false };
+    Optional<u64> m_display_page_id;
+    RefPtr<NativeFrameCapture> m_frame_capture;
+    void insert_clipboard_item(Web::Clipboard::SystemClipboardItem) override;
+    void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)>) const override;
+    mutable u64 m_next_clipboard_read { 0 };
+    mutable HashMap<u64, Function<void(Web::Clipboard::SystemClipboardItem)>> m_clipboard_reads;
     friend class NativeWebUI;
     Optional<Web::HTML::CrossProcessId> m_web_ui_document;
     Optional<Web::HTML::CrossProcessId> m_native_bindings_document;

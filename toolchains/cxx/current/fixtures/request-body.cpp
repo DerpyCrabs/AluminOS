@@ -34,10 +34,19 @@ private:
     void die() override { AluminOS::NativeComponent::request_exit(0); }
     Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override { return { true }; }
     Messages::RequestServer::GetClientIdResponse get_client_id() override { return { 71 }; }
-    void start_request(u64 request_id, ByteString method, URL::URL url, Vector<HTTP::Header> request_headers, ByteBuffer request_body, HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> network_isolation_key, HTTP::Cookie::IncludeCredentials include_credentials, bool create_transfer_lease, Optional<u32> address_selection_hint, bool notify_on_cache_miss, i32 originating_process_id, u64 originating_page_id) override { VERIFY(!m_id.has_value()); m_id = request_id;
-        async_headers_became_available(request_id, {}, 200, {}, {}, 0, {}, Requests::CacheState::NotCached, "HTTP/1.1"sv);
-        fill(); }
-    void adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease) override { VERIFY_NOT_REACHED(); }
+    void resolve_canonical_url_policy(u64, u64, bool, bool) override { VERIFY_NOT_REACHED(); }
+    void resolve_request_header_policy(u64, u64, bool, bool) override { VERIFY_NOT_REACHED(); }
+    void resolve_response_header_policy(u64, u64, u8, bool) override { VERIFY_NOT_REACHED(); }
+    void start_request(u64 request_id, ByteString, URL::URL url, Vector<HTTP::Header>, ByteBuffer,
+        HTTP::CacheMode, Optional<HTTP::NetworkIsolationKey>, HTTP::Cookie::IncludeCredentials,
+        bool, Optional<u32>, bool, u64, HTTP::Cookie::SameSiteContext, bool, u8) override
+    {
+        VERIFY(!m_id.has_value());
+        m_id = request_id;
+        async_headers_became_available(request_id, url, {}, 200, {}, Requests::CacheState::NotCached, "HTTP/1.1"sv, {}, {});
+        fill();
+    }
+    void adopt_request(int, u64, u64, bool, Optional<int>) override { VERIFY_NOT_REACHED(); }
     void release_request_transfer_lease(int source_client_id, u64 source_request_id) override { VERIFY_NOT_REACHED(); }
     void native_body_consumed(u64 request_id) override { VERIFY(m_id == request_id && m_outstanding); --m_outstanding;
         m_observed.credits.fetch_add(1); if (!m_stopped) fill(); }
@@ -46,9 +55,9 @@ private:
     void import_request(u64 request_id, Requests::ExportedRequest exported_request, bool create_transfer_lease) override { VERIFY_NOT_REACHED(); }
     void ensure_connection(u64 request_id, URL::URL url, ::RequestServer::CacheLevel cache_level) override { VERIFY_NOT_REACHED(); }
     void resolve_host(u64 lookup_id, ByteString host) override { VERIFY_NOT_REACHED(); }
-    Messages::RequestServer::StoreCacheAssociatedDataResponse store_cache_associated_data(Optional<HTTP::NetworkIsolationKey> network_isolation_key, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, Optional<u64> vary_key, HTTP::CacheEntryAssociatedData associated_data, Core::AnonymousBuffer data) override { VERIFY_NOT_REACHED(); }
-    Messages::RequestServer::RetrieveCacheAssociatedDataResponse retrieve_cache_associated_data(Optional<HTTP::NetworkIsolationKey> network_isolation_key, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, Optional<u64> vary_key, HTTP::CacheEntryAssociatedData associated_data) override { VERIFY_NOT_REACHED(); }
-    void websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers) override { VERIFY_NOT_REACHED(); }
+    void resolve_websocket_canonical_policy(u64, u64, bool) override { VERIFY_NOT_REACHED(); }
+    void websocket_connect(u64, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString,
+        Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, u64, HTTP::Cookie::SameSiteContext, u8) override { VERIFY_NOT_REACHED(); }
     void websocket_send(u64 websocket_id, bool is_text, ByteBuffer data) override { VERIFY_NOT_REACHED(); }
     void websocket_send_shared(u64 websocket_id, bool is_text, Core::AnonymousBuffer data) override { VERIFY_NOT_REACHED(); }
     void websocket_close(u64 websocket_id, u16 code, ByteString reason) override { VERIFY_NOT_REACHED(); }
@@ -74,7 +83,7 @@ static void run_body_case(unsigned mode)
         return make<Service>(TRY(handle.create_transport()), observed);
     }, 2 * MiB));
     RefPtr<Requests::RequestClient> client = MUST(try_make_ref_counted<Requests::RequestClient>(move(pair.local), 71));
-    auto request = client->start_request("GET", URL::Parser::basic_parse("https://example.invalid/stream"sv).value());
+    auto request = client->start_request("GET", URL::Parser::basic_parse("https://example.invalid/stream"sv).value(), HTTP::Cookie::SameSiteContext::same_site());
     VERIFY(request);
     size_t received = 0;
     bool finished = false, cancelled = false, expired = false;

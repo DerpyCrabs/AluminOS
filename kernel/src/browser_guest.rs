@@ -112,6 +112,8 @@ fn foreground_console(mut f:impl FnMut(&mut board::Console)) {
     }
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn aluminos_derpbird_qualification_requested()->u32 { u32::from(crate::browser_diagnostics::BrowserProfile::DerpBirdEngine.selected()) }
+#[unsafe(no_mangle)]
 pub extern "C" fn aluminos_speedometer_requested()->u32 { u32::from(crate::browser_diagnostics::BrowserProfile::speedometer()) }
 pub(crate) fn mesa_compiler_enter() {
     let (_,bottom,top)=current_scheduler().current_task_stack().unwrap_or_else(||fatal());
@@ -149,6 +151,7 @@ pub(crate) fn native_response_diagnostic(cpp: u64, total: u64, output: &aluminos
     // Completion. A normal response record is required by the lifecycle gate.
     foreground_console(|c| match output {
         Output::Data(Data::Headers { status, fields }) => { written=writeln!(c, "AluminOS: browser-response id={cpp} headers={status} fields={}", fields.len()).is_ok(); }
+        Output::Data(Data::Destination(answer)) => { written = writeln!(c, "AluminOS: browser-response id={cpp} destination-addresses={}", answer.addresses.len()).is_ok(); }
         Output::Data(Data::Body(_)) => unreachable!(),
         Output::Terminal(terminal) => {
             if total != 0 { writeln!(c, "AluminOS: browser-response id={cpp} bytes={total}").ok(); }
@@ -270,6 +273,12 @@ fn scheduler_access()->crate::personality_backend::NativeSchedulerAccess {
 }
 pub(crate) static FOREGROUND_TASK: aluminos_scheduler::TaskObservation = aluminos_scheduler::TaskObservation::new();
 fn current_scheduler()->&'static NativeScheduler {require(scheduler_access().current())}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_browser_v1_web_content_home() -> usize {
+    let owner = current_scheduler().target().cpu().unwrap_or(0);
+    require(crate::thread_affinity::web_content_home(crate::browser_smp::homes().cpu_count(), owner)
+        .ok_or("WebContent placement"))
+}
 fn children()->Option<&'static personality_threads::Backend>{
     // SAFETY: complete immutable backend is published once and retained forever.
     unsafe { CHILDREN.load(Ordering::Acquire).as_ref() }
@@ -525,7 +534,12 @@ fn setup(boot: Boot) -> Started {
     require(unsafe {runtime.register_tcb(initial().tls.tcb_pointer() as *mut c_void,assigned)});
     // General browser workers use independent homes. Device services must
     // publish work to their explicit owner, never pin the whole browser here.
-    let reserved_workers=alloc::vec![current_scheduler().target().cpu().unwrap_or(0)];
+    let owner = current_scheduler().target().cpu().unwrap_or(0);
+    let cpus = crate::browser_smp::homes().cpu_count();
+    let mut reserved_workers = alloc::vec![owner];
+    if cpus > 2 {
+        reserved_workers.push(require(crate::thread_affinity::web_content_home(cpus, owner).ok_or("WebContent placement")));
+    }
     let children: &'static personality_threads::Backend = Box::leak(Box::new(require(unsafe {
         personality_threads::Backend::new(host,frames,scheduler_access(),backend,prepared.tls,
             prepared.initialized(),&aluminos_libc_tcb_layout_v1,

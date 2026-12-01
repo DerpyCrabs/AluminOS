@@ -1,77 +1,97 @@
---- a/Services/Compositor/ContextPresenter.h
-+++ b/Services/Compositor/ContextPresenter.h
-@@ -125,6 +125,9 @@
+--- a/Services/Compositor/CompositorState.h
++++ b/Services/Compositor/CompositorState.h
+@@ -194,6 +194,7 @@
+         PresentedContext(CompositorStateWebContentClient&, OwnedCanvasSurfaces);
  
-     Optional<PreparedFrame> prepare_frame(DisplayListPlayerSkia&, PendingFrame, FrameContent const&);
-     void did_submit_prepared_frame(Gfx::IntRect);
-+#ifdef AK_OS_ALUMINOS
-+    void invalidate_native_presentation_metadata() { m_native_metadata_dirty = true; }
-+#endif
-     bool present_synchronously(DisplayListPlayerSkia&, FrameContent const&);
-     void paint_screenshot(DisplayListPlayerSkia&, Gfx::ShareableBitmap&, FrameContent const&);
- 
-@@ -178,6 +181,9 @@
-     Optional<PendingFrame> m_pending_present_frame;
-     bool m_pending_present_frame_scheduled { false };
-     Optional<Gfx::IntRect> m_presented_frame;
-+#ifdef AK_OS_ALUMINOS
-+    bool m_native_metadata_dirty { false };
-+#endif
- };
- 
- }
---- a/Services/Compositor/ContextPresenter.cpp
-+++ b/Services/Compositor/ContextPresenter.cpp
-@@ -305,7 +305,11 @@
- 
-     auto damage_rect = frame_damage_for(pending_frame, frame_content);
-     // NB: A changed content rect must still reach the client even if the pixels are identical.
--    if (damage_rect.is_empty() && m_presented_frame == pending_frame.viewport_rect) {
-+    if (damage_rect.is_empty() && m_presented_frame == pending_frame.viewport_rect
-+#ifdef AK_OS_ALUMINOS
-+        && !m_native_metadata_dirty
-+#endif
-+    ) {
-         remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
-         return {};
-     }
-@@ -315,13 +319,21 @@
-         return {};
-     }
-     auto& back_store = render_target->surface;
--    paint_current_display_list(display_list_player, back_store, frame_content, render_target->damage_rect);
-+#ifdef AK_OS_ALUMINOS
-+    // Metadata-only publication still acquires a backing-store lease. Repair an
-+    // older selected buffer when necessary, but do not redraw current pixels.
-+    if (!m_native_metadata_dirty || !damage_rect.is_empty() || !render_target->damage_rect.is_empty())
-+#endif
-+        paint_current_display_list(display_list_player, back_store, frame_content, render_target->damage_rect);
-+#ifdef AK_OS_ALUMINOS
-+    m_native_metadata_dirty = false;
-+#endif
-     remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
- 
-     return PreparedFrame {
-         .rendered_surface = &back_store,
-         .bitmap_id = render_target->bitmap_id,
--        .damage_rect = damage_rect,
-+        .damage_rect = raster_damage_rect(damage_rect),
-         .device_pixel_ratio = m_device_pixel_ratio,
+         CompositorStateWebContentClient& web_content_client;
++        u64 native_capture_generation { 0 };
+         RefPtr<AluminOS::NativeFrameCapture> native_capture;
+         ContextRasterTargets raster_targets;
      };
- }
---- a/Services/Compositor/ContextState.h
-+++ b/Services/Compositor/ContextState.h
-@@ -67,7 +67,12 @@
- public:
-     AK_ALLOC_WITH_KMALLOC;
- #ifdef AK_OS_ALUMINOS
--    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture) { m_native_capture = move(capture); m_native_capture_set = true; }
-+    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture)
-+    {
-+        if (m_native_capture.ptr() != capture.ptr()) m_presenter.invalidate_native_presentation_metadata();
-+        m_native_capture = move(capture);
-+        m_native_capture_set = true;
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -945,8 +945,11 @@
+ 
+ void CompositorState::update_native_frame_capture(Web::CompositorContextId id, RefPtr<AluminOS::NativeFrameCapture> capture)
+ {
+-    if (auto* context = presented_context_if_present(id))
++    auto* context = presented_context_if_present(id);
++    if (context && context->native_capture.ptr() != capture.ptr()) {
+         context->native_capture = move(capture);
++        ++context->native_capture_generation;
 +    }
- private:
-     RefPtr<AluminOS::NativeFrameCapture> m_native_capture;
-     bool m_native_capture_set { false };
+ }
+ 
+ CompositorState::PresentedContext* CompositorState::presented_context_if_present(Web::CompositorContextId context_id)
+@@ -1646,6 +1649,10 @@
+         .unbind_native_context = [](void* host, u64 id, u64 context) {
+             if (auto* client = state_of(host).presentation_if_present(PresentationId { id }))
+                 client->did_unbind_native_context(Context { context });
++        },
++        .frame_capture_generation = [](void* host, u64 id) -> u64 {
++            auto* context = state_of(host).presented_context_if_present(Context { id });
++            return context ? context->native_capture_generation : 0;
+         },
+         .retain_frame_capture = [](void* host, u64 id) -> void* {
+             auto* context = state_of(host).presented_context_if_present(Context { id });
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -382,6 +382,7 @@
+     /// the store is written.
+     pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
+     pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
++    pub frame_capture_generation: unsafe extern "C" fn(*mut c_void, u64) -> u64,
+     pub retain_frame_capture: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
+     pub release_frame_capture: unsafe extern "C" fn(*mut c_void),
+     pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64, *mut c_void),
+@@ -788,6 +789,11 @@
+     pub fn unbind_native_context(&self, presentation: u64, context: CompositorContextId) {
+         // SAFETY: the host resolves the presentation ID against its live registry.
+         unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
++    }
++
++    pub fn frame_capture_generation(&self, context: CompositorContextId) -> u64 {
++        // SAFETY: the live host resolves the context and returns its current generation.
++        unsafe { (self.0.frame_capture_generation)(self.host(), context.0) }
+     }
+ 
+     pub fn retain_frame_capture(&self, context: CompositorContextId) -> Option<FrameCapture> {
+--- a/Services/Compositor/Rust/src/presenting/mod.rs
++++ b/Services/Compositor/Rust/src/presenting/mod.rs
+@@ -273,6 +273,7 @@
+     /// when the frames are to be shown in another way than the frame presented last was.
+     presents_next_frame_in_full: bool,
+     presented_frame: Option<IntRect>,
++    submitted_capture_generation: u64,
+     frame_generation: u64,
+ 
+     frame_without_store_in_flight: bool,
+@@ -319,6 +320,7 @@
+             pending_present_frame_scheduled: false,
+             presents_next_frame_in_full: false,
+             presented_frame: None,
++            submitted_capture_generation: 0,
+             frame_generation: 0,
+             frame_without_store_in_flight: false,
+             backing_stores: BackingStores::default(),
+@@ -906,8 +908,10 @@
+         let window_server_shows_every_layer = frame_damage.layers.window_server_shows_every_layer();
+         let frame_was_presented_within_same_viewport_rect = self.presented_frame == Some(pending_frame.viewport_rect);
+         // NB: A changed content rect must still reach the client even if the pixels are identical.
+-        let frame_changes_nothing_it_holds = window_server_shows_every_layer
+-            || (damage_rect.is_empty() && frame_was_presented_within_same_viewport_rect);
++        let capture_generation = env.raster.frame_capture_generation(env.context_id);
++        let frame_changes_nothing_it_holds = capture_generation == self.submitted_capture_generation
++            && (window_server_shows_every_layer
++                || (damage_rect.is_empty() && frame_was_presented_within_same_viewport_rect));
+         if frame_changes_nothing_it_holds {
+             let only_media_shown_by_window_server_changed = frame_damage.layers.media_shown_by_window_server_changed;
+             let overlays_draw_same_as_in_latest_frame = self.painted_frame.as_ref().is_some_and(|painted_frame| {
+@@ -990,6 +994,7 @@
+             return None;
+         };
+         self.presents_next_frame_in_full = false;
++        self.submitted_capture_generation = capture_generation;
+         let store_rect = rect_of_size(store.size());
+         let repaint_rect = self.store_damage.take(bitmap_id, damage_rect, store_rect);
+         let (painted_rect, sublayers) = self.paint_layered_frame(

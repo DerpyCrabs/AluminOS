@@ -2,6 +2,7 @@
 """Prepare the pinned Ladybird source and native-port patches."""
 import argparse
 import hashlib
+import os
 import re
 from pathlib import Path
 import shutil
@@ -31,6 +32,33 @@ def prepare_skia_external(skia, name):
         subprocess.run(['git', '-C', str(destination), 'checkout', '--detach', revision], check=True)
 
 
+def retain_previous_engine(work, expected):
+    tree = work / 'ladybird'
+    marker = tree / '.aluminos-source-sha256'
+    if not marker.is_file():
+        return
+    previous = marker.read_text().strip()
+    if previous == expected:
+        return
+    if not re.fullmatch(r'[0-9a-f]{64}', previous):
+        raise ValueError('Unrecognized prepared engine source identity')
+    archive = work / 'ladybird.tar.gz'
+    retained = work / 'retired-sources' / previous
+    retained.mkdir(parents=True, exist_ok=True)
+    if (retained / tree.name).exists():
+        raise ValueError('Previous engine tree already exists in the source archive')
+    if archive.exists():
+        with archive.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if actual == previous:
+            if (retained / archive.name).exists():
+                raise ValueError('Previous engine archive already retained')
+            archive.rename(retained / archive.name)
+        elif actual != expected:
+            raise ValueError('Cached engine archive does not match either source identity')
+    tree.rename(retained / tree.name)
+
+
 def prepare(work):
     recipe = Path(__file__).resolve().parent
     work.mkdir(parents=True, exist_ok=True)
@@ -39,6 +67,8 @@ def prepare(work):
             if not line or line.startswith('#'):
                 continue
             digest, filename, url = line.split()
+            if lock == 'source.lock' and filename == 'ladybird.tar.gz':
+                retain_previous_engine(work, digest)
             archive = work / filename
             archive.parent.mkdir(parents=True, exist_ok=True)
             if not archive.exists():
@@ -68,14 +98,18 @@ def prepare(work):
                             member.name = member.name[len(prefix):]
                             if member.name:
                                 tar.extract(member, root, filter='data')
+                                if lock == 'source.lock' and member.isfile():
+                                    # Incremental builds reuse the same source paths. An
+                                    # archive's commit date may precede the old objects.
+                                    os.utime(root / member.name, None)
                 (root / '.aluminos-source-sha256').write_text(digest + '\n')
                 shutil.move(str(root), destination)
     tree = work / 'ladybird'
     shutil.copytree(recipe / 'native-runtime', tree / 'Libraries/AluminOSNativeRuntime', dirs_exist_ok=True)
     patches = ('native-runtime.patch', 'platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'gc-decommit-budget.patch', 'build-system.patch', 'web-build.patch', 'web-platform.patch', 'wasm-native.patch', 'web-lifecycle.patch', 'anonymous-buffer.patch')
-    patches += ('web-stage-lifecycle.patch', 'web-stage-restart.patch', 'compositor-native.patch', 'web-event-shutdown.patch', 'compositor-native-surfaces.patch', 'ipc-native.patch', 'webview-native-components.patch', 'webview-native-launch.patch', 'web-loader-shutdown.patch', 'webcontent-native-service.patch', 'native-font-catalog.patch', 'compositor-native-service.patch', 'compositor-webgl-capability.patch', 'image-native-service.patch', 'image-native-formats.patch', 'web-agent-lifecycle.patch', 'native-presentation.patch', 'native-context-retirement.patch', 'web-clock-lifecycle.patch', 'native-request-body.patch')
-    patches += ('native-browser-application.patch', 'native-shared-webcontent.patch', 'native-web-ui.patch', 'native-resource-root.patch', 'native-display-list.patch', 'native-thread-errors.patch', 'native-shareable-bitmap.patch', 'native-frame-capture.patch', 'native-frame-producer.patch', 'native-frame-batch.patch', 'native-document-bindings.patch', 'native-presentation-metadata.patch', 'native-page-retirement.patch', 'native-document-resource.patch', 'native-storage-profile.patch', 'native-storage-namespace.patch', 'native-profile-http.patch')
-    patches += ('native-user-timing.patch', 'native-video-surface.patch', 'native-video-skia.patch', 'native-skia-maintenance.patch', 'native-buffer-pipeline.patch', 'media-native-service.patch', 'media-native-lifetime.patch', 'audio-native-service.patch', 'media-document-retirement.patch', 'native-thread-pool-lifetime.patch', 'native-style-pool-lifetime.patch')
+    patches += ('web-stage-restart.patch', 'compositor-native.patch', 'web-event-shutdown.patch', 'compositor-native-surfaces.patch', 'ipc-native.patch', 'webview-native-components.patch', 'webview-native-launch.patch', 'web-loader-shutdown.patch', 'webcontent-native-service.patch', 'native-font-catalog.patch', 'compositor-native-service.patch', 'image-native-service.patch', 'image-native-formats.patch', 'native-presentation.patch', 'native-context-retirement.patch', 'web-clock-lifecycle.patch', 'native-request-body.patch')
+    patches += ('native-browser-application.patch', 'native-shared-webcontent.patch', 'native-web-ui.patch', 'native-resource-root.patch', 'native-display-list.patch', 'native-thread-errors.patch', 'native-script-budget.patch', 'native-storage-budget.patch', 'native-shareable-bitmap.patch', 'native-frame-capture.patch', 'native-frame-producer.patch', 'native-frame-batch.patch', 'native-document-bindings.patch', 'native-presentation-metadata.patch', 'native-page-retirement.patch', 'native-document-resource.patch', 'native-storage-profile.patch', 'native-storage-namespace.patch', 'native-profile-http.patch', 'native-profile-recovery.patch')
+    patches += ('native-user-timing.patch', 'native-video-surface.patch', 'native-video-skia.patch', 'native-skia-maintenance.patch', 'media-native-service.patch', 'media-native-lifetime.patch', 'audio-native-service.patch', 'media-document-retirement.patch', 'native-thread-pool-lifetime.patch', 'native-style-pool-lifetime.patch', 'native-input-method.patch')
     apply_patches(work / 'ladybird.tar.gz', tree, [recipe / name for name in patches])
     shutil.copy2(recipe / 'services/NativePresentation.h', tree / 'Services/Compositor/NativePresentation.h')
     shutil.copytree(recipe / 'ipc', tree / 'Libraries/LibIPC', dirs_exist_ok=True)

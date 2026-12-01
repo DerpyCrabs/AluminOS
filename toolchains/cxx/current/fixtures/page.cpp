@@ -3,12 +3,13 @@
 #include <LibGC/Root.h>
 #include <LibGC/CellAllocator.h>
 #include <LibCore/AnonymousBuffer.h>
-#include <LibCompositing/DisplayList/DisplayList.h>
-#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
 #include <LibGfx/Font/Font.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibJS/Script.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/PaintConfig.h>
@@ -21,11 +22,6 @@
 #include "FontProvider.h"
 
 class NativeSkiaBackend;
-#ifdef ALUMINOS_CURRENT_RENDER
-uint32_t current_render_probe(Compositing::DisplayList const&, Compositing::AccumulatedVisualContextTree const&,
-    Compositing::DisplayListResourceStorage const&, Compositing::ScrollStateSnapshot const&, NativeSkiaBackend*);
-#endif
-
 namespace {
 class PageClient final : public Web::PageClient {
     GC_CELL(PageClient, Web::PageClient);
@@ -35,7 +31,7 @@ public:
         MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)))))
     {
         m_palette.set_color(Gfx::ColorRole::Window, Gfx::Color::White);
-        m_palette.set_color(Gfx::ColorRole::WindowText, Gfx::Color::Black);
+        m_palette.set_color(Gfx::ColorRole::ColorSchemeForeground, Gfx::Color::Black);
         m_palette.set_color(Gfx::ColorRole::Base, Gfx::Color::White);
         m_palette.set_color(Gfx::ColorRole::BaseText, Gfx::Color::Black);
     }
@@ -77,7 +73,9 @@ uint32_t current_page_probe([[maybe_unused]] NativeSkiaBackend* backend)
     Web::Platform::FontPlugin font_plugin(true, &fonts);
     Web::Platform::FontPlugin::install(font_plugin);
     fprintf(stderr, "current-page: initialize VM\n");
-    Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
+    Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
+    auto& agent = Web::HTML::surrounding_agent();
+    agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
     ScopeGuard shutdown = [] { fprintf(stderr, "current-page: shutdown VM\n"); Web::Bindings::shutdown_main_thread_vm(); };
     auto& vm = Web::Bindings::main_thread_vm();
     GC::Root principal { Web::Bindings::create_a_principal_javascript_realm() };
@@ -117,20 +115,13 @@ uint32_t current_page_probe([[maybe_unused]] NativeSkiaBackend* backend)
     fprintf(stderr, "current-page: DOM checks passed\n");
     auto& document = *traversable->active_document();
     document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
-    Compositing::DisplayListResourceStorage resources;
-    {
-        Web::Layout::ForcedReadScope read { document };
-        Web::HTML::PaintConfig config {
-            .paint_overlay = false,
-            .canvas_fill_rect = Gfx::IntRect {0, 0, 128, 64},
-        };
-        auto list = document.record_display_list(read, config, resources, Web::Painting::PaintCommandCacheMode::ReadWrite);
-        if (!list || !list->tape_size()) return 53;
-        fprintf(stderr, "current-page: display list recorded bytes=%zu\n", list->tape_size());
-#ifdef ALUMINOS_CURRENT_RENDER
-        auto tree = document.paint_state().visual_context_tree_without_update(read, document);
-        if (auto error = current_render_probe(*list, tree, resources, document.scroll_state_snapshot(), backend)) return error;
-#endif
-    }
+    Web::Layout::ForcedReadScope read { document };
+    Web::HTML::PaintConfig config {
+        .paint_overlay = false,
+        .canvas_fill_rect = Gfx::IntRect { 0, 0, 128, 64 },
+    };
+    if (!document.record_display_list(read, config, Web::Painting::PaintCommandCacheMode::ReadWrite))
+        return 53;
+    fprintf(stderr, "current-page: Rust display list recorded\n");
     return 0;
 }

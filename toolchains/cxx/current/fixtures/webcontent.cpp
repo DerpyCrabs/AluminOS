@@ -19,6 +19,10 @@
 #include <WebContent/WebContentServerEndpoint.h>
 #include <stdio.h>
 
+#ifdef ALUMINOS_CURRENT_RENDER
+uint32_t current_render_probe(NonnullRefPtr<Gfx::PaintingSurface>);
+#endif
+
 namespace {
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
 class Control final : public IPC::ConnectionToServer<CompositorControlClientEndpoint, CompositorControlServerEndpoint> {
@@ -60,7 +64,10 @@ public:
         auto pixels = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, (*surface)->size()));
         (*surface)->read_into_bitmap(*pixels);
         if (!m_reported && pixels->width() == 128 && pixels->height() == 80
-            && pixels->get_pixel(2, 2) == Gfx::Color::Blue && pixels->get_pixel(50, 32) == Gfx::Color::Red) {
+            && pixels->get_pixel(2, 2) == Gfx::Color::Blue && pixels->get_pixel(85, 30) == Gfx::Color(12, 34, 56)) {
+#ifdef ALUMINOS_CURRENT_RENDER
+            VERIFY(current_render_probe(**surface) == 0);
+#endif
             m_reported = true;
             auto ui = m_probe->ui->take();
             VERIFY(ui);
@@ -188,7 +195,7 @@ public:
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
         expect_internals = dedicated;
 #endif
-        send(Messages::WebContentServer::RunJavascript(Web::PageId { 1 }, MUST(String::formatted("let wasm = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))); let memory = new WebAssembly.Memory({{initial:1, maximum:2}}); new Uint8Array(memory.buffer)[0] = 73; let wasmOK = memory.grow(1) === 1 && memory.buffer.byteLength === 131072 && new Uint8Array(memory.buffer)[0] === 73; document.body.style.margin = '0'; document.body.style.background = 'blue'; document.body.innerHTML = '<main id=proof style=position:absolute;left:10px;top:12px;width:80px;height:24px;background:red;color:red>owned-webcontent</main>'; let r = document.getElementById('proof').getBoundingClientRect(); document.title = wasmOK && r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 && typeof internals === '{}' ? 'native-service' : 'bad-layout';", expect_internals ? "object"sv : "undefined"sv))));
+        send(Messages::WebContentServer::RunJavascript(Web::PageId { 1 }, MUST(String::formatted("let wasm = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))); let memory = new WebAssembly.Memory({{initial:1, maximum:2}}); new Uint8Array(memory.buffer)[0] = 73; let wasmOK = memory.grow(1) === 1 && memory.buffer.byteLength === 131072 && new Uint8Array(memory.buffer)[0] === 73; document.body.style.margin = '0'; document.body.style.background = 'blue'; document.body.innerHTML = '<main id=proof style=position:absolute;left:10px;top:12px;width:80px;height:24px;background:rgb(12,34,56);color:white;font-family:SerenitySans;font-size:12px>owned-webcontent</main>'; let r = document.getElementById('proof').getBoundingClientRect(); document.title = wasmOK && r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 && typeof internals === '{}' ? 'native-service' : 'bad-layout';", expect_internals ? "object"sv : "undefined"sv))));
         send(Messages::WebContentServer::InspectDomTree(Web::PageId { 1 }));
     }
     void shutdown() override

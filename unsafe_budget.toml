@@ -345,6 +345,7 @@ version = 1
 "xtask/tests/text.rs" = 0
 
 # Reviewed in audits/2026-10-26-network-service-source.md.
+"services/network/src/dns_answer.rs" = 0
 "services/network/src/sntp.rs" = 0
 "services/network/src/wifi.rs" = 0
 "services/network/src/reachability.rs" = 0
@@ -389,7 +390,7 @@ version = 1
 "personality/libc/runtime/src/reservations.rs" = 6 # Decommit boundary and numeric test-only reservation fixture.
 "personality/libc/runtime/src/boundary.rs" = 48
 "personality/libc/runtime/src/descriptors.rs" = 0
-"personality/libc/runtime/src/exports.rs" = 269 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
+"personality/libc/runtime/src/exports.rs" = 270 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
 "personality/libc/runtime/src/lib.rs" = 0
 "personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 4
@@ -417,7 +418,7 @@ version = 1
 "services/executor/tests/owner.rs" = 34 # ADR0137: current native boundary inventory.
 "services/executor/tests/memory_backed.rs" = 18 # Real allocator failure, exclusive Send captures and owner-only lifecycle callbacks.
 "personality/browser-runtime/tests/owner.rs" = 29
-"personality/browser-services/src/lib.rs" = 39 # ADR0137: current native boundary inventory.
+"personality/browser-services/src/lib.rs" = 50 # Streamed requests, verified proxy endpoint slices and destination policy callbacks.
 "kernel/src/browser_services.rs" = 18 # ADR0137: current native boundary inventory.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
 "kernel/src/browser_owner.rs" = 65 # ADR0141: independently reviewed native boundary.
@@ -460,7 +461,7 @@ version = 1
 
 # ADR0081 and browser-native-input-source-r2: exact owner/FFI integration.
 "kernel/src/browser_input.rs" = 6
-"personality/browser-interaction/src/lib.rs" = 21
+"personality/browser-interaction/src/lib.rs" = 23 # Native IME selection and composition ABI exports.
 "tests/browser-input/src/lib.rs" = 0
 
 # Browser acceptance host state machine; no unsafe code.
@@ -632,7 +633,7 @@ version = 1
 # ADR0118 fixed-home initialized network capability guest probe.
 "kernel/src/smp_network_probe.rs" = 0
 "kernel/src/native_http.rs" = 0
-"kernel/src/browser_http.rs" = 5
+"kernel/src/browser_http.rs" = 6 # Native destination policy callback.
 "kernel/src/smp_http_probe.rs" = 0
 # ADR0118 real Manager ownership adapter and its focused protocol checks.
 "services/http/src/engine.rs" = 0

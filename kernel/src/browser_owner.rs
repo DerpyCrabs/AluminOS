@@ -249,6 +249,7 @@ impl BrowserOwner {
         let NativeSeat{routing,pending,..}=&mut *input;
         routing.enable_shell();routing.focus_view(Some(primary),primary,pending);pending.push_back(resize);
     }
+    #[track_caller]
     pub fn assert_owner(&self) {
         self.check();
         if !self.wake.is_owner().unwrap_or_else(|_|self.die()) {
@@ -1036,11 +1037,15 @@ unsafe impl Services for BrowserOwner {
         }
         self.state(|s| unsafe { s.start(self, &*r, self.now_ms()) })
     }
-    unsafe fn start_streamed(&self, request: *const Request) -> u32 {
+    unsafe fn start_streamed(&self, request: *const Request, proxy: Option<(alloc::string::String, u16)>, policy: bool) -> u32 {
         self.assert_owner();
         let _ = self.runtime.get();
         if request.is_null() { return 8; }
-        self.state(|state| unsafe { state.start_streamed(self, &*request, self.now_ms()) })
+        self.state(|state| unsafe { state.start_streamed(self, &*request, self.now_ms(), proxy, policy) })
+    }
+    fn allow_destination(&self, id: u64) -> u32 {
+        self.assert_owner();
+        self.state(|state| state.allow_destination(id))
     }
     fn pause_response(&self, id: u64, paused: bool) -> u32 {
         self.assert_owner();

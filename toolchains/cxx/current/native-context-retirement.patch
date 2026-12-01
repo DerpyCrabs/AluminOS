@@ -1,58 +1,87 @@
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
-@@ -42,6 +42,7 @@
- 
-     // A same-address-space client can retain these GPU surfaces directly. It
-     // releases each presented buffer only after its consumers finish sampling.
+@@ -44,6 +44,7 @@
+     virtual PresentationId presentation_id() const = 0;
+     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
+     virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) { VERIFY_NOT_REACHED(); }
 +    virtual void did_unbind_native_context(Web::CompositorContextId) { }
      virtual bool accepts_native_surfaces() const { return false; }
      virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
      virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
---- a/Services/Compositor/CompositorState.cpp
-+++ b/Services/Compositor/CompositorState.cpp
-@@ -76,8 +76,10 @@
- 
- void CompositorState::unbind_presentation(Web::CompositorContextId context_id)
- {
--    if (!m_context_presentations.remove(context_id))
--        return;
-+    auto old_presentation = m_context_presentations.take(context_id);
-+    if (!old_presentation.has_value())
-+        return;
-+    old_presentation.value()->did_unbind_native_context(context_id);
-     auto* context = context_if_present(context_id);
-     VERIFY(context);
- 
-@@ -219,7 +221,8 @@
-         if (parent_context_id.has_value() && *parent_context_id == context_id)
-             possible_child_context.set_parent_context({});
-     }
--    m_context_presentations.remove(context_id);
-+    if (auto presentation = m_context_presentations.take(context_id); presentation.has_value())
-+        presentation.value()->did_unbind_native_context(context_id);
-     m_contexts.remove(context_id);
-     update_scroll_capabilities();
-     update_unpainted_video_update_scheduling();
 --- a/Services/Compositor/ConnectionFromPresentation.h
 +++ b/Services/Compositor/ConnectionFromPresentation.h
-@@ -58,6 +58,7 @@
+@@ -53,6 +53,7 @@
  #ifdef AK_OS_ALUMINOS
      bool accepts_native_surfaces() const override { return !!m_native_presentation; }
      void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) override;
 +    void did_unbind_native_context(Web::CompositorContextId) override;
      void close_native_presentation();
+     void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) override;
      OwnPtr<AluminOS::NativePresentation> m_native_presentation;
- #endif
 --- a/Services/Compositor/ConnectionFromPresentation.cpp
 +++ b/Services/Compositor/ConnectionFromPresentation.cpp
-@@ -103,6 +103,10 @@
+@@ -48,6 +48,12 @@
      });
      m_native_presentation = move(presentation);
  }
 +void ConnectionFromPresentation::did_unbind_native_context(Web::CompositorContextId context)
 +{
-+    if (m_native_presentation) m_native_presentation->unbind(context);
++    if (m_native_presentation)
++        m_native_presentation->unbind(context);
 +}
++
  void ConnectionFromPresentation::close_native_presentation()
  {
      if (!m_native_presentation) return;
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -1636,6 +1636,10 @@
+         .accepts_native_surfaces = [](void* host, u64 id) {
+             auto* client = state_of(host).presentation_if_present(PresentationId { id });
+             return client && client->accepts_native_surfaces();
++        },
++        .unbind_native_context = [](void* host, u64 id, u64 context) {
++            if (auto* client = state_of(host).presentation_if_present(PresentationId { id }))
++                client->did_unbind_native_context(Context { context });
+         },
+         .present_native_frame = [](void* host, u64 id, u64 context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale) {
+             auto* client = state_of(host).presentation_if_present(PresentationId { id });
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -381,6 +381,7 @@
+     /// Arguments: the context, the kind and size of the store, the window server that shows it, if one does, and where
+     /// the store is written.
+     pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
++    pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
+     pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64),
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
+@@ -767,6 +768,11 @@
+     pub fn accepts_native_surfaces(&self, presentation: u64) -> bool {
+         // SAFETY: the raster host owns the presentation registry.
+         unsafe { (self.0.accepts_native_surfaces)(self.host(), presentation) }
++    }
++
++    pub fn unbind_native_context(&self, presentation: u64, context: CompositorContextId) {
++        // SAFETY: the host resolves the presentation ID against its live registry.
++        unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
+     }
+ 
+     pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64) {
+--- a/Services/Compositor/Rust/src/core/presenting.rs
++++ b/Services/Compositor/Rust/src/core/presenting.rs
+@@ -956,10 +956,11 @@
+         let Some(context) = self.context_if_present(context_id) else {
+             return;
+         };
+-        if context.borrow().bound_presentation().is_none() {
+-            return;
+-        }
++        let Some(presentation) = context.borrow().bound_presentation() else {
++            return;
++        };
+         context.borrow_mut().set_bound_presentation(None);
++        self.raster.unbind_native_context(presentation.0, context_id);
+         for present in self.async_presents.borrow_mut().iter_mut() {
+             if present.context_id == context_id {
+                 present.publish_to_presentation = false;

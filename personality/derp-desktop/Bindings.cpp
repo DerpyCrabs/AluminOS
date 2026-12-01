@@ -36,29 +36,26 @@ static bool live(u64 view) { return host && host->live(view); }
 static JS::ThrowCompletionOr<GC::Ref<JS::Object>> object(JS::VM& vm)
 {
     auto value = TRY(vm.global_object().get(key("derpDesktop"sv)));
-    if (!value.is_object()) return vm.throw_completion<JS::TypeError>("Missing desktop bridge"sv);
+    if (!value.is_object()) return vm.throw_completion<JS::TypeError>(u"Missing desktop bridge"sv);
     return value.as_object();
 }
 static JS::ThrowCompletionOr<JS::Value> subscribe(u64 view, JS::VM& vm, StringView name)
 {
-    if (!live(view)) return vm.throw_completion<JS::TypeError>("Retired desktop view"sv);
-    if (!vm.argument(0).is_function()) return vm.throw_completion<JS::TypeError>("Expected event callback"sv);
+    if (!live(view)) return vm.throw_completion<JS::TypeError>(u"Retired desktop view"sv);
+    if (!vm.argument(0).is_function()) return vm.throw_completion<JS::TypeError>(u"Expected event callback"sv);
     auto bridge = TRY(object(vm));
     auto value = TRY(bridge->get(key(name)));
     GC::Ref<JS::Object> callbacks = value.is_object() ? GC::Ref(value.as_object()) : GC::Ref<JS::Object>(TRY(JS::Array::create(*vm.current_realm(), 0)));
     auto length = TRY(callbacks->get(vm.names.length)).to_length(vm);
     auto index = TRY(length);
-    if (index >= NumericLimits<u32>::max()) return vm.throw_completion<JS::RangeError>("Desktop callback array index exhausted"sv);
+    if (index >= NumericLimits<u32>::max()) return vm.throw_completion<JS::RangeError>(u"Desktop callback array index exhausted"sv);
     TRY(callbacks->create_data_property_or_throw(index, vm.argument(0)));
     bridge->define_direct_property(key(name), callbacks, JS::default_attributes);
-    // The callbacks live in traced JS properties, never C++ GC captures.
-    return JS::NativeFunction::create(*vm.current_realm(), [view, index, name](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        if (!live(view)) return JS::js_undefined();
-        auto bridge = TRY(object(vm));
-        auto value = TRY(bridge->get(key(name)));
-        if (value.is_object()) value.as_object().define_direct_property(index, JS::js_undefined(), JS::default_attributes);
+    return JS::NativeFunction::create(*vm.current_realm(), GC::create_function(GC::Heap::the(),
+        GC::captures(view, index, *callbacks), [](u64 view, u64 index, JS::Object& callbacks, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+        if (live(view)) callbacks.define_direct_property(index, JS::js_undefined(), JS::default_attributes);
         return JS::js_undefined();
-    }, 0);
+    }), 0);
 }
 static JS::ThrowCompletionOr<JS::Value> on_open(u64 v, JS::VM& vm) { return subscribe(v,vm,"_open"sv); }
 static JS::ThrowCompletionOr<JS::Value> on_close(u64 v, JS::VM& vm) { return subscribe(v,vm,"_close"sv); }
@@ -70,7 +67,7 @@ static JS::ThrowCompletionOr<GC::Ref<JS::Array>> emit(JS::VM& vm, StringView nam
     if (!callbacks.is_object()) return results;
     auto& array = callbacks.as_object();
     auto length = TRY(TRY(array.get(vm.names.length)).to_length(vm));
-    if (length > NumericLimits<u32>::max()) return vm.throw_completion<JS::RangeError>("Invalid desktop callback array length"sv);
+    if (length > NumericLimits<u32>::max()) return vm.throw_completion<JS::RangeError>(u"Invalid desktop callback array length"sv);
     for (u64 i=0; i<length; ++i) {
         auto callback = TRY(array.get(i));
         if (!callback.is_function()) continue;
@@ -129,7 +126,7 @@ static JS::ThrowCompletionOr<JS::Value> launch_target(u64 view, JS::VM& vm, JS::
 }
 static JS::ThrowCompletionOr<JS::Value> continue_open(JS::VM& vm, JS::Value pending, GC::Ref<JS::NativeFunction> callback)
 {
-    if (!pending.is_object()) return vm.throw_completion<JS::TypeError>("Invalid metadata response promise"sv);
+    if (!pending.is_object()) return vm.throw_completion<JS::TypeError>(u"Invalid metadata response promise"sv);
     auto then=TRY(pending.as_object().get(vm.names.then));
     return JS::call(vm,then,pending,callback);
 }
@@ -159,19 +156,19 @@ static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
     auto pending=TRY(JS::call(vm,fetch,&vm.global_object(),js_string(vm,"https://aluminos.test/api/desktop/resolve"sv),options));
     // Promise reactions trace the callbacks. C++ captures retain only scalars,
     // never an untraced Document, Realm, response or JS value across the fetch.
-    auto resolved=JS::NativeFunction::create(*vm.current_realm(),[view,id=document.value(),reader](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
+    auto resolved=JS::NativeFunction::create(*vm.current_realm(),GC::create_function(GC::Heap::the(), GC::captures(view, document.value(), reader), [](u64 view, Web::HTML::CrossProcessId id, bool reader, JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
         if (source_document(view,vm)!=id || !vm.argument(0).is_object()) return promise(vm,false);
         auto response=vm.argument(0);
         auto ok=TRY(response.as_object().get(key("ok"sv)));
         if (!ok.is_boolean() || !ok.as_bool()) return promise(vm,false);
         auto json=TRY(response.as_object().get(key("json"sv)));
         auto pending=TRY(JS::call(vm,json,response));
-        auto launch=JS::NativeFunction::create(*vm.current_realm(),[view,id,reader](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
+        auto launch=JS::NativeFunction::create(*vm.current_realm(),GC::create_function(GC::Heap::the(), GC::captures(view, id, reader), [](u64 view, Web::HTML::CrossProcessId id, bool reader, JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
             if (source_document(view,vm)!=id) return promise(vm,false);
             return launch_target(view,vm,vm.argument(0),reader,id);
-        },1);
+        }), 1);
         return continue_open(vm,pending,launch);
-    },1);
+    }), 1);
     return continue_open(vm,pending,resolved);
 }
 static JS::ThrowCompletionOr<JS::Value> open_resolved(u64 view, JS::VM& vm)
@@ -184,11 +181,11 @@ static JS::ThrowCompletionOr<JS::Value> root(u64 view, JS::VM& vm)
 }
 static JS::ThrowCompletionOr<JS::Value> reopen_closed(u64 view, JS::VM& vm)
 {
-    (void)aluminos_derp_v1_reopen_trace(view,0,0);
+    AluminOSShell::run_on_desktop([&] { (void)aluminos_derp_v1_reopen_trace(view,0,0); });
     auto valid=live(view);
-    (void)aluminos_derp_v1_reopen_trace(view,1,valid?0:1);
+    AluminOSShell::run_on_desktop([&] { (void)aluminos_derp_v1_reopen_trace(view,1,valid?0:1); });
     auto accepted=valid && !host->reopen_closed(view).is_error();
-    (void)aluminos_derp_v1_reopen_trace(view,2,accepted?0:1);
+    AluminOSShell::run_on_desktop([&] { (void)aluminos_derp_v1_reopen_trace(view,2,accepted?0:1); });
     return promise(vm,accepted);
 }
 static JS::ThrowCompletionOr<JS::Value> copy(u64 view, JS::VM& vm, bool cut)
@@ -254,16 +251,16 @@ JS::ThrowCompletionOr<JS::Value> request_close(u64 view, JS::VM& vm)
     auto constructor=TRY(vm.global_object().get(vm.names.Promise));
     auto all=TRY(constructor.as_object().get(vm.names.all));
     auto pending=TRY(JS::call(vm,all,constructor,results.release_value()));
-    auto success=JS::NativeFunction::create(*vm.current_realm(),[view,id=token.value()](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{
+    auto success=JS::NativeFunction::create(*vm.current_realm(),GC::create_function(GC::Heap::the(), GC::captures(view, token.value()), [](u64 view, u64 id, JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{
         auto result=promise(vm,live(view) && !host->finish_close(view,id,true).is_error());
         auto bridge=TRY(object(vm));bridge->define_direct_property(key("_closing"sv),JS::js_undefined(),JS::default_attributes);
         return result;
-    },0);
-    auto failure=JS::NativeFunction::create(*vm.current_realm(),[view,id=token.value()](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{
+    }), 0);
+    auto failure=JS::NativeFunction::create(*vm.current_realm(),GC::create_function(GC::Heap::the(), GC::captures(view, token.value()), [](u64 view, u64 id, JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{
         if (live(view)) (void)host->finish_close(view,id,false);
         auto bridge=TRY(object(vm));bridge->define_direct_property(key("_closing"sv),JS::js_undefined(),JS::default_attributes);
         return promise(vm,false);
-    },1);
+    }), 1);
     auto then=TRY(pending.as_object().get(vm.names.then));
     auto completion=TRY(JS::call(vm,then,pending,success,failure));
     auto bridge=TRY(object(vm));bridge->define_direct_property(key("_closing"sv),completion,JS::default_attributes);
@@ -274,73 +271,82 @@ JS::ThrowCompletionOr<JS::Value> request_close(u64 view, JS::VM& vm)
 static JS::ThrowCompletionOr<u64> feed_id(JS::VM& vm,JS::Value value,bool optional=false)
 {
     if(optional && value.is_undefined())return 0;
-    if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected opaque feed ID"sv);
+    if(!value.is_string())return vm.throw_completion<JS::TypeError>(u"Expected opaque feed ID"sv);
     auto text=TRY(value.to_utf16_string(vm)).to_utf8();
-    if(text.is_empty())return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
-    for(auto c:text.bytes())if(c<'0'||c>'9')return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
+    if(text.is_empty())return vm.throw_completion<JS::TypeError>(u"Invalid feed ID"sv);
+    for(auto c:text.bytes())if(c<'0'||c>'9')return vm.throw_completion<JS::TypeError>(u"Invalid feed ID"sv);
     auto id=text.to_number<u64>(TrimWhitespace::No);
-    if(!id.has_value()||!id.value())return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
+    if(!id.has_value()||!id.value())return vm.throw_completion<JS::TypeError>(u"Invalid feed ID"sv);
     return id.value();
 }
 static JS::ThrowCompletionOr<JS::Value> feed_result(JS::VM& vm,FeedResult result,bool subscription=false)
 {
-    if(result.status==2)return vm.throw_completion<JS::RangeError>("Native feed mailbox is full; resync required"sv);
-    if(result.status)return vm.throw_completion<JS::TypeError>("Native feed rejected: capacity or lifecycle"sv);
+    if(result.status==2)return vm.throw_completion<JS::RangeError>(u"Native feed mailbox is full; resync required"sv);
+    if(result.status)return vm.throw_completion<JS::TypeError>(u"Native feed rejected: capacity or lifecycle"sv);
     if(!subscription)return JS::Value(result.accepted!=0);
     auto value=JS::Object::create(*vm.current_realm(),nullptr);
     value->define_direct_property(key("channel"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,result.channel),JS::default_attributes);
     value->define_direct_property(key("subscription"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,result.epoch),JS::default_attributes);
     return value;
 }
+template<typename Operation, typename... Args>
+static FeedResult desktop_feed(Operation operation, Args... args)
+{
+    FeedResult result { 1, 0, 0, 0 };
+    AluminOSShell::run_on_desktop([&] { result = operation(args...); });
+    return result;
+}
+
 static JS::ThrowCompletionOr<JS::Value> feed_subscribe(u64 view,JS::VM& vm)
 {
-    return feed_result(vm,aluminos_derp_v1_feed_subscribe(view,TRY(feed_id(vm,vm.argument(0),true))),true);
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_subscribe,view,TRY(feed_id(vm,vm.argument(0),true))),true);
 }
 static JS::ThrowCompletionOr<JS::Value> feed_unsubscribe(u64 view,JS::VM& vm)
 {
-    return feed_result(vm,aluminos_derp_v1_feed_unsubscribe(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_unsubscribe,view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
 }
 static JS::ThrowCompletionOr<JS::Value> feed_online(u64 view,JS::VM& vm)
 {
-    if(!vm.argument(1).is_boolean())return vm.throw_completion<JS::TypeError>("Expected online state"sv);
-    return feed_result(vm,aluminos_derp_v1_feed_online(view,TRY(feed_id(vm,vm.argument(0))),vm.argument(1).as_bool()));
+    if(!vm.argument(1).is_boolean())return vm.throw_completion<JS::TypeError>(u"Expected online state"sv);
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_online,view,TRY(feed_id(vm,vm.argument(0))),vm.argument(1).as_bool()));
 }
 static JS::ThrowCompletionOr<JS::Value> feed_disconnected(u64 view,JS::VM& vm)
 {
-    return feed_result(vm,aluminos_derp_v1_feed_disconnected(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_disconnected,view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
 }
 static JS::ThrowCompletionOr<JS::Value> feed_resync(u64 view,JS::VM& vm)
 {
-    return feed_result(vm,aluminos_derp_v1_feed_resync(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_resync,view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
 }
 static JS::ThrowCompletionOr<JS::Value> feed_drain(u64 view,JS::VM& vm)
 {
-    return feed_result(vm,aluminos_derp_v1_feed_drain(view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_drain,view,TRY(feed_id(vm,vm.argument(0))),TRY(feed_id(vm,vm.argument(1)))));
 }
 static JS::ThrowCompletionOr<JS::Value> feed_publish(u64 view,JS::VM& vm)
 {
     auto channel=TRY(feed_id(vm,vm.argument(0)));auto lease=TRY(feed_id(vm,vm.argument(1)));
-    if(!vm.argument(2).is_object())return vm.throw_completion<JS::TypeError>("Expected typed feed event"sv);
+    if(!vm.argument(2).is_object())return vm.throw_completion<JS::TypeError>(u"Expected typed feed event"sv);
     auto& event=vm.argument(2).as_object();String fields[4];uint32_t present=0;
     StringView names[]={"type"sv,"path"sv,"oldPath"sv,"newPath"sv};
     for(size_t i=0;i<4;++i){
         auto value=TRY(event.get(key(names[i])));
         if(i && value.is_undefined())continue;
-        if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected event string"sv);
+        if(!value.is_string())return vm.throw_completion<JS::TypeError>(u"Expected event string"sv);
         fields[i]=TRY(value.to_utf16_string(vm)).to_utf8();
         if(i)present|=1<<(i-1);
     }
     auto bytes=[](String const& s){return FeedBytes{s.bytes().data(),s.bytes().size()};};
-    return feed_result(vm,aluminos_derp_v1_feed_publish(view,channel,lease,{bytes(fields[0]),bytes(fields[1]),bytes(fields[2]),bytes(fields[3]),present}));
+    return feed_result(vm,desktop_feed(aluminos_derp_v1_feed_publish,view,channel,lease,FeedEvent {bytes(fields[0]),bytes(fields[1]),bytes(fields[2]),bytes(fields[3]),present}));
 }
 static JS::ThrowCompletionOr<JS::Value> on_feed(u64 view,JS::VM& vm){return subscribe(view,vm,"_feed"sv);}
-// Call-local native payload; never a GC pointer or a queued foreign capture.
-struct FeedInvocation {u64 channel,epoch;u32 kind;FeedEvent const& event;};
-static FeedInvocation const* feed_invocation;
-static uint32_t deliver_feed(u64 view,JS::VM& vm)
+struct FeedInvocation {
+    u64 channel, epoch;
+    u32 kind, present;
+    String fields[4];
+};
+
+static uint32_t deliver_feed(FeedInvocation const& input, JS::VM& vm)
 {
-    auto const& input=*feed_invocation;
-    if(!live(view))return 2;
     auto message=JS::Object::create(*vm.current_realm(),nullptr);
     StringView names[]={"start"sv,"stop"sv,"data"sv};
     if(input.kind>2)return 1;
@@ -349,12 +355,10 @@ static uint32_t deliver_feed(u64 view,JS::VM& vm)
     message->define_direct_property(key("epoch"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,input.epoch),JS::default_attributes);
     if(input.kind==2){
         auto event=JS::Object::create(*vm.current_realm(),nullptr);
-        FeedBytes fields[]={input.event.type,input.event.path,input.event.old_path,input.event.new_path};
         StringView keys[]={"type"sv,"path"sv,"oldPath"sv,"newPath"sv};
         for(size_t i=0;i<4;++i){
-            if(i && !(input.event.present&(1<<(i-1))))continue;
-            auto text=String::from_utf8({fields[i].data,fields[i].size});if(text.is_error())return 1;
-            event->define_direct_property(key(keys[i]),js_string(vm,text.release_value()),JS::default_attributes);
+            if(i && !(input.present&(1<<(i-1))))continue;
+            event->define_direct_property(key(keys[i]),js_string(vm,input.fields[i]),JS::default_attributes);
         }
         message->define_direct_property(key("data"sv),event,JS::default_attributes);
     }
@@ -371,9 +375,9 @@ struct ConnectionBytes {u8 const* data;size_t size;};
 extern "C" u64 aluminos_derp_v1_connection_revision();
 extern "C" u32 aluminos_derp_v1_connection_snapshot(u64,ConnectionOutput*);
 extern "C" u32 aluminos_derp_v1_connection_command(u64,u32,ConnectionBytes);
-StringView connection_error(u32 status){
-    StringView names[]={""sv,"InvalidOrigin"sv,"UnsupportedTransport"sv,"InOsUnavailable"sv,"Busy"sv,"NotDrained"sv,"CloseVeto"sv,"Capacity"sv,"Stale"sv,"Exhausted"sv,"Transport"sv};
-    return status<sizeof(names)/sizeof(names[0])?names[status]:"NativeConnectionError"sv;
+Utf16View connection_error(u32 status){
+    Utf16View names[]={u""sv,u"InvalidOrigin"sv,u"UnsupportedTransport"sv,u"InOsUnavailable"sv,u"Busy"sv,u"NotDrained"sv,u"CloseVeto"sv,u"Capacity"sv,u"Stale"sv,u"Exhausted"sv,u"Transport"sv};
+    return status<sizeof(names)/sizeof(names[0])?names[status]:u"NativeConnectionError"sv;
 }
 JS::Value connection_choice(JS::VM& vm,u32 kind,StringView origin){
     if(!kind)return JS::js_null();
@@ -386,15 +390,16 @@ JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
     ConnectionOutput out{};ByteBuffer origin,pending;
     for(;;){
         out.origin=origin.data();out.capacity=origin.size();out.pending_origin=pending.data();out.pending_capacity=pending.size();
-        auto status=aluminos_derp_v1_connection_snapshot(view,&out);
+        u32 status = 6;
+        AluminOSShell::run_on_desktop([&] { status = aluminos_derp_v1_connection_snapshot(view, &out); });
         if(status==7 && (out.size>origin.size()||out.pending_size>pending.size())){
             auto a=origin.try_resize(out.size);auto b=pending.try_resize(out.pending_size);
-            if(a.is_error()||b.is_error())return vm.throw_completion<JS::RangeError>("Capacity"sv);
+            if(a.is_error()||b.is_error())return vm.throw_completion<JS::RangeError>(u"Capacity"sv);
             continue;
         }
         if(status)return vm.throw_completion<JS::TypeError>(connection_error(status));
         if(out.size>origin.size()||out.pending_size>pending.size()||out.state>3||out.selected>2||out.pending>2||out.in_os_available>1)
-            return vm.throw_completion<JS::TypeError>("Invalid native connection snapshot"sv);
+            return vm.throw_completion<JS::TypeError>(u"Invalid native connection snapshot"sv);
         break;
     }
     auto result=JS::Object::create(*vm.current_realm(),nullptr);
@@ -405,16 +410,18 @@ JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
     result->define_direct_property(key("pending"sv),connection_choice(vm,out.pending,{reinterpret_cast<char const*>(pending.data()),out.pending_size}),JS::default_attributes);
     result->define_direct_property(key("switching"sv),JS::Value(out.switching!=0),JS::default_attributes);
     result->define_direct_property(key("inOsAvailable"sv),JS::Value(out.in_os_available!=0),JS::default_attributes);
-    result->define_direct_property(key("error"sv),out.error?JS::Value(js_string(vm,connection_error(out.error))):JS::js_null(),JS::default_attributes);
+    result->define_direct_property(key("error"sv),out.error?JS::Value(JS::PrimitiveString::create(vm, connection_error(out.error))):JS::js_null(),JS::default_attributes);
     return result;
 }
 JS::ThrowCompletionOr<JS::Value> connection_command(u64 view,JS::VM& vm,u32 action){
     String text;
     if(action==1){
-        if(!vm.argument(0).is_string())return vm.throw_completion<JS::TypeError>("InvalidOrigin"sv);
+        if(!vm.argument(0).is_string())return vm.throw_completion<JS::TypeError>(u"InvalidOrigin"sv);
         text=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
     }
-    auto bytes=text.bytes();auto status=aluminos_derp_v1_connection_command(view,action,{bytes.data(),bytes.size()});
+    auto bytes = text.bytes();
+    u32 status = 6;
+    AluminOSShell::run_on_desktop([&] { status = aluminos_derp_v1_connection_command(view, action, {bytes.data(), bytes.size()}); });
     if(status==7)return vm.throw_completion<JS::RangeError>(connection_error(status));
     if(status)return vm.throw_completion<JS::TypeError>(connection_error(status));
     return get_connection(view,vm);
@@ -452,13 +459,20 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 }
 }
 
-extern "C" uint32_t aluminos_derp_v1_feed_deliver(uint64_t view,uint64_t channel,uint64_t epoch,uint32_t kind,AluminOSDerp::FeedEvent event)
+extern "C" uint32_t aluminos_derp_v1_feed_deliver(uint64_t view,uint64_t channel,uint64_t epoch,uint32_t kind,AluminOSDerp::FeedEvent event, void (*completed)(u64, u32), u64 sequence)
 {
     aluminos_browser_v1_assert_owner_thread();
-    VERIFY(!AluminOSDerp::feed_invocation);
-    AluminOSDerp::FeedInvocation invocation{channel,epoch,kind,event};
-    AluminOSDerp::feed_invocation=&invocation;
-    auto status=aluminos_shell_v1_invoke(view,AluminOSDerp::deliver_feed);
-    AluminOSDerp::feed_invocation=nullptr;
-    return status;
+    AluminOSDerp::FeedInvocation invocation { channel, epoch, kind, event.present, {} };
+    AluminOSDerp::FeedBytes fields[] { event.type, event.path, event.old_path, event.new_path };
+    if (kind == 2) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (i && !(event.present & (1u << (i - 1)))) continue;
+            auto text = String::from_utf8({ fields[i].data, fields[i].size });
+            if (text.is_error()) return 1;
+            invocation.fields[i] = text.release_value();
+        }
+    }
+    return AluminOSShell::post_document_event(view, [invocation = move(invocation)](u64, JS::VM& vm) {
+        return AluminOSDerp::deliver_feed(invocation, vm);
+    }, [completed, sequence](u32 status) { completed(sequence, status); });
 }

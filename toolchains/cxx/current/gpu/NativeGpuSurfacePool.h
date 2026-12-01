@@ -20,7 +20,7 @@ public:
             m_size = size;
         }
         for (auto& surface : m_surfaces) {
-            if (surface && surface->ref_count() == 1)
+            if (surface && surface->has_single_owner())
                 return surface;
         }
         for (auto& surface : m_surfaces) {

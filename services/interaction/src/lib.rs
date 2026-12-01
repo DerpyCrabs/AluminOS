@@ -167,6 +167,10 @@ impl Interaction {
         }
     }
 
+    pub fn clipboard(&mut self) -> &mut Clipboard {
+        &mut self.clipboard
+    }
+
     /// Every Some acquisition is fresh, even for the same client. Exhaustion
     /// leaves focus/composition unchanged and never reuses a generation.
     pub fn focus(&mut self, client: Option<ClientId>) -> Result<FocusChange, Error> {

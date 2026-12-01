@@ -1,8 +1,8 @@
 --- a/Libraries/LibRequests/Request.h
 +++ b/Libraries/LibRequests/Request.h
-@@ -95,6 +95,11 @@
-     int fd() const { return m_fd; }
-     ByteString const& http_version() const { return m_http_version; }
+@@ -101,6 +101,11 @@
+     // known once the response's headers have been received.
+     Optional<URL::URL> const& response_url() const { return m_response_url; }
      bool stop();
 +#ifdef AK_OS_ALUMINOS
 +    // Terminal owner teardown, outside request callbacks. Release captures now,
@@ -14,10 +14,11 @@
      void resume_body_delivery_up_to(size_t);
 --- a/Libraries/LibRequests/Request.cpp
 +++ b/Libraries/LibRequests/Request.cpp
-@@ -88,6 +88,22 @@
+@@ -89,6 +89,24 @@
  
      return had_active_request;
  }
++
 +
 +#ifdef AK_OS_ALUMINOS
 +void Request::stop_for_owner_shutdown()
@@ -28,7 +29,8 @@
 +    on_requires_network = nullptr;
 +    m_internal_buffered_data = nullptr;
 +    m_internal_stream_data = nullptr;
-+    m_write_notifier = nullptr;
++    m_response_policy_context = nullptr;
++    on_upload_progress = nullptr;
 +    if (m_fd != -1 && !m_fd_is_owned_by_read_stream)
 +        (void)Core::System::close(m_fd);
 +    m_fd = -1;
@@ -49,29 +51,32 @@
 +#endif
  
      // Best-effort index into the resolved address pool.
-     RefPtr<Request> start_request(ByteString const& method, URL::URL const&, Optional<HTTP::HeaderList const&> request_headers = {}, ReadonlyBytes request_body = {}, HTTP::CacheMode = HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, TransferLease = TransferLease::No, Optional<u32> address_selection_hint = {}, CacheMissNotification = CacheMissNotification::No, u64 originating_page_id = 0, Optional<HTTP::NetworkIsolationKey> = {});
+     RefPtr<Request> start_request(ByteString const& method, URL::URL const&, HTTP::Cookie::SameSiteContext, Optional<HTTP::HeaderList const&> request_headers = {}, ReadonlyBytes request_body = {}, HTTP::CacheMode = HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, TransferLease = TransferLease::No, Optional<u32> address_selection_hint = {}, CacheMissNotification = CacheMissNotification::No, u64 originating_page_id = 0, Optional<HTTP::NetworkIsolationKey> = {}, bool suppress_response_cookies = false, u8 query_response_policy = 0);
 --- a/Libraries/LibRequests/RequestClient.cpp
 +++ b/Libraries/LibRequests/RequestClient.cpp
-@@ -47,6 +47,33 @@
+@@ -33,6 +33,36 @@
  }
  
  RequestClient::~RequestClient() = default;
++
 +
 +#ifdef AK_OS_ALUMINOS
 +void RequestClient::shutdown_for_owner()
 +{
 +    on_request_server_died = nullptr;
-+    auto requests = move(m_requests);
++    auto requests = m_requests;
 +    for (auto& entry : requests) {
 +        if (entry.value)
 +            entry.value->stop_for_owner_shutdown();
 +    }
++    m_background_response_policies.clear();
 +    m_host_lookups.clear();
 +    auto websockets = move(m_websockets);
 +    for (auto& entry : websockets) {
 +        auto& socket = *entry.value;
 +        socket.on_open = nullptr;
 +        socket.on_message = nullptr;
++        socket.on_message_bytes_transmitted = nullptr;
 +        socket.on_error = nullptr;
 +        socket.on_close = nullptr;
 +        socket.on_ready_state_change = nullptr;
@@ -88,10 +93,10 @@
  {
 --- a/Libraries/LibWeb/Loader/ResourceLoader.h
 +++ b/Libraries/LibWeb/Loader/ResourceLoader.h
-@@ -32,6 +32,10 @@
- public:
-     static void initialize(GC::Heap&);
-     static bool is_initialized();
+@@ -42,6 +42,10 @@
+ 
+     // Forgets the loader of this agent, once its requests are stopped.
+     static void shut_down();
 +#ifdef AK_OS_ALUMINOS
 +    // After page producers stop, before their heap is destroyed; owner thread only.
 +    static void shutdown();
@@ -101,10 +106,11 @@
      static void set_proxy_autoconfig_url(URL::URL);
 --- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
 +++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
-@@ -59,6 +59,33 @@
- {
-     resource_loader() = adopt_ref(*new ResourceLoader(heap));
+@@ -75,6 +75,34 @@
+     for (auto const& request : active_requests)
+         request->stop();
  }
++
 +
 +#ifdef AK_OS_ALUMINOS
 +void ResourceLoader::shutdown()

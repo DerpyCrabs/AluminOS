@@ -11,10 +11,10 @@ class RuntimeMount(unittest.TestCase):
         resource.setrlimit(resource.RLIMIT_CORE,(0,0))
         text=(ROOT/'personality/derp-desktop/GuestEntry.cpp').read_text()
         begin=text.index('JS::ThrowCompletionOr<void> mount_surface(')
-        end=text.index('    auto bridge=',begin)
+        end=text.index('    auto bridge = TRY(runtime_bridge(runtime_id, vm));',begin)
         prefix=text[begin:end]
         body=prefix+'    (void)vm; ++mounted; return {};\n}\n'
-        broken=body.replace(' || !runtime->value.ready','')
+        broken=body.replace(' && runtime->value.ready','')
         self.assertNotEqual(body,broken)
         parent=ROOT/'target/runtime-mount-tests';parent.mkdir(parents=True,exist_ok=True)
         output=Path(tempfile.mkdtemp(prefix='run-',dir=parent))

@@ -13,7 +13,7 @@
  if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
 --- a/Libraries/LibCore/CMakeLists.txt
 +++ b/Libraries/LibCore/CMakeLists.txt
-@@ -113,7 +113,10 @@
+@@ -121,7 +121,10 @@
  endif()
  
  ladybird_lib(LibCore core EXPLICIT_SYMBOL_EXPORT)
@@ -24,4 +24,4 @@
 +endif()
  
  # Development builds are in no stage of development, and leave it out of their product name.
- if (NOT LADYBIRD_VERSION STREQUAL "")
+ set(browser_is_release_build 0)

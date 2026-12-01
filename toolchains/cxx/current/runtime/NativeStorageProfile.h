@@ -8,6 +8,8 @@
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/StorageJar.h>
+#include <LibWebView/WebUI/DerpBirdCredentialStore.h>
+#include <LibWebView/WebUI/DerpBirdValueStore.h>
 namespace AluminOS {
 // Frontend-owned storage, shared by the pages of one native application. This
 // session is also the cookie/HSTS authority of its dedicated HTTP client.
@@ -49,6 +51,15 @@ public:
         auto storage = TRY(WebView::StorageJar::create(*database));
         auto hsts = TRY(WebView::HSTSStore::create(*database));
         auto profile = adopt_ref(*new NativeStorageProfile);
+        // The credential journal sets connection-wide durability pragmas.
+        // Keep those settings independent of the cookie and DOM storage jars.
+        auto webui = TRY(DB::create(directory, "DerpBird"sv, DB::Options {
+            .journal_mode = DB::JournalMode::Delete,
+            .synchronous = DB::Synchronous::Extra,
+        }));
+        profile->m_values = TRY(WebView::DerpBirdValueStore::create(webui));
+        profile->m_credentials = TRY(WebView::DerpBirdCredentialStore::create(webui));
+        TRY(profile->m_credentials->recover_pending());
         profile->m_session->cookie_jar = move(cookies);
         profile->m_session->storage_jar = move(storage);
         profile->m_session->hsts_store = move(hsts);
@@ -58,6 +69,8 @@ public:
     u64 id() const { VERIFY(m_owner.is_current_thread()); return m_id; }
     WebView::CookieJar& cookies() const { VERIFY(m_owner.is_current_thread()); return *m_session->cookie_jar; }
     WebView::StorageJar& local_storage() const { VERIFY(m_owner.is_current_thread()); return *m_session->storage_jar; }
+    WebView::DerpBirdValueStore* values() const { VERIFY(m_owner.is_current_thread()); return m_values.ptr(); }
+    WebView::DerpBirdCredentialStore* credentials() const { VERIFY(m_owner.is_current_thread()); return m_credentials.ptr(); }
     WebView::BrowsingSession& session() const { VERIFY(m_owner.is_current_thread()); return *m_session; }
 private:
     NativeStorageProfile()
@@ -67,6 +80,8 @@ private:
         VERIFY(next_id);
         m_id = next_id++;
     }
+    OwnPtr<WebView::DerpBirdValueStore> m_values;
+    OwnPtr<WebView::DerpBirdCredentialStore> m_credentials;
     u64 m_id;
     AK::ThreadID m_owner { AK::ThreadID::current() };
     NonnullRefPtr<WebView::BrowsingSession> m_session { WebView::BrowsingSession::create(WebView::IsPrivate::No) };

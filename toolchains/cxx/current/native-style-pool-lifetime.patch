@@ -1,37 +1,57 @@
 --- a/Libraries/LibWeb/Rust/src/render_state/owner.rs
 +++ b/Libraries/LibWeb/Rust/src/render_state/owner.rs
-@@ -80,7 +80,7 @@
+@@ -117,7 +117,7 @@
      /// What names the slot to ThreadSanitizer, which sees the ordering holding it gives only through it.
      tsan_key: AtomicBool,
-     /// The threads the style passes of every document run on besides the owner's.
--    style_pool: Arc<crate::css::style::pipeline::pool::StylePool>,
-+    style_pool: RefCell<std::sync::Weak<crate::css::style::pipeline::pool::StylePool>>,
+     /// The threads the style and layout passes of every document run on besides the owner's.
+-    style_layout_pool: Arc<crate::style_layout_pool::StyleLayoutPool>,
++    style_layout_pool: std::sync::Mutex<std::sync::Weak<crate::style_layout_pool::StyleLayoutPool>>,
  }
  
  // SAFETY: Only the thread that holds the slot reaches its states, which may cross threads, and holding it orders what
-@@ -99,7 +99,7 @@
+@@ -136,7 +136,7 @@
      states: RefCell::new(HashMap::new()),
      process_style: Arc::default(),
      tsan_key: AtomicBool::new(false),
--    style_pool: Arc::new(crate::css::style::pipeline::pool::StylePool::of_process()),
-+    style_pool: RefCell::default(),
+-    style_layout_pool: Arc::new(crate::style_layout_pool::StyleLayoutPool::of_process()),
++    style_layout_pool: Default::default(),
  });
  
- /// The style data every document's style engine shares with the others, which any thread reaches without the slot: only
-@@ -191,8 +191,16 @@
+ /// Has the style and layout threads of the process give back the memory they freed, which they keep until they
+@@ -144,7 +144,8 @@
+ /// ask for this when they go idle, as either can stay busy for long while the workers have nothing to do.
+ #[cfg(feature = "allocator")]
+ pub(crate) fn release_unused_memory_of_style_layout_threads() {
+-    if let Some(pool) = SLOT.style_layout_pool.started() {
++    let current = SLOT.style_layout_pool.lock().unwrap().upgrade();
++    if let Some(pool) = current.as_ref().and_then(|pool| pool.started()) {
+         pool.spawn_broadcast(|_| ak::release_unused_allocator_memory());
+     }
+ }
+@@ -156,7 +157,8 @@
+ /// Has the style and layout threads of the process let go of what they keep to work faster, and give that memory
+ /// back, for a process that is short of memory. Each does so between its jobs, and this does not wait for them.
+ pub(crate) fn release_caches_of_style_layout_threads() {
+-    if let Some(pool) = SLOT.style_layout_pool.started() {
++    let current = SLOT.style_layout_pool.lock().unwrap().upgrade();
++    if let Some(pool) = current.as_ref().and_then(|pool| pool.started()) {
+         pool.spawn_broadcast(|_| {
+             libgfx_rust::text_layout::clear_shaping_cache();
+             #[cfg(feature = "allocator")]
+@@ -256,8 +258,16 @@
          let state = with_states(|states| {
              let entry = match seed {
                  Some(seed) => states.entry(document).or_insert_with(|| {
-+                    // The slot serializes document creation. Documents share the pool, and
-+                    // retiring the last owner releases its workers in the embedded process.
-+                    let mut shared = SLOT.style_pool.borrow_mut();
-+                    let pool = shared.upgrade().unwrap_or_else(|| {
-+                        let pool = Arc::new(crate::css::style::pipeline::pool::StylePool::of_process());
-+                        *shared = Arc::downgrade(&pool);
-+                        pool
-+                    });
++                    let pool = {
++                        let mut current = SLOT.style_layout_pool.lock().unwrap();
++                        current.upgrade().unwrap_or_else(|| {
++                            let pool = Arc::new(crate::style_layout_pool::StyleLayoutPool::of_process());
++                            *current = Arc::downgrade(&pool);
++                            pool
++                        })
++                    };
                      Box::new(DocumentEntry {
--                        state: UnsafeCell::new(RenderState::new(seed, &SLOT.process_style, &SLOT.style_pool)),
+-                        state: UnsafeCell::new(RenderState::new(seed, &SLOT.process_style, &SLOT.style_layout_pool)),
 +                        state: UnsafeCell::new(RenderState::new(seed, &SLOT.process_style, &pool)),
                          lanes: Cell::default(),
                          job_runs_on_state: Cell::new(false),

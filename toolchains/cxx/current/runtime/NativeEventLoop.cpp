@@ -36,7 +36,7 @@ class OwnerState {
 public:
     AK_ALLOC_WITH_KMALLOC;
 private:
-    struct Timer { WeakPtr<Core::EventReceiver> receiver; u64 due; u64 interval; bool repeat; };
+    struct Timer { WeakPtr<Core::EventReceiver> receiver; u64 generation; u64 due; u64 interval; bool repeat; };
 public:
     OwnerState() : m_owner(pthread_self())
     {
@@ -64,7 +64,7 @@ public:
         auto id = m_next++;
         auto due = now() + static_cast<u64>(ns);
         VERIFY(due >= static_cast<u64>(ns));
-        m_timers.set(id, Timer { receiver, due, static_cast<u64>(ns), repeat });
+        m_timers.set(id, Timer { receiver, receiver.timer_generation(), due, static_cast<u64>(ns), repeat });
         wake();
         return id;
     }
@@ -112,9 +112,10 @@ public:
             auto entry = m_timers.get(id);
             if (!entry.has_value()) continue;
             auto receiver = entry->receiver.strong_ref();
+            auto generation = entry->generation;
             if (!receiver || !entry->repeat) m_timers.remove(id);
             else m_timers.find(id)->value.due = now() + entry->interval;
-            if (receiver) { Core::TimerEvent event; receiver->dispatch_event(event); ++fired; }
+            if (receiver) { Core::TimerEvent event(generation); receiver->dispatch_event(event); ++fired; }
         }
         return fired;
     }

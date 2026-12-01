@@ -32,6 +32,7 @@ impl Delivery {
 pub enum Decision {Deliver,Skip,CancelledFinish}
 struct Request {
     key:Key,reserved:bool,cancelled:bool,stream:bool,finishing:bool,
+    paused:bool,chunked:bool,body_offset:usize,
     headers:Option<(u16,Vec<Header>)>,initial:Option<Vec<u8>>,pending:VecDeque<Vec<u8>>,
     returned:Option<Output>,in_flight:Option<u64>,
     failure:Option<TerminalFailure>,
@@ -51,7 +52,7 @@ impl Ledger {
         let next=self.next.checked_add(1).ok_or(Error::Exhausted)?;
         self.requests.try_reserve(1).map_err(|_|Error::Capacity)?;
         let key=Key{generation,id:self.next};self.next=next;
-        self.requests.push(Request{key,reserved:true,cancelled:false,stream:false,finishing:false,headers:None,initial:None,pending:VecDeque::new(),returned:None,in_flight:None,failure:None});
+        self.requests.push(Request{key,paused:false,chunked:false,body_offset:0,reserved:true,cancelled:false,stream:false,finishing:false,headers:None,initial:None,pending:VecDeque::new(),returned:None,in_flight:None,failure:None});
         Ok(key)
     }
     pub fn abort(&mut self,key:Key)->bool{
@@ -76,8 +77,14 @@ impl Ledger {
     pub fn cancel(&mut self,key:Key)->bool{
         let Some(request)=self.requests.iter_mut().find(|r|r.key==key)else{return false;};request.cancelled=true;true
     }
+    pub fn pause_response(&mut self, key: Key, paused: bool) -> bool {
+        let Some(request) = self.requests.iter_mut().find(|r| r.key == key) else { return false; };
+        request.chunked = true;
+        request.paused = paused;
+        true
+    }
     pub fn wants_chunk(&self,key:Key)->bool{
-        self.requests.iter().any(|request|request.key==key&&!request.reserved&&!request.cancelled&&!request.finishing&&request.failure.is_none()&&request.stream&&request.headers.is_none()&&request.initial.is_none()&&request.pending.is_empty()&&request.returned.is_none()&&request.in_flight.is_none())
+        self.requests.iter().any(|request|request.key==key&&!request.paused&&!request.reserved&&!request.cancelled&&!request.finishing&&request.failure.is_none()&&request.stream&&request.headers.is_none()&&request.initial.is_none()&&request.pending.is_empty()&&request.returned.is_none()&&request.in_flight.is_none())
     }
     pub fn finish(&mut self,key:Key)->Result<(),Error>{
         let request=self.requests.iter_mut().find(|request|request.key==key&&!request.reserved&&!request.cancelled&&!request.finishing&&request.stream&&request.failure.is_none()).ok_or(Error::State)?;
@@ -97,12 +104,38 @@ impl Ledger {
         for offset in 0..length{
             let index=(self.cursor+offset)%length;let request=&mut self.requests[index];
             if request.reserved||request.in_flight.is_some(){continue;}
+            if request.paused && !request.cancelled && request.failure.is_none() { continue; }
             if !request.cancelled&&request.failure.is_none()&&request.returned.is_none()&&request.headers.is_none()&&request.initial.is_none()&&request.pending.is_empty()&&request.stream{continue;}
             let next=self.next_token.checked_add(1).ok_or(Error::Exhausted)?;
             let output=if let Some(output)=request.returned.take(){output}else if request.cancelled||request.failure.is_some(){
                 request.headers=None;request.initial=None;request.pending.clear();request.finishing=true;Output::Finish
             }else if let Some((status,fields))=request.headers.take(){Output::Headers{status,fields}}
-            else if let Some(bytes)=request.initial.take().or_else(||request.pending.pop_front()){Output::Body(bytes)}
+            else if let Some(mut bytes) = request.initial.take().or_else(|| request.pending.pop_front()) {
+                const STREAM_BATCH: usize = 64 * 1024;
+                let offset = request.body_offset;
+                if request.chunked && bytes.len() - offset > STREAM_BATCH {
+                    let mut batch = Vec::new();
+                    if batch.try_reserve_exact(STREAM_BATCH).is_err() {
+                        request.failure = Some(TerminalFailure::Capacity);
+                        request.finishing = true;
+                        Output::Finish
+                    } else {
+                        let end = offset + STREAM_BATCH;
+                        batch.extend_from_slice(&bytes[offset..end]);
+                        request.initial = Some(bytes);
+                        request.body_offset = end;
+                        Output::Body(batch)
+                    }
+                } else {
+                    // Preserve the allocation identity for the final event acknowledgement.
+                    if offset != 0 {
+                        bytes.copy_within(offset.., 0);
+                        bytes.truncate(bytes.len() - offset);
+                        request.body_offset = 0;
+                    }
+                    Output::Body(bytes)
+                }
+            }
             else{request.finishing=true;Output::Finish};
             let token=self.next_token;self.next_token=next;request.in_flight=Some(token);self.cursor=(index+1)%length;
             let failure=matches!(output,Output::Finish).then_some(request.failure).flatten();

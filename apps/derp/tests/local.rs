@@ -64,3 +64,35 @@ fn reader_failure_keeps_borrowed_chunk_and_finishes_with_accurate_native_error()
     let mut hub=Ledger::memory_backed();let key=hub.reserve(Generation(2)).unwrap();hub.commit(key,reply(b"bytes",true)).unwrap();let headers=next(&mut hub);hub.complete(headers).unwrap();let body=next(&mut hub);
     assert!(hub.fail(key,TerminalFailure::Storage));assert_eq!(hub.decision(&body),Decision::Skip);assert!(!hub.retired(Generation(2)));hub.complete(body).unwrap();let terminal=next(&mut hub);assert!(matches!(terminal.output(),Output::Finish));assert_eq!(terminal.failure(),Some(TerminalFailure::Storage));assert_eq!(hub.decision(&terminal),Decision::Deliver);hub.complete(terminal).unwrap();assert!(hub.retired(Generation(2)));
 }
+
+#[test]
+fn streamed_local_reply_obeys_credit_and_retries_the_exact_batch() {
+    let mut ledger = Ledger::memory_backed();
+    let key = ledger.reserve(Generation(3)).unwrap();
+    let payload: Vec<u8> = (0..140_000).map(|i| (i % 251) as u8).collect();
+    ledger.commit(key, reply(&payload, false)).unwrap();
+    assert!(ledger.pause_response(key, true));
+    assert!(ledger.take().unwrap().is_none());
+    assert!(ledger.pause_response(key, false));
+    let headers = next(&mut ledger);
+    assert!(matches!(headers.output(), Output::Headers { .. }));
+    ledger.complete(headers).unwrap();
+    let first = next(&mut ledger);
+    ledger.return_delivery(first).unwrap();
+    let mut received = Vec::new();
+    while received.len() < payload.len() {
+        let delivery = next(&mut ledger);
+        let Output::Body(bytes) = delivery.output() else { panic!("expected response body"); };
+        assert!(!bytes.is_empty() && bytes.len() <= 65536);
+        received.extend_from_slice(bytes);
+        assert!(ledger.pause_response(key, true));
+        ledger.complete(delivery).unwrap();
+        assert!(ledger.take().unwrap().is_none());
+        assert!(ledger.pause_response(key, false));
+    }
+    assert_eq!(received, payload);
+    let finish = next(&mut ledger);
+    assert!(matches!(finish.output(), Output::Finish));
+    ledger.complete(finish).unwrap();
+    assert!(ledger.retired(Generation(3)));
+}

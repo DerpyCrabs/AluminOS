@@ -101,9 +101,9 @@
  
      return producer;
  }
-@@ -52,6 +57,9 @@
- DecodedAudioProducer::~DecodedAudioProducer()
+@@ -53,6 +58,9 @@
  {
+     m_thread_data->set_read_unblocked_handler(nullptr);
      m_thread_data->exit();
 +#ifdef AK_OS_ALUMINOS
 +    if (m_native_thread) VERIFY(!m_native_thread->join().is_error());
@@ -149,9 +149,9 @@
  
      return producer;
  }
-@@ -49,6 +54,9 @@
- DecodedVideoProducer::~DecodedVideoProducer()
+@@ -50,6 +55,9 @@
  {
+     m_thread_data->set_read_unblocked_handler(nullptr);
      m_thread_data->exit();
 +#ifdef AK_OS_ALUMINOS
 +    if (m_native_thread) VERIFY(!m_native_thread->join().is_error());
@@ -181,41 +181,3 @@
  };
  
  }
---- a/Services/MediaServer/ConnectionFromClient.cpp
-+++ b/Services/MediaServer/ConnectionFromClient.cpp
-@@ -58,6 +58,12 @@
-     s_native_jobs = make<Threading::ThreadPool>();
- }
- 
-+void ConnectionFromClient::submit_native_job(Function<void()> job)
-+{
-+    VERIFY(s_native_jobs);
-+    s_native_jobs->submit(move(job));
-+}
-+
- void ConnectionFromClient::stop_native_service()
- {
-     s_native_disconnect = nullptr;
-@@ -68,6 +74,12 @@
-     for (auto& entry : connections) {
-         auto& connection = *entry.value;
-         connection.shutdown();
-+        // Source initialization can be waiting for data while its owner closes.
-+        // Revoke callbacks and wake those reads before joining the owned jobs.
-+        for (auto& stream : connection.m_media_streams) {
-+            stream.value->set_data_request_callback(nullptr);
-+            stream.value->make_missing_data_permanently_unavailable();
-+        }
-         connection.m_playback_sessions.clear();
-         connection.m_media_streams.clear();
-         connection.m_video_presentation_connection = nullptr;
---- a/Services/MediaServer/ConnectionFromClient.h
-+++ b/Services/MediaServer/ConnectionFromClient.h
-@@ -39,6 +39,7 @@
- #ifdef AK_OS_ALUMINOS
-     static void start_native_service(Function<void()>);
-     static void stop_native_service();
-+    static void submit_native_job(Function<void()>);
- #endif
- 
-     // Controller only: asks the Browser for this server's connection to the AudioServer.

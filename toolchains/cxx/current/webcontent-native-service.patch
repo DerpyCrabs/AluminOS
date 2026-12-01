@@ -18,8 +18,8 @@
 +#endif
  
      void request_file(Web::PageId page_id, Web::FileRequest);
- 
-@@ -89,6 +94,9 @@
+     void request_file_for_webdriver(Web::PageId page_id, u64 command_id, Web::FileRequest);
+@@ -102,6 +107,9 @@
  
  private:
      ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, bool enable_test_mode);
@@ -31,7 +31,7 @@
      Optional<PageClient const&> page(Web::PageId index, SourceLocation = SourceLocation::current()) const;
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -142,13 +142,22 @@
+@@ -191,7 +191,11 @@
  
  void ConnectionFromClient::die()
  {
@@ -42,6 +42,8 @@
 +#endif
  }
  
+ // What the main thread and each worker thread give up when the process is short of memory.
+@@ -226,7 +230,12 @@
  void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
  {
      auto* font_provider = MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
@@ -56,9 +58,9 @@
  void ConnectionFromClient::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state)
 --- a/Libraries/LibWeb/Platform/ImageCodecPlugin.cpp
 +++ b/Libraries/LibWeb/Platform/ImageCodecPlugin.cpp
-@@ -11,7 +11,12 @@
- 
- static ImageCodecPlugin* s_the;
+@@ -12,7 +12,12 @@
+ // An agent talks to the decoder over a connection of its own, which only its thread can use.
+ static thread_local ImageCodecPlugin* s_the;
  
 -ImageCodecPlugin::~ImageCodecPlugin() = default;
 +ImageCodecPlugin::~ImageCodecPlugin()
@@ -70,3 +72,15 @@
  
  ImageCodecPlugin& ImageCodecPlugin::the()
  {
+--- a/Services/WebContent/PageHost.h
++++ b/Services/WebContent/PageHost.h
+@@ -59,6 +59,9 @@
+     Web::HTML::CrossProcessId allocate_cross_process_id();
+     Web::HTML::CrossProcessId allocate_navigable_id();
+     void for_each_page(Function<void(PageClient&)>);
++#ifdef AK_OS_ALUMINOS
++    bool has_pages() const { return !m_pages.is_empty(); }
++#endif
+ 
+     ConnectionFromClient& client() const { return m_client; }
+     void ensure_compositor_host();

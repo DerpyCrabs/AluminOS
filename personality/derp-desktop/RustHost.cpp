@@ -1,4 +1,5 @@
 #include "Bindings.h"
+#include "../browser-shell/Embedding.h"
 #include <AK/ByteBuffer.h>
 namespace {
 struct Bytes { uint8_t const* data; size_t size; };
@@ -98,11 +99,33 @@ static ErrorOr<void> finish_close(u64 view,u64 token,bool ready)
     dbgln("derp-native close-finish view={} token={} ready={} status={}",view,token,ready,status);
     if(status)return failed();return {};
 }
+// Each operation borrows native values only. The caller retains its inputs
+// until the desktop owner returns and receives an owned result.
+template<auto operation, typename... Args>
+static auto on_desktop(Args... args) -> decltype(operation(args...))
+{
+    using Result = decltype(operation(args...));
+    Optional<Result> result;
+    if (!AluminOSShell::run_on_desktop([&] { result.emplace(operation(args...)); }))
+        return failed();
+    return result.release_value();
+}
+
+static bool live(u64 view)
+{
+    bool result = false;
+    return AluminOSShell::run_on_desktop([&] { result = aluminos_derp_v1_live(view) != 0; }) && result;
+}
+
 }
 extern "C" void aluminos_derp_v1_configure()
 {
     static AluminOSDerp::Native const host{
-        [](u64 view){return aluminos_derp_v1_live(view)!=0;},ready,open,open_resolved,reopen_closed,copy,has_files,file_clipboard,complete_transfer,begin_close,finish_close
+        live, on_desktop<ready, u64>, on_desktop<open, u64, StringView, bool>,
+        on_desktop<open_resolved, u64, AluminOSDerp::Target const&>, on_desktop<reopen_closed, u64>,
+        on_desktop<copy, u64, ReadonlySpan<String>, bool>, on_desktop<has_files, u64>,
+        on_desktop<file_clipboard, u64>, on_desktop<complete_transfer, u64, u64, bool>,
+        on_desktop<begin_close, u64>, on_desktop<finish_close, u64, u64, bool>
     };
     AluminOSDerp::configure(host);
 }

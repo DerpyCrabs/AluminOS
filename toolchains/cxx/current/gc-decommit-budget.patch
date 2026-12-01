@@ -1,36 +1,22 @@
---- a/Libraries/LibGC/BlockAllocator.cpp
-+++ b/Libraries/LibGC/BlockAllocator.cpp
-@@ -11,5 +11,6 @@
- #include <AK/NeverDestroyed.h>
- #include <AK/Platform.h>
-+#include <AK/Time.h>
- #include <AK/Try.h>
- #include <AK/Vector.h>
- #include <LibCore/System.h>
-@@ -434,10 +435,25 @@
-     // continue to allocate/free; yield every 64 slots to avoid hogging the
-     // kernel's mm subsystem.
-     constexpr size_t BATCH = 64;
-+#if defined(AK_OS_ALUMINOS)
-+    // Revoking native mappings is synchronous. Bound the background worker's
-+    // CPU burst as well as its block count so ready UI tasks get a turn even
-+    // when mapping retirement becomes expensive. Never suspend mid-retirement.
-+    constexpr i64 work_budget_ns = 1'000'000;
-+    auto batch_start = MonotonicTime::now().nanoseconds();
-+#endif
-     for (size_t i = 0; i < to_process.size(); ++i) {
-         madvise_block_for_decommit(to_process[i]);
--        if ((i + 1) % BATCH == 0)
-+        bool should_yield = (i + 1) % BATCH == 0;
-+#if defined(AK_OS_ALUMINOS)
-+        should_yield |= MonotonicTime::now().nanoseconds() - batch_start >= work_budget_ns;
-+#endif
-+        if (should_yield) {
-             yield_during_decommit();
-+#if defined(AK_OS_ALUMINOS)
-+            batch_start = MonotonicTime::now().nanoseconds();
-+#endif
-+        }
-     }
- 
-     {
+--- a/Libraries/LibGC/Rust/src/block_pool.rs
++++ b/Libraries/LibGC/Rust/src/block_pool.rs
+@@ -376,11 +376,18 @@
+         // NB: The system calls happen outside the pool's lock, so that its heaps can go on allocating and freeing, and
+         //     this yields now and then to leave the kernel's memory management to others as well.
+         const BATCH: usize = 64;
++        #[cfg(target_os = "aluminos")]
++        let mut batch_started = Instant::now();
+         for (index, &block) in to_process.iter().enumerate() {
+             // SAFETY: The block is free, so nothing needs its contents.
+             unsafe { os::discard(block_pointer(block), BLOCK_SIZE) };
+-            if (index + 1) % BATCH == 0 {
++            let yield_due = (index + 1) % BATCH == 0;
++            #[cfg(target_os = "aluminos")]
++            let yield_due = yield_due || batch_started.elapsed() >= Duration::from_millis(1);
++            if yield_due {
+                 std::thread::yield_now();
++                #[cfg(target_os = "aluminos")]
++                { batch_started = Instant::now(); }
+             }
+         }
+         for (index, &block) in cold_blocks.iter().enumerate() {

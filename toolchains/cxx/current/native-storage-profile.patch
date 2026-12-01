@@ -8,9 +8,9 @@
  #include <AK/HashTable.h>
  #include <AK/Noncopyable.h>
  #include <AK/Optional.h>
-@@ -178,8 +179,11 @@
-     void release_presented_bitmap(i32 bitmap_id);
+@@ -195,8 +196,11 @@
      void fail_renderer_owned_downloads();
+     bool has_renderer_owned_downloads() const { return !m_renderer_owned_downloads.is_empty(); }
      void reset_state_for_testing();
 +    ErrorOr<void> set_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile>);
 +    CookieJar& cookie_jar() const;
@@ -65,39 +65,39 @@
  }
  
  void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
-@@ -3570,7 +3584,7 @@
-             client().did_misbehave("did_set_cookie"sv, "HTTP cookie source"sv);
+@@ -4071,7 +4071,7 @@
+                 client().did_misbehave("did_set_cookie"sv, "HTTP cookie source"sv);
              return;
          }
--        client().session().cookie_jar->set_cookie(url, cookie, source, {});
-+        cookie_jar().set_cookie(url, cookie, source, {});
+-        client().session().cookie_jar->set_cookie(url, cookie, source, {}, HTTP::Cookie::SameSiteContext::same_site());
++        cookie_jar().set_cookie(url, cookie, source, {}, HTTP::Cookie::SameSiteContext::same_site());
          return;
      }
  
-@@ -3578,7 +3592,7 @@
+@@ -4079,7 +4079,7 @@
      if (!partition_context.has_value())
          return;
  
--    client().session().cookie_jar->set_cookie(url, cookie, source, partition_context);
-+    cookie_jar().set_cookie(url, cookie, source, partition_context);
+-    client().session().cookie_jar->set_cookie(url, cookie, source, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
++    cookie_jar().set_cookie(url, cookie, source, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
  }
  
  Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse WebContentPage::did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId const& environment_id, URL::URL url)
-@@ -3587,7 +3601,7 @@
+@@ -4088,7 +4088,7 @@
      if (!partition_context.has_value())
          return Vector<HTTP::Cookie::Cookie> {};
  
--    return client().session().cookie_jar->get_all_cookies_cookiestore(url, partition_context);
-+    return cookie_jar().get_all_cookies_cookiestore(url, partition_context);
+-    return client().session().cookie_jar->get_all_cookies_cookiestore(url, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
++    return cookie_jar().get_all_cookies_cookiestore(url, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
  }
  
  Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request_cookie(Optional<Web::HTML::EnvironmentId> const& environment_id, URL::URL url, HTTP::Cookie::Source source)
-@@ -3601,7 +3615,7 @@
+@@ -4104,7 +4104,7 @@
      }
  
      HTTP::Cookie::VersionedCookie cookie;
--    cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context);
-+    cookie.cookie = cookie_jar().get_cookie(url, source, partition_context);
+-    cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context, same_site_context);
++    cookie.cookie = cookie_jar().get_cookie(url, source, partition_context, same_site_context);
      if (source == HTTP::Cookie::Source::NonHttp)
          cookie.cookie_version = view().document_cookie_version(url);
      return cookie;
@@ -120,3 +120,32 @@
              return IterationDecision::Continue;
  
          auto retrieval_host_canonical = HTTP::Cookie::canonicalize_domain(view.url());
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -3741,7 +3741,7 @@
+     if (!view.has_value())
+         return {};
+ 
+-    return view->session().cookie_jar->get_all_cookies();
++    return view->page().cookie_jar().get_all_cookies();
+ }
+ 
+ ErrorOr<void> Application::set_cookie(DevTools::TabDescription const& description, Optional<HTTP::Cookie::Cookie> old_cookie, HTTP::Cookie::Cookie cookie) const
+@@ -3758,7 +3758,7 @@
+     if (old_cookie.has_value())
+         old_key = CookieStorageKey { old_cookie->name, old_cookie->domain, old_cookie->host_only, old_cookie->path, old_cookie->partition_key };
+ 
+-    TRY(view->session().cookie_jar->set_cookie_from_devtools(*url, move(old_key), move(cookie)));
++    TRY(view->page().cookie_jar().set_cookie_from_devtools(*url, move(old_key), move(cookie)));
+     return {};
+ }
+ 
+@@ -3769,7 +3769,7 @@
+         return;
+ 
+     for (auto const& cookie : cookies)
+-        view->session().cookie_jar->delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
++        view->page().cookie_jar().delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
+ }
+ 
+ void Application::listen_for_host_cookie_changes(DevTools::TabDescription const& description, OnHostCookieChange on_host_cookie_change) const

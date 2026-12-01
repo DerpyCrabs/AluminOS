@@ -115,7 +115,7 @@ void NativeGpuPresentation::present_with_capture(Web::CompositorContextId contex
     // Advance even when admission drops a frame: a later reader must repaint
     // the whole body if its pixels predate the producer's damage history.
     m_previous.set(context, publication);
-    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture), (*surface)->native_video_samples, previous, publication}))
+    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture), (*surface)->native_video_samples(), previous, publication}))
         image->release(image->owner);
 }
 void NativeGpuPresentation::shutdown()

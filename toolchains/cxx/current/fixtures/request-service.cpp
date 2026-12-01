@@ -100,7 +100,7 @@ void run(unsigned mode)
     }, 2 * MiB));
     RefPtr<Requests::RequestClient> client = MUST(try_make_ref_counted<Requests::RequestClient>(move(pair.local), 82));
     if (mode == 0) VERIFY(client->is_supported_protocol("https") && !client->is_supported_protocol("http"));
-    auto request = client->start_request(mode == 6 ? "CONNECT" : "GET", URL::Parser::basic_parse("https://example.invalid/stream"sv).value(), {}, {},
+    auto request = client->start_request(mode == 6 ? "CONNECT" : "GET", URL::Parser::basic_parse("https://example.invalid/stream"sv).value(), HTTP::Cookie::SameSiteContext::same_site(), {}, {},
         mode == 3 ? HTTP::CacheMode::OnlyIfCached : HTTP::CacheMode::NoStore,
         mode == 2 ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No);
     VERIFY(request);
@@ -177,7 +177,7 @@ void run_lease(bool completed)
     auto url = URL::Parser::basic_parse("https://example.invalid/stream"sv).value();
     auto site = URL::Site::serialize_for_partitioning(url.origin()).value();
     HTTP::NetworkIsolationKey key { site, site };
-    auto first = client->start_request("GET", url, {}, {}, HTTP::CacheMode::NoStore,
+    auto first = client->start_request("GET", url, HTTP::Cookie::SameSiteContext::same_site(), {}, {}, HTTP::CacheMode::NoStore,
         HTTP::Cookie::IncludeCredentials::No, Requests::RequestClient::TransferLease::Yes, {},
         Requests::RequestClient::CacheMissNotification::No, 0, key);
     VERIFY(first);
@@ -213,7 +213,9 @@ void run_lease(bool completed)
         rejected->release_transfer_lease(); // A non-owner cannot release the original lease.
     }
     (void)control->send_sync<C::BindClientToSite>(target->request_server_client_id(), site, Optional<Utf16String> { site });
-    auto second = (completed ? client : target)->adopt_request(source_id, original_id, Requests::RequestClient::TransferLease::Yes);
+    if (!completed)
+        MUST(control->designate_request_adopter({ source_id, original_id }, target->request_server_client_id())->await());
+    auto second = (completed ? client : target)->adopt_request(source_id, original_id, Requests::RequestClient::TransferLease::Yes, source_id);
     VERIFY(second);
     unsigned headers = 0;
     second->set_unbuffered_request_callbacks([&](auto...) { ++headers; }, [&](Requests::ResponseData data) {

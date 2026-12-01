@@ -46,7 +46,7 @@ set(SIMDUTF_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(ZMIJ_TEST OFF CACHE BOOL "" FORCE)
 set(ZMIJ_EXAMPLE OFF CACHE BOOL "" FORCE)
 add_subdirectory("${ALUMINOS_CURRENT_DEPS}/fast_float" deps/fast_float)
-add_subdirectory("${ALUMINOS_CURRENT_DEPS}/simdutf" deps/simdutf)
+add_subdirectory("${ALUMINOS_CURRENT_DEPS}/simdutf-9.5.0" deps/simdutf)
 add_subdirectory("${ALUMINOS_CURRENT_DEPS}/zmij" deps/zmij)
 # zmij requests C++14; inheriting Ladybird's C++23 triggers a Clang 19
 # constexpr array-bound error in its table generator.
@@ -101,6 +101,7 @@ if(ALUMINOS_CURRENT_GRAPHICS)
     pkg_check_modules(LIBPSL REQUIRED IMPORTED_TARGET libpsl)
     pkg_check_modules(AVCODEC REQUIRED IMPORTED_TARGET libavcodec)
     pkg_check_modules(AVUTIL REQUIRED IMPORTED_TARGET libavutil)
+    pkg_check_modules(LIBSWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
     add_library(harfbuzz ALIAS PkgConfig::HARFBUZZ)
     set(HAS_FONTCONFIG ON)
     foreach(lib LibCompress LibFileSystem LibRegex LibURL LibIPC LibAudio LibMediaCodecs LibGfx)
@@ -121,11 +122,11 @@ if(ALUMINOS_CURRENT_WEB)
         "${ALUMINOS_CURRENT_DEPS}/egl-registry/api")
     find_package(LibXml2 REQUIRED)
     find_package(SQLite3 REQUIRED)
-    pkg_check_modules(LIBSWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
-    foreach(lib LibDatabase LibDNS LibTLS LibHTTP LibRequests LibXML LibWebSocket
+    foreach(lib LibPlatformFeatures LibDatabase LibDNS LibHTTP LibRequests LibXML LibWebSocket
         LibImageDecoderClient LibWebRTCClient LibMedia LibMediaClient LibWebCommon LibCompositing LibWeb)
         add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
     endforeach()
+    target_compile_definitions(LibCompositing PUBLIC EGL_NO_PLATFORM_SPECIFIC_TYPES)
     target_include_directories(LibCompositing SYSTEM PUBLIC "${ALUMINOS_CURRENT_DEPS}/angle-headers")
     sync_rust_crate_ffi_headers(CRATE_NAME libweb_html_tokenizer PRODUCED_BY libweb_bindings_rust
         FFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Libraries/LibWeb" FFI_HEADERS HTMLTokenizerRustFFI.h)
@@ -152,8 +153,12 @@ if(ALUMINOS_CURRENT_SKIA_BUILD)
     add_library(AluminOSCurrentCompositor STATIC)
     target_sources(AluminOSCurrentCompositor PRIVATE gpu/NativeVideoFrameSkia.cpp gpu/NativeVideoCodec.cpp gpu/NativeVideoFramePool.cpp gpu/NativeVideoDecoder.cpp)
     target_include_directories(AluminOSCurrentCompositor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../mesa")
-    foreach(unit ColorSpaceSkia DisplayListPlayer DisplayListPlayerSkia DisplayListRasterCache
-            FontSkia PainterSkia PaintingSurface SkiaBackendContext SkiaUtils VideoFrameSkia ScrollbarController)
+    import_rust_crate(MANIFEST_PATH "${LADYBIRD_SOURCE_DIR}/Services/Compositor/Rust/Cargo.toml"
+        CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h
+        FFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Services/Compositor")
+    target_link_libraries(AluminOSCurrentCompositor PUBLIC compositor_core)
+    foreach(unit ColorSpaceSkia DisplayListPlayerSkia DisplayListRasterCache DrawnResources
+            FontSkia PaintingSurface PresentableSurface SkiaBackendContext SkiaUtils VideoFrameSkia)
         target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/Compositor/${unit}.cpp")
     endforeach()
     target_include_directories(AluminOSCurrentCompositor SYSTEM PRIVATE
@@ -214,12 +219,14 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_link_libraries(AluminOSCurrentVideoProbe PRIVATE AluminOSNativeEventLoop AluminOSCurrentCompositor LibMediaClient LibMediaCodecs LibIPC)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
-    add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/RequestService.cpp
+    add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/NativeScriptWatchdog.cpp services/NativeShellDocuments.cpp services/RequestService.cpp
         services/KernelHttpBackend.cpp services/OwnerHttpBackend.cpp services/KernelHttpExports.cpp services/KernelLoopExports.cpp services/KernelCompositorLoop.cpp services/NativeResources.cpp)
     target_include_directories(AluminOSCurrentWebContent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
     foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection
-            WebContentCompositorHost WebContentConsoleClient WebDriverBiDi WebDriverConnection WebUIConnection)
+            WebContentCompositorHost WebContentConsoleClient WebDriverBiDi WebDriverConnection WebUIConnection
+            Worker/ConnectionFromClient Worker/DedicatedWorkerThreadLink Worker/PageHost
+            Worker/WebWorkerCompositorHost Worker/WorkerHost Worker/WorkerThread)
         target_sources(AluminOSCurrentWebContent PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/WebContent/${unit}.cpp")
     endforeach()
     target_link_libraries(AluminOSCurrentWebContent PUBLIC LibWeb LibDevTools LibFileSystem
@@ -228,31 +235,37 @@ if(ALUMINOS_CURRENT_BROWSER)
         target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp gpu/NativeGpuPresentation.cpp gpu/NativeGpuFrameQueue.cpp gpu/NativeGpuRenderer.cpp services/KernelGpuRenderer.cpp)
         target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_BROWSER=1)
         foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
-            target_sources(${probe} PRIVATE fixtures/compositor.cpp fixtures/images.cpp fixtures/request-control.cpp fixtures/browser.cpp)
+            target_sources(${probe} PRIVATE fixtures/compositor.cpp fixtures/images.cpp fixtures/request-control.cpp fixtures/browser.cpp fixtures/derpbird.cpp)
             target_compile_definitions(${probe} PRIVATE ALUMINOS_CURRENT_COMPOSITOR_SERVICE=1)
             target_link_libraries(${probe} PRIVATE AluminOSCurrentCompositor)
             target_include_directories(${probe} SYSTEM PRIVATE "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include")
         endforeach()
-        # No OpenGL backend is installed. Context creation reports unavailable;
-        # Canvas2D and Vulkan page compositing remain enabled.
-        target_compile_definitions(AluminOSCurrentCompositor PUBLIC ALUMINOS_COMPOSITOR_NO_WEBGL=1)
         foreach(endpoint NativeActionsClient NativeActionsServer)
             compile_ipc("${CMAKE_CURRENT_SOURCE_DIR}/services/${endpoint}.ipc" "${CMAKE_CURRENT_BINARY_DIR}/${endpoint}Endpoint.h")
             target_sources(AluminOSCurrentCompositor PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${endpoint}Endpoint.cpp")
             add_dependencies(AluminOSCurrentCompositor generate_${endpoint}Endpoint.h)
         endforeach()
-        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp services/NativeShellDocuments.cpp services/NativeInputEvents.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/Bindings.cpp")
+        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp services/NativeInputEvents.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/Bindings.cpp")
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeBrowserViews.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp services/MediaService.cpp services/AudioService.cpp services/NativePlaybackStream.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp"
             "${LADYBIRD_SOURCE_DIR}/Services/MediaServer/ConnectionFromClient.cpp"
             "${LADYBIRD_SOURCE_DIR}/Services/MediaServer/PlaybackSession.cpp")
         target_compile_definitions(AluminOSCurrentCompositor PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1)
-        foreach(unit CaptureDevices ControlConnection PlatformAudio PlaybackStreamMixer ServerConnection Tabs)
+        foreach(unit CaptureActivity CaptureDevices ControlConnection PlatformAudio PlaybackStreamMixer ServerConnection Tabs)
             target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/AudioServer/${unit}.cpp")
         endforeach()
         target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)
         add_library(AluminOSCurrentBrowserEntry STATIC services/KernelBrowserEntry.cpp
             "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/NativeBridge.cpp")
+        set(engine_lock "${CMAKE_CURRENT_SOURCE_DIR}/source.lock")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${engine_lock}")
+        file(STRINGS "${engine_lock}" engine_source REGEX " ladybird[.]tar[.]gz ")
+        string(REGEX MATCH "[0-9a-f]+$" engine_revision "${engine_source}")
+        string(LENGTH "${engine_revision}" revision_length)
+        if(NOT revision_length EQUAL 40)
+            message(FATAL_ERROR "Missing engine commit in source.lock")
+        endif()
+        target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE ALUMINOS_ENGINE_REVISION="${engine_revision}")
         target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentCompositor)
         foreach(unit Bindings RustHost GuestEntry)
             target_sources(AluminOSCurrentBrowserEntry PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/derp-desktop/${unit}.cpp")
@@ -260,7 +273,7 @@ if(ALUMINOS_CURRENT_BROWSER)
         if(ALUMINOS_CURRENT_DESKTOP)
             # The packaged GPU also exports the runtime Skia qualification entry.
             # Its page and WebContent checks use the same compositor and resources.
-            target_sources(AluminOSCurrentBrowserEntry PRIVATE fixtures/storage.cpp
+            target_sources(AluminOSCurrentBrowserEntry PRIVATE fixtures/storage.cpp fixtures/derpbird.cpp
                 "${CMAKE_CURRENT_SOURCE_DIR}/../../ext4/filesystem_program.c" "${CMAKE_CURRENT_SOURCE_DIR}/../../git/entry.c")
             target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE _GNU_SOURCE=1 ALUMINOS_WORKLOAD_ROOT="/native/fs-qualification")
             target_sources(AluminOSCurrentGPU PRIVATE fixtures/EventLoop.cpp fixtures/resources.cpp
@@ -270,11 +283,10 @@ if(ALUMINOS_CURRENT_BROWSER)
             target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE ALUMINOS_CURRENT_DESKTOP=1)
             target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentGPU)
         endif()
-        foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
-                CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
-                ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay
-                PictureInPictureControls RasterizeDisplayList ScrollFlingController ScrollSnapController
-                VideoFrameHolds VSyncScheduler WheelGestureRouting)
+        foreach(unit AnimatedImage BackingStoreFactory BitmapExport Canvas2DCommandPlayer CanvasHost
+                CompositorCore CompositorState ContextRasterTargets ConnectionFromClient
+                ConnectionFromPresentation ConnectionFromWebContent OpenGLContext RenderClockConnection
+                VideoFrameHolds VSyncScheduler WindowServer)
             target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/Compositor/${unit}.cpp")
         endforeach()
     endif()

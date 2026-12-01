@@ -1,6 +1,6 @@
 --- a/Libraries/LibWeb/Rust/src/stage_thread.rs
 +++ b/Libraries/LibWeb/Rust/src/stage_thread.rs
-@@ -58,6 +58,7 @@
+@@ -59,17 +59,86 @@
  /// A thread that runs the jobs other threads hand it, one at a time: each while the thread that handed it waits, or
  /// beside the thread that submitted it.
  pub(crate) struct StageThread {
@@ -8,28 +8,41 @@
      thread: Thread,
      shared: &'static Shared,
  }
-@@ -71,12 +72,16 @@
+ 
+ /// What a stage thread shares with the threads that hand it jobs.
+ struct Shared {
++    release_more: fn(),
+     /// The jobs handed to the thread and not taken yet, the last one handed first, each linked to the one handed
+     /// before it.
+     handed: AtomicPtr<JobHeader>,
+     /// What names the thread to ThreadSanitizer, which sees the ordering the hand-off gives only through it.
      tsan_key: AtomicBool,
-     #[cfg(target_os = "aluminos")]
-     stopping: AtomicBool,
++    #[cfg(target_os = "aluminos")]
++    stopping: AtomicBool,
 +    #[cfg(target_os = "aluminos")]
 +    name: String,
 +    #[cfg(target_os = "aluminos")]
 +    native_thread: Mutex<Option<Thread>>,
- }
- 
- #[cfg(target_os = "aluminos")]
- static NATIVE_HANDLES: Mutex<Vec<(&'static Shared, std::thread::JoinHandle<()>)>> = Mutex::new(Vec::new());
- #[cfg(target_os = "aluminos")]
--static NATIVE_CLOSED: AtomicBool = AtomicBool::new(false);
++}
++
++#[cfg(target_os = "aluminos")]
++static NATIVE_HANDLES: Mutex<Vec<(&'static Shared, std::thread::JoinHandle<()>)>> = Mutex::new(Vec::new());
++#[cfg(target_os = "aluminos")]
 +static NATIVE_CLOSED: AtomicBool = AtomicBool::new(true);
- #[cfg(target_os = "aluminos")]
- static NATIVE_JOBS: AtomicUsize = AtomicUsize::new(0);
- #[cfg(target_os = "aluminos")]
-@@ -91,6 +96,19 @@
-             waiter.unpark();
-         }
-     }
++#[cfg(target_os = "aluminos")]
++static NATIVE_JOBS: AtomicUsize = AtomicUsize::new(0);
++#[cfg(target_os = "aluminos")]
++static NATIVE_SHUTDOWN_WAITER: Mutex<Option<Thread>> = Mutex::new(None);
++
++#[cfg(target_os = "aluminos")]
++fn native_job_finished() {
++    let before = NATIVE_JOBS.fetch_sub(1, Ordering::AcqRel);
++    assert!(before > 0);
++    if before == 1 {
++        if let Some(waiter) = NATIVE_SHUTDOWN_WAITER.lock().unwrap().as_ref() {
++            waiter.unpark();
++        }
++    }
 +}
 +
 +#[cfg(target_os = "aluminos")]
@@ -43,49 +56,71 @@
 +    assert_eq!(NATIVE_JOBS.load(Ordering::Acquire), 0);
 +    assert!(NATIVE_HANDLES.lock().unwrap().is_empty());
 +    NATIVE_CLOSED.store(false, Ordering::Release);
- }
- 
- /// Terminal owner-thread shutdown after all documents, flights and callbacks
-@@ -103,6 +121,8 @@
-     // they hand to the other stage, and sleep until that dependency graph drains.
-     *NATIVE_SHUTDOWN_WAITER.lock().unwrap() = Some(std::thread::current());
-     wait_for(|| (NATIVE_JOBS.load(Ordering::Acquire) == 0).then_some(()));
++}
++
++/// Terminal owner-thread shutdown after all documents, flights and callbacks
++/// have retired. No thread may submit new work or create a stage concurrently.
++#[cfg(target_os = "aluminos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn aluminos_web_stage_threads_shutdown() -> usize {
++    if NATIVE_CLOSED.load(Ordering::Acquire) { return 0; }
++    // Finalizers post owned cleanup work. Count entire jobs, including work
++    // they hand to the other stage, and sleep until that dependency graph drains.
++    *NATIVE_SHUTDOWN_WAITER.lock().unwrap() = Some(std::thread::current());
++    wait_for(|| (NATIVE_JOBS.load(Ordering::Acquire) == 0).then_some(()));
 +    crate::paint_stage::native_release_frame_sink();
 +    wait_for(|| (NATIVE_JOBS.load(Ordering::Acquire) == 0).then_some(()));
-     NATIVE_CLOSED.store(true, Ordering::Release);
-     NATIVE_SHUTDOWN_WAITER.lock().unwrap().take();
-     let handles = std::mem::take(&mut *NATIVE_HANDLES.lock().unwrap());
-@@ -112,8 +132,9 @@
-         shared.stopping.store(true, Ordering::Release);
-         handle.thread().unpark();
-     }
--    for (_, handle) in handles {
++    NATIVE_CLOSED.store(true, Ordering::Release);
++    NATIVE_SHUTDOWN_WAITER.lock().unwrap().take();
++    let handles = std::mem::take(&mut *NATIVE_HANDLES.lock().unwrap());
++    let count = handles.len();
++    for (shared, handle) in &handles {
++        assert!(shared.handed.load(Ordering::Acquire).is_null(), "stage work must retire before shutdown");
++        shared.stopping.store(true, Ordering::Release);
++        handle.thread().unpark();
++    }
 +    for (shared, handle) in handles {
-         handle.join().expect("native stage thread shutdown failed");
++        handle.join().expect("native stage thread shutdown failed");
 +        shared.native_thread.lock().unwrap().take();
-     }
-     count
++    }
++    count
  }
-@@ -168,59 +189,93 @@
- // not committed, so the larger size costs address space only.
- const STAGE_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
+ 
+ impl Shared {
+@@ -132,67 +201,110 @@
+ /// How long a stage thread waits for a job before it gives back the memory it freed.
+ const IDLE_MEMORY_RELEASE_DELAY: Duration = Duration::from_secs(1);
  
 +fn run_stage(shared: &'static Shared) {
 +    #[cfg(target_os = "aluminos")]
 +    NATIVE_STAGE.with(|stage| stage.set(shared));
-+    if let Some(setup) = THREAD_SETUP.get() {
-+        setup();
-+    }
++    run_thread_setup();
++    let mut release_memory_at = None;
 +    loop {
-+        let last = wait_for(|| {
-+            let last = NonNull::new(shared.handed.swap(std::ptr::null_mut(), Ordering::Acquire));
-+            #[cfg(target_os = "aluminos")]
-+            if last.is_none() && shared.stopping.load(Ordering::Acquire) {
-+                return Some(None);
++        let last = loop {
++            if let Some(last) = NonNull::new(shared.handed.swap(std::ptr::null_mut(), Ordering::Acquire)) {
++                break last;
 +            }
-+            last.map(Some)
-+        });
-+        let Some(last) = last else { break };
++            #[cfg(target_os = "aluminos")]
++            if shared.stopping.load(Ordering::Acquire) { return; }
++            let Some(deadline) = release_memory_at else {
++                std::thread::park();
++                continue;
++            };
++            // NB: An unpark this thread did not wait for makes the next park return at once, so this
++            //     goes by the clock.
++            let now = Instant::now();
++            if now < deadline {
++                std::thread::park_timeout(deadline - now);
++                continue;
++            }
++            // NB: The allocator keeps what a thread freed until the thread allocates again, which an idle
++            //     thread does not do. Standalone Rust tests do not link the C++ allocator.
++            #[cfg(feature = "allocator")]
++            ak::release_unused_allocator_memory();
++            (shared.release_more)();
++            release_memory_at = None;
++        };
 +        tsan::acquire(&shared.tsan_key);
 +        let mut next = Some(in_handed_order(last));
 +        while let Some(job) = next {
@@ -99,21 +134,23 @@
 +            #[cfg(target_os = "aluminos")]
 +            native_job_finished();
 +        }
++        release_memory_at = Some(Instant::now() + IDLE_MEMORY_RELEASE_DELAY);
 +    }
 +}
 +
  impl StageThread {
-     /// Spawns a thread named `name`, which lives as long as the process.
-     pub(crate) fn spawn(name: &str) -> Self {
-         #[cfg(target_os = "aluminos")]
-         assert!(!NATIVE_CLOSED.load(Ordering::Acquire), "stage runtime is closed");
+     /// Spawns a thread named `name`, which lives as long as the process, and which calls `release_more` once it has
+     /// given back the memory it freed.
+     pub(crate) fn spawn(name: &str, release_more: fn()) -> Self {
++        #[cfg(target_os = "aluminos")]
++        assert!(!NATIVE_CLOSED.load(Ordering::Acquire), "stage runtime is closed");
 +        // OnceLock stage identities survive the component. Their bounded queue
 +        // state stays at the same address; each owner gets fresh joined workers.
          let shared: &'static Shared = Box::leak(Box::new(Shared {
++            release_more,
              handed: AtomicPtr::new(std::ptr::null_mut()),
              tsan_key: AtomicBool::new(false),
-             #[cfg(target_os = "aluminos")]
--            stopping: AtomicBool::new(false),
++            #[cfg(target_os = "aluminos")]
 +            stopping: AtomicBool::new(true),
 +            #[cfg(target_os = "aluminos")]
 +            name: name.into(),
@@ -149,19 +186,31 @@
 +        let spawned = std::thread::Builder::new().name(shared.name.clone())
              .stack_size(STAGE_THREAD_STACK_SIZE)
 -            .spawn(move || {
--                if let Some(setup) = THREAD_SETUP.get() {
--                    setup();
--                }
+-                run_thread_setup();
+-                let mut release_memory_at = None;
 -                loop {
--                    let last = wait_for(|| {
--                        let last = NonNull::new(shared.handed.swap(std::ptr::null_mut(), Ordering::Acquire));
--                        #[cfg(target_os = "aluminos")]
--                        if last.is_none() && shared.stopping.load(Ordering::Acquire) {
--                            return Some(None);
+-                    let last = loop {
+-                        if let Some(last) = NonNull::new(shared.handed.swap(std::ptr::null_mut(), Ordering::Acquire)) {
+-                            break last;
 -                        }
--                        last.map(Some)
--                    });
--                    let Some(last) = last else { break };
+-                        let Some(deadline) = release_memory_at else {
+-                            std::thread::park();
+-                            continue;
+-                        };
+-                        // NB: An unpark this thread did not wait for makes the next park return at once, so this
+-                        //     goes by the clock.
+-                        let now = Instant::now();
+-                        if now < deadline {
+-                            std::thread::park_timeout(deadline - now);
+-                            continue;
+-                        }
+-                        // NB: The allocator keeps what a thread freed until the thread allocates again, which an idle
+-                        //     thread does not do. Standalone Rust tests do not link the C++ allocator.
+-                        #[cfg(feature = "allocator")]
+-                        ak::release_unused_allocator_memory();
+-                        release_more();
+-                        release_memory_at = None;
+-                    };
 -                    tsan::acquire(&shared.tsan_key);
 -                    let mut next = Some(in_handed_order(last));
 -                    while let Some(job) = next {
@@ -172,19 +221,19 @@
 -                            next = job.as_ref().next.get();
 -                            (job.as_ref().run)(job, shared);
 -                        }
--                        #[cfg(target_os = "aluminos")]
--                        native_job_finished();
 -                    }
+-                    release_memory_at = Some(Instant::now() + IDLE_MEMORY_RELEASE_DELAY);
 -                }
 -            })
 -            .expect("a stage thread could not be started");
--        let thread = spawned.thread().clone();
--        #[cfg(target_os = "aluminos")]
+-        Self {
+-            thread: spawned.thread().clone(),
+-            shared,
+-        }
 +            .spawn(move || run_stage(shared))
 +            .expect("a native stage thread could not be started");
 +        *worker = Some(spawned.thread().clone());
-         NATIVE_HANDLES.lock().unwrap().push((shared, spawned));
--        Self { thread, shared }
++        NATIVE_HANDLES.lock().unwrap().push((shared, spawned));
      }
  
      /// Whether the calling thread is this one.
@@ -197,11 +246,13 @@
      }
  
      /// Runs `job` on this thread, or right here on this thread itself, and returns what it answers. The calling thread
-@@ -355,7 +410,10 @@
-         #[cfg(target_os = "aluminos")]
-         assert!(!NATIVE_CLOSED.load(Ordering::Acquire), "stage runtime is closed");
-         #[cfg(target_os = "aluminos")]
--        NATIVE_JOBS.fetch_add(1, Ordering::Relaxed);
+@@ -330,6 +442,13 @@
+ 
+     /// Hands the job `header` heads to this thread, which runs it after the jobs handed to it before.
+     fn hand(&self, header: NonNull<JobHeader>) {
++        #[cfg(target_os = "aluminos")]
++        assert!(!NATIVE_CLOSED.load(Ordering::Acquire), "stage runtime is closed");
++        #[cfg(target_os = "aluminos")]
 +        {
 +            self.ensure_native_worker();
 +            NATIVE_JOBS.fetch_add(1, Ordering::Relaxed);
@@ -209,7 +260,7 @@
          tsan::release(&self.shared.tsan_key);
          let before = self
              .shared
-@@ -368,7 +426,10 @@
+@@ -342,7 +461,10 @@
          // The thread takes every job handed to it at once, so the one that handed the first job it has not taken yet
          // wakes it for all of them.
          if before.is_null() {
@@ -222,45 +273,19 @@
  
 --- a/Libraries/LibWeb/Rust/src/paint_stage.rs
 +++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
-@@ -46,12 +46,22 @@
-     sink: Option<FrameSinkBox>,
+@@ -248,6 +248,15 @@
+     })
  }
  
-+static PAINT_THREAD: OnceLock<PaintThread> = OnceLock::new();
-+
- fn the_paint_thread() -> &'static PaintThread {
--    static PAINT_THREAD: OnceLock<PaintThread> = OnceLock::new();
-     PAINT_THREAD.get_or_init(|| PaintThread {
-         thread: StageThread::spawn("Paint"),
-         stage: StageCell(RefCell::default()),
-     })
-+}
-+
 +#[cfg(target_os = "aluminos")]
 +pub(crate) fn native_release_frame_sink() {
 +    if let Some(thread) = PAINT_THREAD.get() {
 +        if thread.thread.native_is_running() {
-+            thread.thread.run(|| Presenting::lend(|presenting| presenting.stage.sink = None));
++            thread.thread.run(|| Presenting::lend(|presenting| *presenting.stage = PaintStage::default()));
 +        }
 +    }
- }
- 
++}
++
  /// The Paint thread, for jobs that present nothing.
---- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-+++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-@@ -142,9 +142,15 @@
-     return *main_thread_similar_origin_window_agent_ptr();
- }
- 
-+#ifdef AK_OS_ALUMINOS
-+extern "C" void aluminos_web_stage_threads_start();
-+#endif
- void initialize_main_thread_vm(HTML::AgentType type)
- {
-     VERIFY(!main_thread_vm_ptr());
-+#ifdef AK_OS_ALUMINOS
-+    aluminos_web_stage_threads_start();
-+#endif
- 
-     main_thread_vm_ptr() = JS::VM::create();
-     main_thread_vm_ptr()->set_agent(create_agent(main_thread_vm_ptr()->heap(), type));
+ pub(crate) fn paint_thread() -> &'static StageThread {
+     &the_paint_thread().thread

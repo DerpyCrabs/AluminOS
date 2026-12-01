@@ -200,6 +200,7 @@ impl<F:AtomicReplace+ReadSnapshot> Route<F>{
         let result=target_transaction(windows,targets,&mut self.preferences,update,||match execute(jobs,library,step){Ok(Outcome::Committed)=>Ok(()),Ok(Outcome::Failed(error))=>Err(JobError::Backend(error)),Err(error)=>Err(error)});
         if result.is_ok(){self.events.extend(events);}
     }
+    pub fn pause_response(&mut self,key:Key,paused:bool)->bool{self.ledger.pause_response(key,paused)}
     pub fn cancel(&mut self,key:Key)->bool{self.ledger.cancel(key)}
     fn publish_revision(&mut self){
         if !self.events.is_empty(){return;}

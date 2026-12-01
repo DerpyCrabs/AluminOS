@@ -23,6 +23,13 @@ impl Placement {
         bits.trailing_zeros() as usize
     }
 }
+/// Keep the renderer away from the desktop owner. Prefer the last eligible
+/// home so the first worker homes remain available for IO.
+pub(crate) fn web_content_home(cpus: usize, owner: usize) -> Option<usize> {
+    let placement = Placement::new(cpus, owner)?;
+    Some(placement.worker(placement.count - 1))
+}
+
 /// Per-parent creation policy. Changing it never migrates a running task and
 /// does not change another parent's policy. New children start with no override.
 #[derive(Clone,Copy,Default)]
@@ -66,6 +73,14 @@ mod tests {
         assert_eq!(Placement::excluding(2, &[0,1], 1).unwrap().worker(9), 1);
         assert_eq!(Placement::excluding(8, &[0,3,7], 3).unwrap().worker(usize::MAX) < 8, true);
         assert!(Placement::excluding(2, &[2], 0).is_none());
+    }
+    #[test]
+    fn web_content_uses_a_secondary_home_when_available() {
+        assert_eq!(super::web_content_home(1, 0), Some(0));
+        assert_eq!(super::web_content_home(2, 0), Some(1));
+        assert_eq!(super::web_content_home(4, 0), Some(3));
+        assert_eq!(super::web_content_home(4, 3), Some(2));
+        assert_eq!(super::web_content_home(0, 0), None);
     }
     #[test]
     fn invalid_topology_is_rejected() {

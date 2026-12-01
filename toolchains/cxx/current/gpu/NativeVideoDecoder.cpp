@@ -105,7 +105,8 @@ class Contents final : public VideoSurfaceContents { };
 class NativeVideoDecoder final : public VideoDecoder {
 public:
     AK_ALLOC_WITH_KMALLOC;
-    explicit NativeVideoDecoder(Device device) : m_device(move(device)) { active_decoders.fetch_add(1); }
+    NativeVideoDecoder(Device device, CodecID codec, ReadonlyBytes initialization)
+        : m_device(move(device)), m_timing(codec, initialization) { active_decoders.fetch_add(1); }
     ~NativeVideoDecoder() override
     {
         m_available->set({});
@@ -137,7 +138,8 @@ public:
         m_available->set(move(callback));
         m_budget->set_storage_freed_callback([available = m_available] { available->notify(); });
     }
-    void set_output_arrived_callback(Function<void()>) override { }
+    void set_decode_completed_callback(Function<void(DecodeCompletion)>) override { }
+    bool has_any_decode_in_progress() const override { return false; }
     DecoderErrorOr<void> receive_coded_data(CodedFrame const& input, DecodeIntent intent) override
     {
         DecoderErrorOr<void> result = unavailable();
@@ -154,7 +156,7 @@ public:
     {
         VERIFY(on_owner(m_device, [this] { m_end_status = m_codec->end(); }));
     }
-    DecoderErrorOr<NonnullRefPtr<VideoFrame>> take_next_output(CodingIndependentCodePoints const& container, Optional<AK::Duration>) override
+    DecoderErrorOr<NonnullRefPtr<VideoFrame>> take_next_output(ColorMetadata const& container, Optional<AK::Duration>) override
     {
         DecoderErrorOr<NonnullRefPtr<VideoFrame>> result = unavailable();
         on_owner(m_device, [&] { result = take_on_owner(container); });
@@ -165,11 +167,11 @@ public:
         VERIFY(on_owner(m_device, [this] {
             m_codec->flush(); m_end_status = 0;
             av_frame_free(&m_frame); m_surface = nullptr;
-            m_pending.clear(); m_timing.clear();
+            m_pending.clear(); m_timing.flush();
         }));
     }
 private:
-    DecoderErrorOr<NonnullRefPtr<VideoFrame>> take_on_owner(CodingIndependentCodePoints const& container)
+    DecoderErrorOr<NonnullRefPtr<VideoFrame>> take_on_owner(ColorMetadata const& container)
     {
         if (m_end_status < 0 && m_end_status != AVERROR_EOF) return failure(m_end_status);
         while (!m_pending.has_value()) {
@@ -181,10 +183,11 @@ private:
             if (!timing.has_value() || timing->intent == DecodeIntent::Reference) { av_frame_unref(m_frame); continue; }
             m_pending = timing.release_value();
             m_size = { static_cast<u32>(m_frame->width), static_cast<u32>(m_frame->height) };
-            m_cicp = container;
+            m_color_metadata = container;
+            m_color_metadata.adopt_specified_values(m_pending->high_dynamic_range_metadata);
             auto range = m_frame->color_range == AVCOL_RANGE_JPEG ? VideoFullRangeFlag::Full
                 : m_frame->color_range == AVCOL_RANGE_MPEG ? VideoFullRangeFlag::Studio : VideoFullRangeFlag::Unspecified;
-            m_cicp.adopt_specified_values({ static_cast<ColorPrimaries>(m_frame->color_primaries),
+            m_color_metadata.cicp.adopt_specified_values({ static_cast<ColorPrimaries>(m_frame->color_primaries),
                 static_cast<TransferCharacteristics>(m_frame->color_trc), static_cast<MatrixCoefficients>(m_frame->colorspace), range });
         }
         if (!m_surface) {
@@ -199,7 +202,7 @@ private:
         }
         auto storage = m_budget->try_hold(*m_surface, adopt_ref(*new Contents));
         if (!storage) return DecoderError::with_description(DecoderErrorCategory::TryAgain, "Native video output budget is full"sv);
-        auto output = adopt_ref(*new VideoFrame(m_pending->timestamp, m_pending->duration, m_size, 8, Subsampling::yuv420(), m_cicp, storage.release_nonnull()));
+        auto output = adopt_ref(*new VideoFrame(m_pending->timestamp, m_pending->duration, m_size, 8, Subsampling::yuv420(), move(m_color_metadata), storage.release_nonnull()));
         m_surface = nullptr; m_pending.clear();
         ++m_output_frames;
         return output;
@@ -213,7 +216,7 @@ private:
     size_t m_output_frames { 0 };
     Media::FFmpeg::VideoFramesAwaitingOutput m_timing;
     Optional<Media::FFmpeg::VideoFramesAwaitingOutput::Frame> m_pending;
-    CodingIndependentCodePoints m_cicp;
+    ColorMetadata m_color_metadata;
     Gfx::Size<u32> m_size;
     NonnullRefPtr<VideoSurfaceBudget> m_budget { adopt_ref(*new VideoSurfaceBudget) };
     NonnullRefPtr<Availability> m_available { adopt_ref(*new Availability) };
@@ -233,7 +236,7 @@ DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create(CodecID codec, ReadonlyBytes 
     Optional<Device> device;
     { MutexLocker lock(device_mutex); device = installed_device; }
     if (!device.has_value() || codec != CodecID::H264) return unavailable();
-    auto decoder = make<NativeVideoDecoder>(device.release_value());
+    auto decoder = make<NativeVideoDecoder>(device.release_value(), codec, initialization);
     if (!decoder->initialize(initialization)) return unavailable();
     return NonnullOwnPtr<VideoDecoder>(move(decoder));
 }

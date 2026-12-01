@@ -2,7 +2,7 @@
 #pragma once
 #include <AK/AtomicRefCounted.h>
 #include <AK/NonnullRefPtr.h>
-#include <AK/ThreadID.h>
+#include <AK/Atomic.h>
 #include <LibURL/URL.h>
 namespace JS { class Realm; class Object; }
 namespace AluminOS {
@@ -16,27 +16,33 @@ public:
         VERIFY(view && installer);
         return adopt_ref(*new NativeDocumentBindings(view, installer, URL::about_srcdoc()));
     }
+    static bool is_derpbird_chrome(URL::URL const& url)
+    {
+        return url.scheme() == "about"sv && url.serialize() == "about:derpbird"sv;
+    }
     static ErrorOr<NonnullRefPtr<NativeDocumentBindings>> create_for_url(u64 view, Installer installer, URL::URL const& url)
     {
-        if (!view || !installer || url.scheme() != "https"sv || url.serialized_host().is_empty())
+        if (!view || !installer || (!is_derpbird_chrome(url) && (url.scheme() != "https"sv || url.serialized_host().is_empty())))
             return Error::from_errno(EINVAL);
         return adopt_ref(*new NativeDocumentBindings(view, installer, url));
+    }
+    NonnullRefPtr<NativeDocumentBindings> for_recovered_document() const
+    {
+        return adopt_ref(*new NativeDocumentBindings(m_view, m_installer, m_url));
     }
     bool allows(URL::URL const& url) const { return url == m_url; }
     u64 view() const { return m_view; }
     bool install(JS::Realm& realm, JS::Object& global)
     {
-        VERIFY(m_owner.is_current_thread());
-        if (exchange(m_used, true)) return false;
+        if (m_used.exchange(true)) return false;
         m_installer(realm, global, m_view);
         return true;
     }
 private:
     NativeDocumentBindings(u64 view, Installer installer, URL::URL url) : m_view(view), m_installer(installer), m_url(move(url)) { }
-    AK::ThreadID m_owner { AK::ThreadID::current() };
     u64 m_view;
     Installer m_installer;
     URL::URL const m_url;
-    bool m_used { false };
+    Atomic<bool> m_used { false };
 };
 }

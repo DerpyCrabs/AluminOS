@@ -1,5 +1,6 @@
 #include "Bindings.h"
 #include <AK/Utf16FlyString.h>
+#include <LibGC/Function.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Realm.h>
 #include <AK/ThreadID.h>
@@ -11,8 +12,9 @@ namespace AluminOSShell {
 void install_bindings(JS::Realm& realm, JS::Object& global, u64 view_id,
     StringView object_name, ReadonlySpan<Method> methods)
 {
-    auto owner = AK::ThreadID::current();
-    auto* window = Web::Bindings::window_from_global_object(global);
+    auto owner_id = AK::ThreadID::current().value();
+    VERIFY(owner_id != 0);
+    auto* window = Web::HTML::window_from_global_object(global);
     VERIFY(window);
     auto& document = window->associated_document();
     auto document_id = document.id();
@@ -21,13 +23,14 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view_id,
         VERIFY(method.invoke);
         auto invoke = method.invoke;
         object->define_native_function(realm, Utf16FlyString::from_utf8(method.name),
-            [view_id, invoke, owner, document_id](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-                VERIFY(owner.is_current_thread());
-                auto* window = Web::Bindings::window_from_global_object(vm.current_realm()->global_object());
-                if (!window || window->associated_document().id() != document_id || !window->associated_document().is_fully_active())
-                    return vm.throw_completion<JS::TypeError>("Native binding belongs to an inactive document"_utf16);
-                return invoke(view_id, vm);
-            },
+            GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(realm.heap(), GC::captures(view_id, invoke, owner_id, document_id),
+                [](auto& view_id, auto& invoke, auto& owner_id, auto& document_id, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+                    VERIFY(owner_id == AK::ThreadID::current().value());
+                    auto* window = Web::HTML::window_from_global_object(vm.current_realm()->global_object());
+                    if (!window || window->associated_document().id() != document_id || !window->associated_document().is_fully_active())
+                        return vm.throw_completion<JS::TypeError>("Native binding belongs to an inactive document"_utf16);
+                    return invoke(view_id, vm);
+                }),
             method.length, JS::Attribute::Enumerable);
     }
     global.define_direct_property(Utf16FlyString::from_utf8(object_name), object,

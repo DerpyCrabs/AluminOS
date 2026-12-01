@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include "NativeShellDocuments.h"
+#include "NativeScriptWatchdog.h"
 #include "WebContentService.h"
 #include <LibAudio/ClientConnection.h>
 #include <LibCore/EventLoop.h>
@@ -11,7 +13,9 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -39,8 +43,11 @@ public:
         Web::Fetch::Fetching::set_http_memory_cache_enabled(options.http_memory_cache);
         Web::Painting::set_paint_viewport_scrollbars(options.paint_scrollbars);
         JS::set_log_all_js_exceptions(options.log_js_exceptions);
-        Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
+        Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
+        auto& agent = Web::HTML::surrounding_agent();
+        agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
         Web::Bindings::main_thread_vm().heap().set_should_collect_on_every_allocation(options.collect_every_allocation);
+        m_watchdog = make<NativeScriptWatchdog>(Web::Bindings::main_thread_vm());
         Web::ResourceLoader::initialize(Web::Bindings::main_thread_vm().heap());
         m_connection = WebContent::ConnectionFromClient::construct(move(transport), options.test_mode);
         m_connection->on_native_disconnect = [this] { m_exit(0); };
@@ -52,16 +59,12 @@ public:
                 : MUST(try_make_ref_counted<Requests::RequestClient>(transport.release_value()));
             Web::ResourceLoader::the().set_client(site, move(client));
         };
-        m_connection->on_image_decoder_connection = [this](auto const& handle) {
-            auto transport = handle.create_transport();
-            if (transport.is_error()) { m_exit(EPROTO); return; }
-            m_image_client = MUST(try_make_ref_counted<ImageDecoderClient::Client>(transport.release_value()));
-            if (m_image_plugin) m_image_plugin->set_client(*m_image_client);
-            else {
-                m_image_plugin = make<Web::Platform::RemoteImageCodecPlugin>(*m_image_client);
-                Web::Platform::ImageCodecPlugin::install(*m_image_plugin);
-            }
-        };
+        m_image_plugin = make<Web::Platform::RemoteImageCodecPlugin>(
+            [connection = m_connection]() -> ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> {
+                return try_make_ref_counted<ImageDecoderClient::Client>(TRY(connection->request_image_decoder_transport()));
+            },
+            [connection = m_connection] { connection->async_did_release_image_decoder(); });
+        Web::Platform::ImageCodecPlugin::install(*m_image_plugin);
         MediaClient::Client::set_transport_factory([connection = m_connection] { return connection->request_media_server_transport(); });
         Audio::ClientConnection::set_transport_factory([connection = m_connection] { return connection->request_audio_server_transport(); });
         Web::WebRTC::WebRTCAgent::set_transport_factory([connection = m_connection] { return connection->request_webrtc_client_transport(); });
@@ -69,9 +72,9 @@ public:
     void shutdown() override
     {
         VERIFY(m_connection);
+        NativeShellDocuments::current().clear();
         m_connection->on_native_disconnect = nullptr;
         m_connection->on_request_server_connection = nullptr;
-        m_connection->on_image_decoder_connection = nullptr;
         // Finish already submitted style/layout/paint work before retiring the
         // pages it reads. No normal frame waits are introduced by this teardown.
         auto& loop = Web::HTML::main_thread_event_loop();
@@ -80,12 +83,18 @@ public:
         {
             Vector<GC::Root<WebContent::PageClient>> pages;
             m_connection->page_host().for_each_page([&](auto& page) { pages.append(GC::make_root(page)); });
-            for (auto const& page : pages) page->page().discard();
+            // Retire renderer objects while the Hub retains each tab for recovery.
+            for (auto const& page : pages) page->retire_native_renderer();
         }
+        // Discard queues navigation tasks for fully active documents. Their completion
+        // removes the PageHost roots and the document's userscript sessions.
+        Core::EventLoop::current().spin_until([this] { return !m_connection->page_host().has_pages(); });
+        loop.finish_rendering_update_in_flight();
+        loop.take_committed_frames_in();
         MediaClient::Client::set_transport_factory({});
         Audio::ClientConnection::reset_native_connection();
         Web::WebRTC::WebRTCAgent::set_transport_factory({});
-        if (m_image_client) m_image_client->shutdown();
+        m_image_plugin->disconnect_client();
         m_connection->shutdown();
         // Page finalizers may still refer to PageHost and its compositor host.
         // Keep the connection and plugins alive until the heap is fully retired.
@@ -93,18 +102,18 @@ public:
         // Parsing/font jobs can own callbacks rooted in this VM. Join them
         // before shutdown_main_thread_vm discards deferred events and GC roots.
         Threading::ThreadPool::shutdown_current();
+        m_watchdog = nullptr;
         Web::Bindings::shutdown_main_thread_vm();
         m_connection = nullptr;
         m_image_plugin = nullptr;
-        m_image_client = nullptr;
     }
     ~WebContentService() override { VERIFY(!m_connection); }
 private:
+    OwnPtr<NativeScriptWatchdog> m_watchdog;
     Function<void(int)> m_exit { NativeComponent::exit_handler() };
     Web::Platform::EventLoopPlugin m_event_plugin;
     Web::Platform::FontPlugin m_font_plugin;
     RefPtr<WebContent::ConnectionFromClient> m_connection;
-    RefPtr<ImageDecoderClient::Client> m_image_client;
     OwnPtr<Web::Platform::RemoteImageCodecPlugin> m_image_plugin;
 };
 }
