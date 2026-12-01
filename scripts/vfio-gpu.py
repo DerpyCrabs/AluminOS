@@ -30,6 +30,21 @@ BROWSER_SLIRP = BROWSER_CODE.parents[1]/'lib/libslirp.so.0'
 BROWSER_ROMS = BROWSER_CODE.parents[1]/'roms'
 
 
+BROWSER_ENGINE_LINE = re.compile(
+    r'^AluminOS: current-browser engine=([0-9a-f]{40}) network=kernel presentation=(cpu|gpu) web-owner=dedicated\r?$',
+    re.MULTILINE,
+)
+
+
+def browser_engine_revision(serial, root):
+    lock = (root / 'toolchains/cxx/current/source.lock').read_text().split()
+    revision = lock[2].rsplit('/', 1)[-1]
+    matches = BROWSER_ENGINE_LINE.findall(serial)
+    if len(matches) != 1 or matches[0][0] != revision:
+        raise ValueError('guest did not confirm the pinned browser engine revision')
+    return revision
+
+
 class SerialChronology:
     """Bounded first host observations; timestamps include polling latency."""
     MARKERS = (
@@ -67,12 +82,12 @@ class SerialChronology:
         self.started = time.monotonic_ns()
         self.seen = set()
 
-    def mark(self, event):
+    def mark(self, event, **details):
         if event in self.seen: return
         self.seen.add(event)
         now = time.monotonic_ns()
         record = dict(event=event, monotonic_ns=now, elapsed_ns=now-self.started,
-                      unix_ns=time.time_ns(), observation='first-host-observation')
+                      unix_ns=time.time_ns(), observation='first-host-observation', **details)
         with (self.directory/'serial-events.jsonl').open('a') as stream:
             stream.write(json.dumps(record)+'\n')
 
@@ -83,9 +98,15 @@ class SerialChronology:
             if event not in self.seen:
                 position = serial.find(marker)
                 if position >= 0:
-                    matches.append((position, event))
-        for _, event in sorted(matches):
-            self.mark(event)
+                    matches.append((position, event, {}))
+        if 'browser-engine' not in self.seen:
+            match = BROWSER_ENGINE_LINE.search(serial)
+            if match:
+                matches.append((match.start(), 'browser-engine', {
+                    'revision': match[1], 'presentation': match[2],
+                }))
+        for _, event, details in sorted(matches):
+            self.mark(event, **details)
         return serial
 
     def read(self):
@@ -388,6 +409,7 @@ def validate_diagnostic(serial, diagnostic, fixture=None):
         if receipts != ['AluminOS: THREADS threads=2 yields=2 parks=2 wakes=1 joins=2 reclaimed=4 tls=6 fp=6 restored=true']:
             raise ValueError('incomplete scheduler context-switch evidence')
     profile_evidence = {
+        'derpbird-engine': (r'AluminOS: DerpBird content-blocker userscript userstyle IME PASS',),
         'deadline-trace': (r'DEADLINE-TRACE diagnostic=true valid=true phases=480 active=false callbacks=[1-9]\d*',),
         'audio': (r'AUDIO tone retired=24', r'AUDIO discard reopened=1 cycles=6', r'AUDIO rate=48000 channels=2 frames=11520 completed=24'),
         'worker-panic': (r'SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits=[1-9]\d* joins=4',
@@ -995,12 +1017,13 @@ def validate_browser_startup(serial):
     if any(lines.count(line) != 1 for line in required) or any(
             marker in serial for marker in ['TEST FAIL', 'BROWSER fatal', 'BROWSER terminal', 'panic', 'BROWSER pump-result=']):
         raise RuntimeError('Missing or failed NVIDIA browser startup')
+    try:
+        browser_engine_revision(serial, Path(__file__).resolve().parents[1])
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
     gpu=browser_gpu_marker(lines)
     if gpu:
-        if any(line.startswith('AluminOS: current-browser engine=') for line in lines):
-            proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-native-capture frame=[1-9][0-9]* virtual=0x[0-9a-f]+ width=[1-9][0-9]* height=[1-9][0-9]* pitch=[1-9][0-9]* bytes=[1-9][0-9]* hash=[0-9a-f]{16}',line)]
-        else:
-            proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-scanout shell=2 pixels=[1-9][0-9]* verified=1',line)]
+        proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-native-capture frame=[1-9][0-9]* virtual=0x[0-9a-f]+ width=[1-9][0-9]* height=[1-9][0-9]* pitch=[1-9][0-9]* bytes=[1-9][0-9]* hash=[0-9a-f]{16}',line)]
         if len(proofs)!=1 or not lines.index(gpu.group(0))<proofs[0] or not any(gpu_composition_complete(line) for line in lines[proofs[0]+1:]):
             raise RuntimeError('Missing shell GPU scanout verification and completed presentation')
         return

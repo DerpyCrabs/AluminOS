@@ -19,7 +19,7 @@ BLOCK_DIAGNOSTICS = frozenset(("ext4-namespace","ext4-read","ext4-replay","block
 INPUT_DIAGNOSTICS = frozenset(("input", "text"))
 BENCHMARK_DIAGNOSTICS = frozenset(('speedometer', 'deadline-trace'))
 BROWSER_AUDIO_DIAGNOSTICS = frozenset(('browser-audio', 'desktop-media', 'audio-controls'))
-BROWSER_DIAGNOSTICS = BENCHMARK_DIAGNOSTICS | BROWSER_AUDIO_DIAGNOSTICS | INPUT_DIAGNOSTICS | BLOCK_DIAGNOSTICS | TERMINAL_DIAGNOSTICS | MEMORY_DIAGNOSTICS | frozenset(("primary-idle", "primary-idle-activity", "primary-idle-legacy", "threads", "worker-panic", "idle-counters", "local-desktop", "shell-input", "input-latency", "page-load", "gpu", "audio", "display", "smp-host", "network", "pass", "owner-ledger", "memory-compare", "mapping-benchmark", "component-restart", "compare-scanout"))
+BROWSER_DIAGNOSTICS = BENCHMARK_DIAGNOSTICS | BROWSER_AUDIO_DIAGNOSTICS | INPUT_DIAGNOSTICS | BLOCK_DIAGNOSTICS | TERMINAL_DIAGNOSTICS | MEMORY_DIAGNOSTICS | frozenset(("primary-idle", "primary-idle-activity", "primary-idle-legacy", "threads", "worker-panic", "idle-counters", "local-desktop", "derpbird-engine", "shell-input", "input-latency", "page-load", "gpu", "audio", "display", "smp-host", "network", "pass", "owner-ledger", "memory-compare", "mapping-benchmark", "component-restart", "compare-scanout"))
 
 
 def verify_restart(text):

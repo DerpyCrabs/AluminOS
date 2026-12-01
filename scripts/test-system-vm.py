@@ -96,7 +96,7 @@ class Interaction(unittest.TestCase):
         with self.assertRaises(ValueError): button_center(image, COLORS[0])
 
     def test_guest_failures_stop_interaction_without_waiting_for_deadline(self):
-        for failure in ('VERIFICATION FAILED: reserve == 0', 'AluminOS: TEST FAIL', 'PANIC', 'panicked at kernel/src/example.rs:12:3:', 'AluminOS: kernel panic at example.rs:2:3: failure'):
+        for failure in ('UNEXPECTED ERROR: Invalid argument (EINVAL) at component.cpp:50', 'VERIFICATION FAILED: reserve == 0', 'AluminOS: TEST FAIL', 'PANIC', 'panicked at kernel/src/example.rs:12:3:', 'AluminOS: kernel panic at example.rs:2:3: failure'):
             with self.assertRaisesRegex(RuntimeError, 'guest failure'):
                 check_guest('shell-start status=0\n'+failure)
         check_guest('shell-start status=0')

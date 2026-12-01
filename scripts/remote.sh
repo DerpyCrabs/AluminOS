@@ -174,7 +174,9 @@ run_one() (
     remote=$(span_run ssh_discovery ssh "${ssh_options[@]}" "$runner" 'mkdir -p "$HOME/Projects/AluminOS-build"; realpath "$HOME/Projects/AluminOS-build"') || return $?
     [[ "$remote" == /home/crab/Projects/AluminOS-build ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"
-    span_run source_rsync rsync -a --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=node_modules/ --exclude=__pycache__/ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
+    # An edit made during the previous remote build may predate its artifacts.
+    # Compare content and timestamp transferred inputs at installation on the runner.
+    span_run source_rsync rsync -a --checksum --no-times --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=node_modules/ --exclude=__pycache__/ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
     if [[ -n "${ALUMINOS_NETWORK_CODE:-}" ]]; then
         span_run firmware_rsync rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?
     fi

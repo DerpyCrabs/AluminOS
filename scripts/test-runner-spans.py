@@ -29,6 +29,24 @@ span_run report_generation true
                 for row in rows:
                     self.assertEqual(set(row), {'stage', 'duration_ns', 'result'})
 
+    def test_sync_installs_changed_inputs_with_fresh_mtime(self):
+        source = Path(__file__).with_name('remote.sh').read_text()
+        line = next(line for line in source.splitlines() if 'span_run source_rsync rsync' in line)
+        options = line.split('source_rsync rsync ', 1)[1].split(' "$root/"', 1)[0].split()
+        with tempfile.TemporaryDirectory() as directory:
+            inputs, checkout = (Path(directory) / name for name in ('inputs', 'checkout'))
+            inputs.mkdir()
+            checkout.mkdir()
+            for parent, value in ((inputs, 'new'), (checkout, 'old')):
+                for name, content in (('changed', value), ('unchanged', 'same')):
+                    path = parent / name
+                    path.write_text(content)
+                    os.utime(path, (100, 100))
+            subprocess.run(['rsync', *options, str(inputs) + '/', str(checkout)], check=True, capture_output=True)
+            self.assertEqual((checkout / 'changed').read_text(), 'new')
+            self.assertGreater((checkout / 'changed').stat().st_mtime, 100)
+            self.assertEqual((checkout / 'unchanged').stat().st_mtime, 100)
+
     def test_real_runner_retains_early_sync_failure(self):
         source=Path(__file__).with_name('remote.sh').read_text()
         body=source[source.index('run_one() ('):source.index('\nstatus=0\nif [[ "$target" == all ]]')]

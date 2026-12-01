@@ -224,6 +224,19 @@ class BrowserCycles(unittest.TestCase):
                              sorted(row['elapsed_ns'] for row in records))
             self.assertTrue(all(row['unix_ns']>0 and 'serial' not in row for row in records))
 
+    def test_chronology_records_guest_engine_revision(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            chronology = v.SerialChronology(directory)
+            revision = '1234567890' * 4
+            line = f'AluminOS: current-browser engine={revision} network=kernel presentation=gpu web-owner=dedicated'
+            chronology.observe(line[:-4])
+            chronology.observe(line)
+            chronology.observe(line)
+            record = json.loads((directory/'serial-events.jsonl').read_text())
+            self.assertEqual((record['event'], record['revision'], record['presentation']),
+                             ('browser-engine', revision, 'gpu'))
+
     def test_timedemo_quits_without_interactive_work(self):
         qmp=Mock();read=Mock();hold=Mock()
         with patch('input_check.exercise') as exercise,patch('input_check.send_command') as command:
@@ -745,9 +758,12 @@ class AssignmentTests(unittest.TestCase):
         proof='AluminOS: browser-native shell-overlay view=2 source=1234567890abcdef output=1234567890abcdef samples=512 nonuniform=true regions=[(0, 0, 640, 480)]'
         present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=2457600'
         prefix='AluminOS: LAUNCH contract=verified\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-native shell-start status=0\n'
+        revision = (Path(__file__).resolve().parents[1]/'toolchains/cxx/current/source.lock').read_text().split()[2].rsplit('/', 1)[1]
+        engine = f'AluminOS: current-browser engine={revision} network=kernel presentation=cpu web-owner=dedicated\n'
+        prefix += engine
         good=prefix+proof+'\n'+present+'\n'
         v.validate_browser_startup(good)
-        for bad in [prefix, prefix+present+'\n'+proof, good.replace('nonuniform=true','nonuniform=false'),
+        for bad in [good.replace(engine,''), good.replace(revision,'0'*40), prefix, prefix+present+'\n'+proof, good.replace('nonuniform=true','nonuniform=false'),
                     good.replace('output=1234567890abcdef','output=0000000000000000'),
                     good.replace('view=2','view=1'),good.replace('scanout-copy-bytes=2457600','scanout-copy-bytes=0'),
                     good+'AluminOS: TEST FAIL\n',good+'panic: presentation failed\n',good+prefix]:
@@ -771,13 +787,16 @@ class AssignmentTests(unittest.TestCase):
 
     def test_gpu_browser_requires_actual_shell_scanout_verification(self):
         prefix='AluminOS: LAUNCH contract=verified\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-native shell-start status=0\n'
+        revision = (Path(__file__).resolve().parents[1]/'toolchains/cxx/current/source.lock').read_text().split()[2].rsplit('/', 1)[1]
+        engine = f'AluminOS: current-browser engine={revision} network=kernel presentation=gpu web-owner=dedicated\n'
+        prefix += engine
         backend='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none'
-        proof='AluminOS: browser-native gpu-scanout shell=2 pixels=2457600 verified=1'
+        proof='AluminOS: browser-native gpu-native-capture frame=1 virtual=0x1000 width=640 height=480 pitch=2560 bytes=1228800 hash=1234567890abcdef'
         present='AluminOS: browser-native gpu-composition stamp=1234 upload-bytes=0 textures=3 draws=7 cpu-compose=0'
         good=prefix+'\n'.join([backend,proof,present])
         v.validate_browser_startup(good)
-        for bad in [good.replace(proof,''),good+'\n'+proof,good.replace('verified=1','verified=0'),
-                    good.replace('pixels=2457600','pixels=0'),good.replace('draws=7','draws=0'),
+        for bad in [good.replace(proof,''),good+'\n'+proof,good.replace('frame=1','frame=0'),
+                    good.replace('bytes=1228800','bytes=0'),good.replace('draws=7','draws=0'),
                     good.replace(present,''),prefix+'\n'.join([backend,present,proof]),good+'\n'+backend]:
             with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_startup(bad)
 

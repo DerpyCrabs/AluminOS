@@ -93,6 +93,7 @@ def build():
          ROOT/'personality/libc/patches/sdl-aluminos.patch',
          ROOT/'personality/libc/bridge',ROOT/'personality/libc/runtime/bridge',
          ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
+         ROOT/'personality/libc/browser/include',ROOT/'personality/derp-desktop',
          ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
         applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
         dependency=dict(command=application_command, arch=config['arch'],

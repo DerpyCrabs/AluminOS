@@ -261,6 +261,19 @@ button.onclick=()=>{++clicks;button.style.backgroundColor=clicks===1?'rgb(47,151
 fetch('/system-runner-result?nonce="""+nonce+"""&clicks='+clicks)};const typing=document.getElementById('typing');typing.onfocus=()=>fetch('/system-runner-focus?nonce="""+nonce+"""');typing.oninput=()=>{if(typing.value==='usb'||typing.value==='ab'){typing.style.backgroundColor='rgb(35,137,153)';fetch('/system-runner-text?nonce="""+nonce+"""&value='+typing.value)}};</script>""").encode()
 
 
+def system_video_script(nonce):
+    return ("""<video id="smoke" muted playsinline src="/native-motion.mp4"
+style="position:absolute;left:300px;top:125px;width:320px;height:180px"></video>
+<script>
+const movie = document.getElementById('smoke');
+movie.onended = () => {
+    if (movie.videoWidth === 320 && movie.videoHeight === 180 && movie.currentTime >= 3)
+        fetch('/system-runner-video-ended?nonce="""+nonce+"""');
+};
+document.getElementById('check').addEventListener('click', () => movie.play(), {once:true});
+</script>""").encode()
+
+
 def browser_page(nonce):
     if len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce):
         raise ValueError('invalid browser nonce')
@@ -621,8 +634,12 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                     self.send_error(400); return
                 if self.path == '/system-runner':
                     payload = system_runner_page(nonce)
+                    if video: payload += system_video_script(nonce)
                     if os.environ.get("ALUMINOS_USB_NETWORK")=="1":payload+=usb_network_script(nonce)
                     if usb_audio_fixture_enabled():payload+=usb_audio_script(nonce)
+                elif video and self.path == '/system-runner-video-ended?nonce='+nonce:
+                    (directory/'system-runner-video-ended').write_text(nonce)
+                    payload = b'accepted'
                 elif self.path.startswith('/system-runner-focus?'):
                     if self.path != '/system-runner-focus?nonce='+nonce:
                         self.send_error(400); return
@@ -877,4 +894,4 @@ def dates(directory):
     print(json.dumps(result))
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'serve': serve, 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_system_desktop':lambda d:serve_desktop_client(d,port=8443,shell_input=True), 'serve_worker': lambda d: serve(d, True), 'serve_stress': stress_server, 'dates': dates}[sys.argv[1]](sys.argv[2])
+    {'prepare': prepare, 'serve': serve, 'serve_browser_video': lambda d: serve(d, handshake_timeout=30, shell_input=True, video=True), 'serve_browser': lambda d: serve(d, handshake_timeout=30, shell_input=True), 'serve_audio':lambda d:serve(d,handshake_timeout=30,port=18443), 'serve_video':lambda d:serve(d,handshake_timeout=30,port=18443,video=True), 'serve_desktop_media':serve_desktop_media, 'serve_desktop_client':serve_desktop_client, 'serve_system_desktop':lambda d:serve_desktop_client(d,port=8443,shell_input=True), 'serve_worker': lambda d: serve(d, True), 'serve_stress': stress_server, 'dates': dates}[sys.argv[1]](sys.argv[2])

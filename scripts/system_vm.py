@@ -61,7 +61,7 @@ def vm_inputs(root, arch, vfio, diagnostic=None):
 
 def guest_failure(serial):
     for line in serial.splitlines():
-        if line.startswith(('panicked at ', 'AluminOS: kernel panic at ')) or any(marker in line for marker in ('AluminOS: TEST FAIL', 'PANIC', 'VERIFICATION FAILED:')):
+        if line.startswith(('UNEXPECTED ERROR:', 'panicked at ', 'AluminOS: kernel panic at ')) or any(marker in line for marker in ('AluminOS: TEST FAIL', 'PANIC', 'VERIFICATION FAILED:')):
             return line
     return None
 
@@ -263,6 +263,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 if diagnostic == 'deadline-trace': command.append('--deadline-trace')
             else:
                 mode = 'serve_stress' if diagnostic == 'smp-http-stress' else 'serve_worker' if diagnostic == 'smp-foreign' else 'serve_system_desktop' if diagnostic == 'local-desktop' else 'serve_browser'
+                if diagnostic == 'derpbird-engine':
+                    mode = 'serve_browser_video'
+                    shutil.copyfile(root/'xtask/fixtures/native-motion.mp4', fixture_dir/'native-motion.mp4')
                 command = [sys.executable, root/'xtask/https_fixture.py', mode, fixture_dir]
             requests = assignment.enter_context((fixture_dir/'requests.log').open('w')) if diagnostic in SMP_HTTP_DIAGNOSTICS else fixture_log
             fixture = subprocess.Popen(command, stdout=requests, stderr=fixture_log)
@@ -487,6 +490,17 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             if shell_ready not in startup or startup.index(shell_ready) > startup.index(browser_open):
                 raise ValueError("browser opened before the desktop shell")
             outcome['shell_before_browser'] = True
+            if diagnostic == 'derpbird-engine':
+                revision = (root/'toolchains/cxx/current/source.lock').read_text().strip().rsplit('/', 1)[1]
+                if f'current-browser engine={revision} ' not in startup:
+                    raise ValueError(f'guest browser did not start the pinned engine {revision}')
+                checks = ('content-blocker userscript userstyle IME',
+                          'script watchdog and cumulative buffer quota',
+                          'WebContent restart restored both documents')
+                for check in checks:
+                    if f'DerpBird {check} PASS' not in startup:
+                        raise ValueError(f'guest engine check failed: {check}')
+                outcome['derpbird_engine_revision'] = revision
             if watchdog_test:
                 peers = MonitorPeers([(address,int(port))], key)
                 identity = renew_boot(peers, None)
@@ -511,10 +525,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 return
             if nvme_fixture.enabled():
                 await_stage(nvme_fixture.probe_ready)
-            engine = (root/'toolchains/cxx/current/source.lock').read_text().split()[2].rsplit('/', 1)[1]
-            if f'current-browser engine={engine} ' not in startup:
-                raise ValueError('guest did not confirm the current engine revision')
-            outcome['engine_revision'] = engine
+            outcome['engine_revision'] = v.browser_engine_revision(startup, root)
             (directory/'input-devices.json').write_text(json.dumps(qmp.call('query-mice'), indent=2)+'\n')
             sys.path.insert(0, str(root/"tests/desktop-ux"))
             from oracle import parse_ppm
@@ -543,6 +554,11 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             else:
                 outcome['interaction'] = exercise(qmp, capture, directory,
                 (fixture_dir/'https-nonce').read_text().strip(), deadline, progress)
+            if diagnostic == 'derpbird-engine':
+                video_result = fixture_dir/'system-runner-video-ended'
+                nonce = (fixture_dir/'https-nonce').read_text().strip()
+                await_stage(lambda _: video_result.exists() and video_result.read_text() == nonce)
+                outcome['browser_video_ended'] = True
             if usb_input.enabled(): outcome['usb_typing'] = usb_input.type_text(qmp, directory, (fixture_dir/'https-nonce').read_text().strip(), deadline, progress, capture)
             if usb_input.enabled():
                 outcome['usb_composite'] = usb_input.exercise_composite(qmp, progress, deadline, directory)
