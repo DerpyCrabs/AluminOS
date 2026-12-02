@@ -20,7 +20,7 @@ host_paths = [
 [[layer]]
 path = "kernel"
 # The native and USB diagnostics transports authenticate commands with HMAC-SHA256.
-allow = ["apps/derpbird", "personality/derpbird-webui", "hmac", "sha2", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
+allow = ["apps/derpbird", "personality/derpbird-webui", "personality/win64", "hmac", "sha2", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -307,3 +307,7 @@ allow = []
 [[layer]]
 path = "personality/derpbird-webui"
 allow = ["apps/derpbird", "serde_json"]
+
+[[layer]]
+path = "personality/win64"
+allow = []

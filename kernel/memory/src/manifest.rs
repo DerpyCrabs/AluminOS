@@ -171,7 +171,7 @@ impl<const N: usize> Manifest<N> {
     /// Repartition already validated, identical coverage without changing any
     /// translation, permission or alias. Used before partial owned retirement.
     pub(crate) fn isolate_owned(&mut self, requested: Mapping) -> Result<(), ManifestError> {
-        if requested.kind != MemoryKind::Normal || requested.permissions.executable() || !self.covers(requested) {
+        if requested.kind != MemoryKind::Normal || !self.covers(requested) {
             return Err(ManifestError::VirtualOverlap);
         }
         if self.iter().any(|m| *m == requested) { return Ok(()); }
@@ -249,8 +249,20 @@ impl<const N: usize> Manifest<N> {
     }
     /// Validate a prospective exact update without copying bounded intentions.
     pub(crate) fn validate_update(&self, remove: Option<Mapping>, add: Option<Mapping>, owned: bool) -> Result<(), ManifestError> {
+        self.validate_aliases(remove, add, owned, false, None)
+    }
+    pub(crate) fn validate_owned_executable_update(&self, remove: Option<Mapping>, add: Option<Mapping>, hhdm: Option<u64>) -> Result<(), ManifestError> {
+        self.validate_aliases(remove, add, true, true, hhdm)
+    }
+    // Exclusive table plans reserve storage and validate the identical update
+    // before publication. No manifest writer can intervene.
+    pub(crate) fn append_prevalidated(&mut self, mapping: Mapping) {
+        self.entries[self.len] = Some(mapping);
+        self.len += 1;
+    }
+    fn validate_aliases(&self, remove: Option<Mapping>, add: Option<Mapping>, owned: bool, executable_owner: bool, hhdm: Option<u64>) -> Result<(), ManifestError> {
         let Some(mapping) = add else { return Ok(()); };
-        if owned && mapping.permissions.executable() {
+        if owned && !executable_owner && mapping.permissions.executable() {
             return Err(ManifestError::WritableExecutableAlias);
         }
         for prior in self.iter().filter(|prior| Some(**prior) != remove) {
@@ -261,7 +273,10 @@ impl<const N: usize> Manifest<N> {
                 if prior.kind != mapping.kind {
                     return Err(ManifestError::CacheAlias);
                 }
-                if (prior.permissions.writable() && mapping.permissions.executable())
+                let direct_ram = hhdm.is_some_and(|offset| prior.kind == MemoryKind::Normal &&
+                    prior.physical_range.start().get().checked_add(offset) == Some(prior.virtual_range.start().get()));
+                if (mapping.permissions.executable() && (prior.permissions.writable() && !direct_ram ||
+                    executable_owner && prior.permissions.executable()))
                     || (mapping.permissions.writable() && prior.permissions.executable())
                 {
                     return Err(ManifestError::WritableExecutableAlias);

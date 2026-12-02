@@ -39,6 +39,8 @@ class ControlTests(unittest.TestCase):
              bytes.fromhex("0e1234abcd02"), b"queued\n"),
             (["launch", "vkquake"], ["--", "-game", "id1"],
              b"\x0a\x03\x00\x0a-game\0id1\0", b"queued\n"),
+            (["launch", "win64"], ["--", "/native/win64/hello_pe.exe"],
+             b"\x0a\x05\x00\x1b/native/win64/hello_pe.exe\0", b"queued\n"),
         ]
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as primary:
             key = bytes(range(32))

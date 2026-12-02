@@ -164,14 +164,18 @@ impl Active {
         }
         // SAFETY: same caller contract; the native owned path separately owns
         // its whole reserved window and calls this private shared implementation.
-        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping, false) }
+        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping, false, None) }
     }
     #[inline(never)]
-    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping, retired_absence: bool) -> Result<InspectionReport, Error> {
+    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping, retired_absence: bool, owned_remap: Option<u64>) -> Result<InspectionReport, Error> {
         if self._tables.is_none() {
             return Err("x86 mapping owner poisoned".into());
         }
-        boot_store::extension_allowed_bounded::<W>(&self.retained, mapping)?;
+        if owned_remap.is_some() {
+            boot_store::owned_remap_allowed_bounded::<W>(self.retained, mapping)?;
+        } else {
+            boot_store::extension_allowed_bounded::<W>(self.retained, mapping)?;
+        }
         self.verify_mapping_faults()?;
         let before = mapping_capture(self.mapping_snapshot)?;
         self.check_mapping_state(&before)?;
@@ -196,7 +200,7 @@ impl Active {
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         let previous = tables.report();
         let allocated = previous.table_pages;
-        let plan=tables.prepare_extension::<W>(mapping)
+        let plan=match owned_remap { Some(offset) => tables.prepare_owned_remap::<W>(mapping, offset), None => tables.prepare_extension::<W>(mapping) }
             .map_err(|error| Error::Tables("x86 incremental extension preflight", error, previous))?;
         // SAFETY: the arena was fully inspected at admission. Stable A/D bits
         // prevent hardware value changes; the shared owner excludes all software

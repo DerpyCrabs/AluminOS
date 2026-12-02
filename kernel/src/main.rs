@@ -126,6 +126,7 @@ mod smp_foreign;
 mod smp_network_probe;
 mod native_http;
 mod remote_control;
+mod win64_runtime;
 mod browser_http;
 mod smp_http_probe;
 mod smp_executor_probe;

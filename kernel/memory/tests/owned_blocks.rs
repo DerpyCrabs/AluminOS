@@ -244,3 +244,53 @@ fn actual_block_address_or_permission_corruption_is_rejected_before_change() {
         assert_eq!(*store.pages.borrow(),before);
     }
 }
+
+#[test]
+fn executable_change_tracks_manifest_and_x86_leaf_permissions() {
+    use Permissions::{ReadExecute, ReadOnly, ReadWrite};
+    let page = |p| mapping(0x200000, 0x400000, 1, p);
+    let mut original = page(ReadWrite);
+    let (mut owner, mut store) = fixture(x86(), 64, original);
+    for access in [Some(ReadExecute), Some(ReadOnly), Some(ReadExecute), None] {
+        let plan = owner.prepare_executable_change::<1>(original, access).unwrap();
+        publish(plan, |writes| apply(&mut store, writes)).unwrap();
+        // Full inspection decodes each hardware leaf against the manifest.
+        owner.audit().unwrap();
+        if let Some(access) = access {
+            original = page(access);
+            assert!(owner.covers(original));
+        } else {
+            assert!(owner.intentions_vacant(original.virtual_range()).unwrap());
+        }
+    }
+}
+
+#[test]
+fn executable_reservation_exempts_only_its_direct_ram_alias() {
+    use Permissions::{ReadExecute, ReadOnly, ReadWrite};
+    let direct = mapping(0x800000, 0x400000, 1, ReadWrite);
+    let offset = 0x400000;
+    let page = |p| mapping(0x300000, 0x400000, 1, p);
+    let other = mapping(0x200000, 0x400000, 1, ReadWrite);
+    let (mut owner, mut store) = fixture(x86(), 64, direct);
+    publish(owner.prepare_extension::<8>(page(ReadWrite)).unwrap(), |w| apply(&mut store, w)).unwrap();
+    publish(owner.prepare_extension::<8>(other).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert!(owner.prepare_owned_change::<1>(page(ReadWrite), Some(ReadExecute), Some(offset)).is_err());
+    publish(owner.prepare_change::<1>(other, None).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert!(owner.prepare_change::<1>(page(ReadWrite), Some(ReadExecute)).is_err());
+    let mut old = ReadWrite;
+    for new in [Some(ReadExecute), Some(ReadOnly), Some(ReadExecute), None] {
+        publish(owner.prepare_owned_change::<1>(page(old), new, Some(offset)).unwrap(), |w| apply(&mut store, w)).unwrap();
+        owner.audit().unwrap();
+        if let Some(new) = new {
+            old = new;
+            if new == ReadExecute { assert!(owner.prepare_owned_remap::<8>(other, offset).is_err()); }
+        }
+    }
+    for access in [ReadExecute, ReadOnly, ReadWrite] {
+        publish(owner.prepare_owned_remap::<8>(page(access), offset).unwrap(), |w| apply(&mut store, w)).unwrap();
+        assert!(owner.covers(page(access)));
+        publish(owner.prepare_owned_change::<1>(page(access), None, Some(offset)).unwrap(), |w| apply(&mut store, w)).unwrap();
+    }
+    owner.audit().unwrap();
+}

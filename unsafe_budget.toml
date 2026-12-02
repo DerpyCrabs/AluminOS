@@ -170,7 +170,7 @@ version = 1
 "arch/x86_64/cxx_image.rs" = 16 # Native startup checks actual math ABI before IFUNCs.
 
 # Scoped owned-view source review, audits/2026-10-27-owned-vm-integration-source.md.
-"arch/x86_64/mapping_owner.rs" = 8
+"arch/x86_64/mapping_owner.rs" = 10 # W^X ReadExecute and NoAccess owned reservation transitions.
 "kernel/memory/tests/removal.rs" = 6
 
 # Browser queue/services and VM source reviews, 2026-10-27; thread fixes remain separate.
@@ -276,7 +276,7 @@ version = 1
 
 # ADR0116: one production table owner with CPU-local architecture facades.
 "arch/aarch64/host_mapping.rs" = 4
-"arch/x86_64/host_mapping.rs" = 12 # Affine reservation commit, retirement and partial decommit.
+"arch/x86_64/host_mapping.rs" = 13 # Affine reservation commit, protect, retirement and partial decommit.
 
 # ADR0116: real foreign buffers from the shared Host heap bridge.
 "arch/aarch64/smp_heap.rs" = 3
@@ -416,7 +416,9 @@ version = 1
 
 # IRQ-masked metadata access and deterministic timer model contain no unsafe code.
 
-"arch/x86_64/reserved_mapping.rs" = 6 # Authenticated commit/decommit/retire transactions only.
+"arch/x86_64/reserved_mapping.rs" = 9 # Authenticated commit/protect/decommit/retire transactions only.
+"arch/x86_64/win64.rs" = 24 # M0 Win64 GS_BASE TEB bridge, recoverable #PF dispatch, and ExitProcess jump.
+"kernel/src/win64_runtime.rs" = 37 # M0 Win64 PE32+ single-address-space runtime and Win32 ABI thunks.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.
 

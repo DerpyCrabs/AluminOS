@@ -4,6 +4,7 @@ pub(crate) const CPU_CAPACITY: usize = 64;
 pub mod cxx_image;
 pub mod personality_tls;
 pub mod dma;
+pub mod win64;
 pub mod boot_state;
 pub(crate) mod tco;
 use crate::boot_console::persist_for_reset;

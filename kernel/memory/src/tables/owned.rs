@@ -111,7 +111,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         }
     }
     pub fn prepare_extension<const W:usize>(&mut self, requested:Mapping) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
-        self.prepare::<W>(None,Some(requested),requested)
+        self.prepare::<W>(None,Some(requested),requested,false,None)
     }
     /// Metadata-only subdivision; the retained hardware mapping is unchanged.
     /// Coverage must match physical identity and attributes exactly. A later
@@ -123,13 +123,36 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
     pub fn prepare_change<const W:usize>(&mut self, original:Mapping, permissions:Option<Permissions>) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
         if original.permissions().executable() || permissions.is_some_and(|p|p.executable()) || original.kind()!=MemoryKind::Normal || !self.verified.tables.manifest.iter().any(|m|*m==original) { return Err(TableError::Mismatch); }
         let replacement=permissions.map(|p|Mapping::new(original.virtual_range(),original.physical_range(),p,original.kind())).transpose().map_err(TableError::Manifest)?;
-        self.prepare::<W>(Some(original),replacement,original)
+        self.prepare::<W>(Some(original),replacement,original,false,None)
     }
-    fn prepare<const W:usize>(&mut self, original:Option<Mapping>, replacement:Option<Mapping>, request:Mapping) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
+    /// Change an exact normal mapping, including executable views. Executable
+    /// replacements use the ordinary manifest policy to check physical aliases.
+    pub fn prepare_executable_change<const W: usize>(&mut self, original: Mapping, permissions: Option<Permissions>)
+        -> Result<OwnedPlan<'_, S, E, P, N, W>, TableError> {
+        self.prepare_owned_change(original, permissions, None)
+    }
+    pub fn prepare_owned_change<const W: usize>(&mut self, original: Mapping, permissions: Option<Permissions>, hhdm: Option<u64>)
+        -> Result<OwnedPlan<'_, S, E, P, N, W>, TableError> {
+        if original.kind() != MemoryKind::Normal || !self.verified.tables.manifest.iter().any(|m| *m == original) {
+            return Err(TableError::Mismatch);
+        }
+        let replacement = permissions.map(|p| Mapping::new(original.virtual_range(), original.physical_range(), p, original.kind()))
+            .transpose().map_err(TableError::Manifest)?;
+        self.prepare::<W>(Some(original), replacement, original, true, hhdm)
+    }
+    pub fn prepare_owned_remap<const W: usize>(&mut self, mapping: Mapping, hhdm: u64) -> Result<OwnedPlan<'_, S, E, P, N, W>, TableError> {
+        if mapping.kind() != MemoryKind::Normal { return Err(TableError::Mismatch); }
+        self.prepare(None, Some(mapping), mapping, true, Some(hhdm))
+    }
+    fn prepare<const W:usize>(&mut self, original:Option<Mapping>, replacement:Option<Mapping>, request:Mapping, executable_owner:bool, hhdm:Option<u64>) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
         self.ready()?;
         self.verified.tables.manifest.reserve_update(original,replacement).map_err(TableError::Manifest)?;
         let t=&self.verified.tables;
-        t.manifest.validate_update(original,replacement,original.is_some()).map_err(TableError::Manifest)?;
+        if executable_owner {
+            t.manifest.validate_owned_executable_update(original, replacement, hhdm)
+        } else {
+            t.manifest.validate_update(original, replacement, original.is_some())
+        }.map_err(TableError::Manifest)?;
         let pages=request.virtual_range().page_count();
         // Count represented pages independently of the bounded descriptor journal.
         let _resulting=self.report().leaf_pages.checked_sub(original.map_or(0,|m|m.virtual_range().page_count())).and_then(|n|n.checked_add(replacement.map_or(0,|m|m.virtual_range().page_count()))).ok_or(TableError::Capacity)?;
@@ -260,7 +283,7 @@ impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> Owne
         for i in 0..self.span_count { let span=u64::from(self.spans[i]); self.path(request,page,false,span)?; page=page.checked_add(span).ok_or(TableError::Geometry)?; }
         let t=&mut self.owner.verified.tables;
         if let Some(original)=self.original { if !t.manifest.remove_exact(original) { return Err(TableError::Mismatch); } }
-        if let Some(replacement)=self.replacement { if self.original.is_some() { t.manifest.insert_owned_alias(replacement) } else { t.manifest.insert(replacement) }.map_err(TableError::Manifest)?; }
+        if let Some(replacement)=self.replacement { t.manifest.append_prevalidated(replacement); }
         t.allocated=self.needed;
         self.owner.verified.report.table_pages=self.needed;
         self.owner.verified.report.leaf_pages=self.owner.verified.report.leaf_pages-self.original.map_or(0,|m|m.virtual_range().page_count())+self.replacement.map_or(0,|m|m.virtual_range().page_count());

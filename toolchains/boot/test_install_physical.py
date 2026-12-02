@@ -5,12 +5,16 @@ import io
 import json
 from pathlib import Path
 import shutil
+import struct
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import install_physical as installer
+if __package__:
+    from . import install_physical as installer
+else:
+    import install_physical as installer
 
 
 class PhysicalInstall(unittest.TestCase):
@@ -50,7 +54,7 @@ class PhysicalInstall(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
         image = self.root/'root.ext4'
-        installer.volume.run(['mke2fs', '-q', '-t', 'ext4', '-d', str(seed), '-F', str(image), '16384'])
+        installer.volume.run(['mke2fs', '-q', '-t', 'ext4', '-b', '4096', '-d', str(seed), '-F', str(image), '16384'])
         gen = self.esp/self.invoke('--ext4', image)['generation']
         self.assertEqual(gzip.decompress((gen/'kernel.gz').read_bytes()), (self.fat/'kernel').read_bytes())
         for name in [*preserved, self.resource]:
@@ -64,6 +68,39 @@ class PhysicalInstall(unittest.TestCase):
         for name in [stale, self.resource]:
             installer.volume.run(['debugfs', '-w', '-R', 'rm /'+name, str(image)])
         self.invoke('--ext4', image, '--verify-only', ok=False)
+
+    @unittest.skipUnless(all(shutil.which(x) for x in ('mke2fs', 'debugfs', 'e2fsck')), 'requires ext4 tools')
+    def test_journal_upgrade(self):
+        bundle = self.fat/'browser-resources.tar'
+        files = installer.resources(bundle)
+        for before, after in ((0, 17), (18, 19)):
+            with self.subTest(features=before):
+                image = self.root/f'{before}.ext4'
+                installer.volume.run(['mke2fs', '-q', '-t', 'ext4', '-b', '4096', '-F', str(image), '4096'])
+                offset, raw, _, features, _ = installer.read_journal_header(image)
+                self.assertEqual(features, 0)
+                if before == 18:
+                    # Model a clean Linux journal with 64BIT and CSUM_V3.
+                    header = bytearray(raw)
+                    struct.pack_into('>I', header, 40, before)
+                    header[80] = 4
+                    struct.pack_into('>I', header, 252, 0)
+                    crc = 0xffffffff
+                    for byte in header[:1024]:
+                        crc ^= byte
+                        for _ in range(8):
+                            crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+                    struct.pack_into('>I', header, 252, crc)
+                    with image.open('r+b') as disk:
+                        disk.seek(offset)
+                        disk.write(header)
+                original = installer.digest(image)
+                with self.assertRaisesRegex(ValueError, 'REVOKE'):
+                    installer.verify_ext4(image, files)
+                self.assertEqual(installer.digest(image), original)
+                installer.sync_ext4_resources(image, bundle)
+                self.assertEqual(installer.read_journal_header(image)[2:], (0, after, 4))
+                installer.verify_ext4(image, files)
 
     def test_pruning(self):
         for name in ['BOOTX64.EFI', *installer.SHARED]:

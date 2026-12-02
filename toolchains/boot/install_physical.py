@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stage and verify a physical AluminOS installation before switching Limine."""
 import argparse
+import ctypes
+import ctypes.util
 import fcntl
 import gzip
 import hashlib
@@ -11,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import sys
 import tarfile
 import tempfile
@@ -76,7 +79,63 @@ def inventory(image):
     return files, dirs
 
 
+ADMITTED_JOURNAL_FEATURES = (9, 11, 17, 19)
+
+
+def read_journal_header(image):
+    block = int(volume.debug(image, 'bmap <8> 0'))
+    offset = block * 4096
+    with image.open('rb') as disk:
+        disk.seek(offset)
+        header = disk.read(4096)
+    if block <= 0 or len(header) != 4096 or struct.unpack_from('>I', header)[0] != 0xc03b3998:
+        raise ValueError('invalid JBD2 journal superblock')
+    start = struct.unpack_from('>I', header, 28)[0]
+    incompat = struct.unpack_from('>I', header, 40)[0]
+    return offset, header, start, incompat, header[80]
+
+
+def verify_ext4_journal(image):
+    _, _, start, incompat, csum_type = read_journal_header(image)
+    if start:
+        raise ValueError('dirty JBD2 journal requires recovery')
+    if incompat not in ADMITTED_JOURNAL_FEATURES:
+        raise ValueError(f'JBD2 journal requires REVOKE and checksum v2/v3 (features {incompat:#x})')
+    if csum_type != 4:
+        raise ValueError('JBD2 journal requires CRC32C checksums')
+
+
+def ensure_ext4_journal_admitted(image):
+    offset, header, start, incompat, csum_type = read_journal_header(image)
+    if start:
+        raise ValueError('dirty JBD2 journal requires recovery')
+    if incompat in ADMITTED_JOURNAL_FEATURES:
+        if csum_type != 4:
+            raise ValueError('JBD2 journal requires CRC32C checksums')
+        return
+    if incompat not in (0, 8, 10, 16, 18) or any(header[36:40] + header[44:48]):
+        raise ValueError(f'unsupported JBD2 journal features (incompat {incompat:#x})')
+
+    library = ctypes.util.find_library('ext2fs')
+    if not library:
+        raise ValueError('journal upgrade requires libext2fs')
+    crc = ctypes.CDLL(library).ext2fs_crc32c_le
+    crc.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]
+    crc.restype = ctypes.c_uint32
+    header = bytearray(header)
+    struct.pack_into('>I', header, 40, 17 if incompat == 0 else incompat | 1)
+    header[80] = 4
+    struct.pack_into('>I', header, 252, 0)
+    struct.pack_into('>I', header, 252, crc(0xffffffff, bytes(header[:1024]), 1024))
+    with image.open('r+b') as disk:
+        disk.seek(offset)
+        disk.write(header)
+        disk.flush()
+        os.fsync(disk.fileno())
+
+
 def verify_ext4(image, files):
+    verify_ext4_journal(image)
     existing, dirs = inventory(image)
     if existing.keys() != files.keys():
         raise ValueError(f'resource set mismatch: {sorted(existing.keys() ^ files.keys())}')
@@ -97,6 +156,7 @@ def sync_ext4_resources(ext4_path, bundle_path):
     guard_mount(image)
     files = resources(bundle_path)
     volume.run(['e2fsck', '-fn', str(image)])
+    ensure_ext4_journal_admitted(image)
     existing, dirs = inventory(image)
     required = {str(p) for name in files for p in Path(name).parents if p != Path('.')}
     required.update(dirs.keys() & {'res', 'licenses'})

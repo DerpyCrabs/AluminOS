@@ -1,6 +1,7 @@
 //! AArch64 bootstrap. Architectural registers never escape this module.
 /// Representational ceiling; online CPU count is discovered separately.
 pub(crate) const CPU_CAPACITY: usize = 64;
+pub mod win64;
 pub mod dma;
 pub mod boot_state;
 use core::arch::{asm, global_asm};

@@ -1185,6 +1185,12 @@ pub(crate) mod native {
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.commit(owner, offset, pages).map_err(|_| { self.admission.poison(); HostError::Denied })
         }
+        pub fn protect_reserved(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess) -> Result<()> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.protect_reservation(owner, offset, bytes, access).map_err(|_| HostError::Denied)
+        }
         pub fn decommit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64) -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;

@@ -239,6 +239,14 @@ pub(crate) fn extension_allowed_bounded<const W: usize>(
     Ok(())
 }
 
+#[allow(dead_code)]
+pub(crate) fn owned_remap_allowed_bounded<const W: usize>(retained: &crate::boot_memory::BootManifest, mapping: aluminos_memory::Mapping) -> Result<(), &'static str> {
+    if mapping.kind() != aluminos_memory::MemoryKind::Normal { return Err("owned remap requires normal RAM"); }
+    let backing = aluminos_memory::Mapping::new(mapping.virtual_range(), mapping.physical_range(),
+        aluminos_memory::Permissions::ReadWrite, mapping.kind()).map_err(|_| "owned remap geometry")?;
+    extension_allowed_bounded::<W>(retained, backing)
+}
+
 /// Pure arithmetic guard shared with host tests. This is not access authority.
 pub(crate) fn publication_offset(
     physical_start: u64,

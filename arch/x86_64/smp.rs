@@ -245,6 +245,9 @@ x86_smp_ipi:
 x86_smp_irq:
     push rcx
     push rdx
+    cmp qword ptr [rip+ALUMINOS_WIN64_GS_ACTIVE],0
+    jne .Lactive_irq
+.macro BODY_irq switched
     // Locked operations are Release publication even in TCG; the Rust readers
     // still Acquire. GS remains CPU-private; FS is reserved for ABI TLS.
     mov rdx,rsp
@@ -266,12 +269,29 @@ x86_smp_irq:
     jmp 3f
 2:  mov rdx,qword ptr gs:[40]
     mov dword ptr [rdx+0xb0],0
-3:  lea rdx,[rsp+24]
+3:  lea rdx,[rsp+24+8*\switched]
     call aluminos_preempt_redirect_x86
+    .if \switched
+    pop rdx
+    test rdx,rdx
+    jz 11f
+    swapgs
+11:
+    .endif
     pop rdx
     pop rcx
     pop rax
     iretq
+.endm
+    BODY_irq 0
+.Lactive_irq:
+    push rax
+    call aluminos_win64_read_teb
+    test rax,rax
+    jz 10f
+    swapgs
+10: xchg [rsp],rax
+    BODY_irq 1
 .altmacro
 .macro X86_SERVICE n
 x86_smp_service_\n:
@@ -298,6 +318,9 @@ X86_SERVICE_OFFSET %service_n
 x86_smp_service:
     push rcx
     push rdx
+    cmp qword ptr [rip+ALUMINOS_WIN64_GS_ACTIVE],0
+    jne .Lactive_service
+.macro BODY_service switched
     mov ecx,eax
     sub ecx,160
     lock inc qword ptr gs:[rcx*8+192]
@@ -315,12 +338,29 @@ x86_smp_service:
 9:  // The completion counter is visible before scheduling, and EOI must
     // precede the interrupt-return tail. As for timer/IPI, keep the complete
     // interrupted state on its task stack; no Rust runs on this IRQ stack.
-    lea rdx,[rsp+24]
+    lea rdx,[rsp+24+8*\switched]
     call aluminos_preempt_redirect_x86
+    .if \switched
+    pop rdx
+    test rdx,rdx
+    jz 11f
+    swapgs
+11:
+    .endif
     pop rdx
     pop rcx
     pop rax
     iretq
+.endm
+    BODY_service 0
+.Lactive_service:
+    push rax
+    call aluminos_win64_read_teb
+    test rax,rax
+    jz 10f
+    swapgs
+10: xchg [rsp],rax
+    BODY_service 1
 .global x86_smp_spurious
 x86_smp_spurious:
     iretq
@@ -329,6 +369,9 @@ x86_smp_nmi:
     push rax
     push rcx
     push rdx
+    cmp qword ptr [rip+ALUMINOS_WIN64_GS_ACTIVE],0
+    jne .Lactive_nmi
+.macro BODY_nmi switched
     mov rcx,rsp
     mov qword ptr gs:[120],rcx
     mov rcx,qword ptr gs:[72]
@@ -361,10 +404,27 @@ x86_smp_nmi:
     mfence
     mov [rdx],rax
 5:  lock inc qword ptr gs:[96]
+    .if \switched
+    pop rdx
+    test rdx,rdx
+    jz 11f
+    swapgs
+11:
+    .endif
     pop rdx
     pop rcx
     pop rax
     iretq
+.endm
+    BODY_nmi 0
+.Lactive_nmi:
+    push rax
+    call aluminos_win64_read_teb
+    test rax,rax
+    jz 10f
+    swapgs
+10: xchg [rsp],rax
+    BODY_nmi 1
 "#,capacity=const CAPACITY);
 fn ticks() -> u64 {
     let (lo, hi): (u32, u32);
@@ -470,7 +530,14 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
         {
             return Err("unexpected AP FS");
         }
-        super::interrupt::write_msr(0xc0000101, &CPUS[cpu] as *const Cpu as u64);
+        let base = core::ptr::from_ref(&CPUS[cpu]) as u64;
+        if cpu == 0 {
+            let range = CPUS.as_slice().as_ptr_range();
+            super::win64::ALUMINOS_SMP_CPUS_START.store(range.start as usize, Ordering::Release);
+            super::win64::ALUMINOS_SMP_CPUS_END.store(range.end as usize, Ordering::Release);
+        }
+        super::interrupt::write_msr(0xc0000102, base);
+        super::interrupt::write_msr(0xc0000101, base);
         let (epoch, ack) = boot.tlb.slots(cpu);
         CPUS[cpu]
             .tlb_epoch

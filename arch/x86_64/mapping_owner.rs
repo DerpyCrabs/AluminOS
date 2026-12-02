@@ -11,6 +11,8 @@ pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
 pub const RESERVATIONS_SUPPORTED: bool = true;
 #[path = "reserved_mapping.rs"]
 mod reservations;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationAccess { NoAccess, ReadOnly, ReadWrite, ReadExecute }
 pub use reservations::{OwnedReservation, RetiredReservation};
 /// Bounded owned journal including ancestors and base-page fallback.
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
@@ -143,7 +145,7 @@ impl Active {
         for offset in (0..length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: genuine consumed Pages; no alias access escapes. Entire
             // exclusive reservation was vacant; Runtime owns execution boundary.
-            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, true) }?;
+            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, true, None) }?;
         }
         owner.healthy = true;
         Ok(owner)
@@ -202,6 +204,9 @@ impl Active {
         original: Mapping,
         access: Option<Permissions>,
     ) -> Result<(), Error> {
+        unsafe { self.change_owned_inner(original, access, None) }
+    }
+    unsafe fn change_owned_inner(&mut self, original: Mapping, access: Option<Permissions>, hhdm: Option<u64>) -> Result<(), Error> {
         // This entry is private to authentic OwnedMapping methods: no safe
         // numeric caller can request removal/protection of kernel mappings.
         self.verify_mapping_faults()?;
@@ -210,7 +215,10 @@ impl Active {
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
         let allocated = tables.report().table_pages;
-        let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
+        let plan = match hhdm {
+            Some(offset) => tables.prepare_owned_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access, Some(offset)),
+            None => tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access),
+        }
             .map_err(|_|"x86 incremental owned change preflight rejected")?;
         // SAFETY: permanent exclusive stable-A/D tree; the exact checked leaf
         // journal is broken and globally invalidated before replacements.

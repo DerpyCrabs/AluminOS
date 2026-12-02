@@ -1,5 +1,5 @@
 //! Shared mapping facade with authenticated CPU-local vector boundaries (ADR0116).
-use super::{Active, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
+use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::{arch::runtime::{Runtime, Error, MappingContext}, frame_owner::Pages};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 #[path="../../kernel/src/shared_mappings.rs"]
@@ -26,6 +26,14 @@ impl HostMappings {
             // SAFETY: authenticated local boundary and exclusive table owner;
             // the reservation retains initialized backing before publication.
             unsafe { active.commit_owned_inner(owner, offset, pages) }
+                .map_err(|error| Error::OwnedMemory(error.into()))
+        })
+    }
+    pub(crate) fn protect_reservation(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), Error> {
+        owner.prepare_protect(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
+        self.transaction(|active| {
+            // SAFETY: authenticated shared table transaction and exclusive reservation.
+            unsafe { active.protect_committed_inner(owner, offset, bytes, access) }
                 .map_err(|error| Error::OwnedMemory(error.into()))
         })
     }

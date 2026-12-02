@@ -54,6 +54,8 @@ pub use hardware::OwnedMapping;
 #[cfg(not(test))]
 #[path = "reserved_mapping.rs"]
 mod reserved;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationAccess { NoAccess, ReadOnly, ReadWrite, ReadExecute }
 #[cfg(not(test))]
 pub use reserved::{OwnedReservation, RetiredReservation};
 #[cfg(not(test))]

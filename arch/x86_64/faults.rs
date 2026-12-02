@@ -245,7 +245,13 @@ mod hardware {
         exception aluminos_x86_ud, 6, 0
         exception aluminos_x86_df, 8, 1
         exception aluminos_x86_gp, 13, 1
-        exception aluminos_x86_pf, 14, 1
+        .global aluminos_x86_pf
+    aluminos_x86_pf:
+        cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
+        jne aluminos_x86_win64_pf_entry
+        .global aluminos_x86_pf_fatal
+    aluminos_x86_pf_fatal:
+        push 14
     1:  cli
         push rax
         mov al, 1

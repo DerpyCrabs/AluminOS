@@ -572,6 +572,7 @@ fn setup(boot: Boot) -> Started {
     require(runtime.configure_browser(aluminos_libc_native_runtime::browser::BrowserConfig {
         executable_path:b"/bin/Ladybird",hostname:b"aluminos",clock_ticks_per_second:CLOCK_TICKS_PER_SECOND,physical_pages}));
     require(RUNTIME.install(runtime));
+    crate::win64_runtime::install(host, frames, backend);
 
     crate::application_runtime::log_line(format_args!("AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles"));
     // Initial task is already executing, but cannot invoke libc until registry

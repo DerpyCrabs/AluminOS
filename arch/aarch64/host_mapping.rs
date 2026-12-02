@@ -1,5 +1,5 @@
 //! Host-facing mapping ownership; see ADR0116.
-use super::{Active, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
+use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation}};
 use crate::{arch::runtime::{Runtime, Error}, frame_owner::Pages};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 pub(crate) struct HostMappings(super::shared::SharedMappings);
@@ -9,6 +9,10 @@ impl HostMappings {
     }
     pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, pages).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn protect_reservation(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), Error> {
+        let _ = (owner, offset, bytes, access);
+        Err(Error::OwnedMemory("unsupported".into()))
     }
     pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.decommit(owner, offset, bytes).map_err(Error::OwnedMemory)

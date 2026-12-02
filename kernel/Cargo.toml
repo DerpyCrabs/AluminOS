@@ -15,6 +15,7 @@ warnings = "deny"
 [dependencies]
 derpbird-core = { path = "../apps/derpbird" }
 derpbird-webui = { path = "../personality/derpbird-webui" }
+aluminos-win64 = { path = "../personality/win64" }
 hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 aluminos-ext4 = { path = "../services/ext4" }

@@ -113,7 +113,15 @@ aluminos_preempt_tail_x86:
     push r13
     push r14
     push r15
-    mov r12,rsp
+    xor r14d,r14d
+    cmp qword ptr [rip+ALUMINOS_WIN64_GS_ACTIVE],0
+    je 10f
+    call aluminos_win64_read_teb
+    mov r14,rax
+    test rax,rax
+    jz 10f
+    call aluminos_win64_kernel_gs
+10: mov r12,rsp
     mov ecx, dword ptr [rip + {xsave_size}]
     test ecx, ecx
     jnz 4f
@@ -158,7 +166,11 @@ aluminos_preempt_tail_x86:
 6:  mov eax, dword ptr [rip + {xsave_lo}]
     mov edx, dword ptr [rip + {xsave_hi}]
     xrstor64 [rsp]
-7:  mov rsp,r12
+7:  test r14,r14
+    jz 11f
+    mov rax,r14
+    call aluminos_win64_write_gs
+11: mov rsp,r12
     pop r15
     pop r14
     pop r13
