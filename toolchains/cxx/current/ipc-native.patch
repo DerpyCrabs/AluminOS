@@ -1,6 +1,6 @@
 --- a/Libraries/LibIPC/Forward.h
 +++ b/Libraries/LibIPC/Forward.h
-@@ -28,7 +28,10 @@
+@@ -27,7 +27,10 @@
  class SyncRequestCanceller;
  class TransportHandle;
  
@@ -10,21 +10,27 @@
 +using Transport = TransportNative;
 +#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
  class MachBootstrapListener;
- class TransportMachPort;
- using Transport = TransportMachPort;
+ #endif
+
 --- a/Libraries/LibIPC/Transport.h
 +++ b/Libraries/LibIPC/Transport.h
-@@ -9,7 +9,9 @@
- #include <AK/Platform.h>
- #include <LibCore/Socket.h>
+@@ -6,6 +6,11 @@
+  */
  
--#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
-+#if defined(AK_OS_ALUMINOS)
+ #pragma once
++
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
 +#    include <LibIPC/TransportNative.h>
-+#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
- #    include <LibIPC/TransportMachPort.h>
- #elif !defined(AK_OS_WINDOWS)
- #    include <LibIPC/TransportSocket.h>
++#else
+
+ #include <AK/ByteBuffer.h>
+ #include <AK/Function.h>
+@@ -121,3 +126,4 @@
+ };
+
+ }
++#endif
 --- a/Libraries/LibIPC/TransportHandle.h
 +++ b/Libraries/LibIPC/TransportHandle.h
 @@ -10,6 +10,7 @@
@@ -121,18 +127,17 @@
      : m_receive_right(move(receive_right))
 --- a/Libraries/LibIPC/StartupTransport.cpp
 +++ b/Libraries/LibIPC/StartupTransport.cpp
-@@ -31,7 +31,10 @@
+@@ -56,7 +56,9 @@
  
  ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
  {
 -#    if defined(AK_OS_WINDOWS)
 +#    if defined(AK_OS_ALUMINOS)
-+    // Native components receive an explicit endpoint capability at creation.
 +    return Error::from_errno(ENOTSUP);
 +#    elif defined(AK_OS_WINDOWS)
-     auto broker_transport = TRY(Transport::adopt_fd(TRY(Core::take_over_descriptor_from_system_server("handle-broker"))));
-     HandleBroker::install(make<HandleBrokerClient>(move(broker_transport)));
-     return Transport::adopt_fd(TRY(Core::take_over_descriptor_from_system_server("ipc")));
+     return Transport::adopt_fd(TRY(take_over_startup_descriptor()));
+ #    else
+     auto socket = TRY(Core::take_over_socket_from_system_server("ipc"));
 --- a/Libraries/LibIPC/Attachment.h
 +++ b/Libraries/LibIPC/Attachment.h
 @@ -9,22 +9,35 @@
@@ -299,25 +304,52 @@
  
 --- a/Libraries/LibIPC/CMakeLists.txt
 +++ b/Libraries/LibIPC/CMakeLists.txt
-@@ -13,7 +13,9 @@
+@@ -12,11 +12,17 @@
      TransportHandle.cpp
  )
  
++if (CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    list(APPEND SOURCES TransportNative.cpp)
++else()
+ # The transport is the Rust one, which LibIPC's copy of the crate gives C++ an interface to.
+ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libipc_rust FEATURES allocator cpp_transport FFI_HEADER RustFFI.h)
+ list(APPEND SOURCES Transport.cpp)
++endif()
+
 -if (APPLE)
 +if (CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
-+    list(APPEND SOURCES Attachment.cpp TransportNative.cpp)
++    list(APPEND SOURCES Attachment.cpp)
 +elseif (APPLE)
-     # The Mach transport is the Rust one, which LibIPC's copy of the crate gives C++ an interface to.
-     import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libipc_rust FEATURES allocator cpp_transport FFI_HEADER RustFFI.h)
-     list(APPEND SOURCES
---- a/Libraries/LibIPC/Transport.h
-+++ b/Libraries/LibIPC/Transport.h
-@@ -27,7 +27,7 @@
-     AK_MAKE_NONMOVABLE(ScopedSharedIOThread);
+     list(APPEND SOURCES AttachmentMachPort.cpp)
+     if (NOT IOS)
+         list(APPEND SOURCES
+@@ -34,7 +40,10 @@
+ endif()
+
+ ladybird_lib(LibIPC ipc)
+-target_link_libraries(LibIPC PRIVATE LibCore LibThreading LibURL libipc_rust)
++target_link_libraries(LibIPC PRIVATE LibCore LibThreading LibURL)
++if (NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    target_link_libraries(LibIPC PRIVATE libipc_rust)
++endif()
+ if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+     # NB: The crate is an implementation detail of this library, and other libraries carry their own copies of it. Keep
+     #     its symbols, including its copy of the Rust standard library, out of the dynamic symbol table, as ELF symbol
+--- a/Libraries/LibIPC/Forward.h
++++ b/Libraries/LibIPC/Forward.h
+@@ -36,3 +36,5 @@
+
++#ifndef AK_OS_ALUMINOS
+ class Transport;
++#endif
  
- public:
--#if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_WINDOWS)
-+#if !defined(AK_OS_ALUMINOS) && !defined(AK_OS_MACOS) && !defined(AK_OS_IOS) && !defined(AK_OS_WINDOWS)
-     ScopedSharedIOThread() { TransportSocket::set_share_io_thread_on_this_thread(true); }
-     ~ScopedSharedIOThread() { TransportSocket::set_share_io_thread_on_this_thread(false); }
- #else
+--- a/Libraries/LibIPC/Rust/src/lib.rs
++++ b/Libraries/LibIPC/Rust/src/lib.rs
+@@ -37,2 +37,3 @@
+ mod poller;
++#[cfg(not(target_os = "aluminos"))]
+ mod receive_queue;
+@@ -42,2 +43,3 @@
+ mod socket;
++#[cfg(not(target_os = "aluminos"))]
+ pub mod transport;

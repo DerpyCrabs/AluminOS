@@ -18,6 +18,8 @@ struct Entry { key: Key, request: Option<RequestId>, streamed: bool }
 /// The complete value must be destroyed if an owned operation fails. It cannot
 /// mint accepted keys; submissions come from the separately locked Supervisor.
 pub struct Engine {
+    websockets: Vec<(WsId, crate::client::WsClientSession)>,
+    next_ws: u64,
     manager: Manager,
     entries: Vec<Entry>,
     pending: VecDeque<Completion>,
@@ -27,7 +29,7 @@ pub struct Engine {
 impl Engine {
     pub fn network_mut(&mut self) -> &mut Network { self.manager.network_mut() }
     pub fn new(network: Network) -> Self {
-        Self { manager: Manager::new(network), entries: Vec::new(),
+        Self { websockets: Vec::new(), next_ws: 1, manager: Manager::new(network), entries: Vec::new(),
             pending: VecDeque::new(), diagnostics: Diagnostics::default(), failed: false }
     }
     pub fn owns(&self, key: Key) -> bool { self.entries.iter().any(|entry| entry.key == key) }
@@ -43,7 +45,10 @@ impl Engine {
         self.checked()?;
         if !self.pending.is_empty() { return Ok(None); }
         match self.manager.poll_at(now_ms) {
-            Ok(deadline) => Ok(deadline),
+            Ok(deadline) => {
+                let net = self.manager.network_mut();
+                Ok(deadline.into_iter().chain(self.websockets.iter().filter_map(|(_, ws)| ws.wake(net, now_ms))).min())
+            },
             Err(_) => self.fail(Error::Failed),
         }
     }
@@ -97,7 +102,16 @@ impl Engine {
     pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Result<(), Error> {
         self.checked()?;
         if !self.pending.is_empty() { return self.fail(Error::Pending); }
-        let events = self.manager.poll(device, now_ms);
+        let events = match self.manager.poll_checked(device, now_ms) {
+            Ok(events) => {
+                for (_, ws) in &mut self.websockets { ws.poll(self.manager.network_mut(), now_ms); }
+                events
+            }
+            Err(error) => {
+                for (_, ws) in &mut self.websockets { ws.fail(self.manager.network_mut(), WsError::Transport); }
+                self.manager.fail_all(error)
+            }
+        };
         if self.pending.try_reserve(events.len()).is_err() { return self.fail(Error::OutputBudget); }
         for event in events {
             let id = match &event {
@@ -175,4 +189,46 @@ impl Engine {
         }
         Ok(result)
     }
+}
+
+use crate::worker::{WsCommand, WsError, WsOutput, WsWork};
+
+/// WebSocket IDs are scoped to this Engine, independent of HTTP supervisor keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WsId(u64);
+impl Engine {
+    pub fn submit_ws(&mut self, work: WsWork, tls: Option<(&'static dyn TimeSource, &'static Runtime)>,
+        entropy: &'static dyn aluminos_tls::Entropy, now_ms: u64) -> Result<WsId, WsError> {
+        if self.failed { return Err(WsError::Closed); }
+        self.websockets.try_reserve(1).map_err(|_| WsError::Limit)?;
+        let id = WsId(self.next_ws);
+        let next = self.next_ws.checked_add(1).ok_or(WsError::Limit)?;
+        let ws = crate::client::WsClientSession::new(self.manager.network_mut(), work, tls, entropy, now_ms)?;
+        self.websockets.push((id, ws));
+        self.next_ws = next;
+        Ok(id)
+    }
+    pub fn decide_ws_destination(&mut self, id: WsId, allowed: bool) -> Result<(), WsError> {
+        let (_, ws) = self.websockets.iter_mut().find(|(k,_)| *k == id).ok_or(WsError::Closed)?;
+        ws.decide(self.manager.network_mut(), allowed)
+    }
+    pub fn ws_command(&mut self, id: WsId, command: WsCommand, now_ms: u64) -> Result<(), WsError> {
+        let (_, ws) = self.websockets.iter_mut().find(|(k,_)| *k == id).ok_or(WsError::Closed)?;
+        ws.command(command, now_ms)
+    }
+    /// Drain after polling, including policy decisions and terminal events.
+    pub fn take_ws_output(&mut self) -> Option<(WsId, WsOutput)> {
+        let index = self.websockets.iter().position(|(_,ws)| !ws.output.is_empty())?;
+        let (id, ws) = &mut self.websockets[index];
+        let result = (*id, ws.output.pop_front()?);
+        if ws.done && ws.output.is_empty() { self.websockets.remove(index); }
+        Some(result)
+    }
+    /// Release immediately when the calling application goes away.
+    pub fn cancel_ws(&mut self, id: WsId) -> bool {
+        let Some((_, ws)) = self.websockets.iter_mut().find(|(k,ws)| *k == id && !ws.done) else { return false; };
+        ws.fail(self.manager.network_mut(), WsError::Closed);
+        true
+    }
+    pub fn live_ws(&self) -> usize { self.websockets.iter().filter(|(_,ws)| !ws.done).count() }
 }

@@ -29,9 +29,9 @@
      size_t returned_block_count_for_testing();
 --- a/Libraries/LibGC/Rust/src/block_pool.rs
 +++ b/Libraries/LibGC/Rust/src/block_pool.rs
-@@ -64,6 +64,13 @@
-     next_unused_block: usize,
-     unused_blocks_end: usize,
+@@ -68,6 +68,13 @@
+     /// behind. Single blocks come from these first.
+     leftover_blocks: Vec<usize>,
  }
 +
 +#[cfg(target_os = "aluminos")]
@@ -43,28 +43,28 @@
  
  static REGION: OnceLock<Region> = OnceLock::new();
  
-@@ -166,6 +173,11 @@
+@@ -332,6 +339,11 @@
  
- impl BlockPool {
-     pub(crate) fn allocate_block(&self) -> usize {
+     /// Takes `count` blocks in a row, which only ever go back to this pool, as a run of as many blocks.
+     pub(crate) fn allocate_run(&self, count: usize) -> usize {
 +        #[cfg(target_os = "aluminos")]
 +        {
 +            assert!(!SHUT_DOWN.load(Ordering::Acquire));
-+            LIVE_BLOCKS.fetch_add(1, Ordering::Relaxed);
++            LIVE_BLOCKS.fetch_add(count, Ordering::Relaxed);
 +        }
-         let (block, needs_reuse) = {
+         let (run, needs_reuse) = {
              let mut state = lock(&self.state);
-             if let Some(block) = state.freshly_freed.pop() {
-@@ -187,6 +199,8 @@
+             debug_assert!(
+@@ -360,6 +372,8 @@
      }
  
-     fn deallocate_block(self: &Arc<Self>, block: usize, defer_decommit: bool) {
+     fn deallocate_run(self: &Arc<Self>, start: usize, blocks: usize, defer_decommit: bool) {
 +        #[cfg(target_os = "aluminos")]
-+        assert!(LIVE_BLOCKS.fetch_sub(1, Ordering::Relaxed) > 0);
-         sanitizer::poison(block, BLOCK_SIZE);
-         sanitizer::unregister_root_region(block, BLOCK_SIZE);
-         let needs_registering = {
-@@ -244,10 +258,14 @@
++        assert!(LIVE_BLOCKS.fetch_sub(blocks, Ordering::Relaxed) >= blocks);
+         let run = Run { start, blocks };
+         sanitizer::poison(start, run.size());
+         sanitizer::unregister_root_region(start, run.size());
+@@ -423,10 +437,14 @@
                  }),
                  condition: Condvar::new(),
              }));
@@ -80,7 +80,7 @@
              worker
          })
      }
-@@ -281,6 +299,12 @@
+@@ -460,6 +478,12 @@
              {
                  let mut state = lock(&self.state);
                  while !state.kicked && !state.chunk_requested {
@@ -93,7 +93,7 @@
                      // NB: Collections may never come again, and what is on the list must not wait for one. Each block
                      //     only takes a few rounds of this, after which the list is empty and this thread sleeps for
                      //     good.
-@@ -529,3 +553,19 @@
+@@ -725,3 +749,19 @@
  pub extern "C" fn rust_gc_set_cold_block_age_in_milliseconds(milliseconds: u64) -> u64 {
      COLD_BLOCK_AGE_IN_MILLISECONDS.swap(milliseconds, Ordering::Relaxed)
  }

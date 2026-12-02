@@ -575,3 +575,6 @@ fn paused_request_still_obeys_explicit_deadline_and_queued_cancellation() {
     assert!(!manager.set_response_paused(queued, false));
     assert_eq!(manager.shutdown().len(), aluminos_http::client::MAX_SESSIONS);
 }
+
+#[path = "ws_transport.rs.inc"]
+mod ws_transport;

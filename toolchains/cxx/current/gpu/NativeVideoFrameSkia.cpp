@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "NativeNv12Chroma.h"
 #include <AluminOSNativeRuntime/NativeVulkanVideoImage.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
@@ -27,12 +28,8 @@ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const& surface,
         || !(native->format_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
         return nullptr;
     auto features = native->format_features;
-    auto location = [&](bool cosited) {
-        if (cosited && (features & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT))
-            return VK_CHROMA_LOCATION_COSITED_EVEN;
-        return (features & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT)
-            ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN;
-    };
+    if (!native_nv12_chroma.supported_by(features))
+        return nullptr;
     auto model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
     switch (cicp.matrix_coefficients()) {
     case Media::MatrixCoefficients::BT470BG:
@@ -58,7 +55,7 @@ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const& surface,
     info.fYcbcrConversionInfo = skgpu::VulkanYcbcrConversionInfo {
         native->format, model,
         cicp.video_full_range_flag() == Media::VideoFullRangeFlag::Full ? VK_SAMPLER_YCBCR_RANGE_ITU_FULL : VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
-        location(true), location(false), VK_FILTER_NEAREST, VK_FALSE, {}, features
+        native_nv12_chroma.x, native_nv12_chroma.y, VK_FILTER_NEAREST, VK_FALSE, {}, features
     };
     auto colors = Gfx::ColorSpace::from_cicp(cicp);
     auto color_space = colors.is_error() ? Gfx::ColorSpace {} : colors.release_value();

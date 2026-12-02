@@ -152,6 +152,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aluminos-hypervisor"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-input"
 version = "0.1.0"
 
@@ -181,6 +185,7 @@ dependencies = [
  "aluminos-font",
  "aluminos-hda",
  "aluminos-http",
+ "aluminos-hypervisor",
  "aluminos-input",
  "aluminos-interaction",
  "aluminos-iwlwifi",
@@ -203,6 +208,7 @@ dependencies = [
  "aluminos-tls",
  "aluminos-usb",
  "aluminos-virtio",
+ "aluminos-win64",
  "derpbird-core",
  "derpbird-webui",
  "hmac",
@@ -458,6 +464,10 @@ dependencies = [
  "aluminos-net",
  "aluminos-scene",
 ]
+
+[[package]]
+name = "aluminos-win64"
+version = "0.1.0"
 
 [[package]]
 name = "autocfg"

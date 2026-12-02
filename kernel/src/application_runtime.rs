@@ -5,8 +5,8 @@ use alloc::boxed::Box;
 use core::{cell::UnsafeCell, fmt::Write, ptr, sync::atomic::{AtomicBool,AtomicPtr,Ordering}};
 
 pub(crate) const INITIAL_STACK_PAGES:u64=4096;
-pub(crate) type Runtime=aluminos_libc_native_runtime::activation::Runtime<crate::personality_backend::Backend,128,8192,64>;
-aluminos_libc_native_runtime::export_runtime!(RUNTIME,crate::personality_backend::Backend,128,8192,64,early_fatal);
+pub(crate) type Runtime=aluminos_libc_native_runtime::activation::Runtime<crate::personality_backend::Backend,128,8192,128>;
+aluminos_libc_native_runtime::export_runtime!(RUNTIME,crate::personality_backend::Backend,128,8192,128,early_fatal);
 aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
 
 extern "C" fn early_fatal()->! {fatal("uninitialized-native-ABI")}

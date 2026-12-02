@@ -41,7 +41,7 @@ int current_native_decoder_probe(NativeSkiaBackend& backend, aluminos_skia_conte
         };
         auto registration = AluminOS::native_video_decoders()[0];
         if (!registration.capabilities(Media::ParsedCodec(Media::CodecID::H264)).has_value()) { work.error = 270; return nullptr; }
-        auto created = registration.create(Media::CodecID::H264, {});
+        auto created = registration.create(Media::CodecID::H264, {}, Media::DecoderLatency::Default);
         if (created.is_error()) { work.error = 271; return nullptr; }
         auto decoder = created.release_value();
         decoder->set_storage_freed_callback([&] { work.freed.fetch_add(1); });

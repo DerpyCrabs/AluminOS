@@ -22,6 +22,17 @@ struct Route final : AtomicRefCounted<Route> {
     Atomic<bool> cancelled { false };
     RefPtr<Hooks> callbacks; // Client owner only; cleared before retirement.
 };
+constexpr size_t socket_window = 32 * MiB;
+struct SocketHooks final : RefCounted<SocketHooks> {
+    explicit SocketHooks(NativeWebSocketCallbacks hooks) : callbacks(move(hooks)) { }
+    NativeWebSocketCallbacks callbacks;
+};
+struct SocketRoute final : AtomicRefCounted<SocketRoute> {
+    explicit SocketRoute(NativeWebSocketCallbacks hooks) : callbacks(adopt_ref(*new SocketHooks(move(hooks)))) { }
+    Atomic<bool> cancelled { false };
+    RefPtr<SocketHooks> callbacks; // Accessed only on the client owner.
+    size_t pending_sends { 0 }, pending_bytes { 0 };
+};
 struct Source final : AtomicRefCounted<Source> {
     struct Entry {
         NonnullRefPtr<Route> route;
@@ -34,6 +45,12 @@ struct Source final : AtomicRefCounted<Source> {
     NonnullRefPtr<Core::WeakEventLoopReference> target, client;
     NativeHttpBackend& backend;
     HashMap<u64, Entry> entries; // Target owner only.
+    struct SocketEntry {
+        NonnullRefPtr<SocketRoute> route;
+        OwnPtr<NativeWebSocketOperation> operation;
+        size_t pending_messages { 0 }, pending_bytes { 0 };
+    };
+    HashMap<u64, SocketEntry> sockets;
     bool closed { false };
     void post(Function<void(Source&)> task)
     {
@@ -47,6 +64,72 @@ struct Source final : AtomicRefCounted<Source> {
                 task(hooks->callbacks);
             }
         });
+    }
+    void socket_delivery(NonnullRefPtr<SocketRoute> route, Function<void(NativeWebSocketCallbacks&)> task)
+    {
+        if (auto loop = client->take()) loop->deferred_invoke([route = move(route), task = move(task)] {
+            if (route->cancelled.load()) return;
+            auto hooks = route->callbacks;
+            task(hooks->callbacks);
+        });
+    }
+    void close_socket(u64 id, u16 code, ByteString reason, bool clean)
+    {
+        auto entry = sockets.take(id);
+        if (!entry.has_value()) return;
+        socket_delivery(entry->route, [code, reason = move(reason), clean](auto& hooks) { hooks.closed(code, reason, clean); });
+    }
+    void fail_socket(u64 id)
+    {
+        auto it = sockets.find(id);
+        if (it == sockets.end()) return;
+        socket_delivery(it->value.route, [](auto& hooks) { hooks.error(0); });
+        close_socket(id, 1006, {}, false);
+    }
+    void socket_message(u64 id, bool text, ByteBuffer bytes)
+    {
+        auto it = sockets.find(id);
+        if (it == sockets.end()) return;
+        auto& entry = it->value;
+        auto size = bytes.size();
+        if (entry.pending_messages >= 64 || size > socket_window - entry.pending_bytes) { fail_socket(id); return; }
+        ++entry.pending_messages;
+        entry.pending_bytes += size;
+        socket_delivery(entry.route, [self = NonnullRefPtr(*this), id, text, bytes = move(bytes), size](auto& hooks) mutable {
+            hooks.message(text, move(bytes));
+            self->post([id, size](Source& source) {
+                auto it = source.sockets.find(id);
+                if (it == source.sockets.end()) return;
+                --it->value.pending_messages;
+                it->value.pending_bytes -= size;
+            });
+        });
+    }
+    void connect_socket(u64 id, NonnullRefPtr<SocketRoute> route, NativeWebSocketRequest request)
+    {
+        if (route->cancelled.load()) return;
+        sockets.set(id, { route, {} });
+        auto self = NonnullRefPtr(*this);
+        auto operation = backend.connect_websocket(request, {
+            [self, route](Vector<URL::URL> aliases, Vector<String> addresses) {
+                self->socket_delivery(route, [aliases = move(aliases), addresses = move(addresses)](auto& hooks) mutable {
+                    hooks.destination(move(aliases), move(addresses));
+                });
+            },
+            [self, route](ByteString protocol) {
+                self->socket_delivery(route, [protocol = move(protocol)](auto& hooks) { hooks.connected(protocol); });
+            },
+            [self, id](bool text, ByteBuffer data) { self->socket_message(id, text, move(data)); },
+            [self, route](i32 error) { self->socket_delivery(route, [error](auto& hooks) { hooks.error(error); }); },
+            [self, id](u16 code, ByteString reason, bool clean) { self->close_socket(id, code, move(reason), clean); }
+        });
+        if (operation.is_error()) { fail_socket(id); return; }
+        sockets.find(id)->value.operation = operation.release_value();
+    }
+    void command_socket(u64 id, Function<bool(NativeWebSocketOperation&)> command)
+    {
+        auto it = sockets.find(id);
+        if (it != sockets.end() && !it->value.route->cancelled.load() && !command(*it->value.operation)) fail_socket(id);
     }
     void update(u64 id)
     {
@@ -117,7 +200,7 @@ struct Source final : AtomicRefCounted<Source> {
 class Service final : public ComponentService {
 public:
     explicit Service(NonnullRefPtr<Source> source) : m_source(move(source)) { }
-    void shutdown() override { m_source->closed = true; m_source->entries.clear(); }
+    void shutdown() override { m_source->closed = true; m_source->entries.clear(); m_source->sockets.clear(); }
 private:
     NonnullRefPtr<Source> m_source;
 };
@@ -134,6 +217,16 @@ public:
         route.value()->callbacks = nullptr;
         source->post([id](Source& value) { value.entries.remove(id); });
     }
+    void cancel_socket(u64 id)
+    {
+        VERIFY(owner.is_current_thread());
+        auto route = sockets.take(id);
+        if (!route.has_value()) return;
+        route.value()->cancelled.store(true);
+        route.value()->callbacks = nullptr;
+        source->post([id](Source& value) { value.sockets.remove(id); });
+    }
+    HashMap<u64, NonnullRefPtr<SocketRoute>> sockets;
     AK::ThreadID owner { AK::ThreadID::current() };
     NonnullRefPtr<Source> source;
     OwnPtr<NativeComponent> service;
@@ -142,6 +235,46 @@ public:
     bool closed { false };
 };
 namespace {
+class OwnerSocketOperation final : public NativeWebSocketOperation {
+public:
+    OwnerSocketOperation(NonnullRefPtr<OwnerHttpState> state, u64 id) : m_state(move(state)), m_id(id) { }
+    ~OwnerSocketOperation() override { cancel(); }
+    void cancel() override { m_state->cancel_socket(m_id); }
+    bool decide(bool allowed) override { return post([allowed](auto& op) { return op.decide(allowed); }); }
+    bool close(u16 code, ByteString const& reason) override { return post([code, reason](auto& op) { return op.close(code, reason); }); }
+    bool send(bool text, ReadonlyBytes bytes) override
+    {
+        VERIFY(m_state->owner.is_current_thread());
+        auto it = m_state->sockets.find(m_id);
+        if (it == m_state->sockets.end()) return false;
+        auto route = it->value;
+        auto size = bytes.size();
+        if (route->pending_sends >= 64 || size > socket_window - route->pending_bytes) return false;
+        auto copy = ByteBuffer::copy(bytes);
+        if (copy.is_error()) return false;
+        ++route->pending_sends;
+        route->pending_bytes += size;
+        auto client = m_state->source->client;
+        return post([route, client, size, text, bytes = copy.release_value()](auto& op) {
+            auto result = op.send(text, bytes);
+            if (auto loop = client->take()) loop->deferred_invoke([route, size] {
+                --route->pending_sends;
+                route->pending_bytes -= size;
+            });
+            return result;
+        });
+    }
+private:
+    bool post(Function<bool(NativeWebSocketOperation&)> command)
+    {
+        VERIFY(m_state->owner.is_current_thread());
+        if (!m_state->sockets.contains(m_id)) return false;
+        m_state->source->post([id = m_id, command = move(command)](Source& source) mutable { source.command_socket(id, move(command)); });
+        return true;
+    }
+    NonnullRefPtr<OwnerHttpState> m_state;
+    u64 m_id;
+};
 class Operation final : public NativeHttpOperation {
 public:
     Operation(NonnullRefPtr<OwnerHttpState> state, u64 id) : m_state(move(state)), m_id(id) { }
@@ -186,7 +319,20 @@ OwnerHttpBackend::~OwnerHttpBackend()
     VERIFY(m_state->owner.is_current_thread());
     m_state->closed = true;
     while (!m_state->routes.is_empty()) m_state->cancel(m_state->routes.begin()->key);
+    while (!m_state->sockets.is_empty()) m_state->cancel_socket(m_state->sockets.begin()->key);
     m_state->service = nullptr; // Joins cancellation on the borrowed backend owner.
+}
+ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> OwnerHttpBackend::connect_websocket(NativeWebSocketRequest const& request, NativeWebSocketCallbacks callbacks)
+{
+    VERIFY(m_state->owner.is_current_thread());
+    if (m_state->closed) return Error::from_errno(EPIPE);
+    if (m_state->sockets.size() >= 64) return Error::from_errno(EBUSY);
+    if (m_state->next == NumericLimits<u64>::max()) return Error::from_errno(EOVERFLOW);
+    auto id = m_state->next++;
+    auto route = adopt_ref(*new SocketRoute(move(callbacks)));
+    m_state->sockets.set(id, route);
+    m_state->source->post([id, route, request](Source& source) mutable { source.connect_socket(id, route, move(request)); });
+    return make<OwnerSocketOperation>(m_state, id);
 }
 bool OwnerHttpBackend::supports_protocol(StringView protocol) const
 {

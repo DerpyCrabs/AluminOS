@@ -9,7 +9,11 @@ from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('rebuild_engine', Path(__file__).with_name('rebuild-engine.py'))
 module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+with patch.object(sys, 'path', [str(Path(__file__).resolve().parent), *sys.path]):
+    spec.loader.exec_module(module)
+    engine_spec = importlib.util.spec_from_file_location('build_engine', Path(__file__).with_name('build-engine.py'))
+    engine = importlib.util.module_from_spec(engine_spec)
+    engine_spec.loader.exec_module(engine)
 
 
 class Rebuild(unittest.TestCase):
@@ -17,6 +21,20 @@ class Rebuild(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+
+    def test_command_uses_runner_cpu_count(self):
+        for cores in (16, 20):
+            with self.subTest(cores=cores), patch.object(module.os, 'cpu_count', return_value=cores):
+                argv = module.command(self.root)
+                self.assertEqual(argv[argv.index('--jobs') + 1], str(cores))
+
+    def test_engine_jobs_range(self):
+        paths = ['--sources', '.', '--work', '.', '--sdk', '.', '--rust-work', '.']
+        self.assertEqual(engine.parse_args(paths + ['--jobs', '20']).jobs, 20)
+        for value in ('0', '257'):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as error:
+                engine.parse_args(paths + ['--jobs', value])
+            self.assertEqual(error.exception.code, 2)
 
     def test_game_edit_reuses_browser_but_recipe_sdk_and_output_edits_rebuild(self):
         sdk=self.root/'target/current-sdk'
@@ -35,7 +53,13 @@ class Rebuild(unittest.TestCase):
             return str(manifest)+'@'+'a'*64
         scripts=Path(__file__).resolve().parents[3]/'scripts'
         with patch.object(sys,'path',[str(scripts),*sys.path]):
-            def build():return module.desktop_browser_package(self.root,produce,['desktop'])
+            def build():
+                return module.desktop_browser_package(self.root, produce, module.command(self.root, desktop=True))
+            with patch.object(module.os, 'cpu_count', return_value=16):
+                first = build()
+            with patch.object(module.os, 'cpu_count', return_value=20):
+                self.assertEqual(build(), first)
+            self.assertEqual(len(calls), 1)
             first=build();game.write_text('game two');self.assertEqual(build(),first)
             self.assertEqual(len(calls),1)
             consumer=self.root/'toolchains/cxx/current/freeze.py'

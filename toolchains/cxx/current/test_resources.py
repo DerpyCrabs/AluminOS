@@ -1,9 +1,15 @@
 import io
+import os
 from pathlib import Path
+import shutil
+import sys
 import tarfile
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources as r
 
 
@@ -40,6 +46,49 @@ class Resources(unittest.TestCase):
                 self.assertEqual(member.mode, 0o644)
                 self.assertEqual(archive.extractfile(member).read(), files[member.name])
 
+    def test_resource_receipt_reuses_and_invalidates_bundle(self):
+        source = self.root/'current'
+        source.mkdir()
+        shutil.copytree(r.HERE/'file-dialog', source/'file-dialog')
+        for name in ('resources.py', 'desktop-sources.lock', 'desktop-frame.ts', 'desktop-start.ts',
+                     'desktop-resources.patch', 'context-menu.html', 'fonts.conf'):
+            shutil.copyfile(r.HERE/name, source/name)
+        work = self.root/'prepared'
+        work.mkdir()
+        for lock, filename in [('source.lock', 'ladybird.tar.gz'),
+                               ('dependencies.lock', 'derpbird.tar.gz'),
+                               ('data.lock', 'liberation-fonts.tar.gz')]:
+            data = filename.encode()
+            (work/filename).write_bytes(data)
+            (source/lock).write_text(f'{r.digest(data)} {filename} fixture\n')
+        style = source/'file-dialog/chooser.css'
+        cache = self.root/'cache'
+
+        def generate(work, output):
+            return r.write_bundle({'res/chooser.css': style.read_bytes()}, output)
+
+        with patch.object(r, 'HERE', source), patch.object(r, 'build_bun', return_value=Path(sys.executable)), \
+                patch.object(r, 'build', side_effect=generate) as build:
+            first = r.cached_build(work, self.root/'first', cache)
+            (source/'adapter.cpp').write_text('// adapter edit')
+            self.assertEqual(first, r.cached_build(work, self.root/'second', cache))
+            build.assert_called_once()
+            for name in ('resources.tar', 'resources.json'):
+                self.assertEqual((self.root/'first'/name).read_bytes(), (self.root/'second'/name).read_bytes())
+
+            style.write_text('body { color: red }')
+            changed = r.cached_build(work, self.root/'changed', cache)
+            self.assertNotEqual(first['sha256'], changed['sha256'])
+            self.assertEqual(build.call_count, 2)
+            (cache/'resources.tar').write_bytes(b'corrupt')
+            self.assertEqual(changed, r.cached_build(work, self.root/'repaired', cache))
+            (cache/'resources.json').unlink()
+            self.assertEqual(changed, r.cached_build(work, self.root/'restored', cache))
+            self.assertEqual(build.call_count, 4)
+            (work/'derpbird.tar.gz').write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                r.cached_build(work, self.root/'tampered', cache)
+
     def test_derpbird_blocker_resources_and_click_template(self):
         files = r.derpbird_resources(*self.archive({
             'native/Resources/DerpBirdClickToLoad.html': b'click',
@@ -53,6 +102,22 @@ class Resources(unittest.TestCase):
             'res/ladybird/ublock-resources/resources/blank.js': b'script',
             'res/ladybird/ublock-resources/LICENSE.txt': b'license',
         })
+
+    @unittest.skipUnless(os.environ.get('ALUMINOS_RESOURCE_INPUTS'), 'requires pinned source archives')
+    def test_pinned_resource_assembly(self):
+        manifest = r.build(Path(os.environ['ALUMINOS_RESOURCE_INPUTS']), self.root/'bundle')
+        self.assertLessEqual(manifest['bytes'], r.LIMIT)
+        with tarfile.open(self.root/'bundle/resources.tar') as archive:
+            for entry in ('licenses/DerpUI.txt', 'res/ladybird/desktop/group.html',
+                          'res/ladybird/desktop/index.html', 'res/ladybird/about-pages/derpbird.html',
+                          'res/ladybird/about-pages/derpbird-chooser.html'):
+                self.assertTrue(archive.extractfile(entry).read())
+            assets = b''.join(archive.extractfile(member).read() for member in archive
+                              if member.name.startswith('res/ladybird/desktop/assets/')
+                              and member.name.endswith(('.js', '.css')))
+            for excluded in (b'Open backup history', b'NetworkManager tunnels', b'vpn-login',
+                             b'vpn-button', b'Time Machine'):
+                self.assertNotIn(excluded, assets)
 
     def test_chrome_entry_and_lazy_chunks(self):
         assets = self.root/'assets'

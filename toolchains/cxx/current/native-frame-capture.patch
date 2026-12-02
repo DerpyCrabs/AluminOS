@@ -6,19 +6,19 @@
  #pragma once
 +#include <AluminOSNativeRuntime/NativeFrameCapture.h>
  
+ #include <AK/DistinctNumeric.h>
  #include <AK/HashMap.h>
- #include <AK/HashTable.h>
 @@ -43,7 +44,7 @@
  
-     virtual PresentationId presentation_id() const = 0;
-     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
+ class NativePresentationClient {
+ public:
 -    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) { VERIFY_NOT_REACHED(); }
 +    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double, RefPtr<AluminOS::NativeFrameCapture>) { VERIFY_NOT_REACHED(); }
      virtual void did_unbind_native_context(Web::CompositorContextId) { }
      virtual bool accepts_native_surfaces() const { return false; }
      virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
-@@ -179,6 +180,10 @@
-     virtual Optional<OverlayLabel> shape_overlay_label(Web::CompositorContextId, Optional<StringView> font_family, float font_size_in_points, double device_pixel_ratio, StringView text) override;
+@@ -124,6 +125,10 @@
+     ConnectionFromWebContent* web_content_client_if_present(WebContentClientId) const;
  
      // What the compositor keeps of a context to paint and present its frames.
 +public:
@@ -28,20 +28,20 @@
      struct PresentedContext {
          AK_MAKE_NONCOPYABLE(PresentedContext);
          AK_MAKE_NONMOVABLE(PresentedContext);
-@@ -189,6 +194,7 @@
-         PresentedContext(CompositorStateWebContentClient&, OwnedCanvasSurfaces);
+@@ -134,6 +139,7 @@
+         PresentedContext(ConnectionFromWebContent&, OwnedCanvasSurfaces);
  
-         CompositorStateWebContentClient& web_content_client;
+         ConnectionFromWebContent& web_content_client;
 +        RefPtr<AluminOS::NativeFrameCapture> native_capture;
          ContextRasterTargets raster_targets;
      };
  
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -941,6 +941,12 @@
+@@ -911,6 +911,12 @@
      if (!presented_context_if_present(context_id))
          return;
-     m_core.presented_store_released(context_id, bitmap_id);
+     RustFFI::compositor_core_presented_store_released(m_core, context_id.value(), bitmap_id, now_nanoseconds());
 +}
 +
 +void CompositorState::update_native_frame_capture(Web::CompositorContextId id, RefPtr<AluminOS::NativeFrameCapture> capture)
@@ -51,7 +51,7 @@
  }
  
  CompositorState::PresentedContext* CompositorState::presented_context_if_present(Web::CompositorContextId context_id)
-@@ -1641,10 +1647,20 @@
+@@ -1579,10 +1585,20 @@
              if (auto* client = state_of(host).presentation_if_present(PresentationId { id }))
                  client->did_unbind_native_context(Context { context });
          },
@@ -72,7 +72,7 @@
 -            client->present_native_frame(Context { context }, content, damage, bitmap, scale);
 +            client->present_native_frame(Context { context }, content, damage, bitmap, scale, static_cast<AluminOS::NativeFrameCapture*>(capture));
          },
-         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, void* window_server, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, static_cast<WindowServer*>(window_server), *new_store); },
+         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
          .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
 --- a/Services/Compositor/ConnectionFromPresentation.h
 +++ b/Services/Compositor/ConnectionFromPresentation.h
@@ -102,19 +102,19 @@
  
 --- a/Services/Compositor/Rust/src/raster_host.rs
 +++ b/Services/Compositor/Rust/src/raster_host.rs
-@@ -382,7 +382,9 @@
-     /// the store is written.
+@@ -252,7 +252,9 @@
+     /// Arguments: the context, the kind and size of the store, and where the store is written.
      pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
      pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
 -    pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64),
 +    pub retain_frame_capture: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
 +    pub release_frame_capture: unsafe extern "C" fn(*mut c_void),
 +    pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64, *mut c_void),
-     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut FfiNewStore) -> bool,
      /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
      /// them, and the stores with their images, which it takes over.
-@@ -656,6 +658,19 @@
- 
+@@ -479,6 +481,19 @@
+ #[derive(Clone)]
  pub struct RasterHost(FfiRasterHost);
  
 +/// A reference to the immutable UI capture retained when the frame was prepared.
@@ -133,7 +133,7 @@
  impl RasterHost {
      /// # Safety
      ///
-@@ -775,9 +790,16 @@
+@@ -598,9 +613,16 @@
          unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
      }
  
@@ -151,42 +151,34 @@
 +        unsafe { (self.0.present_native_frame)(self.host(), presentation, context.0, content, damage, bitmap, scale, capture) }
      }
  
-     pub fn create_store(
+     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
 --- a/Services/Compositor/Rust/src/core/presenting.rs
 +++ b/Services/Compositor/Rust/src/core/presenting.rs
-@@ -36,6 +36,7 @@
+@@ -45,6 +45,7 @@
      viewport_rect: IntRect,
      damage_rect: IntRect,
      bitmap_id: i32,
 +    capture: Option<crate::raster_host::FrameCapture>,
      device_pixel_ratio: f64,
-     was_cancelled: bool,
-     was_delivered: bool,
-@@ -55,6 +56,7 @@
-     viewport_rect: IntRect,
-     damage_rect: IntRect,
-     bitmap_id: i32,
-+    capture: Option<crate::raster_host::FrameCapture>,
-     device_pixel_ratio: f64,
+     // A frame that started rendering before its context was bound has no published buffer to present to.
      publish_to_presentation: bool,
-     shows_in_remote_layer: bool,
-@@ -479,6 +481,7 @@
-             context_id,
-             viewport_rect: pending_frame.viewport_rect,
-             damage_rect: prepared_frame.damage_rect,
-+            capture: self.raster.retain_frame_capture(context_id),
-             bitmap_id: prepared_frame.bitmap_id,
-             device_pixel_ratio: prepared_frame.device_pixel_ratio,
+@@ -469,6 +470,7 @@
              was_cancelled: false,
-@@ -518,6 +521,7 @@
-             context_id: present.context_id,
-             viewport_rect: present.viewport_rect,
-             damage_rect: present.damage_rect,
-+            capture: present.capture.take(),
-             bitmap_id: present.bitmap_id,
-             device_pixel_ratio: present.device_pixel_ratio,
-             publish_to_presentation: present.publish_to_presentation,
-@@ -598,7 +602,7 @@
+             was_delivered: false,
+             delivery: Delivery {
++                capture: self.raster.retain_frame_capture(context_id),
+                 context_id,
+                 viewport_rect: pending_frame.viewport_rect,
+                 damage_rect: prepared_frame.damage_rect,
+@@ -507,6 +509,7 @@
+             return None;
+         }
+         Some(Delivery {
++            capture: present.delivery.capture.take(),
+             sublayers: std::mem::take(&mut present.delivery.sublayers),
+             ..present.delivery
+         })
+@@ -586,7 +589,7 @@
          } else if presents_to_client && let Some(presentation) = presentation {
              log_presented_frame();
              if self.raster.accepts_native_surfaces(presentation.0) {

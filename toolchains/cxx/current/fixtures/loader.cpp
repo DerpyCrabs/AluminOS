@@ -8,8 +8,8 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
-#include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibFetch/Fetch/Fetching/FetchEngine.h>
+#include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibWeb/Loader/LoadRequest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>

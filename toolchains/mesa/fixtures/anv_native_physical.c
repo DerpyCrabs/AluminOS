@@ -9,7 +9,8 @@
 typedef int VkResult;
 enum { VK_SUCCESS, VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_OUT_OF_HOST_MEMORY,
        VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE, INTEL_KMD_TYPE_ALUMINOS,
-       ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16, VK_API_VERSION_1_1 };
+       ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16, VK_API_VERSION_1_1, VK_API_VERSION_1_3,
+       ANV_SPARSE_TYPE_NOT_SUPPORTED };
 enum { VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1,
        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4,
        VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 8, VK_QUEUE_GRAPHICS_BIT = 1,
@@ -20,20 +21,43 @@ static void list_addtail(struct list_head *node, struct list_head *head)
 { node->prev = head->prev; node->next = head; head->prev->next = node; head->prev = node; }
 struct vk_instance { int alloc; struct {struct list_head list;} physical_devices; };
 struct intel_device_info {
-   int kmd_type, verx10; uint64_t gtt_size; bool no_jay;
+   int kmd_type, verx10; uint64_t gtt_size; bool no_jay, has_ray_tracing, has_userptr_uapi, has_mmap_offset;
    struct {struct {int mem; struct {uint64_t size, free;} mappable;} sram;} mem;
 };
 struct anv_instance { struct vk_instance vk; void *native_owner; struct intel_device_info native_info; bool native_vcs_ready; };
 struct vk_properties { unsigned apiVersion; };
 struct vk_sync_type { int unused; };
+struct vk_features {
+   bool synchronization2, timelineSemaphore, samplerYcbcrConversion, independentBlend,
+        sampleRateShading, multiDrawIndirect, fillModeNonSolid, samplerAnisotropy,
+        shaderStorageImageExtendedFormats, shaderInt8, shaderFloat16, subgroupSizeControl,
+        computeFullSubgroups, memoryMapPlaced, memoryUnmapReserve, performanceCounterQueryPools,
+        videoMaintenance1, videoMaintenance2, videoDecodeVP9,
+        presentId, presentId2, presentWait, presentWait2, swapchainMaintenance1,
+        presentModeFifoLatestReady;
+};
+struct vk_device_extension_table {
+   bool KHR_incremental_present, KHR_swapchain, KHR_video_queue, KHR_video_decode_queue, KHR_video_decode_h264,
+        KHR_video_encode_queue, KHR_video_encode_h264, KHR_video_encode_h265,
+        KHR_video_decode_h265, KHR_video_decode_av1, KHR_video_decode_vp9,
+        KHR_video_maintenance1, KHR_video_maintenance2,
+        KHR_present_id, KHR_present_id2, KHR_present_wait, KHR_present_wait2,
+        KHR_present_mode_fifo_latest_ready, EXT_present_mode_fifo_latest_ready, EXT_present_timing,
+        KHR_swapchain_maintenance1, EXT_swapchain_maintenance1, KHR_swapchain_mutable_format,
+        KHR_display_swapchain, EXT_display_control, EXT_full_screen_exclusive, EXT_hdr_metadata,
+        GOOGLE_display_timing,
+        KHR_synchronization2, KHR_timeline_semaphore, KHR_shader_float16_int8, EXT_subgroup_size_control,
+        KHR_external_fence_fd, KHR_external_memory_fd, KHR_external_semaphore_fd,
+        EXT_external_memory_dma_buf, EXT_external_memory_host, EXT_image_drm_format_modifier,
+        EXT_map_memory_placed, EXT_memory_budget, EXT_pci_bus_info, EXT_physical_device_drm,
+        EXT_queue_family_foreign, KHR_performance_query, INTEL_performance_query,
+        KHR_device_fault, EXT_device_fault, KHR_calibrated_timestamps, EXT_calibrated_timestamps;
+};
 struct vk_physical_device {
    struct list_head link; const struct vk_sync_type **supported_sync_types;
    const void *pipeline_cache_import_ops; struct vk_properties properties;
-   struct {bool synchronization2, timelineSemaphore, samplerYcbcrConversion, independentBlend,
-                sampleRateShading, multiDrawIndirect, fillModeNonSolid, samplerAnisotropy,
-                shaderStorageImageExtendedFormats, shaderInt8, shaderFloat16, subgroupSizeControl, computeFullSubgroups;} supported_features;
-   struct {bool KHR_incremental_present, KHR_swapchain, KHR_video_queue, KHR_video_decode_queue, KHR_video_decode_h264,
-                KHR_synchronization2, KHR_timeline_semaphore, KHR_shader_float16_int8, EXT_subgroup_size_control;} supported_extensions;
+   struct vk_features supported_features;
+   struct vk_device_extension_table supported_extensions;
 };
 struct vk_physical_device_dispatch_table { int initialized; };
 struct anv_memory_heap { uint64_t size; unsigned flags; };
@@ -43,8 +67,10 @@ struct compiler { void (*shader_debug_log)(void), (*shader_perf_log)(void); unsi
 struct isl_device { bool buffer_length_in_aux_addr, sampler_route_to_lsc, l1_storage_wt, requires_padding; };
 struct anv_physical_device {
    struct vk_physical_device vk; struct anv_instance *instance; struct intel_device_info info;
-   int local_fd, master_fd; uint64_t gtt_size, page_size;
-   bool brw_disable_subgroup_size_control, uses_relocs, has_scratch_page, indirect_descriptors, rt_change_needs_flush, always_flush_cache, has_astc_ldr;
+   int local_fd, master_fd, sparse_type; uint64_t gtt_size, page_size;
+   bool brw_disable_subgroup_size_control, uses_relocs, has_scratch_page, indirect_descriptors,
+        rt_change_needs_flush, always_flush_cache, has_astc_ldr, has_protected_contexts,
+        has_reg_timestamp, can_get_vm_faults;
    struct {struct {bool force_indirect_descriptors, always_flush_cache, limit_trig_input_range,
                         sampler_route_to_lsc, storage_l1_wt, no_16bit, disable_subgroup_size_control; unsigned shader_spilling_rate;} debug;
            struct {bool disable_jay;} perf;} drirc;
@@ -97,6 +123,33 @@ static void anv_physical_device_init_va_ranges(struct anv_physical_device *d)
 { assert(d->gtt_size == (1ull << 48) && d->page_size == 4096); layouts++; }
 static VkResult anv_physical_device_init_uuids(struct anv_physical_device *d)
 { (void)d; return failure == 6 ? -1 : VK_SUCCESS; }
+static void get_device_extensions(const struct anv_physical_device *d, struct vk_device_extension_table *ext)
+{
+   assert(d->compiler && layouts);
+   *ext = (struct vk_device_extension_table){
+      .KHR_synchronization2 = true, .KHR_timeline_semaphore = true,
+      .KHR_shader_float16_int8 = !d->drirc.debug.no_16bit,
+      .EXT_subgroup_size_control = !d->brw_disable_subgroup_size_control,
+      .KHR_external_memory_fd = true, .EXT_external_memory_dma_buf = true,
+      .EXT_memory_budget = true, .EXT_physical_device_drm = true,
+      .INTEL_performance_query = true, .KHR_video_encode_h264 = true,
+      .KHR_present_wait = true, .EXT_swapchain_maintenance1 = true,
+   };
+}
+static void get_features(const struct anv_physical_device *d, struct vk_features *f)
+{
+   assert(d->compiler && layouts);
+   *f = (struct vk_features){
+      .synchronization2 = true, .timelineSemaphore = true, .samplerYcbcrConversion = true,
+      .independentBlend = true, .sampleRateShading = true, .multiDrawIndirect = true,
+      .fillModeNonSolid = true, .samplerAnisotropy = true, .shaderStorageImageExtendedFormats = true,
+      .shaderInt8 = true, .shaderFloat16 = !d->drirc.debug.no_16bit,
+      .subgroupSizeControl = !d->brw_disable_subgroup_size_control,
+      .computeFullSubgroups = !d->brw_disable_subgroup_size_control,
+      .memoryMapPlaced = true, .performanceCounterQueryPools = true, .videoMaintenance1 = true,
+      .presentWait = true, .swapchainMaintenance1 = true,
+   };
+}
 static void get_properties(const struct anv_physical_device *d, struct vk_properties *p)
 { assert(d->compiler && layouts); p->apiVersion = 999; properties++; }
 static void gfx125_init_physical_device_state(struct anv_physical_device *d) { (void)d; generations++; }
@@ -145,8 +198,13 @@ int main(void)
       }
       assert(d->vk.supported_sync_types[0] == &aluminos_nvk_sync_type && !d->vk.supported_sync_types[1]);
       assert(d->vk.supported_extensions.KHR_video_decode_h264 == instance.native_vcs_ready);
+      assert(!d->vk.supported_extensions.KHR_external_memory_fd && !d->vk.supported_extensions.EXT_memory_budget);
+      assert(!d->vk.supported_extensions.EXT_physical_device_drm && !d->vk.supported_extensions.INTEL_performance_query);
+      assert(!d->vk.supported_extensions.KHR_present_wait && !d->vk.supported_extensions.EXT_swapchain_maintenance1);
       assert(d->vk.supported_features.samplerYcbcrConversion == instance.native_vcs_ready);
-      assert(d->vk.properties.apiVersion == VK_API_VERSION_1_1);
+      assert(!d->vk.supported_features.memoryMapPlaced && !d->vk.supported_features.performanceCounterQueryPools);
+      assert(!d->vk.supported_features.presentWait && !d->vk.supported_features.swapchainMaintenance1);
+      assert(d->vk.properties.apiVersion == VK_API_VERSION_1_3);
       assert(!d->uses_relocs && d->rt_change_needs_flush && d->isl_dev.requires_padding && !d->has_scratch_page);
       head->next = head->prev = head; /* Mesa instance unlinks before destroy. */
       anv_physical_device_destroy(&d->vk);

@@ -13,6 +13,7 @@ bench = false
 warnings = "deny"
 
 [dependencies]
+aluminos-hypervisor = { path = "../services/hypervisor" }
 derpbird-core = { path = "../apps/derpbird" }
 derpbird-webui = { path = "../personality/derpbird-webui" }
 aluminos-win64 = { path = "../personality/win64" }

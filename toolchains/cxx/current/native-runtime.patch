@@ -9,7 +9,7 @@
      "Libraries/LibCompress/Rust",
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -129,6 +129,27 @@
+@@ -129,6 +129,28 @@
  dependencies = [
   "libc",
   "pkg-config",
@@ -33,6 +33,7 @@
 + "libwasm_engine",
 + "libweb_bindings_rust",
 + "libweb_content_blocker_rust",
++ "libwebview_rust",
 + "libxml_rust",
  ]
  

@@ -1,16 +1,56 @@
 """Apply overlapping patches to pristine archive files, publishing only changes."""
 from pathlib import Path, PurePosixPath
 import json
+import os
+import shutil
+import stat
+import time
 import subprocess
 import tarfile
 import tempfile
+
+
+def previous_stat(path):
+    try:
+        return path.lstat() if path is not None else None
+    except FileNotFoundError:
+        return None
+
+
+def identical_file(source, destination, current, previous):
+    if previous is None or current.st_mode != previous.st_mode or current.st_size != previous.st_size:
+        return False
+    with source.open('rb') as left, destination.open('rb') as right:
+        while True:
+            chunk = left.read(256 * 1024)
+            if chunk != right.read(256 * 1024):
+                return False
+            if not chunk:
+                return True
+
+
+def fresh_mtime(previous):
+    now = time.time_ns()
+    return max(now, previous.st_mtime_ns + 1_000_000_000) if previous else now
+
+
+def publish_file(source, destination):
+    source, destination = Path(source), Path(destination)
+    previous = previous_stat(destination)
+    if identical_file(source, destination, source.stat(), previous):
+        return
+    if previous and stat.S_ISLNK(previous.st_mode):
+        destination.unlink()
+    shutil.copyfile(source, destination)
+    shutil.copymode(source, destination)
+    os.utime(destination, ns=(source.stat().st_atime_ns, fresh_mtime(previous)))
 
 
 def apply_patches(archive, tree, patches):
     paths = set()
     for patch in patches:
         for line in patch.read_text().splitlines():
-            if not line.startswith('+++ b/'):
+            if not line.startswith(('+++ b/', '--- a/')):
                 continue
             name = line[6:].split('\t')[0]
             relative = PurePosixPath(name)
@@ -41,6 +81,7 @@ def apply_patches(archive, tree, patches):
                 destination = staging / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(source.extractfile(member).read())
+                destination.chmod(tarfile.data_filter(member, staging).mode)
         for patch in patches:
             result = subprocess.run(['patch', '--batch', '--force', '--fuzz=0', '-p1',
                 '-i', str(patch.resolve()), '--forward'], cwd=staging,
@@ -50,11 +91,15 @@ def apply_patches(archive, tree, patches):
                 result.check_returncode()
         # No partial source updates when a patch fails.
         for name in sorted(restore - removed):
-            content = (staging / name).read_bytes()
+            source = staging / name
             destination = tree / name
+            if not source.exists():
+                removed.add(name)
+                continue
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if not destination.exists() or destination.read_bytes() != content:
-                destination.write_bytes(content)
+            publish_file(source, destination)
         for name in removed:
             (tree / name).unlink(missing_ok=True)
-        marker.write_text(json.dumps(sorted(paths)) + '\n')
+        manifest = json.dumps(sorted(paths)) + '\n'
+        if not marker.exists() or marker.read_text() != manifest:
+            marker.write_text(manifest)

@@ -1,6 +1,9 @@
 //! Fixed-home native Manager owner, independent of foreign browser callbacks.
 #![forbid(unsafe_code)]
 use alloc::{boxed::Box, sync::Arc, rc::Rc};
+use alloc::vec::Vec;
+use aluminos_http::{engine::WsId, worker::{WsOutput, WsEvent, WsError}};
+use crate::browser_http::WsAction;
 use aluminos_acpi::host::Host;
 use aluminos_http::{engine::{Engine, Flushed}, worker::{Submission, Supervisor, Terminal, Key}};
 use aluminos_scheduler::Scheduler;
@@ -100,6 +103,8 @@ impl aluminos_net::NetworkDevice for Net{
 struct Owned {
     engine: Engine, net: Net,
     secondary: Option<(Engine, Net)>,
+    ws_primary: Vec<(u64, WsId)>,
+    ws_secondary: Vec<(u64, WsId)>,
     paths: [aluminos_network::reachability::Reachability; 2],
     target: Option<(alloc::string::String, u16, [u8;4])>,
     comparing: bool,
@@ -110,6 +115,7 @@ struct Owned {
 }
 impl Owned {
     fn idle(&self) -> bool {
+        if !self.ws_primary.is_empty() || !self.ws_secondary.is_empty() { return false; }
         if self.secondary.as_ref().is_some_and(|(e, _)| e.active() != 0 || e.pending() != 0) { return false; }
         self.engine.active() == 0 && self.engine.pending() == 0
     }
@@ -132,6 +138,8 @@ pub(crate) struct Failed;
 pub(crate) struct Worker {
     owned: Option<Owned>,
     clock: &'static Clock,
+    random: &'static Random,
+    ws_failures: Vec<(u64, WsOutput)>,
     tls: &'static Runtime,
     host: &'static BootstrapHost,
     supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>,
@@ -161,7 +169,7 @@ impl Worker {
             let network=net.start_network(config,now)?;
             Ok(Owned {
                 engine: Engine::new(network), net, poll_at: Some(now),
-                secondary: None,
+                secondary: None, ws_primary: Vec::new(), ws_secondary: Vec::new(),
                 paths: Default::default(),
                 target: None,
                 comparing: false,
@@ -174,7 +182,7 @@ impl Worker {
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();
         let owned=owned.map_err(|_| Failed)??;
-        Ok(Self { owned: Some(owned), clock, tls, host, supervisor, _affine: core::marker::PhantomData,
+        Ok(Self { owned: Some(owned), clock, random, ws_failures: Vec::new(), tls, host, supervisor, _affine: core::marker::PhantomData,
             fail_next: false,
         })
     }
@@ -227,6 +235,7 @@ impl Worker {
                     core::mem::swap(&mut owned.engine, standby);
                     core::mem::swap(&mut owned.net, device);
                     owned.paths.swap(0, 1);
+                    core::mem::swap(&mut owned.ws_primary, &mut owned.ws_secondary);
                     crate::application_runtime::record(format_args!("default route changed wifi={} reachable={:?}",
                         matches!(owned.net, Net::Wifi { .. }), owned.paths[0].reachable()));
                 }
@@ -289,6 +298,7 @@ impl Worker {
         owned.engine = match accepted {
             Ok(Ok(engine)) => engine,
             _ => {
+                for (id, _) in owned.ws_primary.drain(..) { ws_failure(&mut self.ws_failures, id, WsError::Transport); }
                 let standby = owned.secondary.as_ref().map(|(engine, _)| engine);
                 published = self.supervisor.with(|supervisor|
                     supervisor.manager_retired(|key| standby.is_some_and(|engine| engine.owns(key))));
@@ -378,6 +388,62 @@ impl Worker {
             Ok(flushed)
         })
     }
+    pub(crate) fn drive_ws(&mut self, scheduler: &Scheduler<'_, ClockIrq<'_>>,
+        action: Option<(u64, WsAction)>, capacity: usize) -> Result<Vec<(u64, WsOutput)>, Failed> {
+        let mut events = core::mem::take(&mut self.ws_failures);
+        let state = self.owned.as_mut().ok_or(Failed)?;
+        if action.is_none() && (capacity == 0 || state.ws_primary.is_empty() && state.ws_secondary.is_empty()) {
+            return Ok(events);
+        }
+        let mut owned = self.owned.take().ok_or(Failed)?;
+        let now = self.host.now_ns() / 1_000_000;
+        let (clock, tls, entropy) = (self.clock, self.tls, self.random);
+        let (owned, events) = crate::native_operation::run_owned(scheduler, move || {
+            if let Some((id, action)) = action {
+                if let WsAction::Start(work) = action {
+                    match owned.engine.submit_ws(work, Some((clock, tls)), entropy, now) {
+                        Ok(key) => owned.ws_primary.push((id, key)),
+                        Err(error) => ws_failure(&mut events, id, error),
+                    }
+                } else {
+                    let route = if owned.ws_primary.iter().any(|(i, _)| *i == id) {
+                        Some((&mut owned.engine, &mut owned.ws_primary))
+                    } else { owned.secondary.as_mut().map(|(e, _)| (e, &mut owned.ws_secondary)) };
+                    if let Some((engine, routes)) = route
+                        && let Some(index) = routes.iter().position(|(i, _)| *i == id) {
+                        let key = routes[index].1;
+                        let result = match action {
+                            WsAction::Decide(allowed) => engine.decide_ws_destination(key, allowed),
+                            WsAction::Command(command) => engine.ws_command(key, command, now),
+                            WsAction::Cancel => { engine.cancel_ws(key); routes[index].0 = 0; Ok(()) }
+                            WsAction::Start(_) => unreachable!(),
+                        };
+                        if let Err(error) = result {
+                            engine.cancel_ws(key);
+                            routes[index].0 = 0;
+                            ws_failure(&mut events, id, error);
+                        }
+                    }
+                }
+            }
+            let mut drain = |engine: &mut Engine, routes: &mut Vec<(u64, WsId)>| {
+                while events.len() < capacity {
+                    let Some((key, output)) = engine.take_ws_output() else { break; };
+                    if let Some(index) = routes.iter().position(|(_, k)| *k == key) {
+                        let id = routes[index].0;
+                        if matches!(output, WsOutput::Event(WsEvent::Closed { .. })) { routes.swap_remove(index); }
+                        if id != 0 { events.push((id, output)); }
+                    }
+                }
+            };
+            drain(&mut owned.engine, &mut owned.ws_primary);
+            if let Some((engine, _)) = &mut owned.secondary { drain(engine, &mut owned.ws_secondary); }
+            (owned, events)
+        }).map_err(|_| Failed)?;
+        self.owned = Some(owned);
+        Ok(events)
+    }
+
     pub(crate) fn probe_fail_next(&mut self) { self.fail_next = true; }
     pub(crate) fn probe_state(&self) -> Option<(usize, usize, usize)> {
         self.owned.as_ref().map(|o| (o.engine.active(), o.engine.pending(), o.engine.live()))
@@ -404,4 +470,9 @@ impl Drop for Worker {
         drop(self.owned.take());
         self.supervisor.with(|state| state.fail());
     }
+}
+
+fn ws_failure(events: &mut Vec<(u64, WsOutput)>, id: u64, error: WsError) {
+    events.push((id, WsOutput::Event(WsEvent::Error(error))));
+    events.push((id, WsOutput::Event(WsEvent::Closed { code: 1006, reason: Default::default(), clean: false })));
 }

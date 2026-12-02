@@ -13,6 +13,7 @@ public:
     AK_ALLOC_WITH_KMALLOC;
     static ErrorOr<NonnullOwnPtr<OwnerHttpBackend>> create(NonnullRefPtr<Core::WeakEventLoopReference>, NativeHttpBackend&);
     ~OwnerHttpBackend() override;
+    ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> connect_websocket(NativeWebSocketRequest const&, NativeWebSocketCallbacks) override;
     bool supports_protocol(StringView) const override;
     ErrorOr<NonnullOwnPtr<NativeHttpOperation>> start(NativeHttpRequest const&, NativeHttpCallbacks) override;
 private:

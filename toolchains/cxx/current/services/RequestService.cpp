@@ -51,7 +51,7 @@ public:
         shutdown();
     }
     Function<void()> on_disconnect;
-    Function<void(u64, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> retrieve_cookie;
+    Function<void(u64, RequestServer::RequestType, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> retrieve_cookie;
     Function<void(u64, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Vector<HTTP::Cookie::ParsedCookie>, Optional<HTTP::HSTS::ParsedHSTSPolicy>)> store_response;
     void require_site_binding() { m_bound = true; }
     void bind(Utf16String top, Optional<Utf16String> frame)
@@ -59,8 +59,17 @@ public:
         for (auto const& site : m_sites) if (site.top == top && site.frame == frame) return;
         m_sites.append({ move(top), move(frame) });
     }
-    void retrieved_cookie(u64 id, u64 token, String cookie)
+    void retrieved_cookie(u64 id, RequestServer::RequestType type, u64 token, String cookie)
     {
+        if (type == RequestServer::RequestType::WebSocket) {
+            auto it = m_sockets.find(id);
+            if (it == m_sockets.end() || token != id || !it->value.pending.has_value()) return;
+            if (!HTTP::is_header_value(cookie)) { protocol_error(); return; }
+            if (!cookie.is_empty()) it->value.pending->headers.append({ "Cookie", cookie.to_byte_string() });
+            start_socket(id);
+            return;
+        }
+        if (type != RequestServer::RequestType::Fetch) return;
         auto* request = find(id);
         if (!request || token != id || !request->waiting_cookie) return;
         if (!HTTP::is_header_value(cookie)) { protocol_error(); return; }
@@ -118,6 +127,7 @@ private:
         for (auto const& entry : m_requests)
             if (entry.value->lease.has_value()) m_server_state->leases.remove(*entry.value->lease);
         m_requests.clear();
+        m_sockets.clear();
     }
     bool erase(u64 id)
     {
@@ -273,7 +283,7 @@ private:
         if (admitted->credentials) {
             if (!retrieve_cookie) { finish(id, Requests::NetworkError::RequestServerDied); return; }
             admitted->waiting_cookie = true;
-            retrieve_cookie(id, admitted->url, admitted->partition, admitted->same_site);
+            retrieve_cookie(id, RequestServer::RequestType::Fetch, admitted->url, admitted->partition, admitted->same_site);
         } else begin(id, *admitted);
     }
     bool may_use(Optional<HTTP::NetworkIsolationKey> const& key, URL::URL const& url) const
@@ -503,7 +513,7 @@ private:
             return;
         }
         if (request->waiting_cookie) {
-            retrieve_cookie(id, request->url, request->partition, request->same_site);
+            retrieve_cookie(id, RequestServer::RequestType::Fetch, request->url, request->partition, request->same_site);
             return;
         }
         if (request->waiting_store) {
@@ -535,17 +545,127 @@ private:
     void import_request(u64 id, Requests::ExportedRequest, bool) override { async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); }
     void ensure_connection(u64, URL::URL, ::RequestServer::CacheLevel) override { } // Optional hint.
     void resolve_host(u64 id, ByteString) override { async_host_resolved(id, {}); }
-    void websocket_connect(u64 id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, u64, HTTP::Cookie::SameSiteContext, u8) override
-    { async_websocket_errored(id, static_cast<i32>(Requests::WebSocket::Error::CouldNotEstablishConnection)); async_websocket_closed(id, 1006, {}, false); }
-    void resolve_websocket_canonical_policy(u64, u64, bool) override
+    void look_up_known_hsts_host(u64 lookup_id, String) override { async_looked_up_known_hsts_host(lookup_id, false); }
+    struct Socket {
+        Optional<NativeWebSocketRequest> pending;
+        OwnPtr<NativeWebSocketOperation> operation;
+        u8 policy_flags;
+        bool awaiting_decision { false };
+    };
+    void socket_closed(u64 id, u16 code, ByteString reason, bool clean)
     {
-        // websocket_connect completes immediately with CouldNotEstablishConnection.
-        // This backend consequently has no outstanding WebSocket policy query.
-        protocol_error();
+        m_sockets.remove(id);
+        async_websocket_ready_state_changed(id, static_cast<u32>(Requests::WebSocket::ReadyState::Closed));
+        async_websocket_closed(id, code, move(reason), clean);
     }
-    void websocket_send(u64, bool, ByteBuffer) override { }
-    void websocket_send_shared(u64, bool, Core::AnonymousBuffer) override { }
-    void websocket_close(u64 id, u16, ByteString) override { async_websocket_closed(id, 1006, {}, false); }
+    void fail_socket(u64 id)
+    {
+        async_websocket_errored(id, static_cast<i32>(Requests::WebSocket::Error::CouldNotEstablishConnection));
+        socket_closed(id, 1006, {}, false);
+    }
+    void websocket_connect(u64 id, URL::URL url, Optional<HTTP::NetworkIsolationKey> isolation, ByteString origin,
+        Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> headers, u64,
+        HTTP::Cookie::SameSiteContext same_site, HTTP::Cookie::IncludeCredentials credentials, u8 flags) override
+    {
+        if ((m_last_socket.has_value() && id <= *m_last_socket)
+            || (credentials != HTTP::Cookie::IncludeCredentials::Yes && credentials != HTTP::Cookie::IncludeCredentials::No)) {
+            protocol_error();
+            return;
+        }
+        m_last_socket = id;
+        if (!url.scheme().is_one_of("ws"sv, "wss"sv) || (url.port().has_value() && HTTP::is_bad_port(*url.port()))
+            || !may_use(isolation, url) || m_sockets.size() >= request_limit) { fail_socket(id); return; }
+        for (auto const& h : headers) {
+            if (!HTTP::is_header_name(h.name) || !HTTP::is_header_value(h.value)) { protocol_error(); return; }
+        }
+        headers.remove_all_matching([](auto const& field) { return field.name.equals_ignoring_ascii_case("Cookie"sv); });
+        Optional<HTTP::Proxy> proxy;
+        if (auto selected = m_server_state->proxy.proxy_for(url); selected.has_value()) proxy = *selected;
+        bool include = credentials == HTTP::Cookie::IncludeCredentials::Yes;
+        m_sockets.set(id, Socket { NativeWebSocketRequest { url, move(origin), move(protocols), move(extensions),
+            move(headers), move(proxy), include }, {}, flags });
+        if (!include) { start_socket(id); return; }
+        if (!retrieve_cookie) { fail_socket(id); return; }
+        Optional<HTTP::Cookie::PartitionContext> partition;
+        if (isolation.has_value()) partition = HTTP::Cookie::PartitionContext { isolation->top_level_site, isolation->has_cross_site_ancestor };
+        retrieve_cookie(id, RequestServer::RequestType::WebSocket, url, partition, same_site);
+    }
+    void start_socket(u64 id)
+    {
+        auto& socket = m_sockets.find(id)->value;
+        auto request = socket.pending.release_value();
+        auto weak = make_weak_ptr<DataConnection>();
+        auto operation = m_backend.connect_websocket(request, {
+            [weak, id](Vector<URL::URL> aliases, Vector<String> addresses) {
+                if (auto self = weak.strong_ref()) self->socket_destination(id, move(aliases), move(addresses));
+            },
+            [weak, id](ByteString protocol) {
+                if (auto self = weak.strong_ref()) {
+                    if (!protocol.is_empty()) self->async_websocket_subprotocol(id, move(protocol));
+                    self->async_websocket_ready_state_changed(id, static_cast<u32>(Requests::WebSocket::ReadyState::Open));
+                    self->async_websocket_connected(id);
+                }
+            },
+            [weak, id](bool text, ByteBuffer bytes) {
+                if (auto self = weak.strong_ref()) self->socket_message(id, text, move(bytes));
+            },
+            [weak, id](i32 error) { if (auto self = weak.strong_ref()) self->async_websocket_errored(id, error); },
+            [weak, id](u16 code, ByteString reason, bool clean) {
+                if (auto self = weak.strong_ref()) self->socket_closed(id, code, move(reason), clean);
+            }
+        });
+        if (operation.is_error()) { fail_socket(id); return; }
+        socket.operation = operation.release_value();
+    }
+    void socket_destination(u64 id, Vector<URL::URL> aliases, Vector<String> addresses)
+    {
+        auto it = m_sockets.find(id);
+        if (it == m_sockets.end()) return;
+        if (!(it->value.policy_flags & 2)) aliases.clear();
+        if (!(it->value.policy_flags & 8)) addresses.clear();
+        it->value.awaiting_decision = true;
+        if (aliases.size() > 16 || addresses.size() > 256) resolve_websocket_canonical_policy(id, id, false);
+        else if (aliases.is_empty() && addresses.is_empty()) resolve_websocket_canonical_policy(id, id, true);
+        else async_query_websocket_canonical_policy(id, id, move(aliases), move(addresses));
+    }
+    void resolve_websocket_canonical_policy(u64 id, u64 generation, bool allowed) override
+    {
+        auto it = m_sockets.find(id);
+        if (it == m_sockets.end() || generation != id || !exchange(it->value.awaiting_decision, false)) return;
+        if (!it->value.operation->decide(allowed)) fail_socket(id);
+    }
+    void socket_message(u64 id, bool text, ByteBuffer bytes)
+    {
+        if (bytes.size() < Requests::WEBSOCKET_SHARED_MEMORY_THRESHOLD) {
+            async_websocket_received(id, text, bytes);
+            return;
+        }
+        auto buffer = Core::AnonymousBuffer::create_with_size(bytes.size());
+        if (buffer.is_error()) { fail_socket(id); return; }
+        memcpy(buffer.value().data<void>(), bytes.data(), bytes.size());
+        async_websocket_received_shared(id, text, buffer.release_value());
+    }
+    void send_socket(u64 id, bool text, ReadonlyBytes bytes)
+    {
+        auto it = m_sockets.find(id);
+        if (it == m_sockets.end() || !it->value.operation) return;
+        if (!it->value.operation->send(text, bytes)) fail_socket(id);
+    }
+    void websocket_send(u64 id, bool text, ByteBuffer bytes) override { send_socket(id, text, bytes); }
+    void websocket_send_shared(u64 id, bool text, Core::AnonymousBuffer buffer) override
+    {
+        if (!buffer.is_valid() || buffer.validate_backing_size().is_error()) { protocol_error(); return; }
+        send_socket(id, text, buffer.bytes());
+    }
+    void websocket_close(u64 id, u16 code, ByteString reason) override
+    {
+        auto it = m_sockets.find(id);
+        if (it == m_sockets.end()) return;
+        if (!it->value.operation || !it->value.operation->close(code, reason)) { fail_socket(id); return; }
+        async_websocket_ready_state_changed(id, static_cast<u32>(Requests::WebSocket::ReadyState::Closing));
+    }
+    Optional<u64> m_last_socket;
+    HashMap<u64, Socket> m_sockets;
 
     NativeHttpBackend& m_backend;
     int m_id;
@@ -600,8 +720,8 @@ private:
                 }
             });
         };
-        connection->retrieve_cookie = [weak, id](u64 request, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition, HTTP::Cookie::SameSiteContext same_site) {
-            if (auto self = weak.strong_ref()) self->async_retrieve_http_cookie(id, request, RequestServer::RequestType::Fetch, request, url, partition, same_site);
+        connection->retrieve_cookie = [weak, id](u64 request, RequestServer::RequestType type, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition, HTTP::Cookie::SameSiteContext same_site) {
+            if (auto self = weak.strong_ref()) self->async_retrieve_http_cookie(id, request, type, request, url, partition, same_site);
         };
         connection->store_response = [weak, id](u64 request, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition, HTTP::Cookie::SameSiteContext same_site,
             Vector<HTTP::Cookie::ParsedCookie> cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts) {
@@ -636,8 +756,7 @@ private:
     { if (auto client = m_clients.get(id); client.has_value()) client.value()->bind(move(top), move(frame)); }
     void retrieved_http_cookie(int id, u64 request, RequestServer::RequestType type, u64 token, String cookie) override
     {
-        if (type != RequestServer::RequestType::Fetch) return;
-        if (auto client = m_clients.get(id); client.has_value()) client.value()->retrieved_cookie(request, token, move(cookie));
+        if (auto client = m_clients.get(id); client.has_value()) client.value()->retrieved_cookie(request, type, token, move(cookie));
     }
     void stored_response_cookies_and_hsts_policy(int id, u64 request, u64 token) override
     { if (auto client = m_clients.get(id); client.has_value()) client.value()->stored_response(request, token); }
@@ -648,13 +767,15 @@ private:
             it->value.adopter = adopter;
         async_request_adopter_designated(designation);
     }
+    void set_top_level_site(Utf16String) override { }
     void set_disk_cache_settings(HTTP::DiskCacheSettings) override { async_disk_cache_size_changed(0); }
-    void trust_certificate(ByteString, u16, ByteString) override
+    void trust_certificate(ByteString, u16, ByteString, Requests::CertificateError, ByteString) override
     {
         // Certificate verification is owned by the kernel TLS client. A retry
         // still uses its verified root store.
         dbgln("Native RequestServer: kernel TLS does not accept certificate exceptions");
     }
+    void looked_up_known_hsts_host(int, u64, bool) override { }
     void resolved_host_with_system_resolver(u64, Optional<Vector<ByteString>>, ByteString) override
     {
         // KernelHttpBackend resolves on its network owner and never delegates

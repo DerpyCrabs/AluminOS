@@ -135,32 +135,19 @@
  
  bool ConnectionFromPresentation::is_bound_to(Web::CompositorContextId context_id) const
  {
-@@ -46,6 +86,12 @@
- 
- void ConnectionFromPresentation::did_retire_backing_stores(Web::CompositorContextId context_id, Vector<i32> bitmap_ids)
- {
-+#ifdef AK_OS_ALUMINOS
-+    if (m_native_presentation) {
-+        m_native_presentation->retire(context_id, move(bitmap_ids));
-+        return;
-+    }
-+#endif
-     async_did_retire_backing_stores(context_id, move(bitmap_ids));
- }
- 
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
 @@ -43,6 +43,7 @@
  
-     virtual PresentationId presentation_id() const = 0;
-     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
+ class NativePresentationClient {
+ public:
 +    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) { VERIFY_NOT_REACHED(); }
      virtual bool accepts_native_surfaces() const { return false; }
      virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
-     virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
+ };
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -1636,6 +1636,11 @@
+@@ -1574,6 +1574,11 @@
          .accepts_native_surfaces = [](void* host, u64 id) {
              auto* client = state_of(host).presentation_if_present(PresentationId { id });
              return client && client->accepts_native_surfaces();
@@ -170,30 +157,18 @@
 +            VERIFY(client && client->accepts_native_surfaces());
 +            client->present_native_frame(Context { context }, content, damage, bitmap, scale);
          },
-         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, void* window_server, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, static_cast<WindowServer*>(window_server), *new_store); },
+         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
          .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
 --- a/Services/Compositor/Rust/src/raster_host.rs
 +++ b/Services/Compositor/Rust/src/raster_host.rs
-@@ -381,6 +381,7 @@
-     /// Arguments: the context, the kind and size of the store, the window server that shows it, if one does, and where
-     /// the store is written.
+@@ -251,6 +251,7 @@
+     /// Makes a store of the context, writing what it made. Answers false where none could be made.
+     /// Arguments: the context, the kind and size of the store, and where the store is written.
      pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
 +    pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64),
-     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut FfiNewStore) -> bool,
      /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
      /// them, and the stores with their images, which it takes over.
-@@ -766,6 +767,11 @@
-     pub fn accepts_native_surfaces(&self, presentation: u64) -> bool {
-         // SAFETY: the raster host owns the presentation registry.
-         unsafe { (self.0.accepts_native_surfaces)(self.host(), presentation) }
-+    }
-+
-+    pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64) {
-+        // SAFETY: the live presentation owns the published stores for this context.
-+        unsafe { (self.0.present_native_frame)(self.host(), presentation, context.0, content, damage, bitmap, scale) }
-     }
- 
-     pub fn create_store(
 --- a/Services/Compositor/Rust/src/core/presenting.rs
 +++ b/Services/Compositor/Rust/src/core/presenting.rs
 @@ -597,16 +597,20 @@
@@ -225,8 +200,8 @@
 +                );
 +            }
          }
-         self.resize_backing_stores_if_needed(context_id, now);
-         self.schedule_pending_present_frame_if_unblocked(context_id, now);
+         if context.borrow().visibility() == ContextVisibility::Hidden {
+             let mut presenting = presenting.borrow_mut();
 --- a/Services/Compositor/Rust/src/core/messages.rs
 +++ b/Services/Compositor/Rust/src/core/messages.rs
 @@ -1087,6 +1087,9 @@
@@ -239,3 +214,18 @@
          if self.core.is_bound_to(message.context_id, self.presentation_id) {
              self.core
                  .presented_store_released(message.context_id, message.bitmap_id, self.now);
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -1028,4 +1028,11 @@
+ {
+-    if (auto* presentation = presentation_if_present(presentation_id))
++    if (auto* presentation = presentation_if_present(presentation_id)) {
++#ifdef AK_OS_ALUMINOS
++        if (presentation->m_native_presentation) {
++            presentation->m_native_presentation->retire(context_id, Vector<i32> { bitmap_ids });
++            return;
++        }
++#endif
+         presentation->async_did_retire_backing_stores(context_id, Vector<i32> { bitmap_ids });
++    }
+ }

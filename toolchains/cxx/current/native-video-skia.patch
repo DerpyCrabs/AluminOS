@@ -89,10 +89,10 @@
  {
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -1643,7 +1643,28 @@
-             return state_of(host).build_sublayers(Context { context_id }, sublayers);
+@@ -1617,7 +1617,28 @@
+             return &surface.release_value().leak_ref();
          },
-         .destroy_sublayers = [](void* sublayers) { delete static_cast<Vector<RemoteSublayer>*>(sublayers); },
+         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, receiver, receive); },
 -        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
 +        .submit_frame = [](void* host, u64 id, Gfx::PaintingSurface const* surface) {
 +            auto& state = state_of(host);
@@ -117,8 +117,8 @@
 +            return state.submit_frame(target);
 +        },
          .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
-         .create_window_server = [](void*, RustFFI::FfiCppObject* window_server) {
-             auto created = WindowServer::try_create_for_presentation();
+         .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },
+         .wrap_d3d12_resource_as_surface = [](void* host, void* resource, Gfx::IntSize size) { return state_of(host).wrap_d3d12_resource_as_surface(resource, size); },
 --- a/Libraries/LibMedia/MediaTime.h
 +++ b/Libraries/LibMedia/MediaTime.h
 @@ -159,4 +159,9 @@

@@ -102,7 +102,7 @@ composition; the frontend then handles submission/focus traversal using the
 original event. Other keys and unsupported modifier chords produce no action.
 
 Latin preedit has at most 2 UTF-8 bytes. The optional `InputMethod::PinyinTest`
-engine retains at most 32 ASCII spelling bytes; every key result still has at
+engine retains the current lowercase ASCII spelling; every key result still has at
 most two actions. Clipboard payloads and paste allocations are not size-bounded.
 This is not a general Chinese IME, candidate UI or arbitrary preedit API.
 
@@ -118,13 +118,11 @@ applies this service result; a future shell selector can use the same contract.
 No keyboard shortcut or C ABI extension is introduced here.
 
 Lowercase letters create ASCII preedit. Space accepts and consumes the separator;
-Enter/Tab and explicit `commit` also accept. The finite dictionary is:
-`ni → 你`, `hao → 好`, `nihao → 你好`, `zhong → 中`, `guo → 国`,
-`zhongguo → 中国`, `wo → 我`, `shi → 是`, `xiexie → 谢谢`.
-Unknown spellings commit literally. Punctuation, digits and uppercase letters
-accept the pending spelling then insert their literal value. On a 33rd lowercase
-letter the 32-byte spelling commits first and a fresh preedit begins; input is
-never silently truncated. Shift/Caps Lock retain the existing US semantics.
+Enter/Tab and explicit `commit` also accept. At each offset the engine commits the preferred
+conversion for the longest matching dictionary phrase or syllable. For example,
+`woxuexizhongwen` resolves to `我学习中文`. If any suffix cannot be resolved,
+the entire original spelling commits literally. Punctuation, digits and uppercase
+letters accept the pending spelling then insert their literal value. Shift/Caps Lock retain the existing US semantics.
 
 Backspace shortens preedit and cancels it when empty; otherwise it remains an
 ordinary editor deletion. Escape, mode changes, focus changes, Cut and successful

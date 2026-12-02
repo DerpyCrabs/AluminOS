@@ -15,7 +15,7 @@ import subprocess
 from check_rust import cached_archive
 from prepare import prepare, archive_root
 from target_bindings import run as build_bindings, architecture, abi_flags, rust_target
-from target_nak_c import run as build_nak_c, write_changed
+from target_nak_c import run as build_nak_c, mesa_jobs, write_changed
 from target_nak_bindings import run as build_nak_bindings
 from target_nak_rust import run as build_nak_rust
 from target_nil import run as build_nil
@@ -244,16 +244,13 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dmesa-clc=system', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['python3', '-m', 'mesonbuild.mesonmain', 'configure', str(build),
                     '-Dxmlconfig=disabled', '-Dvideo-codecs=h264dec', '-Dintel-elk=false', '-Dmesa-clc=system'], env=env, check=True)
-    subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
+    subprocess.run(['ninja', '-C', str(build), '-j', str(mesa_jobs()), 'src/compiler/nir/libnir.a',
                     'src/compiler/spirv/libvtn.a', 'src/util/libxmlconfig.a', 'src/util/blake3/libblake3.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',
                     'src/util/libmesa_util_simd.a', *cache_archives, 'src/c11/impl/libmesa_util_c11.a',
                     'src/vulkan/util/libvulkan_util.a', 'src/vulkan/runtime/libvulkan_lite_runtime.a',
                     'src/vulkan/runtime/libvulkan_runtime.a', 'src/vulkan/runtime/libvulkan_instance.a',
-                    'src/vulkan/wsi/libvulkan_wsi.a', 'src/git_sha1.h'], env=env, check=True)
-    # Compile the modern Intel backend against the same freestanding SDK and
-    # pinned Mesa revision as NVK. Linux KMD/device opening is not linked here.
-    subprocess.run(['ninja', '-C', str(build), '-j4', *intel_archives], env=env, check=True)
+                    'src/vulkan/wsi/libvulkan_wsi.a', 'src/git_sha1.h', *intel_archives], env=env, check=True)
     build_intel_device(work, sdk, env)
     build_anv(work, sdk, env)
     build_bindings(work, sdk, env)

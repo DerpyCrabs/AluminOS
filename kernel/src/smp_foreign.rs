@@ -8,7 +8,7 @@ use aluminos_libc_thread_runtime::{NativeServices,StackInfo};
 use aluminos_native_services::{self as native,Access,Permissions,Timestamp};
 use crate::{arch,board,acpi_host::BootstrapHost,frame_owner::Frames,
     personality_backend::{Backend,AssignedComponentId,Hooks,PermissionPolicy},personality_threads,thread_runtime::ClockIrq};
-type Runtime=activation::Runtime<Backend,128,8192,64>;
+type Runtime=activation::Runtime<Backend,128,8192,128>;
 struct State {
     host:&'static BootstrapHost,
     frames:&'static Frames,

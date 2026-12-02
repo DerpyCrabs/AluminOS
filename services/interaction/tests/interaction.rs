@@ -514,3 +514,40 @@ fn notification_history_tracks_transitions_and_uses_stable_dismiss_ids() {
     notices.clear();
     assert_eq!(notices.entries().count(), 0);
 }
+
+#[test]
+fn pinyin_commits_longest_phrases_and_syllables_atomically() {
+    let (mut service, session) = focused();
+    service.set_input_method(session, InputMethod::PinyinTest).unwrap();
+    for (spelling, expected) in [
+        ("yinyue", "音乐"),
+        ("liulanqi", "浏览器"),
+        ("woxuexizhongwen", "我学习中文"),
+        ("shanming", "山名"),
+        ("xian", "先"),
+        ("nihaox", "nihaox"),
+    ] {
+        for c in spelling.chars() {
+            service.key(session, press(Key::Us(c))).unwrap();
+        }
+        assert_eq!(actions(service.commit(session)), [Action::Commit(expected.into())]);
+    }
+}
+
+#[test]
+fn pinyin_discards_pending_multi_syllable_words_on_cancel_and_refocus() {
+    let (mut service, old) = focused();
+    service.set_input_method(old, InputMethod::PinyinTest).unwrap();
+    for c in "beijing".chars() {
+        service.key(old, press(Key::Us(c))).unwrap();
+    }
+    assert_eq!(actions(service.cancel(old)), [Action::Cancel]);
+    assert!(service.commit(old).unwrap().is_empty());
+    for c in "diannao".chars() {
+        service.key(old, press(Key::Us(c))).unwrap();
+    }
+    let change = service.focus(Some(ClientId(42))).unwrap();
+    assert_eq!(change.cancelled, Some(Edit { session: old, action: Action::Cancel }));
+    assert_eq!(service.commit(old), Err(Error::StaleSession));
+    assert!(service.commit(change.session.unwrap()).unwrap().is_empty());
+}

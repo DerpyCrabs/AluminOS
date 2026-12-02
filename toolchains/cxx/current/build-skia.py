@@ -8,6 +8,7 @@ import os
 import platform
 from pathlib import Path
 from target import architecture, abi_flags
+import shutil
 import subprocess
 import sys
 import time
@@ -44,10 +45,13 @@ def configuration(sdk, work):
              '-D__aluminos__=1','-D_GNU_SOURCE=1','-ffreestanding','-fno-stack-protector',
              *abi_flags(),'-fno-pic','-fno-pie',
              '-ftls-model=local-exec']
+    ccache = shutil.which('ccache') if os.environ.get('ALUMINOS_DISABLE_CCACHE') != '1' else None
     for key, name in (('cc','clang'),('cxx','clang++')):
         compiler = [str(llvm/name), *flags]
         if key == 'cxx':
             compiler += ['-nostdinc++','-isystem',str(sysroot/'usr/include/c++/v1'),'-fno-exceptions']
+        if ccache:
+            compiler.insert(0, ccache)
         wrapper = work/(key+'-driver')
         # The pinned HarfBuzz GN target hardcodes /usr/include/harfbuzz.
         # A compiler sysroot does not relocate absolute -I/-isystem arguments.
@@ -81,7 +85,7 @@ def main():
     for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS'):
         env.pop(key, None)
     commands = [[str(sdk/'host-browser/bin/gn'), 'gen', str(work), '--fail-on-unused-args'],
-                [str(sdk/'host/python/bin/ninja'), '-C', str(work), '-j', '8', 'skia']]
+                [str(sdk/'host/python/bin/ninja'), '-C', str(work), '-j', str(os.cpu_count() or 8), 'skia']]
     stamp = str(time.time_ns())
     receipt = {'source': str(source), 'args': values, 'commands': commands, 'steps': []}
     code = 0

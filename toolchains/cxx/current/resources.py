@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the native resource tar from authenticated current upstream inputs."""
 import argparse
+import fcntl
 import hashlib
 import io
 import json
@@ -141,23 +142,30 @@ def desktop_bundle(dist):
     return {prefix + name: data for name, data in files.items()}
 
 
+def checkout_sources(stage, names):
+    for line in (HERE/'desktop-sources.lock').read_text().splitlines():
+        revision, name, url = line.split()
+        if name not in names:
+            continue
+        dest = stage/name
+        dest.mkdir(parents=True, exist_ok=True)
+        local = ROOT.parent/name
+        pinned = ROOT/'target/desktop-sources'/f'{revision}.git'
+        remote = pinned if pinned.is_dir() else local if (local/'.git').exists() else url
+        subprocess.run(['git', 'init', '-q', dest], check=True)
+        git = ['git', '-C', dest]
+        subprocess.run([*git, 'fetch', '-q', '--update-shallow', '--depth=1', remote, revision], check=True)
+        subprocess.run([*git, 'checkout', '-q', '--detach', revision], check=True)
+
+
 def build_desktop():
     bun = build_bun()
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary)
         root = stage/'DerpEcosystem'
         media = root/'vendor/derp-media-server'
-        for line in (HERE/'desktop-sources.lock').read_text().splitlines():
-            revision, name, url = line.split()
-            dest = stage/name
-            dest.mkdir(parents=True, exist_ok=True)
-            local = ROOT.parent/name
-            pinned = ROOT/'target/desktop-sources'/f'{revision}.git'
-            remote = pinned if pinned.is_dir() else local if (local/'.git').exists() else url
-            subprocess.run(['git', 'init', '-q', dest], check=True)
-            git = ['git', '-C', dest]
-            subprocess.run([*git, 'fetch', '-q', '--update-shallow', '--depth=1', remote, revision], check=True)
-            subprocess.run([*git, 'checkout', '-q', '--detach', revision], check=True)
+        checkout_sources(stage, {'DerpEcosystem', 'DerpEcosystem/vendor/derp-media-server', 'DerpUI'})
+        (root/'vendor/derp-ui').symlink_to(stage/'DerpUI', target_is_directory=True)
         subprocess.run([bun, 'install', '--frozen-lockfile', '--ignore-scripts'],
                        cwd=media, check=True, stdout=sys.stderr)
         (root/'node_modules').symlink_to(media/'node_modules', target_is_directory=True)
@@ -193,7 +201,7 @@ def build_desktop():
                        cwd=root, check=True, stdout=sys.stderr)
         files = desktop_bundle(root/'dist/panel')
         files['res/ladybird/desktop/context-menu.html'] = (HERE/'context-menu.html').read_bytes()
-        files['licenses/DerpEcosystem-UI.txt'] = (root/'src/ui/LICENSE').read_bytes()
+        files['licenses/DerpUI.txt'] = (stage/'DerpUI/LICENSE').read_bytes()
         return files
 
 
@@ -201,7 +209,10 @@ def build_chrome(archive, expected, palette):
     # Use the same authenticated revision as the WebUI message handler.
     inputs = {'package.json', 'bun.lock', 'index.html', 'tsconfig.json', 'vite.config.ts'}
     with tempfile.TemporaryDirectory() as temporary:
-        root = Path(temporary)
+        stage = Path(temporary)
+        checkout_sources(stage, {'DerpUI'})
+        root = stage/'DerpBird'
+        root.mkdir()
         with tarfile.open(fileobj=io.BytesIO(checked(archive, expected))) as source:
             for member in source:
                 parts = PurePosixPath(member.name).parts[1:]
@@ -322,6 +333,68 @@ def build(work, output):
     if 'licenses/NotoEmoji.OFL.txt' not in files:
         raise ValueError('Missing Noto Emoji license')
     return write_bundle(files, output)
+
+
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def resource_identity(work):
+    local = [HERE/name for name in ('resources.py', 'source.lock', 'dependencies.lock',
+             'desktop-sources.lock', 'data.lock', 'desktop-frame.ts', 'desktop-start.ts',
+             'desktop-resources.patch', 'context-menu.html', 'fonts.conf')]
+    local.extend(path for path in (HERE/'file-dialog').rglob('*') if path.is_file())
+    inputs = {path.relative_to(HERE).as_posix(): file_digest(path) for path in local}
+    # Authenticate the prepared archives even on a hit. Desktop checkouts and
+    # their frozen frontend dependencies are pinned by desktop-sources.lock.
+    for lock, names in [('source.lock', None), ('dependencies.lock', {'derpbird.tar.gz'}),
+                        ('data.lock', {'font-licenses/OFL.txt', 'liberation-fonts.tar.gz'})]:
+        for line in (HERE/lock).read_text().splitlines():
+            if line and not line.startswith('#'):
+                expected, filename, _ = line.split()
+                if names is None or filename in names:
+                    if file_digest(work/filename) != expected:
+                        raise ValueError('Resource input digest mismatch: ' + str(work/filename))
+    environment = {key: value for key, value in os.environ.items()
+                   if key.startswith(('VITE_', 'BUN_', 'BROWSERSLIST_', 'NODE_', 'ESBUILD_'))
+                   or key in ('SOURCE_DATE_EPOCH', 'TZ', 'LANG', 'LC_ALL', 'PATH')}
+    tools = {'bun': file_digest(build_bun())}
+    node = shutil.which('node')
+    if node:
+        tools['node'] = file_digest(Path(node))
+    esbuild = os.environ.get('ESBUILD_BINARY_PATH')
+    if esbuild and Path(esbuild).is_file():
+        tools['esbuild'] = file_digest(Path(esbuild))
+    return digest(json.dumps([inputs, tools, environment], sort_keys=True).encode())
+
+
+def cached_build(work, output, cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    names = ('resources.tar', 'resources.json')
+    receipt = cache/'receipt.json'
+    with (cache/'build.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        identity = resource_identity(work)
+        try:
+            previous = json.loads(receipt.read_bytes())
+        except (FileNotFoundError, ValueError):
+            previous = None
+        recorded = previous.get('outputs') if isinstance(previous, dict) else None
+        if not (isinstance(recorded, dict) and previous.get('identity') == identity
+                and all((cache/name).is_file() and file_digest(cache/name) == recorded.get(name)
+                        for name in names)):
+            with tempfile.TemporaryDirectory(dir=cache) as temporary:
+                stage = Path(temporary)/'bundle'
+                build(work, stage)
+                outputs = {name: file_digest(stage/name) for name in names}
+                (stage/'receipt.json').write_text(json.dumps(dict(identity=identity, outputs=outputs)))
+                for name in (*names, 'receipt.json'):
+                    (stage/name).replace(cache/name)
+        output.mkdir(parents=True, exist_ok=False)
+        for name in names:
+            shutil.copyfile(cache/name, output/name)
+        return json.loads((output/'resources.json').read_bytes())
 
 
 if __name__ == '__main__':

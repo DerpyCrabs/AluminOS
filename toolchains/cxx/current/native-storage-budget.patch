@@ -10,11 +10,10 @@
  #include <AK/Error.h>
  #include <AK/Mutex.h>
  #include <AK/Noncopyable.h>
-@@ -20,6 +22,31 @@
- namespace GC {
+@@ -21,6 +23,31 @@
  
  using PrimitiveStorageHandle = ExternalEntityTableHandle;
-+
+
 +// Shared by the buffers of one page. Storage handles keep the account alive
 +// across transfers and release their charge when the last owner frees them.
 +class GC_API NativeStorageBudget final : public AtomicRefCounted<NativeStorageBudget> {
@@ -39,11 +38,12 @@
 +    Atomic<bool> m_exceeded { false };
 +    size_t m_committed { 0 }; // Protected by PrimitiveStorage::m_mutex.
 +};
- 
++
  class GC_API PrimitiveStorage : private ExternalEntityTable {
      AK_MAKE_NONCOPYABLE(PrimitiveStorage);
-@@ -147,11 +163,14 @@
-         Vector<u16> m_small_slabs_with_free_slots[13];
+     AK_MAKE_NONMOVABLE(PrimitiveStorage);
+@@ -149,11 +176,14 @@
+         Vector<u16> m_reusable_small_slab_indices[13];
      };
  
 +    friend class NativeStorageBudget;
@@ -153,8 +153,8 @@
      m_allocator.deallocate(entry->allocation);
      entry->size = 0;
      free_entry(handle, primitive_storage_tag);
---- a/Libraries/LibJS/Rust/src/gc/capi.rs
-+++ b/Libraries/LibJS/Rust/src/gc/capi.rs
+--- a/Libraries/LibGC/RustAPI/src/capi.rs
++++ b/Libraries/LibGC/RustAPI/src/capi.rs
 @@ -96,6 +96,8 @@
  unsafe extern "C" {
      pub safe fn gc_get_layout(layout: &mut GCLayout, layout_size: usize);
@@ -171,7 +171,7 @@
  
  fn exceeds_max_array_buffer_byte_length(size: usize, capacity: Option<usize>) -> bool {
 +    #[cfg(target_os = "aluminos")]
-+    if !crate::gc::capi::gc_native_storage_admits(size) {
++    if !libgc_api::capi::gc_native_storage_admits(size) {
 +        return true;
 +    }
      capacity.unwrap_or(size).max(size) > MAX_ARRAY_BUFFER_BYTE_LENGTH
@@ -179,15 +179,15 @@
  
 --- a/Libraries/LibWeb/Page/Page.h
 +++ b/Libraries/LibWeb/Page/Page.h
-@@ -21,6 +21,7 @@
- #include <LibAudio/Forward.h>
+@@ -23,6 +23,7 @@
+ #include <LibCamera/Forward.h>
  #include <LibCompositing/Types.h>
  #include <LibCore/Forward.h>
 +#include <LibGC/PrimitiveStorage.h>
  #include <LibGC/Root.h>
  #include <LibGC/Weak.h>
  #include <LibGfx/Cursor.h>
-@@ -310,6 +311,12 @@
+@@ -318,6 +319,12 @@
      void set_window_position(DevicePixelPoint position) { m_window_position = position; }
  
      DevicePixelSize window_size() const { return m_window_size; }
@@ -200,7 +200,7 @@
      void set_window_size(DevicePixelSize size) { m_window_size = size; }
  
      void did_complete_window_rect_request(u64 completion_id);
-@@ -640,6 +647,7 @@
+@@ -695,6 +702,7 @@
      NonnullRefPtr<PageHoverLink> m_hover_link { PageHoverLink::create() };
  
      DevicePixelPoint m_window_position {};
@@ -228,7 +228,7 @@
 +
 +        #[cfg(target_os = "aluminos")]
 +        if new_size > self.byte_length()
-+            && !crate::gc::capi::gc_native_storage_admits(new_size - self.byte_length())
++            && !libgc_api::capi::gc_native_storage_admits(new_size - self.byte_length())
 +        {
 +            return Err(OutOfMemory);
          }

@@ -17,7 +17,7 @@
 +#[cfg(all(not(test), not(target_os = "aluminos")))]
  pub mod utilities;
  mod work_zone;
- 
+
 @@ -178,3 +178,6 @@
  mod layout_static_assertions {
      include!(concat!(env!("OUT_DIR"), "/layout_static_assertions.rs"));
@@ -47,7 +47,7 @@
 +++ b/Libraries/LibJS/Rust/src/gc/shared_memory.rs
 @@ -51,6 +51,8 @@
  }
- 
+
  pub fn raw_descriptor(shared_memory: BorrowedSharedMemory<'_>) -> c_int {
 +    #[cfg(target_os = "aluminos")]
 +    { shared_memory.0 }
@@ -56,7 +56,7 @@
          std::os::fd::AsRawFd::as_raw_fd(&shared_memory)
 @@ -62,6 +64,8 @@
  }
- 
+
  pub fn into_raw_descriptor(shared_memory: OwnedSharedMemory) -> c_int {
 +    #[cfg(target_os = "aluminos")]
 +    { core::mem::ManuallyDrop::new(shared_memory).0 }
@@ -123,10 +123,10 @@
 +}
 --- a/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
 +++ b/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
-@@ -96,23 +96,12 @@
+@@ -97,23 +97,12 @@
      }
  }
- 
+
 -/// The read end of the pipe of a message.
 -#[cfg(unix)]
 -pub type SharedStoreLifeline = std::os::fd::OwnedFd;
@@ -150,9 +150,9 @@
 -    }
 +    shared_memory::into_raw_descriptor(lifeline)
  }
- 
+
  /// The lifeline behind a descriptor of LibIPC.
-@@ -131,19 +120,7 @@
+@@ -132,19 +121,7 @@
  ///
  /// `descriptor` must stay open for the call.
  pub unsafe fn duplicate_lifeline_from_raw_descriptor(descriptor: c_int) -> std::io::Result<SharedStoreLifeline> {
@@ -171,9 +171,9 @@
 -    }
 +    unsafe { shared_memory::borrowed_from_raw_descriptor(descriptor) }.try_clone_to_owned()
  }
- 
+
  /// Something that a message names, which the agents of the process share: a store, or the shared memory of an embedder.
-@@ -162,7 +139,7 @@
+@@ -163,7 +140,7 @@
      pub fn duplicate_lifeline(&self) -> Option<SharedStoreLifeline> {
          match self {
              Self::Counted(stores) => pin_stores_for_a_message(stores.clone()).ok(),
@@ -181,22 +181,32 @@
 +            Self::Lifeline(lifeline) => lifeline.as_shared_memory().try_clone_to_owned().ok(),
          }
      }
- 
-@@ -189,7 +166,10 @@
+
+@@ -188,8 +165,10 @@
+ /// Stores that a message keeps alive, until the last duplicate of its lifeline is closed.
+ struct PinnedStores {
      /// The write end of the pipe, which only ever reports that the read end is gone.
-     // NB: Windows does not poll it yet, see take_pins_nothing_holds().
-     #[cfg_attr(windows, allow(dead_code))]
-+    #[cfg(not(target_os = "aluminos"))]
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aluminos")))]
      write_end: std::io::PipeWriter,
 +    #[cfg(target_os = "aluminos")]
 +    write_end: SharedStoreLifeline,
      /// NB: Only dropped for what it keeps alive.
      _stores: Vec<SharedByMessage>,
  }
-@@ -225,6 +205,14 @@
+@@ -199,7 +178,7 @@
+     PINNED_STORES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aluminos")))]
+ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
+     use std::os::fd::AsRawFd;
+
+@@ -225,6 +204,14 @@
      .collect()
  }
- 
+
 +#[cfg(target_os = "aluminos")]
 +fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
 +    unsafe extern "C" { fn aluminos_libc_descriptor_is_unique(fd: c_int) -> bool; }
@@ -205,11 +215,15 @@
 +    }).collect()
 +}
 +
- // FIXME: Find out on Windows when a pipe has lost its reader. Until then, the stores of a message stay for as long as
- //        the process does.
+ // FIXME: Find out on Windows when the last duplicate of a lifeline is closed. Until then, the stores of a message stay
+ //        for as long as the process does.
  #[cfg(windows)]
-@@ -243,7 +231,19 @@
+@@ -241,10 +228,22 @@
+ }
+
  /// A new lifeline that keeps `stores` for as long as it, or a duplicate of it, is open anywhere.
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "aluminos"))]
  fn pin_stores_for_a_message(stores: Vec<SharedByMessage>) -> std::io::Result<SharedStoreLifeline> {
      release_stores_of_lost_messages();
 +    #[cfg(not(target_os = "aluminos"))]
@@ -232,7 +246,7 @@
 +++ b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
 @@ -354,3 +354,14 @@
  }
- 
+
  }
 +
 +#ifdef AK_OS_ALUMINOS
@@ -249,7 +263,7 @@
 +++ b/Libraries/LibJS/Rust/src/standard_output.rs
 @@ -103,6 +103,14 @@
  }
- 
+
  impl Write for UnbufferedWriter {
 +    #[cfg(target_os = "aluminos")]
 +    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -262,3 +276,169 @@
      #[cfg(unix)]
      fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
          let file_descriptor = match self.stream {
+--- a/Libraries/LibJS/Rust/src/interpreter/interpreter_stack.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/interpreter_stack.rs
+@@ -4,7 +4,7 @@
+  * SPDX-License-Identifier: BSD-2-Clause
+  */
+
+-#[cfg(windows)]
++#[cfg(any(windows, target_os = "aluminos"))]
+ use std::alloc::{Layout, alloc, dealloc};
+
+ use core::cell::Cell;
+@@ -29,14 +29,14 @@
+     /// What lies past the limit, for allocate_past_limit(). Once a frame is in here, no script can get a frame until it
+     /// is gone. So this holds what the steps of a native function nest to at most.
+     const RESERVE_SIZE: usize = 64 * 1024;
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "aluminos"))]
+     const LAYOUT: Layout = match Layout::from_size_align(Self::SIZE, align_of::<ExecutionContext>()) {
+         Ok(layout) => layout,
+         Err(_) => panic!("the interpreter stack layout is valid"),
+     };
+
+     pub fn allocate() -> Self {
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "aluminos")))]
+         {
+             // Map the stack anonymously so unused pages are never committed or backed by heap segments until touched.
+             // SAFETY: An anonymous private mapping has no preconditions.
+@@ -55,7 +55,7 @@
+                 memory: NonNull::new(memory.cast()).expect("mapped interpreter stack is non-null"),
+             }
+         }
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         {
+             // SAFETY: The layout has a non-zero size.
+             let memory = unsafe { alloc(Self::LAYOUT) };
+@@ -78,12 +78,12 @@
+
+ impl Drop for InterpreterStackMemory {
+     fn drop(&mut self) {
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "aluminos")))]
+         {
+             // SAFETY: The memory was mapped with Self::SIZE.
+             unsafe { libc::munmap(self.memory.as_ptr().cast(), Self::SIZE) };
+         }
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         {
+             // SAFETY: The memory was allocated with this layout.
+             unsafe { dealloc(self.memory.as_ptr(), Self::LAYOUT) };
+--- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
++++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+@@ -120,18 +120,18 @@
+
+ /// Backing memory for `Vm`'s native function table, mapped anonymously on Unix so unused entries do not fault in pages.
+ struct NativeFunctionTableMemory {
+-    #[cfg(not(windows))]
++    #[cfg(all(not(windows), not(target_os = "aluminos")))]
+     entries: NonNull<NativeFunctionTableEntry>,
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "aluminos"))]
+     entries: Box<[NativeFunctionTableEntry]>,
+ }
+
+ impl NativeFunctionTableMemory {
+-    #[cfg(not(windows))]
++    #[cfg(all(not(windows), not(target_os = "aluminos")))]
+     const BYTE_SIZE: usize = NATIVE_FUNCTION_TABLE_CAPACITY * size_of::<NativeFunctionTableEntry>();
+
+     fn allocate() -> Self {
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "aluminos")))]
+         {
+             // SAFETY: An anonymous private mapping is zero-initialized by the OS, which is a valid
+             // NativeFunctionTableEntry (no function and the first function type).
+@@ -150,7 +150,7 @@
+                 entries: NonNull::new(memory.cast()).expect("mapped native function table is non-null"),
+             }
+         }
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         {
+             // SAFETY: An all-zero NativeFunctionTableEntry is valid: no function and the first function type.
+             let entries = unsafe {
+@@ -161,42 +161,42 @@
+     }
+
+     fn as_ptr(&self) -> *const NativeFunctionTableEntry {
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "aluminos")))]
+         {
+             self.entries.as_ptr()
+         }
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         {
+             self.entries.as_ptr()
+         }
+     }
+
+     fn as_slice(&self) -> &[NativeFunctionTableEntry] {
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "aluminos")))]
+         // SAFETY: `entries` points to `NATIVE_FUNCTION_TABLE_CAPACITY` initialized entries for the life of `self`.
+         unsafe {
+             ak::slice_from_raw_parts(self.entries.as_ptr(), NATIVE_FUNCTION_TABLE_CAPACITY)
+         }
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         {
+             &self.entries
+         }
+     }
+
+     fn as_mut_slice(&mut self) -> &mut [NativeFunctionTableEntry] {
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "aluminos")))]
+         // SAFETY: `entries` points to `NATIVE_FUNCTION_TABLE_CAPACITY` initialized entries and `&mut self` is exclusive.
+         unsafe {
+             ak::slice_from_raw_parts_mut(self.entries.as_ptr(), NATIVE_FUNCTION_TABLE_CAPACITY)
+         }
+-        #[cfg(windows)]
++        #[cfg(any(windows, target_os = "aluminos"))]
+         {
+             &mut self.entries
+         }
+     }
+ }
+
+-#[cfg(not(windows))]
++#[cfg(all(not(windows), not(target_os = "aluminos")))]
+ impl Drop for NativeFunctionTableMemory {
+     fn drop(&mut self) {
+         // SAFETY: `entries` was mapped with `mmap` of `Self::BYTE_SIZE` bytes in `allocate()`.
+--- a/Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs
+@@ -327,6 +327,13 @@
+     return std::os::unix::fs::FileExt::read_at(file, buffer, offset);
+     #[cfg(windows)]
+     return std::os::windows::fs::FileExt::seek_read(file, buffer, offset);
++    #[cfg(target_os = "aluminos")]
++    {
++        use std::io::{Read, Seek, SeekFrom};
++        let mut handle = file;
++        handle.seek(SeekFrom::Start(offset))?;
++        return handle.read(buffer);
++    }
+ }
+
+ fn write_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
+@@ -334,6 +341,13 @@
+     return std::os::unix::fs::FileExt::write_at(file, buffer, offset);
+     #[cfg(windows)]
+     return std::os::windows::fs::FileExt::seek_write(file, buffer, offset);
++    #[cfg(target_os = "aluminos")]
++    {
++        use std::io::{Seek, SeekFrom, Write};
++        let mut handle = file;
++        handle.seek(SeekFrom::Start(offset))?;
++        return handle.write(buffer);
++    }
+ }
+
+ /// The binary data and the modification timestamp of a file entry at one time.

@@ -527,6 +527,31 @@ impl State {
     pub unsafe fn start_streamed(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64, proxy: Option<(alloc::string::String, u16)>, policy: bool) -> u32 {
         unsafe { self.start_inner(owner, request, now, true, proxy, policy) }
     }
+    pub fn start_ws(&mut self, origin: aluminos_browser_services::ParsedOrigin,
+        request: aluminos_http::worker::WsRequest, proxy: Option<(String, u16)>) -> u64 {
+        if self.stopped { return 0; }
+        let (destination, fixture) = match proxy {
+            Some((proxy_host, proxy_port)) => (Destination::HttpProxy {
+                server_name: origin.server_name, authority: origin.authority, port: origin.port,
+                proxy_host, proxy_port, dns_server: [10, 0, 2, 3],
+            }, false),
+            None if request.secure => crate::browser_route::destination(origin, &self.route),
+            None => (Destination::Resolve { server_name: origin.server_name, authority: origin.authority,
+                port: origin.port, dns_server: [10, 0, 2, 3] }, false),
+        };
+        let roots = if !request.secure { Vec::new() } else if fixture { self.roots.clone() } else { self.public_roots.clone() };
+        self.http.start_ws(aluminos_http::worker::WsWork { destination, request, roots }).unwrap_or(0)
+    }
+    pub fn control_ws(&mut self, id: u64, control: aluminos_browser_services::WebSocketControl) -> u32 {
+        use aluminos_browser_services::WebSocketControl;
+        use crate::browser_http::WsAction;
+        let action = match control {
+            WebSocketControl::Decide(allowed) => WsAction::Decide(allowed),
+            WebSocketControl::Command(command) => WsAction::Command(command),
+            WebSocketControl::Cancel => WsAction::Cancel,
+        };
+        if self.http.ws_action(id, action) { 0 } else { 6 }
+    }
     pub fn allow_destination(&mut self, cpp: u64) -> u32 {
         match self.mapping.native(cpp) {
             Some(key) if self.http.allow_destination(key) => 0,
@@ -595,6 +620,9 @@ impl State {
             let (cpp, total) = self.mapping.account_response(completion.key, bytes, terminal).unwrap_or_else(|| owner.die());
             tasks.push(crate::browser_http::capture(owner, self.http.clone(), cpp, total, delivery));
         }
+        while let Some((id, event)) = self.http.take_ws() {
+            tasks.push(crate::browser_http::capture_ws(owner, self.http.clone(), id, event));
+        }
         tasks
     }
     pub(crate) fn retire_http(&mut self, owner: &'static BrowserOwner) -> bool {
@@ -605,6 +633,10 @@ impl State {
             let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
             self.mapping.cpp(completion.key, terminal).unwrap_or_else(|| owner.die());
             self.http.acknowledge(delivery);
+        }
+        while let Some((_id, event)) = self.http.take_ws() {
+            drop(event);
+            self.http.ack_ws();
         }
         self.http.finished() && self.http.retired() && self.mapping.is_empty()
     }

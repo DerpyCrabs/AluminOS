@@ -142,7 +142,7 @@ aluminos_anv_session_open(struct aluminos_anv_owner *owner,
    if (count != (snapshot->vcs_ready ? 2u : 1u)) { result = VK_ERROR_INITIALIZATION_FAILED; goto done; }
    queues(physical, &count, queue);
    if (props.vendorID != 0x8086 || props.deviceID != snapshot->pci_id ||
-       props.apiVersion != VK_API_VERSION_1_1 || mem.memoryHeapCount != 1 ||
+       props.apiVersion < VK_API_VERSION_1_3 || mem.memoryHeapCount != 1 ||
        mem.memoryHeaps[0].size != snapshot->memory_size || queue[0].queueCount != 1 ||
        !(queue[0].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
        (count == 2 && !(queue[1].queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)))

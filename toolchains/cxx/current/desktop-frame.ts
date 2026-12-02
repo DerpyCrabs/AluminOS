@@ -15,42 +15,61 @@ if (!menu && !params.has("page")) {
   style.textContent += "main.desktop.panel-document {position:relative;z-index:1;background:transparent} .desktop-wallpaper {position:absolute;z-index:0;object-fit:cover;pointer-events:none}";
   document.head.append(style);
   type Background = {output:number; image:string; position:string; x:number; y:number; width:number; height:number};
-  const images = new Map<number, HTMLImageElement>();
+  type Wallpaper = {image: HTMLImageElement; activeWallpaper?: string; pendingWallpaper?: string; generation: number};
+  const images = new Map<number, Wallpaper>();
   document.addEventListener("derp-shell-state", event => {
     const backgrounds: Background[] | undefined = JSON.parse((event as CustomEvent<string>).detail).state?.backgrounds;
     if (!backgrounds) return;
-    for (const [output, image] of images) {
+    for (const [output, wallpaper] of images) {
       if (!backgrounds.some(head => head.output === output)) {
-        image.remove();
+        wallpaper.generation++;
+        wallpaper.image.remove();
         images.delete(output);
       }
     }
     for (const head of backgrounds) {
-      let image = images.get(head.output);
-      if (!image) {
-        image = document.createElement("img");
+      let wallpaper = images.get(head.output);
+      if (!wallpaper) {
+        const image = document.createElement("img");
         image.className = "desktop-wallpaper";
         image.alt = "";
-        image.addEventListener("load", () => {
-          // A decoded wallpaper changes the captured pixels without moving any hit region.
+        document.body.prepend(image);
+        wallpaper = {image, generation: 0};
+        images.set(head.output, wallpaper);
+      }
+      Object.assign(wallpaper.image.style, {left: head.x + "px", top: head.y + "px", width: head.width + "px",
+        height: head.height + "px", objectPosition: ["left", "right"].includes(head.position) ? head.position : "center"});
+      if (wallpaper.pendingWallpaper === head.image) continue;
+      if (wallpaper.activeWallpaper === head.image && wallpaper.pendingWallpaper === undefined) continue;
+      const target = wallpaper;
+      const generation = ++target.generation;
+      target.pendingWallpaper = undefined;
+      if (target.activeWallpaper === head.image) continue;
+      target.pendingWallpaper = head.image;
+      const current = () => target.generation === generation && target.pendingWallpaper === head.image;
+      const failed = () => { if (current()) target.pendingWallpaper = undefined; };
+      const load = (url: string) => {
+        if (!current()) return;
+        const candidate = document.createElement("img");
+        candidate.addEventListener("error", failed, {once:true});
+        candidate.addEventListener("load", () => {
+          if (!current()) return;
+          candidate.className = target.image.className;
+          candidate.alt = "";
+          candidate.style.cssText = target.image.style.cssText;
+          target.image.replaceWith(candidate);
+          target.image = candidate;
+          target.activeWallpaper = head.image;
+          target.pendingWallpaper = undefined;
           last = "";
           schedule();
-        });
-        document.body.prepend(image);
-        images.set(head.output, image);
-      }
-      Object.assign(image.style, {left: head.x + "px", top: head.y + "px", width: head.width + "px",
-        height: head.height + "px", objectPosition: ["left", "right"].includes(head.position) ? head.position : "center"});
-      if (image.dataset.image === head.image) continue;
-      image.dataset.image = head.image;
-      image.removeAttribute("src");
-      if (!head.image.includes("/")) {
-        image.src = "resource://ladybird/desktop/" + encodeURIComponent(head.image);
+        }, {once:true});
+        candidate.src = url;
+      };
+      if (head.image.includes("/")) {
+        void sessionRequest<string>("wallpaper", head.output).then(load).catch(failed);
       } else {
-        const target = image;
-        void sessionRequest<string>("wallpaper", head.output).then(url => {
-          if (target.dataset.image === head.image) target.src = url;
-        }).catch(() => {});
+        load("resource://ladybird/desktop/" + encodeURIComponent(head.image));
       }
     }
   });

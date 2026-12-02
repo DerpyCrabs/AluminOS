@@ -145,5 +145,7 @@ fn procedures_and_dll_names() {
         classify_vulkan_proc("vkGetPhysicalDeviceWin32PresentationSupportKHR"),
         Some(VulkanSpecial::GetPhysicalDeviceWin32PresentationSupportKhr)
     );
+    assert_eq!(classify_vulkan_proc("vkCreateDevice"), Some(VulkanSpecial::CreateDevice));
+    assert_eq!(classify_vulkan_proc("vkDestroyDevice"), Some(VulkanSpecial::DestroyDevice));
     assert_eq!(classify_vulkan_proc("vkQueueSubmit"), None);
 }

@@ -17,7 +17,7 @@
 +    virtual bool supports_spare_web_content_process() const { return true; }
      virtual bool should_use_os_geolocation() const { return true; }
  
-     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const;
+     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file, Optional<ByteString> initial_directory = {}) const;
 --- a/Libraries/LibWebView/Application.cpp
 +++ b/Libraries/LibWebView/Application.cpp
 @@ -1640,6 +1640,8 @@

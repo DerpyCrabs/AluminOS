@@ -21,6 +21,8 @@ pub use libweb_bindings_rust as web;
 #[cfg(feature = "web")]
 pub use libweb_content_blocker_rust as content_blocker;
 #[cfg(feature = "web")]
+pub use libwebview_rust as webview;
+#[cfg(feature = "web")]
 pub use libdns_rust as dns;
 #[cfg(feature = "web")]
 pub use libxml_rust as xml;

@@ -1,14 +1,14 @@
 --- a/Libraries/LibGC/Rust/src/block_pool.rs
 +++ b/Libraries/LibGC/Rust/src/block_pool.rs
-@@ -376,11 +376,18 @@
+@@ -555,11 +555,18 @@
          // NB: The system calls happen outside the pool's lock, so that its heaps can go on allocating and freeing, and
          //     this yields now and then to leave the kernel's memory management to others as well.
          const BATCH: usize = 64;
 +        #[cfg(target_os = "aluminos")]
 +        let mut batch_started = Instant::now();
-         for (index, &block) in to_process.iter().enumerate() {
-             // SAFETY: The block is free, so nothing needs its contents.
-             unsafe { os::discard(block_pointer(block), BLOCK_SIZE) };
+         for (index, &run) in to_process.iter().enumerate() {
+             // SAFETY: The blocks are free, so nothing needs their contents.
+             unsafe { os::discard(block_pointer(run.start), run.size()) };
 -            if (index + 1) % BATCH == 0 {
 +            let yield_due = (index + 1) % BATCH == 0;
 +            #[cfg(target_os = "aluminos")]
@@ -19,4 +19,4 @@
 +                { batch_started = Instant::now(); }
              }
          }
-         for (index, &block) in cold_blocks.iter().enumerate() {
+         for (index, &run) in cold_blocks.iter().enumerate() {

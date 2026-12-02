@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <AK/Function.h>
+#include <errno.h>
 #include <AK/ByteBuffer.h>
 #include <AK/NonnullOwnPtr.h>
 #include <LibHTTP/Cache/CacheMode.h>
@@ -37,9 +38,35 @@ public:
     // Idempotent, also performed by destruction. Suppresses all future callbacks.
     virtual void cancel() = 0;
 };
+struct NativeWebSocketRequest {
+    URL::URL url;
+    ByteString origin;
+    Vector<ByteString> protocols, extensions;
+    Vector<HTTP::Header> headers;
+    Optional<HTTP::Proxy> proxy;
+    bool include_credentials;
+};
+struct NativeWebSocketCallbacks {
+    Function<void(Vector<URL::URL>, Vector<String>)> destination;
+    Function<void(ByteString)> connected;
+    Function<void(bool, ByteBuffer)> message;
+    Function<void(i32)> error;
+    Function<void(u16, ByteString, bool)> closed;
+};
+class NativeWebSocketOperation {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+    virtual ~NativeWebSocketOperation() = default;
+    virtual bool decide(bool) = 0;
+    virtual bool send(bool, ReadonlyBytes) = 0;
+    virtual bool close(u16, ByteString const&) = 0;
+    virtual void cancel() = 0;
+};
 class NativeHttpBackend {
 public:
     virtual ~NativeHttpBackend() = default;
+    virtual ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> connect_websocket(NativeWebSocketRequest const&, NativeWebSocketCallbacks)
+    { return Error::from_errno(ENOTSUP); }
     virtual bool supports_protocol(StringView) const = 0;
     // Owner-local, no inline callbacks. Accepted operations start paused. Headers,
     // body and terminal completion are ordered; a paused source can finish its

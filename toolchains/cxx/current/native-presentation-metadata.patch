@@ -1,9 +1,9 @@
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
-@@ -194,6 +194,7 @@
-         PresentedContext(CompositorStateWebContentClient&, OwnedCanvasSurfaces);
+@@ -139,6 +139,7 @@
+         PresentedContext(ConnectionFromWebContent&, OwnedCanvasSurfaces);
  
-         CompositorStateWebContentClient& web_content_client;
+         ConnectionFromWebContent& web_content_client;
 +        u64 native_capture_generation { 0 };
          RefPtr<AluminOS::NativeFrameCapture> native_capture;
          ContextRasterTargets raster_targets;
@@ -36,15 +36,15 @@
              auto* context = state_of(host).presented_context_if_present(Context { id });
 --- a/Services/Compositor/Rust/src/raster_host.rs
 +++ b/Services/Compositor/Rust/src/raster_host.rs
-@@ -382,6 +382,7 @@
-     /// the store is written.
+@@ -252,6 +252,7 @@
+     /// Arguments: the context, the kind and size of the store, and where the store is written.
      pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
      pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
 +    pub frame_capture_generation: unsafe extern "C" fn(*mut c_void, u64) -> u64,
      pub retain_frame_capture: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
      pub release_frame_capture: unsafe extern "C" fn(*mut c_void),
      pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64, *mut c_void),
-@@ -788,6 +789,11 @@
+@@ -611,6 +612,11 @@
      pub fn unbind_native_context(&self, presentation: u64, context: CompositorContextId) {
          // SAFETY: the host resolves the presentation ID against its live registry.
          unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
@@ -58,7 +58,7 @@
      pub fn retain_frame_capture(&self, context: CompositorContextId) -> Option<FrameCapture> {
 --- a/Services/Compositor/Rust/src/presenting/mod.rs
 +++ b/Services/Compositor/Rust/src/presenting/mod.rs
-@@ -273,6 +273,7 @@
+@@ -282,6 +282,7 @@
      /// when the frames are to be shown in another way than the frame presented last was.
      presents_next_frame_in_full: bool,
      presented_frame: Option<IntRect>,
@@ -66,7 +66,7 @@
      frame_generation: u64,
  
      frame_without_store_in_flight: bool,
-@@ -319,6 +320,7 @@
+@@ -329,6 +330,7 @@
              pending_present_frame_scheduled: false,
              presents_next_frame_in_full: false,
              presented_frame: None,
@@ -74,24 +74,22 @@
              frame_generation: 0,
              frame_without_store_in_flight: false,
              backing_stores: BackingStores::default(),
-@@ -906,8 +908,10 @@
-         let window_server_shows_every_layer = frame_damage.layers.window_server_shows_every_layer();
+@@ -913,7 +915,10 @@
+         let mut frame_damage = self.frame_damage_for(env, &pending_frame, &frame, &live_content);
          let frame_was_presented_within_same_viewport_rect = self.presented_frame == Some(pending_frame.viewport_rect);
          // NB: A changed content rect must still reach the client even if the pixels are identical.
--        let frame_changes_nothing_it_holds = window_server_shows_every_layer
--            || (damage_rect.is_empty() && frame_was_presented_within_same_viewport_rect);
 +        let capture_generation = env.raster.frame_capture_generation(env.context_id);
-+        let frame_changes_nothing_it_holds = capture_generation == self.submitted_capture_generation
-+            && (window_server_shows_every_layer
-+                || (damage_rect.is_empty() && frame_was_presented_within_same_viewport_rect));
-         if frame_changes_nothing_it_holds {
-             let only_media_shown_by_window_server_changed = frame_damage.layers.media_shown_by_window_server_changed;
-             let overlays_draw_same_as_in_latest_frame = self.painted_frame.as_ref().is_some_and(|painted_frame| {
-@@ -990,6 +994,7 @@
-             return None;
++        let capture_unchanged = capture_generation == self.submitted_capture_generation;
+         let frame_changes_nothing_it_holds = |frame_damage: &FrameDamage| {
++            if !capture_unchanged { return false; }
+             frame_damage.layers.window_server_shows_every_layer()
+                 || (frame_damage.rect_in_raster_device_pixels.is_empty()
+                     && frame_was_presented_within_same_viewport_rect)
+@@ -1012,6 +1017,7 @@
+                 (None, -1, damage_rect)
+             }
          };
-         self.presents_next_frame_in_full = false;
 +        self.submitted_capture_generation = capture_generation;
-         let store_rect = rect_of_size(store.size());
-         let repaint_rect = self.store_damage.take(bitmap_id, damage_rect, store_rect);
-         let (painted_rect, sublayers) = self.paint_layered_frame(
+         let sublayers_for_frame = sublayers_for_frame(&sublayers, &live_content);
+         self.sublayers_of_latest_frame = sublayers;
+         Some(PreparedFrame {

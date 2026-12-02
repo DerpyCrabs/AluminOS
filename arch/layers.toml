@@ -20,7 +20,7 @@ host_paths = [
 [[layer]]
 path = "kernel"
 # The native and USB diagnostics transports authenticate commands with HMAC-SHA256.
-allow = ["apps/derpbird", "personality/derpbird-webui", "personality/win64", "hmac", "sha2", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
+allow = ["apps/derpbird", "personality/derpbird-webui", "personality/win64", "hmac", "sha2", "spin", "services/executor", "services/hypervisor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -61,6 +61,10 @@ allow = ["spin", "kernel/memory", "kernel/platform", "firmware/acpi", "drivers/d
 
 [[layer]]
 path = "services/filesystem"
+allow = []
+
+[[layer]]
+path = "services/hypervisor"
 allow = []
 
 [[layer]]
@@ -298,7 +302,7 @@ allow = []
 
 [[layer]]
 path = "toolchains/cxx/current/native-runtime"
-allow = ["toolchains/cxx/Services/Compositor/Rust", "toolchains/cxx/current/LibImageDecoders/Rust", "toolchains/cxx/current/LibIPC/Rust", "toolchains/cxx/current/LibDNS/Rust", "toolchains/cxx/current/LibXML/Rust", "toolchains/cxx/current/LibGC/Rust", "toolchains/cxx/current/LibJS/Rust", "toolchains/cxx/current/LibRegex/Rust", "toolchains/cxx/current/LibTextCodec/Rust", "toolchains/cxx/current/LibUnicode/Rust", "toolchains/cxx/current/LibGfx/Rust", "toolchains/cxx/current/LibURL/Rust", "toolchains/cxx/current/LibWeb/Bindings/Rust", "toolchains/cxx/current/LibWeb/ContentBlocker/Rust", "toolchains/cxx/current/LibWasm/Engine"]
+allow = ["toolchains/cxx/Services/Compositor/Rust", "toolchains/cxx/current/LibImageDecoders/Rust", "toolchains/cxx/current/LibIPC/Rust", "toolchains/cxx/current/LibDNS/Rust", "toolchains/cxx/current/LibXML/Rust", "toolchains/cxx/current/LibGC/Rust", "toolchains/cxx/current/LibJS/Rust", "toolchains/cxx/current/LibRegex/Rust", "toolchains/cxx/current/LibTextCodec/Rust", "toolchains/cxx/current/LibUnicode/Rust", "toolchains/cxx/current/LibGfx/Rust", "toolchains/cxx/current/LibURL/Rust", "toolchains/cxx/current/LibWeb/Bindings/Rust", "toolchains/cxx/current/LibFetch/ContentBlocker/Rust", "toolchains/cxx/current/LibWebView/Rust", "toolchains/cxx/current/LibWasm/Engine"]
 
 [[layer]]
 path = "apps/derpbird"

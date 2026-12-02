@@ -495,7 +495,7 @@ public:
                         auto query = data.get_string("query"sv);
                         if (!query.has_value() || query->bytes().size() > 8192) { complete(Error::from_errno(EINVAL)); return; }
                         if (query->is_empty()) target->find_in_page_end();
-                        else target->find_in_page(Utf16String::from_utf8(*query), CaseSensitivity::CaseInsensitive, true);
+                        else target->find_in_page(Utf16String::from_utf8(*query), CaseSensitivity::CaseInsensitive);
                     } else if (operation == "next"sv) target->find_in_page_next_match();
                     else if (operation == "previous"sv) target->find_in_page_previous_match();
                     else if (operation == "end"sv) controller->end_find();

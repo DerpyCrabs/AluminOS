@@ -1,5 +1,6 @@
 //! Native HTTP worker composition; foreign captures are built only on BrowserOwner.
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use aluminos_http::worker::{WsCommand, WsError, WsEvent, WsOutput, WsWork};
+use alloc::{collections::VecDeque, boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use aluminos_acpi::host::Host;
 use aluminos_http::{client::Error, worker::{Supervisor, Work, Key, Delivery, Data, Output, Terminal}};
@@ -8,8 +9,30 @@ use crate::{acpi_host::BootstrapHost, browser_owner::BrowserOwner, frame_owner::
     net_device::{NativeNet, FixedNet}, thread_runtime::{ClockIrq, PageStack, ProbeTls}};
 pub(crate) const REQUESTS: usize = 32;
 pub(crate) const DATA: usize = 128;
-pub(crate) const RESERVATION: usize = REQUESTS + DATA;
+const WS_SLOTS: usize = 16;
+pub(crate) const RESERVATION: usize = REQUESTS + DATA + WS_SLOTS;
+pub(crate) enum WsAction { Start(WsWork), Decide(bool), Command(WsCommand), Cancel }
+struct WsMailbox {
+    next: u64,
+    live: Vec<u64>,
+    commands: VecDeque<(u64, WsAction)>,
+    events: VecDeque<(u64, WsOutput)>,
+    leases: usize,
+    closed: bool,
+}
+impl WsAction {
+    fn payload_len(&self) -> usize {
+        match self { Self::Command(WsCommand::Send { data, .. }) => data.len(), _ => 0 }
+    }
+}
+impl WsMailbox {
+    fn fail(&mut self, id: u64, error: WsError) {
+        self.events.push_back((id, WsOutput::Event(WsEvent::Error(error))));
+        self.events.push_back((id, WsOutput::Event(WsEvent::Closed { code: 1006, reason: Default::default(), clean: false })));
+    }
+}
 pub(crate) struct Channel {
+    ws: crate::local_lock::LocalLock<WsMailbox>,
     supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>,
     owner: crate::local_lock::LocalLock<Option<&'static BrowserOwner>>,
     epoch: AtomicU64,
@@ -28,7 +51,7 @@ impl Channel {
     /// job only after device-owner registration, via start().
     pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
-        let channel = Arc::new(Self { supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
+        let channel = Arc::new(Self { ws: crate::local_lock::LocalLock::new(WsMailbox { next: 1, live: Vec::new(), commands: VecDeque::new(), events: VecDeque::new(), leases: 0, closed: false }), supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
             owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:crate::local_lock::LocalLock::new(None), remote_notified:AtomicBool::new(false) });
         let pending = Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config};
         channel.pending.with(|slot| *slot = Some(pending));
@@ -93,7 +116,73 @@ impl Channel {
         self.supervisor.with(|state| state.cancel(key));
         self.wake_worker(); self.notify_owner();
     }
+    pub(crate) fn start_ws(&self, work: WsWork) -> Option<u64> {
+        let id = self.ws.with(|ws| {
+            if ws.closed || ws.live.len() >= WS_SLOTS { return None; }
+            let id = ws.next;
+            ws.next = id.checked_add(1)?;
+            ws.live.push(id);
+            ws.commands.push_back((id, WsAction::Start(work)));
+            Some(id)
+        });
+        if id.is_some() { self.wake_worker(); }
+        id
+    }
+    pub(crate) fn ws_action(&self, id: u64, action: WsAction) -> bool {
+        let ok = self.ws.with(|ws| {
+            if ws.closed || !ws.live.contains(&id) { return false; }
+            if matches!(action, WsAction::Cancel) {
+                ws.events.retain(|(key, _)| *key != id);
+                ws.commands.retain(|(key, _)| *key != id);
+                // Keep the slot occupied until the worker has processed cancellation.
+            } else {
+                let pending_bytes: usize = ws.commands.iter().map(|(_, op)| op.payload_len()).sum();
+                let budget = 2 * aluminos_http::websocket::DEFAULT_MAX_MESSAGE_BYTES;
+                if ws.commands.len() >= WS_SLOTS * 2 || action.payload_len() > budget.saturating_sub(pending_bytes) { return false; }
+            }
+            ws.commands.push_back((id, action));
+            true
+        });
+        if ok { self.wake_worker(); }
+        ok
+    }
+    fn stop_ws(&self) {
+        self.ws.with(|ws| {
+            ws.closed = true;
+            ws.commands.clear();
+            ws.events.clear();
+            for id in core::mem::take(&mut ws.live) {
+                if !self.finished() { ws.commands.push_back((id, WsAction::Cancel)); }
+            }
+        });
+    }
+    fn worker_failed(&self) {
+        self.ws.with(|ws| {
+            ws.closed = true;
+            ws.commands.clear();
+            for id in core::mem::take(&mut ws.live) {
+                if !ws.events.iter().any(|(key, e)| *key == id && matches!(e, WsOutput::Event(WsEvent::Closed { .. }))) {
+                    ws.fail(id, WsError::Transport);
+                }
+            }
+        });
+    }
+    pub(crate) fn take_ws(&self) -> Option<(u64, WsOutput)> {
+        self.ws.with(|ws| {
+            if ws.leases >= WS_SLOTS { return None; }
+            let (id, output) = ws.events.pop_front()?;
+            if matches!(output, WsOutput::Event(WsEvent::Closed { .. })) { ws.live.retain(|key| *key != id); }
+            ws.leases += 1;
+            Some((id, output))
+        })
+    }
+    pub(crate) fn ack_ws(&self) {
+        self.ws.with(|ws| ws.leases -= 1);
+        self.wake_worker();
+        self.notify_owner();
+    }
     pub(crate) fn shutdown(&self) {
+        self.stop_ws();
         self.supervisor.with(|state| state.shutdown());
         self.wake_worker(); self.notify_owner();
     }
@@ -102,7 +191,10 @@ impl Channel {
         if self.supervisor.with(|state| state.complete_delivery(delivery)).is_err() { crate::browser_guest::smp_fatal(); }
         self.wake_worker();
     }
-    pub(crate) fn retired(&self) -> bool { self.supervisor.with(|state| state.retired()) }
+    pub(crate) fn retired(&self) -> bool {
+        self.supervisor.with(|state| state.retired())
+            && self.ws.with(|ws| ws.live.is_empty() && ws.events.is_empty() && ws.leases == 0 && ws.commands.is_empty())
+    }
     pub(crate) fn probe_retirement(&self) -> (usize, usize, bool, bool) {
         self.supervisor.with(|supervisor|
             (supervisor.active(), supervisor.pending(), supervisor.cancellation().is_some(), supervisor.retired()))
@@ -135,7 +227,18 @@ fn offline(channel: &Arc<Channel>, thread: &dyn Thread, home:usize) -> Result<cr
             }
             (supervisor.closed(), published)
         });
-        if published { channel.notify_owner(); }
+        let ws_published = channel.ws.with(|ws| {
+            let mut failed = false;
+            while let Some((id, action)) = ws.commands.pop_front() {
+                match action {
+                    WsAction::Start(_) => { ws.fail(id, WsError::Transport); failed = true; }
+                    WsAction::Cancel => ws.live.retain(|k| *k != id),
+                    _ => (),
+                }
+            }
+            failed
+        });
+        if published || ws_published { channel.notify_owner(); }
         if closed {
             channel.finished.store(true, Ordering::Release);
             channel.notify_finished();
@@ -165,7 +268,7 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
     let unix_time = |now| crate::application_runtime::services()?.clock.read(now).map(|(seconds, _)| seconds);
     let mut worker = match crate::native_http::Worker::new(scheduler, host, net, config, unix_time, channel.supervisor.clone()) {
         Ok(worker) => worker,
-        Err(_) => { channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+        Err(_) => { channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
     };
     crate::wifi_network::subscribe(&channel);
     let mut ready_polls = 0u8;
@@ -174,17 +277,32 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         let observed = channel.epoch.load(Ordering::Acquire);
         let irq_observed = channel.irq_observation();
         if crate::browser_diagnostics::BrowserProfile::owner_probe() && crate::browser_http_probe::panic_requested() { worker.probe_fail_next(); }
+        let action = channel.ws.with(|ws| ws.commands.pop_front());
+        let has_action = action.is_some();
+        let cancelled = action.as_ref().and_then(|(id, op)| matches!(op, WsAction::Cancel).then_some(*id));
+        let capacity = channel.ws.with(|ws| WS_SLOTS.saturating_sub(ws.events.len() + ws.leases));
+        let result = match worker.drive_ws(scheduler, action, capacity) {
+            Ok(events) => events,
+            Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+        };
+        let ws_published = !result.is_empty();
+        channel.ws.with(|ws| {
+            if let Some(id) = cancelled { ws.live.retain(|key| *key != id); }
+            for (id, event) in result {
+                if ws.live.contains(&id) { ws.events.push_back((id, event)); }
+            }
+        });
         let result = match worker.drive(scheduler) {
             Ok(result) => result,
-            Err(_) => { drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+            Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
         };
-        if result.published != 0 { channel.notify_owner(); }
+        if ws_published || result.published != 0 { channel.notify_owner(); }
         let (closed, pending, cancelling) = channel.supervisor.with(|supervisor|
             (supervisor.closed(), supervisor.pending() != 0, supervisor.cancellation().is_some()));
-        if closed && worker.quiescent() {
+        if closed && worker.quiescent() && channel.ws.with(|ws| ws.commands.is_empty()) {
             drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(0);
         }
-        if result.published != 0 || cancelling || (pending && !result.blocked) {
+        if ws_published || has_action || result.published != 0 || cancelling || (pending && !result.blocked) {
             ready_polls = 0;
             thread.yield_now(); continue;
         }
@@ -208,7 +326,7 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         match worker.prepare_wait(background || (!result.blocked && !worker.quiescent())) {
             Ok(true) => { thread.yield_now(); continue; }
             Ok(false) => (),
-            Err(_) => { drop(worker); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+            Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
         }
         thread.wait(&channel.token, deadline, &mut || channel.epoch.load(Ordering::Acquire) == observed
             && irq_observed.is_none_or(|irq| irq.is_current()));
@@ -217,10 +335,18 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
 struct Capture {
     owner: &'static BrowserOwner,
     channel: Arc<Channel>,
-    delivery: Option<Delivery>,
+    output: Captured,
     cpp: u64,
     total: u64,
     headers: Vec<aluminos_browser_services::Header>,
+}
+enum Captured { Http(Delivery), WebSocket(WsOutput) }
+pub(crate) fn capture_ws(owner: &'static BrowserOwner, channel: Arc<Channel>, id: u64, event: WsOutput) -> aluminos_executor::Task {
+    owner.assert_owner();
+    task(Capture { owner, channel, output: Captured::WebSocket(event), cpp: id, total: 0, headers: Vec::new() })
+}
+fn task(capture: Capture) -> aluminos_executor::Task {
+    aluminos_executor::Task { capture: Box::into_raw(Box::new(capture)).cast(), run: Some(deliver), destroy: Some(destroy) }
 }
 pub(crate) fn capture(owner: &'static BrowserOwner, channel: Arc<Channel>, cpp: u64, total: u64, delivery: Delivery) -> aluminos_executor::Task {
     owner.assert_owner();
@@ -230,8 +356,7 @@ pub(crate) fn capture(owner: &'static BrowserOwner, channel: Arc<Channel>, cpp: 
         }).collect(),
         _ => Vec::new(),
     };
-    aluminos_executor::Task { capture: Box::into_raw(Box::new(Capture { owner, channel, delivery: Some(delivery), cpp, total, headers })).cast(),
-        run: Some(deliver), destroy: Some(destroy) }
+    task(Capture { owner, channel, output: Captured::Http(delivery), cpp, total, headers })
 }
 pub(crate) fn terminal_error(terminal: &Terminal) -> u32 {
     match terminal {
@@ -245,11 +370,40 @@ unsafe extern "C" fn deliver(pointer: *mut core::ffi::c_void) {
     let capture = unsafe { &*pointer.cast::<Capture>() };
     capture.owner.assert_owner();
     let callbacks = capture.owner.callbacks();
-    crate::browser_guest::native_response_diagnostic(capture.cpp, capture.total, &capture.delivery.as_ref().expect("HTTP lease").completion().output);
+
     // SAFETY: admitted synchronous nonthrowing callbacks borrow the retained
     // native buffers/descriptors only for this call; no lock or IRQ mask spans it.
     unsafe {
-        match &capture.delivery.as_ref().expect("HTTP lease").completion().output {
+        let delivery = match &capture.output {
+            Captured::Http(delivery) => delivery,
+            Captured::WebSocket(event) => {
+                use aluminos_browser_services::Bytes;
+                let id = capture.cpp;
+                match event {
+                    WsOutput::Destination(answer) => {
+                        let aliases: Vec<_> = answer.aliases.iter().map(|name| Bytes::from_slice(name.as_bytes())).collect();
+                        aluminos_browser_v2_ws_destination(id, aliases.as_ptr(), aliases.len(), answer.addresses.as_ptr().cast(), answer.addresses.len());
+                    }
+                    WsOutput::Event(WsEvent::Connected { protocol, .. }) =>
+                        aluminos_browser_v2_ws_event(id, 0, 0, 0, Bytes::from_slice(protocol.as_deref().unwrap_or("").as_bytes())),
+                    WsOutput::Event(WsEvent::Message { is_text, data }) =>
+                        aluminos_browser_v2_ws_event(id, 1, 0, u8::from(*is_text), Bytes::from_slice(data)),
+                    WsOutput::Event(WsEvent::Error(error)) => {
+                        let code = match error {
+                            WsError::InvalidHandshake | WsError::UnsupportedExtension => 1,
+                            WsError::Closed | WsError::InvalidFrame | WsError::InvalidUtf8 => 2,
+                            _ => 0,
+                        };
+                        aluminos_browser_v2_ws_event(id, 2, code, 0, Bytes::from_slice(&[]));
+                    }
+                    WsOutput::Event(WsEvent::Closed { code, reason, clean }) =>
+                        aluminos_browser_v2_ws_event(id, 3, *code, u8::from(*clean), Bytes::from_slice(reason.as_bytes())),
+                }
+                return;
+            }
+        };
+        crate::browser_guest::native_response_diagnostic(capture.cpp, capture.total, &delivery.completion().output);
+        match &delivery.completion().output {
             Output::Data(Data::Destination(answer)) => {
                 let aliases: Vec<_> = answer.aliases.iter().map(|name| aluminos_browser_services::Bytes::from_slice(name.as_bytes())).collect();
                 aluminos_browser_v2_destination(capture.cpp, aliases.as_ptr(), aliases.len(), answer.addresses.as_ptr().cast(), answer.addresses.len());
@@ -262,16 +416,20 @@ unsafe extern "C" fn deliver(pointer: *mut core::ffi::c_void) {
 }
 unsafe extern "C" fn destroy(pointer: *mut core::ffi::c_void) {
     // SAFETY: matching exactly-once owner destructor after callback return.
-    let mut capture = unsafe { Box::from_raw(pointer.cast::<Capture>()) };
+    let capture = unsafe { Box::from_raw(pointer.cast::<Capture>()) };
     capture.owner.assert_owner();
-    let channel = capture.channel.clone();
-    let delivery = capture.delivery.take().expect("HTTP lease retirement");
-    drop(capture); // release descriptors/capture before lease acknowledgment
-    channel.acknowledge(delivery); // final non-reentrant action, no foreign calls
+    let Capture { channel, output, headers, .. } = *capture;
+    drop(headers);
+    match output {
+        Captured::Http(delivery) => channel.acknowledge(delivery),
+        Captured::WebSocket(event) => { drop(event); channel.ack_ws(); }
+    }
 }
 
 impl crate::usb_storage::RequestWake for Channel{fn request(&self){self.irq_wake();}}
 
 unsafe extern "C" {
+    fn aluminos_browser_v2_ws_event(id: u64, kind: u32, code: u16, flag: u8, data: aluminos_browser_services::Bytes);
+    fn aluminos_browser_v2_ws_destination(id: u64, aliases: *const aluminos_browser_services::Bytes, count: usize, addresses: *const u8, address_count: usize);
     fn aluminos_browser_v2_destination(id: u64, aliases: *const aluminos_browser_services::Bytes, count: usize, addresses: *const u8, address_count: usize);
 }

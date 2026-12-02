@@ -100,6 +100,124 @@ AluminosBrowserBytes borrow(StringView bytes)
     return { reinterpret_cast<uint8_t const*>(bytes.characters_without_null_termination()), bytes.length() };
 }
 }
+namespace {
+struct SocketState final : RefCounted<SocketState> {
+    SocketState(URL::URL url, NativeWebSocketCallbacks callbacks) : url(move(url)), callbacks(move(callbacks)) { }
+    URL::URL url;
+    NativeWebSocketCallbacks callbacks;
+};
+HashMap<u64, NonnullRefPtr<SocketState>> sockets;
+RefPtr<SocketState> socket_state(u64 id)
+{
+    assert_owner();
+    auto it = sockets.find(id);
+    if (it == sockets.end()) return {};
+    return it->value;
+}
+class SocketOperation final : public NativeWebSocketOperation {
+public:
+    explicit SocketOperation(u64 id) : m_id(id) { }
+    ~SocketOperation() override { cancel(); }
+    bool decide(bool allowed) override { return control(ALUMINOS_WS_DECIDE, allowed, {}); }
+    bool send(bool text, ReadonlyBytes bytes) override { return control(ALUMINOS_WS_SEND, text, { bytes.data(), bytes.size() }); }
+    bool close(u16 code, ByteString const& reason) override { return control(ALUMINOS_WS_CLOSE, code, borrow(reason)); }
+    void cancel() override
+    {
+        assert_owner();
+        if (sockets.remove(m_id)) aluminos_browser_v2_ws_control(m_id, ALUMINOS_WS_CANCEL, 0, {});
+    }
+private:
+    bool control(u32 op, u16 argument, AluminosBrowserBytes bytes)
+    {
+        assert_owner();
+        return sockets.contains(m_id) && aluminos_browser_v2_ws_control(m_id, op, argument, bytes) == 0;
+    }
+    u64 m_id;
+};
+}
+ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> KernelHttpBackend::connect_websocket(NativeWebSocketRequest const& request, NativeWebSocketCallbacks callbacks)
+{
+    assert_owner();
+    m_driver.assert_owner();
+    if (request.proxy.has_value() && (request.proxy->type != HTTP::Proxy::Type::HTTP || !request.proxy->userinfo.is_empty()))
+        return Error::from_errno(ENOTSUP);
+    auto strings = [](Vector<ByteString> const& values) -> ErrorOr<Vector<AluminosBrowserBytes>> {
+        Vector<AluminosBrowserBytes> result;
+        TRY(result.try_ensure_capacity(values.size()));
+        for (auto const& value : values) result.unchecked_append(borrow(value));
+        return result;
+    };
+    auto protocols = TRY(strings(request.protocols));
+    auto extensions = TRY(strings(request.extensions));
+    Vector<AluminosBrowserHeader> headers;
+    TRY(headers.try_ensure_capacity(request.headers.size()));
+    for (auto const& field : request.headers) headers.unchecked_append({ borrow(field.name), borrow(field.value) });
+    auto url = request.url.serialize();
+    AluminosBrowserWebSocket descriptor { borrow(url), borrow(request.origin), protocols.data(), protocols.size(),
+        extensions.data(), extensions.size(), headers.data(), headers.size(), {}, 0, request.include_credentials };
+    if (request.proxy.has_value()) {
+        descriptor.proxy_host = borrow(request.proxy->host);
+        descriptor.proxy_port = request.proxy->port;
+    }
+    auto state = adopt_ref(*new SocketState(request.url, move(callbacks)));
+    auto id = aluminos_browser_v2_ws_connect(descriptor);
+    if (!id) return Error::from_errno(EIO);
+    sockets.set(id, move(state));
+    return make<SocketOperation>(id);
+}
+static bool decode_destination(URL::URL const& original, AluminosBrowserBytes const* names, size_t count,
+    u8 const* ips, size_t ip_count, Vector<URL::URL>& aliases, Vector<String>& addresses)
+{
+    for (size_t i = 0; i < count; ++i) {
+        auto host = URL::Parser::parse_host(StringView(reinterpret_cast<char const*>(names[i].data), names[i].size));
+        if (!host.has_value()) return false;
+        auto url = original;
+        url.set_host(*host);
+        aliases.append(move(url));
+    }
+    for (size_t i = 0; i < ip_count; ++i) {
+        auto ip = ips + 4 * i;
+        addresses.append(MUST(String::formatted("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])));
+    }
+    return true;
+}
+extern "C" void aluminos_browser_v2_ws_destination(u64 id, AluminosBrowserBytes const* names, size_t count, u8 const* ips, size_t ip_count)
+{
+    auto state = socket_state(id);
+    if (!state) return;
+    Vector<URL::URL> aliases;
+    Vector<String> addresses;
+    if (!decode_destination(state->url, names, count, ips, ip_count, aliases, addresses)) {
+        aluminos_browser_v2_ws_control(id, ALUMINOS_WS_DECIDE, false, {});
+        return;
+    }
+    state->callbacks.destination(move(aliases), move(addresses));
+}
+extern "C" void aluminos_browser_v2_ws_event(u64 id, u32 kind, u16 code, u8 flag, AluminosBrowserBytes data)
+{
+    auto state = socket_state(id);
+    if (!state) return;
+    switch (kind) {
+    case ALUMINOS_WS_CONNECTED:
+        state->callbacks.connected(ByteString(reinterpret_cast<char const*>(data.data), data.size));
+        break;
+    case ALUMINOS_WS_MESSAGE: {
+        auto bytes = ByteBuffer::copy({ data.data, data.size });
+        if (bytes.is_error()) {
+            sockets.remove(id);
+            aluminos_browser_v2_ws_control(id, ALUMINOS_WS_CANCEL, 0, {});
+            state->callbacks.error(2);
+            state->callbacks.closed(1006, {}, false);
+        } else state->callbacks.message(flag, bytes.release_value());
+        break;
+    }
+    case ALUMINOS_WS_ERROR: state->callbacks.error(code); break;
+    case ALUMINOS_WS_CLOSED:
+        sockets.remove(id);
+        state->callbacks.closed(code, ByteString(reinterpret_cast<char const*>(data.data), data.size), flag);
+        break;
+    }
+}
 KernelHttpBackend::KernelHttpBackend(Driver driver) : m_driver(driver)
 {
     VERIFY(driver.assert_owner && driver.start && driver.pause && driver.cancel);
@@ -149,20 +267,10 @@ void KernelHttpBackend::destination(u64 id, AluminosBrowserBytes const* names, s
     if (!state) return;
     Vector<URL::URL> aliases;
     Vector<String> addresses;
-    for (size_t i = 0; i < count; ++i) {
-        auto host = URL::Parser::parse_host(StringView(reinterpret_cast<char const*>(names[i].data), names[i].size));
-        if (!host.has_value()) {
-            state->driver.cancel(id);
-            finish(id, ALUMINOS_BROWSER_NETWORK_DNS);
-            return;
-        }
-        auto url = state->url;
-        url.set_host(*host);
-        aliases.append(move(url));
-    }
-    for (size_t i = 0; i < ip_count; ++i) {
-        auto ip = ips + 4 * i;
-        addresses.append(MUST(String::formatted("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])));
+    if (!decode_destination(state->url, names, count, ips, ip_count, aliases, addresses)) {
+        state->driver.cancel(id);
+        finish(id, ALUMINOS_BROWSER_NETWORK_DNS);
+        return;
     }
     state->callbacks.destination(move(aliases), move(addresses));
 }

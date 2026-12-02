@@ -21,7 +21,12 @@ bool camera_preview(SDL_CameraID id)
             best_distance = distance;
         }
     }
-    if (best) camera = SDL_OpenCamera(id, best);
+    Uint64 frame_interval_ms = 16;
+    if (best) {
+        if (best->framerate_numerator > 0)
+            frame_interval_ms = SDL_max(1, (Uint64)1000 * best->framerate_denominator / best->framerate_numerator);
+        camera = SDL_OpenCamera(id, best);
+    }
     SDL_free(modes);
     if (!camera)
         return SDL_SetError("Could not open a YUY2 camera stream");
@@ -49,7 +54,8 @@ bool camera_preview(SDL_CameraID id)
         }
         SDL_Surface *frame = SDL_AcquireCameraFrame(camera, NULL);
         if (!frame) {
-            SDL_Delay(4);
+            // Leave events queued for the handlers above. Shutdown also sets an atomic flag.
+            SDL_WaitEventTimeout(NULL, (Sint32)SDL_min(frame_interval_ms, 32));
             continue;
         }
         if (!texture) {

@@ -1,13 +1,13 @@
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
 @@ -44,6 +44,7 @@
-     virtual PresentationId presentation_id() const = 0;
-     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
+ class NativePresentationClient {
+ public:
      virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) { VERIFY_NOT_REACHED(); }
 +    virtual void did_unbind_native_context(Web::CompositorContextId) { }
      virtual bool accepts_native_surfaces() const { return false; }
      virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
-     virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
+ };
 --- a/Services/Compositor/ConnectionFromPresentation.h
 +++ b/Services/Compositor/ConnectionFromPresentation.h
 @@ -53,6 +53,7 @@
@@ -48,15 +48,15 @@
              auto* client = state_of(host).presentation_if_present(PresentationId { id });
 --- a/Services/Compositor/Rust/src/raster_host.rs
 +++ b/Services/Compositor/Rust/src/raster_host.rs
-@@ -381,6 +381,7 @@
-     /// Arguments: the context, the kind and size of the store, the window server that shows it, if one does, and where
-     /// the store is written.
+@@ -251,6 +251,7 @@
+     /// Makes a store of the context, writing what it made. Answers false where none could be made.
+     /// Arguments: the context, the kind and size of the store, and where the store is written.
      pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
 +    pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
      pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64),
-     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut FfiNewStore) -> bool,
      /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
-@@ -767,6 +768,11 @@
+@@ -590,6 +591,16 @@
      pub fn accepts_native_surfaces(&self, presentation: u64) -> bool {
          // SAFETY: the raster host owns the presentation registry.
          unsafe { (self.0.accepts_native_surfaces)(self.host(), presentation) }
@@ -65,12 +65,17 @@
 +    pub fn unbind_native_context(&self, presentation: u64, context: CompositorContextId) {
 +        // SAFETY: the host resolves the presentation ID against its live registry.
 +        unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
++    }
++
++    pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64) {
++        // SAFETY: the live presentation owns the published stores for this context.
++        unsafe { (self.0.present_native_frame)(self.host(), presentation, context.0, content, damage, bitmap, scale) }
      }
  
-     pub fn present_native_frame(&self, presentation: u64, context: CompositorContextId, content: IntRect, damage: IntRect, bitmap: i32, scale: f64) {
+     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
 --- a/Services/Compositor/Rust/src/core/presenting.rs
 +++ b/Services/Compositor/Rust/src/core/presenting.rs
-@@ -956,10 +956,11 @@
+@@ -928,10 +928,11 @@
          let Some(context) = self.context_if_present(context_id) else {
              return;
          };
@@ -83,5 +88,5 @@
          context.borrow_mut().set_bound_presentation(None);
 +        self.raster.unbind_native_context(presentation.0, context_id);
          for present in self.async_presents.borrow_mut().iter_mut() {
-             if present.context_id == context_id {
-                 present.publish_to_presentation = false;
+             if present.delivery.context_id == context_id {
+                 present.delivery.publish_to_presentation = false;

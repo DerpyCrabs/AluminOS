@@ -1,6 +1,6 @@
 --- a/Libraries/LibMedia/PlaybackManager.cpp
 +++ b/Libraries/LibMedia/PlaybackManager.cpp
-@@ -26,12 +26,23 @@
+@@ -27,12 +27,23 @@
  #include "PlaybackManager.h"
  
  namespace Media {
@@ -24,8 +24,8 @@
      return *registrations;
  }
  
-@@ -211,7 +222,7 @@
-     auto promise = AddMediaSourcePromise::construct();
+@@ -240,7 +251,7 @@
+     m_media_sources_being_added.append({ .promise = promise.ptr(), .demuxer = nullptr });
  
      // The promise's reference count is not atomic, so it must only be moved to and from the thread.
 -    auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), stream, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
@@ -33,7 +33,7 @@
          auto demuxer_or_error = create_demuxer(stream);
          if (demuxer_or_error.is_error()) {
              reject_media_source(move(self), move(promise), main_thread_event_loop, demuxer_or_error.release_error());
-@@ -222,9 +233,15 @@
+@@ -251,9 +262,15 @@
          if (maybe_error.is_error())
              reject_media_source(move(self), move(promise), main_thread_event_loop, maybe_error.release_error());
          return 0;
@@ -50,8 +50,8 @@
      return promise;
  }
  
-@@ -235,14 +252,20 @@
-     auto promise = AddMediaSourcePromise::construct();
+@@ -265,14 +282,20 @@
+     m_media_sources_being_added.append({ .promise = promise.ptr(), .demuxer = demuxer });
  
      // The promise's reference count is not atomic, so it must only be moved to and from the thread.
 -    auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), demuxer, &main_thread_event_loop, promise = promise] mutable -> intptr_t {

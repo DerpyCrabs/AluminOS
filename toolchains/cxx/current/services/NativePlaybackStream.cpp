@@ -123,6 +123,7 @@ public:
     NonnullRefPtr<Promise> discard_buffer_and_suspend() override { return command(Operation::Discard); }
     NonnullRefPtr<Promise> set_volume(double volume) override { return command(Operation::Volume, volume); }
     void notify_data_available() override { MutexLocker lock(m_mutex); m_wake.signal(); }
+    void set_on_output_lost(Function<void()> callback) override { m_on_output_lost = move(callback); }
 private:
     void complete(NonnullRefPtr<Promise> promise, bool success)
     {
@@ -147,11 +148,21 @@ private:
         complete(promise, false);
         return promise;
     }
+    bool open_lease()
+    {
+        m_token = m_api.open();
+        if (!m_token) return false;
+        m_geometry = m_api.clock(m_token);
+        return m_geometry.status == 1 && m_geometry.period_frames && m_geometry.period_frames <= 48000
+            && m_geometry.buffer_frames >= (m_api.completion_clock ? 1 : 2) * m_geometry.period_frames;
+    }
     bool begin()
     {
         if (m_running) return true;
-        m_token = m_api.open();
-        if (!m_token || m_api.set_level(m_token, m_gain, m_gain == 0) || m_api.begin(m_token)) return false;
+        if (!open_lease()) return false;
+        m_float.resize(m_geometry.period_frames * 2);
+        m_pcm.resize(m_geometry.period_frames * 2);
+        if (m_api.set_level(m_token, m_gain, m_gain == 0) || m_api.begin(m_token)) return false;
         m_running = true;
         m_last_data = 0;
         return true;
@@ -203,20 +214,13 @@ private:
     }
     intptr_t run()
     {
-        m_token = m_api.open();
-        auto geometry = m_token ? m_api.clock(m_token) : AluminOSAudioClock {};
-        bool healthy = m_token && geometry.status == 1 && geometry.period_frames
-            && geometry.period_frames <= 48000 && geometry.buffer_frames >= (m_api.completion_clock ? 1 : 2) * geometry.period_frames;
-        if (healthy) {
-            // Suspended tabs must not monopolize the physical device. Probe its
-            // format, then acquire an exclusive lease only for active playback.
-            healthy = m_api.close(m_token) == 0;
+        bool healthy;
+        if (m_playing) {
+            healthy = begin();
+        } else {
+            // Suspended tabs probe availability without retaining the device.
+            healthy = open_lease() && m_api.close(m_token) == 0;
             if (healthy) m_token = 0;
-        }
-        if (healthy) {
-            m_float.resize(geometry.period_frames * 2);
-            m_pcm.resize(geometry.period_frames * 2);
-            if (m_playing) healthy = begin();
         }
         { MutexLocker lock(m_mutex); m_failed = !healthy; m_ready = true; m_wake.broadcast(); }
         while (healthy) {
@@ -240,7 +244,7 @@ private:
             }
             m_phase.store(WorkerPhase::Clock);
             auto clock = m_api.clock(m_token);
-            if (clock.status || clock.period_frames != geometry.period_frames || clock.buffer_frames != geometry.buffer_frames
+            if (clock.status || clock.period_frames != m_geometry.period_frames || clock.buffer_frames != m_geometry.buffer_frames
                 || clock.next_frame < clock.played_frames || (!m_api.completion_clock && clock.next_frame < clock.buffer_frames)) { healthy = false; break; }
             if (!m_playing && !m_period_staged && native_audio_drain_ready(clock.played_frames, clock.next_frame, m_last_data, m_api.drain_padding_frames, m_api.completion_clock)) {
                 healthy = end();
@@ -299,7 +303,7 @@ private:
         }
         for (auto& command : abandoned) complete(command.promise, false);
         if (!healthy) m_loop.deferred_invoke([notification = m_notification] {
-            if (auto* stream = notification->stream; stream && stream->on_output_lost) stream->on_output_lost();
+            if (auto* stream = notification->stream; stream && stream->m_on_output_lost) stream->m_on_output_lost();
         });
         m_phase.store(WorkerPhase::Exited);
         AluminOS::native_diagnostic( "native-audio teardown worker-exit healthy=%u\n", healthy);
@@ -319,11 +323,13 @@ private:
     bool m_ready { false }, m_failed { false }, m_stopping { false };
     // Worker-only after start().
     bool m_playing { false }, m_running { false };
+    AluminOSAudioClock m_geometry {};
     u64 m_token { 0 }, m_last_data { 0 };
     u8 m_gain { 100 };
     Vector<float> m_float;
     Vector<i16> m_pcm;
     Vector<NonnullRefPtr<Promise>> m_drains;
+    Function<void()> m_on_output_lost;
 };
 static uint32_t tone_control(uint32_t action)
 {

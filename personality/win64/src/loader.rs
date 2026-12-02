@@ -3,6 +3,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 #[derive(Debug)]
 pub struct LoadedImagePlan {
+    pub exports: Option<ExportDirectory>,
+    pub is_dll: bool,
+    pub imports_dlls: Vec<alloc::string::String>,
     pub image: Vec<u8>,
     pub load_base: u64,
     pub entry_va: u64,
@@ -75,7 +78,14 @@ impl LoadedImagePlan {
         Ok(Self {
             image,
             load_base,
-            entry_va: load_base + pe.entry_rva as u64,
+            exports: pe.exports.clone(),
+            is_dll: pe.is_dll,
+            imports_dlls: pe.imported_dll_names(),
+            entry_va: if pe.is_dll && pe.entry_rva == 0 {
+                0
+            } else {
+                load_base + pe.entry_rva as u64
+            },
             tls,
             tls_template,
             pdata: pe.directories[3].range()?,

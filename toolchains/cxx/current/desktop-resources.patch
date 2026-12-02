@@ -1,6 +1,310 @@
+--- a/panel/applet-button.css
++++ b/panel/applet-button.css
+@@ -1,12 +1,4 @@
+ .desktop.panel-document { background: var(--pref-bg); }
+-.panel .vpn-button.active { color: var(--pref-focus); }
+-.panel .vpn-button.limit { color: var(--color-orange-500, #d49a6a); }
+-.panel .vpn-button span {
+-  max-width: 12ch;
+-  overflow: hidden;
+-  text-overflow: ellipsis;
+-  white-space: nowrap;
+-}
+
+ .laptop-panel .panel-trailing {
+   flex: 0 0 auto;
+--- a/panel/applet-button.tsx
++++ b/panel/applet-button.tsx
+@@ -8,10 +8,8 @@
+ import Cloud from "@effectweb/lucide/icons/cloud";
+ import Update from "@effectweb/lucide/icons/refresh-cw";
+ import Bell from "@effectweb/lucide/icons/bell";
+-import Backup from "@effectweb/lucide/icons/history";
+ import Agent from "@effectweb/lucide/icons/bot";
+ import Bluetooth from "@effectweb/lucide/icons/bluetooth";
+-import VPN from "@effectweb/lucide/icons/shield-check";
+ import Tasks from "@effectweb/lucide/icons/list-checks";
+ import Moon from "@effectweb/lucide/icons/moon";
+ import Power from "@effectweb/lucide/icons/power";
+@@ -27,11 +25,9 @@
+   weather: ["Weather", Cloud],
+   updates: ["Updates", Update],
+   notifications: ["Notifications", Bell],
+-  backups: ["Time Machine", Backup],
+   agents: ["Agents", Agent],
+   bluetooth: ["Bluetooth", Bluetooth],
+   network: ["Network", Wifi],
+-  vpn: ["VPN", VPN],
+   sound: ["Sound", Sound],
+   tasks: ["Tasks", Tasks],
+   blackout: ["Black out screen", Moon],
+--- a/panel/panel.tsx
++++ b/panel/panel.tsx
+@@ -1,7 +1,6 @@
+ import {ServiceSubpage, serviceHeading, serviceLine, serviceRow, serviceSwitch} from "./service-actions";
+ import {noticeBanner, type Notice} from "./notification";
+ import Wifi from "@effectweb/lucide/icons/wifi";
+-import Tunnel from "@effectweb/lucide/icons/shield-check";
+ import {setInputMethod} from "@derpycrabs/ui/input-method";
+ import {trackKeyboardNavigation} from "@/lib/ui/keyboard-navigation";
+ import {sessionRequest, followState} from "./session";
+@@ -12,7 +11,6 @@
+ import { wirelessMenu, type WifiRadio, type WifiView } from "./wireless";
+ import {pageTransition, watchMenuKeys} from "./menu-navigation";
+ import CheckLayout from "@effectweb/lucide/icons/check";
+-import {vpnButton, vpnMenu, type VpnPage} from "./vpn";
+ import {deviceLinkMenu, type LinkState, type LinkBrowser} from "./device-link";
+ import {weatherButton, weatherMenu, type WeatherStatus} from "./weather";
+ import {updatesMenu, type UpdateStatus} from "./updates";
+@@ -20,7 +18,6 @@
+ import {taskList, type Task} from "../src/task-list";
+ import {trayButtons, trayMenu, type TrayItem} from "./tray";
+ import {scrollPanelRow, taskButtons, taskMenu, watchPopover, menuTrigger, showDesktop} from "./taskbar";
+-import {backupView, backupHome, type BackupState, type BackupView} from "./backups";
+ import {createResourceNavigation, resources, resourceHome, type ResourceSample, type Usage, type Metrics, type Detail} from "./resources";
+ import {worldClock, calendar} from "../src/time-applets";
+ import {agentsMenu, type CodexUsage} from "./agents";
+@@ -37,7 +34,6 @@
+ import Muted from "@effectweb/lucide/icons/volume-x";
+ import Trash from "@effectweb/lucide/icons/trash-2";
+ import CheckCircle from "@effectweb/lucide/icons/circle-check";
+-import Backup from "@effectweb/lucide/icons/history";
+ import Bell from "@effectweb/lucide/icons/bell";
+ import X from "@effectweb/lucide/icons/x";
+ import BellOff from "@effectweb/lucide/icons/bell-off";
+@@ -46,7 +42,7 @@
+ import "../src/desktop-chrome.css";
+ import "../src/time-applets.css";
+
+-interface Status extends LauncherState, VpnPage {
++interface Status extends LauncherState {
+   clipboardItems?: {id:number; preview:string}[];
+   clipboardRestoring: boolean;
+   header?: GroupState["header"];
+@@ -67,6 +63,7 @@
+   players: Player[];
+   bluetooth: Bluez | null;
+   library?: string;
++  canReboot?: boolean;
+   notificationsAvailable: boolean;
+   dnd: boolean;
+   notices: Notice[];
+@@ -76,8 +73,6 @@
+   titles: Record<string, string>;
+   maximized: number[];
+   time: string;
+-  backups: BackupState|null;
+-  backupView: BackupView;
+   usage: Usage|null;
+   resourceMetrics: Metrics | null;
+   detail: Detail;
+@@ -90,7 +85,6 @@
+   connection: string | null;
+   netOnline: boolean;
+   netProfiles: {id:string; kind:string; name:string; device:string; state:string; expires?:number|null}[];
+-  vpnMinutes:string; netTunnels:boolean;
+   wifiEnabled: boolean | null;
+   wifiRadios: WifiRadio[];
+   wifiView: WifiView|null;
+@@ -138,12 +132,11 @@
+   catalogReady: false, applications: [], weather:null,
+   desktop: null,
+   titles: {}, maximized: [], taskApps: {},
+-  backups: null, backupView:backupHome,
+   usage: null, resourceMetrics: null, detail: resourceHome,
+   time: "", clockMinute: Date.now(), clockOffset: 0, calendarOffset: 0, power: null, powerProfiles: null,
+   agents: null,
+   connection: null,
+-  wifiRadios:[], wifiView:null, networkGeneration:null, networkOperation:null, netOnline:false, netProfiles: [], wifiEnabled: null, vpnMinutes:"255", netTunnels:false, vpnNow:Date.now(), vpnServices:null, vpnTab:params.get("vpnTab")==="bcs" ? "bcs" : "home", vpnSelection:"", vpnGateways:false,
++  wifiRadios:[], wifiView:null, networkGeneration:null, networkOperation:null, netOnline:false, netProfiles: [], wifiEnabled: null,
+   volume: null,
+   muted: null,
+   error: "",
+@@ -257,70 +250,36 @@
+       if (next) void switchTo({ type: "switch", output, to: next[0] });
+   }}>{buttons}</nav>;
+ }
+-const backup = backupView(v=>navigateService({backupView:v}, v.page === "home" ? 0 : v.page === "snapshot"
+-  ? 2 + v.dir.split("/").filter(Boolean).length + Number(v.restoring) : 1, v.loading),action);
+ const launcher = createLauncher(change => owner.patch(change), action, output);
+-let vpnTick = 0;
+-function syncVpnClock(status:Status) {
+-  const timed = (menu === "network" && status.netProfiles.some(profile=>profile.expires)) ||
+-    ((menu === "vpn" || (!menu && status.desktop?.panels[output]?.includes("vpn"))) && status.vpnServices?.bcs.phase === "connected");
+-  if (timed && !vpnTick) {
+-    owner.patch({vpnNow:Date.now()});
+-    vpnTick=window.setInterval(()=>owner.patch({vpnNow:Date.now()}),1000);
+-  }
+-  if (!timed && vpnTick) { window.clearInterval(vpnTick); vpnTick=0; }
+-}
+ function connections(m: Status) {
+   const statusText=m.error || m.networkOperation?.message || "";
+   if (m.wifiView && m.wifiEnabled) {
+     return wirelessMenu(m.wifiRadios,m.networkGeneration,m.wifiView,v=>navigateService({wifiView:v},v?.target ? 2 : v ? 1 : 0),
+       command=>void action({network:{generation:m.networkGeneration,...command}}),statusText);
+   }
+-  const vpn = m.netTunnels;
+   const offline = !m.netOnline;
+-  const seconds = Math.round(Number(m.vpnMinutes)*60);
+-  const allowedKinds = ["802-3-ethernet", "802-11-wireless", "vpn", "wireguard"];
++  const allowedKinds = ["802-3-ethernet", "802-11-wireless"];
+   const profiles = m.netProfiles.filter(p => allowedKinds.includes(p.kind) &&
+-    ["vpn", "wireguard"].includes(p.kind) === vpn &&
+     (p.kind !== "802-11-wireless" || m.wifiEnabled));
+-  function remaining(expires:number) {
+-    const seconds=Math.max(0,Math.ceil((expires-m.vpnNow)/1000));
+-    return seconds<=60 ? seconds+" s" : Math.ceil(seconds/60)+" min";
+-  }
+   const profileRow = (p:Status["netProfiles"][number])=>{
+     const active = p.state === "activated";
+-    const disabled = (!!p.state && !active) || (vpn && offline && !p.device);
++    const disabled = (!!p.state && !active);
+     const toggle = ()=>void action({network:{generation:m.networkGeneration,profile:p.id,connect:!p.device}});
+     if (p.kind === "802-3-ethernet") return serviceSwitch(p.name,active,toggle,Ethernet,disabled,p.device || p.name);
+     const ap = m.wifiRadios.flatMap(r=>r.networks).find(ap=>ap.saved === p.id);
+-    return serviceRow(p.name,toggle,{active,disabled,icon:vpn ? Tunnel : Wifi,
+-      detail:active ? (vpn ? p.device : "Connected") : p.state || (ap ? ap.strength + "%" : undefined),
++    return serviceRow(p.name,toggle,{active,disabled,icon:Wifi,
++      detail:active ? "Connected" : p.state || (ap ? ap.strength + "%" : undefined),
+       title:(active ? "Disconnect from " : "Connect to ") + p.name});
+   };
+-  const rows = <>
+-    {vpn && offline && <small class="inline-state">{m.connection===null ? "NetworkManager unavailable" : "Network offline"}</small>}
+-    {!vpn && profiles.filter(p=>p.kind === "802-3-ethernet").map(profileRow)}
+-    {!vpn && m.wifiEnabled !== null && serviceSwitch("Wi-Fi",m.wifiEnabled,
+-      ()=>void action({network:{generation:m.networkGeneration,wifi:!m.wifiEnabled}}),Wifi,false,"Wi-Fi radio")}
+-    {vpn && !offline && profiles.some(p=>!p.device) && <label>Timed connection (minutes)
+-      <input aria-label="Timed connection minutes" type="text" inputmode="decimal" value={m.vpnMinutes}
+-        onInput={(e:Event)=>owner.patch({vpnMinutes:(e.currentTarget as HTMLInputElement).value})}/>
+-    </label>}
+-    <div class="wireless-networks">{profiles.filter(p=>p.kind !== "802-3-ethernet").map(p=><>
+-      {profileRow(p)}
+-      {vpn && p.state === "activated" && serviceLine("Session remaining",p.expires
+-        ? (m.vpnNow>p.expires+5000 ? "Disconnect overdue" : remaining(p.expires)) : "No local time limit")}
+-      {vpn && !offline && !p.device && serviceRow("Connect "+p.name+" for "+m.vpnMinutes+" min",
+-        ()=>void action({network:{generation:m.networkGeneration,profile:p.id,connect:true,seconds}}),
+-        {disabled:!Number.isSafeInteger(seconds)||seconds<=0})}
+-    </>)}</div>
+-    {!vpn && m.wifiEnabled && serviceRow("Nearby networks",()=>navigateService({wifiView:{}},1),{icon:Wifi,link:true})}
+-    {!vpn && m.netProfiles.some(p=>["vpn","wireguard"].includes(p.kind)) &&
+-      serviceRow("NetworkManager tunnels",()=>navigateService({netTunnels:true},1),{icon:Tunnel,link:true})}
+-    {!vpn && offline && <small class="inline-state"><Offline size={14}/>{m.connection === null ? "NetworkManager unavailable" : "Offline"}</small>}
++  return <>
++    {profiles.filter(p=>p.kind === "802-3-ethernet").map(profileRow)}
++    {m.wifiEnabled !== null && serviceLine("Wi-Fi radio",m.wifiEnabled ? "Enabled" : "Disabled")}
++    {m.netOnline && serviceLine("Connection",m.connection ?? "")}
++    <div class="wireless-networks">{profiles.filter(p=>p.kind !== "802-3-ethernet").map(profileRow)}</div>
++    {m.wifiEnabled && serviceRow("Nearby networks",()=>navigateService({wifiView:{}},1),{icon:Wifi,link:true})}
++    {offline && <small class="inline-state"><Offline size={14}/>{m.connection === null ? "NetworkManager unavailable" : "Offline"}</small>}
+     {statusText && <small class="inline-state" role="status">{statusText}</small>}
+   </>;
+-  return vpn ? new ServiceSubpage("NetworkManager tunnels",()=>navigateService({netTunnels:false},0),rows) : rows;
+ }
+ function keyboard(m: Status) {
+   return <>{m.desktop?.layouts.choices.map(([code, name]) => {
+@@ -338,11 +297,8 @@
+       <BellOff size={16} /><span>Do not disturb</span><i class="switch-track" aria-hidden="true" />
+     </button>
+     {m.notices.length ? m.notices.map(n => <div class={n.preview ? "notice-item has-preview" : "notice-item"}>
+-      {n.preview ? <img width={48} src={n.preview} alt="Screenshot preview"/> : n.icon ? <img width={16} src={n.icon} alt=""/> : n.backupIcon ? <Backup size={16} /> : <Bell size={16} />}
+-      {n.preview ? <button type="button" class="notice-body" aria-label="Open screenshot" onClick={() => { action({notice:{openScreenshot:n.id}}); }}><strong>{n.title}</strong><small>{n.body}</small></button> : n.backupHistory && Object.values(m.backups?.snapshots ?? {}).some(rows => rows.length)
+-        ? <button type="button" class="notice-body" title="Open backup history" onClick={() => { action({menu:"backups"}); }}>
+-            <strong>{n.title}</strong><small>{n.body}</small>
+-          </button>
++      {n.preview ? <img width={48} src={n.preview} alt="Screenshot preview"/> : n.icon ? <img width={16} src={n.icon} alt=""/> : <Bell size={16} />}
++      {n.preview ? <button type="button" class="notice-body" aria-label="Open screenshot" onClick={() => { action({notice:{openScreenshot:n.id}}); }}><strong>{n.title}</strong><small>{n.body}</small></button>
+         : <div><strong>{n.title}</strong><small>{n.body}</small></div>}
+       {n.actions?.map(([key,label]) => <button type="button" onClick={() => void action({notice:{id:n.id,actionKey:key}})}>{label}</button>)}
+       <button type="button" class="icon-control" title={"Dismiss " + n.title} aria-label={"Dismiss " + n.title}
+@@ -379,7 +335,6 @@
+     case "weather": return weatherButton(m.weather, e => open(key,e));
+     case "system": return panelButton(key, {usage: m.usage, activate: e => open("resources",e)});
+     case "tray": return trayButtons(m.tray,action);
+-    case "backups": return button(key);
+     case "battery": return panelButton(key, {icon: batteryIcon(m.power), title: m.power?.percent == null ? "Battery" : "Battery · " + m.power.percent + "%", activate: e => open("battery",e)});
+     case "keyboard": return panelButton(key, {value: m.desktop?.keyboard === "us" && m.desktop.panelStyles[output]?.trailingClock ? "EN" : m.desktop?.keyboard.toUpperCase(),
+       activate: e => void action(menuTrigger("keyboard", e))});
+@@ -396,8 +351,6 @@
+         icon: !m.netOnline ? Offline : active?.kind === "802-3-ethernet" ? Ethernet : undefined,
+         activate: e => open(key,e)});
+     }
+-    case "vpn": return vpnButton(m.vpnServices, m.vpnNow, e => open(key,e),
+-      () => action({vpn:{provider:"bcs",action:"disconnect"}}), !!m.desktop?.panelStyles[output]?.trailingClock);
+     case "sound": return panelButton(key, {
+       title:m.volume == null ? "Sound unavailable" : m.muted ? "Sound · Muted" : "Volume · " + m.volume,
+       icon:m.muted || m.volume === "0%" ? Muted : undefined, activate:e => open(key,e)});
+@@ -463,7 +416,6 @@
+       serviceParents.length = 0;
+       owner.patch({wifiView:null});
+     }
+-    if ("netProfiles" in status || "desktop" in status || "vpnServices" in status) syncVpnClock(owner.read());
+     if (menu === "launcher" && "library" in status && oldLibrary !== status.library) launcher.changeLibrary(owner.read());
+     if (activeApplet && menu === "projects" && status.desktop) {
+       const policy = JSON.stringify(status.desktop.applets?.projects ?? null);
+@@ -499,10 +451,9 @@
+     </>;
+     case "launcher": return launcher(m);
+     case "agents": return agentsMenu(m.agents);
+-    case "backups": return backup(m.backups,m.backupView);
+     case "resources": return resources(m.resourceMetrics, m.detail, resourceMenu!.open, command => action({resource:command}), m.error);
+     case "battery": return batteryMenu(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}));
+-    case "power": return power(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}), powerAction => void action({powerAction}));
++    case "power": return power(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}), powerAction => void action({powerAction}), m.canReboot === true);
+     case "clock": return worldClock(m.clockMinute,m.clockOffset,clockOffset=>owner.patch({clockOffset}),m.desktop?.applets?.clock?.timeZones);
+     case "calendar": return <>
+       {calendar(new Date(m.clockMinute),m.calendarOffset,calendarOffset=>owner.patch({calendarOffset}))}
+@@ -513,8 +464,6 @@
+     case "sound": return sound(m.mixer,m.players,m.taskApps,m.error,action);
+     case "bluetooth": return bluetooth(m.bluetooth,m.error,action);
+     case "network": return connections(m);
+-    case "vpn": return vpnMenu(m, change=>navigateService(change, (change.vpnTab ?? m.vpnTab) === "home" ? 0
+-      : (change.vpnGateways ?? m.vpnGateways) ? 2 : 1), action);
+     case "keyboard": return keyboard(m);
+     case "notifications": return notifications(m);
+     case "toast": return toast(m);
+@@ -688,7 +637,6 @@
+     if (menu === "agents") { void refreshAgents(); window.setInterval(refreshAgents, 300000); }
+     if (menu === "devices") void action({deviceLink:{action:"start"}});
+     if (menu === "updates") void action({updates:{refresh:true}});
+-    if (menu === "backups") void action({backup:{action:"refresh",target:"internal"}});
+   }
+   void activateApplet().catch(error => owner.patch({error:String(error)}));
+   if (menu && !["group-menu", "group-snap"].includes(params.get("page") ?? ""))
+--- a/panel/power.tsx
++++ b/panel/power.tsx
+@@ -36,7 +36,7 @@
+ function batterySummary(battery: Battery | null) {
+   const names = ["Unknown", "Charging", "Discharging", "Empty", "Fully charged", "Pending charge", "Pending discharge"];
+   if (!battery?.online) return <p role="status">Power service unavailable</p>;
+-  if (battery.percent === null) return <p>No battery</p>;
++  if (battery.percent === null) return <p role="status">{names[battery.state ?? 0]} · Charge unavailable</p>;
+   const state = names[battery.state ?? 0];
+   const source = battery.onBattery == null ? state : battery.onBattery ? "On battery power" : "On AC power";
+   const remaining = battery.minutes > 0 ? ` · ${battery.minutes} min ${battery.state === 1 ? "to full charge" : "remaining"}` : "";
+@@ -62,9 +62,9 @@
+   </div>;
+ }
+
+-export function power(battery: Battery | null, profiles: PowerProfiles | null, error: string, choose: (id:string)=>void, run: (action:string)=>void) {
++export function power(battery: Battery | null, profiles: PowerProfiles | null, error: string, choose: (id:string)=>void, run: (action:string)=>void, canReboot: boolean) {
+   return <div class="power-menu">
+-    {battery?.online && battery.percent !== null && batterySummary(battery)}
++    {battery && batterySummary(battery)}
+     {profiles && <div class="power-modes" role="group" aria-label="Power mode">
+       {modes.filter(mode => profiles.available.includes(mode.id)).map(({id, label, icon: Icon}) =>
+         <button type="button" aria-pressed={id === profiles.active} onClick={() => choose(id)}>
+@@ -72,7 +72,7 @@
+         </button>)}
+     </div>}
+     <div class="power-actions" role="group" aria-label="Session">
+-      {[["lock", "Lock"], ["suspend", "Suspend"], ["reboot", "Reboot"], ["power_off", "Power Off"]].map(([id, label]) =>
++      {[["reboot", "Reboot"], ["power_off", "Power Off"]].filter(([id]) => id !== "reboot" || canReboot).map(([id, label]) =>
+         <button type="button" class="pref-button" onClick={() => run(id)}>{label}</button>)}
+     </div>
+     {error && <small role="alert">{error}</small>}
 --- a/panel/resources.tsx
 +++ b/panel/resources.tsx
-@@ -42,6 +42,13 @@
+@@ -43,6 +43,13 @@
  }
  export interface Metrics extends Usage {
    cpuTemperature?: number | null;
@@ -14,11 +318,11 @@
    architecture?: string;
    memoryTotal: number;
    memoryAvailable: number;
-@@ -181,19 +188,22 @@
-             </button>)}</div>
+@@ -188,19 +195,23 @@
+           })}</div>
            <div class="resource-tools">
              {link("Disk usage",{page:"Disks"},Drive)}
--            {link("Listening ports",{page:"Listeners",label:"Listening ports"},Port,m.listenerCount+" listeners")}
+-            {link("Listening ports",{page:"Listeners",label:"Listening ports"},Port,m.listenerCount != null ? m.listenerCount+" listeners" : undefined)}
 +            {m.listenerCount != null && link("Listening ports",{page:"Listeners",label:"Listening ports"},Port,m.listenerCount+" listeners")}
              {Object.entries(m.nodes ?? {}).map(([name,node]) => link(name,{page:"Remote node",id:name,label:name},CPU,node.online ? "Online" : "Offline"))}
            </div>
@@ -37,42 +341,25 @@
 +      case "Disks": return <>{line("ext4 read",m.ext4Read.toLocaleString()+" B")}
 +        {line("ext4 written",m.ext4Written.toLocaleString()+" B")}
 +        {line("NVMe read",m.nvmeRead.toLocaleString()+" B")}
-+        {line("NVMe written",m.nvmeWritten.toLocaleString()+" B")}{m.disks?.map(d => link(d.label,{page:"Disk",id:d.id,label:d.label},Drive,
++        {line("NVMe written",m.nvmeWritten.toLocaleString()+" B")}
++        {m.disks?.map(d => link(d.label,{page:"Disk",id:d.id,label:d.label},Drive,
          d.mounted ? capacity(d.used,d.total) : "Offline"))}</>;
        case "Disk": {
          const d = m.disks?.find(d => d.id === detail.id);
---- a/panel/power.tsx
-+++ b/panel/power.tsx
-@@ -36,7 +36,7 @@
- function batterySummary(battery: Battery | null) {
-   const names = ["Unknown", "Charging", "Discharging", "Empty", "Fully charged", "Pending charge", "Pending discharge"];
-   if (!battery?.online) return <p role="status">Power service unavailable</p>;
--  if (battery.percent === null) return <p>No battery</p>;
-+  if (battery.percent === null) return <p role="status">{names[battery.state ?? 0]} · Charge unavailable</p>;
-   const state = names[battery.state ?? 0];
-   const source = battery.onBattery == null ? state : battery.onBattery ? "On battery power" : "On AC power";
-   const remaining = battery.minutes > 0 ? ` · ${battery.minutes} min ${battery.state === 1 ? "to full charge" : "remaining"}` : "";
-@@ -49,9 +49,9 @@
-   </>;
+--- a/panel/service-menu.css
++++ b/panel/service-menu.css
+@@ -20,11 +20,6 @@
+   .menu legend { padding: 0 5px; }
+   .menu fieldset button[aria-pressed="true"] { background: var(--pref-raised, #24272b); }
+
+-  .vpn-login { display: grid; gap: 10px; padding: 6px var(--spacing-inline) var(--spacing-tight); }
+-  .vpn-login label { display: grid; gap: 6px; font-size: 12px; color: var(--pref-muted); }
+-  .vpn-login input { width: 100%; min-height: 32px; padding: 6px 10px; }
+-  .vpn-login .service-action { justify-content: center; background: var(--derp-raised); border: 1px solid var(--derp-line-strong); }
+-  .vpn-login .service-action:not(:disabled):hover { background: var(--derp-hover); }
+   .limit { color: var(--color-orange-500, #d49a6a); }
+
  }
- 
--export function power(battery: Battery | null, profiles: PowerProfiles | null, error: string, choose: (id:string)=>void, run: (action:string)=>void) {
-+export function power(battery: Battery | null, profiles: PowerProfiles | null, error: string, choose: (id:string)=>void, run: (action:string)=>void, canReboot: boolean) {
-   return <div class="power-menu">
--    {batterySummary(battery)}
-+    {battery && batterySummary(battery)}
-     {profiles && <div class="power-modes" role="group" aria-label="Power mode">
-       {modes.filter(mode => profiles.available.includes(mode.id)).map(({id, label, icon: Icon}) =>
-         <button type="button" aria-pressed={id === profiles.active} onClick={() => choose(id)}>
-@@ -59,7 +59,7 @@
-         </button>)}
-     </div>}
-     <div class="power-actions" role="group" aria-label="Session">
--      {[["lock", "Lock"], ["suspend", "Suspend"], ["reboot", "Reboot"], ["power_off", "Power Off"]].map(([id, label]) =>
-+      {[["reboot", "Reboot"], ["power_off", "Power Off"]].filter(([id]) => id !== "reboot" || canReboot).map(([id, label]) =>
-         <button type="button" onClick={() => run(id)}>{label}</button>)}
-     </div>
-     {error && <small role="alert">{error}</small>}
 --- a/panel/wireless.tsx
 +++ b/panel/wireless.tsx
 @@ -3,7 +3,7 @@
@@ -98,35 +385,3 @@
        }))}</div>
        {!radio?.networks.length && <p>{radio ? "No networks found" : "No Wi-Fi adapter"}</p>}
      </>}
---- a/panel/panel.tsx
-+++ b/panel/panel.tsx
-@@ -295,8 +295,8 @@
-   const rows = <>
-     {vpn && offline && <small class="inline-state">{m.connection===null ? "NetworkManager unavailable" : "Network offline"}</small>}
-     {!vpn && profiles.filter(p=>p.kind === "802-3-ethernet").map(profileRow)}
--    {!vpn && m.wifiEnabled !== null && serviceSwitch("Wi-Fi",m.wifiEnabled,
--      ()=>void action({network:{generation:m.networkGeneration,wifi:!m.wifiEnabled}}),Wifi,false,"Wi-Fi radio")}
-+    {!vpn && m.wifiEnabled !== null && serviceLine("Wi-Fi radio",m.wifiEnabled ? "Enabled" : "Disabled")}
-+    {!vpn && m.netOnline && serviceLine("Connection",m.connection ?? "")}
-     {vpn && !offline && profiles.some(p=>!p.device) && <label>Timed connection (minutes)
-       <input aria-label="Timed connection minutes" type="text" inputmode="decimal" value={m.vpnMinutes}
-         onInput={(e:Event)=>owner.patch({vpnMinutes:(e.currentTarget as HTMLInputElement).value})}/>
---- a/panel/panel.tsx
-+++ b/panel/panel.tsx
-@@ -65,6 +65,7 @@
-   players: Player[];
-   bluetooth: Bluez | null;
-   library?: string;
-+  canReboot?: boolean;
-   notificationsAvailable: boolean;
-   dnd: boolean;
-   notices: Notice[];
-@@ -486,7 +487,7 @@
-     case "agents": return agentsMenu(m.agents);
-     case "backups": return backup(m.backups,m.backupView);
-     case "resources": return resources(m.resourceMetrics, m.detail, resourceMenu!.open, command => action({resource:command}), m.error);
--    case "power": return power(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}), powerAction => void action({powerAction}));
-+    case "power": return power(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}), powerAction => void action({powerAction}), m.canReboot === true);
-     case "clock": return worldClock(m.clockMinute,m.clockOffset,clockOffset=>owner.patch({clockOffset}),m.desktop?.applets?.clock?.timeZones);
-     case "calendar": return calendar(new Date(m.clockMinute),m.calendarOffset,calendarOffset=>owner.patch({calendarOffset}));
-     case "sound": return sound(m.mixer,m.players,m.taskApps,m.error,action);

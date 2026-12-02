@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::ops::Range;
 #[derive(Debug, PartialEq, Eq)]
 pub enum PeError {
@@ -65,8 +65,45 @@ impl PeSection {
         }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportTarget {
+    Rva(u32),
+    Forwarder(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportEntry {
+    pub ordinal: u16,
+    pub name: Option<String>,
+    pub target: ExportTarget,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExportDirectory {
+    pub dll_name: String,
+    pub ordinal_base: u32,
+    pub entries: Vec<ExportEntry>,
+}
+
+impl ExportDirectory {
+    pub fn find_by_name(&self, name: &str) -> Option<&ExportTarget> {
+        self.entries
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .map(|e| &e.target)
+    }
+    pub fn find_by_ordinal(&self, ordinal: u16) -> Option<&ExportTarget> {
+        self.entries
+            .iter()
+            .find(|e| e.ordinal == ordinal)
+            .map(|e| &e.target)
+    }
+}
 #[derive(Debug)]
 pub struct PeImage<'a> {
+    pub exports: Option<ExportDirectory>,
+    pub is_dll: bool,
+    pub imports_dlls: Vec<String>,
     pub bytes: &'a [u8],
     pub image_base: u64,
     pub size_of_image: u32,
@@ -168,7 +205,10 @@ impl<'a> PeImage<'a> {
             }
             sections.push(section)
         }
-        Ok(Self {
+        let mut pe = Self {
+            exports: None,
+            imports_dlls: Vec::new(),
+            is_dll: word(bytes, p + 22)? & 0x2000 != 0,
             bytes,
             image_base: quad(o, 24)?,
             size_of_image,
@@ -183,7 +223,131 @@ impl<'a> PeImage<'a> {
             dll_characteristics: word(o, 70)?,
             sections,
             directories,
-        })
+        };
+        pe.exports = pe.parse_exports()?;
+        pe.imports_dlls = pe.dependencies()?;
+        Ok(pe)
+    }
+
+    pub fn imported_dll_names(&self) -> Vec<String> {
+        self.imports_dlls.clone()
+    }
+
+    // Translate an RVA to the remaining file-backed bytes of its section.
+    fn raw(&self, rva: u32) -> R<&[u8]> {
+        if rva < self.size_of_headers {
+            return Ok(&self.bytes[rva as usize..self.size_of_headers as usize]);
+        }
+        for s in &self.sections {
+            if let Some(offset) = rva
+                .checked_sub(s.virtual_address)
+                .filter(|v| *v < s.raw_size)
+            {
+                return slice(
+                    self.bytes,
+                    s.raw_offset as usize + offset as usize,
+                    (s.raw_size - offset) as usize,
+                );
+            }
+        }
+        Err(PeError::Bounds)
+    }
+
+    fn dependencies(&self) -> R<Vec<String>> {
+        let dir = self.directories[1];
+        let mut names = Vec::<String>::new();
+        if dir.size == 0 {
+            return Ok(names);
+        }
+        for descriptor in slice(self.raw(dir.rva)?, 0, dir.size as usize)?.chunks_exact(20) {
+            if descriptor.iter().all(|v| *v == 0) {
+                return Ok(names);
+            }
+            let dll = name(self.raw(long(descriptor, 12)?)?, 0)?;
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(dll)) {
+                names.push(dll.into());
+            }
+        }
+        Err(PeError::Invalid)
+    }
+
+    fn parse_exports(&self) -> R<Option<ExportDirectory>> {
+        let dir = self.directories[0];
+        if dir.size == 0 {
+            return Ok(None);
+        }
+        if dir.size < 40 {
+            return Err(PeError::Invalid);
+        }
+        let d = self.raw(dir.rva)?;
+        let dll_rva = long(d, 12)?;
+        let dll_name = if dll_rva == 0 {
+            String::new()
+        } else {
+            name(self.raw(dll_rva)?, 0)?.into()
+        };
+        let ordinal_base = long(d, 16)?;
+        let count = long(d, 20)? as usize;
+        let named = long(d, 24)? as usize;
+        let functions = slice(self.raw(long(d, 28)?)?, 0, count * 4)?;
+        let names = slice(self.raw(long(d, 32)?)?, 0, named * 4)?;
+        let ordinals = slice(self.raw(long(d, 36)?)?, 0, named * 2)?;
+        let range = dir.range()?;
+        let mut aliases = Vec::new();
+        for i in 0..named {
+            let index = word(ordinals, i * 2)? as usize;
+            if index >= count {
+                return Err(PeError::Invalid);
+            }
+            aliases.push((index, name(self.raw(long(names, i * 4)?)?, 0)?));
+        }
+        aliases.sort_unstable_by_key(|a| a.0);
+        let mut aliases = aliases.into_iter().peekable();
+        let mut entries = Vec::new();
+        for i in 0..count {
+            let rva = long(functions, i * 4)?;
+            if rva == 0 {
+                if aliases.peek().is_some_and(|a| a.0 == i) {
+                    return Err(PeError::Invalid);
+                }
+                continue;
+            }
+            if rva >= self.size_of_image {
+                return Err(PeError::Bounds);
+            }
+            let ordinal = ordinal_base
+                .checked_add(i as u32)
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or(PeError::Bounds)?;
+            let target = if range.contains(&(rva as usize)) {
+                let raw = self.raw(rva)?;
+                ExportTarget::Forwarder(
+                    name(&raw[..raw.len().min(range.end - rva as usize)], 0)?.into(),
+                )
+            } else {
+                ExportTarget::Rva(rva)
+            };
+            if aliases.peek().is_some_and(|a| a.0 == i) {
+                while let Some((_, alias)) = aliases.next_if(|a| a.0 == i) {
+                    entries.push(ExportEntry {
+                        ordinal,
+                        name: Some(alias.into()),
+                        target: target.clone(),
+                    });
+                }
+            } else {
+                entries.push(ExportEntry {
+                    ordinal,
+                    name: None,
+                    target,
+                });
+            }
+        }
+        Ok(Some(ExportDirectory {
+            dll_name,
+            ordinal_base,
+            entries,
+        }))
     }
 }
 pub fn apply_relocations(image: &mut [u8], dir: DataDirectory, delta: i64) -> R<usize> {

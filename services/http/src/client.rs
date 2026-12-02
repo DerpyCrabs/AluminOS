@@ -188,12 +188,21 @@ impl ConnectTunnel {
     }
 }
 
-struct Session {
-    id: RequestId,
+mod ws_transport;
+pub(crate) use ws_transport::WsClientSession;
+
+struct ConnectionSetup {
     transport: Transport,
     needs_decision: bool,
     proxy_peer: Option<QueuedTarget>,
     tunnel: Option<ConnectTunnel>,
+    endpoint: Option<Endpoint>,
+    alternate_addresses: VecDeque<[u8; 4]>,
+    setup_progress_ms: u64,
+}
+struct Session {
+    setup: ConnectionSetup,
+    id: RequestId,
     tls: Client,
     pending: Ciphertext,
     request: Vec<u8>,
@@ -202,13 +211,10 @@ struct Session {
     response_limits: (usize, bool),
     deadline: Option<u64>,
     polls: Option<u32>,
-    endpoint: Option<Endpoint>,
     replayable: bool,
     response_started: bool,
     response_paused: bool,
     retried: bool,
-    alternate_addresses: VecDeque<[u8; 4]>,
-    setup_progress_ms: u64,
 }
 /// IDs are scoped to this owner and never reused, including after shutdown.
 /// Owns the network so connections cannot be mixed between stacks. Drop destroys
@@ -339,10 +345,15 @@ impl Manager {
         let id = RequestId(self.next);
         self.next += 1;
         let session = Session {
+            setup: ConnectionSetup {
+                transport,
+                needs_decision, proxy_peer: None,
+                tunnel: None,
+                endpoint: Some(route.endpoint),
+                alternate_addresses: VecDeque::new(),
+                setup_progress_ms: now_ms,
+            },
             id,
-            transport,
-            needs_decision, proxy_peer: None,
-            tunnel: None,
             tls,
             pending: Ciphertext::new(),
             request: bytes,
@@ -351,13 +362,10 @@ impl Manager {
             response_limits: (limits.max_body, head),
             deadline,
             polls: (limits.max_polls != 0).then_some(limits.max_polls),
-            endpoint: Some(route.endpoint),
             replayable,
             response_started: false,
             response_paused: false,
             retried: false,
-            alternate_addresses: VecDeque::new(),
-            setup_progress_ms: now_ms,
         };
         if wait { self.queued.push_back(Queued { session, target: QueuedTarget::Fixed(route.endpoint) }); }
         else { self.sessions.push(session); }
@@ -581,10 +589,15 @@ impl Manager {
         let id = RequestId(self.next);
         self.next += 1;
         let session = Session {
+            setup: ConnectionSetup {
+                transport,
+                needs_decision, proxy_peer,
+                tunnel,
+                endpoint: fixed_endpoint,
+                alternate_addresses: VecDeque::new(),
+                setup_progress_ms: now_ms,
+            },
             id,
-            transport,
-            needs_decision, proxy_peer,
-            tunnel,
             tls,
             pending: Ciphertext::new(),
             request: bytes,
@@ -593,13 +606,10 @@ impl Manager {
             response_limits: (limits.max_body, head),
             deadline,
             polls: (limits.max_polls != 0).then_some(limits.max_polls),
-            endpoint: fixed_endpoint,
             replayable,
             response_started: false,
             response_paused: false,
             retried: false,
-            alternate_addresses: VecDeque::new(),
-            setup_progress_ms: now_ms,
         };
         if wait {
             self.queued.push_back(Queued {
@@ -656,9 +666,9 @@ impl Manager {
     }
     pub fn allow_destination(&mut self, id: RequestId) -> bool {
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else { return false; };
-        if !matches!(session.transport, Transport::AwaitingDecision) { return false; }
-        session.needs_decision = false;
-        session.transport = Transport::Approved;
+        if !matches!(session.setup.transport, Transport::AwaitingDecision) { return false; }
+        session.setup.needs_decision = false;
+        session.setup.transport = Transport::Approved;
         true
     }
 
@@ -688,7 +698,7 @@ impl Manager {
         self.tls_cache.clear();
         self.fail_all(Error::Cancelled)
     }
-    fn fail_all(&mut self, error: Error) -> Vec<Event> {
+    pub(crate) fn fail_all(&mut self, error: Error) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(q) = self.queued.pop_front() {
             events.push(Event::Finish {
@@ -706,7 +716,7 @@ impl Manager {
         let id = session.id;
         // Drop the one privately owned DNS query or TCP connection, including
         // retained buffers. Frames already handed to a NIC cannot be recalled.
-        let released = match session.transport {
+        let released = match session.setup.transport {
             Transport::Resolving { query, .. } => self.network.cancel_resolve(query),
             Transport::Connected(connection) => self.network.release(connection),
             Transport::Unbound | Transport::FixedDestination(_) | Transport::AwaitingDecision | Transport::Approved => Ok(()),
@@ -723,22 +733,22 @@ impl Manager {
             return Ok(Some(now_ms));
         }
         for session in &self.sessions {
-            if matches!(session.transport, Transport::FixedDestination(_) | Transport::Approved) { return Ok(Some(now_ms)); }
+            if matches!(session.setup.transport, Transport::FixedDestination(_) | Transport::Approved) { return Ok(Some(now_ms)); }
             if !session.response_paused
-                && let (Transport::Connected(connection), Some(tunnel)) = (session.transport, &session.tunnel)
+                && let (Transport::Connected(connection), Some(tunnel)) = (session.setup.transport, &session.setup.tunnel)
                 && !tunnel.sent && self.network.write_ready(connection, tunnel.request.len()).unwrap_or(true)
             {
                 return Ok(Some(now_ms));
             }
             if !session.response_paused && session.response.needs_drain() { return Ok(Some(now_ms)); }
-            if let Transport::Connected(connection) = session.transport
+            if let Transport::Connected(connection) = session.setup.transport
                 && !session.response_paused && session.pending.chunks.is_empty()
                 && self.network.read_ready(connection).unwrap_or(true)
             {
                 return Ok(Some(now_ms));
             }
             if let (Transport::Connected(connection), Some(bytes)) =
-                (session.transport, session.pending.chunks.front()) {
+                (session.setup.transport, session.pending.chunks.front()) {
                 // A stale handle requires normal step/error retirement; the
                 // hint itself never changes the request's terminal outcome.
                 if self.network.write_ready(connection, bytes.len()).unwrap_or(true) {
@@ -755,12 +765,18 @@ impl Manager {
     /// Time is real caller monotonic milliseconds. Explicit finite policies may
     /// bound a stalled clock; unbounded browser requests never expire by poll count.
     pub fn poll(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Vec<Event> {
+        match self.poll_checked(device, now_ms) {
+            Ok(events) => events,
+            Err(error) => self.fail_all(error),
+        }
+    }
+    pub(crate) fn poll_checked(&mut self, device: &mut impl NetworkDevice, now_ms: u64) -> Result<Vec<Event>, Error> {
         if now_ms < self.now {
-            return self.fail_all(Error::InvalidTime);
+            return Err(Error::InvalidTime);
         }
         self.now = now_ms;
         if let Err(e) = self.network.poll(device, now_ms) {
-            return self.fail_all(Error::Network(e));
+            return Err(Error::Network(e));
         }
         let mut events = Vec::new();
         // Waiting consumes exactly the same initial budget as an active session.
@@ -814,10 +830,10 @@ impl Manager {
             let Some(mut q) = self.queued.pop_front() else {
                 break;
             };
-            let promoted = q.target.start(&mut self.network, now_ms, q.session.needs_decision);
+            let promoted = q.target.start(&mut self.network, now_ms, q.session.setup.needs_decision);
             match promoted {
                 Ok(transport) => {
-                    q.session.transport = transport;
+                    q.session.setup.transport = transport;
                     self.sessions.push(q.session);
                 }
                 Err(aluminos_network::Error::WouldBlock) => { self.queued.push_front(q); break; }
@@ -827,7 +843,7 @@ impl Manager {
                 }),
             }
         }
-        events
+        Ok(events)
     }
 }
 fn validate_route(route: &Route) -> Result<(), Error> {
@@ -870,26 +886,26 @@ impl Session {
         events
     }
     fn alternate_deadline(&self) -> Option<u64> {
-        (matches!(self.transport, Transport::Connected(_)) && !self.alternate_addresses.is_empty() && self.tls.state() == TlsState::Handshaking)
-            .then(|| self.setup_progress_ms.saturating_add(ALTERNATE_ADDRESS_DELAY_MS))
+        (matches!(self.setup.transport, Transport::Connected(_)) && !self.setup.alternate_addresses.is_empty() && self.tls.state() == TlsState::Handshaking)
+            .then(|| self.setup.setup_progress_ms.saturating_add(ALTERNATE_ADDRESS_DELAY_MS))
     }
     fn can_retry(&self, error: &Error) -> bool {
         // No authenticated response byte may be discarded or replayed. Before
         // any application write, all methods are safe; after that only GET/HEAD.
-        (!self.retried || !self.alternate_addresses.is_empty()) && !self.response_started && self.endpoint.is_some()
-            && matches!(self.transport, Transport::Connected(_))
+        (!self.retried || !self.setup.alternate_addresses.is_empty()) && !self.response_started && self.setup.endpoint.is_some()
+            && matches!(self.setup.transport, Transport::Connected(_))
             && (self.sent == 0 || self.replayable)
             && matches!(error, Error::Network(aluminos_network::Error::Closed)
                 | Error::Tls(aluminos_tls::Error::Closed) | Error::Http(crate::Error::Incomplete))
     }
     fn retry(&mut self, network: &mut Network, now_ms: u64) -> Result<(), Error> {
         self.retried = true;
-        self.setup_progress_ms = now_ms;
-        let Transport::Connected(old) = self.transport else { unreachable!() };
+        self.setup.setup_progress_ms = now_ms;
+        let Transport::Connected(old) = self.setup.transport else { unreachable!() };
         network.release(old).map_err(Error::Network)?;
-        self.transport = Transport::Unbound;
+        self.setup.transport = Transport::Unbound;
         self.pending = Ciphertext::new();
-        if let Some(tunnel) = &mut self.tunnel {
+        if let Some(tunnel) = &mut self.setup.tunnel {
             tunnel.sent = false;
             tunnel.established = false;
             tunnel.response.clear();
@@ -897,70 +913,19 @@ impl Session {
         self.tls = self.tls.fresh_connection().map_err(Error::Tls)?;
         self.response = Response::new(self.response_limits.0, self.response_limits.1);
         self.sent = 0;
-        let mut endpoint = self.endpoint.unwrap();
-        if let Some(address) = self.alternate_addresses.pop_front() { endpoint.address = address; }
-        self.endpoint = Some(endpoint);
-        self.transport = Transport::Connected(network.connect(endpoint, now_ms)
+        let mut endpoint = self.setup.endpoint.unwrap();
+        if let Some(address) = self.setup.alternate_addresses.pop_front() { endpoint.address = address; }
+        self.setup.endpoint = Some(endpoint);
+        self.setup.transport = Transport::Connected(network.connect(endpoint, now_ms)
             .map_err(Error::Network)?);
         // Deliberately retain deadline, remaining polls, request bytes and ID.
         Ok(())
     }
     fn step(&mut self, network: &mut Network, now_ms: u64) -> Result<Vec<Event>, Error> {
-        let connection = match self.transport {
-            Transport::FixedDestination(endpoint) => {
-                self.endpoint = Some(endpoint);
-                self.transport = Transport::AwaitingDecision;
-                return Ok(alloc::vec![Event::Destination { id: self.id, answer: aluminos_network::dns_answer::DestinationAnswer {
-                    aliases: Vec::new(), addresses: alloc::vec![endpoint.address],
-                }}]);
-            }
-            Transport::AwaitingDecision => return Ok(Vec::new()),
-            Transport::Approved => {
-                let endpoint = self.endpoint.ok_or(Error::InvalidRoute)?;
-                let target = if let Some(peer) = self.proxy_peer.take() {
-                    // CONNECT the approved origin IP through the configured proxy. TLS
-                    // and HTTP retain the original server name and authority.
-                    let address = core::net::Ipv4Addr::from(endpoint.address);
-                    self.tunnel = Some(ConnectTunnel::new(&alloc::format!("{address}:{}", endpoint.port)));
-                    self.alternate_addresses.clear();
-                    self.endpoint = match &peer { QueuedTarget::Fixed(peer) => Some(*peer), _ => None };
-                    peer
-                } else {
-                    QueuedTarget::Fixed(endpoint)
-                };
-                self.transport = target.start(network, now_ms, false).map_err(Error::Network)?;
-                self.setup_progress_ms = now_ms;
-                return Ok(Vec::new());
-            }
-            Transport::Resolving { query, port } => {
-                let result = network.resolve_destination(query, now_ms);
-                if matches!(result, Ok(None)) {
-                    return Ok(Vec::new());
-                }
-                // Every terminal DNS result consumes its query. Record that
-                // ownership transition before a failed result/connect can exit.
-                self.transport = Transport::Unbound;
-                let answer = result
-                    .map_err(Error::Network)?
-                    .ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
-                self.setup_progress_ms = now_ms;
-                self.alternate_addresses = answer.addresses.iter().copied().collect();
-                let address = self.alternate_addresses.pop_front().ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
-                let endpoint = Endpoint { address, port };
-                if self.needs_decision {
-                    self.endpoint = Some(endpoint);
-                    self.transport = Transport::AwaitingDecision;
-                    return Ok(alloc::vec![Event::Destination { id: self.id, answer }]);
-                }
-                let connection = network
-                    .connect(endpoint, now_ms)
-                    .map_err(Error::Network)?;
-                self.transport = Transport::Connected(connection);
-                self.endpoint = Some(endpoint);
-                return Ok(Vec::new());
-            }
-            Transport::Connected(connection) => connection,
-            Transport::Unbound => return Err(Error::Network(aluminos_network::Error::Closed)),
+        let connection = match self.setup.advance(network, now_ms)? {
+            SetupProgress::Pending => return Ok(Vec::new()),
+            SetupProgress::Decision(answer) => return Ok(alloc::vec![Event::Destination { id: self.id, answer }]),
+            SetupProgress::Connected(connection) => connection,
         };
         if self.response.needs_drain() {
             if self.response_paused { return Ok(Vec::new()); }
@@ -976,7 +941,7 @@ impl Session {
             return Ok(Vec::new());
         }
         if self.response_paused { return Ok(Vec::new()); }
-        if let Some(tunnel) = &mut self.tunnel && !tunnel.advance(network, connection)? { return Ok(Vec::new()); }
+        if let Some(tunnel) = &mut self.setup.tunnel && !tunnel.advance(network, connection)? { return Ok(Vec::new()); }
         let credit = self.tls.input_capacity();
         if credit == 0 { return Err(Error::Tls(aluminos_tls::Error::Capacity)); }
         let bytes = match network.receive_up_to(connection, credit).map_err(Error::Network)? {
@@ -995,7 +960,7 @@ impl Session {
                 return Ok(Vec::new());
             }
         };
-        if !bytes.is_empty() { self.setup_progress_ms = now_ms; }
+        if !bytes.is_empty() { self.setup.setup_progress_ms = now_ms; }
         let (progress, terminal_error) = match self.tls.advance_preserving(EncryptedInput(bytes)) {
             Ok(progress) => (progress, None),
             Err(failure) => (aluminos_tls::Progress {
@@ -1039,5 +1004,67 @@ impl Session {
             self.sent = end;
         }
         Ok(events)
+    }
+}
+
+enum SetupProgress { Pending, Decision(aluminos_network::dns_answer::DestinationAnswer), Connected(Connection) }
+impl ConnectionSetup {
+    fn advance(&mut self, network: &mut Network, now_ms: u64) -> Result<SetupProgress, Error> {
+        match self.transport {
+            Transport::FixedDestination(endpoint) => {
+                self.endpoint = Some(endpoint);
+                self.transport = Transport::AwaitingDecision;
+                return Ok(SetupProgress::Decision( aluminos_network::dns_answer::DestinationAnswer {
+                    aliases: Vec::new(), addresses: alloc::vec![endpoint.address],
+                }));
+            }
+            Transport::AwaitingDecision => return Ok(SetupProgress::Pending),
+            Transport::Approved => {
+                let endpoint = self.endpoint.ok_or(Error::InvalidRoute)?;
+                let target = if let Some(peer) = self.proxy_peer.take() {
+                    // CONNECT the approved origin IP through the configured proxy. TLS
+                    // and HTTP retain the original server name and authority.
+                    let address = core::net::Ipv4Addr::from(endpoint.address);
+                    self.tunnel = Some(ConnectTunnel::new(&alloc::format!("{address}:{}", endpoint.port)));
+                    self.alternate_addresses.clear();
+                    self.endpoint = match &peer { QueuedTarget::Fixed(peer) => Some(*peer), _ => None };
+                    peer
+                } else {
+                    QueuedTarget::Fixed(endpoint)
+                };
+                self.transport = target.start(network, now_ms, false).map_err(Error::Network)?;
+                self.setup_progress_ms = now_ms;
+                return Ok(SetupProgress::Pending);
+            }
+            Transport::Resolving { query, port } => {
+                let result = network.resolve_destination(query, now_ms);
+                if matches!(result, Ok(None)) {
+                    return Ok(SetupProgress::Pending);
+                }
+                // Every terminal DNS result consumes its query. Record that
+                // ownership transition before a failed result/connect can exit.
+                self.transport = Transport::Unbound;
+                let answer = result
+                    .map_err(Error::Network)?
+                    .ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
+                self.setup_progress_ms = now_ms;
+                self.alternate_addresses = answer.addresses.iter().copied().collect();
+                let address = self.alternate_addresses.pop_front().ok_or(Error::Network(aluminos_network::Error::DnsFailed))?;
+                let endpoint = Endpoint { address, port };
+                if self.needs_decision {
+                    self.endpoint = Some(endpoint);
+                    self.transport = Transport::AwaitingDecision;
+                    return Ok(SetupProgress::Decision(answer));
+                }
+                let connection = network
+                    .connect(endpoint, now_ms)
+                    .map_err(Error::Network)?;
+                self.transport = Transport::Connected(connection);
+                self.endpoint = Some(endpoint);
+                return Ok(SetupProgress::Pending);
+            }
+            Transport::Connected(connection) => Ok(SetupProgress::Connected(connection)),
+            Transport::Unbound => return Err(Error::Network(aluminos_network::Error::Closed)),
+        }
     }
 }

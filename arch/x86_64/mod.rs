@@ -5,6 +5,8 @@ pub mod cxx_image;
 pub mod personality_tls;
 pub mod dma;
 pub mod win64;
+#[allow(dead_code)]
+pub mod vmx;
 pub mod boot_state;
 pub(crate) mod tco;
 use crate::boot_console::persist_for_reset;

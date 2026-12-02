@@ -6,6 +6,7 @@ version = 1
 [budget]
 "arch/aarch64/mod.rs" = 15
 "arch/x86_64/mod.rs" = 13
+"arch/x86_64/vmx.rs" = 11 # Intel VT-x VMX probe, VMCS host/guest setup, and guest entry/exit assembly.
 "arch/x86_64/memory_ops.rs" = 1 # ADR0134: unsafe C ABI declaration for scalar memcpy assembly.
 "board/qemu-q35/mod.rs" = 5
 "board/qemu-virt/mod.rs" = 4
@@ -418,7 +419,8 @@ version = 1
 
 "arch/x86_64/reserved_mapping.rs" = 9 # Authenticated commit/protect/decommit/retire transactions only.
 "arch/x86_64/win64.rs" = 29 # M0 Win64 GS_BASE TEB bridge, recoverable #PF dispatch, and ExitProcess jump.
-"kernel/src/win64_runtime.rs" = 167 # M0+M1 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, and Win32 ABI thunks.
+"kernel/src/win64_crt.rs" = 86
+"kernel/src/win64_runtime.rs" = 217 # M0+M1+M2+M3+M4 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, Vulkan instance refcounting, NT timer/delay, and Win32 ABI thunks.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.
 

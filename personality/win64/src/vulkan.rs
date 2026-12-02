@@ -44,6 +44,9 @@ pub enum VulkanSpecial {
     GetInstanceProcAddr,
     GetDeviceProcAddr,
     CreateInstance,
+    DestroyInstance,
+    CreateDevice,
+    DestroyDevice,
     EnumerateInstanceExtensionProperties,
     CreateWin32SurfaceKhr,
     GetPhysicalDeviceWin32PresentationSupportKhr,
@@ -58,6 +61,9 @@ pub fn classify_vulkan_proc(name: &str) -> Option<VulkanSpecial> {
         "vkGetInstanceProcAddr" => VulkanSpecial::GetInstanceProcAddr,
         "vkGetDeviceProcAddr" => VulkanSpecial::GetDeviceProcAddr,
         "vkCreateInstance" => VulkanSpecial::CreateInstance,
+        "vkDestroyInstance" => VulkanSpecial::DestroyInstance,
+        "vkCreateDevice" => VulkanSpecial::CreateDevice,
+        "vkDestroyDevice" => VulkanSpecial::DestroyDevice,
         "vkEnumerateInstanceExtensionProperties" => {
             VulkanSpecial::EnumerateInstanceExtensionProperties
         }

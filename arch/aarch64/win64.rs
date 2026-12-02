@@ -68,3 +68,7 @@ pub fn alloc_sysv_int_thunk(_sysv_target: u64, _arg_count: u8) -> Option<u64> {
 }
 
 pub fn reset_sysv_thunks() {}
+
+pub fn abort_thunk_addr() -> u64 {
+    0
+}

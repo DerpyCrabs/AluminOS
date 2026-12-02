@@ -2,6 +2,8 @@
 /// Representational ceiling; online CPU count is discovered separately.
 pub(crate) const CPU_CAPACITY: usize = 64;
 pub mod win64;
+#[allow(dead_code)]
+pub mod vmx;
 pub mod dma;
 pub mod boot_state;
 use core::arch::{asm, global_asm};

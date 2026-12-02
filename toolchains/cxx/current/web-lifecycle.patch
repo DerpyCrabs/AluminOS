@@ -13,7 +13,7 @@
  // and destroys its VM and heap. The caller has run its closing steps and given up its roots. None of this ends the
 --- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
 +++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-@@ -38,6 +38,9 @@
+@@ -39,6 +39,9 @@
  #include <LibWeb/Bindings/HostDefined.h>
  #include <LibWeb/Bindings/Intrinsics.h>
  #include <LibWeb/Bindings/MainThreadVM.h>
@@ -23,7 +23,7 @@
  #include <LibWeb/Bindings/MutationRecord.h>
  #include <LibWeb/Bindings/PlatformObject.h>
  #include <LibWeb/Bindings/PrincipalHostDefined.h>
-@@ -235,12 +238,22 @@
+@@ -234,12 +237,22 @@
      vm.set_async_wait_hooks(hooks);
  }
  
@@ -44,9 +44,9 @@
 +        aluminos_web_stage_threads_start();
 +#endif
          main_thread_vm_ptr() = new_vm;
+         DOM::register_rust_rooted_node_lists();
      } else {
-         ++s_worker_agent_count;
-@@ -265,7 +276,10 @@
+@@ -265,7 +278,10 @@
  
      // NOTE: We intentionally leak the JavaScript VM, unless the agent is shut down.
      //       This avoids doing an exhaustive garbage collection on process exit.
@@ -58,7 +58,7 @@
  
      // 8.1.6.1 HostEnsureCanAddPrivateElement(O), https://html.spec.whatwg.org/multipage/webappapis.html#the-hostensurecanaddprivateelement-implementation
      vm.host_ensure_can_add_private_element = [](JS::Object const& object) -> JS::ThrowCompletionOr<void> {
-@@ -858,13 +872,8 @@
+@@ -858,13 +874,8 @@
  
  extern "C" void web_rust_shut_down_agent(JSVM*);
  
@@ -74,7 +74,7 @@
      auto& agent = static_cast<HTML::Agent&>(*vm.agent());
      agent.detach_script_abort_handle();
  
-@@ -895,6 +904,16 @@
+@@ -895,6 +906,16 @@
      Platform::EventLoopPlugin::set_discard_deferred_invocations_on_this_thread(false);
  
      web_rust_shut_down_agent(JS::HostABI::vm_to_abi(vm));
@@ -91,7 +91,7 @@
      ResourceLoader::shut_down();
      Platform::ImageCodecPlugin::shut_down();
  
-@@ -909,6 +928,34 @@
+@@ -909,6 +930,34 @@
  
      --s_worker_agent_count;
  }

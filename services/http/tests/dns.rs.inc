@@ -20,7 +20,7 @@ fn resolving(m: &mut Manager, root: &[u8], now: u64, limits: Limits) -> RequestI
 }
 // Intercept only the client's DNS UDP packet; ordinary ARP/TCP remains on the
 // existing peer stack. IPv4 permits UDP checksum zero; IP header is checksummed.
-fn answer_dns(peer: &mut Peer, failed: bool) -> bool {
+pub(super) fn answer_dns(peer: &mut Peer, failed: bool) -> bool {
     answer_dns_candidates(peer, failed, &[2])
 }
 fn answer_dns_candidates(peer: &mut Peer, failed: bool, candidates: &[u8]) -> bool {

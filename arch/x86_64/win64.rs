@@ -457,7 +457,7 @@ fn bridge_returns_or_exits_from_nested_callback() {
     assert_eq!(ALUMINOS_WIN64_GS_ACTIVE.load(Ordering::Acquire), 0);
 }
 
-const SYSV_THUNK_SLOTS: usize = 512;
+const SYSV_THUNK_SLOTS: usize = 1024;
 static THUNK_TARGETS: [AtomicUsize; SYSV_THUNK_SLOTS] =
     [const { AtomicUsize::new(0) }; SYSV_THUNK_SLOTS];
 static THUNK_COUNTS: [AtomicUsize; SYSV_THUNK_SLOTS] =
@@ -476,6 +476,11 @@ fn with_thunk_lock<R>(f: impl FnOnce() -> R) -> R {
 
 unsafe extern "C" {
     static aluminos_sysv_stubs: u8;
+    fn aluminos_win64_abort_stub();
+}
+
+pub fn abort_thunk_addr() -> u64 {
+    aluminos_win64_abort_stub as *const () as u64
 }
 
 pub fn alloc_sysv_int_thunk(sysv_target: u64, arg_count: u8) -> Option<u64> {
@@ -511,6 +516,11 @@ pub fn reset_sysv_thunks() {
 
 core::arch::global_asm!(r#"
 .text
+.global aluminos_win64_abort_stub
+aluminos_win64_abort_stub:
+    mov rdi,[rsp]
+    mov rsi,rsp
+    jmp aluminos_win64_abort_handler
 .balign 16
 .global aluminos_sysv_stubs
 aluminos_sysv_stubs:
@@ -676,6 +686,6 @@ fn win64_sysv_integer_thunks() {
     for id in 1..=SYSV_THUNK_SLOTS {
         assert!(alloc_sysv_int_thunk(id as u64, 0).is_some());
     }
-    assert_eq!(alloc_sysv_int_thunk(513, 0), None);
+    assert_eq!(alloc_sysv_int_thunk(SYSV_THUNK_SLOTS as u64 + 1, 0), None);
     reset_sysv_thunks();
 }

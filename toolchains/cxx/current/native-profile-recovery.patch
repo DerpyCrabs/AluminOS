@@ -11,10 +11,10 @@
      void check_if_unloading_is_canceled(ApplyHistoryStep&, Vector<Web::HTML::CrossProcessId> navigables_that_need_before_unload, NonnullRefPtr<CanonicalSessionHistoryEntry> target_entry, Web::HTML::UserNavigationInvolvement user_involvement_for_navigate_event, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete);
 --- a/Libraries/LibWebView/WebContentPage.h
 +++ b/Libraries/LibWebView/WebContentPage.h
-@@ -200,6 +200,8 @@
-     CookieJar& cookie_jar() const;
- 
+@@ -237,6 +237,8 @@
  private:
+     void update_system_sleep_inhibitor();
+
 +    friend class CanonicalTraversable;
 +    ErrorOr<void> connect_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile>);
      RefPtr<AluminOS::NativeStorageProfile> m_native_storage_profile;
@@ -66,7 +66,7 @@
      virtual WebContentServerProxy* routed_proxy() const override;
 --- a/Libraries/LibWebView/WebContentPage.cpp
 +++ b/Libraries/LibWebView/WebContentPage.cpp
-@@ -2871,6 +2871,13 @@
+@@ -3401,6 +3401,13 @@
          });
  }
  
@@ -77,58 +77,109 @@
 +    return client().native_profile_client_id(m_native_storage_profile->id());
 +}
 +
- void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
+ Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigation(CanonicalNavigable const& navigable, WebContentPage& page, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client)
  {
-     auto navigable = population_worker_navigable(navigable_id);
-@@ -2941,7 +2948,7 @@
-     }
-     ongoing_navigation->url = ongoing_navigation->history_entry->url;
- 
--    acquiring_loader->acquire_response_body(client(), [page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id = move(navigation_id)](bool succeeded) {
-+    acquiring_loader->acquire_response_body(*this, [page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id = move(navigation_id)](bool succeeded) {
-         // The page may have closed while the body was fetched; its navigation then has nothing left to finish.
-         if (!page->is_open())
-             return;
---- a/Libraries/LibWebView/NavigationLoader.h
-+++ b/Libraries/LibWebView/NavigationLoader.h
-@@ -74,7 +74,7 @@
- 
-     void refuse_made_up_local_file_urls(WebContentClient const& population_worker, Web::HTML::NavigationPopulationResult&) const;
-     void did_finish_navigation_params_creation(Web::HTML::NavigationPopulationResult, CanonicalNavigable const& target);
--    void acquire_response_body(WebContentClient const& population_worker, Function<void(bool)> completion_steps);
-+    void acquire_response_body(WebContentPage const& source_page, Function<void(bool)> completion_steps);
-     void obtain_the_response_policies(CanonicalNavigable const&);
-     void check_the_responses_adherence_to_its_embedder_policy(CanonicalNavigable const&);
-     // Moves the response to the document host's RequestServer for its top-level site, if different.
---- a/Libraries/LibWebView/NavigationLoader.cpp
-+++ b/Libraries/LibWebView/NavigationLoader.cpp
-@@ -403,7 +403,7 @@
-     m_result->navigation_params = Web::HTML::NavigationParamsNullOrError { "Blocked by Cross-Origin-Embedder-Policy"_utf16 };
+     if (navigable.active_document().relevant_global_object().relevant_settings_object().id() != fetch_client.id || !page.hosts_active_document_of(navigable))
+@@ -3421,6 +3428,7 @@
+     });
+     return found;
  }
++
  
--void NavigationLoader::acquire_response_body(WebContentClient const& population_worker, Function<void(bool)> completion_steps)
-+void NavigationLoader::acquire_response_body(WebContentPage const& source_page, Function<void(bool)> completion_steps)
+ Optional<WebContentPage::SourceOfNavigation> WebContentPage::find_source_of_navigation(WebContentClient& process, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client)
  {
-     VERIFY(m_result.has_value());
-     VERIFY(!m_response_body_request);
-@@ -428,7 +428,8 @@
-         did_acquire(!reports_an_http_response_of_its_own());
-         return;
-     }
--    if (!response_body_was_fetched_by(*body_handle, population_worker)) {
-+    if (source_page.native_profile_client_id() != body_handle->request_server_client_id
-+        && !response_body_was_fetched_by(*body_handle, source_page.client())) {
-         did_acquire(false);
-         return;
-     }
---- a/Libraries/LibWebView/CanonicalTraversable.cpp
-+++ b/Libraries/LibWebView/CanonicalTraversable.cpp
-@@ -1433,7 +1433,7 @@
-     changing_navigable->population = ChangingNavigable::AcquiringResponseBody { loader };
-     loader->refuse_made_up_local_file_urls(source_page.client(), result);
-     loader->did_finish_navigation_params_creation(move(result), changing_navigable->navigable());
--    loader->acquire_response_body(source_page.client(), [this, operation_id, navigable_id](bool succeeded) {
-+    loader->acquire_response_body(source_page, [this, operation_id, navigable_id](bool succeeded) {
-         auto* operation = find_history_operation(operation_id);
-         auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
-         if (!changing_navigable)
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -3461,11 +3461,11 @@
+     auto const& fetch_client = request.source_snapshot_params.fetch_client;
+     auto source = fetch_client.has_value() ? given_source : Optional<SourceOfNavigation> {};
+
+-    auto& session = client().session();
++    auto& session = m_native_storage_profile ? m_native_storage_profile->session() : client().session();
+     auto content_blocking = Application::the().content_blocking_enabled() ? NavigationNetworkLoader::ContentBlocking::Enabled : NavigationNetworkLoader::ContentBlocking::Disabled;
+     auto* performance_view = view_if_exists();
+     auto performance_owner = performance_view ? performance_view->owner_view_id().value_or(performance_view->view_id()) : Optional<u64> {};
+-    auto network_loader = NavigationNetworkLoader::create(NavigationNetworkLoader::client_provider_for(session, performance_owner), content_blocking, may_read_local_file);
++    auto network_loader = NavigationNetworkLoader::create(NavigationNetworkLoader::client_provider_for(session, performance_owner, &client().session()), content_blocking, may_read_local_file);
+     if (Application::web_content_options().proxy_autoconfig_url.has_value())
+         network_loader->set_uses_proxy_autoconfig();
+     if (auto* view = view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())
+--- a/Libraries/LibWebView/RequestServerManager.h
++++ b/Libraries/LibWebView/RequestServerManager.h
+@@ -116,7 +116,7 @@
+
+     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
+     // the session's RequestServer with no site.
+-    ErrorOr<RequestServerClientConnection> connect_navigation_client(BrowsingSession&, Optional<NavigationRequestSites> const&, Optional<u64> performance_owner);
++    ErrorOr<RequestServerClientConnection> connect_navigation_client(BrowsingSession&, Optional<NavigationRequestSites> const&, Optional<u64> performance_owner, BrowsingSession* instance_session = nullptr);
+
+     // The recently rejected certificate for this session, host and port, if unambiguous.
+     Optional<BrowsingSession::RejectedCertificate> rejected_certificate(BrowsingSession&, URL::URL const&) const;
+--- a/Libraries/LibWebView/RequestServerManager.cpp
++++ b/Libraries/LibWebView/RequestServerManager.cpp
+@@ -217,9 +217,10 @@
+     return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
+ }
+
+-ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner)
++ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner, BrowsingSession* instance_session)
+ {
+-    auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
++    auto& host_session = instance_session ? *instance_session : session;
++    auto instance = sites.has_value() ? TRY(instance_for_site(host_session, sites->top_level_site)) : TRY(browser_instance(host_session));
+     auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
+     if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site))
+         return Error::from_string_literal("Failed to bind a navigation client to its sites");
+--- a/Libraries/LibWebView/NavigationRequestServerClient.h
++++ b/Libraries/LibWebView/NavigationRequestServerClient.h
+@@ -20,7 +20,7 @@
+ // partition key, or to none for requests without a key. Its RequestServer counts it until it is dropped.
+ class WEBVIEW_API NavigationRequestServerClient : public RefCounted<NavigationRequestServerClient> {
+ public:
+-    static ErrorOr<NonnullRefPtr<NavigationRequestServerClient>> connect(BrowsingSession&, Optional<NavigationRequestSites>, Optional<u64> performance_owner);
++    static ErrorOr<NonnullRefPtr<NavigationRequestServerClient>> connect(BrowsingSession&, Optional<NavigationRequestSites>, Optional<u64> performance_owner, BrowsingSession* instance_session = nullptr);
+     static NonnullRefPtr<NavigationRequestServerClient> create_for_testing(NonnullRefPtr<Requests::RequestClient>, int client_id, Optional<NavigationRequestSites>);
+
+     Requests::RequestClient& client() { return *m_client; }
+--- a/Libraries/LibWebView/NavigationRequestServerClient.cpp
++++ b/Libraries/LibWebView/NavigationRequestServerClient.cpp
+@@ -10,9 +10,9 @@
+
+ namespace WebView {
+
+-ErrorOr<NonnullRefPtr<NavigationRequestServerClient>> NavigationRequestServerClient::connect(BrowsingSession& session, Optional<NavigationRequestSites> sites, Optional<u64> performance_owner)
++ErrorOr<NonnullRefPtr<NavigationRequestServerClient>> NavigationRequestServerClient::connect(BrowsingSession& session, Optional<NavigationRequestSites> sites, Optional<u64> performance_owner, BrowsingSession* instance_session)
+ {
+-    auto connection = TRY(RequestServerManager::the().connect_navigation_client(session, sites, performance_owner));
++    auto connection = TRY(RequestServerManager::the().connect_navigation_client(session, sites, performance_owner, instance_session));
+     auto transport = TRY(connection.handle.create_transport());
+     auto client = make_ref_counted<Requests::RequestClient>(move(transport), connection.client_id);
+     return adopt_ref(*new NavigationRequestServerClient(move(client), connection.client_id, move(sites)));
+--- a/Libraries/LibWebView/NavigationFetch.h
++++ b/Libraries/LibWebView/NavigationFetch.h
+@@ -55,7 +55,7 @@
+
+     static NonnullRefPtr<NavigationNetworkLoader> create(ClientProvider, ContentBlocking, MayReadLocalFile);
+
+-    static ClientProvider client_provider_for(BrowsingSession&, Optional<u64> performance_owner);
++    static ClientProvider client_provider_for(BrowsingSession&, Optional<u64> performance_owner, BrowsingSession* instance_session = nullptr);
+
+     Function<bool(Optional<URL::URL> const&)> current_blocking_policy;
+     Function<void(URL::URL const&, StringView, String const&)> log_filter_action;
+--- a/Libraries/LibWebView/NavigationFetch.cpp
++++ b/Libraries/LibWebView/NavigationFetch.cpp
+@@ -109,11 +109,11 @@
+ {
+ }
+
+-NavigationNetworkLoader::ClientProvider NavigationNetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner)
++NavigationNetworkLoader::ClientProvider NavigationNetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner, BrowsingSession* instance_session)
+ {
+-    return [session = NonnullRefPtr { session }, performance_owner](Optional<NavigationRequestSites> const& sites) {
+-        return NavigationRequestServerClient::connect(*session, sites, performance_owner);
++    return [session = NonnullRefPtr { session }, instance_session = RefPtr<BrowsingSession> { instance_session }, performance_owner](Optional<NavigationRequestSites> const& sites) {
++        return NavigationRequestServerClient::connect(*session, sites, performance_owner, instance_session.ptr());
+     };
+ }
+
+ bool NavigationNetworkLoader::content_blocking_enabled_for_url(Optional<URL::URL> const& top_level_creation_url) const

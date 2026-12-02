@@ -9,7 +9,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/CanonicalTraversable.h>

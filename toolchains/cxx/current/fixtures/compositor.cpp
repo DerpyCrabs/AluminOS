@@ -34,7 +34,7 @@ public:
     explicit Client(NonnullOwnPtr<IPC::Transport> transport)
         : IPC::ConnectionToServer<CompositorControlClientEndpoint, CompositorControlServerEndpoint>(*this, move(transport)) { }
 private:
-    void gpu_device_identity_reported(Optional<Gfx::GpuDeviceIdentity>) override { }
+    void gpu_device_reported(Optional<Gfx::GpuDeviceIdentity>, Optional<Gfx::DrmRenderNode>) override { }
     void die() override { }
 };
 }

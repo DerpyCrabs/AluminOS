@@ -64,6 +64,14 @@ fn enforce_runner(action: &str, target: &str, _case: Option<ImageCase>) -> Resul
 fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
     let cache = root.join("target/xtask/deps/limine-12.9.4");
     fs::create_dir_all(&cache)?;
+    let name = match arch {
+        Arch::Aarch64 => "BOOTAA64.EFI",
+        Arch::X86_64 => "BOOTX64.EFI",
+    };
+    cached_limine_efi(&cache, name, pin(name), pin("limine_sha256"), || limine_archive(&cache))
+}
+
+fn limine_archive(cache: &Path) -> Result<PathBuf> {
     let archive = cache.join("limine-binary.tar.xz");
     if !archive.exists() {
         let part = cache.join(format!("download-{}.part", std::process::id()));
@@ -89,20 +97,34 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
         verify(&part, pin("limine_sha256"))?;
         fs::rename(part, &archive)?;
     }
-    verify(&archive, pin("limine_sha256"))?;
-    checked(
-        Command::new("tar")
-            .arg("xf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&cache),
-    )?;
-    let name = match arch {
-        Arch::Aarch64 => "BOOTAA64.EFI",
-        Arch::X86_64 => "BOOTX64.EFI",
-    };
-    let efi = cache.join("limine-binary").join(name);
-    verify(&efi, pin(name))?;
+    Ok(archive)
+}
+
+fn cached_limine_efi(
+    cache: &Path, name: &str, digest: &str, archive_digest: &str,
+    archive: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let directory = cache.join("limine-binary");
+    let efi = directory.join(name);
+    if efi.is_file() && verify(&efi, digest).is_ok() {
+        return Ok(efi);
+    }
+    let archive = archive()?;
+    verify(&archive, archive_digest)?;
+    let stage = cache.join(format!("extract-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+    fs::create_dir(&stage)?;
+    let publish = (|| -> Result<()> {
+        checked(Command::new("tar").arg("xf").arg(&archive).arg("-C").arg(&stage))?;
+        let extracted = stage.join("limine-binary").join(name);
+        verify(&extracted, digest)?;
+        fs::create_dir_all(&directory)?;
+        fs::rename(extracted, &efi)?;
+        Ok(())
+    })();
+    let cleanup = fs::remove_dir_all(stage);
+    publish?;
+    cleanup?;
     Ok(efi)
 }
 fn reject_fixture_image(present:bool)->Result<()> {
@@ -1876,6 +1898,33 @@ fn run() -> Result<()> {
         timings.finish("run-system")?;
     } else { return Err("unsupported system operation".into()); }
     host_result
+}
+
+#[cfg(test)]
+#[test]
+fn limine_cache_verifies_reuses_and_repairs_efi() -> Result<()> {
+    let cache = env::temp_dir().join(format!("limine-test-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+    let source = cache.join("source");
+    let name = "BOOTX64.EFI";
+    let member = Path::new("limine-binary").join(name);
+    fs::create_dir_all(source.join("limine-binary"))?;
+    fs::write(source.join(&member), b"abc")?;
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let archive = cache.join("fixture.tar.xz");
+    checked(Command::new("tar").arg("cJf").arg(&archive).arg("-C").arg(source).arg(member))?;
+    let hash = Command::new("sha256sum").arg(&archive).output()?;
+    let hash = String::from_utf8(hash.stdout)?;
+    let archive_digest = hash.split_whitespace().next().unwrap();
+    let extract = || cached_limine_efi(&cache, name, digest, archive_digest, || Ok(archive.clone()));
+    let efi = extract()?;
+    assert_eq!(fs::read(&efi)?, b"abc");
+    cached_limine_efi(&cache, name, digest, archive_digest, || panic!("cache hit opened archive"))?;
+    fs::write(&efi, b"stale")?;
+    assert!(cached_limine_efi(&cache, name, digest, "wrong", || Ok(archive.clone())).is_err());
+    assert_eq!(fs::read(extract()?)?, b"abc");
+    fs::remove_dir_all(cache)?;
+    Ok(())
 }
 
 #[cfg(test)]

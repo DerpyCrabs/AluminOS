@@ -2,12 +2,19 @@
 """Build the upstream NAK C lowering passes for the native SDK, without winsys."""
 import ast
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
 
 from target_bindings import target_command
 from generated import write_changed
+
+
+def mesa_jobs():
+    override = os.environ.get('ALUMINOS_MESA_JOBS')
+    count = int(override) if override is not None else (os.cpu_count() or 4)
+    return max(1, min(64, count))
 
 
 def source_files(text):
@@ -38,7 +45,7 @@ def run(work, sdk, env):
     compiler = source / 'src/nouveau/compiler'
     cbindgen = work / 'target-host-tools/bin/cbindgen'
     if not cbindgen.exists():
-        subprocess.run(['cargo', 'install', '--locked', '--version', '0.29.2', '--jobs', '4',
+        subprocess.run(['cargo', 'install', '--locked', '--version', '0.29.2', '--jobs', str(mesa_jobs()),
                         '--root', str(cbindgen.parent.parent), 'cbindgen'], check=True)
     if subprocess.check_output([str(cbindgen), '--version'], text=True).strip() != 'cbindgen 0.29.2':
         raise ValueError('unexpected cbindgen version')
@@ -75,6 +82,6 @@ def run(work, sdk, env):
     ninja += ['build ' + ninja_path(archive) + ': archive ' + ' '.join(ninja_path(obj) for obj in objects)]
     write_changed(out / 'build.ninja', ('\n'.join(ninja) + '\n').encode())
     (out / 'compile_commands.json').write_text(json.dumps(commands, indent=2) + '\n')
-    subprocess.run(['ninja', '-f', str(out / 'build.ninja'), '-j4', str(archive)],
+    subprocess.run(['ninja', '-f', str(out / 'build.ninja'), '-j', str(mesa_jobs()), str(archive)],
                    cwd=entry['directory'], env=env, check=True)
     return archive

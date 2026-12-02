@@ -120,7 +120,7 @@
          assert!(matches!(outcome, AllocationOutcome::Failed));
 --- a/Services/Compositor/Rust/src/presenting/mod.rs
 +++ b/Services/Compositor/Rust/src/presenting/mod.rs
-@@ -407,11 +407,18 @@
+@@ -417,12 +417,20 @@
          else {
              return StoreResizeOutcome::Unchanged;
          };
@@ -137,21 +137,24 @@
              match self
                  .backing_stores
 -                .allocate(allocation, publication, shares_gpu_images, &mut |kind, size| {
+-                    env.raster.create_store(env.context_id, kind, size)
 +                .allocate(allocation, publication, mode, &mut |kind, size| {
-                     env.raster
-                         .create_store(env.context_id, kind, size, env.window_server_showing_context())
++                    env.raster
++                        .create_store(env.context_id, kind, size)
                  }) {
+                 AllocationOutcome::Offscreen => StoreResizeOutcome::ReallocatedOffscreen,
+                 AllocationOutcome::Failed => StoreResizeOutcome::Failed,
 --- a/Services/Compositor/Rust/src/raster_host.rs
 +++ b/Services/Compositor/Rust/src/raster_host.rs
-@@ -380,6 +380,7 @@
+@@ -250,6 +250,7 @@
+
      /// Makes a store of the context, writing what it made. Answers false where none could be made.
-     /// Arguments: the context, the kind and size of the store, the window server that shows it, if one does, and where
-     /// the store is written.
+     /// Arguments: the context, the kind and size of the store, and where the store is written.
 +    pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
-     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut c_void, *mut FfiNewStore) -> bool,
+     pub create_store: unsafe extern "C" fn(*mut c_void, u64, StoreKind, IntSize, *mut FfiNewStore) -> bool,
      /// Arguments: the presentation, the context, whether the stores were added to those it has rather than replacing
      /// them, and the stores with their images, which it takes over.
-@@ -760,6 +761,11 @@
+@@ -583,6 +584,11 @@
          paint(&mut painter);
          // SAFETY: The host outlives this, and the painting began above.
          unsafe { (self.0.end_painting)(self.host()) };
@@ -162,18 +165,22 @@
 +        unsafe { (self.0.accepts_native_surfaces)(self.host(), presentation) }
      }
  
-     pub fn create_store(
+     pub fn create_store(&self, context_id: CompositorContextId, kind: StoreKind, size: IntSize) -> Option<NewStore> {
 --- a/Services/Compositor/CompositorState.h
 +++ b/Services/Compositor/CompositorState.h
-@@ -43,6 +43,8 @@
+@@ -40,6 +40,12 @@
  
-     virtual PresentationId presentation_id() const = 0;
-     virtual void post_message_to_presentation(IPC::MessageBuffer&) = 0;
+ AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, WebContentClientId);
+ AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, PresentationId);
++
++class NativePresentationClient {
++public:
 +    virtual bool accepts_native_surfaces() const { return false; }
 +    virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
-     virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
-     // The stores join the ones allocated last, and leave them again once retired.
-     virtual void did_add_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
++};
+
+ class CompositorState final : public RefCounted<CompositorState> {
+ public:
 --- a/Services/Compositor/BackingStoreFactory.cpp
 +++ b/Services/Compositor/BackingStoreFactory.cpp
 @@ -186,6 +186,12 @@
@@ -191,7 +198,7 @@
      case RustFFI::StoreKind::SharedGpuImage:
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -994,7 +994,7 @@
+@@ -956,7 +956,7 @@
  struct SharedImageToPublish {
      AK_ALLOC_WITH_KMALLOC;
  
@@ -200,7 +207,7 @@
  };
  
  }
-@@ -1008,6 +1008,10 @@
+@@ -970,6 +970,10 @@
          return false;
      }
      auto store = store_or_error.release_value();
@@ -211,7 +218,7 @@
      new_store.surface = &store.surface.leak_ref();
      if (store.window_server_surface)
          new_store.window_server_surface = &store.window_server_surface.release_nonnull().leak_ref();
-@@ -1026,15 +1030,23 @@
+@@ -988,15 +992,23 @@
  void CompositorState::publish_stores(PresentationId presentation_id, Web::CompositorContextId context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images)
  {
      Vector<Gfx::SharedImage> shared_images;
@@ -234,9 +241,9 @@
 +        return;
 +    }
      if (added)
-         presentation->did_add_backing_stores(context_id, move(ids), move(shared_images));
+         presentation->async_did_add_backing_stores(context_id, move(ids), move(shared_images));
      else
-@@ -1621,6 +1633,10 @@
+@@ -1559,6 +1571,10 @@
          .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
          .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text); },
          .end_painting = [](void* host) { state_of(host).end_painting(); },
@@ -244,7 +251,7 @@
 +            auto* client = state_of(host).presentation_if_present(PresentationId { id });
 +            return client && client->accepts_native_surfaces();
 +        },
-         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, void* window_server, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, static_cast<WindowServer*>(window_server), *new_store); },
+         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
          .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
          .retire_published_stores = [](void* host, u64 presentation_id, u64 context_id, ReadonlySpan<i32> bitmap_ids) { state_of(host).retire_published_stores(PresentationId { presentation_id }, Context { context_id }, bitmap_ids); },
 --- a/Services/Compositor/PaintingSurface.h
@@ -353,3 +360,12 @@
  fn backing_store_count_for(publication: StorePublication) -> usize {
      if cfg!(target_os = "macos") && publication != StorePublication::Unpublished {
          return 3;
+--- a/Services/Compositor/ConnectionFromPresentation.h
++++ b/Services/Compositor/ConnectionFromPresentation.h
+@@ -22,3 +22,5 @@
+ class ConnectionFromPresentation final
+-    : public IPC::ConnectionFromClient<CompositorPresentationClientEndpoint, CompositorPresentationServerEndpoint> {
++    : public IPC::ConnectionFromClient<CompositorPresentationClientEndpoint, CompositorPresentationServerEndpoint>
++    , public NativePresentationClient {
++    friend class CompositorState;
+     C_OBJECT(ConnectionFromPresentation);

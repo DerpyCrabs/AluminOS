@@ -5,6 +5,7 @@ pub mod origin;
 pub mod client;
 pub mod worker;
 pub mod engine;
+pub mod websocket;
 mod gzip;
 use alloc::vec::Vec;
 

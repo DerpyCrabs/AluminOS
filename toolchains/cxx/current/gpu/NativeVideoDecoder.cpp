@@ -231,7 +231,7 @@ Optional<DecoderCapabilities> capabilities(ParsedCodec const& codec)
     }
     return DecoderCapabilities { .smooth = false, .power_efficient = true };
 }
-DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create(CodecID codec, ReadonlyBytes initialization)
+DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create(CodecID codec, ReadonlyBytes initialization, Media::DecoderLatency)
 {
     Optional<Device> device;
     { MutexLocker lock(device_mutex); device = installed_device; }

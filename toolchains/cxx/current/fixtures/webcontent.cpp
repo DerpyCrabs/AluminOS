@@ -14,6 +14,7 @@
 #include <LibCore/Timer.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
@@ -30,7 +31,7 @@ public:
     explicit Control(NonnullOwnPtr<IPC::Transport> transport)
         : IPC::ConnectionToServer<CompositorControlClientEndpoint, CompositorControlServerEndpoint>(*this, move(transport)) { }
 private:
-    void gpu_device_identity_reported(Optional<Gfx::GpuDeviceIdentity>) override { }
+    void gpu_device_reported(Optional<Gfx::GpuDeviceIdentity>, Optional<Gfx::DrmRenderNode>) override { }
     void die() override { }
 };
 struct FrameProbe final : AK::AtomicRefCounted<FrameProbe> {
@@ -189,7 +190,7 @@ public:
         auto history = Web::HTML::create_initial_session_history_entry_descriptor(ids.allocate(), {}, {});
         history.document_state.origin = URL::Origin::create_opaque();
         auto document_id = ids.allocate();
-        send(Messages::WebContentServer::Initialize(Web::PageId { 1 }, {}, root, ids, move(history), document_id, dedicated ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden));
+        send(Messages::WebContentServer::Initialize(Web::PageId { 1 }, {}, root, ids, move(history), document_id, Web::HTML::EnvironmentId::generate(), dedicated ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden));
         send(Messages::WebContentServer::SetViewport(Web::PageId { 1 }, {128, 80}, 1, Web::ViewportIsFullscreen::No));
         bool expect_internals = false;
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE

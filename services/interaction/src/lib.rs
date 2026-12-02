@@ -5,6 +5,8 @@
 //! dispatch/selection ownership and native frontend integration requirements.
 extern crate alloc;
 
+mod pinyin;
+
 use alloc::{string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +36,8 @@ pub enum Error {
     ClipboardUnset,
 }
 
-/// System-selected composition engine. PinyinTest is a small deterministic test
-/// dictionary, not a general Chinese input method or candidate selector.
+/// System-selected composition engine. PinyinTest commits the preferred
+/// conversion from the embedded Pinyin dictionary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputMethod {
     #[default]
@@ -359,20 +361,8 @@ impl Interaction {
         self.validate(session)?;
         if !self.pinyin.is_empty() {
             let spelling = core::mem::take(&mut self.pinyin);
-            // Unknown spelling is preserved literally, never silently dropped.
-            let text = match spelling.as_str() {
-                "ni" => "你",
-                "hao" => "好",
-                "nihao" => "你好",
-                "zhong" => "中",
-                "guo" => "国",
-                "zhongguo" => "中国",
-                "wo" => "我",
-                "shi" => "是",
-                "xiexie" => "谢谢",
-                _ => return Ok(Self::one(session, Action::Commit(spelling))),
-            };
-            return Ok(Self::one(session, Action::Commit(String::from(text))));
+            let text = pinyin::resolve(&spelling).unwrap_or(spelling);
+            return Ok(Self::one(session, Action::Commit(text)));
         }
         if core::mem::take(&mut self.acute) {
             Ok(Self::one(session, Action::Commit(String::from("´"))))

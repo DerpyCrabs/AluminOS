@@ -27,6 +27,7 @@ public:
     void set_observer(Function<Observation(u64 page, u64 request, URL::URL const&)> observer) { m_observer = move(observer); }
     bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
     ErrorOr<NonnullOwnPtr<NativeHttpOperation>> start(NativeHttpRequest const&, NativeHttpCallbacks) override;
+    ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> connect_websocket(NativeWebSocketRequest const&, NativeWebSocketCallbacks) override;
     static void destination(u64, AluminosBrowserBytes const*, size_t, uint8_t const*, size_t);
     static void headers(u64, u32, AluminosBrowserHeader const*, size_t);
     static void body(u64, AluminosBrowserBytes);

@@ -175,9 +175,9 @@ def main():
     if a.probe == 'browser':
         data['presentation'] = 'gpu' if desktop else 'cpu'
     if a.resources:
-        from resources import build as build_resources
+        from resources import cached_build
         resource_dir = output/'resources'
-        resource_manifest = build_resources(a.resources.resolve(), resource_dir)
+        resource_manifest = cached_build(a.resources.resolve(), resource_dir, build/'resource-cache')
         data['resources'] = dict(source=str(resource_dir/'resources.tar'), sha256=resource_manifest['sha256'])
     manifest=output/'manifest.json'; manifest.write_text(json.dumps(data,indent=2)+'\n')
     print(str(manifest)+'@'+sha(manifest))

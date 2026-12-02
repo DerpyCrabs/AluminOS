@@ -39,6 +39,7 @@ pub(crate) fn dispatch_launch() {
         3 => crate::desktop_window::launch_vkquake(&arguments),
         4 => crate::desktop_window::launch_camera(),
         5 => crate::win64_runtime::launch(&arguments),
+        6 => crate::linux_vm::launch(&arguments),
         _ => return,
     };
     crate::application_runtime::record(format_args!("remote launch app=Some({app}) accepted={accepted}"));
@@ -191,8 +192,8 @@ impl Session {
             9 | 10 => {
                 let app=self.request[1];
                 let args=if cmd==10 {&self.request[4..body]} else {&[][..]};
-                let known=matches!(app,1..=5);
-                let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (matches!(app,3|5) && args.last()==Some(&0) &&
+                let known=matches!(app,1..=6);
+                let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (matches!(app,3|5|6) && args.last()==Some(&0) &&
                     args.iter().filter(|c| **c==0).count()<=29);
                 let mut arguments = Vec::new();
                 let reply: &[u8] = if !known || !valid {

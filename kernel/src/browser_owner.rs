@@ -946,6 +946,21 @@ unsafe impl Services for BrowserOwner {
         if request.is_null() { return 8; }
         self.state(|state| unsafe { state.start_streamed(self, &*request, self.now_ms(), proxy, policy) })
     }
+    fn start_ws(&self, copy: impl FnOnce() -> Result<(aluminos_browser_services::ParsedOrigin,
+        aluminos_http::worker::WsRequest, Option<(alloc::string::String, u16)>), aluminos_browser_services::Error>) -> u64 {
+        self.assert_owner();
+        self.state(|state| match copy() {
+            Ok((origin, request, proxy)) => state.start_ws(origin, request, proxy),
+            Err(_) => 0,
+        })
+    }
+    fn control_ws(&self, id: u64, copy: impl FnOnce() -> Result<aluminos_browser_services::WebSocketControl, aluminos_browser_services::Error>) -> u32 {
+        self.assert_owner();
+        self.state(|state| match copy() {
+            Ok(control) => state.control_ws(id, control),
+            Err(error) => error as u32,
+        })
+    }
     fn allow_destination(&self, id: u64) -> u32 {
         self.assert_owner();
         self.state(|state| state.allow_destination(id))

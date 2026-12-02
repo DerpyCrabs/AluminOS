@@ -11,8 +11,8 @@
  
 --- a/Libraries/LibWebView/WebContentPage.h
 +++ b/Libraries/LibWebView/WebContentPage.h
-@@ -319,7 +319,7 @@
-     virtual void did_request_fail_held_notification_show_for_testing() override;
+@@ -367,7 +367,7 @@
+     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
      virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
      virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
 -    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
@@ -57,7 +57,7 @@
      void set_input_method_state(Badge<WebContentPage>, InputMethodState);
 --- a/Libraries/LibWebView/ViewImplementation.cpp
 +++ b/Libraries/LibWebView/ViewImplementation.cpp
-@@ -3541,10 +3541,10 @@
+@@ -3656,12 +3656,12 @@
      host.async_set_marked_text_from_input_method(text);
  }
  
@@ -65,11 +65,13 @@
 +void ViewImplementation::commit_text_from_input_method(Utf16String const& text, i32 replacement_start, i32 replacement_length, u64 editor_id)
  {
      auto& host = focused_navigable_host();
+     if (!text.is_empty())
+         allow_text_replacement_request_for(text.utf16_view().code_unit_at(text.length_in_code_units() - 1));
 -    host.async_commit_text_from_input_method(text, replacement_start, replacement_length);
 +    host.async_commit_text_from_input_method(text, replacement_start, replacement_length, editor_id, m_input_method_state.cursor_position, m_input_method_state.anchor_position);
  }
  
- void ViewImplementation::unmark_text_from_input_method()
+ void ViewImplementation::allow_text_replacement_request_for(u32 typed_code_point)
 --- a/Services/WebContent/ConnectionFromClient.h
 +++ b/Services/WebContent/ConnectionFromClient.h
 @@ -365,7 +365,7 @@
@@ -83,7 +85,7 @@
      virtual void system_time_zone_changed() override;
 --- a/Services/WebContent/WebContentServer.ipc
 +++ b/Services/WebContent/WebContentServer.ipc
-@@ -260,7 +260,7 @@
+@@ -275,7 +275,7 @@
      paste(Web::PageId page_id, Utf16String text) =|
      paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
      set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
@@ -91,10 +93,10 @@
 +    commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length, u64 editor_id, i32 expected_cursor, i32 expected_anchor) =|
      unmark_text_from_input_method(Web::PageId page_id) =|
  
-     find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches) =|
+     find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -3454,46 +3454,27 @@
+@@ -3588,46 +3588,27 @@
      update_input_method_state(page_id);
  }
  
@@ -151,8 +153,8 @@
 +            state.caret_rect = page.page().enclosing_device_rect(*rect);
  
          if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-             if (text_control->selection_start_binding().has_value()) {
-@@ -3508,19 +3489,19 @@
+             if (text_control->selection_applies()) {
+@@ -3642,19 +3623,19 @@
  
                  auto const& html_element = text_control->text_control_to_html_element();
                  if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element))
@@ -180,7 +182,7 @@
  
              // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
              // reports exactly the text a replacement request can reach. With the caret between elements, an empty
-@@ -3536,16 +3517,48 @@
+@@ -3670,16 +3651,48 @@
                      auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
                      auto text_after_length = min(data_length - cursor, maximum_input_method_surrounding_text_length);
  
@@ -247,9 +249,9 @@
  }
 --- a/Services/WebContent/PageClient.h
 +++ b/Services/WebContent/PageClient.h
-@@ -434,7 +434,7 @@
-     virtual void page_did_request_page_translation_for_testing(String const& target_language) override;
+@@ -452,7 +452,7 @@
      virtual void page_did_request_writing_suggestion(u64 request_id, Utf16String const& text, u32 caret_offset) override;
+     virtual void page_did_request_text_replacement(u64 request_id, Utf16String const& text) override;
      virtual void page_did_request_primary_paste() override;
 -    virtual void page_did_complete_paste_action() override;
 +    virtual void page_did_change_input_method_state() override;
@@ -258,9 +260,9 @@
      virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager() override;
 --- a/Libraries/LibWeb/Page/Page.h
 +++ b/Libraries/LibWeb/Page/Page.h
-@@ -1055,7 +1055,7 @@
-     virtual void page_did_request_page_translation_for_testing([[maybe_unused]] String const& target_language) { }
+@@ -1167,7 +1167,7 @@
      virtual void page_did_request_writing_suggestion([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text, [[maybe_unused]] u32 caret_offset) { }
+     virtual void page_did_request_text_replacement([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text) { }
      virtual void page_did_request_primary_paste() { }
 -    virtual void page_did_complete_paste_action() { }
 +    virtual void page_did_change_input_method_state() { }

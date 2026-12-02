@@ -18,31 +18,31 @@
      MediaSessionCoordinator& media_session_coordinator() { return m_media_session_coordinator; }
 --- a/Services/WebContent/WebContentServer.ipc
 +++ b/Services/WebContent/WebContentServer.ipc
-@@ -80,6 +80,7 @@
+@@ -83,6 +83,7 @@
      set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
      release_memory() =|
-     [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) =|
-+    [NotRouted] create_native_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) =|
+     [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
++    [NotRouted] create_native_top_level_page_with_environment(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
      [NotRouted] create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) =|
      create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) =|
      insert_remote_navigable(Web::PageId page_id, Web::HTML::RemoteNavigableDescriptor navigable) =|
 --- a/Services/WebContent/ConnectionFromClient.h
 +++ b/Services/WebContent/ConnectionFromClient.h
-@@ -117,6 +117,7 @@
+@@ -118,6 +118,7 @@
      virtual void set_font_service(IPC::TransportHandle, IPC::File catalog, u64 catalog_size, u64 generation) override;
      virtual void release_memory() override;
-     virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state) override;
-+    virtual void create_native_top_level_page(Web::PageId, Web::HTML::CrossProcessId, Web::HTML::SessionHistoryEntryDescriptor, Web::HTML::CrossProcessId, Web::HTML::VisibilityState) override;
+     virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) override;
++    virtual void create_native_top_level_page_with_environment(Web::PageId, Web::HTML::CrossProcessId, Web::HTML::SessionHistoryEntryDescriptor, Web::HTML::CrossProcessId, Web::HTML::EnvironmentId, Web::HTML::VisibilityState) override;
      virtual void create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) override;
      virtual void create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) override;
      virtual void continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::HistoryNavigationPopulation) override;
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -165,6 +165,20 @@
-     m_page_host->initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, move(initial_history_entry), initial_document_id, system_visibility_state);
+@@ -243,6 +243,20 @@
+     m_page_host->initialize(initial_page_id, move(remote_navigables), root_navigable_id, cross_process_id_allocator, move(initial_history_entry), initial_document_id, move(initial_environment_id), system_visibility_state);
  }
  
-+void ConnectionFromClient::create_native_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState visibility)
++void ConnectionFromClient::create_native_top_level_page_with_environment(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState visibility)
 +{
 +#ifdef AK_OS_ALUMINOS
 +    // Native tabs share the one Web VM, but receive independent traversables,
@@ -50,7 +50,7 @@
 +    // existing cross-process allocator and all other pages intact.
 +    auto& page = m_page_host->create_page(page_id, root_navigable_id);
 +    page.page().set_system_visibility_state(visibility);
-+    Web::HTML::LocalTraversableNavigable::create_a_fresh_top_level_traversable(page.page(), move(initial_history_entry), initial_document_id);
++    Web::HTML::LocalTraversableNavigable::create_a_fresh_top_level_traversable(page.page(), move(initial_history_entry), initial_document_id, move(initial_environment_id));
 +#else
 +    did_misbehave("Native top-level pages are unavailable");
 +#endif
@@ -106,7 +106,7 @@
          traversable().abandon_history_operations();
 --- a/Libraries/LibWebView/WebContentClient.h
 +++ b/Libraries/LibWebView/WebContentClient.h
-@@ -222,6 +222,9 @@
+@@ -243,6 +243,9 @@
      Web::CompositorContextId compositor_context_id_for_page(WebContentPage const&);
      Web::CompositorContextId allocate_compositor_context(Web::PageId page_id, Web::PagePresentationRegistration);
      Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
@@ -116,8 +116,8 @@
      bool has_requested_close() const { return m_requested_close; }
      void close_server_if_unused();
  
-@@ -288,6 +291,9 @@
-     IsPrivate m_is_private { IsPrivate::No };
+@@ -312,6 +315,9 @@
+     Optional<bool> m_synced_derpbird_scripts_private;
      RefPtr<BrowsingSession> m_session;
      RequestServerSiteBindings m_request_server_site_bindings;
 +#ifdef AK_OS_ALUMINOS
@@ -125,7 +125,7 @@
 +#endif
      bool m_requested_close { false };
      bool m_rejected_ipc { false };
-     bool m_exceeded_memory_limit { false };
+     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
 --- a/Libraries/LibWebView/WebContentClient.cpp
 +++ b/Libraries/LibWebView/WebContentClient.cpp
 @@ -705,6 +705,10 @@
@@ -164,3 +164,22 @@
 +#endif
  }
  
+--- a/Libraries/LibWebView/WebContentClient.h
++++ b/Libraries/LibWebView/WebContentClient.h
+@@ -249,2 +249,3 @@
+ #ifdef AK_OS_ALUMINOS
++    void async_create_native_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root, Web::HTML::SessionHistoryEntryDescriptor history, Web::HTML::CrossProcessId document, Web::HTML::VisibilityState visibility);
+     void set_native_application_owner(bool retained) { m_native_application_owner = retained; }
+--- a/Libraries/LibWebView/WebContentClient.cpp
++++ b/Libraries/LibWebView/WebContentClient.cpp
+@@ -572,2 +572,10 @@
+
++void WebContentClient::async_create_native_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root, Web::HTML::SessionHistoryEntryDescriptor history, Web::HTML::CrossProcessId document, Web::HTML::VisibilityState visibility)
++{
++    auto* opened_page = page(page_id);
++    VERIFY(opened_page);
++    auto environment = opened_page->traversable().active_document().relevant_global_object().relevant_settings_object().id();
++    async_create_native_top_level_page_with_environment(page_id, root, move(history), document, move(environment), visibility);
++}
++
+ WebContentPage& WebContentClient::open_page_for_new_top_level_traversable(Web::PageId page_id, CanonicalTraversable& traversable)

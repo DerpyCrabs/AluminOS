@@ -2,6 +2,7 @@
 //! Exact browser-v1 service descriptors. No native POSIX or fabricated authority.
 extern crate alloc;
 pub mod flow;
+pub mod websocket;
 use alloc::{
     string::String,
     vec::Vec,
@@ -38,6 +39,55 @@ pub struct Request {
     pub headers: *const Header,
     pub header_count: usize,
     pub cache_mode: u32,
+}
+#[repr(C)]
+pub struct WebSocket {
+    pub url: Bytes, pub origin: Bytes,
+    pub protocols: *const Bytes, pub protocol_count: usize,
+    pub extensions: *const Bytes, pub extension_count: usize,
+    pub headers: *const Header, pub header_count: usize,
+    pub proxy_host: Bytes, pub proxy_port: u16, pub include_credentials: u8,
+}
+
+pub enum WebSocketControl { Decide(bool), Command(aluminos_http::worker::WsCommand), Cancel }
+
+fn owned_text(value: &[u8]) -> Result<String, Error> {
+    String::from_utf8(owned_bytes(value)?).map_err(|_| Error::Unsupported)
+}
+
+/// # Safety
+/// All nonempty descriptor ranges borrow readable C++ allocations until return.
+pub unsafe fn copy_websocket(r: WebSocket) -> Result<(ParsedOrigin, aluminos_http::worker::WsRequest, Option<(String, u16)>), Error> {
+    if r.include_credentials > 1 { return Err(Error::Unsupported); }
+    unsafe {
+        let strings = |ptr, count| descriptor_slice(ptr, count)?.iter()
+            .map(|&field| owned_text(bytes(field)?)).collect::<Result<Vec<_>, Error>>();
+        let protocols = strings(r.protocols, r.protocol_count)?;
+        let extensions = strings(r.extensions, r.extension_count)?;
+        let headers = descriptor_slice(r.headers, r.header_count)?.iter().map(|h| {
+            Ok(aluminos_http::Header { name: owned_bytes(bytes(h.name)?)?, value: owned_bytes(bytes(h.value)?)? })
+        }).collect::<Result<Vec<_>, Error>>()?;
+        let origin = bytes(r.origin)?;
+        let origin = if origin.is_empty() { None } else { Some(owned_text(origin)?) };
+        let proxy = if r.proxy_port == 0 && r.proxy_host.size == 0 { None }
+            else { Some(copy_proxy_endpoint(r.proxy_host, r.proxy_port)?) };
+        let (route, request) = websocket::request(owned_text(bytes(r.url)?)?, origin, protocols, &extensions, headers, r.include_credentials != 0)?;
+        Ok((route, request, proxy))
+    }
+}
+/// # Safety
+/// The command payload must be readable for this synchronous call.
+pub unsafe fn copy_websocket_control(op: u32, arg: u16, data: Bytes) -> Result<WebSocketControl, Error> {
+    use aluminos_http::worker::WsCommand;
+    let data = unsafe { bytes(data)? };
+    match op {
+        0 if arg <= 1 && data.is_empty() => Ok(WebSocketControl::Decide(arg != 0)),
+        1 if arg <= 1 && data.len() <= aluminos_http::websocket::DEFAULT_MAX_MESSAGE_BYTES =>
+            Ok(WebSocketControl::Command(WsCommand::Send { is_text: arg != 0, data: owned_bytes(data)? })),
+        2 if data.len() <= 123 => Ok(WebSocketControl::Command(WsCommand::Close { code: arg, reason: owned_text(data)? })),
+        3 if data.is_empty() => Ok(WebSocketControl::Cancel),
+        _ => Err(Error::Unsupported),
+    }
 }
 #[repr(C)]
 pub struct Frame {
@@ -132,15 +182,18 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
         path,
     ))
 }
-unsafe fn bytes<'a>(b: Bytes) -> Result<&'a [u8], Error> {
-    if b.size > isize::MAX as usize || (b.size != 0 && (b.data.is_null()
-        || (b.data as usize).checked_add(b.size).is_none())) {
+/// The pointer must borrow initialized values from one allocation for the result lifetime.
+unsafe fn descriptor_slice<'a, T>(data: *const T, count: usize) -> Result<&'a [T], Error> {
+    if count == 0 { return Ok(&[]); }
+    let size = count.checked_mul(core::mem::size_of::<T>()).ok_or(Error::Other)?;
+    if data.is_null() || !data.is_aligned() || size > isize::MAX as usize
+        || (data as usize).checked_add(size).is_none() {
         return Err(Error::Other);
     }
-    if b.size == 0 {
-        return Ok(&[]);
-    }
-    Ok(unsafe { core::slice::from_raw_parts(b.data, b.size) })
+    Ok(unsafe { core::slice::from_raw_parts(data, count) })
+}
+unsafe fn bytes<'a>(b: Bytes) -> Result<&'a [u8], Error> {
+    unsafe { descriptor_slice(b.data, b.size) }
 }
 /// # Safety
 /// The caller supplies a readable host descriptor for the duration of this call.
@@ -192,23 +245,16 @@ unsafe fn copy_request_using(
     {
         return Err(Error::Unsupported);
     }
-    let method = unsafe { bytes(r.method)? };
-    let (origin, path) = parse(unsafe { bytes(r.url)? })?;
-    let body = unsafe { bytes(r.body)? };
-    let header_bytes=r.header_count.checked_mul(core::mem::size_of::<Header>()).filter(|size|*size<=isize::MAX as usize).ok_or(Error::Other)?;
-    if r.header_count!=0 && ((r.headers as usize)%core::mem::align_of::<Header>()!=0
-        || (r.headers as usize).checked_add(header_bytes).is_none()) {return Err(Error::Other);}
-    let fields = if r.header_count == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(r.headers, r.header_count) }
+    // SAFETY: all four ranges belong to the same authenticated request.
+    let (method, url, body, fields) = unsafe {
+        (bytes(r.method)?, bytes(r.url)?, bytes(r.body)?, descriptor_slice(r.headers, r.header_count)?)
     };
+    let (origin, path) = parse(url)?;
     let mut headers = Vec::new();
     headers.try_reserve(r.header_count).map_err(|_|Error::Other)?;
     let mut has_content_length=false;
     for h in fields {
-        let name = unsafe { bytes(h.name)? };
-        let value = unsafe { bytes(h.value)? };
+        let (name, value) = unsafe { (bytes(h.name)?, bytes(h.value)?) };
         // Fetch supplies Content-Length for buffered POST/PUT bodies. The
         // native HTTP serializer owns framing: admit exactly one decimal value
         // agreeing with the copied bytes, then let it emit its canonical field.
@@ -275,6 +321,8 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
 pub unsafe trait Services: Sync {
     unsafe fn start(&self, r: *const Request) -> u32;
     fn cancel(&self, id: u64);
+    fn start_ws(&self, _copy: impl FnOnce() -> Result<(ParsedOrigin, aluminos_http::worker::WsRequest, Option<(String, u16)>), Error>) -> u64 { 0 }
+    fn control_ws(&self, _: u64, _copy: impl FnOnce() -> Result<WebSocketControl, Error>) -> u32 { 7 }
     /// Opt-in streaming starts paused. Unsupported backends fail before admission.
     unsafe fn start_streamed(&self, _r: *const Request, _proxy: Option<(String, u16)>, _policy: bool) -> u32 { 7 }
     fn allow_destination(&self, _id: u64) -> u32 { 7 }
@@ -314,37 +362,43 @@ impl<S: Services> Activation<S> {
         unsafe { &*p }
     }
 }
+/// Generate each pointer-bearing ABI export with the same caller contract.
+/// The C caller supplies authentic immutable ranges until the function returns.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! browser_borrowed_export {
+    (fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? $body
+    };
+}
 #[macro_export]
 macro_rules! export_browser_services {
     ($slot:ident,$backend:ty,$fatal:path) => {
         pub static $slot: $crate::Activation<$backend> = $crate::Activation::new($fatal);
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn aluminos_browser_v1_request_start(
+        $crate::browser_borrowed_export! { fn aluminos_browser_v1_request_start(
             r: *const $crate::Request,
         ) -> u32 {
             unsafe { $crate::Services::start($slot.get(), r) }
-        }
+        } }
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v1_request_cancel(id: u64) {
             $crate::Services::cancel($slot.get(), id)
         }
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn aluminos_browser_v2_request_start_streamed(r: *const $crate::Request) -> u32 {
+        $crate::browser_borrowed_export! { fn aluminos_browser_v2_request_start_streamed(r: *const $crate::Request) -> u32 {
             unsafe { $crate::Services::start_streamed($slot.get(), r, None, false) }
-        }
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn aluminos_browser_v2_request_start_http_proxy(r: *const $crate::Request, host: $crate::Bytes, port: u16) -> u32 {
+        } }
+        $crate::browser_borrowed_export! { fn aluminos_browser_v2_request_start_http_proxy(r: *const $crate::Request, host: $crate::Bytes, port: u16) -> u32 {
             let Ok(proxy) = (unsafe { $crate::copy_proxy_endpoint(host, port) }) else { return 8; };
             unsafe { $crate::Services::start_streamed($slot.get(), r, Some(proxy), false) }
-        }
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn aluminos_browser_v2_request_start_with_policy(r: *const $crate::Request, host: $crate::Bytes, port: u16) -> u32 {
+        } }
+        $crate::browser_borrowed_export! { fn aluminos_browser_v2_request_start_with_policy(r: *const $crate::Request, host: $crate::Bytes, port: u16) -> u32 {
             let proxy = if port == 0 && host.size == 0 { None } else {
                 let Ok(proxy) = (unsafe { $crate::copy_proxy_endpoint(host, port) }) else { return 8; };
                 Some(proxy)
             };
             unsafe { $crate::Services::start_streamed($slot.get(), r, proxy, true) }
-        }
+        } }
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v2_allow_destination(id: u64) -> u32 {
             $crate::Services::allow_destination($slot.get(), id)
@@ -354,10 +408,15 @@ macro_rules! export_browser_services {
             if paused > 1 { return 7; }
             $crate::Services::pause_response($slot.get(), id, paused != 0)
         }
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn aluminos_browser_v1_present(f: $crate::Frame) {
+        $crate::browser_borrowed_export! { fn aluminos_browser_v2_ws_connect(r: $crate::WebSocket) -> u64 {
+            $crate::Services::start_ws($slot.get(), || unsafe { $crate::copy_websocket(r) })
+        } }
+        $crate::browser_borrowed_export! { fn aluminos_browser_v2_ws_control(id: u64, op: u32, arg: u16, data: $crate::Bytes) -> u32 {
+            $crate::Services::control_ws($slot.get(), id, || unsafe { $crate::copy_websocket_control(op, arg, data) })
+        } }
+        $crate::browser_borrowed_export! { fn aluminos_browser_v1_present(f: $crate::Frame) {
             unsafe { $crate::Services::present($slot.get(), f) }
-        }
+        } }
     };
 }
 
@@ -492,4 +551,41 @@ pub unsafe fn consume_frame<R>(frame: Frame, processor: impl FnOnce(&Frame) -> R
 pub fn poll_deadline_ns(now_ms: u64, deadline_ms: Option<u64>) -> Option<u64> {
     let cap = now_ms.checked_add(10)?;
     deadline_ms.unwrap_or(cap).min(cap).checked_mul(1_000_000)
+}
+
+#[cfg(test)]
+mod websocket_abi_tests {
+    use super::*;
+    use aluminos_http::worker::WsCommand;
+
+    #[test]
+    fn connect_owns_protocols_headers_proxy_and_credentials() {
+        let protocols = [Bytes::from_slice(b"chat")];
+        let cookie = Header { name: Bytes::from_slice(b"Cookie"), value: Bytes::from_slice(b"session=example") };
+        let request = WebSocket {
+            url: Bytes::from_slice(b"wss://echo.example:8443/chat"), origin: Bytes::from_slice(b"https://example"),
+            protocols: protocols.as_ptr(), protocol_count: 1, extensions: core::ptr::null(), extension_count: 0,
+            headers: &cookie, header_count: 1, proxy_host: Bytes::from_slice(b"proxy.example"),
+            proxy_port: 8080, include_credentials: 1,
+        };
+        // All descriptors borrow the local arrays or static literals above.
+        let (route, ws, proxy) = unsafe { copy_websocket(request) }.unwrap();
+        assert_eq!(route.port, 8443);
+        assert!(ws.secure && ws.headers.is_empty());
+        assert_eq!(ws.credentials[0].value, b"session=example");
+        assert_eq!(ws.protocols, ["chat"]);
+        assert_eq!(ws.origin.as_deref(), Some("https://example"));
+        assert_eq!(proxy, Some((String::from("proxy.example"), 8080)));
+    }
+
+    #[test]
+    fn send_snapshots_mapped_input_before_return() {
+        let mut buffer = [0xff, 0, 0x80];
+        // The descriptor borrows the mapped bytes for this call only.
+        let command = unsafe { copy_websocket_control(1, 0, Bytes::from_slice(&buffer)) }.unwrap();
+        buffer.fill(0);
+        let WebSocketControl::Command(WsCommand::Send { data, is_text }) = command else { panic!("send command") };
+        assert!(!is_text);
+        assert_eq!(data, [0xff, 0, 0x80]);
+    }
 }

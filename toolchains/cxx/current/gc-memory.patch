@@ -117,11 +117,20 @@
          );
          let chunk = self.base + chunks.next_chunk_offset;
          // SAFETY: The chunk is within the reserved region, past every chunk committed so far.
-+        // The native OS backs a slot when allocate_block hands it out.
++        // The native OS backs a slot when allocate_run hands it out.
 +        #[cfg(not(target_os = "aluminos"))]
          unsafe { os::commit(block_pointer(chunk), CHUNK_SIZE) };
          // NB: Every block of a committed chunk has a descriptor backed by memory, so that any address in the committed
          //     part of the region can be looked up.
+@@ -342,7 +344,7 @@
+             } else if let Some(run) = state.returned_blocks.take(count) {
+                 (Some(run), true)
+             } else {
+-                (None, false)
++                (None, cfg!(target_os = "aluminos"))
+             }
+         };
+         let run = run.unwrap_or_else(|| region().take_unused_run(count));
 --- a/Libraries/LibCore/System.cpp
 +++ b/Libraries/LibCore/System.cpp
 @@ -1,3 +1,7 @@

@@ -3,13 +3,13 @@
 @@ -30,6 +30,9 @@
      [[nodiscard]] GC::Ptr<GC::Function<void()>> document_became_inactive() const { return m_document_became_inactive; }
      void set_document_became_inactive(GC::Ptr<GC::Function<void()>>);
- 
+
 +    GC::Ptr<GC::Function<void()>> document_will_be_destroyed() const { return m_document_will_be_destroyed; }
 +    void set_document_will_be_destroyed(GC::Ptr<GC::Function<void()>> callback) { m_document_will_be_destroyed = callback; }
 +
      [[nodiscard]] GC::Ptr<GC::Function<void()>> document_completely_loaded() const { return m_document_completely_loaded; }
      void set_document_completely_loaded(GC::Ptr<GC::Function<void()>>);
- 
+
 @@ -60,6 +63,7 @@
      GC::Ref<Document> m_document;
      GC::Ptr<GC::Function<void()>> m_document_became_active;
@@ -33,7 +33,7 @@
 @@ -6539,6 +6539,12 @@
          });
      }
- 
+
 +    // Inactive documents may resume, but destruction permanently retires their
 +    // external resources even when script references delay garbage collection.
 +    notify_each_document_observer([&](auto const& document_observer) {
@@ -42,9 +42,9 @@
 +
      // 3. Set document's salvageable state to false.
      m_salvageable = false;
- 
+
 @@ -6699,7 +6705,9 @@
- 
+
      // AD-HOC: We avoid allocating a DocumentLifecycleState in case there's no child navigables.
      if (child_navigables.is_empty()) {
 -        HTML::queue_global_task(HTML::Task::Source::NavigationAndTraversal, relevant_global_object(*this), finish_callback);
@@ -53,11 +53,11 @@
 +        HTML::queue_a_task(HTML::Task::Source::NavigationAndTraversal, nullptr, nullptr, finish_callback);
          return;
      }
- 
+
 @@ -6719,7 +6727,7 @@
              continue;
          }
- 
+
 -        queue_global_task(HTML::Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window),
 +        HTML::queue_a_task(HTML::Task::Source::NavigationAndTraversal, nullptr, nullptr,
              GC::create_function(GC::Heap::the(), GC::captures(child_navigable, increment_destroyed), [](auto& child_navigable, auto& increment_destroyed) {
@@ -65,12 +65,11 @@
                  if (auto active_document = child_navigable->active_document())
 --- a/Libraries/LibWeb/HTML/HTMLMediaElement.cpp
 +++ b/Libraries/LibWeb/HTML/HTMLMediaElement.cpp
-@@ -276,6 +276,12 @@
+@@ -313,6 +313,11 @@
          self.update_pending_activity();
      }));
- 
+
 +    m_document_observer->set_document_will_be_destroyed(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
-+        self.m_source_element_selector = nullptr;
 +        self.m_remote_fetch_data.clear();
 +        self.forget_media_resource_specific_tracks();
 +    }));

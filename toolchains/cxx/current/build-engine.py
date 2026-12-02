@@ -6,10 +6,11 @@ import os
 import platform
 from pathlib import Path
 from target import architecture
+import shutil
 import subprocess
 import time
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     for name in ("sources", "sdk", "work", "rust-work"):
         parser.add_argument("--" + name, type=Path, required=True)
@@ -21,12 +22,19 @@ if __name__ == "__main__":
     parser.add_argument("--browser", action="store_true")
     parser.add_argument("--desktop", action="store_true", help="Use the dedicated native GPU owner in the browser entry")
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
-    parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
-    args = parser.parse_args()
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 8, metavar="1..256")
+    args = parser.parse_args(argv)
+    if not 1 <= args.jobs <= 256:
+        parser.error("--jobs must be between 1 and 256")
     if args.desktop and not (args.browser and args.gpu_page):
         parser.error("--desktop requires --browser and --gpu-page")
     if args.gpu_page and not (args.skia_build and args.page and args.web and args.graphics):
         parser.error("--gpu-page requires --graphics --web --page --skia-build")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     recipe = Path(__file__).resolve().parent
     sources, sdk, work, rust_work = (p.resolve() for p in (args.sources, args.sdk, args.work, args.rust_work))
     work.mkdir(parents=True, exist_ok=True)
@@ -51,6 +59,13 @@ if __name__ == "__main__":
         "-DALUMINOS_CURRENT_DESKTOP=" + ("ON" if args.desktop else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
+    ccache = shutil.which("ccache") if env.get("ALUMINOS_DISABLE_CCACHE") != "1" else None
+    if ccache:
+        env.setdefault("CCACHE_SLOPPINESS", "pch_defines,time_macros")
+        env.setdefault("CCACHE_COMPILERCHECK", "content")
+    # Clear stale launcher settings when reconfiguring without ccache.
+    for language in ("C", "CXX"):
+        commands[0].append(f"-DCMAKE_{language}_COMPILER_LAUNCHER={ccache or ''}")
     runtime_command = ["python3", str(recipe / "build-rust.py"), "--source", str(sources / "ladybird"),
         "--sdk", str(sdk), "--work", str(rust_work), "--package", "aluminos_native_runtime", "--receipt", str(work / "native-runtime.json")]
     if args.web:

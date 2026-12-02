@@ -1,6 +1,6 @@
 --- a/Libraries/LibWebCommon/WebView/Utilities.cpp
 +++ b/Libraries/LibWebCommon/WebView/Utilities.cpp
-@@ -74,15 +74,22 @@
+@@ -75,15 +75,22 @@
      s_ladybird_binary_path = move(ladybird_binary_path);
  
      s_ladybird_resource_root = [] {
@@ -22,15 +22,11 @@
 +#endif
  }
  
- ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name)
---- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
-+++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
-@@ -440,7 +440,7 @@
+ void set_helper_process_directory_for_testing(Optional<ByteString> directory)
+--- a/Libraries/LibFetch/Loader/LocalResources.cpp
++++ b/Libraries/LibFetch/Loader/LocalResources.cpp
+@@ -45,3 +45,3 @@
  {
-     auto const& url = request.url().value();
- 
 -    auto resource = Core::Resource::load_from_uri(url.serialize());
 +    auto resource = Core::Resource::load_from_uri(url.serialize(URL::ExcludeFragment::Yes));
-     if (resource.is_error()) {
-         on_error(ByteString::formatted("{}", resource.error()));
-         return;
+     if (resource.is_error())

@@ -1,6 +1,6 @@
 --- a/Libraries/LibWeb/Loader/ResourceLoader.h
 +++ b/Libraries/LibWeb/Loader/ResourceLoader.h
-@@ -42,6 +42,7 @@
+@@ -45,6 +45,7 @@
  
      // Forgets the loader of this agent, once its requests are stopped.
      static void shut_down();
@@ -8,7 +8,7 @@
  #ifdef AK_OS_ALUMINOS
      // After page producers stop, before their heap is destroyed; owner thread only.
      static void shutdown();
-@@ -53,6 +54,8 @@
+@@ -56,6 +57,8 @@
  
      // Route requests through their top-level site's client, falling back to the server with no site
      // for requests without a site or without a client for that site.
@@ -16,7 +16,7 @@
 +    RefPtr<Requests::RequestClient> native_request_client_for(GC::Ptr<Page>, Optional<HTTP::NetworkIsolationKey> const&) const;
      void set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient>);
  
-     // A callback's transport is that of the RequestServer request the load started, or null for a load that started
+     using OnHeadersReceived = Fetch::Engine::NetworkLoader::OnHeadersReceived;
 @@ -112,6 +115,7 @@
      void finish_network_request(NonnullRefPtr<Requests::Request>);
  
@@ -27,7 +27,7 @@
      HashTable<NonnullRefPtr<Requests::Request>> m_active_requests;
 --- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
 +++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
-@@ -76,7 +76,6 @@
+@@ -99,7 +99,6 @@
          request->stop();
  }
  
@@ -35,7 +35,7 @@
  #ifdef AK_OS_ALUMINOS
  void ResourceLoader::shutdown()
  {
-@@ -101,6 +100,9 @@
+@@ -124,6 +123,9 @@
      for (auto& entry : loader->m_site_request_clients)
          close_client(entry.value);
      loader->m_site_request_clients.clear();
@@ -45,7 +45,7 @@
  }
  #endif
  
-@@ -137,6 +139,22 @@
+@@ -160,6 +162,22 @@
          JS::VM::set_source_text_syntaxes(JS::VM::StackFrameSyntax::AtSign, JS::VM::NativeFunctionSourceSyntax::MultiLine);
  }
  
@@ -68,7 +68,7 @@
  void ResourceLoader::set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient> request_client)
  {
      request_client->on_request_server_died = [this, top_level_site, disconnected_client = request_client->make_weak_ptr<Requests::RequestClient>()]() {
-@@ -208,7 +226,7 @@
+@@ -231,7 +249,7 @@
          return;
  
      // FIXME: We could put this request in a queue until the client connection is re-established.
@@ -77,7 +77,7 @@
          request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
  }
  
-@@ -229,7 +247,7 @@
+@@ -252,7 +270,7 @@
          return;
  
      // FIXME: We could put this request in a queue until the client connection is re-established.
@@ -86,12 +86,12 @@
          request_client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection);
  }
  
-@@ -797,7 +815,7 @@
- RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
+@@ -751,7 +769,7 @@
+ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, GC::Ptr<Page> page, Requests::RequestClient::TransferLease transfer_lease)
  {
      // FIXME: We could put this request in a queue until the client connection is re-established.
 -    auto request_client = request_client_for(request.network_isolation_key());
-+    auto request_client = native_request_client_for(request.page(), request.network_isolation_key());
++    auto request_client = native_request_client_for(page, request.network_isolation_key());
      if (!request_client) {
          log_failure(request, "RequestServer is currently unavailable"sv);
          return nullptr;
@@ -115,8 +115,8 @@
      ErrorOr<NonnullRefPtr<DerpBirdValueEvents::Reservation>> reserve_derpbird_value_event(Web::PageId, Web::HTML::CrossProcessId, size_t);
      ErrorOr<u64> send_derpbird_value_event(Web::PageId, Web::HTML::CrossProcessId, ByteBuffer, DerpBirdValueEvents::Completion);
 @@ -242,7 +244,9 @@
- 
-     IsPrivate m_is_private { IsPrivate::No };
+     Optional<u64> m_synced_derpbird_scripts_generation;
+     Optional<bool> m_synced_derpbird_scripts_private;
      RefPtr<BrowsingSession> m_session;
 +    HashMap<u64, NonnullRefPtr<AluminOS::NativeStorageProfile>> m_native_storage_profiles;
 +    HashMap<u64, int> m_native_profile_client_ids;
@@ -168,15 +168,15 @@
      virtual void discard_embedded_page(Web::PageId page_id) override;
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -84,6 +84,7 @@
- #include <LibWeb/Loader/ContentBlocker.h>
- #include <LibWeb/Loader/LoaderConfig.h>
+@@ -88,6 +88,7 @@
+ #include <LibWeb/Layout/Node.h>
+ #include <LibWeb/Layout/Viewport.h>
  #include <LibWeb/Loader/ResourceLoader.h>
 +#include <LibRequests/RequestClient.h>
  #include <LibWeb/Loader/SourceHighlighter.h>
  #include <LibWeb/Namespace.h>
  #include <LibWeb/Page/RenderingStats.h>
-@@ -657,6 +658,13 @@
+@@ -810,6 +811,13 @@
  {
      if (auto page = this->page(page_id); page.has_value())
          page->did_receive_unload_check_result(check_id, result);
@@ -202,11 +202,11 @@
      queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
 --- a/Libraries/LibWebView/RequestServerManager.cpp
 +++ b/Libraries/LibWebView/RequestServerManager.cpp
-@@ -163,10 +163,11 @@
+@@ -207,10 +207,11 @@
              continue;
  
          Application::the().did_connect_request_server_client(client_id, session, site_binding);
--        if (site_binding == RequestServer::SiteBinding::Bound) {
+-        if (site_binding != RequestServer::SiteBinding::Unrestricted) {
 -            instance.m_client_ids.set(client_id);
 -            instance.m_idle_timer = nullptr;
 -        }

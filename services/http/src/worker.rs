@@ -351,3 +351,56 @@ impl Supervisor {
         Ok(())
     }
 }
+
+/// Logical URL components must agree with the policy destination. Credentials
+/// are caller-supplied Cookie/Authorization headers, scoped to this origin.
+pub struct WsRequest {
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub secure: bool,
+    pub origin: Option<String>,
+    pub protocols: Vec<String>,
+    pub headers: Vec<Header>,
+    pub credentials: Vec<Header>,
+    pub limits: WsLimits,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct WsLimits {
+    pub max_message_bytes: usize,
+    /// Maximum framed application bytes waiting for the transport.
+    pub max_outbound_bytes: usize,
+    /// Each setup and closing handshake has its own monotonic deadline.
+    pub handshake_timeout_ms: u32,
+}
+impl Default for WsLimits {
+    fn default() -> Self {
+        Self { max_message_bytes: crate::websocket::DEFAULT_MAX_MESSAGE_BYTES,
+            max_outbound_bytes: crate::websocket::DEFAULT_MAX_MESSAGE_BYTES + 14,
+            handshake_timeout_ms: 30_000 }
+    }
+}
+pub struct WsWork {
+    pub destination: Destination,
+    pub request: WsRequest,
+    pub roots: Vec<Vec<u8>>,
+}
+pub enum WsCommand {
+    Send { is_text: bool, data: Vec<u8> },
+    Close { code: u16, reason: String },
+}
+pub use crate::websocket::WsError;
+#[derive(Debug, PartialEq, Eq)]
+pub enum WsEvent {
+    Connected { protocol: Option<String>, extensions: String },
+    Message { is_text: bool, data: Vec<u8> },
+    Error(WsError),
+    Closed { code: u16, reason: String, clean: bool },
+}
+/// Policy decisions precede any socket connection, including proxy CONNECT.
+#[derive(Debug, PartialEq)]
+pub enum WsOutput {
+    Destination(aluminos_network::dns_answer::DestinationAnswer),
+    Event(WsEvent),
+}

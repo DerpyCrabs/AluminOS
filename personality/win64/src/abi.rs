@@ -82,6 +82,10 @@ macro_rules! apis {
                     || dll.eq_ignore_ascii_case("kernelbase.dll")
                     || (dll.get(..16).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-"))
                         && dll.get(dll.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".dll")));
+                if dll.eq_ignore_ascii_case("kernelbase.dll") {
+                    if name == "PathCchCombineEx" { return Some(Self::PathCchCombineEx); }
+                    if name == "PathCchRemoveFileSpec" { return Some(Self::PathCchRemoveFileSpec); }
+                }
                 if core {
                     $(if name == stringify!($legacy) {return Some(Self::$legacy);})*
                     $(if name == stringify!($kernel) {return Some(Self::$kernel);})*
@@ -140,7 +144,9 @@ EncodePointer,
 DecodePointer,
 IsProcessorFeaturePresent,
 Sleep;
-RtlCaptureContext,RtlLookupFunctionEntry,RtlVirtualUnwind;
+RtlCaptureContext,RtlLookupFunctionEntry,RtlVirtualUnwind,RtlUnwindEx,
+RtlDllShutdownInProgress,NtQueryTimerResolution,NtSetTimerResolution,NtDelayExecution,
+NtQueryInformationProcess;
 CreateThread,
 ExitThread,
 GetExitCodeThread,
@@ -236,8 +242,75 @@ CompareStringW,
 LCMapStringW,
 GetStringTypeW,
 HeapCreate,
-HeapDestroy;
+HeapDestroy,
+CreateFileMappingA,
+CreateFileMappingW,
+FormatMessageW,
+GetModuleHandleExW,
+GetSystemDirectoryW,
+MoveFileW,
+DeleteFileW,
+DeviceIoControl,
+FindResourceW,
+FormatMessageA,
+FreeLibraryAndExitThread,
+GetModuleHandleExA,
+GetProcessAffinityMask,
+GetSystemDirectoryA,
+GetTempFileNameW,
+GetTempPathW,
+GetThreadContext,
+GetThreadPriority,
+InitOnceExecuteOnce,
+LoadResource,
+LocalFree,
+LockResource,
+MapViewOfFile,
+MoveFileA,
+OpenProcess,
+ProcessIdToSessionId,
+QueryFullProcessImageNameW,
+RaiseException,
+ReplaceFileA,
+SetProcessAffinityMask,
+SetThreadContext,
+SetThreadPriority,
+SetThreadDescription,
+GetSystemTimePreciseAsFileTime,
+GetHandleInformation,
+UnmapViewOfFile,
+VirtualQuery;
+"api-ms-win-core-path-l1-1-0.dll" => [
+    PathCchCombineEx => "PathCchCombineEx",
+    PathCchRemoveFileSpec => "PathCchRemoveFileSpec"
+],
+"setupapi.dll" => [
+    SetupDiEnumDeviceInterfaces => "SetupDiEnumDeviceInterfaces",
+    SetupDiGetClassDevsW => "SetupDiGetClassDevsW",
+    SetupDiGetDeviceInterfaceDetailW => "SetupDiGetDeviceInterfaceDetailW",
+    SetupDiOpenDevRegKey => "SetupDiOpenDevRegKey"
+],
+"version.dll" => [
+    GetFileVersionInfoA => "GetFileVersionInfoA",
+    GetFileVersionInfoSizeA => "GetFileVersionInfoSizeA",
+    VerQueryValueA => "VerQueryValueA",
+    VerQueryValueW => "VerQueryValueW"
+],
 "user32.dll" => [
+    ChangeDisplaySettingsExW => "ChangeDisplaySettingsExW",
+    DisplayConfigGetDeviceInfo => "DisplayConfigGetDeviceInfo",
+    EnumDisplayMonitors => "EnumDisplayMonitors",
+    GetDisplayConfigBufferSizes => "GetDisplayConfigBufferSizes",
+    GetMenu => "GetMenu",
+    GetWindowLongW => "GetWindowLongW",
+    IsWindow => "IsWindow",
+    MonitorFromPoint => "MonitorFromPoint",
+    MoveWindow => "MoveWindow",
+    OffsetRect => "OffsetRect",
+    QueryDisplayConfig => "QueryDisplayConfig",
+    SetRect => "SetRect",
+    SetWindowLongW => "SetWindowLongW",
+    SetWindowPos => "SetWindowPos",
     RegisterClassA => "RegisterClassA",
     RegisterClassW => "RegisterClassW",
     RegisterClassExA => "RegisterClassExA",
@@ -306,6 +379,27 @@ HeapDestroy;
     SetProcessDpiAwarenessContext => "SetProcessDpiAwarenessContext"
 ],
 "gdi32.dll" => [
+    CreateCompatibleDC => "CreateCompatibleDC",
+    D3DKMTCloseAdapter => "D3DKMTCloseAdapter",
+    D3DKMTCreateDCFromMemory => "D3DKMTCreateDCFromMemory",
+    D3DKMTCreateDevice => "D3DKMTCreateDevice",
+    D3DKMTCreateKeyedMutex2 => "D3DKMTCreateKeyedMutex2",
+    D3DKMTDestroyAllocation => "D3DKMTDestroyAllocation",
+    D3DKMTDestroyDCFromMemory => "D3DKMTDestroyDCFromMemory",
+    D3DKMTDestroyDevice => "D3DKMTDestroyDevice",
+    D3DKMTDestroyKeyedMutex => "D3DKMTDestroyKeyedMutex",
+    D3DKMTDestroySynchronizationObject => "D3DKMTDestroySynchronizationObject",
+    D3DKMTEscape => "D3DKMTEscape",
+    D3DKMTOpenAdapterFromLuid => "D3DKMTOpenAdapterFromLuid",
+    D3DKMTOpenKeyedMutex => "D3DKMTOpenKeyedMutex",
+    D3DKMTOpenResource2 => "D3DKMTOpenResource2",
+    D3DKMTOpenResourceFromNtHandle => "D3DKMTOpenResourceFromNtHandle",
+    D3DKMTOpenSyncObjectFromNtHandle => "D3DKMTOpenSyncObjectFromNtHandle",
+    D3DKMTOpenSynchronizationObject => "D3DKMTOpenSynchronizationObject",
+    D3DKMTQueryResourceInfo => "D3DKMTQueryResourceInfo",
+    D3DKMTQueryResourceInfoFromNtHandle => "D3DKMTQueryResourceInfoFromNtHandle",
+    D3DKMTShareObjects => "D3DKMTShareObjects",
+    DeleteDC => "DeleteDC",
     GetDeviceCaps => "GetDeviceCaps",
     GetStockObject => "GetStockObject"
 ],
@@ -315,6 +409,9 @@ HeapDestroy;
     TimeEndPeriod => "timeEndPeriod"
 ],
 "advapi32.dll" => [
+    AllocateLocallyUniqueId => "AllocateLocallyUniqueId",
+    RegNotifyChangeKeyValue => "RegNotifyChangeKeyValue",
+    RegOpenKeyA => "RegOpenKeyA",
     RegOpenKeyExA => "RegOpenKeyExA",
     RegOpenKeyExW => "RegOpenKeyExW",
     RegQueryValueExA => "RegQueryValueExA",
@@ -333,5 +430,196 @@ HeapDestroy;
 impl Default for TlsTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+pub fn is_crt_dll(dll: &str) -> bool {
+    dll.eq_ignore_ascii_case("ucrtbase.dll") || dll.eq_ignore_ascii_case("msvcrt.dll")
+        || (dll.get(..15).is_some_and(|p| p.eq_ignore_ascii_case("api-ms-win-crt-"))
+            && dll.get(dll.len().saturating_sub(4)..).is_some_and(|p| p.eq_ignore_ascii_case(".dll")))
+}
+
+macro_rules! crt_exports {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+        pub enum UcrtApi { $($variant),+ }
+        impl UcrtApi {
+            pub fn lookup(name: &str) -> Option<Self> {
+                match name { $($name => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+crt_exports!(
+    MbCurMaxFunc => "___mb_cur_max_func",
+    AcrtIobFunc => "__acrt_iob_func",
+    IntrinsicSetjmp => "__intrinsic_setjmp",
+    StdioCommonVfprintf => "__stdio_common_vfprintf",
+    StdioCommonVfwprintf => "__stdio_common_vfwprintf",
+    StdioCommonVsprintf => "__stdio_common_vsprintf",
+    AlignedFree => "_aligned_free",
+    AlignedMalloc => "_aligned_malloc",
+    Assert => "_assert",
+    Beginthreadex => "_beginthreadex",
+    Close => "_close",
+    Endthreadex => "_endthreadex",
+    Errno => "_errno",
+    ExecuteOnexitTable => "_execute_onexit_table",
+    Exit => "_exit",
+    Fdopen => "_fdopen",
+    Fileno => "_fileno",
+    Fseeki64 => "_fseeki64",
+    Fstat64 => "_fstat64",
+    Ftelli64 => "_ftelli64",
+    GetOsfhandle => "_get_osfhandle",
+    InitializeOnexitTable => "_initialize_onexit_table",
+    Initterm => "_initterm",
+    InittermE => "_initterm_e",
+    LockFile => "_lock_file",
+    Lseeki64 => "_lseeki64",
+    Open => "_open",
+    Read => "_read",
+    RegisterOnexitFunction => "_register_onexit_function",
+    Setmode => "_setmode",
+    Strdup => "_strdup",
+    UnlockFile => "_unlock_file",
+    Wcsicmp => "_wcsicmp",
+    Wfopen => "_wfopen",
+    WfopenS => "_wfopen_s",
+    Write => "_write",
+    Abort => "abort",
+    Calloc => "calloc",
+    Fclose => "fclose",
+    Fflush => "fflush",
+    Fgets => "fgets",
+    Fmaxf => "fmaxf",
+    Fminf => "fminf",
+    Fopen => "fopen",
+    Fputc => "fputc",
+    Fputs => "fputs",
+    Fputwc => "fputwc",
+    Fread => "fread",
+    Free => "free",
+    Fseek => "fseek",
+    Ftell => "ftell",
+    Fwrite => "fwrite",
+    Getc => "getc",
+    Getenv => "getenv",
+    Getwc => "getwc",
+    Isalnum => "isalnum",
+    Isalpha => "isalpha",
+    Isdigit => "isdigit",
+    Isprint => "isprint",
+    Isspace => "isspace",
+    Iswctype => "iswctype",
+    Isxdigit => "isxdigit",
+    Localeconv => "localeconv",
+    Longjmp => "longjmp",
+    Lroundf => "lroundf",
+    Malloc => "malloc",
+    Mbrlen => "mbrlen",
+    Mbrtowc => "mbrtowc",
+    Mbsrtowcs => "mbsrtowcs",
+    Memchr => "memchr",
+    Memcmp => "memcmp",
+    Memcpy => "memcpy",
+    Memmove => "memmove",
+    Memset => "memset",
+    Powf => "powf",
+    Putc => "putc",
+    Putwc => "putwc",
+    Qsort => "qsort",
+    RandS => "rand_s",
+    Realloc => "realloc",
+    Rewind => "rewind",
+    Roundf => "roundf",
+    Setlocale => "setlocale",
+    Setvbuf => "setvbuf",
+    Strchr => "strchr",
+    Strcmp => "strcmp",
+    Strcoll => "strcoll",
+    Strcpy => "strcpy",
+    Strerror => "strerror",
+    Strftime => "strftime",
+    Strlen => "strlen",
+    Strncat => "strncat",
+    Strncmp => "strncmp",
+    Strncpy => "strncpy",
+    Strnlen => "strnlen",
+    Strrchr => "strrchr",
+    Strstr => "strstr",
+    Strtol => "strtol",
+    Strtoll => "strtoll",
+    Strtoul => "strtoul",
+    Strtoull => "strtoull",
+    Strxfrm => "strxfrm",
+    Tolower => "tolower",
+    Towlower => "towlower",
+    Towupper => "towupper",
+    Ungetc => "ungetc",
+    Ungetwc => "ungetwc",
+    Wcrtomb => "wcrtomb",
+    Wcscmp => "wcscmp",
+    Wcscoll => "wcscoll",
+    Wcsftime => "wcsftime",
+    Wcslen => "wcslen",
+    Wcsnlen => "wcsnlen",
+    Wcsxfrm => "wcsxfrm",
+    Wctype => "wctype",
+);
+
+/// 64-bit Windows OVERLAPPED layout for positional file I/O.
+#[repr(C)]
+pub struct Overlapped {
+    pub internal: u64,
+    pub internal_high: u64,
+    pub offset: u32,
+    pub offset_high: u32,
+    pub event: u64,
+}
+
+pub fn file_offset(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+pub fn mapping_view_range(
+    size: usize,
+    offset: u64,
+    bytes: usize,
+) -> Option<core::ops::Range<usize>> {
+    let start = usize::try_from(offset).ok()?;
+    if start >= size {
+        return None;
+    }
+    let end = if bytes == 0 {
+        size
+    } else {
+        start.checked_add(bytes)?
+    };
+    (end <= size).then_some(start..end)
+}
+
+#[cfg(test)]
+mod win64_file_io_tests {
+    use super::*;
+
+    #[test]
+    fn overlapped_layout_and_high_offset() {
+        assert_eq!(core::mem::size_of::<Overlapped>(), 32);
+        assert_eq!(core::mem::offset_of!(Overlapped, internal_high), 8);
+        assert_eq!(core::mem::offset_of!(Overlapped, offset), 16);
+        assert_eq!(core::mem::offset_of!(Overlapped, offset_high), 20);
+        assert_eq!(core::mem::offset_of!(Overlapped, event), 24);
+        assert_eq!(file_offset(2, 7), 0x2_0000_0007);
+    }
+
+    #[test]
+    fn view_accepts_remainder_and_rejects_overruns() {
+        assert_eq!(mapping_view_range(10, 4, 3), Some(4..7));
+        assert_eq!(mapping_view_range(10, 4, 0), Some(4..10));
+        assert_eq!(mapping_view_range(10, 4, 7), None);
+        assert_eq!(mapping_view_range(10, 10, 0), None);
+        assert_eq!(mapping_view_range(10, file_offset(1, 0), 1), None);
+        assert_eq!(mapping_view_range(10, 1, usize::MAX), None);
     }
 }
