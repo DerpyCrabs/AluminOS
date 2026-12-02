@@ -1,0 +1,525 @@
+use crate::objects::HandleTable;
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_ABANDONED_0: u32 = 0x80;
+pub const WAIT_TIMEOUT: u32 = 0x102;
+pub const WAIT_FAILED: u32 = u32::MAX;
+pub const INFINITE: u32 = u32::MAX;
+pub const STILL_ACTIVE: u32 = 259;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NtError {
+    InvalidHandle,
+    InvalidParameter,
+    NotOwner,
+    LimitExceeded,
+}
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum WaitPoll {
+    Ready(u32),
+    Pending,
+    Invalid,
+}
+pub struct FileState {
+    pub path: String,
+    pub offset: u64,
+    pub readable: bool,
+    pub writable: bool,
+    pub size: u64,
+}
+pub enum NtObject {
+    Event {
+        manual_reset: bool,
+        signaled: bool,
+    },
+    Mutex {
+        owner_tid: Option<u64>,
+        recursion: u32,
+        abandoned: bool,
+    },
+    Semaphore {
+        count: i32,
+        max_count: i32,
+    },
+    Thread {
+        tid: u64,
+        exited: bool,
+        exit_code: u32,
+    },
+    File(FileState),
+}
+
+impl NtObject {
+    fn ready(&self, tid: u64) -> bool {
+        match self {
+            Self::Event { signaled, .. } => *signaled,
+            Self::Mutex {
+                owner_tid,
+                recursion,
+                ..
+            } => owner_tid.is_none() || (*owner_tid == Some(tid) && *recursion < u32::MAX),
+            Self::Semaphore { count, .. } => *count > 0,
+            Self::Thread { exited, .. } => *exited,
+            Self::File(_) => false,
+        }
+    }
+    fn acquire(&mut self, tid: u64) -> bool {
+        match self {
+            Self::Event {
+                manual_reset: false,
+                signaled,
+            } => *signaled = false,
+            Self::Mutex {
+                owner_tid,
+                recursion,
+                abandoned,
+            } => {
+                *owner_tid = Some(tid);
+                *recursion += 1;
+                return core::mem::take(abandoned);
+            }
+            Self::Semaphore { count, .. } => *count -= 1,
+            _ => {}
+        }
+        false
+    }
+}
+
+struct Entry {
+    object: NtObject,
+    waiters: Vec<u64>,
+}
+#[derive(Default)]
+struct SrwState {
+    writer: Option<u64>,
+    readers: usize,
+    queue: Vec<(u64, bool)>,
+}
+type Queues = BTreeMap<u64, Vec<u64>>;
+fn enqueue(queue: &mut Vec<u64>, tid: u64) {
+    if !queue.contains(&tid) {
+        queue.push(tid);
+    }
+}
+fn dequeue(queues: &mut Queues, va: u64, tid: u64) {
+    if let Some(q) = queues.get_mut(&va) {
+        q.retain(|t| *t != tid);
+        if q.is_empty() {
+            queues.remove(&va);
+        }
+    }
+}
+fn wake_one(queues: &mut Queues, va: u64) -> Vec<u64> {
+    let Some(q) = queues.get_mut(&va) else {
+        return Vec::new();
+    };
+    let wake = q.drain(..1).collect();
+    if q.is_empty() {
+        queues.remove(&va);
+    }
+    wake
+}
+struct Request {
+    handles: Vec<u64>,
+    all: bool,
+}
+#[derive(Default)]
+pub struct NtSyncEngine {
+    table: HandleTable<Entry>,
+    requests: BTreeMap<u64, Request>,
+    completed: BTreeMap<u64, (Request, u32)>,
+    locks: BTreeMap<u64, SrwState>,
+    conditions: Queues,
+    addresses: Queues,
+}
+impl NtSyncEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn insert(&mut self, object: NtObject) -> Option<u64> {
+        self.table.insert(Entry {
+            object,
+            waiters: Vec::new(),
+        })
+    }
+    fn entry(&mut self, h: u64) -> Result<&mut Entry, NtError> {
+        self.table.get_mut(h).ok_or(NtError::InvalidHandle)
+    }
+    pub fn duplicate_handle(&mut self, h: u64) -> Option<u64> {
+        self.table.duplicate(h)
+    }
+    pub fn close_handle(&mut self, h: u64) -> bool {
+        if self.table.id(h).is_none() {
+            return false;
+        }
+        self.table.remove(h);
+        true
+    }
+    pub fn create_event(&mut self, manual_reset: bool, initial_state: bool) -> Option<u64> {
+        self.insert(NtObject::Event {
+            manual_reset,
+            signaled: initial_state,
+        })
+    }
+    pub fn set_event(&mut self, h: u64) -> Result<Vec<u64>, NtError> {
+        let e = self.entry(h)?;
+        let NtObject::Event {
+            manual_reset,
+            signaled,
+        } = &mut e.object
+        else {
+            return Err(NtError::InvalidHandle);
+        };
+        *signaled = true;
+        let limit = if *manual_reset { usize::MAX } else { 1 };
+        let candidates = e.waiters.clone();
+        Ok(self.dispatch(candidates, limit))
+    }
+    pub fn reset_event(&mut self, h: u64) -> Result<(), NtError> {
+        let NtObject::Event { signaled, .. } = &mut self.entry(h)?.object else {
+            return Err(NtError::InvalidHandle);
+        };
+        *signaled = false;
+        Ok(())
+    }
+    pub fn pulse_event(&mut self, h: u64) -> Result<Vec<u64>, NtError> {
+        let wakes = self.set_event(h)?;
+        self.reset_event(h)?;
+        Ok(wakes)
+    }
+    pub fn create_mutex(&mut self, owner: Option<u64>) -> Option<u64> {
+        self.insert(NtObject::Mutex {
+            owner_tid: owner,
+            recursion: u32::from(owner.is_some()),
+            abandoned: false,
+        })
+    }
+    pub fn release_mutex(&mut self, h: u64, tid: u64) -> Result<Vec<u64>, NtError> {
+        let e = self.entry(h)?;
+        let NtObject::Mutex {
+            owner_tid,
+            recursion,
+            ..
+        } = &mut e.object
+        else {
+            return Err(NtError::InvalidHandle);
+        };
+        if *owner_tid != Some(tid) {
+            return Err(NtError::NotOwner);
+        }
+        *recursion -= 1;
+        if *recursion != 0 {
+            return Ok(Vec::new());
+        }
+        *owner_tid = None;
+        let candidates = e.waiters.clone();
+        Ok(self.dispatch(candidates, 1))
+    }
+    pub fn create_semaphore(&mut self, initial_count: i32, max_count: i32) -> Result<u64, NtError> {
+        if max_count <= 0 || !(0..=max_count).contains(&initial_count) {
+            return Err(NtError::InvalidParameter);
+        }
+        self.insert(NtObject::Semaphore {
+            count: initial_count,
+            max_count,
+        })
+        .ok_or(NtError::LimitExceeded)
+    }
+    pub fn release_semaphore(&mut self, h: u64, n: i32) -> Result<(i32, Vec<u64>), NtError> {
+        let e = self.entry(h)?;
+        let NtObject::Semaphore { count, max_count } = &mut e.object else {
+            return Err(NtError::InvalidHandle);
+        };
+        if n <= 0 {
+            return Err(NtError::InvalidParameter);
+        }
+        let prev = *count;
+        *count = count
+            .checked_add(n)
+            .filter(|c| c <= max_count)
+            .ok_or(NtError::LimitExceeded)?;
+        let candidates = e.waiters.clone();
+        Ok((prev, self.dispatch(candidates, n as usize)))
+    }
+    pub fn create_thread_object(&mut self, tid: u64) -> Option<u64> {
+        self.insert(NtObject::Thread {
+            tid,
+            exited: false,
+            exit_code: STILL_ACTIVE,
+        })
+    }
+    pub fn complete_thread(&mut self, tid: u64, code: u32) -> Vec<u64> {
+        self.clear_request(tid);
+        self.completed.remove(&tid);
+        let mut candidates = Vec::new();
+        for e in self.table.values_mut() {
+            match &mut e.object {
+                NtObject::Thread {
+                    tid: id,
+                    exited,
+                    exit_code,
+                } if *id == tid => {
+                    *exited = true;
+                    *exit_code = code;
+                }
+                NtObject::Mutex {
+                    owner_tid,
+                    recursion,
+                    abandoned,
+                } if *owner_tid == Some(tid) => {
+                    *owner_tid = None;
+                    *recursion = 0;
+                    *abandoned = true;
+                }
+                _ => continue,
+            }
+            candidates.extend_from_slice(&e.waiters);
+        }
+        self.dispatch(candidates, usize::MAX)
+    }
+    pub fn get_thread_exit_code(&self, h: u64) -> Result<u32, NtError> {
+        match self.table.get(h).map(|e| &e.object) {
+            Some(NtObject::Thread { exit_code, .. }) => Ok(*exit_code),
+            _ => Err(NtError::InvalidHandle),
+        }
+    }
+    pub fn open_file(
+        &mut self,
+        path: String,
+        readable: bool,
+        writable: bool,
+        size: u64,
+    ) -> Option<u64> {
+        self.insert(NtObject::File(FileState {
+            path,
+            offset: 0,
+            readable,
+            writable,
+            size,
+        }))
+    }
+    pub fn file_mut(&mut self, h: u64) -> Option<&mut FileState> {
+        match &mut self.table.get_mut(h)?.object {
+            NtObject::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    fn poll(&mut self, handles: &[u64], all: bool, tid: u64) -> WaitPoll {
+        if handles.is_empty() || handles.len() > 64 {
+            return WaitPoll::Invalid;
+        }
+        let mut first = None;
+        let mut every = true;
+        for (i, &h) in handles.iter().enumerate() {
+            let Some(e) = self.table.get(h) else {
+                return WaitPoll::Invalid;
+            };
+            if matches!(e.object, NtObject::File(_))
+                || (all
+                    && handles[..i]
+                        .iter()
+                        .any(|&p| self.table.id(p) == self.table.id(h)))
+            {
+                return WaitPoll::Invalid;
+            }
+            if e.object.ready(tid) {
+                first.get_or_insert(i);
+            } else {
+                every = false;
+            }
+        }
+        let Some(i) = first else {
+            return WaitPoll::Pending;
+        };
+        if all && !every {
+            return WaitPoll::Pending;
+        }
+        let indices = if all { 0..handles.len() } else { i..i + 1 };
+        let mut abandoned = None;
+        for index in indices {
+            if self
+                .table
+                .get_mut(handles[index])
+                .unwrap()
+                .object
+                .acquire(tid)
+            {
+                abandoned.get_or_insert(index);
+            }
+        }
+        WaitPoll::Ready(abandoned.map_or(if all { 0 } else { i as u32 }, |n| {
+            WAIT_ABANDONED_0 + n as u32
+        }))
+    }
+    pub fn try_wait_single(&mut self, h: u64, tid: u64) -> WaitPoll {
+        self.try_wait_multiple(&[h], false, tid)
+    }
+    pub fn try_wait_multiple(&mut self, handles: &[u64], all: bool, tid: u64) -> WaitPoll {
+        if let Some((request, status)) = self.completed.remove(&tid) {
+            if request.handles == handles && request.all == all {
+                return WaitPoll::Ready(status);
+            }
+        }
+        self.clear_request(tid);
+        let result = self.poll(handles, all, tid);
+        if result == WaitPoll::Pending {
+            self.requests.insert(
+                tid,
+                Request {
+                    handles: handles.to_vec(),
+                    all,
+                },
+            );
+        }
+        result
+    }
+    pub fn register_waiter(&mut self, handles: &[u64], tid: u64) {
+        if !self
+            .requests
+            .get(&tid)
+            .is_some_and(|r| r.handles == handles)
+        {
+            self.clear_request(tid);
+            self.requests.insert(
+                tid,
+                Request {
+                    handles: handles.to_vec(),
+                    all: false,
+                },
+            );
+        }
+        for &h in handles {
+            if let Some(e) = self.table.get_mut(h) {
+                enqueue(&mut e.waiters, tid);
+            }
+        }
+    }
+    fn clear_request(&mut self, tid: u64) -> Option<Request> {
+        let request = self.requests.remove(&tid)?;
+        for &h in &request.handles {
+            if let Some(e) = self.table.get_mut(h) {
+                e.waiters.retain(|&t| t != tid);
+            }
+        }
+        Some(request)
+    }
+    pub fn unregister_waiter(&mut self, _handles: &[u64], tid: u64) {
+        self.clear_request(tid);
+    }
+    fn dispatch(&mut self, candidates: Vec<u64>, limit: usize) -> Vec<u64> {
+        let mut wakes = Vec::new();
+        for tid in candidates {
+            let Some(request) = self.requests.remove(&tid) else {
+                continue;
+            };
+            if let WaitPoll::Ready(status) = self.poll(&request.handles, request.all, tid) {
+                for &h in &request.handles {
+                    if let Some(e) = self.table.get_mut(h) {
+                        e.waiters.retain(|&t| t != tid);
+                    }
+                }
+                self.completed.insert(tid, (request, status));
+                wakes.push(tid);
+                if wakes.len() == limit {
+                    break;
+                }
+            } else {
+                self.requests.insert(tid, request);
+            }
+        }
+        wakes
+    }
+    pub fn srw_try_acquire_exclusive(&mut self, va: u64, tid: u64) -> bool {
+        let lock = self.locks.entry(va).or_default();
+        if lock.writer.is_some() || lock.readers != 0 {
+            return false;
+        }
+        lock.writer = Some(tid);
+        true
+    }
+    pub fn srw_try_acquire_shared(&mut self, va: u64) -> bool {
+        let lock = self.locks.entry(va).or_default();
+        if lock.writer.is_some() {
+            return false;
+        }
+        lock.readers += 1;
+        true
+    }
+    fn srw_wakes(&mut self, va: u64) -> Vec<u64> {
+        let lock = self.locks.get_mut(&va).unwrap();
+        let count = match lock.queue.first() {
+            Some((_, true)) => 1,
+            _ => lock
+                .queue
+                .iter()
+                .take_while(|(_, exclusive)| !*exclusive)
+                .count(),
+        };
+        let wakes = lock.queue.drain(..count).map(|(tid, _)| tid).collect();
+        if lock.queue.is_empty() {
+            self.locks.remove(&va);
+        }
+        wakes
+    }
+    pub fn srw_release_exclusive(&mut self, va: u64) -> Vec<u64> {
+        if self
+            .locks
+            .get_mut(&va)
+            .and_then(|l| l.writer.take())
+            .is_none()
+        {
+            return Vec::new();
+        }
+        self.srw_wakes(va)
+    }
+    pub fn srw_release_shared(&mut self, va: u64) -> Vec<u64> {
+        let Some(lock) = self.locks.get_mut(&va) else {
+            return Vec::new();
+        };
+        if lock.readers == 0 {
+            return Vec::new();
+        }
+        lock.readers -= 1;
+        if lock.readers > 0 {
+            return Vec::new();
+        }
+        self.srw_wakes(va)
+    }
+    pub fn srw_register_waiter(&mut self, va: u64, tid: u64, exclusive: bool) {
+        let q = &mut self.locks.entry(va).or_default().queue;
+        if !q.iter().any(|v| v.0 == tid) {
+            q.push((tid, exclusive));
+        }
+    }
+    pub fn srw_unregister_waiter(&mut self, va: u64, tid: u64) {
+        if let Some(lock) = self.locks.get_mut(&va) {
+            lock.queue.retain(|v| v.0 != tid);
+        }
+    }
+    pub fn cv_register_waiter(&mut self, va: u64, tid: u64) {
+        enqueue(self.conditions.entry(va).or_default(), tid);
+    }
+    pub fn cv_unregister_waiter(&mut self, va: u64, tid: u64) {
+        dequeue(&mut self.conditions, va, tid);
+    }
+    pub fn cv_wake_one(&mut self, va: u64) -> Vec<u64> {
+        wake_one(&mut self.conditions, va)
+    }
+    pub fn cv_wake_all(&mut self, va: u64) -> Vec<u64> {
+        self.conditions.remove(&va).unwrap_or_default()
+    }
+    pub fn addr_register_waiter(&mut self, va: u64, tid: u64) {
+        enqueue(self.addresses.entry(va).or_default(), tid);
+    }
+    pub fn addr_unregister_waiter(&mut self, va: u64, tid: u64) {
+        dequeue(&mut self.addresses, va, tid);
+    }
+    pub fn addr_wake_single(&mut self, va: u64) -> Vec<u64> {
+        wake_one(&mut self.addresses, va)
+    }
+    pub fn addr_wake_all(&mut self, va: u64) -> Vec<u64> {
+        self.addresses.remove(&va).unwrap_or_default()
+    }
+}

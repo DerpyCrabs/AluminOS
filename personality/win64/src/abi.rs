@@ -70,10 +70,130 @@ impl VehRegistry {
         self.entries.iter()
     }
 }
-macro_rules! apis{($($kernel:ident),* ; $($rtl:ident),*)=>{
-#[derive(Debug,Copy,Clone,Eq,PartialEq)]pub enum Win32Api{$($kernel,)* $($rtl,)*}
-impl Win32Api{pub fn lookup(dll:&str,name:&str)->Option<Self>{if dll.eq_ignore_ascii_case("kernel32.dll"){match name{$(stringify!($kernel)=>Some(Self::$kernel),)* $(stringify!($rtl)=>Some(Self::$rtl),)* _=>None}}else if dll.eq_ignore_ascii_case("ntdll.dll"){match name{$(stringify!($rtl)=>Some(Self::$rtl),)* _=>None}}else{None}}}}}
-apis!(GetStdHandle,WriteFile,WriteConsoleA,ExitProcess,GetLastError,SetLastError,GetCurrentThreadId,GetCurrentProcessId,GetCurrentProcess,GetCurrentThread,TlsAlloc,TlsFree,TlsGetValue,TlsSetValue,VirtualAlloc,VirtualFree,VirtualProtect,GetModuleHandleA,GetModuleHandleW,GetProcAddress,QueryPerformanceCounter,QueryPerformanceFrequency,GetSystemTimeAsFileTime,AddVectoredExceptionHandler,RemoveVectoredExceptionHandler,GetProcessHeap,HeapAlloc,HeapReAlloc,HeapFree,HeapSize,GetCommandLineA,GetCommandLineW,GetStartupInfoW,InitializeCriticalSection,EnterCriticalSection,LeaveCriticalSection,DeleteCriticalSection,EncodePointer,DecodePointer,IsProcessorFeaturePresent,Sleep;RtlCaptureContext,RtlLookupFunctionEntry,RtlVirtualUnwind);
+macro_rules! apis {
+    ($($legacy:ident),* ; $($rtl:ident),* ; $($kernel:ident),*) => {
+        #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+        pub enum Win32Api { $($legacy,)* $($rtl,)* $($kernel,)* BCryptGenRandom }
+        impl Win32Api {
+            pub fn lookup(dll: &str, name: &str) -> Option<Self> {
+                let core = dll.eq_ignore_ascii_case("kernel32.dll")
+                    || dll.eq_ignore_ascii_case("kernelbase.dll")
+                    || (dll.get(..16).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-"))
+                        && dll.get(dll.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(".dll")));
+                if core {
+                    $(if name == stringify!($legacy) {return Some(Self::$legacy);})*
+                    $(if name == stringify!($kernel) {return Some(Self::$kernel);})*
+                }
+                if core || dll.eq_ignore_ascii_case("ntdll.dll") {
+                    $(if name == stringify!($rtl) {return Some(Self::$rtl);})*
+                }
+                if dll.eq_ignore_ascii_case("bcrypt.dll") && name == "BCryptGenRandom" {
+                    return Some(Self::BCryptGenRandom);
+                }
+                None
+            }
+        }
+    };
+}
+apis!(
+GetStdHandle,
+WriteFile,
+WriteConsoleA,
+ExitProcess,
+GetLastError,
+SetLastError,
+GetCurrentThreadId,
+GetCurrentProcessId,
+GetCurrentProcess,
+GetCurrentThread,
+TlsAlloc,
+TlsFree,
+TlsGetValue,
+TlsSetValue,
+VirtualAlloc,
+VirtualFree,
+VirtualProtect,
+GetModuleHandleA,
+GetModuleHandleW,
+GetProcAddress,
+QueryPerformanceCounter,
+QueryPerformanceFrequency,
+GetSystemTimeAsFileTime,
+AddVectoredExceptionHandler,
+RemoveVectoredExceptionHandler,
+GetProcessHeap,
+HeapAlloc,
+HeapReAlloc,
+HeapFree,
+HeapSize,
+GetCommandLineA,
+GetCommandLineW,
+GetStartupInfoW,
+InitializeCriticalSection,
+EnterCriticalSection,
+LeaveCriticalSection,
+DeleteCriticalSection,
+EncodePointer,
+DecodePointer,
+IsProcessorFeaturePresent,
+Sleep;
+RtlCaptureContext,RtlLookupFunctionEntry,RtlVirtualUnwind;
+CreateThread,
+ExitThread,
+GetExitCodeThread,
+ResumeThread,
+SuspendThread,
+SwitchToThread,
+CreateEventA,
+CreateEventW,
+SetEvent,
+ResetEvent,
+PulseEvent,
+CreateMutexA,
+CreateMutexW,
+ReleaseMutex,
+CreateSemaphoreA,
+CreateSemaphoreW,
+ReleaseSemaphore,
+WaitForSingleObject,
+WaitForSingleObjectEx,
+WaitForMultipleObjects,
+WaitForMultipleObjectsEx,
+CloseHandle,
+DuplicateHandle,
+InitializeCriticalSectionEx,
+InitializeCriticalSectionAndSpinCount,
+TryEnterCriticalSection,
+InitializeSRWLock,
+AcquireSRWLockExclusive,
+ReleaseSRWLockExclusive,
+AcquireSRWLockShared,
+ReleaseSRWLockShared,
+TryAcquireSRWLockExclusive,
+TryAcquireSRWLockShared,
+InitializeConditionVariable,
+SleepConditionVariableSRW,
+SleepConditionVariableCS,
+WakeConditionVariable,
+WakeAllConditionVariable,
+WaitOnAddress,
+WakeByAddressSingle,
+WakeByAddressAll,
+CreateFileA,
+CreateFileW,
+ReadFile,
+SetFilePointer,
+SetFilePointerEx,
+GetFileSize,
+GetFileSizeEx,
+GetFileType,
+FlushFileBuffers,
+GetSystemInfo,
+GetNativeSystemInfo,
+GlobalMemoryStatusEx,
+GetTickCount,
+GetTickCount64
+);
 impl Default for TlsTable {
     fn default() -> Self {
         Self::new()

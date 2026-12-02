@@ -104,6 +104,7 @@ impl HomeService for Services {
             }
         }
         crate::browser_guest::smp_drain();
+        crate::win64_runtime::spawn_pending_on_home(self.scheduler, self.frames);
     }
     fn after_run(&mut self) {
         if crate::ext4_smp::active() {self.namespace.after_run();return;}
@@ -117,6 +118,7 @@ impl HomeService for Services {
             }
         }
         let reaped=crate::browser_guest::smp_reap();
+        crate::win64_runtime::reap_finished_on_home(self.scheduler);
         if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_smp_probe::record_reaped(reaped); }
     }
 }

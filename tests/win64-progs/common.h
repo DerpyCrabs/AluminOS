@@ -46,3 +46,30 @@ static inline void fail(const char *msg, unsigned int code)
     write_str(")\n");
     ExitProcess(code);
 }
+
+static inline void write_u64(ULONGLONG value)
+{
+    char digits[21];
+    char *p = digits + sizeof(digits) - 1;
+    *p = 0;
+    do {
+        *--p = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    write_str(p);
+}
+
+static inline LONGLONG clock_ticks(void)
+{
+    LARGE_INTEGER ticks;
+    if (!QueryPerformanceCounter(&ticks)) fail("Clock unavailable", 1);
+    return ticks.QuadPart;
+}
+
+static inline LONGLONG clock_frequency(void)
+{
+    LARGE_INTEGER frequency;
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)
+        fail("Clock frequency unavailable", 1);
+    return frequency.QuadPart;
+}
