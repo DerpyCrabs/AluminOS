@@ -822,6 +822,11 @@ impl State {
     }
     pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64,aluminos_scene::damage_rows::DamageRows)>,()> {
         if self.output_suspended {return Ok(None);}
+        // Keep initial damage and receipts until the WebUI supplies its first
+        // layout and pixels. Owner probes exit without starting a shell.
+        if self.shell_presented_frame == 0 && !crate::browser_diagnostics::BrowserProfile::owner_probe() {
+            return Ok(None);
+        }
         if self.gpu_dirty {
             self.refresh_preedit_scene()?;
             let (_,damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|_,_|Ok(())).map_err(|_|())?;
@@ -1092,11 +1097,22 @@ impl State {
             Ok(image)=>image,Err(_)=>return Ok(false),
         };
         if let Some(parent)=self.browser_frame_parent(view) {
-            return self.receive_browser_surface(parent, view, capture.configure, image.into());
+            let published=self.receive_browser_surface(parent, view, capture.configure, image.into())?;
+            if published {
+                self.scanout=None;self.native_content=true;
+                self.gpu_publication(view,revision);
+            }
+            return Ok(published);
         }
-        if self.desktop.popup_bounds(view).is_some() {return self.desktop.publish_popup(view,capture.configure,image).map_err(|_|());}
+        if self.desktop.popup_bounds(view).is_some() {
+            let published=self.desktop.publish_popup(view,capture.configure,image).map_err(|_|())?;
+            if published {self.gpu_publication(view,revision);}
+            return Ok(published);
+        }
         if let Some(&window)=self.decoration_views.get(&view) {
-            return self.receive_header(window, view, capture.configure, image.into(), capture.regions.clone());
+            let published=self.receive_header(window, view, capture.configure, image.into(), capture.regions.clone())?;
+            if published {self.gpu_publication(view,revision);}
+            return Ok(published);
         }
         if self.shell_view==Some(view) {
             let Some((id,frame))=&capture.layout else{return Ok(false);};

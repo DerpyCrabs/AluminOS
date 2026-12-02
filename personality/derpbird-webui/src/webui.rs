@@ -347,6 +347,11 @@ impl Controller {
     pub fn request(&mut self, payload: &Value) -> Result<Value, RequestError> {
         match string(payload, "type")? {
             "snapshot" => Ok(self.snapshot()),
+            "import.status" => Ok(json!({"welcome": false, "profiles": []})),
+            "import.dismiss" => Ok(Value::Null),
+            "scripts.folders" | "styles.folders" if payload["action"].as_str() == Some("list") => {
+                Ok(json!({"directories": [], "files": []}))
+            }
             "proxy.get" if !self.window.private() => Ok(self.proxy.clone()),
             "proxy.replace" if !self.window.private() => {
                 let revision = self.proxy["revision"]
@@ -917,6 +922,26 @@ mod tests {
         let restored = controller.snapshot();
         for key in ["tabs", "activeTabId", "splits"] {
             assert_eq!(restored[key], snapshot[key]);
+        }
+    }
+
+    #[test]
+    fn startup_import_and_folder_list_requests_return_empty_collections() {
+        let mut controller = Controller::new(false);
+        assert_eq!(
+            controller.request(&json!({"type":"import.status"})),
+            Ok(json!({"welcome": false, "profiles": []}))
+        );
+        assert_eq!(controller.request(&json!({"type":"import.dismiss"})), Ok(Value::Null));
+        for kind in ["scripts.folders", "styles.folders"] {
+            assert_eq!(
+                controller.request(&json!({"type":kind,"action":"list","path":null})),
+                Ok(json!({"directories": [], "files": []}))
+            );
+            assert_eq!(
+                controller.request(&json!({"type":kind,"action":"add","path":"/tmp"})),
+                Err(RequestError::UnknownCommand)
+            );
         }
     }
 

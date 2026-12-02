@@ -18,6 +18,11 @@ impl SurfaceRect {
                 .as_u64()
                 .filter(|n| *n <= 65536)
                 .map(|n| n as u32)
+                .or_else(|| {
+                    value[key].as_f64()
+                        .filter(|n| (0.0..=65536.0).contains(n))
+                        .map(|n| (n + 0.5) as u32)
+                })
                 .ok_or(RequestError::InvalidArgument)
         };
         Ok(Self {
@@ -234,6 +239,19 @@ mod tests {
     use super::*;
     use crate::{BrowserWindow, Edge};
     use serde_json::json;
+
+    #[test]
+    fn surface_rect_rounds_dom_pixels_after_checking_bounds() {
+        let mut rect = json!({"x":0.0,"y":40.5,"width":2816.49,"height":65536.0});
+        assert_eq!(
+            SurfaceRect::decode(&rect),
+            Ok(SurfaceRect { x: 0, y: 41, width: 2816, height: 65536 })
+        );
+        for invalid in [json!(-0.1), json!(65536.1), json!(65537), json!("8"), Value::Null] {
+            rect["x"] = invalid;
+            assert_eq!(SurfaceRect::decode(&rect), Err(RequestError::InvalidArgument));
+        }
+    }
 
     #[test]
     fn inspector_is_a_separate_input_surface_inside_its_split_pane() {

@@ -23,14 +23,14 @@ pub(crate) fn wake_foreground() {
         return;
     }
     if let Some(owner) = FOREGROUND_OWNER.get() {
-        owner.notify_input();
+        owner.wake_foreground();
     }
 }
 
 pub(crate) fn flush_foreground_wake() {
     if FOREGROUND_WAKE_PENDING.swap(false, Ordering::AcqRel) {
         if let Some(owner) = FOREGROUND_OWNER.get() {
-            owner.notify_input();
+            owner.wake_foreground();
         }
     }
 }

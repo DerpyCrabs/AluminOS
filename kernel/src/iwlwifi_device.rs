@@ -10,6 +10,7 @@ pub struct Association {
     bssid: [u8; 6],
     deadline: u64,
     retry_at: u64,
+    ready_at: Option<u64>,
     authenticated: bool,
     association_sent: bool,
     protection: aluminos_iwlwifi::station::SessionProtection,
@@ -416,7 +417,7 @@ impl WifiBoot {
         self.allocate_management_queue(host)?;
         self.submit_management(channel, &frame)?;
         self.association = Some(Association { bssid, deadline: host.now_ns().saturating_add(2_000_000_000),
-            retry_at: host.now_ns().saturating_add(250_000_000), authenticated: false, association_sent: false, protection: Default::default(), aid: None, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], handshake: None, completed: None });
+            retry_at: host.now_ns().saturating_add(250_000_000), authenticated: false, association_sent: false, protection: Default::default(), aid: None, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], handshake: None, completed: None, ready_at: None });
         Ok(())
     }
 
@@ -560,7 +561,10 @@ impl WifiBoot {
             }
             state.retry_at = now.saturating_add(250_000_000);
         }
-        if state.completed.is_some() && !self.management_pending {
+        // Give the AP time to open its controlled port after EAPOL message 4.
+        if state.completed.is_some() && !self.management_pending
+            && now >= *state.ready_at.get_or_insert_with(|| now.saturating_add(60_000_000))
+        {
             let net = state.network.get_or_insert_with(|| crate::wifi_network::publish(self.station_address));
             if state.data_pending {
                 net.transmitted().map_err(|_| Error::Backend)?;

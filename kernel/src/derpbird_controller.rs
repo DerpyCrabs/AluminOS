@@ -20,6 +20,7 @@ struct NativeBrowserHost(u64);
 impl derpbird_webui::webui::BrowserHost for NativeBrowserHost {
     fn publish_layout(&mut self, generation: u64, layout: Arc<WindowLayout>) {
         drop(PENDING.with(|pending| pending.insert(self.0, (generation, layout))));
+        crate::browser_guest::wake_foreground();
     }
 }
 
@@ -104,11 +105,18 @@ pub unsafe extern "C" fn aluminos_derpbird_window_request(
                 .ok_or(derpbird_webui::webui::RequestError::Storage)
         }
     }
-    let Ok(result) = window
+    let result = match window
         .controller
         .request_bytes(bytes, &mut Storage(storage_context, save))
-    else {
-        return false;
+    {
+        Ok(result) => result,
+        Err(err) => {
+            crate::browser_guest::native_failure(format_args!(
+                "derpbird-request rejected err={err:?} bytes={}",
+                core::str::from_utf8(&bytes[..bytes.len().min(160)]).unwrap_or("<non-utf8>")
+            ));
+            return false;
+        }
     };
     window.controller.publish_layout(width, height, &mut NativeBrowserHost(window.view));
     reply(context, result.as_ptr(), result.len());

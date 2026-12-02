@@ -50,6 +50,9 @@ pub unsafe trait NativeServices: Sync {
     /// Called after run returns, using the timestamp taken immediately before
     /// its invocation. Must be bounded, non-scheduling and non-reentrant.
     fn timer_dispatched(&self, _deadline_ns: u64, _callback_start_ns: u64) {}
+    /// Return true to break out of an idle dispatch_one() wait for outer-loop
+    /// work (e.g. shell ticks, remote launches, or shutdown) without queuing a task.
+    fn should_yield(&self) -> bool { false }
     type Mask<'a>
     where
         Self: 'a;
@@ -324,7 +327,7 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
             // Include source publications that race with poll's final check.
             let observed = self.epoch.load(Ordering::Acquire);
             self.backend.poll();
-            if self.quit_requested() {
+            if self.quit_requested() || self.backend.should_yield() {
                 break;
             }
             let now = self.backend.now_ns();

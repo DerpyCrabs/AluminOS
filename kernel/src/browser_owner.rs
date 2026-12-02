@@ -65,6 +65,7 @@ pub struct BrowserOwner {
     compositor_epoch:AtomicU64,
     compositor_deadline:AtomicU64,
     compositor_wait:spin::Once<ExecutorWake>,
+    foreground_wake:core::sync::atomic::AtomicBool,
 }
 struct NativeSeat {
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
@@ -186,6 +187,7 @@ impl BrowserOwner {
             compositor_epoch:AtomicU64::new(0),
             compositor_deadline:AtomicU64::new(0),
             compositor_wait:spin::Once::new(),
+            foreground_wake:core::sync::atomic::AtomicBool::new(false),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
             inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,editor_snapshot:None}),
         };
@@ -295,6 +297,11 @@ impl BrowserOwner {
     }
     pub(crate) fn notify_http(&self) { self.runtime.get().notify_source(); }
     pub(crate) fn notify_input(&self) {
+        self.runtime.get().notify_source();
+        self.notify_compositor();
+    }
+    pub(crate) fn wake_foreground(&self) {
+        self.foreground_wake.store(true, Ordering::Release);
         self.runtime.get().notify_source();
         self.notify_compositor();
     }
@@ -818,6 +825,9 @@ unsafe impl NativeServices for BrowserOwner {
     fn timer_trace_now_ns(&self)->u64 {self.host.now_ns()}
     fn timer_dispatched(&self, due:u64, start:u64) {
         crate::deadline_trace::timer(due,start);
+    }
+    fn should_yield(&self) -> bool {
+        self.foreground_wake.swap(false, Ordering::AcqRel)
     }
     type Mask<'a> = IrqMask<'a>;
     fn mask(&self) -> Self::Mask<'_> {
