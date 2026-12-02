@@ -1,53 +1,31 @@
-# Active goal: complete A2000 browser video and audio
+# Active goal
 
-Implement native HDMI/DP audio through A2000's passed-through HDA function, connect
-the current Ladybird AudioServer, and verify A/V synchronization, pause, seek,
-replay and tab closure. Qualify fullscreen hardware H.264 720p60 by completed
-page scanouts, then several minutes of playback without growing delay, memory
-usage or GPU hangs. Decoded video must remain on the GPU without CPU copies.
+1. **Agent experience and diagnostics.** Shorten the source-policy and host-test
+   feedback loops. Capture enough hardware fault evidence on x86_64 and aarch64
+   to diagnose a failed run from its retained report.
+2. **Kernel foundation.** Implement VM v2 with 2 MiB hugepages, targeted x86
+   TLB invalidation (`invlpg`), demand paging, `PROT_EXEC` and reclaimable page
+   tables. Grow the heap automatically. Support XSAVE/AVX2 and separate the
+   thread environment block (TEB) from kernel use of `GS_BASE` on x86_64.
+   Add per-object waitqueues and work stealing to the scheduler.
+3. **Graphics, storage and input.** Qualify Vulkan 1.3, asynchronous submission
+   and timeline semaphores. Improve multi-queue NVMe/ext4 throughput and verify
+   the game input path through completed scanout.
+4. **Flat-Space NT Host experiment.** Load PE64 applications with an `ntdll`
+   backend that calls native NTSYNC and the object manager directly, avoiding
+   `wineserver` IPC. Run Proton, DXVK and VKD3D-Proton workloads. The performance
+   target is to beat Linux in Cyberpunk 2077 on matching hardware and settings.
 
-The selected physical output is HDMI/DP on A2000, not virtio-snd or host audio.
-The HDA controller is already passed through; its native driver and the display
-audio configuration are not implemented yet. The first implementation increment
-is the safe command/response protocol in `drivers/hda`, tested on Spark. These
-host tests do not establish hardware playback.
+## Completed baselines
 
-## Previous goal: Ladybird upgrade, rendering and hardware video
-
-The November 2026 goal was to replace the January Ladybird, optimize and measure
-A2000 presentation toward 120 FPS on HDMI 1280×720@120, and implement browser
-hardware video decoding. The implementation and measured result are:
-
-- Ladybird `51ef0d743ceca25863847f8cea208c1c6f7031ce`, selected at the start of the
-  upgrade, runs the GPU desktop on Mind. Guest startup evidence identifies that
-  revision. The normal runner and profile selectors require current manifests;
-  old engine build stages and snapshot launchers are removed. Shared native
-  libraries and historical evidence are not alternative browser engines.
-- Page images, decorations and shell surfaces use retained GPU composition.
-  Triple buffering preserves leases while allowing another render target;
-  cache maintenance runs when idle, and background GC retirement yields between
-  completed operations. In `mind/run.RIi7mgpG`, the 40-second 720p120 workload
-  produced 4777 distinct page images in 4799 completed compositions, or 119.42
-  image changes/s. The maximum device-clock interval was 16.67 ms. Strictly
-  sustained 120 FPS was not achieved; this is a measured workload, not a promise
-  for arbitrary pages or a physical-monitor frame counter.
-- Native MediaServer H.264 decoding uses NVK and same-device Skia sampling.
-  `mind/run.pnpfuQHo` passed two cycles including play, pause, seek, replay,
-  completed-scanout pixel validation and GPU shutdown. The decoders produced
-  523/522 frames with no CPU uploads. Coverage is a four-second 720p60 H.264
-  High/B-frame silent clip displayed in a browser element; audio, arbitrary
-  codecs and fullscreen video cadence are not qualified by this test.
-
-The checked image remains on Mind at
-`/home/crab/Projects/AluminOS-build/target/nvidia/gc-budget-fat`; kernel SHA-256:
-`e7039ac84303291b85816582fdce92a052a0980fd9e8643f8f82f2f67776bd67`.
-The VM was shut down after validation. Complete reports and raw traces remain
-under ignored `target/remote-evidence/`; the [current port](toolchains/cxx/current/README.md)
-contains build instructions, test commands and acceptance limits.
-
-Full native application interaction and editor/IME integration remain unfinished;
-component checks do not establish those broader capabilities. Follow-up work is
-listed in [ROADMAP.md](ROADMAP.md).
+- DerpBird `032f4b1c8cc` replaced Ladybird and has a native WebUI personality.
+- The native mixer supports HDA and USB audio. On Intel Core Ultra 7 255H,
+  vkQuake uses Mesa ANV with GuC and HDMI scanout. VCS0 supplies hardware video.
+- On the A2000, NVK decoded a four-second silent H.264 720p60 clip with zero
+  CPU uploads across play, pause, seek and replay (`mind/run.pnpfuQHo`).
+  In a separate 40-second 720p120 rendering run, the measured rate was 119.42
+  page-image changes/s (`mind/run.RIi7mgpG`). Both results apply to the
+  recorded browser revisions and workloads.
 
 Development constraints:
 

@@ -6,11 +6,41 @@ pub mod preemption;
 use core::{
     arch::{asm, global_asm},
     mem::ManuallyDrop,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 #[path="its_routes.rs"]
 mod its_routes;
 static CLAIMED: AtomicBool = AtomicBool::new(false);
+static ARM_FAULT_CLAIMED: AtomicBool = AtomicBool::new(false);
+static ARM_FAULT_ESR: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_ELR: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_FAR: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_SPSR: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_SP: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_FP: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_LR: AtomicU64 = AtomicU64::new(0);
+static ARM_FAULT_READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
+    if !ARM_FAULT_READY.load(Ordering::Acquire) { return None; }
+    Some((
+        ARM_FAULT_ESR.load(Ordering::Relaxed),
+        ARM_FAULT_ELR.load(Ordering::Relaxed),
+        ARM_FAULT_FAR.load(Ordering::Relaxed),
+    ))
+}
+
+pub(crate) fn describe_terminal_frame(output: &mut impl core::fmt::Write) {
+    if ARM_FAULT_READY.load(Ordering::Acquire) {
+        let _ = write!(output, " spsr={:#x} sp={:#x} fp={:#x} lr={:#x}",
+            ARM_FAULT_SPSR.load(Ordering::Relaxed),
+            ARM_FAULT_SP.load(Ordering::Relaxed),
+            ARM_FAULT_FP.load(Ordering::Relaxed),
+            ARM_FAULT_LR.load(Ordering::Relaxed),
+        );
+    }
+}
+
 #[unsafe(no_mangle)]
 pub(crate) static ARM_TIMER_INTID: AtomicU32 = AtomicU32::new(u32::MAX);
 #[unsafe(no_mangle)]
@@ -81,6 +111,36 @@ aluminos_prepare_irq_stack:
 8:  ret
 aluminos_irq_fatal:
     msr daifset,#15
+    adrp x16,{fault_claimed}
+    add x16,x16,:lo12:{fault_claimed}
+12: ldaxrb w17,[x16]
+    cbnz w17,1f
+    mov w17,#1
+    stlxrb w15,w17,[x16]
+    cbnz w15,12b
+    mrs x17,esr_el1
+    adrp x16,{fault_esr}
+    str x17,[x16,:lo12:{fault_esr}]
+    mrs x17,elr_el1
+    adrp x16,{fault_elr}
+    str x17,[x16,:lo12:{fault_elr}]
+    mrs x17,far_el1
+    adrp x16,{fault_far}
+    str x17,[x16,:lo12:{fault_far}]
+    mrs x17,spsr_el1
+    adrp x16,{fault_spsr}
+    str x17,[x16,:lo12:{fault_spsr}]
+    mov x17,sp
+    adrp x16,{fault_sp}
+    str x17,[x16,:lo12:{fault_sp}]
+    adrp x16,{fault_fp}
+    str x29,[x16,:lo12:{fault_fp}]
+    adrp x16,{fault_lr}
+    str x30,[x16,:lo12:{fault_lr}]
+    adrp x16,{fault_ready}
+    add x16,x16,:lo12:{fault_ready}
+    mov w17,#1
+    stlrb w17,[x16]
 1:  wfi
     b 1b
 aluminos_arm_irq:
@@ -166,7 +226,16 @@ aluminos_arm_irq:
     ldp x0,x1,[sp]
     add sp,sp,#64
     eret
-"#
+"#,
+    fault_claimed = sym ARM_FAULT_CLAIMED,
+    fault_esr = sym ARM_FAULT_ESR,
+    fault_elr = sym ARM_FAULT_ELR,
+    fault_far = sym ARM_FAULT_FAR,
+    fault_spsr = sym ARM_FAULT_SPSR,
+    fault_sp = sym ARM_FAULT_SP,
+    fault_fp = sym ARM_FAULT_FP,
+    fault_lr = sym ARM_FAULT_LR,
+    fault_ready = sym ARM_FAULT_READY,
 );
 
 pub struct Controller<D, R> {

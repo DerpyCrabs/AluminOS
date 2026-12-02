@@ -16,8 +16,10 @@ usb_ethernet=
 journal_peer=
 stress_seed=
 boot_media=
+host_test_filter=
 while (($#)); do
     case "$1" in
+        --filter) host_test_filter=${2:?missing host test pattern}; shift 2 ;;
         --boot-media) boot_media=${2:?missing USB media path}; shift 2 ;;
         --stress-seed) stress_seed=${2:?missing stress seed}; shift 2 ;;
         --journal-peer) journal_peer=${2:?missing collector address:port}; shift 2 ;;
@@ -36,6 +38,10 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+if [[ -n "$host_test_filter" ]]; then
+    [[ "$action" == host-test ]] || { echo '--filter requires host-test' >&2; exit 2; }
+    export ALUMINOS_HOST_TEST_FILTER="$host_test_filter"
+fi
 if [[ -n "$usb_ethernet" && ( "$action" != run || "$usb_ethernet" != hub && "$usb_ethernet" != auto && ! "$usb_ethernet" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ) ]]; then
     echo "--usb-ethernet requires run and optionally a physical USB port" >&2; exit 2
 fi
@@ -160,11 +166,11 @@ run_one() (
     flock "$lock_fd" || return $?
     local history="$root/target/remote-evidence/$runner"
     mkdir -p "$history" || return $?
-    # Reserve one of the three slots for this run while holding the runner lock.
+    # Reserve one of the 20 retained slots for this run while holding the runner lock.
     local expired
     expired=$(find "$history" -mindepth 1 -maxdepth 1 -type d \
         -name 'run.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]' \
-        -printf '%T@ %f\n' | sort -nr | tail -n +3 | cut -d' ' -f2) || return $?
+        -printf '%T@ %f\n' | sort -nr | tail -n +20 | cut -d' ' -f2) || return $?
     while IFS= read -r old_run; do
         if [[ -n "$old_run" ]]; then rm -r -- "$history/$old_run" || return $?; fi
     done <<< "$expired"
@@ -199,7 +205,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument

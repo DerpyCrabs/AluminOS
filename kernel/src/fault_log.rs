@@ -79,7 +79,7 @@ pub(crate) fn observe_terminal(thread: &dyn Thread) {
 #[inline(never)]
 fn persist_terminal(thread: &dyn Thread, vector: u64, pc: u64, address: u64) -> Result<(), Error> {
     let mut record = Record { bytes: [0; SIZE], used: HEADER };
-    let _ = write!(record, "terminal exception vector={vector} rip={pc:#x} cr2={address:#x}");
+    let _ = write!(record, "terminal exception vector={vector:#x} pc={pc:#x} addr={address:#x}");
     crate::arch::describe_terminal_frame(&mut record);
     let _ = writeln!(record, "\njournal:");
     let start = record.used;

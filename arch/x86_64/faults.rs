@@ -19,6 +19,22 @@ static FAULT_FRAME_SP: AtomicU64 = AtomicU64::new(0);
 static FAULT_BP: AtomicU64 = AtomicU64::new(0);
 static FAULT_FLAGS: AtomicU64 = AtomicU64::new(0);
 static FAULT_ADDRESS: AtomicU64 = AtomicU64::new(0);
+static FAULT_ERROR_CODE: AtomicU64 = AtomicU64::new(0);
+static FAULT_OLD_RSP: AtomicU64 = AtomicU64::new(0);
+static FAULT_RAX: AtomicU64 = AtomicU64::new(0);
+static FAULT_RBX: AtomicU64 = AtomicU64::new(0);
+static FAULT_RCX: AtomicU64 = AtomicU64::new(0);
+static FAULT_RDX: AtomicU64 = AtomicU64::new(0);
+static FAULT_RSI: AtomicU64 = AtomicU64::new(0);
+static FAULT_RDI: AtomicU64 = AtomicU64::new(0);
+static FAULT_R8: AtomicU64 = AtomicU64::new(0);
+static FAULT_R9: AtomicU64 = AtomicU64::new(0);
+static FAULT_R10: AtomicU64 = AtomicU64::new(0);
+static FAULT_R11: AtomicU64 = AtomicU64::new(0);
+static FAULT_R12: AtomicU64 = AtomicU64::new(0);
+static FAULT_R13: AtomicU64 = AtomicU64::new(0);
+static FAULT_R14: AtomicU64 = AtomicU64::new(0);
+static FAULT_R15: AtomicU64 = AtomicU64::new(0);
 pub(crate) static REPORT_TICKS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
@@ -31,9 +47,31 @@ pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
 /// frame explicitly so postmortem tools do not mistake it for the old RSP.
 pub(crate) fn describe_terminal_frame(output: &mut impl core::fmt::Write) {
     if FAULT_VECTOR.load(AtomicOrdering::Acquire) != 0 {
-        let _ = write!(output, " frame_sp={:#x} rbp={:#x} rflags={:#x}",
-            FAULT_FRAME_SP.load(AtomicOrdering::Relaxed), FAULT_BP.load(AtomicOrdering::Relaxed),
-            FAULT_FLAGS.load(AtomicOrdering::Relaxed));
+        let _ = write!(output, concat!(
+            " err={:#x} rsp={:#x} frame_sp={:#x} rbp={:#x} rflags={:#x}",
+            " rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}",
+            " r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+        ),
+            FAULT_ERROR_CODE.load(AtomicOrdering::Relaxed),
+            FAULT_OLD_RSP.load(AtomicOrdering::Relaxed),
+            FAULT_FRAME_SP.load(AtomicOrdering::Relaxed),
+            FAULT_BP.load(AtomicOrdering::Relaxed),
+            FAULT_FLAGS.load(AtomicOrdering::Relaxed),
+            FAULT_RAX.load(AtomicOrdering::Relaxed),
+            FAULT_RBX.load(AtomicOrdering::Relaxed),
+            FAULT_RCX.load(AtomicOrdering::Relaxed),
+            FAULT_RDX.load(AtomicOrdering::Relaxed),
+            FAULT_RSI.load(AtomicOrdering::Relaxed),
+            FAULT_RDI.load(AtomicOrdering::Relaxed),
+            FAULT_R8.load(AtomicOrdering::Relaxed),
+            FAULT_R9.load(AtomicOrdering::Relaxed),
+            FAULT_R10.load(AtomicOrdering::Relaxed),
+            FAULT_R11.load(AtomicOrdering::Relaxed),
+            FAULT_R12.load(AtomicOrdering::Relaxed),
+            FAULT_R13.load(AtomicOrdering::Relaxed),
+            FAULT_R14.load(AtomicOrdering::Relaxed),
+            FAULT_R15.load(AtomicOrdering::Relaxed),
+        );
     }
 }
 
@@ -195,30 +233,55 @@ mod hardware {
     global_asm!(
         r#"
         .section .text.aluminos_x86_fatal,"ax",@progbits
-        .macro exception name, vector, pc_offset
+        .macro exception name, vector, has_err
         .global \name
         \name:
-            mov edi, \vector
-            mov rsi, [rsp + \pc_offset]
-            mov rcx, [rsp + \pc_offset + 16]
+            .if \has_err == 0
+            push 0
+            .endif
+            push \vector
             jmp 1f
         .endm
         exception aluminos_x86_ud, 6, 0
-        exception aluminos_x86_df, 8, 8
-        exception aluminos_x86_gp, 13, 8
-        exception aluminos_x86_pf, 14, 8
+        exception aluminos_x86_df, 8, 1
+        exception aluminos_x86_gp, 13, 1
+        exception aluminos_x86_pf, 14, 1
     1:  cli
+        push rax
         mov al, 1
         xchg byte ptr [rip + {fault}], al
         test al, al
         jnz 2f
-        mov [rip + {frame_sp}], rsp
+        mov rax, [rsp]
+        mov [rip + {s_rax}], rax
+        mov [rip + {s_rbx}], rbx
+        mov [rip + {s_rcx}], rcx
+        mov [rip + {s_rdx}], rdx
+        mov [rip + {s_rsi}], rsi
+        mov [rip + {s_rdi}], rdi
+        mov [rip + {s_r8}], r8
+        mov [rip + {s_r9}], r9
+        mov [rip + {s_r10}], r10
+        mov [rip + {s_r11}], r11
+        mov [rip + {s_r12}], r12
+        mov [rip + {s_r13}], r13
+        mov [rip + {s_r14}], r14
+        mov [rip + {s_r15}], r15
         mov [rip + {bp}], rbp
-        mov [rip + {flags}], rcx
-        mov [rip + {pc}], rsi
-        mov rsi, cr2
-        mov [rip + {address}], rsi
-        mov [rip + {vector}], rdi
+        lea rax, [rsp + 16]
+        mov [rip + {frame_sp}], rax
+        mov rax, [rsp + 16]
+        mov [rip + {err_code}], rax
+        mov rax, [rsp + 24]
+        mov [rip + {pc}], rax
+        mov rax, [rsp + 40]
+        mov [rip + {flags}], rax
+        mov rax, [rsp + 48]
+        mov [rip + {old_rsp}], rax
+        mov rax, cr2
+        mov [rip + {address}], rax
+        mov rax, [rsp + 8]
+        mov [rip + {vector}], rax
         // Permit a healthy network CPU to export the last fault before reset.
         mov rdi, [rip + {ticks}]
         rdtsc
@@ -252,6 +315,21 @@ mod hardware {
     "#, fault = sym super::TERMINAL_FAULT, reset = sym super::TRIAL_RESET,
         pc = sym super::FAULT_PC, address = sym super::FAULT_ADDRESS,
         frame_sp = sym super::FAULT_FRAME_SP, bp = sym super::FAULT_BP, flags = sym super::FAULT_FLAGS,
+        err_code = sym super::FAULT_ERROR_CODE, old_rsp = sym super::FAULT_OLD_RSP,
+        s_rax = sym super::FAULT_RAX,
+        s_rbx = sym super::FAULT_RBX,
+        s_rcx = sym super::FAULT_RCX,
+        s_rdx = sym super::FAULT_RDX,
+        s_rsi = sym super::FAULT_RSI,
+        s_rdi = sym super::FAULT_RDI,
+        s_r8 = sym super::FAULT_R8,
+        s_r9 = sym super::FAULT_R9,
+        s_r10 = sym super::FAULT_R10,
+        s_r11 = sym super::FAULT_R11,
+        s_r12 = sym super::FAULT_R12,
+        s_r13 = sym super::FAULT_R13,
+        s_r14 = sym super::FAULT_R14,
+        s_r15 = sym super::FAULT_R15,
         vector = sym super::FAULT_VECTOR, ticks = sym super::REPORT_TICKS
     );
     unsafe extern "C" {

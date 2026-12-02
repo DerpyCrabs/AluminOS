@@ -853,6 +853,7 @@ class AssignmentTests(unittest.TestCase):
             volume.root=Path(v.__file__).resolve().parents[1]
             volume.boot_path=root/'disk';volume.manifest=root/'manifest'
             volume.profile=volume.game=volume.read_diagnostic=False
+            volume.desktop_media_origin=None
             volume.files={};volume.digest='digest';volume.verified=False
             volume.arguments=lambda:None
             with patch.object(v,'run',return_value=SimpleNamespace(stdout=b'',stderr=b'')), \

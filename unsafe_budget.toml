@@ -9,207 +9,50 @@ version = 1
 "arch/x86_64/memory_ops.rs" = 1 # ADR0134: unsafe C ABI declaration for scalar memcpy assembly.
 "board/qemu-q35/mod.rs" = 5
 "board/qemu-virt/mod.rs" = 4
-"drivers/iwlwifi/src/context.rs" = 0
-"drivers/iwlwifi/src/firmware.rs" = 0
-"drivers/iwlwifi/src/lib.rs" = 0
-"drivers/iwlwifi/src/nvm.rs" = 0
-"drivers/iwlwifi/src/station.rs" = 0
-"drivers/nvme/src/block.rs" = 0
-"drivers/nvme/src/channel.rs" = 0
-"drivers/nvme/src/controller/io.rs" = 0
-"drivers/nvme/src/controller.rs" = 0
-"drivers/nvme/src/diagnostic.rs" = 0
-"drivers/nvme/src/identify.rs" = 0
-"drivers/nvme/src/lib.rs" = 0
-"drivers/nvme/src/queue.rs" = 0
-"drivers/nvme/src/wire.rs" = 0
-"drivers/nvme/tests/channel.rs" = 0
-"drivers/nvme/tests/controller.rs" = 0
-"drivers/nvme/tests/identify.rs" = 0
-"drivers/nvme/tests/queue.rs" = 0
-"drivers/nvme/tests/wire.rs" = 0
-"drivers/serial/src/lib.rs" = 0
-"drivers/usb/src/audio.rs" = 0
-"drivers/usb/src/audio/consumer.rs" = 0
-"drivers/usb/src/audio/directory.rs" = 0
-"drivers/usb/src/audio/service.rs" = 0
-"drivers/usb/src/audio/session.rs" = 0
-"drivers/usb/src/bot.rs" = 0
-"drivers/usb/src/bot/asynchronous.rs" = 0
-"drivers/usb/src/bot/command.rs" = 0
-"drivers/usb/src/configuration.rs" = 0
-"drivers/usb/src/control.rs" = 0
-"drivers/usb/src/controller.rs" = 0
-"drivers/usb/src/controller/audio.rs" = 0
-"drivers/usb/src/controller/bulk_regions.rs" = 0
-"drivers/usb/src/controller/capture.rs" = 0
-"drivers/usb/src/controller/storage.rs" = 0
-"drivers/usb/src/descriptors.rs" = 0
-"drivers/usb/src/ethernet.rs" = 0
-"drivers/usb/src/ethernet/channel.rs" = 0
-"drivers/usb/src/ethernet/connection.rs" = 0
-"drivers/usb/src/ethernet/deferred.rs" = 0
-"drivers/usb/src/ethernet/directory.rs" = 0
-"drivers/usb/src/ethernet/receive.rs" = 0
-"drivers/usb/src/ethernet/rndis.rs" = 0
-"drivers/usb/src/ethernet/service.rs" = 0
-"drivers/usb/src/ethernet/session.rs" = 0
-"drivers/usb/src/ethernet/setup.rs" = 0
-"drivers/usb/src/ethernet/transmit.rs" = 0
-"drivers/usb/src/hid.rs" = 0
-"drivers/usb/src/hub.rs" = 0
-"drivers/usb/src/input_queue.rs" = 0
-"drivers/usb/src/isochronous.rs" = 0
-"drivers/usb/src/lib.rs" = 0
-"drivers/usb/src/ring.rs" = 0
-"drivers/usb/src/scsi.rs" = 0
-"drivers/usb/src/storage_diagnostic.rs" = 0
-"drivers/usb/src/storage_directory.rs" = 0
-"drivers/usb/src/storage_service.rs" = 0
-"drivers/usb/src/storage_service/active.rs" = 0
-"drivers/usb/src/storage_service/transport.rs" = 0
-"drivers/usb/src/topology.rs" = 0
-"drivers/usb/src/uas.rs" = 0
-"drivers/usb/src/uas/asynchronous.rs" = 0
-"drivers/usb/src/uas/asynchronous/recovery.rs" = 0
-"drivers/usb/src/uas/scsi.rs" = 0
-"drivers/usb/src/video.rs" = 0
-"drivers/usb/src/wacom.rs" = 0
-"drivers/usb/tests/audio.rs" = 0
-"drivers/usb/tests/bot.rs" = 0
-"drivers/usb/tests/composite_hid.rs" = 0
-"drivers/usb/tests/configuration.rs" = 0
-"drivers/usb/tests/control.rs" = 0
-"drivers/usb/tests/controller.rs" = 0
-"drivers/usb/tests/controller_io.rs" = 0
-"drivers/usb/tests/ethernet.rs" = 0
-"drivers/usb/tests/ethernet_channel.rs" = 0
-"drivers/usb/tests/ethernet_deferred.rs" = 0
-"drivers/usb/tests/ethernet_receive.rs" = 0
-"drivers/usb/tests/ethernet_session.rs" = 0
-"drivers/usb/tests/ethernet_setup.rs" = 0
-"drivers/usb/tests/ethernet_transmit.rs" = 0
-"drivers/usb/tests/hub.rs" = 0
-"drivers/usb/tests/hub_controller.rs" = 0
-"drivers/usb/tests/isochronous.rs" = 0
-"drivers/usb/tests/protocol.rs" = 0
-"drivers/usb/tests/scsi.rs" = 0
-"drivers/usb/tests/storage_preflight.rs" = 0
-"drivers/usb/tests/support/audio_config.rs" = 0
-"drivers/usb/tests/support/ethernet_config.rs" = 0
-"drivers/usb/tests/support/native_consumer.rs" = 0
-"drivers/usb/tests/uas.rs" = 0
-"drivers/usb/tests/video.rs" = 0
-"drivers/usb/tests/wacom.rs" = 0
-"firmware/acpi/build.rs" = 0
 "firmware/acpi/src/lib.rs" = 28
 "firmware/acpi/tests/discovery.rs" = 6
-"firmware/acpi/tests/parsers.rs" = 0
-"firmware/acpi/src/interrupts.rs" = 0
-"firmware/acpi/tests/interrupts.rs" = 0
-"kernel/build.rs" = 0
 "kernel/src/main.rs" = 43 # Runtime session transfers the same admitted owners into one non-returning entry.
 "kernel/src/frame_owner.rs" = 4
-"tests/architecture/src/frame_owner_tests.rs" = 0
-"xtask/src/lib.rs" = 0
-"xtask/src/main.rs" = 0
-"services/tls/src/resumption.rs" = 0
-"services/tls/src/public_roots.rs" = 0
-"kernel/src/browser_route.rs" = 0
 "xtask/src/qmp.rs" = 1
-"xtask/src/serial_events.rs" = 0
-"xtask/src/timing.rs" = 0
-"xtask/src/vm_inputs.rs" = 0
 "xtask/src/host_clock.rs" = 1
 "kernel/memory/src/lib.rs" = 1
-"kernel/memory/src/frames.rs" = 0
-"kernel/memory/tests/frames.rs" = 0
-"kernel/memory/tests/addresses.rs" = 0
-"kernel/memory/src/manifest.rs" = 0
-"kernel/memory/tests/manifest.rs" = 0
-"kernel/memory/src/boot.rs" = 0
-"kernel/memory/tests/boot_manifest.rs" = 0
-"kernel/memory/src/tables.rs" = 0
-"kernel/memory/tests/tables.rs" = 0
-"kernel/memory/tests/extensions.rs" = 0
-"arch/aarch64/paging.rs" = 0
-"arch/x86_64/paging.rs" = 0
-"kernel/memory/tests/encoders.rs" = 0
 "arch/aarch64/boot_state.rs" = 1
 "arch/x86_64/boot_state.rs" = 2
 "arch/aarch64/transition.rs" = 1
 "kernel/src/boot_store.rs" = 16
 "kernel/memory/tests/owned_store.rs" = 4
-"kernel/src/boot_memory.rs" = 0
-"kernel/memory/tests/boot_inputs.rs" = 0
-"arch/x86_64/cache.rs" = 0
 "arch/x86_64/faults.rs" = 14 # ADR0115 x86 private CPU installation wrapper and entry.
 "arch/x86_64/transition.rs" = 6 # ADR0115 retained AP root/control admission.
-"arch/aarch64/host_tests.rs" = 0
 "arch/x86_64/host_tests.rs" = 1
-"tests/architecture/src/lib.rs" = 0
 "arch/aarch64/memory.rs" = 18
 "arch/x86_64/memory.rs" = 20 # Stable-A/D admission to the existing exclusive journal.
 "tests/architecture/src/mapping_tests.rs" = 6
-"kernel/src/memory_probe.rs" = 0
 "kernel/src/mapping_benchmark.rs" = 5
 "kernel/src/memory_compare.rs" = 5
 "kernel/src/owner_ledger_smoke.rs" = 8
-"xtask/src/owner_ledger.rs" = 0
-"xtask/src/memory_compare.rs" = 0
-"xtask/src/mapping_benchmark.rs" = 0
-"kernel/src/probe_store.rs" = 0
-"tests/architecture/src/probe_store_tests.rs" = 0
-"xtask/src/memory_probe.rs" = 0
-"services/filesystem/src/lib.rs" = 0
-"services/filesystem/tests/behavior.rs" = 0
 "arch/aarch64/memory_probe.rs" = 4
 "arch/x86_64/memory_probe.rs" = 6
 "kernel/src/heap.rs" = 7
 "tests/heap/tests.rs" = 16 # Owned backing, region reclamation and remote slab frees via GlobalAlloc.
-"tests/heap/freestanding.rs" = 0
-"ui/scene/src/lib.rs" = 0
-"ui/desktop/tests/shell_frame.rs" = 0
-"ui/scene/tests/scene.rs" = 0
 "kernel/src/component_runtime.rs" = 2
-"kernel/src/worker_panic.rs" = 0
-"kernel/src/smp_operation_probe.rs" = 0
-"kernel/src/smp_request_probe.rs" = 0
-"kernel/src/native_operation.rs" = 0
-"kernel/src/thread_affinity.rs" = 0
 "kernel/src/smp_runtime.rs" = 6 # ADR0115: extracted generic runtime, no unsafe growth
-"kernel/src/smp_runtime_probe.rs" = 0
-"kernel/src/completion_event.rs" = 0
 "kernel/src/completion_event_abi.rs" = 16 # ADR0139: five callback types/functions and five Arc lease accesses.
-"kernel/src/browser_smp.rs" = 0 # Safe application composition over smp_runtime
 "kernel/src/browser_smp_probe.rs" = 7 # ADR0117: genuine pthread/executor probe
 "arch/x86_64/unwind.rs" = 2
 "arch/aarch64/display.rs" = 5
 "arch/x86_64/display.rs" = 3
-"drivers/display/src/lib.rs" = 0
-"drivers/display/tests/display.rs" = 0
-"kernel/src/boot_display.rs" = 0
-"kernel/src/desktop.rs" = 0
-"tests/architecture/src/display_tests.rs" = 0
-"xtask/src/display.rs" = 0
-"xtask/tests/display.rs" = 0
 
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
 "arch/aarch64/interrupt.rs" = 36 # Additional requester admission requires retained IORT/ITS proof.
-"arch/aarch64/its_fields.rs" = 0 # Checked numerical encodings only.
 "arch/aarch64/time.rs" = 6
 "arch/x86_64/interrupt.rs" = 39 # xAPIC/x2APIC and admitted RDTSCP CPU identity.
 "arch/x86_64/time.rs" = 5
-"tests/architecture/src/interrupt_tests.rs" = 0
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
 "kernel/platform/src/lib.rs" = 20
 # Timer facade proposal; scoped integration review required before guest use.
 "arch/aarch64/irq_boot.rs" = 12 # owned RD partition, ITS MMIO and coherent table publication
 "arch/x86_64/irq_boot.rs" = 7
-"tests/architecture/src/irq_boot_tests.rs" = 0
 
-"arch/aarch64/interrupt_host.rs" = 0
-"arch/x86_64/interrupt_host.rs" = 0
 
 # Full uACPI source boundary reviewed in 2026-10-26-acpi-host-source.md.
 "firmware/acpi/src/host.rs" = 14
@@ -220,15 +63,9 @@ version = 1
 "firmware/acpi/examples/freestanding_link.rs" = 4
 # Persistent owned vectors and safe deferred-work queue source review.
 "arch/aarch64/runtime.rs" = 25 # Primary idle: read-only EL1/compare admission, owned masked WFI, affine restore.
-"kernel/src/primary_idle.rs" = 0
 "kernel/src/primary_idle_probe.rs" = 1 # Authentic local scheduler construction, finite off-stack join.
 "arch/x86_64/runtime.rs" = 25 # ADR0140: before-AP idle handoff and affine interrupt restoration.
-"tests/architecture/src/runtime_tests.rs" = 0
-"kernel/platform/src/work.rs" = 0
-"kernel/platform/tests/work.rs" = 0
 # Fixed FADT resource decoding is numeric only.
-"kernel/src/acpi_resources.rs" = 0
-"tests/architecture/src/acpi_resources_tests.rs" = 0
 
 # Runtime smoke source audit; Host additions remain gated on their review.
 "kernel/src/runtime_smoke.rs" = 3
@@ -236,25 +73,16 @@ version = 1
 # Reviewed in audits/2026-10-26-native-acpi-source.md.
 "kernel/src/acpi_host.rs" = 41 # ADR0118: retained runtime BAR volatile access
 "kernel/src/acpi_guest.rs" = 6 # ADR0141: independently reviewed native boundary.
-"tests/architecture/src/acpi_host_tests.rs" = 0
 "firmware/acpi/src/shared.rs" = 11
 "firmware/acpi/tests/shared_firmware.rs" = 3
 
-"kernel/src/pci_guest.rs" = 0
-"tests/architecture/src/pci_guest_tests.rs" = 0
-"drivers/pci/src/lib.rs" = 0
-"drivers/pci/tests/discovery.rs" = 0
 
-"firmware/acpi/src/dma.rs" = 0
-"firmware/acpi/tests/dma.rs" = 0
 
 "kernel/src/pci_device.rs" = 2 # ADR0141: independently reviewed native boundary.
 
-"tests/architecture/src/pci_device_tests.rs" = 0
 
 "kernel/src/dma.rs" = 38 # Admitted addresses, scalar/PCM access, three owned payload copies (function + block), reclamation.
 
-"tests/architecture/src/dma_owner_tests.rs" = 0
 
 "arch/aarch64/dma.rs" = 9
 
@@ -266,9 +94,7 @@ version = 1
 
 "kernel/src/boot_launch.rs" = 2
 
-"xtask/src/launch.rs" = 0
 
-"xtask/tests/launch.rs" = 0
 
 "kernel/src/device_smoke.rs" = 1
 
@@ -280,138 +106,61 @@ version = 1
 "drivers/virtio/tests/queue.rs" = 1
 "drivers/virtio/tests/device.rs" = 1
 "drivers/virtio/tests/support/mod.rs" = 2
-"drivers/input/src/lib.rs" = 0
-"services/interaction/src/lib.rs" = 0
-"services/interaction/tests/interaction.rs" = 0
 
-"kernel/src/derpbird_frames.rs" = 0
 "kernel/src/derpbird_controller.rs" = 28 # Controller handle, borrowed WebUI inputs and native view retirement.
-"apps/derpbird/src/dialogs.rs" = 0
-"apps/derpbird/src/downloads.rs" = 0
-"apps/derpbird/src/secrets.rs" = 0
-"apps/derpbird/src/lib.rs" = 0
-"personality/derpbird-webui/src/lib.rs" = 0
-"personality/derpbird-webui/src/scripts.rs" = 0
-"personality/derpbird-webui/src/styles.rs" = 0
-"personality/derpbird-webui/src/blocking.rs" = 0
-"personality/derpbird-webui/src/bookmarks.rs" = 0
-"personality/derpbird-webui/src/preferences.rs" = 0
-"personality/derpbird-webui/src/webui.rs" = 0
-"personality/derpbird-webui/src/viewport.rs" = 0
-"apps/derpbird/src/workspace.rs" = 0
-"ui/desktop/src/lib.rs" = 0
-"ui/desktop/src/browser.rs" = 0
-"ui/desktop/tests/windows.rs" = 0
 
 # Native input adapter reviewed in audits/2026-10-26-input-window-source.md.
-"kernel/src/input_device.rs" = 0
-"tests/input-device/queue_adapter.rs" = 0
-"tests/input-device/admission.rs" = 0
 
-"kernel/src/input_guest.rs" = 0
-"tests/input-device/desktop_guest.rs" = 0
 
 # Idle-input handoff reviewed in audits/2026-10-26-idle-input-handoff-source.md.
-"kernel/src/input_handoff.rs" = 0
-"tests/architecture/src/input_handoff_tests.rs" = 0
-"xtask/src/input.rs" = 0
-"xtask/tests/input.rs" = 0
-"tests/live-display/host-tests.rs" = 0
 
-"ui/text/src/lib.rs" = 0
-"ui/text/tests/editor.rs" = 0
 
 # Reviewed bounded native thread smoke: audits/2026-10-26-native-thread-source.md.
-"kernel/scheduler/build.rs" = 0
 # ADR0115: fixed-CPU constructor and typed Send foreign-task constructor.
 "kernel/scheduler/src/lib.rs" = 26
 "kernel/scheduler/src/model_context.rs" = 2
 "kernel/scheduler/src/tests.rs" = 25 # Hosted fixed-home schedulers with balanced masks; retained waiters and model slots outlive calls.
-"arch/x86_64/context.rs" = 21
-"arch/x86_64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
+"arch/x86_64/context.rs" = 23 # Added FSGSBASE write fast-path and XSAVE admission.
+"arch/x86_64/preemption.rs" = 7 # Tail admission, XSAVE/XRSTOR detection, and ABI-preserving register qualification.
 "arch/aarch64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
 "arch/aarch64/context.rs" = 11
 "kernel/src/thread_runtime.rs" = 3
 "kernel/src/thread_preemption.rs" = 2 # Permanent home publication and audited architecture-tail installation.
 "kernel/src/thread_smoke.rs" = 9
-"tests/architecture/src/context_tests.rs" = 0
-"ui/desktop/tests/content.rs" = 0
 
 # Passive network core reviewed in audits/2026-10-26-text-bitmap-net-source.md.
-"drivers/net/src/lib.rs" = 0
 "drivers/virtio/src/net.rs" = 2
 "drivers/virtio/tests/net.rs" = 4
 
 # Reviewed in audits/2026-10-26-heap-font-source.md.
 "kernel/src/heap_growth.rs" = 3 # Move shared masked demand-growth admission here from BrowserOwner.
-"ui/font/src/lib.rs" = 0
-"ui/font/tests/raster.rs" = 0
 "ui/font/examples/allocation.rs" = 5
 
-"ui/font/examples/preview.rs" = 0
-"kernel/src/text_guest.rs" = 0
-"tests/text-guest/src/lib.rs" = 0
 
 # Reviewed in audits/2026-10-26-native-text-source.md.
 "kernel/src/virtio_device.rs" = 8 # Three bounded payload copies retain SplitQueue ownership checks.
 "kernel/src/net_device.rs" = 1 # ADR0118: narrow initialized FixedNet Send
-"tests/net-device/handoff.rs" = 0
 "tests/net-device/packet_adapter.rs" = 1
-"xtask/src/text.rs" = 0
-"xtask/tests/text.rs" = 0
 
 # Reviewed in audits/2026-10-26-network-service-source.md.
-"services/network/src/dns_answer.rs" = 0
-"services/network/src/sntp.rs" = 0
-"services/network/src/wifi.rs" = 0
-"services/network/src/reachability.rs" = 0
-"services/network/src/lib.rs" = 0
-"services/network/src/adapter.rs" = 0
-"services/network/tests/tcp.rs" = 0
 
 # Reviewed in audits/2026-10-26-heap-scan-source.md.
 "tests/heap/scan-benchmark.rs" = 8
-"tests/heap/scan-tests.rs" = 0
 
 # Exact counts reviewed in audits/2026-10-26-native-tls-source.md; TLS-1 fixed and re-reviewed in its r2 audit.
-"services/tls/src/lib.rs" = 0
-"services/tls/src/crypto/hybrid.rs" = 0
-"services/tls/src/crypto/mod.rs" = 0
-"services/tls/src/crypto/aead.rs" = 0
-"services/tls/src/crypto/hash.rs" = 0
-"services/tls/src/crypto/hmac.rs" = 0
-"services/tls/src/crypto/verify.rs" = 0
-"services/tls/tests/handshake.rs" = 0
-"kernel/src/boot_https.rs" = 0
-"tests/boot-https/src/lib.rs" = 0
-"tests/architecture/src/entropy_tests.rs" = 0
 "arch/x86_64/entropy.rs" = 1
 
 # Reviewed in audits/2026-10-26-native-https-integration.md.
 "board/qemu-q35/network.rs" = 1 # Authentic Frames page -> affine clock RAM lease.
-"kernel/src/network_guest.rs" = 0
-"tests/https-guest/src/lib.rs" = 0
-"xtask/src/network.rs" = 0
-"xtask/tests/network.rs" = 0
 
 # Reviewed native C++ personality owners and ABI boundary, 2026-10-27.
 "kernel/src/personality_backend.rs" = 17
 "arch/x86_64/personality_tls.rs" = 7
-"tests/personality-backend/helpers.rs" = 0
-"tests/personality-backend/src/lib.rs" = 0
-"tests/personality-tls/src/lib.rs" = 0
-"tests/foreign-context/src/lib.rs" = 0
-"personality/libc/runtime/src/abi.rs" = 0
 "personality/libc/runtime/src/activation.rs" = 18
 "personality/libc/runtime/src/reservations.rs" = 6 # Decommit boundary and numeric test-only reservation fixture.
 "personality/libc/runtime/src/boundary.rs" = 48
-"personality/libc/runtime/src/descriptors.rs" = 0
 "personality/libc/runtime/src/exports.rs" = 273 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
-"personality/libc/runtime/src/lib.rs" = 0
-"personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 4
-"personality/libc/runtime/src/native.rs" = 0
-"personality/libc/runtime/src/services.rs" = 0
 "personality/libc/runtime/tests/boundary.rs" = 29 # ADR0137 plus owned allocation-cache shutdown fixture.
 "personality/libc/runtime/tests/core.rs" = 7
 "personality/libc/runtime/tests/aligned_allocation.rs" = 22 # Owned synthetic leases: bounded byte access, pin rejection and exact retirement.
@@ -419,17 +168,13 @@ version = 1
 "personality/libc/runtime/tests/support/mod.rs" = 4
 "kernel/src/cxx_guest.rs" = 49 # SMP admission, immutable child publication and joined-task retirement.
 "arch/x86_64/cxx_image.rs" = 16 # Native startup checks actual math ABI before IFUNCs.
-"tests/cxx-image/src/lib.rs" = 0
 
 # Scoped owned-view source review, audits/2026-10-27-owned-vm-integration-source.md.
 "arch/x86_64/mapping_owner.rs" = 8
-"arch/x86_64/owned_bounds.rs" = 0
 "kernel/memory/tests/removal.rs" = 6
 
 # Browser queue/services and VM source reviews, 2026-10-27; thread fixes remain separate.
-"personality/browser-runtime/src/lib.rs" = 0
 "personality/browser-runtime/src/exports.rs" = 15 # ADR0137: current native boundary inventory.
-"services/executor/src/queue.rs" = 0
 "services/executor/src/lib.rs" = 14 # ADR0137: current native boundary inventory.
 "services/executor/tests/owner.rs" = 34 # ADR0137: current native boundary inventory.
 "services/executor/tests/memory_backed.rs" = 18 # Real allocator failure, exclusive Send captures and owner-only lifecycle callbacks.
@@ -438,76 +183,43 @@ version = 1
 "kernel/src/browser_services.rs" = 18 # ADR0137: current native boundary inventory.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
 "kernel/src/browser_owner.rs" = 65 # ADR0141: independently reviewed native boundary.
-"kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
-"personality/libc/runtime/src/range_index.rs" = 0
 
 # Thread R3 and browser image source reviews, 2026-10-27.
 "kernel/src/personality_threads.rs" = 30 # Joined TCB release contract and off-stack, exclusive TLS reclaim.
 "personality/libc/thread-runtime/src/lib.rs" = 30 # Joined-TCB trait, exported ABI declaration/attribute and forwarding call.
-"personality/libc/thread-runtime/src/mapping.rs" = 0
-"tests/personality-threads/src/lib.rs" = 0
-"kernel/src/browser_resources.rs" = 0
-"tests/browser-harness/browser.rs" = 0
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
 "kernel/src/browser_guest.rs" = 57 # Native entry points include three script CPU clock operations.
 "personality/libc/runtime/src/browser.rs" = 58 # Exact recount includes unsafe method declarations; pwrite adds three.
-"personality/libc/runtime/src/directory.rs" = 0
-"services/filesystem/src/archive.rs" = 0
-"services/filesystem/tests/archive.rs" = 0
-"services/http/src/client.rs" = 0
-"services/http/src/gzip.rs" = 0
-"services/http/src/lib.rs" = 0
-"services/http/src/worker.rs" = 0
-"services/http/tests/client.rs" = 0
-"services/http/tests/worker.rs" = 0
 "services/http/tests/allocation.rs" = 7 # Test-only System allocator delegation for actual fallible admission/ownership regressions.
-"services/http/tests/http.rs" = 0
-"tests/browser-activation/parser-tests.rs" = 0
 "tests/personality-backend/browser_calls.rs" = 10
 "tests/personality-backend/vm-fixture.rs" = 4
 
 # Reviewed bounded owned publication: audits/2026-10-27-browser-render-capacity.md.
 "kernel/memory/tests/owned_burst.rs" = 8 # Real-arena whole-owner incremental admission and publication regression.
-"arch/x86_64/owned_ranges.rs" = 0
-"kernel/memory/tests/virtual_reuse.rs" = 0
 
 # ADR0081 and browser-native-input-source-r2: exact owner/FFI integration.
 "kernel/src/browser_input.rs" = 6
 "personality/browser-interaction/src/lib.rs" = 26 # Native IME selection and composition ABI exports.
-"tests/browser-input/src/lib.rs" = 0
 
 # Browser acceptance host state machine; no unsafe code.
-"xtask/src/browser.rs" = 0
-"xtask/tests/browser.rs" = 0
 # ADR0080 existing bridge test/ABI fixture: registration only, no source increase.
 "tests/browser-interaction/src/lib.rs" = 30
 
 # ADR0084: unchanged native contract moved inward; no new unsafe operations.
 "services/native/src/lib.rs" = 6
-"personality/libc/runtime/tests/native_contract.rs" = 0
 
-"ui/desktop/tests/resize.rs" = 0
-"ui/desktop/tests/input_guest.rs" = 0
 
 # ADR0092: native URL editor and focused tests are safe; navigation adds one checked FFI call.
 
 # ARM KVM SMCCC entropy/PTP: one bounded register-only HVC wrapper each.
 "arch/aarch64/entropy.rs" = 1
 "arch/aarch64/wall_clock.rs" = 1
-"board/qemu-virt/network.rs" = 0
-"tests/arm-entropy/compile.rs" = 0
-"tests/arm-entropy/protocol.rs" = 0
-"tests/arm-wall-clock/compile.rs" = 0
-"tests/arm-wall-clock/protocol.rs" = 0
 
 # Target-selected libc ABI layouts and bounded-write regression.
-"arch/aarch64/libc_stat.rs" = 0
-"arch/x86_64/libc_stat.rs" = 0
-"personality/libc/runtime/build.rs" = 0
 "tests/arm-libc-stat/src/lib.rs" = 1
 
 # Scoped ARM checkpoint review: tests/arm-policy/README.md (ADR0093/0094,
@@ -515,31 +227,11 @@ version = 1
 "arch/aarch64/cxx_image.rs" = 11
 "arch/aarch64/mapping_owner.rs" = 8
 "arch/aarch64/reserved_mapping.rs" = 6
-"arch/aarch64/owned_ranges.rs" = 0
 "arch/aarch64/personality_tls.rs" = 7
 "kernel/src/owned_view_smoke.rs" = 5
-"tests/arm-cxx-image/src/lib.rs" = 0
-"tests/arm-personality-tls/src/lib.rs" = 0
-"xtask/tests/browser_google.rs" = 0
 
 # Focused ARM browser mapping/clock tests and retained numeric source evidence.
-"kernel/memory/tests/canonical_runs.rs" = 0
-"kernel/memory/tests/identity_index.rs" = 0
-"kernel/memory/tests/manifest_index.rs" = 0
-"kernel/memory/tests/static_blocks.rs" = 0
-"tests/architecture/src/arm_static_blocks_tests.rs" = 0
-"tests/architecture/src/x86_static_blocks_tests.rs" = 0
-"tests/arm-owned-ranges/aligned.rs" = 0
-"tests/arm-owned-ranges/churn.rs" = 0
-"tests/arm-owned-ranges/evidence/arm-owned-ranges.rs" = 0
-"tests/arm-owned-ranges/evidence/x86-owned-ranges.rs" = 0
-"tests/board-network-clock/clock.rs" = 0
-"tests/board-network-clock/compile.rs" = 0
-"xtask/tests/browser_speedometer.rs" = 0
 
-"ui/scene/src/surface.rs" = 0
-"ui/scene/tests/surface.rs" = 0
-"kernel/src/native_surfaces.rs" = 0
 
 # ADR0099: explicit exclusive incremental owner; independent review required.
 "kernel/memory/src/tables/owned.rs" = 2
@@ -554,29 +246,18 @@ version = 1
 # Guarded actual-symbol fill measurement: function type, extern and three blocks.
 "kernel/src/memory_fill.rs" = 5
 
-"tests/mapping-performance/frame-pool/src/main.rs" = 0
 
-"kernel/memory/tests/frame_model.rs" = 0
 
 # Pure numeric heap index and exact cached clock conversions.
-"kernel/src/heap_index.rs" = 0
-"kernel/platform/src/tick_scale.rs" = 0
-"tests/heap/index/evidence/baseline.rs" = 0
-"tests/heap/index/benchmark.rs" = 0
-"tests/heap/index/tests.rs" = 0
-"tests/time-performance/main.rs" = 0
 
 
 # ADR0115 stage-one host evidence parser; no unsafe authority.
-"xtask/src/smp.rs" = 0
 
 "arch/aarch64/smp_retirement.rs" = 1 # ADR0116: closed all-CPU live/retired probe
 "arch/aarch64/smp.rs" = 52 # Native scheduler slice on the AP-owned timer under its Host mask.
 
 # ADR0116: actual numeric ownership concurrency, safe host-only test.
-"kernel/memory/tests/concurrent_frames.rs" = 0
 
-"kernel/src/smp_frames.rs" = 0
 
 # ADR0116: shared table owner and authenticated CPU-local execution boundary.
 "arch/aarch64/shared_mapping.rs" = 17
@@ -589,8 +270,6 @@ version = 1
 "arch/aarch64/smp_surfaces.rs" = 3
 
 # ADR0116: CPU-tagged mask generations and real local DAIF ownership.
-"kernel/src/irq_tokens.rs" = 0
-"tests/architecture/src/irq_tokens_tests.rs" = 0
 "arch/aarch64/irq_local.rs" = 8
 
 "arch/aarch64/smp_masks.rs" = 1
@@ -603,34 +282,24 @@ version = 1
 "arch/aarch64/smp_heap.rs" = 3
 
 # ADR0116: safe concurrent production file-store workload.
-"kernel/src/smp_files.rs" = 0
 
-"personality/libc/runtime/src/threads.rs" = 0
-"kernel/src/smp_threads.rs" = 0
 
 "arch/aarch64/smp_executor.rs" = 6
 
-"kernel/src/smp_waits.rs" = 0
 
-"personality/libc/runtime/src/admission.rs" = 0
 
-"kernel/src/smp_admission.rs" = 0
 
 "arch/aarch64/smp_personality.rs" = 24
 
-"kernel/scheduler/src/wait.rs" = 0
 
 "arch/aarch64/smp_scheduler.rs" = 8
 
 # ADR0117: safe reserved native thread ownership registry.
-"kernel/src/thread_records.rs" = 0
-"kernel/src/smp_record_probe.rs" = 0
 
 # ADR0115/0117: authenticated permanent home lookup, no remote Core access.
 "kernel/scheduler/src/home.rs" = 14 # ADR0137: current native boundary inventory.
 
 # ADR0115: actual shared Host integration probe; no architecture operations here.
-"kernel/src/smp_host_probe.rs" = 0
 
 # ADR0115: authentic Host home construction, permanent pin retention and TP check.
 "kernel/src/smp_host_scheduler.rs" = 4
@@ -640,18 +309,12 @@ version = 1
 "kernel/src/smp_foreign.rs" = 26
 
 # ADR0117: shared native executor wake and actual owner-only capture test.
-"kernel/src/executor_wake.rs" = 0
 "kernel/src/smp_executor_probe.rs" = 10
 "kernel/src/smp_reservation_probe.rs" = 7
 
 # ADR0118 fixed-home initialized network capability guest probe.
-"kernel/src/smp_network_probe.rs" = 0
-"kernel/src/native_http.rs" = 0
 "kernel/src/browser_http.rs" = 6 # Native destination policy callback.
-"kernel/src/smp_http_probe.rs" = 0
 # ADR0118 real Manager ownership adapter and its focused protocol checks.
-"services/http/src/engine.rs" = 0
-"services/http/tests/support/engine.rs" = 0
 
 # ADR0118 authenticated owner HTTP response fixture.
 "kernel/src/browser_http_probe.rs" = 12 # Static watchdog task and synchronous native request descriptors.
@@ -660,22 +323,17 @@ version = 1
 
 "services/executor/tests/deadlines.rs" = 7 # ADR0137: current native boundary inventory.
 
-"kernel/src/deadline_trace.rs" = 0 # Diagnostic phase accounting, safe only.
 
 
 "drivers/virtio/src/gpu.rs" = 1 # ADR0121: certified original-Image DMA mapper contract.
 "drivers/virtio/tests/gpu.rs" = 2 # ADR0121: simulator mapping contract and simulated DMA address.
 
-"tests/browser-surfaces/src/lib.rs" = 0 # Registry reader exclusion and chrome generation tests.
 
-"arch/aarch64/its_routes.rs" = 0 # Bounded numeric ITS source/event accounting.
 
-"arch/x86_64/smp_topology.rs" = 0
-"arch/x86_64/shootdown.rs" = 0
 
 "arch/x86_64/smp.rs" = 56 # Native scheduler slice programs the AP-owned compare under its Host mask.
 
-"kernel/src/shared_mappings.rs" = 12 # ADR0116 common owner, exclusive transaction and host models.
+"kernel/src/shared_mappings.rs" = 15 # ADR0116 common owner, recoverable/fatal checked transaction and host models.
 
 "arch/x86_64/smp_memory.rs" = 1 # ADR0116 retained owned-address oracle call.
 "arch/x86_64/smp_probe.rs" = 4 # ADR0116 finite authenticated per-CPU fault probe.
@@ -686,99 +344,44 @@ version = 1
 "arch/x86_64/smp_host.rs" = 16 # ADR0115 retained Host join, private stacks, masked context/idle.
 "arch/x86_64/smp_retirement.rs" = 3 # All-CPU retirement, live neighbor and zeroed recommit probes.
 
-"arch/x86_64/irq_service.rs" = 0 # ADR0116 sealed PCI source and real LAPIC MSI route adapter.
-"arch/aarch64/acpi_service.rs" = 0 # Safe native interrupt service access.
-"arch/aarch64/dma_service.rs" = 0 # Safe native interrupt service access.
-"arch/x86_64/acpi_service.rs" = 0 # Safe native interrupt service access.
-"arch/x86_64/dma_service.rs" = 0 # Safe native interrupt service access.
-"arch/aarch64/irq_service.rs" = 0 # Neutral service entry retaining original ITS setup.
 
 "arch/x86_64/native_math.rs" = 3 # Assembly SysV caller and authenticated startup check.
 "arch/x86_64/owned_mapping_tests.rs" = 2 # Numeric exclusive-arena publication and fault-injection model.
 
-"ui/desktop/src/shell.rs" = 0
-"ui/desktop/tests/lifecycle.rs" = 0
-"ui/desktop/tests/output.rs" = 0
-"kernel/src/browser_http_admission.rs" = 0
-"drivers/virtio/src/sound.rs" = 0
-"drivers/virtio/tests/sound.rs" = 0
-"drivers/audio/src/lib.rs" = 0
-"drivers/audio/src/mixer.rs" = 0
-"drivers/hda/src/lib.rs" = 0
-"drivers/hda/src/controller.rs" = 0
-"drivers/hda/tests/commands.rs" = 0
-"drivers/hda/tests/controller.rs" = 0
 "kernel/src/native_virtio_audio.rs" = 14 # ADR0129/0141: virtio PCM worker and diagnostic ABI.
 
 "kernel/src/shell_native.rs" = 91 # Native shell exports and borrowed frame, command and applet buffers.
 
-"ui/desktop/src/proof.rs" = 0
 
-"xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
-"xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
-"xtask/src/video.rs" = 0 # Explicit host-only CPU presentation candidate qualification.
-"xtask/tests/video.rs" = 0 # Closed candidate, unchanged hardware and normal audio controls.
 
-"drivers/block/src/lib.rs" = 0
-"drivers/block/src/read_buffer.rs" = 0
-"drivers/block/tests/read_buffer.rs" = 0
-"drivers/virtio/src/block.rs" = 0
 "drivers/virtio/tests/block.rs" = 1 # Native model Transport delegates retained in-memory owners.
 
-"kernel/src/block_guest.rs" = 0
-"xtask/src/block.rs" = 0
-"xtask/tests/block.rs" = 0
-"xtask/tests/block_x86.rs" = 0 # Closed Q35 parity; no new authority.
-"xtask/tests/rom_snapshot.rs" = 0 # Pinned ROM schema and byte identity.
-"kernel/src/block_fault.rs" = 0
-"tests/architecture/src/block_fault_tests.rs" = 0
 
 
 
 # Default-disabled native idle scalars; no pointer or trusted-boundary additions.
-"kernel/src/browser_idle_counters.rs" = 0
-"kernel/src/browser_idle.rs" = 0
-"tests/desktop-media/idle_counters.rs" = 0
-"xtask/src/x86_inputs.rs" = 0 # Explicit host input forwarding; payload pins unchanged.
-"xtask/tests/x86_inputs.rs" = 0
 "tests/shell-replay/fixtures/interaction-service.rs" = 3 # Test-only single-owner NativeServices and authentic C ABI exports.
 
 # Native-capacity actual-body host fixtures; no native/production unsafe.
 
 # Typed app-server generations and synchronous caller-owned snapshot conversion.
-"services/http/src/origin.rs" = 0
 
 
 
 "tests/browser-services/tests/id_admission.rs" = 7 # System allocator delegation with one armed rejection.
-"tests/browser-services/build.rs" = 0
 "tests/browser-services/tests/request_admission.rs" = 1 # Borrowed request descriptor for synchronous native admission.
 "services/filesystem/tests/read_snapshot.rs" = 7 # Exact System allocator forwarding and selected rejection.
-"services/filesystem/tests/empty_root.rs" = 0
 
-"services/filesystem/src/resource.rs" = 0
 "services/filesystem/tests/resource.rs" = 7 # Exact System allocator forwarding and selected rejection.
 
-"tests/desktop-media/fixtures/primary-idle-handoff.rs" = 0
 "tests/x86-platform/fixtures/clock-open.rs" = 1 # ADR0053: test-only destruction of the fixture's sole ManuallyDrop Arc owner.
 
 # ADR0135 proposed boundary: individually enumerated source/conduit operations.
 "arch/x86_64/wall_clock.rs" = 17 # ADR0137: current native boundary inventory.
 "tests/x86-platform/clock_protocol.rs" = 12 # ADR0135 inert lease/conduit/allocator controls.
-"xtask/tests/x86_wall_clock.rs" = 0
-"xtask/src/x86_wall_clock.rs" = 0
 "tests/x86-platform/fixtures/clock-evidence.rs" = 5 # ADR0135 inert allocator/console hook fixture.
 
-"ui/desktop/src/switching.rs" = 0
-"ui/desktop/tests/switching.rs" = 0
-"tests/browser-input/src/switching.rs" = 0
-"tests/browser-input/src/state_switching.rs" = 0
-"tests/browser-input/build.rs" = 0
-"xtask/src/clock_evidence.rs" = 0
-"xtask/tests/clock_evidence.rs" = 0
-"xtask/tests/fixtures/kvm_clock_args.rs" = 0
 
-"tests/shell-workspace/driver_switching.rs" = 0
 
 "ui/desktop/tests/shell_region_allocation.rs" = 7 # Test-only exact System allocator forwarding and selected layout rejection.
 
@@ -796,61 +399,36 @@ version = 1
 
 "ui/desktop/tests/output_transaction.rs" = 7 # Test-only allocation ordinals for atomic output resize.
 
-"ui/desktop/tests/pointer_transaction.rs" = 0 # Uses shared test-only allocator support.
 
 "tests/desktop-media/fixtures/legacy-idle-poll.rs" = 1 # Real scheduler construction with the test Host's bounded mask model.
 "tests/desktop-media/fixtures/primary-idle-scheduler.rs" = 2 # Test Host implementation and real scheduler construction.
 "tests/desktop-media/fixtures/primary-idle-host.rs" = 3 # Test-only hardware/callback seams matching the extracted Host methods.
-"tests/desktop-media/fixtures/network-error.rs" = 0
 
 "ui/desktop/tests/support/fault_allocator.rs" = 7 # Shared test-only exact System forwarding and ordinal rejection.
-"tests/browser-input/tests/desktop_pointer_oom.rs" = 0
 
-"ui/desktop/tests/switch_order_transaction.rs" = 0
 
-"ui/desktop/tests/title_transaction.rs" = 0
 
-"ui/desktop/tests/clear_content_transaction.rs" = 0
 
-"ui/desktop/tests/resizable_transaction.rs" = 0
 
-"kernel/src/ux_trace.rs" = 0 # Bounded atomic observations, no unsafe memory access.
-"kernel/src/shell_frames.rs" = 0
 
-"ui/desktop/src/presentation.rs" = 0
-"ui/desktop/tests/presentation.rs" = 0
 
 # Retained context surfaces and their publication/lifetime regression tests.
-"ui/desktop/src/popup.rs" = 0
-"ui/desktop/tests/popups.rs" = 0
 
 # IRQ-masked metadata access and deterministic timer model contain no unsafe code.
-"kernel/src/local_lock.rs" = 0
-"tests/desktop-ux/fixtures/deadline/driver.rs" = 0
 
 "arch/x86_64/reserved_mapping.rs" = 6 # Authenticated commit/decommit/retire transactions only.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.
 
-"drivers/hda/src/codec.rs" = 0
-"drivers/hda/tests/codec.rs" = 0
 
-"drivers/display/src/edid_audio.rs" = 0
 
-"drivers/hda/src/pcm.rs" = 0
-"drivers/hda/tests/pcm.rs" = 0
 
-"drivers/hda/src/route.rs" = 0
-"drivers/hda/tests/route.rs" = 0
 
-"kernel/src/audio_session.rs" = 0
 "kernel/src/native_hda.rs" = 12 # ADR0141: independently reviewed native boundary.
 
 "kernel/src/ext4_runtime.rs" = 3 # Sole foreground native scheduler construction; no raw device access.
 
 # ext4: freeze existing synchronous C boundary; no allowance for new unsafe sites.
-"kernel/src/ext4_guest.rs" = 0
-"services/ext4/build.rs" = 0
 "services/ext4/src/append.rs" = 20
 "services/ext4/src/commit.rs" = 9
 "services/ext4/src/create.rs" = 25
@@ -861,140 +439,35 @@ version = 1
 "services/ext4/src/layout.rs" = 3
 "services/ext4/src/lib.rs" = 2
 "services/ext4/src/listing.rs" = 4
-"services/ext4/src/mailbox.rs" = 0
 "services/ext4/src/metadata.rs" = 2
 "services/ext4/src/namespace.rs" = 11
 "services/ext4/src/orphan.rs" = 6
-"services/ext4/src/overwrite.rs" = 0
-"services/ext4/src/owner.rs" = 0
-"services/ext4/src/path.rs" = 0
 "services/ext4/src/readlink.rs" = 2
 "services/ext4/src/recovery.rs" = 11
-"services/ext4/src/resolve.rs" = 0
-"services/ext4/src/session.rs" = 0
 "services/ext4/src/truncate.rs" = 27
 "services/ext4/tests/inode.rs" = 2
-"services/ext4/tests/journal.rs" = 0
-"services/ext4/tests/orphan.rs" = 0
-"services/ext4/tests/probe.rs" = 0
-"services/ext4/tests/recovery.rs" = 0
 
 "kernel/src/ext4_local.rs" = 2 # Home-bound immutable borrow, checked before each device callback.
-"kernel/src/ext4_channel.rs" = 0
 
 "kernel/src/ext4_libc.rs" = 2 # Scoped descriptor qualification adapter and uninhabited page lease.
 
-"kernel/src/ext4_service.rs" = 0 # Borrowed fixed-home service; no lifetime widening.
 
 "kernel/src/ext4_abi.rs" = 6 # ADR0137: current native boundary inventory.
 
 # Persistent filesystem lifecycle in the native scheduler.
-"kernel/src/ext4_mount.rs" = 0
-"kernel/src/block_device.rs" = 0 # Retained native block/IRQ owner; safe transport delegation.
-"kernel/src/ext4_read_contract.rs" = 0
 "kernel/src/ext4_read_diagnostic.rs" = 7 # Pinned pthread ABI; one retained Arc per admitted child, joined before release.
-"kernel/machine_composition.rs" = 0
 
-"services/ext4/src/owner_path.rs" = 0 # Serialized bounded reverse-directory lookup.
 
 "personality/libc/runtime/src/vectored.rs" = 5 # Trusted native vectors, gather/scatter and result output.
 
 "services/ext4/src/chmod.rs" = 2 # Bounded inode staging FFI; no pointer retention.
 
-"drivers/block/src/cache.rs" = 0 # Exclusive bounded cache and barrier state machine.
-"drivers/block/tests/cache.rs" = 0
 
-"services/filesystem/src/locks.rs" = 0
-"services/filesystem/tests/locks.rs" = 0
 
 "personality/libc/runtime/src/file_locks.rs" = 3 # Caller-owned flock input/output; no retained foreign pointer.
 
 "kernel/src/ext4_smp.rs" = 1 # ADR0136: transfer boot-owned MP lease into existing SMP runtime.
-"kernel/src/ext4_native.rs" = 0 # Safe native service adapter.
 
-"kernel/src/service_publication.rs" = 0 # Fallible preparation before permanent publication.
-"drivers/display/src/edid.rs" = 0
-"drivers/display/tests/edid.rs" = 0
-"kernel/src/compositor_deadline.rs" = 0
-"kernel/src/gpu_output_poll.rs" = 0
-"kernel/src/gpu_presentations.rs" = 0
-"kernel/src/nvidia/nvidia_ce.rs" = 0
-"kernel/src/nvidia/nvidia_compute_image.rs" = 0
-"kernel/src/nvidia/nvidia_display.rs" = 0
-"kernel/src/nvidia/nvidia_dp.rs" = 0
-"kernel/src/nvidia/nvidia_falcon.rs" = 0
-"kernel/src/nvidia/nvidia_firmware.rs" = 0
-"kernel/src/nvidia/nvidia_fwsec.rs" = 0
-"kernel/src/nvidia/nvidia_gpu_bindings.rs" = 0
-"kernel/src/nvidia/nvidia_gpu_va.rs" = 0
-"kernel/src/nvidia/nvidia_gpu_vm.rs" = 0
-"kernel/src/nvidia/nvidia_gpu_vram.rs" = 0
-"kernel/src/nvidia/nvidia_gr.rs" = 0
-"kernel/src/nvidia/nvidia_gsp.rs" = 0
-"kernel/src/nvidia/nvidia_gsp_init.rs" = 0
-"kernel/src/nvidia/nvidia_vbios.rs" = 0
-"kernel/src/nvidia/nvidia_video.rs" = 0
-"personality/browser-services/src/flow.rs" = 0
-"services/executor/tests/compositor_deadline.rs" = 0
-"tests/architecture/src/gpu_output_poll_tests.rs" = 0
-"tests/architecture/src/gpu_presentations_tests.rs" = 0
-"tests/architecture/src/nvidia_ce_tests.rs" = 0
-"tests/architecture/src/nvidia_compute_image_tests.rs" = 0
-"tests/architecture/src/nvidia_display_tests.rs" = 0
-"tests/architecture/src/nvidia_falcon_tests.rs" = 0
-"tests/architecture/src/nvidia_firmware_tests.rs" = 0
-"tests/architecture/src/nvidia_fwsec_tests.rs" = 0
-"tests/architecture/src/nvidia_gpu_bindings_tests.rs" = 0
-"tests/architecture/src/nvidia_gpu_va_tests.rs" = 0
-"tests/architecture/src/nvidia_gpu_vm_tests.rs" = 0
-"tests/architecture/src/nvidia_gpu_vram_tests.rs" = 0
-"tests/architecture/src/nvidia_gr_tests.rs" = 0
-"tests/architecture/src/nvidia_gsp_tests.rs" = 0
-"tests/architecture/src/nvidia_probe_tests.rs" = 0
-"tests/architecture/src/nvidia_vbios_tests.rs" = 0
-"tests/architecture/src/nvidia_video_tests.rs" = 0
-"tests/browser-input/src/preedit_scene.rs" = 0
-"toolchains/cxx/current/native-runtime/src/lib.rs" = 0
-"toolchains/mesa/bitview_tests.rs" = 0
-"toolchains/mesa/native/bindings/build.rs" = 0
-"toolchains/mesa/native/bindings/lib.rs" = 0
-"toolchains/mesa/native/build.rs" = 0
-"toolchains/mesa/native/compiler/build.rs" = 0
-"toolchains/mesa/native/compiler/lib.rs" = 0
-"toolchains/mesa/native/compiler-proc/build.rs" = 0
-"toolchains/mesa/native/compiler-proc/lib.rs" = 0
-"toolchains/mesa/native/hash/lib.rs" = 0
-"toolchains/mesa/native/headers/build.rs" = 0
-"toolchains/mesa/native/headers/lib.rs" = 0
-"toolchains/mesa/native/ir-proc/build.rs" = 0
-"toolchains/mesa/native/ir-proc/lib.rs" = 0
-"toolchains/mesa/native/latencies/build.rs" = 0
-"toolchains/mesa/native/latencies/lib.rs" = 0
-"toolchains/mesa/native/nak/build.rs" = 0
-"toolchains/mesa/native/nak/lib.rs" = 0
-"toolchains/mesa/native/nil/build.rs" = 0
-"toolchains/mesa/native/nil/lib.rs" = 0
-"toolchains/mesa/native/nil-bindings/build.rs" = 0
-"toolchains/mesa/native/nil-bindings/lib.rs" = 0
-"toolchains/mesa/native/nvk/build.rs" = 0
-"toolchains/mesa/native/nvk/lib.rs" = 0
-"toolchains/mesa/native/nvk-bindings/build.rs" = 0
-"toolchains/mesa/native/nvk-bindings/lib.rs" = 0
-"toolchains/mesa/native/push/build.rs" = 0
-"toolchains/mesa/native/push/lib.rs" = 0
-"toolchains/mesa/native/util/build.rs" = 0
-"toolchains/mesa/native/util/lib.rs" = 0
-"ui/desktop/src/outputs.rs" = 0
-"ui/desktop/src/tiling.rs" = 0
-"ui/desktop/src/groups.rs" = 0
-"ui/desktop/src/launch_rules.rs" = 0
-"ui/desktop/tests/fullscreen.rs" = 0
-"ui/desktop/tests/gpu_content.rs" = 0
-"ui/desktop/tests/outputs.rs" = 0
-"ui/scene/src/composition.rs" = 0
-"ui/scene/src/gpu.rs" = 0
-"ui/scene/tests/draws.rs" = 0
-"ui/scene/tests/gpu.rs" = 0
 
 # ADR0137: native GPU, current Rust platform and qualification boundaries.
 "kernel/src/browser_gpu.rs" = 15
@@ -1028,15 +501,8 @@ version = 1
 "toolchains/mesa/native/nil/qualification.rs" = 4
 "toolchains/mesa/native_io.rs" = 2
 "toolchains/mesa/stream_tests.rs" = 5
-"drivers/block/src/partition.rs" = 0
-"drivers/block/tests/partition.rs" = 0
-"drivers/block/src/gpt.rs" = 0
-"drivers/block/tests/gpt.rs" = 0
 
-"kernel/src/boot_root.rs" = 0
 
-"xtask/src/boot_disk.rs" = 0
-"xtask/tests/boot_disk.rs" = 0
 
 # Actual-body native compiler/audio host fixtures.
 "tests/desktop-ux/fixtures/mesa_runtime.rs" = 8
@@ -1048,91 +514,36 @@ version = 1
 
 # ADR0138: retained VRAM and direct presentation ownership, exact reviewed counts.
 "kernel/src/nvidia/nvidia_bar1.rs" = 11
-"kernel/src/nvidia/nvidia_bar1_plan.rs" = 0
 "kernel/src/nvidia/nvidia_direct_scanout.rs" = 3
-"kernel/src/nvidia/nvidia_scanout_pool.rs" = 0
-"tests/architecture/src/nvidia_bar1_tests.rs" = 0
 
-"services/ext4/src/parallel_read.rs" = 0
 
-"kernel/src/ext4_parallel_guest.rs" = 0
 
 "kernel/src/application_runtime.rs" = 4 # Retained shared services publication, console exclusion and ELF symbols.
-"kernel/src/application.rs" = 0
 
-"tests/architecture/tests/ext4_read_work.rs" = 0
 
-"toolchains/mesa/fixtures/scene/retirement_owner.rs" = 0 # Safe destructor-result model; actual Drop body is extracted by the test.
 
-"services/ext4/src/lookup_cache.rs" = 0 # Bounded session-local snapshots; safe Rust only.
 
-"services/ext4/src/readahead.rs" = 0
-"services/ext4/src/service_progress.rs" = 0
-"services/ext4/tests/service_progress.rs" = 0
 
 # Native window ABI forwards only immutable registered callbacks.
 "kernel/src/native_window.rs" = 38
-"arch/aarch64/owned_bounds.rs" = 0
-"kernel/src/intel/intel_dp_aux.rs" = 0
-"drivers/display/src/intel_vbt.rs" = 0
-"drivers/display/src/displayport.rs" = 0
-"tests/architecture/src/intel_display_tests.rs" = 0
-"kernel/src/intel/intel_c20.rs" = 0
 
 # ADR 0140. Phase 0 inventory of existing native boundaries.
 "arch/x86_64/hwp.rs" = 2
 "arch/x86_64/package_energy.rs" = 2
 "arch/x86_64/tco.rs" = 12
 "kernel/src/boot_console.rs" = 2
-"kernel/src/boot_journal.rs" = 0
-"kernel/src/fault_log.rs" = 0
 "kernel/src/desktop_window.rs" = 15 # ADR0141: independently reviewed native boundary.
-"kernel/src/frame_signals.rs" = 0
 "kernel/src/intel/intel_application.rs" = 37
-"kernel/src/intel/intel_c10_bus.rs" = 0
-"kernel/src/intel/intel_display_power.rs" = 0
-"kernel/src/intel/intel_display_timing.rs" = 0
-"kernel/src/intel/intel_ggtt.rs" = 0
-"kernel/src/intel/intel_gmbus.rs" = 0
-"kernel/src/intel/intel_gpu.rs" = 0
-"kernel/src/intel/intel_gt.rs" = 0
-"kernel/src/intel/intel_guc_boot.rs" = 0
-"kernel/src/intel/intel_guc_ct.rs" = 0
-"kernel/src/intel/intel_guc_ct_setup.rs" = 0
-"kernel/src/intel/intel_guc_firmware.rs" = 0
-"kernel/src/intel/intel_guc_mmio.rs" = 0
-"kernel/src/intel/intel_guc_transport.rs" = 0
-"kernel/src/intel/intel_guc_upload.rs" = 0
-"kernel/src/intel/intel_hwconfig.rs" = 0
-"kernel/src/intel/intel_irq.rs" = 0
-"kernel/src/intel/intel_lrc.rs" = 0
 "kernel/src/intel/intel_memory.rs" = 34
 "kernel/src/intel/intel_owner.rs" = 123
-"kernel/src/intel/intel_ppgtt.rs" = 0
-"kernel/src/intel/intel_rcs.rs" = 0
 "kernel/src/intel/intel_scene.rs" = 10
-"kernel/src/intel/intel_topology.rs" = 0
 "kernel/src/iwlwifi_device.rs" = 20
 "kernel/src/native_usb_audio.rs" = 10 # ADR0141: independently reviewed native boundary.
 "kernel/src/nvme_device.rs" = 4
-"kernel/src/nvme_service.rs" = 0
-"kernel/src/nvme_storage.rs" = 0
 "kernel/src/remote_control.rs" = 2
-"kernel/src/shutdown_chord.rs" = 0
 "kernel/src/system_power.rs" = 1 # Firmware reset descriptor validated during ACPI discovery.
-"kernel/src/usb_audio.rs" = 0
 "kernel/src/usb_device/cameras.rs" = 8
 "kernel/src/usb_device.rs" = 6
-"kernel/src/usb_network.rs" = 0
-"kernel/src/usb_service.rs" = 0
-"kernel/src/usb_storage.rs" = 0
 "kernel/src/usb_storage_probe.rs" = 7
-"kernel/src/vtd.rs" = 0
-"kernel/src/wifi_network.rs" = 0
-"tests/architecture/src/intel_guc_tests.rs" = 0
 "tests/desktop-ux/fixtures/native_usb_audio.rs" = 5
-"tests/desktop-ux/fixtures/usb_diagnostics.rs" = 0
-"ui/scene/src/damage_rows.rs" = 0
-"kernel/src/intel/mod.rs" = 0
-"kernel/src/nvidia/mod.rs" = 0
 "toolchains/mesa/compile_guard.rs" = 5

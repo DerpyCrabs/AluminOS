@@ -15,6 +15,12 @@
 
 ## Tests and generated artifacts
 
+- Run the fast source policy check locally with `python3 -B scripts/arch-check.py`.
+  Use `scripts/remote.sh host-test --filter <pattern>` for focused host tests and
+  `scripts/remote.sh system-check --machine mind` for system validation.
+  The default unsafe budget for an unlisted Rust source file is zero. Only
+  `.rs` files with a positive unsafe count need entries in `unsafe_budget.toml`.
+
 - Implement regression tests for changed behavior and verify the requested
   outcome. Logs and screenshots are supporting artifacts, not substitutes for
   executable tests.
@@ -73,7 +79,7 @@
 
 ## System builds and deployment
 
-- The current Ladybird port replaces the January port. Do not maintain a legacy
+- The current DerpBird port replaces earlier browser ports. Do not maintain a legacy
   engine variant, restore old-engine builds, or add fallback to old archives.
   Retain previous run artifacts as evidence; migrate the production entry and
   remove obsolete build paths as part of the replacement.

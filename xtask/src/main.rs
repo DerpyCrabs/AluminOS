@@ -1118,143 +1118,217 @@ fn clock_protocol_checks(root:&Path)->Result<()> {
     checked(&mut Command::new(&protocol))?;
     Ok(())
 }
+fn matches_filter(filter: Option<&str>, name: &str) -> bool {
+    filter.map_or(true, |pattern| name.contains(pattern))
+}
+
+fn run_python_scripts_parallel(root: &Path, scripts: &[(&str, &[&str])], filter: Option<&str>) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    let selected: Vec<_> = scripts.iter().copied()
+        .filter(|(name, _)| matches_filter(filter, name)).collect();
+    let next = AtomicUsize::new(0);
+    let failure = OnceLock::new();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(selected.len()) {
+            scope.spawn(|| {
+                while failure.get().is_none() {
+                    let Some(&(name, args)) = selected.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let mut command = Command::new("python3");
+                    command.current_dir(root).arg("-B");
+                    if name.ends_with(".py") {
+                        command.arg(name).args(args);
+                    } else {
+                        command.args(args).arg(name);
+                    }
+                    let error = match command.output() {
+                        Ok(output) if output.status.success() => continue,
+                        Ok(output) => format!("{name} failed ({})\nstdout:\n{}\nstderr:\n{}", output.status,
+                            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)),
+                        Err(error) => format!("{name}: {error}"),
+                    };
+                    let _ = failure.set(error);
+                }
+            });
+        }
+    });
+    if let Some(error) = failure.into_inner() { return Err(error.into()); }
+    Ok(())
+}
+
 fn host_checks(root: &Path) -> Result<()> {
-    // The metadata checks run offline, including features not built by xtask itself.
-    checked(Command::new("rustup").args(["run", TOOLCHAIN, "cargo", "fetch", "--locked"]).current_dir(root))?;
-    let heap_tests = root.join("target/heap-host-tests");
-    checked(Command::new("rustc").args(["--edition=2024", "--test", "tests/heap/tests.rs", "-o"])
-        .arg(&heap_tests).current_dir(root))?;
-    checked(&mut Command::new(heap_tests))?;
-    checked(Command::new("python3").arg(root.join("scripts/test-completion-event.py")))?;
-    checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"])
-        .arg(root.join("services/http/Cargo.toml")).current_dir(root))?;
-    for manifest in ["tests/foreign-context/Cargo.toml", "tests/browser-surfaces/Cargo.toml", "tests/browser-input/Cargo.toml"] {
-        checked(Command::new("cargo").args(["test", "--offline", "--manifest-path", manifest]).current_dir(root))?;
+    let filter = std::env::var("ALUMINOS_HOST_TEST_FILTER").ok().filter(|s| !s.is_empty());
+    let filter = filter.as_deref();
+    let rust = matches_filter(filter, "rust");
+    let discovery: &[&str] = &["-m", "unittest", "discover", "-s"];
+    let mut scripts: Vec<(&str, &[&str])> = vec![
+        ("scripts/test-completion-event.py", &[]),
+        ("tests/board-network-clock/test_clock.py", &[]),
+        ("tests/desktop-ux/test_native_usb_audio.py", &[]),
+        ("tests/desktop-ux/test_native_hda.py", &[]),
+        ("scripts/test-spcr.py", &[]),
+        ("scripts/test-arch-check.py", &[]),
+        ("scripts/test-memory-feature-selection.py", &[]),
+        ("scripts/test-component-evidence.py", &[]),
+        ("scripts/test-replay-firmware.py", &[]),
+        ("scripts/test-gpu-mode-profile.py", &[]),
+        ("scripts/test-dma-namespace.py", &[]),
+        ("xtask/test_memory_takeover.py", &[]),
+        ("toolchains/cxx/current/test_freeze.py", &[]),
+        ("toolchains/cxx/cpu-video/test_fallback_reference.py", &[]),
+        ("tests/browser-page/test_fixture.py", &[]),
+        ("tests/desktop-ux/test_display.py", &[]),
+        ("tests/desktop-ux/test_arm.py", &[]),
+        ("tests/desktop-ux/test_sampling.py", &[]),
+        ("tests/input-latency/test_compare_idle.py", &[]),
+        ("tests/input-latency/test_cpu_cost.py", &[]),
+        ("tests/desktop-media/test_primary_idle_handoff.py", &[]),
+        ("tests/desktop-ux/test_launcher_locator.py", &[]),
+        ("tests/desktop-ux/test_closed_frontend.py", &[]),
+        ("tests/desktop-ux/test_backend_schema.py", &[]),
+        ("tests/desktop-ux/test_clipboard_completion.py", &[]),
+        ("tests/desktop-ux/test_fixture_admission.py", &[]),
+        ("tests/desktop-ux/test_listing_ready.py", &[]),
+        ("tests/desktop-ux/test_listing_navigation.py", &[]),
+        ("tests/desktop-ux/test_strict_stop.py", &[]),
+        ("tests/desktop-ux/test_audio_prefix.py", &[]),
+        ("tests/desktop-ux/test_audio_baseline.py", &[]),
+        ("tests/desktop-ux/test_retirement.py", &[]),
+        ("tests/desktop-ux/test_topology.py", &[]),
+        ("tests/desktop-ux/test_deadline.py", &[]),
+        ("tests/desktop-ux/test_media_controls.py", &[]),
+        ("tests/desktop-ux/test_userflow.py", &[]),
+        ("tests/desktop-ux/test_stage_assets.py", &[]),
+        ("tests/shell-layout", discovery),
+        ("tests/shell-workspace", discovery),
+        ("tests/shell-navigation", discovery),
+        ("tests/shell-inflight", discovery),
+        ("tests/shell-replay", discovery),
+        ("tests/x86-platform/test_input_reports.py", &[]),
+        ("tests/x86-platform/test_memcpy.py", &[]),
+        ("tests/browser-input/test_diagnostics.py", &[]),
+        ("tests/browser-activation/test_runtime_capacity.py", &[]),
+        ("tests/browser-activation/test_http_policy.py", &[]),
+        ("xtask/test_report.py", &[]),
+        ("xtask/test_snapshot.py", &[]),
+        ("tests/build-pipeline", discovery),
+        ("personality/browser-shell/test_compile_inputs.py", &[]),
+        ("tests/desktop-media/test_audio_oracle.py", &[]),
+        ("tests/desktop-media/test_video_oracle.py", &[]),
+        ("tests/desktop-media/test_handoff_oracle.py", &[]),
+        ("tests/desktop-media/test_mode_oracle.py", &[]),
+        ("tests/desktop-media/test_idle_oracle.py", &[]),
+        ("tests/desktop-media/test_idle_diagnostic.py", &[]),
+        ("tests/desktop-media/test_primary_idle.py", &[]),
+        ("tests/desktop-media/test_legacy_idle.py", &[]),
+        ("tests/desktop-media/test_primary_idle_composed.py", &[]),
+        ("tests/desktop-media/test_network_error.py", &[]),
+        ("scripts/test-boot-archive.py", &[]),
+        ("scripts/test-audio-capture-regression.py", &[]),
+        ("tests/desktop-media/test_pcm_capture.py", &[]),
+        ("xtask/test_display.py", &[]),
+        ("xtask/test_remote_display.py", &[]),
+        ("scripts/test-threads.py", &["--fixtures"]),
+        ("scripts/test-cxx.py", &["--fixtures"]),
+        ("xtask/test_report.py", &[]),
+        ("tests/x86-platform/test_workspace_pixels.py", &[]),
+        ("tests/x86-platform/test_workspace_fault.py", &[]),
+        ("tests/x86-platform/test_clock_evidence.py", &[]),
+        ("tests/x86-platform/test_clock_observer.py", &[]),
+    ];
+    if cfg!(target_arch = "x86_64") {
+        scripts.push(("tests/desktop-ux/test_x86.py", &[]));
+        scripts.push(("tests/x86-platform/test_clock_abi.py", &[]));
     }
-    for script in ["tests/board-network-clock/test_clock.py", "tests/desktop-ux/test_native_usb_audio.py",
-                   "tests/desktop-ux/test_native_hda.py"] {
-        checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+    let packages = [
+        "xtask",
+        "aluminos-acpi",
+        "aluminos-serial",
+        "aluminos-memory",
+        "aluminos-platform-tests",
+        "aluminos-platform",
+        "aluminos-filesystem",
+        "aluminos-scene",
+        "aluminos-desktop",
+        "derpbird-core",
+        "derpbird-webui",
+        "aluminos-display",
+        "aluminos-audio",
+        "aluminos-hda",
+        "aluminos-usb",
+        "aluminos-block",
+        "aluminos-pci",
+        "aluminos-input",
+        "aluminos-virtio",
+        "aluminos-interaction",
+        "aluminos-text",
+        "aluminos-font",
+        "aluminos-scheduler",
+        "aluminos-network",
+        "aluminos-iwlwifi",
+        "aluminos-tls",
+    ];
+    let packages: Vec<_> = packages.into_iter()
+        .filter(|name| rust || matches_filter(filter, name)).collect();
+    let manifests = ["services/http/Cargo.toml", "tests/foreign-context/Cargo.toml",
+        "tests/browser-surfaces/Cargo.toml", "tests/browser-input/Cargo.toml"];
+    let arch = matches_filter(filter, "arch-check");
+    if arch || !packages.is_empty() || manifests.iter().any(|name| matches_filter(filter, name)) {
+        checked(Command::new("rustup").args(["run", TOOLCHAIN, "cargo", "fetch", "--locked"]).current_dir(root))?;
     }
-    browser_service_checks(root)?;
-    presentation_handoff_checks(root)?;
-    checked(
-        Command::new("rustup")
-            // Debug boot-memory tests retain several full 8192-entry manifests on the stack.
-            .env("RUST_MIN_STACK", "33554432")
-            .args([
-                "run",
-                TOOLCHAIN,
-                "cargo",
-                "test",
-                "--locked",
-                "-p",
-                "xtask",
-                "-p",
-                "aluminos-acpi",
-                "-p",
-                "aluminos-serial",
-                "-p",
-                "aluminos-memory",
-                "-p",
-                "aluminos-platform-tests",
-                "-p",
-                "aluminos-platform",
-                "-p",
-                "aluminos-filesystem",
-                "-p",
-                "aluminos-scene",
-                "-p",
-                "aluminos-desktop",
-                "-p", "derpbird-core",
-                "-p", "derpbird-webui",
-                "-p",
-                "aluminos-display",
-                "-p", "aluminos-audio",
-                "-p", "aluminos-hda", "-p", "aluminos-usb", "-p", "aluminos-block",
-                "-p",
-                "aluminos-pci",
-                "-p",
-                "aluminos-input",
-                "-p",
-                "aluminos-virtio",
-                "-p",
-                "aluminos-interaction",
-                "-p", "aluminos-text",
-                "-p", "aluminos-font",
-                "-p", "aluminos-scheduler",
-                "-p", "aluminos-network",
-                "-p", "aluminos-iwlwifi",
-                "-p", "aluminos-tls",
-            ])
-            .current_dir(root),
-    )?;
-    checked(Command::new("cargo")
-        .args(["test", "--locked", "-p", "aluminos-acpi", "--features", "host-fixtures", "--test", "mock_host"])
-        .current_dir(root))?;
+    if rust || matches_filter(filter, "heap") {
+        let heap_tests = root.join("target/heap-host-tests");
+        checked(Command::new("rustc").args(["--edition=2024", "--test", "tests/heap/tests.rs", "-o"])
+            .arg(&heap_tests).current_dir(root))?;
+        checked(&mut Command::new(heap_tests))?;
+    }
+    for manifest in manifests {
+        if rust || matches_filter(filter, manifest) {
+            checked(Command::new("cargo").args(["test", "--offline", "--manifest-path", manifest]).current_dir(root))?;
+        }
+    }
+    if rust || matches_filter(filter, "tests/browser-services/Cargo.toml") {
+        browser_service_checks(root)?;
+    }
+    if rust || matches_filter(filter, "clock-protocol") {
+        clock_protocol_checks(root)?;
+    }
+    if !packages.is_empty() {
+        let mut cargo = Command::new("rustup");
+        cargo.args(["run", TOOLCHAIN, "cargo", "test", "--locked"])
+            .env("RUST_MIN_STACK", "33554432").current_dir(root);
+        for package in packages {
+            cargo.args(["-p", package]);
+        }
+        checked(&mut cargo)?;
+    }
+    if rust || matches_filter(filter, "aluminos-acpi") {
+        checked(Command::new("cargo")
+            .args(["test", "--locked", "-p", "aluminos-acpi", "--features", "host-fixtures", "--test", "mock_host"])
+            .current_dir(root))?;
+    }
+    run_python_scripts_parallel(root, &scripts, filter)?;
+    // These fixture tests bind fixed localhost ports (8443/18443) and must run serially.
     for script in [
-        "test-spcr.py",
-        "test-arch-check.py",
-        "test-memory-feature-selection.py",
-        "test-component-evidence.py",
-        "test-replay-firmware.py",
-        "test-gpu-mode-profile.py",
-        "test-dma-namespace.py",
+        "xtask/test_https_fixture.py",
+        "xtask/test_desktop_client_gateway.py",
+        "xtask/test_navigation_fixture.py",
+        "xtask/test_audio_fixture.py",
+        "xtask/test_video_fixture.py",
     ] {
-        checked(Command::new("python3").arg(root.join("scripts").join(script)))?;
+        if matches_filter(filter, script) {
+            checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+        }
     }
-    checked(Command::new("python3").arg(root.join("xtask/test_memory_takeover.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_https_fixture.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_desktop_client_gateway.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_audio_fixture.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_video_fixture.py")))?;
-    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))?;
-    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
-    checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
-    for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py", "tests/desktop-ux/test_sampling.py",
-        "tests/input-latency/test_compare_idle.py", "tests/input-latency/test_cpu_cost.py",
-        "tests/desktop-media/test_primary_idle_handoff.py", "tests/desktop-ux/test_launcher_locator.py",
-        "tests/desktop-ux/test_closed_frontend.py", "tests/desktop-ux/test_backend_schema.py",
-        "tests/desktop-ux/test_clipboard_completion.py", "tests/desktop-ux/test_fixture_admission.py",
-        "tests/desktop-ux/test_listing_ready.py", "tests/desktop-ux/test_listing_navigation.py",
-        "tests/desktop-ux/test_strict_stop.py", "tests/desktop-ux/test_audio_prefix.py", "tests/desktop-ux/test_audio_baseline.py",
-        "tests/desktop-ux/test_retirement.py",
-        "tests/desktop-ux/test_topology.py", "tests/desktop-ux/test_deadline.py",
-        "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py",
-        "tests/desktop-ux/test_stage_assets.py"] {
-        checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+    for manifest in ["tests/text-guest/Cargo.toml", "tests/boot-https/Cargo.toml", "tests/https-guest/Cargo.toml"] {
+        if rust || matches_filter(filter, manifest) {
+            checked(Command::new("cargo").args(["test", "--manifest-path", manifest]).current_dir(root))?;
+        }
     }
-    if std::env::consts::ARCH == "x86_64" {
-        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_x86.py")))?;
-    }
-    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-layout")))?;
-    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-workspace")))?;
-    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-navigation")))?;
-    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-inflight")))?;
-    checked(Command::new("python3").args(["-B","-m","unittest","discover","-s"]).arg(root.join("tests/shell-replay")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_input_reports.py")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("tests/x86-platform/test_memcpy.py")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-input/test_diagnostics.py")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_runtime_capacity.py")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_http_policy.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
-    checked(Command::new("python3").args(["-B", "-m", "unittest", "discover", "-s"]).arg(root.join("tests/build-pipeline")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("personality/browser-shell/test_compile_inputs.py")))?;
-    for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py", "test_primary_idle.py", "test_legacy_idle.py", "test_primary_idle_composed.py", "test_network_error.py"] {
-        checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;
-    }
-    checked(Command::new("python3").arg("-B").arg(root.join("scripts/test-boot-archive.py")))?;
-    checked(Command::new("python3").arg(root.join("scripts/test-audio-capture-regression.py")))?;
-    checked(Command::new("python3").arg(root.join("tests/desktop-media/test_pcm_capture.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_display.py")))?;
-    checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
-    checked(Command::new("python3").arg(root.join("scripts/test-threads.py")).arg("--fixtures"))?;
-    checked(Command::new("python3").arg(root.join("scripts/test-cxx.py")).arg("--fixtures"))?;
-    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/text-guest/Cargo.toml"]).current_dir(root))?;
-    for manifest in ["tests/boot-https/Cargo.toml", "tests/https-guest/Cargo.toml"] {
-        checked(Command::new("cargo").args(["test", "--manifest-path", manifest]).current_dir(root))?;
-    }
-    architecture_check(root)
+    if arch { architecture_check(root)?; }
+    Ok(())
 }
 fn main() {
     if let Err(e) = run() {

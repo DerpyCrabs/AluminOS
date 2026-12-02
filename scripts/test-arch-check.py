@@ -75,9 +75,12 @@ allow = []
         self.put('kernel/src/lib.rs', 'unsafe fn f() {}')
         self.rejects('unsafe budget')
 
-    def test_new_source_requires_budget(self):
+    def test_new_source_defaults_to_zero_budget(self):
         self.put('kernel/src/new.rs', 'fn f() {}')
-        self.rejects('missing unsafe budget')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.put('kernel/src/new.rs', 'unsafe fn f() {}')
+        self.rejects('unsafe budget exceeded: 1 > 0')
 
     def test_comments_and_strings_not_unsafe(self):
         self.put('kernel/src/lib.rs', '/* unsafe /* unsafe */ unsafe */\n// unsafe\nconst S: &str = r#"unsafe"#;')
@@ -96,7 +99,7 @@ allow = []
         self.put('kernel/Cargo.toml', '[package]\nname="kernel"\nversion="0.1.0"\n[target.aarch64.dependencies]\ncodec={package="serde",version="1"}\n')
         self.rejects('serialization')
 
-    def inherited_dependency(self, workspace_spec):
+    def inherited_dependency(self, workspace_spec, message):
         p = self.root / 'arch/layers.toml'
         p.write_text(p.read_text().replace('allow = []', 'allow = ["limine"]'))
         self.put('Cargo.toml', '[workspace]\nmembers=["kernel"]\n'
@@ -105,20 +108,23 @@ allow = []
             with self.subTest(table=table):
                 self.put('kernel/Cargo.toml', '[package]\nname="kernel"\nversion="0.1.0"\n'
                          f'[{table}]\nlimine={{workspace=true}}\n')
-                self.rejects('workspace dependency limine is unsupported')
+                self.rejects(message)
 
     def test_inherited_renamed_serialization_allowed_alias(self):
-        self.inherited_dependency('{package="serde",version="1"}')
+        self.inherited_dependency('{package="serde",version="1"}', 'serialization')
 
     def test_inherited_personality_path_allowed_alias(self):
-        self.inherited_dependency('{path="personality/posix"}')
+        self.inherited_dependency('{path="personality/posix"}', 'layer dependency personality/posix')
 
     def test_workspace_dependency_with_allowed_local_path(self):
         p = self.root / 'arch/layers.toml'
         p.write_text(p.read_text().replace('allow = []', 'allow = ["arch/aarch64"]'))
         self.put('kernel/Cargo.toml', '[package]\nname="kernel"\nversion="0.1.0"\n'
                  '[dependencies]\nlimine={workspace=true,path="../arch/aarch64"}\n')
-        self.rejects('workspace dependency limine is unsupported')
+        self.rejects('unknown workspace dependency limine')
+        self.put('Cargo.toml', '[workspace.dependencies]\nlimine="1"\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def nested_source(self, source, message, budget=None):
         for directory in EXCLUDED_ROOTS:
@@ -140,7 +146,7 @@ allow = []
         self.rejects('kernel/target/debug/build/probe/out/probe.rs:')
 
     def test_nested_output_names_require_budget(self):
-        self.nested_source('fn f() {}', 'missing unsafe budget')
+        self.nested_source('unsafe fn f() {}', 'unsafe budget exceeded')
 
     def test_nested_output_names_architecture_checked(self):
         self.nested_source('#[cfg(target_arch="aarch64")] fn f() {}',

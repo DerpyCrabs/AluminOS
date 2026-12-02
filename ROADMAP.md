@@ -1,20 +1,14 @@
 # AluminOS roadmap
 
-The Ladybird upgrade, A2000 rendering optimization and H.264 acceleration results
-are recorded in [GOAL.md](GOAL.md). Remaining work must retain those measured
-limits rather than treating the display's 120 Hz mode as 120 browser frames/s.
+The current system runs DerpBird with native WebUI, Mesa 27 Vulkan and Vulkan
+Video, vkQuake, HDA and USB audio, NVMe and four-CPU SMP. Hardware baselines
+include Intel ANV/GuC with HDMI scanout and VCS0, and A2000 NVK H.264 decode.
+The separate A2000 720p120 rendering measurement reached 119.42 page-image
+changes/s. [Measured workloads and development constraints](GOAL.md)
 
-1. Diagnose the remaining occasional repeated page frames. The verified
-   40-second 720p120 workload reaches 119.42 image changes/s with a maximum
-   16.67 ms interval; sustained 120 distinct frames/s remains unproven.
-2. Qualify full native application interactions and finish editor/IME integration.
-   Profile/HTTP routing has component coverage, not full application acceptance.
-3. Broaden hardware-video coverage to longer playback and fullscreen cadence;
-   integrate and qualify browser audio. The current accepted H.264 test uses a
-   four-second 720p60 High/B-frame silent clip and checks pause, seek and replay.
-   It does not establish arbitrary-codec compatibility.
-
-Use the [current engine recipe](toolchains/cxx/current/README.md) and
-[A2000 operating guide](docs/vfio-a2000.md). The unstable USB-C 2560×1600@120
-configuration is not an accepted target; HDMI 1280×720@120 is physically confirmed.
-Earlier milestone plans are historical evidence, not current operating instructions.
+| Phase | Remaining milestones |
+| --- | --- |
+| 1. Agent experience | Shorten source-policy and filtered host-test cycles. Capture hardware fault diagnostics on Mind (x86_64) and the Sparks (aarch64). |
+| 2. Kernel foundation | Deliver VM v2, automatic heap growth, x86 XSAVE/AVX2 and TEB separation, per-object waitqueues and a work-stealing scheduler. |
+| 3. Native game path | Qualify Vulkan 1.3 with asynchronous submission and timeline semaphores. Measure multi-queue NVMe/ext4 throughput and game input through scanout. |
+| 4. Flat-Space NT Host | Load PE64, connect `ntdll` to native NTSYNC and the object manager without `wineserver` IPC, then exercise Proton, DXVK and VKD3D-Proton. Compare Cyberpunk 2077 against Linux on matching hardware and settings. |

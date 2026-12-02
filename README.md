@@ -5,42 +5,40 @@ level. Native services use typed function calls and ownership transfer. The
 system owns the retained scene graph, IME, clipboard and window policy. C/C++
 applications are recompiled against a libc personality and native UI backends.
 
-The current Ladybird port runs the GPU desktop on Mind with Mesa/NVK and Skia.
-Current work completes native application integration, optimizes the A2000
-720p120 path and broadens hardware video validation. Sustained 120 frames/s and
-general media compatibility are not yet established.
-See the [active goal](GOAL.md), [roadmap](ROADMAP.md),
-[current engine recipe](toolchains/cxx/current/README.md) and
-[A2000 operating guide](docs/vfio-a2000.md).
+DerpBird `032f4b1c8cc` replaces Ladybird as the embedded browser. Its native
+application and WebUI personality live in [apps/derpbird](apps/derpbird) and
+[personality/derpbird-webui](personality/derpbird-webui).
 
-Mind owns the physical A2000. Spark 2 builds native dependencies and runs short
-x86/TCG checks; ARM/KVM checks run on the Sparks. Builds and executable tests stay
-off the desktop, which is used for source changes, synchronization and Git.
+Mesa 27 provides native Vulkan and Vulkan Video through NVK on the NVIDIA RTX
+A2000 and ANV on the Intel Core Ultra 7 255H. The Intel path uses GuC, HDMI
+scanout and the VCS0 video engine. The system runs vkQuake and provides a native
+HDA and USB audio mixer, NVMe storage and four-CPU SMP on x86_64 and aarch64.
 
-Historical performance comparisons apply only to their recorded images and
-workloads; they do not establish current-engine presentation performance.
+Mind is the x86_64 runner with the physical NVIDIA and Intel GPUs. Spark 1, 2
+and 3 are aarch64 runners with virtual graphics. Each architecture builds one
+complete kernel image. `--machine` selects the runner and its architecture,
+and `run --case` selects an application at runtime.
 
-From this checkout, with the documented SSH aliases:
+## Build and verify
+
+Run the fast source policy check locally. The shared wrapper runs builds,
+executable tests and VMs remotely, reuses build caches and retrieves evidence
+under `target/remote-evidence/`.
 
 ```sh
-./scripts/remote.sh test --target aarch64
-./scripts/remote.sh test --target x86_64
-./scripts/ci-matrix.sh
+python3 -B scripts/arch-check.py
+./scripts/remote.sh build --machine mind
+./scripts/remote.sh build --machine spark-3
+./scripts/remote.sh run --machine mind --case browser
+./scripts/remote.sh run --machine mind --gpu intel --case vkquake
+./scripts/remote.sh host-test --target x86_64
+./scripts/remote.sh system-check --machine mind
 ```
 
-The scripts use persistent runner directories and Cargo/ccache caches, retain evidence and retrieve logs
-under `target/remote-evidence`. The wrapper defaults to Spark2/3; an explicit
-`--target aarch64 --runner spark-1` (or spark-2/spark-3) selects an authorized ARM
-runner. Spark1 builds use two jobs. Required shell/audio/compiler/backend inputs
-are explicit runner-local environment paths/settings and are forwarded literally;
-the wrapper does not provision them. See [runner usage](docs/07-spark-runners.md).
-Local runner invocation
-is `cargo xtask test --target aarch64` on spark-3, or `--target x86_64` on spark-2.
-The pinned toolchain and runner packages must already be installed. x86 now uses
-the private, hash-pinned [deadline-capable QEMU build](board/qemu-q35/qemu-patches/README.md)
-at `$HOME/qemu-tsc-deadline-invtsc` on the runner. Its executable and ROM directory are
-copied, verified and retained per run; there is no fallback to distro TCG without
-deadline support. ARM continues to use its installed QEMU/KVM. The `bench` command remains unimplemented and fails explicitly.
+Append `--filter PATTERN` to the host-test command to run matching tests.
+
+See the [current engine recipe](toolchains/cxx/current/README.md),
+[A2000 operating guide](docs/vfio-a2000.md) and [roadmap](ROADMAP.md).
 
 - [Goal and acceptance criteria](GOAL.md)
 - [Architecture and implementation scope](ARCHITECTURE.md)

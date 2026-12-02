@@ -12,6 +12,12 @@ import tomllib
 # below source directories may contain ordinary source files or whole crates.
 EXCLUDED_ROOTS = {'.git', 'target', '__pycache__', '.venv', 'artifacts', '.cache'}
 SOURCE = {'.rs', '.c', '.h', '.s', '.S', '.asm'}
+RAW_STR_RE = re.compile(r'(?:br|cr|r)(#*)"')
+CHAR_LIT_RE = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
+ARCH_RE = re.compile(r'\b(target_arch|target_os|target_env|target_vendor|target_pointer_width|target_endian|target_feature|__aarch64__|__x86_64__)\b')
+ASM_RE = re.compile(r'\b(asm|global_asm|naked_asm|__asm__)\b')
+POSIX_RE = re.compile(r'\b(errno|ioctl|fd|fork)\b')
+UNSAFE_RE = re.compile(r'\bunsafe\b')
 
 
 def under(path, prefix):
@@ -44,10 +50,10 @@ def code_only(text):
                 else:
                     end += 1
         else:
-            raw = re.match(r'(?:br|cr|r)(#*)"', text[i:])
+            raw = RAW_STR_RE.match(text, i)
             if raw:
                 closing = '"' + raw[1]
-                found = text.find(closing, i + raw.end())
+                found = text.find(closing, raw.end())
                 end = len(text) if found < 0 else found + len(closing)
             elif text[i] == '"':
                 end = i + 1
@@ -60,9 +66,9 @@ def code_only(text):
                     else:
                         end += 1
             elif text[i] == "'":
-                char = re.match(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'", text[i:])
+                char = CHAR_LIT_RE.match(text, i)
                 if char:
-                    end = i + char.end()
+                    end = char.end()
         if end is None:
             out.append(text[i])
             i += 1
@@ -118,6 +124,9 @@ def check(root):
             errors.append(f"{vendor['path']}: provenance lacks pinned upstream/revision")
         if not (root / vendor['license']).is_file():
             errors.append(f"{vendor['path']}: missing vendor license")
+    root_cargo = root / 'Cargo.toml'
+    root_manifest = tomllib.loads(root_cargo.read_text()) if root_cargo.is_file() else {}
+    workspace_deps = root_manifest.get('workspace', {}).get('dependencies', {})
     files = []
     for base, directories, names in os.walk(root, followlinks=False):
         if pathlib.Path(base) == root:
@@ -147,22 +156,20 @@ def check(root):
         if file.suffix in SOURCE:
             code = code_only(file.read_text())
             if not (host or platform):
-                if re.search(r'\b(target_arch|target_os|target_env|target_vendor|target_pointer_width|target_endian|target_feature|__aarch64__|__x86_64__)\b', code):
+                if ARCH_RE.search(code):
                     errors.append(f'{rel}: architecture dispatch outside arch/board/host tooling')
-                if file.suffix in {'.s', '.S', '.asm'} or re.search(r'\b(asm|global_asm|naked_asm|__asm__)\b', code):
+                if file.suffix in {'.s', '.S', '.asm'} or ASM_RE.search(code):
                     errors.append(f'{rel}: assembly outside arch/board/host tooling')
             if any(under(rel, p) for p in ('kernel', 'ui', 'system')) and not host:
-                if re.search(r'\b(errno|ioctl|fd|fork)\b', code):
+                if POSIX_RE.search(code):
                     errors.append(f'{rel}: POSIX identifier outside personality')
             if file.suffix == '.rs':
                 seen.add(rel)
-                count = len(re.findall(r'\bunsafe\b', code))
-                limit = budget['budget'].get(rel)
-                if limit is None:
-                    errors.append(f'{rel}: missing unsafe budget (observed {count})')
-                elif type(limit) is not int or limit < 0:
+                count = len(UNSAFE_RE.findall(code))
+                limit = budget['budget'].get(rel, 0)
+                if type(limit) is not int or limit < 0:
                     raise ValueError(f'{rel}: invalid unsafe budget')
-                elif count > limit:
+                if count > limit:
                     errors.append(f'{rel}: unsafe budget exceeded: {count} > {limit}')
         if file.name == 'Cargo.toml':
             manifest = tomllib.loads(file.read_text())
@@ -173,16 +180,23 @@ def check(root):
             if layer is None:
                 errors.append(f'{rel}: unregistered layer')
                 continue
-            for alias, spec in dependencies(manifest):
+            for alias, spec in dependencies({key: value for key, value in manifest.items() if key != 'workspace'}):
+                path_base = file.parent
                 if isinstance(spec, dict) and spec.get('workspace') is True:
-                    errors.append(f'{rel}: workspace dependency {alias} is unsupported; declare it directly')
-                    continue
+                    ws_spec = workspace_deps.get(alias)
+                    if ws_spec is None:
+                        errors.append(f'{rel}: unknown workspace dependency {alias}')
+                        continue
+                    if 'path' not in spec:
+                        path_base = root
+                    inherited = ws_spec if isinstance(ws_spec, dict) else {'version': ws_spec}
+                    spec = inherited | {key: value for key, value in spec.items() if key != 'workspace'}
                 name = spec.get('package', alias) if isinstance(spec, dict) else alias
                 if not host and not under(crate, 'personality') and name in {'serde', 'serde_json', 'bincode', 'postcard', 'rmp-serde'}:
                     errors.append(f'{rel}: native serialization dependency {name}')
                 dep = name
                 if isinstance(spec, dict) and 'path' in spec:
-                    dep = (file.parent / spec['path']).resolve().relative_to(root).as_posix()
+                    dep = (path_base / spec['path']).resolve().relative_to(root).as_posix()
                 if dep not in layer['allow']:
                     errors.append(f'{rel}: forbidden layer dependency {dep}')
     for stale in budget['budget'].keys() - seen:
