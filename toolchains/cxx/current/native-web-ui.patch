@@ -44,3 +44,37 @@
  void ConnectionFromClient::connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle)
  {
      if (auto page = this->page(page_id); page.has_value()) {
+--- a/Libraries/LibWeb/Page/Page.h
++++ b/Libraries/LibWeb/Page/Page.h
+@@ -1118,6 +1118,7 @@
+     virtual void derpbird_credential_focus_changed(DOM::Document&) { }
+     virtual void derpbird_credential_submitted(DOM::Document&, String const&, String const&) { }
+ 
++    virtual bool owns_web_ui_document(DOM::Document const&) const { return false; }
+     virtual bool is_svg_page_client() const { return false; }
+     virtual bool supports_compositor() const { return false; }
+     virtual void ensure_compositor_host() { }
+--- a/Services/WebContent/PageClient.h
++++ b/Services/WebContent/PageClient.h
+@@ -80,6 +80,7 @@
+     void webdriver_bidi_event(Web::HTML::CrossProcessId navigable_id, String const& name, JsonValue params);
+     void webdriver_bidi_navigation_event(Web::HTML::CrossProcessId navigable_id, StringView name, Optional<Utf16String> const& navigation_id, URL::URL const&);
+     void set_webdriver_session_config(Web::WebDriver::UserPromptHandler, Web::WebDriver::PageLoadStrategy, bool strict_file_interactability, JsonValue const& timeouts);
++    virtual bool owns_web_ui_document(Web::DOM::Document const&) const override;
+     ErrorOr<void> connect_to_web_ui(IPC::TransportHandle);
+ 
+     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override;
+--- a/Services/WebContent/PageClient.cpp
++++ b/Services/WebContent/PageClient.cpp
+@@ -2698,6 +2698,11 @@
+     ensure_webdriver_session().set_session_config(page_load_strategy, strict_file_interactability, timeouts);
+ }
+ 
++bool PageClient::owns_web_ui_document(Web::DOM::Document const& document) const
++{
++    return m_web_ui && &m_web_ui->document() == &document;
++}
++
+ ErrorOr<void> PageClient::connect_to_web_ui(IPC::TransportHandle handle)
+ {
+     auto active_document = page().local_traversable()->active_document();

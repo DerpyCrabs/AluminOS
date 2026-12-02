@@ -40,7 +40,7 @@ def vm_inputs(root, arch, vfio, diagnostic=None):
     if arch == 'x86_64':
         inputs = dict(qemu=vfio.BROWSER_QEMU, slirp=vfio.BROWSER_SLIRP, code=vfio.BROWSER_CODE,
                       vars=Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'))
-    elif diagnostic == 'audio' or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+    elif diagnostic in ('audio', 'derpbird-engine', 'shell-input') or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
         # QEMU 8.2 PCM_INFO needs the pinned used-length correction. Use the
         # network-capable build for both standalone and browser sound.
         import hashlib
@@ -64,6 +64,15 @@ def guest_failure(serial):
         if line.startswith(('UNEXPECTED ERROR:', 'panicked at ', 'AluminOS: kernel panic at ')) or any(marker in line for marker in ('AluminOS: TEST FAIL', 'PANIC', 'VERIFICATION FAILED:')):
             return line
     return None
+
+
+def primary_browser_ready(serial):
+    opened = 'AluminOS: browser-native primary-browser open status=0'
+    before, marker, _ = serial.partition(opened)
+    if 'AluminOS: current-browser title=Can’t reach ladybird' in before and (
+            'AluminOS: current-browser title=resource://ladybird/desktop/' in before):
+        raise RuntimeError('desktop resource navigation failed before DerpBird startup')
+    return bool(marker)
 
 
 def check_guest(serial, returncode=None, fixture_returncode=None):
@@ -244,6 +253,11 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             usb_input.stage_network_selection(esp)
             nvme_fixture.stage_request(esp)
             volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
+            media_backend = None
+            if os.environ.get('ALUMINOS_DESKTOP_MEDIA_FIXTURE') == '1':
+                from desktop_media_fixture import serve
+                media_backend = assignment.enter_context(serve(root,directory))
+                volume.desktop_media_origin = 'https://aluminos.test'
             volume.workload=workload
             v.stage_sntp(esp)
             volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
@@ -268,7 +282,10 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     shutil.copyfile(root/'xtask/fixtures/native-motion.mp4', fixture_dir/'native-motion.mp4')
                 command = [sys.executable, root/'xtask/https_fixture.py', mode, fixture_dir]
             requests = assignment.enter_context((fixture_dir/'requests.log').open('w')) if diagnostic in SMP_HTTP_DIAGNOSTICS else fixture_log
-            fixture = subprocess.Popen(command, stdout=requests, stderr=fixture_log)
+            fixture_env = os.environ.copy()
+            if media_backend:
+                fixture_env['ALUMINOS_DERP_ORIGIN'] = media_backend
+            fixture = subprocess.Popen(command, stdout=requests, stderr=fixture_log, env=fixture_env)
         qmp_path = directory/'qmp.sock'
         args = [str(inputs['qemu']), '-machine', 'q35' if x86 else 'virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
                 '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce' if x86 else 'host', '-m', '8192M', '-smp', '4',
@@ -280,8 +297,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 *nvme_fixture.arguments(directory), *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
                 '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
                 *disk_args, '-qmp', f'unix:{qmp_path},server=on,wait=off']
-        if diagnostic == 'audio' or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
-            audio_format = ',out.frequency=48000,out.channels=2,out.format=s16' if diagnostic in BROWSER_AUDIO_DIAGNOSTICS else ''
+        if diagnostic in ('audio', 'derpbird-engine', 'shell-input') or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+            audio_format = ',out.frequency=48000,out.channels=2,out.format=s16' if diagnostic != 'audio' else ''
             args += ['-audiodev', f'wav,id=audio0,path={directory}/virtio-audio.wav{audio_format}',
                      '-device', 'virtio-sound-pci,streams=1,audiodev=audio0,disable-legacy=on,disable-modern=off']
         if diagnostic == 'gpu':
@@ -486,7 +503,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 outcome["first_control_status"] = initial_status.decode().strip()
             shell_ready = 'AluminOS: browser-native shell-start status=0'
             browser_open = 'AluminOS: browser-native primary-browser open status=0'
-            startup = await_stage(lambda text: browser_open in text)
+            startup = await_stage(primary_browser_ready)
             if shell_ready not in startup or startup.index(shell_ready) > startup.index(browser_open):
                 raise ValueError("browser opened before the desktop shell")
             outcome['shell_before_browser'] = True
@@ -534,6 +551,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 path = directory/'desktop.ppm'
                 qmp.call('screendump', {'filename': str(path)})
                 return parse_ppm(path.read_bytes())
+            if diagnostic == 'shell-input' and volume.desktop_media_origin:
+                from desktop_media_fixture import verify_bottom_panel
+                outcome['bottom_panel'] = verify_bottom_panel(startup, capture, directory, deadline)
             if usb_input.enabled():
                 usb_input.exercise_storage(qmp, progress, deadline, directory)
                 usb_input.hotplug(qmp, progress, deadline, directory)
@@ -554,6 +574,12 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             else:
                 outcome['interaction'] = exercise(qmp, capture, directory,
                 (fixture_dir/'https-nonce').read_text().strip(), deadline, progress)
+            if not boot_media and volume.desktop_media_origin:
+                from desktop_media_fixture import exercise_launcher
+                outcome['desktop_media'] = exercise_launcher(qmp,capture,directory,deadline,progress)
+                if diagnostic == 'shell-input':
+                    from desktop_media_fixture import exercise_drag_cancel
+                    outcome['drag_cancel'] = exercise_drag_cancel(qmp,capture,directory,deadline,progress)
             if diagnostic == 'derpbird-engine':
                 video_result = fixture_dir/'system-runner-video-ended'
                 nonce = (fixture_dir/'https-nonce').read_text().strip()
@@ -595,11 +621,21 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             if diagnostic == 'idle-counters':
                 v.measure_static_desktop(chronology.read, deadline, directory)
             usb_input.exercise_audio(progress,directory,deadline)
+            if diagnostic == 'derpbird-engine':
+                from system_interaction import capture_derpbird_inspector, exercise_derpbird_split
+                outcome['derpbird_split'] = exercise_derpbird_split(qmp, capture, directory, deadline, progress)
+                sent = fixture_dir/'derpbird-download-sent'
+                await_stage(lambda _: sent.exists() and sent.read_text() == nonce)
+                outcome["derpbird_inspector"] = capture_derpbird_inspector(capture, directory, deadline, progress)
+                control = fixture_dir/'derpbird-tracker-control'
+                if not control.exists() or control.read_text() != nonce or (fixture_dir/'derpbird-tracker-blocked').exists():
+                    raise ValueError('The HTTPS tracker must be reached before the blocking rule and suppressed after it')
+                outcome['derpbird_content_blocking'] = {'control_received': True, 'filtered_request_received': False}
             usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)
             if verify_control:
                 def request(command):
                     return query_peer((address, int(port)), key, command)
-                if query_peer((address, int(port)), key, "launch", application="ladybird") != b"queued\n":
+                if query_peer((address, int(port)), key, "launch", application="derpbird") != b"queued\n":
                     raise ValueError("remote browser launch rejected")
                 await_stage(lambda text: "remote launch app=Some(1) accepted=true" in text and any("Shell browser startup" in line and line.rstrip().endswith("status=0") for line in text.splitlines()))
                 # A client waiting to send its request must not serialize other
@@ -663,7 +699,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             qmp.close(); qmp = None
         if diagnostic == 'audio':
             subprocess.run([sys.executable, root/'scripts/test-audio-capture.py', directory/'virtio-audio.wav'], check=True)
-        if diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
+        if diagnostic == 'derpbird-engine' or diagnostic in BROWSER_AUDIO_DIAGNOSTICS:
             import array
             import wave
             with wave.open(str(directory/'virtio-audio.wav')) as capture:
@@ -672,13 +708,24 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 samples = array.array('h', capture.readframes(capture.getnframes()))
             if sys.byteorder != 'little': samples.byteswap()
             left, right = samples[::2], samples[1::2]
-            outcome['browser_audio'] = usb_input.verify_virtio_audio_cycles(text, left, right, mixed=diagnostic == 'audio-controls')
+            if diagnostic == 'derpbird-engine':
+                from system_interaction import verify_movie_audio
+                outcome['derpbird_movie_audio'] = verify_movie_audio(left, right)
+            else:
+                outcome['browser_audio'] = usb_input.verify_virtio_audio_cycles(text, left, right, mixed=diagnostic == 'audio-controls')
         verify_block(directory, diagnostic)
         outcome['usb_audio']=usb_input.verify_audio(directory)
         outcome['usb_storage']=usb_input.verify_storage(directory)
         outcome['nvme']=nvme_fixture.verify(directory, (directory/'serial.log').read_text())
         if not boot_media:
             volume.verify(directory)
+            if diagnostic == 'derpbird-engine':
+                from browser_volume import debug
+                path = f'/home/browser/Downloads/derpbird-{nonce}.txt'
+                payload = debug(directory/'root-after.raw', 'cat '+path)
+                if payload != ('DerpBird download '+nonce+'\n').encode():
+                    raise ValueError('Downloaded fixture on ext4 differs from the HTTPS response')
+                outcome['derpbird_download'] = {'path':path,'bytes':len(payload)}
             volume.commit()
             outcome['root_verified'] = True
         outcome.update(success=True, shutdown=True)

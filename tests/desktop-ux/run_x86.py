@@ -79,7 +79,7 @@ def run(args):
     output.mkdir(parents=True,exist_ok=False)
     executed=output/'executed';executed.mkdir()
     helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py','menus.py','http_cache.py','css_syntax.py','topology.py','media_controls.py','ports.py')]
-    helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'apps/derp/image_oracle.py',ROOT/'apps/derp/prepare_media.py']
+    helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'tests/desktop-media/image_oracle.py',ROOT/'tests/desktop-media/prepare_media.py']
     for helper in helpers:shutil.copyfile(helper,executed/helper.name)
     x86.record(executed/'manifest.json',{helper.name:x86._provision.sha(helper) for helper in helpers})
     shutil.copytree(image/'fat',output/'fat');shutil.copytree(image/'https',output/'https')

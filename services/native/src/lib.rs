@@ -53,6 +53,7 @@ pub struct PowerReading {
     pub observed_ns: u64,
     pub ac_online: Option<bool>,
     pub battery_flags: Option<u32>,
+    pub battery_percent: Option<u8>,
     pub battery_millivolts: Option<u32>,
     pub hottest_zone_decikelvin: Option<u32>,
     pub fixed_button_latched: Option<bool>,

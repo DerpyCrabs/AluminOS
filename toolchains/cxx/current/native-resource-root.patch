@@ -23,3 +23,14 @@
  }
  
  ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name)
+--- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
++++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
+@@ -440,7 +440,7 @@
+ {
+     auto const& url = request.url().value();
+ 
+-    auto resource = Core::Resource::load_from_uri(url.serialize());
++    auto resource = Core::Resource::load_from_uri(url.serialize(URL::ExcludeFragment::Yes));
+     if (resource.is_error()) {
+         on_error(ByteString::formatted("{}", resource.error()));
+         return;

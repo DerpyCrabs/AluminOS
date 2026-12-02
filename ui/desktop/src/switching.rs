@@ -85,7 +85,7 @@ impl WindowSwitch {
     fn eligible(registry: &Registry, desktop: &Desktop, candidate: Candidate) -> bool {
         registry.live().any(|(app, _, window, role, closing)|
             app == candidate.app && window == candidate.window && !closing
-                && role != WindowRole::Shell && desktop.bounds(window).is_some())
+                && role != WindowRole::Shell && desktop.input_bounds(window).is_some())
     }
 
     fn snapshot(&mut self, registry: &Registry, desktop: &Desktop,
@@ -137,7 +137,7 @@ impl WindowSwitch {
             .or_else(||self.candidates.iter().copied().find(|c|Self::eligible(registry,desktop,*c)));
         // Restore order and the selected final focus in one prepared Desktop
         // transaction; a second fallible raise could otherwise split cancel.
-        let target=(if external {current} else {selected.map(|c|c.window)}).filter(|&window|desktop.bounds(window).is_some());
+        let target=(if external {current} else {selected.map(|c|c.window)}).filter(|&window|desktop.input_bounds(window).is_some());
         match desktop.restore_switch_order(self.candidates.iter().map(|c|c.window),target) {
             Ok(changed)=>{result.changed|=changed;if target.is_some(){result.focus=desktop.focused();}},
             Err(error)=>result.failure=Some(error),

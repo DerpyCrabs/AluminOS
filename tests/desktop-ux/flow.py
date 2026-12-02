@@ -41,8 +41,8 @@ import http_cache
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
-image=load('desktop_ux_image',ROOT/'apps/derp/image_oracle.py')
-media=load('desktop_ux_media',ROOT/'apps/derp/prepare_media.py')
+image=load('desktop_ux_image',ROOT/'tests/desktop-media/image_oracle.py')
+media=load('desktop_ux_media',ROOT/'tests/desktop-media/prepare_media.py')
 audio=load('desktop_ux_audio',ROOT/'tests/desktop-media/audio_oracle.py')
 
 def validate_shared_runtime(serial,views,requests=""):

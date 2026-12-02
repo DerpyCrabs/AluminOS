@@ -13,7 +13,7 @@ def load(name,path):
  spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 oracle=load('mode_oracle',Path(__file__).with_name('mode_oracle.py'))
 mode=load('vnc_mode',ROOT/'scripts/test-gpu-mode.py')
-native=load('mode_native',ROOT/'apps/derp/native_oracle.py')
+native=load('mode_native',ROOT/'tests/desktop-media/native_oracle.py')
 audio=load('mode_audio',Path(__file__).with_name('audio_oracle.py'))
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def main():

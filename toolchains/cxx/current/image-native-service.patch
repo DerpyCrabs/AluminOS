@@ -10,18 +10,19 @@
  
  namespace ImageDecoder {
  
-@@ -31,6 +34,10 @@
+@@ -31,6 +34,11 @@
      ~ConnectionFromClient() override = default;
  
      virtual void die() override;
 +#ifdef AK_OS_ALUMINOS
-+    Function<void()> on_native_disconnect;
++    static void start_native_service(Function<void()>);
++    static void stop_native_service();
 +    void stop_native_jobs();
 +#endif
  
      // The decoder exits once the Browser has let go of it and the last of the clients the Browser connected is gone.
      enum class IsHeldOpenByBrowser : u8 {
-@@ -98,6 +105,10 @@
+@@ -98,6 +106,10 @@
      IsFrameClient m_is_frame_client { IsFrameClient::No };
  
      NonnullRefPtr<ClientGroup> m_group;
@@ -34,7 +35,7 @@
  };
 --- a/Services/ImageDecoder/ConnectionFromClient.cpp
 +++ b/Services/ImageDecoder/ConnectionFromClient.cpp
-@@ -19,17 +19,24 @@
+@@ -19,17 +19,29 @@
  
  namespace ImageDecoder {
  
@@ -46,6 +47,7 @@
 -static size_t s_client_count { 0 };
 +#ifdef AK_OS_ALUMINOS
 +#    define IMAGE_SERVICE_LOCAL thread_local
++static thread_local Function<void()> s_native_exit;
 +#else
 +#    define IMAGE_SERVICE_LOCAL
 +#endif
@@ -58,30 +60,50 @@
  
  static void exit_if_no_longer_needed()
  {
-+#ifndef AK_OS_ALUMINOS
-     if (s_client_count == 0 && s_is_held_open_by_browser == ConnectionFromClient::IsHeldOpenByBrowser::No)
-         Core::Process::terminate_immediately(0);
+-    if (s_client_count == 0 && s_is_held_open_by_browser == ConnectionFromClient::IsHeldOpenByBrowser::No)
+-        Core::Process::terminate_immediately(0);
++    if (s_client_count || s_is_held_open_by_browser == ConnectionFromClient::IsHeldOpenByBrowser::Yes)
++        return;
++#ifdef AK_OS_ALUMINOS
++    if (s_native_exit)
++        s_native_exit();
++#else
++    Core::Process::terminate_immediately(0);
 +#endif
  }
  
  void ConnectionFromClient::set_is_held_open_by_browser(IsHeldOpenByBrowser is_held_open)
-@@ -47,10 +54,37 @@
+@@ -47,10 +59,53 @@
      m_group->clients.set(this);
      if (m_is_frame_client == IsFrameClient::No)
          ++s_client_count;
--}
--
 +#ifdef AK_OS_ALUMINOS
 +    m_native_pool = make<Threading::ThreadPool>();
 +#endif
 +}
 +
 +#ifdef AK_OS_ALUMINOS
++void ConnectionFromClient::start_native_service(Function<void()> exit)
++{
++    VERIFY(s_connections.is_empty() && !s_native_exit);
++    s_native_exit = move(exit);
++}
++
++void ConnectionFromClient::stop_native_service()
++{
++    s_native_exit = nullptr;
++    while (!s_connections.is_empty()) {
++        auto client = s_connections.begin()->value;
++        client->stop_native_jobs();
++        client->shutdown();
++    }
+ }
+ 
  void ConnectionFromClient::die()
  {
 +    auto keep_alive = NonnullRefPtr(*this);
 +    stop_native_jobs();
-+    if (on_native_disconnect) on_native_disconnect();
++    exit_if_no_longer_needed();
 +}
 +void ConnectionFromClient::stop_native_jobs()
 +{
@@ -105,7 +127,7 @@
      for (auto& [_, job] : m_pending_jobs)
          job->cancel();
      m_pending_jobs.clear();
-@@ -69,7 +103,13 @@
+@@ -69,7 +124,13 @@
  
      if (m_is_frame_client == IsFrameClient::No)
          --s_client_count;
@@ -119,7 +141,7 @@
  }
  
  static void decode_image_to_bitmaps_and_durations_with_decoder(Gfx::ImageDecoder const& decoder, Optional<Gfx::IntSize> ideal_size, Vector<RefPtr<Gfx::Bitmap>>& bitmaps, Vector<u32>& durations)
-@@ -156,7 +196,11 @@
+@@ -156,7 +217,11 @@
  {
      auto job = make_ref_counted<PendingJob>();
      auto& main_thread_event_loop = Core::EventLoop::current();
@@ -131,7 +153,7 @@
          [strong_this = NonnullRefPtr(*this), job, &main_thread_event_loop, request_id, encoded_buffer = move(encoded_buffer), ideal_size = move(ideal_size), mime_type = move(mime_type)]() mutable {
              auto result = decode_image_to_details(move(encoded_buffer), ideal_size, mime_type);
  
-@@ -273,7 +317,11 @@
+@@ -273,7 +338,11 @@
  {
      auto job = make_ref_counted<PendingJob>();
      auto& main_thread_event_loop = Core::EventLoop::current();

@@ -110,6 +110,9 @@ AluminosInteractionResult aluminos_browser_v1_interaction_command(AluminosIntera
  * activation checks. Write copies UTF-8 synchronously. Read calls receive once for a set
  * value (including empty) and zero times for an unset clipboard. */
 void aluminos_browser_v1_clipboard_write(size_t, void *context, void (*copy)(void *, uint8_t *, size_t));
+uint64_t aluminos_browser_v1_clipboard_generation(void);
+uint64_t aluminos_browser_v1_clipboard_write_secret(uint64_t generation, size_t, void *context, void (*copy)(void *, uint8_t *, size_t));
+void aluminos_browser_v1_clipboard_clear_secret(uint64_t generation);
 void aluminos_browser_v1_clipboard_read(void *context, void (*receive)(void *, const uint8_t *, size_t));
 /* Additive frontend results. 1..4 remain the system statuses above. */
 enum AluminosInteractionFrontendStatus {

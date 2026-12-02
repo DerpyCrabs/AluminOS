@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "NativeBrowser.h"
 #include <limits.h>
+#include <stdlib.h>
 #include <AK/Utf8View.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
@@ -19,9 +20,9 @@ NativeBrowser::NativeBrowser(Core::EventLoop& loop, Optional<ByteString> binary_
 }
 NativeBrowser::~NativeBrowser()
 {
-    if (m_shared_client && m_shared_client->is_open()) {
-        m_shared_client->set_native_application_owner(false);
-        m_shared_client->close_server_if_unused();
+    if (m_regular_client && m_regular_client->is_open()) {
+        m_regular_client->set_native_application_owner(false);
+        m_regular_client->close_server_if_unused();
     }
 }
 ErrorOr<NonnullOwnPtr<NativeBrowser>> NativeBrowser::create(Main::Arguments const& arguments, Core::EventLoop& loop, Optional<ByteString> binary_path)
@@ -40,25 +41,37 @@ ErrorOr<NonnullOwnPtr<NativeBrowser>> NativeBrowser::create(Main::Arguments cons
     TRY(app->initialize(arguments));
     return app;
 }
+RefPtr<WebView::WebContentClient> NativeBrowser::content_client(WebView::IsPrivate privacy) const
+{
+    if (privacy == WebView::IsPrivate::Yes) return m_private_client.strong_ref();
+    return m_regular_client;
+}
+void NativeBrowser::remember_client(WebView::WebContentClient& client)
+{
+    if (client.is_private() == WebView::IsPrivate::Yes) {
+        m_private_client = client.make_weak_ptr<WebView::WebContentClient>();
+        return;
+    }
+    client.set_native_application_owner(true);
+    m_regular_client = client;
+}
 ErrorOr<NonnullRefPtr<WebView::WebContentPage>> NativeBrowser::open_page_for_new_tab(WebView::IsPrivate privacy)
 {
-    if (!m_shared_client || !m_shared_client->is_open()) {
+    auto client = content_client(privacy);
+    if (!client || !client->is_open()) {
         auto page = TRY(WebView::Application::open_page_for_new_tab(privacy));
-        m_shared_client = page->client();
-        m_shared_client->set_native_application_owner(true);
+        remember_client(page->client());
         return page;
     }
-    // A native component is not a process boundary. Never merge private and
-    // ordinary sessions into a client with one RequestServer connection.
-    if (m_shared_client->is_private() != privacy) return Error::from_errno(ENOTSUP);
+    VERIFY(client->is_private() == privacy);
     auto root = allocate_ui_process_cross_process_id();
     auto document = allocate_ui_process_cross_process_id();
     auto history = Web::HTML::create_initial_session_history_entry_descriptor(allocate_ui_process_cross_process_id(), {}, {});
     history.document_state.origin = URL::Origin::create_opaque();
     auto& traversable = WebView::CanonicalTraversable::create_a_new_top_level_traversable(root, {}, history, document);
     auto id = allocate_page_id();
-    auto& page = m_shared_client->open_page_for_new_top_level_traversable(id, traversable);
-    m_shared_client->async_create_native_top_level_page(id, root, move(history), document, Web::HTML::VisibilityState::Hidden);
+    auto& page = client->open_page_for_new_top_level_traversable(id, traversable);
+    client->async_create_native_top_level_page(id, root, move(history), document, Web::HTML::VisibilityState::Hidden);
     page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
     return page;
 }
@@ -67,18 +80,40 @@ ErrorOr<WebView::Application::ChildFrameWebContentProcess> NativeBrowser::launch
     Web::HTML::CrossProcessId root, Web::HTML::SessionHistoryEntryDescriptor history,
     Web::HTML::VisibilityState visibility)
 {
-    if (!m_shared_client || !m_shared_client->is_open()) {
+    auto client = content_client(privacy);
+    if (!client || !client->is_open()) {
         auto process = TRY(Application::launch_child_frame_web_content_process(privacy,
             move(remote_navigables), root, move(history), visibility));
-        m_shared_client = process.client;
-        m_shared_client->set_native_application_owner(true);
+        remember_client(*process.client);
         return process;
     }
-    if (m_shared_client->is_private() != privacy)
-        return Error::from_errno(ENOTSUP);
+    VERIFY(client->is_private() == privacy);
     auto page_id = allocate_page_id();
-    m_shared_client->async_create_embedded_page(page_id, move(remote_navigables), root, move(history), visibility);
-    return ChildFrameWebContentProcess { *m_shared_client, page_id };
+    client->async_create_embedded_page(page_id, move(remote_navigables), root, move(history), visibility);
+    return ChildFrameWebContentProcess { *client, page_id };
+}
+ErrorOr<NonnullOwnPtr<WebView::DownloadStore>> NativeBrowser::create_standalone_download_store()
+{
+    auto* root = getenv("ALUMINOS_PROFILE_ROOT");
+    if (!root) return WebView::DownloadStore::create_disabled();
+    auto directory = LexicalPath::join(StringView(root, strlen(root)), "browser"sv).string();
+    auto folder = TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes, 0700));
+    if ((TRY(folder.stat()).st_mode & 0777) != 0700) return Error::from_errno(EACCES);
+    using DB = Database::Database;
+    auto database = TRY(DB::create(directory, "Downloads"sv, DB::Options {
+        .journal_mode = DB::JournalMode::Delete,
+        .synchronous = DB::Synchronous::Extra,
+    }));
+    for (auto mode : { Database::MigrationMode::CheckOnly, Database::MigrationMode::Apply }) {
+        if (TRY(WebView::DownloadStore::migrate_schema(*database, mode)) != Database::MigrationOutcome::Success)
+            return Error::from_errno(ENOTSUP);
+    }
+    return WebView::DownloadStore::create(*database);
+}
+ErrorOr<LexicalPath> NativeBrowser::default_path_for_downloaded_file(ByteString const& file) const
+{
+    TRY(Core::Directory::create(Core::StandardPaths::downloads_directory(), Core::Directory::CreateDirectories::Yes, 0700));
+    return WebView::Application::default_path_for_downloaded_file(file);
 }
 WebView::TabProcesses NativeBrowser::tab_processes() const
 {
@@ -94,13 +129,23 @@ void NativeBrowser::create_platform_options(WebView::BrowserOptions& browser,
     requests.http_disk_cache_mode = WebView::HTTPDiskCacheMode::Disabled;
     requests.maximum_site_request_servers = 0;
 }
-NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size, bool displayed)
-    : m_native_id(native_id), m_displayed(displayed), m_size(size)
+NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size, bool displayed, WebView::IsPrivate privacy)
+    : WebView::ViewImplementation(privacy), m_native_id(native_id), m_displayed(displayed), m_size(size)
 {
     VERIFY(native_id && !size.is_empty());
     initialize_tab(displayed ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
 
     handle_resize();
+}
+void NativeBrowserView::did_visit_page(URL::URL const& url, Optional<String> const& title, WebView::HistoryVisitTransition transition)
+{
+    if (browser_tab_profile && is_private() == WebView::IsPrivate::No)
+        browser_tab_profile->history().record_visit(url, title, UnixDateTime::now(), transition);
+}
+void NativeBrowserView::did_change_visited_page_title(URL::URL const& url, String const& title)
+{
+    if (browser_tab_profile && is_private() == WebView::IsPrivate::No)
+        browser_tab_profile->history().update_title(url, title);
 }
 void NativeBrowserView::did_change_display_page()
 {
@@ -124,7 +169,8 @@ AluminOSShell::ViewMetadata NativeBrowserView::metadata() const
     auto const& history = traversable().session_history();
     auto index = traversable().effective_current_session_history_step_index();
     return { title().to_utf8(), displayed_url().serialize(), index > 0,
-        index + 1 < history.used_step_count(), traversable().active_document().id(), !is_loading() };
+        index + 1 < history.used_step_count(), traversable().active_document().id(), !is_loading(),
+        is_playing_audio(), page_mute_state() == Web::HTML::MuteState::Muted };
 }
 void NativeBrowserView::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {

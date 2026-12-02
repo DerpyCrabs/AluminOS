@@ -273,6 +273,32 @@ impl DispatchTime {
         self.completed_ns = self.total(now);
     }
 }
+/// A task's dispatched time, readable from another CPU without taking the home lock.
+/// While running, the low bits hold the elapsed off-CPU time since boot.
+#[derive(Default)]
+pub struct TaskCpuClock(AtomicU64);
+impl TaskCpuClock {
+    const RUNNING: u64 = 1 << 63;
+
+    fn start(&self, dispatch: &DispatchTime) {
+        let off_cpu = dispatch.started_ns.saturating_sub(dispatch.completed_ns);
+        self.0.store(Self::RUNNING | off_cpu, Ordering::Release);
+    }
+
+    fn stop(&self, completed: u64) {
+        self.0.store(completed, Ordering::Release);
+    }
+
+    pub fn read(&self, now: impl Fn() -> u64) -> u64 {
+        loop {
+            let state = self.0.load(Ordering::Acquire);
+            if state & Self::RUNNING == 0 { return state; }
+            let elapsed = now().saturating_sub(state & !Self::RUNNING);
+            if self.0.load(Ordering::Acquire) == state { return elapsed; }
+        }
+    }
+}
+
 /// Snapshot for observers on other CPUs. Reading it never acquires the task's home lock.
 #[derive(Default)]
 pub struct TaskObservation {
@@ -300,6 +326,7 @@ impl TaskObservation {
 struct Slot<'a> {
     observation: Option<&'a TaskObservation>,
     dispatch_time: DispatchTime,
+    cpu_clock: Option<Arc<TaskCpuClock>>,
     id: ThreadId,
     state: State,
     context: context::Context,
@@ -481,6 +508,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
             c.slots[index] = Some(Box::new(Slot {
                 observation: None,
                 dispatch_time: DispatchTime::default(),
+                cpu_clock: None,
                 id,
                 state: State::Ready,
                 context,
@@ -503,6 +531,15 @@ impl<'a, H: Host> Scheduler<'a, H> {
             slot.observation = Some(observer);
         });
     }
+    pub fn current_cpu_clock(&self) -> Option<Arc<TaskCpuClock>> {
+        self.locked(|c| {
+            let slot = c.slots[c.current?].as_mut()?;
+            let clock = slot.cpu_clock.get_or_insert_with(Default::default);
+            clock.start(&slot.dispatch_time);
+            Some(Arc::clone(clock))
+        })
+    }
+
     pub fn current_dispatch_ns(&self) -> Option<u64> {
         self.locked(|c| {
             let slot = c.slots[c.current?].as_ref()?;
@@ -626,6 +663,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     c.cursor = (i + 1) % c.slots.len();
                     let s = c.slots[i].as_mut().unwrap();
                     s.dispatch_time.started_ns = now;
+                    if let Some(clock) = &s.cpu_clock { clock.start(&s.dispatch_time); }
                     s.set_state(State::Running);
                     Some((&mut c.dispatcher as *mut _, &s.context as *const _))
                 } else {
@@ -661,6 +699,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let i = c.current.take().unwrap();
                 let s = c.slots[i].as_mut().unwrap();
                 s.dispatch_time.finish(returned_ns);
+                if let Some(clock) = &s.cpu_clock { clock.stop(s.dispatch_time.completed_ns); }
                 if matches!(s.state, State::Exited(_)) {
                     let id = s.id.0;
                     wake_slots(&mut c.slots, id, true);

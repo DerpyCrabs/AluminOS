@@ -192,6 +192,12 @@ impl BrowserOwner {
         drop(mask);
         result
     }
+    pub(crate) fn system_resources(&self) -> aluminos_native_services::SystemResources {
+        crate::personality_backend::read_system_resources(self.host, self.frames)
+    }
+    pub(crate) fn cpu_time(&self, cpu: usize) -> Option<aluminos_native_services::CpuTime> {
+        crate::smp_runtime::cpu_time(cpu, self.host)
+    }
     pub(crate) fn probe_runtime(&self)->&'static OwnerRuntime{self.runtime.get()}
     pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
         self.state(|s| s.probe_http_retirement())
@@ -207,16 +213,6 @@ impl BrowserOwner {
         if !(self.hooks.context)() {
             self.die()
         }
-    }
-    /// Borrow the persistent composition on its engine owner under the Host mask.
-    /// The closure must not call foreign code, pump, yield or unwind. Queue owned
-    /// work only after this borrow ends; no second Desktop or Registry is created.
-    pub(crate) fn with_desktop_registry<R>(&self,f:impl FnOnce(&mut aluminos_desktop::Desktop,&mut aluminos_desktop::shell::Registry)->R)->R {
-        self.assert_owner();self.state(|s|{
-            let result=f(&mut s.desktop,&mut s.window_registry);
-            s.retire_configures();
-            result
-        })
     }
     pub(crate) fn shell_resize_view(&self,window:aluminos_desktop::WindowId,generation:u64,width:u32,height:u32) {
         let _mask=self.irq_mask();self.inputs.lock().pending.push_back(crate::browser_input::Command::ViewResize{window,generation,width,height});
@@ -236,10 +232,13 @@ impl BrowserOwner {
         routing.composition_focus(focused,primary,pending);
     }
     pub(crate) fn shell_focus_view(&self,window:aluminos_desktop::WindowId) {
+        self.workspace_focus(Some(window));
+    }
+    pub(crate) fn workspace_focus(&self,window:Option<aluminos_desktop::WindowId>) {
         let primary=self.state(|s|s.browser_window());
         let _mask=self.irq_mask();let mut input=self.inputs.lock();
         let NativeSeat{routing,pending,..}=&mut *input;
-        routing.focus_view(Some(window),primary,pending);
+        routing.focus_view(window,primary,pending);
     }
     pub(crate) fn attach_shell(&self,view:u64) {
         self.assert_owner();
@@ -488,7 +487,9 @@ impl BrowserOwner {
                 progressed=ready && self.state(|s|self.composite_frame(s,
                     &mut frames,
                     |s| {
-                        let input_start=input_start?;
+                        let now = self.host.now_ns();
+                        let hover_due = s.desktop.workspace_hover_deadline().is_some_and(|at| at <= now);
+                        let input_start = input_start.or_else(|| hover_due.then_some(now))?;
                         let mut redraw=false;
                         if suspended {
                             if crate::browser_diagnostics::verbose_diagnostics() {
@@ -496,7 +497,10 @@ impl BrowserOwner {
                                 crate::browser_guest::native_failure(format_args!("output-suspended-drain reports={reports}"));
                             }
                         } else {
-                            for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
+                            for events in &batches.0 {
+                                redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());
+                            }
+                            redraw |= s.advance_workspace_hover(now, routing, pending).unwrap_or_else(|_|self.die());
                         }
                         crate::ux_trace::record(self.host.now_ns(),40,0,input_start,u64::from(redraw));
                         Some((input_start,redraw))
@@ -567,39 +571,8 @@ impl BrowserOwner {
         let _mask=owner.irq_mask();
         if !owner.inputs.lock().delivery.retire() {owner.die();}
     }
-    fn chrome_handoff(&self)->Option<Result<crate::browser_input::Dispatch,u32>> {
-        use crate::browser_input::{Command,Dispatch};
-        use crate::browser_services::ChromeHandoff;
-        if !self.state(|s|s.handoff.is_some()) {return None;}
-        match crate::browser_input::dispatch(Command::Focus(true)) {
-            Ok(Dispatch::Busy)=>return Some(Ok(Dispatch::Busy)),
-            Ok(Dispatch::Completed)=>{},
-            Ok(_)=>return Some(Err(15)),Err(e)=>return Some(Err(e)),
-        }
-        let action=self.state(|s|s.handoff.take().unwrap());
-        let result=match &action {
-            ChromeHandoff::Close=>Ok(Dispatch::Completed),
-            ChromeHandoff::Forward(command)=>crate::browser_input::dispatch(*command),
-            ChromeHandoff::Navigate(url)=>{
-                if crate::browser_diagnostics::BrowserProfile::PageLoad.selected() {
-                    crate::browser_guest::native_failure(format_args!("page-load-navigation ns={}", self.host.now_ns()));
-                }
-                let result=crate::browser_input::navigate(url);
-                if matches!(result,Ok(Dispatch::Completed)) {
-                    crate::browser_guest::native_failure(format_args!("url navigate={url} accepted"));
-                }
-                result
-            },
-        };
-        {let _mask=self.irq_mask();drop(action);}
-        if matches!(result,Ok(Dispatch::Rejected(_))) {
-            self.state(|s|{s.chrome.reject();s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());});
-        }
-        Some(result)
-    }
     fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
         use crate::browser_input::{Command,Dispatch};
-        use crate::browser_services::ChromeHandoff;
         // Once system shutdown starts, drain physical releases without
         // entering DOM objects whose producers are already being joined.
         if crate::browser_guest::shutdown_requested() {return Ok(Dispatch::Rejected(2));}
@@ -641,64 +614,7 @@ impl BrowserOwner {
             }
         }
         if let Some(result)=crate::shell_native::dispatch(self,command) {return result;}
-        if let Some(result)=self.chrome_handoff() {return result;}
-        let active=self.state(|s|s.chrome.focused());
-        if command==Command::AddressFocus {
-            if !active {
-                match crate::browser_input::dispatch(Command::Focus(false))? {
-                    Dispatch::Busy=>return Ok(Dispatch::Busy),Dispatch::Completed=>{},_=>return Err(15),
-                }
-            }
-            self.state(|s| {
-                let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
-                s.chrome.focus(&mut i).map_err(|_|15u32)?;
-                s.clear_preedit();s.refresh_chrome().map_err(|_|15u32)?;s.render();
-                s.present_output(&self.surfaces,self.host).map_err(|_|8u32)
-            })?;
-            return Ok(Dispatch::Completed);
-        }
-        if let Command::Key{key,state,..}=command {
-            self.state(|s| {
-                let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
-                if let Some(action)=s.chrome.key(&mut i,key,state).map_err(|_|15u32)? {
-                    s.chrome.blur(&mut i).map_err(|_|15u32)?;
-                    s.handoff=Some(match action {
-                        crate::browser_chrome::Action::Close=>ChromeHandoff::Close,
-                        crate::browser_chrome::Action::Navigate(url)=>ChromeHandoff::Navigate(url),
-                    });
-                }
-                if active && state!=aluminos_input::KeyState::Released {s.chrome_dirty=true;}
-                Ok::<_,u32>(())
-            })?;
-            if active {return self.chrome_handoff().unwrap_or(Ok(Dispatch::Completed));}
-        }
-        if active {
-            if matches!(command,Command::Pointer{kind:0,..}|Command::Focus(false)) {
-                self.state(|s| {
-                    let mut i=self.interaction.try_borrow_mut().unwrap_or_else(|_|self.die());
-                    s.chrome.blur(&mut i).map_err(|_|15u32)?;
-                    if matches!(command,Command::Pointer{..}) {s.handoff=Some(ChromeHandoff::Forward(command));}
-                    s.refresh_chrome().map_err(|_|15u32)?;s.render();s.present_output(&self.surfaces,self.host).map_err(|_|8u32)
-                })?;
-                if let Some(result)=self.chrome_handoff() {return result;}
-            }else if matches!(command,Command::Pointer{..}) {return Ok(Dispatch::Completed);}
-        }
         crate::browser_input::dispatch(command)
-    }
-    fn flush_chrome(&self) {
-        self.state(|s| {
-            if !s.chrome_dirty {return;}
-            s.refresh_chrome().unwrap_or_else(|_|self.die());s.render();
-            s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-            let d=s.chrome.display();
-            // Actual editor snapshots after successful scanout publication.
-            if s.chrome.focused() && d.text=="你好" && d.preedit.is_none() {
-                crate::browser_guest::native_failure(format_args!("url text=你好 presented"));
-            }
-            if s.chrome.focused() && d.text=="https://aluminos.test/browserx" && d.preedit.is_none() {
-                crate::browser_guest::native_failure(format_args!("url latin-edit=browserx presented"));
-            }
-        });
     }
     fn service_input(&self) {
         self.assert_owner();
@@ -728,7 +644,6 @@ impl BrowserOwner {
             crate::browser_guest::native_failure(format_args!("input status={status}"));self.die()
         }
         if !crate::browser_guest::shutdown_requested() {
-            self.flush_chrome();
             self.refresh_input_overlay();
         }
     }
@@ -742,7 +657,6 @@ impl BrowserOwner {
     }
     pub fn refresh_input_overlay(&self) {
         self.assert_owner();
-        if self.state(|s|s.chrome.focused()||s.handoff.is_some()) {return;}
         crate::browser_input::overlay(self).unwrap_or_else(|status| {
             crate::browser_guest::native_failure(format_args!("overlay status={status}"));self.die()
         });
@@ -808,24 +722,6 @@ impl BrowserOwner {
         self.assert_owner();
         // SAFETY: forwarded unchanged from the caller; rejection retains ownership.
         unsafe {self.runtime.get().try_enqueue(task)}
-    }
-    pub(crate) fn enqueue(&self, mut tasks: Vec<BrowserTask>) {
-        // Reverse while masked so pop preserves HTTP wire/event order. Queue
-        // adoption/notify occurs after dropping the service state borrow/mask.
-        {
-            let _mask = self.irq_mask();
-            tasks.reverse();
-        }
-        loop {
-            let task = {
-                let _mask = self.irq_mask();
-                tasks.pop()
-            };
-            let Some(task) = task else { break };
-            unsafe { self.runtime.get().enqueue(task) }
-        }
-        let _mask = self.irq_mask();
-        drop(tasks);
     }
     pub(crate) fn start_http_service(&self) {
         self.assert_owner();
@@ -910,8 +806,7 @@ impl BrowserOwner {
         self.finish_usb_consumer(true);
         self.request_compositor_stop();
         crate::browser_smp::detach_input();
-        let tasks = self.state(|s| s.shutdown(self.immortal()));
-        self.enqueue(tasks)
+        self.state(|s| s.shutdown());
     }
 }
 unsafe impl NativeServices for BrowserOwner {
@@ -947,8 +842,6 @@ unsafe impl NativeServices for BrowserOwner {
         self.finish_usb_consumer(false);
         if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_http_probe::progress(0); }
         let started=self.host.now_ns();
-        let tasks = self.state(|s| s.poll(self.immortal(), self.now_ms()));
-        self.enqueue(tasks);
         self.poll_http();
         let network_done=self.host.now_ns();
         // Only the device-backed compositor moves input service off this
@@ -1052,8 +945,7 @@ unsafe impl Services for BrowserOwner {
         self.state(|state| state.pause_response(id, paused))
     }
     fn cancel(&self, id: u64) {
-        let tasks = self.state(|s| s.cancel(self.immortal(), id));
-        self.enqueue(tasks)
+        self.state(|s| s.cancel(id));
     }
     unsafe fn present(&self, f: Frame) {
         self.assert_owner();
@@ -1304,7 +1196,8 @@ pub extern "C" fn aluminos_ux_trace_v1_enter_frame(revision:u64)->u64 {
 pub extern "C" fn aluminos_shell_frame_v1_capture(view:u64,width:u32,height:u32)->u64 {
     let owner=SERVICES.get();owner.assert_owner();let _mask=owner.irq_mask();
     let (configure,regions)=owner.state(|s| {
-        if s.decoration_views.contains_key(&view) {s.decoration_regions.get(&view).cloned().unwrap_or((u64::MAX,Vec::new()))}
+        if let Some(parent)=s.browser_frame_parent(view) {(s.browser_frames[&parent].generation,Vec::new())}
+        else if s.decoration_views.contains_key(&view) {s.decoration_regions.get(&view).cloned().unwrap_or((u64::MAX,Vec::new()))}
         else {(s.desktop.popup_capture_configure(view).unwrap_or_else(||s.applied_configure(view)),Vec::new())}
     });
     owner.shell_frames.lock().capture_regions(view,configure,(width,height),regions)

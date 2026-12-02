@@ -9,10 +9,11 @@
      bool tabs_may_share_processes() const;
      ErrorOr<NonnullRefPtr<WebContentPage>> open_page_for_new_tab(IsPrivate);
      struct ChildFrameWebContentProcess {
-@@ -477,6 +477,7 @@
+@@ -477,6 +477,8 @@
      // The process that shows this browser to the user, if that is not this process.
      virtual Optional<pid_t> ui_process_id() const { return {}; }
      virtual bool captures_browser_crashes() const { return false; }
++    virtual ErrorOr<NonnullOwnPtr<DownloadStore>> create_standalone_download_store() { return DownloadStore::create_disabled(); }
 +    virtual bool supports_spare_web_content_process() const { return true; }
      virtual bool should_use_os_geolocation() const { return true; }
  
@@ -28,3 +29,24 @@
      // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
      // session and can race browser shutdown while bootstrapping.
      if (browser_options().webdriver_browser_endpoint.has_value())
+@@ -2176,7 +2178,7 @@
+         m_default_session->cookie_jar = CookieJar::create();
+         m_default_session->hsts_store = HSTSStore::create();
+         m_default_session->storage_jar = StorageJar::create();
+-        m_download_store = DownloadStore::create_disabled();
++        m_download_store = TRY(create_standalone_download_store());
+     }
+ 
+     m_default_session->blob_url_store = make<BlobURLStore>();
+--- a/Libraries/LibWebView/Settings.cpp
++++ b/Libraries/LibWebView/Settings.cpp
+@@ -791,6 +791,9 @@
+ void Settings::reset_to_defaults()
+ {
+     static_cast<SettingsData&>(*this) = SettingsData();
++#ifdef AK_OS_ALUMINOS
++    m_content_blocker_enabled = true;
++#endif
+ 
+     m_new_tab_page_url = default_new_tab_page_url();
+     m_languages = Web::default_preferred_languages();

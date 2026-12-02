@@ -4,6 +4,7 @@
 #include <LibWebView/Application.h>
 #include "../../../../personality/browser-shell/ViewMetadata.h"
 #include <AluminOSNativeRuntime/NativeFrameCapture.h>
+#include <AluminOSNativeRuntime/NativeStorageProfile.h>
 #include <AluminOSNativeRuntime/NativeDocumentBindings.h>
 #include <AluminOSNativeRuntime/NativeRetirement.h>
 #include <LibWebView/ViewImplementation.h>
@@ -21,23 +22,50 @@ public:
 private:
     NativeBrowser(Core::EventLoop&, Optional<ByteString> binary_path);
     Core::EventLoop& create_platform_event_loop() override { return m_loop; }
+    ErrorOr<NonnullOwnPtr<WebView::DownloadStore>> create_standalone_download_store() override;
+    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const&) const override;
     bool should_coordinate_browser_process() const override { return false; }
     bool should_use_os_geolocation() const override { return false; }
     bool supports_spare_web_content_process() const override { return false; }
     WebView::TabProcesses tab_processes() const override;
     void create_platform_options(WebView::BrowserOptions&, WebView::RequestServerOptions&, WebView::WebContentOptions&) override;
     Core::EventLoop& m_loop;
-    RefPtr<WebView::WebContentClient> m_shared_client;
+    RefPtr<WebView::WebContentClient> m_regular_client;
+    WeakPtr<WebView::WebContentClient> m_private_client;
+    RefPtr<WebView::WebContentClient> content_client(WebView::IsPrivate) const;
+    void remember_client(WebView::WebContentClient&);
 };
 
 class NativeBrowserView final : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
-    NativeBrowserView(u64 native_id, Web::DevicePixelSize, bool displayed = true);
+    NativeBrowserView(u64 native_id, Web::DevicePixelSize, bool displayed = true, WebView::IsPrivate = WebView::IsPrivate::No);
+    RefPtr<NativeStorageProfile> browser_window_profile;
+    RefPtr<NativeStorageProfile> browser_tab_profile;
+    Function<void(JsonArray, bool)> open_bookmarks;
+    Function<void()> refresh_browser_snapshot;
+    Function<void()> on_pane_pressed;
+    Function<void(NativeBrowserView&)> bind_tab_dialogs;
+    Function<void(NativeBrowserView&, Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles)> show_file_picker;
+    Function<void(NativeBrowserView&)> dismiss_file_picker;
+    Function<bool(u64, u64, String const&)> configure_inspector;
+    Function<void()> close_detached_inspector;
+    bool page_dialog_shown {};
+    bool suppress_page_dialogs {};
+    bool swallow_picker_release { false };
+    u64 browser_window_id {};
+    u64 browser_tab_id {};
+    u64 browser_navigation {};
+    Function<void(u64, u64, AluminOSShell::ViewMetadata const&)> on_tab_metadata;
+    Function<void(AluminOSShell::ViewMetadata const&)> report_to_browser_window;
     bool displayed() const { return m_displayed; }
     ~NativeBrowserView() override;
     Function<void(u64 previous_page, u64 current_page)> on_page_replaced;
+    Function<bool(String const&, bool)> on_browser_window_request;
+    Function<bool()> on_browser_window_close;
     Function<void(ByteString)> on_clipboard_write;
+    using SecretProvider = Function<ErrorOr<String>()>;
+    Function<void(SecretProvider, WebView::ViewImplementation::DerpBirdCompletion)> on_secret_copy;
     Function<void(u64)> on_clipboard_read;
     void finish_clipboard_read(u64 request, Optional<ByteString>);
     void resize(Web::DevicePixelSize);
@@ -53,6 +81,8 @@ public:
     Gfx::IntPoint to_content_position(Gfx::IntPoint point) const override { return point; }
     Gfx::IntPoint to_widget_position(Gfx::IntPoint point) const override { return point; }
 private:
+    void did_visit_page(URL::URL const&, Optional<String> const&, WebView::HistoryVisitTransition) override;
+    void did_change_visited_page_title(URL::URL const&, String const&) override;
     void did_change_display_page() override;
     void will_restore_after_crash() override;
     RefPtr<NativeDocumentBindings> m_trusted_bindings;

@@ -3,7 +3,7 @@ version = 1
 current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
 host_paths = [
-    "xtask", "scripts", "kernel/build.rs", "toolchains/mesa/native/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs",
+    "xtask", "scripts", "kernel/build.rs", "toolchains/mesa/native/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs",
     # Compile-only architecture ABI/ELF fixtures, never native runtime objects.
     "personality/libc/runtime/abi/target.c", "tests/arm-libc-stat/src/lib.rs", "tests/arm-cxx-image/fixture.S",
     # Exact retained primary-source evidence (hash/provenance in test evidence).
@@ -20,7 +20,7 @@ host_paths = [
 [[layer]]
 path = "kernel"
 # The native and USB diagnostics transports authenticate commands with HMAC-SHA256.
-allow = ["hmac", "sha2", "apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
+allow = ["apps/derpbird", "personality/derpbird-webui", "hmac", "sha2", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/usb", "drivers/iwlwifi", "drivers/nvme", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -173,7 +173,7 @@ allow = ["services/network", "drivers/net", "services/tls", "rustls", "rcgen", "
 
 [[layer]]
 path = "tests/browser-services"
-allow = ["personality/browser-services", "personality/browser-runtime", "services/http", "services/network", "apps/derp", "personality/derp-desktop", "services/filesystem"]
+allow = ["personality/browser-services", "personality/browser-runtime", "services/http", "services/network", "services/filesystem"]
 
 [[layer]]
 path = "tests/personality-threads"
@@ -189,7 +189,7 @@ allow = ["ui/scene", "personality/browser-services", "spin"]
 
 [[layer]]
 path = "tests/browser-input"
-allow = ["drivers/input", "ui/desktop", "ui/scene"]
+allow = ["apps/derpbird", "personality/derpbird-webui", "drivers/input", "ui/desktop", "ui/scene"]
 
 [[layer]]
 path = "tests/browser-interaction"
@@ -198,10 +198,6 @@ allow = ["personality/browser-interaction", "services/interaction"]
 [[layer]]
 path = "services/native"
 allow = []
-
-[[layer]]
-path = "tests/browser-chrome"
-allow = ["ui/text", "services/interaction", "drivers/input", "ui/font", "ui/scene", "ui/desktop"]
 
 # Host tests inspect ARM numeric metadata and authentic target ABI evidence.
 [[layer]]
@@ -223,20 +219,12 @@ allow = ["spin"]
 path = "tests/mapping-performance/frame-pool"
 allow = ["kernel/memory"]
 
-# Derp app policy uses native typed values; no browser or host transport dependency.
-[[layer]]
-path = "apps/derp"
-allow = ["ui/desktop", "ui/scene", "services/http", "services/filesystem", "sha2"]
 [[layer]]
 path = "drivers/audio"
 allow = []
 [[layer]]
 path = "drivers/hda"
 allow = []
-
-[[layer]]
-path = "personality/derp-desktop"
-allow = ["services/executor", "personality/browser-interaction", "services/interaction", "apps/derp", "ui/desktop", "ui/scene", "services/filesystem", "services/http", "serde_json"]
 
 [[layer]]
 path = "drivers/block"
@@ -311,3 +299,11 @@ allow = []
 [[layer]]
 path = "toolchains/cxx/current/native-runtime"
 allow = ["toolchains/cxx/Services/Compositor/Rust", "toolchains/cxx/current/LibImageDecoders/Rust", "toolchains/cxx/current/LibIPC/Rust", "toolchains/cxx/current/LibDNS/Rust", "toolchains/cxx/current/LibXML/Rust", "toolchains/cxx/current/LibGC/Rust", "toolchains/cxx/current/LibJS/Rust", "toolchains/cxx/current/LibRegex/Rust", "toolchains/cxx/current/LibTextCodec/Rust", "toolchains/cxx/current/LibUnicode/Rust", "toolchains/cxx/current/LibGfx/Rust", "toolchains/cxx/current/LibURL/Rust", "toolchains/cxx/current/LibWeb/Bindings/Rust", "toolchains/cxx/current/LibWeb/ContentBlocker/Rust", "toolchains/cxx/current/LibWasm/Engine"]
+
+[[layer]]
+path = "apps/derpbird"
+allow = []
+
+[[layer]]
+path = "personality/derpbird-webui"
+allow = ["apps/derpbird", "serde_json"]

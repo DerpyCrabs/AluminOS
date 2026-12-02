@@ -31,7 +31,7 @@ suspension=load('browser_suspension',root/'tests/shell-layout/suspension_oracle.
 nav=load('browser_mode_retirement',root/'tests/shell-navigation/oracle.py')
 workspace=load('workspace_oracle',root/'tests/shell-workspace/oracle.py')
 server=load('workspace_server_oracle',root/'tests/shell-workspace/server_oracle.py')
-native_app=load('workspace_native_app_oracle',root/'apps/derp/native_oracle.py')
+native_app=load('workspace_native_app_oracle',root/'tests/desktop-media/native_oracle.py')
 
 
 def initial_mode(args):
@@ -118,7 +118,7 @@ def main():
     shutil.copyfile(root/'tests/shell-replay/mode_oracle.py',out/'executed-mode-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/oracle.py',out/'executed-workspace-oracle.py')
     shutil.copyfile(root/'tests/shell-workspace/server_oracle.py',out/'executed-server-oracle.py')
-    shutil.copyfile(root/'apps/derp/native_oracle.py',out/'executed-app-oracle.py')
+    shutil.copyfile(root/'tests/desktop-media/native_oracle.py',out/'executed-app-oracle.py')
     kvm_args,kvm_env=prepare_launch(boot,out,options.target,options.mind_kvm_bundle)
     x86_pixels=None
     if kvm_args is not None:

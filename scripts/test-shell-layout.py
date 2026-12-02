@@ -14,7 +14,7 @@ def load(name,path):
 oracle=load('mode_oracle',ROOT/'tests/desktop-media/mode_oracle.py')
 mode=load('vnc_mode',ROOT/'scripts/test-gpu-mode.py')
 suspension=load('suspension_oracle',ROOT/'tests/shell-layout/suspension_oracle.py')
-native=load('mode_native',ROOT/'apps/derp/native_oracle.py')
+native=load('mode_native',ROOT/'tests/desktop-media/native_oracle.py')
 audio=load('mode_audio',ROOT/'tests/desktop-media/audio_oracle.py')
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def library_rows(frame,body_x,body_y,body_width,body_height):

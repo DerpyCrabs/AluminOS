@@ -574,7 +574,7 @@ VkResult aluminos_nvk_scene_upload(struct aluminos_nvk_scene *s, struct aluminos
 static bool direct_present_eligible(struct aluminos_nvk_scene *s,
    const struct aluminos_nvk_scene_draw *draws,uint32_t count)
 {
-   return count == 1 && draws[0].surface && draws[0].surface->present_image &&
+   return count == 1 && !draws[0].layer && draws[0].surface && draws[0].surface->present_image &&
       (!draws[0].surface->direct_only || draws[0].surface->direct_output==s->current_output) &&
       draws[0].x == 0 && draws[0].y == 0 &&
       draws[0].width == target(s)->width && draws[0].height == target(s)->height &&
@@ -656,7 +656,7 @@ VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *s,
          result = VK_ERROR_UNKNOWN; goto fail;
       }
       s->draws[i] = (struct aluminos_nvk_draw){ .x = d->x, .y = d->y, .width = d->width, .height = d->height,
-         .source_x = d->source_x, .source_y = d->source_y,
+         .source_x = d->source_x, .source_y = d->source_y, .layer=d->layer, .opacity=d->opacity,
          .source_width = d->surface ? d->surface->texture.width : 0,
          .source_height = d->surface ? d->surface->texture.height : 0,
          .texture = d->surface ? d->surface->set : VK_NULL_HANDLE };
@@ -676,7 +676,7 @@ VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *s,
          VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
          p->transitioned=true;
       }
-      CHECK(aluminos_nvk_compositor_record_rows(s->device, s->cmd, &s->compositor, target(s), s->draws, count, slot->dirty_first, slot->dirty_end));
+      CHECK(aluminos_nvk_compositor_record_groups(s->device, s->cmd, &s->heaps, &s->compositor, target(s), s->draws, count, slot->dirty_first, slot->dirty_end));
       for (struct aluminos_nvk_surface *p=s->surfaces;p;p=p->next) if(p->transitioned) {
          VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask=VK_ACCESS_SHADER_READ_BIT,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT,

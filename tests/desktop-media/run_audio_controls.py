@@ -14,7 +14,7 @@ def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 oracle=load('shell_oracle',root/'scripts/shell_oracle.py')
 ppm=load('display_parser',root/'scripts/test-display.py')
-native=load('native_oracle',root/'apps/derp/native_oracle.py')
+native=load('native_oracle',root/'tests/desktop-media/native_oracle.py')
 def rendered(captures,serial,popup=False):
     if not captures:return False
     try:

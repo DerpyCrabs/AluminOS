@@ -15,11 +15,13 @@ static SAMPLING_POWER: spin::Mutex<()> = spin::Mutex::new(());
 fn publish_power(host: &BootstrapHost, power: aluminos_acpi::pci::PowerReading) {
     let observed_ns = host.now_ns();
     POWER.with(|cached| *cached = Some(aluminos_native_services::PowerReading {
-        observed_ns, ac_online: power.ac_online, battery_flags: power.battery_flags,
+        observed_ns, ac_online: power.ac_online, battery_flags: power.battery_flags, battery_percent: power.battery_percent,
         battery_millivolts: power.battery_millivolts, hottest_zone_decikelvin: power.hottest_zone_decikelvin,
         fixed_button_latched: power.fixed_button_latched,
     }));
 }
+
+pub(crate) fn cached_power() -> Option<aluminos_native_services::PowerReading> { POWER.with(|value| *value) }
 
 pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_services::PowerReading> {
     let cached = POWER.with(|value| *value)?;
@@ -37,6 +39,7 @@ pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_serv
     POWER.with(|value| *value)
 }
 pub struct WifiBoot {
+    rescan: Option<(usize,u64,Vec<aluminos_iwlwifi::station::Bss>)>,
     pending_scan: Option<(usize,u64,u8)>,
     pub(crate) tx_sequence: u16,
     pub(crate) management_pending: bool,
@@ -62,6 +65,27 @@ pub struct WifiBoot {
 }
 
 impl WifiBoot {
+    pub(crate) fn poll_rescan(&mut self, host: &BootstrapHost) -> Result<bool, aluminos_virtio::Error> {
+        if self.rescan.is_none() && crate::shell_native::take_wifi_scan() {
+            if self.association.is_some() { return Ok(false); }
+            let scan = self.radio.as_ref().ok_or(aluminos_virtio::Error::Backend)?.passive_scan();
+            let slot = self.command(host, 1, 0xd, &scan)?;
+            self.rescan = Some((aluminos_iwlwifi::context::next_rx_slot(slot),host.now_ns(),core::mem::take(&mut self.networks)));
+        }
+        let Some((index, started, previous)) = self.rescan.take() else { return Ok(false); };
+        match self.poll_survey(index, None) {
+            Ok((_, _, true)) => { crate::shell_native::publish_wifi_scan(&self.networks); Ok(false) }
+            Ok((next, _, false)) if host.now_ns().saturating_sub(started) < 8_000_000_000 => {
+                self.rescan = Some((next, started, previous)); Ok(true)
+            }
+            result => {
+                self.networks = previous;
+                Err(result.err().unwrap_or(aluminos_virtio::Error::Backend))
+            }
+        }
+    }
+    pub(crate) fn scanning(&self) -> bool { self.rescan.is_some() }
+
     fn finish_boot_scan(&mut self, host:&BootstrapHost, console:&mut crate::board::Console, _launch:&crate::boot_launch::Verified) {
         let Some((index, started, channels))=self.pending_scan.take() else {return;};
         let survey=self.survey(host,index,started,console);
@@ -162,7 +186,8 @@ pub unsafe fn start(
     stage(console,host,&mut previous,"host-installed");
     unsafe {
         let reset=crate::arch::FirmwareReset::discover(acpi.fadt());
-        crate::remote_control::configure(launch, acpi.fadt());
+        crate::system_power::configure(acpi.fadt());
+        crate::remote_control::configure(launch);
         let mut interpreter=acpi.start_interpreter().map_err(|error| Error::Start(error, host.allocation_failure()))?;
         stage(console,host,&mut previous,"interpreter-ready");
         let roots=interpreter.pci_roots().map_err(|error| Error::Roots(error, host.allocation_failure()))?;
@@ -259,7 +284,7 @@ pub unsafe fn start(
                 writeln!(console, "AluminOS: AX211 DMA context={:#x} loader={:#x} bytes={}",
                     context.context_address, context.loader.address, context.loader.length).ok();
                 let station_address = WifiBoot::read_station_address(&mut backend).map_err(Error::Input)?;
-                let mut wifi = WifiBoot { pending_scan: None, profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: firmware.has_capability(40), tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, rx_released: 0, rx_free_write: aluminos_iwlwifi::context::INITIAL_RX_WRITE as usize, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new() };
+                let mut wifi = WifiBoot { rescan: None, pending_scan: None, profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: firmware.has_capability(40), tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, rx_released: 0, rx_free_write: aluminos_iwlwifi::context::INITIAL_RX_WRITE as usize, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new() };
                 let started = wifi.start_rom(host);
                 let received = started.and_then(|_| wifi.receive_boot(host));
                 let status = wifi.boot_status();

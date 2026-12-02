@@ -20,6 +20,7 @@ mod tests {
         assert_eq!(origin_path(b"https://aluminos.test?x#f").unwrap(), b"/?x");
         for url in [
             b"http://aluminos.test/".as_slice(),
+            b"https://derpbird-pane.test.evil/", b"https://derpbird-pane.test:8443/",
             b"https://aluminos.test.evil/",
             b"https://u@aluminos.test/",
             b"https://aluminos.test:8443/",
@@ -390,6 +391,7 @@ mod routing {
             endpoint: Endpoint { address: [10,0,2,2], port: 8443 } };
         for url in ["https://google.com/", "https://example.org/", "https://www.wikipedia.org/",
             "https://unrelated.example:8443/", "https://google.com.evil/",
+            "https://derpbird-pane.test.evil/", "https://derpbird-pane.test:8443/",
             "https://aluminos.test.evil/", "https://aluminos.test:443/", "https://aluminos.test:8443/"] {
             let (origin, _) = origin_request_path(url.as_bytes()).unwrap();
             let expected = origin.clone();
@@ -405,6 +407,11 @@ mod routing {
                 _ => panic!("public origin selected fixture: {url}"),
             }
         }
+        let (pane, _) = origin_request_path(b"https://derpbird-pane.test/system-runner-pane-left").unwrap();
+        let (route, private_root) = destination(pane, &fixture);
+        assert!(private_root);
+        assert!(matches!(route, Destination::Resolved(route) if route.endpoint.address == fixture.endpoint.address && route.endpoint.port == fixture.endpoint.port
+            && route.server_name == "derpbird-pane.test" && route.authority == b"derpbird-pane.test"));
         let (origin, _) = origin_request_path(b"https://aluminos.test/browser").unwrap();
         let (route, private_root) = destination(origin, &fixture);
         assert!(private_root);

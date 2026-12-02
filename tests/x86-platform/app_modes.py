@@ -21,7 +21,7 @@ kvm=load('app_kvm',Path(__file__).with_name('kvm_modes.py'))
 mode=load('app_vnc',ROOT/'scripts/test-gpu-mode.py')
 geometry=load('app_geometry',ROOT/'tests/desktop-media/mode_oracle.py')
 layout=load('app_rows',ROOT/'scripts/test-shell-layout.py')
-native=load('app_native',ROOT/'apps/derp/native_oracle.py')
+native=load('app_native',ROOT/'tests/desktop-media/native_oracle.py')
 browser=load('app_browser',ROOT/'tests/shell-replay/mode_oracle.py')
 shell=load('app_shell',ROOT/'scripts/shell_replay.py')
 
@@ -71,7 +71,7 @@ def run(image,fixture,bundle,out):
     kvm.x86.record(out/'fixture-inputs.json',prepared)
     executed=out/'executed-app';executed.mkdir()
     dependencies=('tests/x86-platform/app_modes.py','scripts/test-gpu-mode.py','scripts/test-shell-layout.py',
-                  'tests/desktop-media/mode_oracle.py','apps/derp/native_oracle.py',
+                  'tests/desktop-media/mode_oracle.py','tests/desktop-media/native_oracle.py',
                   'tests/shell-replay/mode_oracle.py','scripts/shell_replay.py','scripts/shell_oracle.py')
     for relative in dependencies:
         destination=executed/relative;destination.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/relative,destination)

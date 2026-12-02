@@ -4,12 +4,18 @@ import argparse
 import hashlib
 import io
 import json
+import os
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 import tarfile
+import shutil
+import subprocess
+import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-LIMIT = 8 * 1024 * 1024
+LIMIT = 32 * 1024 * 1024
 
 
 def digest(data):
@@ -40,6 +46,9 @@ def upstream(archive, expected):
             else:
                 continue
             if member.isdir():
+                continue
+            if name.startswith('res/ladybird/about-pages/derpbird-assets/') or name in (
+                    'res/ladybird/about-pages/derpbird.html', 'res/ladybird/about-pages/derpbird-chooser.html'):
                 continue
             if not member.isfile() or '..' in parts or name in files:
                 raise ValueError('Invalid upstream resource: ' + member.name)
@@ -72,6 +81,181 @@ def derpbird_resources(archive, expected):
     return files
 
 
+class ChromeEntry(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.assets = set()
+        self.has_module = False
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        reference = attributes.get('src' if tag == 'script' else 'href')
+        if tag in ('script', 'link') and reference and reference.startswith('./assets/'):
+            self.assets.add(reference.removeprefix('./assets/'))
+            if tag == 'script' and attributes.get('type') == 'module':
+                self.has_module = True
+
+
+def chrome_bundle(dist):
+    destination = 'res/ladybird/about-pages/'
+    assets = {destination + 'derpbird-assets/' + path.name: path.read_bytes()
+              for path in (dist/'assets').iterdir() if path.is_file() and path.suffix != '.map'}
+    for entry, name in [('index.html', 'derpbird.html'), ('chooser.html', 'derpbird-chooser.html')]:
+        html = (dist/entry).read_text()
+        page = ChromeEntry()
+        page.feed(html)
+        page.close()
+        if not page.has_module:
+            raise ValueError(f'Missing module entry in {entry}')
+        for asset in page.assets:
+            if destination + 'derpbird-assets/' + asset not in assets:
+                raise ValueError(f'{entry} references missing asset {asset}')
+        assets[destination + name] = html.replace(
+            './assets/', 'resource://ladybird/about-pages/derpbird-assets/').encode()
+    return assets
+
+
+def build_bun():
+    for directory in os.get_exec_path():
+        bun = Path(directory) / 'bun'
+        if not bun.is_file() or not os.access(bun, os.X_OK):
+            continue
+        version = subprocess.check_output([bun, '--version'], text=True).strip()
+        if tuple(map(int, version.split('.')[:2])) >= (1, 4):
+            return bun
+    else:
+        raise ValueError('Web UI bun.lock requires Bun 1.4 or newer')
+
+
+def desktop_bundle(dist):
+    prefix = 'res/ladybird/desktop/'
+    files = {path.relative_to(dist).as_posix(): path.read_bytes()
+             for path in dist.rglob('*') if path.is_file()
+             and path.suffix not in {'.desktop', '.map'}}
+    for entry in ('index.html', 'group.html'):
+        page = ChromeEntry()
+        page.feed(files[entry].decode())
+        page.close()
+        if not page.has_module or any('assets/' + asset not in files for asset in page.assets):
+            raise ValueError(f'Incomplete DerpEcosystem entry {entry}')
+    return {prefix + name: data for name, data in files.items()}
+
+
+def build_desktop():
+    bun = build_bun()
+    with tempfile.TemporaryDirectory() as temporary:
+        stage = Path(temporary)
+        root = stage/'DerpEcosystem'
+        media = root/'vendor/derp-media-server'
+        for line in (HERE/'desktop-sources.lock').read_text().splitlines():
+            revision, name, url = line.split()
+            dest = stage/name
+            dest.mkdir(parents=True, exist_ok=True)
+            local = ROOT.parent/name
+            pinned = ROOT/'target/desktop-sources'/f'{revision}.git'
+            remote = pinned if pinned.is_dir() else local if (local/'.git').exists() else url
+            subprocess.run(['git', 'init', '-q', dest], check=True)
+            git = ['git', '-C', dest]
+            subprocess.run([*git, 'fetch', '-q', '--update-shallow', '--depth=1', remote, revision], check=True)
+            subprocess.run([*git, 'checkout', '-q', '--detach', revision], check=True)
+        subprocess.run([bun, 'install', '--frozen-lockfile', '--ignore-scripts'],
+                       cwd=media, check=True, stdout=sys.stderr)
+        (root/'node_modules').symlink_to(media/'node_modules', target_is_directory=True)
+        subprocess.run(['git', 'apply', HERE/'desktop-resources.patch'], cwd=root, check=True)
+        shutil.copyfile(HERE/'desktop-frame.ts', root/'panel/desktop-frame.ts')
+        shutil.copyfile(HERE/'desktop-start.ts', root/'panel/desktop-start.ts')
+        for name in ('group.html', 'index.html'):
+            entry = root/'panel'/name
+            source = entry.read_text()
+            module = 'src="./panel.tsx"'
+            if source.count(module) != 1:
+                raise ValueError(f'DerpEcosystem entry module changed in {name}')
+            entry.write_text(source.replace(module, 'src="./desktop-start.ts"'))
+        # A retained AluminOS decoration follows its client through native merges.
+        strip = root/'panel/group-strip.tsx'
+        source = strip.read_text()
+        identity = 'const id = Number(params.get("group"));'
+        header = 'const header = state.header;'
+        if source.count(identity) != 1 or source.count(header) != 1:
+            raise ValueError('DerpEcosystem group identity contract changed')
+        strip.write_text(source.replace(identity, identity.replace('const', 'let', 1))
+                         .replace(header, header + '\n    if (header) id = header.group.id;'))
+        # Native pointer routing delivers ordinary clicks directly to the Start button.
+        panel = root/'panel/panel.tsx'
+        click = 'if (e.detail === 0) void action(menuTrigger("launcher", e));'
+        source = panel.read_text()
+        if source.count(click) != 1:
+            raise ValueError('DerpEcosystem launcher trigger changed')
+        panel.write_text(source.replace(click, 'void action(menuTrigger("launcher", e));'))
+        with (root/'panel/panel.tsx').open('a') as entry:
+            entry.write('\nimport "./desktop-frame";\n')
+        subprocess.run([bun, 'node_modules/vite/bin/vite.js', 'build', '-c', 'panel/vite.config.ts'],
+                       cwd=root, check=True, stdout=sys.stderr)
+        files = desktop_bundle(root/'dist/panel')
+        files['res/ladybird/desktop/context-menu.html'] = (HERE/'context-menu.html').read_bytes()
+        files['licenses/DerpEcosystem-UI.txt'] = (root/'src/ui/LICENSE').read_bytes()
+        return files
+
+
+def build_chrome(archive, expected, palette):
+    # Use the same authenticated revision as the WebUI message handler.
+    inputs = {'package.json', 'bun.lock', 'index.html', 'tsconfig.json', 'vite.config.ts'}
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        with tarfile.open(fileobj=io.BytesIO(checked(archive, expected))) as source:
+            for member in source:
+                parts = PurePosixPath(member.name).parts[1:]
+                if not parts or (parts[0] not in {'src', 'patches'} and '/'.join(parts) not in inputs):
+                    continue
+                if member.isdir():
+                    continue
+                if '..' in parts or not member.isfile():
+                    raise ValueError('Invalid DerpBird UI source: ' + member.name)
+                path = root.joinpath(*parts)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(source.extractfile(member).read())
+        # The desktop project also declares a sibling checkout used only by its
+        # DerpDesign demo harness. Omit it from both inputs to frozen install.
+        manifest = root/'package.json'
+        package = json.loads(manifest.read_text())
+        del package['devDependencies']['@derpdesign/harness']
+        manifest.write_text(json.dumps(package))
+        lock = root/'bun.lock'
+        lock.write_text(''.join(line for line in lock.read_text().splitlines(True)
+                                if '"@derpdesign/harness":' not in line))
+        bun = build_bun()
+        subprocess.run([bun, 'install', '--frozen-lockfile'], cwd=root, check=True, stdout=sys.stderr)
+        stylesheet = root/'vendor/ladybird/Base/res/ladybird/ladybird.css'
+        stylesheet.parent.mkdir(parents=True)
+        stylesheet.write_bytes(palette)
+        dialog = root/'file-dialog'
+        shutil.copytree(HERE/'file-dialog', dialog)
+        (dialog/'chooser.html').rename(root/'chooser.html')
+        entry = root/'src/main.tsx'
+        startup = entry.read_text()
+        bootstrap_error = "document.getElementById('app')!.textContent = `Unable to start browser UI: ${String(error)}`;"
+        if startup.count('void start();') != 1 or startup.count(bootstrap_error) != 1:
+            raise ValueError('Missing DerpBird startup entry')
+        startup = startup.replace(bootstrap_error, 'reportStartupError(error);')
+        entry.write_text(startup.replace('void start();', """function reportStartupError(error: unknown) {
+  const detail = error instanceof Error ? error.message + ' ' + (error.stack ?? '') : String(error);
+  const message = 'DerpBird startup failed: ' + detail;
+  document.getElementById('app')!.textContent = message;
+  document.title = message.slice(0, 256);
+}
+void start().catch(reportStartupError);"""))
+        shell = root/'src/shell-main.tsx'
+        with shell.open('a') as source:
+            source.write("\nimport { observeFileDialog } from '../file-dialog/host';\n"
+                         "import { observeQualification } from '../file-dialog/qualification';\n"
+                         "import { observeFind } from '../file-dialog/find';\n"
+                         "import { observeSiteSettings } from '../file-dialog/site-settings';\n"
+                         "if (webui) { observeSiteSettings(webui); observeFind(webui); observeFileDialog(webui); observeQualification(webui); }\n")
+        subprocess.run([bun, '--bun', 'run', 'build', '--config', 'file-dialog/vite.config.native.ts'],
+                       cwd=root, check=True, stdout=sys.stderr)
+        return chrome_bundle(root/'dist')
+
+
 def write_bundle(files, output):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w', format=tarfile.USTAR_FORMAT) as archive:
@@ -84,7 +268,7 @@ def write_bundle(files, output):
             archive.addfile(info, io.BytesIO(data))
     data = stream.getvalue()
     if len(data) > LIMIT:
-        raise ValueError('Resource tar exceeds kernel 8 MiB bound')
+        raise ValueError('Resource tar exceeds kernel 32 MiB bound')
     output.mkdir(parents=True, exist_ok=False)
     (output/'resources.tar').write_bytes(data)
     manifest = dict(schema=1, sha256=digest(data), bytes=len(data), files=[
@@ -123,9 +307,11 @@ def build(work, output):
             expected, filename, _ = line.split()
             if filename == 'derpbird.tar.gz':
                 files.update(derpbird_resources(work/filename, expected))
+                files.update(build_chrome(work/filename, expected, files['res/ladybird/ladybird.css']))
                 break
     else:
         raise ValueError('Missing DerpBird source pin')
+    files.update(build_desktop())
     files['res/fonts.conf'] = (HERE/'fonts.conf').read_bytes()
     for line in (HERE/'data.lock').read_text().splitlines():
         expected, filename, _ = line.split()

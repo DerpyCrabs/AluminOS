@@ -19,6 +19,8 @@ fn clipped_draw_stream_matches_cpu_pixels_and_order() {
             clip: Some(Rect { x: 1, y: 1, width: 13, height: 12 }),
             content: Content::Solid { width: 18, height: 16, color: Color::rgba(60, 30, 90, 190) },
         }).unwrap();
+        scene.set_shadow(root, true).unwrap();
+        scene.set_clip_radius(root, 4).unwrap();
         scene.insert(Some(root), Node {
             position: Point { x: -1, y: 3 }, clip: None,
             content: Content::Images(vec![
@@ -226,4 +228,65 @@ fn opaque_window_image_hides_covered_draws_but_keeps_the_desktop_and_cursor() {
     let packet = scene.capture_composition(9, 7).unwrap();
     assert_eq!(packet.draws().map(|draw| draw.id.node).collect::<Vec<_>>(),
                [background, window, cursor]);
+}
+
+#[test]
+fn rounded_parent_clips_every_child_at_the_same_output_seam() {
+    let mut scene = Scene::new();
+    let clip = Rect { x: 0, y: 0, width: 22, height: 22 };
+    let root = scene.insert(None, Node { clip: Some(clip), ..Node::group() }).unwrap();
+    scene.set_clip_radius(root, 11).unwrap();
+    for (top, color) in [(0, Color::rgba(190, 0, 0, 255)), (11, Color::rgba(0, 190, 0, 255))] {
+        scene.insert(Some(root), Node { position: Point { x: 0, y: top }, clip: None,
+            content: Content::Solid { width: 22, height: 11, color } }).unwrap();
+    }
+    let mut frame = Frame::new(22, 22, 88).unwrap();
+    CpuRenderer.render(&scene, &mut frame);
+    let mut covered = [false; 22 * 22];
+    for x in [0, 11] {
+        let packet = scene.capture_viewport(Rect { x, width: 11, ..clip }).unwrap();
+        for draw in packet.draws() {
+            let r = draw.destination;
+            for row in r.y..r.y + r.height {
+                for col in r.x..r.x + r.width {
+                    covered[(row * 22 + x as u32 + col) as usize] = true;
+                }
+            }
+        }
+    }
+    for (i, &visible) in covered.iter().enumerate() {
+        let dx = 2 * (i as i32 % 22) - 21;
+        let dy = 2 * (i as i32 / 22) - 21;
+        let inside = dx * dx + dy * dy <= 22 * 22;
+        assert_eq!(visible, inside);
+        assert_eq!(frame.bytes()[4 * i + 3] == 255, inside);
+    }
+}
+
+#[test]
+fn isolated_children_blend_once_across_a_partial_repaint() {
+    let mut scene = Scene::new();
+    let solid = |width, height, color| Content::Solid { width, height, color };
+    scene.insert(None, Node { content: solid(12, 8, Color::rgba(0, 0, 255, 255)), ..Node::group() }).unwrap();
+    let root = scene.insert(None, Node {
+        position: Point { x: 2, y: 1 },
+        clip: Some(Rect { x: 0, y: 0, width: 7, height: 5 }),
+        content: solid(7, 5, Color::rgba(255, 0, 0, 255)),
+    }).unwrap();
+    scene.insert(Some(root), Node {
+        position: Point { x: 2, y: 1 }, clip: None,
+        content: solid(2, 2, Color::rgba(0, 255, 0, 255)),
+    }).unwrap();
+    let mut frame = Frame::new(12, 8, 48).unwrap();
+    CpuRenderer.render(&scene, &mut frame);
+    scene.set_root_opacity(root, 128).unwrap();
+    CpuRenderer.render_damage(&scene, &mut frame, &[Rect { x: 3, y: 2, width: 3, height: 1 }]).unwrap();
+    let row = &frame.bytes()[2 * 48..3 * 48];
+    assert_eq!(&row[8..12], &[255, 0, 0, 255]);
+    assert_eq!(&row[12..16], &[128, 0, 127, 255]);
+    assert_eq!(&row[16..24], &[0, 128, 127, 255, 0, 128, 127, 255]);
+    let packet = scene.capture_composition(12, 8).unwrap();
+    let layers: Vec<_> = packet.draws().map(|d| d.isolation).collect();
+    let isolation = Some(aluminos_scene::composition::Isolation { root, opacity: 128 });
+    assert_eq!(layers, [None, isolation, isolation]);
 }

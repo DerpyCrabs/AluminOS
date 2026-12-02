@@ -63,7 +63,6 @@ pub enum Command {
     ViewFocus {window:Option<WindowId>,active:bool},
     ViewPointer { window:Option<WindowId>,configure:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32 },
     ViewKey { window:Option<WindowId>,key:Key,state:KeyState,modifiers:u32 },
-    AddressFocus,
     Focus(bool),
     Resize { width:u32, height:u32 },
     Pointer { kind:u32, x:i32, y:i32, button:u32, buttons:u32, modifiers:u32 },
@@ -93,18 +92,100 @@ fn queue_view_pointer(out:&mut VecDeque<Command>,command:Command) {
     }
     out.push_back(command);
 }
+#[derive(Clone, Copy)]
+enum NavigationKey {
+    Workspace(u8),
+    Direction(aluminos_input::Axis, bool),
+    GroupTab,
+    ShowDesktop,
+    ClipboardHistory,
+    Launcher,
+}
+
+impl NavigationKey {
+    fn from_key(key: Key) -> Option<Self> {
+        use aluminos_input::Axis::{X, Y};
+        Some(match key {
+            Key::Us('0') => Self::Workspace(10),
+            Key::Us(digit @ '1'..='9') => Self::Workspace(digit as u8 - b'0'),
+            Key::Tab => Self::GroupTab,
+            Key::Us('k') => Self::Launcher,
+            Key::Us('d') => Self::ShowDesktop,
+            Key::Us('v') => Self::ClipboardHistory,
+            Key::Left => Self::Direction(X, false),
+            Key::Right => Self::Direction(X, true),
+            Key::Up => Self::Direction(Y, false),
+            Key::Down => Self::Direction(Y, true),
+            _ => return None,
+        })
+    }
+
+    fn bit(self) -> u32 {
+        let index = match self {
+            Self::Workspace(index) => index - 1,
+            Self::GroupTab => 14,
+            Self::ClipboardHistory => 15,
+            Self::Launcher => 16,
+            Self::ShowDesktop => 17,
+            Self::Direction(aluminos_input::Axis::X, forward) => 10 + u8::from(forward),
+            Self::Direction(aluminos_input::Axis::Y, forward) => 12 + u8::from(forward),
+        };
+        1 << index
+    }
+
+    fn apply(self, desktop: &mut Desktop, registry: &mut Registry, moving: bool) -> Result<bool, ()> {
+        match self {
+            Self::ShowDesktop => {
+                let area = aluminos_desktop::shell::active_output(desktop);
+                let output = desktop.output_layout().for_rect(area);
+                desktop.toggle_show_desktop(output).map_err(|_| ())?;
+            }
+            Self::Launcher => { desktop.request_launcher(); return Ok(false); }
+            Self::ClipboardHistory => { desktop.request_clipboard_history(); return Ok(false); }
+            Self::Workspace(target) => {
+                let area = aluminos_desktop::shell::active_output(desktop);
+                let output = desktop.output_layout().for_rect(area);
+                if desktop.active_workspace(output) == target || (moving && desktop.focused().is_none()) {
+                    return Ok(false);
+                }
+                if moving {
+                    desktop.move_focused_to_workspace(output, target)
+                } else {
+                    desktop.switch_workspace(output, target)
+                }.map_err(|_| ())?;
+            }
+            Self::GroupTab => {
+                let Some(focused) = desktop.focused() else { return Ok(false) };
+                let group = desktop.window_group(focused).ok_or(())?;
+                let count = group.tabs().len();
+                if count < 2 { return Ok(false); }
+                let index = group.tabs().iter().position(|&id| id == focused).ok_or(())?;
+                let next = if moving { (index + count - 1) % count } else { (index + 1) % count };
+                desktop.select_group_tab(group.tabs()[next]).map_err(|_| ())?;
+            }
+            Self::Direction(axis, forward) => {
+                let Some(next) = registry.directional_window(desktop, axis, forward) else { return Ok(false) };
+                registry.focus(desktop, next).map_err(|_| ())?;
+            }
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Default)]
 pub struct Seat {
     surface_focus:Option<u64>,
     popup_restore:Option<(Option<u64>,Option<WindowId>)>,
     popup_button:Option<Button>,
     popup_dismiss_key:Option<Key>,
+    menu_navigation_owners: [Option<u64>; 2],
     surface_capture:Option<u64>,
     surface_inside:Option<u64>,
     held:u16, caps:bool, num:bool, scroll:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
     modifier_views:[Option<Option<WindowId>>;8],
     modifier_surfaces:[Option<u64>;8],
     switching:WindowSwitch,
+    navigation_keys: u32,
     output_suspended:bool, shell_mode:bool, view_focus_known:bool, view_focus:Option<WindowId>, view_capture:Option<Option<WindowId>>, view_inside:Option<Option<WindowId>>,
 }
 impl Seat {
@@ -135,6 +216,7 @@ impl Seat {
             |Command::SurfacePointer{kind:1,..}|Command::ViewPointer{kind:1,..}|Command::Pointer{kind:1,..}));
         self.output_changed(out);
         self.switching.reset();
+        self.navigation_keys = 0;
         for (index,(bit,key)) in [(1,Key::LeftShift),(2,Key::RightShift),(4,Key::LeftControl),(8,Key::RightControl),
             (16,Key::LeftAlt),(32,Key::RightAlt),(64,Key::LeftMeta),(128,Key::RightMeta)].into_iter().enumerate() {
             if self.held&bit==0 {continue;}
@@ -206,7 +288,7 @@ impl Seat {
             self.focus_surface(view,out);
         } else if let Some((surface,window))=self.popup_restore.take() {
             if let Some(view)=surface.filter(|v|desktop.decoration_origin(*v).is_some()) {self.focus_surface(view,out);}
-            else {self.switch_focus(window.filter(|w|desktop.bounds(*w).is_some()).or(desktop.focused()),primary,out);}
+            else {self.switch_focus(window.filter(|w|desktop.input_bounds(*w).is_some()).or(desktop.focused()),primary,out);}
         }
     }
     pub fn active_surface(&self)->Option<u64> {self.surface_focus}
@@ -227,7 +309,7 @@ impl Seat {
         let Some(p)=desktop.pointer() else{return;};
         if desktop.pointer_capture().is_some() {return;}
         let popup=desktop.popup_hit(p);
-        let decoration=desktop.decoration_hit(p).filter(|(_,_,action,_)|*action!=101 && (*action!=100 || button.is_none_or(|(b,_)|b!=Button::Primary)));
+        let decoration=desktop.decoration_hit(p).filter(|(_,_,action,_)|*action!=101 && ((*action != 100 && *action < 105) || button.is_none_or(|(b,_)|b!=Button::Primary)));
         if let Some(view)=self.surface_capture.or(popup).or(decoration.filter(|_|self.view_capture.is_none()).map(|(_,view,_,_)|view)) {
             if let Some(window)=self.view_inside.take() {out.push_back(Command::ViewPointer{window,configure:0,kind:3,x:0,y:0,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
             if let Some(old)=self.surface_inside.replace(view).filter(|old|*old!=view) {out.push_back(Command::SurfacePointer{view:old,configure:0,kind:3,x:0,y:0,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
@@ -252,10 +334,10 @@ impl Seat {
         }
         if let Some(view)=self.surface_inside.take() {out.push_back(Command::SurfacePointer{view,configure:0,kind:3,x:0,y:0,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers()),dx:0,dy:0});}
         if desktop.active_popup().is_some() {return;}
+        if self.view_capture.is_none() && !desktop.shell_interactive_hit(p)
+            && desktop.window_at(p).is_some_and(|w| desktop.waiting_for_group_frame(w)) { return; }
         let hit=if desktop.shell_interactive_hit(p) || desktop.pointer_capture().is_some() {None} else {
-            desktop.input_window_ids().rev().find(|&id|desktop.input_bounds(id).is_some_and(|b|
-                p.x>=b.x && p.y>=b.y && i64::from(p.x)<i64::from(b.x)+i64::from(b.width)
-                && i64::from(p.y)<i64::from(b.y)+i64::from(b.height)))
+            desktop.window_at(p)
                 .filter(|&id|desktop.content_bounds(id).is_some_and(|b|p.y>=b.y))
         };
         let target=self.view_capture.unwrap_or(hit);
@@ -381,9 +463,43 @@ impl Seat {
         for (index,event) in events.iter().copied().enumerate() {
             if !matches!(event,Event::Key{..}|Event::Resynchronize) && !self.switching.capturing() && !self.switching.active() {continue;}
             if start<index {self.batch(desktop,primary,&events[start..index],out)?;}
+            if let Event::Key { key, state } = event
+                && let Some(shortcut) = NavigationKey::from_key(key)
+            {
+                let bit = shortcut.bit();
+                if self.navigation_keys & bit != 0 {
+                    if state == KeyState::Released { self.navigation_keys &= !bit; }
+                    start = index + 1;
+                    continue;
+                }
+                let shift = self.held & 3 != 0;
+                let allowed = match shortcut {
+                    NavigationKey::GroupTab => self.held & 48 != 0 && self.held & 12 == 0,
+                    NavigationKey::ShowDesktop | NavigationKey::Launcher | NavigationKey::ClipboardHistory | NavigationKey::Direction(..) => !shift && self.held & 60 == 0,
+                    NavigationKey::Workspace(_) => self.held & 60 == 0,
+                };
+                let desktop_search = matches!(shortcut, NavigationKey::Launcher) && desktop.focused().is_none()
+                    && desktop.active_popup().is_none() && self.surface_focus.is_none()
+                    && self.held & 12 != 0 && self.held & !12 == 0;
+                if state == KeyState::Pressed && ((self.held & 192 != 0 && allowed) || desktop_search)
+                {
+                    if shortcut.apply(desktop, registry, shift)? {
+                        let modifiers = self.held;
+                        self.release_pointer(out);
+                        self.switch_modifiers(modifiers, KeyState::Released, out);
+                        self.focus_view(desktop.focused(), primary, out);
+                        self.switch_modifiers(modifiers, KeyState::Pressed, out);
+                        changed = true;
+                    }
+                    self.navigation_keys |= bit;
+                    start = index + 1;
+                    continue;
+                }
+            }
             let result=self.switching.event(registry,desktop,event);
             changed|=self.switch_outcome(desktop,primary,result,out)?;
             if matches!(event,Event::Resynchronize) {
+                self.navigation_keys = 0;
                 self.switch_modifiers(u16::MAX,KeyState::Released,out);
                 self.release_pointer(out);desktop.batch(core::slice::from_ref(&event));
                 let result=self.switching.reconcile(registry,desktop);
@@ -410,30 +526,52 @@ impl Seat {
             // cannot activate the window which was hidden behind the menu.
             let consumed=match *event {
                 Event::Button{button,pressed} if self.popup_button==Some(button)=>{if !pressed {self.popup_button=None;}true},
-                Event::Button{button,pressed:true} if desktop.popup_views().next().is_some()
+                Event::Button{button,pressed:true} if desktop.menu_views().next().is_some()
                     && desktop.pointer().is_none_or(|p|desktop.popup_hit(p).is_none())=>{
                     desktop.dismiss_popups().map_err(|_|())?;self.release_pointer(out);self.popup_button=Some(button);true
                 },
                 Event::Key{key,state} if self.popup_dismiss_key==Some(key)=>{if state==KeyState::Released {self.popup_dismiss_key=None;}true},
-                Event::Key{key:key @ (Key::Escape|Key::Tab),state:KeyState::Pressed} if desktop.popup_views().next().is_some()=>{
-                    let view=if key==Key::Tab {desktop.popup_views().next()}else{desktop.popup_views().last()}.unwrap();desktop.dismiss_popup(view).map_err(|_|())?;self.popup_dismiss_key=Some(key);true
+                Event::Key { key: Key::Escape, state: KeyState::Pressed } if self.shell_mode && desktop.cancel_gesture().map_err(|_| ())? => {
+                    self.focus_view(desktop.focused(), window, out);
+                    self.popup_dismiss_key = Some(Key::Escape);
+                    true
+                }
+                Event::Key { key: key @ (Key::Escape | Key::Tab), state } if self.shell_mode => {
+                    let index = usize::from(key == Key::Tab);
+                    if state == KeyState::Pressed {
+                        self.menu_navigation_owners[index] = desktop.active_popup();
+                    }
+                    // EffectWeb owns back navigation, focus cycling and dismissal.
+                    // Keep the release with the menu even when keydown closes it.
+                    let owner = self.menu_navigation_owners[index];
+                    if state == KeyState::Released { self.menu_navigation_owners[index] = None; }
+                    if let Some(view) = owner {
+                        if desktop.popup_bounds(view).is_some() {
+                            out.push_back(Command::SurfaceKey { view, key, state, modifiers: self.modifiers() });
+                        }
+                    }
+                    owner.is_some()
                 },
                 _=>false,
             };
             if consumed {self.reconcile_popup(desktop,window,out);start=i+1;continue;}
+            if self.shell_mode && matches!(event, Event::Button { button: Button::Primary, pressed: false }) {
+                desktop.snap_drag_at_release().map_err(|_| ())?;
+            }
             desktop.batch(core::slice::from_ref(event));
             match *event {
                 Event::Button{button,pressed}=>{
-                    if !self.shell_mode && button==Button::Primary && pressed && desktop.focused()==Some(window)
-                        && desktop.pointer().zip(desktop.title_content_bounds(window)).is_some_and(|(p,r)|
-                            p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
-                            &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height)) {
-                        out.push_back(Command::AddressFocus);
+                    if button == Button::Primary && pressed {
+                        self.system_primary = if self.shell_mode { desktop.pointer_capture().is_some() }
+                            else { desktop.pointer_capture() == Some(window) };
                     }
-                    if button==Button::Primary && pressed {self.system_primary=desktop.pointer_capture()==Some(window);}
                     let focused=desktop.focused()==Some(window);
                     if !self.shell_mode && focused!=self.focused {out.push_back(Command::Focus(focused));self.focused=focused;}
-                    self.pointer(desktop,window,Some((button,pressed)),out);
+                    if self.shell_mode && self.system_primary && button == Button::Primary {
+                        self.focus_view(desktop.focused(), window, out);
+                    } else {
+                        self.pointer(desktop,window,Some((button,pressed)),out);
+                    }
                     if button==Button::Primary && !pressed {self.system_primary=false;}
                 }
                 Event::Scroll{axis,steps} | Event::ScrollPrecise{axis,units:steps}=>{
@@ -454,14 +592,12 @@ impl Seat {
                 }
                 Event::Key{key,state}=>{self.key(key,state);if self.shell_mode {
                     if key==Key::Us('l') && state==KeyState::Pressed && self.modifiers()&(4|8|16)==4 {
-                        if let Some(view)=desktop.focused().and_then(|id|desktop.decoration_editor_view(id)) {self.focus_surface(view,out);}
-                        else {self.focus_view(None,window,out);}
+                        if let Some(target)=desktop.focused() {self.focus_view(Some(target),window,out);}
                     }
                     if let Some(view)=self.surface_focus {out.push_back(Command::SurfaceKey{view,key,state,modifiers:self.modifiers()});}
                     else {out.push_back(Command::ViewKey{window:self.view_focus,key,state,modifiers:self.modifiers()});}
                 }else if self.focused {
-                    if key==Key::Us('l') && state==KeyState::Pressed && self.modifiers()&(4|8|16)==4 {out.push_back(Command::AddressFocus);}
-                    else {out.push_back(Command::Key{key,state,modifiers:self.modifiers()});}
+                    out.push_back(Command::Key{key,state,modifiers:self.modifiers()});
                 }}
                 _=>{}
             }
@@ -621,7 +757,6 @@ mod native {
     }
     unsafe extern "C" {
         fn aluminos_browser_entry_v1_resize(width:u32,height:u32)->u32;
-        fn aluminos_browser_entry_v1_navigate(url:*const u8,length:usize)->u32;
         fn aluminos_browser_entry_v1_interaction_focus(active:u32)->u32;
         fn aluminos_browser_entry_v1_interaction_key(event:KeyEvent)->u32;
         fn aluminos_browser_entry_v1_key(down:u32,key:u32,modifiers:u32,scalar:u32,repeat:u32)->u32;
@@ -634,7 +769,7 @@ mod native {
         // SAFETY: sole authenticated owner calls outside masks/borrows after
         // entry initialization. All arguments are bounded native scalars.
         let status=unsafe {match command {
-            Command::SurfacePointer{..}|Command::SurfaceFocus{..}|Command::SurfaceKey{..}|Command::AddressFocus|Command::ViewPointer{..}|Command::ViewKey{..}|Command::ViewResize{..}|Command::ViewFocus{..}=>return Err(1),
+            Command::SurfacePointer{..}|Command::SurfaceFocus{..}|Command::SurfaceKey{..}|Command::ViewPointer{..}|Command::ViewKey{..}|Command::ViewResize{..}|Command::ViewFocus{..}=>return Err(1),
             Command::Resize{width,height}=>aluminos_browser_entry_v1_resize(width,height),
             Command::Focus(active)=>aluminos_browser_entry_v1_interaction_focus(u32::from(active)),
             Command::Pointer{kind,x,y,button,buttons,modifiers}=>aluminos_browser_entry_v1_pointer(kind,x,y,button,buttons,modifiers,0,0),
@@ -651,12 +786,6 @@ mod native {
         // Resize is a geometry contract, not an ordinary rejected edit.
         // Never silently keep native and foreign viewport dimensions different.
         view_disposition(command,status)
-    }
-    pub fn navigate(url:&str)->Result<Dispatch,u32> {
-        // SAFETY: actual initialized owner calls outside every native borrow/mask.
-        // The immutable owned UTF-8 allocation remains live through this call.
-        let status=unsafe{aluminos_browser_entry_v1_navigate(url.as_ptr(),url.len())};
-        match status {0=>Ok(Dispatch::Completed),1=>Ok(Dispatch::Rejected(1)),7=>Ok(Dispatch::Busy),other=>Err(other)}
     }
     pub fn overlay(owner:&BrowserOwner)->Result<(),u32> {
         let mut snapshot=Snapshot::empty();
@@ -681,7 +810,7 @@ mod native {
     }
 }
 #[cfg(not(test))]
-pub use native::{dispatch,navigate,overlay,Snapshot};
+pub use native::{dispatch,overlay,Snapshot};
 
 #[cfg(test)]
 mod switch_admission_tests {
@@ -716,6 +845,29 @@ mod switch_admission_tests {
     }
 
     #[test]
+    fn super_d_hides_then_restores_the_active_workspace() {
+        let mut desktop = Desktop::new(640, 480).unwrap();
+        let mut registry = Registry::new(1);
+        let app = registry.create(&mut desktop, aluminos_desktop::shell::WindowRole::Browser,
+            aluminos_scene::Rect { x: 0, y: 40, width: 320, height: 200 },
+            aluminos_scene::Color::rgba(1, 2, 3, 255)).unwrap();
+        let window = registry.window(app).unwrap();
+        let mut seat = Seat::new();
+        seat.enable_shell();
+        let mut out = VecDeque::new();
+        for visible in [false, true] {
+            seat.batch_registered(&mut desktop, &mut registry, window, &[
+                Event::Key { key: Key::LeftMeta, state: KeyState::Pressed },
+                Event::Key { key: Key::Us('d'), state: KeyState::Pressed },
+                Event::Key { key: Key::Us('d'), state: KeyState::Released },
+                Event::Key { key: Key::LeftMeta, state: KeyState::Released },
+            ], &mut out).unwrap();
+            assert_eq!(desktop.input_bounds(window).is_some(), visible);
+            assert!(!out.iter().any(|cmd| matches!(cmd, Command::ViewKey { key: Key::Us('d'), .. })));
+        }
+    }
+
+    #[test]
     fn refused_snapshot_outcome_preserves_delivered_alt_and_pending_commands() {
         let mut desktop=Desktop::new(640,480).unwrap();let mut registry=Registry::new(1);
         let app=registry.create(&mut desktop,aluminos_desktop::shell::WindowRole::Browser,
@@ -743,6 +895,49 @@ mod pointer_admission_tests {
         desktop.focus_window(upper).unwrap();
         (desktop,lower,upper)
     }
+    #[test]
+    fn menu_receives_navigation_and_dismissal_does_not_leak_the_release() {
+        let (mut desktop, _, primary) = setup();
+        let mut seat = Seat::new();
+        seat.enable_shell();
+        let mut out = VecDeque::new();
+        desktop.open_popup(41, aluminos_desktop::PopupParent::Desktop,
+            Rect { x: 0, y: 0, width: 0, height: 0 }, 120, 80, 1).unwrap();
+        desktop.ready_popup(41);
+        let image = aluminos_scene::Frame::new(120, 80, 480).unwrap().freeze().unwrap();
+        desktop.publish_popup(41, 1, image).unwrap();
+        for (key, state) in [(Key::Tab, KeyState::Pressed), (Key::Tab, KeyState::Released), (Key::Escape, KeyState::Pressed)] {
+            seat.batch(&mut desktop, primary, &[Event::Key { key, state }], &mut out).unwrap();
+            assert!(out.contains(&Command::SurfaceKey { view: 41, key, state, modifiers: 0 }));
+            assert_eq!(desktop.active_popup(), Some(41));
+        }
+        desktop.dismiss_popup(41).unwrap();
+        out.clear();
+        seat.batch(&mut desktop, primary, &[Event::Key { key: Key::Escape, state: KeyState::Released }], &mut out).unwrap();
+        assert!(!out.iter().any(|cmd| matches!(cmd, Command::ViewKey { .. } | Command::SurfaceKey { .. })));
+    }
+
+    #[test]
+    fn title_press_transfers_keyboard_focus_while_audio_osd_is_open() {
+        let (mut desktop, lower, upper) = setup();
+        desktop.open_overlay(40, Rect { x: 400, y: 380, width: 0, height: 0 }, 100, 40, 1, false).unwrap();
+        let mut seat = Seat::new();
+        seat.enable_shell();
+        let mut out = VecDeque::new();
+        seat.focus_view(Some(upper), upper, &mut out);
+        out.clear();
+        seat.batch(&mut desktop, upper, &[
+            Event::Absolute { axis: Axis::Y, position: 7500 },
+            Event::Button { button: Button::Primary, pressed: true },
+            Event::Button { button: Button::Primary, pressed: false },
+            Event::Key { key: Key::Tab, state: KeyState::Pressed },
+        ], &mut out).unwrap();
+        assert_eq!(desktop.focused(), Some(lower));
+        assert!(out.contains(&Command::ViewFocus { window: Some(lower), active: true }));
+        assert!(out.iter().any(|cmd| matches!(cmd, Command::ViewKey { window: Some(w), key: Key::Tab, .. } if *w == lower)));
+        assert!(desktop.popup_bounds(40).is_some());
+    }
+
     #[test]
     fn declined_raise_cannot_publish_app_focus_or_unpaired_pointer_edges() {
         let (mut desktop,lower,upper)=setup();let mut seat=Seat::new();seat.enable_shell();let mut out=VecDeque::new();

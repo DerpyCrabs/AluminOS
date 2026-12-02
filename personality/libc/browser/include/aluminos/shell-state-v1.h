@@ -14,7 +14,9 @@ typedef struct {
 typedef struct {
     uint64_t id, view;
     int32_t x, y;
-    uint32_t width, height, application, closing;
+    uint32_t width, height, application, closing, workspace, tab_index, third_slot_plus_one, hidden, can_maximize, maximized;
+    uint64_t group, active, header_request;
+    uint32_t header_width, header_height, output;
 } ShellWindow;
 /* BrowserOwner only; copy state before posting work to another owner. */
 ShellSnapshot aluminos_shell_snapshot_v1(void);

@@ -16,6 +16,8 @@ struct aluminos_nvk_scene_draw {
    struct aluminos_nvk_surface *surface;
    uint32_t x, y, width, height, source_x, source_y;
    float color[4];
+   uint64_t layer;
+   uint32_t opacity;
 };
 /* Single-sample 2D image with SAMPLED usage and top-left origin; width/height
  * describe mip zero. Same VkDevice and queue family as the scene.

@@ -30,9 +30,23 @@ pub struct DrawId {
     pub slot: usize,
 }
 
+/// Consecutive draws with this identity are composed onto transparent pixels,
+/// then blended once over the destination with the specified opacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Isolation {
+    pub root: NodeId,
+    pub opacity: u8,
+}
+
+impl Isolation {
+    /// Zero is reserved for ordinary draws in the native GPU command stream.
+    pub fn native_id(self) -> u64 { self.root.0 + 1 }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Draw<'a> {
     pub id: DrawId,
+    pub isolation: Option<Isolation>,
     pub destination: DrawRect,
     pub source: Source<'a>,
 }
@@ -53,7 +67,7 @@ enum OwnedSource {
     Image { image: Image, x: u32, y: u32 },
     GpuImage { image: GpuImage, x: u32, y: u32 },
 }
-struct OwnedDraw { id: DrawId, destination: DrawRect, source: OwnedSource }
+struct OwnedDraw { id: DrawId, isolation: Option<Isolation>, destination: DrawRect, source: OwnedSource }
 
 /// Immutable handoff from the scene owner to a compositor. Capturing it copies
 /// geometry and retains only visible image publications, never pixel storage.
@@ -74,7 +88,7 @@ impl Composition {
     /// entire composition. A visible overlay adds another draw and revokes it.
     pub fn select_direct_scanout(&mut self, content: NodeId) {
         self.direct_scanout = match self.draws.as_slice() {
-            [OwnedDraw { id, destination, source: OwnedSource::GpuImage { image, x:0, y:0 } }] =>
+            [OwnedDraw { id, isolation: None, destination, source: OwnedSource::GpuImage { image, x:0, y:0 } }] =>
                 id.node == content && image.is_opaque() && image.origin() == (0,0)
                 && (image.width(), image.height()) == self.extent()
                 && *destination == (DrawRect {x:0, y:0, width:self.width, height:self.height}),
@@ -96,7 +110,7 @@ impl Composition {
                 OwnedSource::Solid(color) => Source::Solid(*color),
                 OwnedSource::Image { image, x, y } => Source::Image { image, x: *x, y: *y },
             };
-            Draw { id: draw.id, destination: draw.destination, source }
+            Draw { id: draw.id, isolation: draw.isolation, destination: draw.destination, source }
         })
     }
     pub fn visit_draws<'a>(&'a self, visit: impl FnMut(Draw<'a>)) {
@@ -156,7 +170,8 @@ impl Scene {
                 let cover = draw.destination;
                 while frame.draws.last().is_some_and(|last| {
                     let r = last.destination;
-                    cover.x <= r.x && cover.y <= r.y
+                    (draw.isolation.is_none() || last.isolation == draw.isolation)
+                        && cover.x <= r.x && cover.y <= r.y
                         && r.x + r.width <= cover.x + cover.width
                         && r.y + r.height <= cover.y + cover.height
                 }) {
@@ -169,7 +184,7 @@ impl Scene {
                 Source::Solid(color) => OwnedSource::Solid(color),
                 Source::Image { image, x, y } => OwnedSource::Image { image: image.clone(), x, y },
             };
-            frame.draws.push(OwnedDraw { id: draw.id, destination: draw.destination, source });
+            frame.draws.push(OwnedDraw { id: draw.id, isolation: draw.isolation, destination: draw.destination, source });
         });
         if failed { Err(Error::NoSpace) } else { Ok(frame) }
     }
@@ -185,7 +200,11 @@ impl Scene {
     pub fn visit_viewport<'a>(&'a self, viewport: crate::Rect,
         mut visit: impl FnMut(Draw<'a>)) {
         let origin_x=i64::from(viewport.x);let origin_y=i64::from(viewport.y);
-        self.visit_content(Bounds::rect(origin_x, origin_y, viewport.width, viewport.height), |node, content, clip, x, y| {
+        let screen = Bounds::rect(origin_x, origin_y, viewport.width, viewport.height);
+        for &root in &self.roots {
+            let opacity = self.nodes[&root].opacity;
+            let isolation = (opacity < 255).then_some(Isolation { root, opacity });
+            self.visit_roots(core::slice::from_ref(&root), (0, 0), screen, |node, content, clip, x, y| {
             let mut emit = |slot, width, height, x, y, source: Source<'a>| {
                 let area = clip.intersect(Bounds::rect(x, y, width, height));
                 if area.left >= area.right || area.top >= area.bottom { return; }
@@ -198,7 +217,7 @@ impl Scene {
                     },
                     source => source,
                 };
-                visit(Draw { id: DrawId { node, slot }, destination: DrawRect {
+                visit(Draw { id: DrawId { node, slot }, isolation, destination: DrawRect {
                     x: (area.left-origin_x) as u32, y: (area.top-origin_y) as u32,
                     width: (area.right - area.left) as u32,
                     height: (area.bottom - area.top) as u32,
@@ -223,6 +242,7 @@ impl Scene {
                         Source::Image { image, x: 0, y: 0 });
                 },
             }
-        });
+            });
+        }
     }
 }

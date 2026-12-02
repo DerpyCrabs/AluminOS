@@ -105,12 +105,15 @@
  void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
 --- a/Services/WebContent/PageClient.cpp
 +++ b/Services/WebContent/PageClient.cpp
-@@ -1943,6 +1943,8 @@
+@@ -1943,6 +1943,11 @@
 -    client().async_did_close_browsing_context(m_id);
 +    if (!m_retiring_native_renderer)
 +        client().async_did_close_browsing_context(m_id);
  
      page().drop_retired_page_compositor_context();
++    // Disconnect while its document and realm are live. Removing the WebUI
++    // property can allocate a JS shape and cannot run during GC sweep.
++    m_web_ui.clear();
 +    client().finish_native_page_retirement(m_id);
  
      // The heap sweeps a closed page in slices, so its timers can still fire once the cells they would use are gone.

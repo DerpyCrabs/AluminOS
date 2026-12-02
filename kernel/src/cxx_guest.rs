@@ -332,7 +332,7 @@ pub(crate) unsafe fn run(
             let mut backend = require(unsafe { Backend::new(host, frames, scheduler_access(),
                 require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
                     maximum_created: permissions, allow_create: true },
-                    if cfg!(aluminos_current_resources) { 8 * 1024 * 1024 } else { 1024 * 1024 },
+                    if cfg!(aluminos_current_resources) { 32 * 1024 * 1024 } else { 1024 * 1024 },
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
 

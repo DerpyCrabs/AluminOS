@@ -284,7 +284,23 @@ version = 1
 "services/interaction/src/lib.rs" = 0
 "services/interaction/tests/interaction.rs" = 0
 
+"kernel/src/derpbird_frames.rs" = 0
+"kernel/src/derpbird_controller.rs" = 28 # Controller handle, borrowed WebUI inputs and native view retirement.
+"apps/derpbird/src/dialogs.rs" = 0
+"apps/derpbird/src/downloads.rs" = 0
+"apps/derpbird/src/secrets.rs" = 0
+"apps/derpbird/src/lib.rs" = 0
+"personality/derpbird-webui/src/lib.rs" = 0
+"personality/derpbird-webui/src/scripts.rs" = 0
+"personality/derpbird-webui/src/styles.rs" = 0
+"personality/derpbird-webui/src/blocking.rs" = 0
+"personality/derpbird-webui/src/bookmarks.rs" = 0
+"personality/derpbird-webui/src/preferences.rs" = 0
+"personality/derpbird-webui/src/webui.rs" = 0
+"personality/derpbird-webui/src/viewport.rs" = 0
+"apps/derpbird/src/workspace.rs" = 0
 "ui/desktop/src/lib.rs" = 0
+"ui/desktop/src/browser.rs" = 0
 "ui/desktop/tests/windows.rs" = 0
 
 # Native input adapter reviewed in audits/2026-10-26-input-window-source.md.
@@ -390,7 +406,7 @@ version = 1
 "personality/libc/runtime/src/reservations.rs" = 6 # Decommit boundary and numeric test-only reservation fixture.
 "personality/libc/runtime/src/boundary.rs" = 48
 "personality/libc/runtime/src/descriptors.rs" = 0
-"personality/libc/runtime/src/exports.rs" = 270 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
+"personality/libc/runtime/src/exports.rs" = 273 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
 "personality/libc/runtime/src/lib.rs" = 0
 "personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 4
@@ -437,8 +453,8 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 54 # ADR0137: current native boundary inventory.
-"personality/libc/runtime/src/browser.rs" = 56 # Exact recount includes unsafe method declarations; pwrite adds three.
+"kernel/src/browser_guest.rs" = 57 # Native entry points include three script CPU clock operations.
+"personality/libc/runtime/src/browser.rs" = 58 # Exact recount includes unsafe method declarations; pwrite adds three.
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
 "services/filesystem/tests/archive.rs" = 0
@@ -461,7 +477,7 @@ version = 1
 
 # ADR0081 and browser-native-input-source-r2: exact owner/FFI integration.
 "kernel/src/browser_input.rs" = 6
-"personality/browser-interaction/src/lib.rs" = 23 # Native IME selection and composition ABI exports.
+"personality/browser-interaction/src/lib.rs" = 26 # Native IME selection and composition ABI exports.
 "tests/browser-input/src/lib.rs" = 0
 
 # Browser acceptance host state machine; no unsafe code.
@@ -478,8 +494,6 @@ version = 1
 "ui/desktop/tests/input_guest.rs" = 0
 
 # ADR0092: native URL editor and focused tests are safe; navigation adds one checked FFI call.
-"kernel/src/browser_chrome.rs" = 0
-"tests/browser-chrome/src/lib.rs" = 0
 
 # ARM KVM SMCCC entropy/PTP: one bounded register-only HVC wrapper each.
 "arch/aarch64/entropy.rs" = 1
@@ -685,8 +699,6 @@ version = 1
 "ui/desktop/src/shell.rs" = 0
 "ui/desktop/tests/lifecycle.rs" = 0
 "ui/desktop/tests/output.rs" = 0
-"apps/derp/src/lib.rs" = 0
-"apps/derp/tests/lifecycle.rs" = 0
 "kernel/src/browser_http_admission.rs" = 0
 "drivers/virtio/src/sound.rs" = 0
 "drivers/virtio/tests/sound.rs" = 0
@@ -696,16 +708,11 @@ version = 1
 "drivers/hda/src/controller.rs" = 0
 "drivers/hda/tests/commands.rs" = 0
 "drivers/hda/tests/controller.rs" = 0
-"personality/derp-desktop/runtime.rs" = 56 # ADR0130: +1 validated, pointer-free Reopen diagnostic export; caller-buffer clipboard boundary unchanged.
-"personality/derp-desktop/tests/boundary.rs" = 27 # Existing caller-owned conversion plus test-only exact System allocator forwarding and authentic clipboard output call.
-"apps/derp/src/associations.rs" = 0
 "kernel/src/native_virtio_audio.rs" = 14 # ADR0129/0141: virtio PCM worker and diagnostic ABI.
 
-"kernel/src/shell_native.rs" = 42 # ADR0137: current native boundary inventory.
+"kernel/src/shell_native.rs" = 91 # Native shell exports and borrowed frame, command and applet buffers.
 
 "ui/desktop/src/proof.rs" = 0
-"kernel/src/derp_native.rs" = 17 # ADR0130 owner adapter, including owner-only shared-runtime retirement FFI.
-"personality/derp-desktop/tests/owner_adapter.rs" = 28 # Test-only owner/window and service-runtime retirement exports; caller-owned clipboard buffers.
 
 "xtask/src/desktop_media.rs" = 0 # Explicit host-only combined profile input selection.
 "xtask/tests/desktop_media.rs" = 0 # Closed ARM desktop/media launch regressions.
@@ -726,13 +733,7 @@ version = 1
 "kernel/src/block_fault.rs" = 0
 "tests/architecture/src/block_fault_tests.rs" = 0
 
-"apps/derp/src/feed.rs" = 0
-"apps/derp/tests/feed.rs" = 0
-"apps/derp/src/feed/requests.rs" = 0
 
-"kernel/src/derp_feed.rs" = 5 # ADR0130 typed feed observer exports + foreign delivery/cancel.
-"personality/derp-desktop/feed.rs" = 12 # ADR0130 bounded event conversion and primitive feed exports.
-"personality/derp-desktop/tests/feed_boundary.rs" = 7 # Actual exported owner/range regression.
 
 # Default-disabled native idle scalars; no pointer or trusted-boundary additions.
 "kernel/src/browser_idle_counters.rs" = 0
@@ -745,46 +746,19 @@ version = 1
 # Native-capacity actual-body host fixtures; no native/production unsafe.
 
 # Typed app-server generations and synchronous caller-owned snapshot conversion.
-"apps/derp/src/connection.rs" = 0
-"apps/derp/tests/connection.rs" = 0
-"personality/derp-desktop/connection.rs" = 12 # Two borrowed input/output conversions and scalar exports; no retained pointers.
 "services/http/src/origin.rs" = 0
 
-"apps/derp/src/native_backend.rs" = 0
-"apps/derp/tests/native_backend.rs" = 0
 
-"apps/derp/examples/native_backend_contract.rs" = 0
 
-"personality/derp-desktop/build.rs" = 0
-"personality/derp-desktop/tests/support/attachment_fixture.rs" = 0
-"apps/derp/src/local.rs" = 0
-"apps/derp/tests/local.rs" = 0
 "tests/browser-services/tests/id_admission.rs" = 7 # System allocator delegation with one armed rejection.
-"personality/derp-desktop/tests/web.rs" = 7 # Exact System allocator forwarding and selected capacity rejection.
-"personality/derp-desktop/web.rs" = 0
-"personality/derp-desktop/web_json.rs" = 0
-"personality/derp-desktop/examples/web_contract.rs" = 0
-"personality/derp-desktop/web_route.rs" = 0
-"personality/derp-desktop/tests/web_route.rs" = 7 # Exact System allocator delegation and selected rejection.
-"kernel/src/derp_local.rs" = 8 # Owner FIFO retained buffer callbacks and exactly-once/rejected capture destruction.
-"tests/browser-services/tests/local_delivery.rs" = 18 # Callback slices, task invocation/reclaim and System allocator rejection.
 "tests/browser-services/build.rs" = 0
-"tests/browser-services/tests/request_admission.rs" = 14 # Existing System/request forwarding plus test-only authentic FIFO task run/destroy and synchronous callbacks.
+"tests/browser-services/tests/request_admission.rs" = 1 # Borrowed request descriptor for synchronous native admission.
 "services/filesystem/tests/read_snapshot.rs" = 7 # Exact System allocator forwarding and selected rejection.
 "services/filesystem/tests/empty_root.rs" = 0
-"apps/derp/src/preferences.rs" = 0
-"personality/derp-desktop/preferences.rs" = 0
-"apps/derp/tests/preferences.rs" = 0
 
 "services/filesystem/src/resource.rs" = 0
 "services/filesystem/tests/resource.rs" = 7 # Exact System allocator forwarding and selected rejection.
 
-"personality/derp-desktop/file_mutation.rs" = 0
-"apps/derp/tests/native_transfer.rs" = 7 # Existing System allocator rejection pattern; test-only layout/pointer forwarding.
-"personality/derp-desktop/file_transfer.rs" = 0
-"apps/derp/src/file_jobs.rs" = 0
-"personality/derp-desktop/file_jobs.rs" = 0
-"personality/derp-desktop/examples/file_jobs_contract.rs" = 0
 "tests/desktop-media/fixtures/primary-idle-handoff.rs" = 0
 "tests/x86-platform/fixtures/clock-open.rs" = 1 # ADR0053: test-only destruction of the fixture's sole ManuallyDrop Arc owner.
 
@@ -794,7 +768,6 @@ version = 1
 "xtask/tests/x86_wall_clock.rs" = 0
 "xtask/src/x86_wall_clock.rs" = 0
 "tests/x86-platform/fixtures/clock-evidence.rs" = 5 # ADR0135 inert allocator/console hook fixture.
-"apps/derp/src/path_targets.rs" = 0
 
 "ui/desktop/src/switching.rs" = 0
 "ui/desktop/tests/switching.rs" = 0
@@ -1012,6 +985,9 @@ version = 1
 "toolchains/mesa/native/util/build.rs" = 0
 "toolchains/mesa/native/util/lib.rs" = 0
 "ui/desktop/src/outputs.rs" = 0
+"ui/desktop/src/tiling.rs" = 0
+"ui/desktop/src/groups.rs" = 0
+"ui/desktop/src/launch_rules.rs" = 0
 "ui/desktop/tests/fullscreen.rs" = 0
 "ui/desktop/tests/gpu_content.rs" = 0
 "ui/desktop/tests/outputs.rs" = 0
@@ -1141,9 +1117,9 @@ version = 1
 "kernel/src/nvme_device.rs" = 4
 "kernel/src/nvme_service.rs" = 0
 "kernel/src/nvme_storage.rs" = 0
-"kernel/src/remote_control.rs" = 3
+"kernel/src/remote_control.rs" = 2
 "kernel/src/shutdown_chord.rs" = 0
-"kernel/src/system_power.rs" = 0
+"kernel/src/system_power.rs" = 1 # Firmware reset descriptor validated during ACPI discovery.
 "kernel/src/usb_audio.rs" = 0
 "kernel/src/usb_device/cameras.rs" = 8
 "kernel/src/usb_device.rs" = 6

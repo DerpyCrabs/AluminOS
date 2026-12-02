@@ -58,3 +58,106 @@ fn resize_handle_stays_reachable_after_title_drag() {
  let clipped=d.add_window(Rect{x:500,y:370,width:100,height:100},Color::rgba(0,0,0,255)).unwrap();
  assert!(d.set_resizable(clipped,true).is_err());
 }
+
+#[test]
+fn shell_drag_can_cancel_or_snap_to_the_pointer_output() {
+    let mut desktop = Desktop::new(512, 384).unwrap();
+    let original = Rect { x: 40, y: 50, width: 200, height: 180 };
+    let window = desktop.add_window(original, Color::rgba(200, 0, 0, 255)).unwrap();
+    let strip = Frame::new(200, 180, 800).unwrap().freeze().unwrap();
+    desktop.set_decoration(window, 7, 1, strip,
+        vec![(105, Rect { x: 0, y: 0, width: 100, height: 30 })]).unwrap();
+    motion(&mut desktop, 60, 60);
+    press(&mut desktop, true);
+    motion(&mut desktop, 510, 100);
+    assert!(desktop.cancel_gesture().unwrap());
+    desktop.snap_drag_at_release().unwrap();
+    press(&mut desktop, false);
+    assert_eq!(desktop.bounds(window), Some(original));
+
+    motion(&mut desktop, 60, 60);
+    press(&mut desktop, true);
+    motion(&mut desktop, 510, 100);
+    desktop.snap_drag_at_release().unwrap();
+    press(&mut desktop, false);
+    assert_eq!(desktop.bounds(window), Some(Rect { x: 260, y: 8, width: 244, height: 328 }));
+}
+
+#[test]
+fn dropping_on_workspace_button_moves_group_and_preserves_floating_position() {
+    let mut desktop = Desktop::new(512, 384).unwrap();
+    let original = Rect { x: 40, y: 50, width: 200, height: 180 };
+    let a = desktop.add_window(original, Color::rgba(200, 0, 0, 255)).unwrap();
+    let b = desktop.add_window(original, Color::rgba(0, 100, 0, 255)).unwrap();
+    desktop.merge_groups(b, a).unwrap();
+    let button = Rect { x: 60, y: 350, width: 60, height: 32 };
+    desktop.set_shell_interactive_regions(vec![button]).unwrap();
+    let mut frame = desktop.capture_shell_frame().unwrap();
+    frame.controls.push((0x10002, button));
+    let image = Frame::new(512, 384, 2048).unwrap().freeze().unwrap();
+    desktop.publish_shell_frame(frame, image).unwrap();
+    motion(&mut desktop, 60, 60);
+    press(&mut desktop, true);
+    motion(&mut desktop, 85, 360);
+    let mut preview = desktop.clone();
+    assert!(!preview.update_workspace_hover(100).unwrap());
+    assert!(!preview.update_workspace_hover(1_800_000_099).unwrap());
+    assert!(preview.update_workspace_hover(1_800_000_100).unwrap());
+    assert_eq!(preview.active_workspace(0), 2);
+    assert_eq!(preview.pointer_capture(), Some(b));
+    let mut cancelled = preview.clone();
+    assert!(cancelled.cancel_gesture().unwrap());
+    assert_eq!(cancelled.window_workspace(b), Some(1));
+    preview.snap_drag_at_release().unwrap();
+    press(&mut preview, false);
+    assert_eq!(preview.input_bounds(b), Some(original));
+    assert_eq!(preview.window_workspace(b), Some(2));
+    desktop.snap_drag_at_release().unwrap();
+    press(&mut desktop, false);
+    assert_eq!(desktop.input_window_ids().count(), 0);
+    desktop.switch_workspace(0, 2).unwrap();
+    assert_eq!(desktop.input_bounds(b), Some(original));
+    desktop.select_group_tab(a).unwrap();
+    assert_eq!(desktop.input_bounds(a), Some(original));
+}
+
+#[test]
+fn dragging_selected_tab_detaches_only_that_window_on_release() {
+    let mut desktop = Desktop::new(512, 384).unwrap();
+    let original = Rect { x: 40, y: 50, width: 180, height: 140 };
+    let a = desktop.add_window(original, Color::rgba(100, 0, 0, 255)).unwrap();
+    let b = desktop.add_window(original, Color::rgba(0, 100, 0, 255)).unwrap();
+    desktop.merge_groups(b, a).unwrap();
+    let strip = Frame::new(180, 140, 720).unwrap().freeze().unwrap();
+    let tab = Rect { x: 0, y: 0, width: 100, height: 30 };
+    desktop.set_decoration(b, 7, 1, strip, vec![(106, tab)]).unwrap();
+    motion(&mut desktop, 60, 60);
+    press(&mut desktop, true);
+    motion(&mut desktop, 280, 160);
+    assert_eq!(desktop.window_group(b).unwrap().tabs(), &[a, b]);
+    desktop.snap_drag_at_release().unwrap();
+    press(&mut desktop, false);
+    assert_eq!(desktop.window_group(b).unwrap().tabs(), &[b]);
+    assert_eq!(desktop.input_bounds(a), Some(original));
+    assert_eq!(desktop.input_bounds(b), Some(Rect { x: 260, y: 150, ..original }));
+}
+
+#[test]
+fn cancel_drag_from_inactive_tab_restores_selection_and_placement() {
+    let mut desktop = Desktop::new(512, 384).unwrap();
+    let bounds = Rect { x: 40, y: 50, width: 180, height: 140 };
+    let a = desktop.add_window(bounds, Color::rgba(100, 0, 0, 255)).unwrap();
+    let b = desktop.add_window(bounds, Color::rgba(0, 100, 0, 255)).unwrap();
+    desktop.merge_groups(b, a).unwrap();
+    let strip = Frame::new(180, 140, 720).unwrap().freeze().unwrap();
+    desktop.set_decoration(b, 7, 1, strip, vec![(105, Rect { x: 0, y: 0, width: 80, height: 30 })]).unwrap();
+    motion(&mut desktop, 60, 60);
+    press(&mut desktop, true);
+    assert_eq!(desktop.pointer_capture(), Some(a));
+    motion(&mut desktop, 280, 160);
+    assert!(desktop.cancel_gesture().unwrap());
+    press(&mut desktop, false);
+    assert_eq!(desktop.window_group(a).unwrap().tabs(), &[a, b]);
+    assert_eq!(desktop.focused(), Some(b));
+    assert_eq!(desktop.input_bounds(b), Some(bounds));
+}

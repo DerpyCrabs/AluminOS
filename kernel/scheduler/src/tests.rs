@@ -55,6 +55,7 @@ fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
     Some(Box::new(Slot {
         observation: None,
         dispatch_time: DispatchTime::default(),
+        cpu_clock: None,
         id: ThreadId(identity().unwrap()),
         state,
         context: context::Context::default(),
@@ -542,4 +543,18 @@ fn observed_wait_reports_wake_before_redispatch() {
     assert_eq!(observation.state(), "waiting");
     assert_eq!(wake_slots(&mut slots, token.0, false), 1);
     assert_eq!(observation.state(), "ready");
+}
+
+#[test]
+fn task_cpu_clock_excludes_waits_between_dispatches() {
+    let clock = TaskCpuClock::default();
+    let mut time = DispatchTime { completed_ns: 10, started_ns: 40 };
+    clock.start(&time);
+    assert_eq!(clock.read(|| 48), 18);
+    time.finish(50);
+    clock.stop(time.completed_ns);
+    assert_eq!(clock.read(|| 5000), 20);
+    time.started_ns = 6000;
+    clock.start(&time);
+    assert_eq!(clock.read(|| 6005), 25);
 }

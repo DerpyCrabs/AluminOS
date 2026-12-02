@@ -8,6 +8,4 @@ aluminos-browser-services = { path = "../../personality/browser-services" }
 aluminos-browser-runtime = {path = "../../personality/browser-runtime"}
 aluminos-http = {path = "../../services/http"}
 aluminos-network = {path = "../../services/network"}
-aluminos-derp = {path = "../../apps/derp"}
-aluminos-derp-desktop = {path = "../../personality/derp-desktop"}
 aluminos-filesystem = {path = "../../services/filesystem"}

@@ -75,14 +75,6 @@ def build():
     sys.path.insert(0,str(cxx/'current'))
     from mlibc_bulk_read import ensure_sdk
     ensure_sdk(sdk)
-    # Source and artifact identities make unchanged frontend work incremental.
-    shell=ROOT/'ui/shell-web';assets=ROOT/'target/shell-web/dist'
-    receipt=ROOT/'target/shell-web/build.json'
-    inputs=digest_tree(shell)
-    previous=json.loads(receipt.read_text()) if receipt.exists() else {}
-    if previous.get('inputs')!=inputs or not assets.is_dir() or previous.get('outputs')!=digest_tree(assets):
-        run(['python3',str(shell/'build.py')])
-        write_json(receipt,dict(inputs=inputs,outputs=digest_tree(assets)))
     application_command=['python3','toolchains/cxx/current/rebuild-engine.py','--desktop']
     def applications():
         output=run(application_command)
@@ -93,7 +85,7 @@ def build():
          ROOT/'personality/libc/patches/sdl-aluminos.patch',
          ROOT/'personality/libc/bridge',ROOT/'personality/libc/runtime/bridge',
          ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
-         ROOT/'personality/libc/browser/include',ROOT/'personality/derp-desktop',
+         ROOT/'personality/libc/browser/include',
          ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
         applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
         dependency=dict(command=application_command, arch=config['arch'],
@@ -104,8 +96,7 @@ def build():
         ignored_sources=[cxx/'current/freeze.py',cxx/'current/test_freeze.py'])
     environment=dict(os.environ)
     # Private component interfaces; users select the machine, not its parts.
-    environment.update(ALUMINOS_CURRENT_ENGINE=selector,
-        ALUMINOS_SHELL_ASSETS=str(assets))
+    environment.update(ALUMINOS_CURRENT_ENGINE=selector)
     output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine',MACHINE],environment)
     fat=Path(next(line.removeprefix('FAT directory: ') for line in reversed(output.splitlines()) if line.startswith('FAT directory: ')))
     receipt=dict(fat=str(fat),files=digest_tree(fat),engine=selector,hardware=config)

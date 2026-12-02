@@ -126,20 +126,113 @@ pub struct FocusChange {
 /// Each paste is an independent owned snapshot. Allocations follow alloc policy.
 #[derive(Default)]
 pub struct Clipboard {
+    generation: u64,
     text: Option<String>,
+    history: Vec<(u64, String)>,
 }
 impl Clipboard {
     pub const fn new() -> Self {
-        Self { text: None }
+        Self { generation: 0, text: None, history: Vec::new() }
     }
     pub fn set(&mut self, text: String) {
+        self.generation = self.generation.saturating_add(1);
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
+        if text.len() <= MAX_BYTES && self.generation < u64::MAX {
+            self.history.retain(|(_, previous)| previous != &text);
+            let mut retained = text.len();
+            let count = self.history.iter().take(31).take_while(|(_, item)| {
+                retained += item.len();
+                retained <= MAX_BYTES
+            }).count();
+            self.history.truncate(count);
+            self.history.insert(0, (self.generation, text.clone()));
+        }
         self.text = Some(text);
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn set_if_current(&mut self, generation: u64, text: String) -> Option<u64> {
+        if self.generation != generation || generation >= u64::MAX - 1 {
+            return None;
+        }
+        // Expiring password-manager writes must never enter clipboard history.
+        self.generation += 1;
+        self.text = Some(text);
+        Some(self.generation)
+    }
+    pub fn history_preview(&self, index: usize) -> Option<(u64, String)> {
+        let (id, text) = self.history.get(index)?;
+        let preview = text.chars().take(100).map(|c| if c.is_control() { ' ' } else { c }).collect();
+        Some((*id, preview))
+    }
+
+    pub fn restore_history(&mut self, id: u64) -> bool {
+        let Some((_, text)) = self.history.iter().find(|(entry, _)| *entry == id) else { return false; };
+        let text = text.clone();
+        self.set(text);
+        true
+    }
+
+    pub fn clear_if_current(&mut self, generation: u64) {
+        if generation != 0 && generation == self.generation {
+            self.clear();
+        }
     }
     pub fn paste(&self) -> Option<String> {
         self.text.clone()
     }
     pub fn clear(&mut self) {
+        self.generation = self.generation.saturating_add(1);
         self.text = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemNotice {
+    NetworkConnected,
+    NetworkDisconnected,
+}
+
+#[derive(Default)]
+pub struct Notifications {
+    history: Vec<(u64, SystemNotice)>,
+    revision: u64,
+    quiet: bool,
+    online: Option<bool>,
+    toast: Option<(u64, u64)>,
+}
+
+impl Notifications {
+    pub const fn new() -> Self {
+        Self { history: Vec::new(), revision: 0, quiet: false, online: None, toast: None }
+    }
+
+    pub fn observe_network(&mut self, online: bool, now_ms: u64) {
+        if self.toast.is_some_and(|(_, until)| now_ms >= until) { self.toast = None; self.revision += 1; }
+        if self.online.replace(online).is_some_and(|previous| previous != online) {
+            self.revision += 1;
+            if self.history.len() == 64 { self.history.remove(0); }
+            let event = if online { SystemNotice::NetworkConnected } else { SystemNotice::NetworkDisconnected };
+            self.history.push((self.revision, event));
+            if !self.quiet { self.toast = Some((self.revision, now_ms.saturating_add(4500))); }
+        }
+    }
+
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn toast(&self) -> Option<u64> { self.toast.map(|(id, _)| id) }
+    pub fn quiet(&self) -> bool { self.quiet }
+    pub fn entries(&self) -> impl Iterator<Item = (u64, SystemNotice)> + '_ {
+        self.history.iter().rev().copied()
+    }
+    pub fn toggle_quiet(&mut self) { self.quiet = !self.quiet; if self.quiet { self.toast = None; } self.revision += 1; }
+    pub fn clear(&mut self) { self.history.clear(); self.toast = None; self.revision += 1; }
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        let Some(index) = self.history.iter().position(|(key, _)| *key == id) else { return false };
+        self.history.remove(index);
+        if self.toast() == Some(id) { self.toast = None; }
+        self.revision += 1;
+        true
     }
 }
 
@@ -154,6 +247,7 @@ pub struct Interaction {
     input_method: InputMethod,
     pinyin: String,
     clipboard: Clipboard,
+    notifications: Notifications,
 }
 impl Interaction {
     pub const fn new() -> Self {
@@ -164,8 +258,11 @@ impl Interaction {
             input_method: InputMethod::Latin,
             pinyin: String::new(),
             clipboard: Clipboard::new(),
+            notifications: Notifications::new(),
         }
     }
+
+    pub fn notifications(&mut self) -> &mut Notifications { &mut self.notifications }
 
     pub fn clipboard(&mut self) -> &mut Clipboard {
         &mut self.clipboard
@@ -203,6 +300,15 @@ impl Interaction {
 
     pub fn input_method(&self) -> InputMethod {
         self.input_method
+    }
+
+    /// Shell selection after focus moves to the keyboard menu. An outstanding
+    /// preedit still belongs to its frontend until it receives cancellation.
+    pub fn select_idle_input_method(&mut self, method: InputMethod) -> bool {
+        if self.input_method == method { return true; }
+        if self.acute || !self.pinyin.is_empty() { return false; }
+        self.input_method = method;
+        true
     }
 
     /// Called by the system focus owner. Apply the returned cancellation before

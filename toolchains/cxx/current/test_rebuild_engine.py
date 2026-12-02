@@ -48,7 +48,7 @@ class Rebuild(unittest.TestCase):
             (sdk/'host-browser').write_text('SDK changed');build();self.assertEqual(len(calls),3)
             manifest.write_text('tampered package');build();self.assertEqual(len(calls),4)
             for count, path in enumerate(('personality/libc/browser/include/aluminos/browser-stream-v2.h',
-                                          'personality/derp-desktop/ScriptValues.h'), start=5):
+                                          'personality/browser-shell/NativeBridge.cpp'), start=5):
                 header = self.root/path
                 header.parent.mkdir(parents=True, exist_ok=True)
                 header.write_text('updated browser input')

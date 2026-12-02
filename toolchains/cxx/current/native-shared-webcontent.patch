@@ -139,3 +139,28 @@
      if (m_requested_close)
          return;
  
+--- a/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
++++ b/Libraries/LibWeb/HTML/WorkerAgentParent.cpp
+@@ -86,7 +86,12 @@
+ 
+     // NB: A dedicated worker always runs in the process of its owner, and the browser process picks that of a shared one.
++#ifdef AK_OS_ALUMINOS
++    // Both worker types run in this address space and can claim the parked channel end.
++    auto placement = MessagePort::WorkerMayBeInOtherProcess::No;
++#else
++    auto placement = m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes;
++#endif
+-    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(realm,
+-        m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes));
++    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(realm, placement));
+     m_parked_end_token = parked_end_token;
+ 
+     // FIXME: Specification says this supposed to happen in step 11 of onComplete handler defined in https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
+@@ -150,5 +155,7 @@
+     // NB: This is before any script can use the port, so that it finds out right now whether its peer is in this process.
++#ifndef AK_OS_ALUMINOS
+     if (!started_agent.is_hosted_in_this_process)
+         give_up_on_parked_end();
++#endif
+ }
+ 

@@ -3,6 +3,26 @@
 #include "vk_device.h"
 #include "nvk_native_triangle.h"
 #include <string.h>
+#include <stdlib.h>
+
+struct aluminos_group_surface {
+   struct aluminos_nvk_target target;
+   VkDescriptorSet set;
+   struct aluminos_group_surface *next;
+};
+
+static void release_groups(VkDevice device, struct aluminos_nvk_compositor *c,
+                           struct aluminos_group_surface **head)
+{
+   while (*head) {
+      struct aluminos_group_surface *group = *head;
+      *head = group->next;
+      if (group->set) aluminos_nvk_compositor_unbind(device, c, group->set);
+      aluminos_nvk_target_destroy(device, &group->target);
+      free(group);
+   }
+}
+
 static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice device,
                              const VkPhysicalDeviceMemoryProperties *heaps,
                              const VkMemoryRequirements *requirements,
@@ -41,7 +61,7 @@ VkResult aluminos_nvk_target_create(VkDevice device, const VkPhysicalDeviceMemor
       .imageType = VK_IMAGE_TYPE_2D, .format = format,
       .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
    CHECK(vk->CreateImage(device, &image_info, NULL, &t.image));
    VkMemoryRequirements requirements;
@@ -64,6 +84,7 @@ fail:
 void aluminos_nvk_compositor_destroy(VkDevice device, struct aluminos_nvk_compositor *c)
 {
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
+   release_groups(device, c, &c->groups);
    if (c->descriptors) vk->DestroyDescriptorPool(device, c->descriptors, NULL);
    for (unsigned i = 0; i < 2; i++) if (c->pipelines[i]) vk->DestroyPipeline(device, c->pipelines[i], NULL);
    if (c->layout) vk->DestroyPipelineLayout(device, c->layout, NULL);
@@ -236,6 +257,7 @@ VkResult aluminos_nvk_compositor_record_rows(VkDevice device, VkCommandBuffer cm
                   2.0f * d->width / t->width, 2.0f * d->height / t->height},
          .offset = {(int32_t)d->source_x - (int32_t)d->x, (int32_t)d->source_y - (int32_t)d->y, 0, 0} };
       memcpy(push.color, d->color, sizeof(push.color));
+      if (d->texture) push.color[3] = d->flattened ? d->opacity / 255.0f : 1.0f;
       vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipelines[d->texture ? 0 : 1]);
       if (d->texture) vk->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->layout, 0, 1, &d->texture, 0, NULL);
       vk->CmdPushConstants(cmd, c->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
@@ -243,4 +265,75 @@ VkResult aluminos_nvk_compositor_record_rows(VkDevice device, VkCommandBuffer cm
    }
    vk->CmdEndRenderPass(cmd);
    return VK_SUCCESS;
+}
+
+// Both session owners have retired the previous command buffer before recording.
+// Each isolated root retains one sampled color attachment until that fence.
+VkResult aluminos_nvk_compositor_record_groups(VkDevice device, VkCommandBuffer cmd,
+   const VkPhysicalDeviceMemoryProperties *heaps, struct aluminos_nvk_compositor *c,
+   const struct aluminos_nvk_target *target, struct aluminos_nvk_draw *draws,
+   uint32_t count, uint32_t first, uint32_t end)
+{
+   struct aluminos_group_surface **next = &c->groups;
+   uint32_t written = 0;
+   for (uint32_t i = 0; i < count;) {
+      if (!draws[i].layer) {
+         draws[written++] = draws[i++];
+         continue;
+      }
+      uint32_t start = i, left = target->width, top = target->height, right = 0, bottom = 0;
+      const uint64_t layer = draws[i].layer;
+      const uint32_t opacity = draws[i].opacity;
+      while (i < count && draws[i].layer == layer) {
+         struct aluminos_nvk_draw *d = &draws[i++];
+         if (d->opacity != opacity || opacity > 255 || !d->width || !d->height ||
+             d->x >= target->width || d->y >= target->height ||
+             d->width > target->width - d->x || d->height > target->height - d->y)
+            return VK_ERROR_INITIALIZATION_FAILED;
+         if (left > d->x) left = d->x;
+         if (top > d->y) top = d->y;
+         if (right < d->x + d->width) right = d->x + d->width;
+         if (bottom < d->y + d->height) bottom = d->y + d->height;
+      }
+      if (top >= end || bottom <= first || !opacity) continue;
+      uint32_t width = right - left, height = bottom - top;
+      struct aluminos_group_surface *group = *next;
+      if (group && (group->target.width != width || group->target.height != height)) {
+         release_groups(device, c, next);
+         group = NULL;
+      }
+      if (!group) {
+         *next = group = calloc(1, sizeof(*group));
+         if (!group) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         VkResult status = aluminos_nvk_target_create(device, heaps, c, width, height, &group->target);
+         if (status == VK_SUCCESS) {
+            struct aluminos_nvk_texture view = {.view = group->target.view};
+            status = aluminos_nvk_compositor_bind(device, c, &view, &group->set);
+         }
+         if (status != VK_SUCCESS) {
+            release_groups(device, c, next);
+            return status;
+         }
+      }
+      next = &group->next;
+      for (uint32_t j = start; j < i; j++) {
+         draws[j].x -= left;
+         draws[j].y -= top;
+      }
+      VkResult status = aluminos_nvk_compositor_record_rows(device, cmd, c, &group->target,
+         &draws[start], i-start, 0, height);
+      if (status != VK_SUCCESS) return status;
+      VkImageMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
+         .oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+         .image=group->target.image, .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+      vk_device_from_handle(device)->dispatch_table.CmdPipelineBarrier(cmd,
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+         0, 0, NULL, 0, NULL, 1, &barrier);
+      draws[written++] = (struct aluminos_nvk_draw){.x=left,.y=top,.width=width,.height=height,
+         .source_width=width,.source_height=height,.texture=group->set,.flattened=true,.opacity=opacity};
+   }
+   release_groups(device, c, next);
+   return aluminos_nvk_compositor_record_rows(device, cmd, c, target, draws, written, first, end);
 }

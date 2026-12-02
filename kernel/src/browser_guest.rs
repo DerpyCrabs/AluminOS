@@ -14,6 +14,30 @@ use core::{ffi::{c_char, c_void}, fmt::Write, ptr,
 
 use crate::application_runtime::{Runtime,RUNTIME,THREADS,services};
 
+// A watchdog owns a reference until its monitor joins. Thread IDs are never reused.
+static SCRIPT_CLOCKS: spin::Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Arc<aluminos_scheduler::TaskCpuClock>>> =
+    spin::Mutex::new(alloc::collections::BTreeMap::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_script_clock_acquire() -> u64 {
+    let scheduler = current_scheduler();
+    let id = scheduler.current_id().get();
+    let clock = scheduler.current_cpu_clock().expect("WebContent owner task");
+    assert!(SCRIPT_CLOCKS.lock().insert(id, clock).is_none());
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_script_clock_read(id: u64) -> u64 {
+    let clock = SCRIPT_CLOCKS.lock().get(&id).cloned().expect("registered script clock");
+    clock.read(|| services().expect("browser services").host.now_ns())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_script_clock_release(id: u64) {
+    SCRIPT_CLOCKS.lock().remove(&id).expect("registered script clock");
+}
+
 pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
     if !context_ok() || arch::runtime::current_cpu_index()!=Some(0){return None;}
     let id=current_scheduler().current_id();Some((id,id==initial().id))
@@ -512,13 +536,14 @@ fn setup(boot: Boot) -> Started {
 
     let envp = {
         let root=Box::leak(Box::new(*b"ALUMINOS_PROFILE_ROOT=/home/browser/profiles\0"));
-        Box::leak(Box::new([root.as_mut_ptr().cast::<c_char>(),ptr::null_mut()]))
+        let downloads = Box::leak(Box::new(*b"XDG_DOWNLOAD_DIR=/home/browser/Downloads\0"));
+        Box::leak(Box::new([root.as_mut_ptr().cast::<c_char>(), downloads.as_mut_ptr().cast::<c_char>(), ptr::null_mut()]))
     };
     let streams = [Some((require(backend.empty_input()),Access::Read)),
         Some((require(backend.diagnostic_sink()),Access::Write)),
         Some((require(backend.diagnostic_sink()),Access::Write))];
     let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe {Runtime::new(backend,Config {
-        startup:Startup {argc:1,argv:argv.as_mut_ptr(),envc:1,envp:envp.as_mut_ptr()},cwd:b"/",fini,
+        startup:Startup {argc:1,argv:argv.as_mut_ptr(),envc:envp.len()-1,envp:envp.as_mut_ptr()},cwd:b"/",fini,
         allocator:Allocator {allocate:aluminos_personality_path_allocate,free:aluminos_personality_path_free},
         stat:StatPolicy {volumes: &[aluminos_libc_native_runtime::activation::StorageDevice{storage:0,device:1},aluminos_libc_native_runtime::activation::StorageDevice{storage:1,device:2}],principal:Principal {uid:1000,gid:1000},block_size:4096,
             read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:2},
@@ -761,7 +786,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             }
             started.owner.shutdown_input();
             native_failure(format_args!("system-shutdown completed"));
-            crate::remote_control::finish_shutdown();
+            crate::system_power::finish_shutdown();
             arch::halt();
         }
         let before = services().unwrap_or_else(||fatal()).host.now_ns();
@@ -923,13 +948,19 @@ pub unsafe fn run(
         }
         home_services.after_run();
         require(host.dispatch());
+        if crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some()) {
+            crate::acpi_guest::power_reading(host);
+        }
         if let Some(device) = wifi.as_mut() {
             match device.poll_association(host) {
                 Ok(Some(aid)) => native_failure(format_args!("Wi-Fi associated aid={aid}")),
                 Err(error) => native_failure(format_args!("Wi-Fi association failed={error:?} tx={:?}", device.management_status)),
                 Ok(None) => {}
             }
-            if let Some(request) = crate::shell_native::take_wifi_request() {
+            let scanning = device.poll_rescan(host).unwrap_or_else(|error| {
+                native_failure(format_args!("Wi-Fi scan failed={error:?}")); false
+            });
+            if !scanning && let Some(request) = crate::shell_native::take_wifi_request() {
                 let result = device.authenticate_selected(host, request.bssid);
                 native_failure(format_args!("Wi-Fi authentication submitted={result:?}"));
                 if result.is_ok() { device.profile = Some(request.profile); }
@@ -941,7 +972,7 @@ pub unsafe fn run(
             // event delivery stays live even without a scheduler deadline.
             // The AX211 RX ring currently has a polling owner. Network replies
             // can arrive while every application task is waiting for input.
-            let next_deadline = if wifi.as_ref().is_some_and(|device| device.association.is_some()) {
+            let next_deadline = if wifi.as_ref().is_some_and(|device| device.association.is_some() || device.scanning()) {
                 let receive_poll = host.now_ns().saturating_add(2_000_000);
                 Some(next_deadline.map_or(receive_poll, |due| due.min(receive_poll)))
             } else { next_deadline };

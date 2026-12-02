@@ -249,7 +249,7 @@ fn exchange_boot_journal(host:&BootstrapHost, peer:aluminos_network::Endpoint,
             if let Some(config) = network.ipv4_configuration() {
                 // The management connection may finish before the journal collector
                 // responds. Return ownership of the controller before firmware reset.
-                if crate::remote_control::reboot_requested() {
+                if crate::system_power::reboot_requested() {
                     return Ok(Some((config, true)));
                 }
                 let id = match *connection {
@@ -447,7 +447,7 @@ impl NativeUsb {
                     service.advance(&mut self.controller)?;
                     network.poll(client, self.host.now_ns() / 1_000_000).map_err(backend)?;
                     if let Some(config) = network.ipv4_configuration() {
-                        if crate::remote_control::reboot_requested() {
+                        if crate::system_power::reboot_requested() {
                             result = Ok(Some((config, true)));
                             break;
                         }

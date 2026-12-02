@@ -61,6 +61,18 @@ class BrowserVolume(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'content mismatch'):
             volume.verify(self.image, files)
 
+    def test_desktop_settings_directory_survives_repeated_preparation(self):
+        digest = self.archive([('res/a', b'data', tarfile.REGTYPE)])
+        volume.create(self.bundle, digest, self.image)
+        volume.prepare_desktop_config_directory(self.image)
+        path = '/etc/aluminos/desktop.json'
+        settings = self.root/'desktop.json'
+        settings.write_bytes(b'{"version":1}')
+        volume.run(['debugfs', '-w', '-R', f'write {settings} {path}', str(self.image)])
+        volume.prepare_desktop_config_directory(self.image)
+        self.assertEqual(volume.debug(self.image, 'cat '+path), settings.read_bytes())
+        self.assertRegex(volume.debug(self.image, 'stat /etc/aluminos'), rb'User:\s+1000\s+Group:\s+1000')
+
     def test_complete_root_keeps_both_apps_and_private_game_state(self):
         digest = self.archive([('res/a', b'browser resource', tarfile.REGTYPE)])
         installed = {'native/quake/id1/pak0.pak': b'PACKzero',
@@ -178,7 +190,8 @@ class BrowserVolume(unittest.TestCase):
 
     def test_resource_upgrade_preserves_user_data_and_refuses_unowned_conflicts(self):
         import system_root_store as store
-        digest=self.archive([('res/keep',b'old',tarfile.REGTYPE),('res/remove',b'remove',tarfile.REGTYPE)])
+        large_resource = ('res/ui-bundle', b'x' * (8 * 1024 * 1024 + 1), tarfile.REGTYPE)
+        digest=self.archive([('res/keep',b'old',tarfile.REGTYPE),('res/remove',b'remove',tarfile.REGTYPE),large_resource])
         old=volume.create(self.bundle,digest,self.image)
         marker=self.root/'private';marker.write_bytes(b'private profile and save')
         for name in ('/home/browser/keep','/native/quake-user/keep','/res/unowned'):
@@ -190,7 +203,7 @@ class BrowserVolume(unittest.TestCase):
         owner=store.SystemRootStore(deployment)
         owner.publish(installed,old|paks,digest,'1'*32)
         active,receipt=owner.active(digest)
-        new_digest=self.archive([('res/keep',b'updated',tarfile.REGTYPE),('res/sub/new',b'new',tarfile.REGTYPE)])
+        new_digest=self.archive([('res/keep',b'updated',tarfile.REGTYPE),('res/sub/new',b'new',tarfile.REGTYPE),large_resource])
         new=volume.resources(self.bundle,new_digest)
         previous=store.previous_resources(active,receipt,new,new_digest)
         self.assertEqual(previous,old)

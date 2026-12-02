@@ -102,7 +102,7 @@ fn transient_output_contraction_restores_window_geometry_on_growth() {
  let mut d=Desktop::new(2366,1273).unwrap();let mut r=Registry::new(3);
  let wanted=Rect{x:48,y:88,width:720,height:520};
  let app=r.create(&mut d,WindowRole::Application,wanted,color()).unwrap();let w=r.window(app).unwrap();
- r.reflow_output(&mut d,323,258).unwrap();assert_eq!(d.bounds(w),Some(Rect{x:0,y:40,width:323,height:218}));
+ r.reflow_output(&mut d,323,258).unwrap();assert_eq!(d.bounds(w),Some(Rect{x:0,y:0,width:323,height:218}));
  r.reflow_output(&mut d,2366,1273).unwrap();assert_eq!(d.bounds(w),Some(wanted));
 }
 
@@ -136,30 +136,30 @@ fn output_reflow_negotiates_each_live_view_even_after_an_unfinished_previous_mod
  let c=r.create(&mut d,WindowRole::Application,bounds(),color()).unwrap();
  let stopped_later=r.begin_close(c).unwrap();
  let wa=r.window(a).unwrap();let wb=r.window(b).unwrap();let wc=r.window(c).unwrap();
- let expected=vec![(wa,Rect{x:0,y:40,width:640,height:440}),(wb,Rect{x:0,y:40,width:640,height:440})];
+ let expected=vec![(wa,Rect{x:0,y:0,width:640,height:440}),(wb,Rect{x:0,y:0,width:640,height:440})];
  let first=r.reflow_output(&mut d,640,480).unwrap();assert_eq!(first,expected);
  assert_eq!(first.iter().map(|(_,b)|(b.width,b.height-36)).collect::<Vec<_>>(),vec![(640,404),(640,404)]);
  assert!(!first.iter().any(|(w,_)|*w==wc));assert!(d.bounds(wc).is_some());
  // Growth restores preferred geometry, and still negotiates every live view
  // because a previous viewport delivery can remain queued/Busy.
- assert_eq!(r.reflow_output(&mut d,1280,720).unwrap(),vec![(wa,Rect{x:32,y:72,width:960,height:640}),(wb,Rect{x:100,y:100,width:720,height:520})]);
- assert_eq!(r.reflow_output(&mut d,800,600).unwrap(),vec![(wa,Rect{x:0,y:40,width:800,height:560}),(wb,Rect{x:80,y:80,width:720,height:520})]);
+ assert_eq!(r.reflow_output(&mut d,1280,720).unwrap(),vec![(wa,Rect{x:32,y:40,width:960,height:640}),(wb,Rect{x:100,y:100,width:720,height:520})]);
+ assert_eq!(r.reflow_output(&mut d,800,600).unwrap(),vec![(wa,Rect{x:0,y:0,width:800,height:560}),(wb,Rect{x:80,y:40,width:720,height:520})]);
  r.finish_close(&mut d,stopped_later,false).unwrap();
  assert_eq!(r.reflow_output(&mut d,640,480).unwrap().len(),3);
 }
 
 #[test]
-fn shell_reflow_keeps_full_title_below_panel_and_reopen_refits_closed_geometry() {
+fn shell_reflow_keeps_window_above_bottom_panel_and_reopen_refits_closed_geometry() {
  let mut d=Desktop::new(1024,768).unwrap();let mut r=Registry::new(3);
  let a=r.create(&mut d,WindowRole::Browser,Rect{x:32,y:72,width:960,height:640},color()).unwrap();
  let b=r.create(&mut d,WindowRole::Application,Rect{x:48,y:88,width:720,height:520},color()).unwrap();
  let old=r.view(b).unwrap();let token=r.begin_close(b).unwrap();r.finish_close(&mut d,token,true).unwrap();
  let wa=r.window(a).unwrap();
- assert_eq!(r.reflow_output(&mut d,640,480).unwrap(),vec![(wa,Rect{x:0,y:40,width:640,height:440})]);
+ assert_eq!(r.reflow_output(&mut d,640,480).unwrap(),vec![(wa,Rect{x:0,y:0,width:640,height:440})]);
  let fresh=r.reopen(&mut d,b).unwrap();assert_ne!(fresh,old);
  let b=d.bounds(r.window(b).unwrap()).unwrap();
- assert_eq!(b,Rect{x:0,y:40,width:640,height:440});
- assert_eq!(b.y+36,76);assert_eq!(b.height-36,404);
+ assert_eq!(b,Rect{x:0,y:0,width:640,height:440});
+ assert_eq!(b.y+36,36);assert_eq!(b.height-36,404);
 }
 
 #[test]
@@ -167,11 +167,11 @@ fn native_usable_area_fits_cascades_without_frontend_bounds_repair() {
  use aluminos_desktop::shell::fit_window;
  let d=Desktop::new(640,480).unwrap();
  let full=fit_window(&d,Rect{x:-10,y:0,width:800,height:600}).unwrap();
- assert_eq!(full,Rect{x:0,y:40,width:640,height:440});
+ assert_eq!(full,Rect{x:0,y:0,width:640,height:440});
  let requested=Rect{x:full.x+16,y:full.y+16,width:full.width-32,height:full.height-32};
- assert_eq!(fit_window(&d,requested),Ok(requested));assert_eq!(requested.y,56);
+ assert_eq!(fit_window(&d,requested),Ok(requested));assert_eq!(requested.y,16);
  assert!(fit_window(&d,Rect{height:36,..requested}).is_err());
- assert_ne!(fit_window(&d,Rect{y:0,..requested}).unwrap(),Rect{y:0,..requested});
+ assert_eq!(fit_window(&d,Rect{y:72,..requested}).unwrap().y,32);
 }
 
 #[test]
@@ -193,4 +193,23 @@ fn unsupported_shell_output_rejects_without_partial_desktop_mutation() {
  // The contract applies even when no placement would execute validation.
  let mut empty=Registry::new(3);let mut empty_desktop=Desktop::new(640,480).unwrap();
  assert!(empty.reflow_output(&mut empty_desktop,640,64).is_err());
+}
+
+#[test]
+fn closing_an_inactive_group_tab_keeps_the_selected_client_live_and_focused() {
+    let mut desktop = Desktop::new(512, 384).unwrap();
+    let mut registry = Registry::new(10);
+    let [first, second] = [(); 2].map(|_| {
+        registry.create(&mut desktop, WindowRole::Browser, bounds(), color()).unwrap()
+    });
+    let background = registry.window(first).unwrap();
+    let selected = registry.window(second).unwrap();
+    desktop.merge_groups(selected, background).unwrap();
+    let close = registry.begin_close(first).unwrap();
+    assert_eq!(registry.window(first), Some(background));
+    assert_eq!(desktop.focused(), Some(selected));
+    assert!(registry.finish_close(&mut desktop, close, true).unwrap());
+    assert_eq!(desktop.focused(), Some(selected));
+    assert_eq!(desktop.window_group(selected).unwrap().tabs(), &[selected]);
+    assert!(registry.view(first).is_none());
 }

@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 from namespace_oracle import prepare as prepare_journal
 
-LIMIT = 8 * 1024 * 1024
+LIMIT = 32 * 1024 * 1024
 FEATURES = 'none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize'
 
 
@@ -71,6 +71,22 @@ def metadata(image, names):
         if not row.startswith(prefix):raise ValueError('root metadata reply mismatch')
         result[name]=row[len(prefix):].decode()
     return result
+
+
+def prepare_desktop_config_directory(image):
+    """Provision the settings directory on a new or retained root transaction."""
+    for path, uid, mode in (('/etc', 0, '040755'), ('/etc/aluminos', 1000, '040700')):
+        stat = debug(image, 'stat '+path)
+        if b'Inode:' not in stat:
+            commands = (f'mkdir {path}\nset_inode_field {path} uid {uid}\n'
+                        f'set_inode_field {path} gid {uid}\nset_inode_field {path} mode {mode}\n')
+            run(['debugfs', '-w', '-f', '-', str(image)], input=commands.encode())
+            stat = debug(image, 'stat '+path)
+        if b'Type: directory' not in stat:
+            raise ValueError('invalid desktop configuration directory: '+path)
+        if path == '/etc/aluminos' and (not re.search(rb'User:\s+1000\s+Group:\s+1000\b', stat)
+                                       or not re.search(rb'Mode:\s+0700\b', stat)):
+            raise ValueError('invalid desktop configuration directory ownership')
 
 
 def verify(image, files):

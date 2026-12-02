@@ -309,10 +309,22 @@ impl WifiBoot {
     /// Beacon and probe-response headers have the same fixed part.
     pub fn survey(&mut self, host: &crate::acpi_host::BootstrapHost, mut index: usize, begin:u64,
                   console: &mut crate::board::Console) -> Result<usize, Error> {
+        let mut beacons = 0;
+        loop {
+            let (next, count, complete) = self.poll_survey(index, Some(console))?;
+            beacons += count;
+            if complete { return Ok(beacons); }
+            index = next;
+            if host.now_ns().saturating_sub(begin) >= 8_000_000_000 { return Err(Error::Backend); }
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(crate) fn poll_survey(&mut self, mut index: usize, mut console: Option<&mut crate::board::Console>)
+        -> Result<(usize, usize, bool), Error> {
         use core::fmt::Write;
         use aluminos_iwlwifi::context::{completion_slot, receive_buffer};
         let mut beacons = 0;
-        loop {
             let head = usize::from(self.rx_head()?);
             while index != head {
                 self.recycle_before(index)?;
@@ -330,17 +342,18 @@ impl WifiBoot {
                     self.recycle_before(index)?;
                     if notification[..4] != 0u32.to_le_bytes() { continue; }
                     return match aluminos_iwlwifi::nvm::scan_completed(0, &notification) {
-                        Some(true) => Ok(beacons),
+                        Some(true) => Ok((index, beacons, true)),
                         _ => Err(Error::Backend),
                     };
                 }
                 if header as u16 != 0xc1 || len < 104 { continue; }
                 let mut bytes = [0;4096];
                 let size = (len as usize - 4).next_multiple_of(4);
+                let payload = bytes.get_mut(..size).ok_or(Error::Bounds)?;
                 unsafe {
                     let id = self.memory.read_u16(slot).map_err(|_| Error::Bounds)?;
                     let base = receive_buffer(id).ok_or(Error::Bounds)?;
-                    self.memory.read_owned_payload(base+8, &mut bytes[..size]).map_err(|_| Error::Bounds)?;
+                    self.memory.read_owned_payload(base+8, payload).map_err(|_| Error::Bounds)?;
                 }
                 let mpdu_len = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
                 let Some(frame) = bytes[64..len as usize-4].get(..mpdu_len) else { continue };
@@ -349,7 +362,7 @@ impl WifiBoot {
                 let Some(end) = frame.len().checked_sub(trailer) else { continue };
                 if let Some(mut bss) = aluminos_iwlwifi::station::Bss::parse(&frame[..end], bytes[42]) {
                     beacons += 1;
-                    if let Ok(ssid) = core::str::from_utf8(bss.ssid()) {
+                    if let Some(console) = console.as_deref_mut() && let Ok(ssid) = core::str::from_utf8(bss.ssid()) {
                         writeln!(console,"AluminOS: AX211 BSS ssid={ssid:?} channel={} wpa2-psk={}", bss.channel, bss.wpa2_psk).ok();
                     }
                     if let Some(old) = self.networks.iter_mut().find(|n| n.bssid == bss.bssid) {
@@ -360,9 +373,8 @@ impl WifiBoot {
                     }
                 }
             }
-            if host.now_ns().saturating_sub(begin) >= 8_000_000_000 {return Err(Error::Backend);}
-            core::hint::spin_loop();
-        }
+        self.recycle_before(index)?;
+        Ok((index, beacons, false))
     }
 
     pub fn rx_head(&self) -> Result<u16, Error> {
@@ -443,6 +455,13 @@ impl WifiBoot {
     }
 
     pub fn poll_association(&mut self, host: &crate::acpi_host::BootstrapHost) -> Result<Option<u16>, Error> {
+        let result = self.poll_association_inner(host);
+        let connected = self.association.as_ref().filter(|state| state.network.is_some()).map(|state| state.bssid);
+        crate::shell_native::publish_wifi_link(connected);
+        result
+    }
+
+    fn poll_association_inner(&mut self, host: &crate::acpi_host::BootstrapHost) -> Result<Option<u16>, Error> {
         use aluminos_iwlwifi::{context::{completion_slot, next_rx_slot, receive_buffer},
             station::{management_reply, ManagementReply}};
         let Some(mut state) = self.association.take() else { return Ok(None) };

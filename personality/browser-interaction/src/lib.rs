@@ -380,6 +380,32 @@ impl<B: NativeServices> Runtime<B> {
         }
     }
 
+    pub fn clipboard_generation(&self) -> u64 {
+        let _call = self.enter();
+        let _mask = self.backend.enter_native();
+        self.backend.with_interaction(|i| i.clipboard().generation())
+    }
+
+    pub fn write_secret_clipboard(&self, generation: u64, size: usize, context: *mut c_void, copy: extern "C" fn(*mut c_void, *mut u8, usize)) -> u64 {
+        if size > 65536 { return 0; }
+        let _call = self.enter();
+        let mut bytes = {
+            let _mask = self.backend.enter_native();
+            alloc::vec![0; size]
+        };
+        copy(context, bytes.as_mut_ptr(), bytes.len());
+        let _mask = self.backend.enter_native();
+        String::from_utf8(bytes).ok().and_then(|text|
+            self.backend.with_interaction(|i| i.clipboard().set_if_current(generation, text))
+        ).unwrap_or(0)
+    }
+
+    pub fn clear_secret_clipboard(&self, generation: u64) {
+        let _call = self.enter();
+        let _mask = self.backend.enter_native();
+        self.backend.with_interaction(|i| i.clipboard().clear_if_current(generation));
+    }
+
     pub fn read_clipboard(&self, context: *mut c_void, receive: extern "C" fn(*mut c_void, *const u8, usize)) {
         let _call = self.enter();
         let text = {
@@ -483,6 +509,19 @@ macro_rules! export_browser_interaction {
         pub extern "C" fn aluminos_browser_v1_clipboard_write(size: usize, context: *mut core::ffi::c_void,
             copy: extern "C" fn(*mut core::ffi::c_void, *mut u8, usize)) {
             $slot.get().write_clipboard(size, context, copy)
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v1_clipboard_generation() -> u64 {
+            $slot.get().clipboard_generation()
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v1_clipboard_write_secret(generation: u64, size: usize, context: *mut core::ffi::c_void,
+            copy: extern "C" fn(*mut core::ffi::c_void, *mut u8, usize)) -> u64 {
+            $slot.get().write_secret_clipboard(generation, size, context, copy)
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v1_clipboard_clear_secret(generation: u64) {
+            $slot.get().clear_secret_clipboard(generation)
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v1_clipboard_read(context: *mut core::ffi::c_void,

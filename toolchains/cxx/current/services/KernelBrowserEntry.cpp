@@ -5,9 +5,16 @@
 // the dedicated GPU owner; CPU integration exercises the same service boundary.
 #include "NativeBrowser.h"
 #include "NativeBrowserViews.h"
+#include <LibWebView/WebUI/ApplicationWebUI.h>
+#include "DerpBirdController.h"
+#include "DerpBirdInspector.h"
+#include "DerpBirdValues.h"
+#include <LibWebView/HistoryVisitTransition.h>
 #ifdef ALUMINOS_CURRENT_DESKTOP
 #include "../fixtures/derpbird.h"
 extern "C" uint32_t aluminos_derpbird_qualification_requested();
+extern "C" bool aluminos_shell_close_derpbird_window(u64);
+extern "C" bool aluminos_shell_launch_derpbird_window(u8 const*, size_t, bool);
 #endif
 #include "NativeShellDocuments.h"
 #include "NativeInputEvents.h"
@@ -42,6 +49,7 @@ extern "C" u64 aluminos_shell_frame_v1_enter(u64);
 #include <AK/ConditionVariable.h>
 #include <AK/ThreadID.h>
 #include <AK/HashTable.h>
+#include <AK/Base64.h>
 #include <AK/Time.h>
 #include <AK/Mutex.h>
 #include "../../../../personality/browser-shell/Embedding.h"
@@ -52,6 +60,7 @@ extern "C" u64 aluminos_shell_frame_v1_enter(u64);
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Font/FontDatabase.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibJS/Runtime/VM.h>
@@ -66,10 +75,15 @@ struct Shared final : AtomicRefCounted<Shared> {
     Atomic<bool> ready { false }, stopping { false };
     Atomic<unsigned> queued { 0 }, document_events { 0 };
     // Published before ready; unchanged until after the component joins.
+    u64 next_media_query { 0 };
+    HashMap<u64, RefPtr<DerpBirdSourceDownload>> media_queries; // Frontend owner only.
     RefPtr<Core::WeakEventLoopReference> ui_loop;
     RefPtr<Core::WeakEventLoopReference> os_loop;
     NativeBrowserViews* views { nullptr }; // UI-owner-only, including shutdown.
     u64 view_id { 0 }; // Set before starting the frontend; immutable thereafter.
+    // Secret clipboard lifetime is owned by the OS loop, including teardown.
+    RefPtr<Core::Timer> secret_clipboard_timer;
+    u64 secret_clipboard_generation {};
     Mutex metadata_mutex;
     HashMap<u64, AluminosInteractionFrontendState> editors; // Scalar snapshots from the UI owner.
     struct RequestProfile { u64 view; AluminOSShell::ViewProfile descriptor; };
@@ -107,7 +121,12 @@ public:
         // that viewport at the surface origin. Scrolling changes the former,
         // not the offset from which the software presenter reads its pixels.
         content = Gfx::IntRect({}, content.size());
-        VERIFY(Gfx::IntRect({},surface->size()).contains(content));
+        // A configure can reach the compositor before its larger backing stores.
+        // Keep the last complete frame until a buffer covers the new viewport.
+        if (content.is_empty() || !Gfx::IntRect({}, surface->size()).contains(content)) {
+            release_buffer(context, id);
+            return;
+        }
         auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, surface->size()));
         surface->read_into_bitmap(*bitmap);
         // Copy on the compositor owner, then hand immutable pixels and the
@@ -132,6 +151,18 @@ private:
 };
 void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64 id)
 {
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    view.on_browser_window_close = [id] {
+        bool accepted = false;
+        return AluminOSShell::run_on_desktop([&] { accepted = aluminos_shell_close_derpbird_window(id); }) && accepted;
+    };
+    view.on_browser_window_request = [](String const& url, bool private_window) {
+        bool accepted = false;
+        return AluminOSShell::run_on_desktop([&] {
+            accepted = aluminos_shell_launch_derpbird_window(url.bytes().data(), url.bytes().size(), private_window);
+        }) && accepted;
+    };
+#endif
     view.on_clipboard_write = [shared](ByteString text) {
         if (auto owner = shared->os_loop->take()) {
             owner->deferred_invoke([shared, text = move(text)]() mutable {
@@ -141,6 +172,43 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
                 });
             });
         }
+    };
+    view.on_secret_copy = [shared](NativeBrowserView::SecretProvider provide, WebView::ViewImplementation::DerpBirdCompletion complete) {
+        auto owner = shared->os_loop->take();
+        if (!owner) { complete(Error::from_errno(ECANCELED)); return; }
+        owner->deferred_invoke([shared, provide = move(provide), complete = move(complete)]() mutable {
+            auto ui = shared->ui_loop->take();
+            if (!ui) return;
+            auto generation = aluminos_browser_v1_clipboard_generation();
+            ui->deferred_invoke([shared, generation, provide = move(provide), complete = move(complete)]() mutable {
+                if (shared->stopping.load()) { complete(Error::from_errno(ECANCELED)); return; }
+                auto password = provide();
+                if (password.is_error()) { complete(password.release_error()); return; }
+                auto owner = shared->os_loop->take();
+                if (!owner) { complete(Error::from_errno(ECANCELED)); return; }
+                owner->deferred_invoke([shared, generation, password = password.release_value(), complete = move(complete)]() mutable {
+                    u64 stamp = 0;
+                    if (!shared->stopping.load()) {
+                        stamp = aluminos_browser_v1_clipboard_write_secret(generation, password.bytes().size(), &password,
+                            [](void* context, u8* out, size_t size) {
+                                if (size) memcpy(out, static_cast<String*>(context)->bytes().data(), size);
+                            });
+                    }
+                    if (stamp) {
+                        shared->secret_clipboard_generation = stamp;
+                        shared->secret_clipboard_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [stamp] {
+                            aluminos_browser_v1_clipboard_clear_secret(stamp);
+                        });
+                        shared->secret_clipboard_timer->start();
+                    }
+                    if (auto ui = shared->ui_loop->take())
+                        ui->deferred_invoke([stamp, complete = move(complete)]() mutable {
+                            if (stamp) complete(JsonValue {});
+                            else complete(Error::from_errno(EAGAIN));
+                        });
+                });
+            });
+        });
     };
     view.on_clipboard_read = [shared, id](u64 request) {
         if (auto owner = shared->os_loop->take()) {
@@ -163,6 +231,7 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
     auto publish = [shared, &view, id] {
         if (shared->stopping.load()) return;
         auto snapshot = view.metadata();
+        if (view.report_to_browser_window) view.report_to_browser_window(snapshot);
         MutexLocker lock(shared->metadata_mutex);
         shared->metadata.set(id,move(snapshot));
     };
@@ -234,11 +303,49 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
         publish();
     };
 }
+extern "C" bool aluminos_derpbird_change_bookmarks(u8 const*, size_t, void*, bool (*)(void*, u8 const*, size_t));
+
 class Frontend final : public ComponentService {
 public:
     Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app)
         : m_shared(move(shared)), m_app(move(app)), m_views(m_shared->view_id)
     {
+        WebView::WebUI::add_application_page("bookmarks"_string, "Bookmarks"_string);
+        WebView::WebUI::add_application_page("history"_string, "History"_string);
+        WebView::ApplicationWebUI::set_callbacks({
+            .on_open = [this](u64 id, String const& host, WebView::IsPrivate) {
+                if (host.is_one_of("bookmarks"sv, "history"sv))
+                    m_library_pages.set(id);
+            },
+            .on_message = [this](u64 id, String name, JsonValue data) {
+                auto* page = library_page(id);
+                if (!page) return;
+                if (page->host() == "history"sv)
+                    handle_history_message(*page, name, data);
+                else
+                    handle_bookmark_message(*page, name, move(data));
+            },
+            .on_close = [this](u64 id) { m_library_pages.remove(id); }
+        });
+        m_views.bookmarks_changed = [this] { refresh_bookmarks(); };
+        m_views.menu_commands = [this](NativeBrowserView& tab) { return m_script_values.menu_commands(tab.page()); };
+        m_views.invoke_menu = [this](NativeBrowserView& tab, String const& id, JsonObject const& event) {
+            return m_script_values.invoke_menu(tab.page(), id, event);
+        };
+        m_script_values.menu_changed = [this] { m_views.refresh_browser_snapshot(); };
+        m_app->on_derpbird_scripts_changed = [this](JsonValue const& scripts) {
+            auto result = m_script_values.replace(scripts);
+            if (result.is_error()) dbgln("DerpBird script registry update failed: {}", result.error());
+        };
+        m_app->on_derpbird_value_request = [this](auto& page, auto& document, ByteBuffer payload, auto complete) {
+            auto reply = m_script_values.request(m_views, page, document, payload.bytes(), complete);
+            if (complete) complete(move(reply));
+        };
+        m_app->on_derpbird_audio_changed = [this](WebView::ViewImplementation& view) {
+            auto* tab = m_views.browser_tab(view.page().id());
+            if (tab && tab->report_to_browser_window)
+                tab->report_to_browser_window(tab->metadata());
+        };
         m_shared->views = &m_views;
         m_shared->ui_loop = Core::EventLoop::current_weak();
         m_shared->ready.store(true, AK::MemoryOrder::memory_order_release);
@@ -246,6 +353,12 @@ public:
     void shutdown() override
     {
         m_shared->stopping.store(true);
+        while (!m_shared->media_queries.is_empty())
+            m_shared->media_queries.begin()->value->cancel();
+        m_app->on_derpbird_value_request = nullptr;
+        m_app->on_derpbird_scripts_changed = nullptr;
+        m_app->on_derpbird_audio_changed = nullptr;
+        WebView::ApplicationWebUI::set_callbacks({});
         m_shared->views = nullptr;
         native_diagnostic("AluminOS: shutdown releasing browser views\n");
         m_views.clear();
@@ -254,6 +367,175 @@ public:
         native_diagnostic("AluminOS: shutdown released browser application\n");
     }
 private:
+    WebView::ApplicationWebUI* library_page(u64 id) const
+    {
+        if (!m_library_pages.contains(id)) return nullptr;
+        auto* ui = WebView::ApplicationWebUI::find(id);
+        if (!ui) return nullptr;
+        auto* tab = m_views.browser_tab(ui->page_id());
+        if (!tab || tab->page().web_ui() != ui || tab->traversable().has_uncommitted_navigation())
+            return nullptr;
+        return ui;
+    }
+    void publish_bookmarks(WebView::ApplicationWebUI& destination)
+    {
+        auto profile = m_views.browser_profile();
+        if (!profile) return;
+        auto* tab = m_views.browser_tab(destination.page_id());
+        if (!tab) return;
+        auto& settings = WebView::Application::settings();
+        auto mode = settings.appearance().show_bookmarks_bar;
+        JsonObject options;
+        options.set("mode"sv, mode == WebView::ShowBookmarksBar::Always ? "Always"sv
+            : mode == WebView::ShowBookmarksBar::OnHover ? "On hover"sv : "Never"sv);
+        auto const& tabs = settings.tab_settings();
+        options.set("available"sv, !tabs.vertical_tabs_enabled || !tabs.everything_in_sidebar);
+        options.set("private"sv, tab->is_private() == WebView::IsPrivate::Yes);
+        destination.send_to_page("bookmarkBar"_string, move(options));
+        destination.send_to_page("loadBookmarks"_string, *profile->bookmarks().get_array("items"sv));
+    }
+    void refresh_bookmarks()
+    {
+        for (auto id : m_library_pages) {
+            if (auto* ui = library_page(id); ui && ui->host() == "bookmarks"sv) publish_bookmarks(*ui);
+        }
+    }
+    static JsonObject const* find_bookmark(JsonArray const& items, String const& id)
+    {
+        for (auto const& item : items.values()) {
+            if (!item.is_object()) continue;
+            auto const& row = item.as_object();
+            if (row.get_string("id"sv) == id) return &row;
+            if (auto children = row.get_array("children"sv); children.has_value()) {
+                if (auto* found = find_bookmark(*children, id)) return found;
+            }
+        }
+        return nullptr;
+    }
+    void bookmark_action(WebView::ApplicationWebUI& page, NativeStorageProfile& profile, JsonObject const& data)
+    {
+        auto id = data.get_string("id"sv);
+        auto action = data.get_string("action"sv);
+        auto* tab = m_views.browser_tab(page.page_id());
+        if (!id.has_value() || !action.has_value() || !tab || !page.consume_user_activation()) return;
+        auto* chrome = m_views.find(tab->browser_window_id);
+        auto* row = find_bookmark(*profile.bookmarks().get_array("items"sv), *id);
+        if (!chrome || !row) return;
+        auto address_of = [](JsonObject const& item) -> Optional<URL::URL> {
+            auto address = item.get_string("url"sv);
+            if (!address.has_value() || item.get_string("type"sv) != "bookmark"sv) return {};
+            auto url = URL::Parser::basic_parse(*address);
+            if (!url.has_value() || !DerpBirdController::content_url(*url)) return {};
+            return url;
+        };
+        JsonArray urls;
+        if (*action == "Open all in tabs"sv) {
+            auto children = row->get_array("children"sv);
+            if (!children.has_value()) return;
+            for (auto const& entry : children->values()) {
+                if (!entry.is_object()) continue;
+                if (auto url = address_of(entry.as_object()); url.has_value()) urls.must_append(url->serialize());
+            }
+            if (chrome->open_bookmarks) chrome->open_bookmarks(move(urls), false);
+            return;
+        }
+        auto url = address_of(*row);
+        if (!url.has_value()) return;
+        if (*action == "Open in new tab"sv) {
+            urls.must_append(url->serialize());
+            if (chrome->open_bookmarks) chrome->open_bookmarks(move(urls), true);
+        } else if (*action == "Copy link"sv) {
+            if (chrome->on_clipboard_write) chrome->on_clipboard_write(WebView::url_text_to_copy(*url));
+        } else if (*action == "Open in private window"sv || (*action == "Open in new window"sv && tab->is_private() == WebView::IsPrivate::No)) {
+            if (chrome->on_browser_window_request) chrome->on_browser_window_request(url->serialize(), *action == "Open in private window"sv);
+        }
+    }
+    void handle_bookmark_message(WebView::ApplicationWebUI& page, String const& name, JsonValue data)
+    {
+        auto profile = m_views.browser_profile();
+        if (!profile) return;
+        if (name == "bookmarkAction"sv && data.is_object()) {
+            bookmark_action(page, *profile, data.as_object());
+            return;
+        }
+        if (name == "loadBookmarks"sv) {
+            publish_bookmarks(page);
+            return;
+        }
+        if (name == "setBookmarkBar"sv && data.is_object()) {
+            auto mode = data.as_object().get_string("mode"sv);
+            if (!mode.has_value() || !mode->is_one_of("Always"sv, "On hover"sv, "Never"sv)) return;
+            auto& settings = WebView::Application::settings();
+            auto appearance = settings.appearance();
+            appearance.show_bookmarks_bar = *mode == "Always"sv ? WebView::ShowBookmarksBar::Always
+                : *mode == "On hover"sv ? WebView::ShowBookmarksBar::OnHover : WebView::ShowBookmarksBar::Never;
+            settings.set_appearance(appearance);
+            refresh_bookmarks();
+            return;
+        }
+        if (!name.is_one_of("saveBookmark"sv, "moveItem"sv, "removeBookmark"sv) || !data.is_object()) return;
+        if (name == "saveBookmark"sv && data.as_object().get_string("type"sv) == "bookmark"sv) {
+            auto address = data.as_object().get_string("url"sv);
+            if (!address.has_value()) return;
+            auto parsed = URL::Parser::basic_parse(*address);
+            if (!parsed.has_value() || !DerpBirdController::content_url(*parsed)) return;
+            data.as_object().set("url"sv, parsed->serialize());
+        }
+        if (!DerpBirdController::change_bookmark(*profile, name, move(data))) return;
+        refresh_bookmarks();
+    }
+    void handle_history_message(WebView::ApplicationWebUI& page, String const& name, JsonValue const& data)
+    {
+        auto* tab = m_views.browser_tab(page.page_id());
+        if (!tab || !tab->browser_tab_profile || !data.is_object()) return;
+        auto const& request = data.as_object();
+        auto& store = tab->browser_tab_profile->history();
+        if (name == "loadHistoryEntries"sv) {
+            auto offset = request.get_integer<size_t>("offset"sv).value_or(0);
+            auto limit = min(request.get_integer<size_t>("limit"sv).value_or(50), 100uz);
+            auto query = request.get_string("query"sv).value_or(String {});
+            Vector<WebView::HistoryEntry> entries;
+            if (tab->is_private() == WebView::IsPrivate::No)
+                entries = store.list_entries(query, offset, limit + 1);
+            JsonArray rows;
+            for (size_t i = 0; i < min(entries.size(), limit); ++i) {
+                auto const& entry = entries[i];
+                auto url = URL::Parser::basic_parse(entry.url);
+                JsonObject row;
+                row.set("url"sv, entry.url);
+                row.set("title"sv, entry.title.value_or(String {}));
+                row.set("visitCount"sv, entry.visit_count);
+                row.set("lastVisitedTime"sv, entry.last_visited_time.milliseconds_since_epoch());
+                String site;
+                if (url.has_value() && url->host().has_value())
+                    site = url->host()->registrable_domain().value_or(MUST(String::from_utf8(url->serialized_host())));
+                row.set("siteKey"sv, move(site));
+                String icon;
+                if (entry.favicon_png.has_value()) {
+                    auto encoded = encode_base64(entry.favicon_png->bytes());
+                    if (!encoded.is_error()) icon = encoded.release_value();
+                }
+                row.set("faviconBase64Png"sv, move(icon));
+                rows.must_append(move(row));
+            }
+            JsonObject result;
+            result.set("entries"sv, move(rows));
+            result.set("requestId"sv, request.get_integer<i64>("requestId"sv).value_or(0));
+            result.set("offset"sv, offset);
+            result.set("query"sv, query);
+            result.set("hasMore"sv, entries.size() > limit);
+            page.send_to_page(name, move(result));
+        } else if (tab->is_private() == WebView::IsPrivate::No && name.is_one_of("removeHistoryEntry"sv, "forgetHistorySite"sv)) {
+            auto address = request.get_string("url"sv);
+            if (!address.has_value()) return;
+            auto parsed = URL::Parser::basic_parse(*address);
+            if (!parsed.has_value()) return;
+            if (name == "forgetHistorySite"sv) store.remove_entries_for_same_site(*parsed);
+            else store.remove_entry_for_url(*parsed);
+        }
+    }
+    DerpBirdValues m_script_values;
+    HashTable<u64> m_library_pages;
     NonnullRefPtr<Shared> m_shared;
     OwnPtr<NativeBrowser> m_app;
     NativeBrowserViews m_views;
@@ -334,6 +616,13 @@ bool wait_for(Function<bool()> predicate, AK::Duration bound)
     deadline->stop(); poll->stop();
     return predicate();
 }
+// End the dedicated loop on its owner while the frontend is still joining
+// WebContent. A renderer restart keeps the loop available for the next VM.
+void web_content_retired()
+{
+    if (root->shared->stopping.load())
+        Core::EventLoop::current().quit(0);
+}
 #ifdef ALUMINOS_CURRENT_DESKTOP
 void* compositor_main(void*)
 {
@@ -354,6 +643,7 @@ ErrorOr<void> stop_gpu_services()
 {
     bool failed = false;
     if (root->network) {
+        native_diagnostic("AluminOS: shutdown stopping network\n");
         root->network->request_stop();
         if (!wait_for([] { return root->network->finished(); },AK::Duration::from_seconds(5)))
             return Error::from_errno(ETIMEDOUT);
@@ -416,7 +706,7 @@ ErrorOr<void> start_gpu_services(Gfx::SystemFontProvider& fonts)
     if (!root->network_ready.load()) return Error::from_errno(EIO);
     WebView::Process::set_native_factory(browser_service_factory(fonts,*gpu,
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return kernel_gpu_renderer_backend(); },
-        kernel_gpu_renderer_presentation, root->network_http, root->network_loop, root->web_loop));
+        kernel_gpu_renderer_presentation, root->network_http, root->network_loop, root->web_loop, web_content_retired));
     return {};
 }
 #endif
@@ -428,7 +718,7 @@ public:
 };
 class WebHost final : public ComponentService {
 public:
-    void shutdown() override { }
+    void shutdown() override { native_diagnostic("AluminOS: WebContent event loop stopped\n"); }
 };
 
 ErrorOr<void> start_web_host()
@@ -465,6 +755,7 @@ ErrorOr<void> start_web_host()
 ErrorOr<void> stop_desktop_services()
 {
     if (root->web_host) {
+        native_diagnostic("AluminOS: shutdown stopping web_host\n");
         root->web_host->request_stop();
         if (!wait_for([] { return root->web_host->finished(); }, AK::Duration::from_seconds(5)))
             return Error::from_errno(ETIMEDOUT);
@@ -478,6 +769,7 @@ ErrorOr<void> stop_desktop_services()
     if (aluminos_gpu_v1_available()) return stop_gpu_services();
 #endif
     if (!root->cpu_services) return {};
+    native_diagnostic("AluminOS: shutdown stopping cpu_services\n");
     root->cpu_services->request_stop();
     if (!wait_for([] { return root->cpu_services->finished(); },AK::Duration::from_seconds(5)))
         return Error::from_errno(ETIMEDOUT);
@@ -505,7 +797,7 @@ ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
     WebView::Process::set_native_factory(browser_service_factory(fonts,*root->cpu_loop,
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
         [os_loop](u64 view) -> NonnullOwnPtr<NativePresentation> { return make<CpuPresentation>(view,os_loop); },
-        root->cpu_http,root->cpu_loop,root->web_loop));
+        root->cpu_http,root->cpu_loop,root->web_loop,web_content_retired));
     return {};
 }
 bool dimensions(u32 width, u32 height) { return width && height && width <= INT_MAX && height <= INT_MAX; }
@@ -636,6 +928,7 @@ void install_shell_document(JS::Realm& realm, JS::Object& global, u64 view)
     }
     if (root->shared->stopping.load()) return;
     MUST(NativeShellDocuments::current().bind(view,global,installer.value().url));
+    Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
     installer.value().installer(realm,global,view);
 }
 }
@@ -756,7 +1049,8 @@ extern "C" uint32_t aluminos_primary_browser_v1_open(uint8_t const* bytes, size_
         observe_metadata(shared, *view, id);
         if (view->configure_frame(move(capture)).is_error()) return;
         view->set_has_system_focus(true);
-        view->traversable().navigate(url);
+        DerpBirdController::attach(views,*view,id,views.browser_profile(), url.serialize());
+        view->traversable().navigate(URL::Parser::basic_parse("about:derpbird"sv).value());
     });
 }
 
@@ -833,6 +1127,11 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     AluminOS::stop_diagnostic_tone();
     release_editor();
     root->closed = true;
+    if (root->shared->secret_clipboard_timer) {
+        root->shared->secret_clipboard_timer->stop();
+        root->shared->secret_clipboard_timer = nullptr;
+        aluminos_browser_v1_clipboard_clear_secret(root->shared->secret_clipboard_generation);
+    }
     root->document_calls.clear();
     {
         MutexLocker lock(root->grants_mutex);
@@ -850,12 +1149,60 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     if (result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=frontend-join\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
     native_diagnostic("AluminOS: shutdown frontend joined\n");
     auto services_result=stop_desktop_services();
-    if (services_result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=services-stop\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
+    if (services_result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=services-stop error=%d\n", services_result.error().code());return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
     if (result.value()!=0) {AluminOS::native_diagnostic("native-close failed stage=frontend-status result=%d\n",result.value());return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
     // All WebContent heaps and their producers are retired. The shared GC
     // decommit worker belongs to this browser lifetime, not to any one page.
     GC::BlockAllocator::shutdown_background_worker();
     return 0;
+}
+extern "C" u32 aluminos_derpbird_close_inspector(u64 id)
+{
+    return post_view(id,[](auto& view) {
+        if (view.close_detached_inspector) view.close_detached_inspector();
+    });
+}
+static u32 post_focus(u64 id, bool active, Function<void(NativeBrowserView&)> after = {})
+{
+    if (!root || !root->sizes.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto previous = root->focused_view;
+    auto status = post_views([id, previous, active, after = move(after)](auto& views) {
+        auto* next = views.find(id);
+        if (!next) return;
+        if (active && previous && previous != id) {
+            if (auto* old = views.find(previous)) old->set_has_system_focus(false);
+        }
+        next->set_has_system_focus(active);
+        if (after) after(*next);
+    });
+    if (!status && ((active && previous != id) || (!active && previous == id))) {
+        release_editor();
+        root->focused_view = active ? id : 0;
+    }
+    return status;
+}
+extern "C" u32 aluminos_derpbird_focus_address(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    bool qualify = false;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    qualify = aluminos_derpbird_qualification_requested() && id == root->shared->view_id;
+#endif
+    auto status = post_focus(id,true,[qualify](auto& view) {
+        if (!NativeDocumentBindings::is_derpbird_chrome(view.url()) || !view.on_derpbird_request
+            || view.traversable().has_uncommitted_navigation()) return;
+        auto ui = view.page().web_ui();
+        if (!ui) return;
+        if (qualify) ui->async_send_message("derpbird.qualify-split"_string, JsonObject {});
+        JsonObject request;
+        request.set("type"sv,"snapshot"sv);
+        view.on_derpbird_request(request,[ui](ErrorOr<JsonValue> result) {
+            if (result.is_error() || !result.value().is_object()) return;
+            result.value().as_object().set("focusAddress"sv,true);
+            ui->async_send_message("derpbird.snapshot"_string,result.release_value());
+        });
+    });
+    return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
 extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
 {
@@ -864,6 +1211,10 @@ extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 s
     auto event = native_key_event(down,key,modifiers,scalar,repeat);
     if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     auto status = post_view(id,[event = event.release_value(),down,key](auto& view) mutable {
+        if (view.is_node_picker_active()) {
+            if (down && key == 0x1b) view.node_picker_cancel();
+            return;
+        }
         if (down && key==0x1b && view.is_fullscreen()==Web::ViewportIsFullscreen::Yes) {view.exit_fullscreen();return;}
         view.enqueue_input_event(move(event));
     });
@@ -875,7 +1226,26 @@ extern "C" u32 aluminos_shell_v1_pointer(u64 id,u32 kind,i32 x,i32 y,u32 button,
     if (root && root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     auto event = native_pointer_event(kind,x,y,button,buttons,modifiers,dx,dy);
     if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    auto status = post_view(id,[event = event.release_value()](auto& view) mutable { view.enqueue_input_event(move(event)); });
+    auto status = post_view(id,[event = event.release_value()](auto& view) mutable {
+        using Mouse = Web::MouseEvent;
+        if (event.type == Mouse::Type::MouseDown && view.on_pane_pressed)
+            view.on_pane_pressed();
+        if (event.type == Mouse::Type::MouseUp && view.swallow_picker_release && event.button == Web::UIEvents::MouseButton::Primary) {
+            view.swallow_picker_release = false;
+            return;
+        }
+        if (view.is_node_picker_active()) {
+            if (event.type == Mouse::Type::MouseMove) view.node_picker_hover(event.position);
+            if (event.type == Mouse::Type::MouseDown && event.button == Web::UIEvents::MouseButton::Primary) {
+                view.swallow_picker_release = true;
+                if (event.modifiers & Web::UIEvents::Mod_Ctrl) view.node_picker_preview(event.position);
+                else view.node_picker_pick(event.position);
+            }
+            return;
+        }
+        if (event.type == Mouse::Type::MouseDown) view.swallow_picker_release = false;
+        view.enqueue_input_event(move(event));
+    });
     return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
 extern "C" u32 aluminos_browser_entry_v1_key(u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
@@ -897,11 +1267,7 @@ extern "C" u32 aluminos_shell_v1_interaction_focus(u64 id,u32 active)
     aluminos_browser_v1_assert_owner_thread();
     if (root && root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if(active>1)return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    auto status = post_view(id,[active](auto& view) {view.set_has_system_focus(bool(active));});
-    if (!status && ((active && root->focused_view != id) || (!active && root->focused_view == id))) {
-        release_editor();
-        root->focused_view = active ? id : 0;
-    }
+    auto status = post_focus(id, bool(active));
     return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
 extern "C" u32 aluminos_browser_entry_v1_interaction_focus(u32 active)
@@ -1059,43 +1425,6 @@ u32 navigate_history(u64 view, int delta)
 }
 }
 
-extern "C" u32 aluminos_shell_v1_create(u64 id, u32 width, u32 height,
-    uint8_t const* bytes, size_t length, AluminOSShell::InstallBindings installer)
-{
-    aluminos_browser_v1_assert_owner_thread();
-    if (!root || root->closed) return ALUMINOS_BROWSER_ENTRY_STATE;
-    if (!id || id <= root->last_view || !dimensions(width,height) || !bytes || !length || length > 8*MiB || !installer)
-        return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    auto html = String::from_utf8({reinterpret_cast<char const*>(bytes),length});
-    if (html.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    RefPtr<NativeFrameCapture> capture;
-    capture = capture_frame(id,width,height);
-    auto bindings = NativeDocumentBindings::create(id,install_shell_document);
-    {
-        MutexLocker lock(root->grants_mutex);
-        root->shell_installers.set(id, { installer, URL::about_srcdoc() });
-    }
-    auto status = post_views([shared = root->shared, id, width, height, html = html.release_value(), bindings = move(bindings), capture = move(capture)](auto& views) mutable {
-        auto created = views.create(id,{width,height});
-        if (created.is_error()) { shared->stopping.store(true); return; }
-        auto* view = created.release_value();
-        observe_metadata(shared,*view,id);
-        if (capture) MUST(view->configure_frame(capture.release_nonnull()));
-        view->on_load_finish = [shared,view,bindings = RefPtr<NativeDocumentBindings>(move(bindings))](auto const&) mutable {
-            if (!bindings) return;
-            auto status = view->attach_native_bindings(bindings.release_nonnull());
-            if (status.is_error()) shared->stopping.store(true);
-        };
-        view->load_html(html.bytes_as_string_view());
-    });
-    if (!status) {
-        root->last_view = id;
-        root->sizes.set(id,{width,height});
-    } else {
-        revoke_shell_grant(id);
-    }
-    return status;
-}
 extern "C" u32 aluminos_shell_v1_invoke(u64 id, u32 (*callback)(u64, JS::VM&))
 {
     aluminos_browser_v1_assert_owner_thread();
@@ -1123,6 +1452,32 @@ extern "C" u32 aluminos_shell_v1_request_close(u64 id, u32 (*callback)(u64, JS::
     return AluminOSShell::post_document_event(id, callback);
 }
 namespace AluminOSShell {
+u32 query_media(URL::URL url, Function<void(ErrorOr<String>)> complete)
+{
+    auto shared = root->shared;
+    return post_views([shared, url = move(url), complete = move(complete)](NativeBrowserViews&) mutable {
+        auto done = [shared, complete = move(complete)](ErrorOr<String> result) mutable {
+            if (shared->stopping.load()) return;
+            if (auto owner = shared->os_loop->take())
+                owner->deferred_invoke([shared, complete = move(complete), result = move(result)]() mutable {
+                    if (!shared->stopping.load()) complete(move(result));
+                });
+        };
+        if (shared->media_queries.size() >= 32) { done(Error::from_errno(EBUSY)); return; }
+        auto id = ++shared->next_media_query;
+        auto download = adopt_ref(*new DerpBirdSourceDownload(move(url),
+            [shared, id, done = move(done)](ErrorOr<JsonValue> result) mutable {
+                shared->media_queries.remove(id);
+                if (result.is_error()) { done(result.release_error()); return; }
+                auto source = result.value().as_object().get_string("source"sv);
+                if (!source.has_value()) { done(Error::from_errno(EINVAL)); return; }
+                done(String(*source));
+            }, 2 * MiB, false, false));
+        shared->media_queries.set(id, download);
+        download->start();
+    });
+}
+
 bool run_on_desktop(Function<void()> action)
 {
     if (!root || root->shared->stopping.load()) return false;
@@ -1270,13 +1625,16 @@ extern "C" void aluminos_shell_v1_notify(u64 id)
 
 static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 height,
     URL::URL url, Optional<String> html, AluminOSShell::InstallBindings installer,
-    AluminOSShell::ViewProfile const* profile,bool displayed)
+    AluminOSShell::ViewProfile const* profile,bool displayed, Optional<String> first_tab = {}, bool content_tab = false, u64 duplicate_source = 0, u64 parent = 0, u64 tab = 0, u64 navigation = 0, u64 inspected_tab = 0, bool private_window = false)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || root->shared->stopping.load()) return {ALUMINOS_BROWSER_ENTRY_STATE,0};
     if (!id || id <= root->last_view || !dimensions(width,height)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
-    bool trusted_chrome = installer && !html.has_value() && NativeDocumentBindings::is_derpbird_chrome(url);
-    if (!trusted_chrome && (url.scheme() != "https"sv || url.serialized_host().is_empty())) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    bool trusted_chrome = (first_tab.has_value() || installer) && !html.has_value() && NativeDocumentBindings::is_derpbird_chrome(url);
+    if (content_tab && (installer || html.has_value() || !DerpBirdController::content_url(url))) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    if (inspected_tab && (!parent || !tab || content_tab || trusted_chrome || html.has_value() || !NativeDocumentBindings::is_derpbird_chrome(url))) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    bool trusted_desktop = installer && !html.has_value() && NativeDocumentBindings::is_desktop_document(url);
+    if (!trusted_desktop && !inspected_tab && !content_tab && !trusted_chrome && (url.scheme() != "https"sv || url.serialized_host().is_empty())) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     if (profile && !profile->identity) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     if (html.has_value() && (html->is_empty() || html->bytes_as_string_view().length() > 8*MiB)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     auto descriptor = profile ? Optional<AluminOSShell::ViewProfile>(*profile) : Optional<AluminOSShell::ViewProfile> {};
@@ -1288,16 +1646,57 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     }
     RefPtr<NativeFrameCapture> capture;
     if (displayed) capture = capture_frame(id,width,height);
-    auto status = post_views([shared = root->shared,id,width,height,displayed,url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
+    auto status = post_views([shared = root->shared,id,width,height,displayed,trusted_chrome,content_tab,duplicate_source,parent,tab,navigation,inspected_tab,private_window,first_tab = move(first_tab),url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
         RefPtr<NativeStorageProfile> storage;
         if (descriptor.has_value()) {
             auto selected = views.storage_profile(descriptor->identity);
             if (selected.is_error()) { shared->stopping.store(true); return; }
             storage = selected.release_value();
         }
-        auto created = views.create(id,{width,height},displayed,move(storage));
+        auto privacy = private_window ? WebView::IsPrivate::Yes : WebView::IsPrivate::No;
+        if (parent) {
+            auto* chrome = views.find(parent);
+            if (!chrome) return;
+            privacy = chrome->is_private();
+            storage = chrome->browser_window_profile;
+        }
+        if (private_window) storage = NativeStorageProfile::create_transient(privacy);
+        auto created = views.create(id,{width,height},displayed,storage,privacy);
         if (created.is_error()) { shared->stopping.store(true); return; }
         auto* view = created.value();
+        if (content_tab) {
+            view->on_request_file_picker = [&views, parent, view](auto const& filter, auto multiple) {
+                auto* chrome = views.find(parent);
+                if (chrome && chrome->show_file_picker) chrome->show_file_picker(*view, filter, multiple);
+                else view->file_picker_closed({});
+            };
+            WebView::ViewImplementation::NavigationListener picker_navigation;
+            picker_navigation.on_load_start = [&views, parent, view](auto const&) {
+                auto* chrome = views.find(parent);
+                if (chrome && chrome->dismiss_file_picker) chrome->dismiss_file_picker(*view);
+            };
+            view->add_navigation_listener(move(picker_navigation));
+            view->browser_window_id = parent;
+            view->browser_tab_id = tab;
+            if (auto* chrome = views.find(parent); chrome && chrome->bind_tab_dialogs) chrome->bind_tab_dialogs(*view);
+            view->browser_tab_profile = storage ? storage : views.browser_profile();
+            view->browser_navigation = navigation;
+            view->report_to_browser_window = [shared,parent,tab,view](auto const& metadata) {
+                if (!shared->views || shared->views->browser_tab(parent, tab) != view) return;
+                auto* chrome = shared->views->find(parent);
+                if (chrome && chrome->on_tab_metadata)
+                    chrome->on_tab_metadata(tab, view->browser_navigation, metadata);
+            };
+        }
+        if (inspected_tab) {
+            auto* inspected = views.browser_tab(parent, inspected_tab);
+            auto* chrome = views.find(parent);
+            if (inspected && chrome) DerpBirdInspector::attach(*view, *inspected, *chrome, inspected_tab, tab);
+        }
+        if (trusted_chrome) {
+            view->browser_window_profile = storage ? storage : views.browser_profile();
+            DerpBirdController::attach(views,*view,id,view->browser_window_profile,first_tab.has_value() ? first_tab->bytes_as_string_view() : "about:newtab"sv);
+        }
         if (capture && view->configure_frame(capture.release_nonnull()).is_error()) { shared->stopping.store(true); return; }
         if (descriptor.has_value()) {
             MutexLocker lock(shared->metadata_mutex);
@@ -1317,6 +1716,15 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
         };
         // Publish storage, request attribution and binding callbacks before any
         // navigation can start a fetch or complete through synchronous IPC.
+        if (content_tab && duplicate_source) {
+            auto* original = views.find(duplicate_source);
+            if (original && original != view && original->browser_window_id == parent
+                && original->browser_tab_id && original->browser_tab_id != tab
+                && original->is_private() == view->is_private()
+                && original->browser_tab_profile == view->browser_tab_profile
+                && !view->restore_session_history_from_snapshot(original->session_history_snapshot()).is_error())
+                return;
+        }
         if (html.has_value()) view->traversable().navigate(url,Utf16String::from_utf8(*html));
         else view->traversable().navigate(url);
     });
@@ -1328,6 +1736,39 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     root->last_view = id;
     root->sizes.set(id,{width,height});
     return {0,1};
+}
+static ErrorOr<URL::URL> parse_tab_url(u8 const* bytes,size_t length)
+{
+    if (!bytes || !length || length > 8192) return Error::from_errno(EINVAL);
+    auto url = URL::Parser::basic_parse(StringView(bytes,length));
+    if (!url.has_value() || !DerpBirdController::content_url(*url)) return Error::from_errno(EINVAL);
+    return url.release_value();
+}
+extern "C" u32 aluminos_derpbird_open_content(u64 id,u64 duplicate_source,u64 parent,u64 tab,u64 navigation,u64 inspected_tab,u32 width,u32 height,u8 const* bytes,size_t length)
+{
+    if (inspected_tab)
+        return open_application_document(id,width,height,URL::Parser::basic_parse("about:derpbird"sv).value(),{},nullptr,nullptr,true,{},false,0,parent,tab,navigation,inspected_tab).status;
+    auto url = parse_tab_url(bytes,length);
+    if (url.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    return open_application_document(id,width,height,url.release_value(),{},nullptr,nullptr,true,{},true,duplicate_source,parent,tab,navigation).status;
+}
+extern "C" u32 aluminos_derpbird_navigate(u64 id,u64 navigation,u8 const* bytes,size_t length)
+{
+    auto url = parse_tab_url(bytes,length);
+    if (url.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    return post_view(id,[navigation,url=url.release_value()](auto& view) {
+        view.browser_navigation = navigation;
+        view.set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
+        view.load_from_browser_ui(url);
+    });
+}
+extern "C" AluminosShellOpenResult aluminos_shell_v1_open_derpbird(u64 id,u32 width,u32 height,
+    u8 const* bytes,size_t length,bool private_window)
+{
+    auto target = parse_tab_url(bytes,length);
+    if (target.is_error()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    auto chrome = URL::Parser::basic_parse("about:derpbird"sv).value();
+    return open_application_document(id,width,height,move(chrome),{},nullptr,nullptr,true,target.value().serialize(),false,0,0,0,0,0,private_window);
 }
 extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 width,u32 height,
     uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,
@@ -1346,6 +1787,51 @@ AluminosShellOpenResult AluminOSShell::open_document(u64 id,u32 width,u32 height
     auto resource = String::from_utf8(html);
     if (resource.is_error()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     return open_application_document(id,width,height,url,resource.release_value(),installer,profile,true);
+}
+u32 AluminOSShell::open_context_menu(u64 view, u32 width, u32 height, InstallBindings installer)
+{
+    auto url = URL::Parser::basic_parse("resource://ladybird/desktop/context-menu.html"sv).value();
+    return open_application_document(view, width, height, move(url), {}, installer, nullptr, true).status;
+}
+u32 AluminOSShell::open_applet_surface(u64 view, u32 width, u32 height, u64 output,
+    StringView menu, bool keyboard, u64 group, bool context, InstallBindings installer)
+{
+    if (!installer || !output || !menu.is_one_of("task"sv, "launcher"sv, "sound"sv, "resources"sv, "clock"sv, "calendar"sv, "power"sv, "network"sv, "clipboard"sv, "keyboard"sv, "notifications"sv, "toast"sv, "audio-osd"sv, "blackout"sv))
+        return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    StringView service;
+    if (menu == "sound"sv) service = "&service=Sound"sv;
+    if (menu == "resources"sv) service = "&service=Resources"sv;
+    if (menu == "clock"sv) service = "&service=Clock"sv;
+    if (menu == "keyboard"sv) service = "&service=Keyboard"sv;
+    if (menu == "clipboard"sv) service = "&service=Clipboard"sv;
+    if (menu == "network"sv) service = "&service=Network"sv;
+    if (menu == "power"sv) service = "&service=Power"sv;
+    if (menu == "calendar"sv) service = "&service=Calendar"sv;
+    auto entry = !service.is_empty() || menu.is_one_of("launcher"sv, "task"sv, "toast"sv) ? "group.html"sv : "index.html"sv;
+    auto address = menu.is_one_of("audio-osd"sv, "blackout"sv)
+        ? MUST(String::formatted("resource://ladybird/desktop/group.html#page={}&output={}&viewId={}", menu, output, view))
+        : MUST(String::formatted(
+        "resource://ladybird/desktop/{}#menu={}&output={}&viewId={}&keys={}&popupLeft=0&popupTop=0&popupWidth={}&maxWidth={}&popupMaxHeight={}&outputHeight={}{}",
+        entry, menu, output, view, keyboard ? 1 : 0, width, width, height, height, service));
+    if (menu == "task"sv) {
+        if (!group) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+        address = MUST(String::formatted("{}&group={}&context={}", address, group, context ? 1 : 0));
+    }
+    auto url = URL::Parser::basic_parse(address);
+    if (!url.has_value()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    return open_application_document(view, width, height, url.release_value(), {}, installer, nullptr, true).status;
+}
+u32 AluminOSShell::open_desktop_surface(u64 view, u32 width, u32 height,
+    u64 output, Optional<u64> group, InstallBindings installer)
+{
+    if (!installer || !output || (group.has_value() && !*group))
+        return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto address = group.has_value()
+        ? MUST(String::formatted("resource://ladybird/desktop/group.html#page=group&group={}&output={}", *group, output))
+        : MUST(String::formatted("resource://ladybird/desktop/group.html#output={}", output));
+    auto url = URL::Parser::basic_parse(address);
+    if (!url.has_value()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    return open_application_document(view, width, height, url.release_value(), {}, installer, nullptr, true).status;
 }
 extern "C" u32 aluminos_shell_v1_open_url(u64 id,u32 width,u32 height,
     uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,AluminOSShell::ViewProfile const* profile)

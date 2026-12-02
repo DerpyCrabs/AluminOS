@@ -570,9 +570,11 @@ struct desktop_draw {
    float color[4];
    const void *pixels;
    size_t bytes, stride;
-   uint32_t format;
+   uint32_t format, shared_texture;
    struct anv_publication *publication;
    struct desktop_texture *texture;
+   uint64_t layer;
+   uint32_t opacity;
 };
 
 uint64_t aluminos_anv_session_output_address(struct aluminos_anv_session *s,unsigned slot)
@@ -634,7 +636,7 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
       struct desktop_draw *d = &scene[i];
       draws[i] = (struct aluminos_nvk_draw){.x=d->x, .y=d->y, .width=d->width,
          .height=d->height, .source_x=d->source_x, .source_y=d->source_y,
-         .source_width=d->source_width, .source_height=d->source_height};
+         .source_width=d->source_width, .source_height=d->source_height, .layer=d->layer, .opacity=d->opacity};
       memcpy(draws[i].color, d->color, sizeof(d->color));
       if (d->publication) {
          const struct anv_publication *p = d->publication;
@@ -643,6 +645,13 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
          draws[i].source_height = p->image.height;
          draws[i].texture = p->descriptor;
          continue;
+      }
+      if (d->shared_texture) {
+         if (d->shared_texture > i || !scene[d->shared_texture - 1].texture) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            goto done;
+         }
+         d->texture = scene[d->shared_texture - 1].texture;
       }
       if (d->texture) {
          draws[i].texture = d->texture->descriptor;
@@ -660,7 +669,7 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
       TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &d->texture->texture, &d->texture->descriptor));
       draws[i].texture = d->texture->descriptor;
    }
-   TRY(aluminos_nvk_compositor_record_rows(device, cmd, &s->compositor, target, draws, count, first_row, first_row+row_count));
+   TRY(aluminos_nvk_compositor_record_groups(device, cmd, &s->memory, &s->compositor, target, draws, count, first_row, first_row+row_count));
    result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot/2].frames[slot%2].buffer,first_row,row_count);
    if(result!=VK_SUCCESS){free(draws);return result;}
    *output = s->outputs[slot/2].frames[slot%2].mapped;

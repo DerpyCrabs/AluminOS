@@ -624,6 +624,11 @@ fn c_boundary_semantics() {
         b.mkdir_hook.set(Some(cwd_io_reentry));
         assert_eq!(aluminos_libc_v1_Mkdir(c"/absolute-new".as_ptr(), 0o500), 0);
         assert_eq!(b.created_directories.borrow()[1].0, b"/absolute-new");
+        assert_eq!(aluminos_libc_v1_Open(c"/dir".as_ptr(), 0, 0, &mut mapping_fd), 0);
+        assert_eq!(aluminos_libc_v1_Mkdirat(mapping_fd, c"child".as_ptr(), 0o700), 0);
+        assert_eq!(b.created_directories.borrow().last().unwrap().0, b"/dir/child");
+        assert_eq!(aluminos_libc_v1_Close(mapping_fd), 0);
+        assert_eq!(aluminos_libc_v1_Mkdirat(-1, c"child".as_ptr(), 0o700), 9);
         assert_eq!(aluminos_libc_v1_Chdir(c"/file".as_ptr()), 20); assert_cwd(b"/other");
         b.deny_search.set(true);
         assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 13); assert_cwd(b"/other");

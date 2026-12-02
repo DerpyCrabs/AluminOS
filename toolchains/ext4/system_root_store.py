@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-from browser_volume import run, debug, verify
+from browser_volume import LIMIT as RESOURCE_LIMIT, run, debug, verify
 
 PAKS = {'native/quake/id1/pak0.pak', 'native/quake/id1/pak1.pak'}
 COMMAND = 'native/quake-command'
@@ -73,18 +73,20 @@ def previous_resources(image,receipt,current,current_digest):
     if len(pins)>4096 or any(not resource_name(name) for name in pins):
         raise ValueError('unsupported previous resource ownership')
     files={}
+    remaining = RESOURCE_LIMIT
     for name,digest in pins.items():
         payload=debug(image,'cat /'+name)
-        if len(payload)>8*1024*1024 or hashlib.sha256(payload).hexdigest()!=digest:
+        if len(payload) > remaining or hashlib.sha256(payload).hexdigest()!=digest:
             raise ValueError('previous browser resource mismatch')
         files[name]=payload
+        remaining -= len(payload)
     # Older receipts recorded only /res. Adopt an existing license only if it
     # exactly matches the file in the authenticated replacement bundle.
     for name, data in current.items():
         if name.startswith('licenses/') and name not in files and resource_name(name):
             if 'Inode:' in debug(image, 'stat /'+name).decode() and debug(image, 'cat /'+name) == data:
                 files[name] = data
-    if sum(map(len,files.values()))>8*1024*1024:raise ValueError('previous resource capacity')
+    if sum(map(len,files.values()))>RESOURCE_LIMIT:raise ValueError('previous resource capacity')
     return files
 
 
@@ -93,7 +95,7 @@ def update_resources(before,candidate,old,new,installed,evidence):
     if (not old or not new or len(old)>4096 or len(new)>4096
             or any(not resource_name(name) for name in old|new)
             or any(not isinstance(data,bytes) for data in list(old.values())+list(new.values()))
-            or sum(map(len,new.values()))>8*1024*1024):
+            or sum(map(len,new.values()))>RESOURCE_LIMIT):
         raise ValueError('unsupported browser resource update')
     verify(before,old|installed)
     old_dirs={str(parent) for name in old for parent in PurePosixPath(name).parents if str(parent)!='.'}

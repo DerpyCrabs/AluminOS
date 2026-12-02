@@ -16,6 +16,7 @@ struct State final : AtomicRefCounted<State> {
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend;
     NativePresentationFactory create_presentation;
     NativeHttpBackend* http { nullptr }; // Borrowed, lives on the selected network owner.
+    Function<void()> web_retired;
     Atomic<bool> web_active { false };
 };
 struct WebLease {
@@ -32,6 +33,7 @@ public:
     {
         m_service->shutdown();
         m_service = nullptr;
+        if (m_lease->state->web_retired) m_lease->state->web_retired();
     }
 private:
     NonnullOwnPtr<WebLease> m_lease;
@@ -42,12 +44,13 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
     NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend, NativePresentationFactory create_presentation,
     NativeHttpBackend* http, RefPtr<Core::WeakEventLoopReference> http_owner,
-    RefPtr<Core::WeakEventLoopReference> web_owner)
+    RefPtr<Core::WeakEventLoopReference> web_owner, Function<void()> web_retired)
 {
     auto state = adopt_ref(*new State);
     state->create_backend = move(create_backend);
     state->create_presentation = move(create_presentation);
     state->http = http;
+    state->web_retired = move(web_retired);
     if (!http_owner) http_owner = gpu_owner;
     return [&fonts, gpu_owner = move(gpu_owner), http_owner = http_owner.release_nonnull(), web_owner = move(web_owner), state](
         WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)

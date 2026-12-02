@@ -261,6 +261,7 @@ impl Worker {
         let result=result.map_err(|_| Failed)?;
         let mut owned = result?;
         let config = owned.engine.network_mut().ipv4_configuration();
+        crate::shell_native::publish_network_lease(config.map(|c| c.address), matches!(owned.net, Net::Wifi { .. }));
         if previous_address != config.map(|c| c.address) {
             crate::application_runtime::record(format_args!("network IPv4 lease {:?}", config.map(|c| (c.address, c.prefix_len, c.gateway))));
         }

@@ -7,6 +7,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/HistoryVisitTransition.h>
 #include <errno.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -16,13 +17,20 @@
 static uint32_t qualify(bool write)
 {
     using AluminOS::NativeStorageProfile;
-    auto opened = NativeStorageProfile::create_persistent(ALUMINOS_WORKLOAD_ROOT "/profile-a");
+    auto opened = NativeStorageProfile::create_persistent(ALUMINOS_WORKLOAD_ROOT "/profile-a", ByteString(ALUMINOS_WORKLOAD_ROOT "/session-a"));
     CHECK(!opened.is_error());
     auto profile = opened.release_value();
     auto isolated = NativeStorageProfile::create_persistent(ALUMINOS_WORKLOAD_ROOT "/profile-b");
     CHECK(!isolated.is_error());
     auto other = isolated.release_value();
     CHECK(profile->id() != other->id());
+    if (write) {
+        CHECK(profile->inspector_dock() == "right"sv);
+        CHECK(!profile->save_inspector_dock("bottom"_string).is_error());
+    }
+    CHECK(profile->save_inspector_dock("invalid"_string).is_error());
+    CHECK(profile->inspector_dock() == "bottom"sv);
+    CHECK(other->inspector_dock() == "right"sv);
     auto const endpoint = WebView::StorageEndpointType::LocalStorage;
     auto const origin = "https://a.example"_string;
     auto const key = Utf16String::from_utf8("key"sv);
@@ -31,7 +39,22 @@ static uint32_t qualify(bool write)
     CHECK(parsed_url.has_value());
     auto url = parsed_url.release_value();
     CHECK(profile->values() && profile->credentials());
+    auto vault = profile->credential_secrets();
+    CHECK(!vault.is_error());
+    auto secret_id = "fixture-secret"_string;
     if (write) {
+        CHECK(!profile->credentials()->prepare_secret(secret_id).is_error());
+        CHECK(!vault.value()->put(secret_id, "fixture password"sv.bytes()).is_error());
+        WebView::DerpBirdCredentialStore::Entry entry { "fixture-entry"_string, origin, "fixture-user"_string, secret_id };
+        CHECK(!profile->credentials()->put(entry, 0).is_error());
+    }
+    auto credential = profile->credentials()->get("fixture-entry"_string, url);
+    CHECK(!credential.is_error() && credential.value().has_value());
+    auto recovered = vault.value()->get(credential.value()->secret_id);
+    CHECK(!recovered.is_error() && recovered.value() == "fixture password"sv);
+    CHECK(other->credential_secrets().is_error());
+    if (write) {
+        profile->history().record_visit(url, "Fixture history"_string, UnixDateTime::now(), WebView::HistoryVisitTransition::Omnibox);
         CHECK(!profile->credentials()->set_save_exception(url, true).is_error());
         auto result = profile->local_storage().set_item(endpoint, origin, key, value);
         CHECK(!result.has<WebView::StorageOperationError>());
@@ -40,6 +63,9 @@ static uint32_t qualify(bool write)
         profile->cookies().set_cookie(url, *cookie, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
         profile->session().hsts_store->store_policy("a.example"_string, { .max_age = AK::Duration::from_seconds(86400), .include_sub_domains = true });
     }
+    auto matches = profile->history().autocomplete_entries("a.example"_string, 8);
+    CHECK(matches.size() == 1 && matches[0].url == url.serialize());
+    CHECK(other->history().autocomplete_entries("a.example"_string, 8).is_empty());
     auto blocked = profile->credentials()->save_suggestions_blocked(url);
     auto isolated_blocked = other->credentials()->save_suggestions_blocked(url);
     CHECK(!blocked.is_error() && blocked.value());
@@ -72,6 +98,10 @@ extern "C" uint32_t aluminos_profile_ext4_entry_v1()
     // Reopen in the same guest too, after all stores have released their DB.
     if (auto error = qualify(false)) return error;
     if (exists == 0) {
+        CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/session-a/Keys.db") == 0);
+        CHECK(rmdir(ALUMINOS_WORKLOAD_ROOT "/session-a") == 0);
+        CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-a/History.db") == 0);
+        CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-b/History.db") == 0);
         CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-a/DerpBird.db") == 0);
         CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-b/DerpBird.db") == 0);
         CHECK(unlink(ALUMINOS_WORKLOAD_ROOT "/profile-a/Storage.db") == 0 && rmdir(ALUMINOS_WORKLOAD_ROOT "/profile-a") == 0);

@@ -7,7 +7,7 @@ use aluminos_scene::composition::{Composition, DrawId, ImageStorage, Source};
 use core::{marker::PhantomData, ptr::NonNull};
 
 #[repr(C)]
-struct Draw {surface:*mut c_void,x:u32,y:u32,width:u32,height:u32,source_x:u32,source_y:u32,color:[f32;4]}
+struct Draw {surface:*mut c_void,x:u32,y:u32,width:u32,height:u32,source_x:u32,source_y:u32,color:[f32;4],layer:u64,opacity:u32}
 /// Producer-owned Vulkan image, same device/queue as this renderer. The
 /// callback contract is nvk_native_scene_image.h; imported on the GPU task only.
 #[repr(C)]
@@ -171,7 +171,7 @@ impl<'a> SceneRenderer<'a> {
         let mut uploaded=0;
         for draw in source {
             let r=draw.destination;
-            let mut native=Draw {surface:core::ptr::null_mut(),x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,color:[0.;4]};
+            let mut native=Draw {layer:draw.isolation.map_or(0, |l| l.native_id()), opacity:draw.isolation.map_or(255, |l| u32::from(l.opacity)), surface:core::ptr::null_mut(),x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,color:[0.;4]};
             match draw.source {
                 Source::GpuImage {image,x,y}=>{
                     if !self.gpu_domain.owns(image) {return Err(-13);}

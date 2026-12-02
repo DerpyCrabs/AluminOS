@@ -30,7 +30,7 @@ separate until the actual guest interaction gates pass.
 
 ## Context menus
 
-Every ShellView document receives `window.aluminosMenu`. `open(x, y, items)`
+The context-menu document receives `window.aluminosMenu`. `open(x, y, items)`
 accepts viewport-local CSS coordinates and returns a request token, or `null`
 when admission fails. Items contain a unique positive `id`, a nonempty `label`,
 optional `disabled`, and optional `children`. A request is bounded to 256 items,
@@ -40,7 +40,7 @@ as a whole. Applications receive one `aluminos-menu` CustomEvent with
 before applying an action. Closing/navigating the originating document retires
 its menu without invoking a replacement document.
 
-Menu documents render with the shared shell bundle and use `snapshot()`,
+Menu documents load `resource://ladybird/desktop/context-menu.html` and use `snapshot()`,
 `choose(id, rowY)` and `dismiss()`. After constructing and focusing their DOM,
 they call `ready()`. Earlier display-list captures retain an invalid configure
 token, so a late about:blank raster cannot acquire input or replace the menu. `rowY` is the actual visible row coordinate,

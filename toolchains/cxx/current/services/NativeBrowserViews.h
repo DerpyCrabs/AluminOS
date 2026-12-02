@@ -14,10 +14,24 @@ public:
     explicit NativeBrowserViews(u64 reserved_view = 0);
     ~NativeBrowserViews();
     ErrorOr<NonnullRefPtr<NativeStorageProfile>> storage_profile(u64 identity);
-    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true, RefPtr<NativeStorageProfile> = {});
+    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true, RefPtr<NativeStorageProfile> = {}, WebView::IsPrivate = WebView::IsPrivate::No);
     ErrorOr<NativeBrowserView*> open_url(u64, Web::DevicePixelSize, URL::URL const&, RefPtr<NativeFrameCapture> = {}, bool displayed = true, RefPtr<NativeStorageProfile> = {});
     ErrorOr<NativeBrowserView*> open_document(u64, Web::DevicePixelSize, URL::URL const&, String const&, RefPtr<NativeFrameCapture> = {}, RefPtr<NativeStorageProfile> = {});
+    RefPtr<NativeStorageProfile> browser_profile() const { return m_default_profile; }
+    Function<void()> bookmarks_changed;
+    Function<JsonArray(NativeBrowserView&)> menu_commands;
+    Function<ErrorOr<void>(NativeBrowserView&, String const&, JsonObject const&)> invoke_menu;
+    void refresh_browser_snapshot(Optional<u64> excluding = {})
+    {
+        Vector<u64> windows;
+        for (auto const& entry : m_views)
+            if (entry.key != excluding && entry.value->refresh_browser_snapshot) windows.append(entry.key);
+        for (auto id : windows)
+            if (auto* view = find(id); view && view->refresh_browser_snapshot) view->refresh_browser_snapshot();
+    }
     NativeBrowserView* find(u64);
+    NativeBrowserView* browser_tab(Web::PageId) const;
+    NativeBrowserView* browser_tab(u64 window, u64 tab) const;
     bool close(u64, RefPtr<NativeRetirement> = {});
     void clear();
 private:

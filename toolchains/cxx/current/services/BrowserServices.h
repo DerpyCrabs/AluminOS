@@ -19,5 +19,6 @@ WebView::Process::NativeFactory browser_service_factory(
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend,
     NativePresentationFactory = {}, NativeHttpBackend* = nullptr,
     RefPtr<Core::WeakEventLoopReference> http_owner = {},
-    RefPtr<Core::WeakEventLoopReference> web_owner = {});
+    RefPtr<Core::WeakEventLoopReference> web_owner = {},
+    Function<void()> web_retired = {});
 }

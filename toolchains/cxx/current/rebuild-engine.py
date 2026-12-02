@@ -88,7 +88,7 @@ def desktop_browser_package(root, produce, command_identity):
         [root/'toolchains/cxx', root/'toolchains/git', root/'toolchains/ext4/filesystem_program.c',root/'personality/libc/bridge',
          root/'personality/libc/runtime/bridge',root/'personality/libc/include',
          root/'personality/libc/sysdeps',root/'personality/libc/browser/include',
-         root/'personality/browser-shell',root/'personality/derp-desktop',
+         root/'personality/browser-shell',
          root/'scripts/build_stage.py'], produce,
         lambda value: [Path(value.rsplit('@',1)[0]).parent],
         dependency=dict(command=command_identity, arch=architecture(), sdk=dependency),

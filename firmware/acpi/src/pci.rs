@@ -204,12 +204,13 @@ pub struct Interpreter<'a> {
 }
 #[repr(C)]
 #[derive(Default)]
-struct RawPower { ac: u32, battery: u32, millivolts: u32, decikelvin: u32, button: u32 }
+struct RawPower { ac: u32, battery: u32, millivolts: u32, decikelvin: u32, button: u32, percent: u32 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PowerReading {
     pub ac_online: Option<bool>,
     pub battery_flags: Option<u32>,
+    pub battery_percent: Option<u8>,
     pub battery_millivolts: Option<u32>,
     pub hottest_zone_decikelvin: Option<u32>,
     pub fixed_button_latched: Option<bool>,
@@ -219,7 +220,7 @@ impl From<RawPower> for PowerReading {
     fn from(raw: RawPower) -> Self {
         let known = |n| (n != u32::MAX).then_some(n);
         Self { ac_online: known(raw.ac).map(|n| n != 0),
-            battery_flags: known(raw.battery), battery_millivolts: known(raw.millivolts),
+            battery_flags: known(raw.battery), battery_percent: u8::try_from(raw.percent).ok().filter(|n| *n <= 100), battery_millivolts: known(raw.millivolts),
             hottest_zone_decikelvin: known(raw.decikelvin), fixed_button_latched: known(raw.button).map(|n| n != 0) }
     }
 }
@@ -400,10 +401,11 @@ mod tests {
     #[test]
     fn unavailable_power_measurements_stay_distinct_from_zero() {
         let reading = PowerReading::from(RawPower {
-            ac: 0, battery: 0, millivolts: u32::MAX, decikelvin: 2982, button: u32::MAX,
+            ac: 0, battery: 0, millivolts: u32::MAX, decikelvin: 2982, button: u32::MAX, percent: u32::MAX,
         });
         assert_eq!(reading.ac_online, Some(false));
         assert_eq!(reading.battery_flags, Some(0));
+        assert_eq!(reading.battery_percent, None);
         assert_eq!(reading.battery_millivolts, None);
         assert_eq!(reading.hottest_zone_decikelvin, Some(2982));
         assert_eq!(reading.fixed_button_latched, None);

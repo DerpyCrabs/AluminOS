@@ -779,11 +779,12 @@ def fault_records(image):
 class SystemVolume:
     """One deployment root, with uncommitted state retained in invocation evidence."""
     def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False,usb_root=False,deployment=None):
+        self.desktop_media_origin=None
         self.workload=None
         self.usb_root=usb_root
         self.read_diagnostic=read_diagnostic
         sys.path.insert(0,str(root/'toolchains/ext4'))
-        from browser_volume import resources,create,verify,debug
+        from browser_volume import resources,create,verify,debug,prepare_desktop_config_directory
         from system_root_store import SystemRootStore,copy_owned,install_paks,previous_resources,update_resources
         self.root=root;self.boot_path=None;self.profile=profile
         self.nonce=secrets.token_hex(16) if profile else None;self.phase=None
@@ -829,6 +830,7 @@ class SystemVolume:
             import intel_gpu_fixture
             from timing import benchmark_arguments
             self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-benchmark']+benchmark_arguments(vsync,gpu_timing,intel=intel_gpu_fixture.enabled())
+        prepare_desktop_config_directory(self.path)
         self.identity=self._identity()
         self.verified=False
 
@@ -863,6 +865,13 @@ class SystemVolume:
                 root_input=directory/'runtime-root.raw'
                 copy_owned(self.path,root_input)
             install(root_input,directory,debug,run)
+        if self.desktop_media_origin:
+            from desktop_media_fixture import configure_desktop_fixture
+            from system_root_store import copy_owned
+            if root_input == self.path:
+                root_input = directory/'runtime-root.raw'
+                copy_owned(self.path, root_input)
+            self.previous_desktop_config = configure_desktop_fixture(root_input,directory,self.desktop_media_origin)
         self.fault_sequence = None
         if diagnostic_request() == 'smp-browser-owner':
             self.fault_sequence = max(fault_records(root_input), default=0)
@@ -937,6 +946,9 @@ class SystemVolume:
             from browser_volume import debug
             from quake_benchmark_profile import retire
             retire(extracted,debug,run)
+        if self.desktop_media_origin:
+            from desktop_media_fixture import replace_desktop_config
+            replace_desktop_config(extracted,directory,self.previous_desktop_config)
         retire_command(extracted)
         verify(extracted,self.files)
         # The extracted, independently verified transaction is already ours.

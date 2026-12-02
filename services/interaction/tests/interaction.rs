@@ -440,3 +440,77 @@ fn pinyin_clipboard_and_cancel_follow_existing_focus_contract() {
     );
     assert!(service.cancel(session).unwrap().is_empty());
 }
+
+#[test]
+fn password_clipboard_preserves_intervening_copies_even_with_identical_text() {
+    let mut clipboard = Clipboard::new();
+    let pending = clipboard.generation();
+    clipboard.set("user copy".into());
+    assert_eq!(clipboard.set_if_current(pending, "password".into()), None);
+    assert_eq!(clipboard.paste().as_deref(), Some("user copy"));
+
+    let secret = clipboard.set_if_current(clipboard.generation(), "same".into()).unwrap();
+    clipboard.set("same".into());
+    clipboard.clear_if_current(secret);
+    assert_eq!(clipboard.paste().as_deref(), Some("same"));
+
+    let current = clipboard.set_if_current(clipboard.generation(), "password".into()).unwrap();
+    clipboard.clear_if_current(current);
+    assert_eq!(clipboard.paste(), None);
+}
+
+#[test]
+fn clipboard_history_restores_full_text_and_excludes_expiring_secrets() {
+    let mut clipboard = Clipboard::new();
+    let text = "🙂".repeat(120);
+    clipboard.set(text.clone());
+    let (id, preview) = clipboard.history_preview(0).unwrap();
+    assert_eq!(preview, "🙂".repeat(100));
+    clipboard.set("next\nline".into());
+    assert_eq!(clipboard.history_preview(0).unwrap().1, "next line");
+    let secret = clipboard.set_if_current(clipboard.generation(), "temporary".into()).unwrap();
+    clipboard.clear_if_current(secret);
+    assert_eq!(clipboard.history_preview(1).unwrap().0, id);
+    assert!(clipboard.history_preview(2).is_none());
+    assert!(clipboard.restore_history(id));
+    assert_eq!(clipboard.paste(), Some(text));
+    assert!(clipboard.history_preview(2).is_none());
+}
+
+#[test]
+fn shell_method_selection_preserves_pending_composition_until_focus_changes() {
+    let (mut service, session) = focused();
+    assert!(service.select_idle_input_method(InputMethod::PinyinTest));
+    service.key(session, press(Key::Us('n'))).unwrap();
+    assert!(!service.select_idle_input_method(InputMethod::Latin));
+    assert_eq!(service.input_method(), InputMethod::PinyinTest);
+    let change = service.focus(None).unwrap();
+    assert_eq!(change.cancelled.unwrap().action, Action::Cancel);
+    assert!(service.select_idle_input_method(InputMethod::Latin));
+    assert_eq!(service.input_method(), InputMethod::Latin);
+}
+
+#[test]
+fn notification_history_tracks_transitions_and_uses_stable_dismiss_ids() {
+    let mut system = Interaction::new();
+    let notices = system.notifications();
+    notices.observe_network(false, 0);
+    notices.observe_network(false, 0);
+    assert_eq!(notices.entries().count(), 0);
+    notices.observe_network(true, 0);
+    let first = notices.entries().next().unwrap();
+    assert_eq!(first.1, SystemNotice::NetworkConnected);
+    assert_eq!(notices.toast(), Some(first.0));
+    notices.observe_network(true, 4500);
+    assert_eq!(notices.toast(), None);
+    notices.toggle_quiet();
+    notices.observe_network(false, 0);
+    assert!(notices.quiet());
+    assert_eq!(notices.entries().next().unwrap().1, SystemNotice::NetworkDisconnected);
+    assert!(notices.dismiss(first.0));
+    assert!(!notices.dismiss(first.0));
+    for n in 0..100 { notices.observe_network(n % 2 == 0, n); }
+    assert_eq!(notices.entries().count(), 64);
+    notices.clear();
+    assert_eq!(notices.entries().count(), 0);
+}

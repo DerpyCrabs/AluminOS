@@ -20,9 +20,16 @@ public:
     {
         return url.scheme() == "about"sv && url.serialize() == "about:derpbird"sv;
     }
+    static bool is_desktop_document(URL::URL const& url)
+    {
+        return url.serialize(URL::ExcludeFragment::Yes).is_one_of(
+            "resource://ladybird/desktop/index.html"sv,
+            "resource://ladybird/desktop/group.html"sv,
+            "resource://ladybird/desktop/context-menu.html"sv);
+    }
     static ErrorOr<NonnullRefPtr<NativeDocumentBindings>> create_for_url(u64 view, Installer installer, URL::URL const& url)
     {
-        if (!view || !installer || (!is_derpbird_chrome(url) && (url.scheme() != "https"sv || url.serialized_host().is_empty())))
+        if (!view || !installer || (!is_derpbird_chrome(url) && !is_desktop_document(url) && (url.scheme() != "https"sv || url.serialized_host().is_empty())))
             return Error::from_errno(EINVAL);
         return adopt_ref(*new NativeDocumentBindings(view, installer, url));
     }

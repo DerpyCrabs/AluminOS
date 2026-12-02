@@ -163,7 +163,7 @@ ASSETS='4607cb3ddf9872c5f8c17a6703c21fc233045e637e9e764bcb46c2096cf7a401'
 FIXTURE='80a80dc488bcb37148b4c1c5eeeddef9972384f519f18ee8f71f8b8ce3cc9c90'
 
 
-REQUIRED_HELPERS={'scripts/test-shell-workspace.py','scripts/shell_switching.py','scripts/shell_stress.py','scripts/shell_replay.py','scripts/shell_timeout.py','scripts/replay_firmware.py','scripts/test-gpu-mode.py','scripts/shell_oracle.py','tests/shell-replay/mode_oracle.py','tests/shell-layout/suspension_oracle.py','tests/shell-navigation/oracle.py','tests/shell-workspace/oracle.py','tests/shell-workspace/server_oracle.py','apps/derp/native_oracle.py','xtask/https_fixture.py'}
+REQUIRED_HELPERS={'scripts/test-shell-workspace.py','scripts/shell_switching.py','scripts/shell_stress.py','scripts/shell_replay.py','scripts/shell_timeout.py','scripts/replay_firmware.py','scripts/test-gpu-mode.py','scripts/shell_oracle.py','tests/shell-replay/mode_oracle.py','tests/shell-layout/suspension_oracle.py','tests/shell-navigation/oracle.py','tests/shell-workspace/oracle.py','tests/shell-workspace/server_oracle.py','tests/desktop-media/native_oracle.py','xtask/https_fixture.py'}
 
 def validate_contract(root,boot,path,expected):
     """A reviewed hash closes this opt-in image/helper set before any process."""

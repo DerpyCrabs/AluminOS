@@ -23,6 +23,8 @@ private:
     void monitor();
 
     JS::VM& m_vm;
+    u64 m_cpu_clock;
+    u64 m_cpu_start { 0 };
     // The WebContent owner alone accesses the document and nesting depth.
     GC::Root<Web::DOM::Document> m_document;
     unsigned m_depth { 0 };

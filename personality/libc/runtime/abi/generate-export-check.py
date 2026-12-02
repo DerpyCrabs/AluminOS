@@ -7,6 +7,7 @@ text=(root/'src/exports.rs').read_text()
 base={'i32':'int','u32':'unsigned int','i64':'long','isize':'long','usize':'unsigned long','bool':'bool','()':'void','!':'void','core::ffi::c_void':'void','core::ffi::c_char':'char'}
 base.update({'$crate::abi::'+n:'struct '+c for n,c in [('Stat','stat'),('Timespec','timespec'),('Sockaddr','sockaddr'),('Msghdr','msghdr'),('Pollfd','pollfd'),('Termios','termios'),('Rusage','rusage'),('Rlimit','rlimit')]})
 base['$crate::abi::Sigset']='sigset_t'
+base.update({'$crate::vectored::IoVec':'struct iovec','$crate::abi::Statvfs':'struct statvfs'})
 def ctype(t):
  t=t.strip()
  if t.startswith('*mut '):return ctype(t[5:])+' *'

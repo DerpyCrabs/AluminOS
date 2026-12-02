@@ -535,6 +535,14 @@ macro_rules! export_runtime {
             unsafe { $slot.get().mkdir(path, mode) }
         }
         #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Mkdirat(
+            fd: i32,
+            path: *const core::ffi::c_char,
+            mode: u32,
+        ) -> i32 {
+            unsafe { $slot.get().mkdirat(fd, path, mode) }
+        }
+        #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_MsgRecv(
             fd: i32,

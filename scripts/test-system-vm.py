@@ -4,9 +4,9 @@ import unittest
 import json
 import tempfile
 import time
-from system_interaction import button_center, COLORS, exercise
+from system_interaction import button_center, COLORS, exercise, verify_movie_audio
 from runtime_diagnostics import verify_terminal
-from system_vm import validate_shutdown, check_guest
+from system_vm import validate_shutdown, check_guest, primary_browser_ready
 
 
 def scanout(color=None, bounds=(200, 300, 240, 100)):
@@ -19,6 +19,25 @@ def scanout(color=None, bounds=(200, 300, 240, 100)):
 
 
 class Interaction(unittest.TestCase):
+    def test_startup_reports_packaged_shell_navigation_failure(self):
+        navigation = 'AluminOS: current-browser title=resource://ladybird/desktop/index.html#output=1\n'
+        error = 'AluminOS: current-browser title=Can’t reach ladybird\n'
+        opened = 'AluminOS: browser-native primary-browser open status=0\n'
+        self.assertFalse(primary_browser_ready(navigation))
+        with self.assertRaisesRegex(RuntimeError, 'desktop resource'):
+            primary_browser_ready(navigation + error)
+        self.assertTrue(primary_browser_ready(navigation + opened + error))
+
+    def test_movie_requires_four_seconds_of_the_stereo_fixture(self):
+        import math
+        channel = [round(8192 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000)] * 4
+        opposite = [-value for value in channel]
+        result = verify_movie_audio(channel, opposite)
+        self.assertEqual(result['matching_100ms_windows'], 40)
+        for left, right in ((channel[:24000], opposite[:24000]), (channel, channel)):
+            with self.assertRaises(ValueError):
+                verify_movie_audio(left, right)
+
     def test_negative_boot_requires_exact_reason_and_native_exit_code(self):
         for diagnostic, reason in [
             ('fail', 'AluminOS: deliberate failure requested'),

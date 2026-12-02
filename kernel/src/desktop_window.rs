@@ -97,18 +97,18 @@ fn claim_scanout()->bool{
     true
 }
 pub(crate) fn launch_camera()->bool {
-    unsafe extern "C" {fn aluminos_camera_launch()->bool;}
-    endpoint().is_some() && unsafe{aluminos_camera_launch()}
+    unsafe extern "C" {fn aluminos_camera_launch(source:u64)->bool;}
+    endpoint().is_some() && unsafe{aluminos_camera_launch(crate::shell_native::aluminos_shell_launch_source_v1())}
 }
 pub(crate) fn launch_vkquake(arguments:&[u8])->bool {
-    unsafe extern "C"{fn aluminos_vkquake_launch(data:*const u8,size:usize)->bool;}
-    endpoint().is_some() && unsafe{aluminos_vkquake_launch(arguments.as_ptr(),arguments.len())}
+    unsafe extern "C"{fn aluminos_vkquake_launch(data:*const u8,size:usize,source:u64)->bool;}
+    endpoint().is_some() && unsafe{aluminos_vkquake_launch(arguments.as_ptr(),arguments.len(),crate::shell_native::aluminos_shell_launch_source_v1())}
 }
-static SDL_ACTIVE:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+static SDL_APPLICATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_desktop_sdl_start()->bool {
+pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->bool {
     let Some(e)=endpoint() else{return false};
-    if SDL_ACTIVE.swap(true,Ordering::AcqRel){return false;}
+    if !matches!(application, 3 | 4) || SDL_APPLICATION.compare_exchange(0, (source << 8) | u64::from(application), Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
     match e {
         Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
         Endpoint::Nvidia{owner,info,mode}=>{
@@ -124,11 +124,11 @@ pub extern "C" fn aluminos_desktop_sdl_stop(){
         INPUT.with(Option::take);
         push(Update::Resume);
     }
-    SDL_ACTIVE.store(false,Ordering::Release);
+    SDL_APPLICATION.store(0, Ordering::Release);
 }
 
 enum Update {
-    Fullscreen(u64,bool), Resume, Frame(u64,usize,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),Retire(u64,usize),Close(u64),
+    Fullscreen(u64,bool), Resume, Frame(u64,usize,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),Retire(u64,usize),Close(u64),
 }
 // Fence polling and release run on the compositor, and the WSI holds each slot
 // until its release and fence completion. No producer stack address is queued.
@@ -155,15 +155,15 @@ unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:b
     };
     let image = unsafe {image.read()};
     let displaced=UPDATES.with(|updates| {
-        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_,_)) if *w==id && *c==chain){
+        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_,_,_)) if *w==id && *c==chain){
             updates.pop_back()
         }else{None};
         // A skipped frame may contain changes outside this publication.
         let damage = if previous.is_some() { None } else { damage };
-        updates.push_back(Update::Frame(id,chain,image,damage));
+        updates.push_back(Update::Frame(id,chain,SDL_APPLICATION.load(Ordering::Acquire),image,damage));
         previous
     });
-    if let Some(Update::Frame(_,_,old,_))=displaced {unsafe{(old.release)(old.owner)};}
+    if let Some(Update::Frame(_,_,_,old,_))=displaced {unsafe{(old.release)(old.owner)};}
     shell_owner().notify_compositor();
     0
 }
@@ -172,12 +172,15 @@ extern "C" fn aluminos_desktop_frame_retire(id:u64,chain:usize){push(Update::Ret
 
 #[derive(Default)]
 pub(crate) struct Windows {
-    mapped: BTreeMap<u64,(WindowId,usize)>,
+    mapped: BTreeMap<u64,(WindowId,usize,u8)>,
     fullscreen: alloc::collections::BTreeSet<u64>,
 }
 impl Windows {
+    pub(crate) fn application(&self, window: WindowId) -> Option<u8> {
+        self.mapped.values().find_map(|&(w, _, app)| (w == window).then_some(app))
+    }
     pub(crate) fn native_id(&self, window:WindowId)->Option<u64>{
-        self.mapped.iter().find_map(|(&id,&(w,_))|(w==window).then_some(id))
+        self.mapped.iter().find_map(|(&id,&(w,_,_))|(w==window).then_some(id))
     }
 }
 static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
@@ -224,7 +227,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
         Update::Fullscreen(id,enabled)=>owner.state(|s|{
             let windows=&mut s.sdl_windows;
             if enabled {windows.fullscreen.insert(id);} else {windows.fullscreen.remove(&id);}
-            if let Some(&(window,_))=windows.mapped.get(&id) {
+            if let Some(&(window,_,_))=windows.mapped.get(&id) {
                 s.desktop.set_fullscreen(window,enabled).expect("SDL fullscreen transition");
                 s.render();
             }
@@ -234,12 +237,12 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             SCANOUT.store(DESKTOP,Ordering::Release);
             owner.state(|s|{s.desktop.invalidate_all();s.render()});
         }
-        Update::Frame(id,chain,image,damage)=>{
+        Update::Frame(id,chain,application,image,damage)=>{
             let width=image.width;
             let height=image.height;
             let imported=owner.import_window_image(&image);
             if let Err(1)=imported {
-                UPDATES.with(|state| state.push_front(Update::Frame(id,chain,image,damage)));
+                UPDATES.with(|state| state.push_front(Update::Frame(id,chain,application,image,damage)));
                 return false;
             }
             let frame=match imported {
@@ -258,11 +261,18 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
                     let bounds=aluminos_desktop::shell::fit_on_output(bounds,aluminos_desktop::shell::active_output(&s.desktop)).expect("SDL window placement");
                     let app=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,bounds,Color::rgba(0,0,0,255)).expect("SDL window registration");
                     let w=s.window_registry.window(app).expect("registered SDL window");
+                    let source = crate::shell_native::launch_workspace(application >> 8);
+                    let app_name = if application as u8 == 3 { "vkquake.desktop" } else { "camera.desktop" };
+                    if let Some(rule) = s.desktop.launch_rule(source, app_name, None, None).cloned() {
+                        if s.desktop.route_launched_window(w, &rule).is_ok() {
+                            s.window_registry.observe_bounds(&s.desktop, app).expect("registered routed SDL window");
+                        }
+                    }
                     s.shell_revision+=1;
                     if fullscreen {s.desktop.set_fullscreen(w,true).expect("SDL fullscreen");}
                     s.desktop.focus_window(w).expect("SDL focus");
                     crate::application_runtime::record(format_args!("desktop SDL window={id} frame={width}x{height}"));
-                    (w,chain)
+                    (w,chain,application as u8)
                 });
                 entry.1=chain;
                 s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()).expect("SDL image");
@@ -270,13 +280,13 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             });
         }
         Update::Retire(id,chain)=>owner.state(|s|{
-            if let Some((w,current))=s.sdl_windows.mapped.get(&id) && *current==chain {
+            if let Some((w,current,_))=s.sdl_windows.mapped.get(&id) && *current==chain {
                 s.desktop.clear_content(*w).expect("SDL content retirement");s.render();
             }
         }),
         Update::Close(id)=>owner.state(|s|{
             s.sdl_windows.fullscreen.remove(&id);
-            if let Some((w,_))=s.sdl_windows.mapped.remove(&id){let app=s.window_registry.live().find(|(_,_,window,_,_)|*window==w).expect("registered SDL window").0;
+            if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){let app=s.window_registry.live().find(|(_,_,window,_,_)|*window==w).expect("registered SDL window").0;
                 let close=s.window_registry.begin_close(app).expect("SDL close");
                 s.window_registry.finish_close(&mut s.desktop,close,true).expect("SDL window retirement");
                 take_close(id);

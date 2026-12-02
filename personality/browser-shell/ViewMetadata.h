@@ -11,5 +11,6 @@ struct ViewMetadata {
     bool back { false }, forward { false };
     Web::HTML::CrossProcessId document;
     bool complete { false };
+    bool audible { false }, muted { false };
 };
 }

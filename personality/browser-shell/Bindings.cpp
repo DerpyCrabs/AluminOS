@@ -18,7 +18,7 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view_id,
     VERIFY(window);
     auto& document = window->associated_document();
     auto document_id = document.id();
-    auto object = JS::Object::create(realm, nullptr);
+    auto object = object_name.is_empty() ? GC::Ref<JS::Object>(global) : JS::Object::create(realm, nullptr);
     for (auto const& method : methods) {
         VERIFY(method.invoke);
         auto invoke = method.invoke;
@@ -33,6 +33,7 @@ void install_bindings(JS::Realm& realm, JS::Object& global, u64 view_id,
                 }),
             method.length, JS::Attribute::Enumerable);
     }
+    if (object_name.is_empty()) return;
     global.define_direct_property(Utf16FlyString::from_utf8(object_name), object,
         JS::Attribute::Enumerable);
 }

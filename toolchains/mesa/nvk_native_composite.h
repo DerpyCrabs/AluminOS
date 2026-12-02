@@ -18,12 +18,16 @@ struct aluminos_nvk_compositor {
    VkPipeline pipelines[2];
    VkDescriptorSetLayout set_layout;
    VkDescriptorPool descriptors;
+   struct aluminos_group_surface *groups;
 };
 struct aluminos_nvk_draw {
    uint32_t x, y, width, height;
    uint32_t source_x, source_y, source_width, source_height;
    VkDescriptorSet texture; /* null means solid premultiplied RGBA */
    float color[4];
+   uint64_t layer;
+   uint32_t opacity;
+   bool flattened;
 };
 /* Resources must be retired before replacement/destruction. Commands only:
  * the owner schedules queue submission, dependencies, presentation and fences. */
@@ -40,6 +44,9 @@ VkResult aluminos_nvk_target_create(VkDevice, const VkPhysicalDeviceMemoryProper
 void aluminos_nvk_target_destroy(VkDevice, struct aluminos_nvk_target *);
 VkResult aluminos_nvk_compositor_record_target(VkDevice, VkCommandBuffer,
    const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *, const struct aluminos_nvk_draw *, uint32_t);
+VkResult aluminos_nvk_compositor_record_groups(VkDevice, VkCommandBuffer,
+   const VkPhysicalDeviceMemoryProperties *, struct aluminos_nvk_compositor *,
+   const struct aluminos_nvk_target *, struct aluminos_nvk_draw *, uint32_t, uint32_t, uint32_t);
 VkResult aluminos_nvk_compositor_record_rows(VkDevice, VkCommandBuffer,
    const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *,
    const struct aluminos_nvk_draw *, uint32_t count, uint32_t first, uint32_t end);

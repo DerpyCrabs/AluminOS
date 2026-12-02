@@ -90,7 +90,7 @@ def prepare(directory):
             '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', 'ca.pem')
     openssl('ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', 'server.key')
     openssl('req', '-new', '-key', 'server.key', '-subj', '/CN=aluminos.test', '-out', 'server.csr')
-    (directory / 'extensions').write_text('subjectAltName=DNS:aluminos.test\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n')
+    (directory / 'extensions').write_text('subjectAltName=DNS:aluminos.test,DNS:derpbird-pane.test\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n')
     openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
             '-CAcreateserial', '-days', '1', '-sha256', '-extfile', 'extensions', '-out', 'server.pem')
     openssl('x509', '-in', 'ca.pem', '-outform', 'DER', '-out', 'https-root.der')
@@ -262,12 +262,12 @@ fetch('/system-runner-result?nonce="""+nonce+"""&clicks='+clicks)};const typing=
 
 
 def system_video_script(nonce):
-    return ("""<video id="smoke" muted playsinline src="/native-motion.mp4"
+    return ("""<video id="smoke" playsinline src="/native-motion.mp4"
 style="position:absolute;left:300px;top:125px;width:320px;height:180px"></video>
 <script>
 const movie = document.getElementById('smoke');
 movie.onended = () => {
-    if (movie.videoWidth === 320 && movie.videoHeight === 180 && movie.currentTime >= 3)
+    if (movie.videoWidth === 320 && movie.videoHeight === 180 && movie.currentTime >= 3 && !movie.muted && movie.volume > 0)
         fetch('/system-runner-video-ended?nonce="""+nonce+"""');
 };
 document.getElementById('check').addEventListener('click', () => movie.play(), {once:true});
@@ -630,13 +630,54 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             controlled_shell = shell_input and self.path in (
                 '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
             if shell_input and self.path.startswith('/system-runner'):
-                if self.headers.get_all('Host') != ['aluminos.test']:
+                resource_checks = {f'/system-runner-tracker-{stage}.js?nonce={nonce}': stage for stage in ('control', 'blocked')}
+                host = 'derpbird-pane.test' if self.path == '/system-runner-pane-left' or self.path in resource_checks else 'aluminos.test'
+                if self.headers.get_all('Host') != [host]:
                     self.send_error(400); return
                 if self.path == '/system-runner':
                     payload = system_runner_page(nonce)
                     if video: payload += system_video_script(nonce)
                     if os.environ.get("ALUMINOS_USB_NETWORK")=="1":payload+=usb_network_script(nonce)
                     if usb_audio_fixture_enabled():payload+=usb_audio_script(nonce)
+                elif video and self.path in resource_checks:
+                    stage = resource_checks[self.path]
+                    (directory/f'derpbird-tracker-{stage}').write_text(nonce)
+                    payload = b'window.derpbirdTrackerLoaded = true;'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/javascript')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                elif video and self.path in ('/system-runner-pane-left', '/system-runner-pane-right', '/system-runner-pane-right?control'):
+                    side = self.path.partition('?')[0].rsplit('-', 1)[1]
+                    color = '#187d77' if side == 'left' else '#9c5341'
+                    page = (f'<!doctype html><title>{side if side == "left" else "loading"} {nonce}</title>'
+                            f'<style>html {{background:{color};color:white}} a {{display:block;width:180px;padding:20px 0;background:#ae9753}}</style>'
+                            f'<h1>{side}</h1><p>{nonce}</p>')
+                    if side == 'right':
+                        control = self.path.endswith('?control')
+                        stage = 'control' if control else 'blocked'
+                        page += (f'<script src="https://derpbird-pane.test/system-runner-tracker-{stage}.js?nonce={nonce}"></script>'
+                                 f'<script>if (Boolean(window.derpbirdTrackerLoaded) === {str(control).lower()}) '
+                                 f'document.title = "{stage if control else "right"} {nonce}";</script>')
+                        if not control:
+                            page += (f'<a download href="/system-runner-download?nonce={nonce}">Download fixture</a>'
+                                     '<script>if (window.derpbirdTrackerLoaded) document.querySelector("a").remove()</script>')
+                    payload = page.encode()
+                elif video and self.path == '/system-runner-download?nonce='+nonce:
+                    payload = ('DerpBird download '+nonce+'\n').encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Disposition', f'attachment; filename="derpbird-{nonce}.txt"')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                    (directory/'derpbird-download-sent').write_text(nonce)
+                    return
                 elif video and self.path == '/system-runner-video-ended?nonce='+nonce:
                     (directory/'system-runner-video-ended').write_text(nonce)
                     payload = b'accepted'

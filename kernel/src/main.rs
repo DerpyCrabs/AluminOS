@@ -70,7 +70,6 @@ mod owner_ledger_smoke;
 mod memory_primitives;
 mod memory_fill;
 mod browser_input;
-mod browser_chrome;
 use application_runtime as foreign_image;
 mod thread_smoke;
 mod primary_idle;
@@ -99,9 +98,9 @@ use nvidia::*;
 mod shutdown_chord;
 mod browser_resources;
 mod browser_owner;
+mod derpbird_controller;
+mod derpbird_frames;
 mod shell_native;
-mod derp_native;
-mod derp_local;
 mod executor_wake;
 mod deadline_trace;
 mod browser_services;
@@ -991,7 +990,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                             application_runtime::log_line(format_args!("AluminOS: Intel primary DisplayPort startup failed"));
                             if let (Some(peer),Some(radio))=(proof.journal_peer,namespace.wifi.as_mut()) {
                                 if matches!(wifi_network::early_journal(host,radio,peer,proof.journal_key.as_ref()),Ok(true)) {
-                                    remote_control::reset_machine();
+                                    system_power::reset_machine();
                                 }
                             }
                             application_runtime::fatal("Intel display startup failed")

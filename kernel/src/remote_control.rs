@@ -1,7 +1,8 @@
 //! One authenticated diagnostics connection on the runtime network owner.
 use alloc::{format, vec, vec::Vec};
 use aluminos_network::{Connection, Network, Received, State};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
+use crate::system_power::{reboot_requested, reset_machine};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -22,7 +23,6 @@ struct Config {
     port: u16,
     boot_id: [u8; 16],
     key: [u8; 32],
-    reset: Option<crate::arch::FirmwareReset>,
 }
 static CONFIG: spin::Once<Config> = spin::Once::new();
 static LAUNCH: crate::local_lock::LocalLock<Option<(u8,Vec<u8>)>> = crate::local_lock::LocalLock::new(None);
@@ -50,37 +50,20 @@ pub(crate) fn take_pointer() -> Option<(u16,u16,u8)> {
     (value!=0).then(||((value>>16) as u16,value as u16,((value>>32)-1) as u8))
 }
 
-static REBOOT: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn configure(launch: &crate::boot_launch::Verified, fadt: &[u8]) {
+pub(crate) fn configure(launch: &crate::boot_launch::Verified) {
     if let (Some(peer), Some(key)) = (launch.journal_peer, launch.journal_key) {
-        let reset = crate::arch::FirmwareReset::discover(fadt);
         let mut boot_id = [0; 16];
         if crate::arch::entropy::fill(&mut boot_id).is_ok() {
-            CONFIG.call_once(|| Config { port: peer.port, boot_id, key, reset });
+            CONFIG.call_once(|| Config { port: peer.port, boot_id, key });
         }
     }
 }
-pub(crate) fn reboot_requested() -> bool { REBOOT.load(Ordering::Acquire) }
 
 // Once a reboot is committed, bound the time allowed for the applications
 // to drain. A responsive network owner must not extend a stalled shutdown.
 fn renew_trial(now_ms: u64) -> bool {
     !reboot_requested() && crate::arch::renew_trial(now_ms.saturating_mul(1_000_000))
-}
-
-pub(crate) fn finish_shutdown() {
-    if reboot_requested() {
-        crate::boot_console::persist_for_reset();
-        reset_machine();
-    }
-}
-
-pub(crate) fn reset_machine() {
-    if let Some(reset) = CONFIG.get().and_then(|cfg| cfg.reset) {
-        // The firmware conduit was validated during discovery.
-        unsafe { reset.trigger() };
-    }
 }
 
 pub(crate) struct Session {
@@ -168,8 +151,8 @@ impl Session {
         if let Some(cmd) = self.command {
             if bytes == b"!" && cmd == 8 { reset_machine(); }
             if bytes == b"!" && matches!(cmd, 3 | 4) {
-                REBOOT.store(cmd == 3, Ordering::Release);
-                crate::system_power::request_shutdown();
+                if cmd == 3 { crate::system_power::request_reboot(); }
+                else { crate::system_power::request_shutdown(); }
             }
             return None;
         }
@@ -299,7 +282,7 @@ impl Session {
                 payload
             }
             21 => { crate::browser_guest::wait_tracing::arm(now); b"armed wait tracing for 120 seconds\n".to_vec() }
-            3 if self.config.reset.is_some() => b"reboot\n".to_vec(),
+            3 if crate::system_power::can_reboot() => b"reboot\n".to_vec(),
             5 | 12 => {
                 let cursor = if self.request[9..25] == self.config.boot_id {
                     u64::from_be_bytes(self.request[1..9].try_into().ok()?)
@@ -341,7 +324,7 @@ impl Session {
                     b"queued\n".to_vec()
                 } else { b"busy\n".to_vec() }
             }
-            8 if self.config.reset.is_some() => b"force-reset\n".to_vec(),
+            8 if crate::system_power::can_reboot() => b"force-reset\n".to_vec(),
             4 => b"shutdown\n".to_vec(),
             _ => return None,
         };

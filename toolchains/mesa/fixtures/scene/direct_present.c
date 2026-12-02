@@ -32,7 +32,7 @@ static struct nvk_image *nvk_image_from_handle(VkImage handle)
 struct aluminos_nvk_texture {VkImage image;unsigned width,height;};
 struct aluminos_nvk_surface {bool present_image, direct_only; uint32_t direct_output;struct aluminos_nvk_texture texture;};
 struct aluminos_nvk_scene_draw {struct aluminos_nvk_surface *surface;
-   unsigned x,y,width,height,source_x,source_y;float color[4];};
+   unsigned x,y,width,height,source_x,source_y;float color[4];uint64_t layer;uint32_t opacity;};
 struct aluminos_nvk_target {unsigned width,height;};
 struct aluminos_nvk_scanout {struct {int format;unsigned pitch;} info;VkBuffer buffer;};
 struct aluminos_nvk_scene {int cmd,timestamps;unsigned current_output;

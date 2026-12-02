@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "NativeScriptWatchdog.h"
 #include "NativeShellDocuments.h"
+#include "../runtime/NativeDocumentBindings.h"
 #include <LibCore/EventLoop.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Realm.h>
@@ -11,11 +12,30 @@
 #include <LibWeb/Page/Page.h>
 #include <errno.h>
 
+extern "C" u64 aluminos_script_clock_acquire();
+extern "C" u64 aluminos_script_clock_read(u64);
+extern "C" void aluminos_script_clock_release(u64);
+
 namespace AluminOS {
+static constexpr u64 script_budget_ns = 100'000'000;
+
+static timespec next_sample(u64 remaining)
+{
+    timespec deadline {};
+    VERIFY(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0);
+    deadline.tv_nsec += max<u64>(remaining, 1'000'000);
+    if (deadline.tv_nsec >= 1'000'000'000) {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1'000'000'000;
+    }
+    return deadline;
+}
+
 static thread_local NativeScriptWatchdog* s_watchdog;
 
 NativeScriptWatchdog::NativeScriptWatchdog(JS::VM& vm)
     : m_vm(vm)
+    , m_cpu_clock(aluminos_script_clock_acquire())
 {
     VERIFY(!s_watchdog);
     pthread_condattr_t attr;
@@ -41,17 +61,16 @@ void NativeScriptWatchdog::enter(Web::DOM::Document* document)
     ++m_depth;
     if (m_document || !document || NativeShellDocuments::current().is_trusted_shell(*document))
         return;
+    if (NativeDocumentBindings::is_derpbird_chrome(document->url())
+        && document->is_fully_active() && document->page().client().owns_web_ui_document(*document))
+        return;
     m_account_depth = m_depth;
     m_allocation_start = m_vm.heap().total_allocated_bytes();
     m_document = GC::make_root(*document);
     GC::NativeStorageBudget::set_active(&document->page().native_storage_budget());
     pthread_mutex_lock(&m_mutex);
-    VERIFY(clock_gettime(CLOCK_MONOTONIC, &m_deadline) == 0);
-    m_deadline.tv_nsec += 100'000'000;
-    if (m_deadline.tv_nsec >= 1'000'000'000) {
-        ++m_deadline.tv_sec;
-        m_deadline.tv_nsec -= 1'000'000'000;
-    }
+    m_cpu_start = aluminos_script_clock_read(m_cpu_clock);
+    m_deadline = next_sample(script_budget_ns);
     m_armed = true;
     pthread_cond_signal(&m_changed);
     pthread_mutex_unlock(&m_mutex);
@@ -70,6 +89,11 @@ void NativeScriptWatchdog::monitor()
         VERIFY(status == 0 || status == ETIMEDOUT);
         if (status == ETIMEDOUT && m_armed && deadline.tv_sec == m_deadline.tv_sec
             && deadline.tv_nsec == m_deadline.tv_nsec) {
+            auto consumed = aluminos_script_clock_read(m_cpu_clock) - m_cpu_start;
+            if (consumed < script_budget_ns) {
+                m_deadline = next_sample(script_budget_ns - consumed);
+                continue;
+            }
             m_interrupted = true;
             m_armed = false;
             m_vm.interrupt_native_script();
@@ -107,12 +131,15 @@ void NativeScriptWatchdog::leave()
                     return window && &window->associated_document().page() == &document->page();
                 });
                 document->page().native_storage_budget().measured_live_objects(bytes);
-                if (bytes > GC::NativeStorageBudget::limit)
+                if (bytes > GC::NativeStorageBudget::limit) {
+                    dbgln("AluminOS: discarding document={} live-object bytes={}", document->id(), bytes);
                     document->page().discard();
+                }
             });
         }
         return;
     }
+    dbgln("AluminOS: discarding document={} script-timeout={} storage-quota={}", document->id(), interrupted, document->page().native_storage_budget().exceeded());
     Core::deferred_invoke([document = move(document)] {
         if (document->is_fully_active())
             document->page().discard();
@@ -129,6 +156,7 @@ NativeScriptWatchdog::~NativeScriptWatchdog()
     pthread_cond_signal(&m_changed);
     pthread_mutex_unlock(&m_mutex);
     VERIFY(pthread_join(m_thread, nullptr) == 0);
+    aluminos_script_clock_release(m_cpu_clock);
     pthread_cond_destroy(&m_changed);
     pthread_mutex_destroy(&m_mutex);
 }

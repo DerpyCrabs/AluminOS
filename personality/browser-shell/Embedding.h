@@ -3,6 +3,7 @@
 #include "Profile.h"
 #include "ViewMetadata.h"
 #include <AK/String.h>
+#include <AK/Optional.h>
 #include <AK/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibWeb/Forward.h>
@@ -12,8 +13,6 @@
 extern "C" {
 // Engine is initialized exactly once by the unchanged browser startup first.
 // Methods run on owner, outside native borrows; installer has component lifetime.
-uint32_t aluminos_shell_v1_create(uint64_t view, uint32_t width, uint32_t height,
-    const uint8_t* html, size_t length, AluminOSShell::InstallBindings);
 uint32_t aluminos_shell_v1_close(uint64_t view);
 void aluminos_shell_v1_configure_ready(uint64_t id);
 uint32_t aluminos_shell_v1_resize(uint64_t view, uint32_t width, uint32_t height);
@@ -37,6 +36,8 @@ extern "C" void aluminos_shell_v1_forget_stopped(uint64_t view);
 // previously unused Registry ViewId; rejection never grants authority over an
 // already existing client with that ID. 0=NeverStarted,1=Running,2=Draining.
 struct AluminosShellOpenResult {uint32_t status;uint32_t producer_state;};
+extern "C" AluminosShellOpenResult aluminos_shell_v1_open_derpbird(uint64_t view,uint32_t width,uint32_t height,
+    const uint8_t* initial_url,size_t length,bool private_window);
 extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t view,uint32_t width,uint32_t height,
     const uint8_t* url,size_t length,AluminOSShell::InstallBindings,AluminOSShell::ViewProfile const*, bool displayed = true);
 
@@ -57,6 +58,7 @@ extern "C" uint32_t aluminos_shell_v1_invoke(uint64_t view,uint32_t (*invoke)(ui
 
 namespace AluminOSShell {
 GC::Ptr<Web::DOM::Document> active_document(u64 view);
+u32 query_media(URL::URL, Function<void(ErrorOr<String>)>);
 bool run_on_desktop(Function<void()>);
 u32 post_document_event(u64 view, Function<u32(u64, JS::VM&)>, Function<void(u32)> completed = {});
 }
@@ -64,6 +66,9 @@ u32 post_document_event(u64 view, Function<u32(u64, JS::VM&)>, Function<void(u32
 // Trusted application bootstrap: normal document/history lifecycle with an
 // embedded HTML resource, no network fetch. Never exposed to browser script.
 namespace AluminOSShell {
+u32 open_context_menu(u64 view, u32 width, u32 height, InstallBindings);
+u32 open_applet_surface(u64 view, u32 width, u32 height, u64 output, StringView menu, bool keyboard, u64 group, bool context, InstallBindings);
+u32 open_desktop_surface(u64 view, u32 width, u32 height, u64 output, Optional<u64> group, InstallBindings);
 AluminosShellOpenResult open_document(u64 view, u32 width, u32 height, URL::URL const&, StringView html,
     InstallBindings, ViewProfile const*);
 }

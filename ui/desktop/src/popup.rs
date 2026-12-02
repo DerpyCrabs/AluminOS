@@ -3,21 +3,35 @@
 use super::*;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PopupParent { Desktop, Window(WindowId), Surface(u64) }
+#[derive(Clone)]
 pub(super) struct Popup {
     view:u64, parent:PopupParent, anchor:Rect, bounds:Rect, node:NodeId,
-    configure:u64, visible:bool, ready:bool,
+    requested_height: u32, presented_configure: u64, configure:u64, visible:bool, ready:bool, passive:bool, pointer_input:bool, blackout_output:Option<usize>,
 }
 impl Desktop {
     pub fn popup_views(&self)->impl Iterator<Item=u64>+'_ {self.popups.iter().map(|p|p.view)}
+    pub fn menu_views(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.popups.iter().filter(|p| !p.passive).map(|p| p.view)
+    }
     pub fn popup_bounds(&self,view:u64)->Option<Rect> {self.popups.iter().find(|p|p.view==view).map(|p|p.bounds)}
     pub fn ready_popup(&mut self,view:u64)->bool {
         let Some(p)=self.popups.iter_mut().find(|p|p.view==view) else{return false;};p.ready=true;true
     }
     pub fn popup_capture_configure(&self,view:u64)->Option<u64> {self.popups.iter().find(|p|p.view==view).map(|p|if p.ready {p.configure}else{u64::MAX})}
-    pub fn popup_configure(&self,view:u64)->Option<u64> {self.popups.iter().find(|p|p.view==view).map(|p|p.configure)}
+    pub fn popup_configure(&self,view:u64)->Option<u64> {self.popups.iter().find(|p|p.view==view).map(|p|p.presented_configure)}
+    pub fn request_popup_height(&mut self, view: u64, height: u32) -> Result<(), Error> {
+        let popup = self.popups.iter_mut().find(|p| p.view == view).ok_or(Error::InvalidNode)?;
+        if height == 0 || height > self.height || popup.passive { return Err(Error::InvalidNode); }
+        if height != popup.requested_height {
+            popup.configure = popup.configure.checked_add(1).filter(|g| *g != u64::MAX).ok_or(Error::NoSpace)?;
+            popup.requested_height = height;
+        }
+        Ok(())
+    }
     pub fn visible_popups(&self)->impl Iterator<Item=(u64,Rect)>+'_ {self.popups.iter().filter(|p|p.visible).map(|p|(p.view,p.bounds))}
-    pub fn active_popup(&self)->Option<u64> {self.popups.iter().rev().find(|p|p.visible).map(|p|p.view)}
-    pub fn popup_hit(&self,point:Point)->Option<u64> {self.popups.iter().rev().find(|p|p.visible && contains(p.bounds,point)).map(|p|p.view)}
+    pub fn active_popup(&self)->Option<u64> {self.popups.iter().rev().find(|p|p.visible && !p.passive).map(|p|p.view)}
+    pub fn popup_hit(&self,point:Point)->Option<u64> {[true,false].into_iter().find_map(|blackout|self.popups.iter().rev().find(|p|
+        p.visible && p.pointer_input && p.blackout_output.is_some()==blackout && contains(p.bounds,point))).map(|p|p.view)}
     fn popup_parent_bounds(&self,parent:PopupParent)->Option<Rect> {match parent {
         PopupParent::Desktop=>Some(Rect{x:0,y:0,width:self.width,height:self.height}),
         PopupParent::Window(w)=>self.bounds(w),PopupParent::Surface(view)=>self.popup_bounds(view),
@@ -26,37 +40,80 @@ impl Desktop {
         let base=self.popup_parent_bounds(parent)?;
         let x=i64::from(base.x)+i64::from(anchor.x);
         let y=i64::from(base.y)+i64::from(anchor.y)+i64::from(anchor.height);
-        let x=if x+i64::from(width)>i64::from(self.width) {match parent {PopupParent::Surface(_)=>i64::from(base.x)-i64::from(width),_=>x+i64::from(anchor.width)-i64::from(width)}}else{x};
-        let y=if y+i64::from(height)>i64::from(self.height) {y-i64::from(anchor.height)-i64::from(height)}else{y};
-        Some(Rect{x:x.clamp(0,i64::from(self.width.saturating_sub(width))) as i32,
-            y:y.clamp(0,i64::from(self.height.saturating_sub(height))) as i32,width,height})
+        let origin = Point { x: base.x.saturating_add(anchor.x), y: base.y.saturating_add(anchor.y) };
+        let output = self.outputs.outputs()[self.outputs.nearest(origin).0];
+        let left = i64::from(output.x);
+        let top = i64::from(output.y);
+        let right = left + i64::from(output.width);
+        let bottom = top + i64::from(output.height);
+        let width = width.min(output.width);
+        let height = height.min(output.height);
+        let width_i = i64::from(width);
+        let height_i = i64::from(height);
+        let x = if x + width_i > right {
+            match parent { PopupParent::Surface(_) => i64::from(base.x) - width_i, _ => x + i64::from(anchor.width) - width_i }
+        } else { x };
+        let y = if y + height_i > bottom { y - i64::from(anchor.height) - height_i } else { y };
+        Some(Rect { x: x.clamp(left, right - width_i) as i32, y: y.clamp(top, bottom - height_i) as i32, width, height })
     }
     pub fn open_popup(&mut self,view:u64,parent:PopupParent,anchor:Rect,width:u32,height:u32,configure:u64)->Result<(),Error> {
+        self.insert_popup(view,parent,anchor,width,height,configure,false,true)
+    }
+    /// Non-grabbing desktop overlays leave the current menu and keyboard target intact.
+    pub fn open_overlay(&mut self,view:u64,anchor:Rect,width:u32,height:u32,configure:u64,pointer_input:bool)->Result<(),Error> {
+        self.insert_popup(view,PopupParent::Desktop,anchor,width,height,configure,true,pointer_input)
+    }
+    pub fn open_blackout(&mut self,view:u64,output:usize)->Result<(),Error> {
+        let bounds=*self.outputs.outputs().get(output).ok_or(Error::InvalidNode)?;
+        if self.popups.iter().any(|p|p.blackout_output==Some(output)) {return Err(Error::InvalidNode);}
+        let anchor=Rect{x:bounds.x,y:bounds.y,width:0,height:0};
+        self.open_overlay(view,anchor,bounds.width,bounds.height,1,true)?;
+        self.popups.iter_mut().find(|p|p.view==view).unwrap().blackout_output=Some(output);
+        Ok(())
+    }
+    fn insert_popup(&mut self,view:u64,parent:PopupParent,anchor:Rect,width:u32,height:u32,configure:u64,passive:bool,pointer_input:bool)->Result<(),Error> {
         if view==0 || self.popup_bounds(view).is_some() || width==0 || height==0 || width>self.width || height>self.height {return Err(Error::InvalidNode);}
         let bounds=self.place_popup(parent,anchor,width,height).ok_or(Error::InvalidNode)?;
         self.popups.try_reserve(1).map_err(|_|Error::NoSpace)?;
         // New root replaces the old grab; a child replaces only later children.
-        let keep=match parent {PopupParent::Desktop|PopupParent::Window(_)=>0,PopupParent::Surface(id)=>self.popups.iter().position(|p|p.view==id).ok_or(Error::InvalidNode)?+1};
+        let overlay_count=self.popups.iter().take_while(|p|p.passive).count();
+        let keep=match parent {PopupParent::Desktop|PopupParent::Window(_)=>overlay_count,PopupParent::Surface(id)=>self.popups.iter().position(|p|p.view==id).ok_or(Error::InvalidNode)?+1};
         let node=self.scene.insert(None,Node::group())?;
-        if let Err(error)=self.dismiss_popup_from(keep) {self.scene.remove(node)?;return Err(error);}
-        self.popups.push(Popup{view,parent,anchor,bounds,node,configure,visible:false,ready:false});
+        if !passive && let Err(error)=self.dismiss_popup_from(keep) {self.scene.remove(node)?;return Err(error);}
+        let popup=Popup{view,parent,anchor,bounds,node,requested_height:bounds.height,presented_configure:configure,configure,visible:false,ready:false,passive,pointer_input,blackout_output:None};
+        if passive {self.popups.insert(overlay_count,popup);} else {self.popups.push(popup);}
         self.scene.raise(self.cursor)?;Ok(())
     }
     pub fn publish_popup(&mut self,view:u64,configure:u64,image:impl Into<super::Surface>)->Result<bool,Error> {
         let image=image.into();
         let Some(index)=self.popups.iter().position(|p|p.view==view && p.configure==configure && p.ready) else{return Ok(false);};
         let p=&self.popups[index];
-        if (image.width(),image.height())!=(p.bounds.width,p.bounds.height) {return Ok(false);}
-        let bounds=p.bounds;let node=p.node;
-        self.reserve_damage(bounds)?;
+        if (image.width(),image.height())!=(p.bounds.width,p.requested_height) {return Ok(false);}
+        let bounds=self.place_popup(p.parent,p.anchor,image.width(),image.height()).ok_or(Error::InvalidNode)?;
+        if (image.width(), image.height()) != (bounds.width, bounds.height) { return Ok(false); }
+        let old=p.bounds;
+        let node=p.node;
+        let damage=self.prepare_damage([old,bounds].into_iter())?;
         self.scene.update(node,Node{position:Point{x:bounds.x,y:bounds.y},clip:None,content:image.content()})?;
-        self.popups[index].visible=true;self.raise_popups()?;self.invalidate(bounds);Ok(true)
+        self.popups[index].visible=true;
+        self.popups[index].bounds=bounds;
+        self.popups[index].presented_configure=configure;
+        if let Some(damage)=damage {self.damage=damage;}
+        if bounds!=old {self.sync_popups()?;} else {self.raise_popups()?;}
+        Ok(true)
     }
     pub fn dismiss_popup(&mut self,view:u64)->Result<bool,Error> {
         let Some(index)=self.popups.iter().position(|p|p.view==view) else{return Ok(false);};
-        self.dismiss_popup_from(index)?;Ok(true)
+        if self.popups[index].passive {
+            let (node,bounds,visible)={let p=&self.popups[index];(p.node,p.bounds,p.visible)};
+            if visible {self.reserve_damage(bounds)?;}
+            self.scene.remove(node)?;
+            self.popups.remove(index);
+            if visible {self.invalidate(bounds);}
+        } else {self.dismiss_popup_from(index)?;}
+        Ok(true)
     }
-    pub fn dismiss_popups(&mut self)->Result<(),Error> {self.dismiss_popup_from(0)}
+    pub fn dismiss_popups(&mut self)->Result<(),Error> {self.dismiss_popup_from(self.popups.iter().take_while(|p|p.passive).count())}
     fn dismiss_popup_from(&mut self,index:usize)->Result<(),Error> {
         let covered=self.popups[index..].iter().filter(|p|p.visible).all(|p|self.damage.iter().any(|r|
             r.x<=p.bounds.x && r.y<=p.bounds.y
@@ -68,19 +125,33 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn raise_popups(&mut self)->Result<(),Error> {
-        for popup in &self.popups {self.scene.raise(popup.node)?;}
+        for blackout in [false,true] {
+            for popup in self.popups.iter().filter(|p|p.blackout_output.is_some()==blackout) {self.scene.raise(popup.node)?;}
+        }
         self.scene.raise(self.cursor)?;Ok(())
     }
     pub(super) fn sync_popups(&mut self)->Result<(),Error> {
-        for index in 0..self.popups.len() {
+        let mut index=0;
+        while index < self.popups.len() {
             let p=&self.popups[index];
-            if p.bounds.width>self.width || p.bounds.height>self.height {return self.dismiss_popup_from(index);}
+            if p.blackout_output.is_some_and(|output|self.outputs.outputs().get(output)!=Some(&p.bounds)) {
+                let view=p.view;self.dismiss_popup(view)?;continue;
+            }
+            if p.bounds.width>self.width || p.bounds.height>self.height {
+                if p.passive {let view=p.view;self.dismiss_popup(view)?;continue;}
+                return self.dismiss_popup_from(index);
+            }
             let Some(bounds)=self.place_popup(p.parent,p.anchor,p.bounds.width,p.bounds.height) else {return self.dismiss_popup_from(index);};
-            if bounds==p.bounds {continue;}
+            if (bounds.width, bounds.height) != (p.bounds.width, p.bounds.height) {
+                if p.passive {let view=p.view;self.dismiss_popup(view)?;continue;}
+                return self.dismiss_popup_from(index);
+            }
+            if bounds==p.bounds {index+=1;continue;}
             let (old,node,visible)=(p.bounds,p.node,p.visible);
             let mut value=self.scene.get(node)?.clone();value.position=Point{x:bounds.x,y:bounds.y};
             self.scene.update(node,value)?;self.popups[index].bounds=bounds;
             if visible {self.invalidate(old);self.invalidate(bounds);}
+            index+=1;
         }
         self.raise_popups()
     }

@@ -1,0 +1,132 @@
+--- a/panel/resources.tsx
++++ b/panel/resources.tsx
+@@ -42,6 +42,13 @@
+ }
+ export interface Metrics extends Usage {
+   cpuTemperature?: number | null;
++  cores: {id:number; busy:number|null}[];
++  heapUsed: number;
++  heapCapacity: number;
++  ext4Read: number;
++  ext4Written: number;
++  nvmeRead: number;
++  nvmeWritten: number;
+   architecture?: string;
+   memoryTotal: number;
+   memoryAvailable: number;
+@@ -181,19 +188,22 @@
+             </button>)}</div>
+           <div class="resource-tools">
+             {link("Disk usage",{page:"Disks"},Drive)}
+-            {link("Listening ports",{page:"Listeners",label:"Listening ports"},Port,m.listenerCount+" listeners")}
++            {m.listenerCount != null && link("Listening ports",{page:"Listeners",label:"Listening ports"},Port,m.listenerCount+" listeners")}
+             {Object.entries(m.nodes ?? {}).map(([name,node]) => link(name,{page:"Remote node",id:name,label:name},CPU,node.online ? "Online" : "Offline"))}
+           </div>
+         </>;
+       }
+-      case "Processor": return <>{meter("CPU utilization",m.cpu,pct(m.cpu),m.architecture ? "CPU utilization · "+m.architecture : "CPU utilization")}{line("Temperature",temperature)}</>;
+-      case "Memory": return <>{meter("RAM used",m.ram,gib(used))}{line("Available",gib(m.memoryAvailable))}{line("Installed",gib(m.memoryTotal))}</>;
++      case "Processor": return <>{meter("CPU utilization",m.cpu,pct(m.cpu),m.architecture ? "CPU utilization · "+m.architecture : "CPU utilization")}{line("Temperature",temperature)}{m.cores.map(core => meter("CPU " + core.id,core.busy,pct(core.busy)))}</>;
++      case "Memory": return <>{meter("RAM used",m.ram,gib(used))}{line("Available",gib(m.memoryAvailable))}{line("Managed RAM",gib(m.memoryTotal))}{line("Kernel heap",capacity(m.heapUsed,m.heapCapacity))}</>;
+       case "GPU": return m.gpu?.length ? <>{m.gpu.map(g => <>
+         {meter((g.driver ?? g.name)+" · GPU",g.utilization,pct(g.utilization))}
+         {meter("Video memory",portion(g.vramUsed,g.vramTotal),capacity(g.vramUsed,g.vramTotal))}
+         {g.processes?.map(p => line(p.name + " · " + p.pid, gib(p.bytes)))}
+       </>)}</> : <p class="empty-state">No graphics adapter</p>;
+-      case "Disks": return <>{m.disks?.map(d => link(d.label,{page:"Disk",id:d.id,label:d.label},Drive,
++      case "Disks": return <>{line("ext4 read",m.ext4Read.toLocaleString()+" B")}
++        {line("ext4 written",m.ext4Written.toLocaleString()+" B")}
++        {line("NVMe read",m.nvmeRead.toLocaleString()+" B")}
++        {line("NVMe written",m.nvmeWritten.toLocaleString()+" B")}{m.disks?.map(d => link(d.label,{page:"Disk",id:d.id,label:d.label},Drive,
+         d.mounted ? capacity(d.used,d.total) : "Offline"))}</>;
+       case "Disk": {
+         const d = m.disks?.find(d => d.id === detail.id);
+--- a/panel/power.tsx
++++ b/panel/power.tsx
+@@ -36,7 +36,7 @@
+ function batterySummary(battery: Battery | null) {
+   const names = ["Unknown", "Charging", "Discharging", "Empty", "Fully charged", "Pending charge", "Pending discharge"];
+   if (!battery?.online) return <p role="status">Power service unavailable</p>;
+-  if (battery.percent === null) return <p>No battery</p>;
++  if (battery.percent === null) return <p role="status">{names[battery.state ?? 0]} · Charge unavailable</p>;
+   const state = names[battery.state ?? 0];
+   const source = battery.onBattery == null ? state : battery.onBattery ? "On battery power" : "On AC power";
+   const remaining = battery.minutes > 0 ? ` · ${battery.minutes} min ${battery.state === 1 ? "to full charge" : "remaining"}` : "";
+@@ -49,9 +49,9 @@
+   </>;
+ }
+ 
+-export function power(battery: Battery | null, profiles: PowerProfiles | null, error: string, choose: (id:string)=>void, run: (action:string)=>void) {
++export function power(battery: Battery | null, profiles: PowerProfiles | null, error: string, choose: (id:string)=>void, run: (action:string)=>void, canReboot: boolean) {
+   return <div class="power-menu">
+-    {batterySummary(battery)}
++    {battery && batterySummary(battery)}
+     {profiles && <div class="power-modes" role="group" aria-label="Power mode">
+       {modes.filter(mode => profiles.available.includes(mode.id)).map(({id, label, icon: Icon}) =>
+         <button type="button" aria-pressed={id === profiles.active} onClick={() => choose(id)}>
+@@ -59,7 +59,7 @@
+         </button>)}
+     </div>}
+     <div class="power-actions" role="group" aria-label="Session">
+-      {[["lock", "Lock"], ["suspend", "Suspend"], ["reboot", "Reboot"], ["power_off", "Power Off"]].map(([id, label]) =>
++      {[["reboot", "Reboot"], ["power_off", "Power Off"]].filter(([id]) => id !== "reboot" || canReboot).map(([id, label]) =>
+         <button type="button" onClick={() => run(id)}>{label}</button>)}
+     </div>
+     {error && <small role="alert">{error}</small>}
+--- a/panel/wireless.tsx
++++ b/panel/wireless.tsx
+@@ -3,7 +3,7 @@
+ import Refresh from "@effectweb/lucide/icons/refresh-cw";
+ type Security = "open" | "psk" | "sae" | "owe" | "enterprise" | "unsupported";
+ type Target = {device:string; accessPoint:string; ssid:number[]; security:Security};
+-type Nearby = {name:string; strength:number; connected:boolean; target:Target; saved:string|null};
++type Nearby = {name:string; strength?:number; connected:boolean; target:Target; saved:string|null};
+ export type WifiRadio = {device:string; interface:string; lastScan:number; networks:Nearby[]};
+ export type WifiView = {device?:string; generation?:string; target?:Target};
+ const securityName: Record<Security,string> = {
+@@ -44,11 +44,11 @@
+         onChange={(e:Event)=>navigate({device:(e.currentTarget as HTMLSelectElement).value})}>
+         {radios.map(r=><option value={r.device}>{r.interface}</option>)}
+       </select></label>}
+-      {radio && serviceRow("Scan again",()=>send({scan:radio.device}),{icon:Refresh})}
++      {radio && radio.lastScan != null && serviceRow("Scan again",()=>send({scan:radio.device}),{icon:Refresh})}
+       <div class="wireless-networks">{radio?.networks.map(ap=>serviceRow(ap.name,()=>choose(ap),{
+         icon:Wifi, active:ap.connected, disabled:ap.connected || (!ap.saved &&
+           (ap.target.security==="enterprise" || ap.target.security==="unsupported")),
+-        detail:(ap.connected ? "Connected" : ap.saved ? "Saved" : securityName[ap.target.security]) + " · " + ap.strength + "%"
++        detail:(ap.connected ? "Connected" : ap.saved ? "Saved" : securityName[ap.target.security]) + (ap.strength == null ? "" : " · " + ap.strength + "%")
+       }))}</div>
+       {!radio?.networks.length && <p>{radio ? "No networks found" : "No Wi-Fi adapter"}</p>}
+     </>}
+--- a/panel/panel.tsx
++++ b/panel/panel.tsx
+@@ -295,8 +295,8 @@
+   const rows = <>
+     {vpn && offline && <small class="inline-state">{m.connection===null ? "NetworkManager unavailable" : "Network offline"}</small>}
+     {!vpn && profiles.filter(p=>p.kind === "802-3-ethernet").map(profileRow)}
+-    {!vpn && m.wifiEnabled !== null && serviceSwitch("Wi-Fi",m.wifiEnabled,
+-      ()=>void action({network:{generation:m.networkGeneration,wifi:!m.wifiEnabled}}),Wifi,false,"Wi-Fi radio")}
++    {!vpn && m.wifiEnabled !== null && serviceLine("Wi-Fi radio",m.wifiEnabled ? "Enabled" : "Disabled")}
++    {!vpn && m.netOnline && serviceLine("Connection",m.connection ?? "")}
+     {vpn && !offline && profiles.some(p=>!p.device) && <label>Timed connection (minutes)
+       <input aria-label="Timed connection minutes" type="text" inputmode="decimal" value={m.vpnMinutes}
+         onInput={(e:Event)=>owner.patch({vpnMinutes:(e.currentTarget as HTMLInputElement).value})}/>
+--- a/panel/panel.tsx
++++ b/panel/panel.tsx
+@@ -65,6 +65,7 @@
+   players: Player[];
+   bluetooth: Bluez | null;
+   library?: string;
++  canReboot?: boolean;
+   notificationsAvailable: boolean;
+   dnd: boolean;
+   notices: Notice[];
+@@ -486,7 +487,7 @@
+     case "agents": return agentsMenu(m.agents);
+     case "backups": return backup(m.backups,m.backupView);
+     case "resources": return resources(m.resourceMetrics, m.detail, resourceMenu!.open, command => action({resource:command}), m.error);
+-    case "power": return power(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}), powerAction => void action({powerAction}));
++    case "power": return power(m.power, m.powerProfiles, m.error, powerProfile => void action({powerProfile}), powerAction => void action({powerAction}), m.canReboot === true);
+     case "clock": return worldClock(m.clockMinute,m.clockOffset,clockOffset=>owner.patch({clockOffset}),m.desktop?.applets?.clock?.timeZones);
+     case "calendar": return calendar(new Date(m.clockMinute),m.calendarOffset,calendarOffset=>owner.patch({calendarOffset}));
+     case "sound": return sound(m.mixer,m.players,m.taskApps,m.error,action);

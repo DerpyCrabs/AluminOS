@@ -9,6 +9,7 @@
 #include <LibCore/Timer.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibIPC/ConnectionToServer.h>
+#include <LibWebView/ImageDecoderControlClient.h>
 #include <stdio.h>
 
 namespace {
@@ -54,7 +55,10 @@ uint32_t current_images_probe()
     ScopeGuard reset = [] { WebView::Process::set_native_factory({}); };
     for (unsigned lifetime = 0; lifetime < 2; ++lifetime) {
         auto spawned = MUST(WebView::Process::spawn_with_transport(WebView::ProcessType::ImageDecoder, {}, false));
-        auto client = adopt_ref(*new Client(move(spawned.transport)));
+        auto control = make_ref_counted<WebView::ImageDecoderControlClient>(move(spawned.transport));
+        auto channel = MUST(IPC::TransportHandle::create_pair());
+        control->async_connect_new_client(channel.first);
+        auto client = adopt_ref(*new Client(MUST(channel.second.create_transport())));
         namespace M = Messages::ImageDecoderServer;
         auto response = client->send_sync<M::DecodeFirstFrameSynchronously>(data, Optional<ByteString> { "image/png" });
         if (!correct_pixels(response->bitmaps())) return 141;
@@ -62,7 +66,11 @@ uint32_t current_images_probe()
             // Two clients can own separate decoder services in one native
             // address space; retiring one must not touch the other's registry.
             auto other = MUST(WebView::Process::spawn_with_transport(WebView::ProcessType::ImageDecoder, {}, false));
-            auto peer = adopt_ref(*new Client(move(other.transport)));
+            auto other_control = make_ref_counted<WebView::ImageDecoderControlClient>(move(other.transport));
+            auto peer_channel = MUST(IPC::TransportHandle::create_pair());
+            other_control->async_connect_new_client(peer_channel.first);
+            auto peer = adopt_ref(*new Client(MUST(peer_channel.second.create_transport())));
+            other_control->shutdown();
             auto pixels = peer->send_sync<M::DecodeFirstFrameSynchronously>(data, Optional<ByteString> { "image/png" });
             if (!correct_pixels(pixels->bitmaps())) return 144;
             peer->shutdown();
@@ -78,6 +86,7 @@ uint32_t current_images_probe()
         if (expired) return 142;
         // Retire while decode completions may still be queued on the owner.
         for (i64 id = 10; id < 18; ++id) MUST(client->post_message(M::DecodeImage(data, {}, {}, id)));
+        control->shutdown();
         client->shutdown();
         if (MUST(spawned.process.native_component()->join(AK::Duration::from_seconds(3))) != 0) return 143;
         Core::ThreadEventQueue::current().process();

@@ -78,6 +78,7 @@ uint32_t aluminos_vkquake_run(int argc, char **argv)
 /* The desktop task alone starts and joins the application. Its worker owns
  * argv and the game loop until Host_Shutdown and SDL_Quit have returned. */
 struct launch_args {
+    uint64_t source;
     char *argv[33];
     char data[];
 };
@@ -95,10 +96,10 @@ static void *run_application(void *context)
     struct launch_args *args = context;
     int argc = 0;
     while (args->argv[argc]) argc++;
-    extern bool aluminos_desktop_sdl_start(void);
+    extern bool aluminos_desktop_sdl_start(unsigned int application, uint64_t source);
     extern void aluminos_desktop_sdl_stop(void);
     int status = 253;
-    if (aluminos_desktop_sdl_start()) {
+    if (aluminos_desktop_sdl_start(3, args->source)) {
         status = (int)aluminos_vkquake_run(argc, args->argv);
         aluminos_desktop_sdl_stop();
     }
@@ -117,13 +118,14 @@ void aluminos_vkquake_join(void)
     joinable = false;
 }
 
-bool aluminos_vkquake_launch(const char *data, size_t size)
+bool aluminos_vkquake_launch(const char *data, size_t size, uint64_t source)
 {
     if (size > 4096 || (size && (!data || data[size - 1]))) return false;
     if (joinable && !atomic_load(&finished)) return false;
     aluminos_vkquake_join();
     struct launch_args *args = calloc(1, sizeof(*args) + size);
     if (!args) return false;
+    args->source = source;
     if (size) memcpy(args->data, data, size);
     args->argv[0] = "vkquake";
     args->argv[1] = "-basedir";

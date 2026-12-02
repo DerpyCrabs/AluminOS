@@ -105,7 +105,7 @@ def main():
       call('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':round(x*32767/(w-1))}},{'type':'abs','data':{'axis':'y','value':round(y*32767/(h-1))}}]})
      def button(down):call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':down}}]})
      if application:
-      native_spec=importlib.util.spec_from_file_location('native_oracle',Path(__file__).resolve().parents[1]/'apps/derp/native_oracle.py')
+      native_spec=importlib.util.spec_from_file_location('native_oracle',Path(__file__).resolve().parents[1]/'tests/desktop-media/native_oracle.py')
       native=importlib.util.module_from_spec(native_spec);native_spec.loader.exec_module(native)
       point(180,310);button(True);button(False)
       def app_ready(name,expected):

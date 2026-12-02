@@ -10,11 +10,6 @@ use aluminos_desktop::{Desktop, WindowId};
 use aluminos_http::client::{Error, Limits, Route};
 use aluminos_http::worker::{Destination, Work};
 type NativeId = aluminos_http::worker::Key;
-#[derive(Clone,Copy,PartialEq,Eq)]
-enum ResourceId{
-    Remote(NativeId),
-    Local(aluminos_derp::local::Key),
-}
 use aluminos_scene::Frame;
 use aluminos_acpi::host::Host;
 
@@ -40,16 +35,35 @@ pub struct Inputs {
     pub gpu:Option<crate::browser_gpu::Device>,
     pub callbacks: Callbacks,
 }
-pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
-struct Configure {generation:u64,applied:u64,bounds:aluminos_scene::Rect,pending:bool,reflow:bool,fullscreen:Option<bool>}
+#[derive(Clone, Copy)]
+struct Configure {generation:u64,applied:u64,bounds:aluminos_scene::Rect,pending:bool,reflow:bool,maximize:Option<bool>,fullscreen:Option<bool>}
+#[derive(Clone)]
+enum DocumentSurface {
+    Cpu(aluminos_scene::Image),
+    Gpu(aluminos_scene::GpuImage, u64, crate::browser_gpu::PaintDamage),
+}
+
+struct StagedDocument {
+    generation: u64,
+    extent: (u32, u32),
+    surface: DocumentSurface,
+}
+
+#[derive(Clone)]
+struct StagedHeader {
+    resize: u64,
+    generation: u64,
+    image: aluminos_desktop::Surface,
+    controls: Vec<(u64, aluminos_scene::Rect)>,
+}
+
 pub(crate) struct State {
     http: alloc::sync::Arc<crate::browser_http::Channel>,
     route: Route,
     public_roots: Vec<Vec<u8>>,
     roots: Vec<Vec<u8>>,
     limits: Limits,
-    mapping: IdMap<ResourceId>,
-    local:Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>,
+    mapping: IdMap<NativeId>,
     stopped: bool,
     pub desktop: Desktop,
     pub sdl_windows:crate::desktop_window::Windows,
@@ -70,6 +84,10 @@ pub(crate) struct State {
     configures:alloc::collections::BTreeMap<u64,Configure>,
     next_configure:u64,
     pub shell_browser_closes:Vec<(u64,aluminos_desktop::shell::CloseToken)>,
+    pub browser_frames:alloc::collections::BTreeMap<u64,crate::derpbird_frames::Frames>,
+    header_requests: alloc::collections::BTreeMap<u64, u64>,
+    staged_documents: alloc::collections::BTreeMap<u64, StagedDocument>,
+    staged_headers: alloc::collections::BTreeMap<u64, StagedHeader>,
     pub decoration_views:alloc::collections::BTreeMap<u64,WindowId>,
     pub decoration_regions:alloc::collections::BTreeMap<u64,(u64,Vec<(u64,aluminos_scene::Rect)>)>,
     shell_last_proofs:alloc::collections::BTreeMap<u64,(u64,u64)>,
@@ -98,9 +116,6 @@ pub(crate) struct State {
     output_damage: Vec<aluminos_display::DamageRect>,
     pub display: Box<dyn aluminos_display::Display>,
     preedit: Option<Overlay>,
-    pub chrome: crate::browser_chrome::Chrome,
-    pub chrome_dirty: bool,
-    pub handoff: Option<ChromeHandoff>,
     font: Option<aluminos_font::Font>,
 }
 #[path="frame_signals.rs"]
@@ -123,6 +138,9 @@ impl State {
     pub(crate) fn retire_configures(&mut self) {
         self.configures.retain(|view,_|self.desktop.popup_bounds(*view).is_some() || self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(*view)).is_some() || self.decoration_views.get(view).is_some_and(|w|self.desktop.bounds(*w).is_some()));
         self.decoration_views.retain(|_,window|self.desktop.bounds(*window).is_some());
+        self.header_requests.retain(|view, _| self.decoration_views.contains_key(view));
+        self.staged_documents.retain(|view, document| self.configures.get(view).is_some_and(|c| c.pending && c.generation == document.generation));
+        self.staged_headers.retain(|view, _| self.decoration_views.contains_key(view));
         self.decoration_regions.retain(|view,_|self.decoration_views.contains_key(view));
     }
     pub fn request_shell_bounds(&mut self,id:u64,bounds:aluminos_scene::Rect,mut admit:impl FnMut(usize)->Result<(),()>)->Option<(WindowId,u64)> {
@@ -134,16 +152,32 @@ impl State {
         let pending=self.configures.get(&view.0).is_some_and(|c|c.pending);
         if (old.width,old.height)!=(bounds.width,bounds.height) || pending {
             if !pending {self.snapshot_content(window,&mut admit).ok()?;}
-            let configure=self.configures.entry(view.0).or_insert(Configure{generation:0,applied:0,bounds:old,pending:false,reflow:false,fullscreen:None});
+            let configure=self.configures.entry(view.0).or_insert(Configure{generation:0,applied:0,bounds:old,pending:false,reflow:false,maximize:None,fullscreen:None});
             self.next_configure=self.next_configure.checked_add(1)?;
             configure.generation=self.next_configure;
-            configure.bounds=bounds;configure.pending=true;configure.reflow=false;configure.fullscreen=None;
+            configure.bounds=bounds;configure.pending=true;configure.reflow=false;configure.maximize=None;configure.fullscreen=None;
             Some((window,configure.generation))
         } else {
             self.window_registry.set_bounds(&mut self.desktop,app,bounds).ok()?;
             self.shell_revision=self.shell_revision.checked_add(1)?;
             Some((window,0))
         }
+    }
+    pub fn request_maximize(&mut self, id: u64, maximize: bool, admit: impl FnMut(usize) -> Result<(), ()>)
+        -> Option<(WindowId, u64, u32, u32)>
+    {
+        let (_, view, window, _, _) = self.window_registry.live().find(|(app, _, _, _, closing)| app.0 == id && !closing)?;
+        let bounds = self.desktop.maximize_bounds(window, maximize).ok()?;
+        let (width, height) = crate::browser_input::view_content_size(bounds.width, bounds.height)?;
+        if self.sdl_windows.native_id(window).is_some() {
+            self.desktop.set_maximized(window, maximize).ok()?;
+            self.shell_revision = self.shell_revision.checked_add(1)?;
+            return Some((window, 0, width, height));
+        }
+        let (_, generation) = self.request_shell_bounds(id, bounds, admit)?;
+        if generation == 0 { self.desktop.set_maximized(window, maximize).ok()?; }
+        else { self.configures.get_mut(&view.0)?.maximize = Some(maximize); }
+        Some((window, generation, width, height))
     }
     pub fn configured_fullscreen(&self,view:u64)->bool {
         self.configures.get(&view).and_then(|c|c.fullscreen)
@@ -157,19 +191,30 @@ impl State {
         let generation=self.next_configure.checked_add(1)?;
         if !pending {self.snapshot_content(window,&mut admit).ok()?;}
         let applied=self.applied_configure(view);
-        self.configures.insert(view,Configure{generation,applied,bounds,pending:true,reflow:false,fullscreen:Some(enabled)});
+        self.configures.insert(view,Configure{generation,applied,bounds,pending:true,reflow:false,maximize:None,fullscreen:Some(enabled)});
         self.next_configure=generation;
         Some((window,generation,bounds.width,bounds.height-if enabled{0}else{36}))
     }
     pub fn configure_applied(&mut self,view:u64,generation:u64) {
         if let Some(configure)=self.configures.get_mut(&view) {configure.applied=generation;}
     }
-    pub fn decoration_configured(&mut self,view:u64,width:u32,height:u32)->Result<bool,()> {
-        if !self.decoration_views.contains_key(&view) {return Err(());}
-        if self.configures.get(&view).is_some_and(|c|(c.bounds.width,c.bounds.height)==(width,height)) {return Ok(false);}
+    pub fn header_target(&self, parent: u64) -> Option<(u64, aluminos_scene::Rect)> {
+        let request = self.configures.get(&parent)?;
+        (request.pending && request.fullscreen != Some(true))
+            .then_some((request.generation, request.bounds))
+    }
+
+    pub fn decoration_configured(&mut self,view:u64,width:u32,height:u32,request:u64)->Result<bool,()> {
+        let window = *self.decoration_views.get(&view).ok_or(())?;
+        // The group can change tabs without changing its extent. A capture from
+        // the previous strip must no longer qualify for publication.
         self.next_configure=self.next_configure.checked_add(1).ok_or(())?;
+        self.header_requests.insert(view, request);
+        self.staged_headers.remove(&view);
+        self.decoration_regions.remove(&view);
         let generation=self.next_configure;
-        self.configures.insert(view,Configure{generation,applied:generation,bounds:aluminos_scene::Rect{x:0,y:0,width,height},pending:false,reflow:false,fullscreen:None});
+        self.desktop.request_decoration(window, view, generation, (width, height)).map_err(|_| ())?;
+        self.configures.insert(view,Configure{generation,applied:generation,bounds:aluminos_scene::Rect{x:0,y:0,width,height},pending:false,reflow:false,maximize:None,fullscreen:None});
         Ok(true)
     }
     pub fn applied_configure(&self,view:u64)->u64 {if let Some(g)=self.desktop.popup_configure(view) {return g;}self.configures.get(&view).map_or(0,|c|c.applied)}
@@ -191,7 +236,6 @@ impl State {
             roots: i.roots,
             limits: i.limits,
             mapping: IdMap::default(),
-            local:None,
             stopped: false,
             desktop: i.desktop,
             window_registry:aluminos_desktop::shell::Registry::new(3),
@@ -203,6 +247,10 @@ impl State {
             configures:alloc::collections::BTreeMap::new(),
             next_configure:0,
             shell_browser_closes:Vec::new(),
+            browser_frames:Default::default(),
+            header_requests: Default::default(),
+            staged_documents: Default::default(),
+            staged_headers: Default::default(),
             decoration_views:alloc::collections::BTreeMap::new(),
             decoration_regions:alloc::collections::BTreeMap::new(),
             shell_last_proofs:alloc::collections::BTreeMap::new(),
@@ -228,7 +276,6 @@ impl State {
             output_damage: Vec::new(),
             display: i.display,
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
-            chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::initial_url()),chrome_dirty:false,handoff:None,
         };
         state.window_registry.adopt(&state.desktop,aluminos_desktop::shell::WindowRole::Browser,state.window,
             aluminos_desktop::shell::ViewId(state.view_id),aluminos_scene::Color::rgba(244,246,251,255)).map_err(|_|())?;
@@ -247,7 +294,7 @@ impl State {
             state.display.install_cursor(cursor.freeze().map_err(|_| ())?,0,0).map_err(|_| ())?;
             state.desktop.set_cursor_plane(true).map_err(|_| ())?;
         }
-        state.refresh_chrome()?;Ok(state)
+        Ok(state)
     }
     pub fn attach_shell<W:Copy+Eq>(&mut self,view:u64,registry:&crate::native_surfaces::Registry<W>)->Result<crate::browser_input::Command,()> {
         if view==self.view_id || self.shell_view.is_some() {return Err(());}
@@ -262,14 +309,6 @@ impl State {
         self.desktop.set_bounds(self.window,b).map_err(|_|())?;self.desktop.focus_window(self.window).map_err(|_|())?;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-36})
-    }
-    pub fn refresh_chrome(&mut self)->Result<(),()> {
-        if self.shell_view.is_some() {self.chrome_dirty=false;return Ok(());}
-        let width=self.desktop.bounds(self.window).ok_or(())?.width.saturating_sub(96).max(1);
-        let frame=self.chrome.frame(self.font.as_ref().ok_or(())?,width)?;
-        self.desktop.set_title_content(self.window,frame.freeze().map_err(|_|())?).map_err(|_|())?;
-        self.chrome_epoch=self.chrome_epoch.checked_add(1).ok_or(())?;
-        self.chrome_dirty=false;Ok(())
     }
     /// Consume hardware output changes on the engine owner before input routing.
     /// Foreign viewport negotiation is queued by the caller after this borrow.
@@ -305,7 +344,7 @@ impl State {
         // including recovery to an identical logical mode/hash.
         {self.shell_last_proofs.clear();self.shell_last_overlay_proof=None;}
 
-        self.preedit=None;self.refresh_chrome()?;
+        self.preedit=None;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         self.shell_viewport_revision=self.shell_viewport_revision.checked_add(1).ok_or(())?;
         if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
@@ -317,13 +356,20 @@ impl State {
                 let generation={
                     let (_,view,_,_,_)=self.window_registry.live().find(|(_,_,w,_,_)|*w==window).expect("live output window");
                     self.next_configure=self.next_configure.checked_add(1).expect("configure identity");
-                    self.configures.insert(view.0,Configure{generation:self.next_configure,applied:0,bounds,pending:true,reflow:true,fullscreen:None});
+                    self.configures.insert(view.0,Configure{generation:self.next_configure,applied:0,bounds,pending:true,reflow:true,maximize:None,fullscreen:None});
                     self.next_configure
                 };
                 crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-36}
             }).collect()
         } else {alloc::vec![crate::browser_input::Command::Resize{width:bounds.width,height:bounds.height-36}]};
         Ok(Some(commands))
+    }
+    pub fn advance_workspace_hover(&mut self, now: u64, seat: &mut crate::browser_input::Seat,
+        pending: &mut VecDeque<crate::browser_input::Command>) -> Result<bool, ()> {
+        if !self.desktop.update_workspace_hover(now).map_err(|_| ())? { return Ok(false); }
+        self.shell_revision = self.shell_revision.checked_add(1).ok_or(())?;
+        seat.focus_view(self.desktop.focused(), self.window, pending);
+        Ok(true)
     }
     pub fn route_input(&mut self,seat:&mut crate::browser_input::Seat,events:&[aluminos_input::Event],pending:&mut VecDeque<crate::browser_input::Command>)->Result<bool,()> {
         let before=self.desktop.bounds(self.window);
@@ -337,33 +383,43 @@ impl State {
             seat.batch_registered(&mut self.desktop,&mut self.window_registry,self.window,events,pending)?
         } else {seat.batch(&mut self.desktop,self.window,events,pending)?;false};
         let mut moved = before!=self.desktop.bounds(self.window);
+        let mut layout_changed = false;
         for (app,view,window,old) in windows {
             let Some(bounds)=self.desktop.bounds(window) else{continue;};
             if old==bounds {continue;}
             moved=true;
-            self.window_registry.set_bounds(&mut self.desktop,app,bounds).map_err(|_|())?;
+            let outputs = self.desktop.output_layout();
+            layout_changed |= (old.width, old.height) != (bounds.width, bounds.height)
+                || outputs.for_rect(old) != outputs.for_rect(bounds);
+            self.window_registry.observe_bounds(&self.desktop, app).map_err(|_| ())?;
             if (old.width,old.height)!=(bounds.width,bounds.height) {
                 self.next_configure=self.next_configure.checked_add(1).ok_or(())?;
                 let generation=self.next_configure;
                 let applied=self.applied_configure(view.0);
-                self.configures.insert(view.0,Configure{generation,applied,bounds,pending:true,reflow:false,fullscreen:None});
+                self.configures.insert(view.0,Configure{generation,applied,bounds,pending:true,reflow:false,maximize:None,fullscreen:None});
                 let command=crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-36};
                 if pending.len()>1 && matches!(pending.back(),Some(crate::browser_input::Command::ViewResize{window:w,..}) if *w==window) {
                     *pending.back_mut().unwrap()=command;
                 } else {pending.push_back(command);}
+            } else if let Some(request) = self.configures.get_mut(&view.0).filter(|c|
+                c.pending && !c.reflow && c.fullscreen.is_none() && c.maximize.is_none()
+                    && c.bounds == old) {
+                // A native move can reach the compositor before the client acknowledges
+                // its previous resize. Commit the new frame at the latest position.
+                request.bounds = bounds;
             }
         }
         let focus_changed=focus_before!=self.desktop.focused();
         let switched=switched || popup_before!=self.desktop.active_popup();
-        if moved || focus_changed || switched {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
-        if moved || focus_changed || switched {self.invalidate_preedit();self.preedit=None;self.refresh_chrome()?;}
+        if layout_changed || focus_changed || switched {self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;}
+        if moved || focus_changed || switched {self.invalidate_preedit();self.preedit=None;}
         if self.display.cursor_plane() {
             self.display.move_cursor(self.desktop.pointer().map(|p| (p.x as u32,p.y as u32))).map_err(|_| ())?;
             if !moved && !focus_changed && !switched && self.desktop.direct_body(self.window).is_some() {
                 return Ok(false); // independent pointer plane; no changed shell pixels
             }
         }
-        Ok(switched || focus_changed || crate::browser_input::shell_redraw(events))
+        Ok(moved || switched || focus_changed || crate::browser_input::shell_redraw(events))
     }
     pub fn clear_preedit(&mut self)->bool {
         self.invalidate_preedit();
@@ -473,14 +529,13 @@ impl State {
     }
     pub fn allow_destination(&mut self, cpp: u64) -> u32 {
         match self.mapping.native(cpp) {
-            Some(ResourceId::Remote(key)) if self.http.allow_destination(key) => 0,
+            Some(key) if self.http.allow_destination(key) => 0,
             _ => 6,
         }
     }
     pub fn pause_response(&mut self, cpp: u64, paused: bool) -> u32 {
         let accepted = match self.mapping.native(cpp) {
-            Some(ResourceId::Remote(key)) => self.http.pause_response(key, paused),
-            Some(ResourceId::Local(key)) => self.local.as_mut().is_some_and(|route| route.pause_response(key, paused)),
+            Some(key) => self.http.pause_response(key, paused),
             None => false,
         };
         if accepted { 0 } else { 6 }
@@ -500,23 +555,6 @@ impl State {
             Ok(r) => r,
             Err(e) => return e as u32,
         };
-        if origin.server_name==aluminos_derp_desktop::web_route::HOST&&origin.port==443 {
-            if let Some(generation)=crate::derp_native::local_generation(){
-                if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
-                    return match crate::derp_native::try_with_local_windows(generation,|windows|local.start_with_windows(generation,&request,windows)){
-                        Ok(Ok(key))=>{
-                            if streamed && !local.pause_response(key, true) { owner.die(); }
-                            self.mapping.insert(r.id,ResourceId::Local(key)).unwrap_or_else(|_|owner.die());
-                            if crate::browser_diagnostics::verbose_diagnostics() {
-                                crate::browser_guest::native_failure(format_args!("derp-local admission cpp={} generation={} method={} path={} key={key:?}",r.id,generation.0,core::str::from_utf8(&request.method).unwrap_or("<non-utf8>"),core::str::from_utf8(&request.path).unwrap_or("<non-utf8>")));
-                            }
-                            0
-                        },
-                        Ok(Err(_))|Err(_)=>8,
-                    };
-                }else{return 7;}
-            }
-        }
         let (destination, fixture) = match proxy {
             Some((proxy_host, proxy_port)) => (Destination::HttpProxy {
                 server_name: origin.server_name, authority: origin.authority, port: origin.port,
@@ -529,7 +567,7 @@ impl State {
         match result {
             Ok(native) => {
                 self.mapping
-                    .insert(r.id, ResourceId::Remote(native))
+                    .insert(r.id, native)
                     .unwrap_or_else(|_| owner.die());
                 0
             }
@@ -554,7 +592,7 @@ impl State {
                 aluminos_http::worker::Output::Data(aluminos_http::worker::Data::Body(bytes)) => bytes.len(),
                 _ => 0,
             };
-            let (cpp, total) = self.mapping.account_response(ResourceId::Remote(completion.key), bytes, terminal).unwrap_or_else(|| owner.die());
+            let (cpp, total) = self.mapping.account_response(completion.key, bytes, terminal).unwrap_or_else(|| owner.die());
             tasks.push(crate::browser_http::capture(owner, self.http.clone(), cpp, total, delivery));
         }
         tasks
@@ -565,45 +603,20 @@ impl State {
         while let Some(delivery) = self.http.take() {
             let completion = delivery.completion();
             let terminal = matches!(completion.output, aluminos_http::worker::Output::Terminal(_));
-            self.mapping.cpp(ResourceId::Remote(completion.key), terminal).unwrap_or_else(|| owner.die());
+            self.mapping.cpp(completion.key, terminal).unwrap_or_else(|| owner.die());
             self.http.acknowledge(delivery);
         }
-        if !self.retire_local(owner){return false;}
         self.http.finished() && self.http.retired() && self.mapping.is_empty()
     }
-    pub fn poll(
-        &mut self,
-        owner: &'static BrowserOwner,
-        now: u64,
-    ) -> Vec<aluminos_browser_runtime::BrowserTask> {
-        self.poll_local(owner);
-        { let _ = (owner, now); Vec::new() }
+    pub fn cancel(&mut self, cpp: u64) {
+        if let Some(key) = self.mapping.native(cpp) { self.http.cancel(key); }
     }
-    pub fn cancel(
-        &mut self,
-        owner: &'static BrowserOwner,
-        cpp: u64,
-    ) -> Vec<aluminos_browser_runtime::BrowserTask> {
-        let Some(native) = self.mapping.native(cpp) else {
-            return Vec::new();
-        };
-        if let ResourceId::Local(key)=native{
-            if let Some(local)=self.local.as_mut(){local.cancel(key);}self.poll_local(owner);return Vec::new();
-        }
-        let ResourceId::Remote(native)=native else{unreachable!()};
-        { let _ = owner; self.http.cancel(native); Vec::new() }
-    }
-    pub fn shutdown(
-        &mut self,
-        owner: &'static BrowserOwner,
-    ) -> Vec<aluminos_browser_runtime::BrowserTask> {
+
+    pub fn shutdown(&mut self) {
         self.stopped = true;
-        {
-            if let Some(local)=self.local.as_mut(){if let Some(generation)=local.generation(){local.stop(generation);}}
-            self.poll_local(owner);
-        }
-        { let _ = owner; self.http.shutdown(); Vec::new() }
+        self.http.shutdown();
     }
+
     pub fn surface_layout(&self, view:u64, width: u32, height: u32) -> Option<crate::native_surfaces::Layout> {
         if self.shell_view.is_some() {return None;}
         let bounds = self.desktop.bounds(self.window_for_view(view)?)?;
@@ -616,67 +629,19 @@ impl State {
             height: info.height().max(y.checked_add(height)?.checked_add(u32::from(x != 0))?), x, y })
     }
     pub fn browser_window(&self)->WindowId {self.window}
-    pub(crate) fn install_local(&mut self,route:aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>)->Result<(),aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>{
-        if self.stopped||self.local.is_some(){return Err(route);}self.local=Some(route);Ok(())
-    }
-    pub(crate) fn local_available(&self)->bool{!self.stopped&&self.local.is_some()}
-    pub(crate) fn local_activate(&mut self,generation:aluminos_derp::connection::ConnectionGeneration)->Result<(),aluminos_derp_desktop::web_route::Error>{
-        self.local.as_mut().ok_or(aluminos_derp_desktop::web_route::Error::Unavailable)?.activate(generation)
-    }
-    pub(crate) fn local_launch_revision(&mut self,generation:aluminos_derp::connection::ConnectionGeneration,target:&aluminos_derp::Target)->Result<u64,aluminos_derp::Error>{
-        use aluminos_derp::{Error,native_backend::BackendError};
-        let local=self.local.as_mut().filter(|local|!self.stopped&&local.generation()==Some(generation)).ok_or(Error::State)?;
-        let library=local.library();let resolved=library.resolve(&target.path,target.reader).map_err(|error|match error{BackendError::Capacity=>Error::Capacity,_=>Error::State})?;
-        if &resolved!=target{return Err(Error::State);}Ok(library.revision())
-    }
-    pub(crate) fn local_launch_current(&self,generation:aluminos_derp::connection::ConnectionGeneration,revision:u64)->bool{
-        !self.stopped&&self.local.as_ref().is_some_and(|local|local.generation()==Some(generation)&&local.library_revision()==revision)
-    }
-    pub(crate) fn local_stop(&mut self,generation:aluminos_derp::connection::ConnectionGeneration){if let Some(local)=self.local.as_mut(){local.stop(generation);}}
-    pub(crate) fn local_retired(&self,generation:aluminos_derp::connection::ConnectionGeneration)->bool{self.local.as_ref().is_none_or(|local|local.retired(generation))}
-    pub(crate) fn local_decision(&self,delivery:&aluminos_derp::local::Delivery)->aluminos_derp::local::Decision{
-        self.local.as_ref().map_or(aluminos_derp::local::Decision::Skip,|local|local.decision(delivery))
-    }
-    pub(crate) fn local_complete(&mut self,delivery:aluminos_derp::local::Delivery){
-        self.local.as_mut().expect("retained local route").complete(delivery).unwrap_or_else(|_|panic!("local delivery identity"));
-    }
-    fn poll_local(&mut self,owner:&'static BrowserOwner){
-        loop{
-            let delivery=match self.local.as_mut().and_then(|local|{
-                let result=match local.generation(){
-                    Some(generation)=>match crate::derp_native::try_with_local_windows(generation,|windows|local.take_with_windows(windows)){Ok(result)=>result,Err(_)=>local.take_without_mutations()},
-                    None=>local.take_without_mutations(),
-                };result.ok().flatten()
-            }){Some(delivery)=>delivery,None=>break};
-            let key=ResourceId::Local(delivery.key());let terminal=matches!(delivery.output(),aluminos_derp::local::Output::Finish);
-            let cpp=self.mapping.cpp(key,false).unwrap_or_else(||owner.die());
-            let task=match crate::derp_local::task(owner,cpp,delivery){Ok(task)=>task,Err(delivery)=>{self.local.as_mut().unwrap().return_delivery(delivery).unwrap_or_else(|_|owner.die());break;}};
-            // SAFETY: authentic owner-local capture, immutable native payload;
-            // try_enqueue never runs callbacks/destructors inline. Rejection
-            // retains the exact event for another existing owner poll.
-            match unsafe{owner.try_enqueue(task)}{
-                Ok(())=>{if terminal{self.mapping.cpp(key,true).unwrap_or_else(||owner.die());}},
-                Err(task)=>{let delivery=unsafe{crate::derp_local::reclaim(task)};self.local.as_mut().unwrap().return_delivery(delivery).unwrap_or_else(|_|owner.die());break;}
-            }
-        }
-    }
-    fn retire_local(&mut self,owner:&'static BrowserOwner)->bool{
-        // Existing caller proved executor quit and all captures destroyed.
-        while let Some(delivery)=self.local.as_mut().and_then(|local|local.take_without_mutations().ok().flatten()){
-            let key=ResourceId::Local(delivery.key());let terminal=matches!(delivery.output(),aluminos_derp::local::Output::Finish);
-            self.mapping.cpp(key,terminal).unwrap_or_else(||owner.die());
-            self.local.as_mut().unwrap().complete(delivery).unwrap_or_else(|_|owner.die());
-        }
-        self.local.as_ref().is_none_or(|local|local.active()==0)
-    }
     pub fn output_info(&self)->aluminos_display::DisplayInfo {self.logical_output}
     pub fn output_suspended(&self)->bool {self.output_suspended}
     pub fn window_for_view(&self,view:u64)->Option<WindowId> {
         self.window_registry.window(self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view))?)
     }
-    pub fn is_shell_view(&self,view:u64)->bool{view!=0 && !self.stopped && self.shell_view==Some(view)}
+    pub fn browser_frame_parent(&self,view:u64)->Option<u64> {
+        if self.browser_frames.contains_key(&view) {return Some(view);}
+        if self.window_for_view(view).is_some() {return None;}
+        self.browser_frames.iter().find(|(_,frames)|frames.retiring.contains_key(&view) || frames.views.values().any(|id|*id==view)).map(|(id,_)|*id)
+    }
     pub fn accepts_view(&self, view: u64) -> bool {
         if self.stopped {return false;}
+        if self.browser_frame_parent(view).is_some() {return true;}
         if self.desktop.popup_bounds(view).is_some() {return true;}
         if self.decoration_views.get(&view).is_some_and(|window|self.desktop.bounds(*window).is_some()) {return true;}
         self.window_for_view(view).is_some() || self.shell_view==Some(view)
@@ -688,7 +653,7 @@ impl State {
     }
     pub fn replace_backing_stores(&mut self, view: u64, mut admit: impl FnMut(usize)->Result<(),()>) -> Result<(), ()> {
         if !self.accepts_view(view) { return Err(()); }
-        if self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some() {return Ok(());}
+        if self.browser_frame_parent(view).is_some() || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some() {return Ok(());}
         if self.shell_view==Some(view) {return Ok(());}
         if view!=self.view_id || self.native_content {
             let window=self.window_for_view(view).ok_or(())?;
@@ -931,6 +896,39 @@ impl State {
         let frame=self.shell_observed_frame.checked_add(1).expect("scanout layout sequence");
         crate::ux_trace::record(ns,18,2,frame,((popups.len() as u64)<<48)|((controls.len() as u64)<<32)|windows.len() as u64);
         crate::ux_trace::record(ns,24,2,(u64::from(extent.0)<<32)|u64::from(extent.1),frame);
+        if crate::browser_diagnostics::BrowserProfile::ShellInput.selected() {
+            if windows.is_empty() { crate::browser_guest::native_failure(format_args!("shell-empty frame={frame}")); }
+            for (view, bounds) in &windows {
+                crate::browser_guest::native_failure(format_args!(
+                    "shell-visible frame={frame} view={view} x={} y={} width={} height={}",
+                    bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+            for (view, bounds) in &popups {
+                crate::browser_guest::native_failure(format_args!(
+                    "shell-popup frame={frame} view={view} x={} y={} width={} height={}",
+                    bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+            for (target, bounds) in controls.iter().filter(|(action, _)| matches!(*action, 2 | 3)) {
+                crate::browser_guest::native_failure(format_args!(
+                    "shell-applet frame={frame} target={target} x={} y={} width={} height={}",
+                    bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+            for (_, bounds) in controls.iter().filter(|(action, _)| *action == 103) {
+                crate::browser_guest::native_failure(format_args!(
+                    "shell-close-control frame={frame} view={focused} x={} y={} width={} height={}",
+                    bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+            for (action, bounds) in controls.iter().filter(|(action, _)| (105..0x10000).contains(action)) {
+                crate::browser_guest::native_failure(format_args!(
+                    "shell-tab frame={frame} action={action} x={} y={} width={} height={}",
+                    bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+            if let Some((view, bounds)) = windows.iter().find(|(view, _)| *view == focused) {
+                crate::browser_guest::native_failure(format_args!(
+                    "shell-presented frame={frame} view={view} x={} y={} width={} height={}",
+                    bounds.x, bounds.y, bounds.width, bounds.height));
+            }
+        }
         for &(view,b) in &windows {
             crate::ux_trace::record(ns,19,view,(u64::from(b.x as u32)<<32)|u64::from(b.y as u32),
                 (u64::from(b.width)<<32)|u64::from(b.height));
@@ -958,17 +956,29 @@ impl State {
     /// compositor may adopt several independent views before one render/scanout.
     fn apply_content_configure(&mut self,view:u64,capture:&crate::browser_owner::shell_frames::Capture)->Result<bool,()> {
         if capture.view!=view {return Err(());}
+        self.apply_viewport_configure(view, capture.configure, capture.viewport)
+    }
+
+    fn apply_viewport_configure(&mut self, view: u64, generation: u64, viewport: (u32, u32)) -> Result<bool, ()> {
+        if !self.configures.contains_key(&view) && self.browser_frames.values().any(|frames|frames.detached.contains_key(&view)) {
+            let body=self.desktop.content_bounds(self.window_for_view(view).ok_or(())?).ok_or(())?;
+            if generation!=0 || viewport!=(body.width,body.height) {return Ok(false);}
+        }
         if self.shell_view.is_some() {
             if let Some(configure)=self.configures.get_mut(&view) {
-                if capture.configure!=configure.generation {return Ok(false);}
+                if generation!=configure.generation {return Ok(false);}
                 let fullscreen=configure.fullscreen.unwrap_or(false);
-                if capture.viewport!=(configure.bounds.width,configure.bounds.height-if fullscreen{0}else{36}) {return Ok(false);}
+                if viewport!=(configure.bounds.width,configure.bounds.height-if fullscreen{0}else{36}) {return Ok(false);}
                 if configure.pending {
                     let app=self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view)).ok_or(())?;
                     if let Some(enabled)=configure.fullscreen {
                         let window=self.window_registry.window(app).ok_or(())?;
                         if self.desktop.fullscreen_bounds(window,enabled)!=Some(configure.bounds) {return Ok(false);}
                         self.desktop.set_fullscreen(window,enabled).map_err(|_|())?;
+                    } else if let Some(maximize) = configure.maximize {
+                        let window = self.window_registry.window(app).ok_or(())?;
+                        if self.desktop.maximize_bounds(window, maximize).ok() != Some(configure.bounds) { return Ok(false); }
+                        self.desktop.set_maximized(window, maximize).map_err(|_| ())?;
                     } else if configure.reflow {
                         self.window_registry.complete_reflow(&mut self.desktop,app,configure.bounds).map_err(|_|())?;
                     } else {
@@ -981,8 +991,96 @@ impl State {
         }
         Ok(true)
     }
+    fn receive_browser_surface(&mut self, parent: u64, view: u64, generation: u64,
+        image: aluminos_desktop::Surface) -> Result<bool, ()> {
+        let frames = self.browser_frames.get_mut(&parent).ok_or(())?;
+        if !frames.stage(parent == view, view, generation, image) { return Ok(false); }
+        self.publish_window_frame(parent)
+    }
+
+    fn publish_window_frame(&mut self, parent: u64) -> Result<bool, ()> {
+        let window = self.window_for_view(parent).ok_or(())?;
+        let configure = self.applied_configure(parent);
+        let extent = if let Some(frames) = self.browser_frames.get(&parent) {
+            if !frames.ready() { return Ok(false); }
+            frames.layout.extent
+        } else {
+            let Some(document) = self.staged_documents.get(&parent) else { return Ok(false); };
+            if document.generation != configure { return Ok(false); }
+            document.extent
+        };
+        let header_view = self.decoration_views.iter().find(|(_, w)| **w == window).map(|(&v, _)| v);
+        let header = if let (Some((request, _)), Some(view)) = (self.header_target(parent), header_view) {
+            let Some(header) = self.staged_headers.get(&view) else { return Ok(false); };
+            if header.resize != request { return Ok(false); }
+            Some((view, header.clone()))
+        } else { None };
+        if let Some(request) = self.configures.get(&parent).filter(|c| c.pending) {
+            let inset = if request.fullscreen == Some(true) { 0 } else { 36 };
+            if configure != request.generation || extent != (request.bounds.width, request.bounds.height - inset) {
+                return Ok(false);
+            }
+        }
+        let rollback = self.configures.get(&parent).copied().filter(|request| request.pending)
+            .map(|request| (self.desktop.clone(), self.window_registry.clone(), request, self.shell_revision));
+        let result = (|| {
+            if !self.apply_viewport_configure(parent, configure, extent)? { return Ok(false); }
+            if let Some((view, header)) = header {
+                if !self.desktop.set_decoration(window, view, header.generation, header.image, header.controls).map_err(|_| ())? { return Ok(false); }
+            }
+            if let Some(frames) = self.browser_frames.get_mut(&parent) {
+                return frames.publish(&mut self.desktop, configure);
+            }
+            match self.staged_documents.get(&parent).ok_or(())?.surface.clone() {
+                DocumentSurface::Cpu(image) => self.desktop.set_configured_content(window, image, configure).map_err(|_| ())?,
+                DocumentSurface::Gpu(image, revision, damage) => {
+                    self.desktop.publish_gpu_damage(window, image, configure, damage.previous, damage.publication, damage.rect).map_err(|_| ())?;
+                    self.gpu_publication(parent, revision);
+                }
+            }
+            self.native_content = true;
+            self.scanout = None;
+            Ok(true)
+        })();
+        if result != Ok(true) {
+            if let Some((desktop, registry, request, revision)) = rollback {
+                self.desktop = desktop;
+                self.window_registry = registry;
+                self.configures.insert(parent, request);
+                self.shell_revision = revision;
+            }
+        }
+        if result == Ok(true) {
+            self.staged_documents.remove(&parent);
+            if let Some(view) = header_view { self.staged_headers.remove(&view); }
+        }
+        result
+    }
+
+    fn stage_document(&mut self, view: u64, capture: &crate::browser_owner::shell_frames::Capture,
+        image: DocumentSurface) -> Result<bool, ()> {
+        let Some((request, bounds)) = self.header_target(view) else { return Ok(false); };
+        if capture.configure != request || capture.viewport != (bounds.width, bounds.height - 36) {
+            return Ok(false);
+        }
+        self.staged_documents.insert(view, StagedDocument { generation: request, extent: capture.viewport, surface: image });
+        self.publish_window_frame(view)
+    }
+
+    fn receive_header(&mut self, window: WindowId, view: u64, generation: u64, image: aluminos_desktop::Surface,
+        controls: Vec<(u64, aluminos_scene::Rect)>) -> Result<bool, ()> {
+        if generation != self.applied_configure(view) { return Ok(false); }
+        let parent = self.window_registry.live().find(|(_, _, w, _, closing)| *w == window && !closing).map(|(_, view, _, _, _)| view.0);
+        if let Some((parent, (request, bounds))) = parent.and_then(|p| Some((p, self.header_target(p)?))) {
+            if self.header_requests.get(&view) != Some(&request) || (image.width(), image.height()) != (bounds.width, bounds.height) { return Ok(false); }
+            self.staged_headers.insert(view, StagedHeader { resize: request, generation, image, controls });
+            return self.publish_window_frame(parent);
+        }
+        self.desktop.set_decoration(window, view, generation, image, controls).map_err(|_| ())
+    }
+
     pub(crate) fn gpu_content_enabled(&self,view:u64)->bool {
-        self.accepts_view(view) && (self.window_for_view(view).is_some() || self.shell_view==Some(view) || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some())
+        self.accepts_view(view) && (self.browser_frame_parent(view).is_some() || self.window_for_view(view).is_some() || self.shell_view==Some(view) || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some())
     }
     pub(crate) fn adopt_gpu_image(&mut self,image:aluminos_scene::GpuImage,
         capture:&crate::browser_owner::shell_frames::Capture,revision:u64,damage:crate::browser_gpu::PaintDamage)->Result<bool,()> {
@@ -993,10 +1091,12 @@ impl State {
         let image=match image.region(0,0,capture.viewport.0,capture.viewport.1) {
             Ok(image)=>image,Err(_)=>return Ok(false),
         };
+        if let Some(parent)=self.browser_frame_parent(view) {
+            return self.receive_browser_surface(parent, view, capture.configure, image.into());
+        }
         if self.desktop.popup_bounds(view).is_some() {return self.desktop.publish_popup(view,capture.configure,image).map_err(|_|());}
         if let Some(&window)=self.decoration_views.get(&view) {
-            if capture.configure!=self.applied_configure(view) {return Ok(false);}
-            return self.desktop.set_decoration(window,view,capture.configure,image,capture.regions.clone()).map_err(|_|());
+            return self.receive_header(window, view, capture.configure, image.into(), capture.regions.clone());
         }
         if self.shell_view==Some(view) {
             let Some((id,frame))=&capture.layout else{return Ok(false);};
@@ -1004,6 +1104,9 @@ impl State {
             self.desktop.publish_gpu_shell_frame((**frame).clone(),image).map_err(|_|())?;
             self.shell_presented_frame=*id;
             self.gpu_publication(view,revision);return Ok(true);
+        }
+        if self.header_target(view).is_some() {
+            return self.stage_document(view, capture, DocumentSurface::Gpu(image, revision, damage));
         }
         if !self.apply_content_configure(view,capture)? {return Ok(false);}
         let configure=self.applied_configure(view);
@@ -1021,6 +1124,10 @@ impl State {
             if width>image.width() || height>image.height() {return Ok(false);}
             image.region(0,0,width,height).map_err(|_|())?
         } else {image};
+        if let Some(parent)=self.browser_frame_parent(view) {
+            let Some(capture)=submission else{return Ok(false);};
+            return self.receive_browser_surface(parent, view, capture.configure, image.into());
+        }
         if self.desktop.popup_bounds(view).is_some() {
             let Some(capture)=submission else{return Ok(false);};
             let published=self.desktop.publish_popup(view,capture.configure,image).map_err(|_|())?;
@@ -1028,9 +1135,7 @@ impl State {
         }
         if let Some(&window)=self.decoration_views.get(&view) {
             let Some(capture)=submission else{return Ok(false);};
-            if capture.configure!=self.applied_configure(view) {return Ok(false);}
-            let published=self.desktop.set_decoration(window,view,capture.configure,image,capture.regions.clone()).map_err(|error|{crate::browser_guest::native_failure(format_args!("decoration-publication view={view} configure={} viewport={:?} error={error:?}",capture.configure,capture.viewport));})?;
-            return Ok(published);
+            return self.receive_header(window, view, capture.configure, image.into(), capture.regions.clone());
         }
         if self.shell_view==Some(view) {
             let info=self.output_info();
@@ -1045,6 +1150,9 @@ impl State {
         }
         if self.shell_view.is_some() {
             let Some(capture)=submission else{return Ok(false);};
+            if self.header_target(view).is_some() {
+                return self.stage_document(view, &capture, DocumentSurface::Cpu(image));
+            }
             if !self.apply_content_configure(view,&capture)? {return Ok(false);}
         }
         let configure=self.applied_configure(view);

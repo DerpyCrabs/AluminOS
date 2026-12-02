@@ -94,27 +94,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aluminos-derp"
-version = "0.1.0"
-dependencies = [
- "aluminos-desktop",
- "aluminos-filesystem",
- "aluminos-http",
- "aluminos-scene",
- "sha2",
-]
-
-[[package]]
-name = "aluminos-derp-desktop"
-version = "0.1.0"
-dependencies = [
- "aluminos-derp",
- "aluminos-desktop",
- "aluminos-filesystem",
- "aluminos-http",
-]
-
-[[package]]
 name = "aluminos-desktop"
 version = "0.1.0"
 dependencies = [
@@ -194,8 +173,6 @@ dependencies = [
  "aluminos-browser-interaction",
  "aluminos-browser-runtime",
  "aluminos-browser-services",
- "aluminos-derp",
- "aluminos-derp-desktop",
  "aluminos-desktop",
  "aluminos-display",
  "aluminos-executor",
@@ -226,6 +203,8 @@ dependencies = [
  "aluminos-tls",
  "aluminos-usb",
  "aluminos-virtio",
+ "derpbird-core",
+ "derpbird-webui",
  "hmac",
  "limine",
  "rustls",
@@ -735,6 +714,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "derpbird-core"
+version = "0.1.0"
+
+[[package]]
+name = "derpbird-webui"
+version = "0.1.0"
+dependencies = [
+ "derpbird-core",
+ "serde_json",
 ]
 
 [[package]]

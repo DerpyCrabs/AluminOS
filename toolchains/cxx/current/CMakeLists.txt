@@ -248,6 +248,7 @@ if(ALUMINOS_CURRENT_BROWSER)
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp services/NativeInputEvents.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/Bindings.cpp")
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeBrowserViews.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp services/MediaService.cpp services/AudioService.cpp services/NativePlaybackStream.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp"
+            "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ControlConnection.cpp"
             "${LADYBIRD_SOURCE_DIR}/Services/MediaServer/ConnectionFromClient.cpp"
             "${LADYBIRD_SOURCE_DIR}/Services/MediaServer/PlaybackSession.cpp")
         target_compile_definitions(AluminOSCurrentCompositor PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1)
@@ -267,9 +268,6 @@ if(ALUMINOS_CURRENT_BROWSER)
         endif()
         target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE ALUMINOS_ENGINE_REVISION="${engine_revision}")
         target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentCompositor)
-        foreach(unit Bindings RustHost GuestEntry)
-            target_sources(AluminOSCurrentBrowserEntry PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/derp-desktop/${unit}.cpp")
-        endforeach()
         if(ALUMINOS_CURRENT_DESKTOP)
             # The packaged GPU also exports the runtime Skia qualification entry.
             # Its page and WebContent checks use the same compositor and resources.

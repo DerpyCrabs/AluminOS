@@ -178,7 +178,7 @@ fn output_reflow_waits_for_each_body_and_preserves_preferred_geometry() {
     let frame=desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(frame,image(800,600,[40,50,60,255])).unwrap();
     let requested=registry.reflow_output(&mut desktop,500,400).unwrap()[0].1;
-    assert_eq!(requested,Rect{x:0,y:40,width:500,height:360});
+    assert_eq!(requested,Rect{x:0,y:0,width:500,height:360});
     assert_eq!(desktop.bounds(window),Some(original));
     // A fresh shell frame at the smaller output still carries the old complete
     // window. It cannot join new decorations to the old unresized body.
@@ -353,4 +353,164 @@ fn transient_overlay_move_and_extreme_positions_preserve_pixels_and_damage() {
         d.set_transient_image(Some((&glyph,Point{x,y:0},viewport,&clips))).unwrap();d.render_pending(&mut out).unwrap();
         assert_eq!(pixel(&out,25,15),[24,28,38,255]);
     }
+}
+
+#[test]
+fn rounded_chrome_exposes_underlying_pixels_and_pointer_target() {
+    let mut desktop = Desktop::new(220, 180).unwrap();
+    let lower = desktop.add_window(Rect{x:0,y:0,width:190,height:160}, Color::rgba(100,0,0,255)).unwrap();
+    desktop.set_content(lower,image(190,124,[100,0,0,255])).unwrap();
+    let bounds = Rect{x:40,y:48,width:100,height:90};
+    let upper = desktop.add_window(bounds,Color::rgba(0,100,0,255)).unwrap();
+    desktop.set_decoration(upper,12,2,image(100,90,[0,100,0,255]),
+        vec![(100,Rect{x:0,y:0,width:100,height:36})]).unwrap();
+    let mut output = Frame::new(220,180,880).unwrap();
+    desktop.render_pending(&mut output).unwrap();
+    for (x,y,expected,color) in [(40,48,lower,[100,0,0,255]),(51,48,upper,[0,100,0,255])] {
+        let point = Point{x,y};
+        assert_eq!(desktop.window_at(point),Some(expected));
+        assert_eq!(pixel(&output,x as usize,y as usize),color);
+        assert_eq!(desktop.decoration_hit(point).is_some(),expected==upper);
+    }
+}
+
+#[test]
+fn returning_to_an_old_extent_does_not_restore_retired_title_controls() {
+    let mut desktop = Desktop::new(400, 240).unwrap();
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let window = desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap();
+    let controls = vec![(102, Rect { x: 0, y: 0, width: 60, height: 30 })];
+    let point = Point { x: 30, y: 55 };
+    let chrome = image(100, 100, [90, 80, 70, 255]);
+    assert!(desktop.set_decoration(window, 7, 4, chrome.clone(), controls.clone()).unwrap());
+    desktop.set_bounds(window, Rect { width: 140, ..bounds }).unwrap();
+    desktop.set_bounds(window, bounds).unwrap();
+    assert_eq!(desktop.decoration_hit(point), None);
+    assert!(!desktop.set_decoration(window, 7, 4, chrome.clone(), controls.clone()).unwrap());
+    assert!(desktop.set_decoration(window, 7, 6, chrome.clone(), vec![]).unwrap());
+    assert!(!desktop.set_decoration(window, 7, 4, chrome, controls).unwrap());
+    assert_eq!(desktop.decoration_hit(point), None);
+}
+
+#[test]
+fn same_size_tab_switch_retires_the_previous_strip_capture() {
+    let mut desktop = Desktop::new(400, 240).unwrap();
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let [a, b] = [(); 2].map(|_| desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap());
+    desktop.merge_groups(b, a).unwrap();
+    let chrome = image(100, 100, [90, 80, 70, 255]);
+    let controls = vec![(102, Rect { x: 0, y: 0, width: 60, height: 30 })];
+    assert!(desktop.set_decoration(b, 7, 4, chrome.clone(), controls.clone()).unwrap());
+    desktop.select_group_tab(a).unwrap();
+    desktop.select_group_tab(b).unwrap();
+    assert_eq!(desktop.decoration_hit(Point { x: 30, y: 55 }), None);
+    assert!(!desktop.set_decoration(b, 7, 4, chrome.clone(), controls.clone()).unwrap());
+    assert!(desktop.set_decoration(b, 7, 5, chrome, controls).unwrap());
+    assert!(desktop.decoration_hit(Point { x: 30, y: 55 }).is_some());
+}
+
+#[test]
+fn first_in_flight_decoration_is_rejected_after_group_changes() {
+    let mut desktop = Desktop::new(400, 240).unwrap();
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let [a, b] = [(); 2].map(|_| desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap());
+    desktop.request_decoration(b, 7, 4, (100, 100)).unwrap();
+    desktop.merge_groups(b, a).unwrap();
+    let chrome = image(100, 100, [90, 80, 70, 255]);
+    assert!(!desktop.set_decoration(b, 7, 4, chrome.clone(), vec![]).unwrap());
+    desktop.request_decoration(b, 7, 5, (100, 100)).unwrap();
+    assert!(desktop.set_decoration(b, 7, 5, chrome, vec![]).unwrap());
+}
+
+#[test]
+fn resize_preserves_only_a_live_header_request_for_the_target_extent() {
+    let mut desktop = Desktop::new(400, 240).unwrap();
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let [a, b] = [(); 2].map(|_| desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap());
+    desktop.request_decoration(b, 7, 4, (120, 100)).unwrap();
+    desktop.merge_groups(b, a).unwrap();
+    desktop.set_bounds(b, Rect { width: 120, ..bounds }).unwrap();
+    assert!(!desktop.set_decoration(b, 7, 4, image(120, 100, [35; 4]), vec![]).unwrap());
+
+    desktop.request_decoration(b, 7, 5, (140, 100)).unwrap();
+    desktop.set_bounds(b, Rect { width: 140, ..bounds }).unwrap();
+    assert!(desktop.set_decoration(b, 7, 5, image(140, 100, [60; 4]), vec![]).unwrap());
+}
+
+#[test]
+fn launcher_pointer_anchor_uses_presented_start_button() {
+    use aluminos_input::{Axis, Button, Event, InputSink};
+    let mut desktop = Desktop::new(200, 140).unwrap();
+    let panel = Rect { x: 0, y: 100, width: 200, height: 40 };
+    desktop.set_shell_interactive_regions(vec![panel]).unwrap();
+    let mut layout = desktop.capture_shell_frame().unwrap();
+    let start = Rect { x: 4, y: 102, width: 32, height: 32 };
+    layout.controls.push((1, start));
+    let background = image(200, 140, [0; 4]);
+    desktop.publish_shell_frame(layout, background.clone()).unwrap();
+    desktop.batch(&[
+        Event::Absolute { axis: Axis::X, position: 6553 },
+        Event::Absolute { axis: Axis::Y, position: 55000 },
+        Event::Button { button: Button::Primary, pressed: true },
+        Event::Button { button: Button::Primary, pressed: false },
+    ]);
+    assert_eq!(desktop.take_launcher_anchor(), Some(Point { x: 4, y: 102 }));
+    let no_start = desktop.capture_shell_frame().unwrap();
+    desktop.publish_shell_frame(no_start, background).unwrap();
+    desktop.batch(&[Event::Button { button: Button::Primary, pressed: true }]);
+    assert_eq!(desktop.take_launcher_anchor(), None);
+}
+
+#[test]
+fn selecting_tab_keeps_previous_pixels_until_matching_strip_arrives() {
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let mut desktop = Desktop::new(240, 180).unwrap();
+    let [a, b] = [(); 2].map(|_| desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap());
+    desktop.merge_groups(b, a).unwrap();
+    let red = [200, 0, 0, 255];
+    let blue = [0, 0, 200, 255];
+    let green = [0, 200, 0, 255];
+    desktop.set_content(b, image(100, 64, red)).unwrap();
+    desktop.set_content(a, image(100, 64, blue)).unwrap();
+    desktop.set_decoration(b, 7, 1, image(100, 100, green), vec![]).unwrap();
+    desktop.select_group_tab(a).unwrap();
+    let mut frame = Frame::new(240, 180, 960).unwrap();
+    desktop.render_pending(&mut frame).unwrap();
+    assert_eq!(pixel(&frame, 50, 50), green);
+    assert_eq!(pixel(&frame, 50, 100), red);
+    assert!(desktop.waiting_for_group_frame(a));
+    desktop.request_decoration(a, 8, 2, (100, 100)).unwrap();
+    let controls = vec![(102, Rect { x: 0, y: 0, width: 60, height: 30 })];
+    assert!(!desktop.set_decoration(a, 8, 1, image(100, 100, red), controls.clone()).unwrap());
+    assert_eq!(desktop.decoration_hit(Point { x: 50, y: 50 }), None);
+    assert!(desktop.set_decoration(a, 8, 2, image(100, 100, red), controls).unwrap());
+    desktop.render_pending(&mut frame).unwrap();
+    assert_eq!(pixel(&frame, 50, 50), red);
+    assert_eq!(pixel(&frame, 50, 100), blue);
+    assert!(!desktop.waiting_for_group_frame(a));
+    assert!(desktop.decoration_hit(Point { x: 50, y: 50 }).is_some());
+}
+
+#[test]
+fn closing_tab_retires_gpu_frame_after_successor_and_last_compositor_reader() {
+    use aluminos_scene::{GpuImageDomain, PixelFormat};
+    let bounds = Rect { x: 10, y: 40, width: 100, height: 100 };
+    let mut desktop = Desktop::new(240, 180).unwrap();
+    let [a, b] = [(); 2].map(|_| desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap());
+    desktop.merge_groups(b, a).unwrap();
+    let (body, retirement) = GpuImageDomain::default()
+        .publish(100, 64, PixelFormat::Rgba8Premultiplied).unwrap();
+    desktop.set_configured_gpu_content(b, body, 1, None).unwrap();
+    desktop.set_decoration(b, 7, 1, image(100, 100, [30; 4]), vec![]).unwrap();
+    desktop.select_group_tab(a).unwrap();
+    desktop.select_group_tab(b).unwrap();
+    desktop.remove_window(b).unwrap();
+    assert!(desktop.waiting_for_group_frame(a));
+    let (reader, _) = desktop.capture_composition().unwrap();
+    desktop.request_decoration(a, 8, 2, (100, 100)).unwrap();
+    assert!(desktop.set_decoration(a, 8, 2, image(100, 100, [60; 4]), vec![]).unwrap());
+    assert!(!desktop.waiting_for_group_frame(a));
+    assert!(!retirement.retired());
+    drop(reader);
+    assert!(retirement.retired());
 }

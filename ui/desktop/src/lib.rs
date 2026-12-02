@@ -2,8 +2,12 @@
 #![forbid(unsafe_code)]
 //! System-owned window order, pointer capture and retained scene updates.
 extern crate alloc;
+pub mod browser;
 pub mod shell;
 pub mod switching;
+pub mod tiling;
+pub mod launch_rules;
+pub mod groups;
 pub mod proof;
 pub mod presentation;
 pub mod outputs;
@@ -34,10 +38,13 @@ pub fn cursor_image()->Result<Image,Error> {
 pub struct WindowId(NodeId);
 #[derive(Clone)]
 struct Window {
+    workspace: u8,
+    browser: browser::BrowserLayers,
     gpu_publication: u64,
     configure: u64,
     decoration_view: Option<u64>,
     decoration_configure:u64,
+    requested_decoration: DecorationRequest,
     decoration_extent: Option<(u32,u32)>,
     decoration_regions: Vec<(u64,Rect)>,
     id: WindowId,
@@ -48,10 +55,26 @@ struct Window {
     title_content: Option<NodeId>,
     resize_handle: Option<NodeId>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecorationRequest {
+    Unmanaged,
+    Retired,
+    Current { view: u64, generation: u64, extent: (u32, u32) },
+}
+
+impl Window {
+    fn retire_decoration(&mut self) {
+        if self.requested_decoration != DecorationRequest::Unmanaged {
+            self.requested_decoration = DecorationRequest::Retired;
+        }
+        self.decoration_extent = None;
+        self.decoration_regions.clear();
+    }
+}
 #[derive(Clone, Copy)]
 enum Capture {
-    Move { id: WindowId, offset: Point },
-    Resize { id: WindowId, start: Point, width: u32, height: u32 },
+    Move { id: WindowId, offset: Point, original: Rect, tab: Option<WindowId> },
+    Resize { id: WindowId, start: Point, original: Rect },
 }
 impl Capture {
     fn id(self) -> WindowId { match self { Self::Move{id,..} | Self::Resize{id,..} => id } }
@@ -62,13 +85,13 @@ pub enum Surface { Cpu(Image), Gpu(GpuImage) }
 impl From<Image> for Surface { fn from(v:Image)->Self {Self::Cpu(v)} }
 impl From<GpuImage> for Surface { fn from(v:GpuImage)->Self {Self::Gpu(v)} }
 impl Surface {
-    fn width(&self)->u32 {match self {Self::Cpu(v)=>v.width(),Self::Gpu(v)=>v.width()}}
-    fn height(&self)->u32 {match self {Self::Cpu(v)=>v.height(),Self::Gpu(v)=>v.height()}}
+    pub fn width(&self)->u32 {match self {Self::Cpu(v)=>v.width(),Self::Gpu(v)=>v.width()}}
+    pub fn height(&self)->u32 {match self {Self::Cpu(v)=>v.height(),Self::Gpu(v)=>v.height()}}
     fn cpu(&self)->Option<&Image> {if let Self::Cpu(v)=self {Some(v)}else{None}}
     fn region(&self,x:u32,y:u32,w:u32,h:u32)->Result<Self,Error> {Ok(match self {Self::Cpu(v)=>Self::Cpu(v.region(x,y,w,h)?),Self::Gpu(v)=>Self::Gpu(v.region(x,y,w,h)?)})}
     fn content(self)->Content {match self {Self::Cpu(v)=>Content::Image(v),Self::Gpu(v)=>Content::GpuImage(v)}}
 }
-struct PreparedShellRegions {regions:Vec<Rect>,node:Node}
+struct PreparedShellRegions {regions:Vec<Rect>,node:Node,backdrop:Node,backdrop_regions:Vec<Rect>}
 #[derive(Clone,Copy,Default)]
 struct GeometryProjection {bounds:Option<(WindowId,Rect)>,output:Option<(u32,u32)>,fullscreen:Option<(WindowId,bool)>}
 struct PreparedWindowBounds {index:usize,bounds:Rect,root:Node,title:Node,body:Node,handle:Option<Node>}
@@ -84,16 +107,44 @@ pub struct ShellFrame {
 impl ShellFrame {
     pub fn output_size(&self)->(u32,u32) {(self.width,self.height)}
 }
+#[derive(Clone, Copy)]
+struct WorkspaceSelection { active: u8, count: u8 }
+
+fn window_contains(window: &Window, point: Point) -> bool {
+    let radius = if window.decoration_view.is_some() && window.fullscreen_restore.is_none() { GROUP_RADIUS } else { 0 };
+    aluminos_scene::rounded_contains(window.bounds, radius, point)
+}
+
+const GROUP_RADIUS: u8 = 11;
+
+#[derive(Clone, Copy)]
+pub enum DesktopCommand<'a> {
+    Rename { output: usize, slot: u8, name: &'a str },
+    Wallpaper { output: usize, slot: u8, image: &'a str },
+    Switch { output: usize, slot: u8 },
+    Opening { output: usize, slot: u8, value: tiling::Opening },
+    ShowDesktop { output: usize },
+    Select(WindowId),
+    Minimize(WindowId),
+    Merge { source: WindowId, target: WindowId },
+    Detach(WindowId),
+    Transfer { group: groups::GroupId, output: usize, slot: u8 },
+}
+
+#[derive(Clone)]
 pub struct Desktop {
     scene: Scene,
     background: NodeId,
+    shell_backdrop: NodeId,
     shell_overlay: NodeId,
     transient_overlay: NodeId,
     shell_image: Option<Surface>,
     shell_regions: Vec<Rect>,
+    shell_backdrop_regions: Vec<Rect>,
     shell_regions_dirty: bool,
     shell_interactive: Vec<Rect>,
     windows: Vec<Window>,
+    groups: groups::Groups,
     popups: Vec<popup::Popup>,
     cursor: NodeId,
     cursor_image: Image,
@@ -102,9 +153,18 @@ pub struct Desktop {
     width: u32,
     height: u32,
     outputs:outputs::Layout,
+    clipboard_anchor: Option<Point>,
+    launcher_anchor: Option<Point>,
+    active_spaces: Vec<WorkspaceSelection>,
+    workspace_names: Vec<(usize, u8, alloc::string::String)>,
+    wallpapers: Vec<(usize, u8, alloc::string::String)>,
+    launch_rules: launch_rules::LaunchRules,
+    openings: Vec<(usize, u8, tiling::Opening)>,
     axes: [Option<i32>; 2],
     focused: Option<WindowId>,
     capture: Option<Capture>,
+    workspace_hover: Option<((usize, u8), u64)>,
+    visited_workspace: bool,
     primary: bool,
     damage: Vec<Rect>,
     presented: Option<ShellFrame>,
@@ -121,6 +181,37 @@ fn solid(r: Rect, color: Color) -> Node {
     }
 }
 impl Desktop {
+    /// Keep a private scene and policy snapshot until all commands succeed.
+    /// Image publications are immutable leases shared by both scene trees.
+    pub fn apply_batch(&mut self, version: u32, revision: &mut u64, expected: u64,
+                       commands: &[DesktopCommand<'_>]) -> Result<(), Error> {
+        if version != 1 || *revision != expected || !(1..=128).contains(&commands.len()) {
+            return Err(Error::InvalidNode);
+        }
+        let next = expected.checked_add(1).ok_or(Error::NoSpace)?;
+        let mut candidate = self.clone();
+        for &command in commands {
+            match command {
+                DesktopCommand::Rename { output, slot, name } => candidate.set_workspace_text(output, slot, name.trim(), false)?,
+                DesktopCommand::Wallpaper { output, slot, image } => candidate.set_workspace_text(output, slot, image, true)?,
+                DesktopCommand::Switch { output, slot } => candidate.switch_workspace(output, slot)?,
+                DesktopCommand::Opening { output, slot, value } => {
+                    let slot = if slot == 0 { candidate.active_workspace(output) } else { slot };
+                    candidate.set_workspace_opening(output, slot, value)?;
+                }
+                DesktopCommand::ShowDesktop { output } => candidate.toggle_show_desktop(output)?,
+                DesktopCommand::Select(window) => candidate.select_group_tab(window)?,
+                DesktopCommand::Minimize(window) => candidate.minimize_group(window)?,
+                DesktopCommand::Merge { source, target } => candidate.merge_groups(source, target)?,
+                DesktopCommand::Detach(window) => candidate.detach_group_tab(window)?,
+                DesktopCommand::Transfer { group, output, slot } => candidate.transfer_group(group, output, slot)?,
+            }
+        }
+        *self = candidate;
+        *revision = next;
+        Ok(())
+    }
+
     pub fn new(width: u32, height: u32) -> Result<Self, Error> {
         if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
             return Err(Error::InvalidFrame);
@@ -139,18 +230,22 @@ impl Desktop {
                 Color::rgba(24, 28, 38, 255),
             ),
         )?;
+        let shell_backdrop=scene.insert(None,Node::group())?;
         let shell_overlay=scene.insert(None,Node::group())?;
         let transient_overlay=scene.insert(None,Node::group())?;
         let cursor = scene.insert(None, Node::group())?;
         Ok(Self {
             scene,
             background,
+            shell_backdrop,
             shell_overlay,
             transient_overlay,
             shell_image:None,
+            shell_backdrop_regions:Vec::new(),
             shell_regions:Vec::new(),shell_regions_dirty:false,
             shell_interactive:Vec::new(),
             windows: Vec::new(),
+            groups: Default::default(),
             popups: Vec::new(),
             cursor,
             cursor_image: cursor_image()?,
@@ -159,9 +254,18 @@ impl Desktop {
             width,
             height,
             outputs,
+            clipboard_anchor: None,
+            launcher_anchor: None,
+            active_spaces: Vec::new(),
+            workspace_names: Vec::new(),
+            wallpapers: Vec::new(),
+            launch_rules: Default::default(),
+            openings: Vec::new(),
             axes: [None, None],
             focused: None,
             capture: None,
+            workspace_hover: None,
+            visited_workspace: false,
             primary: false,
             damage: alloc::vec![Rect{x:0,y:0,width,height}],
             presented: None,
@@ -178,7 +282,7 @@ impl Desktop {
         damage.push(Rect{x:0,y:0,width,height});
         let changed=if (width,height)==(self.width,self.height) {self.reset_pointer()?;Vec::new()}
             else {self.resize_output(width,height)?};
-        self.outputs=layout;self.damage=damage;Ok(changed)
+        self.outputs=layout;self.damage=damage;self.sync_popups()?;Ok(changed)
     }
     /// Reflow retained windows after a display mode change. Surface identities
     /// survive; callers negotiate returned body extents with their producers.
@@ -222,7 +326,7 @@ impl Desktop {
         self.commit_pointer_reset()
     }
     fn commit_pointer_reset(&mut self)->Result<(),Error> {
-        self.axes=[None,None];self.primary=false;self.capture=None;
+        self.axes=[None,None];self.primary=false;self.release_capture();
         self.scene.update(self.cursor,Node::group())?;Ok(())
     }
     /// Enter/leave a real borderless output-sized mode. All fallible metadata
@@ -230,19 +334,24 @@ impl Desktop {
     pub fn set_fullscreen(&mut self,id:WindowId,enabled:bool)->Result<Rect,Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let window=&self.windows[i];let old=window.bounds;
+        if !self.window_visible(window) { return Err(Error::InvalidNode); }
         if enabled==window.fullscreen_restore.is_some() {return Ok(old);}
         let bounds=self.fullscreen_bounds(id,enabled).ok_or(Error::InvalidNode)?;
         let edit=self.prepare_window_mode(i,bounds,enabled)?;
         let projection=GeometryProjection{bounds:Some((id,bounds)),fullscreen:Some((id,enabled)),..Default::default()};
         let shell=match &self.shell_image {Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,projection,Some(id))?,None=>None};
-        let damage=self.prepare_damage([old,bounds].into_iter().chain(self.visible_popups().map(|(_,r)|r)))?;
+        let damage=self.prepare_group_damage([old,bounds].into_iter().chain(self.visible_popups().map(|(_,r)|r)))?;
         for node in [id.0,self.shell_overlay,self.cursor] {self.scene.get(node)?;}
         self.commit_window_bounds(edit)?;
         self.windows[i].fullscreen_restore=enabled.then_some(old);
+        let rounded = !enabled && self.windows[i].decoration_view.is_some();
+        self.scene.set_shadow(id.0, rounded)?;
+        self.scene.set_clip_radius(id.0, if rounded { GROUP_RADIUS } else { 0 })?;
         self.scene.raise(id.0)?;self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
-        self.windows[i..].rotate_left(1);self.focused=Some(id);self.capture=None;
+        self.windows[i..].rotate_left(1);self.focused=Some(id);
         self.commit_shell_regions(shell)?;
         if let Some(damage)=damage {self.damage=damage;}
+        self.release_capture();
         self.sync_popups()?;Ok(bounds)
     }
     /// Prospective geometry for a producer configure; does not mutate the scene.
@@ -255,10 +364,10 @@ impl Desktop {
         r.x=r.x.clamp(0,(self.width-r.width) as i32);r.y=r.y.clamp(0,(self.height-r.height) as i32);Some(r)
     }
     fn effective_shell_regions<'a>(&self,interactive:&'a [Rect],projection:GeometryProjection)->Result<alloc::borrow::Cow<'a,[Rect]>,Error> {
-        if !self.windows.iter().any(|w|projected_fullscreen(w,projection)) {return Ok(alloc::borrow::Cow::Borrowed(interactive));}
+        if !self.windows.iter().any(|w|self.window_visible(w) && projected_fullscreen(w,projection)) {return Ok(alloc::borrow::Cow::Borrowed(interactive));}
         let mut regions=Vec::new();regions.try_reserve_exact(interactive.len()).map_err(|_|Error::NoSpace)?;
         regions.extend_from_slice(interactive);
-        for window in &self.windows {if projected_fullscreen(window,projection) {regions=subtract_regions(regions,projected_bounds(window,projection))?;}}
+        for window in &self.windows {if self.window_visible(window) && projected_fullscreen(window,projection) {regions=subtract_regions(regions,projected_bounds(window,projection))?;}}
         Ok(alloc::borrow::Cow::Owned(regions))
     }
     /// Apply native shell geometry while retaining the application's image.
@@ -268,12 +377,16 @@ impl Desktop {
             || u64::from(bounds.y as u32)+u64::from(bounds.height)>u64::from(self.height) {return Err(Error::InvalidNode);}
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         if self.windows[i].fullscreen_restore.is_some() {return Err(Error::InvalidNode);}
+        self.apply_window_geometry(i, bounds)
+    }
+    fn apply_window_geometry(&mut self, i: usize, bounds: Rect) -> Result<(), Error> {
+        let id=self.windows[i].id;
         let old=self.windows[i].bounds;
         let edit=self.prepare_window_bounds(i,bounds)?;
         let prepared=match self.shell_image.as_ref() {
             Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection{bounds:Some((id,bounds)),..Default::default()},None)?,None=>None,
         };
-        let damage=self.prepare_damage([old,bounds].into_iter())?;
+        let damage=self.prepare_group_damage([old,bounds].into_iter())?;
         self.scene.get(self.shell_overlay)?;
         // All node identities are validated and all metadata is prepared. No
         // allocation or external callback can split this owned publication.
@@ -289,7 +402,7 @@ impl Desktop {
         let inset=if fullscreen{0}else{36};
         let (title_id,body_id,handle_id)=(w.title,w.content,w.resize_handle);
         let mut root=self.scene.get(id.0)?.clone();root.position=Point{x:bounds.x,y:bounds.y};
-        root.clip=Some(Rect{x:0,y:0,width:bounds.width,height:bounds.height});
+        root.clip=Some(if self.window_visible(w) {Rect{x:0,y:0,width:bounds.width,height:bounds.height}} else {Rect{x:0,y:0,width:0,height:0}});
         if let Content::Solid{width,height,..}=&mut root.content {*width=bounds.width;*height=bounds.height;}
         let mut title=self.scene.get(title_id)?.clone();
         title.clip=fullscreen.then_some(Rect{x:0,y:0,width:0,height:0});
@@ -302,11 +415,49 @@ impl Desktop {
         Ok(PreparedWindowBounds{index:i,bounds,root,title,body,handle})
     }
     fn commit_window_bounds(&mut self,edit:PreparedWindowBounds)->Result<(),Error> {
+        self.configure_browser_group(edit.index, &edit.body)?;
+        let old_output=self.outputs.for_rect(self.windows[edit.index].bounds);
+        let new_output=self.outputs.for_rect(edit.bounds);
+        let destination_space=self.active_workspace(new_output);
         let w=&mut self.windows[edit.index];
+        if old_output != new_output {w.workspace=destination_space;}
         self.scene.update(w.id.0,edit.root)?;self.scene.update(w.title,edit.title)?;self.scene.update(w.content,edit.body)?;
         if let Some(node)=edit.handle {self.scene.update(w.resize_handle.expect("prepared handle"),node)?;}
+        if (w.bounds.width, w.bounds.height) != (edit.bounds.width, edit.bounds.height) {
+            let extent = (edit.bounds.width, edit.bounds.height);
+            if matches!(w.requested_decoration, DecorationRequest::Current { extent: target, .. } if target == extent) {
+                w.decoration_extent = None;
+                w.decoration_regions.clear();
+            } else {
+                w.retire_decoration();
+            }
+        }
         w.bounds=edit.bounds;Ok(())
     }
+    fn workspace_placement(&self, output: usize, workspace: u8, bounds: Rect)
+        -> Result<(Rect, Option<u8>, Option<WindowId>), Error>
+    {
+        let opening = self.workspace_opening(output, workspace);
+        let mut occupied = [None; 3];
+        if opening == tiling::Opening::Thirds {
+            for window in &self.windows {
+                if window.workspace != workspace || self.outputs.for_rect(window.bounds) != output { continue; }
+                if let Some(group) = self.window_group(window.id) {
+                    if group.active() == window.id {
+                        if let Some(slot) = group.third { occupied[usize::from(slot)] = Some(window.id); }
+                    }
+                }
+            }
+        }
+        let third = (opening == tiling::Opening::Thirds)
+            .then(|| occupied.iter().position(Option::is_none).unwrap_or(2) as u8);
+        let bounds = if opening == tiling::Opening::Floating { bounds } else {
+            let area = shell::work_area(self.outputs.outputs()[output])?;
+            opening.group_bounds(area, third, 8).filter(|r| r.height >= 36).ok_or(Error::InvalidNode)?
+        };
+        Ok((bounds, third, third.and_then(|slot| occupied[usize::from(slot)])))
+    }
+
     pub fn add_window(&mut self, bounds: Rect, color: Color) -> Result<WindowId, Error> {
         if bounds.x < 0
             || bounds.y < 0
@@ -319,6 +470,10 @@ impl Desktop {
         {
             return Err(Error::InvalidNode);
         }
+        let output = self.outputs.for_rect(bounds);
+        let workspace = self.active_workspace(output);
+        let (bounds, third, merge_target) = self.workspace_placement(output, workspace, bounds)?;
+        let single = self.groups.prepare_single()?;
         self.windows.try_reserve(1).map_err(|_|Error::NoSpace)?;
         let mut node = solid(bounds, color);
         node.clip = Some(Rect {
@@ -344,11 +499,23 @@ impl Desktop {
         content.position.y = 36;
         content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - 36 });
         let content = self.scene.insert(Some(id.0), content)?;
-        self.windows.push(Window { gpu_publication:0, configure:0, decoration_view:None, decoration_configure:0, decoration_extent:None, decoration_regions:Vec::new(), id, bounds, fullscreen_restore:None, content, title, title_content: None, resize_handle: None });
+        let workspace = self.active_workspace(self.outputs.for_rect(bounds));
+        self.groups.insert_single(single, id);
+        self.windows.push(Window { workspace, browser:Default::default(), gpu_publication:0, configure:0, decoration_view:None, decoration_configure:0, requested_decoration:DecorationRequest::Unmanaged, decoration_extent:None, decoration_regions:Vec::new(), id, bounds, fullscreen_restore:None, content, title, title_content: None, resize_handle: None });
         self.scene.raise(self.shell_overlay)?;
         self.scene.raise(self.cursor)?;
         self.invalidate(bounds);
         self.refresh_shell_regions(false)?;
+        if let Some(slot) = third {
+            if let Some(target) = merge_target {
+                if let Err(error) = self.merge_groups(id, target) {
+                    self.remove_window(id)?;
+                    return Err(error);
+                }
+            } else {
+                self.groups.set_third(id, Some(slot));
+            }
+        }
         Ok(id)
     }
     pub fn visible_body_regions(&self,id:WindowId)->Result<Vec<Rect>,Error> {
@@ -359,10 +526,11 @@ impl Desktop {
     }
     fn visible_body_regions_in<'a>(&'a self,id:WindowId,interactive:&[Rect],prospective:GeometryProjection,order:impl Iterator<Item=&'a Window>)->Result<Vec<Rect>,Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        if !self.window_visible(&self.windows[i]) {return Ok(Vec::new());}
         let b=projected_bounds(&self.windows[i],prospective);
         let mut body=Vec::new();body.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         body.push(body_rect(b,projected_fullscreen(&self.windows[i],prospective)));
-        for upper in order.skip_while(|w|w.id!=id).skip(1) {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
+        for upper in order.filter(|w|self.window_visible(w)).skip_while(|w|w.id!=id).skip(1) {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
         for &overlay in self.effective_shell_regions(interactive,prospective)?.iter() {body=subtract_regions(body,overlay)?;}
         Ok(body)
     }
@@ -423,7 +591,7 @@ impl Desktop {
         if frame.output_size()!=(self.width,self.height) || image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
         let image=Surface::Gpu(image.region(0,0,self.width,self.height)?);
         let prepared=self.prepare_shell_regions(&image,&frame.interactive,true,GeometryProjection::default(),None)?;
-        let damage=self.prepare_damage(self.shell_regions.iter().chain(prepared.as_ref().into_iter().flat_map(|p|p.regions.iter())).copied())?;
+        let damage=self.prepare_damage(self.shell_regions.iter().chain(&self.shell_backdrop_regions).chain(prepared.as_ref().into_iter().flat_map(|p|p.regions.iter().chain(&p.backdrop_regions))).copied())?;
         self.commit_shell_regions(prepared)?;self.shell_image=Some(image);self.presented=Some(frame);
         if let Some(damage)=damage {self.damage=damage;} Ok(())
     }
@@ -431,11 +599,14 @@ impl Desktop {
         self.presented.as_ref().map_or(self.shell_interactive.as_slice(),|frame|frame.interactive.as_slice())
     }
     /// Hit testing must use the same geometry as the displayed raster.
+    pub fn window_at(&self, point: Point) -> Option<WindowId> {
+        self.windows.iter().rev().find(|w| self.window_visible(w) && window_contains(w, point)).map(|w|w.id)
+    }
     pub fn input_bounds(&self,id:WindowId)->Option<Rect> {
-        self.bounds(id)
+        self.windows.iter().find(|w|w.id==id && self.window_visible(w)).map(|w|w.bounds)
     }
     pub fn input_window_ids(&self)->impl DoubleEndedIterator<Item=WindowId>+'_ {
-        self.windows.as_slice().iter().map(|w|w.id)
+        self.windows.iter().filter(|w|self.window_visible(w)).map(|w|w.id)
     }
     pub fn input_configure(&self,id:WindowId)->Option<u64> {
         self.windows.as_slice()
@@ -447,9 +618,9 @@ impl Desktop {
     /// Interactive controls from the focused window's current-size chrome.
     pub fn focused_decoration_controls(&self)->impl Iterator<Item=(u64,Rect)>+'_ {
         self.windows.iter().find(|w|Some(w.id)==self.focused && w.fullscreen_restore.is_none()
-            && w.decoration_extent==Some((w.bounds.width,w.bounds.height)))
+            && !self.scene.holds_frame(w.id.0) && w.decoration_extent==Some((w.bounds.width,w.bounds.height)))
             .into_iter().flat_map(|w|w.decoration_regions.iter().filter_map(move |&(action,r)| {
-                if !(102..=104).contains(&action) {return None;}
+                if action < 102 {return None;}
                 Some((action,Rect{x:w.bounds.x.checked_add(r.x)?,y:w.bounds.y.checked_add(r.y)?,..r}))
             }))
     }
@@ -459,9 +630,9 @@ impl Desktop {
     pub fn decoration_hit(&self,p:Point)->Option<(WindowId,u64,u64,Point)> {
         if self.shell_interactive_hit(p) {return None;}
         let windows=self.windows.as_slice();
-        let window=windows.iter().rev().find(|window|contains(window.bounds,p))?;
+        let window=windows.iter().rev().find(|window|self.window_visible(window) && window_contains(window,p))?;
         let local=Point{x:p.x-window.bounds.x,y:p.y-window.bounds.y};
-        if window.fullscreen_restore.is_some() {return None;}
+        if self.scene.holds_frame(window.id.0) || window.fullscreen_restore.is_some() || window.decoration_extent != Some((window.bounds.width,window.bounds.height)) {return None;}
         let (action,_)=window.decoration_regions.iter().rev().find(|(_,r)|contains(*r,local))?;
         Some((window.id,window.decoration_view?,*action,local))
     }
@@ -471,7 +642,7 @@ impl Desktop {
     }
     pub fn decoration_origin(&self,view:u64)->Option<Point> {
         self.windows.as_slice().iter()
-            .find(|w|w.decoration_view==Some(view) && w.fullscreen_restore.is_none()).map(|w|Point{x:w.bounds.x,y:w.bounds.y})
+            .find(|w|w.decoration_view==Some(view) && !self.scene.holds_frame(w.id.0) && self.window_visible(w) && w.fullscreen_restore.is_none()).map(|w|Point{x:w.bounds.x,y:w.bounds.y})
     }
     pub fn decoration_editor_view(&self,id:WindowId)->Option<u64> {
         let windows=self.windows.as_slice();
@@ -483,35 +654,55 @@ impl Desktop {
         self.prepare_shell_regions_in(image,interactive,force,prospective,self.ordered_windows(raised))
     }
     fn prepare_shell_regions_in<'a>(&'a self,image:&Surface,interactive:&[Rect],force:bool,prospective:GeometryProjection,order:impl Iterator<Item=&'a Window>+Clone)->Result<Option<PreparedShellRegions>,Error> {
-        let mut regions=Vec::new();regions.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         let (width,height)=prospective.output.unwrap_or((self.width,self.height));
-        regions.push(Rect{x:0,y:0,width:width.min(image.width()),height:height.min(image.height())});
-        for w in order.clone() {
-            let mut visible=Vec::new();visible.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
-            visible.push(projected_bounds(w,prospective));
-            if !projected_fullscreen(w,prospective) {for overlay in interactive {visible=subtract_regions(visible,*overlay)?;}}
-            for visible in visible {regions=subtract_regions(regions,visible)?;}
+        let screen = Rect { x: 0, y: 0, width: width.min(image.width()), height: height.min(image.height()) };
+        let mut backdrop = Vec::new();
+        backdrop.try_reserve(1).map_err(|_| Error::NoSpace)?;
+        backdrop.push(screen);
+        for overlay in interactive {
+            backdrop = subtract_regions(backdrop, *overlay)?;
         }
-        if !force && regions==self.shell_regions {return Ok(None);}
+        // The complement of the backdrop is the clipped union of interactive
+        // regions. Each translucent shell pixel contributes exactly once.
+        let mut regions = Vec::new();
+        regions.try_reserve(1).map_err(|_| Error::NoSpace)?;
+        regions.push(screen);
+        for piece in &backdrop {
+            regions = subtract_regions(regions, *piece)?;
+        }
+        for window in order.filter(|w| self.window_visible(w) && projected_fullscreen(w, prospective)) {
+            regions = subtract_regions(regions, projected_bounds(window, prospective))?;
+        }
+        if !force && regions == self.shell_regions && backdrop == self.shell_backdrop_regions {
+            return Ok(None);
+        }
+        let node = Self::shell_region_node(image, &regions)?;
+        let backdrop_node = Self::shell_region_node(image, &backdrop)?;
+        Ok(Some(PreparedShellRegions {regions, node, backdrop: backdrop_node, backdrop_regions: backdrop}))
+    }
+
+    fn shell_region_node(image: &Surface, regions: &[Rect]) -> Result<Node, Error> {
         let mut node=Node::group();
         node.content=match image {
             Surface::Cpu(image)=>{
                 let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
-                for r in &regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
+                for r in regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
                 Content::Images(images)
             },
             Surface::Gpu(image)=>{
                 let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
-                for r in &regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
+                for r in regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
                 Content::GpuImages(images)
             },
         };
-        Ok(Some(PreparedShellRegions{regions,node}))
+        Ok(node)
     }
     // No allocation or foreign callbacks after preparation. All cropped leases
     // and their geometry become visible together through the existing node.
     fn commit_shell_regions(&mut self,prepared:Option<PreparedShellRegions>)->Result<(),Error> {
         if let Some(prepared)=prepared {
+            self.scene.update(self.shell_backdrop,prepared.backdrop)?;
+            self.shell_backdrop_regions=prepared.backdrop_regions;
             self.scene.update(self.shell_overlay,prepared.node)?;
             self.shell_regions=prepared.regions;
         }
@@ -582,7 +773,7 @@ impl Desktop {
         Ok(())
     }
     pub fn shell_interactive_hit(&self,p:Point)->bool {
-        if self.windows.iter().any(|w|w.fullscreen_restore.is_some() && contains(w.bounds,p)) {return false;}
+        if self.windows.iter().any(|w|self.window_visible(w) && w.fullscreen_restore.is_some() && contains(w.bounds,p)) {return false;}
         let regions=self.presented.as_ref().map_or(self.shell_interactive.as_slice(),|frame|frame.interactive.as_slice());
         regions.iter().any(|r|p.x>=r.x && p.y>=r.y && i64::from(p.x)<i64::from(r.x)+i64::from(r.width) && i64::from(p.y)<i64::from(r.y)+i64::from(r.height))
     }
@@ -590,6 +781,8 @@ impl Desktop {
     pub fn clear_shell_content(&mut self)->Result<(),Error> {
         let damage=self.prepare_damage(core::iter::once(Rect{x:0,y:0,width:self.width,height:self.height}))?;
         self.scene.update(self.shell_overlay,Node::group())?;
+        self.scene.update(self.shell_backdrop,Node::group())?;
+        self.shell_backdrop_regions.clear();
         self.presented=None;
         self.shell_image=None;self.shell_regions.clear();self.shell_regions_dirty=false;
         if let Some(damage)=damage {self.damage=damage;}
@@ -600,6 +793,12 @@ impl Desktop {
     pub fn set_content(&mut self, id: WindowId, image: Image) -> Result<(), Error> {
         self.set_configured_content(id,image,0)
     }
+    pub fn request_decoration(&mut self, id: WindowId, view: u64, generation: u64, extent: (u32, u32)) -> Result<(), Error> {
+        let window = self.windows.iter_mut().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
+        window.requested_decoration = DecorationRequest::Current { view, generation, extent };
+        Ok(())
+    }
+
     /// A decoration page paints in window-local coordinates. The compositor
     /// owns placement; no screen-coordinate raster or inferred crop is used.
     pub fn set_decoration(&mut self,id:WindowId,view:u64,configure:u64,image:impl Into<Surface>,regions:Vec<(u64,Rect)>)->Result<bool,Error> {
@@ -607,8 +806,17 @@ impl Desktop {
         let index=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let window=&self.windows[index];
         let b=window.bounds;
+        if window.requested_decoration != DecorationRequest::Unmanaged
+            && window.requested_decoration != (DecorationRequest::Current { view, generation: configure, extent: (b.width, b.height) }) {
+            return Ok(false);
+        }
+        if window.decoration_view == Some(view) && (configure < window.decoration_configure
+            || (configure == window.decoration_configure && window.decoration_extent.is_none())) {
+            return Ok(false);
+        }
         if (image.width(),image.height())!=(b.width,b.height) {return Ok(false);}
-        if regions.iter().any(|(action,r)|!(100..=104).contains(action) || r.x<0 || r.y<0
+        let tab_count = self.window_group(id).ok_or(Error::InvalidNode)?.tabs().len() as u64;
+        if regions.iter().any(|(action,r)|!(100..105 + tab_count).contains(action) || r.x<0 || r.y<0
             || r.width==0 || r.height==0 || r.x as u64+u64::from(r.width)>u64::from(b.width)
             || r.y as u64+u64::from(r.height)>u64::from(b.height)) {return Err(Error::InvalidFrame);}
         let mut title=self.scene.get(window.title)?.clone();
@@ -622,15 +830,45 @@ impl Desktop {
             Some((handle,node))
         } else {None};
         let (title_id,editor)=(window.title,window.title_content);
-        self.reserve_damage(b)?;
+        self.reserve_damage(shadow_bounds(b))?;
         self.scene.update(title_id,title)?;
         if let Some(editor)=editor {self.scene.update(editor,Node::group())?;}
         if let Some((id,node))=handle {self.scene.update(id,node)?;}
+        if self.windows[index].decoration_view.is_none() && self.windows[index].fullscreen_restore.is_none() {
+            self.scene.set_shadow(id.0, true)?;
+            self.scene.set_clip_radius(id.0, GROUP_RADIUS)?;
+            self.shell_regions_dirty = true;
+        }
         self.windows[index].decoration_view=Some(view);self.windows[index].decoration_configure=configure;
         self.windows[index].decoration_extent=Some((b.width,b.height));
         self.windows[index].decoration_regions=regions;
-        self.invalidate(b);Ok(true)
+        self.invalidate(shadow_bounds(b));
+        self.present_group_if_ready(id)?;
+        Ok(true)
     }
+    pub fn waiting_for_group_frame(&self, id: WindowId) -> bool {
+        self.scene.holds_frame(id.0)
+    }
+
+    fn present_group_if_ready(&mut self, id: WindowId) -> Result<(), Error> {
+        if !self.scene.holds_frame(id.0) { return Ok(()); }
+        let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
+        let bounds = window.bounds;
+        if window.decoration_extent != Some((bounds.width, bounds.height)) { return Ok(()); }
+        let expected = (bounds.width, bounds.height - window_inset(window));
+        let matches = match &self.scene.get(window.content)?.content {
+            Content::Image(image) => (image.width(), image.height()) == expected,
+            Content::GpuImage(image) => (image.width(), image.height()) == expected,
+            // A window may own a solid body before its first client paint.
+            _ => true,
+        };
+        if matches {
+            self.scene.release_frame(id.0)?;
+            self.invalidate(shadow_bounds(bounds));
+        }
+        Ok(())
+    }
+
     pub fn set_configured_content(&mut self,id:WindowId,image:Image,configure:u64)->Result<(),Error> {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let mut node = self.scene.get(window.content)?.clone();
@@ -656,7 +894,7 @@ impl Desktop {
         self.scene.update(window.content, node)?;
         self.windows.iter_mut().find(|w|w.id==id).expect("content window").configure=configure;
         if let Some(damage)=damage {self.damage=damage;}
-        Ok(())
+        self.present_group_if_ready(id)
     }
     /// Damage describes the change from one particular immutable publication.
     /// A discarded or superseded predecessor requires repainting the full body.
@@ -692,7 +930,7 @@ impl Desktop {
         window.configure=configure;
         window.gpu_publication=0;
         if let Some(damage)=prepared {self.damage=damage;}
-        Ok(())
+        self.present_group_if_ready(id)
     }
     /// Select an independent display cursor plane without changing input routing.
     pub fn set_cursor_plane(&mut self, enabled: bool) -> Result<(), Error> {
@@ -721,9 +959,9 @@ impl Desktop {
     /// Body-overlapping software overlays require ordinary composition until a
     /// separate cursor plane is available; they must not corrupt browser pixels.
     pub fn direct_body(&self, id: WindowId) -> Option<Rect> {
-        if self.windows.len() != 1 || self.shell_image.is_some() { return None; }
+        if self.windows.len() != 1 || self.shell_image.is_some() || self.scene.holds_frame(id.0) { return None; }
         let w = self.windows.iter().find(|w| w.id == id)?;
-        if w.resize_handle.is_some() || w.bounds.x < 0 || w.bounds.y < 0 { return None; }
+        if !self.window_visible(w) || w.resize_handle.is_some() || w.bounds.x < 0 || w.bounds.y < 0 { return None; }
         let body = body_rect(w.bounds,w.fullscreen_restore.is_some());
         if body.height == 0 || body.x as u64 + u64::from(body.width) > u64::from(self.width)
             || body.y as u64 + u64::from(body.height) > u64::from(self.height) { return None; }
@@ -794,33 +1032,206 @@ impl Desktop {
             .iter()
             .position(|w| w.id == id)
             .ok_or(Error::InvalidNode)?;
+        let group = self.groups.for_window(id).ok_or(Error::InvalidNode)?;
+        if group.active() == id && group.tabs().len() > 1 {
+            let at = group.tabs().iter().position(|&tab| tab == id).ok_or(Error::InvalidNode)?;
+            let next = group.tabs().get(at + 1).copied().unwrap_or_else(||group.tabs()[at - 1]);
+            if self.window_visible(&self.windows[i]) {
+                self.select_group_tab(next)?;
+            } else {
+                // A background retirement must preserve the group's placement without raising it.
+                let workspace = self.windows[i].workspace;
+                let successor = self.windows.iter().position(|w| w.id == next).ok_or(Error::InvalidNode)?;
+                let edit = self.prepare_window_bounds(successor, self.windows[i].bounds)?;
+                self.commit_window_bounds(edit)?;
+                self.windows[successor].workspace = workspace;
+            }
+        }
+        let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         self.scene.remove(id.0)?;
         let removed=self.windows.remove(i);
+        if let Some(active) = self.groups.remove(id) {
+            let group = self.groups.for_window(active).ok_or(Error::InvalidNode)?;
+            for window in self.windows.iter_mut().filter(|w| group.tabs().contains(&w.id)) {
+                window.retire_decoration();
+            }
+        }
         self.sync_popups()?;
-        self.invalidate(removed.bounds);
+        self.invalidate(if removed.decoration_view.is_some() { shadow_bounds(removed.bounds) } else { removed.bounds });
         if self.focused == Some(id) {
-            self.focused = self.windows.last().map(|w|w.id);
+            let next = self.input_window_ids().next_back();
+            self.focused = next;
         }
         if self.capture.is_some_and(|c| c.id() == id) {
-            self.capture = None;
+            self.release_capture();
         }
         self.refresh_shell_regions(false)?;
         Ok(())
     }
+    pub fn window_group(&self, window: WindowId) -> Option<&groups::WindowGroup> {
+        self.groups.for_window(window)
+    }
+
+    pub fn request_launcher(&mut self) {
+        let output = shell::active_output(self);
+        self.launcher_anchor = Some(Point { x: output.x, y: output.y + output.height as i32 - 1 });
+    }
+
+    pub fn take_launcher_anchor(&mut self) -> Option<Point> { self.launcher_anchor.take() }
+
+    pub fn request_clipboard_history(&mut self) {
+        let output = shell::active_output(self);
+        self.clipboard_anchor = Some(Point { x: output.x, y: output.y });
+    }
+
+    pub fn take_clipboard_anchor(&mut self) -> Option<Point> { self.clipboard_anchor.take() }
+
+    pub fn active_workspace(&self, output: usize) -> u8 {
+        self.active_spaces.get(output).map_or(1, |space| space.active)
+    }
+
+    pub fn workspace_name(&self, output: usize, slot: u8) -> Option<&str> {
+        self.workspace_names.iter().find(|(o,s,_)| (*o,*s) == (output,slot)).map(|(_,_,name)|name.as_str())
+    }
+
+    pub fn workspace_wallpaper(&self, output: usize, slot: u8) -> Option<&str> {
+        self.wallpapers.iter().find(|(o,s,_)| (*o,*s) == (output,slot)).map(|(_,_,image)|image.as_str())
+    }
+
+    fn set_workspace_text(&mut self, output: usize, slot: u8, name: &str, wallpaper: bool) -> Result<(), Error> {
+        if output >= self.outputs.outputs().len() || slot == 0 || slot > self.workspace_count(output)
+            || name.is_empty() || name.chars().any(char::is_control) { return Err(Error::InvalidNode); }
+        let values = if wallpaper {
+            let path_ok = !name.contains('/') || name.starts_with('/') || name.starts_with("~/");
+            let extension = name.rsplit_once('.').map(|(_, ext)| ext);
+            if !path_ok || !extension.is_some_and(|ext|
+                ["webp", "jpg", "jpeg", "png", "avif"].iter().any(|e| ext.eq_ignore_ascii_case(e))) {
+                return Err(Error::InvalidNode);
+            }
+            &mut self.wallpapers
+        } else {
+            &mut self.workspace_names
+        };
+        let mut owned = alloc::string::String::new();
+        owned.try_reserve_exact(name.len()).map_err(|_|Error::NoSpace)?;
+        owned.push_str(name);
+        if let Some(entry) = values.iter_mut().find(|(o,s,_)| (*o,*s) == (output,slot)) {
+            entry.2 = owned;
+        } else {
+            values.try_reserve(1).map_err(|_|Error::NoSpace)?;
+            values.push((output,slot,owned));
+        }
+        Ok(())
+    }
+
+    pub fn workspace_opening(&self, output: usize, slot: u8) -> tiling::Opening {
+        self.openings.iter().find(|&&(o, s, _)| o == output && s == slot)
+            .map_or(tiling::Opening::Floating, |entry| entry.2)
+    }
+
+    pub fn set_workspace_opening(&mut self, output: usize, slot: u8, opening: tiling::Opening) -> Result<(), Error> {
+        if output >= self.outputs.outputs().len() || slot == 0 || slot > self.workspace_count(output) {
+            return Err(Error::InvalidNode);
+        }
+        if let Some(index) = self.openings.iter().position(|&(o, s, _)| o == output && s == slot) {
+            if opening == tiling::Opening::Floating { self.openings.swap_remove(index); }
+            else { self.openings[index].2 = opening; }
+        } else if opening != tiling::Opening::Floating {
+            self.openings.try_reserve(1).map_err(|_| Error::NoSpace)?;
+            self.openings.push((output, slot, opening));
+        }
+        Ok(())
+    }
+
+    pub fn workspace_count(&self, output: usize) -> u8 {
+        self.active_spaces.get(output).map_or(2, |space| space.count)
+    }
+
+    pub fn window_workspace(&self, id: WindowId) -> Option<u8> {
+        let active = self.window_group(id)?.active();
+        self.windows.iter().find(|w| w.id == active).map(|w| w.workspace)
+    }
+
+    fn window_visible(&self, window: &Window) -> bool {
+        window.workspace == self.active_workspace(self.outputs.for_rect(window.bounds))
+            && self.groups.for_window(window.id).is_some_and(|group| !group.hidden && group.active() == window.id)
+    }
+
+    /// Keep producers and their backing stores alive across workspace switches.
+    pub fn switch_workspace(&mut self, output: usize, target: u8) -> Result<(), Error> {
+        if output >= self.outputs.outputs().len() || target == 0 { return Err(Error::InvalidNode); }
+        let previous = self.active_workspace(output);
+        if previous == target { return Ok(()); }
+        if self.active_spaces.len() <= output {
+            self.active_spaces.try_reserve(output + 1 - self.active_spaces.len()).map_err(|_| Error::NoSpace)?;
+            self.active_spaces.resize(output + 1, WorkspaceSelection { active: 1, count: 2 });
+        }
+        let mut roots = Vec::new();
+        roots.try_reserve(self.windows.len()).map_err(|_| Error::NoSpace)?;
+        for w in self.windows.iter().filter(|w| self.outputs.for_rect(w.bounds) == output) {
+            let mut node = self.scene.get(w.id.0)?.clone();
+            let visible = w.workspace == target
+                && self.groups.for_window(w.id).is_some_and(|group| !group.hidden && group.active() == w.id);
+            let clip = Some(Rect { x: 0, y: 0, width: if visible { w.bounds.width } else { 0 },
+                height: if visible { w.bounds.height } else { 0 } });
+            if node.clip != clip {
+                node.clip = clip;
+                roots.push((w.id.0, node, w.bounds));
+            }
+        }
+        let damage = self.prepare_group_damage(roots.iter().map(|(_, _, rect)| *rect))?;
+        self.active_spaces[output].active = target;
+        let overlay = match self.shell_image.as_ref() {
+            Some(image) => self.prepare_shell_regions(image, self.active_shell_regions(), false, GeometryProjection::default(), None),
+            None => Ok(None),
+        };
+        let overlay = match overlay {
+            Ok(overlay) => overlay,
+            Err(error) => {
+                self.active_spaces[output].active = previous;
+                return Err(error);
+            }
+        };
+        for (root, node, _) in roots { self.scene.update(root, node)?; }
+        self.commit_shell_regions(overlay)?;
+        if let Some(damage) = damage { self.damage = damage; }
+        self.release_capture();
+        self.active_spaces[output].count = self.active_spaces[output].count.max(target);
+        self.focused = self.windows.iter().rev()
+            .find(|w| self.outputs.for_rect(w.bounds) == output && self.window_visible(w))
+            .map(|w| w.id);
+        self.dismiss_popups()
+    }
+
+    pub fn move_focused_to_workspace(&mut self, output: usize, target: u8) -> Result<(), Error> {
+        let focused = self.focused.ok_or(Error::InvalidNode)?;
+        let bounds = self.input_bounds(focused).ok_or(Error::InvalidNode)?;
+        if self.outputs.for_rect(bounds) != output { return Err(Error::InvalidNode); }
+        if self.active_workspace(output) == target { return Ok(()); }
+        let group = self.window_group(focused).ok_or(Error::InvalidNode)?.id;
+        let mut candidate = self.clone();
+        candidate.switch_workspace(output, target)?;
+        candidate.transfer_group(group, output, target)?;
+        *self = candidate;
+        Ok(())
+    }
+
     /// Raise a retained window without recreating its subtree or surface.
     /// A programmatic focus transition cancels any old pointer gesture.
     pub fn focus_window(&mut self, id: WindowId) -> Result<(), Error> {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        if !self.window_visible(&self.windows[i]) { return Err(Error::InvalidNode); }
         let bounds=self.windows[i].bounds;
         for node in [id.0,self.shell_overlay,self.cursor] {self.scene.get(node)?;}
         let prepared=match self.shell_image.as_ref() {
             Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection::default(),Some(id))?,None=>None,
         };
-        let damage=self.prepare_damage(core::iter::once(bounds).chain(self.visible_popups().map(|(_,r)|r)))?;
+        let damage=self.prepare_group_damage(core::iter::once(bounds).chain(self.visible_popups().map(|(_,r)|r)))?;
         self.scene.raise(id.0)?;self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
-        self.windows[i..].rotate_left(1);self.focused=Some(id);self.capture=None;
+        self.windows[i..].rotate_left(1);self.focused=Some(id);
         self.commit_shell_regions(prepared)?;
         if let Some(damage)=damage {self.damage=damage;}
+        self.release_capture();
         self.dismiss_popups()
     }
     fn ordered_windows(&self,raised:Option<WindowId>)->impl Iterator<Item=&Window> + Clone {
@@ -871,7 +1282,133 @@ impl Desktop {
         }
         self.scene.raise(self.shell_overlay)?;self.scene.raise(self.cursor)?;
         self.commit_shell_regions(prepared)?;if let Some(damage)=damage {self.damage=damage;}
-        if focus_changes {self.focused=target;self.capture=None;}Ok(true)
+        if focus_changes {self.focused=target;self.release_capture();}Ok(true)
+    }
+    fn workspace_button_at(&self, pointer: Point) -> Option<(usize, u8)> {
+        self.input_controls().iter().find_map(|&(target, rect)| {
+            let key = target.checked_sub(0x10000)?;
+            let output = usize::try_from(key >> 8).ok()?;
+            let slot = (key & 255) as u8;
+            (contains(rect, pointer) && output < self.outputs.outputs().len()
+                && slot > 0 && slot <= self.workspace_count(output)).then_some((output, slot))
+        })
+    }
+
+    pub fn workspace_hover_deadline(&self) -> Option<u64> {
+        self.workspace_hover.map(|(_, at)| at)
+    }
+
+    pub fn update_workspace_hover(&mut self, now: u64) -> Result<bool, Error> {
+        let target = match (self.capture, self.pointer()) {
+            (Some(Capture::Move { id, original, .. }), Some(p)) if self.bounds(id) != Some(original)
+                && self.shell_interactive_hit(p) => self.workspace_button_at(p)
+                    .filter(|&(output, slot)| self.active_workspace(output) != slot),
+            _ => None,
+        };
+        if self.workspace_hover.map(|(key, _)| key) != target {
+            self.workspace_hover = target.map(|key| (key, now.saturating_add(1_800_000_000)));
+        }
+        let Some(((output, slot), at)) = self.workspace_hover else { return Ok(false); };
+        if now < at { return Ok(false); }
+        let capture = self.capture;
+        self.switch_workspace(output, slot)?;
+        self.capture = capture;
+        self.visited_workspace = true;
+        self.workspace_hover = None;
+        Ok(true)
+    }
+
+    pub fn snap_drag_at_release(&mut self) -> Result<(), Error> {
+        let Some(Capture::Move { id, original, tab, .. }) = self.capture else { return Ok(()) };
+        if self.bounds(id) == Some(original) { return Ok(()) }
+        let Some(pointer) = self.pointer() else { return Ok(()) };
+        if self.visited_workspace {
+            // Complete the hidden source's drop on a candidate so tab detachment,
+            // workspace placement and a possible merge become visible together.
+            let mut next = self.clone();
+            let source = self.outputs.for_rect(original);
+            let source_slot = self.window_workspace(id).ok_or(Error::InvalidNode)?;
+            let visited = self.active_workspace(source);
+            let destination = self.workspace_button_at(pointer).unwrap_or_else(|| {
+                let output = self.outputs.nearest(pointer).0;
+                (output, self.active_workspace(output))
+            });
+            next.switch_workspace(source, source_slot)?;
+            let dropped = next.bounds(id).ok_or(Error::InvalidNode)?;
+            next.set_bounds(id, original)?;
+            if tab.is_some() && next.window_group(id).is_some_and(|group| group.tabs().len() > 1) {
+                next.detach_group_tab(id)?;
+            }
+            next.switch_workspace(source, visited)?;
+            let group = next.window_group(id).ok_or(Error::InvalidNode)?.id;
+            next.transfer_group(group, destination.0, destination.1)?;
+            if !self.shell_interactive_hit(pointer) {
+                if next.workspace_opening(destination.0, destination.1) == tiling::Opening::Floating {
+                    next.set_bounds(id, shell::fit_window(&next, dropped)?)?;
+                }
+                next.finish_group_drop(id, original, pointer)?;
+            }
+            *self = next;
+            return Ok(());
+        }
+        if tab.is_some() && self.window_group(id).is_some_and(|group| group.tabs().len() > 1) {
+            let dropped = self.bounds(id).ok_or(Error::InvalidNode)?;
+            if original.x.abs_diff(dropped.x).max(original.y.abs_diff(dropped.y)) < 6 {
+                self.set_bounds(id, original)?;
+                return Ok(());
+            }
+            // Commit the split only on release so Escape can restore the untouched tab order.
+            let mut candidate = self.clone();
+            candidate.set_bounds(id, original)?;
+            candidate.detach_group_tab(id)?;
+            candidate.set_bounds(id, dropped)?;
+            candidate.finish_group_drop(id, original, pointer)?;
+            *self = candidate;
+            return Ok(());
+        }
+        self.finish_group_drop(id, original, pointer)
+    }
+
+    fn finish_group_drop(&mut self, id: WindowId, original: Rect, pointer: Point) -> Result<(), Error> {
+        if self.shell_interactive_hit(pointer) {
+            if let Some((output, slot)) = self.workspace_button_at(pointer) {
+                let group = self.window_group(id).ok_or(Error::InvalidNode)?.id;
+                let mut candidate = self.clone();
+                candidate.set_bounds(id, original)?;
+                candidate.transfer_group(group, output, slot)?;
+                *self = candidate;
+            }
+            return Ok(());
+        }
+        let target = self.windows.iter().rev().find(|w| w.id != id && self.window_visible(w)
+            && w.fullscreen_restore.is_none() && window_contains(w, pointer));
+        if let Some(target) = target.filter(|w| pointer.y - w.bounds.y < 36) {
+            return self.merge_groups(id, target.id);
+        }
+        let output = self.outputs.outputs()[self.outputs.nearest(pointer).0];
+        let area = shell::work_area(output)?;
+        if let Some(bounds) = tiling::Zone::at_edge(area, pointer).and_then(|zone| zone.bounds(area, 8))
+            && bounds.width > 0 && bounds.height > 36
+        {
+            self.set_bounds(id, bounds)?;
+        }
+        Ok(())
+    }
+    /// Restore the geometry recorded at the beginning of the pointer grab.
+    pub fn cancel_gesture(&mut self) -> Result<bool, Error> {
+        let Some(capture) = self.capture else { return Ok(false) };
+        let original = match capture {
+            Capture::Move { original, .. } | Capture::Resize { original, .. } => original,
+        };
+        let index = self.windows.iter().position(|w| w.id == capture.id()).ok_or(Error::InvalidNode)?;
+        if self.windows[index].bounds != original {
+            self.apply_window_geometry(index, original)?;
+        }
+        if let Capture::Move { id, tab: Some(previous), .. } = capture {
+            if previous != id { self.select_group_tab(previous)?; }
+        }
+        self.release_capture();
+        Ok(true)
     }
     /// System capture owner; consumers must not forward this gesture as app input.
     pub fn pointer_capture(&self) -> Option<WindowId> { self.capture.map(Capture::id) }
@@ -933,12 +1470,20 @@ impl Desktop {
         } else if !enabled {
             if let Some(handle) = w.resize_handle.take() { self.scene.remove(handle)?; }
             if matches!(self.capture, Some(Capture::Resize { id: captured, .. }) if captured == id) {
-                self.capture = None;
+                self.release_capture();
             }
         }
         self.invalidate(bounds);
         Ok(())
     }
+    fn prepare_group_damage(&self, regions: impl Iterator<Item=Rect>) -> Result<Option<Vec<Rect>>,Error> {
+        if self.windows.iter().any(|w| w.decoration_view.is_some()) {
+            self.prepare_damage(regions.map(shadow_bounds))
+        } else {
+            self.prepare_damage(regions)
+        }
+    }
+
     /// Invalidate clipped output coordinates without retaining application readers.
     fn prepare_damage(&self,regions:impl Iterator<Item=Rect>)->Result<Option<Vec<Rect>>,Error> {
         let mut regions=regions.peekable();
@@ -986,7 +1531,7 @@ impl Desktop {
     pub fn capture_output(&self, viewport:Rect) -> Result<aluminos_scene::composition::Composition, Error> {
         let mut frame = self.scene.capture_viewport(viewport)?;
         if let Some(window) = self.windows.iter().find(|w| Some(w.id) == self.focused
-            && w.fullscreen_restore.is_some() && w.bounds == viewport) {
+            && w.browser.group.is_none() && w.fullscreen_restore.is_some() && w.bounds == viewport) {
             frame.select_direct_scanout(window.content);
         }
         Ok(frame)
@@ -1036,30 +1581,50 @@ impl Desktop {
                     let visible=if w.resize_handle.is_some(){bounds.height}else{36};
                     bounds.y=(p.y-offset.y).clamp(0,self.height.saturating_sub(visible) as i32);
                 },
-                Capture::Resize{start,width,height,..}=>{
+                Capture::Resize{start,original,..}=>{
                     let max_width=self.width-bounds.x as u32;let max_height=self.height-bounds.y as u32;
-                    bounds.width=(i64::from(width)+i64::from(p.x)-i64::from(start.x)).clamp(i64::from(64.min(max_width)),i64::from(max_width)) as u32;
-                    bounds.height=(i64::from(height)+i64::from(p.y)-i64::from(start.y)).clamp(i64::from(64.min(max_height)),i64::from(max_height)) as u32;
+                    bounds.width=(i64::from(original.width)+i64::from(p.x)-i64::from(start.x)).clamp(i64::from(64.min(max_width)),i64::from(max_width)) as u32;
+                    bounds.height=(i64::from(original.height)+i64::from(p.y)-i64::from(start.y)).clamp(i64::from(64.min(max_height)),i64::from(max_height)) as u32;
                 },
             }
             new_bounds=Some(bounds);edit=Some(self.prepare_window_bounds(i,bounds)?);
-            if let Some(image)=self.shell_image.as_ref(){prepared=self.prepare_shell_regions(image,self.active_shell_regions(),false,GeometryProjection{bounds:Some((w.id,bounds)),..Default::default()},None)?;}
+            if w.fullscreen_restore.is_some() && let Some(image) = self.shell_image.as_ref() {
+                prepared = self.prepare_shell_regions(image, self.active_shell_regions(), false,
+                    GeometryProjection { bounds: Some((w.id, bounds)), ..Default::default() }, None)?;
+            }
             self.scene.get(self.shell_overlay)?;
         }
         self.scene.get(self.cursor)?;
         let cursor=if self.cursor_plane {None}else{Some(Rect{x:p.x,y:p.y,width:CURSOR_WIDTH,height:CURSOR_HEIGHT})};
         let old_cursor=if self.cursor_plane {None}else{self.cursor_bounds()};
-        let damage=self.prepare_damage([self.deferred_cursor_damage,old_bounds,new_bounds,old_cursor,cursor].into_iter().flatten())?;
+        let shadowed = self.capture.and_then(|capture| self.windows.iter().find(|w| w.id == capture.id()))
+            .is_some_and(|w| w.decoration_view.is_some());
+        let visual = |r| if shadowed { shadow_bounds(r) } else { r };
+        let damage=self.prepare_damage([self.deferred_cursor_damage,old_bounds.map(visual),new_bounds.map(visual),old_cursor,cursor].into_iter().flatten())?;
         if let Some(edit)=edit {self.commit_window_bounds(edit)?;self.commit_shell_regions(prepared)?;}
+        if shadowed && old_bounds != new_bounds && let Some(Capture::Move { id, .. }) = self.capture {
+            self.scene.set_root_opacity(id.0, 224)?;
+        }
         if !self.cursor_plane {
             let mut node=Node::group();node.position=p;node.content=Content::Image(self.cursor_image.clone());self.scene.update(self.cursor,node)?;
         }
         if let Some(damage)=damage {self.damage=damage;}self.deferred_cursor_damage=None;self.sync_popups()
     }
+    fn release_capture(&mut self) {
+        self.workspace_hover = None;
+        self.visited_workspace = false;
+        if let Some(Capture::Move { id, .. }) = self.capture.take()
+            && let Some(w) = self.windows.iter().find(|w| w.id == id && w.decoration_view.is_some()) {
+            let damage = shadow_bounds(w.bounds);
+            self.scene.set_root_opacity(id.0, 255).expect("owned window root");
+            self.invalidate(damage);
+        }
+    }
+
     fn press(&mut self, pressed: bool) {
         if !pressed {
             self.primary = false;
-            self.capture = None;
+            self.release_capture();
             return;
         }
         if self.primary {
@@ -1069,34 +1634,43 @@ impl Desktop {
         let Some(p) = self.pointer() else {
             return;
         };
-        if self.popup_hit(p).is_some() {self.capture=None;return;}
-        if self.shell_interactive_hit(p) {self.focused=None;self.capture=None;return;}
-        let hit = self.input_window_ids().rev().find(|&id|self.input_bounds(id).is_some_and(|bounds| {
-            i64::from(p.x) >= i64::from(bounds.x)
-                && i64::from(p.y) >= i64::from(bounds.y)
-                && i64::from(p.x) < i64::from(bounds.x) + i64::from(bounds.width)
-                && i64::from(p.y) < i64::from(bounds.y) + i64::from(bounds.height)
-        }));
-        let Some(i)=hit.and_then(|id|self.windows.iter().position(|w|w.id==id)) else {self.focused=None;self.capture=None;return;};
+        if self.popup_hit(p).is_some() {self.release_capture();return;}
+        if self.shell_interactive_hit(p) {
+            if let Some((_, button)) = self.input_controls().iter().find(|(target, rect)| *target == 1 && contains(*rect, p)) {
+                self.launcher_anchor = Some(Point { x: button.x, y: button.y });
+            }
+            self.focused = None;
+            self.release_capture();
+            return;
+        }
+        let hit = self.window_at(p);
+        if hit.is_some_and(|id| self.waiting_for_group_frame(id)) { return; }
+        let Some(i)=hit.and_then(|id|self.windows.iter().position(|w|w.id==id)) else {self.focused=None;self.release_capture();return;};
         let id=self.windows[i].id;
         if i+1!=self.windows.len() || self.focused!=Some(id) {
             match self.focus_window(id) {Ok(())=>{},Err(Error::NoSpace)=>return,Err(error)=>panic!("owned focus: {error:?}")}
         }
         {
+            let action = self.decoration_hit(p).map(|(_, _, action, _)| action);
+            let member = action.and_then(|a| usize::try_from(a.checked_sub(105)?).ok())
+                .and_then(|index| self.window_group(id)?.tabs().get(index).copied());
+            if let Some(selected) = member.filter(|selected| *selected != id) {
+                if self.select_group_tab(selected).is_err() { return; }
+            }
             let w = self.windows.last().expect("hit window");
-            let editor=self.decoration_hit(p).is_some_and(|(_,_,action,_)|action!=100 && action!=101)
+            let editor=action.is_some_and(|action| matches!(action, 102..=104))
                 || self.title_content_bounds(w.id).is_some_and(|r|
                 p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
                 &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height));
             if i64::from(p.y) - i64::from(w.bounds.y) < i64::from(window_inset(w)) && !editor {
                 self.capture = Some(Capture::Move {
-                    id: w.id,
+                    id: w.id, original: w.bounds, tab: member.map(|_| id),
                     offset: Point { x: p.x - w.bounds.x, y: p.y - w.bounds.y },
                 });
             } else if w.fullscreen_restore.is_none() && w.resize_handle.is_some()
                 && i64::from(p.x) - i64::from(w.bounds.x) >= i64::from(w.bounds.width) - 12
                 && i64::from(p.y) - i64::from(w.bounds.y) >= i64::from(w.bounds.height) - 12 {
-                self.capture = Some(Capture::Resize { id:w.id, start:p, width:w.bounds.width, height:w.bounds.height });
+                self.capture = Some(Capture::Resize { id:w.id, start:p, original:w.bounds });
             }
         }
     }
@@ -1200,6 +1774,16 @@ fn accumulate_damage<const FALLIBLE:bool>(damage:&mut Vec<Rect>,width:u32,height
 fn push_region(parts:&mut Vec<Rect>,region:Rect)->Result<(),Error> {
     parts.try_reserve(1).map_err(|_|Error::NoSpace)?;parts.push(region);Ok(())
 }
+fn shadow_bounds(bounds: Rect) -> Rect {
+    use aluminos_scene::{SHADOW_OFFSET_Y, SHADOW_SPREAD};
+    Rect {
+        x: bounds.x.saturating_sub(SHADOW_SPREAD as i32),
+        y: bounds.y.saturating_sub((SHADOW_SPREAD - SHADOW_OFFSET_Y) as i32),
+        width: bounds.width.saturating_add(2 * SHADOW_SPREAD),
+        height: bounds.height.saturating_add(2 * SHADOW_SPREAD),
+    }
+}
+
 fn subtract_regions(parts:Vec<Rect>,hole:Rect)->Result<Vec<Rect>,Error> {
     let mut out=Vec::new();
     for p in parts {

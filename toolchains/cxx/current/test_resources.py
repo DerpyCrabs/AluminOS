@@ -24,7 +24,9 @@ class Resources(unittest.TestCase):
 
     def test_current_paths_and_excluded_sources(self):
         args = self.archive({'LICENSE': b'license', 'Base/res/fonts/test.ttf': b'font',
-                             'WebCompat/example.json': b'{}', 'Libraries/code.cpp': b'code'})
+                             'WebCompat/example.json': b'{}', 'Libraries/code.cpp': b'code',
+                             'Base/res/ladybird/about-pages/derpbird.html': b'old entry',
+                             'Base/res/ladybird/about-pages/derpbird-assets/obsolete.js': b'old chunk'})
         files = r.upstream(*args)
         self.assertEqual(files, {'licenses/ladybird.LICENSE': b'license',
                                 'res/fonts/test.ttf': b'font',
@@ -52,6 +54,53 @@ class Resources(unittest.TestCase):
             'res/ladybird/ublock-resources/LICENSE.txt': b'license',
         })
 
+    def test_chrome_entry_and_lazy_chunks(self):
+        assets = self.root/'assets'
+        assets.mkdir()
+        (self.root/'index.html').write_text('<script type="module" src="./assets/index.js"></script>')
+        (self.root/'chooser.html').write_text('<script type="module" src="./assets/chooser.js"></script>')
+        for name in ('index.js', 'chooser.js', 'worker.js', 'index.js.map'):
+            (assets/name).write_bytes(name.encode())
+        prefix = 'res/ladybird/about-pages/'
+        self.assertEqual(r.chrome_bundle(self.root), {
+            prefix+'derpbird.html': b'<script type="module" src="resource://ladybird/about-pages/derpbird-assets/index.js"></script>',
+            prefix+'derpbird-chooser.html': b'<script type="module" src="resource://ladybird/about-pages/derpbird-assets/chooser.js"></script>',
+            prefix+'derpbird-assets/chooser.js': b'chooser.js',
+            prefix+'derpbird-assets/index.js': b'index.js',
+            prefix+'derpbird-assets/worker.js': b'worker.js',
+        })
+
+    def test_desktop_resource_paths_preserve_both_documents_and_shared_assets(self):
+        assets = self.root/'assets'
+        assets.mkdir()
+        (assets/'panel.js').write_bytes(b'export {}')
+        (assets/'theme.css').write_bytes(b'body {}')
+        html = (b'<script type="module" src="./assets/panel.js"></script>'
+                b'<link rel="stylesheet" href="./assets/theme.css">')
+        for name in ('index.html', 'group.html'):
+            (self.root/name).write_bytes(html)
+        (self.root/'forest.webp').write_bytes(b'wallpaper')
+        self.assertEqual(r.desktop_bundle(self.root), {
+            'res/ladybird/desktop/index.html': html,
+            'res/ladybird/desktop/group.html': html,
+            'res/ladybird/desktop/assets/panel.js': b'export {}',
+            'res/ladybird/desktop/assets/theme.css': b'body {}',
+            'res/ladybird/desktop/forest.webp': b'wallpaper',
+        })
+        (self.root/'group.html').write_bytes(html.replace(b'panel.js', b'missing.js'))
+        with self.assertRaisesRegex(ValueError, 'group.html'):
+            r.desktop_bundle(self.root)
+
+    def test_missing_chrome_stylesheet_rejects_bundle(self):
+        assets = self.root/'assets'
+        assets.mkdir()
+        (assets/'index.js').write_text('export {}')
+        (self.root/'index.html').write_text(
+            '<script type="module" src="./assets/index.js"></script>'
+            '<link rel="stylesheet" href="./assets/missing.css">')
+        with self.assertRaisesRegex(ValueError, 'index.html references missing asset missing.css'):
+            r.chrome_bundle(self.root)
+
     def test_tampered_source(self):
         archive, digest = self.archive({'LICENSE': b'license'})
         archive.write_bytes(b'tampered')
@@ -75,7 +124,7 @@ class Resources(unittest.TestCase):
             r.upstream(*args)
 
     def test_kernel_size_limit(self):
-        with self.assertRaisesRegex(ValueError, '8 MiB'):
+        with self.assertRaisesRegex(ValueError, '32 MiB'):
             r.write_bundle({'res/large': bytes(r.LIMIT)}, self.root/'large')
         self.assertFalse((self.root/'large').exists())
 

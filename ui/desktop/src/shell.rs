@@ -38,21 +38,27 @@ pub fn validate_output(width:u32,height:u32)->Result<(),Error> {
     }
     Ok(())
 }
+pub fn work_area(output: Rect) -> Result<Rect, Error> {
+    validate_output(output.width, output.height)?;
+    Ok(Rect { height: output.height - PANEL_HEIGHT, ..output })
+}
 fn fit_to_output(bounds:Rect,width:u32,height:u32)->Result<Rect,Error> {
-    validate_output(width,height)?;
+    let area = work_area(Rect { x: 0, y: 0, width, height })?;
     if bounds.width==0 || bounds.height<=36 {return Err(Error::InvalidNode);}
-    let w=bounds.width.min(width);let h=bounds.height.min(height-PANEL_HEIGHT);
+    let w=bounds.width.min(width);let h=bounds.height.min(area.height);
     Ok(Rect{x:bounds.x.max(0).min((width-w) as i32),
-        y:bounds.y.max(PANEL_HEIGHT as i32).min((height-h) as i32),width:w,height:h})
+        y:bounds.y.clamp(0, (area.height-h) as i32),width:w,height:h})
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseToken { app: AppWindowId, generation: u64 }
+#[derive(Clone)]
 struct Entry {
     app: AppWindowId, role: WindowRole, bounds: Rect, color: Color,
     live: Option<(WindowId, ViewId)>, closing: Option<CloseToken>,
     reflowed: Option<Rect>,
     reflow_pending: bool,
 }
+#[derive(Clone)]
 pub struct Registry { entries: Vec<Entry>, next_app: u64, next_view: u64, next_close: u64, adopting: bool }
 impl Registry {
     /// Surface clients share the same monotonically allocated view namespace
@@ -91,6 +97,31 @@ impl Registry {
         self.entries.push(Entry { app, role, bounds, color, live:Some((window,view)), closing:None,reflowed:None,reflow_pending:false });
         self.adopting=false;
         Ok(app)
+    }
+    /// Give an already running surface its own frame. Its original owner
+    /// retains producer lifetime across subsequent dock/undock transitions.
+    pub fn frame_surface(&mut self, desktop: &mut Desktop, view: ViewId, bounds: Rect) -> Result<AppWindowId, Error> {
+        if view.0 == 0 || view.0 >= self.next_view || self.app_for_view(view).is_some() {
+            return Err(Error::InvalidNode);
+        }
+        self.entries.try_reserve(1).map_err(|_|Error::NoSpace)?;
+        let app = AppWindowId(Self::allocate(&mut self.next_app)?);
+        let color = Color::rgba(32,32,32,255);
+        let window = desktop.add_window(bounds,color)?;
+        if let Err(error) = desktop.set_resizable(window,true).and_then(|_|desktop.focus_window(window)) {
+            desktop.remove_window(window)?;
+            return Err(error);
+        }
+        self.entries.push(Entry { app, role: WindowRole::Browser, bounds, color, live:Some((window,view)),
+            closing:None, reflowed:None, reflow_pending:false });
+        Ok(app)
+    }
+    pub fn unframe_surface(&mut self, desktop: &mut Desktop, app: AppWindowId, view: ViewId) -> Result<(),Error> {
+        let index = self.entries.iter().position(|e|e.app==app && e.closing.is_none()
+            && e.live.is_some_and(|(_,v)|v==view)).ok_or(Error::InvalidNode)?;
+        desktop.remove_window(self.entries[index].live.ok_or(Error::InvalidNode)?.0)?;
+        self.entries.remove(index);
+        Ok(())
     }
     pub fn window(&self, id: AppWindowId) -> Option<WindowId> {
         self.entries.iter().find(|e|e.app==id)?.live.map(|p|p.0)
@@ -153,9 +184,40 @@ impl Registry {
         if fit_window(desktop,bounds)?!=bounds {return Err(Error::InvalidNode);}
         desktop.set_bounds(window,bounds)?;entry.bounds=bounds;entry.reflowed=None;entry.reflow_pending=false;Ok(())
     }
+    /// Record a placement already committed by a compositor gesture.
+    pub fn observe_bounds(&mut self, desktop: &Desktop, id: AppWindowId) -> Result<(), Error> {
+        let entry = self.entries.iter_mut().find(|e| e.app == id && e.closing.is_none()).ok_or(Error::InvalidNode)?;
+        let (window, _) = entry.live.ok_or(Error::InvalidNode)?;
+        entry.bounds = desktop.bounds(window).ok_or(Error::InvalidNode)?;
+        entry.reflowed = None;
+        entry.reflow_pending = false;
+        Ok(())
+    }
     pub fn role(&self, id: AppWindowId) -> Option<WindowRole> {
         Some(self.entries.iter().find(|e|e.app==id)?.role)
     }
+    /// Rank visible group centers in desktop coordinates, including the title strip.
+    pub fn directional_window(&self, desktop: &Desktop, axis: aluminos_input::Axis, forward: bool) -> Option<AppWindowId> {
+        let center = |rect: Rect| (2 * i64::from(rect.x) + i64::from(rect.width),
+                                   2 * i64::from(rect.y) + i64::from(rect.height));
+        let origin = desktop.focused().and_then(|id| desktop.input_bounds(id))
+            .or_else(|| work_area(active_output(desktop)).ok())?;
+        let (x, y) = center(origin);
+        let layout = desktop.output_layout();
+        self.ordered_live(desktop).rev().filter_map(|(app, _, window, role, closing)| {
+            if closing || role == WindowRole::Shell || Some(window) == desktop.focused() { return None; }
+            let bounds = desktop.input_bounds(window)?;
+            let (cx, cy) = center(bounds);
+            let (along, across) = match axis {
+                aluminos_input::Axis::X => (cx - x, cy - y),
+                aluminos_input::Axis::Y => (cy - y, cx - x),
+            };
+            let ahead = if forward { along } else { -along };
+            let rank = (ahead + 2 * across.abs(), layout.outputs()[layout.for_rect(bounds)].x);
+            (ahead > 0).then_some((rank, app))
+        }).min_by_key(|(rank, _)| *rank).map(|(_, app)| app)
+    }
+
     pub fn focus(&mut self, desktop: &mut Desktop, id: AppWindowId) -> Result<(), Error> {
         desktop.focus_window(self.window(id).ok_or(Error::InvalidNode)?)
     }

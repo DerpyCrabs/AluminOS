@@ -65,22 +65,3 @@ class TargetAbi(unittest.TestCase):
                         else:
                             self.assertIn('-mno-red-zone', flags)
                             self.assertNotIn('-mtp=el1', flags)
-
-    def test_shell_tools_select_host_architecture_not_guest(self):
-        node = module('shell_node', 'ui/shell-web/node.py')
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for host, archive in [('aarch64', 'arm64'), ('x86_64', 'x64')]:
-                binary = root/f'target/host-tools/node-v{node.VERSION}-linux-{archive}/bin/npm'
-                binary.parent.mkdir(parents=True)
-                binary.touch()
-                with patch.object(node.shutil, 'which', return_value=None), patch.object(node.platform, 'machine', return_value=host), patch.dict(os.environ, ALUMINOS_ARCH='aarch64', PATH='/usr/bin'), patch.object(node.subprocess, 'run') as download:
-                    env = node.environment(root)
-                    self.assertEqual(env['PATH'], str(binary.parent)+':/usr/bin')
-                    download.assert_not_called()
-
-    def test_shell_keeps_a_suitable_installed_node(self):
-        node = module('shell_node_existing', 'ui/shell-web/node.py')
-        with patch.object(node.shutil, 'which', side_effect=lambda name: '/usr/bin/'+name), patch.object(node.subprocess, 'check_output', return_value='v26.12.1\n'), patch.object(node.subprocess, 'run') as download:
-            self.assertEqual(node.environment('/nonexistent'), dict(os.environ))
-            download.assert_not_called()

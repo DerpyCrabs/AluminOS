@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "derpbird.h"
 #include "../services/NativeDiagnostic.h"
+#include "../services/DerpBirdStyles.h"
+#include "../services/DerpBirdDialogFiles.h"
+#include <stdlib.h>
 #include "../services/NativeBrowserViews.h"
 #include <AK/JsonArray.h>
 #include <LibCore/EventLoop.h>
@@ -14,6 +17,31 @@
 
 void qualify_derpbird_engine(AluminOS::NativeBrowserViews& views)
 {
+    {
+        using Files = AluminOS::DerpBirdDialogFiles;
+        auto directory = Core::StandardPaths::downloads_directory();
+        MUST(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes, 0700));
+        auto pattern = ByteString::formatted("{}/picker-XXXXXX", directory);
+        auto path = MUST(ByteBuffer::copy(pattern.characters(), pattern.length() + 1));
+        auto* filename = reinterpret_cast<char*>(path.data());
+        int fd = mkstemp(filename);
+        VERIFY(fd >= 0);
+        ScopeGuard cleanup = [&] { close(fd); unlink(filename); };
+        VERIFY(write(fd, "fixture", 7) == 7);
+        auto name = LexicalPath::basename(ByteString(filename));
+        auto selected = MUST(String::formatted("{}/{}", Files::root, name));
+        JsonObject query;
+        query.set("folder"sv, Files::root);
+        query.set("search"sv, name.view());
+        auto listing = MUST(Files::list(query, {}));
+        auto entries = listing.as_object().get_array("entries"sv);
+        VERIFY(entries.has_value() && entries->size() == 1);
+        VERIFY(entries->at(0).as_object().get_string("uri"sv) == selected);
+        auto file = MUST(Files::open_file(selected.bytes_as_string_view()));
+        char bytes[7];
+        VERIFY(read(file.fd(), bytes, sizeof(bytes)) == 7 && StringView(bytes, 7) == "fixture"sv);
+        VERIFY(Files::open_file("/Downloads/../profile/Storage.db"sv).is_error());
+    }
     bool timeout = false;
     auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { timeout = true; });
     {
@@ -38,10 +66,10 @@ void qualify_derpbird_engine(AluminOS::NativeBrowserViews& views)
             {"css":"body { --fixture: script-and-style-ok; }",
              "conditions":[{"type":"domain","value":"fixture.invalid"}]}
         ])json"sv));
+        auto& tab = *MUST(views.create(58, { 96, 64 }));
         auto& app = WebView::Application::the();
         MUST(app.set_derpbird_user_scripts(move(scripts)));
         MUST(app.set_derpbird_user_style_sections(move(styles)));
-        auto& tab = *MUST(views.create(58, { 96, 64 }));
         tab.traversable().navigate(source, Utf16String::from_utf8("<!doctype html><title>fixture-loaded</title><body>fixture</body>"sv));
         while (tab.title().to_utf8() != "script-and-style-ok"sv && !timeout)
             Core::EventLoop::current().pump();
@@ -53,8 +81,15 @@ void qualify_derpbird_engine(AluminOS::NativeBrowserViews& views)
                 static_cast<int>(title.bytes().size()), title.bytes().data());
         }
         VERIFY(!timeout);
-        MUST(app.set_derpbird_user_scripts(JsonArray {}));
-        MUST(app.set_derpbird_user_style_sections(JsonArray {}));
+        auto profile = views.browser_profile();
+        JsonValue saved_scripts = JsonArray {};
+        JsonValue saved_styles = JsonArray {};
+        if (profile) {
+            saved_scripts = *profile->scripts().get_array("items"sv);
+            saved_styles = MUST(AluminOS::enabled_style_sections(profile->styles()));
+        }
+        MUST(app.set_derpbird_user_scripts(move(saved_scripts)));
+        MUST(app.set_derpbird_user_style_sections(move(saved_styles)));
         VERIFY(views.close(58));
     }
     {
@@ -201,7 +236,16 @@ void qualify_derpbird_engine(AluminOS::NativeBrowserViews& views)
                     static_cast<int>(title.bytes().size()), title.bytes().data());
             }
         }
-        VERIFY(!timeout && views.close(63) && views.close(64));
+        VERIFY(!timeout);
+        // Retirement of a closed producer may overlap reopening the logical tab.
+        first.browser_window_id = second.browser_window_id = 1;
+        first.browser_tab_id = second.browser_tab_id = 7;
+        VERIFY(views.browser_tab(1, 7) == &second);
+        VERIFY(!views.browser_tab(1, 0));
+        VERIFY(views.close(63));
+        VERIFY(views.browser_tab(1, 7) == &second);
+        VERIFY(views.close(64));
+        VERIFY(!views.browser_tab(1, 7));
     }
     AluminOS::native_diagnostic("AluminOS: DerpBird WebContent restart restored both documents PASS\n");
 }

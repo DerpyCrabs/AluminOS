@@ -707,25 +707,29 @@ mod production {
             debug_assert!(waits.is_empty());
         }
     }
+    pub(crate) fn read_system_resources(host: &BootstrapHost, frames: &Frames) -> SystemResources {
+        let (managed_ram_bytes, free_ram_bytes) = frames.memory_budget();
+        SystemResources {
+            managed_ram_bytes, free_ram_bytes,
+            heap_used_bytes: crate::HEAP.used_bytes(),
+            heap_capacity_bytes: crate::HEAP.capacity_bytes(),
+            ext4: crate::ext4_channel::io_bytes(),
+            nvme: crate::nvme_device::io_bytes(),
+            firmware_power: crate::acpi_guest::power_reading(host),
+            dedicated_vram: crate::VRAM_BUDGET.with(|budget| *budget),
+            intel_gt_clock: crate::intel_memory::request_power_sample().map(|sample| GpuClock {
+                observed_ns: sample.time_ns, actual_mhz: sample.actual_mhz,
+                requested_mhz: sample.requested_mhz,
+            }),
+        }
+    }
+
     // SAFETY: resources and mutation are masked; only scheduler calls switch,
     // with all table borrows/masks gone. Callback and lifetime obligations are
     // explicit in unsafe construction/registration, not fabricated authorities.
     unsafe impl NativeServices for Backend {
         fn system_resources(&self) -> Result<SystemResources> {
-            let (managed_ram_bytes, free_ram_bytes) = self.frames.memory_budget();
-            Ok(SystemResources {
-                managed_ram_bytes, free_ram_bytes,
-                heap_used_bytes: crate::HEAP.used_bytes(),
-                heap_capacity_bytes: crate::HEAP.capacity_bytes(),
-                ext4: crate::ext4_channel::io_bytes(),
-                nvme: crate::nvme_device::io_bytes(),
-                firmware_power: crate::acpi_guest::power_reading(self.host),
-                dedicated_vram: crate::VRAM_BUDGET.with(|budget| *budget),
-                intel_gt_clock: crate::intel_memory::request_power_sample().map(|sample| GpuClock {
-                    observed_ns: sample.time_ns, actual_mhz: sample.actual_mhz,
-                    requested_mhz: sample.requested_mhz,
-                }),
-            })
+            Ok(read_system_resources(self.host, self.frames))
         }
         fn cpu_time(&self, cpu: usize) -> Result<CpuTime> {
             crate::smp_runtime::cpu_time(cpu, self.host).ok_or(Error::Missing)

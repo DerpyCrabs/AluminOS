@@ -38,7 +38,7 @@ pub fn validate_audio_selection_for_arch(value:&str,arch:crate::Arch)->Result<()
     Ok(())
 }
 #[derive(Debug)]
-pub struct Selection {pub origin:String,pub audio:String,pub commands:PathBuf,pub assets:PathBuf}
+pub struct Selection {pub origin:String,pub audio:String,pub commands:PathBuf}
 impl Selection {
     pub fn from_env()->Result<Self,String>{Self::from_env_for_arch(crate::Arch::Aarch64)}
     pub fn from_env_for_arch(arch:crate::Arch)->Result<Self,String>{Self::from_lookup_for_arch(arch,|key|std::env::var(key).ok())}
@@ -53,8 +53,7 @@ impl Selection {
         let origin=required("ALUMINOS_DERP_ORIGIN")?;validate_origin(&origin)?;
         let audio=required("ALUMINOS_AUDIO_PLATFORM")?;validate_audio_selection_for_arch(&audio,arch)?;
         let commands=PathBuf::from(required("ALUMINOS_SHELL_COMPILE_COMMANDS")?);
-        let assets=PathBuf::from(required("ALUMINOS_SHELL_ASSETS")?);
-        if [&commands,&assets].iter().any(|p|!p.is_absolute()){return Err("desktop media input paths must be absolute".into());}
-        Ok(Self{origin:ORIGIN.into(),audio,commands,assets})
+        if !commands.is_absolute(){return Err("desktop media input paths must be absolute".into());}
+        Ok(Self{origin:ORIGIN.into(),audio,commands})
     }
 }

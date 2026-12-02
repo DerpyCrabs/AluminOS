@@ -102,7 +102,69 @@ impl Node {
 struct Entry {
     node: Node,
     parent: Option<NodeId>,
+    radius: u8,
+    shadow: bool,
+    opacity: u8,
+    held_frame: Option<NodeId>,
     children: Vec<NodeId>,
+}
+
+pub const SHADOW_SPREAD: u32 = 4;
+pub const SHADOW_OFFSET_Y: u32 = 2;
+
+const fn shadow_paint(alpha: u8) -> Content {
+    Content::Solid { width: u32::MAX, height: u32::MAX, color: Color::rgba(0, 0, 0, alpha) }
+}
+
+static SHADOW_PAINTS: [Content; SHADOW_SPREAD as usize] =
+    [shadow_paint(24), shadow_paint(16), shadow_paint(10), shadow_paint(6)];
+
+fn inside_corner(radius: u32, horizontal: u32, vertical: u32) -> bool {
+    if horizontal >= radius || vertical >= radius { return true; }
+    let dx = 2 * (radius - horizontal) - 1;
+    let dy = 2 * (radius - vertical) - 1;
+    dx * dx + dy * dy <= 4 * radius * radius
+}
+
+/// Hit testing uses the same pixel centers as the compositor's clipping bands.
+pub fn rounded_contains(bounds: Rect, radius: u8, point: Point) -> bool {
+    let x = i64::from(point.x) - i64::from(bounds.x);
+    let y = i64::from(point.y) - i64::from(bounds.y);
+    if x < 0 || y < 0 || x >= i64::from(bounds.width) || y >= i64::from(bounds.height) { return false; }
+    let (x, y) = (x as u32, y as u32);
+    let radius = u32::from(radius).min(bounds.width / 2).min(bounds.height / 2);
+    inside_corner(radius, x.min(bounds.width - 1 - x), y.min(bounds.height - 1 - y))
+}
+
+/// Disjoint pixel-center coverage bands of a rounded rectangle. Coordinates
+/// are local so the same mask can be applied on either side of an output seam.
+pub fn rounded_bands(width: u32, height: u32, radius: u8) -> impl Iterator<Item = Rect> {
+    let radius = u32::from(radius).min(width / 2).min(height / 2);
+    let mut row = 0;
+    core::iter::from_fn(move || {
+        if row >= height || width == 0 { return None; }
+        let inset_at = |row: u32| {
+            let edge = row.min(height - 1 - row);
+            let mut inset = 0;
+            while !inside_corner(radius, inset, edge) { inset += 1; }
+            inset
+        };
+        let inset = inset_at(row);
+        // Emit one sub-rect for adjacent scanlines with identical coverage.
+        // Jump over the rectangular middle even on very tall surfaces.
+        let mut end = row + 1;
+        while end < height && inset_at(end) == inset {
+            end = if end >= radius && end < height - radius {
+                height - radius
+            } else {
+                end + 1
+            };
+        }
+        let rows = end - row;
+        let band = Rect { x: inset as i32, y: row as i32, width: width - 2 * inset, height: rows };
+        row += rows;
+        Some(band)
+    })
 }
 
 /// Owns every node. Insert appends to sibling order (later paints above earlier).
@@ -121,6 +183,24 @@ impl Scene {
         Self::default()
     }
 
+    pub fn set_clip_radius(&mut self, id: NodeId, radius: u8) -> Result<()> {
+        self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.radius = radius;
+        Ok(())
+    }
+
+    /// Root containers isolate their descendants before applying opacity.
+    pub fn set_root_opacity(&mut self, id: NodeId, opacity: u8) -> Result<()> {
+        let entry = self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?;
+        if entry.parent.is_some() { return Err(Error::InvalidNode); }
+        entry.opacity = opacity;
+        Ok(())
+    }
+
+    pub fn set_shadow(&mut self, id: NodeId, enabled: bool) -> Result<()> {
+        self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.shadow = enabled;
+        Ok(())
+    }
+
     pub fn has_gpu_images(&self) -> bool {
         self.nodes.values().any(|entry| matches!(entry.node.content, Content::GpuImage(_) | Content::GpuImages(_)))
     }
@@ -136,6 +216,10 @@ impl Scene {
             Entry {
                 node,
                 parent,
+                radius: 0,
+                shadow: false,
+                opacity: 255,
+                held_frame: None,
                 children: Vec::new(),
             },
         );
@@ -161,6 +245,46 @@ impl Scene {
 
     pub fn update(&mut self, id: NodeId, node: Node) -> Result<()> {
         self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?.node = node;
+        Ok(())
+    }
+
+    pub fn holds_frame(&self, root: NodeId) -> bool {
+        self.nodes.get(&root).is_some_and(|entry| entry.held_frame.is_some())
+    }
+
+    /// Keep a group's last complete presentation while its live children
+    /// receive independent publications. Images remain immutable shared leases.
+    pub fn hold_frame(&mut self, root: NodeId, source: NodeId) -> Result<()> {
+        self.get(root)?;
+        let source = self.nodes.get(&source).ok_or(Error::InvalidNode)?.held_frame.unwrap_or(source);
+        let mut pending = alloc::vec![(source, None)];
+        let mut copies = Vec::new();
+        while let Some((id, parent)) = pending.pop() {
+            let entry = &self.nodes[&id];
+            let index = copies.len();
+            let mut node = entry.node.clone();
+            if parent.is_none() { node.position = Point { x: 0, y: 0 }; }
+            copies.push((node, entry.radius, entry.shadow, parent));
+            pending.extend(entry.children.iter().rev().map(|child| (*child, Some(index))));
+        }
+        self.next.checked_add(copies.len() as u64).ok_or(Error::IdExhausted)?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(copies.len()).map_err(|_| Error::NoSpace)?;
+        self.release_frame(root)?;
+        for (node, radius, shadow, parent) in copies {
+            let id = self.insert(Some(parent.map_or(root, |index| ids[index])), node)?;
+            let entry = self.nodes.get_mut(&id).expect("inserted presentation node");
+            entry.radius = radius;
+            entry.shadow = shadow;
+            ids.push(id);
+        }
+        self.nodes.get_mut(&root).expect("live root").held_frame = Some(ids[0]);
+        Ok(())
+    }
+
+    pub fn release_frame(&mut self, root: NodeId) -> Result<()> {
+        let held = self.nodes.get_mut(&root).ok_or(Error::InvalidNode)?.held_frame.take();
+        if let Some(id) = held { self.remove(id)?; }
         Ok(())
     }
 
@@ -496,7 +620,7 @@ impl Renderer for CpuRenderer {
         frame.bytes.fill(0);
         frame.format = PixelFormat::Rgba8Premultiplied;
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
-        frame.known_opaque = self.paint_region(scene, frame, screen);
+        frame.known_opaque = self.paint_region(scene, frame, screen).expect("CPU composition layer");
         frame.validated_pixels = true;
     }
 }
@@ -506,8 +630,7 @@ impl CpuRenderer {
     /// and row padding. Regions start from transparent black.
     pub fn render_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
         self.check_cpu_damage(scene,frame,damage)?;
-        self.paint_damage(scene, frame, damage, true);
-        Ok(())
+        self.paint_damage(scene, frame, damage, true)
     }
 
     /// Source-over chrome into exclusively owned pixels, without a background
@@ -515,8 +638,7 @@ impl CpuRenderer {
     /// The caller owns restoration of any chrome removed from the base image.
     pub fn composite_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
         self.check_cpu_damage(scene,frame,damage)?;
-        self.paint_damage(scene, frame, damage, false);
-        Ok(())
+        self.paint_damage(scene, frame, damage, false)
     }
 
     fn check_cpu_damage(&self,scene:&Scene,frame:&Frame,damage:&[Rect])->Result<()> {
@@ -529,7 +651,7 @@ impl CpuRenderer {
         Ok(())
     }
 
-    fn paint_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect], clear: bool) {
+    fn paint_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect], clear: bool) -> Result<()> {
         let validated = frame.validated_pixels;
         let mut opaque = frame.known_opaque;
         frame.known_opaque = false; // a partial/unwound repaint cannot retain the old proof
@@ -541,7 +663,7 @@ impl CpuRenderer {
                     frame.bytes[row + area.left as usize * 4..row + area.right as usize * 4].fill(0);
                 }
             }
-            let covered = self.paint_region(scene, frame, area);
+            let covered = self.paint_region(scene, frame, area)?;
             // Source-over preserves an opaque destination. A cleared region
             // needs fresh coverage; untouched pixels keep their prior proof.
             opaque &= !clear || covered;
@@ -549,11 +671,52 @@ impl CpuRenderer {
         // Untouched pixels have only their prior proof, unlike full render.
         frame.validated_pixels = validated;
         frame.known_opaque = opaque;
+        Ok(())
     }
 
-    fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) -> bool {
+    fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) -> Result<bool> {
         let mut opaque = false;
-        scene.visit_content(screen, |_, content, clip, x, y| {
+        for &root in &scene.roots {
+            let entry = &scene.nodes[&root];
+            if entry.opacity == 0 { continue; }
+            if entry.opacity == 255 {
+                opaque |= self.paint_root(scene, root, frame, screen, (0, 0));
+                continue;
+            }
+            let mut area = screen;
+            if let Some(r) = entry.node.clip {
+                if r.width == 0 || r.height == 0 { continue; }
+                let spread = if entry.shadow { SHADOW_SPREAD } else { 0 };
+                let offset = if entry.shadow { SHADOW_OFFSET_Y } else { 0 };
+                area = area.intersect(Bounds::rect(
+                    i64::from(entry.node.position.x) + i64::from(r.x) - i64::from(spread),
+                    i64::from(entry.node.position.y) + i64::from(r.y) - i64::from(spread),
+                    r.width.saturating_add(2 * spread), r.height.saturating_add(2 * spread + offset)));
+            }
+            if area.left >= area.right || area.top >= area.bottom { continue; }
+            let width = (area.right - area.left) as u32;
+            let height = (area.bottom - area.top) as u32;
+            let mut layer = Frame::new_with_format(width, height, width as usize * 4, frame.format)?;
+            let local = Bounds::rect(0, 0, width, height);
+            self.paint_root(scene, root, &mut layer, local, (-area.left, -area.top));
+            for row in 0..height as usize {
+                let start = (area.top as usize + row) * frame.stride + area.left as usize * 4;
+                let dst = &mut frame.bytes[start..start + layer.stride];
+                let src = &layer.bytes[row * layer.stride..(row + 1) * layer.stride];
+                for (dest, pixel) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    let scaled = core::array::from_fn(|i|
+                        ((u16::from(pixel[i]) * u16::from(entry.opacity) + 127) / 255) as u8);
+                    blend_pixel(dest, scaled);
+                }
+            }
+        }
+        Ok(opaque)
+    }
+
+    fn paint_root(&mut self, scene: &Scene, root: NodeId, frame: &mut Frame, screen: Bounds,
+        offset: (i64, i64)) -> bool {
+        let mut opaque = false;
+        scene.visit_roots(core::slice::from_ref(&root), offset, screen, |_, content, clip, x, y| {
             if let Content::Solid {
                 width,
                 height,
@@ -621,16 +784,44 @@ impl Scene {
     }
 
     fn visit_content<'a>(&'a self, screen: Bounds,
+        visit: impl FnMut(NodeId, &'a Content, Bounds, i64, i64)) {
+        self.visit_roots(&self.roots, (0, 0), screen, visit);
+    }
+
+    fn visit_roots<'a>(&'a self, roots: &[NodeId], offset: (i64, i64), screen: Bounds,
         mut visit: impl FnMut(NodeId, &'a Content, Bounds, i64, i64)) {
         let mut pending = Vec::new();
-        for id in self.roots.iter().rev() {
-            pending.push((*id, 0i64, 0i64, screen));
+        for id in roots.iter().rev() {
+            if self.nodes[id].opacity != 0 { pending.push((*id, offset.0, offset.1, screen)); }
         }
         while let Some((id, parent_x, parent_y, inherited_clip)) = pending.pop() {
             let entry = &self.nodes[&id];
             let node = &entry.node;
             let x = parent_x.saturating_add(i64::from(node.position.x));
             let y = parent_y.saturating_add(i64::from(node.position.y));
+            if let Some(held) = entry.held_frame {
+                if node.clip.is_none_or(|r| r.width != 0 && r.height != 0) {
+                    pending.push((held, x, y, inherited_clip));
+                }
+                continue;
+            }
+            if entry.shadow && let Some(r) = node.clip && r.width != 0 && r.height != 0 {
+                for (spread, paint) in SHADOW_PAINTS.iter().enumerate().rev() {
+                    let spread = spread as u32 + 1;
+                    let left = x + i64::from(r.x) - i64::from(spread);
+                    let top = y + i64::from(r.y) - i64::from(spread) + i64::from(SHADOW_OFFSET_Y);
+                    let width = r.width.saturating_add(2 * spread);
+                    let height = r.height.saturating_add(2 * spread);
+                    for band in rounded_bands(width, height, entry.radius.saturating_add(spread as u8)) {
+                        let bx = left + i64::from(band.x);
+                        let by = top + i64::from(band.y);
+                        let area = inherited_clip.intersect(Bounds::rect(bx, by, band.width, band.height));
+                        if area.left < area.right && area.top < area.bottom {
+                            visit(id, paint, area, bx, by);
+                        }
+                    }
+                }
+            }
             let clip = match node.clip {
                 Some(r) => inherited_clip.intersect(Bounds::rect(
                     x.saturating_add(i64::from(r.x)),
@@ -643,10 +834,21 @@ impl Scene {
             if clip.left >= clip.right || clip.top >= clip.bottom {
                 continue;
             }
-            visit(id, &node.content, clip, x, y);
-            for child in entry.children.iter().rev() {
-                pending.push((*child, x, y, clip));
-            }
+            let mut visit_band = |band: Bounds| {
+                if band.left >= band.right || band.top >= band.bottom { return; }
+                visit(id, &node.content, band, x, y);
+                for child in entry.children.iter().rev() {
+                    pending.push((*child, x, y, band));
+                }
+            };
+            if entry.radius != 0 && let Some(r) = node.clip {
+                for band in rounded_bands(r.width, r.height, entry.radius) {
+                    visit_band(clip.intersect(Bounds::rect(
+                        x.saturating_add(i64::from(r.x) + i64::from(band.x)),
+                        y.saturating_add(i64::from(r.y) + i64::from(band.y)),
+                        band.width, band.height)));
+                }
+            } else { visit_band(clip); }
         }
     }
 }

@@ -1,8 +1,13 @@
 /* Generated from src/exports.rs; compare every declaration with the pin. */
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonReserve),int (*)(unsigned long,unsigned long,void * *)),"aluminos_libc_v1_AnonReserve");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonCommit),int (*)(void *,unsigned long)),"aluminos_libc_v1_AnonCommit");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonDecommit),int (*)(void *,unsigned long)),"aluminos_libc_v1_AnonDecommit");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonRelease),int (*)(void *,unsigned long)),"aluminos_libc_v1_AnonRelease");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_VmMap),int (*)(void *,unsigned long,int,int,int,long,void * *)),"aluminos_libc_v1_VmMap");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_VmProtect),int (*)(void *,unsigned long,int)),"aluminos_libc_v1_VmProtect");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_VmUnmap),int (*)(void *,unsigned long)),"aluminos_libc_v1_VmUnmap");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonAllocate),int (*)(unsigned long,void * *)),"aluminos_libc_v1_AnonAllocate");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonAllocateAligned),int (*)(unsigned long,unsigned long,void * *)),"aluminos_libc_v1_AnonAllocateAligned");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_AnonFree),int (*)(void *,unsigned long)),"aluminos_libc_v1_AnonFree");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Open),int (*)(const char *,int,unsigned int,int *)),"aluminos_libc_v1_Open");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Close),int (*)(int)),"aluminos_libc_v1_Close");
@@ -23,6 +28,9 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Startup
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_LibcLog),void (*)(const char *)),"aluminos_libc_v1_LibcLog");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_LibcPanic),void (*)(void)),"aluminos_libc_v1_LibcPanic");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_GetPid),int (*)(void)),"aluminos_libc_v1_GetPid");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_GetPpid),int (*)(void)),"aluminos_libc_v1_GetPpid");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Readv),int (*)(int,const struct iovec *,int,long *)),"aluminos_libc_v1_Readv");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Writev),int (*)(int,const struct iovec *,int,long *)),"aluminos_libc_v1_Writev");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_FutexTid),int (*)(void)),"aluminos_libc_v1_FutexTid");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Yield),void (*)(void)),"aluminos_libc_v1_Yield");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_ThreadExit),void (*)(void)),"aluminos_libc_v1_ThreadExit");
@@ -31,10 +39,12 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_OpenDir
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_ReadEntries),int (*)(int,void *,unsigned long,unsigned long *)),"aluminos_libc_v1_ReadEntries");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Openat),int (*)(int,const char *,int,unsigned int,int *)),"aluminos_libc_v1_Openat");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Pread),int (*)(int,void *,unsigned long,long,long *)),"aluminos_libc_v1_Pread");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Pwrite),int (*)(int,const void *,unsigned long,long,long *)),"aluminos_libc_v1_Pwrite");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Access),int (*)(const char *,int)),"aluminos_libc_v1_Access");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Faccessat),int (*)(int,const char *,int,int)),"aluminos_libc_v1_Faccessat");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_GetCwd),int (*)(char *,unsigned long)),"aluminos_libc_v1_GetCwd");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Chdir),int (*)(const char *)),"aluminos_libc_v1_Chdir");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Fchdir),int (*)(int)),"aluminos_libc_v1_Fchdir");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Dup),int (*)(int,int,int *)),"aluminos_libc_v1_Dup");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Fcntl),int (*)(int,int,unsigned long,int *)),"aluminos_libc_v1_Fcntl");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_GetUid),unsigned int (*)(void)),"aluminos_libc_v1_GetUid");
@@ -65,6 +75,7 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Ioctl),
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Link),int (*)(const char *,const char *)),"aluminos_libc_v1_Link");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Listen),int (*)(int,int)),"aluminos_libc_v1_Listen");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Mkdir),int (*)(const char *,unsigned int)),"aluminos_libc_v1_Mkdir");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Mkdirat),int (*)(int,const char *,unsigned int)),"aluminos_libc_v1_Mkdirat");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_MsgRecv),int (*)(int,struct msghdr *,int,long *)),"aluminos_libc_v1_MsgRecv");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_MsgSend),int (*)(int,const struct msghdr *,int,long *)),"aluminos_libc_v1_MsgSend");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Peername),int (*)(int,struct sockaddr *,unsigned int,unsigned int *)),"aluminos_libc_v1_Peername");
@@ -73,8 +84,13 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Pipe),i
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Poll),int (*)(struct pollfd *,unsigned long,int,int *)),"aluminos_libc_v1_Poll");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Ppoll),int (*)(struct pollfd *,unsigned long,const struct timespec *,const sigset_t *,int *)),"aluminos_libc_v1_Ppoll");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Readlink),int (*)(const char *,void *,unsigned long,long *)),"aluminos_libc_v1_Readlink");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Readlinkat),int (*)(int,const char *,void *,unsigned long,long *)),"aluminos_libc_v1_Readlinkat");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Recvfrom),int (*)(int,void *,unsigned long,int,struct sockaddr *,unsigned int *,long *)),"aluminos_libc_v1_Recvfrom");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Rename),int (*)(const char *,const char *)),"aluminos_libc_v1_Rename");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Renameat),int (*)(int,const char *,int,const char *)),"aluminos_libc_v1_Renameat");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Flock),int (*)(int,int)),"aluminos_libc_v1_Flock");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Statvfs),int (*)(const char *,struct statvfs *)),"aluminos_libc_v1_Statvfs");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Fstatvfs),int (*)(int,struct statvfs *)),"aluminos_libc_v1_Fstatvfs");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Rmdir),int (*)(const char *)),"aluminos_libc_v1_Rmdir");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Sendto),int (*)(int,const void *,unsigned long,int,const struct sockaddr *,unsigned int,long *)),"aluminos_libc_v1_Sendto");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&aluminos_libc_v1_Shutdown),int (*)(int,int)),"aluminos_libc_v1_Shutdown");

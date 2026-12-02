@@ -50,7 +50,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual(oracle.body_bounds(bounds),(19,95,262,161))
     def test_text_requires_actual_document_glyphs_not_loading_or_caret(self):
         root=Path(__file__).resolve().parents[2]
-        glyphs=zlib.decompress((root/'apps/derp/tests/fixtures/arm-notes-glyphs.rgb.zlib').read_bytes())
+        glyphs=zlib.decompress((root/'tests/desktop-media/fixtures/arm-notes-glyphs.rgb.zlib').read_bytes())
         width,height=400,400;pixels=bytearray(b'\xff'*(width*height*3));body=(30,50,300,300)
         for row in range(16):pixels[((102+row)*width+42)*3:((102+row)*width+278)*3]=glyphs[row*236*3:(row+1)*236*3]
         self.assertTrue(oracle.text_content((width,height,bytes(pixels)),body))
@@ -192,7 +192,7 @@ class Evidence(unittest.TestCase):
     def test_editor_roi_rejects_single_line_caret_and_toolbar_but_accepts_appended_line(self):
         from collections import Counter
         root=Path(__file__).resolve().parents[2]
-        glyphs=zlib.decompress((root/'apps/derp/tests/fixtures/arm-notes-glyphs.rgb.zlib').read_bytes())
+        glyphs=zlib.decompress((root/'tests/desktop-media/fixtures/arm-notes-glyphs.rgb.zlib').read_bytes())
         background=Counter(glyphs[i:i+3] for i in range(0,len(glyphs),3)).most_common(1)[0][0]
         width,height=400,400;body=(30,50,300,300);pixels=bytearray(background*(width*height))
         left,top,_,_=oracle.text_region(body)

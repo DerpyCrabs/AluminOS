@@ -7,3 +7,6 @@ edition = "2024"
 aluminos-input = { path = "../../drivers/input" }
 aluminos-desktop = { path = "../../ui/desktop" }
 aluminos-scene = { path = "../../ui/scene" }
+[dev-dependencies]
+derpbird-core = { path = "../../apps/derpbird" }
+derpbird-webui = { path = "../../personality/derpbird-webui" }

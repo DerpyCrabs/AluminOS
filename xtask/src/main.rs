@@ -1048,10 +1048,9 @@ fn architecture_check(root: &Path) -> Result<()> {
 // The explicit Browser command checks its affected host contract and policy.
 // It does not rebuild the historical dual-target suite during x86-only work.
 fn browser_host_checks(root:&Path)->Result<()> {
-    derp_host_checks(root)?;
+    browser_service_checks(root)?;
     presentation_handoff_checks(root)?;
-    checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-chrome/Cargo.toml", "--target-dir"])
-        .arg(root.join("target/browser-chrome")).current_dir(root))?;
+    checked(Command::new("cargo").args(["test", "-p", "derpbird-core", "-p", "derpbird-webui"]).current_dir(root))?;
     checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-interaction/Cargo.toml", "--target-dir"])
         .arg(root.join("target/browser-interaction")).current_dir(root))?;
     checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
@@ -1092,28 +1091,12 @@ fn input_host_checks(root: &Path) -> Result<()> {
     checked(Command::new("cargo").args(["test", "--locked", "-p", "xtask", "--test", "input"]).current_dir(root))?;
     architecture_check(root)
 }
-fn derp_host_checks(root: &Path) -> Result<()> {
-    // These crates have independent workspaces, so the root package test list
-    // cannot cover their shared-registry lifecycle and native close protocol.
-    for (manifest, target) in [
-        ("apps/derp/Cargo.toml", "target/derp"),
-        ("personality/derp-desktop/Cargo.toml", "target/derp-boundary"),
-    ] {
-        checked(Command::new("cargo")
-            .args(["test", "--manifest-path", manifest, "--target-dir"])
-            .arg(root.join(target))
-            .current_dir(root))?;
-    }
+fn browser_service_checks(root: &Path) -> Result<()> {
     checked(Command::new("cargo")
         .args(["test", "--manifest-path", "tests/browser-services/Cargo.toml",
             "--target-dir"])
         .arg(root.join("target/browser-services"))
         .current_dir(root))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_open_binding_test.py")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests/native_bundle.py")))?;
-    for script in ["native_host_inputs_test.py", "native_host_oracle_test.py", "native_file_gate_test.py", "native_files_qualify_test.py", "native_file_geometry_test.py", "native_file_host_inputs_test.py", "native_file_focus_test.py", "native_file_selection_test.py", "native_mutation_ready_test.py", "native_launch_test.py", "native_paste_upgrade_test.py"] {
-        checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
-    }
     Ok(())
 }
 fn presentation_handoff_checks(root: &Path) -> Result<()> {
@@ -1145,14 +1128,14 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg(root.join("scripts/test-completion-event.py")))?;
     checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"])
         .arg(root.join("services/http/Cargo.toml")).current_dir(root))?;
-    for manifest in ["tests/foreign-context/Cargo.toml", "tests/browser-surfaces/Cargo.toml"] {
+    for manifest in ["tests/foreign-context/Cargo.toml", "tests/browser-surfaces/Cargo.toml", "tests/browser-input/Cargo.toml"] {
         checked(Command::new("cargo").args(["test", "--offline", "--manifest-path", manifest]).current_dir(root))?;
     }
     for script in ["tests/board-network-clock/test_clock.py", "tests/desktop-ux/test_native_usb_audio.py",
                    "tests/desktop-ux/test_native_hda.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
-    derp_host_checks(root)?;
+    browser_service_checks(root)?;
     presentation_handoff_checks(root)?;
     checked(
         Command::new("rustup")
@@ -1182,6 +1165,8 @@ fn host_checks(root: &Path) -> Result<()> {
                 "aluminos-scene",
                 "-p",
                 "aluminos-desktop",
+                "-p", "derpbird-core",
+                "-p", "derpbird-webui",
                 "-p",
                 "aluminos-display",
                 "-p", "aluminos-audio",
@@ -1236,7 +1221,7 @@ fn host_checks(root: &Path) -> Result<()> {
         "tests/desktop-ux/test_retirement.py",
         "tests/desktop-ux/test_topology.py", "tests/desktop-ux/test_deadline.py",
         "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py",
-        "tests/desktop-ux/test_stage_assets.py", "tests/desktop-ux/test_runtime_mount.py"] {
+        "tests/desktop-ux/test_stage_assets.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     if std::env::consts::ARCH == "x86_64" {
@@ -1254,12 +1239,6 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg("-B").arg(root.join("tests/browser-activation/test_http_policy.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_snapshot.py")))?;
     checked(Command::new("python3").args(["-B", "-m", "unittest", "discover", "-s"]).arg(root.join("tests/build-pipeline")))?;
-    checked(Command::new("python3").arg(root.join("apps/derp/tests/native_oracle_test.py")))?;
-    checked(Command::new("python3").args(["-B"]).arg(root.join("xtask/test_native_worker_capability.py")))?;
-    checked(Command::new("python3").arg(root.join("apps/derp/tests/scheduler_oracle_test.py")))?;
-    for script in ["key_oracle_test.py", "image_oracle_test.py", "native_platform_test.py", "transfer_gate_test.py"] {
-        checked(Command::new("python3").arg("-B").arg(root.join("apps/derp/tests").join(script)))?;
-    }
     checked(Command::new("python3").arg("-B").arg(root.join("personality/browser-shell/test_compile_inputs.py")))?;
     for script in ["test_audio_oracle.py", "test_video_oracle.py", "test_handoff_oracle.py", "test_mode_oracle.py", "test_idle_oracle.py", "test_idle_diagnostic.py", "test_primary_idle.py", "test_legacy_idle.py", "test_primary_idle_composed.py", "test_network_error.py"] {
         checked(Command::new("python3").arg(root.join("tests/desktop-media").join(script)))?;

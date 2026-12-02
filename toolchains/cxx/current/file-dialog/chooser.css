@@ -1,0 +1,102 @@
+* { box-sizing: border-box; }
+:root {
+  color-scheme: light dark;
+  --pref-bg: Canvas;
+  --pref-line: GrayText;
+  --pref-focus: Highlight;
+  --spacing-inline: 8px;
+  --spacing-section: 12px;
+  --window-radius: 12px;
+}
+body { margin: 0; color: CanvasText; }
+.permission {
+  background: Canvas;
+  display: flex;
+  flex-direction: column;
+}
+.permission footer, .file-entry button { display: flex; align-items: center; }
+.file-entry button { gap: var(--spacing-inline); }
+body.preferences-theme .permission {
+  height: auto;
+  align-items: stretch;
+  gap: var(--spacing-section);
+  padding: calc(var(--spacing-section) + var(--spacing-inline));
+  font:
+    13px/20px Inter,
+    system-ui,
+    sans-serif;
+}
+body.preferences-theme .permission h2 {
+  font:
+    600 14px/20px Inter,
+    system-ui,
+    sans-serif;
+}
+.permission label,
+.permission label.pref-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--spacing-inline);
+}
+.permission label.pref-check-row input {
+  order: -1;
+  margin: 0;
+}
+.permission :is(input[type="text"], input[type="password"], select),
+.file-chooser :is(form input, label input:not([type="checkbox"])) {
+  background: var(--pref-bg);
+  color: inherit;
+  border: 1px solid var(--pref-line-strong, var(--pref-line));
+  border-radius: var(--radius-item, 8px);
+  padding: 6px 10px;
+  min-height: 34px;
+  font: inherit;
+}
+.permission :is(input[type="text"], input[type="password"], select):focus,
+.file-chooser :is(form input, label input:not([type="checkbox"])):focus {
+  border-color: var(--pref-focus);
+  box-shadow: 0 0 0 2px var(--pref-focus-soft, rgb(142 186 165 / 15%));
+  outline: none;
+}
+.permission label input[type="text"] {
+  margin-left: auto;
+  width: 124px;
+  max-width: 55%;
+}
+.permission .pref-button {
+  height: auto;
+}
+body.preferences-theme .permission footer {
+  justify-content: flex-end;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: var(--spacing-section);
+}
+
+html.portal-document, html.portal-document body { background: transparent; }
+.portal-document main { height: 100vh; display: grid; align-content: center; padding: 12px; }
+.portal-document .permission {
+  justify-self: center;
+  width: min(364px,100%);
+  max-height: calc(100vh - 24px);
+  border: 1px solid var(--pref-line);
+  border-radius: var(--window-radius);
+  box-shadow: 0 9px 26px #0004;
+}
+
+.portal-document .file-chooser { width:100%; }
+.file-chooser { align-items:stretch; }
+.file-chooser h2 { text-align:start; }
+.file-chooser form,.file-options,.file-entry { display:flex; gap:8px; }
+.file-chooser form input,.file-entry > button:first-child { flex:1; min-width:0; }
+.file-entries { flex:1; min-height:0; overflow:auto; }
+.file-entry > button:first-child { justify-content:start; }
+.file-entry > button[aria-pressed="true"] { background:var(--pref-raised,#24272b); }
+.file-entry span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.file-options { flex-wrap:wrap; }
+main:has(> h2) { display:flex; flex-direction:column; gap:8px; }
+main > section:not(.permission) { flex:1; min-height:0; overflow:auto; }
+main > section :is(img,video,audio) { max-width:100%; max-height:100%; }
+main > section pre { white-space:pre-wrap; overflow-wrap:anywhere; }

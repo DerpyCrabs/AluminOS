@@ -13,7 +13,7 @@ uacpi_status uacpi_kernel_pci_device_open(uacpi_pci_address a, uacpi_handle *out
 { return aluminos_pci_open(a.segment, a.bus, a.device, a.function, out); }
 /* Each sensor is optional. Unknown firmware fields stay UINT32_MAX. */
 struct native_power {
-    uint32_t ac_online, battery_flags, battery_mv, temperature_dk, fixed_button_latched;
+    uint32_t ac_online, battery_flags, battery_mv, temperature_dk, fixed_button_latched, percent;
 };
 
 static uacpi_iteration_decision read_adapter(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
@@ -28,6 +28,20 @@ static uacpi_iteration_decision read_adapter(void *user, uacpi_namespace_node *n
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+static uint32_t full_capacity(uacpi_namespace_node *node, const char *method, unsigned index)
+{
+    uacpi_object *info;
+    if (uacpi_eval_simple_package(node, method, &info) != UACPI_STATUS_OK)
+        return 0;
+    uacpi_object_array fields;
+    uacpi_u64 full = 0;
+    if (uacpi_object_get_package(info, &fields) != UACPI_STATUS_OK || fields.count <= index ||
+        uacpi_object_get_integer(fields.objects[index], &full) != UACPI_STATUS_OK || full >= UINT32_MAX)
+        full = 0;
+    uacpi_object_unref(info);
+    return (uint32_t)full;
+}
+
 static uacpi_iteration_decision read_battery(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
 {
     (void)depth;
@@ -40,6 +54,12 @@ static uacpi_iteration_decision read_battery(void *user, uacpi_namespace_node *n
     if (uacpi_object_get_package(bst, &fields) == UACPI_STATUS_OK && fields.count == 4 &&
         uacpi_object_get_integer(fields.objects[0], &state) == UACPI_STATUS_OK && state < UINT32_MAX) {
         out->battery_flags = (uint32_t)state;
+        uacpi_u64 remaining;
+        if (uacpi_object_get_integer(fields.objects[2], &remaining) == UACPI_STATUS_OK && remaining < UINT32_MAX) {
+            uint32_t full = full_capacity(node, "_BIX", 3);
+            if (!full) full = full_capacity(node, "_BIF", 2);
+            if (full) out->percent = remaining >= full ? 100 : (uint32_t)((remaining * 100 + full / 2) / full);
+        }
         if (uacpi_object_get_integer(fields.objects[3], &voltage) == UACPI_STATUS_OK && voltage < UINT32_MAX)
             out->battery_mv = (uint32_t)voltage;
     }
@@ -64,7 +84,7 @@ static uacpi_iteration_decision read_temperature(void *user, uacpi_namespace_nod
 
 void aluminos_uacpi_sample_power(struct native_power *out)
 {
-    *out = (struct native_power){UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    *out = (struct native_power){UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
     uacpi_find_devices("ACPI0003", read_adapter, out);
     uacpi_find_devices("PNP0C0A", read_battery, out);
     uacpi_namespace_for_each_child(uacpi_namespace_root(), read_temperature, UACPI_NULL,

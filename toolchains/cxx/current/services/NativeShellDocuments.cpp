@@ -50,7 +50,8 @@ bool NativeShellDocuments::is_trusted_shell(Web::DOM::Document const& document) 
     VERIFY(m_owner.is_current_thread());
     for (auto const& grant : m_documents) {
         if (grant.value.document.ptr().ptr() == &document && grant.value.url == document.url()
-            && (grant.value.url == URL::about_srcdoc() || NativeDocumentBindings::is_derpbird_chrome(grant.value.url))
+            && (grant.value.url == URL::about_srcdoc() || NativeDocumentBindings::is_derpbird_chrome(grant.value.url)
+                || NativeDocumentBindings::is_desktop_document(grant.value.url))
             && document.is_fully_active())
             return true;
     }

@@ -54,27 +54,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aluminos-derp"
-version = "0.1.0"
-dependencies = [
- "aluminos-desktop",
- "aluminos-filesystem",
- "aluminos-http",
- "aluminos-scene",
- "sha2",
-]
-
-[[package]]
-name = "aluminos-derp-desktop"
-version = "0.1.0"
-dependencies = [
- "aluminos-derp",
- "aluminos-desktop",
- "aluminos-filesystem",
- "aluminos-http",
-]
-
-[[package]]
 name = "aluminos-desktop"
 version = "0.1.0"
 dependencies = [
@@ -185,8 +164,6 @@ version = "0.1.0"
 dependencies = [
  "aluminos-browser-runtime",
  "aluminos-browser-services",
- "aluminos-derp",
- "aluminos-derp-desktop",
  "aluminos-filesystem",
  "aluminos-http",
  "aluminos-network",

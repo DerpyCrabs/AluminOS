@@ -62,7 +62,7 @@ def validate(manifest, expected):
     if 'resources' in data:
         resource = data['resources']
         source = Path(resource['source'])
-        if not source.is_absolute() or not source.is_file() or source.stat().st_size > 8 * 1024 * 1024 or sha(source) != resource['sha256']:
+        if not source.is_absolute() or not source.is_file() or source.stat().st_size > 32 * 1024 * 1024 or sha(source) != resource['sha256']:
             raise ValueError('current engine resources digest or size mismatch')
     return data
 

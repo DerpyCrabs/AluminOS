@@ -71,3 +71,70 @@ fn refused_dismissal_preserves_published_pixels_and_input() {
  assert!(d.render_pending(&mut f).unwrap().is_empty());assert_eq!(f.bytes(),before);
  d.dismiss_popups().unwrap();d.render_pending(&mut f).unwrap();assert_ne!(f.bytes(),before);
 }
+
+#[test]
+fn noninteractive_osd_preserves_popup_grab_and_pointer_target() {
+    let mut desktop = Desktop::new(800, 600).unwrap();
+    let anchor = rect(20, 20, 0, 0);
+    desktop.open_popup(10, PopupParent::Desktop, anchor, 80, 60, 1).unwrap();
+    desktop.ready_popup(10);
+    desktop.publish_popup(10, 1, image(80, 60)).unwrap();
+    desktop.open_overlay(11, anchor, 120, 80, 1, false).unwrap();
+    desktop.ready_popup(11);
+    desktop.publish_popup(11, 1, image(120, 80)).unwrap();
+    assert_eq!(desktop.active_popup(), Some(10));
+    assert_eq!(desktop.popup_hit(Point { x: 21, y: 21 }), Some(10));
+    assert_eq!(desktop.popup_hit(Point { x: 130, y: 21 }), None);
+    desktop.dismiss_popup(11).unwrap();
+    assert_eq!(desktop.active_popup(), Some(10));
+}
+
+#[test]
+fn blackout_covers_only_its_display_and_releases_input_on_removal() {
+    let mut desktop = Desktop::new(600, 240).unwrap();
+    let left = rect(0, 0, 300, 240);
+    let right = rect(300, 0, 300, 240);
+    desktop.configure_outputs(&[left, right]).unwrap();
+    desktop.open_blackout(81, 1).unwrap();
+    assert!(desktop.open_blackout(82, 1).is_err());
+    desktop.ready_popup(81);
+    desktop.publish_popup(81, 1, image(300, 240)).unwrap();
+    desktop.open_popup(83, PopupParent::Desktop, rect(310, 5, 0, 0), 40, 20, 1).unwrap();
+    desktop.ready_popup(83);
+    desktop.publish_popup(83, 1, image(40, 20)).unwrap();
+    let covered = Point { x: 311, y: 6 };
+    assert_eq!(desktop.popup_hit(covered), Some(81));
+    assert_eq!(desktop.popup_hit(Point { x: 299, y: 6 }), None);
+    desktop.dismiss_popup(81).unwrap();
+    assert_eq!(desktop.popup_hit(covered), Some(83));
+    desktop.open_blackout(84, 1).unwrap();
+    desktop.configure_outputs(&[left]).unwrap();
+    assert_eq!(desktop.popup_bounds(84), None);
+}
+
+#[test]
+fn measured_menu_height_moves_the_grab_only_with_its_new_pixels() {
+    let mut desktop = Desktop::new(400, 300).unwrap();
+    desktop.open_popup(21, PopupParent::Desktop, rect(40, 280, 0, 0), 180, 160, 1).unwrap();
+    desktop.ready_popup(21);
+    desktop.publish_popup(21, 1, image(180, 160)).unwrap();
+    desktop.request_popup_height(21, 60).unwrap();
+    let old_point = Point { x: 60, y: 145 };
+    assert_eq!(desktop.popup_hit(old_point), Some(21));
+    assert_eq!(desktop.popup_configure(21), Some(1));
+    assert!(!desktop.publish_popup(21, 1, image(180, 160)).unwrap());
+    assert!(desktop.publish_popup(21, 2, image(180, 60)).unwrap());
+    assert_eq!(desktop.popup_hit(old_point), None);
+    assert_eq!(desktop.popup_bounds(21), Some(rect(40, 220, 180, 60)));
+    assert_eq!(desktop.popup_configure(21), Some(2));
+}
+
+#[test]
+fn popup_flips_at_the_anchor_output_edge_before_the_adjacent_monitor() {
+    let mut desktop = Desktop::new(800, 360).unwrap();
+    desktop.configure_outputs(&[rect(0, 0, 400, 300), rect(400, 60, 400, 300)]).unwrap();
+    desktop.open_popup(21, PopupParent::Desktop, rect(380, 260, 0, 0), 180, 90, 1).unwrap();
+    assert_eq!(desktop.popup_bounds(21), Some(rect(200, 170, 180, 90)));
+    desktop.open_popup(22, PopupParent::Desktop, rect(780, 330, 0, 0), 180, 90, 1).unwrap();
+    assert_eq!(desktop.popup_bounds(22), Some(rect(600, 240, 180, 90)));
+}

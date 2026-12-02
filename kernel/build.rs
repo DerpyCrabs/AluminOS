@@ -8,6 +8,8 @@ pub(crate) fn optional_input_watch(path: &std::path::Path) -> &std::path::Path {
 }
 
 
+const BROWSER_RESOURCE_LIMIT: u64 = 32 * 1024 * 1024;
+
 fn main() {
     machine_composition::validate(
         &env::var("TARGET").expect("Cargo target"),
@@ -15,8 +17,6 @@ fn main() {
     ).unwrap_or_else(|error| panic!("{error}"));
     nvidia_firmware();
     intel_firmware();
-    derp_assets();
-    derp_library();
     let target = env::var("TARGET").unwrap();
     println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
     println!("cargo:rustc-check-cfg=cfg(aluminos_current_resources)");
@@ -46,7 +46,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}", current_resources.display());
             if current_resources.exists() {
                 let size = fs::metadata(&current_resources).expect("current resource metadata").len();
-                assert!(size > 0 && size <= 8 * 1024 * 1024, "current resource archive bound");
+                assert!(size > 0 && size <= BROWSER_RESOURCE_LIMIT, "current resource archive bound");
                 let retained = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("current-resources.tar");
                 if retained.exists() { fs::remove_file(&retained).expect("replace current resources"); }
                 fs::copy(&current_resources, retained).expect("retain authenticated current resources");
@@ -96,7 +96,7 @@ fn main() {
             }
             let resource = inputs.join("resources.tar");
             let metadata = fs::metadata(&resource).expect("frozen browser resource archive");
-            assert!(metadata.len() > 0 && metadata.len() <= 8 * 1024 * 1024, "browser resource archive bound");
+            assert!(metadata.len() > 0 && metadata.len() <= BROWSER_RESOURCE_LIMIT, "browser resource archive bound");
             let retained = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("browser-resources.tar");
             // copy preserves the frozen input's read-only mode. Rebuilds replace
             // our own prior output instead of trying to overwrite that inode.
@@ -113,18 +113,7 @@ fn main() {
             println!("cargo:rustc-link-arg=--undefined={symbol}");
         }
         println!("cargo:rustc-link-arg=--no-undefined");
-        {
-            let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
-            println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_ASSETS");
-            println!("cargo:rerun-if-changed={}",PathBuf::from(&assets).display());
-            let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
-            let sources=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../personality/browser-shell");
-            let html=output.join("shell.html");
-            assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
-            println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
-            assert!(current_count.exists(), "desktop requires the current Ladybird archive closure");
-
-        }
+        assert!(current_count.exists(), "desktop requires the current Ladybird archive closure");
         println!("cargo:rustc-link-arg=--start-group");
         if current_count.exists() {
             for required in ["libAluminOSCurrentGPU.a", "libAluminOSCurrentCompositor.a", "libskia.a"] {
@@ -172,50 +161,6 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(dir).display());
     }
     println!("cargo:rerun-if-changed=build.rs");
-}
-
-/// Opt-in genuine copied frontend input. An absent bundle keeps native hosting
-/// unavailable; no host backend URL is ever substituted for this input.
-fn derp_assets(){
-    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("derp-assets.rs");
-    let names=["ALUMINOS_DERP_ASSETS","ALUMINOS_DERP_ASSET_MANIFEST","ALUMINOS_DERP_ASSET_SHA256"];
-    for name in names{println!("cargo:rerun-if-env-changed={name}");}
-    let values:Vec<_>=names.iter().map(|name|env::var_os(name)).collect();
-    if values.iter().all(Option::is_none){
-        fs::write(&output,"pub const MANIFEST_SHA256:&str=\"\";\npub const ASSETS:&[(&str,&str,&[u8])]=&[];\n").unwrap();
-    }else{
-        assert!(values.iter().all(Option::is_some),"native frontend requires assets, manifest and explicit SHA256 together");
-        let helper=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../apps/derp/bundle.py");
-        println!("cargo:rerun-if-changed={}",helper.display());
-        for index in [0,1]{println!("cargo:rerun-if-changed={}",PathBuf::from(values[index].as_ref().unwrap()).display());}
-        let mut command=std::process::Command::new("python3");
-        command.arg("-B").arg(helper).arg("emit");
-        for value in &values{command.arg(value.as_ref().unwrap());}
-        assert!(command.arg(&output).status().expect("native frontend authentication").success(),"native frontend bundle rejected");
-    }
-    println!("cargo:rustc-env=ALUMINOS_DERP_ASSETS_TABLE={}",output.display());
-}
-
-/// Optional authenticated initial native Library files. Separate from frontend
-/// assets; absent input preserves the empty native store. All three pins are
-/// explicit and meaningful only with the genuine frontend composition.
-fn derp_library(){
-    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("derp-library.rs");
-    let names=["ALUMINOS_DERP_LIBRARY","ALUMINOS_DERP_LIBRARY_MANIFEST","ALUMINOS_DERP_LIBRARY_SHA256"];
-    for name in names{println!("cargo:rerun-if-env-changed={name}");}
-    let values:Vec<_>=names.iter().map(|name|env::var_os(name)).collect();
-    if values.iter().all(Option::is_none){
-        fs::write(&output,"pub const MANIFEST_SHA256:&str=\"\";\npub const FILES:&[(&str,&[u8])]=&[];\n").unwrap();
-    }else{
-        assert!(values.iter().all(Option::is_some),"native library requires files, manifest and explicit SHA256 together");
-        assert!(env::var_os("ALUMINOS_DERP_ASSETS").is_some(),"native library requires the explicit authenticated frontend composition");
-        let helper=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../apps/derp/bundle.py");
-        println!("cargo:rerun-if-changed={}",helper.display());
-        for index in [0,1]{println!("cargo:rerun-if-changed={}",PathBuf::from(values[index].as_ref().unwrap()).display());}
-        let mut command=std::process::Command::new("python3");command.arg("-B").arg(helper).arg("emit").arg("--library");for value in &values{command.arg(value.as_ref().unwrap());}
-        assert!(command.arg(&output).status().expect("native library authentication").success(),"native library bundle rejected");
-    }
-    println!("cargo:rustc-env=ALUMINOS_DERP_LIBRARY_TABLE={}",output.display());
 }
 
 fn intel_firmware() {

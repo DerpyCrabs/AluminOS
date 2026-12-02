@@ -410,6 +410,9 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         })())
     }
     pub unsafe fn mkdir(&self, path: *const c_char, mode: u32) -> i32 {
+        unsafe { self.mkdirat(-100, path, mode) }
+    }
+    pub unsafe fn mkdirat(&self, fd: i32, path: *const c_char, mode: u32) -> i32 {
         self.check();
         code((|| {
             let path = unsafe { string(path, PATH_MAX) }?;
@@ -418,11 +421,15 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             let (permissions, cwd, length) = self.state(|s| -> Result<_> {
                 let permissions = abi::creation_permissions(mode & !s.umask)?;
                 if path[0] == b'/' { return Ok((permissions, None, 0)) }
+                if fd != -100 { return Ok((permissions, Some(s.fds.pin(fd)?), 0)) }
                 if let Some(cwd) = &s.cwd { return Ok((permissions, Some(Arc::clone(cwd)), 0)) }
                 Ok((permissions, None, absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?.len()))
             })?;
             let result = if let Some(cwd) = &cwd {
-                self.backend.relative_create_directory(cwd, path, permissions)
+                self.backend.file_kind(cwd).and_then(|kind| {
+                    if kind != FileKind::Directory { return Err(Error::NotDirectory) }
+                    self.backend.relative_create_directory(cwd, path, permissions)
+                })
             } else {
                 self.backend.create_directory(if length == 0 { path } else { &scratch[..length] }, permissions)
             };

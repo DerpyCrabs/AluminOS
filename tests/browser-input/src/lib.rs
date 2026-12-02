@@ -99,7 +99,7 @@ mod tests {
         let mut seat=Seat::new();let mut q=VecDeque::new();
         seat.batch(&mut d,w,&point(180,50),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
-        assert_eq!(q.pop_front(),Some(Command::AddressFocus));
+
         assert_eq!(d.pointer_capture(),None,"the editor is not a title-drag surface");
         seat.batch(&mut d,w,&point(220,55),&mut q).unwrap();
         assert_eq!(d.bounds(w),before);
@@ -118,13 +118,13 @@ mod tests {
         seat.batch(&mut d,w,&point(200,40),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
     }
-    #[test] fn address_chord_is_native_and_keeps_modifier_edges() {
+    #[test] fn address_chord_reaches_frontend_with_modifier_edges() {
         let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
         for (key,state) in [(Key::LeftControl,KeyState::Pressed),(Key::Us('l'),KeyState::Pressed),(Key::Us('l'),KeyState::Released),(Key::LeftControl,KeyState::Released)] {
             seat.batch(&mut d,w,&[Event::Key{key,state}],&mut q).unwrap();
         }
         assert!(matches!(q.pop_front(),Some(Command::Key{key:Key::LeftControl,..})));
-        assert_eq!(q.pop_front(),Some(Command::AddressFocus));
+        assert!(matches!(q.pop_front(),Some(Command::Key{key:Key::Us('l'),state:KeyState::Pressed,..})));
         assert!(matches!(q.pop_front(),Some(Command::Key{key:Key::Us('l'),state:KeyState::Released,..})));
         assert!(matches!(q.pop_front(),Some(Command::Key{modifiers:0,..})));
     }
@@ -576,8 +576,15 @@ mod surface_tests {
         assert!(q.iter().any(|e|matches!(e,Command::SurfacePointer{view:40,configure:12,kind:0,x:50,y:20,..})));
         assert_eq!(d.pointer_capture(),None);assert_eq!(seat.active_surface(),Some(40));
         q.clear();seat.batch(&mut d,w,&[Event::Key{key:Key::Escape,state:KeyState::Pressed},Event::Key{key:Key::Escape,state:KeyState::Released}],&mut q).unwrap();
-        assert_eq!(d.active_popup(),None);assert_eq!(seat.active_surface(),None);
-        assert!(!q.iter().any(|e|matches!(e,Command::SurfaceKey{..}|Command::ViewKey{..})));
+        assert_eq!(d.active_popup(), Some(40));
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), vec![
+            Command::SurfaceKey { view: 40, key: Key::Escape, state: KeyState::Pressed, modifiers: 0 },
+            Command::SurfaceKey { view: 40, key: Key::Escape, state: KeyState::Released, modifiers: 0 },
+        ]);
+        let mut q = VecDeque::new();
+        d.dismiss_popup(40).unwrap();
+        seat.batch(&mut d,w,&[],&mut q).unwrap();
+        assert_eq!(seat.active_surface(), None);
         show(&mut d);seat.batch(&mut d,w,&point(150,180),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[Event::Button{button:Button::Secondary,pressed:true},Event::Button{button:Button::Secondary,pressed:false}],&mut q).unwrap();
         assert_eq!(d.active_popup(),None);
@@ -592,6 +599,8 @@ mod surface_tests {
         let mut seat=Seat::new();seat.enable_shell();let mut q=VecDeque::new();
         seat.batch(&mut d,w,&point(120,115),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
+        assert!(q.iter().all(|e| matches!(e, Command::ViewFocus { .. } | Command::SurfaceFocus { .. })));
+        q.clear();
         seat.batch(&mut d,w,&point(200,170),&mut q).unwrap();
         assert_eq!(d.input_bounds(w),Some(Rect{x:180,y:155,width:400,height:300}));
         assert!(q.is_empty(),"native movement must not depend on dispatching JS");
@@ -600,3 +609,7 @@ mod surface_tests {
 
 #[cfg(test)]
 mod preedit_scene;
+
+#[cfg(test)]
+#[path="../../../kernel/src/derpbird_frames.rs"]
+mod derpbird_frames;

@@ -13,7 +13,7 @@ unsafe extern "C" {
 #[repr(C)]
 struct DesktopDraw {
     x:u32, y:u32, width:u32, height:u32, source_x:u32, source_y:u32, source_width:u32, source_height:u32,
-    color:[f32;4], pixels:*const u8, bytes:usize, stride:usize, format:u32, publication:*mut c_void, texture:*mut c_void,
+    color:[f32;4], pixels:*const u8, bytes:usize, stride:usize, format:u32, shared_texture:u32, publication:*mut c_void, texture:*mut c_void, layer:u64, opacity:u32,
 }
 
 pub(crate) struct Renderer {
@@ -80,10 +80,11 @@ impl Renderer {
     // Each output retains its own previous scene until its next submission.
     let textures=&mut self.textures[slot as usize / 2];
     let mut draws=Vec::with_capacity(scene.draws().len());
+    let mut uploads = BTreeMap::new();
     for draw in scene.draws() {
         let r=draw.destination;
-        let mut d=DesktopDraw{x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,
-            source_width:0,source_height:0,color:[0.;4],pixels:core::ptr::null(),bytes:0,stride:0,format:0,texture:core::ptr::null_mut(),publication:core::ptr::null_mut()};
+        let mut d=DesktopDraw{layer:draw.isolation.map_or(0, |l| l.native_id()), opacity:draw.isolation.map_or(255, |l| u32::from(l.opacity)), x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,
+            source_width:0,source_height:0,color:[0.;4],pixels:core::ptr::null(),bytes:0,stride:0,format:0,shared_texture:0,texture:core::ptr::null_mut(),publication:core::ptr::null_mut()};
         match draw.source {
             Source::Solid(c)=>{
                 let channel=|v:u8| ((u32::from(v)*u32::from(c.a)+127)/255) as f32/255.;
@@ -94,7 +95,11 @@ impl Renderer {
                 if let Some((publication,texture))=textures.get(&draw.id)
                     && publication.matches(image) {
                     d.texture=texture.as_ptr();
+                } else if let Some(first) = uploads.get(&draw.id) {
+                    d.shared_texture = *first;
                 } else {
+                    let Ok(index) = u32::try_from(draws.len() + 1) else { return -13; };
+                    uploads.insert(draw.id, index);
                     d.pixels=image.bytes().as_ptr();
                 }
                 d.bytes=image.bytes().len(); d.stride=image.stride();
@@ -117,6 +122,7 @@ impl Renderer {
         for (draw,d) in scene.draws().zip(&draws) {
             if let Source::Image{image,..}=draw.source {
                 let texture=NonNull::new(d.texture).expect("ANV desktop texture");
+                if d.shared_texture != 0 { continue; }
                 if d.pixels.is_null() {textures.remove(&draw.id);}
                 retained.insert(draw.id,(image.publication(),texture));
             }

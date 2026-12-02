@@ -11,7 +11,7 @@ fn current_manifest_replaces_archive_candidates_without_weakening_audio_pins() {
             "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/audio.o@{audio}")),
             "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),
             "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
-            "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
+            _=>None,
         };
         Selection::from_lookup_for_arch(arch,inputs).unwrap();
         for value in [None,Some("relative.json@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),Some("/owned/manifest.json"),Some("/owned/manifest.json@bad"),Some("/owned/manifest.json@zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")] {
@@ -60,13 +60,12 @@ fn desktop_media_requires_explicit_inputs_and_refuses_hidden_overrides() {
         ("ALUMINOS_AUDIO_PLATFORM","/target/normal.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113"),
         ("ALUMINOS_CURRENT_ENGINE","/target/manifest.json@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ("ALUMINOS_SHELL_COMPILE_COMMANDS","/target/cache/compile_commands.json"),
-        ("ALUMINOS_SHELL_ASSETS","/target/shell/dist"),
     ].into_iter().map(|(k,v)|(k,v.into())).collect();
     xtask::desktop_media::Selection::from_lookup(|k|base.get(k).cloned()).unwrap();
     for missing in base.keys() {
         assert!(xtask::desktop_media::Selection::from_lookup(|k|if k==*missing{None}else{base.get(k).cloned()}).is_err());
     }
-    for (key,value) in [("ALUMINOS_AUDIO_CONTROL_TEST","1"),("ALUMINOS_AUDIO_NEGATIVE","1"),("ALUMINOS_DERP_ROOT","1"),("ALUMINOS_AUDIO_BROWSER_MEMORY","2048"),("ALUMINOS_SHELL_ASSETS","relative/dist")] {
+    for (key,value) in [("ALUMINOS_AUDIO_CONTROL_TEST","1"),("ALUMINOS_AUDIO_NEGATIVE","1"),("ALUMINOS_DERP_ROOT","1"),("ALUMINOS_AUDIO_BROWSER_MEMORY","2048"),("ALUMINOS_SHELL_COMPILE_COMMANDS","relative/commands.json")] {
         assert!(xtask::desktop_media::Selection::from_lookup(|k|if k==key{Some(value.into())}else{base.get(k).cloned()}).is_err(),"accepted {key}");
     }
 }

@@ -352,6 +352,14 @@ private:
             finish(id, Requests::NetworkError::UnableToResolveHost);
             return;
         }
+        // A DNS address participates in filtering only for an IP-address rule.
+        // Ordinary CNAME filtering still checks every alias supplied by the resolver.
+        if (!(request->query_response_policy & 8))
+            addresses.clear();
+        if (aliases.is_empty() && addresses.is_empty()) {
+            request->operation->allow_destination();
+            return;
+        }
         request->canonical_urls = move(aliases);
         request->destination_addresses = move(addresses);
         await_header_policy(*request, Request::PolicyWait::Destination);
@@ -450,7 +458,9 @@ private:
         --request->outstanding;
         flush(id, *request);
     }
-    Messages::RequestServer::StopRequestResponse stop_request(u64 id) override { return { erase(id) }; }
+    Messages::RequestServer::StopRequestResponse stop_request(u64 id) override {
+        return { erase(id) };
+    }
     void adopt_request(int source_client, u64 source_request, u64 id, bool preserve, Optional<int> owner_client_id) override
     {
         if (m_last_id.has_value() && id <= *m_last_id) { protocol_error(); return; }
