@@ -1,5 +1,4 @@
-//! SysV AMD64 cooperative context. Ring 0, FS-base MSR, SSE enabled.
-//! No interrupt frame, preemption, AVX caller state, or Windows ABI.
+//! SysV AMD64 cooperative context with FS base, FP controls and XMM6–XMM15.
 #[repr(C, align(16))]
 #[derive(Default)]
 pub struct Context {
@@ -7,6 +6,8 @@ pub struct Context {
     pub mxcsr: u32,
     pub x87_control: u16,
     reserved: u16,
+    _pad: u64,
+    pub xmm: [[u64; 2]; 10],
 }
 impl Context {
     /// # Safety
@@ -38,6 +39,8 @@ impl Context {
             mxcsr: 0x1f80,
             x87_control: 0x037f,
             reserved: 0,
+            _pad: 0,
+            xmm: [[0; 2]; 10],
         }
     }
 }
@@ -57,6 +60,24 @@ aluminos_context_switch_x86:
     mov [rdi+48], r15
     stmxcsr [rdi+64]
     fnstcw [rdi+68]
+    movdqa [rdi+80], xmm6
+    movdqa [rdi+96], xmm7
+    movdqa [rdi+112], xmm8
+    movdqa [rdi+128], xmm9
+    movdqa [rdi+144], xmm10
+    movdqa [rdi+160], xmm11
+    movdqa [rdi+176], xmm12
+    movdqa [rdi+192], xmm13
+    movdqa [rdi+208], xmm14
+    movdqa [rdi+224], xmm15
+    cmp byte ptr [rip + {fast_base}], 0
+    jz 2f
+    rdfsbase rax
+    mov [rdi+56], rax
+    mov rax, [rsi+56]
+    wrfsbase rax
+    jmp 3f
+2:
     mov ecx, 0xc0000100
     rdmsr
     shl rdx, 32
@@ -66,6 +87,17 @@ aluminos_context_switch_x86:
     mov rdx, rax
     shr rdx, 32
     wrmsr
+3:
+    movdqa xmm6, [rsi+80]
+    movdqa xmm7, [rsi+96]
+    movdqa xmm8, [rsi+112]
+    movdqa xmm9, [rsi+128]
+    movdqa xmm10, [rsi+144]
+    movdqa xmm11, [rsi+160]
+    movdqa xmm12, [rsi+176]
+    movdqa xmm13, [rsi+192]
+    movdqa xmm14, [rsi+208]
+    movdqa xmm15, [rsi+224]
     ldmxcsr [rsi+64]
     fldcw [rsi+68]
     mov rsp, [rsi]
@@ -84,7 +116,8 @@ aluminos_thread_start_x86:
     call r13
     ud2
 .size aluminos_thread_start_x86, .-aluminos_thread_start_x86
-"#
+"#,
+    fast_base = sym FAST_BASE_READS,
 );
 unsafe extern "C" {
     fn aluminos_thread_start_x86();
@@ -96,14 +129,17 @@ unsafe extern "C" {
     pub fn switch(outgoing: *mut Context, incoming: *const Context);
 }
 
-/// Install a raw canonical FS base with the baseline MSR facility (no FSGSBASE
-/// CPU feature or CR4 enablement dependency).
+/// Install a raw canonical FS base using the admitted base-access mechanism.
 /// # Safety
 /// Ring 0, sole foreground CPU; backing is valid and retained for this thread,
 /// no live code relies on the old TLS, and IRQ code does not use component TLS.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn install_thread_pointer(pointer: usize) {
     unsafe {
+        if FAST_BASE_READS.load(core::sync::atomic::Ordering::Acquire) {
+            core::arch::asm!("wrfsbase {}", in(reg) pointer, options(nostack, preserves_flags));
+            return;
+        }
         core::arch::asm!("wrmsr", in("ecx") 0xc0000100u32,
         in("eax") pointer as u32, in("edx") (pointer >> 32) as u32, options(nostack));
     }
@@ -112,11 +148,12 @@ pub unsafe fn install_thread_pointer(pointer: usize) {
 // Published only after every CPU has completed its final root transition.
 static FAST_BASE_READS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub const FSGSBASE: u64 = 1 << 16;
+pub const OSXSAVE: u64 = 1 << 18;
 
 /// Non-paging controls owned by FP setup and base-read admission. Existing
 /// enabled controls cannot be cleared; every other bit remains immutable.
 pub fn controls_preserved(before: u64, after: u64) -> bool {
-    let owned = (1 << 9) | FSGSBASE;
+    let owned = (1 << 9) | FSGSBASE | OSXSAVE;
     before & !owned == after & !owned && before & owned & !after == 0
 }
 
@@ -135,6 +172,37 @@ pub unsafe fn admit_base_reads() -> bool {
         core::arch::asm!("mov cr4, {}", in(reg) control, options(nostack, preserves_flags));
         core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
         control & FSGSBASE != 0
+    }
+}
+
+/// Enable the supported x87, SSE and AVX user state on this CPU.
+/// # Safety
+/// CPL0 on the current CPU, before task execution. All executable CPUs
+/// must use the same permanent XCR0 configuration for preemption.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn admit_xsave() -> Option<(u32, u64)> {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    unsafe {
+        if __cpuid(1).ecx & (1 << 26) == 0 {
+            return None;
+        }
+        let mut control: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov cr4, {}", in(reg) control | OSXSAVE, options(nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
+        if control & OSXSAVE == 0 {
+            return None;
+        }
+        let features = __cpuid_count(0xD, 0);
+        let supported = ((features.edx as u64) << 32) | features.eax as u64;
+        let mask = supported & 0x7;
+        if mask & 0x3 != 0x3 {
+            return None;
+        }
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") mask as u32,
+            in("edx") (mask >> 32) as u32, options(nostack));
+        let size = __cpuid_count(0xD, 0).ebx;
+        (512..=4096).contains(&size).then_some((size, mask))
     }
 }
 
@@ -263,6 +331,11 @@ pub fn stack_pointer() -> usize {
 #[cfg(test)]
 mod base_policy_tests {
     #[test]
+    fn context_xmm_layout() {
+        assert_eq!(core::mem::offset_of!(super::Context, xmm), 80);
+        assert_eq!(core::mem::align_of::<super::Context>(), 16);
+    }
+    #[test]
     fn fast_reads_require_a_complete_nonempty_cpu_set() {
         use super::all_base_reads_admitted as admitted;
         assert!(!admitted([].into_iter()));
@@ -273,8 +346,9 @@ mod base_policy_tests {
     #[test]
     fn owned_controls_only_and_monotonic() {
         use super::*;
-        assert!(controls_preserved(0x20, 0x20 | FSGSBASE | (1 << 9)));
+        assert!(controls_preserved(0x20, 0x20 | FSGSBASE | OSXSAVE | (1 << 9)));
         assert!(!controls_preserved(0x20 | FSGSBASE, 0x20));
+        assert!(!controls_preserved(0x20 | OSXSAVE, 0x20));
         for bit in [7, 12, 17, 20, 21, 22, 23, 24, 27] {
             assert!(!controls_preserved(0x20, 0x20 | (1 << bit)));
         }

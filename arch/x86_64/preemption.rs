@@ -1,6 +1,6 @@
 //! Reschedule only after IRET leaves the IRQ/IST stack. The interrupted task
-//! retains its complete integer and baseline x87/SSE state on its own stack.
-use core::sync::atomic::{AtomicPtr, Ordering};
+//! retains its complete integer and enabled FP/vector state on its own stack.
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 core::arch::global_asm!(include_str!("preemption_probe.S"));
 unsafe extern "C" {
     fn aluminos_preemption_probe_x86(flag:*const core::sync::atomic::AtomicU64,deadline:u64)->u64;
@@ -27,18 +27,34 @@ pub struct Hooks {
 #[unsafe(no_mangle)]
 static ALUMINOS_PREEMPT_HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
 
+static XSAVE_SIZE: AtomicU32 = AtomicU32::new(0);
+static XSAVE_MASK_LO: AtomicU32 = AtomicU32::new(0);
+static XSAVE_MASK_HI: AtomicU32 = AtomicU32::new(0);
+
 /// # Safety
 /// Permanent non-unwinding callbacks authenticate the current home scheduler.
 /// prepare/finish run with raw IF=0 and no Host mask; suspend runs with IF=1.
-/// prepare must exclude dispatcher and nested task tails. Baseline x87/SSE is
-/// enabled; AVX/XSAVE state is not enabled in this kernel ABI. All task code uses
-/// no red zone and owned stacks with interrupt/call headroom.
+/// prepare must exclude dispatcher and nested task tails. All CPUs use the same
+/// permanent FP configuration before any tail can run. Task stacks disable the
+/// red zone and have headroom for the enabled save area and callback frames.
 pub unsafe fn install(hooks: &'static Hooks) {
-    let control:u64;
-    // SAFETY: caller admits ring 0. Reject extended state rather than silently
-    // truncate an enabled XSAVE/AVX context to the baseline FXSAVE layout.
-    unsafe {core::arch::asm!("mov {}, cr4",out(reg)control,options(nomem,nostack,preserves_flags));}
-    assert_eq!(control & (1<<18),0,"extended state requires an XSAVE context backend");
+    let control: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
+    }
+    if control & (1 << 18) != 0 {
+        let (lo, hi): (u32, u32);
+        let size = unsafe {
+            core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi,
+                options(nomem, nostack, preserves_flags));
+            core::arch::x86_64::__cpuid_count(0xD, 0).ebx
+        };
+        assert!((512..=4096).contains(&size));
+        let aligned = (size + 63) & !63;
+        XSAVE_MASK_LO.store(lo, Ordering::Relaxed);
+        XSAVE_MASK_HI.store(hi, Ordering::Relaxed);
+        XSAVE_SIZE.store(aligned, Ordering::Release);
+    }
     let pointer=core::ptr::from_ref(hooks).cast_mut();
     if let Err(previous)=ALUMINOS_PREEMPT_HOOKS.compare_exchange(
         core::ptr::null_mut(),pointer,Ordering::Release,Ordering::Acquire) {
@@ -98,10 +114,28 @@ aluminos_preempt_tail_x86:
     push r14
     push r15
     mov r12,rsp
+    mov ecx, dword ptr [rip + {xsave_size}]
+    test ecx, ecx
+    jnz 4f
     and rsp,-16
     sub rsp,512
     fxsave64 [rsp]
-    fninit
+    jmp 5f
+4:  and rsp, -64
+    sub rsp, rcx
+    xor eax, eax
+    mov [rsp+512], rax
+    mov [rsp+520], rax
+    mov [rsp+528], rax
+    mov [rsp+536], rax
+    mov [rsp+544], rax
+    mov [rsp+552], rax
+    mov [rsp+560], rax
+    mov [rsp+568], rax
+    mov eax, dword ptr [rip + {xsave_lo}]
+    mov edx, dword ptr [rip + {xsave_hi}]
+    xsave64 [rsp]
+5:  fninit
     ldmxcsr [rip+aluminos_preempt_mxcsr]
     cld
     mov r13,[rip+ALUMINOS_PREEMPT_HOOKS]
@@ -116,8 +150,15 @@ aluminos_preempt_tail_x86:
     // this same full-state frame, with IRQs masked and no recursive tail.
     test eax,eax
     jnz 2b
-1:  fxrstor64 [rsp]
-    mov rsp,r12
+1:  mov ecx, dword ptr [rip + {xsave_size}]
+    test ecx, ecx
+    jnz 6f
+    fxrstor64 [rsp]
+    jmp 7f
+6:  mov eax, dword ptr [rip + {xsave_lo}]
+    mov edx, dword ptr [rip + {xsave_hi}]
+    xrstor64 [rsp]
+7:  mov rsp,r12
     pop r15
     pop r14
     pop r13
@@ -141,4 +182,8 @@ aluminos_preempt_tail_x86:
 .balign 4
 aluminos_preempt_mxcsr:
     .long 0x1f80
-"#);
+"#,
+    xsave_size = sym XSAVE_SIZE,
+    xsave_lo = sym XSAVE_MASK_LO,
+    xsave_hi = sym XSAVE_MASK_HI,
+);

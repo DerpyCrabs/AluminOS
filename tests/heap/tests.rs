@@ -394,7 +394,7 @@ fn explicit_growth_rounds_demand_and_rejects_unrepresentable_extents() {
 
 #[test]
 fn aggregate_heap_limit_bounds_concurrent_growth_publication() {
-    let limit = 1024 * 1024 * 1024;
+    let limit = heap::MAX_HEAP_BYTES;
     assert_eq!(heap::grown_capacity(limit - 4096, 4096), Ok(limit));
     assert_eq!(heap::grown_capacity(limit, 4096), Err(heap::GrowError::Capacity));
     assert_eq!(heap::grown_capacity(usize::MAX, 4096), Err(heap::GrowError::Capacity));

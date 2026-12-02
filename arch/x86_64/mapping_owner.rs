@@ -7,7 +7,7 @@ use aluminos_memory::{PAGE_SIZE, PhysRange, VirtAddr, VirtRange};
 use core::mem::ManuallyDrop;
 
 /// Preferred physical/virtual leaf alignment; exact-size allocation may fall back.
-pub const PREFERRED_ALIGNMENT_PAGES: u64 = 1;
+pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
 pub const RESERVATIONS_SUPPORTED: bool = true;
 #[path = "reserved_mapping.rs"]
 mod reservations;
@@ -108,8 +108,15 @@ impl Active {
         } else {
             0
         };
-        let alignment=match layout {Layout::Aligned(value)=>value,_=>PAGE_SIZE};
-        let span = self.owned_ranges.reserve_aligned(bytes,alignment)?;
+        let block_bytes = PREFERRED_ALIGNMENT_PAGES * PAGE_SIZE;
+        let span = match layout {
+            Layout::Plain if length >= block_bytes && pages.range().start().get() % block_bytes == 0 => {
+                self.owned_ranges.reserve_aligned(bytes, block_bytes)
+                    .or_else(|_| self.owned_ranges.reserve_aligned(bytes, PAGE_SIZE))
+            }
+            Layout::Aligned(value) => self.owned_ranges.reserve_aligned(bytes, value),
+            Layout::Plain | Layout::Guarded => self.owned_ranges.reserve_aligned(bytes, PAGE_SIZE),
+        }?;
         let reservation = VirtRange::new(VirtAddr::new(span.start()), span.end() - span.start())
             .map_err(|_| "owned reservation")?;
         let tables = self._tables.as_ref().ok_or("x86 mapping owner poisoned")?;
@@ -209,7 +216,7 @@ impl Active {
         // journal is broken and globally invalidated before replacements.
         let published=unsafe { plan.publish(|writes| {
             // SAFETY: verified same-owner leaves and checked controls, PGE and
-            // PCIDE disabled. Reload even on failed publication. No nomem escape.
+            // PCIDE disabled. Invalidate even on failed publication. No nomem escape.
             {
                 use aluminos_memory::tables::{ExtensionWrite,TableId,TableError};
                 const W:usize=boot_store::OWNED_EXTENSION_WRITES;
@@ -219,13 +226,18 @@ impl Active {
                 // Preserve strict expected-word validation, break before make, and
                 // complete remote invalidation even when publication fails.
                 let broken=self.publication.replace_bounded::<W>(&phase[..writes.len()],allocated,0);
-                invalidate(self.root);
+                let range = original.virtual_range();
+                invalidate_range(self.root, range.start().get(), range.page_count());
                 broken?;
                 let mut count=0;
                 for src in writes {if src.value!=0 {phase[count]=ExtensionWrite{expected:0,..*src};count+=1;}}
-                let made=self.publication.publish_bounded::<W>(&phase[..count],allocated);
-                invalidate(self.root);
-                made
+                if count > 0 {
+                    let made = self.publication.publish_bounded::<W>(&phase[..count], allocated);
+                    invalidate_range(self.root, range.start().get(), range.page_count());
+                    made
+                } else {
+                    Ok(())
+                }
             }
         }) };
         let report=match published {

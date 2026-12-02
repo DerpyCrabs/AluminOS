@@ -1,7 +1,7 @@
 //! Pure owned four-level descriptors. See kernel/memory/ENCODER-VERIFICATION.md.
 #![forbid(unsafe_code)]
 /// Architecture-owned maximum journal size; numeric policy, not mapping authority.
-pub const OWNED_JOURNAL_WRITES: usize = 256;
+pub const OWNED_JOURNAL_WRITES: usize = 520;
 
 use aluminos_memory::tables::{Decoded, LeafAccess, Location, TableEncoder, TableError};
 use aluminos_memory::{MemoryKind, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange};
@@ -32,6 +32,7 @@ pub struct Format {
     device_wc: bool,
     stable_ad: bool,
     static_blocks: bool,
+    owned_blocks: bool,
     canonical_runs: bool,
 }
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +45,8 @@ impl Format {
     /// Fresh bootstrap Normal blocks only; runtime block admission stays disabled.
     /// Existing lower-level tables are never promoted by this policy.
     pub fn with_static_blocks(mut self) -> Self { self.static_blocks = true; self }
+    /// Permit exact whole-span Normal RO/RW runtime 2 MiB blocks.
+    pub fn with_owned_blocks(mut self) -> Self { self.owned_blocks = true; self }
     /// Fresh exact-word L3 inspection recipes; every actual word is still read.
     pub fn with_canonical_leaf_runs(mut self) -> Self { self.canonical_runs = true; self }
     /// Opt in to the pinned loader's distinct framebuffer slot; no hardware writes.
@@ -92,6 +95,7 @@ impl Format {
             device_wc: false,
             stable_ad: false,
             static_blocks: false,
+            owned_blocks: false,
             canonical_runs: false,
         })
     }
@@ -208,7 +212,7 @@ impl TableEncoder for Format {
             if self.virtual_address(location.root, offset)? != va { return Err(TableError::Geometry); }
             Ok(())
         };
-        if !self.static_blocks && !self.canonical_runs {
+        if !self.static_blocks && !self.owned_blocks && !self.canonical_runs {
             for index in 0..virtual_range.page_count() {
                 roundtrip(virtual_range.page(index).ok_or(TableError::Geometry)?)?;
                 self.validate_physical(physical_range.page(index).ok_or(TableError::Geometry)?)?;
@@ -230,8 +234,12 @@ impl TableEncoder for Format {
         (self.static_blocks && k == MemoryKind::Normal
             && matches!(p, Permissions::ReadOnly | Permissions::ReadWrite | Permissions::ReadExecute)).then_some(512)
     }
+    fn owned_block_pages(&self, p: Permissions, k: MemoryKind) -> Option<u64> {
+        (self.owned_blocks && k == MemoryKind::Normal
+            && matches!(p, Permissions::ReadWrite | Permissions::ReadOnly)).then_some(512)
+    }
     fn encode_block(&self, level: usize, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
-        if level != 2 || self.bootstrap_block_pages(p, k) != Some(512) { return Err(TableError::Descriptor); }
+        if level != 2 || (self.bootstrap_block_pages(p, k) != Some(512) && self.owned_block_pages(p, k) != Some(512)) { return Err(TableError::Descriptor); }
         if pa.get() & ((1 << 21) - 1) != 0 { return Err(TableError::Geometry); }
         self.validate_physical(pa)?;
         self.validate_physical(pa.checked_add((1 << 21) - 4096).ok_or(TableError::Geometry)?)?;
@@ -241,7 +249,7 @@ impl TableEncoder for Format {
         Ok((page & !(1 << 7)) | (1 << 7) | ((page & (1 << 7)) << 5))
     }
     fn leaf_pages(&self, level: usize) -> Option<u64> {
-        match level { 2 if self.static_blocks => Some(512), 3 => Some(1), _ => None }
+        match level { 2 if self.static_blocks || self.owned_blocks => Some(512), 3 => Some(1), _ => None }
     }
     fn encode_table(&self, level: usize, pa: PhysAddr) -> Result<u64, TableError> {
         if level >= 3 {
@@ -277,7 +285,7 @@ impl TableEncoder for Format {
         if raw == 0 {
             return Ok(Decoded::Invalid);
         }
-        let block = self.static_blocks && level == 2 && raw & (1 << 7) != 0;
+        let block = (self.static_blocks || self.owned_blocks) && level == 2 && raw & (1 << 7) != 0;
         let address_mask = if block { self.mask & !((1 << 21) - 1) } else { self.mask };
         let stable = if level<3 && !block {0x20} else {0x60};
         if self.stable_ad && raw&stable!=stable {return Err(TableError::Descriptor);}

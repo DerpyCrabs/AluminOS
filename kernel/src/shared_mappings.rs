@@ -67,6 +67,18 @@ impl<T> SharedMappings<T> {
         event: fn(Event),
         operation: impl FnOnce(&mut T) -> Result<R, E>,
     ) -> Result<R, Error<E>> {
+        // SAFETY: same transaction contract. Every operation error poisons the owner.
+        unsafe { self.with_events_checked(ticks, event, |_| true, operation) }
+    }
+    /// Same safety contract as with_events. The classifier may admit further
+    /// transactions only if the failed operation left the owner consistent.
+    pub(crate) unsafe fn with_events_checked<R, E>(
+        &self,
+        ticks: fn() -> u64,
+        event: fn(Event),
+        is_fatal: fn(&E) -> bool,
+        operation: impl FnOnce(&mut T) -> Result<R, E>,
+    ) -> Result<R, Error<E>> {
         let start = ticks();
         let mut contended = false;
         // Acquire/Release is mandatory on x86 too. Metrics' relaxed accesses do
@@ -91,8 +103,10 @@ impl<T> SharedMappings<T> {
         // SAFETY: exclusive lock and caller's authenticated local boundary;
         // no mutable reference exists outside this private operation.
         let result = operation(unsafe { &mut *self.value.get() });
-        if result.is_err() {
-            self.poisoned.store(true, Ordering::Release);
+        if let Err(ref err) = result {
+            if is_fatal(err) {
+                self.poisoned.store(true, Ordering::Release);
+            }
         }
         let held = ticks().wrapping_sub(acquired);
         let waited = acquired.wrapping_sub(start);
@@ -157,6 +171,19 @@ mod tests {
         owner.add_blocks(2);
         owner.add_blocks(3);
         assert_eq!(owner.metrics()[6], 5);
+    }
+    #[test]
+    fn recoverable_error_does_not_poison_subsequent_transactions() {
+        // SAFETY: single-threaded host model with no hardware or escaping references.
+        unsafe {
+            let owner = SharedMappings::new(7);
+            assert_eq!(owner.with_events_checked(clock, |_| {}, |_| false, |_| Err::<(), _>("retry")),
+                Err(Error::Operation("retry")));
+            assert_eq!(owner.with_local(clock, |value| Ok::<_, ()>(*value)), Ok(7));
+            assert_eq!(owner.with_events_checked(clock, |_| {}, |_| true, |_| Err::<(), _>("fatal")),
+                Err(Error::Operation("fatal")));
+            assert_eq!(owner.with_local(clock, |_| Ok::<_, ()>(())), Err(Error::Poisoned));
+        }
     }
     #[test]
     fn failed_publication_quarantines_every_later_transaction() {

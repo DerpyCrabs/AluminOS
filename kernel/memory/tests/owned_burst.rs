@@ -23,8 +23,9 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
         Ok::<_,ManifestError>(m)
     };
     assert_eq!(fill(56).err(),Some(ManifestError::Capacity));
+    const W: usize = boot_store::OWNED_EXTENSION_WRITES;
     let chunk=owned_bounds::CHUNK_PAGES;
-    assert_eq!(fill(chunk).unwrap().iter().count(),133);
+    assert_eq!(fill(chunk).unwrap().iter().count(),32768u64.div_ceil(chunk) as usize);
     let (start,end)=boot_store::arena_virtual_extent();
     let store=unsafe {boot_store::take(start,start,end)}.unwrap();
     let mut publication=store.publication();
@@ -43,25 +44,25 @@ fn bounded_owned_batches_preserve_legacy_limits_and_aliases() {
     // Cross a PT boundary, so publication includes real ancestor writes.
     let added=mapping(BASE+0x1ff000,0x100000,chunk,Permissions::ReadWrite);
     assert!(boot_store::extension_allowed(&retained_manifest,added).is_err());
-    boot_store::extension_allowed_bounded::<256>(&retained_manifest,added).unwrap();
-    assert!(boot_store::extension_allowed_bounded::<257>(&retained_manifest,added).is_err());
+    boot_store::extension_allowed_bounded::<W>(&retained_manifest,added).unwrap();
+    assert!(boot_store::extension_allowed_bounded::<{ W + 1 }>(&retained_manifest,added).is_err());
     let tables=build::<_,_,512,512>(store,format,manifest).unwrap().verify().unwrap();
     let allocated=tables.report().table_pages;
-    let plan=tables.try_prepare_extension::<256>(added).ok().unwrap();
+    let plan=tables.try_prepare_extension::<W>(added).ok().unwrap();
     assert!(plan.publication_writes().len()>64);
-    assert!(plan.publication_writes().len()<=256);
+    assert!(plan.publication_writes().len()<=W);
     assert!(unsafe {publication.publish(plan.publication_writes(),allocated)}.is_err());
-    let tables=plan.publish(|writes|unsafe {publication.publish_bounded::<256>(writes,allocated)}).unwrap();
+    let tables=plan.publish(|writes|unsafe {publication.publish_bounded::<W>(writes,allocated)}).unwrap();
     let root=tables.root_physical_address(0).unwrap();
     tables.inspect_roots(&[root]).unwrap();assert!(tables.covers(retained));
     let allocated=tables.report().table_pages;
-    let plan=tables.try_prepare_change::<256>(added,Some(Permissions::ReadOnly)).ok().unwrap();
+    let plan=tables.try_prepare_change::<W>(added,Some(Permissions::ReadOnly)).ok().unwrap();
     assert!(unsafe {publication.replace(plan.publication_writes(),allocated,0x60)}.is_err());
-    let tables=plan.publish(|writes|unsafe {publication.replace_bounded::<256>(writes,allocated,0x60)}).unwrap();
+    let tables=plan.publish(|writes|unsafe {publication.replace_bounded::<W>(writes,allocated,0x60)}).unwrap();
     let ro=mapping(BASE+0x1ff000,0x100000,chunk,Permissions::ReadOnly);
     assert!(tables.covers(retained));assert!(tables.covers(ro));tables.inspect_roots(&[root]).unwrap();
-    let plan=tables.try_prepare_change::<256>(ro,None).ok().unwrap();
-    let tables=plan.publish(|writes|unsafe {publication.replace_bounded::<256>(writes,allocated,0x60)}).unwrap();
+    let plan=tables.try_prepare_change::<W>(ro,None).ok().unwrap();
+    let tables=plan.publish(|writes|unsafe {publication.replace_bounded::<W>(writes,allocated,0x60)}).unwrap();
     assert!(tables.covers(retained));assert!(!tables.covers(ro));tables.inspect_roots(&[root]).unwrap();
     large_owner(tables,publication,retained,&retained_manifest,root);
 }
@@ -73,6 +74,7 @@ fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut 
     // These finite fixture sizes are not allocation policy.
     // SAFETY: this test exclusively retains the genuine arena and publication
     // token; no hardware or concurrent descriptor mutation exists.
+    const W: usize = boot_store::OWNED_EXTENSION_WRITES;
     let mut tables=unsafe {OwnedTables::admit(tables)}.unwrap();
     let chunk=owned_bounds::CHUNK_PAGES;
     let start=0x400_8000_1000;
@@ -83,9 +85,9 @@ fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut 
         for offset in (0..total).step_by(chunk as usize) {
             let pages=chunk.min(total-offset);
             let rw=mapping(start+offset*4096,0x100000+offset*4096,pages,Permissions::ReadWrite);
-            boot_store::extension_allowed_bounded::<256>(retained_manifest,rw).unwrap();
+            boot_store::extension_allowed_bounded::<W>(retained_manifest,rw).unwrap();
             let allocated=tables.report().table_pages;
-            let plan=tables.prepare_extension::<256>(rw).unwrap();
+            let plan=tables.prepare_extension::<W>(rw).unwrap();
             assert!(plan.publication_writes().count()<=boot_store::OWNED_EXTENSION_WRITES);
             publish_large(plan,&mut publication,allocated,false);
             chunks.push(rw);
@@ -100,7 +102,7 @@ fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut 
         let mut protected=Vec::new();
         for rw in chunks {
             let allocated=tables.report().table_pages;
-            let plan=tables.prepare_change::<256>(rw,Some(Permissions::ReadOnly)).unwrap();
+            let plan=tables.prepare_change::<W>(rw,Some(Permissions::ReadOnly)).unwrap();
             publish_large(plan,&mut publication,allocated,true);
             let ro=Mapping::new(rw.virtual_range(),rw.physical_range(),Permissions::ReadOnly,MemoryKind::Normal).unwrap();
             assert!(tables.covers(ro));protected.push(ro);
@@ -108,7 +110,7 @@ fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut 
         tables.inspect_roots(&[root]).unwrap();
         for ro in protected {
             let allocated=tables.report().table_pages;
-            let plan=tables.prepare_change::<256>(ro,None).unwrap();
+            let plan=tables.prepare_change::<W>(ro,None).unwrap();
             publish_large(plan,&mut publication,allocated,true);
         }
         assert!(tables.covers(retained));
@@ -120,9 +122,9 @@ fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut 
     let mut exhausted=false;
     for index in 0..512 {
         let rw=mapping(0x402_0000_0000+index*0x200000,0x100000,1,Permissions::ReadWrite);
-        boot_store::extension_allowed_bounded::<256>(retained_manifest,rw).unwrap();
+        boot_store::extension_allowed_bounded::<W>(retained_manifest,rw).unwrap();
         let allocated=tables.report().table_pages;
-        match tables.prepare_extension::<256>(rw) {
+        match tables.prepare_extension::<W>(rw) {
             Ok(plan)=>publish_large(plan,&mut publication,allocated,false),
             Err(TableError::Capacity)=>{exhausted=true;break;}
             Err(error)=>panic!("unexpected resource admission error: {error:?}"),
@@ -133,13 +135,14 @@ fn large_owner(tables:VerifiedTables<boot_store::Store,x86::Format,512,512>,mut 
     tables.inspect_roots(&[root]).unwrap();
 }
 
-fn publish_large(plan:OwnedPlan<'_,boot_store::Store,x86::Format,512,512,256>,publication:&mut boot_store::Publication,allocated:usize,replace:bool) {
+fn publish_large(plan:OwnedPlan<'_,boot_store::Store,x86::Format,512,512,{ boot_store::OWNED_EXTENSION_WRITES }>,publication:&mut boot_store::Publication,allocated:usize,replace:bool) {
     // SAFETY: the exact plan and genuine arena token are exclusively retained
     // by this synchronous fixture; both callbacks validate every expected word.
+    const W: usize = boot_store::OWNED_EXTENSION_WRITES;
     unsafe {plan.publish(|writes|if replace {
-        publication.replace_bounded::<256>(writes,allocated,0x60)
+        publication.replace_bounded::<W>(writes,allocated,0x60)
     } else {
-        publication.publish_bounded::<256>(writes,allocated)
+        publication.publish_bounded::<W>(writes,allocated)
     })}.unwrap();
 }
 

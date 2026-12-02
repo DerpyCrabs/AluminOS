@@ -283,6 +283,23 @@ unsafe fn invalidate(root:u64) {
     unsafe{core::arch::asm!("mov cr3, {}",in(reg)root,options(nostack,preserves_flags));}
 }
 
+/// Invalidate small local ranges page by page, otherwise flush the whole context.
+/// # Safety
+/// Caller holds the same active root and IRQ boundary as invalidate, and the
+/// range covers all changed translations at canonical addresses.
+pub(super) unsafe fn invalidate_range(root: u64, start: u64, page_count: u64) {
+    if !super::smp::mappings_active() && page_count > 0 && page_count <= 16 {
+        for i in 0..page_count {
+            let addr = start.wrapping_add(i.wrapping_mul(aluminos_memory::PAGE_SIZE));
+            // SAFETY: ring 0, local IRQs masked, single CPU, valid canonical VA.
+            unsafe { core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)); }
+        }
+        return;
+    }
+    // SAFETY: caller satisfies the full context invalidation contract.
+    unsafe { invalidate(root); }
+}
+
 struct MappingState {
     snapshot: Snapshot,
     root: u64,
@@ -604,11 +621,12 @@ fn prepare_display(
     };
     // transition validated effective WB MTRRs over every full Normal interval.
     // Bootstrap blocks preserve those exact intervals/permissions; devices and
-    // scanout remain 4 KiB. Runtime-owned block admission remains disabled.
+    // scanout remain 4 KiB.
     let format = constructor(validated.snapshot())
         .map_err(|_| "unsupported x86 descriptor state")?
         .with_stable_ad()
         .with_static_blocks()
+        .with_owned_blocks()
         .with_canonical_leaf_runs();
     if post_probe {
         for (start, end, permissions) in super::memory_probe::image_extents() {

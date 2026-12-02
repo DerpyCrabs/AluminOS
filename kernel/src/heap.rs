@@ -13,7 +13,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-const MAX_HEAP_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_HEAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
 pub const ARENA_BYTES: usize = 8 * 1024 * 1024;
 const PAGE: usize = 4096;
 const UNIT: usize = 16;

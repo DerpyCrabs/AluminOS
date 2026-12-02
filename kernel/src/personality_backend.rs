@@ -1,6 +1,6 @@
 //! Native capabilities for one immortal, sole-CPU foreign component. No POSIX ABI.
 extern crate alloc;
-use alloc::{sync::Arc, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, string::String, vec::Vec};
 use aluminos_filesystem::{Filesystem, RamFilesystem, NodeKind};
 use aluminos_native_services::*;
 use aluminos_scheduler::WaitToken;
@@ -321,30 +321,27 @@ fn metadata(object: u64, kind: FileKind, permissions: Permissions, now: Timestam
     Metadata { object, storage: 0, stored: None, kind, length: 0, links: 1, permissions, accessed: now, modified: now, changed: now }
 }
 
-struct WaitEntry { address: usize, token: Arc<WaitToken>, users: usize }
-pub(crate) struct WaitRegistry { entries: Vec<Option<WaitEntry>> }
+struct WaitEntry { token: Arc<WaitToken>, users: usize }
+pub(crate) struct WaitRegistry { entries: BTreeMap<usize, WaitEntry> }
 impl WaitRegistry {
-    pub(crate) fn is_empty(&self) -> bool { self.entries.iter().all(Option::is_none) }
-    pub(crate) fn new() -> Self { Self { entries: Vec::new() } }
+    pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub(crate) fn new() -> Self { Self { entries: BTreeMap::new() } }
     pub(crate) fn acquire(&mut self, address: usize) -> Result<Arc<WaitToken>> {
-        if let Some(e) = self.entries.iter_mut().flatten().find(|e| e.address == address) {
-            e.users = e.users.checked_add(1).ok_or(Error::Exhausted)?;
-            return Ok(Arc::clone(&e.token));
+        if let Some(entry) = self.entries.get_mut(&address) {
+            entry.users = entry.users.checked_add(1).ok_or(Error::Exhausted)?;
+            return Ok(Arc::clone(&entry.token));
         }
-        let index=match self.entries.iter().position(Option::is_none) {
-            Some(index)=>index,
-            None=>{self.entries.try_reserve(1).map_err(|_|Error::Exhausted)?;self.entries.push(None);self.entries.len()-1},
-        };
         let token = Arc::new(WaitToken::new().map_err(|_| Error::Exhausted)?);
-        self.entries[index] = Some(WaitEntry { address, token: Arc::clone(&token), users: 1 });
+        self.entries.insert(address, WaitEntry { token: Arc::clone(&token), users: 1 });
         Ok(token)
     }
     pub(crate) fn find(&self, address: usize) -> Option<Arc<WaitToken>> {
-        self.entries.iter().flatten().find(|e| e.address == address).map(|e| Arc::clone(&e.token))
+        self.entries.get(&address).map(|entry| Arc::clone(&entry.token))
     }
     pub(crate) fn release(&mut self, address: usize) {
-        if let Some(slot) = self.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.address == address)) {
-            if let Some(e) = slot.as_mut() { e.users -= 1; if e.users == 0 { *slot = None; } }
+        if let Some(entry) = self.entries.get_mut(&address) {
+            entry.users -= 1;
+            if entry.users == 0 { self.entries.remove(&address); }
         }
     }
 }
@@ -703,7 +700,7 @@ mod production {
             // Pre-publication disposal only (constructor safety contract).
             unsafe { ManuallyDrop::drop(&mut self.files); }
             let waits=self.waits.get_mut();
-            for slot in waits.entries.iter_mut() { *slot = None; }
+            waits.entries.clear();
             debug_assert!(waits.is_empty());
         }
     }
