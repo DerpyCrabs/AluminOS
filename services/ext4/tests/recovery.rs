@@ -2760,7 +2760,7 @@ fn path_stat_does_not_consume_or_require_descriptor_slots(){
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();let mut ids=vec![first];
     session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};ids.push(root);
-    for _ in 2..64{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};ids.push(id);}
+    for _ in 2..1024{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};ids.push(id);}
     assert!(matches!(session.open_inode(12),Err(Error::Io(Io::Resources))));
     for _ in 0..70{session.path_metadata("/extent-probe",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat at capacity")};assert_eq!(stat,session.metadata(first).unwrap());}
     for _ in 0..70{session.relative_metadata(root,"extent-probe",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("relative stat at capacity")};assert_eq!(stat,session.metadata(first).unwrap());}
@@ -3167,7 +3167,7 @@ fn exclusive_create_open_reserves_descriptor_capacity_before_disk_mutation(){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
     let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
-    let mut files=vec![old,root];while files.len()<64{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};files.push(id);}
+    let mut files=vec![old,root];while files.len()<1024{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};files.push(id);}
     let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();
     owner.submit(Request::CreateOpen{directory:root,name:"must-not-exist".into(),options:create_options()}).ok().unwrap();
     assert!(owner.poll());assert!(matches!(owner.take().unwrap().1,Err(Error::Io(Io::Resources))));assert!(!owner.failed());
@@ -3546,7 +3546,7 @@ fn checked_stat_needs_search_not_file_read_or_open_slots(){
     let access=OpenAccess{uid:0,gid:0,requested:4};let writes=state.borrow().writes;
     session.open_path_checked("/extent-probe",OpenKind::Regular,true,access).unwrap();
     let mut denied=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Denied)=>{denied=true;break},_=>panic!("unreadable open")}}assert!(denied);
-    let mut slots=vec![file];for _ in 1..64{session.open_directory("/").unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("root")};slots.push(id);}
+    let mut slots=vec![file];for _ in 1..1024{session.open_directory("/").unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("root")};slots.push(id);}
     assert!(matches!(session.open_directory("/"),Err(Error::Io(aluminos_block::Error::Resources))));
     for _ in 0..70{
         session.path_metadata_checked("/extent-probe",true,access).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat")};assert_eq!(stat.mode,0x8000);
@@ -3889,7 +3889,7 @@ fn owner_directory_path_tracks_reparenting_and_retains_fifo_without_writes(){
     assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().flushes,flushes);
     // Only one free handle: the walk opens its first parent, then exhausts
     // capacity while opening the next. Its temporary descriptor must retire.
-    let mut occupied=Vec::new();for _ in 0..59{
+    let mut occupied=Vec::new();for _ in 0..1019{
         let Ok(SessionEvent::Opened(file,_))=call(&mut owner,Request::Open{path:"/".into(),kind:aluminos_ext4::OpenKind::Directory,follow:true})else{panic!("fill handles")};occupied.push(file);
     }
     for _ in 0..3{assert!(matches!(call(&mut owner,Request::DirectoryPath(child)),Err(Error::Io(aluminos_block::Error::Resources))));assert!(!owner.failed());}

@@ -83,7 +83,7 @@ def adapt(name, text):
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
         if name.endswith('.c'):
             text = replace_once(text, '      .KHR_swapchain = true,', '')
-            text = replace_once(text, '   struct vk_features supported_features;', '   supported_extensions.KHR_swapchain = true;\n   supported_extensions.KHR_incremental_present = true;\n   struct vk_features supported_features;')
+            text = replace_once(text, '   struct vk_features supported_features;', '   supported_extensions.KHR_swapchain = true;\n   supported_extensions.KHR_incremental_present = true;\n   supported_extensions.KHR_swapchain_mutable_format = true;\n   struct vk_features supported_features;')
             text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')
             for include in ('nvkmd/nouveau/nvkmd_nouveau.h', 'vk_drm_syncobj.h'):
                 text = replace_once(text, '#include "' + include + '"\n', '')
@@ -117,7 +117,7 @@ def adapt(name, text):
             text = replace_once(text, '.sparseImageInt64Atomics = info->cls_eng3d >= MAXWELL_A,',
                                 '.sparseImageInt64Atomics = false,')
             text = replace_once(text, '.apiVersion = nvk_get_vk_version(info),',
-                                '.apiVersion = VK_API_VERSION_1_1,')
+                                '.apiVersion = VK_API_VERSION_1_3,')
             text = text.replace('VK_QUEUE_SPARSE_BINDING_BIT', '0')
             text = replace_once(text, 'os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,\n                           &instance->drirc.misc.heap_memory_percent)',
                                 'aluminos_nvk_sysmem(&instance->vk, false)')

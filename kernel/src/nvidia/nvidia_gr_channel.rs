@@ -5,6 +5,8 @@ use super::{Error,RetainedBuffer,gr_context};
 use aluminos_acpi::host::{Host,HostError};
 use crate::{nvidia_ce as ce,nvidia_gr as gr,nvidia_gpu_vm as vm};
 
+const PENDING_CAPACITY: usize = 32;
+
 pub(super) struct Channel {
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
@@ -15,7 +17,7 @@ pub(super) struct Channel {
     probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     compute:Option<super::compute_memory::ComputeMemory>,
-    put:u32,serial:u32,engine_serial:u32,issued:u32,produced:u64,retired:u64,pending:[Option<Pending>;8],pending_head:usize,pending_len:usize,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
+    put:u32,serial:u32,engine_serial:u32,issued:u32,produced:u64,retired:u64,pending:[Option<Pending>;PENDING_CAPACITY],pending_head:usize,pending_len:usize,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
 struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize,kind:u8}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
@@ -27,7 +29,9 @@ impl Channel {
         (self.memory.len(),self.vram.len(),self.views.len(),self.context.storage().1,
             self.memory.iter().map(|m|m.buffer.len() as u64).sum())
     }
-    const FENCE:u64=0x222000;
+    const FIFO_OFFSET:usize=(PENDING_CAPACITY*Self::COMPLETION_STRIDE).next_multiple_of(4096);
+    const FENCE_OFFSET:usize=Self::FIFO_OFFSET+4096;
+    const FENCE:u64=ce::PUSH+Self::FIFO_OFFSET as u64;
     const COMPLETION_STRIDE:usize=256;
     const FENCE_STRIDE:usize=16;
     pub(super) fn prepare(device:&'static crate::pci_device::Device<'static>,
@@ -47,11 +51,11 @@ impl Channel {
             let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
             cpu.as_bytes_mut().fill(0);Ok(cpu.publish())
         };
-        let commands=allocate(3*4096)?;let methods=allocate(method_bytes)?;
+        let commands=allocate(Self::FENCE_OFFSET+4096)?;let methods=allocate(method_bytes)?;
         let mut mappings=alloc::vec![
-            vm::Mapping {va:ce::FIFO,physical:commands.address().get()+4096,bytes:4096,aperture:vm::Aperture::CoherentRam},
-            vm::Mapping {va:ce::PUSH,physical:commands.address().get(),bytes:4096,aperture:vm::Aperture::CoherentRam},
-            vm::Mapping {va:Self::FENCE,physical:commands.address().get()+8192,bytes:4096,aperture:vm::Aperture::CoherentRam},
+            vm::Mapping {va:ce::FIFO,physical:commands.address().get()+Self::FIFO_OFFSET as u64,bytes:4096,aperture:vm::Aperture::CoherentRam},
+            vm::Mapping {va:ce::PUSH,physical:commands.address().get(),bytes:Self::FIFO_OFFSET as u64,aperture:vm::Aperture::CoherentRam},
+            vm::Mapping {va:Self::FENCE,physical:commands.address().get()+Self::FENCE_OFFSET as u64,bytes:4096,aperture:vm::Aperture::CoherentRam},
         ];
 
         let compute=if probe_compute && class==gr::Class::Compute {
@@ -471,7 +475,7 @@ impl Channel {
         // completion_wake acquire finish; the new GPU release occurs only
         // after that acquire has allowed the FIFO to issue this submission.
         let slices=core::iter::once((command_base,words)).chain(self.entries[..count].iter().enumerate().map(|(i,entry)|
-            (4096+((self.put as usize+i)%512)*8,&entry[..])));
+            (Self::FIFO_OFFSET+((self.put as usize+i)%512)*8,&entry[..])));
         for (base,values) in slices {
             for (i,&word) in values.iter().enumerate() {
                 // SAFETY: distinct completion slot and reserved free FIFO range.
@@ -518,7 +522,7 @@ impl Channel {
     // by poll(), including the independent FIFO-drain timeout.
     fn observe_engine(&mut self,slot:usize,pending:&mut Pending)->Result<bool,Error> {
         if !pending.fenced {
-            let base=8192+slot*Self::FENCE_STRIDE;
+            let base=Self::FENCE_OFFSET+slot*Self::FENCE_STRIDE;
             let fences=[super::read_display_notifier(&self.commands,base)?,super::read_display_notifier(&self.commands,base+4)?,super::read_display_notifier(&self.commands,base+8)?];
             let mut value=fences[0];
             // GR and compute can complete independently. A drained FIFO or a

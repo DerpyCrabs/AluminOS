@@ -326,8 +326,14 @@ fn concurrent_namespaces_keep_dma_and_out_of_order_receipts_independent() {
     let (mut c,state,ns)=io_model();let other=c.namespace_info(9).unwrap();state.borrow_mut().io_delay=true;
     c.submit_write(&ns,0,&[1;4096]).unwrap();c.submit_write(&ns,8,&[2;4096]).unwrap();
     c.submit_write(&other,0,&[3;8192]).unwrap();c.submit_write(&other,16,&[4;4096]).unwrap();
-    assert_eq!(c.pending_io(),4);assert_eq!(c.submit_read(&ns,32,1),Err(Error::Busy));
-    assert_eq!(c.submit_flush(&ns),Err(Error::Busy));assert_eq!(state.borrow().io_commands.len(),4);
+    let extra = c.io_queue_depth() - 4;
+    for i in 0..extra { c.submit_read(&ns, 64 + i as u64, 1).unwrap(); }
+    assert_eq!(c.pending_io(),c.io_queue_depth());assert_eq!(c.submit_read(&ns,256,1),Err(Error::Busy));
+    assert_eq!(c.submit_flush(&ns),Err(Error::Busy));assert_eq!(state.borrow().io_commands.len(),c.io_queue_depth());
+    for i in (0..extra).rev() {
+        let index=state.borrow().io_pending.len()-1;state.borrow_mut().complete_io(index);
+        let result=c.poll_io().unwrap().unwrap();assert_eq!((result.namespace,result.sector,result.status),(1,64 + i as u64,0));
+    }
     for (nsid,sector) in [(9,16),(9,0),(1,8),(1,0)] {
         let index=state.borrow().io_pending.len()-1;state.borrow_mut().complete_io(index);
         let result=c.poll_io().unwrap().unwrap();assert_eq!((result.namespace,result.sector,result.status),(nsid,sector,0));
@@ -384,7 +390,7 @@ fn common_block_adapter_preserves_4k_neighbors_at_every_sector_offset() {
     let (c,state,_)=io_model();
     state.borrow_mut().disks.insert(9,vec![0xa7;1024*4096]);
     let mut disk=aluminos_nvme::block::Device::new(c,9).unwrap();
-    assert_eq!(disk.geometry().sectors,8192);assert_eq!(disk.queue_depth(),1);
+    assert_eq!(disk.geometry().sectors,8192);assert_eq!(disk.queue_depth(),15);
     assert_eq!(disk.max_transfer_sectors(),121);
     for sector in 0..16u64 {
         for count in 1..=9u32 {
@@ -392,7 +398,9 @@ fn common_block_adapter_preserves_4k_neighbors_at_every_sector_offset() {
             let mut payload=vec![(sector as u8).wrapping_add(count as u8);count as usize*512];
             let expected=payload.clone();disk.try_write(sector,&payload).unwrap();payload.fill(0xee);
             assert_eq!(disk.try_flush(),Err(BlockError::Busy));
-            assert_eq!(disk.try_read(64,1),Err(BlockError::Busy));
+            if sector % 8 != 0 || count % 8 != 0 {
+                assert_eq!(disk.try_read(64,1),Err(BlockError::Busy));
+            }
             let mut done=None;
             for _ in 0..3 {if let Some(c)=disk.poll().unwrap(){done=Some(c);break;}}
             assert_eq!(done,Some(Completion::Write{sector,sectors:count}));
@@ -419,11 +427,12 @@ fn common_block_adapter_preserves_4k_neighbors_at_every_sector_offset() {
 fn common_block_512_adapter_keeps_concurrency_and_original_receipts() {
     use aluminos_block::{BlockDevice,Completion,Error as BlockError};
     let (c,state,_)=io_model();let mut disk=aluminos_nvme::block::Device::new(c,1).unwrap();
-    assert_eq!(disk.queue_depth(),4);assert_eq!(disk.max_transfer_sectors(),128);
+    let depth=disk.queue_depth();
+    assert_eq!(depth,15);assert_eq!(disk.max_transfer_sectors(),128);
     state.borrow_mut().io_delay=true;
-    for sector in 0..4 {disk.try_write(sector,&[sector as u8;512]).unwrap();}
-    assert_eq!(disk.try_read(8,1),Err(BlockError::Busy));
-    for sector in (0..4).rev() {
+    for sector in 0..depth as u64 {disk.try_write(sector,&[sector as u8;512]).unwrap();}
+    assert_eq!(disk.try_read(depth as u64 + 8,1),Err(BlockError::Busy));
+    for sector in (0..depth as u64).rev() {
         let index=state.borrow().io_pending.len()-1;state.borrow_mut().complete_io(index);
         assert_eq!(disk.poll().unwrap(),Some(Completion::Write{sector,sectors:1}));
     }

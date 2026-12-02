@@ -4,7 +4,7 @@
 //! access the controller through this adapter during that interval.
 use alloc::vec::Vec;
 use aluminos_block::{BlockDevice, Completion, Error, Geometry};
-use crate::{controller::{Bus, Controller, Operation, IO_SLOTS}, identify::Namespace};
+use crate::{controller::{Bus, Controller, Operation}, identify::Namespace};
 
 enum Stage {
     Read { sector: u64, offset: usize, bytes: usize },
@@ -100,6 +100,9 @@ impl<'a,B: Bus> Device<'a,B> {
         let base = sector / factor * factor;
         let offset = sector - base;
         let length = (offset + u64::from(sectors)).div_ceil(factor) * factor;
+        if (base != sector || length != u64::from(sectors)) && self.controller.pending_io() != 0 {
+            return Err(Error::Busy);
+        }
         Ok((base,length as u32,offset as usize*512))
     }
     fn acquire(&mut self) -> Result<Option<Completion>, Error> {
@@ -132,13 +135,13 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
         self.controller.prepare_wait().map_err(map)
     }
     fn geometry(&self) -> Geometry { Geometry { sectors: self.namespace.sectors(), read_only: self.namespace.read_only() } }
-    fn queue_depth(&self) -> usize { if self.namespace.block_bytes() == 512 { IO_SLOTS } else { 1 } }
+    fn queue_depth(&self) -> usize { self.controller.io_queue_depth().max(1) }
     fn max_transfer_sectors(&self) -> u32 { self.max_sectors }
     fn supports_flush(&self) -> bool { true }
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
         let (base,length,offset) = self.range(sector,sectors)?;
         self.controller.submit_read(&self.namespace,base,length).map_err(map)?;
-        if self.namespace.block_bytes() != 512 {
+        if base != sector || length != sectors {
             self.stage = Some(Stage::Read { sector, offset, bytes: sectors as usize*512 });
         }
         Ok(())
@@ -151,7 +154,6 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
         let (base,length,offset) = self.range(sector,sectors)?;
         if base == sector && length == sectors {
             self.controller.submit_write(&self.namespace,sector,data).map_err(map)?;
-            if self.namespace.block_bytes() != 512 { self.stage = Some(Stage::Write { sector, sectors }); }
         } else {
             let mut owned = Vec::new();
             owned.try_reserve_exact(data.len()).map_err(|_| Error::Resources)?;

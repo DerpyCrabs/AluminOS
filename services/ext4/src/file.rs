@@ -356,7 +356,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                 None=>{self.state=JournalState::Inode(op,ranges);Ok(None)},
                 Some(inode)=>{
                     if inode.flags&0x80000==0||inode.mode&0xf000!=0x8000 {return Err(Error::Unsupported);}
-                    if inode.size%4096!=0||inode.size<1024*4096||inode.size>16384*4096 {return Err(Error::Unsupported);}
+                    if inode.size%4096!=0||inode.size<1024*4096||inode.size>131072*4096 {return Err(Error::Unsupported);}
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
                     let limit=inode.size/4096;
@@ -381,7 +381,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                     let admit=if self.clean {aluminos_ext4_journal_writer}else{aluminos_ext4_journal_recovery};
                     crate::status(unsafe {admit(image.superblock.as_ptr().cast(),image.superblock.len(),capacity,data.as_ptr().cast(),data.len(),image.inode_blocks,image.parameters.as_mut_ptr())})?;
                     if self.clean {image.bytes=data.into_vec().map_err(Error::Io)?;return Ok(Some(image));}
-                    if !(1024..=16384).contains(&image.parameters[1]) {return Err(Error::Unsupported);}
+                    if !(1024..=131072).contains(&image.parameters[1]) {return Err(Error::Unsupported);}
                     image.bytes.try_reserve_exact(image.parameters[1] as usize*4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
                 }
                 image.bytes.extend_from_slice(&data);

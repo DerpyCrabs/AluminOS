@@ -35,13 +35,33 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
    VkSurfaceCapabilitiesKHR caps;
    VkResult result = aluminos_wsi_surface_capabilities(instance, info->surface, &caps);
    if (result != VK_SUCCESS) return result;
-   if (info->flags || info->pNext || info->imageArrayLayers != 1 || info->minImageCount < caps.minImageCount ||
+   VkImageFormatListCreateInfo format_list = {0};
+   for (const VkBaseInStructure *ext = info->pNext; ext; ext = ext->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO:
+         format_list = *(const VkImageFormatListCreateInfo *)ext;
+         format_list.pNext = NULL;
+         break;
+#ifdef VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT
+      case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT:
+         break;
+#elif defined(VK_EXT_swapchain_maintenance1)
+      /* Vulkan headers normally declare the structure type as an enum. */
+      case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT:
+         break;
+#endif
+      default:
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
+   if ((info->flags & ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) || info->imageArrayLayers != 1 || info->minImageCount < caps.minImageCount ||
        (caps.maxImageCount && info->minImageCount > caps.maxImageCount) ||
        info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE ||
        info->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR || info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
        info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || !info->imageUsage ||
        (info->imageUsage & ~caps.supportedUsageFlags)) return VK_ERROR_INITIALIZATION_FAILED;
-   if (info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM)
+   if (info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM &&
+       info->imageFormat != VK_FORMAT_B8G8R8A8_SRGB && info->imageFormat != VK_FORMAT_R8G8B8A8_SRGB)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if (!info->imageExtent.width || !info->imageExtent.height ||
        info->imageExtent.width != caps.currentExtent.width || info->imageExtent.height != caps.currentExtent.height)
@@ -74,6 +94,10 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
       .mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
       .usage=info->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
       .sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
+   if (info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) {
+      image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      if (format_list.sType) image.pNext = &format_list;
+   }
    for (uint32_t i=0;i<image_count;i++) {
       result=ops->create(ops->context,&image,&chain->images[i].image,&chain->images[i].memory);
       if (result != VK_SUCCESS) {

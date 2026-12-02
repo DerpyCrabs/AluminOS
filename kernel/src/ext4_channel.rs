@@ -68,8 +68,8 @@ fn entry_name(name: &str) -> Result<String, Error> {
 }
 
 #[derive(Clone, Copy)]
-enum Lease { Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
-struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
+enum Lease { Vacant, Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
+struct Retirement { slots: alloc::vec::Vec<Lease>, error: Option<Error> }
 /// Owns one open description. Drop queues close without allocation or waiting.
 /// The scheduler reference names the fixed home, not the task that opened it.
 /// A channel and its running owner must outlive every file.
@@ -226,8 +226,8 @@ impl Drop for File<'_, '_> {
         {
             let _mask = Mask::new(self.channel.host);
             let mut retirement = self.channel.retirement.lock();
-            assert!(matches!(retirement.slots[self.slot], Some(Lease::Live(id)) if id == self.id));
-            retirement.slots[self.slot] = Some(Lease::Closing(self.id));
+            assert!(matches!(retirement.slots[self.slot], Lease::Live(id) if id == self.id));
+            retirement.slots[self.slot] = Lease::Closing(self.id);
         }
         self.channel.notify_owner(self.thread);
     }
@@ -287,7 +287,7 @@ pub struct Channel<'a> {
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
         Ok(Self { local_progress:spin::Once::new(),local_steps:AtomicUsize::new(0),local_replies:AtomicUsize::new(0),host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
-            retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
+            retirement: spin::Mutex::new(Retirement { slots: alloc::vec::Vec::new(), error: None }),
             locks: spin::Mutex::new(Default::default()),
             completion:None,
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
@@ -380,9 +380,9 @@ impl<'a> Channel<'a> {
         {
             let _mask = Mask::new(self.host);
             let mut retirement = self.retirement.lock();
-            if let Some(slot) = retirement.slots.iter_mut().find(|s| matches!(s, Some(Lease::Closing(_)))) {
-                let Some(Lease::Closing(file)) = *slot else { unreachable!() };
-                if let Ok(ticket) = self.mailbox.lock().submit(Request::Close(file)) { *slot = Some(Lease::Submitted(file, ticket)); }
+            if let Some(slot) = retirement.slots.iter_mut().find(|s| matches!(s, Lease::Closing(_))) {
+                let Lease::Closing(file) = *slot else { unreachable!() };
+                if let Ok(ticket) = self.mailbox.lock().submit(Request::Close(file)) { *slot = Lease::Submitted(file, ticket); }
             }
         }
         // Admit a bounded prefix before polling so independent readers can
@@ -409,15 +409,15 @@ impl<'a> Channel<'a> {
                 let mut retirement = self.retirement.lock();
                 let mut mailbox = self.mailbox.lock();
                 if mailbox.publish(reply).is_err() { crate::component_runtime::fatal("ext4 reply identity"); }
-                if let Some(index) = retirement.slots.iter().position(|s| matches!(s, Some(Lease::Submitted(_, id)) if *id == ticket)) {
-                    let Some(Lease::Submitted(file, _)) = retirement.slots[index] else { unreachable!() };
+                if let Some(index) = retirement.slots.iter().position(|s| matches!(s, Lease::Submitted(_, id) if *id == ticket)) {
+                    let Lease::Submitted(file, _) = retirement.slots[index] else { unreachable!() };
                     let error = match mailbox.take(ticket) {
                         Ok(Some(Ok(SessionEvent::Closed(actual)))) if actual == file => None,
                         Err(error) | Ok(Some(Err(error))) => Some(error),
                         _ => Some(Error::Corrupt),
                     };
                     if retirement.error.is_none() { retirement.error = error; }
-                    retirement.slots[index] = None;
+                    retirement.slots[index] = Lease::Vacant;
                 }
             }
             self.wakes.fetch_add(thread.wake(&self.replies, true), Ordering::Relaxed);
@@ -425,7 +425,7 @@ impl<'a> Channel<'a> {
         }
         false
     }
-    fn pending_closes(&self) -> bool { self.retirement.lock().slots.iter().any(|s| matches!(s, Some(Lease::Closing(_) | Lease::Submitted(..)))) }
+    fn pending_closes(&self) -> bool { self.retirement.lock().slots.iter().any(|s| matches!(s, Lease::Closing(_) | Lease::Submitted(..))) }
     pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); !self.pending_closes() && self.mailbox.lock().outstanding() == 0 }
     /// Permanently close admission before the caller joins the device owner.
     /// Idle alone is insufficient: a live file can submit more I/O or queue a
@@ -437,13 +437,13 @@ impl<'a> Channel<'a> {
         let retirement=self.retirement.lock();
         let mailbox=self.mailbox.lock();
         let locks=self.locks.lock();
-        if retirement.slots.iter().any(Option::is_some)||mailbox.outstanding()!=0||locks.entries().next().is_some(){return Err(Error::State)}
+        if retirement.slots.iter().any(|slot| !matches!(slot, Lease::Vacant))||mailbox.outstanding()!=0||locks.entries().next().is_some(){return Err(Error::State)}
         if let Some(error)=retirement.error{return Err(error)}
         self.sealed.store(true,Ordering::Release);Ok(())
     }
     pub fn retirement_status(&self) -> (usize, Option<Error>) {
         let _mask = Mask::new(self.host); let retirement = self.retirement.lock();
-        (retirement.slots.iter().flatten().count(), retirement.error)
+        (retirement.slots.iter().filter(|slot| !matches!(slot, Lease::Vacant)).count(), retirement.error)
     }
     pub fn open_owned_kind<'c>(&'c self, thread: &'c dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'a>, Error> {
         self.own_open(thread, || self.open_authorized(thread,path,kind,follow,None))
@@ -463,15 +463,22 @@ impl<'a> Channel<'a> {
             let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
             if self.sealed.load(Ordering::Acquire){return Err(Error::State)}
             if let Some(error) = retirement.error { return Err(error) }
-            let index = retirement.slots.iter().position(Option::is_none).ok_or(Error::Io(aluminos_block::Error::Resources))?;
-            retirement.slots[index] = Some(Lease::Reserved); index
+            if let Some(index) = retirement.slots.iter().position(|slot| matches!(slot, Lease::Vacant)) {
+                retirement.slots[index] = Lease::Reserved;
+                index
+            } else {
+                retirement.slots.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                let index = retirement.slots.len();
+                retirement.slots.push(Lease::Reserved);
+                index
+            }
         };
         let result = open();
         let _mask = Mask::new(self.host);
         let mut retirement = self.retirement.lock();
         match result {
-            Ok((id,opened_metadata)) => { retirement.slots[slot] = Some(Lease::Live(id)); Ok(File { channel: self, thread, slot, id, opened_metadata }) },
-            Err(error) => { retirement.slots[slot] = None; Err(error) },
+            Ok((id,opened_metadata)) => { retirement.slots[slot] = Lease::Live(id); Ok(File { channel: self, thread, slot, id, opened_metadata }) },
+            Err(error) => { retirement.slots[slot] = Lease::Vacant; Err(error) },
         }
     }
     pub fn wait_for_work(&self, thread: &dyn Thread, stopping: &mut dyn FnMut() -> bool) {
@@ -482,7 +489,7 @@ impl<'a> Channel<'a> {
     pub(crate) fn completion_event(&self)->Option<&alloc::sync::Arc<crate::completion_event::Event>>{self.completion.as_ref()}
     pub(crate) fn queued_work(&self)->bool{
         let _mask=Mask::new(self.host);
-        self.retirement.lock().slots.iter().any(|s|matches!(s,Some(Lease::Closing(_)))) || self.mailbox.lock().queued()
+        self.retirement.lock().slots.iter().any(|s|matches!(s,Lease::Closing(_))) || self.mailbox.lock().queued()
     }
     pub fn notify_owner(&self, thread: &dyn Thread) {
         assert!(self.admits(thread));thread.wake(&self.requests,false);
@@ -615,7 +622,7 @@ impl Channel<'_> {
         thread.yield_now();
         {
             let _mask = Mask::new(self.host);
-            assert!(matches!(self.retirement.lock().slots[slot], Some(Lease::Closing(_))));
+            assert!(matches!(self.retirement.lock().slots[slot], Lease::Closing(_)));
             assert_eq!(self.mailbox.lock().outstanding(), aluminos_ext4::owner::MAX_REQUESTS);
         }
         for ticket in tickets.into_iter().flatten() {

@@ -17,8 +17,9 @@ impl Keyboard {
         }
         for (old,new,state) in [(&self.held[2..],&bytes[2..],KeyState::Released),(&bytes[2..],&self.held[2..],KeyState::Pressed)] {
             for (i,&usage) in old.iter().enumerate() {
-                if usage!=0 && !new.contains(&usage) && !old[..i].contains(&usage) {
-                    if let Some(key)=key(usage) {events[count]=Event::Key{key,state};count+=1;}
+                if let Some(mapped)=key(usage) {
+                    if new.iter().chain(&old[..i]).any(|&u|key(u)==Some(mapped)) {continue;}
+                    events[count]=Event::Key{key:mapped,state};count+=1;
                 }
             }
         }
@@ -34,10 +35,19 @@ fn key(usage:u8)->Option<Key> {
         30..=39=>Key::Us(b"1234567890"[(usage-30) as usize] as char),
         40=>Key::Enter,41=>Key::Escape,42=>Key::Backspace,43=>Key::Tab,44=>Key::Us(' '),
         45..=49=>Key::Us(b"-=[]\\"[(usage-45) as usize] as char),
+        50=>Key::Us('#'),
         51..=56=>Key::Us(b";'`,./"[(usage-51) as usize] as char),
         57=>Key::CapsLock,58..=69=>Key::Function(usage-57),71=>Key::ScrollLock,
         73=>Key::Insert,74=>Key::Home,75=>Key::PageUp,76=>Key::Delete,77=>Key::End,78=>Key::PageDown,
         79=>Key::Right,80=>Key::Left,81=>Key::Down,82=>Key::Up,83=>Key::NumLock,
+        84..=87=>Key::Us(b"/*-+"[(usage-84) as usize] as char),88=>Key::Enter,
+        89..=99=>Key::Us(b"1234567890."[(usage-89) as usize] as char),
+        100=>Key::Us('\\'),102=>Key::Power,103|134=>Key::Us('='),
+        104..=115=>Key::Function(usage-91),
+        127=>Key::Media(aluminos_input::MediaKey::Mute),
+        128=>Key::Media(aluminos_input::MediaKey::VolumeUp),
+        129=>Key::Media(aluminos_input::MediaKey::VolumeDown),
+        133=>Key::Us(','),
         0xe0=>Key::LeftControl,0xe1=>Key::LeftShift,0xe2=>Key::LeftAlt,0xe3=>Key::LeftMeta,
         0xe4=>Key::RightControl,0xe5=>Key::RightShift,0xe6=>Key::RightAlt,0xe7=>Key::RightMeta,
         _=>return None,
@@ -521,5 +531,28 @@ impl ConsumerButtons {
         let mut length = self.bits.div_ceil(8);
         if let Some(id) = self.id { report[0] = id; length += 1; }
         let _ = self.input(&report[..length], sink);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn keypad_enter_holds_enter_until_both_keys_are_released() {
+        #[derive(Default)]
+        struct Sink(alloc::vec::Vec<Event>);
+        impl InputSink for Sink {
+            fn batch(&mut self, events: &[Event]) { self.0.extend_from_slice(events); }
+        }
+        let mut keyboard = Keyboard::default();
+        let mut sink = Sink::default();
+        for [first, second] in [[40, 0], [40, 88], [88, 0], [0, 0]] {
+            keyboard.report(&[0, 0, first, second, 0, 0, 0, 0], &mut sink).unwrap();
+        }
+        assert_eq!(sink.0.as_slice(), &[
+            Event::Key { key: Key::Enter, state: KeyState::Pressed },
+            Event::Key { key: Key::Enter, state: KeyState::Released },
+        ]);
     }
 }

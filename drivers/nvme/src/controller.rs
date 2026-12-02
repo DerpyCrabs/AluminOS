@@ -4,7 +4,7 @@ mod io;
 pub use io::{Cancelled, IoCompletion, Operation};
 use crate::{queue::Pair, wire::{Capabilities, Command, Completion}, Error, Result};
 pub const PAGE: usize = 4096;
-pub const IO_SLOTS: usize = 4;
+pub const IO_SLOTS: usize = 16;
 pub const IO_PAYLOAD_BYTES: usize = 16 * PAGE;
 const PRP_LISTS: usize = 5 * PAGE + IO_SLOTS * IO_PAYLOAD_BYTES;
 pub const DMA_BYTES: usize = PRP_LISTS + IO_SLOTS * PAGE;
@@ -85,6 +85,7 @@ impl<B: Bus> Controller<B> {
     }
     fn bus(&mut self) -> &mut B { self.bus.as_mut().unwrap() }
     pub fn capabilities(&self) -> Capabilities { self.caps }
+    pub fn io_queue_depth(&self) -> usize { self.io.as_ref().map_or(0, Pair::capacity) }
     fn wait_status(&mut self, mask: u32, value: u32, fatal: bool) -> Result<()> {
         let start = self.bus().now_ns();
         for _ in 0..POLL_LIMIT {
@@ -191,7 +192,7 @@ impl<B: Bus> Controller<B> {
     pub fn configure_io(&mut self) -> Result<crate::identify::ControllerInfo> {
         if self.failed || !self.armed { return Err(Error::Controller); }
         if self.io.is_some() { return Err(Error::Busy); }
-        let entries = self.caps.queue_entries.min(16);
+        let entries = self.caps.queue_entries.min(32);
         let pair = Pair::<IO_SLOTS>::new(1, entries)?;
         let bar_bytes = self.bus().bar_bytes();
         self.caps.doorbell(1, true, bar_bytes)?;

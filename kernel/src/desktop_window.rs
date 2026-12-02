@@ -108,7 +108,7 @@ static SDL_APPLICATION: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->bool {
     let Some(e)=endpoint() else{return false};
-    if !matches!(application, 3 | 4) || SDL_APPLICATION.compare_exchange(0, (source << 8) | u64::from(application), Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    if application == 0 || SDL_APPLICATION.compare_exchange(0, (source << 8) | u64::from(application), Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
     match e {
         Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
         Endpoint::Nvidia{owner,info,mode}=>{

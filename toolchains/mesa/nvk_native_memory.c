@@ -17,9 +17,9 @@ struct native_physical {
    struct aluminos_nvk_memory_ops callbacks;
    atomic_bool active, lost;
 };
-#define NATIVE_PENDING_CAPACITY 8
-#define NATIVE_GARBAGE_COUNT 64
-#define NATIVE_GARBAGE_BYTES (UINT64_C(16) * 1024 * 1024)
+#define NATIVE_PENDING_CAPACITY 32
+#define NATIVE_GARBAGE_COUNT 256
+#define NATIVE_GARBAGE_BYTES (UINT64_C(64) * 1024 * 1024)
 struct native_pending {
    uint64_t serial, cookie;
    bool video;
@@ -2177,22 +2177,22 @@ static bool qualify_queued_callbacks(bool fail_ready)
    for (unsigned i=0;i<NATIVE_PENDING_CAPACITY;i++)
       ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS;
    uint64_t serial=0,refs=0;
-   ok &= aluminos_nvk_pending_submission(&d->base,&serial,&refs)==VK_SUCCESS && serial==8 && refs==8;
-   ok &= f.accepted==8 && !f.polls && f.commands.refcnt==9;
+   ok &= aluminos_nvk_pending_submission(&d->base,&serial,&refs)==VK_SUCCESS && serial==NATIVE_PENDING_CAPACITY && refs==NATIVE_PENDING_CAPACITY;
+   ok &= f.accepted==NATIVE_PENDING_CAPACITY && !f.polls && f.commands.refcnt==NATIVE_PENDING_CAPACITY+1;
    unsigned polls_before=f.polls;
-   ok &= poll_submission(d,2)==VK_NOT_READY && f.commands.refcnt==9 && f.polls==polls_before+1;
+   ok &= poll_submission(d,2)==VK_NOT_READY && f.commands.refcnt==NATIVE_PENDING_CAPACITY+1 && f.polls==polls_before+1;
    ok &= poll_submission(d,0)==VK_ERROR_UNKNOWN;
-   ok &= poll_submission(d,9)==VK_ERROR_UNKNOWN;
+   ok &= poll_submission(d,NATIVE_PENDING_CAPACITY+1)==VK_ERROR_UNKNOWN;
    f.ready=1;
-   ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && d->pending_length==8 && f.accepted==9;
+   ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && d->pending_length==NATIVE_PENDING_CAPACITY && f.accepted==NATIVE_PENDING_CAPACITY+1;
    ok &= poll_submission(d,1)==VK_SUCCESS;
    f.ready=4;
    polls_before=f.polls;
-   ok &= poll_submission(d,4)==VK_SUCCESS && d->completed_serial==4 && d->pending_length==5 && f.commands.refcnt==6 && f.polls==polls_before+1;
+   ok &= poll_submission(d,4)==VK_SUCCESS && d->completed_serial==4 && d->pending_length==NATIVE_PENDING_CAPACITY-3 && f.commands.refcnt==NATIVE_PENDING_CAPACITY-2 && f.polls==polls_before+1;
    ok &= poll_submission(d,5)==VK_NOT_READY;
    /* Rejected begin publishes nothing; retry cannot duplicate a receipt. */
    f.reject_once=true;
-   ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && f.rejected==1 && f.accepted==10 && d->pending_length==1;
+   ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && f.rejected==1 && f.accepted==NATIVE_PENDING_CAPACITY+2 && d->pending_length==1;
    f.ready=f.accepted;
    ok &= context_exec(&video.base,NULL,1,&exec)==VK_SUCCESS && d->pending_length==1 && d->pending[d->pending_head].video;
    f.ready=f.accepted;

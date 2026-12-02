@@ -74,7 +74,11 @@ fn cid_wrap_skips_a_long_running_command() {
 }
 #[test]
 fn queue_sizes_include_full_wire_range_but_always_reserve_an_empty_slot() {
-    assert!(Pair::<0>::new(1,4).is_err());assert!(Pair::<4>::new(1,4).is_err());
+    assert!(Pair::<0>::new(1,4).is_err());
+    let mut bounded = Pair::<4>::new(1,4).unwrap();
+    assert_eq!(bounded.capacity(), 3);
+    for _ in 0..3 { bounded.submit(Command::new(2,0,1)).unwrap(); }
+    assert_eq!(bounded.submit(Command::new(2,0,1)), Err(Error::Busy));
     for entries in [0,1,65537,u32::MAX] { assert!(Pair::<1>::new(1,entries).is_err()); }
     for entries in [2,3,16,65536] { assert!(Pair::<1>::new(1,entries).is_ok()); }
 }

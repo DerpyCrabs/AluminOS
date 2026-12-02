@@ -109,13 +109,16 @@ VkResult aluminos_wsi_surface_formats(uint32_t *count, VkSurfaceFormatKHR *forma
    static const VkSurfaceFormatKHR supported[] = {
       {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
       {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+      {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
    };
    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
-   if (!formats) { *count=2; return VK_SUCCESS; }
-   uint32_t written = *count < 2 ? *count : 2;
+   const uint32_t available = sizeof(supported) / sizeof(supported[0]);
+   if (!formats) { *count=available; return VK_SUCCESS; }
+   uint32_t written = *count < available ? *count : available;
    memcpy(formats, supported, written * sizeof(*formats));
    *count = written;
-   return written < 2 ? VK_INCOMPLETE : VK_SUCCESS;
+   return written < available ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VkResult aluminos_wsi_surface_present_modes(VkInstance instance, VkSurfaceKHR handle, uint32_t *count, VkPresentModeKHR *modes)

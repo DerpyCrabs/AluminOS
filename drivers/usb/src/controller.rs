@@ -94,7 +94,7 @@ pub struct Controller<B:Bus> {
     bulk_regions:bulk_regions::Pool,
     commands:Producer,events:Consumer,slots:[Option<Slot>;SLOTS+1],
     command_wait:Option<u64>,command_result:Option<Trb>,control_wait:Option<PendingControl>,control_result:Option<Result<usize>>,
-    pending_ports:u32,output:VecDeque<Event>,failed:bool,interrupts:bool,stopped:bool,
+    pending_ports:u64,output:VecDeque<Event>,failed:bool,interrupts:bool,stopped:bool,
     connected:u64,disconnected:u64,leds:u8,next_generation:u64,bulk_sequence:u64,max_streams:u16,bulk_wait:Vec<PendingBulk>,audio_wait:Vec<audio::Wait>,
 }
 impl<B:Bus> Controller<B> {
@@ -117,7 +117,7 @@ impl<B:Bus> Controller<B> {
         let hcs=bus.read_reg(4)?;
         let ports=(hcs>>24) as u8;
         let scratchpads = scratchpad_count(bus.read_reg(8)?);
-        if hcs&255==0 || ports==0 || ports>16 || scratchpads > SCRATCHPAD_LIMIT {return Err(Error::Unsupported);}
+        if hcs&255==0 || ports==0 || ports>32 || scratchpads > SCRATCHPAD_LIMIT {return Err(Error::Unsupported);}
         let hcc=bus.read_reg(0x10)?;
         if hcc&1==0 {return Err(Error::Unsupported);}
         let context=if hcc&4!=0 {64}else{32};

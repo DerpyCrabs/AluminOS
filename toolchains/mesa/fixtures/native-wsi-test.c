@@ -60,11 +60,14 @@ int main(void) {
    assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},&allocator,&surface)==VK_ERROR_OUT_OF_HOST_MEMORY);
    assert(!surface && !owner.leases && !memory.count);
    uint32_t count=0;
-   assert(aluminos_wsi_surface_formats(&count,NULL)==VK_SUCCESS && count==2);
-   VkSurfaceFormatKHR formats[2]; memset(formats,0,sizeof(formats)); count=1;
+   assert(aluminos_wsi_surface_formats(&count,NULL)==VK_SUCCESS && count==4);
+   VkSurfaceFormatKHR formats[4]; memset(formats,0,sizeof(formats)); count=1;
    assert(aluminos_wsi_surface_formats(&count,formats)==VK_INCOMPLETE && count==1);
    assert(formats[0].format==VK_FORMAT_B8G8R8A8_UNORM && formats[1].format==VK_FORMAT_UNDEFINED);
-   count=2; assert(aluminos_wsi_surface_formats(&count,formats)==VK_SUCCESS && count==2);
+   count=4; assert(aluminos_wsi_surface_formats(&count,formats)==VK_SUCCESS && count==4);
+   assert(formats[0].format==VK_FORMAT_B8G8R8A8_UNORM && formats[1].format==VK_FORMAT_R8G8B8A8_UNORM);
+   assert(formats[2].format==VK_FORMAT_B8G8R8A8_SRGB && formats[3].format==VK_FORMAT_R8G8B8A8_SRGB);
+   for (uint32_t i=0;i<count;i++) assert(formats[i].colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
    memory.reject=false;owner.extent=(VkExtent2D){1280,720};
    assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},&allocator,&surface)==VK_SUCCESS);
    VkPresentModeKHR mode=VK_PRESENT_MODE_IMMEDIATE_KHR; count=0;

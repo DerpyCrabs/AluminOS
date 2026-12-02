@@ -133,7 +133,7 @@ pub(crate) fn start_desktop(scanout:Option<usize>,owner:*mut c_void,snapshot:cra
  install(Graphics::Desktop{owner,snapshot,output},&INTEL_PROVIDER,alloc::vec![screen],Vec::new(),frames);
 }
 pub(crate) fn start_nvidia_desktop(owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo,mode:Output,frames:&'static crate::frame_owner::Frames){
- let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output:core::ptr::null_mut(),intel:false},immediate_present:false});
+ let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output:core::ptr::null_mut(),intel:false},immediate_present:true});
  install(Graphics::NvidiaDesktop{owner,info},&WINDOW_PROVIDER,alloc::vec![screen],Vec::new(),frames);
 }
 fn install(gpu:Graphics,provider:&'static Provider,screens:Vec<Arc<Screen>>,inputs:Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
@@ -338,6 +338,16 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
  }
  while let Some(mut event)=crate::desktop_window::next_window_input(){
      let Some(w)=window(s,event.window) else{continue;};
+     if event.kind==2 && event.flags==0 {
+         let previous=s.position;
+         s.position=[event.x,event.y];
+         if w.relative.load(Ordering::Acquire) {
+             event.x-=previous[0];
+             event.y-=previous[1];
+             if event.x==0.0 && event.y==0.0 {continue;}
+             event.flags=1;
+         }
+     }
      if event.kind==7 {
          crate::arch::runtime::with_local_interrupts_masked(||{
              let mut bounds=w.geometry.lock();

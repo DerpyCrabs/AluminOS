@@ -26,7 +26,7 @@ static void notify_completion(struct native_completion *c)
 {
    if (c && c->event_ops) c->event_ops->notify(c->event_owner);
 }
-#define NATIVE_TIMELINE_CAPACITY 8
+#define NATIVE_TIMELINE_CAPACITY 64
 struct native_sync {
    struct vk_sync base;
    mtx_t mutex;
@@ -458,6 +458,7 @@ static bool qualify_timeline_queue(void)
    struct native_sync timeline;
    if (vk_sync_init(NULL, &timeline.base, &aluminos_nvk_sync_type, VK_SYNC_IS_TIMELINE, 0) != VK_SUCCESS) return false;
    struct deferred_probe probes[NATIVE_TIMELINE_CAPACITY + 1];
+   const unsigned overflow = NATIVE_TIMELINE_CAPACITY + 1;
    bool ok = true;
    for (unsigned i = 0; i < NATIVE_TIMELINE_CAPACITY + 1; i++) {
       probes[i] = (struct deferred_probe) { .sync = &timeline, .receipt = i + 1 };
@@ -467,37 +468,37 @@ static bool qualify_timeline_queue(void)
       ok &= aluminos_nvk_sync_defer(&timeline.base, i + 1, &probes[i], poll_probe, i + 1) == VK_SUCCESS;
    for (unsigned i = 0; i < NATIVE_TIMELINE_CAPACITY; i++)
       ok &= probes[i].polls == 0;
-   ok &= vk_sync_wait(NULL, &timeline.base, 9, VK_SYNC_WAIT_PENDING, 0) == VK_TIMEOUT;
+   ok &= vk_sync_wait(NULL, &timeline.base, overflow, VK_SYNC_WAIT_PENDING, 0) == VK_TIMEOUT;
    ok &= probes[0].polls == 0;
-   ok &= aluminos_nvk_sync_defer(&timeline.base, 9, &probes[8], poll_probe, 9) == VK_NOT_READY;
+   ok &= aluminos_nvk_sync_defer(&timeline.base, overflow, &probes[NATIVE_TIMELINE_CAPACITY], poll_probe, overflow) == VK_NOT_READY;
    uint64_t receipt = 0, value = 0;
    ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base, 1, &probes[0], poll_probe, false, &receipt) == VK_SUCCESS && receipt == 1;
    ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base, 2, &probes[1], poll_probe, false, &receipt) == VK_SUCCESS && receipt == 2;
    ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base, 2, &probes[0], poll_probe, false, &receipt) == VK_NOT_READY;
-   ok &= vk_sync_wait(NULL, &timeline.base, 8, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS;
+   ok &= vk_sync_wait(NULL, &timeline.base, NATIVE_TIMELINE_CAPACITY, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS;
    atomic_store(&probes[0].result, VK_SUCCESS);
    ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_SUCCESS && value == 1;
    unsigned later_polls = probes[1].polls;
    ok &= vk_sync_wait(NULL, &timeline.base, 1, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
    ok &= probes[1].polls == later_polls;
    ok &= vk_sync_wait(NULL, &timeline.base, 2, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
-   ok &= aluminos_nvk_sync_defer(&timeline.base, 9, &probes[8], poll_probe, 9) == VK_SUCCESS;
+   ok &= aluminos_nvk_sync_defer(&timeline.base, overflow, &probes[NATIVE_TIMELINE_CAPACITY], poll_probe, overflow) == VK_SUCCESS;
    atomic_store(&probes[1].result, VK_ERROR_DEVICE_LOST);
    ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_ERROR_DEVICE_LOST;
    atomic_store(&probes[1].result, VK_SUCCESS);
-   for (unsigned i = 2; i < 9; i++) atomic_store(&probes[i].result, VK_SUCCESS);
-   ok &= vk_sync_wait(NULL, &timeline.base, 9, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
-   ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_SUCCESS && value == 9;
+   for (unsigned i = 2; i < overflow; i++) atomic_store(&probes[i].result, VK_SUCCESS);
+   ok &= vk_sync_wait(NULL, &timeline.base, overflow, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
+   ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_SUCCESS && value == overflow;
    for (unsigned i = 0; i < NATIVE_TIMELINE_CAPACITY; i++) {
       atomic_store(&probes[i].result, VK_NOT_READY);
-      ok &= aluminos_nvk_sync_defer(&timeline.base, 10 + i, &probes[i], poll_probe, i + 1) == VK_SUCCESS;
+      ok &= aluminos_nvk_sync_defer(&timeline.base, overflow + 1 + i, &probes[i], poll_probe, i + 1) == VK_SUCCESS;
    }
    for (unsigned i = 0; i < NATIVE_TIMELINE_CAPACITY; i++) atomic_store(&probes[i].result, VK_SUCCESS);
-   ok &= aluminos_nvk_sync_defer(&timeline.base, 18, &probes[8], poll_probe, 9) == VK_SUCCESS;
-   ok &= vk_sync_signal(NULL, &timeline.base, 20) == VK_SUCCESS;
-   ok &= aluminos_nvk_sync_defer(&timeline.base, 19, &probes[8], poll_probe, 9) == VK_ERROR_UNKNOWN;
+   ok &= aluminos_nvk_sync_defer(&timeline.base, 2 * overflow, &probes[NATIVE_TIMELINE_CAPACITY], poll_probe, overflow) == VK_SUCCESS;
+   ok &= vk_sync_signal(NULL, &timeline.base, 2 * overflow + 2) == VK_SUCCESS;
+   ok &= aluminos_nvk_sync_defer(&timeline.base, 2 * overflow + 1, &probes[NATIVE_TIMELINE_CAPACITY], poll_probe, overflow) == VK_ERROR_UNKNOWN;
    /* Finish also releases an unfinished chain. */
-   ok &= aluminos_nvk_sync_defer(&timeline.base, 21, &probes[8], poll_probe, 9) == VK_SUCCESS;
+   ok &= aluminos_nvk_sync_defer(&timeline.base, 2 * overflow + 3, &probes[NATIVE_TIMELINE_CAPACITY], poll_probe, overflow) == VK_SUCCESS;
    vk_sync_finish(NULL, &timeline.base);
    return ok;
 }

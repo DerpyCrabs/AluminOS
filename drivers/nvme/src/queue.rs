@@ -34,12 +34,13 @@ pub struct Pair<const N: usize> {
 }
 impl<const N: usize> Pair<N> {
     pub fn new(id: u16, entries: u32) -> Result<Self> {
-        if !(2..=65536).contains(&entries) || N == 0 || N >= entries as usize {
+        if !(2..=65536).contains(&entries) || N == 0 || N >= 65536 {
             return Err(Error::Bounds);
         }
         Ok(Self { id, entries, published: 0, consumed: 0, next_cid: 0,
             cq_head: 0, phase: true, failed: false, pending: [None; N] })
     }
+    pub fn capacity(&self) -> usize { N.min((self.entries - 1) as usize) }
     pub fn pending(&self) -> usize { self.pending.iter().filter(|p| p.is_some()).count() }
     pub fn cq_index(&self) -> u16 { self.cq_head as u16 }
     pub fn phase(&self) -> bool { self.phase }

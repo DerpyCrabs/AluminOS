@@ -3,7 +3,7 @@
 //! apply their usual local IRQ masking policy to short channel operations.
 use alloc::{sync::Arc,vec::Vec};
 use aluminos_block::{BlockDevice,Completion,Error,Geometry};
-const SLOTS:usize=4;
+const SLOTS:usize=crate::controller::IO_SLOTS;
 pub trait Notify:Send+Sync {fn request(&self);fn completion(&self);}
 #[derive(Debug)]
 pub enum Request {Read{sector:u64,sectors:u32},Write{sector:u64,data:Vec<u8>},Flush}

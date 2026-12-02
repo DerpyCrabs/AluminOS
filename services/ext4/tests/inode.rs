@@ -470,7 +470,7 @@ fn session_handle_capacity_is_bounded_and_closed_slots_are_reusable() {
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (handle,trace)=open_handle();let (mut session,first)=ReadSession::from_handle(handle).unwrap();
     let mut ids=vec![first];
-    for _ in 1..64 {
+    for _ in 1..1024 {
         session.open_inode(12).unwrap();
         let SessionEvent::Opened(id,_)=session_poll(&mut session,&trace) else {panic!("open")};ids.push(id);
     }
