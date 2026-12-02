@@ -1,4 +1,4 @@
-//! Milestone M0+M1 Win64 PE32+ runtime inside AluminOS's single address space.
+//! Milestone M0+M1+M2 Win64 PE32+ runtime inside AluminOS's single address space.
 #![allow(unused_unsafe)]
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
 use aluminos_acpi::host::Host;
@@ -8,7 +8,7 @@ use aluminos_native_services::{
 };
 use aluminos_scheduler::{Exit, JoinHandle, Scheduler, Task, Thread as _, WaitToken};
 use aluminos_win64::{
-    abi::{VehRegistry, Win32Api},
+    abi::{VehRegistry, Win32Api, is_vulkan_dll},
     loader::LoadedImagePlan,
     pe::{ImportSymbol, PeImage, SectionAccess},
     seh::{
@@ -17,11 +17,21 @@ use aluminos_win64::{
     },
     sync::{INFINITE, NtSyncEngine, WAIT_FAILED, WAIT_TIMEOUT, WaitPoll},
     teb::{Peb, Teb},
+    vulkan::{
+        VK_KHR_WIN32_SURFACE_NAME, VkExtensionProperties, VkWin32SurfaceCreateInfoKHR,
+        VulkanSpecial, classify_vulkan_proc, make_extension_properties, rewrite_instance_extensions,
+    },
+    window::{
+        ClassId, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SETFOCUS, WM_SIZE, WinMsg, WinPoint, WinRect, WindowManager,
+    },
 };
 use core::{
     alloc::Layout as AllocLayout,
+    ffi::{c_char, c_void},
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -29,11 +39,18 @@ use crate::{
     arch::{
         memory::owned::{OwnedReservation, ReservationAccess},
         win64::{
-            Win64TrapFrame, call_win64_callback, call_win64_with_exit, clear_pf_handler,
-            exit_win64_thread, install_pf_handler, is_supported, win64_fn, with_kernel_gs,
+            Win64TrapFrame, alloc_sysv_int_thunk, call_win64_callback, call_win64_with_exit,
+            clear_pf_handler, exit_win64_thread, install_pf_handler, is_supported,
+            reset_sysv_thunks, win64_fn, with_kernel_gs,
         },
     },
     frame_owner::Frames,
+    native_window::{
+        Geometry, Input as NativeInput, Output as NativeOutput, aluminos_window_v1_create,
+        aluminos_window_v1_destroy, aluminos_window_v1_output, aluminos_window_v1_poll,
+        aluminos_window_v1_title, aluminos_window_v1_visible, aluminos_window_v1_vulkan_proc,
+        aluminos_window_v1_vulkan_support, aluminos_window_v1_vulkan_surface,
+    },
     personality_backend::Backend,
     thread_runtime::{ClockIrq, PageStack, ProbeTls},
 };
@@ -65,6 +82,27 @@ const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const PROCESS_HEAP_HANDLE: u64 = 0x0000_0000_1000_0001;
 const STATUS_ARITHMETIC_RFLAGS: u64 = 0x0000_0DD5;
 const ADAPTIVE_SPIN_NS: u64 = 250_000;
+const WIN64_MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+const CW_USEDEFAULT: i32 = i32::MIN;
+
+const HMOD_KERNEL32: u64 = 0x7FFF_0001_0000;
+const HMOD_NTDLL: u64 = 0x7FFF_0002_0000;
+const HMOD_USER32: u64 = 0x7FFF_0003_0000;
+const HMOD_GDI32: u64 = 0x7FFF_0004_0000;
+const HMOD_WINMM: u64 = 0x7FFF_0005_0000;
+const HMOD_ADVAPI32: u64 = 0x7FFF_0006_0000;
+const HMOD_BCRYPT: u64 = 0x7FFF_0007_0000;
+const HMOD_VULKAN1: u64 = 0x7FFF_0008_0000;
+
+unsafe extern "C" {
+    fn aluminos_libc_thread_create(
+        stack: usize,
+        entry: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn pthread_detach(thread: *mut c_void) -> i32;
+}
 
 struct HostEnv {
     host: &'static BootstrapHost,
@@ -73,6 +111,7 @@ struct HostEnv {
 
 static HOST_ENV: spin::Once<HostEnv> = spin::Once::new();
 static BACKEND_PTR: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
+static LAUNCH_RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: spin::Mutex<Option<Win64Process>> = spin::Mutex::new(None);
 static SYNC_ENGINE: spin::Mutex<Option<NtSyncEngine>> = spin::Mutex::new(None);
 static SYNC_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -130,6 +169,14 @@ struct Win64Process {
     image_end: u64,
     pid: u64,
     peb_va: u64,
+    launch_source: u64,
+    desktop_started: bool,
+    last_vk_instance: u64,
+    windows: WindowManager,
+    native_window_ids: Vec<u64>,
+    current_dir: String,
+    exe_path: String,
+    env_vars: BTreeMap<String, String>,
     tls_template: Vec<u8>,
     tls_zero_fill: usize,
     tls_callbacks: Vec<u64>,
@@ -230,9 +277,17 @@ fn choose_worker_cpu() -> usize {
     if cpus <= 1 {
         return 0;
     }
-    // Spread Win64 worker threads across AP cores (1..cpus), keeping CPU 0 for foreground.
-    let idx = NEXT_WORKER_CPU.fetch_add(1, Ordering::Relaxed);
-    1 + (idx % (cpus - 1))
+    let current = crate::arch::runtime::current_cpu_index().unwrap_or(0);
+    // Spread Win64 worker threads across AP cores (1..cpus), avoiding both CPU 0
+    // (desktop compositor) and the calling thread's own core when >= 3 CPUs exist.
+    for _ in 0..cpus {
+        let idx = NEXT_WORKER_CPU.fetch_add(1, Ordering::Relaxed);
+        let candidate = 1 + (idx % (cpus - 1));
+        if cpus <= 2 || candidate != current {
+            return candidate;
+        }
+    }
+    1
 }
 
 pub(crate) fn spawn_pending_on_home(
@@ -343,6 +398,37 @@ fn run_win64_worker(job: PendingWorker) {
     finish_worker_tid(job.tid, exit_code);
 }
 
+struct LaunchJob {
+    path: String,
+    source: u64,
+}
+
+unsafe extern "C" fn run_win64_process_thread(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: pointer came from Box::into_raw in launch() and is consumed once here.
+    let job = unsafe { Box::from_raw(arg.cast::<LaunchJob>()) };
+    if let Some(env) = HOST_ENV.get() {
+        let start_ns = Host::now_ns(env.host);
+        match run_pe_file(env, &job.path, job.source) {
+            Ok(code) => {
+                let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-run path={} exit={code} elapsed_us={elapsed_us}",
+                    job.path
+                ));
+            }
+            Err(reason) => {
+                let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-run path={} error={reason} elapsed_us={elapsed_us}",
+                    job.path
+                ));
+            }
+        }
+    }
+    LAUNCH_RUNNING.store(false, Ordering::Release);
+    ptr::null_mut()
+}
+
 pub(crate) fn launch(arguments: &[u8]) -> bool {
     if !is_supported() {
         crate::application_runtime::log_line(format_args!(
@@ -370,29 +456,49 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
         ));
         return false;
     }
-    let Some(env) = HOST_ENV.get() else {
+    if HOST_ENV.get().is_none() {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-run path={path} error=host-not-installed"
         ));
         return false;
-    };
-    let start_ns = Host::now_ns(env.host);
-    match run_pe_file(env, path) {
-        Ok(code) => {
-            let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-run path={path} exit={code} elapsed_us={elapsed_us}"
-            ));
-            true
-        }
-        Err(reason) => {
-            let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-run path={path} error={reason} elapsed_us={elapsed_us}"
-            ));
-            false
-        }
     }
+    if LAUNCH_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-run path={path} error=win64-busy"
+        ));
+        return false;
+    }
+    let source = crate::shell_native::aluminos_shell_launch_source_v1();
+    let raw_job = Box::into_raw(Box::new(LaunchJob {
+        path: String::from(path),
+        source,
+    }));
+    let mut handle = ptr::null_mut();
+    // SAFETY: spawns one detached AP thread with a 16 MiB stack and full mlibc TLS
+    // so CPU 0's compositor remains responsive while Win64 Vulkan/DXVK apps render.
+    let status = unsafe {
+        aluminos_libc_thread_create(
+            WIN64_MAIN_STACK_BYTES,
+            run_win64_process_thread,
+            raw_job.cast(),
+            &mut handle,
+        )
+    };
+    if status != 0 {
+        unsafe { drop(Box::from_raw(raw_job)) };
+        LAUNCH_RUNNING.store(false, Ordering::Release);
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-run path={path} error=thread-spawn-failed status={status}"
+        ));
+        return false;
+    }
+    unsafe {
+        let _ = pthread_detach(handle);
+    }
+    true
 }
 
 fn get_backend() -> Result<&'static Backend, &'static str> {
@@ -517,7 +623,7 @@ fn commit_huge_range(
     Ok(())
 }
 
-fn run_pe_file(env: &HostEnv, path: &str) -> Result<u32, &'static str> {
+fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'static str> {
     let raw = read_ext4_file(path)?;
     let pe = PeImage::parse(&raw).map_err(|_| "pe-parse-failed")?;
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
@@ -655,6 +761,14 @@ fn run_pe_file(env: &HostEnv, path: &str) -> Result<u32, &'static str> {
         image_end: load_base + image_bytes,
         pid,
         peb_va,
+        launch_source,
+        desktop_started: false,
+        last_vk_instance: 0,
+        windows: WindowManager::new(),
+        native_window_ids: Vec::new(),
+        current_dir: String::from("C:\\native\\win64"),
+        exe_path: String::from(path),
+        env_vars: BTreeMap::new(),
         tls_template: plan.tls_template.clone(),
         tls_zero_fill,
         tls_callbacks: tls_callbacks.clone(),
@@ -705,6 +819,25 @@ fn run_pe_file(env: &HostEnv, path: &str) -> Result<u32, &'static str> {
             core::hint::spin_loop();
         }
     }
+
+    let (desktop_started, leftover_windows) = {
+        let mut guard = ACTIVE.lock();
+        if let Some(p) = guard.as_mut() {
+            (
+                core::mem::replace(&mut p.desktop_started, false),
+                core::mem::take(&mut p.native_window_ids),
+            )
+        } else {
+            (false, Vec::new())
+        }
+    };
+    if desktop_started {
+        for native_id in leftover_windows {
+            unsafe { aluminos_window_v1_destroy(native_id) };
+        }
+        crate::desktop_window::aluminos_desktop_sdl_stop();
+    }
+    reset_sysv_thunks();
 
     clear_pf_handler();
     *SYNC_ENGINE.lock() = None;
@@ -1012,7 +1145,268 @@ fn open_win32_file(path_str: &str, access_mask: u32) -> u64 {
         .unwrap_or(INVALID_HANDLE_VALUE)
 }
 
+fn ensure_desktop_started() -> bool {
+    let source = {
+        let guard = ACTIVE.lock();
+        let Some(p) = guard.as_ref() else {
+            return false;
+        };
+        if p.desktop_started {
+            return true;
+        }
+        p.launch_source
+    };
+    let ok = crate::desktop_window::aluminos_desktop_sdl_start(5, source);
+    if ok {
+        if let Some(p) = ACTIVE.lock().as_mut() {
+            p.desktop_started = true;
+        }
+    }
+    ok
+}
+
+fn lookup_builtin_module(raw: &str) -> Option<(&'static str, u64)> {
+    let base = raw
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(raw);
+    let stem = base
+        .strip_suffix(".dll")
+        .or_else(|| base.strip_suffix(".DLL"))
+        .unwrap_or(base);
+    if stem.eq_ignore_ascii_case("kernel32")
+        || stem.eq_ignore_ascii_case("kernelbase")
+        || stem
+            .get(..16)
+            .is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-"))
+    {
+        Some(("kernel32.dll", HMOD_KERNEL32))
+    } else if stem.eq_ignore_ascii_case("ntdll") {
+        Some(("ntdll.dll", HMOD_NTDLL))
+    } else if stem.eq_ignore_ascii_case("user32") {
+        Some(("user32.dll", HMOD_USER32))
+    } else if stem.eq_ignore_ascii_case("gdi32") {
+        Some(("gdi32.dll", HMOD_GDI32))
+    } else if stem.eq_ignore_ascii_case("winmm") {
+        Some(("winmm.dll", HMOD_WINMM))
+    } else if stem.eq_ignore_ascii_case("advapi32") {
+        Some(("advapi32.dll", HMOD_ADVAPI32))
+    } else if stem.eq_ignore_ascii_case("bcrypt") {
+        Some(("bcrypt.dll", HMOD_BCRYPT))
+    } else if stem.eq_ignore_ascii_case("vulkan-1") {
+        Some(("vulkan-1.dll", HMOD_VULKAN1))
+    } else {
+        None
+    }
+}
+
+fn builtin_dll_for_hmod(hmod: u64) -> Option<&'static str> {
+    match hmod {
+        HMOD_KERNEL32 => Some("kernel32.dll"),
+        HMOD_NTDLL => Some("ntdll.dll"),
+        HMOD_USER32 => Some("user32.dll"),
+        HMOD_GDI32 => Some("gdi32.dll"),
+        HMOD_WINMM => Some("winmm.dll"),
+        HMOD_ADVAPI32 => Some("advapi32.dll"),
+        HMOD_BCRYPT => Some("bcrypt.dll"),
+        HMOD_VULKAN1 => Some("vulkan-1.dll"),
+        _ => None,
+    }
+}
+
+fn vulkan_int_arity(name: &str) -> u8 {
+    match name {
+        // 11-arg commands
+        "vkCmdWaitEvents" => 11,
+        // 10-arg commands
+        "vkCmdPipelineBarrier" => 10,
+        // 8-arg commands
+        "vkCmdBindDescriptorSets"
+        | "vkCmdBlitImage"
+        | "vkGetQueryPoolResults"
+        | "vkCmdCopyQueryPoolResults" => 8,
+        // 7-arg commands
+        "vkCmdCopyImage"
+        | "vkCmdResolveImage"
+        | "vkCmdDrawIndirectCount"
+        | "vkCmdDrawIndexedIndirectCount"
+        | "vkCmdDrawIndirectCountKHR"
+        | "vkCmdDrawIndexedIndirectCountKHR"
+        | "vkGetPhysicalDeviceImageFormatProperties" => 7,
+        // 6-arg commands
+        "vkAcquireNextImageKHR"
+        | "vkCreateGraphicsPipelines"
+        | "vkCreateComputePipelines"
+        | "vkCmdDrawIndexed"
+        | "vkCmdPushConstants"
+        | "vkCmdCopyBufferToImage"
+        | "vkCmdCopyImageToBuffer"
+        | "vkCmdClearColorImage"
+        | "vkCmdClearDepthStencilImage"
+        | "vkMapMemory" => 6,
+        // 5-arg commands
+        "vkCmdDraw"
+        | "vkWaitForFences"
+        | "vkUpdateDescriptorSets"
+        | "vkCmdBindVertexBuffers"
+        | "vkCmdCopyBuffer"
+        | "vkCmdFillBuffer"
+        | "vkCmdUpdateBuffer"
+        | "vkCmdClearAttachments"
+        | "vkCmdDrawIndirect"
+        | "vkCmdDrawIndexedIndirect"
+        | "vkCmdBindVertexBuffers2"
+        | "vkCmdBindVertexBuffers2EXT"
+        | "vkCmdPushDescriptorSetKHR"
+        | "vkGetPhysicalDeviceSparseImageFormatProperties" => 5,
+        // Explicit <=4-arg hot commands
+        "vkDeviceWaitIdle"
+        | "vkQueueWaitIdle"
+        | "vkEndCommandBuffer"
+        | "vkCmdEndRenderPass"
+        | "vkBeginCommandBuffer"
+        | "vkDestroyDevice"
+        | "vkDestroyInstance"
+        | "vkGetPhysicalDeviceProperties"
+        | "vkGetPhysicalDeviceFeatures"
+        | "vkGetPhysicalDeviceMemoryProperties"
+        | "vkQueuePresentKHR"
+        | "vkAllocateCommandBuffers"
+        | "vkFreeCommandBuffers"
+        | "vkCmdBeginRenderPass"
+        | "vkCmdBindPipeline"
+        | "vkCmdBindIndexBuffer"
+        | "vkCmdNextSubpass"
+        | "vkCmdExecuteCommands"
+        | "vkCmdSetEvent"
+        | "vkCmdResetEvent"
+        | "vkCmdEndQuery"
+        | "vkCmdSetViewport"
+        | "vkCmdSetScissor"
+        | "vkCmdDispatch"
+        | "vkCmdDispatchIndirect"
+        | "vkCmdBeginQuery"
+        | "vkCmdResetQueryPool"
+        | "vkCmdWriteTimestamp"
+        | "vkCmdSetStencilCompareMask"
+        | "vkCmdSetStencilWriteMask"
+        | "vkCmdSetStencilReference"
+        | "vkCreateCommandPool"
+        | "vkCreateDevice"
+        | "vkCreateFence"
+        | "vkCreateFramebuffer"
+        | "vkCreateImageView"
+        | "vkCreatePipelineLayout"
+        | "vkCreateRenderPass"
+        | "vkCreateSemaphore"
+        | "vkCreateShaderModule"
+        | "vkCreateSwapchainKHR"
+        | "vkCreateBuffer"
+        | "vkCreateImage"
+        | "vkCreateSampler"
+        | "vkCreateDescriptorPool"
+        | "vkCreateDescriptorSetLayout"
+        | "vkCreatePipelineCache"
+        | "vkCreateQueryPool"
+        | "vkCreateEvent"
+        | "vkAllocateMemory"
+        | "vkFreeMemory"
+        | "vkUnmapMemory"
+        | "vkFlushMappedMemoryRanges"
+        | "vkInvalidateMappedMemoryRanges"
+        | "vkBindBufferMemory"
+        | "vkBindImageMemory"
+        | "vkGetBufferMemoryRequirements"
+        | "vkGetImageMemoryRequirements"
+        | "vkGetImageSubresourceLayout"
+        | "vkAllocateDescriptorSets"
+        | "vkFreeDescriptorSets"
+        | "vkResetDescriptorPool"
+        | "vkResetCommandPool"
+        | "vkResetCommandBuffer"
+        | "vkResetFences"
+        | "vkGetFenceStatus"
+        | "vkQueueSubmit"
+        | "vkQueueBindSparse"
+        | "vkDestroyCommandPool"
+        | "vkDestroyFence"
+        | "vkDestroyFramebuffer"
+        | "vkDestroyImageView"
+        | "vkDestroyPipeline"
+        | "vkDestroyPipelineLayout"
+        | "vkDestroyRenderPass"
+        | "vkDestroySemaphore"
+        | "vkDestroyShaderModule"
+        | "vkDestroySurfaceKHR"
+        | "vkDestroySwapchainKHR"
+        | "vkDestroyBuffer"
+        | "vkDestroyImage"
+        | "vkDestroySampler"
+        | "vkDestroyDescriptorPool"
+        | "vkDestroyDescriptorSetLayout"
+        | "vkDestroyPipelineCache"
+        | "vkDestroyQueryPool"
+        | "vkDestroyEvent"
+        | "vkEnumeratePhysicalDevices"
+        | "vkEnumerateDeviceExtensionProperties"
+        | "vkEnumerateDeviceLayerProperties"
+        | "vkEnumerateInstanceLayerProperties"
+        | "vkEnumerateInstanceVersion"
+        | "vkGetDeviceQueue"
+        | "vkGetPhysicalDeviceQueueFamilyProperties"
+        | "vkGetPhysicalDeviceFormatProperties"
+        | "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+        | "vkGetPhysicalDeviceSurfaceFormatsKHR"
+        | "vkGetPhysicalDeviceSurfacePresentModesKHR"
+        | "vkGetPhysicalDeviceSurfaceSupportKHR"
+        | "vkGetSwapchainImagesKHR"
+        | "vkGetPipelineCacheData"
+        | "vkMergePipelineCaches" => 4,
+        // Safe upper bound for any unrecognized extension command
+        _ => 8,
+    }
+}
+
+fn special_vulkan_addr(special: VulkanSpecial) -> u64 {
+    match special {
+        VulkanSpecial::GetInstanceProcAddr => win32_vk_get_instance_proc_addr as *const () as u64,
+        VulkanSpecial::GetDeviceProcAddr => win32_vk_get_device_proc_addr as *const () as u64,
+        VulkanSpecial::CreateInstance => win32_vk_create_instance as *const () as u64,
+        VulkanSpecial::EnumerateInstanceExtensionProperties => {
+            win32_vk_enum_instance_exts as *const () as u64
+        }
+        VulkanSpecial::CreateWin32SurfaceKhr => win32_vk_create_win32_surface as *const () as u64,
+        VulkanSpecial::GetPhysicalDeviceWin32PresentationSupportKhr => {
+            win32_vk_win32_present_support as *const () as u64
+        }
+        VulkanSpecial::CmdSetLineWidth => win32_vk_cmd_set_line_width as *const () as u64,
+        VulkanSpecial::CmdSetDepthBias => win32_vk_cmd_set_depth_bias as *const () as u64,
+        VulkanSpecial::CmdSetBlendConstants => win32_vk_cmd_set_blend_constants as *const () as u64,
+        VulkanSpecial::CmdSetDepthBounds => win32_vk_cmd_set_depth_bounds as *const () as u64,
+        VulkanSpecial::CmdSetMinSampleShading => {
+            win32_vk_cmd_set_min_sample_shading as *const () as u64
+        }
+    }
+}
+
+fn resolve_vulkan_proc(instance: *mut c_void, name: &str) -> Option<u64> {
+    if let Some(special) = classify_vulkan_proc(name) {
+        return Some(special_vulkan_addr(special));
+    }
+    if !ensure_desktop_started() {
+        return None;
+    }
+    let mut c_name = Vec::with_capacity(name.len() + 1);
+    c_name.extend_from_slice(name.as_bytes());
+    c_name.push(0);
+    let native = unsafe { aluminos_window_v1_vulkan_proc(instance, c_name.as_ptr().cast()) }?;
+    alloc_sysv_int_thunk(native as usize as u64, vulkan_int_arity(name))
+}
+
 fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
+    if is_vulkan_dll(dll) {
+        return resolve_vulkan_proc(ptr::null_mut(), name);
+    }
     let api = Win32Api::lookup(dll, name)?;
     Some(match api {
         Win32Api::GetStdHandle => win32_get_std_handle as *const () as u64,
@@ -1119,6 +1513,137 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::RtlCaptureContext
         | Win32Api::RtlLookupFunctionEntry
         | Win32Api::RtlVirtualUnwind => win32_zero_4 as *const () as u64,
+        // M2 kernel32 additions
+        Win32Api::LoadLibraryA => win32_load_library_a as *const () as u64,
+        Win32Api::LoadLibraryW => win32_load_library_w as *const () as u64,
+        Win32Api::LoadLibraryExA => win32_load_library_ex_a as *const () as u64,
+        Win32Api::LoadLibraryExW => win32_load_library_ex_w as *const () as u64,
+        Win32Api::FreeLibrary => win32_one_1 as *const () as u64,
+        Win32Api::GetModuleFileNameA => win32_get_module_file_name_a as *const () as u64,
+        Win32Api::GetModuleFileNameW => win32_get_module_file_name_w as *const () as u64,
+        Win32Api::OutputDebugStringA => win32_output_debug_string_a as *const () as u64,
+        Win32Api::OutputDebugStringW => win32_output_debug_string_w as *const () as u64,
+        Win32Api::GetEnvironmentVariableA => win32_get_env_a as *const () as u64,
+        Win32Api::GetEnvironmentVariableW => win32_get_env_w as *const () as u64,
+        Win32Api::SetEnvironmentVariableA => win32_set_env_a as *const () as u64,
+        Win32Api::GetCurrentDirectoryA => win32_get_current_dir_a as *const () as u64,
+        Win32Api::GetCurrentDirectoryW => win32_get_current_dir_w as *const () as u64,
+        Win32Api::SetCurrentDirectoryA => win32_set_current_dir_a as *const () as u64,
+        Win32Api::CreateDirectoryA | Win32Api::CreateDirectoryW => win32_one_2 as *const () as u64,
+        Win32Api::GetFileAttributesA => win32_get_file_attributes_a as *const () as u64,
+        Win32Api::GetFileAttributesW => win32_get_file_attributes_w as *const () as u64,
+        Win32Api::FindFirstFileA => win32_invalid_handle_2 as *const () as u64,
+        Win32Api::FindNextFileA => win32_zero_2 as *const () as u64,
+        Win32Api::FindClose => win32_one_1 as *const () as u64,
+        Win32Api::DeleteFileA => win32_zero_1 as *const () as u64,
+        Win32Api::SetEndOfFile => win32_one_1 as *const () as u64,
+        Win32Api::MultiByteToWideChar => win32_mb_to_wc as *const () as u64,
+        Win32Api::WideCharToMultiByte => win32_wc_to_mb as *const () as u64,
+        Win32Api::GetACP => win32_get_acp as *const () as u64,
+        Win32Api::GetCPInfo => win32_get_cp_info as *const () as u64,
+        Win32Api::IsValidCodePage => win32_one_1 as *const () as u64,
+        Win32Api::IsDebuggerPresent => win32_zero_0 as *const () as u64,
+        Win32Api::SetUnhandledExceptionFilter => win32_zero_1 as *const () as u64,
+        Win32Api::UnhandledExceptionFilter => win32_zero_1 as *const () as u64,
+        Win32Api::GetConsoleMode => win32_get_console_mode as *const () as u64,
+        Win32Api::SetConsoleMode => win32_one_2 as *const () as u64,
+        Win32Api::GetFullPathNameA => win32_get_full_path_a as *const () as u64,
+        Win32Api::GetFullPathNameW => win32_get_full_path_w as *const () as u64,
+        Win32Api::CompareStringW => win32_compare_string_w as *const () as u64,
+        Win32Api::LCMapStringW => win32_zero_6 as *const () as u64,
+        Win32Api::GetStringTypeW => win32_get_string_type_w as *const () as u64,
+        Win32Api::HeapCreate => win32_heap_create as *const () as u64,
+        Win32Api::HeapDestroy => win32_one_1 as *const () as u64,
+        // M2 user32.dll
+        Win32Api::RegisterClassA => win32_register_class_a as *const () as u64,
+        Win32Api::RegisterClassW => win32_register_class_w as *const () as u64,
+        Win32Api::RegisterClassExA => win32_register_class_ex_a as *const () as u64,
+        Win32Api::RegisterClassExW => win32_register_class_ex_w as *const () as u64,
+        Win32Api::UnregisterClassA | Win32Api::UnregisterClassW => win32_one_2 as *const () as u64,
+        Win32Api::CreateWindowExA => win32_create_window_ex_a as *const () as u64,
+        Win32Api::CreateWindowExW => win32_create_window_ex_w as *const () as u64,
+        Win32Api::DestroyWindow => win32_destroy_window as *const () as u64,
+        Win32Api::ShowWindow => win32_show_window as *const () as u64,
+        Win32Api::UpdateWindow => win32_one_1 as *const () as u64,
+        Win32Api::DefWindowProcA | Win32Api::DefWindowProcW => {
+            win32_def_window_proc as *const () as u64
+        }
+        Win32Api::PeekMessageA | Win32Api::PeekMessageW => win32_peek_message as *const () as u64,
+        Win32Api::GetMessageA | Win32Api::GetMessageW => win32_get_message as *const () as u64,
+        Win32Api::TranslateMessage => win32_one_1 as *const () as u64,
+        Win32Api::DispatchMessageA | Win32Api::DispatchMessageW => {
+            win32_dispatch_message as *const () as u64
+        }
+        Win32Api::PostQuitMessage => win32_post_quit_message as *const () as u64,
+        Win32Api::PostMessageA | Win32Api::PostMessageW => win32_post_message as *const () as u64,
+        Win32Api::GetClientRect | Win32Api::GetWindowRect => {
+            win32_get_client_rect as *const () as u64
+        }
+        Win32Api::AdjustWindowRect => win32_adjust_window_rect as *const () as u64,
+        Win32Api::AdjustWindowRectEx => win32_adjust_window_rect_ex as *const () as u64,
+        Win32Api::SetWindowTextA => win32_set_window_text_a as *const () as u64,
+        Win32Api::SetWindowTextW => win32_set_window_text_w as *const () as u64,
+        Win32Api::GetWindowLongPtrA | Win32Api::GetWindowLongPtrW => {
+            win32_get_window_long_ptr as *const () as u64
+        }
+        Win32Api::SetWindowLongPtrA | Win32Api::SetWindowLongPtrW => {
+            win32_set_window_long_ptr as *const () as u64
+        }
+        Win32Api::GetSystemMetrics => win32_get_system_metrics as *const () as u64,
+        Win32Api::LoadCursorA | Win32Api::LoadCursorW | Win32Api::LoadIconA | Win32Api::LoadIconW => {
+            win32_one_2 as *const () as u64
+        }
+        Win32Api::SetCursor => win32_id_ptr as *const () as u64,
+        Win32Api::ShowCursor => win32_one_1 as *const () as u64,
+        Win32Api::GetCursorPos => win32_get_cursor_pos as *const () as u64,
+        Win32Api::SetCursorPos => win32_set_cursor_pos as *const () as u64,
+        Win32Api::ClipCursor => win32_one_1 as *const () as u64,
+        Win32Api::ClientToScreen | Win32Api::ScreenToClient => win32_one_2 as *const () as u64,
+        Win32Api::GetForegroundWindow | Win32Api::GetActiveWindow | Win32Api::GetFocus => {
+            win32_get_foreground_window as *const () as u64
+        }
+        Win32Api::SetFocus | Win32Api::SetCapture => win32_set_focus as *const () as u64,
+        Win32Api::ReleaseCapture => win32_one_0 as *const () as u64,
+        Win32Api::GetKeyState | Win32Api::GetAsyncKeyState => {
+            win32_get_key_state as *const () as u64
+        }
+        Win32Api::RegisterRawInputDevices => win32_one_3 as *const () as u64,
+        Win32Api::GetRawInputData => win32_zero_5 as *const () as u64,
+        Win32Api::MonitorFromWindow => win32_one_2 as *const () as u64,
+        Win32Api::GetMonitorInfoA | Win32Api::GetMonitorInfoW => {
+            win32_get_monitor_info as *const () as u64
+        }
+        Win32Api::EnumDisplaySettingsA | Win32Api::EnumDisplaySettingsW => {
+            win32_zero_3 as *const () as u64
+        }
+        Win32Api::MessageBoxA | Win32Api::MessageBoxW => win32_one_4 as *const () as u64,
+        Win32Api::GetDC => win32_one_1 as *const () as u64,
+        Win32Api::ReleaseDC => win32_one_2 as *const () as u64,
+        Win32Api::SetProcessDPIAware => win32_one_0 as *const () as u64,
+        Win32Api::SetProcessDpiAwarenessContext => win32_one_1 as *const () as u64,
+        // M2 gdi32.dll
+        Win32Api::GetDeviceCaps => win32_get_device_caps as *const () as u64,
+        Win32Api::GetStockObject => win32_one_1 as *const () as u64,
+        // M2 winmm.dll
+        Win32Api::TimeGetTime => win32_get_tick_count as *const () as u64,
+        Win32Api::TimeBeginPeriod | Win32Api::TimeEndPeriod => win32_zero_1 as *const () as u64,
+        // M2 advapi32.dll
+        Win32Api::RegOpenKeyExA | Win32Api::RegOpenKeyExW => win32_reg_not_found_5 as *const () as u64,
+        Win32Api::RegQueryValueExA | Win32Api::RegQueryValueExW => {
+            win32_reg_not_found_6 as *const () as u64
+        }
+        Win32Api::RegCloseKey => win32_zero_1 as *const () as u64,
+        // M2 vulkan-1.dll direct imports
+        Win32Api::VkGetInstanceProcAddr => win32_vk_get_instance_proc_addr as *const () as u64,
+        Win32Api::VkGetDeviceProcAddr => win32_vk_get_device_proc_addr as *const () as u64,
+        Win32Api::VkCreateInstance => win32_vk_create_instance as *const () as u64,
+        Win32Api::VkEnumerateInstanceExtensionProperties => {
+            win32_vk_enum_instance_exts as *const () as u64
+        }
+        Win32Api::VkCreateWin32SurfaceKHR => win32_vk_create_win32_surface as *const () as u64,
+        Win32Api::VkGetPhysicalDeviceWin32PresentationSupportKHR => {
+            win32_vk_win32_present_support as *const () as u64
+        }
     })
 }
 
@@ -2485,8 +3010,10 @@ fn win32_get_module_handle_a(name: *const u8) -> u64 {
         with_kernel_gs(|_| {
             if name.is_null() {
                 ACTIVE.lock().as_ref().map_or(0, |p| p.image_base)
+            } else if let Some(s) = read_ansi_string(name, 260) {
+                lookup_builtin_module(&s).map_or(0, |(_, h)| h)
             } else {
-                0x7FFF_0000_0000
+                0
             }
         })
     }
@@ -2497,29 +3024,31 @@ fn win32_get_module_handle_w(name: *const u16) -> u64 {
         with_kernel_gs(|_| {
             if name.is_null() {
                 ACTIVE.lock().as_ref().map_or(0, |p| p.image_base)
+            } else if let Some(s) = read_wide_string(name, 260) {
+                lookup_builtin_module(&s).map_or(0, |(_, h)| h)
             } else {
-                0x7FFF_0000_0000
+                0
             }
         })
     }
 }
 
-fn win32_get_proc_address(_module: u64, name: *const u8) -> u64 {
+fn win32_get_proc_address(module: u64, name: *const u8) -> u64 {
     unsafe {
         with_kernel_gs(|_| {
             if name.is_null() || (name as usize) < 0x10000 {
                 return 0;
             }
-            let mut len = 0usize;
-            while len < 256 && *name.add(len) != 0 {
-                len += 1;
-            }
-            let Ok(sym) = core::str::from_utf8(core::slice::from_raw_parts(name, len)) else {
+            let Some(sym) = read_ansi_string(name, 256) else {
                 return 0;
             };
-            resolve_win32_symbol("kernel32.dll", sym)
-                .or_else(|| resolve_win32_symbol("ntdll.dll", sym))
-                .or_else(|| resolve_win32_symbol("bcrypt.dll", sym))
+            if let Some(dll) = builtin_dll_for_hmod(module) {
+                return resolve_win32_symbol(dll, &sym).unwrap_or(0);
+            }
+            resolve_win32_symbol("kernel32.dll", &sym)
+                .or_else(|| resolve_win32_symbol("ntdll.dll", &sym))
+                .or_else(|| resolve_win32_symbol("user32.dll", &sym))
+                .or_else(|| resolve_win32_symbol("bcrypt.dll", &sym))
                 .unwrap_or(0)
         })
     }
@@ -2697,6 +3226,14 @@ fn win32_is_processor_feature_present(feature: u32) -> i32 {
     }
 }
 
+fn win32_zero_0() -> u32 {
+    0
+}
+
+fn win32_one_0() -> u32 {
+    1
+}
+
 fn win32_zero_1(_a: u64) -> u32 {
     0
 }
@@ -2705,7 +3242,1582 @@ fn win32_one_1(_a: u64) -> u32 {
     1
 }
 
+fn win32_zero_2(_a: u64, _b: u64) -> u32 {
+    0
+}
+
+fn win32_one_2(_a: u64, _b: u64) -> u32 {
+    1
+}
+
+fn win32_zero_3(_a: u64, _b: u64, _c: u64) -> u32 {
+    0
+}
+
+fn win32_one_3(_a: u64, _b: u64, _c: u64) -> u32 {
+    1
+}
+
+fn win32_one_4(_a: u64, _b: u64, _c: u64, _d: u64) -> u32 {
+    1
+}
+
 fn win32_zero_4(_a: u64, _b: u64, _c: u64, _d: u64) -> u64 {
     0
 }
+
+fn win32_zero_5(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> u32 {
+    0
+}
+
+fn win32_zero_6(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u32 {
+    0
+}
+
+fn win32_invalid_handle_2(_a: u64, _b: u64) -> u64 {
+    INVALID_HANDLE_VALUE
+}
+
+fn win32_reg_not_found_5(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> u32 {
+    2
+}
+
+fn win32_reg_not_found_6(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u32 {
+    2
+}
+
+// --- M2 kernel32 additions ---
+fn win32_load_library_a(name: *const u8) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_ansi_string(name, 260) else {
+                return 0;
+            };
+            if let Some((dll, hmod)) = lookup_builtin_module(&s) {
+                if dll == "vulkan-1.dll" && !ensure_desktop_started() {
+                    return 0;
+                }
+                return hmod;
+            }
+            0
+        })
+    }
+}
+
+fn win32_load_library_w(name: *const u16) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_wide_string(name, 260) else {
+                return 0;
+            };
+            if let Some((dll, hmod)) = lookup_builtin_module(&s) {
+                if dll == "vulkan-1.dll" && !ensure_desktop_started() {
+                    return 0;
+                }
+                return hmod;
+            }
+            0
+        })
+    }
+}
+
+fn win32_load_library_ex_a(name: *const u8, _file: u64, _flags: u32) -> u64 {
+    win32_load_library_a(name)
+}
+
+fn win32_load_library_ex_w(name: *const u16, _file: u64, _flags: u32) -> u64 {
+    win32_load_library_w(name)
+}
+
+fn win32_get_module_file_name_a(_hmod: u64, buf: *mut u8, size: u32) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if buf.is_null() || size == 0 {
+                return 0;
+            }
+            let path = ACTIVE
+                .lock()
+                .as_ref()
+                .map(|p| p.exe_path.clone())
+                .unwrap_or_default();
+            let n = path.len().min((size as usize).saturating_sub(1));
+            ptr::copy_nonoverlapping(path.as_ptr(), buf, n);
+            buf.add(n).write(0);
+            n as u32
+        })
+    }
+}
+
+fn win32_get_module_file_name_w(_hmod: u64, buf: *mut u16, size: u32) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if buf.is_null() || size == 0 {
+                return 0;
+            }
+            let wide: Vec<u16> = ACTIVE
+                .lock()
+                .as_ref()
+                .map(|p| p.exe_path.encode_utf16().collect())
+                .unwrap_or_default();
+            let n = wide.len().min((size as usize).saturating_sub(1));
+            ptr::copy_nonoverlapping(wide.as_ptr(), buf, n);
+            buf.add(n).write(0);
+            n as u32
+        })
+    }
+}
+
+fn win32_output_debug_string_a(s: *const u8) {
+    unsafe {
+        with_kernel_gs(|_| {
+            if let Some(msg) = read_ansi_string(s, 512) {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dbg {}",
+                    msg.trim_end()
+                ));
+            }
+        });
+    }
+}
+
+fn win32_output_debug_string_w(s: *const u16) {
+    unsafe {
+        with_kernel_gs(|_| {
+            if let Some(msg) = read_wide_string(s, 512) {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dbg {}",
+                    msg.trim_end()
+                ));
+            }
+        });
+    }
+}
+
+fn win32_get_env_a(name: *const u8, buf: *mut u8, size: u32) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(key) = read_ansi_string(name, 256) else {
+                return 0;
+            };
+            let val = ACTIVE
+                .lock()
+                .as_ref()
+                .and_then(|p| p.env_vars.get(&key).cloned());
+            let Some(val) = val else { return 0 };
+            if buf.is_null() || (size as usize) <= val.len() {
+                return (val.len() + 1) as u32;
+            }
+            ptr::copy_nonoverlapping(val.as_ptr(), buf, val.len());
+            buf.add(val.len()).write(0);
+            val.len() as u32
+        })
+    }
+}
+
+fn win32_get_env_w(name: *const u16, buf: *mut u16, size: u32) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(key) = read_wide_string(name, 256) else {
+                return 0;
+            };
+            let val: Option<Vec<u16>> = ACTIVE
+                .lock()
+                .as_ref()
+                .and_then(|p| p.env_vars.get(&key).map(|v| v.encode_utf16().collect()));
+            let Some(wide) = val else { return 0 };
+            if buf.is_null() || (size as usize) <= wide.len() {
+                return (wide.len() + 1) as u32;
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+            buf.add(wide.len()).write(0);
+            wide.len() as u32
+        })
+    }
+}
+
+fn win32_set_env_a(name: *const u8, val: *const u8) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(key) = read_ansi_string(name, 256) else {
+                return 0;
+            };
+            let mut guard = ACTIVE.lock();
+            let Some(p) = guard.as_mut() else { return 0 };
+            if val.is_null() {
+                p.env_vars.remove(&key);
+            } else if let Some(v) = read_ansi_string(val, 4096) {
+                p.env_vars.insert(key, v);
+            }
+            1
+        })
+    }
+}
+
+fn win32_get_current_dir_a(size: u32, buf: *mut u8) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let dir = ACTIVE
+                .lock()
+                .as_ref()
+                .map(|p| p.current_dir.clone())
+                .unwrap_or_default();
+            if buf.is_null() || (size as usize) <= dir.len() {
+                return (dir.len() + 1) as u32;
+            }
+            ptr::copy_nonoverlapping(dir.as_ptr(), buf, dir.len());
+            buf.add(dir.len()).write(0);
+            dir.len() as u32
+        })
+    }
+}
+
+fn win32_get_current_dir_w(size: u32, buf: *mut u16) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let wide: Vec<u16> = ACTIVE
+                .lock()
+                .as_ref()
+                .map(|p| p.current_dir.encode_utf16().collect())
+                .unwrap_or_default();
+            if buf.is_null() || (size as usize) <= wide.len() {
+                return (wide.len() + 1) as u32;
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+            buf.add(wide.len()).write(0);
+            wide.len() as u32
+        })
+    }
+}
+
+fn win32_set_current_dir_a(path: *const u8) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_ansi_string(path, 512) else {
+                return 0;
+            };
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.current_dir = s;
+                return 1;
+            }
+            0
+        })
+    }
+}
+
+fn win32_get_file_attributes_a(path: *const u8) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_ansi_string(path, 512) else {
+                return u32::MAX;
+            };
+            file_attributes_common(&s)
+        })
+    }
+}
+
+fn win32_get_file_attributes_w(path: *const u16) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_wide_string(path, 512) else {
+                return u32::MAX;
+            };
+            file_attributes_common(&s)
+        })
+    }
+}
+
+fn win32_mb_to_wc(
+    _cp: u32,
+    _flags: u32,
+    src: *const u8,
+    src_len: i32,
+    dst: *mut u16,
+    dst_len: i32,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if src.is_null() {
+                return 0;
+            }
+            let bytes: Vec<u8> = if src_len < 0 {
+                let mut v = Vec::new();
+                let mut i = 0usize;
+                while i < 65536 {
+                    let b = *src.add(i);
+                    v.push(b);
+                    if b == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                v
+            } else {
+                core::slice::from_raw_parts(src, (src_len as usize).min(65536)).to_vec()
+            };
+            let s = String::from_utf8_lossy(&bytes);
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            if dst.is_null() || dst_len == 0 {
+                return wide.len() as i32;
+            }
+            let n = wide.len().min(dst_len.max(0) as usize);
+            ptr::copy_nonoverlapping(wide.as_ptr(), dst, n);
+            n as i32
+        })
+    }
+}
+
+fn win32_wc_to_mb(
+    _cp: u32,
+    _flags: u32,
+    src: *const u16,
+    src_len: i32,
+    dst: *mut u8,
+    dst_len: i32,
+    _def_char: u64,
+    _used_def: u64,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if src.is_null() {
+                return 0;
+            }
+            let units: Vec<u16> = if src_len < 0 {
+                let mut v = Vec::new();
+                let mut i = 0usize;
+                while i < 65536 {
+                    let u = *src.add(i);
+                    v.push(u);
+                    if u == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                v
+            } else {
+                core::slice::from_raw_parts(src, (src_len as usize).min(65536)).to_vec()
+            };
+            let s = String::from_utf16_lossy(&units);
+            let bytes = s.as_bytes();
+            if dst.is_null() || dst_len == 0 {
+                return bytes.len() as i32;
+            }
+            let n = bytes.len().min(dst_len.max(0) as usize);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+            n as i32
+        })
+    }
+}
+
+fn win32_get_acp() -> u32 {
+    65001
+}
+
+fn win32_get_cp_info(_cp: u32, info: *mut u8) -> i32 {
+    if !info.is_null() {
+        unsafe {
+            ptr::write_bytes(info, 0, 20);
+            (info as *mut u32).write(4);
+            info.add(4).write(b'?');
+        }
+    }
+    1
+}
+
+fn win32_get_console_mode(_h: u64, out: *mut u32) -> i32 {
+    if !out.is_null() {
+        unsafe { out.write(0) };
+    }
+    1
+}
+
+fn win32_get_full_path_a(name: *const u8, len: u32, buf: *mut u8, file_part: *mut *mut u8) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_ansi_string(name, 512) else {
+                return 0;
+            };
+            if buf.is_null() || (len as usize) <= s.len() {
+                return (s.len() + 1) as u32;
+            }
+            ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
+            buf.add(s.len()).write(0);
+            if !file_part.is_null() {
+                let off = s.rfind(|c| c == '\\' || c == '/').map_or(0, |i| i + 1);
+                file_part.write(buf.add(off));
+            }
+            s.len() as u32
+        })
+    }
+}
+
+fn win32_get_full_path_w(
+    name: *const u16,
+    len: u32,
+    buf: *mut u16,
+    file_part: *mut *mut u16,
+) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_wide_string(name, 512) else {
+                return 0;
+            };
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            if buf.is_null() || (len as usize) <= wide.len() {
+                return (wide.len() + 1) as u32;
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+            buf.add(wide.len()).write(0);
+            if !file_part.is_null() {
+                file_part.write(buf);
+            }
+            wide.len() as u32
+        })
+    }
+}
+
+fn win32_compare_string_w(
+    _locale: u32,
+    _flags: u32,
+    s1: *const u16,
+    c1: i32,
+    s2: *const u16,
+    c2: i32,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let a = read_wide_counted(s1, c1);
+            let b = read_wide_counted(s2, c2);
+            match a.cmp(&b) {
+                core::cmp::Ordering::Less => 1,
+                core::cmp::Ordering::Equal => 2,
+                core::cmp::Ordering::Greater => 3,
+            }
+        })
+    }
+}
+
+fn win32_get_string_type_w(_info: u32, _src: *const u16, count: i32, out: *mut u16) -> i32 {
+    if !out.is_null() && count > 0 {
+        unsafe { ptr::write_bytes(out, 0, count as usize) };
+    }
+    1
+}
+
+fn win32_heap_create(_opts: u32, _init: usize, _max: usize) -> u64 {
+    PROCESS_HEAP_HANDLE
+}
+
+// --- M2 user32 / gdi32 thunks ---
+fn win32_register_class_a(wc: *const u8) -> u16 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if wc.is_null() {
+                return 0;
+            }
+            let style = (wc as *const u32).read();
+            let wnd_proc = (wc.add(0x08) as *const u64).read();
+            let instance = (wc.add(0x18) as *const u64).read();
+            let name_ptr = (wc.add(0x40) as *const *const u8).read();
+            let Some(name) = read_ansi_string(name_ptr, 256) else {
+                return 0;
+            };
+            ACTIVE
+                .lock()
+                .as_mut()
+                .map_or(0, |p| p.windows.register_class(&name, wnd_proc, instance, style))
+        })
+    }
+}
+
+fn win32_register_class_w(wc: *const u8) -> u16 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if wc.is_null() {
+                return 0;
+            }
+            let style = (wc as *const u32).read();
+            let wnd_proc = (wc.add(0x08) as *const u64).read();
+            let instance = (wc.add(0x18) as *const u64).read();
+            let name_ptr = (wc.add(0x40) as *const *const u16).read();
+            let Some(name) = read_wide_string(name_ptr, 256) else {
+                return 0;
+            };
+            ACTIVE
+                .lock()
+                .as_mut()
+                .map_or(0, |p| p.windows.register_class(&name, wnd_proc, instance, style))
+        })
+    }
+}
+
+fn win32_register_class_ex_a(wc: *const u8) -> u16 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if wc.is_null() {
+                return 0;
+            }
+            let style = (wc.add(0x04) as *const u32).read();
+            let wnd_proc = (wc.add(0x08) as *const u64).read();
+            let instance = (wc.add(0x18) as *const u64).read();
+            let name_ptr = (wc.add(0x40) as *const *const u8).read();
+            let Some(name) = read_ansi_string(name_ptr, 256) else {
+                return 0;
+            };
+            ACTIVE
+                .lock()
+                .as_mut()
+                .map_or(0, |p| p.windows.register_class(&name, wnd_proc, instance, style))
+        })
+    }
+}
+
+fn win32_register_class_ex_w(wc: *const u8) -> u16 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if wc.is_null() {
+                return 0;
+            }
+            let style = (wc.add(0x04) as *const u32).read();
+            let wnd_proc = (wc.add(0x08) as *const u64).read();
+            let instance = (wc.add(0x18) as *const u64).read();
+            let name_ptr = (wc.add(0x40) as *const *const u16).read();
+            let Some(name) = read_wide_string(name_ptr, 256) else {
+                return 0;
+            };
+            ACTIVE
+                .lock()
+                .as_mut()
+                .map_or(0, |p| p.windows.register_class(&name, wnd_proc, instance, style))
+        })
+    }
+}
+
+fn win32_create_window_ex_a(
+    ex_style: u32,
+    class_arg: u64,
+    title_ptr: *const u8,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    _parent: u64,
+    _menu: u64,
+    _instance: u64,
+    _param: u64,
+) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let class_name = if class_arg >= 0x10000 {
+                read_ansi_string(class_arg as *const u8, 256)
+            } else {
+                None
+            };
+            let title = read_ansi_string(title_ptr, 256).unwrap_or_default();
+            create_win32_window_common(
+                ex_style,
+                class_arg,
+                class_name.as_deref(),
+                &title,
+                style,
+                x,
+                y,
+                width,
+                height,
+            )
+        })
+    }
+}
+
+fn win32_create_window_ex_w(
+    ex_style: u32,
+    class_arg: u64,
+    title_ptr: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    _parent: u64,
+    _menu: u64,
+    _instance: u64,
+    _param: u64,
+) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let class_name = if class_arg >= 0x10000 {
+                read_wide_string(class_arg as *const u16, 256)
+            } else {
+                None
+            };
+            let title = read_wide_string(title_ptr, 256).unwrap_or_default();
+            create_win32_window_common(
+                ex_style,
+                class_arg,
+                class_name.as_deref(),
+                &title,
+                style,
+                x,
+                y,
+                width,
+                height,
+            )
+        })
+    }
+}
+
+fn win32_destroy_window(hwnd: u64) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let native_id = {
+                let mut guard = ACTIVE.lock();
+                let Some(p) = guard.as_mut() else { return 0 };
+                let id = p.windows.destroy_window(hwnd);
+                if let Some(nid) = id {
+                    p.native_window_ids.retain(|&x| x != nid);
+                }
+                id
+            };
+            if let Some(nid) = native_id {
+                if nid != 0 {
+                    aluminos_window_v1_destroy(nid);
+                }
+                1
+            } else {
+                0
+            }
+        })
+    }
+}
+
+fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let visible = cmd != 0;
+            let native_id = {
+                let mut guard = ACTIVE.lock();
+                let Some(p) = guard.as_mut() else { return 0 };
+                let Some(w) = p.windows.get_mut(hwnd) else {
+                    return 0;
+                };
+                w.visible = visible;
+                let nid = w.native_id;
+                if visible {
+                    p.windows.foreground_hwnd = hwnd;
+                    p.windows.focus_hwnd = hwnd;
+                }
+                nid
+            };
+            if native_id != 0 {
+                aluminos_window_v1_visible(native_id, i32::from(visible));
+            }
+            1
+        })
+    }
+}
+
+fn win32_def_window_proc(hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> i64 {
+    if msg == WM_CLOSE {
+        win32_destroy_window(hwnd);
+    } else if msg == WM_DESTROY {
+        win32_post_quit_message(0);
+    }
+    0
+}
+
+fn win32_peek_message(
+    out_msg: *mut WinMsg,
+    hwnd_filter: u64,
+    min: u32,
+    max: u32,
+    remove: u32,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            drain_native_input();
+            let msg = ACTIVE
+                .lock()
+                .as_mut()
+                .and_then(|p| p.windows.peek_message(hwnd_filter, min, max, remove));
+            if let Some(m) = msg {
+                if !out_msg.is_null() {
+                    out_msg.write(m);
+                }
+                1
+            } else {
+                0
+            }
+        })
+    }
+}
+
+fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| loop {
+            drain_native_input();
+            let msg = ACTIVE
+                .lock()
+                .as_mut()
+                .and_then(|p| p.windows.peek_message(hwnd_filter, min, max, 1));
+            if let Some(m) = msg {
+                if !out_msg.is_null() {
+                    out_msg.write(m);
+                }
+                return if m.message == aluminos_win64::window::WM_QUIT {
+                    0
+                } else {
+                    1
+                };
+            }
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        })
+    }
+}
+
+fn win32_dispatch_message(msg_ptr: *const WinMsg) -> i64 {
+    unsafe {
+        with_kernel_gs(|teb_va| {
+            if msg_ptr.is_null() {
+                return 0;
+            }
+            let msg = msg_ptr.read();
+            let wnd_proc = ACTIVE
+                .lock()
+                .as_ref()
+                .and_then(|p| p.windows.get(msg.hwnd).map(|w| w.wnd_proc))
+                .unwrap_or(0);
+            if wnd_proc != 0 {
+                call_win64_callback(
+                    wnd_proc,
+                    msg.hwnd,
+                    u64::from(msg.message),
+                    msg.wparam,
+                    msg.lparam,
+                    teb_va,
+                ) as i64
+            } else {
+                0
+            }
+        })
+    }
+}
+
+fn win32_post_quit_message(code: i32) {
+    unsafe {
+        with_kernel_gs(|_| {
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.windows.post_quit(code);
+            }
+        });
+    }
+}
+
+fn win32_post_message(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message,
+                    wparam,
+                    lparam,
+                    ..WinMsg::default()
+                });
+                1
+            } else {
+                0
+            }
+        })
+    }
+}
+
+fn win32_get_client_rect(hwnd: u64, out: *mut WinRect) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if out.is_null() {
+                return 0;
+            }
+            let rect = ACTIVE.lock().as_ref().and_then(|p| {
+                p.windows.get(hwnd).map(|w| WinRect {
+                    left: 0,
+                    top: 0,
+                    right: w.width as i32,
+                    bottom: w.height as i32,
+                })
+            });
+            if let Some(r) = rect {
+                out.write(r);
+                1
+            } else {
+                0
+            }
+        })
+    }
+}
+
+fn win32_adjust_window_rect(_rect: *mut WinRect, _style: u32, _menu: i32) -> i32 {
+    1
+}
+
+fn win32_adjust_window_rect_ex(
+    _rect: *mut WinRect,
+    _style: u32,
+    _menu: i32,
+    _ex_style: u32,
+) -> i32 {
+    1
+}
+
+fn win32_set_window_text_a(hwnd: u64, title: *const u8) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_ansi_string(title, 256) else {
+                return 0;
+            };
+            set_window_title_common(hwnd, s)
+        })
+    }
+}
+
+fn win32_set_window_text_w(hwnd: u64, title: *const u16) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(s) = read_wide_string(title, 256) else {
+                return 0;
+            };
+            set_window_title_common(hwnd, s)
+        })
+    }
+}
+
+fn win32_get_window_long_ptr(hwnd: u64, index: i32) -> i64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let guard = ACTIVE.lock();
+            let Some(w) = guard.as_ref().and_then(|p| p.windows.get(hwnd)) else {
+                return 0;
+            };
+            match index {
+                -4 => w.wnd_proc as i64,
+                -16 => i64::from(w.style),
+                -20 => i64::from(w.ex_style),
+                -21 => w.user_data as i64,
+                _ => 0,
+            }
+        })
+    }
+}
+
+fn win32_set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let mut guard = ACTIVE.lock();
+            let Some(w) = guard.as_mut().and_then(|p| p.windows.get_mut(hwnd)) else {
+                return 0;
+            };
+            match index {
+                -4 => core::mem::replace(&mut w.wnd_proc, value as u64) as i64,
+                -16 => i64::from(core::mem::replace(&mut w.style, value as u32)),
+                -20 => i64::from(core::mem::replace(&mut w.ex_style, value as u32)),
+                -21 => core::mem::replace(&mut w.user_data, value as u64) as i64,
+                _ => 0,
+            }
+        })
+    }
+}
+
+fn win32_get_system_metrics(index: i32) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let (w, h) = primary_output_size();
+            match index {
+                0 => w as i32, // SM_CXSCREEN
+                1 => h as i32, // SM_CYSCREEN
+                _ => 0,
+            }
+        })
+    }
+}
+
+fn win32_get_cursor_pos(out: *mut WinPoint) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if out.is_null() {
+                return 0;
+            }
+            let pt = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(WinPoint::default(), |p| p.windows.cursor_pos);
+            out.write(pt);
+            1
+        })
+    }
+}
+
+fn win32_set_cursor_pos(x: i32, y: i32) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.windows.cursor_pos = WinPoint { x, y };
+            }
+            1
+        })
+    }
+}
+
+fn win32_get_foreground_window() -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.windows.foreground_hwnd)
+        })
+    }
+}
+
+fn win32_set_focus(hwnd: u64) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            ACTIVE
+                .lock()
+                .as_mut()
+                .map_or(0, |p| core::mem::replace(&mut p.windows.focus_hwnd, hwnd))
+        })
+    }
+}
+
+fn win32_get_key_state(vk: i32) -> i16 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Ok(code) = u8::try_from(vk) else { return 0 };
+            let down = ACTIVE
+                .lock()
+                .as_ref()
+                .is_some_and(|p| p.windows.is_key_down(code));
+            if down { -32768i16 } else { 0 }
+        })
+    }
+}
+
+fn win32_get_monitor_info(_mon: u64, info: *mut u8) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if info.is_null() {
+                return 0;
+            }
+            let (w, h) = primary_output_size();
+            let rect = WinRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            (info.add(4) as *mut WinRect).write(rect);
+            (info.add(20) as *mut WinRect).write(rect);
+            (info.add(36) as *mut u32).write(1); // MONITORINFOF_PRIMARY
+            1
+        })
+    }
+}
+
+fn win32_get_device_caps(_hdc: u64, index: i32) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let (w, h) = primary_output_size();
+            match index {
+                8 => w as i32,   // HORZRES
+                10 => h as i32,  // VERTRES
+                12 => 32,        // BITSPIXEL
+                88 | 90 => 96,   // LOGPIXELSX / LOGPIXELSY
+                116 => 60,       // VREFRESH
+                _ => 0,
+            }
+        })
+    }
+}
+
+// --- M2 vulkan-1.dll direct pass-through thunks ---
+fn win32_vk_get_instance_proc_addr(instance: *mut c_void, name: *const c_char) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(sym) = read_ansi_string(name.cast(), 256) else {
+                return 0;
+            };
+            resolve_vulkan_proc(instance, &sym).unwrap_or(0)
+        })
+    }
+}
+
+fn win32_vk_get_device_proc_addr(device: *mut c_void, name: *const c_char) -> u64 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let Some(sym) = read_ansi_string(name.cast(), 256) else {
+                return 0;
+            };
+            if let Some(special) = classify_vulkan_proc(&sym) {
+                return special_vulkan_addr(special);
+            }
+            if !ensure_desktop_started() {
+                return 0;
+            }
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            let Some(raw_gdpa) =
+                aluminos_window_v1_vulkan_proc(instance, c"vkGetDeviceProcAddr".as_ptr())
+            else {
+                return 0;
+            };
+            let native_gdpa: unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_void =
+                core::mem::transmute(raw_gdpa);
+            let mut c_name = Vec::with_capacity(sym.len() + 1);
+            c_name.extend_from_slice(sym.as_bytes());
+            c_name.push(0);
+            let native = native_gdpa(device, c_name.as_ptr().cast()) as u64;
+            if native == 0 {
+                return 0;
+            }
+            alloc_sysv_int_thunk(native, vulkan_int_arity(&sym)).unwrap_or(0)
+        })
+    }
+}
+
+fn win32_vk_enum_instance_exts(
+    layer_name: *const c_char,
+    p_count: *mut u32,
+    p_props: *mut VkExtensionProperties,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if p_count.is_null() || !ensure_desktop_started() {
+                return -3; // VK_ERROR_INITIALIZATION_FAILED
+            }
+            let Some(raw_fn) = aluminos_window_v1_vulkan_proc(
+                ptr::null_mut(),
+                c"vkEnumerateInstanceExtensionProperties".as_ptr(),
+            ) else {
+                return -3;
+            };
+            let native: unsafe extern "C" fn(
+                *const c_char,
+                *mut u32,
+                *mut VkExtensionProperties,
+            ) -> i32 = core::mem::transmute(raw_fn);
+            if !layer_name.is_null() {
+                return native(layer_name, p_count, p_props);
+            }
+            let mut native_count = 0u32;
+            let rc = native(ptr::null(), &mut native_count, ptr::null_mut());
+            if rc != 0 {
+                return rc;
+            }
+            let mut all: Vec<VkExtensionProperties> = (0..native_count)
+                .map(|_| make_extension_properties("", 0))
+                .collect();
+            if native_count > 0 {
+                let rc2 = native(ptr::null(), &mut native_count, all.as_mut_ptr());
+                if rc2 != 0 && rc2 != 5 {
+                    return rc2;
+                }
+                all.truncate(native_count as usize);
+            }
+            let has_win32 = all.iter().any(|e| {
+                let end = e.extension_name.iter().position(|&b| b == 0).unwrap_or(256);
+                &e.extension_name[..end] == VK_KHR_WIN32_SURFACE_NAME.as_bytes()
+            });
+            if !has_win32 {
+                all.push(make_extension_properties(VK_KHR_WIN32_SURFACE_NAME, 6));
+            }
+            if p_props.is_null() {
+                p_count.write(all.len() as u32);
+                return 0;
+            }
+            let cap = p_count.read() as usize;
+            let copy_len = cap.min(all.len());
+            ptr::copy_nonoverlapping(all.as_ptr(), p_props, copy_len);
+            p_count.write(copy_len as u32);
+            if cap < all.len() { 5 } else { 0 }
+        })
+    }
+}
+
+fn win32_vk_create_instance(
+    info_ptr: *const VkInstanceCreateInfoRaw,
+    allocator: *const c_void,
+    p_instance: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if info_ptr.is_null() || p_instance.is_null() || !ensure_desktop_started() {
+                return -3;
+            }
+            let Some(raw_fn) =
+                aluminos_window_v1_vulkan_proc(ptr::null_mut(), c"vkCreateInstance".as_ptr())
+            else {
+                return -3;
+            };
+            let native: unsafe extern "C" fn(
+                *const VkInstanceCreateInfoRaw,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = core::mem::transmute(raw_fn);
+            let orig = info_ptr.read();
+            let mut req_owned: Vec<String> = Vec::new();
+            if orig.enabled_extension_count > 0 && !orig.pp_enabled_extension_names.is_null() {
+                for i in 0..(orig.enabled_extension_count as usize).min(256) {
+                    let p = *orig.pp_enabled_extension_names.add(i);
+                    if let Some(s) = read_ansi_string(p.cast(), 256) {
+                        req_owned.push(s);
+                    }
+                }
+            }
+            let req_refs: Vec<&str> = req_owned.iter().map(String::as_str).collect();
+            let rewritten = rewrite_instance_extensions(&req_refs);
+            let mut c_strings: Vec<Vec<u8>> = Vec::with_capacity(rewritten.len());
+            for name in &rewritten {
+                let mut b = Vec::with_capacity(name.len() + 1);
+                b.extend_from_slice(name.as_bytes());
+                b.push(0);
+                c_strings.push(b);
+            }
+            let ptrs: Vec<*const c_char> =
+                c_strings.iter().map(|b| b.as_ptr().cast()).collect();
+            let mut patched = orig;
+            patched.enabled_extension_count = ptrs.len() as u32;
+            patched.pp_enabled_extension_names = if ptrs.is_empty() {
+                ptr::null()
+            } else {
+                ptrs.as_ptr()
+            };
+            let rc = native(&patched, allocator, p_instance);
+            if rc == 0 {
+                let inst = p_instance.read() as u64;
+                if let Some(p) = ACTIVE.lock().as_mut() {
+                    p.last_vk_instance = inst;
+                }
+            }
+            rc
+        })
+    }
+}
+
+fn win32_vk_create_win32_surface(
+    instance: *mut c_void,
+    info_ptr: *const VkWin32SurfaceCreateInfoKHR,
+    allocator: *const c_void,
+    p_surface: *mut u64,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if info_ptr.is_null() || p_surface.is_null() || !ensure_desktop_started() {
+                return -3;
+            }
+            let info = info_ptr.read();
+            let native_id = ACTIVE
+                .lock()
+                .as_ref()
+                .and_then(|p| p.windows.native_id(info.hwnd))
+                .unwrap_or(0);
+            if native_id == 0 {
+                return -1000000000; // VK_ERROR_SURFACE_LOST_KHR
+            }
+            aluminos_window_v1_vulkan_surface(native_id, instance, allocator, p_surface)
+        })
+    }
+}
+
+fn win32_vk_win32_present_support(physical_device: *mut c_void, queue_family: u32) -> u32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if !ensure_desktop_started() {
+                return 0;
+            }
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            aluminos_window_v1_vulkan_support(instance, physical_device, queue_family)
+        })
+    }
+}
+
+fn win32_vk_cmd_set_line_width(cmd: *mut c_void, width: f32) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            if let Some(raw) =
+                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetLineWidth".as_ptr())
+            {
+                let f: unsafe extern "C" fn(*mut c_void, f32) = core::mem::transmute(raw);
+                f(cmd, width);
+            }
+        });
+    }
+}
+
+fn win32_vk_cmd_set_depth_bias(cmd: *mut c_void, constant: f32, clamp: f32, slope: f32) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            if let Some(raw) =
+                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetDepthBias".as_ptr())
+            {
+                let f: unsafe extern "C" fn(*mut c_void, f32, f32, f32) =
+                    core::mem::transmute(raw);
+                f(cmd, constant, clamp, slope);
+            }
+        });
+    }
+}
+
+fn win32_vk_cmd_set_blend_constants(cmd: *mut c_void, constants: *const [f32; 4]) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            if let Some(raw) =
+                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetBlendConstants".as_ptr())
+            {
+                let f: unsafe extern "C" fn(*mut c_void, *const [f32; 4]) =
+                    core::mem::transmute(raw);
+                f(cmd, constants);
+            }
+        });
+    }
+}
+
+fn win32_vk_cmd_set_depth_bounds(cmd: *mut c_void, min_bounds: f32, max_bounds: f32) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            if let Some(raw) =
+                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetDepthBounds".as_ptr())
+            {
+                let f: unsafe extern "C" fn(*mut c_void, f32, f32) = core::mem::transmute(raw);
+                f(cmd, min_bounds, max_bounds);
+            }
+        });
+    }
+}
+
+fn win32_vk_cmd_set_min_sample_shading(cmd: *mut c_void, min_shading: f32) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            if let Some(raw) =
+                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetMinSampleShading".as_ptr())
+            {
+                let f: unsafe extern "C" fn(*mut c_void, f32) = core::mem::transmute(raw);
+                f(cmd, min_shading);
+            }
+        });
+    }
+}
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkInstanceCreateInfoRaw {
+    s_type: u32,
+    _pad0: u32,
+    p_next: u64,
+    flags: u32,
+    _pad1: u32,
+    p_application_info: u64,
+    enabled_layer_count: u32,
+    _pad2: u32,
+    pp_enabled_layer_names: *const *const c_char,
+    enabled_extension_count: u32,
+    _pad3: u32,
+    pp_enabled_extension_names: *const *const c_char,
+}
+
+unsafe fn read_ansi_string(ptr: *const u8, max_len: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut len = 0usize;
+        while len < max_len && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let bytes = core::slice::from_raw_parts(ptr, len);
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+unsafe fn read_wide_string(ptr: *const u16, max_len: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut len = 0usize;
+        while len < max_len && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let units = core::slice::from_raw_parts(ptr, len);
+        Some(String::from_utf16_lossy(units))
+    }
+}
+
+unsafe fn read_wide_counted(ptr: *const u16, count: i32) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe {
+        if count < 0 {
+            read_wide_string(ptr, 4096).unwrap_or_default()
+        } else {
+            let slice = core::slice::from_raw_parts(ptr, (count as usize).min(4096));
+            String::from_utf16_lossy(slice)
+        }
+    }
+}
+
+fn file_attributes_common(raw: &str) -> u32 {
+    let Ok(backend) = get_backend() else {
+        return u32::MAX;
+    };
+    let norm = normalize_win_path(raw);
+    let options = OpenOptions {
+        access: FileAccess::Read,
+        create: false,
+        exclusive: false,
+        truncate: false,
+        directory: false,
+        follow_links: true,
+        permissions: CreationPermissions::from(NativePermissions {
+            read: true,
+            write: false,
+            execute: false,
+        }),
+    };
+    if backend.open(norm.as_bytes(), options).is_ok() {
+        0x80 // FILE_ATTRIBUTE_NORMAL
+    } else {
+        u32::MAX
+    }
+}
+
+fn primary_output_size() -> (u32, u32) {
+    let mut out = NativeOutput {
+        geometry: Geometry::default(),
+        refresh: 0,
+    };
+    if unsafe { aluminos_window_v1_output(0, &mut out) } != 0
+        && out.geometry.width > 0
+        && out.geometry.height > 0
+    {
+        (out.geometry.width, out.geometry.height)
+    } else {
+        (1920, 1080)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_win32_window_common(
+    ex_style: u32,
+    class_arg: u64,
+    class_name: Option<&str>,
+    title: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> u64 {
+    let wx = if x == CW_USEDEFAULT { 0 } else { x };
+    let wy = if y == CW_USEDEFAULT { 0 } else { y };
+    let ww = if width == CW_USEDEFAULT || width <= 0 {
+        1280u32
+    } else {
+        width as u32
+    };
+    let wh = if height == CW_USEDEFAULT || height <= 0 {
+        720u32
+    } else {
+        height as u32
+    };
+    let mut native_id = 0u64;
+    if ensure_desktop_started() {
+        let mut geom = Geometry {
+            x: wx,
+            y: wy,
+            width: ww,
+            height: wh,
+        };
+        let mut c_title = Vec::with_capacity(title.len() + 1);
+        c_title.extend_from_slice(title.as_bytes());
+        c_title.push(0);
+        native_id = unsafe { aluminos_window_v1_create(c_title.as_ptr().cast(), &mut geom) };
+    }
+    let mut guard = ACTIVE.lock();
+    let Some(p) = guard.as_mut() else {
+        if native_id != 0 {
+            unsafe { aluminos_window_v1_destroy(native_id) };
+        }
+        return 0;
+    };
+    let class_id = if let Some(n) = class_name {
+        ClassId::Name(n)
+    } else {
+        ClassId::Atom(class_arg as u16)
+    };
+    if let Some(hwnd) = p.windows.create_window(
+        class_id, title, wx, wy, ww, wh, style, ex_style, native_id,
+    ) {
+        if native_id != 0 {
+            p.native_window_ids.push(native_id);
+        }
+        hwnd
+    } else {
+        drop(guard);
+        if native_id != 0 {
+            unsafe { aluminos_window_v1_destroy(native_id) };
+        }
+        0
+    }
+}
+
+fn set_window_title_common(hwnd: u64, title: String) -> i32 {
+    let native_id = {
+        let mut guard = ACTIVE.lock();
+        let Some(w) = guard.as_mut().and_then(|p| p.windows.get_mut(hwnd)) else {
+            return 0;
+        };
+        w.title = title.clone();
+        w.native_id
+    };
+    if native_id != 0 {
+        let mut c_title = Vec::with_capacity(title.len() + 1);
+        c_title.extend_from_slice(title.as_bytes());
+        c_title.push(0);
+        unsafe { aluminos_window_v1_title(native_id, c_title.as_ptr().cast()) };
+    }
+    1
+}
+
+fn drain_native_input() {
+    let desktop_started = ACTIVE.lock().as_ref().is_some_and(|p| p.desktop_started);
+    if !desktop_started {
+        return;
+    }
+    let mut ev = NativeInput::default();
+    for _ in 0..64 {
+        let rc = unsafe { aluminos_window_v1_poll(&mut ev) };
+        if rc <= 0 {
+            break;
+        }
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else { break };
+        let Some(hwnd) = p.windows.hwnd_for_native(ev.window) else {
+            continue;
+        };
+        let time = (ev.time / 1_000_000) as u32;
+        match ev.kind {
+            1 => {
+                let down = ev.flags != 0;
+                let vk = (ev.code & 0xFF) as u8;
+                p.windows.set_key(vk, down);
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: if down { WM_KEYDOWN } else { WM_KEYUP },
+                    wparam: u64::from(vk),
+                    lparam: 1,
+                    time,
+                    ..WinMsg::default()
+                });
+            }
+            2 => {
+                let x = ev.x as i32;
+                let y = ev.y as i32;
+                p.windows.cursor_pos = WinPoint { x, y };
+                let lparam = ((y as u16 as u64) << 16) | (x as u16 as u64);
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: WM_MOUSEMOVE,
+                    lparam,
+                    time,
+                    pt: WinPoint { x, y },
+                    ..WinMsg::default()
+                });
+            }
+            3 => {
+                let down = ev.flags != 0;
+                let message = match (ev.code, down) {
+                    (1, true) => WM_LBUTTONDOWN,
+                    (1, false) => WM_LBUTTONUP,
+                    (2, true) => WM_MBUTTONDOWN,
+                    (2, false) => WM_MBUTTONUP,
+                    (3, true) => WM_RBUTTONDOWN,
+                    (3, false) => WM_RBUTTONUP,
+                    _ => continue,
+                };
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message,
+                    time,
+                    ..WinMsg::default()
+                });
+            }
+            5 => {
+                let active = ev.flags != 0;
+                if active {
+                    p.windows.foreground_hwnd = hwnd;
+                    p.windows.focus_hwnd = hwnd;
+                }
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: if active { WM_SETFOCUS } else { WM_KILLFOCUS },
+                    time,
+                    ..WinMsg::default()
+                });
+            }
+            6 => {
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: WM_CLOSE,
+                    time,
+                    ..WinMsg::default()
+                });
+            }
+            7 => {
+                if let Some(w) = p.windows.get_mut(hwnd) {
+                    w.width = ev.geometry.width;
+                    w.height = ev.geometry.height;
+                }
+                let lparam = ((ev.geometry.height as u64 & 0xFFFF) << 16)
+                    | (ev.geometry.width as u64 & 0xFFFF);
+                p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: WM_SIZE,
+                    lparam,
+                    time,
+                    ..WinMsg::default()
+                });
+            }
+            _ => {}
+        }
+    }
 }

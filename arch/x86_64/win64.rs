@@ -456,3 +456,226 @@ fn bridge_returns_or_exits_from_nested_callback() {
     assert_eq!(teb[7], 0);
     assert_eq!(ALUMINOS_WIN64_GS_ACTIVE.load(Ordering::Acquire), 0);
 }
+
+const SYSV_THUNK_SLOTS: usize = 512;
+static THUNK_TARGETS: [AtomicUsize; SYSV_THUNK_SLOTS] =
+    [const { AtomicUsize::new(0) }; SYSV_THUNK_SLOTS];
+static THUNK_COUNTS: [AtomicUsize; SYSV_THUNK_SLOTS] =
+    [const { AtomicUsize::new(0) }; SYSV_THUNK_SLOTS];
+static THUNK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RESET_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+fn with_thunk_lock<R>(f: impl FnOnce() -> R) -> R {
+    while THUNK_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    let result = f();
+    THUNK_LOCK.store(false, Ordering::Release);
+    result
+}
+
+unsafe extern "C" {
+    static aluminos_sysv_stubs: u8;
+}
+
+pub fn alloc_sysv_int_thunk(sysv_target: u64, arg_count: u8) -> Option<u64> {
+    if sysv_target == 0 {
+        return None;
+    }
+    let count = usize::from(arg_count.min(12));
+    with_thunk_lock(|| {
+        for (index, slot) in THUNK_TARGETS.iter().enumerate() {
+            let target = slot.load(Ordering::Relaxed);
+            if target == 0 {
+                THUNK_COUNTS[index].store(count, Ordering::Relaxed);
+                slot.store(sysv_target as usize, Ordering::Release);
+            } else if target != sysv_target as usize || THUNK_COUNTS[index].load(Ordering::Relaxed) != count {
+                continue;
+            }
+            return Some((&raw const aluminos_sysv_stubs) as u64 + 16 * index as u64);
+        }
+        None
+    })
+}
+
+/// Invalidates all issued pointers. Reallocation can reuse their addresses.
+pub fn reset_sysv_thunks() {
+    with_thunk_lock(|| {
+        for slot in &THUNK_TARGETS {
+            slot.store(0, Ordering::Relaxed);
+        }
+        // Allocation holds the same lock. A reader spanning slot reuse must retry.
+        RESET_GENERATION.fetch_add(1, Ordering::Release);
+    });
+}
+
+core::arch::global_asm!(r#"
+.text
+.balign 16
+.global aluminos_sysv_stubs
+aluminos_sysv_stubs:
+.set .Lslot,0
+.rept {slots}
+    mov r10d,offset .Lslot
+    jmp aluminos_win64_to_sysv_common
+    .balign 16
+    .set .Lslot,.Lslot+1
+.endr
+
+aluminos_win64_to_sysv_common:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    lea rbp,[rsp+64]
+    sub rsp,216
+    // Six outgoing stack arguments followed by aligned Win64 vector saves.
+    .irp n,6,7,8,9,10,11,12,13,14,15
+        movaps [rsp+48+16*(\n-6)],xmm\n
+    .endr
+    mov rdi,rcx
+    mov rsi,rdx
+    mov r13,r8
+    mov r14,r9
+    .if {kernel}
+        mov rbx,rdi
+        call aluminos_win64_read_teb
+        mov r12,rax
+        test rax,rax
+        jz 1f
+        xor edi,edi
+        call aluminos_win64_set_gs
+        mov rdi,rbx
+1:
+    .endif
+2:  mov rax,[rip+{generation}]
+    lea r11,[rip+{targets}]
+    mov r11,[r11+r10*8]
+    lea rcx,[rip+{counts}]
+    mov rcx,[rcx+r10*8]
+    cmp rax,[rip+{generation}]
+    jne 2b
+    xor eax,eax
+    test r11,r11
+    jz 5f
+    cmp ecx,5
+    jb 4f
+    mov r8,[rbp+40]
+    je 4f
+    mov r9,[rbp+48]
+    sub ecx,6
+    jz 4f
+3:  dec ecx
+    mov rax,[rbp+56+rcx*8]
+    mov [rsp+rcx*8],rax
+    jnz 3b
+4:  mov rdx,r13
+    mov rcx,r14
+    xor eax,eax
+    call r11
+5:  .if {kernel}
+        test r12,r12
+        jz 6f
+        mov rbx,rax
+        mov rdi,r12
+        call aluminos_win64_set_gs
+        mov rax,rbx
+6:
+    .endif
+    .irp n,6,7,8,9,10,11,12,13,14,15
+        movaps xmm\n,[rsp+48+16*(\n-6)]
+    .endr
+    add rsp,216
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rdi
+    pop rbp
+    pop rbx
+    ret
+"#, slots = const SYSV_THUNK_SLOTS, targets = sym THUNK_TARGETS, counts = sym THUNK_COUNTS,
+    generation = sym RESET_GENERATION, kernel = const cfg!(all(target_os = "none", not(test))) as u8);
+
+#[cfg(test)]
+core::arch::global_asm!(r#"
+.text
+.Lclobber:
+    xor edi,edi
+    xor esi,esi
+    .irp n,6,7,8,9,10,11,12,13,14,15
+        pxor xmm\n,xmm\n
+    .endr
+    ret
+.global aluminos_check_thunk_registers
+aluminos_check_thunk_registers:
+    mov rax,rdi
+    sub rsp,40
+    mov edi,123
+    mov esi,456
+    .irp n,6,7,8,9,10,11,12,13,14,15
+        pcmpeqd xmm\n,xmm\n
+    .endr
+    call rax
+    xor eax,eax
+    cmp edi,123
+    jne 2f
+    cmp esi,456
+    jne 2f
+    .irp n,6,7,8,9,10,11,12,13,14,15
+        pmovmskb ecx,xmm\n
+        cmp ecx,65535
+        jne 2f
+    .endr
+    inc eax
+2:  add rsp,40
+    ret
+.global aluminos_clobber_thunk_regs
+.set aluminos_clobber_thunk_regs,.Lclobber
+"#);
+
+#[test]
+fn win64_sysv_integer_thunks() {
+    unsafe extern "sysv64" {
+        fn aluminos_clobber_thunk_regs();
+        fn aluminos_check_thunk_registers(thunk: u64) -> u64;
+    }
+    macro_rules! check {
+        ($count:expr; $($arg:ident : $ty:ty = $value:expr),*) => {{
+            extern "sysv64" fn signature($($arg: $ty),*) -> u64 {
+                [1u64 $(, $arg)*].into_iter().fold(0, |acc, n| acc * 13 + n)
+            }
+            let target = signature as *const () as u64;
+            let ptr = alloc_sysv_int_thunk(target, $count).unwrap();
+            assert_eq!(alloc_sysv_int_thunk(target, $count), Some(ptr));
+            let call: extern "win64" fn($($ty),*) -> u64 = unsafe { core::mem::transmute(ptr) };
+            assert_eq!(call($($value),*), signature($($value),*));
+        }};
+    }
+    check!(0; );
+    check!(4; a1: u64 = 1, a2: u64 = 2, a3: u64 = 3, a4: u64 = 4);
+    check!(5; a1: u64 = 1, a2: u64 = 2, a3: u64 = 3, a4: u64 = 4, a5: u64 = 5);
+    check!(6; a1: u64 = 1, a2: u64 = 2, a3: u64 = 3, a4: u64 = 4, a5: u64 = 5, a6: u64 = 6);
+    check!(10; a1: u64 = 1, a2: u64 = 2, a3: u64 = 3, a4: u64 = 4, a5: u64 = 5, a6: u64 = 6, a7: u64 = 7, a8: u64 = 8, a9: u64 = 9, a10: u64 = 10);
+    check!(12; a1: u64 = 1, a2: u64 = 2, a3: u64 = 3, a4: u64 = 4, a5: u64 = 5, a6: u64 = 6, a7: u64 = 7, a8: u64 = 8, a9: u64 = 9, a10: u64 = 10, a11: u64 = 11, a12: u64 = 12);
+    let target = aluminos_clobber_thunk_regs as *const () as u64;
+    let ptr = alloc_sysv_int_thunk(target, 0).unwrap();
+    assert_eq!(unsafe { aluminos_check_thunk_registers(ptr) }, 1);
+    let twelve = alloc_sysv_int_thunk(target, 12).unwrap();
+    assert_ne!(ptr, twelve);
+    assert_eq!(alloc_sysv_int_thunk(target, 255), Some(twelve));
+    assert_eq!(alloc_sysv_int_thunk(0, 0), None);
+    reset_sysv_thunks();
+    let cleared: extern "win64" fn() -> u64 = unsafe { core::mem::transmute(ptr) };
+    assert_eq!(cleared(), 0);
+    for id in 1..=SYSV_THUNK_SLOTS {
+        assert!(alloc_sysv_int_thunk(id as u64, 0).is_some());
+    }
+    assert_eq!(alloc_sysv_int_thunk(513, 0), None);
+    reset_sysv_thunks();
+}

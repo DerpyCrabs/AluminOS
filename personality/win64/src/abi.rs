@@ -70,10 +70,12 @@ impl VehRegistry {
         self.entries.iter()
     }
 }
+pub fn is_vulkan_dll(dll: &str) -> bool { dll.eq_ignore_ascii_case("vulkan-1.dll") }
+
 macro_rules! apis {
-    ($($legacy:ident),* ; $($rtl:ident),* ; $($kernel:ident),*) => {
+    ($($legacy:ident),* ; $($rtl:ident),* ; $($kernel:ident),* ; $($dll:literal => [$($api:ident => $export:literal),*]),*) => {
         #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-        pub enum Win32Api { $($legacy,)* $($rtl,)* $($kernel,)* BCryptGenRandom }
+        pub enum Win32Api { $($legacy,)* $($rtl,)* $($kernel,)* BCryptGenRandom, $($($api,)*)* }
         impl Win32Api {
             pub fn lookup(dll: &str, name: &str) -> Option<Self> {
                 let core = dll.eq_ignore_ascii_case("kernel32.dll")
@@ -90,6 +92,7 @@ macro_rules! apis {
                 if dll.eq_ignore_ascii_case("bcrypt.dll") && name == "BCryptGenRandom" {
                     return Some(Self::BCryptGenRandom);
                 }
+                $(if dll.eq_ignore_ascii_case($dll) { return match name { $($export => Some(Self::$api),)* _ => None }; })*
                 None
             }
         }
@@ -192,7 +195,140 @@ GetSystemInfo,
 GetNativeSystemInfo,
 GlobalMemoryStatusEx,
 GetTickCount,
-GetTickCount64
+GetTickCount64,
+LoadLibraryA,
+LoadLibraryW,
+LoadLibraryExA,
+LoadLibraryExW,
+FreeLibrary,
+GetModuleFileNameA,
+GetModuleFileNameW,
+OutputDebugStringA,
+OutputDebugStringW,
+GetEnvironmentVariableA,
+GetEnvironmentVariableW,
+SetEnvironmentVariableA,
+GetCurrentDirectoryA,
+GetCurrentDirectoryW,
+SetCurrentDirectoryA,
+CreateDirectoryA,
+CreateDirectoryW,
+GetFileAttributesA,
+GetFileAttributesW,
+FindFirstFileA,
+FindNextFileA,
+FindClose,
+DeleteFileA,
+SetEndOfFile,
+MultiByteToWideChar,
+WideCharToMultiByte,
+GetACP,
+GetCPInfo,
+IsValidCodePage,
+IsDebuggerPresent,
+SetUnhandledExceptionFilter,
+UnhandledExceptionFilter,
+GetConsoleMode,
+SetConsoleMode,
+GetFullPathNameA,
+GetFullPathNameW,
+CompareStringW,
+LCMapStringW,
+GetStringTypeW,
+HeapCreate,
+HeapDestroy;
+"user32.dll" => [
+    RegisterClassA => "RegisterClassA",
+    RegisterClassW => "RegisterClassW",
+    RegisterClassExA => "RegisterClassExA",
+    RegisterClassExW => "RegisterClassExW",
+    UnregisterClassA => "UnregisterClassA",
+    UnregisterClassW => "UnregisterClassW",
+    CreateWindowExA => "CreateWindowExA",
+    CreateWindowExW => "CreateWindowExW",
+    DestroyWindow => "DestroyWindow",
+    ShowWindow => "ShowWindow",
+    UpdateWindow => "UpdateWindow",
+    DefWindowProcA => "DefWindowProcA",
+    DefWindowProcW => "DefWindowProcW",
+    PeekMessageA => "PeekMessageA",
+    PeekMessageW => "PeekMessageW",
+    GetMessageA => "GetMessageA",
+    GetMessageW => "GetMessageW",
+    TranslateMessage => "TranslateMessage",
+    DispatchMessageA => "DispatchMessageA",
+    DispatchMessageW => "DispatchMessageW",
+    PostQuitMessage => "PostQuitMessage",
+    PostMessageA => "PostMessageA",
+    PostMessageW => "PostMessageW",
+    GetClientRect => "GetClientRect",
+    GetWindowRect => "GetWindowRect",
+    AdjustWindowRect => "AdjustWindowRect",
+    AdjustWindowRectEx => "AdjustWindowRectEx",
+    SetWindowTextA => "SetWindowTextA",
+    SetWindowTextW => "SetWindowTextW",
+    GetWindowLongPtrA => "GetWindowLongPtrA",
+    GetWindowLongPtrW => "GetWindowLongPtrW",
+    SetWindowLongPtrA => "SetWindowLongPtrA",
+    SetWindowLongPtrW => "SetWindowLongPtrW",
+    GetSystemMetrics => "GetSystemMetrics",
+    LoadCursorA => "LoadCursorA",
+    LoadCursorW => "LoadCursorW",
+    LoadIconA => "LoadIconA",
+    LoadIconW => "LoadIconW",
+    SetCursor => "SetCursor",
+    ShowCursor => "ShowCursor",
+    GetCursorPos => "GetCursorPos",
+    SetCursorPos => "SetCursorPos",
+    ClipCursor => "ClipCursor",
+    ClientToScreen => "ClientToScreen",
+    ScreenToClient => "ScreenToClient",
+    GetForegroundWindow => "GetForegroundWindow",
+    GetActiveWindow => "GetActiveWindow",
+    GetFocus => "GetFocus",
+    SetFocus => "SetFocus",
+    SetCapture => "SetCapture",
+    ReleaseCapture => "ReleaseCapture",
+    GetKeyState => "GetKeyState",
+    GetAsyncKeyState => "GetAsyncKeyState",
+    RegisterRawInputDevices => "RegisterRawInputDevices",
+    GetRawInputData => "GetRawInputData",
+    MonitorFromWindow => "MonitorFromWindow",
+    GetMonitorInfoA => "GetMonitorInfoA",
+    GetMonitorInfoW => "GetMonitorInfoW",
+    EnumDisplaySettingsA => "EnumDisplaySettingsA",
+    EnumDisplaySettingsW => "EnumDisplaySettingsW",
+    MessageBoxA => "MessageBoxA",
+    MessageBoxW => "MessageBoxW",
+    GetDC => "GetDC",
+    ReleaseDC => "ReleaseDC",
+    SetProcessDPIAware => "SetProcessDPIAware",
+    SetProcessDpiAwarenessContext => "SetProcessDpiAwarenessContext"
+],
+"gdi32.dll" => [
+    GetDeviceCaps => "GetDeviceCaps",
+    GetStockObject => "GetStockObject"
+],
+"winmm.dll" => [
+    TimeGetTime => "timeGetTime",
+    TimeBeginPeriod => "timeBeginPeriod",
+    TimeEndPeriod => "timeEndPeriod"
+],
+"advapi32.dll" => [
+    RegOpenKeyExA => "RegOpenKeyExA",
+    RegOpenKeyExW => "RegOpenKeyExW",
+    RegQueryValueExA => "RegQueryValueExA",
+    RegQueryValueExW => "RegQueryValueExW",
+    RegCloseKey => "RegCloseKey"
+],
+"vulkan-1.dll" => [
+    VkGetInstanceProcAddr => "vkGetInstanceProcAddr",
+    VkGetDeviceProcAddr => "vkGetDeviceProcAddr",
+    VkCreateInstance => "vkCreateInstance",
+    VkEnumerateInstanceExtensionProperties => "vkEnumerateInstanceExtensionProperties",
+    VkCreateWin32SurfaceKHR => "vkCreateWin32SurfaceKHR",
+    VkGetPhysicalDeviceWin32PresentationSupportKHR => "vkGetPhysicalDeviceWin32PresentationSupportKHR"
+]
 );
 impl Default for TlsTable {
     fn default() -> Self {

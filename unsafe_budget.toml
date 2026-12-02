@@ -417,8 +417,8 @@ version = 1
 # IRQ-masked metadata access and deterministic timer model contain no unsafe code.
 
 "arch/x86_64/reserved_mapping.rs" = 9 # Authenticated commit/protect/decommit/retire transactions only.
-"arch/x86_64/win64.rs" = 24 # M0 Win64 GS_BASE TEB bridge, recoverable #PF dispatch, and ExitProcess jump.
-"kernel/src/win64_runtime.rs" = 79 # M0+M1 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, and Win32 ABI thunks.
+"arch/x86_64/win64.rs" = 29 # M0 Win64 GS_BASE TEB bridge, recoverable #PF dispatch, and ExitProcess jump.
+"kernel/src/win64_runtime.rs" = 167 # M0+M1 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, and Win32 ABI thunks.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.
 

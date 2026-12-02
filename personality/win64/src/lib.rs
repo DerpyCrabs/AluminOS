@@ -7,3 +7,5 @@ pub mod seh;
 pub mod teb;
 pub mod objects;
 pub mod sync;
+pub mod window;
+pub mod vulkan;

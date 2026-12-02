@@ -62,3 +62,9 @@ pub fn call_win64_with_exit(
 ) -> u32 {
     0
 }
+
+pub fn alloc_sysv_int_thunk(_sysv_target: u64, _arg_count: u8) -> Option<u64> {
+    None
+}
+
+pub fn reset_sysv_thunks() {}
