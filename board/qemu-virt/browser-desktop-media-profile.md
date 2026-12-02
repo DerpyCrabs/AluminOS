@@ -81,6 +81,6 @@ target/parallel-arm-integration/desktop-media-profile-review/.
 
 The remote wrapper admits this explicit ARM case and forwards the required
 runner-local inputs. With those environment paths already set for the chosen
-runner, use `./scripts/remote.sh run --target aarch64 --runner spark-1
+runner, use `./scripts/remote.sh run --target aarch64 --runner spark-3
 --case browser-desktop-media --timeout 120`. It does not provision the compiler,
 backend or assets. The default/demo route is unchanged pending full qualification.

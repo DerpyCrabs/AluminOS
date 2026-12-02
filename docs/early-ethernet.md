@@ -1,5 +1,8 @@
 # Early Ethernet on Q35
 
+For Wi-Fi-first bare-metal trials on Mind's internal disk, use the [physical boot runbook](physical-boot.md)
+and `toolchains/boot/install_physical.py`. Use spark-3 as the supervising host.
+
 Start the journal receiver on the debugging machine with an address reachable from the guest and an existing output directory.
 
 ```sh

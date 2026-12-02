@@ -172,6 +172,7 @@ impl Worker {
         crate::usb_network::flush_notifications();
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
+        crate::browser_guest::flush_foreground_wake();
         let owned=owned.map_err(|_| Failed)??;
         Ok(Self { owned: Some(owned), clock, tls, host, supervisor, _affine: core::marker::PhantomData,
             fail_next: false,
@@ -258,6 +259,7 @@ impl Worker {
         crate::usb_network::flush_notifications();
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
+        crate::browser_guest::flush_foreground_wake();
         let result=result.map_err(|_| Failed)?;
         let mut owned = result?;
         let config = owned.engine.network_mut().ipv4_configuration();

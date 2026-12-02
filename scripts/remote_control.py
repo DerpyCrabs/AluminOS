@@ -1,6 +1,7 @@
 """Query AluminOS or request orderly shutdown over its debug LAN."""
 import argparse
 import hmac
+import math
 import socket
 import sys
 import time
@@ -69,6 +70,8 @@ def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, appli
                 sock = socket.create_connection(peer, timeout=max(0.01, deadline - time.monotonic()))
             except ConnectionRefusedError as exc:
                 raise ChallengeUnavailable(f"control connection refused by {peer[0]}:{peer[1]}") from exc
+            except OSError as exc:
+                raise ChallengeUnavailable(f"cannot connect to {peer[0]}:{peer[1]}") from exc
             with sock as connection:
                 return control(connection, key, command, cursor, boot_id, application, arguments, pointer)
         except ChallengeUnavailable:
@@ -81,15 +84,20 @@ def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, appli
 
 class MonitorPeers:
     """Keep the working path first. All paths use the same device key."""
-    def __init__(self, peers, key):
+    def __init__(self, peers, key, timeout=5.0):
         self.peers = list(dict.fromkeys(peers))
         self.key = key
+        self.timeout = timeout
 
-    def query(self, command, cursor=0, boot_id=bytes(16)):
+    def query(self, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None):
         for peer in tuple(self.peers):
             try:
-                result = query_peer(peer, self.key, command, cursor, boot_id)
+                result = query_peer(peer, self.key, command, cursor, boot_id, timeout=self.timeout,
+                                    application=application, arguments=arguments, pointer=pointer)
             except (OSError, EOFError) as error:
+                # A lost reply can follow successful execution of a one-shot action.
+                if command in ("pointer", "launch", "reboot", "shutdown", "force-reset") and not isinstance(error, ChallengeUnavailable):
+                    raise
                 failure = error
                 continue
             self.peers.remove(peer)
@@ -178,7 +186,8 @@ if __name__ == "__main__":
     parser.add_argument("--button", choices=("move","press","release"), default="move")
     parser.add_argument("--archive", type=Path, help="keep the three most recent boot logs in this directory")
     parser.add_argument("--alternate", action="append", default=[], metavar="HOST:PORT",
-                        help="additional path to the same guest for follow or supervise")
+                        help="additional control path to the same guest")
+    parser.add_argument("--timeout", type=float, default=5.0, help="control timeout per path in seconds")
     parser.add_argument("application", nargs="?", choices=APPLICATIONS)
     tokens = sys.argv[1:]
     split = tokens.index("--") if "--" in tokens else len(tokens)
@@ -188,8 +197,8 @@ if __name__ == "__main__":
         parser.error("program arguments require launch")
     if (args.command == "launch") != bool(args.application):
         parser.error("launch requires an application name")
-    if args.alternate and args.command not in ("follow", "supervise"):
-        parser.error("--alternate requires follow or supervise")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
     if args.archive and args.command != "follow":
         parser.error("--archive requires follow")
     archive = BootArchive(args.archive) if args.archive else None
@@ -197,16 +206,16 @@ if __name__ == "__main__":
     if len(key) != 32:
         parser.error("expected a 32-byte key")
     endpoints = [item.rsplit(":", 1) for item in [args.peer, *args.alternate]]
-    paths = MonitorPeers([(name, int(number)) for name, number in endpoints], key)
+    paths = MonitorPeers([(name, int(number)) for name, number in endpoints], key, timeout=args.timeout)
     if args.command == "pointer":
         if args.position is None or any(not 0 <= n <= 65535 for n in args.position):
             parser.error("pointer requires --position X Y in 0..65535")
         action = ("move","press","release").index(args.button)
-        response = query_peer(paths.peers[0], key, "pointer", pointer=(*args.position, action))
+        response = paths.query("pointer", pointer=(*args.position, action))
         sys.stdout.buffer.write(response)
         sys.exit(0 if response == b"queued\n" else 1)
     if args.command == "launch":
-        response = query_peer(paths.peers[0], key, "launch", application=args.application, arguments=arguments)
+        response = paths.query("launch", application=args.application, arguments=arguments)
         sys.stdout.buffer.write(response)
         sys.exit(0 if response == b"queued\n" else 1)
     if args.command == "video-events":

@@ -35,6 +35,8 @@ python3 -B scripts/arch-check.py
 ./scripts/remote.sh system-check --machine mind
 ```
 
+For a one-shot bare-metal boot on Mind, use `./scripts/remote.sh deploy-physical --machine mind --ext4 /dev/nvme0n1p4 --bootnext 0006`. See the [physical boot runbook](docs/physical-boot.md) for staging, supervision and recovery.
+
 Append `--filter PATTERN` to the host-test command to run matching tests.
 
 See the [current engine recipe](toolchains/cxx/current/README.md),

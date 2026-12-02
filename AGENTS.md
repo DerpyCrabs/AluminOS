@@ -79,6 +79,12 @@
 
 ## System builds and deployment
 
+- Use spark-3 as the default aarch64 runner. Avoid builds on spark-1, which runs personal services.
+- For bare-metal Mind deployments use `scripts/remote.sh deploy-physical` and its installer
+  `toolchains/boot/install_physical.py`. Never hand-copy EFI files alone. Sync ext4
+  `/res/` and `/licenses/` from the same build and verify Linux stays first in BootOrder.
+  See [physical boot](docs/physical-boot.md).
+
 - The current DerpBird port replaces earlier browser ports. Do not maintain a legacy
   engine variant, restore old-engine builds, or add fallback to old archives.
   Retain previous run artifacts as evidence; migrate the production entry and

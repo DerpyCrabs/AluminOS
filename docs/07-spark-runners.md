@@ -3,14 +3,15 @@
 `scripts/remote.sh` is the shared entry point. Hardware inventory lives in
 `scripts/machines.json`; application selection does not select a different kernel.
 
-| Machine | CPU ABI | Graphics |
+| Machine | CPU ABI | Graphics and role |
 | --- | --- | --- |
-| mind | x86_64 | NVIDIA A2000 through VFIO |
-| spark-1, spark-2, spark-3 | aarch64 | CPU/Skia rendering, virtio-gpu 2D scanout |
+| mind | x86_64 | Intel Core Ultra 7 255H iGPU via VFIO or bare metal, optional NVIDIA A2000 via VFIO |
+| spark-3 | aarch64 | Primary ARM development runner and preferred physical Mind journal and supervision host |
+| spark-2 | aarch64 | Secondary ARM development runner |
+| spark-1 | aarch64 | Secondary host reserved for personal services. Avoid builds here. |
 
-The Sparks run ARM guests through KVM. They are ARM development machines, not
-x86 emulation substitutes for Mind. Spark 1 also runs personal services; preserve
-those services and use bounded build concurrency.
+The Sparks run ARM guests through KVM with CPU/Skia rendering and virtio-gpu 2D scanout.
+For Wi-Fi deployment to Mind's internal disk, follow the [physical boot runbook](physical-boot.md).
 
 Build with `scripts/remote.sh build --machine NAME`. Run the published system with
 `scripts/remote.sh run --machine NAME --case browser`. The `browser-nvidia` spelling

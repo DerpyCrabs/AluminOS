@@ -14,6 +14,27 @@ use core::{ffi::{c_char, c_void}, fmt::Write, ptr,
 
 use crate::application_runtime::{Runtime,RUNTIME,THREADS,services};
 
+static FOREGROUND_OWNER: spin::Once<&'static BrowserOwner> = spin::Once::new();
+static FOREGROUND_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn wake_foreground() {
+    if crate::native_operation::active() {
+        FOREGROUND_WAKE_PENDING.store(true, Ordering::Release);
+        return;
+    }
+    if let Some(owner) = FOREGROUND_OWNER.get() {
+        owner.notify_input();
+    }
+}
+
+pub(crate) fn flush_foreground_wake() {
+    if FOREGROUND_WAKE_PENDING.swap(false, Ordering::AcqRel) {
+        if let Some(owner) = FOREGROUND_OWNER.get() {
+            owner.notify_input();
+        }
+    }
+}
+
 // A watchdog owns a reference until its monitor joins. Thread IDs are never reused.
 static SCRIPT_CLOCKS: spin::Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Arc<aluminos_scheduler::TaskCpuClock>>> =
     spin::Mutex::new(alloc::collections::BTreeMap::new());
@@ -615,6 +636,7 @@ fn setup(boot: Boot) -> Started {
         crate::browser_http::RESERVATION)));
 
     unsafe {owner.activate(queue)};
+    FOREGROUND_OWNER.call_once(|| owner);
     http.attach(owner);
     if let Some(irqs)=input_irqs {
         crate::browser_smp::attach_input(owner,irqs);

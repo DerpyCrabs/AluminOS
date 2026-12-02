@@ -14,7 +14,10 @@ pub(crate) fn can_reboot() -> bool { RESET.get().copied().flatten().is_some() }
 
 fn request(action: u8) -> bool {
     match ACTION.compare_exchange(RUNNING, action, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => true,
+        Ok(_) => {
+            crate::browser_guest::wake_foreground();
+            true
+        }
         Err(pending) => pending == action,
     }
 }

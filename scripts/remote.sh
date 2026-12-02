@@ -17,8 +17,26 @@ journal_peer=
 stress_seed=
 boot_media=
 host_test_filter=
+if [[ "$action" == deploy-physical ]]; then
+    ALUMINOS_DEPLOY_EXT4=/dev/nvme0n1p4
+    ALUMINOS_DEPLOY_ESP=/boot/EFI/AluminOS
+    ALUMINOS_DEPLOY_BOOTNEXT=
+    ALUMINOS_DEPLOY_VERIFY_ONLY=0
+    ALUMINOS_DEPLOY_REBOOT=0
+fi
 while (($#)); do
     case "$1" in
+        --ext4|--esp|--bootnext|--verify-only|--reboot)
+            [[ "$action" == deploy-physical ]] || { echo "$1 requires deploy-physical" >&2; exit 2; } ;;
+    esac
+    case "$1" in
+        --ext4) ALUMINOS_DEPLOY_EXT4=${2?missing ext4 path}; shift 2 ;;
+        --esp) ALUMINOS_DEPLOY_ESP=${2:?missing ESP path}; shift 2 ;;
+        --bootnext)
+            [[ ${2:-} =~ ^[[:xdigit:]]{4}$ ]] || { echo '--bootnext requires four hex digits' >&2; exit 2; }
+            ALUMINOS_DEPLOY_BOOTNEXT=$2; shift 2 ;;
+        --verify-only) ALUMINOS_DEPLOY_VERIFY_ONLY=1; shift ;;
+        --reboot) ALUMINOS_DEPLOY_REBOOT=1; shift ;;
         --filter) host_test_filter=${2:?missing host test pattern}; shift 2 ;;
         --boot-media) boot_media=${2:?missing USB media path}; shift 2 ;;
         --stress-seed) stress_seed=${2:?missing stress seed}; shift 2 ;;
@@ -51,6 +69,9 @@ if [[ -n "$gpu_selection" ]]; then
     fi
     if [[ "$gpu_selection" == intel ]]; then export ALUMINOS_INTEL_GPU=1; else export ALUMINOS_INTEL_GPU=0; fi
 fi
+if [[ "$action" == deploy-physical && ( -z "$machine" || -n "$image_case" || -n "$runner_override" || "$target" != all ) ]]; then
+    echo 'deploy-physical requires --machine without --case, --runner or --target' >&2; exit 2
+fi
 # Machine inventory supplies hardware; the same dispatcher handles every runner.
 if [[ "$action" == build || "$action" == run ]]; then
     [[ -n "$machine" && "$target" == all && -z "$runner_override" ]] || { echo 'build/run require --machine; architecture and runner come from inventory' >&2; exit 2; }
@@ -65,7 +86,7 @@ elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in intel-gpu-hold|intel-gpu-release|intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+case "$action" in intel-gpu-hold|intel-gpu-release|intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check|deploy-physical) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
 if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare || "$action" == intel-gpu-hold || "$action" == intel-gpu-release ) && ( "$machine" != mind || -n "$image_case" ) ]]; then
     echo 'Intel hardware qualification requires --machine mind without --case' >&2; exit 2
 fi
@@ -205,7 +226,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -230,6 +251,16 @@ if [[ -n "${6:-}" ]]; then export ALUMINOS_QEMU_PINNING="$6"; else unset ALUMINO
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 vfio_pinning=()
 if [[ -n "${6:-}" ]]; then vfio_pinning=(--pinning "$6"); fi
+if [[ "$2" == deploy-physical ]]; then
+    deploy_args=("target/system/${machine}" --esp "$ALUMINOS_DEPLOY_ESP")
+    journal_peer=${11:-}
+    if [[ -n "$ALUMINOS_DEPLOY_EXT4" ]]; then deploy_args+=(--ext4 "$ALUMINOS_DEPLOY_EXT4"); fi
+    if [[ -n "$journal_peer" ]]; then deploy_args+=(--journal-peer "$journal_peer"); fi
+    if [[ -n "$ALUMINOS_DEPLOY_BOOTNEXT" ]]; then deploy_args+=(--bootnext "$ALUMINOS_DEPLOY_BOOTNEXT"); fi
+    if [[ "$ALUMINOS_DEPLOY_VERIFY_ONLY" == 1 ]]; then deploy_args+=(--verify-only); fi
+    if [[ "$ALUMINOS_DEPLOY_REBOOT" == 1 ]]; then deploy_args+=(--reboot); fi
+    exec sudo -n python3 -B toolchains/boot/install_physical.py "${deploy_args[@]}"
+fi
 if [[ "$2" == quake-linux ]]; then
     exec sudo -n env ALUMINOS_INTEL_GPU="${ALUMINOS_INTEL_GPU:-0}" ALUMINOS_VKQUAKE_FILE_TRACE="${ALUMINOS_VKQUAKE_FILE_TRACE:-0}" systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
 fi

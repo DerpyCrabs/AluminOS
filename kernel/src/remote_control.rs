@@ -206,6 +206,7 @@ impl Session {
                         &b"queued\n"[..]
                     })
                 };
+                if reply == b"queued\n" { crate::browser_guest::wake_foreground(); }
                 reply.to_vec()
             }
             15 => {
@@ -321,6 +322,7 @@ impl Session {
                 let coords=u32::from_be_bytes(self.request[1..5].try_into().ok()?);
                 let word=(u64::from(action+1)<<32)|u64::from(coords);
                 if POINTER.compare_exchange(0,word,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+                    crate::browser_guest::wake_foreground();
                     b"queued\n".to_vec()
                 } else { b"busy\n".to_vec() }
             }
