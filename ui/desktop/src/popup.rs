@@ -8,6 +8,11 @@ pub(super) struct Popup {
     view:u64, parent:PopupParent, anchor:Rect, bounds:Rect, node:NodeId,
     requested_height: u32, presented_configure: u64, configure:u64, visible:bool, ready:bool, passive:bool, pointer_input:bool, blackout_output:Option<usize>,
 }
+impl Popup {
+    pub(super) fn blackout_rect(&self) -> Option<Rect> {
+        (self.visible && self.blackout_output.is_some()).then_some(self.bounds)
+    }
+}
 impl Desktop {
     pub fn popup_views(&self)->impl Iterator<Item=u64>+'_ {self.popups.iter().map(|p|p.view)}
     pub fn menu_views(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
@@ -85,6 +90,9 @@ impl Desktop {
         self.scene.raise(self.cursor)?;Ok(())
     }
     pub fn publish_popup(&mut self,view:u64,configure:u64,image:impl Into<super::Surface>)->Result<bool,Error> {
+        self.publish_popup_damage(view, configure, image, None)
+    }
+    pub fn publish_popup_damage(&mut self,view:u64,configure:u64,image:impl Into<super::Surface>,damage_rects:Option<&[Rect]>)->Result<bool,Error> {
         let image=image.into();
         let Some(index)=self.popups.iter().position(|p|p.view==view && p.configure==configure && p.ready) else{return Ok(false);};
         let p=&self.popups[index];
@@ -92,8 +100,16 @@ impl Desktop {
         let bounds=self.place_popup(p.parent,p.anchor,image.width(),image.height()).ok_or(Error::InvalidNode)?;
         if (image.width(), image.height()) != (bounds.width, bounds.height) { return Ok(false); }
         let old=p.bounds;
+        let was_visible=p.visible;
         let node=p.node;
-        let damage=self.prepare_damage([old,bounds].into_iter())?;
+        let damage = if was_visible && bounds == old && let Some(rects) = damage_rects {
+            self.prepare_damage(rects.iter().filter_map(|&r| {
+                let c = super::clip_damage(bounds.width, bounds.height, r)?;
+                Some(Rect { x: bounds.x + c.x, y: bounds.y + c.y, ..c })
+            }))?
+        } else {
+            self.prepare_damage([old,bounds].into_iter())?
+        };
         self.scene.update(node,Node{position:Point{x:bounds.x,y:bounds.y},clip:None,content:image.content()})?;
         self.popups[index].visible=true;
         self.popups[index].bounds=bounds;

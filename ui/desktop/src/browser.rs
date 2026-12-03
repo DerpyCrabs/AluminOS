@@ -37,6 +37,18 @@ impl Desktop {
         chrome: Surface,
         panes: Vec<BrowserPane>,
     ) -> Result<bool, Error> {
+        self.publish_configured_browser_frame_damage(id, generation, configure, chrome, panes, None)
+    }
+
+    pub fn publish_configured_browser_frame_damage(
+        &mut self,
+        id: WindowId,
+        generation: u64,
+        configure: u64,
+        chrome: Surface,
+        panes: Vec<BrowserPane>,
+        damage: Option<&[Rect]>,
+    ) -> Result<bool, Error> {
         let index = self
             .windows
             .iter()
@@ -72,12 +84,23 @@ impl Desktop {
         let content = window.content;
         let old_group = window.browser.group;
         let handle = window.resize_handle;
+        let same_gen = window.browser.generation == Some(generation);
         let mut chrome_node = self.scene.get(content)?.clone();
         let mut group = Node::group();
         group.position = chrome_node.position;
         group.clip = chrome_node.clip;
         chrome_node.content = chrome.content();
-        self.reserve_damage(body)?;
+        let prepared = if same_gen && let Some(rects) = damage {
+            self.prepare_window_damage(
+                index,
+                rects.iter().filter_map(|&r| {
+                    let c = super::clip_damage(body.width, body.height, r)?;
+                    Some(Rect { x: body.x + c.x, y: body.y + c.y, ..c })
+                }),
+            )?
+        } else {
+            self.prepare_window_damage(index, core::iter::once(body))?
+        };
         let next = self.scene.insert(Some(id.0), group)?;
         for pane in panes {
             let mut node = Node::group();
@@ -104,7 +127,9 @@ impl Desktop {
             group: Some(next),
             generation: Some(generation),
         };
-        self.invalidate(body);
+        if let Some(damage) = prepared {
+            self.damage = damage;
+        }
         self.present_group_if_ready(id)?;
         Ok(true)
     }

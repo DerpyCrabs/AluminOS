@@ -290,3 +290,80 @@ fn isolated_children_blend_once_across_a_partial_repaint() {
     let isolation = Some(aluminos_scene::composition::Isolation { root, opacity: 128 });
     assert_eq!(layers, [None, isolation, isolation]);
 }
+
+#[test]
+fn shadowed_opaque_window_culls_completely_covered_background_window() {
+    let mut scene = Scene::new();
+    let solid = |width, height, color| Content::Solid { width, height, color };
+    let back = scene.insert(None, Node {
+        position: Point { x: 20, y: 20 },
+        clip: Some(Rect { x: 0, y: 0, width: 40, height: 30 }),
+        content: solid(40, 30, Color::rgba(10, 20, 30, 255)),
+    }).unwrap();
+    let front = scene.insert(None, Node {
+        position: Point { x: 10, y: 10 },
+        clip: Some(Rect { x: 0, y: 0, width: 60, height: 50 }),
+        content: solid(60, 50, Color::rgba(200, 100, 50, 255)),
+    }).unwrap();
+    scene.set_shadow(front, true).unwrap();
+    let packet = scene.capture_composition(100, 100).unwrap();
+    assert!(!packet.draws().any(|d| d.id.node == back), "covered window must be culled even behind a shadowed window");
+    assert!(packet.draws().any(|d| d.id.node == front));
+}
+
+#[test]
+fn partial_occlusion_crops_destination_and_source_offset_and_multi_window_culls() {
+    let mut scene = Scene::new();
+    let img = image(); // 9x7
+    let back = scene.insert(None, Node {
+        position: Point { x: 0, y: 0 },
+        clip: None,
+        content: Content::Image(img.clone()),
+    }).unwrap();
+    let left_cover = scene.insert(None, Node {
+        position: Point { x: 0, y: 0 },
+        clip: None,
+        content: Content::Solid { width: 4, height: 7, color: Color::rgba(1, 2, 3, 255) },
+    }).unwrap();
+    let packet = scene.capture_composition(9, 7).unwrap();
+    let back_draw = packet.draws().find(|d| d.id.node == back).expect("exposed right half");
+    assert_eq!(back_draw.destination, aluminos_scene::composition::DrawRect { x: 4, y: 0, width: 5, height: 7 });
+    match back_draw.source {
+        Source::Image { x, y, .. } => assert_eq!((x, y), (4, 0)),
+        _ => panic!("expected image source"),
+    }
+    let _right_cover = scene.insert(None, Node {
+        position: Point { x: 4, y: 0 },
+        clip: None,
+        content: Content::Solid { width: 5, height: 7, color: Color::rgba(4, 5, 6, 255) },
+    }).unwrap();
+    let packet2 = scene.capture_composition(9, 7).unwrap();
+    assert!(!packet2.draws().any(|d| d.id.node == back), "two adjacent opaque windows must together cull back");
+    assert!(packet2.draws().any(|d| d.id.node == left_cover));
+}
+
+#[test]
+fn translucent_isolation_does_not_occlude_background_but_is_culled_by_opaque_cover() {
+    let mut scene = Scene::new();
+    let solid = |width, height, color| Content::Solid { width, height, color };
+    let back = scene.insert(None, Node {
+        position: Point { x: 0, y: 0 },
+        clip: None,
+        content: solid(20, 20, Color::rgba(10, 20, 30, 255)),
+    }).unwrap();
+    let translucent = scene.insert(None, Node {
+        position: Point { x: 0, y: 0 },
+        clip: Some(Rect { x: 0, y: 0, width: 20, height: 20 }),
+        content: solid(20, 20, Color::rgba(200, 0, 0, 255)),
+    }).unwrap();
+    scene.set_root_opacity(translucent, 128).unwrap();
+    let p1 = scene.capture_composition(20, 20).unwrap();
+    assert!(p1.draws().any(|d| d.id.node == back), "translucent root must not occlude background");
+    let opaque_top = scene.insert(None, Node {
+        position: Point { x: 0, y: 0 },
+        clip: None,
+        content: solid(20, 20, Color::rgba(0, 200, 0, 255)),
+    }).unwrap();
+    let p2 = scene.capture_composition(20, 20).unwrap();
+    assert_eq!(p2.draws().map(|d| d.id.node).collect::<Vec<_>>(), [opaque_top]);
+}

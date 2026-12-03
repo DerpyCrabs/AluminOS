@@ -159,25 +159,6 @@ impl Scene {
         let mut failed = false;
         self.visit_viewport(viewport, |draw| {
             if failed { return; }
-            // Destinations are already clipped to this viewport. Remove a
-            // covered suffix in linear total time: each draw can be popped once.
-            let opaque = match draw.source {
-                Source::Solid(color) => color.a == 255,
-                Source::Image { image, .. } => image.is_opaque(),
-                Source::GpuImage { image, .. } => image.is_opaque(),
-            };
-            if opaque {
-                let cover = draw.destination;
-                while frame.draws.last().is_some_and(|last| {
-                    let r = last.destination;
-                    (draw.isolation.is_none() || last.isolation == draw.isolation)
-                        && cover.x <= r.x && cover.y <= r.y
-                        && r.x + r.width <= cover.x + cover.width
-                        && r.y + r.height <= cover.y + cover.height
-                }) {
-                    frame.draws.pop();
-                }
-            }
             if frame.draws.try_reserve(1).is_err() { failed = true; return; }
             let source = match draw.source {
                 Source::GpuImage { image, x, y } => OwnedSource::GpuImage { image:image.clone(), x, y },
@@ -186,7 +167,9 @@ impl Scene {
             };
             frame.draws.push(OwnedDraw { id: draw.id, isolation: draw.isolation, destination: draw.destination, source });
         });
-        if failed { Err(Error::NoSpace) } else { Ok(frame) }
+        if failed { return Err(Error::NoSpace); }
+        cull_occluded_draws(&mut frame.draws);
+        Ok(frame)
     }
 
     /// Emit visible primitives in source-over order. Parent clips and output
@@ -245,4 +228,197 @@ impl Scene {
             });
         }
     }
+}
+
+const MAX_OCCLUDERS: usize = 128;
+const MAX_GROUP_OCCLUDERS: usize = 32;
+const MAX_VISIBLE_PIECES: usize = 12;
+
+fn draw_is_opaque(source: &OwnedSource) -> bool {
+    match source {
+        OwnedSource::Solid(color) => color.a == 255,
+        OwnedSource::Image { image, .. } => image.is_opaque(),
+        OwnedSource::GpuImage { image, .. } => image.is_opaque(),
+    }
+}
+
+fn rect_bbox(rects: &[DrawRect]) -> Option<DrawRect> {
+    let first = *rects.first()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x + first.width;
+    let mut bottom = first.y + first.height;
+    for &r in &rects[1..] {
+        left = left.min(r.x);
+        top = top.min(r.y);
+        right = right.max(r.x + r.width);
+        bottom = bottom.max(r.y + r.height);
+    }
+    Some(DrawRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+fn subtract_rect(piece: DrawRect, occ: DrawRect, out: &mut Vec<DrawRect>) {
+    let p_right = piece.x + piece.width;
+    let p_bottom = piece.y + piece.height;
+    let o_right = occ.x + occ.width;
+    let o_bottom = occ.y + occ.height;
+    let ix0 = piece.x.max(occ.x);
+    let iy0 = piece.y.max(occ.y);
+    let ix1 = p_right.min(o_right);
+    let iy1 = p_bottom.min(o_bottom);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        out.push(piece);
+        return;
+    }
+    if iy0 > piece.y {
+        out.push(DrawRect { x: piece.x, y: piece.y, width: piece.width, height: iy0 - piece.y });
+    }
+    if iy1 < p_bottom {
+        out.push(DrawRect { x: piece.x, y: iy1, width: piece.width, height: p_bottom - iy1 });
+    }
+    if ix0 > piece.x {
+        out.push(DrawRect { x: piece.x, y: iy0, width: ix0 - piece.x, height: iy1 - iy0 });
+    }
+    if ix1 < p_right {
+        out.push(DrawRect { x: ix1, y: iy0, width: p_right - ix1, height: iy1 - iy0 });
+    }
+}
+
+fn visible_bounds(rect: DrawRect, occluders: &[DrawRect], group_occluders: &[DrawRect]) -> Option<DrawRect> {
+    if occluders.is_empty() && group_occluders.is_empty() {
+        return Some(rect);
+    }
+    let mut pieces = Vec::new();
+    pieces.push(rect);
+    let mut next = Vec::new();
+    for &occ in occluders.iter().chain(group_occluders.iter()) {
+        next.clear();
+        for &p in &pieces {
+            subtract_rect(p, occ, &mut next);
+        }
+        if next.is_empty() {
+            return None;
+        }
+        if next.len() > MAX_VISIBLE_PIECES {
+            let bbox = rect_bbox(&next)?;
+            pieces.clear();
+            pieces.push(bbox);
+        } else {
+            core::mem::swap(&mut pieces, &mut next);
+        }
+    }
+    rect_bbox(&pieces)
+}
+
+fn push_occluder(list: &mut Vec<DrawRect>, mut rect: DrawRect, limit: usize) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    // Coalesce adjacent/subsumed occluders so rounded-corner bands collapse cleanly.
+    'coalesce: loop {
+        for existing in list.iter() {
+            if existing.x <= rect.x
+                && existing.y <= rect.y
+                && existing.x + existing.width >= rect.x + rect.width
+                && existing.y + existing.height >= rect.y + rect.height
+            {
+                return;
+            }
+        }
+        let mut i = 0;
+        while i < list.len() {
+            let e = list[i];
+            if rect.x <= e.x
+                && rect.y <= e.y
+                && rect.x + rect.width >= e.x + e.width
+                && rect.y + rect.height >= e.y + e.height
+            {
+                list.swap_remove(i);
+                continue;
+            }
+            if rect.x == e.x
+                && rect.width == e.width
+                && rect.y <= e.y + e.height
+                && e.y <= rect.y + rect.height
+            {
+                let top = rect.y.min(e.y);
+                let bottom = (rect.y + rect.height).max(e.y + e.height);
+                rect = DrawRect { x: rect.x, y: top, width: rect.width, height: bottom - top };
+                list.swap_remove(i);
+                continue 'coalesce;
+            }
+            if rect.y == e.y
+                && rect.height == e.height
+                && rect.x <= e.x + e.width
+                && e.x <= rect.x + rect.width
+            {
+                let left = rect.x.min(e.x);
+                let right = (rect.x + rect.width).max(e.x + e.width);
+                rect = DrawRect { x: left, y: rect.y, width: right - left, height: rect.height };
+                list.swap_remove(i);
+                continue 'coalesce;
+            }
+            i += 1;
+        }
+        break;
+    }
+    if list.len() < limit {
+        list.push(rect);
+    }
+}
+
+/// Exact front-to-back 2D occlusion culling. Drops completely covered draws
+/// (including behind shadowed or multi-window opaque stacks) and tightens
+/// partially covered draws without ever inflating draw count.
+fn cull_occluded_draws(draws: &mut Vec<OwnedDraw>) {
+    if draws.len() <= 1 {
+        return;
+    }
+    let mut occluded: Vec<DrawRect> = Vec::new();
+    let mut group_occluded: Vec<DrawRect> = Vec::new();
+    let mut active_group: Option<Isolation> = None;
+    let mut keep = Vec::with_capacity(draws.len());
+    for mut draw in draws.drain(..).rev() {
+        let isolation = draw.isolation;
+        if isolation != active_group {
+            group_occluded.clear();
+            active_group = isolation;
+        }
+        let orig = draw.destination;
+        let opaque = draw_is_opaque(&draw.source);
+        let visible = visible_bounds(
+            orig,
+            &occluded,
+            if isolation.is_some() { &group_occluded } else { &[] },
+        );
+        if let Some(cropped) = visible {
+            if cropped != orig {
+                let dx = cropped.x - orig.x;
+                let dy = cropped.y - orig.y;
+                match &mut draw.source {
+                    OwnedSource::Image { x, y, .. } | OwnedSource::GpuImage { x, y, .. } => {
+                        *x += dx;
+                        *y += dy;
+                    }
+                    OwnedSource::Solid(_) => {}
+                }
+                draw.destination = cropped;
+            }
+            keep.push(draw);
+        }
+        if opaque {
+            if isolation.is_none() {
+                push_occluder(&mut occluded, orig, MAX_OCCLUDERS);
+            } else {
+                push_occluder(&mut group_occluded, orig, MAX_GROUP_OCCLUDERS);
+            }
+        }
+    }
+    keep.reverse();
+    *draws = keep;
 }

@@ -7,6 +7,7 @@ pub mod surface;
 pub mod damage_rows;
 pub mod composition;
 pub mod gpu;
+pub use damage_rows::{DamageRegion, DamageRows};
 pub use gpu::{GpuImage, GpuImageDomain, GpuImageRetirement};
 pub use surface::{SurfaceError, SurfaceId, SurfacePool};
 
@@ -188,12 +189,20 @@ impl Scene {
         Ok(())
     }
 
+    pub fn clip_radius(&self, id: NodeId) -> Option<u8> {
+        self.nodes.get(&id).map(|entry| entry.radius)
+    }
+
     /// Root containers isolate their descendants before applying opacity.
     pub fn set_root_opacity(&mut self, id: NodeId, opacity: u8) -> Result<()> {
         let entry = self.nodes.get_mut(&id).ok_or(Error::InvalidNode)?;
         if entry.parent.is_some() { return Err(Error::InvalidNode); }
         entry.opacity = opacity;
         Ok(())
+    }
+
+    pub fn root_opacity(&self, id: NodeId) -> Option<u8> {
+        self.nodes.get(&id).map(|entry| entry.opacity)
     }
 
     pub fn set_shadow(&mut self, id: NodeId, enabled: bool) -> Result<()> {
@@ -1086,7 +1095,8 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DamageRect { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
 impl DamageRect {
     pub fn valid(self, width: u32, height: u32) -> bool {
