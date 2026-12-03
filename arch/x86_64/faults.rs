@@ -240,11 +240,19 @@ mod hardware {
             push 0
             .endif
             push \vector
-            jmp 1f
+            jmp aluminos_x86_exception_common
         .endm
+        exception aluminos_x86_de, 256, 0
+        exception aluminos_x86_bp, 3, 0
+        exception aluminos_x86_of, 4, 0
+        exception aluminos_x86_br, 5, 0
         exception aluminos_x86_ud, 6, 0
+        exception aluminos_x86_nm, 7, 0
         exception aluminos_x86_df, 8, 1
         exception aluminos_x86_gp, 13, 1
+        exception aluminos_x86_mf, 16, 0
+        exception aluminos_x86_xm, 19, 0
+        exception aluminos_x86_fastfail, 41, 0
         .global aluminos_x86_pf
     aluminos_x86_pf:
         cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
@@ -252,7 +260,9 @@ mod hardware {
         .global aluminos_x86_pf_fatal
     aluminos_x86_pf_fatal:
         push 14
-    1:  cli
+        .global aluminos_x86_exception_common
+    aluminos_x86_exception_common:
+        cli
         push rax
         mov al, 1
         xchg byte ptr [rip + {fault}], al
@@ -340,10 +350,18 @@ mod hardware {
     );
     unsafe extern "C" {
         fn aluminos_x86_fatal();
+        fn aluminos_x86_de();
+        fn aluminos_x86_bp();
+        fn aluminos_x86_of();
+        fn aluminos_x86_br();
         fn aluminos_x86_ud();
+        fn aluminos_x86_nm();
         fn aluminos_x86_df();
         fn aluminos_x86_gp();
         fn aluminos_x86_pf();
+        fn aluminos_x86_mf();
+        fn aluminos_x86_xm();
+        fn aluminos_x86_fastfail();
     }
 
     /// Noncloneable, !Send/!Sync evidence for this CPU; not an interrupt handle.
@@ -592,10 +610,18 @@ mod hardware {
                         .cast::<Gate>()
                         .add(vector),
                     final_gate(match vector {
+                        0 => aluminos_x86_de as *const () as u64,
+                        3 => aluminos_x86_bp as *const () as u64,
+                        4 => aluminos_x86_of as *const () as u64,
+                        5 => aluminos_x86_br as *const () as u64,
                         6 => aluminos_x86_ud as *const () as u64,
+                        7 => aluminos_x86_nm as *const () as u64,
                         8 => aluminos_x86_df as *const () as u64,
                         13 => aluminos_x86_gp as *const () as u64,
                         14 => aluminos_x86_pf as *const () as u64,
+                        16 => aluminos_x86_mf as *const () as u64,
+                        19 => aluminos_x86_xm as *const () as u64,
+                        0x29 => aluminos_x86_fastfail as *const () as u64,
                         _ => fatal_address(),
                     }, before.cs, vector),
                 );
@@ -651,6 +677,24 @@ pub use hardware::{Installed, fatal_address, install_fault_resources, storage_ex
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shootdown_nmi_routes_each_failed_check_to_its_diagnostic_code() {
+        let body = include_str!("smp.rs").split_once(".macro BODY_nmi switched").unwrap()
+            .1.split_once(".endm").unwrap().0;
+        for (condition, branch, label, reason) in [
+            ("test rcx,rcx", "jz", "null_request", 1),
+            ("test rdx,rdx", "jz", "null_ack", 2),
+            ("test rax,rax", "jz", "zero_epoch", 3),
+            ("test ecx,0x20080", "jnz", "forbidden_cr4", 4),
+            ("cmp rcx,qword ptr gs:[88]", "jne", "wrong_cr3", 5),
+        ] {
+            let target = format!(r".Lnmi_{label}_\@");
+            assert!(body.contains(&format!("{condition}\n    {branch} {target}\n")));
+            assert!(body.contains(&format!("{target}:\n    mov eax,{reason}\n")));
+        }
+        assert!(body.contains("push 2\n    jmp aluminos_x86_exception_common"));
+    }
+
     #[test]
     fn fixed_gate_bits_and_address() {
         let gate = Gate::new(0xffff_ffff_8123_4567, 0x28, 3);

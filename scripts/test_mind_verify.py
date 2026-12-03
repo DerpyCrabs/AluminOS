@@ -1,5 +1,8 @@
 import argparse
+import os
 import struct
+import subprocess
+import tempfile
 import time
 import unittest
 import zlib
@@ -60,6 +63,49 @@ class MindVerifyTests(unittest.TestCase):
         verify.run_step(guest, step, time.monotonic() + 2)
         self.assertEqual([call.args[0] for call in guest.journal.call_args_list],
                          [verify.TAIL, cursor, cursor + 2])
+
+    def test_keepalive_before_each_launch(self):
+        guest = Mock()
+        guest.query.side_effect = [b"ready", b"", TimeoutError(), b"queued\n", b"ok", b"queued\n"]
+        guest.journal.side_effect = [(0, b"", None), (0, b"", None), (0, b"PASS", None),
+                                     (4, b"", None), (4, b"PASS", None)]
+        with patch.object(verify, "Guest", return_value=guest), patch("builtins.print"):
+            result = verify.main(["--step", "name=first|app=win64|expect=PASS",
+                                  "--step", "name=second|app=win64|expect=PASS"])
+        self.assertEqual(result, 0)
+        self.assertEqual([call.args[0] for call in guest.query.call_args_list],
+                         ["status", "log", "keepalive", "launch", "keepalive", "launch"])
+
+    def test_failed_step_dumps_fault_ring_to_new_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def mind(command, timeout):
+                if "debugfs" not in command:
+                    return subprocess.CompletedProcess(command, 0, b"", b"")
+                shell = """
+sudo() {
+    [[ $1 == -n ]] || return 1
+    shift
+    if [[ $1 == debugfs ]]; then
+        [[ $2 == -R && $3 == 'dump /kernel-faults '* ]] || return 1
+        file=${3#dump /kernel-faults }
+        [[ ! -e $file ]] || return 1
+        head -c 16384 /dev/zero > "$file"
+    else
+        "$@"
+    fi
+}
+"""
+                return subprocess.run(["bash", "-c", shell + command], capture_output=True,
+                                      env={**os.environ, "TMPDIR": temp}, timeout=timeout)
+
+            guest = Mock()
+            guest.query.return_value = b"reboot\n"
+            report = {"errors": [], "steps": [{"result": "FAIL"}]}
+            with patch.object(verify, "mind", side_effect=mind), \
+                    patch.object(verify, "decode_faults", wraps=verify.decode_faults) as decode:
+                verify.linux_checks(guest, argparse.Namespace(linux_timeout=10), report)
+            decode.assert_called_once_with(bytes(16384))
+            self.assertEqual(os.listdir(temp), [])
 
     def test_overwritten_bytes_and_new_failure(self):
         for page, reason in [((101, b"PASS", None), "discontinuity"), ((100, b"FAIL\nPASS", None), "FAIL")]:

@@ -226,8 +226,9 @@ def linux_checks(guest, options, report):
                                     (check.stdout + check.stderr).decode(errors="replace").strip())
     finally:
         if report["errors"] or any(row["result"] == "FAIL" for row in report["steps"]):
-            dump = mind("file=$(mktemp) || exit 1; trap 'rm -f \"$file\"' EXIT; "
-                        f'sudo -n debugfs -R "dump /kernel-faults $file" {DEVICE} 2>/dev/null && cat "$file"', 20)
+            dump = mind("dir=$(mktemp -d) || exit 1; file=\"$dir/faults\"; "
+                        "trap 'sudo -n rm -f \"$file\"; rmdir \"$dir\"' EXIT; "
+                        f'sudo -n debugfs -R "dump /kernel-faults $file" {DEVICE} 2>/dev/null && sudo -n cat "$file"', 20)
             if dump.returncode == 0 and dump.stdout:
                 report["faults"] = decode_faults(dump.stdout)
             else:
@@ -274,6 +275,10 @@ def main(argv=None):
         print(f"Boot {report['boot_seconds']}s  {report['status']}", *report["markers"], sep="\n", file=sys.stderr)
         for step, row in zip(options.step, rows):
             started = time.monotonic()
+            try:
+                guest.query("keepalive", started + 4)
+            except ERRORS:
+                pass
             observed = bytearray()
             try:
                 run_step(guest, step, started + step.timeout, observed)

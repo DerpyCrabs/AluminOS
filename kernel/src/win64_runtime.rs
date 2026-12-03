@@ -85,7 +85,7 @@ const CONSOLE_STDIN_HANDLE: u64 = 0x1000;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const PROCESS_HEAP_HANDLE: u64 = 0x0000_0000_1000_0001;
 const STATUS_ARITHMETIC_RFLAGS: u64 = 0x0000_0DD5;
-const ADAPTIVE_SPIN_NS: u64 = 15_000;
+const ADAPTIVE_SPIN_NS: u64 = 250_000;
 const WIN64_MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
 const WIN64_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TLS_MODULES: usize = 32;
@@ -212,10 +212,33 @@ impl VirtualRegion {
     }
 }
 
+const WIN32_HEAP_MMAP_THRESHOLD: usize = 64 * 1024;
+
+enum HeapBacking {
+    Kernel(AllocLayout),
+    Mapped(OwnedReservation),
+}
+
 struct HeapBlock {
     ptr: u64,
     size: usize,
-    align: usize,
+    backing: HeapBacking,
+}
+
+impl HeapBlock {
+    fn release(self, host: &BootstrapHost) {
+        match self.backing {
+            HeapBacking::Kernel(layout) => {
+                // SAFETY: this block owns the allocation made with this exact layout.
+                unsafe { alloc::alloc::dealloc(self.ptr as *mut u8, layout) };
+            }
+            HeapBacking::Mapped(res) => {
+                if let Ok(retired) = host.retire_reserved(res) {
+                    retired.release();
+                }
+            }
+        }
+    }
 }
 
 struct LoadedModule {
@@ -236,7 +259,7 @@ struct ModuleTlsTemplate {
     callbacks: Vec<u64>,
 }
 
-const EXT4_HEAP_LIMIT: usize = 2 * 1024 * 1024;
+const EXT4_HEAP_LIMIT: usize = 64 * 1024;
 const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const EXT4_READ_CHUNK: usize = 1024 * 1024;
 
@@ -254,8 +277,16 @@ impl Ext4FileBuf {
         if len > MAX_FILE_BYTES {
             return Err("pe-too-large");
         }
-        if let Some(env) = HOST_ENV.get().filter(|_| len > EXT4_HEAP_LIMIT) {
-            let pages = len.div_ceil(PAGE_BYTES as usize);
+        let use_mapped = len > EXT4_HEAP_LIMIT;
+        if !use_mapped {
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(len).is_ok() {
+                bytes.resize(len, 0);
+                return Ok(Self::Heap(bytes));
+            }
+        }
+        if let Some(env) = HOST_ENV.get() {
+            let pages = len.max(1).div_ceil(PAGE_BYTES as usize);
             let reservation = env.host.reserve_owned(pages as u64 * PAGE_BYTES, PAGE_BYTES)
                 .map_err(|_| "reserve-file-buffer-failed")?;
             // Install the owner before committing so Drop retires partial backing on error.
@@ -272,10 +303,7 @@ impl Ext4FileBuf {
             }
             return Ok(buffer);
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| "pe-buffer-alloc-failed")?;
-        bytes.resize(len, 0);
-        Ok(Self::Heap(bytes))
+        Err("pe-buffer-alloc-failed")
     }
 }
 
@@ -304,8 +332,11 @@ impl Drop for Ext4FileBuf {
         if let Self::Mapped { host, reservation, bytes } = self {
             *bytes = &mut [];
             if let Some(owner) = reservation.take() {
-                if let Ok(retired) = host.retire_reserved(owner) {
-                    retired.release();
+                match host.retire_reserved(owner) {
+                    Ok(retired) => retired.release(),
+                    Err(err) => crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-filebuf-retire-error err={err:?}"
+                    )),
                 }
             }
         }
@@ -391,10 +422,7 @@ impl Win64Process {
             }
         }
         for (_, block) in core::mem::take(&mut self.heap_blocks) {
-            if let Ok(layout) = AllocLayout::from_size_align(block.size.max(1), block.align) {
-                // SAFETY: pointer was allocated with this exact AllocLayout in win32_heap_alloc.
-                unsafe { alloc::alloc::dealloc(block.ptr as *mut u8, layout) };
-            }
+            block.release(host);
         }
     }
 }
@@ -1346,10 +1374,38 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
 
 fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &str, teb_va: u64) -> Option<u64> {
     crate::application_runtime::log_line(format_args!("AluminOS: win64-dll-load name={lower}"));
-    let (full_path, raw) = read_pe_dll_bytes(dll_name, exe_dir)?;
-    let pe = PeImage::parse(&raw).ok()?;
+    let Some((full_path, raw)) = read_pe_dll_bytes(dll_name, exe_dir) else {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-error name={lower} stage=read"
+        ));
+        return None;
+    };
+    let large_dll = raw.len() >= 16 * 1024 * 1024;
+    if large_dll {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-stage name={lower} stage=read bytes={}", raw.len()
+        ));
+    }
+    let pe = match PeImage::parse(&raw) {
+        Ok(pe) => pe,
+        Err(err) => {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-dll-error name={lower} stage=parse err={err:?}"
+            ));
+            return None;
+        }
+    };
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
+    if large_dll {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-stage name={lower} stage=parsed image_bytes={image_bytes} deps={}",
+            pe.imports_dlls.len()
+        ));
+    }
     if image_bytes == 0 || image_bytes > 128 * 1024 * 1024 {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-error name={lower} stage=size image_bytes={image_bytes}"
+        ));
         return None;
     }
     let image_pages = (image_bytes / PAGE_BYTES) as usize;
@@ -1365,8 +1421,19 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         }
     }
 
-    let mut image_res = env.host.reserve_owned(image_bytes, 65536).ok()?;
-    if commit_pe_backing(env, &mut image_res, image_pages).is_err() {
+    let mut image_res = match env.host.reserve_owned(image_bytes, 65536) {
+        Ok(res) => res,
+        Err(err) => {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-dll-error name={lower} stage=reserve err={err:?}"
+            ));
+            return None;
+        }
+    };
+    if let Err(err) = commit_pe_backing(env, &mut image_res, image_pages) {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-error name={lower} stage=commit err={err}"
+        ));
         if let Ok(r) = env.host.retire_reserved(image_res) {
             r.release();
         }
@@ -1375,6 +1442,11 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
     let load_base = image_res.address();
 
     let mut missing_import: Option<String> = None;
+    if large_dll {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-stage name={lower} stage=committed base={load_base:#x}"
+        ));
+    }
     let plan = {
         // SAFETY: image_res has `image_bytes >= pe.size_of_image` committed RW pages exclusively owned here.
         let image_dest = unsafe {
@@ -1409,8 +1481,14 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         }
     };
 
+    if large_dll {
+        crate::application_runtime::log_line(format_args!("AluminOS: win64-dll-stage name={lower} stage=prepared"));
+    }
     drop(pe);
     drop(raw);
+    if large_dll {
+        crate::application_runtime::log_line(format_args!("AluminOS: win64-dll-stage name={lower} stage=raw-dropped"));
+    }
 
     let mut page_access = vec![ReservationAccess::ReadOnly; image_pages];
     for (span, sec_access) in &plan.protections {
@@ -1427,6 +1505,16 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         let result = guard.as_mut().ok_or("win64-process-missing").and_then(|p|
             finish_pe_tls_and_protect(p, &plan, env, &mut image_res, &page_access, false)
         );
+        if large_dll {
+            match &result {
+                Ok(_) => crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dll-stage name={lower} stage=protected"
+                )),
+                Err(err) => crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dll-stage name={lower} stage=protect-err err={err}"
+                )),
+            }
+        }
         let (Some(p), Ok(callbacks)) = (guard.as_mut(), result) else {
             drop(guard);
             if let Ok(r) = env.host.retire_reserved(image_res) {
@@ -1777,7 +1865,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                 }
                 clear_pf_handler();
                 *SYNC_ENGINE.lock() = None;
-                if let Some(finished) = ACTIVE.lock().take() {
+                let finished = ACTIVE.lock().take();
+                if let Some(finished) = finished {
                     finished.retire_all(env.host);
                 }
                 return Err("pe-prepare-failed");
@@ -1930,7 +2019,8 @@ fn retire_process(env: &HostEnv) {
     clear_pf_handler();
     *SYNC_ENGINE.lock() = None;
     TID_TOKENS.lock().clear();
-    if let Some(finished) = ACTIVE.lock().take() {
+    let finished = ACTIVE.lock().take();
+    if let Some(finished) = finished {
         finished.retire_all(env.host);
     }
 }
@@ -4397,34 +4487,57 @@ fn win32_get_proc_address(module: u64, name: *const u8) -> u64 {
 fn win32_get_process_heap() -> u64 {
     PROCESS_HEAP_HANDLE
 }
+}
 
+fn mapped_heap_bytes(size: usize) -> Option<usize> {
+    let bytes = size.checked_next_multiple_of(PAGE_BYTES as usize)?;
+    (bytes != 0 && bytes <= 1024 * 1024 * 1024).then_some(bytes)
+}
+
+fn alloc_mapped_heap_block(env: &HostEnv, size: usize) -> Option<HeapBlock> {
+    let bytes = mapped_heap_bytes(size)?;
+    let mut res = env.host.reserve_owned(bytes as u64, PAGE_BYTES).ok()?;
+    // The frame owner zeroes every page before publication.
+    if commit_pe_backing(env, &mut res, bytes / PAGE_BYTES as usize).is_err() {
+        if let Ok(retired) = env.host.retire_reserved(res) {
+            retired.release();
+        }
+        return None;
+    }
+    Some(HeapBlock { ptr: res.address(), size, backing: HeapBacking::Mapped(res) })
+}
+
+win64_fn! {
 fn win32_heap_alloc(_heap: u64, flags: u32, size: usize) -> u64 {
     unsafe {
         with_kernel_gs(|_| {
+            let Some(env) = HOST_ENV.get() else { return 0 };
             let alloc_size = size.max(1);
-            let Ok(layout) = AllocLayout::from_size_align(alloc_size, 16) else {
+            let kernel_block = || {
+                let layout = AllocLayout::from_size_align(alloc_size, 16).ok()?;
+                let raw = if flags & 0x08 != 0 {
+                    alloc::alloc::alloc_zeroed(layout)
+                } else {
+                    alloc::alloc::alloc(layout)
+                };
+                (!raw.is_null()).then_some(HeapBlock {
+                    ptr: raw as u64, size: alloc_size, backing: HeapBacking::Kernel(layout),
+                })
+            };
+            let block = if alloc_size < WIN32_HEAP_MMAP_THRESHOLD { kernel_block() } else { None };
+            let Some(block) = block.or_else(|| alloc_mapped_heap_block(env, alloc_size)) else {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-heap-alloc-fail size={size} flags={flags:#x}"
+                ));
                 return 0;
             };
-            let raw = if (flags & 0x08) != 0 {
-                alloc::alloc::alloc_zeroed(layout)
-            } else {
-                alloc::alloc::alloc(layout)
-            };
-            if raw.is_null() {
-                return 0;
-            }
-            let addr = raw as u64;
+            let addr = block.ptr;
             if let Some(p) = ACTIVE.lock().as_mut() {
-                p.heap_blocks.insert(
-                    addr,
-                    HeapBlock {
-                        ptr: addr,
-                        size: alloc_size,
-                        align: 16,
-                    },
-                );
+                p.heap_blocks.insert(addr, block);
+                return addr;
             }
-            addr
+            block.release(env.host);
+            0
         })
     }
 }
@@ -4460,14 +4573,13 @@ fn win32_heap_free(_heap: u64, _flags: u32, ptr_val: u64) -> i32 {
     }
     unsafe {
         with_kernel_gs(|_| {
+            let Some(env) = HOST_ENV.get() else { return 0 };
             let block = ACTIVE
                 .lock()
                 .as_mut()
                 .and_then(|p| p.heap_blocks.remove(&ptr_val));
             if let Some(b) = block {
-                if let Ok(layout) = AllocLayout::from_size_align(b.size.max(1), b.align) {
-                    alloc::alloc::dealloc(b.ptr as *mut u8, layout);
-                }
+                b.release(env.host);
                 1
             } else {
                 0
@@ -6413,27 +6525,38 @@ fn win32_raise_exception(code: u32, flags: u32, num_args: u32, args: u64) {
             // Match the PE return address to its actual RIP-relative import
             // call. Other PE pointers in saved registers are not call sites.
             let sp = aluminos_scheduler::context::stack_pointer() as u64;
-            let caller = p.stacks.get(&teb).filter(|stack| stack.contains(&sp)).and_then(|stack| {
-                (sp..stack.end.saturating_sub(7).min(sp.saturating_add(4096))).step_by(8)
-                    .find_map(|slot| {
-                        let rip = word(slot)?;
-                        let call = rip.checked_sub(6)?;
-                        let module = p.modules.iter().find(|m| call >= m.base && rip <= m.end)?;
-                        if !readable(call, 6) || (call as *const u16).read_unaligned() != 0x15ff {
-                            return None;
-                        }
-                        let disp = ((call + 2) as *const i32).read_unaligned();
-                        let iat = rip.checked_add_signed(i64::from(disp))?;
-                        if iat < module.base || iat.checked_add(8)? > module.end
-                            || word(iat)? != win32_raise_exception as *const () as u64 {
-                            return None;
-                        }
-                        Some((module.name.as_str(), rip - module.base, rip))
-                    })
+            let scan_end = p.stacks.get(&teb).filter(|stack| stack.contains(&sp))
+                .map_or(sp, |stack| stack.end.saturating_sub(7).min(sp.saturating_add(4096)));
+            let mut slots = (sp..scan_end).step_by(8);
+            let all_slots = slots.clone();
+            let caller = slots.find_map(|slot| {
+                let rip = word(slot)?;
+                let call = rip.checked_sub(6)?;
+                let module = p.modules.iter().find(|m| call >= m.base && rip <= m.end)?;
+                if !readable(call, 6) || (call as *const u16).read_unaligned() != 0x15ff {
+                    return None;
+                }
+                let disp = ((call + 2) as *const i32).read_unaligned();
+                let iat = rip.checked_add_signed(i64::from(disp))?;
+                if iat < module.base || iat.checked_add(8)? > module.end
+                    || word(iat)? != win32_raise_exception as *const () as u64 {
+                    return None;
+                }
+                Some((module.name.as_str(), rip - module.base, rip))
             });
             let (name, rva, rip) = caller.unwrap_or(("unknown", 0, 0));
+            let is_crt = |name: &str| ["vcruntime140.dll", "vcruntime140_1.dll", "ucrtbase.dll"]
+                .iter().any(|crt| name.eq_ignore_ascii_case(crt));
+            let origin_slots = if caller.is_some() { slots } else { all_slots };
+            let origin = caller.filter(|(name, _, _)| !is_crt(name)).map(|(name, rva, _)| (name, rva))
+                .or_else(|| origin_slots.filter_map(|slot| {
+                    let pc = word(slot)?;
+                    let module = p.modules.iter().find(|m| (m.base..m.end).contains(&pc))?;
+                    Some((module.name.as_str(), pc - module.base))
+                }).take(4).find(|(name, _)| !is_crt(name)));
+            let (origin_name, origin_rva) = origin.unwrap_or(("unknown", 0));
             crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={name}+{rva:#x} rip={rip:#x}"
+                "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={name}+{rva:#x} rip={rip:#x} origin={origin_name}+{origin_rva:#x}"
             ));
             if code != 0x2047_4343 || num_args != 1 { return; }
             // MinGW x64 GCC SEH passes the unwind header. A primary GNU C++
@@ -7350,6 +7473,18 @@ pub(crate) mod cp2077 {
 #[cfg(test)]
 mod cp2077_resolution_tests {
     use super::*;
+
+    #[test]
+    fn mapped_heap_sizes_round_up_and_obey_the_single_allocation_limit() {
+        let cap = 1024 * 1024 * 1024;
+        assert_eq!(mapped_heap_bytes(0), None);
+        assert_eq!(mapped_heap_bytes(1), Some(PAGE_BYTES as usize));
+        assert_eq!(mapped_heap_bytes(WIN32_HEAP_MMAP_THRESHOLD + 1),
+                   Some(WIN32_HEAP_MMAP_THRESHOLD + PAGE_BYTES as usize));
+        assert_eq!(mapped_heap_bytes(cap), Some(cap));
+        assert_eq!(mapped_heap_bytes(cap + 1), None);
+        assert_eq!(mapped_heap_bytes(usize::MAX), None);
+    }
 
     #[test]
     fn nt_delays_use_filetime_ticks_and_preserve_fractional_milliseconds() {

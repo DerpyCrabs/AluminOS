@@ -377,22 +377,22 @@ x86_smp_nmi:
     mov rcx,qword ptr gs:[72]
     mov rdx,qword ptr gs:[80]
     test rcx,rcx
-    jz x86_smp_fatal
+    jz .Lnmi_null_request_\@
     test rdx,rdx
-    jz x86_smp_fatal
+    jz .Lnmi_null_ack_\@
     // Acquire request publication. No lock, Rust call, allocation or EOI.
     mov rax,[rcx]
     lfence
     test rax,rax
-    jz x86_smp_fatal
+    jz .Lnmi_zero_epoch_\@
     cmp rax,[rdx]
     je 5f
     mov rcx,cr4
     test ecx,0x20080
-    jnz x86_smp_fatal
+    jnz .Lnmi_forbidden_cr4_\@
     mov rcx,cr3
     cmp rcx,qword ptr gs:[88]
-    jne x86_smp_fatal
+    jne .Lnmi_wrong_cr3_\@
     cmp qword ptr gs:[160],0
     je 6f
     lock inc qword ptr gs:[168]
@@ -415,6 +415,30 @@ x86_smp_nmi:
     pop rcx
     pop rax
     iretq
+.Lnmi_null_request_\@:
+    mov eax,1
+    jmp .Lnmi_report_\@
+.Lnmi_null_ack_\@:
+    mov eax,2
+    jmp .Lnmi_report_\@
+.Lnmi_zero_epoch_\@:
+    mov eax,3
+    jmp .Lnmi_report_\@
+.Lnmi_forbidden_cr4_\@:
+    mov eax,4
+    jmp .Lnmi_report_\@
+.Lnmi_wrong_cr3_\@:
+    mov eax,5
+.Lnmi_report_\@:
+    .if \switched
+    add rsp,8
+    .endif
+    pop rdx
+    pop rcx
+    // Restore interrupted RAX and leave the reason immediately below RIP.
+    xchg [rsp],rax
+    push 2
+    jmp aluminos_x86_exception_common
 .endm
     BODY_nmi 0
 .Lactive_nmi:
