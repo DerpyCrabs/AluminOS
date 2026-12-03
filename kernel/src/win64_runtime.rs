@@ -2658,6 +2658,29 @@ fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> S
     String::from(normalized)
 }
 
+fn ensure_parent_dirs(backend: &Backend, path: &str) {
+    let Some(parent_end) = path.rfind('/') else {
+        return;
+    };
+    if parent_end == 0 {
+        return;
+    }
+    let parent = &path[..parent_end];
+    let perms = CreationPermissions::from(NativePermissions {
+        read: true,
+        write: true,
+        execute: true,
+    });
+    let mut cur = String::new();
+    for seg in parent.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(seg);
+        if backend.path_metadata(cur.as_bytes(), true).is_err() {
+            let _ = backend.create_directory(cur.as_bytes(), perms);
+        }
+    }
+}
+
 fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
     let Ok(backend) = get_backend() else {
         win32_set_last_error(2);
@@ -2687,10 +2710,30 @@ fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
             execute: false,
         }),
     };
-    let Ok(file) = backend.open(norm.as_bytes(), options) else {
-        win32_set_last_error(2);
-        return INVALID_HANDLE_VALUE;
+    let file = match backend.open(norm.as_bytes(), options) {
+        Ok(f) => f,
+        Err(_) if create => {
+            ensure_parent_dirs(backend, &norm);
+            let Ok(f) = backend.open(norm.as_bytes(), options) else {
+                win32_set_last_error(2);
+                return INVALID_HANDLE_VALUE;
+            };
+            f
+        }
+        Err(_) => {
+            win32_set_last_error(2);
+            return INVALID_HANDLE_VALUE;
+        }
     };
+    if create
+        && (norm.contains("benchmark")
+            || norm.contains("Benchmark")
+            || norm.contains("UserSettings"))
+    {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-create-file path={norm}"
+        ));
+    }
     let size = backend.metadata(&file).map_or(0, |m| m.length);
     drop(file);
     SYNC_ENGINE
@@ -7446,6 +7489,7 @@ fn create_win32_window_common(
     hwnd
 }
 
+static SEH_RAISE_LOGGED: AtomicUsize = AtomicUsize::new(0);
 static SEH_RESUME_LOGGED: AtomicUsize = AtomicUsize::new(0);
 
 enum SehOp {
@@ -7779,8 +7823,9 @@ fn seh_exec(op: SehOp) -> u64 {
                 }
 
                 let stack = current_stack();
-                // Log exception with caller and first non-CRT origin frame.
-                {
+                // Log exception with caller and first non-CRT origin frame (rate-limited after 16).
+                let raise_seq = SEH_RAISE_LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                if raise_seq <= 16 || raise_seq % 256 == 0 {
                     let mut probe = original_ctx.clone();
                     let mut origin_pc = original_ctx.rip;
                     for _ in 0..4 {
@@ -7823,7 +7868,7 @@ fn seh_exec(op: SehOp) -> u64 {
                         let (cname, crva) = fmt_pc(original_ctx.rip);
                         let (oname, orva) = fmt_pc(origin_pc);
                         crate::application_runtime::log_line(format_args!(
-                            "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={cname}+{crva:#x} rip={:#x} origin={oname}+{orva:#x}",
+                            "AluminOS: win64-raise-exception n={raise_seq} code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={cname}+{crva:#x} rip={:#x} origin={oname}+{orva:#x}",
                             original_ctx.rip
                         ));
                         if code == 0x2047_4343 && exc_rec.number_parameters >= 1 {

@@ -35,12 +35,13 @@ pub(crate) fn install_nvidia(owner:usize,info:crate::nvidia_gsp_init::RenderInfo
 }
 pub(crate) fn uninstall(){ENDPOINT.with(Option::take);}
 fn endpoint()->Option<Endpoint>{ENDPOINT.with(|endpoint| *endpoint)}
-use core::sync::atomic::{AtomicU8,Ordering};
+use core::sync::atomic::{AtomicU64,AtomicU8,Ordering};
 const DESKTOP:u8=0;
 const REQUESTED:u8=1;
 const EXCLUSIVE:u8=2;
 const RESTORING:u8=3;
 static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
+static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
 #[derive(Default)]
 struct FullscreenSeat {
     reports: aluminos_usb::input_queue::Queue,
@@ -154,6 +155,13 @@ unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:b
         Some(regions.iter().map(|r| Rect{x:r.x,y:r.y,width:r.width,height:r.height}).collect())
     };
     let image = unsafe {image.read()};
+    let frame = PUBLISHED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if matches!(frame, 1 | 2 | 5 | 10 | 30) || frame % 60 == 0 {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: desktop-window-present id={id} frame={frame} extent={}x{} mailbox={mailbox}",
+            image.width, image.height
+        ));
+    }
     let displaced=UPDATES.with(|updates| {
         let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,true,_,_,_)) if *w==id && *c==chain){
             updates.pop_back()

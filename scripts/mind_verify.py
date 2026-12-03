@@ -167,6 +167,8 @@ def run_step(guest, step, deadline, observed=None):
     next_keepalive = time.monotonic() + 15.0
     while True:
         now = time.monotonic()
+        if deadline - now < 1.0:
+            raise TimeoutError("step timeout")
         if now >= next_keepalive:
             try:
                 guest.query("keepalive", min(deadline, now + 4))
@@ -254,6 +256,7 @@ def main(argv=None):
     parser.add_argument("--linux-timeout", type=seconds, default=45)
     parser.add_argument("--reboot-linux", action="store_true")
     parser.add_argument("--continue-on-fail", action="store_true")
+    parser.add_argument("--save-log", default=None, help="Write full unfiltered step journal to path")
     parser.add_argument("--step", type=parse_step, action="append", default=[],
                         help="name=NAME|app=APP|expect=REGEX[|args=SHELL-WORDS|fail=REGEX|timeout=SECONDS]")
     options = parser.parse_args(argv)
@@ -298,6 +301,8 @@ def main(argv=None):
             finally:
                 row["seconds"] = round(time.monotonic() - started, 2)
                 if observed:
+                    if options.save_log:
+                        Path(options.save_log).write_bytes(bytes(observed))
                     lines = observed.decode(errors="replace").splitlines()
                     noisy = ("video-memory ns=", "gpu-composition stamp=", "gpu-painting backend=", "Intel render sequence=", "owned-mapping")
                     interesting = [l for l in lines if not any(n in l for n in noisy)]
