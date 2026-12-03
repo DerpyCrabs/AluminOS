@@ -141,8 +141,10 @@ fn intel_rcs_restore_batches_use_owned_state_and_bounded_extents(){
     assert_eq!((w(21),w(22),w(23)),(0x11020001,0x4208,1));
     assert_eq!((w(24),w(25),w(26),w(27),w(28)),(0x0e01c003,0,0x4208,0,0));
     assert!(image[lrc::INDIRECT+29*4..lrc::INDIRECT+2048].iter().all(|&b|b==0));
-    assert_eq!(word(lrc::PER_CONTEXT),0x05000000);
-    assert!(image[lrc::PER_CONTEXT+4..].iter().all(|&b|b==0));
+    let pc = |at: usize| word(lrc::PER_CONTEXT + at * 4);
+    assert_eq!([pc(0), pc(1), pc(2), pc(3), pc(4), pc(5), pc(6), pc(7), pc(8), pc(9), pc(10), pc(11)],
+        [0, 0x1100_0007, 0x209c, 0x1000_0000, 0x6208, 0x0020_0020, 0x7004, 0x0800_0800, 0x7044, 0x0020_0020, 0, 0x0500_0000]);
+    assert!(image[lrc::PER_CONTEXT+12*4..].iter().all(|&b|b==0));
     let helper=lrc::INDIRECT+2048;
     assert_eq!(word(helper+4),0x0700eff8);assert_eq!(word(helper+7*4),0x0700eff8);
     assert_eq!(word(helper+4*4),0x05008000);assert_eq!(word(helper+5*4),0x00800000);
@@ -160,6 +162,33 @@ fn intel_lrc_rejects_invalid_inputs_before_changing_backing(){
         assert!(lrc::initialize(&mut image,context,ring,bytes,pml4,arch,release).is_err());
         assert!(image.iter().all(|&b|b==0xaa));
     }
+}
+#[test]
+fn lrc_client_state_reset_and_ring_transfer() {
+    let mut full = vec![0u8; lrc::BYTES];
+    lrc::initialize(&mut full, lrc::GGTT, lrc::RING_GGTT, lrc::RING_BYTES, 0x1234_5000, 12, 74).unwrap();
+    let mut fresh = vec![0x55u8; lrc::CLIENT_STATE_BYTES];
+    lrc::reset_client_state(&mut fresh, lrc::GGTT, lrc::RING_GGTT, lrc::RING_BYTES, 0x1234_5000, 0x18a0_04a0, 0x4a0).unwrap();
+    let w = |buf: &[u8], dword: usize| u32::from_le_bytes(buf[dword * 4..(dword + 1) * 4].try_into().unwrap());
+    assert_eq!(w(&fresh, 3), 0x0009_0009);
+    assert_eq!(w(&fresh, 5), 0x18a0_04a0);
+    assert_eq!(w(&fresh, 7), 0x4a0);
+    assert_eq!(w(&fresh, 9), lrc::RING_GGTT as u32);
+    assert_eq!(w(&fresh, 11), 1);
+    assert_eq!(&fresh[4096..], &vec![0u8; lrc::CLIENT_STATE_BYTES - 4096][..]);
+    let mut incoming = fresh.clone();
+    incoming[3 * 4..4 * 4].copy_from_slice(&0xffff_0008u32.to_le_bytes());
+    incoming[4096..4100].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    let mut outgoing = vec![0u8; lrc::CLIENT_STATE_BYTES];
+    outgoing[5 * 4..6 * 4].copy_from_slice(&0xef60_0a40u32.to_le_bytes());
+    outgoing[7 * 4..8 * 4].copy_from_slice(&0xa40u32.to_le_bytes());
+    outgoing[9 * 4..10 * 4].copy_from_slice(&(lrc::RING_GGTT as u32).to_le_bytes());
+    outgoing[11 * 4..12 * 4].copy_from_slice(&1u32.to_le_bytes());
+    lrc::transfer_ring_state(&mut incoming, &outgoing).unwrap();
+    assert_eq!(w(&incoming, 3), 0xffff_0008);
+    assert_eq!(w(&incoming, 5), 0xef60_0a40);
+    assert_eq!(w(&incoming, 7), 0xa40);
+    assert_eq!(w(&incoming, 1024), 0xdead_beef);
 }
 fn walk_ppgtt(arena:&[u8],dma:u64,gpu:u64)->Option<u64>{
     let read=|index:usize|u64::from_le_bytes(arena[index*8..index*8+8].try_into().unwrap());
@@ -1283,6 +1312,41 @@ fn vcs0_initializes_status_page_with_vdbox_awake() {
 }
 
 #[test]
+fn rcs_workarounds_apply_gt_and_mcr_unicast_rmw() {
+    let mut bus = irq_bus(&[
+        (0x26c0, 0x1000),
+        (0xfd0, 1),
+        (0x6604, 0x00ff_0010),
+        (0xcf2c, 0x80),
+        (0xcf30, 0x40),
+        (0x8718, 0x10),
+        (0xb158, 0x1234_0200),
+        (0xe530, 0x0000_0025),
+    ]);
+    gt::apply_rcs_workarounds(&mut bus).unwrap();
+    assert!(bus.reads.is_empty());
+    assert_eq!(bus.writes, [
+        (0x209c, 0x1000_0000),
+        (0x20c4, 0x3fff_0912),
+        (0x26c0, 0x13ff),
+        (0xfd4, 1 << 31),
+        (0x7004, 0x0800_0800),
+        (0x7044, 0x0020_0020),
+        (0x6208, 0x0020_0020),
+        (0xe18c, 0x0001_0001),
+        (0xe49c, 0x0200_0200),
+        (0xe4f4, 0x0002_0002),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0x6604, 0x0004_0010),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0xcf2c, 0x88),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0xcf30, 0x48),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0x8718, 0x0080_0010),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0xb158, 0x1234_007f),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0xe530, 0x0000_0045),
+        (0xfd0, 1),
+    ]);
+}
+
+#[test]
 fn intel_rcs_irq_arms_only_render_user_and_rejects_stale_state(){
     use intel_irq::*;
     let mut io=irq_bus(&[(TILE,0),(TILE,0),(MASTER,0),(BANK,0),(TILE,1<<31)]);
@@ -1417,7 +1481,7 @@ fn rcs_batch_dispatch_uses_ppgtt_and_retained_predicate_workaround(){
     assert_eq!(&words[6..18],&[0x04000001,0x14c80002,0x3b8,0x0700eff8,0,
         0x18800101,0x101000,0,0x18800001,0x0700e800,0,0x04000000]);
     assert_eq!(&words[18..24],&[0x7a000004,1,0,0,0,0]);
-    assert_eq!(&words[24..30],&[0x7a000204,0x101410a1,0,0,0,0]);
+    assert_eq!(&words[24..30],&[0x7a000204,0x101010a1,0,0,0,0]);
     assert_eq!(&words[30..],&[0x7a000004,0x1104080,0x07400000,0,0x51c0ffee,0,0x01000000,0x04000001,0x02800000,0]);
     assert_eq!(words.len()*4%8,0);
     assert_eq!(lrc::store_batch(0x100008,0xba7c0001).unwrap(),
@@ -1892,7 +1956,7 @@ fn shared_display_irq_reports_only_owned_plane_completions() {
         let master = (1 << 16) | u32::from(render);
         let mut reads = vec![(TILE,1),(MASTER,master),(BANK,u32::from(render)),
             (0x44200,(1 << 31) | (1 << 17)),(0x44418,(1 << 31) | 8)];
-        if render { reads.push((IDENTITY,0x80000001)); }
+        if render { reads.push((IDENTITY,0x80000001)); } else { reads.push((MASTER,0)); }
         reads.push((TILE,1<<31));
         let mut io = irq_bus(&reads);
         assert_eq!(acknowledge_sources(&mut io,2),Ok(Sources{
@@ -1911,7 +1975,7 @@ fn display_msi_does_not_advance_render_receipt() {
     use intel_irq::*;
     let mut irq = Interrupts::new(10);
     let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<16),
-        (0x44408,8),(TILE,1<<31),(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
+        (0x44408,8),(MASTER,0),(TILE,1<<31),(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
     assert_eq!(irq.service(&mut io,11,1),Ok(0));
     assert_eq!(irq.take_render(),None);
     assert_eq!(irq.service(&mut io,12,1),Ok(1));
@@ -1924,6 +1988,25 @@ fn display_msi_does_not_advance_render_receipt() {
     assert_eq!(irq.service(&mut io,14,1),Err(Error::Count));
     assert_eq!(irq.observed_msi(),12);
     assert!(io.reads.is_empty());
+}
+
+#[test]
+fn render_arriving_during_display_ack_is_not_lost() {
+    use intel_irq::*;
+    let mut irq = Interrupts::new(10);
+    // Display arrived first (MASTER=1<<16); RCS arrived before TILE=1 cleared
+    // the tile latch (BANK=1, follow-up MASTER=1, IDENTITY=0x80000001).
+    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,1),(0x44200,1<<16),
+        (0x44408,8),(MASTER,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
+    assert_eq!(irq.service(&mut io,11,1),Ok(1));
+    assert_eq!(irq.take_flips(1),1);
+    assert_eq!(irq.take_render(),Some(0x80000001));
+    assert!(io.reads.is_empty());
+    // A subsequent empty re-latched TILE edge is harmlessly re-armed.
+    let mut empty = irq_bus(&[(TILE,1),(MASTER,0),(BANK,0),(TILE,1<<31)]);
+    assert_eq!(irq.service(&mut empty,12,1),Ok(1));
+    assert_eq!(irq.observed_msi(),12);
+    assert!(empty.reads.is_empty());
 }
 
 #[test]
@@ -2019,4 +2102,62 @@ fn live_tree_incremental_bind_unbind_and_dual_client_root_swap() {
     let pml4_1 = u64::from_le_bytes(arena[0..8].try_into().unwrap());
     let pdp_page1 = ((pml4_1 & !4095) - dma) as usize / ppgtt::PAGE;
     assert!((16..32).contains(&pdp_page1), "client1 root must still point into client1 pool");
+}
+
+#[test]
+fn ppgtt_live_tree_scratch_tables_cover_unmapped_holes_and_preserve_zero_range() {
+    let mut arena = vec![0u8; 32 * ppgtt::PAGE];
+    let dma = 0x1000_0000u64;
+    let scratch = ppgtt::ScratchTables {
+        page_dma: 0x0500_0000,
+        pt_dma: 0x0500_1000,
+        pd_dma: 0x0500_2000,
+        pdp_dma: 0x0500_3000,
+    };
+    let zero = ppgtt::ZeroRange { gpu: 0x4000_0000, bytes: 0x40_0000, page_dma: 0x2000_0000 };
+    let mut tree = ppgtt::LiveTree::new(1, 32);
+    tree.set_scratch(Some(scratch));
+    let mut dirty = Vec::new();
+    let word = |arena: &[u8], page: usize, slot: usize| -> u64 {
+        let off = page * ppgtt::PAGE + slot * 8;
+        u64::from_le_bytes(arena[off..off + 8].try_into().unwrap())
+    };
+
+    let m0 = ppgtt::Mapping { gpu: 0x10_0000, dma: 0x3000_0000, bytes: 4096, writable: true, pat: 3 };
+    tree.rebuild(&mut arena, dma, &[m0], Some(zero), &mut dirty).unwrap();
+
+    // Unmapped PML4 slot points to scratch_pdp (writable + present).
+    assert_eq!(word(&arena, 0, 1), scratch.pdp_dma | 3);
+    assert_eq!(word(&arena, 0, 511), scratch.pdp_dma | 3);
+    // Mapped PML4 slot 0 points into our arena pool; unmapped PDP slot 5 points to scratch_pd.
+    let pdp0 = ((word(&arena, 0, 0) & !4095) - dma) as usize / ppgtt::PAGE;
+    assert_eq!(word(&arena, pdp0, 5), scratch.pd_dma | 3);
+    // Inside mapped PD 0, unmapped PD slot 10 points to scratch_pt.
+    let pd0 = ((word(&arena, pdp0, 0) & !4095) - dma) as usize / ppgtt::PAGE;
+    assert_eq!(word(&arena, pd0, 10), scratch.pt_dma | 3);
+    // Inside mapped PT for 0x10_0000 (slot 0x100), sibling unmapped slot 0x101 points to scratch_page.
+    let pt0 = ((word(&arena, pd0, 0) & !4095) - dma) as usize / ppgtt::PAGE;
+    assert_eq!(word(&arena, pt0, 0x100), m0.dma | 0x1b);
+    assert_eq!(word(&arena, pt0, 0x101), scratch.page_dma | 3);
+
+    // Incremental map in a completely untouched PML4 slot splits off from scratch_pdp.
+    let m1 = ppgtt::Mapping { gpu: (3u64 << 39) + 0x2000, dma: 0x3100_0000, bytes: 4096, writable: true, pat: 0 };
+    assert!(!tree.map_incremental(&mut arena, dma, m1, &mut dirty).unwrap());
+    let pdp3 = ((word(&arena, 0, 3) & !4095) - dma) as usize / ppgtt::PAGE;
+    assert_eq!(word(&arena, pdp3, 1), scratch.pd_dma | 3);
+    let pd3 = ((word(&arena, pdp3, 0) & !4095) - dma) as usize / ppgtt::PAGE;
+    assert_eq!(word(&arena, pd3, 1), scratch.pt_dma | 3);
+    let pt3 = ((word(&arena, pd3, 0) & !4095) - dma) as usize / ppgtt::PAGE;
+    assert_eq!(word(&arena, pt3, 2), m1.dma | 3);
+    assert_eq!(word(&arena, pt3, 3), scratch.page_dma | 3);
+
+    // Unmapping outside zero range restores writable scratch_page PTE; unmapping inside zero range restores read-only zero_page PTE.
+    tree.unmap_incremental(&mut arena, dma, m1.gpu, m1.bytes, &mut dirty).unwrap();
+    assert_eq!(word(&arena, pt3, 2), scratch.page_dma | 3);
+
+    let m2 = ppgtt::Mapping { gpu: 0x4000_0000, dma: 0x3200_0000, bytes: 4096, writable: true, pat: 3 };
+    assert!(tree.map_incremental(&mut arena, dma, m2, &mut dirty).unwrap());
+    tree.unmap_incremental(&mut arena, dma, m2.gpu, m2.bytes, &mut dirty).unwrap();
+    let pt_z = dirty[0];
+    assert_eq!(word(&arena, pt_z, 0), zero.page_dma | 0x19);
 }

@@ -6,6 +6,14 @@ use super::*;
 use alloc::{rc::Rc,vec::Vec};
 use core::ffi::c_void;
 const OK:i32=0;const INVALID:i32=1;const NOMEM:i32=2;const BUSY:i32=3;const LOST:i32=4;
+static DIAG_STAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DIAG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DIAG_PREFIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DIAG_PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) fn diag_gpu() -> (u64, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (DIAG_STAGE.load(Relaxed), DIAG_SEQ.load(Relaxed), DIAG_PREFIX.load(Relaxed), DIAG_PENDING.load(Relaxed))
+}
 type Buffer=dma::DeviceBuffer<'static,'static,'static,'static>;
 #[repr(C)]
 #[derive(Default)]
@@ -51,13 +59,15 @@ impl BrowserScanout {
         if latched? {frame_timestamp_ns(&mut bus,display_timing::Pipe::A).map(Some)} else {Ok(None)}
     }
 }
-struct Record{token:u64,pat:u8,buffer:Rc<Buffer>,writable:bool,address:Option<u64>,scanout:Option<u32>}
-/// Bindings and completion numbering retained while another client uses RCS.
+pub(super) struct Record{pub(super) token:u64,pub(super) pat:u8,pub(super) buffer:Rc<Buffer>,pub(super) writable:bool,pub(super) address:Option<u64>,pub(super) scanout:Option<u32>}
+/// Bindings, saved hardware LRC state, and completion numbering retained while
+/// another client uses RCS.
 #[derive(Default)]
 pub struct AddressSpace {
     records: Vec<Record>,
     zero: Option<crate::intel_ppgtt::ZeroRange>,
     tree: crate::intel_ppgtt::LiveTree,
+    lrc: Option<alloc::boxed::Box<[u8; crate::intel_lrc::CLIENT_STATE_BYTES]>>,
     sequence: u64,
 }
 pub struct Provider<'a>{
@@ -70,7 +80,9 @@ pub struct Provider<'a>{
     records:Vec<Record>,next_token:u64,
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
+    scratch_tables:Option<Buffer>,
     tree:crate::intel_ppgtt::LiveTree,
+    lrc:Option<alloc::boxed::Box<[u8; crate::intel_lrc::CLIENT_STATE_BYTES]>>,
     dirty_pages:Vec<usize>,
     tlb_dirty:bool,
     wake:Option<gt::RenderWake>,
@@ -81,7 +93,7 @@ pub struct Provider<'a>{
     prefix_receipt:Option<u64>, consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
-const WAKE_HOLD_NS: u64 = 20_000_000;
+const WAKE_HOLD_NS: u64 = 200_000_000;
 const BOOST_HOLD_NS: u64 = 250_000_000;
 
 impl<'a> Provider<'a>{
@@ -95,13 +107,43 @@ impl<'a> Provider<'a>{
         let pages=memory.frames.allocate(1,1).map_err(|_|Error::Io(HostError::NoMemory))?;
         let mut zero=memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)?;
         zero.as_bytes_mut().fill(0);
+        // 4 static pages for the 4-level PPGTT scratch hierarchy (scratch page,
+        // scratch PT, scratch PD, scratch PDP) matching Linux i915/xe pre-Xe2.
+        let scratch_pages=memory.frames.allocate(4,1).map_err(|_|Error::Io(HostError::NoMemory))?;
+        let mut scratch_buf=memory.domain.map_owned(scratch_pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)?;
+        let scratch_base = scratch_buf.address().get();
+        let scratch_tables = crate::intel_ppgtt::ScratchTables {
+            page_dma: scratch_base,
+            pt_dma: scratch_base + 4096,
+            pd_dma: scratch_base + 8192,
+            pdp_dma: scratch_base + 12288,
+        };
+        {
+            let bytes = scratch_buf.as_bytes_mut();
+            bytes[..4096].fill(0);
+            for (page, entry_val) in [
+                (1usize, scratch_tables.page_dma | 3),
+                (2usize, scratch_tables.pt_dma | 3),
+                (3usize, scratch_tables.pd_dma | 3),
+            ] {
+                let encoded = entry_val.to_le_bytes();
+                for slot in 0..512 {
+                    let off = page * 4096 + slot * 8;
+                    bytes[off..off + 8].copy_from_slice(&encoded);
+                }
+            }
+        }
+        let mut tree = crate::intel_ppgtt::LiveTree::default();
+        tree.set_scratch(Some(scratch_tables));
         let route=device.enable_msi(memory.domain)?;
         let provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
             interrupts:None,
             records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,
-            tree:crate::intel_ppgtt::LiveTree::default(),
+            scratch_tables:Some(scratch_buf.publish()),
+            tree,
+            lrc:None,
             dirty_pages:Vec::new(),
             tlb_dirty:false,
             wake:None,
@@ -137,13 +179,14 @@ impl<'a> Provider<'a>{
         if self.boosted==boost{return Ok(());}
         let (min,max)=self.memory.slpc_range_mhz;
         if min==0 || min>=max{return Ok(());}
+        let target = if boost { min.max(1000).min(max) } else { min };
         let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
         let queue=self.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let start=self.host.now_ns();
         loop {
             let sent=gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut self.memory.ct,registers:regs};
-                Ok(queue.try_set_min_frequency(&mut io,if boost{max}else{min},&mut self.ct_send))
+                Ok(queue.try_set_min_frequency(&mut io,target,&mut self.ct_send))
             }).map_err(Error::Wake)?.map_err(Error::Ct)?;
             if sent{
                 self.boosted=boost;
@@ -168,7 +211,9 @@ impl<'a> Provider<'a>{
     }
     #[track_caller]
     fn fail(&mut self,error:Error)->i32{
-        crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?} at {}\n",core::panic::Location::caller()).as_bytes());
+        let loc = core::panic::Location::caller();
+        crate::boot_journal::record_reason(format_args!("Intel GPU owner lost: {error:?} at {loc}"));
+        crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?} at {loc}\n").as_bytes());
         self.lost=true;self.memory.render_lost=true;self.error=Some(error);LOST}
     fn mappings(&self,change:Option<(u64,Option<u64>)>)->Result<Vec<crate::intel_ppgtt::Mapping>,i32>{
         let mut mappings=Vec::new();mappings.try_reserve(self.records.len()).map_err(|_|NOMEM)?;
@@ -190,6 +235,9 @@ impl<'a> Provider<'a>{
             return Err(BUSY);
         }
         let last = queue.last_sequence().ok_or(INVALID)?;
+        if other.tree.scratch().is_none() {
+            other.tree.set_scratch(self.tree.scratch());
+        }
         self.tree.save_root(self.memory.ppgtt_staging.as_bytes());
         core::mem::swap(&mut self.records, &mut other.records);
         core::mem::swap(&mut self.zero, &mut other.zero);
@@ -209,8 +257,64 @@ impl<'a> Provider<'a>{
             let _ = self.tree.activate_root(self.memory.ppgtt_staging.as_bytes_mut());
             return Err(status);
         }
+        if self.memory.scheduled {
+            if let Err(error) = self.swap_lrc(&mut other.lrc) {
+                return Err(self.fail(error));
+            }
+        }
         core::mem::swap(&mut self.client_sequence, &mut other.sequence);
         self.base_sequence = last.saturating_sub(self.client_sequence);
+        Ok(())
+    }
+    /// Save the outgoing client's hardware-saved RCS LRC (pages 1..14) and load
+    /// the incoming client's LRC (or a clean initial LRC for a first-time client)
+    /// while preserving the shared ring's live HEAD/TAIL. Caller already disabled
+    /// context scheduling via `publish_dirty_pages`.
+    fn swap_lrc(
+        &mut self,
+        other_lrc: &mut Option<alloc::boxed::Box<[u8; crate::intel_lrc::CLIENT_STATE_BYTES]>>,
+    ) -> Result<(), Error> {
+        let mut outgoing = self.lrc.take().unwrap_or_else(|| {
+            alloc::vec![0u8; crate::intel_lrc::CLIENT_STATE_BYTES]
+                .into_boxed_slice()
+                .try_into()
+                .expect("LRC size")
+        });
+        // SAFETY: `publish_dirty_pages` just acknowledged GuC context disable;
+        // the sole RCS context is switched out and CPU exclusively owns its pages.
+        unsafe {
+            self.memory.context.read_owned_payload(4096, &mut outgoing[..]).map_err(Error::Mapping)?;
+            let live_head = u32::from_le_bytes(outgoing[5 * 4..6 * 4].try_into().unwrap());
+            let live_tail = u32::from_le_bytes(outgoing[7 * 4..8 * 4].try_into().unwrap());
+            let incoming = match other_lrc.take() {
+                Some(mut saved) => {
+                    crate::intel_lrc::transfer_ring_state(&mut saved[..], &outgoing[..]).map_err(Error::Lrc)?;
+                    saved
+                }
+                None => {
+                    let mut fresh: alloc::boxed::Box<[u8; crate::intel_lrc::CLIENT_STATE_BYTES]> =
+                        alloc::vec![0u8; crate::intel_lrc::CLIENT_STATE_BYTES]
+                            .into_boxed_slice()
+                            .try_into()
+                            .expect("LRC size");
+                    crate::intel_lrc::reset_client_state(
+                        &mut fresh[..],
+                        crate::intel_lrc::GGTT,
+                        crate::intel_lrc::RING_GGTT,
+                        crate::intel_lrc::RING_BYTES,
+                        self.memory.ppgtt.address().get(),
+                        live_head,
+                        live_tail,
+                    )
+                    .map_err(Error::Lrc)?;
+                    fresh
+                }
+            };
+            self.memory.context.write_owned_table_pages(4096, &incoming[..]).map_err(Error::Mapping)?;
+            *other_lrc = Some(outgoing);
+            // Keep the buffer allocated for the next switch to avoid per-frame 52 KiB heap churn.
+            self.lrc = Some(incoming);
+        }
         Ok(())
     }
     /// Share a retained producer allocation with the active consumer VM. The
@@ -297,6 +401,9 @@ impl<'a> Provider<'a>{
             let mut bus = Registers { device: self.device, window: Some(registers), base: 0, pending_reads: 0, host: self.host };
             if self.wake.is_none() {
                 self.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
+                if memory.scheduled {
+                    gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
+                }
             }
             self.wake_hold_until = self.host.now_ns().saturating_add(WAKE_HOLD_NS);
             let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
@@ -369,9 +476,12 @@ impl<'a> Provider<'a>{
         }
         self.release_wake()?;
         self.cleanup_irq()?;
-        // SAFETY: the zero reservation was removed with heavy invalidation;
-        // no allocation or C mapping ever exposes the private zero page.
-        if let Some(zero)=self.zero_page.take(){drop(unsafe{zero.reclaim_quiesced()});}
+        // SAFETY: all clients and PPGTT bindings were removed with heavy invalidation;
+        // no allocation or C mapping ever exposes the private zero or scratch pages.
+        unsafe {
+            if let Some(zero)=self.zero_page.take(){drop(zero.reclaim_quiesced());}
+            if let Some(scratch)=self.scratch_tables.take(){drop(scratch.reclaim_quiesced());}
+        }
         Ok(())
     }
 }
@@ -399,15 +509,20 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
     if *next_token==0{return NOMEM;}
     if records.try_reserve(1).is_err(){return NOMEM;}
     let backing = match pat {
+        0 | 3 => memory.frames.allocate(bytes/4096,1),
         1 => memory.frames.allocate_wc(bytes/4096),
-        3 => memory.frames.allocate(bytes/4096,1),
         _ => return INVALID,
     };
     let pages=match backing{Ok(pages)=>pages,Err(_)=>return NOMEM};
     let mut cpu=match memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1){Ok(cpu)=>cpu,Err(_)=>return INVALID};
     cpu.as_bytes_mut().fill(0);let pointer=cpu.as_bytes_mut().as_mut_ptr();
+    let published = if pat == 0 {
+        match cpu.publish_nonsnooping() { Ok(buf) => buf, Err(_) => return INVALID }
+    } else {
+        cpu.publish()
+    };
     let token=*next_token;*next_token=token.checked_add(1).unwrap_or(0);
-    records.push(Record{token,pat,buffer:Rc::new(cpu.publish()),writable:true,address:None,scanout:None});
+    records.push(Record{token,pat,buffer:Rc::new(published),writable:true,address:None,scanout:None});
     out.write(Allocation{token,size:bytes,cpu:pointer});
     OK
 }
@@ -537,6 +652,15 @@ fn start_with_prefix(consecutive_seals:u8,pending:bool,sequence:u64)->bool {
     pending || consecutive_seals<2 || sequence%64==0
 }
 
+// A prefix fence write at offset 64 may satisfy poll_for when the prefix is
+// still unsealed, or when it was paired ahead of a strictly newer pending
+// terminal (pend > first). Never satisfy a sealed lone prefix (pend == first)
+// before its terminal retirement IRQ, or ANV's retired_render would advance
+// past pending_sequence and permit a third concurrent enqueue -> Rcs(Pending).
+fn can_observe_prefix_fence(prefix: Option<u64>, pending: Option<u64>, first: u64) -> bool {
+    prefix == Some(first) || (prefix.is_none() && pending.is_some_and(|pend| pend > first))
+}
+
 #[cfg(test)]
 #[test]
 fn deferred_render_adapts_to_serial_and_overlapping_batches() {
@@ -545,6 +669,11 @@ fn deferred_render_adapts_to_serial_and_overlapping_batches() {
     assert!(!start_with_prefix(2,false,3));
     assert!(start_with_prefix(2,true,4));
     assert!(start_with_prefix(u8::MAX,false,64));
+    assert!(can_observe_prefix_fence(Some(10), None, 10));
+    assert!(can_observe_prefix_fence(None, Some(11), 10));
+    assert!(!can_observe_prefix_fence(None, Some(10), 10));
+    assert!(!can_observe_prefix_fence(Some(12), Some(11), 10));
+    assert!(!can_observe_prefix_fence(None, None, 10));
 }
 
 fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out:*mut Completion)->i32 {
@@ -556,6 +685,9 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         if submission.is_some() {
             if p.wake.is_none() {
                 p.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
+                if memory.scheduled {
+                    gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
+                }
             }
             p.wake_hold_until = p.host.now_ns().saturating_add(WAKE_HOLD_NS);
             if p.tlb_dirty {
@@ -576,7 +708,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,registers:&mut bus,
             interrupts:&mut p.irq_sources,route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
             irq_event:irq_event.as_deref(),
-            first:!memory.scheduled,resume:p.disabled,held_wake:p.wake.as_ref()};
+            first:!memory.scheduled,resume:p.disabled,held_wake:p.wake.as_ref(),records:Some(&p.records)};
         let queue=&mut memory.rcs_queue;
         if submission.is_none() && queue.pending_sequence().is_none() && queue.prefix_sequence().is_some() {
             queue.seal_prefix(&mut io,0x07400000).map_err(|error|match error{
@@ -585,6 +717,12 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         }
         let had_prefix=queue.prefix_sequence().is_some();
         let pending=queue.pending_sequence().is_some();
+        if let Some((_, seq)) = submission {
+            DIAG_SEQ.store(seq, core::sync::atomic::Ordering::Relaxed);
+            DIAG_STAGE.store(if defer { 1 } else { 3 }, core::sync::atomic::Ordering::Relaxed);
+        } else if !defer {
+            DIAG_STAGE.store(6, core::sync::atomic::Ordering::Relaxed);
+        }
         let result=match submission {
             Some((address,sequence)) if defer && out_is_null && !had_prefix
                 && start_with_prefix(p.consecutive_seals,pending,sequence)=>{
@@ -607,9 +745,13 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             }
             crate::browser_idle::gpu_submit();
             memory.scheduled = true;
-            if p.boosted {
-                p.boost_hold_until = p.host.now_ns().saturating_add(BOOST_HOLD_NS);
-            }
+        }
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            DIAG_PREFIX.store(memory.rcs_queue.prefix_sequence().unwrap_or(0), Relaxed);
+            DIAG_PENDING.store(memory.rcs_queue.pending_sequence().unwrap_or(0), Relaxed);
+            if let Some((_, seq)) = submission { DIAG_SEQ.store(seq, Relaxed); }
+            DIAG_STAGE.store(if submission.is_some() { 1 } else if defer { 2 } else { 3 }, Relaxed);
         }
         super::sample_if_requested(&mut bus);
         // Sample on the submitting home while it still owns the BAR window.
@@ -622,8 +764,9 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
                     let mhz = ((workpoint & 0x1ff) * 50 + 1) / 3;
                     let requested = ((request >> 23) * 50 + 1) / 3;
                     let limits = limit & 0xde3;
+                    let pkg_c = crate::arch::package_temp_c().unwrap_or(0);
                     crate::application_runtime::output(alloc::format!(
-                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} waitboost={}\n", p.boosted
+                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} pkg-c={pkg_c} waitboost={}\n", p.boosted
                     ).as_bytes());
                 }
             }
@@ -704,8 +847,10 @@ impl ClientSwitch {
             // pages 1..512 (~1 GiB of leaf PTs), Client 1 (app) owns 512..8192 (~15 GiB).
             p.tree.set_pool(1, 512);
         }
+        let mut inactive_tree = crate::intel_ppgtt::LiveTree::new(512, 8192);
+        inactive_tree.set_scratch(p.tree.scratch());
         let inactive = AddressSpace {
-            tree: crate::intel_ppgtt::LiveTree::new(512, 8192),
+            tree: inactive_tree,
             ..AddressSpace::default()
         };
         Self {provider, inactive, retired:[0;2], active: 0}
@@ -838,8 +983,14 @@ macro_rules! client_operations {
                     if (*s.provider.cast::<Provider<'_>>()).lost {return LOST;}
                     // exchange_space retired this client and invalidated its
                     // translations before exposing its records as inactive.
+                    // Mark the parked tree dirty so the next switch rebuilds it
+                    // without retaining stale PTEs for this unbound range.
                     match bound_index(&s.inactive.records,token,address,bytes) {
-                        Ok(i)=>{s.inactive.records[i].address=None; OK},
+                        Ok(i)=>{
+                            s.inactive.records[i].address=None;
+                            s.inactive.tree.invalidate();
+                            OK
+                        },
                         Err(status)=>status,
                     }
                 })}
@@ -1085,7 +1236,11 @@ unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u6
             out.write(Completion::default());
         }
         if let Some(first)=p.prefix_receipt {
-            if p.base_sequence.checked_add(receipt)==Some(first) {
+            let prefix_seq = p.memory.rcs_queue.prefix_sequence();
+            let pending_seq = p.memory.rcs_queue.pending_sequence();
+            if p.base_sequence.checked_add(receipt)==Some(first)
+                && can_observe_prefix_fence(prefix_seq, pending_seq, first)
+            {
                 match p.memory.fence.read_u64(64) {
                     Ok(value) if value==first=>{
                         out.write(Completion{sequence:receipt,irq_identity:0});
@@ -1098,36 +1253,50 @@ unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u6
                 // to render_packet to seal it before an event waiter parks.
             }
         }
-        let status=render_packet(p,None,true,out);
-        if status==BUSY{p.boost_wait(status)}else{status}
+        render_packet(p,None,true,out)
     })}
 }
 unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Completion)->i32 {
     unsafe{retire_for(dispatch,None,target,out)}
 }
 unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u64,out:*mut Completion)->i32 {
-    {
-        let mut wait=None;
-        let status=unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{
-            if client.is_some_and(|c|c.retired_receipt(target,out)){return OK;}
-        let p=&mut *context.cast::<Provider<'_>>();
-            if let Some(registration)=&p.interrupts {
-                let event=registration.interrupt_event();
-                let observed=event.snapshot();
-                wait=Some((event,observed,p.host.now_ns().saturating_add(crate::intel_rcs::TIMEOUT_NS)));
+    let mut overall_deadline: Option<u64> = None;
+    loop {
+        let mut wait = None;
+        let mut done_waiting = false;
+        let status = unsafe { on_home_named(dispatch, c"intel-render-retire", |context| {
+            if client.is_some_and(|c| c.retired_receipt(target, out)) { return OK; }
+            let p = &mut *context.cast::<Provider<'_>>();
+            let now = p.host.now_ns();
+            let deadline = *overall_deadline.get_or_insert_with(|| now.saturating_add(crate::intel_rcs::TIMEOUT_NS));
+            if let Some(registration) = &p.interrupts {
+                if now < deadline {
+                    let event = registration.interrupt_event();
+                    let observed = event.snapshot();
+                    let slice = now.saturating_add(2_000_000_000).min(deadline);
+                    wait = Some((event, observed, slice));
+                } else {
+                    done_waiting = true;
+                }
+            } else {
+                done_waiting = true;
             }
-            let status=render_packet(p,None,wait.is_some(),out);
-            if status==BUSY && (*out).sequence==target{return OK;}
-            let status=if status==BUSY && (*out).sequence!=0 {
+            let status = render_packet(p, None, wait.is_some(), out);
+            if status == BUSY && (*out).sequence == target { return OK; }
+            let status = if status == BUSY && (*out).sequence != 0 {
                 out.write(Completion::default());
-                render_packet(p,None,wait.is_some(),out)
-            }else{status};
-            if status==BUSY && wait.is_some(){p.boost_wait(status)}else{status}
-        })};
-        if status!=BUSY{return status;}
-        if let Some((event,observed,deadline))=wait {
-            event.wait(observed,deadline);
+                render_packet(p, None, wait.is_some(), out)
+            } else { status };
+            if status == BUSY && wait.is_some() { p.boost_wait(status) } else { status }
+        }) };
+        if status != BUSY { return status; }
+        if let Some((event, observed, slice)) = wait {
+            DIAG_STAGE.store(4, core::sync::atomic::Ordering::Relaxed);
+            event.wait(observed, slice);
+            DIAG_STAGE.store(5, core::sync::atomic::Ordering::Relaxed);
+            continue;
         }
+        if done_waiting { break; }
     }
     unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{
         if client.is_some_and(|c|c.retired_receipt(target,out)){return OK;}

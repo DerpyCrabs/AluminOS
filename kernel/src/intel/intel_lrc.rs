@@ -4,6 +4,7 @@
 //! engine workarounds, full ADS and golden state must precede submission.
 #![forbid(unsafe_code)]
 pub const HARDWARE_BYTES:usize=14*4096;
+pub const CLIENT_STATE_BYTES:usize=HARDWARE_BYTES-4096;
 pub const INDIRECT:usize=HARDWARE_BYTES;
 pub const PER_CONTEXT:usize=INDIRECT+4096;
 pub const BYTES:usize=PER_CONTEXT+4096;
@@ -44,14 +45,7 @@ pub fn initialize_vcs0(image: &mut [u8], ggtt: u64, ring: u64, pml4: u64) -> Res
     initialize_registers(image, ggtt, ring, RING_BYTES, pml4, true)
 }
 
-fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize,
-    pml4: u64, vcs: bool) -> Result<u32, Error> {
-    if ring_bytes<4096 || ring_bytes>512*4096 || ring_bytes%4096!=0{return Err(Error::Ring);}
-    let context=span(ggtt,image.len())?;let commands=span(ring,ring_bytes)?;
-    if context.start<commands.end && commands.start<context.end{return Err(Error::Overlap);}
-    if pml4==0 || pml4%4096!=0 || pml4>=1<<40{return Err(Error::Address);}
-    image.fill(0);
-    let regs=&mut image[4096..8192];
+fn initialize_page1(regs: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize, pml4: u64, vcs: bool) {
     let put=|regs:&mut[u8],at:usize,value:u32|regs[at*4..at*4+4].copy_from_slice(&value.to_le_bytes());
     let engine_base = if vcs { 0x1c0000 } else { 0x2000 };
     let mut group=|at:usize,posted:bool,offsets:&[u32]|{
@@ -72,11 +66,25 @@ fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usiz
     put(regs,0x31,(pml4>>32) as u32);
     put(regs,0x33,pml4 as u32);
     put(regs,0x71,1<<24); // masked clear STOP_RING
+    if !vcs {
+        let indirect=ggtt as u32+INDIRECT as u32;
+        put(regs,0x13,(ggtt as u32+PER_CONTEXT as u32)|5); // force + valid
+        put(regs,0x15,indirect|2); // two 64-byte cache lines
+        put(regs,0x17,0xd<<6); // Gen12 indirect context restore offset
+    }
+}
+
+fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize,
+    pml4: u64, vcs: bool) -> Result<u32, Error> {
+    if ring_bytes<4096 || ring_bytes>512*4096 || ring_bytes%4096!=0{return Err(Error::Ring);}
+    let context=span(ggtt,image.len())?;let commands=span(ring,ring_bytes)?;
+    if context.start<commands.end && commands.start<context.end{return Err(Error::Overlap);}
+    if pml4==0 || pml4%4096!=0 || pml4>=1<<40{return Err(Error::Address);}
+    image.fill(0);
+    initialize_page1(&mut image[4096..8192], ggtt, ring, ring_bytes, pml4, vcs);
     if vcs { return Ok(ggtt as u32 | 0x11d); }
+    let put=|regs:&mut[u8],at:usize,value:u32|regs[at*4..at*4+4].copy_from_slice(&value.to_le_bytes());
     let indirect=ggtt as u32+INDIRECT as u32;
-    put(regs,0x13,(ggtt as u32+PER_CONTEXT as u32)|5); // force + valid
-    put(regs,0x15,indirect|2); // two 64-byte cache lines
-    put(regs,0x17,0xd<<6); // Gen12 indirect context restore offset
     // IP 12.74 RCS: timestamp restore, command-buffer control, scratch GPR
     // restore, then AUX invalidation (this platform has no flat CCS).
     // DG2-only and 12.70/12.71 early-stepping watermarks do not apply.
@@ -93,8 +101,26 @@ fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usiz
     ];
     for (i,value) in commands.into_iter().enumerate(){put(&mut image[INDIRECT..PER_CONTEXT],i,value);}
     // Zero padding completes the indirect batch's 128-byte extent; no END
-    // there because hardware executes its length. PER_CTX_BB requires END.
-    put(&mut image[PER_CONTEXT..],0,0x0a<<23);
+    // there because hardware executes its length. PER_CTX_BB requires END and
+    // executes privileged on every context restore, ensuring context-saved
+    // IP 12.74 masked workarounds survive LRC resets and RC6 restores:
+    //   0x209c RING_MI_MODE:     clear TGL_NESTED_BB_EN (bit 12)
+    //   0x6208 CHICKEN_RASTER_2: TBIMR_FAST_CLIP (bit 5)
+    //   0x7004 CACHE_MODE_1:     Wa_18019271663 MSAA_OPTIMIZATION_REDUC_DISABLE (bit 11)
+    //   0x7044 XEHP_PSS_CHICKEN: Wa_14019877138 FD_END_COLLECT (bit 5)
+    let per_ctx = [
+        0u32,
+        (0x22 << 23) | (2 * 4 - 1),
+        0x209c, 0x1000_0000,
+        0x6208, 0x0020_0020,
+        0x7004, 0x0800_0800,
+        0x7044, 0x0020_0020,
+        0,
+        0x0a << 23,
+    ];
+    for (i, value) in per_ctx.into_iter().enumerate() {
+        put(&mut image[PER_CONTEXT..], i, value);
+    }
     // Retained predication-disable helper, used by future request batches.
     // It sits outside the indirect batch extent and cannot run accidentally.
     let predicate=indirect+4096-8;
@@ -105,6 +131,44 @@ fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usiz
     // 48-bit PPGTT, privileged, valid, force restore. Priority is chosen by
     // the eventual registration owner; no GuC ID is embedded in this LRCA.
     Ok(ggtt as u32|(3<<3)|(1<<8)|1|4)
+}
+
+/// Build a clean initial hardware LRC state (pages 1..14) for a fresh client
+/// sharing the same ring/PML4, preserving the live ring HEAD and TAIL.
+pub fn reset_client_state(
+    state: &mut [u8],
+    ggtt: u64,
+    ring: u64,
+    ring_bytes: usize,
+    pml4: u64,
+    live_head: u32,
+    live_tail: u32,
+) -> Result<(), Error> {
+    if state.len() != CLIENT_STATE_BYTES { return Err(Error::Size); }
+    if ring_bytes < 4096 || ring_bytes > 512 * 4096 || ring_bytes % 4096 != 0 { return Err(Error::Ring); }
+    let context = span(ggtt, BYTES)?;
+    let commands = span(ring, ring_bytes)?;
+    if context.start < commands.end && commands.start < context.end { return Err(Error::Overlap); }
+    if pml4 == 0 || pml4 % 4096 != 0 || pml4 >= 1 << 40 { return Err(Error::Address); }
+    state.fill(0);
+    initialize_page1(&mut state[..4096], ggtt, ring, ring_bytes, pml4, false);
+    state[5 * 4..6 * 4].copy_from_slice(&live_head.to_le_bytes());
+    state[7 * 4..8 * 4].copy_from_slice(&live_tail.to_le_bytes());
+    Ok(())
+}
+
+/// Copy live shared-ring executive registers (`RING_HEAD`, `RING_TAIL`,
+/// `RING_START`, `RING_CTL`) from an outgoing hardware-saved LRC into the
+/// incoming client's saved LRC, preserving all per-client 3D/compute state.
+pub fn transfer_ring_state(incoming: &mut [u8], outgoing: &[u8]) -> Result<(), Error> {
+    if incoming.len() != CLIENT_STATE_BYTES || outgoing.len() != CLIENT_STATE_BYTES {
+        return Err(Error::Size);
+    }
+    for dword in [5usize, 7, 9, 11] {
+        let range = dword * 4..(dword + 1) * 4;
+        incoming[range.clone()].copy_from_slice(&outgoing[range]);
+    }
+    Ok(())
 }
 
 /// First RCS workload: ordered PPGTT post-sync write, user interrupt, then arbitration.
@@ -140,8 +204,8 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
     words[18..24].copy_from_slice(&[0x7a000004,1,0,0,0,0]);
     // Match the completion contract: drain caches first, then write the
     // receipt with a separate PIPE_CONTROL to the kernel GGTT status page.
-    // User batch data remains in its PPGTT address space.
-    words[24..30].copy_from_slice(&[0x7a000204,0x101410a1,0,0,0,0]);
+    // PPGTT TLBs are invalidated explicitly via GuC on unmap/switch, not per batch.
+    words[24..30].copy_from_slice(&[0x7a000204,0x101010a1,0,0,0,0]);
     Ok(words)
 }
 

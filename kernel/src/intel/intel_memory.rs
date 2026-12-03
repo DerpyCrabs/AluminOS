@@ -166,6 +166,10 @@ pub(crate) fn request_power_sample() -> Option<PowerSample> {
     POWER_SAMPLE.try_lock().and_then(|slot| *slot)
 }
 
+pub(crate) fn power_sample_pending() -> bool {
+    POWER_REQUEST.load(core::sync::atomic::Ordering::Acquire)
+}
+
 fn sample_if_requested(bus: &mut Registers<'_>) {
     if !POWER_REQUEST.swap(false, core::sync::atomic::Ordering::AcqRel) { return; }
     let mut read = || -> Result<PowerSample, Fault> {
@@ -903,6 +907,7 @@ struct RcsIo<'a,'r>{
     interrupts:&'a mut crate::intel_irq::Interrupts,
     first:bool,resume:bool,
     held_wake:Option<&'a gt::RenderWake>,
+    records:Option<&'a [owner::Record]>,
 }
 impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     type Error=Error;
@@ -927,7 +932,7 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     fn kick(&mut self)->Result<Self::Scheduled,Error>{
         let mut result=None;
         gt::RenderWake::with(self.held_wake,self.registers,|registers|{
-            if self.first{self.hwsp.before_doorbell();gt::start_rcs(registers,0x07300000)?;}
+            if self.first{self.hwsp.before_doorbell();gt::start_rcs(registers,0x07300000)?;gt::apply_rcs_workarounds(registers)?;}
             let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
             result=Some(if self.resume {
                 self.queue.schedule(&mut io,1,self.send,self.recv,self.out).map(Some)
@@ -953,6 +958,22 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
             let observed=event.snapshot();
             if self.route.binding.count()==self.interrupts.observed_msi() {event.wait(observed,deadline);}
         } else {self.relax();}
+    }
+    fn on_stall(&mut self, sequence: u64, elapsed_ns: u64, _fence: u64, irqs: u64) {
+        log_stall_snapshot(
+            self.fence,
+            self.context,
+            self.ct,
+            self.registers,
+            self.held_wake,
+            self.records,
+            sequence,
+            elapsed_ns / 1_000_000,
+            irqs,
+            self.route.binding.count(),
+            self.interrupts.observed_msi(),
+            self.interrupts.owned_pipes(),
+        );
     }
 }
 
@@ -1000,7 +1021,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
                 irq_event:None,
-                first:index==0,resume:true,held_wake:None};
+                first:index==0,resume:true,held_wake:None,records:None};
             let value=0x51c0ffee+index as u64;
             let result=memory.rcs_queue.execute(&mut io,0x101000+index as u64*64,0x07400000,value);
             let completed=match result {
@@ -1036,7 +1057,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
                 irq_event:None,
-                first:false,resume:false,held_wake:None};
+                first:false,resume:false,held_wake:None,records:None};
             let sequence=(1u64<<32)+index+1;
             let receipt=memory.rcs_queue.execute(&mut io,0x101080,0x07400000,sequence)
                 .map_err(|error|match error {
@@ -1055,7 +1076,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
                 irq_event:None,
-                first:false,resume:false,held_wake:None};
+                first:false,resume:false,held_wake:None,records:None};
             let first=stream.sequence+1;
             memory.rcs_queue.submit_prefix(&mut io,0x101000,0x07400040,first)
                 .and_then(|()|memory.rcs_queue.execute(&mut io,0x101080,0x07400000,first+1))
@@ -1090,20 +1111,97 @@ fn completion_snapshot(memory:&Memory,bus:&mut Registers<'_>,value:u32,low:u32,h
                 }).map_err(Error::Wake)?;
                 // SAFETY: coherent volatile snapshots of protocol fields; no
                 // memory is modified or reclaimed by this failure diagnostic.
-                let context_tail=unsafe{memory.context.read_u32(4096+7*4)}.map_err(Error::Mapping)?;
-                let ct_head=unsafe{memory.ct.read_u32(ct_setup::H2G_DESCRIPTOR)}.map_err(Error::Mapping)?;
-                let ct_tail=unsafe{memory.ct.read_u32(ct_setup::H2G_DESCRIPTOR+4)}.map_err(Error::Mapping)?;
-                let mut g2h=[0;10];
-                g2h[0]=unsafe{memory.ct.read_u32(ct_setup::G2H_DESCRIPTOR)}.map_err(Error::Mapping)?;
-                g2h[1]=unsafe{memory.ct.read_u32(ct_setup::G2H_DESCRIPTOR+4)}.map_err(Error::Mapping)?;
-                if g2h[0]<4096 && g2h[1]<4096 {
-                    let count=((g2h[1]+4096-g2h[0])%4096).min(8);
-                    for index in 0..count as usize {
-                        let slot=(g2h[0] as usize+index)%4096;
-                        g2h[index+2]=unsafe{memory.ct.read_u32(ct_setup::G2H_RING+slot*4)}.map_err(Error::Mapping)?;
+                let (context_tail, ct_head, ct_tail, g2h) = unsafe {
+                    let context_tail = memory.context.read_u32(4096+7*4).map_err(Error::Mapping)?;
+                    let ct_head = memory.ct.read_u32(ct_setup::H2G_DESCRIPTOR).map_err(Error::Mapping)?;
+                    let ct_tail = memory.ct.read_u32(ct_setup::H2G_DESCRIPTOR+4).map_err(Error::Mapping)?;
+                    let mut g2h = [0; 10];
+                    g2h[0] = memory.ct.read_u32(ct_setup::G2H_DESCRIPTOR).map_err(Error::Mapping)?;
+                    g2h[1] = memory.ct.read_u32(ct_setup::G2H_DESCRIPTOR+4).map_err(Error::Mapping)?;
+                    if g2h[0] < 4096 && g2h[1] < 4096 {
+                        let count = ((g2h[1] + 4096 - g2h[0]) % 4096).min(8);
+                        for index in 0..count as usize {
+                            let slot = (g2h[0] as usize + index) % 4096;
+                            g2h[index + 2] = memory.ct.read_u32(ct_setup::G2H_RING + slot * 4).map_err(Error::Mapping)?;
+                        }
+                    }
+                    (context_tail, ct_head, ct_tail, g2h)
+                };
+                Ok(Error::Completion{expected:value,low,high,batch:batch_value,context_tail,ct_head,ct_tail,g2h,registers})
+}
+
+fn log_stall_snapshot(
+    fence: &dma::DeviceBuffer<'static, 'static, 'static, 'static>,
+    context: &dma::DeviceBuffer<'static, 'static, 'static, 'static>,
+    ct: &dma::DeviceBuffer<'static, 'static, 'static, 'static>,
+    bus: &mut Registers<'_>,
+    held: Option<&gt::RenderWake>,
+    records: Option<&[owner::Record]>,
+    seq: u64,
+    elapsed_ms: u64,
+    irqs: u64,
+    msi: u64,
+    observed_msi: u64,
+    pipes: u8,
+) {
+    let (regs, mcr) = gt::RenderWake::with(held, bus, |bus| {
+        let mut v = [0u32; 9];
+        for (i, r) in [0x2034, 0x2030, 0x2074, 0x205c, 0x2068, 0x206c, 0x190008, 0x190010, 0x190018].into_iter().enumerate() {
+            v[i] = bus.read(r).map_err(gt::Error::Io)?;
+        }
+        let mcr = gt::read_mcr_unicast(bus, [0x666c, 0x7100, 0x7104, 0x7108, 0xe160, 0xe164, 0xceb8, 0xcebc, 0xcec4])
+            .unwrap_or([0; 9]);
+        Ok((v, mcr))
+    }).unwrap_or(([0; 9], [0; 9]));
+    let acthd = (u64::from(regs[3]) << 32) | u64::from(regs[2]);
+    // SAFETY: read-only coherent status snapshots for stall diagnostics.
+    let (f0, f64, started, ctx_tail, h2g_h, h2g_t, g2h_h, g2h_t, g2h_w, batch_words, batch_pat) = unsafe {
+        let g2h_h = ct.read_u32(ct_setup::G2H_DESCRIPTOR).unwrap_or(0);
+        let g2h_t = ct.read_u32(ct_setup::G2H_DESCRIPTOR + 4).unwrap_or(0);
+        let mut g2h_w = [0u32; 4];
+        if g2h_h < 4096 && g2h_t < 4096 {
+            let count = ((g2h_t + 4096 - g2h_h) % 4096).min(4) as usize;
+            for i in 0..count {
+                let slot = (g2h_h as usize + i) % 4096;
+                g2h_w[i] = ct.read_u32(ct_setup::G2H_RING + slot * 4).unwrap_or(0);
+            }
+        }
+        let mut bw = [0u32; 12];
+        let mut bpat = 255u8;
+        if let Some(recs) = records {
+            if let Some(rec) = recs.iter().find(|r| {
+                r.address.is_some_and(|gpu| acthd >= gpu && acthd - gpu < r.buffer.len() as u64)
+            }) {
+                bpat = rec.pat;
+                let base = rec.address.unwrap();
+                let off = (acthd - base) as usize;
+                let start = off.saturating_sub(24) & !3;
+                for i in 0..12 {
+                    let at = start + i * 4;
+                    if at + 4 <= rec.buffer.len() {
+                        bw[i] = rec.buffer.read_u32(at).unwrap_or(0);
                     }
                 }
-                Ok(Error::Completion{expected:value,low,high,batch:batch_value,context_tail,ct_head,ct_tail,g2h,registers})
+            }
+        }
+        (
+            fence.read_u64(0).unwrap_or(0),
+            fence.read_u64(64).unwrap_or(0),
+            fence.read_u64(128).unwrap_or(0),
+            context.read_u32(4096 + 7 * 4).unwrap_or(0),
+            ct.read_u32(ct_setup::H2G_DESCRIPTOR).unwrap_or(0),
+            ct.read_u32(ct_setup::H2G_DESCRIPTOR + 4).unwrap_or(0),
+            g2h_h,
+            g2h_t,
+            g2h_w,
+            bw,
+            bpat,
+        )
+    };
+    crate::application_runtime::output(alloc::format!(
+        "AluminOS: diag-gpu-stall t={elapsed_ms}ms seq={seq} irqs={irqs} f0={f0} f64={f64} started={started} head={:#x} tail={:#x} ctx_tail={:#x} acthd={:#x}:{:#x} ipehr={:#x} instdone={:#x} geom={:#x} sc=({:#x},{:#x},{:#x}) samp={:#x} row={:#x} flt=({:#x},{:#x},{:#x}) irq=({:#x},{:#x},{:#x}) h2g={h2g_h}/{h2g_t} g2h={g2h_h}/{g2h_t}:{g2h_w:x?} msi={msi}/{observed_msi} pipes={pipes:#x} bb(pat={batch_pat})={batch_words:x?}\n",
+        regs[0], regs[1], ctx_tail, regs[3], regs[2], regs[4], regs[5], mcr[0], mcr[1], mcr[2], mcr[3], mcr[4], mcr[5], mcr[6], mcr[7], mcr[8], regs[6], regs[7], regs[8]
+    ).as_bytes());
 }
 
 /// Retire the single diagnostic context after its completed command and IRQ.

@@ -54,6 +54,19 @@ aluminos_anv_release_instance_owner(struct aluminos_anv_owner *owner)
       aluminos_anv_owner_mark_lost(owner);
 }
 
+#define ANV_IMPORT_CACHE_SIZE 8
+struct anv_import_cache {
+   VkImage source_image;
+   uint32_t source_gem_handle;
+   uint32_t width, height;
+   VkFormat format;
+   bool opaque;
+   bool in_use;
+   VkImage alias_image;
+   struct anv_bo *alias_bo;
+   VkImageView view;
+   VkDescriptorSet descriptor;
+};
 struct anv_publication {
    struct aluminos_anv_session *session;
    struct aluminos_nvk_published_image image;
@@ -61,6 +74,7 @@ struct anv_publication {
    VkImage alias_image;
    struct anv_bo *alias_bo;
    VkDescriptorSet descriptor;
+   struct anv_import_cache *cached;
 };
 struct linear_output {
    VkBuffer buffer;
@@ -85,6 +99,8 @@ struct aluminos_anv_session {
    VkCommandPool pool;
    VkCommandBuffer command;
    VkFence fence;
+   struct anv_import_cache import_cache[ANV_IMPORT_CACHE_SIZE];
+   unsigned import_cache_next;
 };
 
 bool aluminos_anv_probe_h264(struct aluminos_anv_session *session)
@@ -237,10 +253,13 @@ static void release_output(VkDevice device, struct display_output *output)
    aluminos_nvk_target_destroy(device, &output->target);
 }
 
+static void flush_import_cache(struct aluminos_anv_session *s);
+
 void
 aluminos_anv_session_close(struct aluminos_anv_session *session)
 {
    VkDevice device = session->device;
+   flush_import_cache(session);
    release_readback(session);
    for (size_t i=0; i<session->output_count; i++) release_output(device,&session->outputs[i]);
    free(session->outputs);
@@ -469,6 +488,24 @@ aluminos_anv_probe_window_import(struct aluminos_anv_session *consumer,
    return result;
 }
 
+static void evict_import_slot(struct aluminos_anv_session *s, struct anv_import_cache *slot)
+{
+   if (!slot->alias_bo && !slot->alias_image && !slot->view && !slot->descriptor) return;
+   if (slot->descriptor)
+      aluminos_nvk_compositor_unbind(s->device, &s->compositor, slot->descriptor);
+   struct anv_device *device = anv_device_from_handle(s->device);
+   if (slot->view) device->vk.dispatch_table.DestroyImageView(s->device, slot->view, NULL);
+   if (slot->alias_image) anv_DestroyImage(s->device, slot->alias_image, NULL);
+   if (slot->alias_bo) anv_device_release_bo(device, slot->alias_bo);
+   memset(slot, 0, sizeof(*slot));
+}
+
+static void flush_import_cache(struct aluminos_anv_session *s)
+{
+   for (unsigned i = 0; i < ANV_IMPORT_CACHE_SIZE; i++)
+      evict_import_slot(s, &s->import_cache[i]);
+}
+
 VkResult
 aluminos_anv_session_import_read(struct aluminos_anv_session *s,
                            const struct aluminos_nvk_published_image *image,
@@ -491,13 +528,37 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
    if (result != VK_SUCCESS) return result;
    struct anv_publication *p = calloc(1, sizeof(*p));
    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   bool opaque = aluminos_desktop_opaque_image(image);
+   if (foreign) {
+      const struct anv_bo *src_bo = source->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address.bo;
+      uint32_t gem_handle = src_bo ? src_bo->gem_handle : 0;
+      if (gem_handle) {
+         for (unsigned i = 0; i < ANV_IMPORT_CACHE_SIZE; i++) {
+            struct anv_import_cache *slot = &s->import_cache[i];
+            if (!slot->in_use && slot->alias_bo && slot->source_image == image->image &&
+                slot->source_gem_handle == gem_handle && slot->width == image->width &&
+                slot->height == image->height && slot->format == image->format && slot->opaque == opaque) {
+               slot->in_use = true;
+               p->session = s;
+               p->image = *image;
+               p->view = slot->view;
+               p->alias_image = slot->alias_image;
+               p->alias_bo = slot->alias_bo;
+               p->descriptor = slot->descriptor;
+               p->cached = slot;
+               *out = p;
+               return VK_SUCCESS;
+            }
+         }
+      }
+   }
    struct anv_device *dst = anv_device_from_handle(s->device);
    struct vk_device_dispatch_table *vk = &dst->vk.dispatch_table;
    if (foreign) result = import_tiled_image(dst, source, retain, p);
    VkImageViewCreateInfo info = {.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image=foreign ? p->alias_image : image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=image->format,
       .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-   if (aluminos_desktop_opaque_image(image)) info.components.a = VK_COMPONENT_SWIZZLE_ONE;
+   if (opaque) info.components.a = VK_COMPONENT_SWIZZLE_ONE;
    if (result == VK_SUCCESS) result = vk->CreateImageView(s->device, &info, NULL, &p->view);
    if (result == VK_SUCCESS) {
       struct aluminos_nvk_texture texture = {.view=p->view, .layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -507,6 +568,36 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
       destroy_publication_view(s, p);
       free(p);
       return result;
+   }
+   if (foreign && p->alias_bo) {
+      const struct anv_bo *src_bo = source->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address.bo;
+      uint32_t gem_handle = src_bo ? src_bo->gem_handle : 0;
+      if (gem_handle) {
+         struct anv_import_cache *victim = NULL;
+         for (unsigned i = 0; i < ANV_IMPORT_CACHE_SIZE; i++) {
+            unsigned idx = (s->import_cache_next + i) % ANV_IMPORT_CACHE_SIZE;
+            if (!s->import_cache[idx].in_use) {
+               victim = &s->import_cache[idx];
+               s->import_cache_next = (idx + 1) % ANV_IMPORT_CACHE_SIZE;
+               break;
+            }
+         }
+         if (victim) {
+            evict_import_slot(s, victim);
+            victim->source_image = image->image;
+            victim->source_gem_handle = gem_handle;
+            victim->width = image->width;
+            victim->height = image->height;
+            victim->format = image->format;
+            victim->opaque = opaque;
+            victim->in_use = true;
+            victim->alias_image = p->alias_image;
+            victim->alias_bo = p->alias_bo;
+            victim->view = p->view;
+            victim->descriptor = p->descriptor;
+            p->cached = victim;
+         }
+      }
    }
    p->session = s;
    p->image = *image;
@@ -544,9 +635,13 @@ VkResult
 aluminos_anv_session_release(struct aluminos_anv_session *s, struct anv_publication *p)
 {
    if (!p || p->session != s) return VK_ERROR_INITIALIZATION_FAILED;
-   VkResult result = aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->descriptor);
-   if (result != VK_SUCCESS) return result;
-   destroy_publication_view(s, p);
+   if (p->cached) {
+      p->cached->in_use = false;
+   } else {
+      VkResult result = aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->descriptor);
+      if (result != VK_SUCCESS) return result;
+      destroy_publication_view(s, p);
+   }
    p->image.release(p->image.owner);
    free(p);
    return VK_SUCCESS;

@@ -39,7 +39,9 @@ static uint32_t create(struct anv_device *device,
        !regions[0] || regions[0]->klass != 0 || regions[0]->instance != 0)
       return 0;
    uint32_t handle = 0;
-   uint8_t pat = flags & ANV_BO_ALLOC_HOST_CACHED ? 3 : 1;
+   const uint32_t host_wc = ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_MAPPED |
+      ANV_BO_ALLOC_INTERNAL | ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL | ANV_BO_ALLOC_DESCRIPTOR_POOL;
+   uint8_t pat = (flags & ANV_BO_ALLOC_HOST_CACHED) ? 3 : ((flags & host_wc) ? 1 : 0);
    enum anv_native_status status = aluminos_anv_memory_allocate(owner(device), bytes, pat, &handle, actual);
    if (pat == 1 && status == ANV_NATIVE_NOMEM)
       status = aluminos_anv_memory_allocate(owner(device), bytes, 3, &handle, actual);

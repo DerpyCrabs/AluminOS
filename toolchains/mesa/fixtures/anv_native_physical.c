@@ -94,7 +94,7 @@ struct anv_physical_device {
            struct {bool disable_jay;} perf;} drirc;
    struct {const int *region; uint64_t size, available;} sys;
    struct {unsigned heap_count, type_count, default_buffer_mem_types, dynamic_visible_mem_types;
-           struct anv_memory_heap heaps[1]; struct anv_memory_type types[2]; int *heaps_budget;} memory;
+           struct anv_memory_heap heaps[1]; struct anv_memory_type types[6]; int *heaps_budget;} memory;
    const struct vk_sync_type *sync_types[2];
    struct {unsigned family_count; struct anv_queue_family families[2];} queue;
    struct compiler *compiler; struct isl_device isl_dev;
@@ -299,9 +299,10 @@ int main(void)
       struct anv_physical_device *d = container_of(head->next, struct anv_physical_device, vk.link);
       assert(head->next == head->prev && d->instance == &instance && d->local_fd == -1 && d->master_fd == -1);
       assert(d->memory.heap_count == 1 && d->memory.heaps[0].size == (1ull << 30));
-      assert(d->memory.type_count == 2 && d->memory.types[0].propertyFlags == 15);
-      assert(!d->memory.types[0].dynamic_visible && d->memory.types[1].dynamic_visible);
-      assert(d->memory.default_buffer_mem_types == 1 && d->memory.dynamic_visible_mem_types == 2);
+      assert(d->memory.type_count == 6 && d->memory.types[0].propertyFlags == 1);
+      assert(d->memory.types[1].propertyFlags == 7 && d->memory.types[2].propertyFlags == 15);
+      assert(!d->memory.types[0].dynamic_visible && d->memory.types[3].dynamic_visible);
+      assert(d->memory.default_buffer_mem_types == 0x7 && d->memory.dynamic_visible_mem_types == 0x38);
       assert(d->vk.supported_extensions.KHR_swapchain);
       assert(d->vk.supported_extensions.KHR_incremental_present);
       assert(d->vk.supported_features.shaderFloat16 && d->vk.supported_features.computeFullSubgroups);

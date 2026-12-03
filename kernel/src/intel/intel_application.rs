@@ -415,18 +415,23 @@ pub(crate) fn sample_display() {CRC_REQUEST.store(true,core::sync::atomic::Order
 
 impl BrowserRenderer {
     pub(crate) fn service_power_sample(&mut self) {
-        self.graphics.gpu.service_power_sample();
-        if !CRC_REQUEST.load(core::sync::atomic::Ordering::Acquire) {return;}
-        let now=self.graphics.gpu.host.now_ns();
-        if now<self.next_crc_poll {return;}
-        self.next_crc_poll=now+4_000_000;
-        let status=unsafe {crate::intel_memory::owner::on_home(self.graphics.dispatch(),|_|{
-            match self.scanout.display.lock().poll_pipe_crc(now) {
-                Ok(done)=>i32::from(done),
-                Err(e)=>{crate::application_runtime::record(format_args!("Intel CRC sample failed {e:?}"));-1}
-            }
-        })};
-        if status!=0 {CRC_REQUEST.store(false,core::sync::atomic::Ordering::Release);}
+        let want_power = crate::intel_memory::power_sample_pending();
+        let want_crc = CRC_REQUEST.load(core::sync::atomic::Ordering::Acquire) && {
+            let now = self.graphics.gpu.host.now_ns();
+            if now >= self.next_crc_poll { self.next_crc_poll = now + 4_000_000; true } else { false }
+        };
+        if !want_power && !want_crc { return; }
+        let now = self.graphics.gpu.host.now_ns();
+        let status = unsafe { crate::intel_memory::owner::on_home(self.graphics.dispatch(), |_| {
+            if want_power { self.graphics.gpu.service_power_sample(); }
+            if want_crc {
+                match self.scanout.display.lock().poll_pipe_crc(now) {
+                    Ok(done) => i32::from(done),
+                    Err(e) => { crate::application_runtime::record(format_args!("Intel CRC sample failed {e:?}")); -1 }
+                }
+            } else { 0 }
+        }) };
+        if want_crc && status != 0 { CRC_REQUEST.store(false, core::sync::atomic::Ordering::Release); }
     }
     pub fn new(gpu:Box<Retained>,frames:&'static crate::frame_owner::Frames,display:DesktopMode,scanout:crate::intel_memory::BrowserScanout)->Self {
         let timing=display.0;

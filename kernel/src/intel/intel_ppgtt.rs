@@ -175,6 +175,49 @@ impl Updates {
     }
 }
 
+/// Four static DMA pages implementing Linux i915/xe's 4-level scratch hierarchy
+/// (`pml4 -> scratch_pdp -> scratch_pd -> scratch_pt -> scratch_page`) so any
+/// unmapped PPGTT read/write outside `ZeroRange` resolves to `scratch_page`
+/// instead of raising a catastrophic `MEMORY_CAT_ERROR` (`0x6000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchTables {
+    pub page_dma: u64,
+    pub pt_dma: u64,
+    pub pd_dma: u64,
+    pub pdp_dma: u64,
+}
+
+impl ScratchTables {
+    fn leaf_pte(self) -> u64 {
+        // PAT[0] (WB) + PRESENT + WRITABLE, matching i915/xe scratch PTEs.
+        self.page_dma | 3
+    }
+    fn table_dma_for_level(self, level: u8) -> u64 {
+        match level {
+            3 => self.pdp_dma,
+            2 => self.pd_dma,
+            1 => self.pt_dma,
+            _ => self.page_dma,
+        }
+    }
+    fn fill_word_for_level(self, level: u8) -> u64 {
+        match level {
+            3 => self.pdp_dma | 3,
+            2 => self.pd_dma | 3,
+            1 => self.pt_dma | 3,
+            _ => self.leaf_pte(),
+        }
+    }
+    fn overlaps_range(self, physical: &core::ops::Range<u64>) -> bool {
+        for base in [self.page_dma, self.pt_dma, self.pd_dma, self.pdp_dma] {
+            if overlaps(physical, &(base..base + PAGE as u64)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Persistent per-client 4-level PPGTT page-table state sharing page 0 (live
 /// hardware PML4) while owning a disjoint sub-tree page pool `[pool_start..pool_end)`
 /// inside the hardware PPGTT arena.
@@ -185,6 +228,7 @@ pub struct LiveTree {
     next_page: usize,
     shared_zero_table: Option<usize>,
     zero: Option<ZeroRange>,
+    scratch: Option<ScratchTables>,
     initialized: bool,
 }
 
@@ -203,8 +247,18 @@ impl LiveTree {
             next_page: pool_start,
             shared_zero_table: None,
             zero: None,
+            scratch: None,
             initialized: false,
         }
+    }
+
+    pub fn set_scratch(&mut self, scratch: Option<ScratchTables>) {
+        self.scratch = scratch;
+        self.initialized = false;
+    }
+
+    pub fn scratch(&self) -> Option<ScratchTables> {
+        self.scratch
     }
 
     pub fn set_pool(&mut self, pool_start: usize, pool_end: usize) {
@@ -217,6 +271,10 @@ impl LiveTree {
 
     pub fn is_initialized(&self) -> bool {
         self.initialized
+    }
+
+    pub fn invalidate(&mut self) {
+        self.initialized = false;
     }
 
     pub fn save_root(&mut self, staging: &[u8]) {
@@ -235,15 +293,28 @@ impl LiveTree {
         true
     }
 
-    fn alloc_page(&mut self, arena: &mut [u8]) -> Result<usize, Error> {
+    fn alloc_page_filled(&mut self, arena: &mut [u8], fill_word: u64) -> Result<usize, Error> {
         let limit = self.pool_end.min(arena.len() / PAGE);
         if self.next_page >= limit {
             return Err(Error::Capacity);
         }
         let table = self.next_page;
-        arena[table * PAGE..(table + 1) * PAGE].fill(0);
+        if fill_word == 0 {
+            arena[table * PAGE..(table + 1) * PAGE].fill(0);
+        } else {
+            for entry in 0..512 {
+                put(arena, table * 512 + entry, fill_word);
+            }
+        }
         self.next_page += 1;
         Ok(table)
+    }
+
+    fn is_scratch_or_empty(&self, entry: u64, child_level: u8) -> bool {
+        if entry == 0 {
+            return true;
+        }
+        self.scratch.is_some_and(|s| (entry & !4095) == s.table_dma_for_level(child_level))
     }
 
     fn child_page(
@@ -252,14 +323,18 @@ impl LiveTree {
         dma: u64,
         parent_table: usize,
         index: usize,
+        child_level: u8,
         dirty: &mut alloc::vec::Vec<usize>,
     ) -> Result<usize, Error> {
         let slot = parent_table * 512 + index;
         let entry = word(arena, slot);
-        if entry != 0 {
+        if !self.is_scratch_or_empty(entry, child_level) {
             return Ok(((entry & !4095) - dma) as usize / PAGE);
         }
-        let table = self.alloc_page(arena)?;
+        // Each entry inside the newly allocated child page points to the next
+        // lower scratch level (`child_level - 1`), or 0 when no scratch is set.
+        let fill = self.scratch.map_or(0, |s| s.fill_word_for_level(child_level - 1));
+        let table = self.alloc_page_filled(arena, fill)?;
         put(arena, slot, (dma + table as u64 * 4096) | 3);
         dirty.push(parent_table);
         dirty.push(table);
@@ -273,8 +348,8 @@ impl LiveTree {
         gpu: u64,
         dirty: &mut alloc::vec::Vec<usize>,
     ) -> Result<usize, Error> {
-        let pdp = self.child_page(arena, dma, 0, ((gpu >> 39) & 511) as usize, dirty)?;
-        self.child_page(arena, dma, pdp, ((gpu >> 30) & 511) as usize, dirty)
+        let pdp = self.child_page(arena, dma, 0, ((gpu >> 39) & 511) as usize, 3, dirty)?;
+        self.child_page(arena, dma, pdp, ((gpu >> 30) & 511) as usize, 2, dirty)
     }
 
     /// Full build inside this partition's pool, returning the dirty page list
@@ -291,11 +366,19 @@ impl LiveTree {
             return Err(Error::Arena);
         }
         let backing = range(dma, arena.len() as u64, DMA_LIMIT)?;
+        if let Some(sc) = self.scratch {
+            for base in [sc.page_dma, sc.pt_dma, sc.pd_dma, sc.pdp_dma] {
+                if base == 0 { return Err(Error::Address); }
+                range(base, PAGE as u64, DMA_LIMIT)?;
+            }
+            if sc.overlaps_range(&backing) { return Err(Error::Overlap); }
+        }
         let zero_page = if let Some(z) = zero {
             range(z.gpu, z.bytes, 1 << 48)?;
             let page = range(z.page_dma, PAGE as u64, DMA_LIMIT)?;
             if z.page_dma == 0 { return Err(Error::Address); }
             if overlaps(&page, &backing) { return Err(Error::Overlap); }
+            if self.scratch.is_some_and(|sc| sc.overlaps_range(&page)) { return Err(Error::Overlap); }
             Some(page)
         } else { None };
         let mut spans = alloc::vec::Vec::new();
@@ -307,6 +390,7 @@ impl LiveTree {
             if m.pat > 4 { return Err(Error::Cache); }
             if overlaps(&physical, &backing) { return Err(Error::Overlap); }
             if zero_page.as_ref().is_some_and(|p| overlaps(&physical, p)) { return Err(Error::Overlap); }
+            if self.scratch.is_some_and(|sc| sc.overlaps_range(&physical)) { return Err(Error::Overlap); }
             spans.push((gpu.start, gpu.end));
         }
         spans.sort_unstable_by_key(|&(start, _)| start);
@@ -314,7 +398,15 @@ impl LiveTree {
             if pair[0].1 > pair[1].0 { return Err(Error::Overlap); }
         }
 
-        arena[..PAGE].fill(0);
+        self.initialized = false;
+        let root_fill = self.scratch.map_or(0, |s| s.fill_word_for_level(3));
+        if root_fill == 0 {
+            arena[..PAGE].fill(0);
+        } else {
+            for entry in 0..512 {
+                put(arena, entry, root_fill);
+            }
+        }
         self.next_page = self.pool_start;
         self.shared_zero_table = None;
         self.zero = zero;
@@ -322,6 +414,7 @@ impl LiveTree {
         dirty.push(0);
 
         if let Some(z) = zero {
+            let leaf_fill = self.scratch.map_or(0, |s| s.leaf_pte());
             let end = z.gpu + z.bytes;
             let mut gpu = z.gpu;
             while gpu < end {
@@ -332,16 +425,13 @@ impl LiveTree {
                     if let Some(t) = self.shared_zero_table {
                         t
                     } else {
-                        let t = self.alloc_page(arena)?;
+                        let t = self.alloc_page_filled(arena, z.page_dma | 0x19)?;
                         self.shared_zero_table = Some(t);
-                        for entry in 0..512 {
-                            put(arena, t * 512 + entry, z.page_dma | 0x19);
-                        }
                         dirty.push(t);
                         t
                     }
                 } else {
-                    let t = self.alloc_page(arena)?;
+                    let t = self.alloc_page_filled(arena, leaf_fill)?;
                     for entry in first..first + count {
                         put(arena, t * 512 + entry, z.page_dma | 0x19);
                     }
@@ -378,9 +468,9 @@ impl LiveTree {
             let gpu = m.gpu + offset;
             let pd = self.ensure_pd(arena, dma, gpu, dirty)?;
             let pd_idx = ((gpu >> 21) & 511) as usize;
-            let mut table = self.child_page(arena, dma, pd, pd_idx, dirty)?;
+            let mut table = self.child_page(arena, dma, pd, pd_idx, 1, dirty)?;
             if Some(table) == self.shared_zero_table {
-                let private = self.alloc_page(arena)?;
+                let private = self.alloc_page_filled(arena, 0)?;
                 arena.copy_within(table * PAGE..(table + 1) * PAGE, private * PAGE);
                 put(arena, pd * 512 + pd_idx, (dma + private as u64 * 4096) | 3);
                 dirty.push(pd);
@@ -416,13 +506,17 @@ impl LiveTree {
         if m.dma == 0 { return Err(Error::Address); }
         if m.pat > 4 { return Err(Error::Cache); }
         if overlaps(&physical, &backing) { return Err(Error::Overlap); }
+        if self.scratch.is_some_and(|sc| sc.overlaps_range(&physical)) { return Err(Error::Overlap); }
         let touched_zero = if let Some(z) = self.zero {
             let zpage = range(z.page_dma, PAGE as u64, DMA_LIMIT)?;
             if overlaps(&physical, &zpage) { return Err(Error::Overlap); }
             overlaps(&gpu_span, &(z.gpu..z.gpu + z.bytes))
         } else { false };
         dirty.clear();
-        self.write_mapping_unchecked(arena, dma, m, dirty)?;
+        if let Err(error) = self.write_mapping_unchecked(arena, dma, m, dirty) {
+            self.invalidate();
+            return Err(error);
+        }
         self.pml4.copy_from_slice(&arena[..PAGE]);
         dirty.sort_unstable();
         dirty.dedup();
@@ -430,7 +524,7 @@ impl LiveTree {
     }
 
     /// Incrementally unmap one previously bound BO, restoring `ZeroRange`
-    /// fallback PTEs where applicable.
+    /// fallback PTEs where applicable or the writable scratch PTE elsewhere.
     pub fn unmap_incremental(
         &mut self,
         arena: &mut [u8],
@@ -444,17 +538,18 @@ impl LiveTree {
         }
         range(gpu_start, bytes, 1 << 48)?;
         dirty.clear();
+        let scratch_leaf = self.scratch.map_or(0, |s| s.leaf_pte());
         let mut offset = 0u64;
         while offset < bytes {
             let gpu = gpu_start + offset;
             let e0 = word(arena, ((gpu >> 39) & 511) as usize);
-            if e0 == 0 { offset = (offset + (1 << 39)).min(bytes); continue; }
+            if self.is_scratch_or_empty(e0, 3) { offset = (offset + (1 << 39)).min(bytes); continue; }
             let pdp = ((e0 & !4095) - dma) as usize / PAGE;
             let e1 = word(arena, pdp * 512 + ((gpu >> 30) & 511) as usize);
-            if e1 == 0 { offset = (offset + (1 << 30)).min(bytes); continue; }
+            if self.is_scratch_or_empty(e1, 2) { offset = (offset + (1 << 30)).min(bytes); continue; }
             let pd = ((e1 & !4095) - dma) as usize / PAGE;
             let e2 = word(arena, pd * 512 + ((gpu >> 21) & 511) as usize);
-            if e2 == 0 { offset = (offset + (1 << 21)).min(bytes); continue; }
+            if self.is_scratch_or_empty(e2, 1) { offset = (offset + (1 << 21)).min(bytes); continue; }
             let pt = ((e2 & !4095) - dma) as usize / PAGE;
             let first = ((gpu >> 12) & 511) as usize;
             let count = (512 - first).min(((bytes - offset) / 4096) as usize);
@@ -462,7 +557,7 @@ impl LiveTree {
                 let page_gpu = gpu_start + offset;
                 let fallback = match self.zero {
                     Some(z) if page_gpu >= z.gpu && page_gpu < z.gpu + z.bytes => z.page_dma | 0x19,
-                    _ => 0,
+                    _ => scratch_leaf,
                 };
                 put(arena, pt * 512 + entry, fallback);
                 offset += 4096;

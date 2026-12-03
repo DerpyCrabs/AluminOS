@@ -128,7 +128,7 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->always_flush_cache = device->drirc.debug.always_flush_cache;
    device->info.no_jay = device->drirc.perf.disable_jay;
    device->has_astc_ldr = isl_format_supports_sampling(&device->info, ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16);
-   /* The qualified owner exposes coherent WB system RAM with PAT[3]. */
+   /* Expose non-coherent PAT[0] DEVICE_LOCAL, WC PAT[1] upload, and coherent PAT[3] readback. */
    device->sys.region = &device->info.mem.sram.mem;
    device->sys.size = device->info.mem.sram.mappable.size;
    device->sys.available = device->info.mem.sram.mappable.free;
@@ -136,16 +136,27 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->memory.heaps[0] = (struct anv_memory_heap){
       .size = device->sys.size, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
-   device->memory.type_count = 2;
+   device->memory.type_count = 6;
    device->memory.types[0] = (struct anv_memory_type){
+      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = 0,
+   };
+   device->memory.types[1] = (struct anv_memory_type){
+      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      .heapIndex = 0,
+   };
+   device->memory.types[2] = (struct anv_memory_type){
       .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
       .heapIndex = 0,
    };
-   device->memory.types[1] = device->memory.types[0];
-   device->memory.types[1].dynamic_visible = true;
-   device->memory.default_buffer_mem_types = 1;
-   device->memory.dynamic_visible_mem_types = 2;
+   for (unsigned i = 0; i < 3; i++) {
+      device->memory.types[3 + i] = device->memory.types[i];
+      device->memory.types[3 + i].dynamic_visible = true;
+   }
+   device->memory.default_buffer_mem_types = 0x7;
+   device->memory.dynamic_visible_mem_types = 0x38;
    device->memory.heaps_budget = calloc(1, sizeof(*device->memory.heaps_budget));
    if (!device->memory.heaps_budget) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_drirc; }
    /* This CPU sync implementation is shared with the native NVK runtime. Its

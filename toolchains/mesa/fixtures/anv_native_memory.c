@@ -21,7 +21,7 @@ struct provider {
 };
 static enum anv_native_status allocate(void *context, uint64_t size, uint8_t pat, struct anv_native_allocation *out)
 {
-   assert(pat == 3 || pat == 1);
+   assert(pat == 3 || pat == 1 || pat == 0);
    struct provider *p = context;
    p->allocs++;
    if (p->alloc_result != ANV_NATIVE_OK) return p->alloc_result;

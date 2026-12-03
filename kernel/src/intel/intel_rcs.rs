@@ -28,6 +28,7 @@ pub trait Io {
     /// Wake on a change to the sampled IRQ count, bounded by the submission
     /// deadline. Bootstrap callers can only poll until the scheduler is ready.
     fn wait_irq(&mut self,_baseline:u64,_deadline:u64){self.relax();}
+    fn on_stall(&mut self,_sequence:u64,_elapsed_ns:u64,_fence:u64,_irqs:u64){}
 
 }
 #[derive(Debug,PartialEq,Eq)]
@@ -42,7 +43,7 @@ pub struct Receipt<S>{pub sequence:u64,pub identity:u32,pub tail:u32,pub schedul
 #[derive(Default)]
 pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,prefix:Option<Prefix>,pending:Option<Pending<S>>}
 struct Prefix{tail:u32,sequence:u64,status:u64,baseline:u64}
-struct Pending<S>{sequence:u64,status:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,scheduled:S}
+struct Pending<S>{sequence:u64,status:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,stall_stage:u8,scheduled:S}
 
 impl<S> Queue<S> {
     pub fn pending_sequence(&self)->Option<u64>{self.pending.as_ref().map(|packet|packet.sequence)}
@@ -77,7 +78,7 @@ impl<S> Queue<S> {
         let scheduled=io.kick().map_err(Error::Io)?;
         let start_time=io.now_ns();
         self.prefix=None;
-        self.pending=Some(Pending{sequence,status,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.pending=Some(Pending{sequence,status,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,stall_stage:0,scheduled});
         self.lost=false;
         Ok(())
     }
@@ -131,7 +132,7 @@ impl<S> Queue<S> {
         io.publish(&packet).map_err(Error::Io)?;
         let scheduled=io.kick().map_err(Error::Io)?;
         let start_time=io.now_ns();
-        self.pending=Some(Pending{sequence,status,tail:packet.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.pending=Some(Pending{sequence,status,tail:packet.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,stall_stage:0,scheduled});
         self.prefix=None;
         self.lost=false;
         Ok(())
@@ -160,8 +161,16 @@ impl<S> Queue<S> {
             return Ok(Some(Receipt{sequence:p.sequence,identity,tail:p.tail,scheduled:p.scheduled}));
         }
         p.polls+=1;
-        if now-p.start_time>=TIMEOUT_NS || p.polls>=POLLS {
+        let elapsed = now - p.start_time;
+        if elapsed >= TIMEOUT_NS || p.polls >= POLLS {
+            io.on_stall(p.sequence, elapsed, fence, p.irqs);
             return Err(Error::Protocol(Failure::Timeout{fence,irqs:p.irqs}));
+        }
+        if (elapsed >= 2_000_000_000 && p.stall_stage == 0)
+            || (elapsed >= 6_000_000_000 && p.stall_stage == 1)
+        {
+            p.stall_stage += 1;
+            io.on_stall(p.sequence, elapsed, fence, p.irqs);
         }
         self.pending=Some(p);
         self.lost=false;
@@ -172,8 +181,11 @@ impl<S> Queue<S> {
         loop {
             if let Some(receipt)=self.poll(io)? {return Ok(receipt);}
             let p=self.pending.as_ref().expect("incomplete RCS packet");
-            if p.irqs==0 {io.wait_irq(p.baseline,p.start_time.saturating_add(TIMEOUT_NS));}
-            else {io.relax();}
+            if p.irqs==0 {
+                let deadline = p.start_time.saturating_add(TIMEOUT_NS);
+                let slice = io.now_ns().saturating_add(2_000_000_000).min(deadline);
+                io.wait_irq(p.baseline, slice);
+            } else {io.relax();}
         }
     }
 }

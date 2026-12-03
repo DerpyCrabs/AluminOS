@@ -138,6 +138,70 @@ pub fn start_rcs<B:Bus>(bus:&mut B,hwsp:u64)->Result<(),Error<B::Fault>>{
     Ok(())
 }
 
+/// Xe-LPG+ (IP 12.74) GT0 + RCS0 engine & context workarounds matching Linux
+/// `xelpg_gt_workarounds_init`, `engine_fake_wa_init`,
+/// `general_render_compute_wa_init`, and `xelpg_ctx_workarounds_init`.
+/// Caller holds forcewake.
+pub fn apply_rcs_workarounds<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
+    bus.write(0x209c, 0x1000_0000).map_err(Error::Io)?;
+    // RING_CMD_CCTL(0x2000): default CS read/write MOCS = UC index 9.
+    bus.write(0x20c4, 0x3fff_0912).map_err(Error::Io)?;
+    let r = bus.read(0x26c0).map_err(Error::Io)?;
+    bus.write(0x26c0, r | 0x3ff).map_err(Error::Io)?;
+    with_multicast(bus, |bus| {
+        // Masked multicast-only writes (no read needed):
+        // 0x7004 CACHE_MODE_1 (Wa_18019271663), 0x7044 XEHP_PSS_CHICKEN (Wa_14019877138),
+        // 0x6208 CHICKEN_RASTER_2 (TBIMR_FAST_CLIP),
+        // 0xe18c GEN10_SAMPLER_MODE (GEN11_INDIRECT_STATE_BASE_ADDR_OVERRIDE, BSpec 46052),
+        // 0xe49c GEN9_ROW_CHICKEN3 (Wa_14017856879: MTL_DISABLE_FIX_FOR_EOT_FLUSH),
+        // 0xe4f4 GEN8_ROW_CHICKEN2 (Wa_14020495402: XELPG_DISABLE_TDL_SVHS_GATING).
+        for (reg, val) in [
+            (0x7004, 0x0800_0800),
+            (0x7044, 0x0020_0020),
+            (0x6208, 0x0020_0020),
+            (0xe18c, 0x0001_0001),
+            (0xe49c, 0x0200_0200),
+            (0xe4f4, 0x0002_0002),
+        ] {
+            bus.write(reg, val).map_err(Error::Io)?;
+        }
+        // MCR read-modify-write requires unicast steering (0, 0) for the read
+        // before switching back to multicast broadcast (bit 31) for the write.
+        // Covers XEHP_FF_MODE2 (0x6604), xelpg_gt_workarounds_init (0xcf2c, 0xcf30,
+        // 0x8718), XEHP_L3SQCREG5 (0xb158), and RT_CTRL STACKID_CTRL_512 (0xe530).
+        for (reg, clear, set) in [
+            (0x6604, 0x00ff_0000, 0x0004_0000),
+            (0xcf2c, 0u32, 1 << 3),
+            (0xcf30, 0u32, 1 << 3),
+            (0x8718, 0u32, 1 << 23),
+            (0xb158, 0x3ff, 0x7f),
+            (0xe530, 0x60, 0x40),
+        ] {
+            bus.write(0xfd4, 0).map_err(Error::Io)?;
+            let val = bus.read(reg).map_err(Error::Io)?;
+            bus.write(0xfd4, 1 << 31).map_err(Error::Io)?;
+            bus.write(reg, (val & !clear) | set).map_err(Error::Io)?;
+        }
+        bus.publish();
+        Ok(())
+    })
+}
+
+/// Read MCR registers using unicast steering (group 0, instance 0) under the
+/// GT multicast semaphore. Caller holds forcewake.
+pub fn read_mcr_unicast<B:Bus, const N: usize>(bus: &mut B, regs: [u32; N]) -> Result<[u32; N], Error<B::Fault>> {
+    let mut out = [0u32; N];
+    with_multicast(bus, |bus| {
+        bus.write(0xfd4, 0).map_err(Error::Io)?;
+        for (slot, reg) in out.iter_mut().zip(regs) {
+            *slot = bus.read(reg).map_err(Error::Io)?;
+        }
+        bus.write(0xfd4, 1 << 31).map_err(Error::Io)?;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Caller holds GT1 forcewake. VDBOX0 has its own wake domain for engine MMIO.
 pub fn start_vcs0<B:Bus>(bus: &mut B, hwsp: u64) -> Result<(), Error<B::Fault>> {
     bus.write(0xc71c, 0x800000ff).map_err(Error::Io)?;
