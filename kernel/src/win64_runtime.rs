@@ -192,12 +192,96 @@ static PENDING_WORKERS: spin::Mutex<Vec<PendingWorker>> = spin::Mutex::new(Vec::
 static WORKER_HANDLES: spin::Mutex<Vec<(usize, JoinHandle)>> = spin::Mutex::new(Vec::new());
 static TID_TOKENS: spin::Mutex<BTreeMap<u64, Arc<WaitToken>>> = spin::Mutex::new(BTreeMap::new());
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageSpan {
+    start: usize,
+    len: usize,
+    committed: bool,
+    access: ReservationAccess,
+    guard: bool,
+}
+
+impl PageSpan {
+    fn end(self) -> usize {
+        self.start + self.len
+    }
+
+    fn same_state(self, other: Self) -> bool {
+        (self.committed, self.access, self.guard) == (other.committed, other.access, other.guard)
+    }
+}
+
+struct PageStateMap {
+    spans: Vec<PageSpan>,
+    total_pages: usize,
+}
+
+impl PageStateMap {
+    fn new(total_pages: usize, committed: bool, access: ReservationAccess, guard: bool)
+        -> Result<Self, &'static str>
+    {
+        let mut spans = Vec::new();
+        if total_pages != 0 {
+            spans.try_reserve_exact(1).map_err(|_| "page-state-allocation-failed")?;
+            spans.push(PageSpan { start: 0, len: total_pages, committed, access, guard });
+        }
+        Ok(Self { spans, total_pages })
+    }
+
+    // Callers check the region bounds before looking up an intersecting span.
+    fn index(&self, page: usize) -> usize {
+        self.spans.partition_point(|span| span.end() <= page)
+    }
+
+    fn get(&self, page: usize) -> PageSpan {
+        self.spans[self.index(page)]
+    }
+
+    fn run_len_from(&self, page: usize) -> usize {
+        self.get(page).end() - page
+    }
+
+    fn intersecting(&self, start: usize, end: usize) -> impl Iterator<Item = &PageSpan> {
+        self.spans[self.index(start)..].iter().take_while(move |span| span.start < end)
+    }
+
+    // Each replacement can split at two boundaries. Reserve before changing host mappings.
+    fn prepare_update(&mut self) -> Result<(), &'static str> {
+        self.spans.try_reserve(2).map_err(|_| "page-state-allocation-failed")
+    }
+
+    fn split_at(&mut self, page: usize) -> usize {
+        let index = self.index(page);
+        if let Some(span) = self.spans.get(index).copied().filter(|s| s.start < page) {
+            self.spans[index].len = page - span.start;
+            self.spans.insert(index + 1, PageSpan { start: page, len: span.end() - page, ..span });
+            index + 1
+        } else {
+            index
+        }
+    }
+
+    fn set_range(&mut self, start: usize, count: usize, committed: bool, access: ReservationAccess, guard: bool) {
+        if count == 0 { return; }
+        let first = self.split_at(start);
+        let end = self.split_at(start + count);
+        self.spans.drain(first + 1..end);
+        self.spans[first] = PageSpan { start, len: count, committed, access, guard };
+        if first + 1 < self.spans.len() && self.spans[first].same_state(self.spans[first + 1]) {
+            let right = self.spans.remove(first + 1);
+            self.spans[first].len += right.len;
+        }
+        if first > 0 && self.spans[first - 1].same_state(self.spans[first]) {
+            let right = self.spans.remove(first);
+            self.spans[first - 1].len += right.len;
+        }
+    }
+}
+
 struct VirtualRegion {
     reservation: OwnedReservation,
-    huge: bool,
-    page_committed: Vec<bool>,
-    page_access: Vec<ReservationAccess>,
-    page_guard: Vec<bool>,
+    allocation_protect: u32,
+    pages: PageStateMap,
 }
 
 impl VirtualRegion {
@@ -1155,14 +1239,12 @@ fn commit_pe_backing(env: &HostEnv, res: &mut OwnedReservation, pages: usize) ->
     Ok(())
 }
 
-fn protect_pe_pages(env: &HostEnv, res: &mut OwnedReservation, pages: &[ReservationAccess]) -> Result<(), &'static str> {
-    let mut offset = 0;
-    for run in pages.chunk_by(|a, b| a == b) {
-        let bytes = run.len() as u64 * PAGE_BYTES;
-        if run[0] != ReservationAccess::ReadWrite {
-            env.host.protect_reserved(res, offset, bytes, run[0]).map_err(|_| "pe-protect-failed")?;
+fn protect_pe_pages(env: &HostEnv, res: &mut OwnedReservation, pages: &PageStateMap) -> Result<(), &'static str> {
+    for span in &pages.spans {
+        if span.access != ReservationAccess::ReadWrite {
+            env.host.protect_reserved(res, span.start as u64 * PAGE_BYTES,
+                span.len as u64 * PAGE_BYTES, span.access).map_err(|_| "pe-protect-failed")?;
         }
-        offset += bytes;
     }
     Ok(())
 }
@@ -1496,20 +1578,11 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         crate::application_runtime::log_line(format_args!("AluminOS: win64-dll-stage name={lower} stage=raw-dropped"));
     }
 
-    let mut page_access = vec![ReservationAccess::ReadOnly; image_pages];
-    for (span, sec_access) in &plan.protections {
-        let target = access_from_section(*sec_access);
-        let first = span.start / (PAGE_BYTES as usize);
-        let last = span.end.div_ceil(PAGE_BYTES as usize).min(image_pages);
-        for slot in &mut page_access[first..last] {
-            *slot = target;
-        }
-    }
     let tls_callbacks;
     {
         let mut guard = ACTIVE.lock();
         let result = guard.as_mut().ok_or("win64-process-missing").and_then(|p|
-            finish_pe_tls_and_protect(p, &plan, env, &mut image_res, &page_access, false)
+            finish_pe_tls_and_protect(p, &plan, env, &mut image_res, image_pages, false)
         );
         if large_dll {
             match &result {
@@ -1521,7 +1594,7 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
                 )),
             }
         }
-        let (Some(p), Ok(callbacks)) = (guard.as_mut(), result) else {
+        let (Some(p), Ok((pages, callbacks))) = (guard.as_mut(), result) else {
             drop(guard);
             if let Ok(r) = env.host.retire_reserved(image_res) {
                 r.release();
@@ -1534,10 +1607,8 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         ));
         p.regions.push(VirtualRegion {
             reservation: image_res,
-            huge: false,
-            page_committed: vec![true; image_pages],
-            page_access,
-            page_guard: vec![false; image_pages],
+            allocation_protect: PAGE_READONLY,
+            pages,
         });
         p.modules.push(LoadedModule {
             name: String::from(lower),
@@ -1582,12 +1653,21 @@ fn finish_pe_tls_and_protect(
     plan: &LoadedImagePlan,
     env: &HostEnv,
     reservation: &mut OwnedReservation,
-    pages: &[ReservationAccess],
+    image_pages: usize,
     main_image: bool,
-) -> Result<Vec<u64>, &'static str> {
+) -> Result<(PageStateMap, Vec<u64>), &'static str> {
+    let mut pages = PageStateMap::new(image_pages, true, ReservationAccess::ReadOnly, false)?;
+    for (span, section_access) in &plan.protections {
+        let first = span.start / PAGE_BYTES as usize;
+        let last = span.end.div_ceil(PAGE_BYTES as usize).min(image_pages);
+        if first < last {
+            pages.prepare_update()?;
+            pages.set_range(first, last - first, true, access_from_section(*section_access), false);
+        }
+    }
     let Some(tls) = &plan.tls else {
-        protect_pe_pages(env, reservation, pages)?;
-        return Ok(Vec::new());
+        protect_pe_pages(env, reservation, &pages)?;
+        return Ok((pages, Vec::new()));
     };
     let slot = p.next_tls_slot;
     if slot >= MAX_TLS_MODULES {
@@ -1602,7 +1682,7 @@ fn finish_pe_tls_and_protect(
 
     // TlsDirectory::parse validated all four bytes against the mapped image.
     unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
-    protect_pe_pages(env, reservation, pages)?;
+    protect_pe_pages(env, reservation, &pages)?;
 
     p.next_tls_slot += 1;
     p.tls_pointers[slot] = block.as_ptr() as u64;
@@ -1619,7 +1699,7 @@ fn finish_pe_tls_and_protect(
         zero_fill,
         callbacks: tls.callback_vas.clone(),
     });
-    Ok(tls.callback_vas.clone())
+    Ok((pages, tls.callback_vas.clone()))
 }
 
 fn validate_tls_callbacks(plan: LoadedImagePlan) -> Result<LoadedImagePlan, aluminos_win64::pe::PeError> {
@@ -1883,23 +1963,15 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     drop(pe);
     drop(raw);
 
-    let mut page_access = vec![ReservationAccess::ReadOnly; image_pages];
-    for (span, sec_access) in &plan.protections {
-        let target = access_from_section(*sec_access);
-        let first = span.start / (PAGE_BYTES as usize);
-        let last = span.end.div_ceil(PAGE_BYTES as usize).min(image_pages);
-        for slot in &mut page_access[first..last] {
-            *slot = target;
-        }
-    }
     let tls_callbacks;
     {
         let mut guard = ACTIVE.lock();
         let result = guard.as_mut().ok_or("win64-process-missing").and_then(|p|
-            finish_pe_tls_and_protect(p, &plan, env, &mut image_res, &page_access, true)
+            finish_pe_tls_and_protect(p, &plan, env, &mut image_res, image_pages, true)
         );
-        tls_callbacks = match result {
-            Ok(callbacks) => callbacks,
+        let pages;
+        (pages, tls_callbacks) = match result {
+            Ok(result) => result,
             Err(err) => {
                 let finished = guard.take();
                 drop(guard);
@@ -1917,10 +1989,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         if let Some(p) = guard.as_mut() {
             p.regions.push(VirtualRegion {
                 reservation: image_res,
-                huge: false,
-                page_committed: vec![true; image_pages],
-                page_access,
-                page_guard: vec![false; image_pages],
+                allocation_protect: PAGE_READONLY,
+                pages,
             });
             p.modules.push(LoadedModule {
                 name: basename_lower(path),
@@ -2123,9 +2193,10 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
         for region in &mut proc_state.regions {
             if region.contains(fault_addr) {
                 let page_idx = ((fault_addr - region.base()) / PAGE_BYTES) as usize;
-                if page_idx < region.page_guard.len() && region.page_guard[page_idx] {
-                    region.page_guard[page_idx] = false;
-                    let base_access = region.page_access[page_idx];
+                let state = region.pages.get(page_idx);
+                if state.guard && state.committed {
+                    if region.pages.prepare_update().is_err() { return 0; }
+                    let base_access = state.access;
                     if env
                         .host
                         .protect_reserved(
@@ -2138,6 +2209,7 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
                     {
                         return 0;
                     }
+                    region.pages.set_range(page_idx, 1, true, base_access, false);
                     code = STATUS_GUARD_PAGE_VIOLATION;
                 }
                 break;
@@ -2636,6 +2708,12 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         return crate::win64_crt::resolve_ucrt_symbol(name);
     }
     let canonical = aluminos_win64::cp2077_abi::canonical_system_dll(dll);
+    let name = match (canonical.eq_ignore_ascii_case("kernel32"), name) {
+        (true, "GetTempPath2W") => "GetTempPathW",
+        (true, "GetFileInformationByHandleExW") => "GetFileInformationByHandleEx",
+        (true, "SetFileInformationByHandleW") => "SetFileInformationByHandle",
+        _ => name,
+    };
     let win32_api = Win32Api::lookup(dll, name).or_else(|| match canonical {
         "kernel32" => Win32Api::lookup("kernel32.dll", name),
         "advapi32" => Win32Api::lookup("advapi32.dll", name),
@@ -3161,7 +3239,8 @@ fn win32_virtual_alloc(
             if size == 0 {
                 return 0;
             }
-            let aligned = ((size as u64).saturating_add(PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
+            let Some(aligned) = (size as u64).checked_next_multiple_of(PAGE_BYTES) else { return 0 };
+            let Some(end_address) = address.checked_add(size as u64) else { return 0 };
             let page_count = (aligned / PAGE_BYTES) as usize;
             let want_reserve = (alloc_type & MEM_RESERVE) != 0 || address == 0;
             let want_commit = (alloc_type & MEM_COMMIT) != 0;
@@ -3172,12 +3251,13 @@ fn win32_virtual_alloc(
                     && base_access == ReservationAccess::ReadWrite
                     && aligned >= HUGEPAGE_BYTES;
                 let align = if use_huge { HUGEPAGE_BYTES } else { PAGE_BYTES };
+                let Ok(pages) = PageStateMap::new(page_count, want_commit,
+                    if want_commit { base_access } else { ReservationAccess::NoAccess }, want_commit && guard) else {
+                    return 0;
+                };
                 let Ok(mut res) = env.host.reserve_owned(aligned, align) else {
                     return 0;
                 };
-                let mut page_committed = vec![false; page_count];
-                let page_access = vec![base_access; page_count];
-                let page_guard = vec![guard; page_count];
                 if want_commit {
                     let res_commit = if use_huge {
                         commit_huge_range(env, &mut res, 0, page_count)
@@ -3190,7 +3270,6 @@ fn win32_virtual_alloc(
                         }
                         return 0;
                     }
-                    page_committed.fill(true);
                     let effective = if guard {
                         ReservationAccess::NoAccess
                     } else {
@@ -3207,12 +3286,14 @@ fn win32_virtual_alloc(
                 }
                 let base = res.address();
                 if let Some(proc_state) = ACTIVE.lock().as_mut() {
+                    if proc_state.regions.try_reserve(1).is_err() {
+                        if let Ok(r) = env.host.retire_reserved(res) { r.release(); }
+                        return 0;
+                    }
                     proc_state.regions.push(VirtualRegion {
                         reservation: res,
-                        huge: use_huge,
-                        page_committed,
-                        page_access,
-                        page_guard,
+                        allocation_protect: protect,
+                        pages,
                     });
                     base
                 } else {
@@ -3232,18 +3313,18 @@ fn win32_virtual_alloc(
                     return 0;
                 };
                 let first = ((page_start - region.base()) / PAGE_BYTES) as usize;
-                let Some(end_address) = address.checked_add(size as u64) else { return 0 };
                 let end = ((end_address - region.base()).div_ceil(PAGE_BYTES)) as usize;
-                if end > region.page_committed.len() {
+                if end > region.pages.total_pages {
                     return 0;
                 }
                 let effective = if guard { ReservationAccess::NoAccess } else { base_access };
                 let mut idx = first;
                 while idx < end {
-                    let committed = region.page_committed[idx];
-                    let run_end = region.page_committed[idx..end].iter()
-                        .position(|&value| value != committed).map_or(end, |n| idx + n);
+                    let state = region.pages.get(idx);
+                    let committed = state.committed;
+                    let run_end = state.end().min(end);
                     while idx < run_end {
+                        if region.pages.prepare_update().is_err() { return 0; }
                         let offset = idx as u64 * PAGE_BYTES;
                         let count = if committed {
                             run_end - idx
@@ -3252,20 +3333,20 @@ fn win32_virtual_alloc(
                                 else { return 0 };
                             // commit_owned publishes RW backing. Record it before the
                             // fallible protection change so a retry sees the actual pages.
-                            let pages = idx..idx + count;
-                            region.page_committed[pages.clone()].fill(true);
-                            region.page_access[pages.clone()].fill(ReservationAccess::ReadWrite);
-                            region.page_guard[pages].fill(false);
+                            region.pages.set_range(idx, count, true, ReservationAccess::ReadWrite, false);
+                            if region.pages.prepare_update().is_err() { return 0; }
                             count
                         };
-                        if !region.huge && (committed || effective != ReservationAccess::ReadWrite)
+                        let current_access = if !committed { ReservationAccess::ReadWrite }
+                            else if state.guard { ReservationAccess::NoAccess }
+                            else { state.access };
+                        if current_access != effective
                             && env.host.protect_reserved(&mut region.reservation, offset,
                                 count as u64 * PAGE_BYTES, effective).is_err()
                         {
                             return 0;
                         }
-                        region.page_access[idx..idx + count].fill(base_access);
-                        region.page_guard[idx..idx + count].fill(guard);
+                        region.pages.set_range(idx, count, true, base_access, guard);
                         idx += count;
                     }
                 }
@@ -3304,28 +3385,26 @@ fn win32_virtual_free(address: u64, size: usize, free_type: u32) -> i32 {
                 }
             } else if (free_type & MEM_DECOMMIT) != 0 && size > 0 {
                 let page_start = address & !(PAGE_BYTES - 1);
-                let aligned =
-                    ((size as u64).saturating_add(PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
+                let Some(end_address) = address.checked_add(size as u64) else { return 0 };
                 let Some(region) = proc_state.regions.iter_mut().find(|r| r.contains(page_start))
                 else {
                     return 0;
                 };
                 let first = ((page_start - region.base()) / PAGE_BYTES) as usize;
-                let count = (aligned / PAGE_BYTES) as usize;
-                let end = first.saturating_add(count).min(region.page_committed.len());
-                for idx in first..end {
-                    if region.page_committed[idx] {
-                        let off = (idx as u64) * PAGE_BYTES;
-                        let Ok(retired) = env
-                            .host
-                            .decommit_owned(&mut region.reservation, off, PAGE_BYTES)
-                        else {
-                            return 0;
-                        };
+                let end = (end_address - region.base()).div_ceil(PAGE_BYTES) as usize;
+                if end > region.pages.total_pages { return 0; }
+                let mut idx = first;
+                while idx < end {
+                    let state = region.pages.get(idx);
+                    let count = state.end().min(end) - idx;
+                    if state.committed {
+                        if region.pages.prepare_update().is_err() { return 0; }
+                        let Ok(retired) = env.host.decommit_owned(&mut region.reservation,
+                            idx as u64 * PAGE_BYTES, count as u64 * PAGE_BYTES) else { return 0 };
                         retired.release();
-                        region.page_committed[idx] = false;
-                        region.page_guard[idx] = false;
+                        region.pages.set_range(idx, count, false, ReservationAccess::NoAccess, false);
                     }
+                    idx += count;
                 }
                 1
             } else {
@@ -3362,10 +3441,11 @@ fn win32_virtual_protect(
             };
             let first = ((page_start - region.base()) / PAGE_BYTES) as usize;
             let last = (end_address - region.base()).div_ceil(PAGE_BYTES) as usize;
-            if last > region.page_committed.len() || region.page_committed[first..last].contains(&false) {
+            if last > region.pages.total_pages || region.pages.intersecting(first, last).any(|s| !s.committed) {
                 return 0;
             }
-            let prev = win32_from_access(region.page_access[first], region.page_guard[first]);
+            let old = region.pages.get(first);
+            let prev = win32_from_access(old.access, old.guard);
             let want_rwx = (new_protect & 0xFF) == PAGE_EXECUTE_READWRITE;
             let target = |old| {
                 if want_rwx && old != ReservationAccess::ReadExecute {
@@ -3377,18 +3457,16 @@ fn win32_virtual_protect(
             let effective = |old| if guard { ReservationAccess::NoAccess } else { target(old) };
             let mut idx = first;
             while idx < last {
-                let access = effective(region.page_access[idx]);
-                let end = region.page_access[idx..last].iter()
-                    .position(|&old| effective(old) != access).map_or(last, |n| idx + n);
+                let old = region.pages.get(idx);
+                let access = effective(old.access);
+                let end = old.end().min(last);
+                if region.pages.prepare_update().is_err() { return 0; }
                 if env.host.protect_reserved(&mut region.reservation, idx as u64 * PAGE_BYTES,
                     (end - idx) as u64 * PAGE_BYTES, access).is_err()
                 {
                     return 0;
                 }
-                for old in &mut region.page_access[idx..end] {
-                    *old = target(*old);
-                }
-                region.page_guard[idx..end].fill(guard);
+                region.pages.set_range(idx, end - idx, true, target(old.access), guard);
                 idx = end;
             }
             old_protect.write(prev);
@@ -6521,8 +6599,8 @@ fn win32_raise_exception(code: u32, flags: u32, num_args: u32, args: u64) {
                     if !r.contains(end - 1) { return false; }
                     let first = ((addr - r.base()) / PAGE_BYTES) as usize;
                     let last = ((end - 1 - r.base()) / PAGE_BYTES) as usize;
-                    return (first..=last).all(|i| r.page_committed[i] && !r.page_guard[i]
-                        && r.page_access[i] != ReservationAccess::NoAccess);
+                    return r.pages.intersecting(first, last + 1).all(|s| s.committed && !s.guard
+                        && s.access != ReservationAccess::NoAccess);
                 }
                 HOST_ENV.get().is_some_and(|e| e.host.normal_physical_extent(
                     aluminos_memory::VirtAddr::new(addr), len as u64).ok().flatten().is_some())
@@ -6608,31 +6686,16 @@ fn win32_virtual_query(addr: u64, out_buf: *mut u8, len: usize) -> usize {
                     let base = addr & !(PAGE_BYTES - 1);
                     let alloc_base = region.base();
                     let start_idx = ((base - alloc_base) / PAGE_BYTES) as usize;
-                    let target_acc = region
-                        .page_access
-                        .get(start_idx)
-                        .copied()
-                        .unwrap_or(ReservationAccess::ReadWrite);
-                    let target_guard = region
-                        .page_guard
-                        .get(start_idx)
-                        .copied()
-                        .unwrap_or(false);
-                    let mut run_pages = 1usize;
-                    while start_idx + run_pages < region.page_access.len()
-                        && region.page_access[start_idx + run_pages] == target_acc
-                        && region.page_guard[start_idx + run_pages] == target_guard
-                    {
-                        run_pages += 1;
-                    }
-                    let prot = win32_from_access(target_acc, target_guard);
+                    let state = region.pages.get(start_idx);
+                    let run_pages = region.pages.run_len_from(start_idx);
+                    let prot = win32_from_access(state.access, state.guard);
                     ptr::write_bytes(out_buf, 0, 48);
                     (out_buf as *mut u64).write(base);
                     (out_buf.add(8) as *mut u64).write(alloc_base);
-                    (out_buf.add(16) as *mut u32).write(prot);
+                    (out_buf.add(16) as *mut u32).write(region.allocation_protect);
                     (out_buf.add(24) as *mut u64).write((run_pages as u64) * PAGE_BYTES);
-                    (out_buf.add(32) as *mut u32).write(MEM_COMMIT);
-                    (out_buf.add(36) as *mut u32).write(prot);
+                    (out_buf.add(32) as *mut u32).write(if state.committed { MEM_COMMIT } else { MEM_RESERVE });
+                    (out_buf.add(36) as *mut u32).write(if state.committed { prot } else { 0 });
                     (out_buf.add(40) as *mut u32).write(0x20000); // MEM_PRIVATE
                     return 48;
                 }
@@ -7479,6 +7542,63 @@ pub(crate) mod cp2077 {
 #[cfg(test)]
 mod cp2077_resolution_tests {
     use super::*;
+
+    #[test]
+    fn sparse_page_state_tracks_commit_protection_guard_and_decommit() {
+        use ReservationAccess::{NoAccess, ReadOnly, ReadWrite};
+        let total = 4_194_304;
+        let mut pages = PageStateMap::new(total, false, NoAccess, false).unwrap();
+        assert_eq!(pages.spans.len(), 1);
+        assert_eq!(pages.run_len_from(13), total - 13);
+
+        pages.set_range(10, 4, true, ReadWrite, false);
+        pages.set_range(14, 4, true, ReadWrite, false);
+        assert_eq!(pages.spans.len(), 3);
+        assert_eq!(pages.run_len_from(11), 7);
+        assert!(pages.intersecting(9, 18).any(|s| !s.committed));
+        assert!(pages.intersecting(10, 18).all(|s| s.committed));
+
+        pages.set_range(12, 3, true, ReadOnly, true);
+        pages.set_range(13, 1, true, ReadOnly, false);
+        assert!(pages.get(12).guard && pages.get(14).guard);
+        assert!(!pages.get(13).guard);
+        assert_eq!(pages.get(13).access, ReadOnly);
+        assert_eq!(pages.run_len_from(12), 1);
+
+        pages.set_range(12, 3, true, ReadWrite, false);
+        assert_eq!(pages.run_len_from(10), 8);
+        pages.set_range(10, 8, false, NoAccess, false);
+        assert_eq!(pages.spans.len(), 1);
+        assert_eq!(pages.run_len_from(0), total);
+    }
+
+    #[test]
+    fn query_runs_distinguish_reserved_and_committed_noaccess_at_region_edges() {
+        let mut pages = PageStateMap::new(8, false, ReservationAccess::NoAccess, false).unwrap();
+        pages.set_range(0, 3, true, ReservationAccess::NoAccess, false);
+        pages.set_range(7, 1, true, ReservationAccess::NoAccess, false);
+        assert_eq!(pages.run_len_from(1), 2);
+        assert_eq!(pages.run_len_from(3), 4);
+        assert_eq!(pages.run_len_from(7), 1);
+        pages.set_range(0, 8, true, ReservationAccess::ReadOnly, false);
+        assert_eq!(pages.spans.len(), 1);
+        assert_eq!(pages.run_len_from(0), 8);
+    }
+
+    #[test]
+    fn kernel32_startup_exports_resolve_and_alias_existing_implementations() {
+        for name in ["GetCurrentPackageId", "SetDefaultDllDirectories", "IsValidLocaleName", "EnumSystemLocalesEx"] {
+            assert!(resolve_win32_symbol("kernel32.dll", name).is_some(), "{name}");
+        }
+        for (alias, original) in [
+            ("GetTempPath2W", "GetTempPathW"),
+            ("GetFileInformationByHandleExW", "GetFileInformationByHandleEx"),
+            ("SetFileInformationByHandleW", "SetFileInformationByHandle"),
+        ] {
+            let addr = resolve_win32_symbol("kernel32.dll", original).unwrap();
+            assert_eq!(resolve_win32_symbol("kernel32.dll", alias), Some(addr));
+        }
+    }
 
     #[test]
     fn mapped_heap_sizes_round_up_and_obey_the_single_allocation_limit() {

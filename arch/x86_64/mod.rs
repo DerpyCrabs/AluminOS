@@ -156,6 +156,11 @@ impl FirmwareReset {
 }
 pub(crate) use faults::{describe_terminal_frame, terminal_exception};
 pub(crate) use tco::{renew as renew_trial, reset_active_trial, reset_location, idle_deadline};
+pub(crate) fn arm_early_trial_reset(fadt: &[u8]) {
+    if let Ok((port, value)) = reset_port(fadt) {
+        tco::arm_early_reset(port, value);
+    }
+}
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     use core::fmt::Write;
     let sample = package_energy::sample();

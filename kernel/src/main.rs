@@ -470,6 +470,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     }
     assert!(checksum_ok, "post-switch ACPI checksum failure");
     writeln!(console, "AluminOS: ACPI reread checksum=ok").expect("serial failed");
+    if launch.as_ref().and_then(|v| v.watchdog_seconds).is_some() {
+        arch::arm_early_trial_reset(acpi.fadt());
+    }
     for &case in diagnostic.post_probes() {
         let id = case.id();
         memory_probe::begin(&mut console, BOOT_ARCH_NAME, id).expect("serial failed");
@@ -531,9 +534,20 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             // domain explicitly; the C++ allocator's separate owned mappings do
             // not provide storage to Rust Vec/Arc allocations.
             // Recovery currently bounds captured journal + replay output at 64 + 16 MiB.
-            let growth = 128 * 1024 * 1024;
-            unsafe { heap_growth::grow(&HEAP, frames, growth, false) }
-                .expect("owned heap growth");
+            // Grow in two stages so the 8 MiB bootstrap arena only prepares
+            // metadata for the initial 128 MiB region; larger regions then draw
+            // their bitmap/index metadata from the expanded 136 MiB heap.
+            const BASE_GROWTH: usize = 128 * 1024 * 1024;
+            let mut growth = BASE_GROWTH;
+            unsafe {
+                heap_growth::grow(&HEAP, frames, BASE_GROWTH, false)
+                    .expect("owned heap growth");
+                let (_, free_pages, largest_pages) = frames.availability();
+                let extra = initial_heap_growth(free_pages, largest_pages).saturating_sub(BASE_GROWTH);
+                if extra > 0 && heap_growth::grow(&HEAP, frames, extra, false).is_ok() {
+                    growth += extra;
+                }
+            }
             writeln!(console, "AluminOS: HEAP capacity={} growth={growth}", HEAP.capacity_bytes()).expect("serial failed");
         }
         let bootstrap_probe = diagnostic == browser_diagnostics::Diagnostic::Bootstrap;
@@ -1031,6 +1045,20 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
 
 }
 
+fn initial_heap_growth(free_pages: u64, largest_pages: u64) -> usize {
+    const MIB: usize = 1024 * 1024;
+    const PAGES_PER_MIB: u64 = MIB as u64 / aluminos_memory::PAGE_SIZE;
+
+    // Both larger tiers leave at least 256 MiB for contiguous boot allocations.
+    if free_pages >= 16 * 1024 * PAGES_PER_MIB && largest_pages >= 768 * PAGES_PER_MIB {
+        512 * MIB
+    } else if free_pages >= 6 * 1024 * PAGES_PER_MIB && largest_pages >= 512 * PAGES_PER_MIB {
+        256 * MIB
+    } else {
+        128 * MIB
+    }
+}
+
 fn frame_smoke(frames: &frame_owner::Frames) {
     let mut first = frames.allocate(16, 16).expect("aligned frames");
     let mut second = frames.allocate(32, 1).expect("second frames");
@@ -1098,7 +1126,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 #[alloc_error_handler]
-fn allocation_failed(_: core::alloc::Layout) -> ! {
+fn allocation_failed(layout: core::alloc::Layout) -> ! {
+    boot_journal::record_reason(format_args!(
+        "AluminOS: kernel-heap-oom size={} align={} capacity={}",
+        layout.size(), layout.align(), HEAP.capacity_bytes()
+    ));
     component_runtime::fatal("allocation")
 }
 

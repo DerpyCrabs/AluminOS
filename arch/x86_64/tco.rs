@@ -7,8 +7,14 @@ static DEADLINE: AtomicU64 = AtomicU64::new(0);
 static INTERVAL: AtomicU64 = AtomicU64::new(0);
 use super::faults::{TERMINAL_FAULT, TRIAL_RESET};
 
+pub(crate) fn arm_early_reset(port: u16, value: u8) {
+    if port != 0 {
+        TRIAL_RESET.store((u32::from(port) << 8) | u32::from(value), Ordering::Release);
+    }
+}
+
 pub(crate) fn start_lease(now: u64, seconds: u16, port: u16, value: u8) {
-    TRIAL_RESET.store((u32::from(port) << 8) | u32::from(value), Ordering::Relaxed);
+    TRIAL_RESET.store((u32::from(port) << 8) | u32::from(value), Ordering::Release);
     INTERVAL.store(u64::from(seconds) * 1_000_000_000, Ordering::Release);
     DEADLINE.store(now.saturating_add(u64::from(seconds) * 1_000_000_000), Ordering::Release);
 }
@@ -37,7 +43,8 @@ pub(crate) fn idle_deadline(now: u64, scheduler: Option<u64>) -> Option<u64> {
 /// Terminal boot failures cannot rely on a future scheduler or timer poll.
 #[track_caller]
 pub(crate) fn reset_active_trial() {
-    if INTERVAL.load(Ordering::Acquire) != 0 {
+    let reset = TRIAL_RESET.load(Ordering::Acquire);
+    if INTERVAL.load(Ordering::Acquire) != 0 || reset != 0 {
         DEADLINE.store(0, Ordering::Release);
         let location = core::panic::Location::caller();
         RESET_LOCATION.store(core::ptr::from_ref(location).cast_mut(), Ordering::Release);
@@ -58,9 +65,11 @@ pub(crate) fn reset_active_trial() {
             }
         }
         super::persist_for_reset();
-        let reset = TRIAL_RESET.load(Ordering::Relaxed);
-        // SAFETY: start_lease publishes the validated FADT port before INTERVAL.
-        unsafe { super::firmware_reset((reset >> 8) as u16, reset as u8); }
+        let reset = TRIAL_RESET.load(Ordering::Acquire);
+        if reset != 0 {
+            // SAFETY: start_lease or arm_early_reset published the validated FADT port.
+            unsafe { super::firmware_reset((reset >> 8) as u16, reset as u8); }
+        }
     }
 }
 static RESET_LOCATION: core::sync::atomic::AtomicPtr<core::panic::Location<'static>> =

@@ -1138,6 +1138,15 @@ fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32
 }
 }
 pub(crate) fn extra_symbol(dll: &str, name: &str) -> Option<u64> {
+    if aluminos_win64::cp2077_abi::canonical_system_dll(dll).eq_ignore_ascii_case("kernel32") {
+        return Some(match name {
+            "GetCurrentPackageId" => GetCurrentPackageId as *const (),
+            "SetDefaultDllDirectories" => SetDefaultDllDirectories as *const (),
+            "IsValidLocaleName" => IsValidLocaleName as *const (),
+            "EnumSystemLocalesEx" => EnumSystemLocalesEx as *const (),
+            _ => return None,
+        } as u64);
+    }
     if !dll.eq_ignore_ascii_case("ws2_32") && !dll.eq_ignore_ascii_case("ws2_32.dll") {
         return None;
     }
@@ -1289,6 +1298,31 @@ fn LCMapStringEx(_locale: u64, flags: u32, src: u64, length: i32, dst: u64, size
         }
         Ok(units.len() as u32)
     }).unwrap_or_else(fail)
+}
+fn GetCurrentPackageId(_length: u64, _buffer: u64) -> u32 {
+    15700 // APPMODEL_ERROR_NO_PACKAGE
+}
+fn SetDefaultDllDirectories(_flags: u32) -> i32 {
+    1
+}
+fn IsValidLocaleName(name: u64) -> i32 {
+    let mut name = name;
+    // LOCALE_NAME_MAX_LENGTH includes the terminating NUL.
+    for _ in 0..85 {
+        let Some(unit) = get::<u16>(name) else { return 0 };
+        if unit == 0 { return 1; }
+        let Ok(ch) = u8::try_from(unit) else { return 0 };
+        if !ch.is_ascii_alphanumeric() && !matches!(ch, b'-' | b'_') { return 0; }
+        let Some(next) = name.checked_add(2) else { return 0 };
+        name = next;
+    }
+    0
+}
+fn EnumSystemLocalesEx(proc: u64, _flags: u32, param: isize, _reserved: u64) -> i32 {
+    static EN_US: [u16; 6] = [101, 110, 45, 85, 83, 0];
+    if proc == 0 { return fail(87) as i32; }
+    kernel(|teb| callback(proc, [EN_US.as_ptr() as u64, 1, param as u64, 0], teb));
+    1
 }
 fn GetLocaleInfoEx(_locale: u64, kind: u32, out: u64, size: i32) -> u32 {
     if size < 0 { return fail(87); }

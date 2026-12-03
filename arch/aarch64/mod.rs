@@ -247,6 +247,7 @@ impl FirmwareReset {
 pub(crate) use interrupt::{describe_terminal_frame, terminal_exception};
 pub(crate) fn renew_trial(_now_ns: u64) -> bool { false }
 pub(crate) fn reset_active_trial() {}
+pub(crate) fn arm_early_trial_reset(_fadt: &[u8]) {}
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     output.push_str("package_energy=unavailable\n");
 }

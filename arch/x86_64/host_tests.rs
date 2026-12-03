@@ -55,13 +55,22 @@ unsafe fn firmware_reset(port: u16, value: u8) {
 #[test]
 fn expired_trial_cannot_be_revived_by_a_delayed_renewal() {
     use core::sync::atomic::Ordering;
+    // Before TCO lease start, a zero port leaves early reset unarmed.
+    tco::arm_early_reset(0, 6);
+    tco::reset_active_trial();
+    assert_eq!(RESETS.load(Ordering::Relaxed), 0);
+    // Once armed from the validated FADT port, early panics reset even while INTERVAL == 0.
+    tco::arm_early_reset(0xcf9, 6);
+    tco::reset_active_trial();
+    assert_eq!(RESETS.load(Ordering::Relaxed), 1);
+
     tco::start_lease(0, 1, 0xcf9, 6);
     assert!(tco::renew(500_000_000));
     assert_eq!(tco::idle_deadline(1_000_000_000, None), Some(1_500_000_000));
-    assert_eq!(RESETS.load(Ordering::Relaxed), 0);
+    assert_eq!(RESETS.load(Ordering::Relaxed), 1);
     assert!(!tco::renew(1_500_000_000));
     tco::idle_deadline(1_500_000_000, None);
-    assert_eq!(RESETS.load(Ordering::Relaxed), 1);
+    assert_eq!(RESETS.load(Ordering::Relaxed), 2);
     assert!(!tco::renew(1_500_000_001));
     assert_eq!(tco::idle_deadline(1_500_000_002, None), None);
 }
