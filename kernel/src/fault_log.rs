@@ -69,18 +69,51 @@ pub(crate) fn capture(info: &core::panic::PanicInfo<'_>) {
 pub(crate) fn observe_terminal(thread: &dyn Thread) {
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     if ROOT.get().is_none() || CLAIMED.load(Ordering::Acquire) { return }
-    let Some((vector, pc, address)) = crate::arch::terminal_exception() else { return };
+    #[cfg(not(test))]
+    let mut buf = [0; crate::boot_journal::FATAL_BYTES];
+    let cause = if let Some((vector, pc, address)) = crate::arch::terminal_exception() {
+        TerminalCause::Exception { vector, pc, address }
+    } else {
+        #[cfg(test)]
+        return;
+        #[cfg(not(test))]
+        {
+            let len = crate::boot_journal::fatal_bytes(&mut buf);
+            if len == 0 { return }
+            TerminalCause::Fatal(&buf[..len])
+        }
+    };
     if CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return }
-    if persist_terminal(thread, vector, pc, address).is_err() {
+    if persist_terminal(thread, cause).is_err() {
         CLAIMED.store(false, Ordering::Release);
+    }
+}
+enum TerminalCause<'a> {
+    Exception { vector: u64, pc: u64, address: u64 },
+    Fatal(&'a [u8]),
+}
+impl TerminalCause<'_> {
+    fn write_header(self, record: &mut Record) {
+        match self {
+            TerminalCause::Exception { vector, pc, address } => {
+                let _ = write!(record, "terminal exception vector={vector:#x} pc={pc:#x} addr={address:#x}");
+                crate::arch::describe_terminal_frame(record);
+            }
+            TerminalCause::Fatal(bytes) => {
+                let _ = record.write_str("terminal fatal: ");
+                for chunk in bytes.utf8_chunks() {
+                    let _ = record.write_str(chunk.valid());
+                    if !chunk.invalid().is_empty() { let _ = record.write_char(char::REPLACEMENT_CHARACTER); }
+                }
+            }
+        }
     }
 }
 #[cold]
 #[inline(never)]
-fn persist_terminal(thread: &dyn Thread, vector: u64, pc: u64, address: u64) -> Result<(), Error> {
+fn persist_terminal(thread: &dyn Thread, cause: TerminalCause<'_>) -> Result<(), Error> {
     let mut record = Record { bytes: [0; SIZE], used: HEADER };
-    let _ = write!(record, "terminal exception vector={vector:#x} pc={pc:#x} addr={address:#x}");
-    crate::arch::describe_terminal_frame(&mut record);
+    cause.write_header(&mut record);
     let _ = writeln!(record, "\njournal:");
     let start = record.used;
     if let Some(len) = crate::boot_console::try_snapshot(&mut record.bytes[start..]) {
@@ -139,4 +172,16 @@ pub(crate) fn flush(thread: &dyn Thread, record: Record) -> Result<(), Error> {
     file.write(Some(slot), &bytes, 0, 0)?;
     file.sync(false)?;
     root.sync(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_header_preserves_text_and_replaces_truncated_utf8() {
+        let mut record = Record { bytes: [0; SIZE], used: HEADER };
+        TerminalCause::Fatal(b"OOM \xe2\x82\xac \xf0\x9f").write_header(&mut record);
+        assert_eq!(&record.bytes[HEADER..record.used], "terminal fatal: OOM € �".as_bytes());
+    }
 }

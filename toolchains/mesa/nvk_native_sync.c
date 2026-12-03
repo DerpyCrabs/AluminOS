@@ -189,7 +189,11 @@ static void notify_events(struct native_sync *s)
    if (s->completion && s->completion->event_ops) held[count++] = s->completion;
    for (unsigned i = 0; i < s->length; i++) {
       struct native_completion *c = pending_at(s, i);
-      if (c->event_ops) held[count++] = c;
+      if (!c->event_ops) continue;
+      unsigned j = 0;
+      while (j < count && (held[j]->event_owner != c->event_owner ||
+                           held[j]->event_ops != c->event_ops)) j++;
+      if (j == count) held[count++] = c;
    }
    for (unsigned i = 0; i < count; i++) atomic_fetch_add(&held[i]->references, 1);
    mtx_unlock(&s->mutex);
@@ -573,6 +577,19 @@ static bool qualify_notifications(void)
       else {p.other=NULL;vk_sync_finish(NULL,&a.base);vk_sync_finish(NULL,&b.base);}
       ok &= p.ok && p.refs==0;
    }
+   struct native_sync timeline;
+   if (vk_sync_init(NULL,&timeline.base,&aluminos_nvk_sync_type,VK_SYNC_IS_TIMELINE,0)!=VK_SUCCESS) return false;
+   struct event_probe first={.sync=&timeline,.ok=true}, second={.sync=&timeline,.ok=true};
+   const struct aluminos_nvk_completion_event other_ops=event_probe_ops;
+   struct event_probe *owners[]={&first,&second,&first,&first};
+   for (unsigned i=0;i<4;i++)
+      ok &= aluminos_nvk_sync_defer_event(&timeline.base,i+1,owners[i],event_probe_poll,7,
+                                          owners[i],i==3 ? &other_ops : &event_probe_ops)==VK_SUCCESS;
+   /* Four publications reach first 1+1+1+2 times and second 0+1+1+1. */
+   ok &= first.notifications==5 && second.notifications==3;
+   ok &= first.refs==3 && second.refs==1;
+   vk_sync_finish(NULL,&timeline.base);
+   ok &= first.ok && second.ok && first.refs==0 && second.refs==0;
    return ok;
 }
 

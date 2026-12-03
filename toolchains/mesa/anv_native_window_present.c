@@ -104,6 +104,20 @@ static VkResult desktop_submit(void *context,VkQueue queue,VkImage image,uint64_
    VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
    return desktop_submit_region(context,queue,image,receipt,NULL,&submit);
 }
+/* Called with the chain mutex held. Submit joins fence_waiters before reset.
+ * The acquire/destroy entry point owns the swapchain throughout the wait. */
+static VkResult desktop_wait_fence(struct desktop_slot *slot,uint64_t timeout)
+{
+   struct desktop_chain *c=slot->chain;
+   VkFence fence=slot->fence;
+   slot->fence_waiters++;
+   mtx_unlock(&c->mutex);
+   VkResult result=vk_device_from_handle(c->device)->dispatch_table.WaitForFences(
+      c->device,1,&fence,VK_TRUE,timeout);
+   mtx_lock(&c->mutex);
+   if (!--slot->fence_waiters) u_cnd_monotonic_broadcast(&c->changed);
+   return result==VK_TIMEOUT ? VK_NOT_READY : result;
+}
 static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
 {
    struct desktop_chain *c=context;
@@ -113,20 +127,26 @@ static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
    mtx_lock(&c->mutex);
    if (!serial) {
       for (;;) {
-         bool pending_fence=false;
+         struct desktop_slot *oldest=NULL;
+         bool retained=false;
          for (struct desktop_slot *slot=c->slots; slot; slot=slot->next) {
-            if (!slot->serial || slot->retained) continue;
+            if (!slot->serial) continue;
+            if (slot->retained) {retained=true;continue;}
             VkResult ready=desktop_ready(slot);
             if (ready!=VK_NOT_READY) {mtx_unlock(&c->mutex);return ready;}
-            pending_fence=true;
+            if (!oldest || slot->serial<oldest->serial) oldest=slot;
          }
          uint64_t now=os_time_get_nano();
          if (!timeout || now>=end) {mtx_unlock(&c->mutex);return VK_NOT_READY;}
-         // Release signals changed. Fence completion does not, so recheck
-         // released producers without sleeping past another slot's release.
-         struct timespec wake=deadline;
-         if (pending_fence && end-now>100000) timespec_from_nsec(&wake,now+100000);
-         int status=u_cnd_monotonic_timedwait(&c->changed,&c->mutex,&wake);
+         if (oldest) {
+            /* A single queue produces these receipts in order. Bound this
+             * wait when a compositor release could make another slot ready. */
+            uint64_t interval=retained ? MIN2(end-now,UINT64_C(100000)) : end-now;
+            VkResult result=desktop_wait_fence(oldest,interval);
+            if (result<0) {mtx_unlock(&c->mutex);return result;}
+            continue;
+         }
+         int status=u_cnd_monotonic_timedwait(&c->changed,&c->mutex,&deadline);
          if (status!=thrd_success && status!=thrd_timedout) {
             mtx_unlock(&c->mutex);return VK_ERROR_DEVICE_LOST;
          }
@@ -147,14 +167,8 @@ static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
          // Exclude that completed receipt from subsequent wait-any scans.
          if (r==VK_SUCCESS) s->serial=0;
       } else {
-         s->fence_waiters++;
-         mtx_unlock(&c->mutex);
          uint64_t now=os_time_get_nano();
-         r=vk_device_from_handle(c->device)->dispatch_table.WaitForFences(c->device,1,&s->fence,
-                                                                     VK_TRUE,now<end ? end-now : 0);
-         mtx_lock(&c->mutex);
-         if (!--s->fence_waiters) u_cnd_monotonic_broadcast(&c->changed);
-         if (r==VK_TIMEOUT) r=VK_NOT_READY;
+         r=desktop_wait_fence(s,now<end ? end-now : 0);
       }
    }
    mtx_unlock(&c->mutex);

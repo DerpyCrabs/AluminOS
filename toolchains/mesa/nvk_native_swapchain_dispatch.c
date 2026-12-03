@@ -178,7 +178,10 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImageKHR(VkDevice device,VkSwapcha
       if (now>=deadline) return VK_TIMEOUT;
       uint64_t remaining=deadline-now;
       if(wait_receipt && s->consumer.wait_retired) {
-         result=s->consumer.wait_retired(s->consumer.context,s->consumer.submit_region ? 0 : wait_receipt,remaining);
+         /* Window acquire waits for any released producer. The caller
+          * externally synchronizes the swapchain lifetime across this wait. */
+         uint64_t target=s->consumer.submit_region ? 0 : wait_receipt;
+         result=s->consumer.wait_retired(s->consumer.context,target,remaining);
          if(result<0)return result;
       } else return VK_ERROR_FEATURE_NOT_PRESENT;
    }

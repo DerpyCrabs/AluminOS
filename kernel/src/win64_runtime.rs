@@ -41,7 +41,7 @@ use crate::{
         memory::owned::{OwnedReservation, ReservationAccess},
         win64::{
             Win64TrapFrame, alloc_sysv_int_thunk, call_win64_callback, call_win64_with_exit,
-            clear_pf_handler, exit_win64_thread, install_pf_handler, is_supported,
+            clear_pf_handler, current_teb_raw, exit_win64_thread, install_pf_handler, is_supported,
             reset_sysv_thunks, win64_fn, with_kernel_gs,
         },
     },
@@ -85,7 +85,7 @@ const CONSOLE_STDIN_HANDLE: u64 = 0x1000;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const PROCESS_HEAP_HANDLE: u64 = 0x0000_0000_1000_0001;
 const STATUS_ARITHMETIC_RFLAGS: u64 = 0x0000_0DD5;
-const ADAPTIVE_SPIN_NS: u64 = 250_000;
+const ADAPTIVE_SPIN_NS: u64 = 15_000;
 const WIN64_MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
 const WIN64_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TLS_MODULES: usize = 32;
@@ -332,6 +332,7 @@ struct Win64Process {
     window_owners: BTreeMap<u64, (u32, u64)>,
     modules: Vec<LoadedModule>,
     failed_dlls: BTreeSet<String>,
+    loading_dlls: BTreeSet<String>,
     stacks: BTreeMap<u64, core::ops::Range<u64>>,
     suspended_starts: SuspendedStarts,
     module_tls: Vec<ModuleTlsTemplate>,
@@ -1323,19 +1324,20 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
     let env = HOST_ENV.get()?;
     let lower = basename_lower(dll_name);
     let exe_dir = {
-        let guard = ACTIVE.lock();
-        let p = guard.as_ref()?;
+        let mut guard = ACTIVE.lock();
+        let p = guard.as_mut()?;
         if let Some(m) = p.modules.iter().find(|m| m.name == lower) {
             return Some(m.base);
         }
-        if p.failed_dlls.contains(&lower) {
+        if p.failed_dlls.contains(&lower) || !p.loading_dlls.insert(lower.clone()) {
             return None;
         }
         p.exe_dir.clone()
     };
     let result = load_uncached_pe_dll(env, dll_name, &lower, &exe_dir, teb_va);
-    if result.is_none() {
-        if let Some(p) = ACTIVE.lock().as_mut() {
+    if let Some(p) = ACTIVE.lock().as_mut() {
+        p.loading_dlls.remove(&lower);
+        if result.is_none() {
             p.failed_dlls.insert(lower);
         }
     }
@@ -1343,6 +1345,7 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
 }
 
 fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &str, teb_va: u64) -> Option<u64> {
+    crate::application_runtime::log_line(format_args!("AluminOS: win64-dll-load name={lower}"));
     let (full_path, raw) = read_pe_dll_bytes(dll_name, exe_dir)?;
     let pe = PeImage::parse(&raw).ok()?;
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
@@ -1418,48 +1421,23 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
             *slot = target;
         }
     }
-    if protect_pe_pages(env, &mut image_res, &page_access).is_err() {
-        if let Ok(r) = env.host.retire_reserved(image_res) {
-            r.release();
-        }
-        return None;
-    }
-
-    let mut tls_callbacks = Vec::new();
+    let tls_callbacks;
     {
         let mut guard = ACTIVE.lock();
-        let Some(p) = guard.as_mut() else {
+        let result = guard.as_mut().ok_or("win64-process-missing").and_then(|p|
+            finish_pe_tls_and_protect(p, &plan, env, &mut image_res, &page_access, false)
+        );
+        let (Some(p), Ok(callbacks)) = (guard.as_mut(), result) else {
             drop(guard);
             if let Ok(r) = env.host.retire_reserved(image_res) {
                 r.release();
             }
             return None;
         };
-        if let Some(ref tls) = plan.tls {
-            let slot = p.next_tls_slot;
-            if slot < MAX_TLS_MODULES {
-                p.next_tls_slot += 1;
-                let zero_fill = tls.size_of_zero_fill as usize;
-                let total = plan.tls_template.len().saturating_add(zero_fill).max(16);
-                let mut block = vec![0u8; total];
-                block[..plan.tls_template.len()].copy_from_slice(&plan.tls_template);
-                p.tls_pointers[slot] = block.as_ptr() as u64;
-                p.tls_blocks.push(block);
-                if tls.address_of_index >= load_base
-                    && tls.address_of_index + 4 <= load_base + image_bytes
-                {
-                    unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
-                }
-                tls_callbacks = tls.callback_vas.clone();
-                p.module_tls.push(ModuleTlsTemplate {
-                    slot,
-                    load_base,
-                    raw: plan.tls_template.clone(),
-                    zero_fill,
-                    callbacks: tls_callbacks.clone(),
-                });
-            }
-        }
+        tls_callbacks = callbacks;
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-dll-ready name={lower} base={load_base:#x} image_bytes={image_bytes}"
+        ));
         p.regions.push(VirtualRegion {
             reservation: image_res,
             huge: false,
@@ -1501,6 +1479,53 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         }
     }
     Some(load_base)
+}
+
+// ACTIVE serializes slot assignment through protection and publication. On failure
+// the caller retires the private image; no TLS slot or pointer has been published.
+fn finish_pe_tls_and_protect(
+    p: &mut Win64Process,
+    plan: &LoadedImagePlan,
+    env: &HostEnv,
+    reservation: &mut OwnedReservation,
+    pages: &[ReservationAccess],
+    main_image: bool,
+) -> Result<Vec<u64>, &'static str> {
+    let Some(tls) = &plan.tls else {
+        protect_pe_pages(env, reservation, pages)?;
+        return Ok(Vec::new());
+    };
+    let slot = p.next_tls_slot;
+    if slot >= MAX_TLS_MODULES {
+        return Err("pe-tls-slots-exhausted");
+    }
+    let zero_fill = tls.size_of_zero_fill as usize;
+    let size = plan.tls_template.len().checked_add(zero_fill).ok_or("pe-tls-size-invalid")?.max(16);
+    let mut block = Vec::new();
+    block.try_reserve_exact(size).map_err(|_| "pe-tls-allocation-failed")?;
+    block.extend_from_slice(&plan.tls_template);
+    block.resize(size, 0);
+
+    // TlsDirectory::parse validated all four bytes against the mapped image.
+    unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
+    protect_pe_pages(env, reservation, pages)?;
+
+    p.next_tls_slot += 1;
+    p.tls_pointers[slot] = block.as_ptr() as u64;
+    p.tls_blocks.push(block);
+    if main_image {
+        p.tls_template = plan.tls_template.clone();
+        p.tls_zero_fill = zero_fill;
+        p.tls_callbacks = tls.callback_vas.clone();
+    }
+    p.module_tls.push(ModuleTlsTemplate {
+        slot,
+        load_base: plan.load_base,
+        raw: plan.tls_template.clone(),
+        zero_fill,
+        callbacks: tls.callback_vas.clone(),
+    });
+    Ok(tls.callback_vas.clone())
 }
 
 fn validate_tls_callbacks(plan: LoadedImagePlan) -> Result<LoadedImagePlan, aluminos_win64::pe::PeError> {
@@ -1583,10 +1608,15 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
             retire_process(env);
         }
     }
+    crate::application_runtime::log_line(format_args!("AluminOS: win64-load-start path={path}"));
     PROCESS_EXITING.store(false, Ordering::Release);
     crate::win64_crt::reset_crt_state();
     let raw = read_ext4_file_mapped(path)?;
     let pe = PeImage::parse(&raw).map_err(|_| "pe-parse-failed")?;
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: win64-load-parsed path={path} file_bytes={} image_bytes={} deps={}",
+        raw.len(), pe.size_of_image, pe.imports_dlls.len()
+    ));
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
     if image_bytes == 0 || image_bytes > 128 * 1024 * 1024 {
         return Err("pe-image-size-invalid");
@@ -1655,6 +1685,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         window_owners: BTreeMap::new(),
         modules: Vec::new(),
         failed_dlls: BTreeSet::new(),
+        loading_dlls: BTreeSet::new(),
         suspended_starts: SuspendedStarts::default(),
         stacks: stack.into_iter().map(|r| (teb_va, r)).collect(),
         module_tls: Vec::new(),
@@ -1766,50 +1797,29 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
             *slot = target;
         }
     }
-    if protect_pe_pages(env, &mut image_res, &page_access).is_err() {
-        if let Ok(retired) = env.host.retire_reserved(image_res) {
-            retired.release();
-        }
-        clear_pf_handler();
-        *SYNC_ENGINE.lock() = None;
-        if let Some(finished) = ACTIVE.lock().take() {
-            finished.retire_all(env.host);
-        }
-        return Err("pe-protect-failed");
-    }
-
-    let mut tls_callbacks = Vec::new();
+    let tls_callbacks;
     {
         let mut guard = ACTIVE.lock();
-        if let Some(p) = guard.as_mut() {
-            if let Some(ref tls) = plan.tls {
-                let slot = p.next_tls_slot;
-                if slot < MAX_TLS_MODULES {
-                    p.next_tls_slot += 1;
-                    let zero_fill = tls.size_of_zero_fill as usize;
-                    let total = plan.tls_template.len().saturating_add(zero_fill).max(16);
-                    let mut block = vec![0u8; total];
-                    block[..plan.tls_template.len()].copy_from_slice(&plan.tls_template);
-                    p.tls_pointers[slot] = block.as_ptr() as u64;
-                    p.tls_blocks.push(block);
-                    if tls.address_of_index >= load_base
-                        && tls.address_of_index + 4 <= load_base + image_bytes
-                    {
-                        unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
-                    }
-                    tls_callbacks = tls.callback_vas.clone();
-                    p.tls_template = plan.tls_template.clone();
-                    p.tls_zero_fill = zero_fill;
-                    p.tls_callbacks = tls_callbacks.clone();
-                    p.module_tls.push(ModuleTlsTemplate {
-                        slot,
-                        load_base,
-                        raw: plan.tls_template.clone(),
-                        zero_fill,
-                        callbacks: tls_callbacks.clone(),
-                    });
+        let result = guard.as_mut().ok_or("win64-process-missing").and_then(|p|
+            finish_pe_tls_and_protect(p, &plan, env, &mut image_res, &page_access, true)
+        );
+        tls_callbacks = match result {
+            Ok(callbacks) => callbacks,
+            Err(err) => {
+                let finished = guard.take();
+                drop(guard);
+                if let Ok(retired) = env.host.retire_reserved(image_res) {
+                    retired.release();
                 }
+                clear_pf_handler();
+                *SYNC_ENGINE.lock() = None;
+                if let Some(p) = finished {
+                    p.retire_all(env.host);
+                }
+                return Err(err);
             }
+        };
+        if let Some(p) = guard.as_mut() {
             p.regions.push(VirtualRegion {
                 reservation: image_res,
                 huge: false,
@@ -2939,24 +2949,15 @@ fn win32_exit_process(code: u32) -> ! {
 }
 
 fn win32_get_last_error() -> u32 {
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            if teb_va == 0 {
-                0
-            } else {
-                ((teb_va + 0x68) as *const u32).read_volatile()
-            }
-        })
-    }
+    let teb = current_teb_raw();
+    if teb == 0 { return 0; }
+    unsafe { ((teb + 0x68) as *const u32).read_volatile() }
 }
 
 fn win32_set_last_error(code: u32) {
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            if teb_va != 0 {
-                ((teb_va + 0x68) as *mut u32).write_volatile(code);
-            }
-        });
+    let teb = current_teb_raw();
+    if teb != 0 {
+        unsafe { ((teb + 0x68) as *mut u32).write_volatile(code) };
     }
 }
 
@@ -3027,33 +3028,26 @@ fn win32_tls_free(slot: u32) -> i32 {
 }
 
 fn win32_tls_get_value(slot: u32) -> u64 {
-    if slot >= 64 {
-        return 0;
-    }
+    let teb = current_teb_raw();
+    if teb == 0 { return 0; }
     unsafe {
-        with_kernel_gs(|teb_va| {
-            if teb_va == 0 {
-                return 0;
-            }
-            ((teb_va + 0x68) as *mut u32).write_volatile(0);
-            ((teb_va + 0x1480 + u64::from(slot) * 8) as *const u64).read_volatile()
-        })
+        let last_error = (teb + 0x68) as *mut u32;
+        if slot >= 64 || TLS_ALLOCATED.load(Ordering::Acquire) & (1u64 << slot) == 0 {
+            last_error.write_volatile(87);
+            return 0;
+        }
+        last_error.write_volatile(0);
+        ((teb + 0x1480 + u64::from(slot) * 8) as *const u64).read_volatile()
     }
 }
 
 fn win32_tls_set_value(slot: u32, value: u64) -> i32 {
-    if slot >= 64 {
+    let teb = current_teb_raw();
+    if teb == 0 || slot >= 64 || TLS_ALLOCATED.load(Ordering::Acquire) & (1u64 << slot) == 0 {
         return 0;
     }
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            if teb_va == 0 || (TLS_ALLOCATED.load(Ordering::Acquire) & (1u64 << slot)) == 0 {
-                return 0;
-            }
-            ((teb_va + 0x1480 + u64::from(slot) * 8) as *mut u64).write_volatile(value);
-            1
-        })
-    }
+    unsafe { ((teb + 0x1480 + u64::from(slot) * 8) as *mut u64).write_volatile(value) };
+    1
 }
 
 fn win32_virtual_alloc(
@@ -4555,6 +4549,7 @@ fn acquire_cs(cs: u64, depth: u32, blocking: bool) -> bool {
                 return true;
             }
             let lock = &*(cs as *const AtomicU64);
+            let mut spins = 0;
             loop {
                 if lock.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                     owner.store(tid, Ordering::Release);
@@ -4565,6 +4560,13 @@ fn acquire_cs(cs: u64, depth: u32, blocking: bool) -> bool {
                     return false;
                 }
                 core::hint::spin_loop();
+                spins += 1;
+                if spins == 256 {
+                    spins = 0;
+                    if let Ok(home) = crate::browser_smp::homes().current() {
+                        home.yield_now();
+                    }
+                }
             }
         })
     }

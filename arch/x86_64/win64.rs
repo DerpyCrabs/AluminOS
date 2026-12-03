@@ -74,9 +74,8 @@ core::arch::global_asm!(
 // Internal integer-only helpers. Scratch RAX, RCX, RDX and flags.
 .global aluminos_win64_read_teb
 aluminos_win64_read_teb:
-    mov rcx,cr4
-    bt ecx,16
-    jnc 2f
+    cmp byte ptr [rip+{fast_base}],0
+    je 2f
     rdgsbase rax
     jmp 3f
 2:  mov ecx,0xc0000101
@@ -98,9 +97,8 @@ aluminos_win64_kernel_gs:
     or rax,rdx
 .global aluminos_win64_write_gs
 aluminos_win64_write_gs:
-    mov rcx,cr4
-    bt ecx,16
-    jnc 2f
+    cmp byte ptr [rip+{fast_base}],0
+    je 2f
     wrgsbase rax
     ret
 2:  mov ecx,0xc0000101
@@ -121,7 +119,7 @@ aluminos_win64_set_gs:
 2:  call aluminos_win64_kernel_gs
 3:  popfq
     ret
-"#
+"#, fast_base = sym aluminos_scheduler::context::FAST_BASE_READS
 );
 unsafe extern "C" {
     fn aluminos_win64_read_teb() -> u64;
@@ -269,10 +267,15 @@ pub unsafe fn exit_win64_thread(code: u32) -> ! {
     unsafe { aluminos_win64_exit(code) }
 }
 
+/// Returns zero when GS names the kernel CPU instead of a Win64 TEB.
+pub fn current_teb_raw() -> u64 {
+    unsafe { aluminos_win64_read_teb() }
+}
+
 /// # Safety
 /// Current GS belongs to an admitted CPU or the active Win64 task.
 pub unsafe fn with_kernel_gs<R>(f: impl FnOnce(u64) -> R) -> R {
-    let teb = unsafe { aluminos_win64_read_teb() };
+    let teb = current_teb_raw();
     if teb == 0 {
         return f(0);
     }
@@ -435,9 +438,15 @@ fn bridge_returns_or_exits_from_nested_callback() {
     extern "win64" fn exit(code: u64, _: u64, _: u64, _: u64) -> u64 {
         unsafe { exit_win64_thread(code as u32) }
     }
-    extern "win64" fn nested(_: u64, _: u64, _: u64, _: u64) -> u64 {
+    extern "win64" fn nested(expected_teb: u64, _: u64, _: u64, _: u64) -> u64 {
+        if current_teb_raw() != expected_teb {
+            return 98;
+        }
         unsafe {
             with_kernel_gs(|teb| {
+                if teb != expected_teb || current_teb_raw() != 0 {
+                    return 97;
+                }
                 call_win64_callback(exit as *const () as u64, 37, 0, 0, 0, teb);
                 99
             })
@@ -445,11 +454,11 @@ fn bridge_returns_or_exits_from_nested_callback() {
     }
     let mut teb = [0u64; 8];
     let base = teb.as_mut_ptr() as u64;
-    let original = unsafe { aluminos_win64_read_teb() };
+    let original = current_teb_raw();
     let restore = RestoreGs(original);
     let sum = unsafe { call_win64_entry(sum as *const () as u64, 1, 2, 3, 4, base) };
-    let code = unsafe { call_win64_with_exit(nested as *const () as u64, 0, 0, 0, 0, base) };
-    assert_eq!(unsafe { aluminos_win64_read_teb() }, 0);
+    let code = unsafe { call_win64_with_exit(nested as *const () as u64, base, 0, 0, 0, base) };
+    assert_eq!(current_teb_raw(), 0);
     drop(restore);
     assert_eq!(sum, 4321);
     assert_eq!(code, 37);

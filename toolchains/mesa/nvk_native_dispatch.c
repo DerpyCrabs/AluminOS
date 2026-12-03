@@ -88,7 +88,8 @@ struct request {
    int32_t (*invoke)(void *, void *);
    void *context, *argument;
    int32_t result;
-   bool done;
+   atomic_bool done;
+   bool waiting; /* protected by the service mutex */
    cnd_t completed;
    struct request *next;
    struct profile_record *profile;
@@ -99,8 +100,9 @@ struct service {
    cnd_t changed;
    thrd_t worker;
    size_t home, leases;
-   struct request *pending, *tail;
-   bool stopping;
+   _Atomic(struct request *) pending;
+   struct request *tail;
+   bool stopping, parked;
 };
 struct aluminos_nvk_dispatch {struct service *service;void *context;};
 /* Fixed scheduler capacity, not a presumed hardware topology. Services retain
@@ -118,7 +120,11 @@ static int serve(void *argument)
    if (aluminos_thread_v1_current_home(&home) || home != s->home) abort();
    check(mtx_lock(&s->mutex));
    for (;;) {
-      while (!s->pending && !s->stopping) check(cnd_wait(&s->changed, &s->mutex));
+      while (!s->pending && !s->stopping) {
+         s->parked = true;
+         check(cnd_wait(&s->changed, &s->mutex));
+         s->parked = false;
+      }
       if (s->stopping) break;
       struct request *r = s->pending;
       if (r->profile) r->profile->dequeued = profile_now();
@@ -132,8 +138,17 @@ static int serve(void *argument)
       check(mtx_unlock(&s->execution));
       check(mtx_lock(&s->mutex));
       if (r->profile) r->profile->reply_ready = profile_now();
-      r->done = true;
-      check(cnd_signal(&r->completed));
+      if (r->waiting) check(cnd_signal(&r->completed));
+      /* Last access to the caller's stack. Parked callers recheck under the
+       * mutex, while spinning callers may return as soon as done is visible. */
+      atomic_store_explicit(&r->done, true, memory_order_release);
+      if (!s->pending && !s->stopping) {
+         check(mtx_unlock(&s->mutex));
+         for (unsigned i = 0; i < 4096; i++) {
+            if (atomic_load_explicit(&s->pending, memory_order_relaxed)) break;
+         }
+         check(mtx_lock(&s->mutex));
+      }
    }
    check(mtx_unlock(&s->mutex));
    return 0;
@@ -143,6 +158,7 @@ static struct service *create_service(size_t home)
    struct service *s=calloc(1,sizeof(*s));
    if(!s)return NULL;
    s->home=home;
+   atomic_init(&s->pending, NULL);
    if(mtx_init(&s->mutex,mtx_plain)!=thrd_success){free(s);return NULL;}
    if(cnd_init(&s->changed)!=thrd_success){mtx_destroy(&s->mutex);free(s);return NULL;}
    if (mtx_init(&s->execution, mtx_plain) != thrd_success) {
@@ -201,10 +217,19 @@ int32_t aluminos_nvk_dispatch_call_named(struct aluminos_nvk_dispatch *d, const 
    else s->pending = &r;
    s->tail = &r;
    if (profile) profile->posted = profile_now();
-   check(cnd_signal(&s->changed));
-   while (!r.done) check(cnd_wait(&r.completed, &s->mutex));
-   if (profile) profile->reply_observed = profile_now();
+   if (s->parked) check(cnd_signal(&s->changed));
    check(mtx_unlock(&s->mutex));
+   for (unsigned i = 0; i < 32768; i++) {
+      if (atomic_load_explicit(&r.done, memory_order_acquire)) break;
+   }
+   if (!atomic_load_explicit(&r.done, memory_order_acquire)) {
+      check(mtx_lock(&s->mutex));
+      r.waiting = true;
+      while (!atomic_load_explicit(&r.done, memory_order_acquire))
+         check(cnd_wait(&r.completed, &s->mutex));
+      check(mtx_unlock(&s->mutex));
+   }
+   if (profile) profile->reply_observed = profile_now();
    cnd_destroy(&r.completed);
    return profile_return(profile, r.result);
 }

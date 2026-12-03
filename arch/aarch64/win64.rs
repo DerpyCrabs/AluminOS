@@ -36,6 +36,7 @@ pub fn clear_pf_handler() {}
 pub fn is_supported() -> bool {
     false
 }
+pub fn current_teb_raw() -> u64 { 0 }
 pub fn with_kernel_gs<R>(f: impl FnOnce(u64) -> R) -> R {
     f(0)
 }

@@ -136,7 +136,7 @@ unsafe extern "C" {
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn install_thread_pointer(pointer: usize) {
     unsafe {
-        if FAST_BASE_READS.load(core::sync::atomic::Ordering::Acquire) {
+        if FAST_BASE_READS.0.load(core::sync::atomic::Ordering::Acquire) {
             core::arch::asm!("wrfsbase {}", in(reg) pointer, options(nostack, preserves_flags));
             return;
         }
@@ -146,7 +146,10 @@ pub unsafe fn install_thread_pointer(pointer: usize) {
 }
 
 // Published only after every CPU has completed its final root transition.
-static FAST_BASE_READS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[repr(transparent)]
+pub struct BaseReadAdmission(core::sync::atomic::AtomicBool);
+// Assembly consumers may read the byte. Only publish_base_reads may enable it.
+pub static FAST_BASE_READS: BaseReadAdmission = BaseReadAdmission(core::sync::atomic::AtomicBool::new(false));
 pub const FSGSBASE: u64 = 1 << 16;
 pub const OSXSAVE: u64 = 1 << 18;
 
@@ -215,14 +218,14 @@ pub fn all_base_reads_admitted(cpus:impl Iterator<Item=(bool,bool)>)->bool {
 /// # Safety
 /// all_enabled certifies permanent CPUID/CR4 admission on every executable CPU.
 pub unsafe fn publish_base_reads(all_enabled: bool) {
-    if all_enabled { FAST_BASE_READS.store(true, core::sync::atomic::Ordering::Release); }
+    if all_enabled { FAST_BASE_READS.0.store(true, core::sync::atomic::Ordering::Release); }
 }
 
 /// # Safety
 /// CPL0 with the baseline FS/GS MSRs available. Admission is permanent.
 #[cfg(target_arch="x86_64")]
 pub unsafe fn base_read<const GS: bool>() -> usize {
-    if FAST_BASE_READS.load(core::sync::atomic::Ordering::Acquire) {
+    if FAST_BASE_READS.0.load(core::sync::atomic::Ordering::Acquire) {
         let value: usize;
         // SAFETY: publication covers all executable CPUs after CPUID + CR4.
         unsafe {
