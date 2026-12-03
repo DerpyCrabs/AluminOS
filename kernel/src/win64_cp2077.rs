@@ -1141,6 +1141,7 @@ pub(crate) fn extra_symbol(dll: &str, name: &str) -> Option<u64> {
     if aluminos_win64::cp2077_abi::canonical_system_dll(dll).eq_ignore_ascii_case("kernel32") {
         return Some(match name {
             "GetCurrentPackageId" => GetCurrentPackageId as *const (),
+            "AppPolicyGetThreadInitializationType" => AppPolicyGetThreadInitializationType as *const (),
             "SetDefaultDllDirectories" => SetDefaultDllDirectories as *const (),
             "IsValidLocaleName" => IsValidLocaleName as *const (),
             "EnumSystemLocalesEx" => EnumSystemLocalesEx as *const (),
@@ -1301,6 +1302,11 @@ fn LCMapStringEx(_locale: u64, flags: u32, src: u64, length: i32, dst: u64, size
 }
 fn GetCurrentPackageId(_length: u64, _buffer: u64) -> u32 {
     15700 // APPMODEL_ERROR_NO_PACKAGE
+}
+fn AppPolicyGetThreadInitializationType(_token: u64, policy: u64) -> u32 {
+    if policy == 0 { return 87; }
+    let _ = put(policy, 0u32);
+    0
 }
 fn SetDefaultDllDirectories(_flags: u32) -> i32 {
     1

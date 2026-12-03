@@ -1318,11 +1318,11 @@ fn intel_rcs_irq_preserves_unowned_summary_bits() {
 #[test]
 fn intel_rcs_irq_identity_wait_is_bounded_and_cleanup_attempts_all_masks(){
     use intel_irq::*;
-    for tick in [100_000,u64::MAX]{
-        let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1)]);io.tick=tick;
+    for tick in [10_000_000,u64::MAX]{
+        let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0)]);io.tick=tick;
         assert_eq!(acknowledge(&mut io),Err(Error::Timeout));
     }
-    let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1)]);io.clock=u64::MAX;io.tick=1;
+    let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0)]);io.clock=u64::MAX;io.tick=1;
     assert_eq!(acknowledge(&mut io),Err(Error::Clock));
     for fail in 0..3{
         let mut io=irq_bus(&[(TILE,0)]);io.fail=Some(fail);

@@ -192,15 +192,46 @@ fn render_identity<B:Bus>(bus:&mut B)->Result<u32,Error<B::Fault>> {
     bus.write(SELECTOR,1).map_err(Error::Io)?;
     let start=bus.now_ns();let mut previous=start;
     for _ in 0..100_000 {
-        let now=bus.now_ns();if now<previous{return Err(Error::Clock);}previous=now;
-        if now-start>=100_000{return Err(Error::Timeout);}
         let identity=bus.read(IDENTITY).map_err(Error::Io)?;
         if identity&(1<<31)!=0 {
             // Engine class render=0, instance=0, user interrupt bit=0.
             if identity!=0x80000001{return Err(Error::Identity(identity));}
             return Ok(identity);
         }
+        let now=bus.now_ns();if now<previous{return Err(Error::Clock);}previous=now;
+        if now-start>=10_000_000{return Err(Error::Timeout);}
         bus.relax();
     }
     Err(Error::Timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeBus {
+        times: &'static [u64],
+        time_idx: usize,
+        identity: u32,
+    }
+    impl Bus for FakeBus {
+        type Fault = ();
+        fn read(&mut self, reg: u32) -> Result<u32, ()> {
+            Ok(if reg == IDENTITY { self.identity } else { 0 })
+        }
+        fn write(&mut self, _reg: u32, _value: u32) -> Result<(), ()> { Ok(()) }
+        fn publish(&mut self) {}
+        fn now_ns(&mut self) -> u64 {
+            let t = self.times[self.time_idx.min(self.times.len() - 1)];
+            self.time_idx += 1;
+            t
+        }
+        fn relax(&mut self) {}
+    }
+
+    #[test]
+    fn render_identity_checks_register_before_timeout_after_preemption() {
+        let mut bus = FakeBus { times: &[1_000, 50_000_000], time_idx: 0, identity: 0x80000001 };
+        assert_eq!(render_identity(&mut bus), Ok(0x80000001));
+    }
 }

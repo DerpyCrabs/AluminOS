@@ -6633,6 +6633,24 @@ fn win32_raise_exception(code: u32, flags: u32, num_args: u32, args: u64) {
                     aluminos_memory::VirtAddr::new(addr), len as u64).ok().flatten().is_some())
             };
             let word = |addr| readable(addr, 8).then(|| (addr as *const u64).read_unaligned());
+            // MS_VC_EXCEPTION (SetThreadName): log the thread name and return cleanly.
+            if code == 0x406d_1388 && num_args >= 3 && args != 0 {
+                if let (Some(name_ptr), Some(tid)) = (word(args.wrapping_add(8)), word(args.wrapping_add(16))) {
+                    let mut buf = [0u8; 64];
+                    let mut len = 0usize;
+                    while len < buf.len() && readable(name_ptr.wrapping_add(len as u64), 1) {
+                        let b = (name_ptr.wrapping_add(len as u64) as *const u8).read_unaligned();
+                        if b == 0 { break; }
+                        buf[len] = if b.is_ascii_graphic() || b == b' ' { b } else { b'?' };
+                        len += 1;
+                    }
+                    let name = core::str::from_utf8(&buf[..len]).unwrap_or("?");
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-thread-name tid={} name={name}", tid as u32
+                    ));
+                }
+                return;
+            }
             // Match the PE return address to its actual RIP-relative import
             // call. Other PE pointers in saved registers are not call sites.
             let sp = aluminos_scheduler::context::stack_pointer() as u64;
