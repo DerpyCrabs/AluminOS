@@ -121,7 +121,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         self.verified.tables.manifest.isolate_owned(mapping).map_err(TableError::Manifest)
     }
     pub fn prepare_change<const W:usize>(&mut self, original:Mapping, permissions:Option<Permissions>) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
-        if original.permissions().executable() || permissions.is_some_and(|p|p.executable()) || original.kind()!=MemoryKind::Normal || !self.verified.tables.manifest.iter().any(|m|*m==original) { return Err(TableError::Mismatch); }
+        if original.permissions().executable() || permissions.is_some_and(|p|p.executable()) || original.kind()!=MemoryKind::Normal || !self.verified.tables.manifest.contains_exact(original) { return Err(TableError::Mismatch); }
         let replacement=permissions.map(|p|Mapping::new(original.virtual_range(),original.physical_range(),p,original.kind())).transpose().map_err(TableError::Manifest)?;
         self.prepare::<W>(Some(original),replacement,original,false,None)
     }
@@ -133,7 +133,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
     }
     pub fn prepare_owned_change<const W: usize>(&mut self, original: Mapping, permissions: Option<Permissions>, hhdm: Option<u64>)
         -> Result<OwnedPlan<'_, S, E, P, N, W>, TableError> {
-        if original.kind() != MemoryKind::Normal || !self.verified.tables.manifest.iter().any(|m| *m == original) {
+        if original.kind() != MemoryKind::Normal || !self.verified.tables.manifest.contains_exact(original) {
             return Err(TableError::Mismatch);
         }
         let replacement = permissions.map(|p| Mapping::new(original.virtual_range(), original.physical_range(), p, original.kind()))

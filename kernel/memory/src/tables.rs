@@ -240,15 +240,14 @@ impl<S, E, const P: usize, const N: usize> VerifiedTables<S, E, P, N> {
     pub fn normal_physical_extent(&self,address:VirtAddr,bytes:u64)->Option<PhysAddr> {
         if bytes==0 {return None;}
         let end=address.get().checked_add(bytes)?;
-        self.tables.manifest.iter().find_map(|mapping| {
-            let range = mapping.virtual_range();
-            if mapping.kind() != crate::MemoryKind::Normal
-                || mapping.permissions() != crate::Permissions::ReadWrite
-                || address.get() < range.start().get() || end > range.end().get()
-            { return None; }
-            mapping.physical_range().start().get()
-                .checked_add(address.get() - range.start().get()).map(PhysAddr::new)
-        })
+        let mapping = self.tables.manifest.find_virtual(address.get())?;
+        let range = mapping.virtual_range();
+        if mapping.kind() != crate::MemoryKind::Normal
+            || mapping.permissions() != crate::Permissions::ReadWrite
+            || address.get() < range.start().get() || end > range.end().get()
+        { return None; }
+        mapping.physical_range().start().get()
+            .checked_add(address.get() - range.start().get()).map(PhysAddr::new)
     }
     /// Coverage in the immutable verified intentions; hardware activation and
     /// continued ownership remain the architecture owner's responsibility.
@@ -1352,7 +1351,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
                 .ok_or(TableError::Geometry)?,
             t.root_count,
         )?;
-        Ok(!t.manifest.iter().any(|m| m.virtual_range().overlaps(range)))
+        Ok(!t.manifest.overlaps_virtual(range))
     }
     /// Exact whole-intention replacement/removal; never splits a mapping or
     /// changes its physical identity. `None` removes all leaves. NX permissions
