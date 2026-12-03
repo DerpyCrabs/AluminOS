@@ -754,6 +754,12 @@ fn path_a(path: &str, out: u64, size: u32) -> u32 {
 pub(crate) fn find_close_address() -> u64 {
     FindClose as *const () as u64
 }
+const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
+fn put_filetimes(data: u64) {
+    put(data + 4, DEFAULT_FILETIME);
+    put(data + 12, DEFAULT_FILETIME);
+    put(data + 20, DEFAULT_FILETIME);
+}
 win64_fn! {
 fn PathFileExistsW(path: u64) -> u32 {
     kernel(|_| wide(path).and_then(|p| rt::file_metadata(&p)).is_some() as u32)
@@ -767,6 +773,7 @@ fn GetFileAttributesExW(path: u64, level: u32, data: u64) -> u32 {
     };
     put(data, [0u32; 9]);
     put(data, attr);
+    put_filetimes(data);
     put(data + 28, (len >> 32) as u32);
     put(data + 32, len as u32);
     1
@@ -796,6 +803,7 @@ fn FindNextFileW(handle: u64, data: u64) -> u32 {
         };
         put(data, [0u8; 592]);
         put(data, attr);
+        put_filetimes(data);
         put(data + 28, (len >> 32) as u32);
         put(data + 32, len as u32);
         write_text(&name, data + 44, 260) != 0

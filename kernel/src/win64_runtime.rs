@@ -789,6 +789,12 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     ptr::null_mut()
 }
 
+fn win64_worker_stack_bytes(requested: usize) -> usize {
+    const MAX_WORKER_STACK: usize = 16 * 1024 * 1024;
+    let clamped = requested.clamp(WIN64_WORKER_STACK_BYTES, MAX_WORKER_STACK);
+    (clamped + 4095) & !4095
+}
+
 pub(crate) fn spawn_win64_thread_ex(start_routine: u64, param: u64, out_tid: *mut u32) -> u64 {
     spawn_win64_thread(start_routine, param, out_tid, 0, 0)
 }
@@ -844,12 +850,7 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
         module_tls,
     }));
     let mut pt = ptr::null_mut();
-    const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x10000;
-    let reserve = if flags & STACK_SIZE_PARAM_IS_A_RESERVATION != 0 && stack_size != 0 {
-        stack_size
-    } else {
-        stack_size.max(WIN64_WORKER_STACK_BYTES)
-    };
+    let reserve = win64_worker_stack_bytes(stack_size);
     let status = unsafe {
         aluminos_libc_thread_create(
             reserve,
@@ -867,7 +868,10 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
             sync.close_handle(handle);
         }
         finish_worker_tid(tid, 1);
-        return fail("libc-thread-create", format_args!("{status}"));
+        return fail(
+            "libc-thread-create",
+            format_args!("{status} req={stack_size} reserve={reserve} flags={flags:#x}"),
+        );
     }
     unsafe {
         if !out_tid.is_null() {
@@ -888,7 +892,11 @@ pub(crate) unsafe fn read_wide_string_pub(ptr: *const u16, max_len: usize) -> Op
 
 pub(crate) fn read_ext4_file_opt(path: &str) -> Option<Vec<u8>> {
     let norm = normalize_win_path(path);
-    read_ext4_file(&norm).ok()
+    let resolved = get_backend()
+        .ok()
+        .and_then(|b| resolve_ext4_path(b, &norm))
+        .unwrap_or(norm);
+    read_ext4_file(&resolved).ok()
 }
 
 pub(crate) fn log_abort_backtrace(caller_rip: u64, caller_rsp: u64) {
@@ -2364,51 +2372,157 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
     }
 }
 
-fn normalize_win_path(raw: &str) -> String {
-    let trimmed = if raw.len() >= 2 && raw.as_bytes()[1] == b':' {
-        &raw[2..]
-    } else {
-        raw
-    };
-    let mut out = String::with_capacity(trimmed.len() + 1);
-    for ch in trimmed.chars() {
-        out.push(if ch == '\\' { '/' } else { ch });
+fn normalize_win_path_with_cwd(raw: &str, cwd: &str) -> String {
+    let mut trimmed = raw.trim_matches('\0');
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        trimmed = rest;
+    } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        trimmed = rest;
     }
-    if !out.starts_with('/') {
-        let mut prefixed = String::from("/native/win64/");
-        prefixed.push_str(&out);
-        prefixed
+    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+        trimmed = &trimmed[2..];
+    }
+    let is_abs = trimmed.starts_with('/') || trimmed.starts_with('\\');
+    let mut parts: Vec<&str> = Vec::new();
+    let cwd_clean = if is_abs {
+        ""
     } else {
+        let mut c = cwd;
+        if let Some(rest) = c.strip_prefix(r"\\?\") {
+            c = rest;
+        }
+        if c.len() >= 2 && c.as_bytes()[0].is_ascii_alphabetic() && c.as_bytes()[1] == b':' {
+            c = &c[2..];
+        }
+        if c.is_empty() { "/native/win64" } else { c }
+    };
+    for source in [cwd_clean, trimmed] {
+        for seg in source.split(|c| c == '/' || c == '\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        let mut out = String::new();
+        for seg in parts {
+            out.push('/');
+            out.push_str(seg);
+        }
         out
     }
 }
 
-fn open_win32_file(path_str: &str, access_mask: u32) -> u64 {
+fn normalize_win_path(raw: &str) -> String {
+    let cwd = ACTIVE
+        .lock()
+        .as_ref()
+        .map(|p| p.current_dir.clone())
+        .unwrap_or_else(|| String::from("/native/win64"));
+    normalize_win_path_with_cwd(raw, &cwd)
+}
+
+fn resolve_ext4_path(backend: &Backend, normalized: &str) -> Option<String> {
+    use aluminos_native_services::DirectorySnapshot;
+    if backend.path_metadata(normalized.as_bytes(), true).is_ok() {
+        return Some(String::from(normalized));
+    }
+    let mut cur = String::new();
+    for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+        let exact = if cur.is_empty() {
+            alloc::format!("/{seg}")
+        } else {
+            alloc::format!("{cur}/{seg}")
+        };
+        if backend.path_metadata(exact.as_bytes(), true).is_ok() {
+            cur = exact;
+            continue;
+        }
+        let parent = if cur.is_empty() { "/" } else { cur.as_str() };
+        let mut dir_opts = read_options();
+        dir_opts.directory = true;
+        let dir = backend.open(parent.as_bytes(), dir_opts).ok()?;
+        let listing = backend.snapshot_directory(&dir).ok()?;
+        let mut matched: Option<String> = None;
+        for index in 0..listing.len() {
+            let Some(item) = listing.entry(index) else {
+                continue;
+            };
+            let Ok(name) = core::str::from_utf8(item.name) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(seg) {
+                matched = Some(String::from(name));
+                break;
+            }
+        }
+        let actual = matched?;
+        cur.push('/');
+        cur.push_str(&actual);
+    }
+    if cur.is_empty() {
+        Some(String::from("/"))
+    } else {
+        Some(cur)
+    }
+}
+
+fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> String {
+    if let Some(existing) = resolve_ext4_path(backend, normalized) {
+        return existing;
+    }
+    if create {
+        if let Some((parent, name)) = normalized.rsplit_once('/') {
+            let parent_path = if parent.is_empty() { "/" } else { parent };
+            if let Some(resolved_parent) = resolve_ext4_path(backend, parent_path) {
+                return if resolved_parent == "/" {
+                    alloc::format!("/{name}")
+                } else {
+                    alloc::format!("{resolved_parent}/{name}")
+                };
+            }
+        }
+    }
+    String::from(normalized)
+}
+
+fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
     let Ok(backend) = get_backend() else {
+        win32_set_last_error(2);
         return INVALID_HANDLE_VALUE;
     };
-    let norm = normalize_win_path(path_str);
     let readable = (access_mask & 0x8000_0000) != 0 || access_mask == 0;
     let writable = (access_mask & 0x4000_0000) != 0;
-    let access = match (readable, writable) {
+    let create = matches!(disp, 1 | 2 | 4);
+    let exclusive = disp == 1;
+    let truncate = matches!(disp, 2 | 5);
+    let norm = resolve_ext4_for_open(backend, &normalize_win_path(path_str), create);
+    let access = match (readable, writable || create || truncate) {
         (true, true) => FileAccess::ReadWrite,
         (false, true) => FileAccess::Write,
         _ => FileAccess::Read,
     };
     let options = OpenOptions {
         access,
-        create: false,
-        exclusive: false,
-        truncate: false,
+        create,
+        exclusive,
+        truncate,
         directory: false,
         follow_links: true,
         permissions: CreationPermissions::from(NativePermissions {
             read: true,
-            write: writable,
+            write: writable || create || truncate,
             execute: false,
         }),
     };
     let Ok(file) = backend.open(norm.as_bytes(), options) else {
+        win32_set_last_error(2);
         return INVALID_HANDLE_VALUE;
     };
     let size = backend.metadata(&file).map_or(0, |m| m.length);
@@ -2416,7 +2530,7 @@ fn open_win32_file(path_str: &str, access_mask: u32) -> u64 {
     SYNC_ENGINE
         .lock()
         .as_mut()
-        .and_then(|s| s.open_file(norm, readable, writable, size))
+        .and_then(|s| s.open_file(norm, readable, writable || create || truncate, size))
         .unwrap_or(INVALID_HANDLE_VALUE)
 }
 
@@ -3106,13 +3220,10 @@ fn win32_write_file(
     buffer: *const u8,
     bytes: u32,
     written: *mut u32,
-    _overlapped: u64,
+    overlapped: *mut Overlapped,
 ) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
-            if handle != CONSOLE_STDOUT_HANDLE && handle != CONSOLE_STDERR_HANDLE {
-                return 0;
-            }
             if bytes > 0 && buffer.is_null() {
                 return 0;
             }
@@ -3121,12 +3232,83 @@ fn win32_write_file(
             } else {
                 core::slice::from_raw_parts(buffer, bytes as usize)
             };
-            if let Some(proc_state) = ACTIVE.lock().as_mut() {
-                proc_state.stdout_buf.extend_from_slice(slice);
-                proc_state.flush_stdout_lines(false);
+            if handle == CONSOLE_STDOUT_HANDLE || handle == CONSOLE_STDERR_HANDLE {
+                if let Some(proc_state) = ACTIVE.lock().as_mut() {
+                    proc_state.stdout_buf.extend_from_slice(slice);
+                    proc_state.flush_stdout_lines(false);
+                }
+                if !written.is_null() {
+                    written.write(bytes);
+                }
+                return 1;
+            }
+            let Ok(backend) = get_backend() else {
+                return 0;
+            };
+            let (path, cur_offset) = {
+                let mut lock = SYNC_ENGINE.lock();
+                let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) else {
+                    return 0;
+                };
+                if !f.writable {
+                    return 0;
+                }
+                (f.path.clone(), f.offset)
+            };
+            let options = OpenOptions {
+                access: FileAccess::ReadWrite,
+                create: false,
+                exclusive: false,
+                truncate: false,
+                directory: false,
+                follow_links: true,
+                permissions: CreationPermissions::from(NativePermissions {
+                    read: true,
+                    write: true,
+                    execute: false,
+                }),
+            };
+            let Ok(owned) = backend.open(path.as_bytes(), options) else {
+                return 0;
+            };
+            let base_offset = if overlapped.is_null() {
+                cur_offset
+            } else {
+                file_offset((*overlapped).offset_high, (*overlapped).offset)
+            };
+            let mut done = 0usize;
+            while done < slice.len() {
+                let chunk = (slice.len() - done).min(1024 * 1024);
+                let pos = aluminos_native_services::WritePosition::At(
+                    base_offset.saturating_add(done as u64),
+                );
+                match backend.write(&owned, pos, &slice[done..done + chunk]) {
+                    Ok(res) if res.bytes > 0 => done += res.bytes,
+                    _ => return 0,
+                }
+            }
+            let end_pos = base_offset.saturating_add(done as u64);
+            if overlapped.is_null() {
+                if let Some(f) = SYNC_ENGINE.lock().as_mut().and_then(|s| s.file_mut(handle)) {
+                    f.offset = end_pos;
+                    if end_pos > f.size {
+                        f.size = end_pos;
+                    }
+                }
+            } else {
+                (*overlapped).internal = 0;
+                (*overlapped).internal_high = done as u64;
+                if let Some(f) = SYNC_ENGINE.lock().as_mut().and_then(|s| s.file_mut(handle)) {
+                    if end_pos > f.size {
+                        f.size = end_pos;
+                    }
+                }
             }
             if !written.is_null() {
-                written.write(bytes);
+                written.write(done as u32);
+            }
+            if !overlapped.is_null() && (*overlapped).event != 0 {
+                win32_set_event((*overlapped).event);
             }
             1
         })
@@ -3140,7 +3322,7 @@ fn win32_write_console_a(
     written: *mut u32,
     _reserved: u64,
 ) -> i32 {
-    win32_write_file(handle, buffer, chars, written, 0)
+    win32_write_file(handle, buffer, chars, written, ptr::null_mut())
 }
 
 fn win32_exit_process(code: u32) -> ! {
@@ -4142,7 +4324,7 @@ fn win32_create_file_a(
     access: u32,
     _share: u32,
     _sec: u64,
-    _disp: u32,
+    disp: u32,
     _flags: u32,
     _template: u64,
 ) -> u64 {
@@ -4158,7 +4340,7 @@ fn win32_create_file_a(
             let Ok(path_str) = core::str::from_utf8(core::slice::from_raw_parts(name, len)) else {
                 return INVALID_HANDLE_VALUE;
             };
-            open_win32_file(path_str, access)
+            open_win32_file(path_str, access, disp)
         })
     }
 }
@@ -4168,7 +4350,7 @@ fn win32_create_file_w(
     access: u32,
     _share: u32,
     _sec: u64,
-    _disp: u32,
+    disp: u32,
     _flags: u32,
     _template: u64,
 ) -> u64 {
@@ -4189,7 +4371,7 @@ fn win32_create_file_w(
                     Err(_) => return INVALID_HANDLE_VALUE,
                 }
             }
-            open_win32_file(&path_str, access)
+            open_win32_file(&path_str, access, disp)
         })
     }
 }
@@ -4230,10 +4412,19 @@ fn win32_read_file(
             } else {
                 file_offset((*overlapped).offset_high, (*overlapped).offset)
             };
-            let got = match backend.read_at(&owned, offset, dst) {
-                Ok(n) => n,
-                Err(_) => return 0,
-            };
+            let mut got = 0usize;
+            while got < dst.len() {
+                let chunk = (dst.len() - got).min(1024 * 1024);
+                match backend.read_at(
+                    &owned,
+                    offset.saturating_add(got as u64),
+                    &mut dst[got..got + chunk],
+                ) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(_) => return 0,
+                }
+            }
             if overlapped.is_null() {
                 if let Some(f) = SYNC_ENGINE.lock().as_mut().and_then(|s| s.file_mut(handle)) {
                     f.offset = f.offset.saturating_add(got as u64);
@@ -7092,26 +7283,22 @@ unsafe fn read_wide_counted(ptr: *const u16, count: i32) -> String {
 
 fn file_attributes_common(raw: &str) -> u32 {
     let Ok(backend) = get_backend() else {
+        win32_set_last_error(2);
         return u32::MAX;
     };
     let norm = normalize_win_path(raw);
-    let options = OpenOptions {
-        access: FileAccess::Read,
-        create: false,
-        exclusive: false,
-        truncate: false,
-        directory: false,
-        follow_links: true,
-        permissions: CreationPermissions::from(NativePermissions {
-            read: true,
-            write: false,
-            execute: false,
-        }),
+    let Some(resolved) = resolve_ext4_path(backend, &norm) else {
+        win32_set_last_error(2);
+        return u32::MAX;
     };
-    if backend.open(norm.as_bytes(), options).is_ok() {
-        0x80 // FILE_ATTRIBUTE_NORMAL
+    let Ok(meta) = backend.path_metadata(resolved.as_bytes(), true) else {
+        win32_set_last_error(2);
+        return u32::MAX;
+    };
+    if meta.kind == aluminos_native_services::FileKind::Directory {
+        0x10 // FILE_ATTRIBUTE_DIRECTORY
     } else {
-        u32::MAX
+        0x80 // FILE_ATTRIBUTE_NORMAL
     }
 }
 
@@ -7405,8 +7592,9 @@ pub(crate) mod cp2077 {
     }
     pub fn file_metadata(path: &str) -> Option<(u32, u64)> {
         let backend = get_backend().ok()?;
-        let path = normalize_win_path(path);
-        let meta = backend.path_metadata(path.as_bytes(), true).ok()?;
+        let norm = normalize_win_path(path);
+        let resolved = resolve_ext4_path(backend, &norm)?;
+        let meta = backend.path_metadata(resolved.as_bytes(), true).ok()?;
         Some((
             if meta.kind == aluminos_native_services::FileKind::Directory {
                 16
@@ -7429,8 +7617,9 @@ pub(crate) mod cp2077 {
         use aluminos_native_services::DirectorySnapshot;
         let path = normalize_win_path(pattern);
         let (dir, pattern) = path.rsplit_once('/')?;
-        let dir = if dir.is_empty() { "/" } else { dir };
+        let dir_raw = if dir.is_empty() { "/" } else { dir };
         let backend = get_backend().ok()?;
+        let dir = resolve_ext4_path(backend, dir_raw)?;
         let mut options = read_options();
         options.directory = true;
         let directory = backend.open(dir.as_bytes(), options).ok()?;
@@ -7777,5 +7966,23 @@ mod cp2077_resolution_tests {
         assert_eq!(lookup_builtin_module("cryptbase.dll"), Some(("advapi32.dll", HMOD_ADVAPI32)));
         assert!(resolve_win32_symbol("advapi32.dll", "SystemFunction036").is_some());
         assert!(resolve_win32_symbol("api-ms-win-security-systemfunctions-l1-1-0", "SystemFunction036").is_some());
+    }
+
+    #[test]
+    fn win_path_normalization_collapses_dots_and_clamps_worker_stacks() {
+        let cwd = r"C:\native\games\Cyberpunk 2077\bin\x64";
+        assert_eq!(
+            normalize_win_path_with_cwd(r"..\..\r6\cache\final.redscripts", cwd),
+            "/native/games/Cyberpunk 2077/r6/cache/final.redscripts"
+        );
+        assert_eq!(
+            normalize_win_path_with_cwd(r"\\?\C:\native\games\Cyberpunk 2077\bin\x64\..\..\r6\.\cache\tweakdb.bin", cwd),
+            "/native/games/Cyberpunk 2077/r6/cache/tweakdb.bin"
+        );
+        assert_eq!(normalize_win_path_with_cwd(r"C:\a\..\..", cwd), "/");
+        assert_eq!(win64_worker_stack_bytes(0), WIN64_WORKER_STACK_BYTES);
+        assert_eq!(win64_worker_stack_bytes(65536), WIN64_WORKER_STACK_BYTES);
+        assert_eq!(win64_worker_stack_bytes(6 * 1024 * 1024 + 1), 6 * 1024 * 1024 + 4096);
+        assert_eq!(win64_worker_stack_bytes(64 * 1024 * 1024), 16 * 1024 * 1024);
     }
 }
