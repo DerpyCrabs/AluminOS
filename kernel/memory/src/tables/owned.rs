@@ -176,9 +176,21 @@ impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> Owne
     }
     fn write(&mut self,table:TableId,slot:usize,value:u64) -> Result<(),TableError> {
         if self.count==W { return Err(TableError::Capacity); }
-        let index=match self.writes[..self.count].binary_search_by_key(&(table.0,slot),|w|(w.table.0,w.slot)) { Ok(_)=>return Err(TableError::Descriptor),Err(index)=>index };
+        let key = (table.0, slot);
+        let index = if self.count == 0
+            || key > (self.writes[self.count - 1].table.0, self.writes[self.count - 1].slot)
+        {
+            self.count
+        } else {
+            match self.writes[..self.count].binary_search_by_key(&key, |w| (w.table.0, w.slot)) {
+                Ok(_) => return Err(TableError::Descriptor),
+                Err(index) => index,
+            }
+        };
         let expected=self.read(table,slot)?;
-        self.writes.copy_within(index..self.count,index+1);
+        if index < self.count {
+            self.writes.copy_within(index..self.count,index+1);
+        }
         self.writes[index]=ExtensionWrite { table,table_address:self.owner.address(table)?,slot,expected,value };
         self.count+=1; Ok(())
     }

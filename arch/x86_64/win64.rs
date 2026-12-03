@@ -91,7 +91,18 @@ aluminos_win64_read_teb:
 
 .global aluminos_win64_kernel_gs
 aluminos_win64_kernel_gs:
-    mov ecx,0xc0000102
+    cmp byte ptr [rip+{fast_base}],0
+    je 1f
+    // Callers execute with IF=0 (cli or interrupt gate). Swapping GS twice
+    // under FSGSBASE reads IA32_KERNEL_GS_BASE (&CPUS[cpu]) in ~8 cycles vs
+    // ~120 cycles for rdmsr, and remains NMI-safe because .Lactive_nmi checks
+    // GS_BASE against [CPUS_START..CPUS_END).
+    swapgs
+    rdgsbase rax
+    swapgs
+    wrgsbase rax
+    ret
+1:  mov ecx,0xc0000102
     rdmsr
     shl rdx,32
     or rax,rdx

@@ -240,9 +240,10 @@ impl Active {
                 let mut count=0;
                 for src in writes {if src.value!=0 {phase[count]=ExtensionWrite{expected:0,..*src};count+=1;}}
                 if count > 0 {
-                    let made = self.publication.publish_bounded::<W>(&phase[..count], allocated);
-                    invalidate_range(self.root, range.start().get(), range.page_count());
-                    made
+                    // Intel SDM 4.10.4.3: non-present (P=0) PTEs written in the
+                    // break phase are never cached by x86 TLBs, so the break
+                    // shootdown above already invalidated all stale translations.
+                    self.publication.publish_bounded::<W>(&phase[..count], allocated)
                 } else {
                     Ok(())
                 }

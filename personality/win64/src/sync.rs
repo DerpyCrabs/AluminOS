@@ -514,7 +514,19 @@ impl NtSyncEngine {
     pub fn srw_unregister_waiter(&mut self, va: u64, tid: u64) {
         if let Some(lock) = self.locks.get_mut(&va) {
             lock.queue.retain(|v| v.0 != tid);
+            if lock.queue.is_empty() && lock.writer.is_none() && lock.readers == 0 {
+                self.locks.remove(&va);
+            }
         }
+    }
+    pub fn srw_has_waiters(&self, va: u64) -> bool {
+        self.locks.get(&va).is_some_and(|l| !l.queue.is_empty())
+    }
+    pub fn srw_wake_waiters(&mut self, va: u64) -> Vec<u64> {
+        if !self.srw_has_waiters(va) {
+            return Vec::new();
+        }
+        self.srw_wakes(va)
     }
     pub fn cv_register_waiter(&mut self, va: u64, tid: u64) {
         enqueue(self.conditions.entry(va).or_default(), tid);

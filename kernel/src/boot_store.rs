@@ -342,13 +342,29 @@ impl Publication {
             return Err(TableError::Capacity);
         }
         // Validate the ENTIRE list before the first publication write.
+        // OwnedPlan emits writes strictly sorted by (table, slot); check O(1)
+        // strict monotonicity on the common sorted path, falling back to a full
+        // duplicate scan only for unsorted inputs.
+        let mut sorted = true;
         for (index, w) in writes.iter().enumerate() {
             let offset = publication_offset(self.physical_start, self.pages, allocated, w, 0)?;
-            if writes[..index]
-                .iter()
-                .any(|prior| prior.table == w.table && prior.slot == w.slot)
-            {
-                return Err(TableError::Descriptor);
+            if index > 0 {
+                let prev = &writes[index - 1];
+                let prev_key = (prev.table.0, prev.slot);
+                let cur_key = (w.table.0, w.slot);
+                if cur_key == prev_key {
+                    return Err(TableError::Descriptor);
+                }
+                if sorted && cur_key < prev_key {
+                    sorted = false;
+                }
+                if !sorted
+                    && writes[..index]
+                        .iter()
+                        .any(|prior| prior.table == w.table && prior.slot == w.slot)
+                {
+                    return Err(TableError::Descriptor);
+                }
             }
             // SAFETY: arithmetic guard bounds an aligned u64 in this owned arena.
             let observed = unsafe { self.pointer.add(offset).read_volatile() };
@@ -396,13 +412,26 @@ impl Publication {
         if W == 0 || W > OWNED_EXTENSION_WRITES || writes.len() > W {
             return Err(TableError::Capacity);
         }
+        let mut sorted = true;
         for (i, w) in writes.iter().enumerate() {
             let offset = replacement_offset(self.physical_start, self.pages, allocated, w)?;
-            if writes[..i]
-                .iter()
-                .any(|p| p.table == w.table && p.slot == w.slot)
-            {
-                return Err(TableError::Descriptor);
+            if i > 0 {
+                let prev = &writes[i - 1];
+                let prev_key = (prev.table.0, prev.slot);
+                let cur_key = (w.table.0, w.slot);
+                if cur_key == prev_key {
+                    return Err(TableError::Descriptor);
+                }
+                if sorted && cur_key < prev_key {
+                    sorted = false;
+                }
+                if !sorted
+                    && writes[..i]
+                        .iter()
+                        .any(|p| p.table == w.table && p.slot == w.slot)
+                {
+                    return Err(TableError::Descriptor);
+                }
             }
             // SAFETY: arithmetic and identity checked in the exclusively owned arena.
             let observed = unsafe { self.pointer.add(offset).read_volatile() };
