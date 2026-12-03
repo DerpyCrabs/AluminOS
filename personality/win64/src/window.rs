@@ -259,3 +259,44 @@ impl WindowManager {
         core::mem::take(&mut self.raw_delta)
     }
 }
+
+const STANDARD_DISPLAY_MODES: &[(u32, u32)] = &[
+    (2560, 1440),
+    (1920, 1200),
+    (1920, 1080),
+    (1600, 900),
+    (1440, 900),
+    (1280, 800),
+    (1280, 720),
+    (1024, 768),
+    (800, 600),
+    (640, 480),
+];
+
+/// Enumerates standard Win32 display modes up to the physical output extent.
+/// `u32::MAX` (`ENUM_CURRENT_SETTINGS`) returns `active`; `u32::MAX - 1`
+/// (`ENUM_REGISTRY_SETTINGS`) returns `native`; `0..` returns `native` first
+/// followed by standard resolutions that fit within `native`.
+pub fn display_mode_for_index(
+    native: (u32, u32),
+    active: (u32, u32),
+    mode_num: u32,
+) -> Option<(u32, u32)> {
+    if mode_num == u32::MAX {
+        return Some(active);
+    }
+    if mode_num == u32::MAX - 1 || mode_num == 0 {
+        return Some(native);
+    }
+    let mut idx = 1u32;
+    for &(w, h) in STANDARD_DISPLAY_MODES {
+        if (w, h) == native || w > native.0 || h > native.1 {
+            continue;
+        }
+        if idx == mode_num {
+            return Some((w, h));
+        }
+        idx += 1;
+    }
+    None
+}

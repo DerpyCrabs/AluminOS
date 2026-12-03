@@ -178,6 +178,12 @@ impl Backend {
     }
     pub(crate) fn can_record(&mut self)->Result<bool,i32> {
         if crate::desktop_window::scanout_requested(){return Ok(false);}
+        if crate::desktop_window::has_fullscreen_window() {
+            if self.painting.is_none() && self.renderer.as_mut().ok_or(-13)?.render_ready()? {
+                self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()?;
+            }
+            return Ok(false);
+        }
         // GPU producers may supply the first shell frame. Diagnostic CPU
         // readback is not a prerequisite for accepting a GPU publication.
         if self.painting.is_some() || !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(false);}

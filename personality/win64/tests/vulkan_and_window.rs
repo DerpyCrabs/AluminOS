@@ -171,3 +171,26 @@ fn procedures_and_dll_names() {
     assert_eq!(vulkan_int_arity("vkCmdTraceRaysNV"), 12);
     assert_eq!(vulkan_int_arity("vkCmdSomeUnknownExtension"), 8);
 }
+
+#[test]
+fn display_mode_enumeration_includes_native_720p_and_active_override() {
+    use aluminos_win64::window::display_mode_for_index;
+
+    let native = (2880, 1920);
+    let active = (1280, 720);
+    assert_eq!(display_mode_for_index(native, active, u32::MAX), Some((1280, 720)));
+    assert_eq!(display_mode_for_index(native, active, u32::MAX - 1), Some((2880, 1920)));
+    assert_eq!(display_mode_for_index(native, active, 0), Some((2880, 1920)));
+
+    let mut modes = Vec::new();
+    for i in 0..32 {
+        match display_mode_for_index(native, active, i) {
+            Some(m) => modes.push(m),
+            None => break,
+        }
+    }
+    assert!(modes.contains(&(2880, 1920)));
+    assert!(modes.contains(&(1920, 1080)));
+    assert!(modes.contains(&(1280, 720)));
+    assert!(!modes.contains(&(3840, 2160)));
+}

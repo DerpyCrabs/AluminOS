@@ -33,14 +33,15 @@ pub(crate) fn install_nvidia(owner:usize,info:crate::nvidia_gsp_init::RenderInfo
         assert!(endpoint.replace(Endpoint::Nvidia{owner,info,mode}).is_none());
     });
 }
-pub(crate) fn uninstall(){ENDPOINT.with(Option::take);}
+pub(crate) fn uninstall(){FULLSCREEN_WINDOW.store(false,Ordering::Release);ENDPOINT.with(Option::take);}
 fn endpoint()->Option<Endpoint>{ENDPOINT.with(|endpoint| *endpoint)}
-use core::sync::atomic::{AtomicU64,AtomicU8,Ordering};
+use core::sync::atomic::{AtomicBool,AtomicU64,AtomicU8,Ordering};
 const DESKTOP:u8=0;
 const REQUESTED:u8=1;
 const EXCLUSIVE:u8=2;
 const RESTORING:u8=3;
 static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
+static FULLSCREEN_WINDOW:AtomicBool=AtomicBool::new(false);
 static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
 #[derive(Default)]
 struct FullscreenSeat {
@@ -71,6 +72,7 @@ pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
     }
 }
 pub(crate) fn scanout_requested()->bool{SCANOUT.load(Ordering::Acquire)!=DESKTOP}
+pub(crate) fn has_fullscreen_window()->bool{FULLSCREEN_WINDOW.load(Ordering::Acquire)}
 pub(crate) fn suspend_scanout(mut retired:impl FnMut()->Result<bool,i32>)->Result<bool,i32>{
     match SCANOUT.load(Ordering::Acquire){
         REQUESTED=>{
@@ -245,6 +247,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
         Update::Fullscreen(id,enabled)=>owner.state(|s|{
             let windows=&mut s.sdl_windows;
             if enabled {windows.fullscreen.insert(id);} else {windows.fullscreen.remove(&id);}
+            FULLSCREEN_WINDOW.store(!windows.fullscreen.is_empty(),Ordering::Release);
             if let Some(&(window,_,_))=windows.mapped.get(&id) {
                 s.desktop.set_fullscreen(window,enabled).expect("SDL fullscreen transition");
                 s.render();
@@ -315,6 +318,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
         }),
         Update::Close(id)=>owner.state(|s|{
             s.sdl_windows.fullscreen.remove(&id);
+            FULLSCREEN_WINDOW.store(!s.sdl_windows.fullscreen.is_empty(),Ordering::Release);
             if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){let app=s.window_registry.live().find(|(_,_,window,_,_)|*window==w).expect("registered SDL window").0;
                 let close=s.window_registry.begin_close(app).expect("SDL close");
                 s.window_registry.finish_close(&mut s.desktop,close,true).expect("SDL window retirement");

@@ -100,6 +100,24 @@ const WIN64_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TLS_MODULES: usize = 128;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const FILETIME_AT_BOOT: u64 = 134_118_720_000_000_000;
+const UNIX_TO_FILETIME_SECS: u64 = 11_644_473_600;
+
+fn unix_to_filetime(unix_secs: u64, subsec_nanos: u32) -> u64 {
+    unix_secs
+        .saturating_add(UNIX_TO_FILETIME_SECS)
+        .saturating_mul(10_000_000)
+        .saturating_add(u64::from(subsec_nanos) / 100)
+}
+
+fn current_system_filetime(now_ns: u64) -> u64 {
+    #[cfg(not(test))]
+    if let Some((secs, nanos)) = crate::application_runtime::services()
+        .and_then(|services| services.clock.read(now_ns))
+    {
+        return unix_to_filetime(secs, nanos);
+    }
+    FILETIME_AT_BOOT.saturating_add(now_ns / 100)
+}
 
 const HMOD_KERNEL32: u64 = 0x7FFF_0001_0000;
 const HMOD_NTDLL: u64 = 0x7FFF_0002_0000;
@@ -189,6 +207,7 @@ static NEXT_TID: AtomicU64 = AtomicU64::new(1000);
 static PROCESS_EXITING: AtomicBool = AtomicBool::new(false);
 static MAIN_TID: AtomicU64 = AtomicU64::new(0);
 static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static DISPLAY_MODE_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
 struct PendingWorker {
     home: usize,
@@ -1948,6 +1967,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     }
     crate::application_runtime::log_line(format_args!("AluminOS: win64-load-start path={path}"));
     PROCESS_EXITING.store(false, Ordering::Release);
+    DISPLAY_MODE_OVERRIDE.store(0, Ordering::Release);
     crate::win64_crt::reset_crt_state();
     let raw = read_ext4_file_mapped(path)?;
     let pe = PeImage::parse(&raw).map_err(|_| "pe-parse-failed")?;
@@ -3225,7 +3245,9 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         }
         Win32Api::EnumDisplaySettingsA => win32_zero_3 as *const () as u64,
         Win32Api::EnumDisplaySettingsW => win32_enum_display_settings_w as *const () as u64,
-        Win32Api::ChangeDisplaySettingsExW => win32_zero_5 as *const () as u64,
+        Win32Api::ChangeDisplaySettingsExW => {
+            crate::win64_cp2077::change_display_settings_ex_w as *const () as u64
+        }
         Win32Api::DisplayConfigGetDeviceInfo => win32_reg_not_found_1 as *const () as u64,
         Win32Api::EnumDisplayMonitors => win32_enum_display_monitors as *const () as u64,
         Win32Api::GetDisplayConfigBufferSizes => win32_reg_not_found_3 as *const () as u64,
@@ -4744,7 +4766,7 @@ fn win32_get_system_time(out: *mut u64) {
                 return;
             }
             let ns = HOST_ENV.get().map_or(0, |env| Host::now_ns(env.host));
-            out.write(FILETIME_AT_BOOT.saturating_add(ns / 100));
+            out.write(current_system_filetime(ns));
         });
     }
 }
@@ -6075,20 +6097,40 @@ fn win32_get_window_long_ptr(hwnd: u64, index: i32) -> i64 {
     }
 }
 
+fn is_borderless_fullscreen_style(style: u32) -> bool {
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    (style & WS_POPUP) != 0 && (style & WS_CAPTION) != WS_CAPTION
+}
+
 fn win32_set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
     unsafe {
         with_kernel_gs(|_| {
-            let mut guard = ACTIVE.lock();
-            let Some(w) = guard.as_mut().and_then(|p| p.windows.get_mut(hwnd)) else {
-                return 0;
+            let (prev, fullscreen_update) = {
+                let mut guard = ACTIVE.lock();
+                let Some(w) = guard.as_mut().and_then(|p| p.windows.get_mut(hwnd)) else {
+                    return 0;
+                };
+                match index {
+                    -4 => (core::mem::replace(&mut w.wnd_proc, value as u64) as i64, None),
+                    -16 => {
+                        let new_style = value as u32;
+                        let old = core::mem::replace(&mut w.style, new_style);
+                        let update = (w.native_id != 0
+                            && is_borderless_fullscreen_style(old)
+                                != is_borderless_fullscreen_style(new_style))
+                        .then_some((w.native_id, is_borderless_fullscreen_style(new_style)));
+                        (i64::from(old), update)
+                    }
+                    -20 => (i64::from(core::mem::replace(&mut w.ex_style, value as u32)), None),
+                    -21 => (core::mem::replace(&mut w.user_data, value as u64) as i64, None),
+                    _ => (0, None),
+                }
             };
-            match index {
-                -4 => core::mem::replace(&mut w.wnd_proc, value as u64) as i64,
-                -16 => i64::from(core::mem::replace(&mut w.style, value as u32)),
-                -20 => i64::from(core::mem::replace(&mut w.ex_style, value as u32)),
-                -21 => core::mem::replace(&mut w.user_data, value as u64) as i64,
-                _ => 0,
+            if let Some((native_id, enabled)) = fullscreen_update {
+                crate::desktop_window::fullscreen(native_id, enabled);
             }
+            prev
         })
     }
 }
@@ -6680,17 +6722,19 @@ fn win32_nt_delay_execution(_alertable: u8, interval: *const i64) -> u32 {
     worker_wait(|tid| {
         if let Some(env) = HOST_ENV.get() {
             let now = Host::now_ns(env.host);
-            sleep_until(env, tid, nt_delay_deadline(now, raw));
+            let now_ft = current_system_filetime(now);
+            sleep_until(env, tid, nt_delay_deadline(now, now_ft, raw));
         }
     });
     0
 }
 
-fn nt_delay_deadline(now: u64, interval: i64) -> u64 {
+fn nt_delay_deadline(now: u64, now_filetime: u64, interval: i64) -> u64 {
     if interval < 0 {
         now.saturating_add(interval.unsigned_abs().saturating_mul(100))
     } else {
-        (interval as u64).saturating_sub(FILETIME_AT_BOOT).saturating_mul(100)
+        let delta_ticks = (interval as u64).saturating_sub(now_filetime);
+        now.saturating_add(delta_ticks.saturating_mul(100))
     }
 }
 
@@ -7155,12 +7199,18 @@ fn win32_enum_display_monitors(_hdc: u64, _clip: u64, callback: u64, data: u64) 
 }
 
 fn win32_enum_display_settings_w(_dev: *const u16, mode_num: u32, devmode: *mut u8) -> i32 {
-    if devmode.is_null() || (mode_num != u32::MAX && mode_num != 0) {
+    if devmode.is_null() {
         return 0;
     }
     unsafe {
         with_kernel_gs(|_| {
-            let (w, h) = primary_output_size();
+            let Some((w, h)) = aluminos_win64::window::display_mode_for_index(
+                physical_output_size(),
+                primary_output_size(),
+                mode_num,
+            ) else {
+                return 0;
+            };
             // DEVMODEW layout on Win64: dmSize @ 68 (u16), dmFields @ 72 (u32),
             // dmBitsPerPel @ 168 (u32), dmPelsWidth @ 172 (u32), dmPelsHeight @ 176 (u32),
             // dmDisplayFrequency @ 184 (u32).
@@ -7359,7 +7409,7 @@ fn file_attributes_common(raw: &str) -> u32 {
     }
 }
 
-pub(crate) fn primary_output_size() -> (u32, u32) {
+fn physical_output_size() -> (u32, u32) {
     let mut out = NativeOutput {
         geometry: Geometry::default(),
         refresh: 0,
@@ -7372,6 +7422,18 @@ pub(crate) fn primary_output_size() -> (u32, u32) {
     } else {
         (1920, 1080)
     }
+}
+
+pub(crate) fn primary_output_size() -> (u32, u32) {
+    let packed = DISPLAY_MODE_OVERRIDE.load(Ordering::Acquire);
+    if packed != 0 {
+        let w = (packed >> 32) as u32;
+        let h = packed as u32;
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+    }
+    physical_output_size()
 }
 
 #[repr(C)]
@@ -7477,8 +7539,11 @@ fn create_win32_window_common(
         }
         return 0;
     };
+    if native_id != 0 && is_borderless_fullscreen_style(style) {
+        crate::desktop_window::fullscreen(native_id, true);
+    }
     crate::application_runtime::log_line(format_args!(
-        "AluminOS: win64-window-create hwnd={hwnd:#x} native_id={native_id} w={ww} h={wh} wndproc={wnd_proc:#x} param={param:#x}"
+        "AluminOS: win64-window-create hwnd={hwnd:#x} native_id={native_id} w={ww} h={wh} style={style:#x} wndproc={wnd_proc:#x} param={param:#x}"
     ));
     if wnd_proc != 0 && teb != 0 {
         let cs = Win32CreateStruct {
@@ -8481,8 +8546,27 @@ pub(crate) mod cp2077 {
             win32_set_last_error(0);
             1
         } else {
+            if norm.contains("benchmark") || norm.contains("Benchmark") || norm.contains("Cyberpunk") {
+                let meta_err = backend.path_metadata(norm.as_bytes(), true).err();
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-mkdir-fail path={norm} err={meta_err:?}"
+                ));
+            }
             win32_set_last_error(3); // ERROR_PATH_NOT_FOUND
             0
+        }
+    }
+    pub fn set_display_mode_override(mode: Option<(u32, u32)>) {
+        match mode {
+            Some((w, h)) if w > 0 && h > 0 => {
+                DISPLAY_MODE_OVERRIDE.store((u64::from(w) << 32) | u64::from(h), Ordering::Release);
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-display-mode w={w} h={h}"
+                ));
+            }
+            _ => {
+                DISPLAY_MODE_OVERRIDE.store(0, Ordering::Release);
+            }
         }
     }
     pub fn delete_file(win_path: &str) -> u32 {
@@ -8873,10 +8957,15 @@ mod cp2077_resolution_tests {
     #[test]
     fn nt_delays_use_filetime_ticks_and_preserve_fractional_milliseconds() {
         let now = 1_234_567;
-        assert_eq!(nt_delay_deadline(now, -5_000), now + 500_000);
-        assert_eq!(nt_delay_deadline(now, (FILETIME_AT_BOOT + 20_000) as i64), 2_000_000);
-        assert_eq!(nt_delay_deadline(now, 1), 0);
-        assert_eq!(nt_delay_deadline(now, i64::MIN), u64::MAX);
+        let now_ft = unix_to_filetime(1_767_398_400, 0);
+        assert_eq!(now_ft, FILETIME_AT_BOOT);
+        assert_eq!(nt_delay_deadline(now, now_ft, -5_000), now + 500_000);
+        assert_eq!(
+            nt_delay_deadline(now, now_ft, (now_ft + 20_000) as i64),
+            now + 2_000_000
+        );
+        assert_eq!(nt_delay_deadline(now, now_ft, 1), now);
+        assert_eq!(nt_delay_deadline(now, now_ft, i64::MIN), u64::MAX);
     }
 
     #[test]

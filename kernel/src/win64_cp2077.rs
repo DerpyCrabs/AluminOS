@@ -899,6 +899,38 @@ fn move_file_ex_w(src: u64, dst: u64, flags: u32) -> u32 {
     };
     kernel(|_| rt::move_file(&s, &d, (flags & 1) != 0))
 }
+pub(crate) fn change_display_settings_ex_w(
+    _dev: u64,
+    devmode: u64,
+    _hwnd: u64,
+    flags: u32,
+    _lparam: u64,
+) -> i32 {
+    const CDS_TEST: u32 = 0x0000_0002;
+    const DM_PELSWIDTH: u32 = 0x0008_0000;
+    const DM_PELSHEIGHT: u32 = 0x0010_0000;
+    if devmode == 0 {
+        if flags & CDS_TEST == 0 {
+            kernel(|_| rt::set_display_mode_override(None));
+        }
+        return 0; // DISP_CHANGE_SUCCESSFUL
+    }
+    let Some(fields) = get::<u32>(devmode + 72) else {
+        return -2; // DISP_CHANGE_BADMODE
+    };
+    let (Some(w), Some(h)) = (get::<u32>(devmode + 172), get::<u32>(devmode + 176)) else {
+        return -2;
+    };
+    if (fields & (DM_PELSWIDTH | DM_PELSHEIGHT)) != 0 {
+        if w == 0 || h == 0 {
+            return -2;
+        }
+        if flags & CDS_TEST == 0 {
+            kernel(|_| rt::set_display_mode_override(Some((w, h))));
+        }
+    }
+    0 // DISP_CHANGE_SUCCESSFUL
+}
 fn GetUserNameA(out: u64, size: u64) -> u32 {
     user_name(out, size, false)
 }
