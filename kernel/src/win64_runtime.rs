@@ -95,7 +95,7 @@ const STATUS_ARITHMETIC_RFLAGS: u64 = 0x0000_0DD5;
 const ADAPTIVE_SPIN_NS: u64 = 250_000;
 const WIN64_MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
 const WIN64_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
-const MAX_TLS_MODULES: usize = 32;
+const MAX_TLS_MODULES: usize = 128;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const FILETIME_AT_BOOT: u64 = 134_118_720_000_000_000;
 
@@ -444,6 +444,41 @@ struct FileMappingObj {
     data: Ext4FileBuf,
 }
 
+struct WorkerTlsState {
+    pointers: Arc<[AtomicU64; MAX_TLS_MODULES]>,
+    blocks: Vec<Vec<u8>>,
+}
+
+impl WorkerTlsState {
+    fn new() -> Self {
+        Self {
+            pointers: Arc::new(core::array::from_fn(|_| AtomicU64::new(0))),
+            blocks: Vec::new(),
+        }
+    }
+
+    fn install_slot(&mut self, slot: usize, raw: &[u8], zero_fill: usize) -> Result<(), &'static str> {
+        if slot >= MAX_TLS_MODULES {
+            return Err("pe-tls-slots-exhausted");
+        }
+        let size = raw
+            .len()
+            .checked_add(zero_fill)
+            .ok_or("pe-tls-size-invalid")?
+            .max(16);
+        let mut block = Vec::new();
+        block
+            .try_reserve_exact(size)
+            .map_err(|_| "pe-tls-allocation-failed")?;
+        block.extend_from_slice(raw);
+        block.resize(size, 0);
+        let ptr = block.as_ptr() as u64;
+        self.blocks.push(block);
+        self.pointers[slot].store(ptr, Ordering::Release);
+        Ok(())
+    }
+}
+
 struct Win64Process {
     image_base: u64,
     image_end: u64,
@@ -492,6 +527,7 @@ struct Win64Process {
     _teb: Box<Teb>,
     tls_pointers: Box<[u64; MAX_TLS_MODULES]>,
     tls_blocks: Vec<Vec<u8>>,
+    worker_tls: BTreeMap<u64, WorkerTlsState>,
 }
 
 impl Win64Process {
@@ -734,7 +770,6 @@ struct PthreadWorkerJob {
     entry: u64,
     param: u64,
     peb_va: u64,
-    module_tls: Vec<ModuleTlsTemplate>,
 }
 
 unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
@@ -759,24 +794,29 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     let mut teb = Box::new(Teb::init(0, job.peb_va, stack_base, stack_limit, job.pid, job.tid));
     let teb_va = (&*teb as *const Teb) as u64;
     teb.self_ptr = teb_va;
-    if let (Some(stack), Some(p)) = (stack, ACTIVE.lock().as_mut()) {
-        p.stacks.insert(teb_va, stack);
-    }
-
-    let mut tls_pointers = Box::new([0u64; MAX_TLS_MODULES]);
-    let mut tls_blocks: Vec<Vec<u8>> = Vec::new();
-    for m in &job.module_tls {
-        if m.slot < MAX_TLS_MODULES {
-            let total = m.raw.len().saturating_add(m.zero_fill).max(16);
-            let mut block = vec![0u8; total];
-            block[..m.raw.len()].copy_from_slice(&m.raw);
-            tls_pointers[m.slot] = block.as_ptr() as u64;
-            tls_blocks.push(block);
+    let mut worker_tls_state = WorkerTlsState::new();
+    let tls_pointers = Arc::clone(&worker_tls_state.pointers);
+    let tls_templates: Vec<ModuleTlsTemplate>;
+    {
+        let mut guard = ACTIVE.lock();
+        if let Some(p) = guard.as_mut() {
+            if let Some(stack) = stack {
+                p.stacks.insert(teb_va, stack);
+            }
+            tls_templates = p.module_tls.clone();
+            for m in &tls_templates {
+                let _ = worker_tls_state.install_slot(m.slot, &m.raw, m.zero_fill);
+            }
+            p.worker_tls.insert(teb_va, worker_tls_state);
+        } else {
+            drop(guard);
+            finish_worker_tid(job.tid, 0);
+            return ptr::null_mut();
         }
     }
     teb.tls_pointer = tls_pointers.as_ptr() as u64;
 
-    for m in &job.module_tls {
+    for m in &tls_templates {
         for &cb in &m.callbacks {
             unsafe {
                 call_win64_callback(cb, m.load_base, 2, 0, 0, teb_va);
@@ -789,11 +829,11 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     } else {
         unsafe { call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va) }
     };
-    drop(tls_pointers);
-    drop(tls_blocks);
     if let Some(p) = ACTIVE.lock().as_mut() {
+        p.worker_tls.remove(&teb_va);
         p.stacks.remove(&teb_va);
     }
+    drop(tls_pointers);
     drop(teb);
     finish_worker_tid(job.tid, exit_code);
     ptr::null_mut()
@@ -817,7 +857,7 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
         ));
         0
     };
-    let (pid, peb_va, module_tls, valid) = {
+    let (pid, peb_va, valid) = {
         let lock = ACTIVE.lock();
         let Some(p) = lock.as_ref() else {
             drop(lock);
@@ -827,7 +867,7 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
             .modules
             .iter()
             .any(|m| start_routine >= m.base && start_routine < m.end);
-        (p.pid, p.peb_va, p.module_tls.clone(), valid)
+        (p.pid, p.peb_va, valid)
     };
     if !valid {
         return fail("invalid-start-routine", format_args!("n/a"));
@@ -857,7 +897,6 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
         entry: start_routine,
         param,
         peb_va,
-        module_tls,
     }));
     let mut pt = ptr::null_mut();
     let reserve = win64_worker_stack_bytes(stack_size);
@@ -1802,6 +1841,9 @@ fn finish_pe_tls_and_protect(
     }
     p.tls_pointers[slot] = block.as_ptr() as u64;
     p.tls_blocks.push(block);
+    for worker in p.worker_tls.values_mut() {
+        worker.install_slot(slot, &plan.tls_template, zero_fill)?;
+    }
     if main_image {
         p.tls_template = plan.tls_template.clone();
         p.tls_zero_fill = zero_fill;
@@ -2007,6 +2049,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         _teb: teb,
         tls_pointers,
         tls_blocks: Vec::new(),
+        worker_tls: BTreeMap::new(),
     };
 
     {
@@ -8782,5 +8825,20 @@ mod cp2077_resolution_tests {
         assert_eq!(win64_worker_stack_bytes(65536), WIN64_WORKER_STACK_BYTES);
         assert_eq!(win64_worker_stack_bytes(6 * 1024 * 1024 + 1), 6 * 1024 * 1024 + 4096);
         assert_eq!(win64_worker_stack_bytes(64 * 1024 * 1024), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn worker_tls_state_propagates_dynamic_dll_slots() {
+        let mut worker = WorkerTlsState::new();
+        let ptrs = Arc::clone(&worker.pointers);
+        assert_eq!(ptrs[12].load(Ordering::Acquire), 0);
+        worker.install_slot(12, &[1, 2, 3, 4], 28).unwrap();
+        let slot12 = ptrs[12].load(Ordering::Acquire);
+        assert_ne!(slot12, 0);
+        assert_eq!(worker.blocks.len(), 1);
+        assert_eq!(worker.blocks[0].len(), 32);
+        assert_eq!(&worker.blocks[0][..4], &[1, 2, 3, 4]);
+        assert!(worker.blocks[0][4..].iter().all(|&b| b == 0));
+        assert!(worker.install_slot(MAX_TLS_MODULES, &[], 0).is_err());
     }
 }
