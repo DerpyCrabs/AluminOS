@@ -869,6 +869,36 @@ pub(crate) fn create_directory_w(path: u64, _sec: u64) -> u32 {
 fn create_directory_ex_w(_template: u64, path: u64, sec: u64) -> u32 {
     create_directory_w(path, sec)
 }
+pub(crate) fn delete_file_a(path: u64) -> u32 {
+    let Some(s) = ansi(path) else {
+        return fail(87);
+    };
+    kernel(|_| rt::delete_file(&s))
+}
+pub(crate) fn delete_file_w(path: u64) -> u32 {
+    let Some(s) = wide(path) else {
+        return fail(87);
+    };
+    kernel(|_| rt::delete_file(&s))
+}
+pub(crate) fn move_file_a(src: u64, dst: u64) -> u32 {
+    let (Some(s), Some(d)) = (ansi(src), ansi(dst)) else {
+        return fail(87);
+    };
+    kernel(|_| rt::move_file(&s, &d, false))
+}
+pub(crate) fn move_file_w(src: u64, dst: u64) -> u32 {
+    let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
+        return fail(87);
+    };
+    kernel(|_| rt::move_file(&s, &d, false))
+}
+fn move_file_ex_w(src: u64, dst: u64, flags: u32) -> u32 {
+    let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
+        return fail(87);
+    };
+    kernel(|_| rt::move_file(&s, &d, (flags & 1) != 0))
+}
 fn GetUserNameA(out: u64, size: u64) -> u32 {
     user_name(out, size, false)
 }
@@ -1993,7 +2023,6 @@ fixed_result!(0;
 fixed_result!(fail(50) as u64;
     CopyFileW(_a, _b, _c),
     CreateProcessW(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
-    MoveFileExW(_a, _b, _c),
     OpenClipboard(_a),
     EmptyClipboard(),
     CloseClipboard(),
@@ -2487,7 +2516,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::K32GetModuleBaseNameA => K32GetModuleBaseNameA as *const (),
         Cp2077Api::K32GetProcessMemoryInfo => K32GetProcessMemoryInfo as *const (),
         Cp2077Api::LocalAlloc => LocalAlloc as *const (),
-        Cp2077Api::MoveFileExW => MoveFileExW as *const (),
+        Cp2077Api::MoveFileExW => move_file_ex_w as *const (),
         Cp2077Api::OpenFileMappingW => OpenFileMappingW as *const (),
         Cp2077Api::OpenThread => OpenThread as *const (),
         Cp2077Api::PeekNamedPipe => PeekNamedPipe as *const (),

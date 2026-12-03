@@ -3087,8 +3087,9 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::GetModuleHandleExW => win32_get_module_handle_ex_w as *const () as u64,
         Win32Api::GetSystemDirectoryA => win32_get_system_dir_a as *const () as u64,
         Win32Api::GetSystemDirectoryW => win32_get_system_dir_w as *const () as u64,
-        Win32Api::MoveFileA | Win32Api::MoveFileW => win32_one_2 as *const () as u64,
-        Win32Api::DeleteFileW => win32_zero_1 as *const () as u64,
+        Win32Api::MoveFileA => crate::win64_cp2077::move_file_a as *const () as u64,
+        Win32Api::MoveFileW => crate::win64_cp2077::move_file_w as *const () as u64,
+        Win32Api::DeleteFileW => crate::win64_cp2077::delete_file_w as *const () as u64,
         Win32Api::DeviceIoControl => win32_zero_8 as *const () as u64,
         Win32Api::FindResourceW => win32_zero_3 as *const () as u64,
         Win32Api::LoadResource | Win32Api::LockResource => win32_zero_2 as *const () as u64,
@@ -3144,7 +3145,7 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::FindFirstFileA => win32_invalid_handle_2 as *const () as u64,
         Win32Api::FindNextFileA => win32_zero_2 as *const () as u64,
         Win32Api::FindClose => crate::win64_cp2077::find_close_address(),
-        Win32Api::DeleteFileA => win32_zero_1 as *const () as u64,
+        Win32Api::DeleteFileA => crate::win64_cp2077::delete_file_a as *const () as u64,
         Win32Api::SetEndOfFile => win32_one_1 as *const () as u64,
         Win32Api::MultiByteToWideChar => win32_mb_to_wc as *const () as u64,
         Win32Api::WideCharToMultiByte => win32_wc_to_mb as *const () as u64,
@@ -8482,6 +8483,55 @@ pub(crate) mod cp2077 {
         } else {
             win32_set_last_error(3); // ERROR_PATH_NOT_FOUND
             0
+        }
+    }
+    pub fn delete_file(win_path: &str) -> u32 {
+        let Ok(backend) = get_backend() else {
+            win32_set_last_error(2);
+            return 0;
+        };
+        let norm = resolve_ext4_for_open(backend, &normalize_win_path(win_path), false);
+        match backend.remove(norm.as_bytes(), false) {
+            Ok(()) => {
+                win32_set_last_error(0);
+                1
+            }
+            Err(_) => {
+                win32_set_last_error(2);
+                0
+            }
+        }
+    }
+    pub fn move_file(src_win: &str, dst_win: &str, replace_existing: bool) -> u32 {
+        let Ok(backend) = get_backend() else {
+            win32_set_last_error(2);
+            return 0;
+        };
+        let src = resolve_ext4_for_open(backend, &normalize_win_path(src_win), false);
+        let dst = resolve_ext4_for_open(backend, &normalize_win_path(dst_win), true);
+        if !replace_existing && backend.path_metadata(dst.as_bytes(), true).is_ok() {
+            win32_set_last_error(183); // ERROR_ALREADY_EXISTS
+            return 0;
+        }
+        ensure_parent_dirs(backend, &dst);
+        match backend.rename(None, src.as_bytes(), None, dst.as_bytes()) {
+            Ok(()) => {
+                if dst.contains("summary.json")
+                    || dst.contains("frames.csv")
+                    || dst.contains("UserSettings.json")
+                    || dst.contains("vkd3d-proton.cache")
+                {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-move-file dst={dst}"
+                    ));
+                }
+                win32_set_last_error(0);
+                1
+            }
+            Err(_) => {
+                win32_set_last_error(2);
+                0
+            }
         }
     }
     pub fn set_current_dir(path: String) -> bool {

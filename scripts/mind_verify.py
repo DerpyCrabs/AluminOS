@@ -164,17 +164,18 @@ def run_step(guest, step, deadline, observed=None):
     if reply != b"queued\n":
         raise RuntimeError(f"launch rejected: {reply!r}")
     pending_fatal = None
-    next_keepalive = time.monotonic() + 15.0
+    next_keepalive = time.monotonic() + 10.0
     while True:
         now = time.monotonic()
         if deadline - now < 1.0:
             raise TimeoutError("step timeout")
         if now >= next_keepalive:
             try:
-                guest.query("keepalive", min(deadline, now + 4))
-            except ERRORS:
-                pass
-            next_keepalive = time.monotonic() + 15.0
+                guest.query("keepalive", min(deadline, now + 10.0))
+                next_keepalive = time.monotonic() + 10.0
+            except ERRORS as error:
+                print(f"keepalive retry: {error}", file=sys.stderr, flush=True)
+                next_keepalive = time.monotonic() + 2.0
         try:
             first, data, fatal = guest.journal(cursor, deadline)
         except ERRORS as error:
