@@ -381,7 +381,13 @@ impl Controller {
             }
             "command" => {
                 let command = &payload["command"];
-                if string(command, "type")? == "shell.viewport" {
+                let kind = string(command, "type")?;
+                if kind == "tab.prewarm" {
+                    // Hover is a speculative hint and can race a tab closing.
+                    tab_id(command, "tabId")?;
+                    return Ok(Value::Null);
+                }
+                if kind == "shell.viewport" {
                     self.viewport = super::viewport::Viewport::decode(command)?;
                     return Ok(Value::Null);
                 }
@@ -605,6 +611,24 @@ mod tests {
         controller.publish_layout(800, 600, &mut host);
         controller.publish_layout(640, 480, &mut host);
         assert_eq!(host.0.as_slice(), &[(1, (800, 600)), (2, (640, 480))]);
+    }
+
+    #[test]
+    fn prewarm_acknowledges_hover_without_changing_shell_state() {
+        let mut controller = Controller::new(false);
+        for _ in 0..2 {
+            command(&mut controller, json!({"type":"tab.create","private":false}));
+        }
+        let snapshot = controller.snapshot();
+        let revision = controller.revision;
+        for id in ["1", "99"] {
+            let request = json!({"type":"command","command":{"type":"tab.prewarm","tabId":id}});
+            assert_eq!(controller.request(&request), Ok(Value::Null));
+        }
+        assert_eq!(controller.snapshot(), snapshot);
+        assert_eq!(controller.revision, revision);
+        let invalid = json!({"type":"command","command":{"type":"tab.prewarm"}});
+        assert_eq!(controller.request(&invalid), Err(RequestError::InvalidArgument));
     }
 
     #[test]

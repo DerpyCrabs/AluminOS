@@ -9,6 +9,7 @@ use aluminos_native_services::{
 use aluminos_scheduler::{Exit, JoinHandle, Scheduler, Task, Thread as _, WaitToken};
 use aluminos_win64::{
     abi::{Overlapped, file_offset, mapping_view_range, VehRegistry, Win32Api, is_crt_dll, is_vulkan_dll},
+    cp2077_abi::Cp2077Api,
     loader::LoadedImagePlan,
     pe::{ExportDirectory, ExportTarget, ImportSymbol, PeImage, SectionAccess},
     seh::{
@@ -72,8 +73,11 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 
+#[allow(dead_code)]
 const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+#[allow(dead_code)]
 const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+#[allow(dead_code)]
 const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 const CONSOLE_STDOUT_HANDLE: u64 = 0x1001;
 const CONSOLE_STDERR_HANDLE: u64 = 0x1002;
@@ -99,6 +103,27 @@ const HMOD_UCRT: u64 = 0x7FFF_0009_0000;
 const HMOD_SETUPAPI: u64 = 0x7FFF_000A_0000;
 const HMOD_VERSION: u64 = 0x7FFF_000B_0000;
 const HMOD_PATH: u64 = 0x7FFF_000C_0000;
+const HMOD_SHELL32: u64 = 0x7FFF_000D_0000;
+const HMOD_SHLWAPI: u64 = 0x7FFF_000E_0000;
+const HMOD_XINPUT: u64 = 0x7FFF_000F_0000;
+const HMOD_OLE32: u64 = 0x7FFF_0010_0000;
+const HMOD_OLEAUT32: u64 = 0x7FFF_0011_0000;
+const HMOD_POWRPROF: u64 = 0x7FFF_0012_0000;
+const HMOD_WS2_32: u64 = 0x7FFF_0013_0000;
+const HMOD_HID: u64 = 0x7FFF_0014_0000;
+const HMOD_DBGHELP: u64 = 0x7FFF_0015_0000;
+
+const EXTRA_MODULES: &[(&str, u64)] = &[
+    ("shell32.dll", HMOD_SHELL32),
+    ("shlwapi.dll", HMOD_SHLWAPI),
+    ("xinput9_1_0.dll", HMOD_XINPUT),
+    ("ole32.dll", HMOD_OLE32),
+    ("oleaut32.dll", HMOD_OLEAUT32),
+    ("powrprof.dll", HMOD_POWRPROF),
+    ("ws2_32.dll", HMOD_WS2_32),
+    ("hid.dll", HMOD_HID),
+    ("dbghelp.dll", HMOD_DBGHELP),
+];
 
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1000);
 static NEXT_MAPPING_HANDLE: AtomicU64 = AtomicU64::new(0x2000_0000);
@@ -110,6 +135,7 @@ unsafe extern "C" {
         arg: *mut c_void,
         out: *mut *mut c_void,
     ) -> i32;
+    fn aluminos_libc_stack_bounds(base: *mut *mut c_void, bytes: *mut usize) -> i32;
     fn pthread_detach(thread: *mut c_void) -> i32;
 }
 
@@ -123,6 +149,9 @@ static BACKEND_PTR: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 static LAUNCH_RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: spin::Mutex<Option<Win64Process>> = spin::Mutex::new(None);
 static SYNC_ENGINE: spin::Mutex<Option<NtSyncEngine>> = spin::Mutex::new(None);
+// A CV wake selects specific thread IDs. Remember that selection across the
+// gap between releasing the critical section and parking the thread.
+static CS_CV_SIGNALS: spin::Mutex<BTreeMap<u64, Arc<AtomicBool>>> = spin::Mutex::new(BTreeMap::new());
 static SYNC_EPOCH: AtomicU64 = AtomicU64::new(1);
 static TLS_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 static NEXT_PID: AtomicU64 = AtomicU64::new(100);
@@ -192,8 +221,84 @@ struct ModuleTlsTemplate {
     callbacks: Vec<u64>,
 }
 
+const EXT4_HEAP_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
+const EXT4_READ_CHUNK: usize = 1024 * 1024;
+
+enum Ext4FileBuf {
+    Heap(Vec<u8>),
+    Mapped {
+        host: &'static BootstrapHost,
+        reservation: Option<OwnedReservation>,
+        bytes: &'static mut [u8],
+    },
+}
+
+impl Ext4FileBuf {
+    fn zeroed(len: usize) -> Result<Self, &'static str> {
+        if len > MAX_FILE_BYTES {
+            return Err("pe-too-large");
+        }
+        if let Some(env) = HOST_ENV.get().filter(|_| len > EXT4_HEAP_LIMIT) {
+            let pages = len.div_ceil(PAGE_BYTES as usize);
+            let reservation = env.host.reserve_owned(pages as u64 * PAGE_BYTES, PAGE_BYTES)
+                .map_err(|_| "reserve-file-buffer-failed")?;
+            // Install the owner before committing so Drop retires partial backing on error.
+            let mut buffer = Self::Mapped {
+                host: env.host,
+                reservation: Some(reservation),
+                bytes: &mut [],
+            };
+            if let Self::Mapped { reservation: Some(owner), bytes, .. } = &mut buffer {
+                commit_pe_backing(env, owner, pages)?;
+                // SAFETY: all pages are now zeroed, writable and exclusively owned.
+                // The slice is only reborrowed through buffer and cleared before retirement.
+                *bytes = unsafe { core::slice::from_raw_parts_mut(owner.address() as *mut u8, len) };
+            }
+            return Ok(buffer);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| "pe-buffer-alloc-failed")?;
+        bytes.resize(len, 0);
+        Ok(Self::Heap(bytes))
+    }
+}
+
+impl core::ops::Deref for Ext4FileBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Mapped { bytes, .. } => bytes,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Ext4FileBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Mapped { bytes, .. } => bytes,
+        }
+    }
+}
+
+impl Drop for Ext4FileBuf {
+    fn drop(&mut self) {
+        if let Self::Mapped { host, reservation, bytes } = self {
+            *bytes = &mut [];
+            if let Some(owner) = reservation.take() {
+                if let Ok(retired) = host.retire_reserved(owner) {
+                    retired.release();
+                }
+            }
+        }
+    }
+}
+
 struct FileMappingObj {
-    data: Vec<u8>,
+    data: Ext4FileBuf,
 }
 
 struct Win64Process {
@@ -209,13 +314,23 @@ struct Win64Process {
     vk_devices: Vec<u64>,
     windows: WindowManager,
     native_window_ids: Vec<u64>,
+    window_owners: BTreeMap<u64, (u32, u64)>,
     modules: Vec<LoadedModule>,
+    stacks: BTreeMap<u64, core::ops::Range<u64>>,
+    suspended_starts: SuspendedStarts,
     module_tls: Vec<ModuleTlsTemplate>,
     next_tls_slot: usize,
     mappings: BTreeMap<u64, FileMappingObj>,
     current_dir: String,
     exe_path: String,
     exe_dir: String,
+    searches: BTreeMap<u64, alloc::vec::IntoIter<(String,u32,u64)>>,
+    next_search: u64,
+    std_handles: [u64;3],
+    error_mode: u32,
+    socket_errors: BTreeMap<u32,i32>,
+    address_strings: BTreeMap<u32,Box<[u8;16]>>,
+    affinity_masks: BTreeMap<u64, u64>,
     env_vars: BTreeMap<String, String>,
     env_cstrs: BTreeMap<String, Vec<u8>>,
     tls_template: Vec<u8>,
@@ -407,7 +522,64 @@ fn finish_worker_tid(tid: u64, exit_code: u32) {
     LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
 }
 
+fn native_stack_bounds() -> Option<core::ops::Range<u64>> {
+    let mut base = ptr::null_mut();
+    let mut bytes = 0;
+    // SAFETY: query the live pthread owner before entering PE code.
+    if unsafe { aluminos_libc_stack_bounds(&mut base, &mut bytes) } != 0 || base.is_null() {
+        return None;
+    }
+    let bottom = base as u64;
+    Some(bottom..bottom.checked_add(bytes as u64)?)
+}
+
+#[derive(Default)]
+struct SuspendedStarts(BTreeMap<u64, (u64, Arc<AtomicBool>)>);
+
+impl SuspendedStarts {
+    fn insert(&mut self, handle: u64, tid: u64) -> Arc<AtomicBool> {
+        let gate = Arc::new(AtomicBool::new(true));
+        self.0.insert(handle, (tid, gate.clone()));
+        gate
+    }
+
+    fn duplicate(&mut self, source: u64, alias: u64) {
+        if let Some(start) = self.0.get(&source).cloned() {
+            self.0.insert(alias, start);
+        }
+    }
+
+    fn close(&mut self, handle: u64) {
+        self.0.remove(&handle);
+    }
+
+    fn resume(&mut self, handle: u64) -> Option<u64> {
+        let (tid, gate) = self.0.remove(&handle)?;
+        gate.store(false, Ordering::Release);
+        self.0.retain(|_, (id, _)| *id != tid);
+        Some(tid)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn suspended_thread_resumes_once_through_a_duplicate() {
+    let mut starts = SuspendedStarts::default();
+    let first = starts.insert(10, 100);
+    let second = starts.insert(11, 101);
+    starts.duplicate(10, 12);
+    starts.duplicate(10, 13);
+    starts.close(10);
+    assert!(first.load(Ordering::Acquire));
+    assert_eq!(starts.resume(10), None);
+    assert_eq!(starts.resume(12), Some(100));
+    assert!(!first.load(Ordering::Acquire));
+    assert_eq!(starts.resume(13), None);
+    assert!(second.load(Ordering::Acquire));
+}
+
 struct PthreadWorkerJob {
+    suspended: Option<Arc<AtomicBool>>,
     pid: u64,
     tid: u64,
     entry: u64,
@@ -419,13 +591,28 @@ struct PthreadWorkerJob {
 unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     // SAFETY: pointer came from Box::into_raw in spawn_win64_thread_ex and is consumed once here.
     let job = unsafe { Box::from_raw(arg.cast::<PthreadWorkerJob>()) };
-    let stack_marker = 0u64;
-    let sp = (&stack_marker as *const u64) as u64;
-    let stack_base = (sp + 0x10000) & !0xfff;
-    let stack_limit = stack_base.saturating_sub(WIN64_WORKER_STACK_BYTES as u64);
+    if let Some(gate) = &job.suspended {
+        let token = tid_wait_token(job.tid);
+        while gate.load(Ordering::Acquire) && !worker_exiting(job.tid) {
+            if let (Some(token), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
+                let _ = home.wait(token, None, &mut || gate.load(Ordering::Acquire) && !worker_exiting(job.tid));
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        if worker_exiting(job.tid) {
+            finish_worker_tid(job.tid, 0);
+            return ptr::null_mut();
+        }
+    }
+    let stack = native_stack_bounds();
+    let (stack_limit, stack_base) = stack.as_ref().map_or((0, 0), |r| (r.start, r.end));
     let mut teb = Box::new(Teb::init(0, job.peb_va, stack_base, stack_limit, job.pid, job.tid));
     let teb_va = (&*teb as *const Teb) as u64;
     teb.self_ptr = teb_va;
+    if let (Some(stack), Some(p)) = (stack, ACTIVE.lock().as_mut()) {
+        p.stacks.insert(teb_va, stack);
+    }
 
     let mut tls_pointers = Box::new([0u64; MAX_TLS_MODULES]);
     let mut tls_blocks: Vec<Vec<u8>> = Vec::new();
@@ -455,12 +642,19 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     };
     drop(tls_pointers);
     drop(tls_blocks);
+    if let Some(p) = ACTIVE.lock().as_mut() {
+        p.stacks.remove(&teb_va);
+    }
     drop(teb);
     finish_worker_tid(job.tid, exit_code);
     ptr::null_mut()
 }
 
 pub(crate) fn spawn_win64_thread_ex(start_routine: u64, param: u64, out_tid: *mut u32) -> u64 {
+    spawn_win64_thread(start_routine, param, out_tid, 0, 0)
+}
+
+fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_size: usize, flags: u32) -> u64 {
     let fail = |reason: &str, status: core::fmt::Arguments<'_>| {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-create-thread-fail reason={reason} status={status} live_workers={}",
@@ -494,11 +688,15 @@ pub(crate) fn spawn_win64_thread_ex(start_routine: u64, param: u64, out_tid: *mu
     else {
         return fail("sync-thread-object", format_args!("n/a"));
     };
-    if !out_tid.is_null() {
-        unsafe { out_tid.write(tid as u32) };
-    }
+    const CREATE_SUSPENDED: u32 = 0x4;
+    let suspended = if flags & CREATE_SUSPENDED != 0 {
+        ACTIVE.lock().as_mut().map(|p| p.suspended_starts.insert(handle, tid))
+    } else {
+        None
+    };
     LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
     let raw_job = Box::into_raw(Box::new(PthreadWorkerJob {
+        suspended,
         pid,
         tid,
         entry: start_routine,
@@ -507,9 +705,15 @@ pub(crate) fn spawn_win64_thread_ex(start_routine: u64, param: u64, out_tid: *mu
         module_tls,
     }));
     let mut pt = ptr::null_mut();
+    const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x10000;
+    let reserve = if flags & STACK_SIZE_PARAM_IS_A_RESERVATION != 0 && stack_size != 0 {
+        stack_size
+    } else {
+        stack_size.max(WIN64_WORKER_STACK_BYTES)
+    };
     let status = unsafe {
         aluminos_libc_thread_create(
-            WIN64_WORKER_STACK_BYTES,
+            reserve,
             run_win64_pthread_worker,
             raw_job.cast(),
             &mut pt,
@@ -517,10 +721,19 @@ pub(crate) fn spawn_win64_thread_ex(start_routine: u64, param: u64, out_tid: *mu
     };
     if status != 0 {
         unsafe { drop(Box::from_raw(raw_job)) };
+        if let Some(p) = ACTIVE.lock().as_mut() {
+            p.suspended_starts.close(handle);
+        }
+        if let Some(sync) = SYNC_ENGINE.lock().as_mut() {
+            sync.close_handle(handle);
+        }
         finish_worker_tid(tid, 1);
         return fail("libc-thread-create", format_args!("{status}"));
     }
     unsafe {
+        if !out_tid.is_null() {
+            out_tid.write(tid as u32);
+        }
         let _ = pthread_detach(pt);
     }
     handle
@@ -653,6 +866,7 @@ fn run_win64_worker(job: PendingWorker) {
 
 struct LaunchJob {
     path: String,
+    args: Vec<String>,
     source: u64,
 }
 
@@ -661,7 +875,7 @@ unsafe extern "C" fn run_win64_process_thread(arg: *mut c_void) -> *mut c_void {
     let job = unsafe { Box::from_raw(arg.cast::<LaunchJob>()) };
     if let Some(env) = HOST_ENV.get() {
         let start_ns = Host::now_ns(env.host);
-        match run_pe_file(env, &job.path, job.source) {
+        match run_pe_file(env, &job.path, &job.args, job.source) {
             Ok(code) => {
                 let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
                 crate::application_runtime::log_line(format_args!(
@@ -689,7 +903,8 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
         ));
         return false;
     }
-    let raw = arguments.split(|&b| b == 0).next().unwrap_or(&[]);
+    let mut tokens = arguments.split(|&b| b == 0);
+    let raw = tokens.next().unwrap_or(&[]);
     let path = if raw.is_empty() {
         "/native/win64/hello_pe.exe"
     } else {
@@ -703,11 +918,20 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
             }
         }
     };
-    if !path.starts_with("/native/win64/") || path.split('/').any(|seg| seg == "..") {
+    if !(path.starts_with("/native/win64/") || path.starts_with("/native/games/"))
+        || path.split('/').any(|seg| seg == "..") {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-run path={path} error=path-outside-native-win64"
         ));
         return false;
+    }
+    let mut args = Vec::new();
+    for token in tokens.filter(|token| !token.is_empty()) {
+        let Ok(arg) = core::str::from_utf8(token) else {
+            crate::application_runtime::log_line(format_args!("AluminOS: win64-run error=invalid-utf8"));
+            return false;
+        };
+        args.push(String::from(arg));
     }
     if HOST_ENV.get().is_none() {
         crate::application_runtime::log_line(format_args!(
@@ -727,6 +951,7 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
     let source = crate::shell_native::aluminos_shell_launch_source_v1();
     let raw_job = Box::into_raw(Box::new(LaunchJob {
         path: String::from(path),
+        args,
         source,
     }));
     let mut handle = ptr::null_mut();
@@ -786,8 +1011,14 @@ fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
         .open(path.as_bytes(), read_options())
         .map_err(|_| "ext4-open-failed")?;
     let mut bytes = Vec::new();
+    if let Ok(metadata) = backend.metadata(&handle) {
+        if metadata.length > MAX_FILE_BYTES as u64 {
+            return Err("pe-too-large");
+        }
+        bytes.try_reserve_exact(metadata.length as usize).map_err(|_| "pe-buffer-alloc-failed")?;
+    }
     let mut offset = 0u64;
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 1024 * 1024];
     loop {
         let got = backend
             .read_at(&handle, offset, &mut chunk)
@@ -795,12 +1026,41 @@ fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
         if got == 0 {
             break;
         }
-        if bytes.len().saturating_add(got) > 128 * 1024 * 1024 {
+        if bytes.len().saturating_add(got) > MAX_FILE_BYTES {
             return Err("pe-too-large");
         }
+        bytes.try_reserve(got).map_err(|_| "pe-buffer-alloc-failed")?;
         bytes.extend_from_slice(&chunk[..got]);
         offset += got as u64;
     }
+    Ok(bytes)
+}
+
+fn read_ext4_exact(
+    dst: &mut [u8],
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<usize, &'static str>,
+) -> Result<(), &'static str> {
+    let mut offset = 0;
+    while offset < dst.len() {
+        let end = (offset + EXT4_READ_CHUNK).min(dst.len());
+        let got = read_at(offset as u64, &mut dst[offset..end])?;
+        if got == 0 || got > end - offset {
+            return Err("ext4-read-failed");
+        }
+        offset += got;
+    }
+    Ok(())
+}
+
+fn read_ext4_file_mapped(path: &str) -> Result<Ext4FileBuf, &'static str> {
+    let backend = get_backend()?;
+    let handle = backend.open(path.as_bytes(), read_options()).map_err(|_| "ext4-open-failed")?;
+    let metadata = backend.metadata(&handle).map_err(|_| "ext4-metadata-failed")?;
+    let len = usize::try_from(metadata.length).map_err(|_| "pe-too-large")?;
+    let mut bytes = Ext4FileBuf::zeroed(len)?;
+    read_ext4_exact(&mut bytes, |offset, dst| {
+        backend.read_at(&handle, offset, dst).map_err(|_| "ext4-read-failed")
+    })?;
     Ok(bytes)
 }
 
@@ -834,6 +1094,36 @@ fn win32_from_access(access: ReservationAccess, guard: bool) -> u32 {
         ReservationAccess::ReadExecute => PAGE_EXECUTE_READ,
     };
     if guard { base | PAGE_GUARD } else { base }
+}
+
+fn commit_pe_backing(env: &HostEnv, res: &mut OwnedReservation, pages: usize) -> Result<(), &'static str> {
+    let mut done = 0;
+    while done < pages {
+        let mut count = (pages - done).min(511);
+        let backing = loop {
+            match env.frames.allocate(count as u64, 1) {
+                Ok(backing) => break backing,
+                Err(_) if count > 1 => count /= 2,
+                Err(_) => return Err("frame-alloc-failed"),
+            }
+        };
+        env.host.commit_owned(res, done as u64 * PAGE_BYTES, backing)
+            .map_err(|_| "commit-owned-failed")?;
+        done += count;
+    }
+    Ok(())
+}
+
+fn protect_pe_pages(env: &HostEnv, res: &mut OwnedReservation, pages: &[ReservationAccess]) -> Result<(), &'static str> {
+    let mut offset = 0;
+    for run in pages.chunk_by(|a, b| a == b) {
+        let bytes = run.len() as u64 * PAGE_BYTES;
+        if run[0] != ReservationAccess::ReadWrite {
+            env.host.protect_reserved(res, offset, bytes, run[0]).map_err(|_| "pe-protect-failed")?;
+        }
+        offset += bytes;
+    }
+    Ok(())
 }
 
 fn commit_zeroed_range(
@@ -892,7 +1182,7 @@ fn basename_lower(raw: &str) -> String {
     out
 }
 
-fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, Vec<u8>)> {
+fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, Ext4FileBuf)> {
     let base = dll_name
         .rsplit(|c| c == '\\' || c == '/')
         .next()
@@ -914,7 +1204,7 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, Vec<u8>)>
         candidates.push(alloc::format!("/native/win64/{lower}"));
     }
     for cand in candidates {
-        if let Ok(bytes) = read_ext4_file(&cand) {
+        if let Ok(bytes) = read_ext4_file_mapped(&cand) {
             return Some((cand, bytes));
         }
     }
@@ -962,6 +1252,10 @@ fn resolve_loaded_module_export(
     }
 }
 
+fn resolve_win32_ordinal(dll: &str, ordinal: u16) -> Option<u64> {
+    Cp2077Api::lookup_ordinal(dll, ordinal).map(crate::win64_cp2077::resolve_cp2077_symbol)
+}
+
 fn resolve_import_symbol(
     dll: &str,
     sym: ImportSymbol<'_>,
@@ -969,15 +1263,15 @@ fn resolve_import_symbol(
     depth: usize,
 ) -> Option<u64> {
     if let ImportSymbol::Name(name) = sym {
-        if is_vulkan_dll(dll) {
-            return resolve_vulkan_proc(ptr::null_mut(), name);
-        }
-        if is_crt_dll(dll) {
-            return crate::win64_crt::resolve_ucrt_symbol(name);
+        if is_vulkan_dll(dll) || is_crt_dll(dll) {
+            return resolve_win32_symbol(dll, name);
         }
         if let Some(addr) = resolve_win32_symbol(dll, name) {
             return Some(addr);
         }
+    }
+    if let ImportSymbol::Ordinal(ord) = sym {
+        if let Some(addr) = resolve_win32_ordinal(dll, ord) { return Some(addr); }
     }
     let target_name = basename_lower(dll);
     let existing_base = ACTIVE.lock().as_ref().and_then(|p| {
@@ -1020,7 +1314,7 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
     }
 
     let mut image_res = env.host.reserve_owned(image_bytes, 65536).ok()?;
-    if commit_zeroed_range(env, &mut image_res, 0, image_pages).is_err() {
+    if commit_pe_backing(env, &mut image_res, image_pages).is_err() {
         if let Ok(r) = env.host.retire_reserved(image_res) {
             r.release();
         }
@@ -1029,37 +1323,42 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
     let load_base = image_res.address();
 
     let mut missing_import: Option<String> = None;
-    let plan = match LoadedImagePlan::prepare(&pe, load_base, &mut |imp_dll, sym| {
-        match resolve_import_symbol(imp_dll, sym, teb_va, 0) {
-            Some(addr) => Some(addr),
-            None => {
-                if missing_import.is_none() {
-                    missing_import = Some(alloc::format!("{lower} -> {imp_dll}!{sym:?}"));
+    let plan = {
+        // SAFETY: image_res has `image_bytes >= pe.size_of_image` committed RW pages exclusively owned here.
+        let image_dest = unsafe {
+            core::slice::from_raw_parts_mut(load_base as *mut u8, pe.size_of_image as usize)
+        };
+        match LoadedImagePlan::prepare_into(&pe, load_base, image_dest, &mut |imp_dll, sym| {
+            match resolve_import_symbol(imp_dll, sym, teb_va, 0) {
+                Some(addr) => Some(addr),
+                None => {
+                    if missing_import.is_none() {
+                        missing_import = Some(alloc::format!("{lower} -> {imp_dll}!{sym:?}"));
+                    }
+                    None
                 }
-                None
             }
-        }
-    }) {
-        Ok(p) => p,
-        Err(err) => {
-            if let Some(m) = missing_import {
+        }) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(m) = missing_import {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-dll-missing-import {m}"
+                    ));
+                }
                 crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-dll-missing-import {m}"
+                    "AluminOS: win64-dll-prepare-error dll={lower} err={err:?}"
                 ));
+                if let Ok(r) = env.host.retire_reserved(image_res) {
+                    r.release();
+                }
+                return None;
             }
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-dll-prepare-error dll={lower} err={err:?}"
-            ));
-            if let Ok(r) = env.host.retire_reserved(image_res) {
-                r.release();
-            }
-            return None;
         }
     };
 
-    unsafe {
-        ptr::copy_nonoverlapping(plan.image.as_ptr(), load_base as *mut u8, plan.image.len());
-    }
+    drop(pe);
+    drop(raw);
 
     let mut page_access = vec![ReservationAccess::ReadOnly; image_pages];
     for (span, sec_access) in &plan.protections {
@@ -1070,19 +1369,11 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
             *slot = target;
         }
     }
-    for (idx, &access) in page_access.iter().enumerate() {
-        if access != ReservationAccess::ReadWrite {
-            if env
-                .host
-                .protect_reserved(&mut image_res, (idx as u64) * PAGE_BYTES, PAGE_BYTES, access)
-                .is_err()
-            {
-                if let Ok(r) = env.host.retire_reserved(image_res) {
-                    r.release();
-                }
-                return None;
-            }
+    if protect_pe_pages(env, &mut image_res, &page_access).is_err() {
+        if let Ok(r) = env.host.retire_reserved(image_res) {
+            r.release();
         }
+        return None;
     }
 
     let mut tls_callbacks = Vec::new();
@@ -1166,7 +1457,44 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
     Some(load_base)
 }
 
-fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'static str> {
+fn pe_command_line(path: &str, args: &[String]) -> String {
+    let mut line = String::new();
+    for arg in core::iter::once(path).chain(args.iter().map(String::as_str)) {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if !arg.contains([' ', '\t', '"']) {
+            line.push_str(arg);
+            continue;
+        }
+        line.push('"');
+        let mut slashes = 0;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                slashes += 1;
+                continue;
+            }
+            let escapes = if ch == '"' { 2 * slashes + 1 } else { slashes };
+            line.extend(core::iter::repeat_n('\\', escapes));
+            line.push(ch);
+            slashes = 0;
+        }
+        line.extend(core::iter::repeat_n('\\', 2 * slashes));
+        line.push('"');
+    }
+    line
+}
+
+#[cfg(test)]
+#[test]
+fn game_command_line_preserves_windows_argument_boundaries() {
+    let path = "/native/games/Cyberpunk 2077/bin/x64/Cyberpunk2077.exe";
+    let args = ["--benchmark", "two words", r#"a"b"#, r"C:\game data\"].map(String::from);
+    assert_eq!(pe_command_line(path, &args),
+        r#""/native/games/Cyberpunk 2077/bin/x64/Cyberpunk2077.exe" --benchmark "two words" "a\"b" "C:\game data\\""#);
+}
+
+fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -> Result<u32, &'static str> {
     if PROCESS_EXITING.load(Ordering::Acquire) {
         if LIVE_WORKERS.load(Ordering::Acquire) != 0 {
             return Err("win64-drain-pending");
@@ -1178,7 +1506,7 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
     }
     PROCESS_EXITING.store(false, Ordering::Release);
     crate::win64_crt::reset_crt_state();
-    let raw = read_ext4_file(path)?;
+    let raw = read_ext4_file_mapped(path)?;
     let pe = PeImage::parse(&raw).map_err(|_| "pe-parse-failed")?;
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
     if image_bytes == 0 || image_bytes > 128 * 1024 * 1024 {
@@ -1190,7 +1518,7 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
         .host
         .reserve_owned(image_bytes, 65536)
         .map_err(|_| "reserve-image-failed")?;
-    if let Err(err) = commit_zeroed_range(env, &mut image_res, 0, image_pages) {
+    if let Err(err) = commit_pe_backing(env, &mut image_res, image_pages) {
         if let Ok(retired) = env.host.retire_reserved(image_res) {
             retired.release();
         }
@@ -1208,10 +1536,8 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
     peb.process_heap = PROCESS_HEAP_HANDLE;
     let peb_va = (&*peb as *const Peb) as u64;
 
-    let stack_marker = 0u64;
-    let sp = (&stack_marker as *const u64) as u64;
-    let stack_base = (sp + 0x10000) & !0xfff;
-    let stack_limit = stack_base.saturating_sub(WIN64_MAIN_STACK_BYTES as u64);
+    let stack = native_stack_bounds();
+    let (stack_limit, stack_base) = stack.as_ref().map_or((0, 0), |r| (r.start, r.end));
     let mut teb = Box::new(Teb::init(0, peb_va, stack_base, stack_limit, pid, tid));
     let teb_va = (&*teb as *const Teb) as u64;
     teb.self_ptr = teb_va;
@@ -1221,9 +1547,10 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
     let exe_dir = path
         .rfind('/')
         .map_or_else(|| String::from("/native/win64"), |i| String::from(&path[..i]));
-    let mut cmd_line_a = path.as_bytes().to_vec();
+    let command_line = pe_command_line(path, args);
+    let mut cmd_line_a = command_line.as_bytes().to_vec();
     cmd_line_a.push(0);
-    let mut cmd_line_w: Vec<u16> = path.encode_utf16().collect();
+    let mut cmd_line_w: Vec<u16> = command_line.encode_utf16().collect();
     cmd_line_w.push(0);
 
     let mut env_vars = BTreeMap::new();
@@ -1245,13 +1572,23 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
         vk_devices: Vec::new(),
         windows: WindowManager::new(),
         native_window_ids: Vec::new(),
+        window_owners: BTreeMap::new(),
         modules: Vec::new(),
+        suspended_starts: SuspendedStarts::default(),
+        stacks: stack.into_iter().map(|r| (teb_va, r)).collect(),
         module_tls: Vec::new(),
         next_tls_slot: 0,
         mappings: BTreeMap::new(),
-        current_dir: String::from("C:\\native\\win64"),
+        current_dir: alloc::format!("C:{}", exe_dir.replace('/', "\\")),
         exe_path: String::from(path),
         exe_dir,
+        searches: BTreeMap::new(),
+        next_search: 0x7ffe_0000_0000,
+        std_handles: [CONSOLE_STDIN_HANDLE,CONSOLE_STDOUT_HANDLE,CONSOLE_STDERR_HANDLE],
+        error_mode: 0,
+        socket_errors: BTreeMap::new(),
+        address_strings: BTreeMap::new(),
+        affinity_masks: BTreeMap::new(),
         env_vars,
         env_cstrs: BTreeMap::new(),
         tls_template: Vec::new(),
@@ -1293,43 +1630,47 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
     }
 
     let mut missing_import: Option<String> = None;
-    let plan = match LoadedImagePlan::prepare(&pe, load_base, &mut |dll, sym| {
-        match resolve_import_symbol(dll, sym, teb_va, 0) {
-            Some(addr) => Some(addr),
-            None => {
-                if missing_import.is_none() {
-                    missing_import = Some(alloc::format!("{dll}!{sym:?}"));
+    let plan = {
+        // SAFETY: image_res has `image_bytes >= pe.size_of_image` committed RW pages exclusively owned here.
+        let image_dest = unsafe {
+            core::slice::from_raw_parts_mut(load_base as *mut u8, pe.size_of_image as usize)
+        };
+        match LoadedImagePlan::prepare_into(&pe, load_base, image_dest, &mut |dll, sym| {
+            match resolve_import_symbol(dll, sym, teb_va, 0) {
+                Some(addr) => Some(addr),
+                None => {
+                    if missing_import.is_none() {
+                        missing_import = Some(alloc::format!("{dll}!{sym:?}"));
+                    }
+                    None
                 }
-                None
             }
-        }
-    }) {
-        Ok(p) => p,
-        Err(err) => {
-            if let Some(m) = missing_import {
+        }) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(m) = missing_import {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-missing-import {m}"
+                    ));
+                }
                 crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-missing-import {m}"
+                    "AluminOS: win64-prepare-error {err:?}"
                 ));
+                if let Ok(retired) = env.host.retire_reserved(image_res) {
+                    retired.release();
+                }
+                clear_pf_handler();
+                *SYNC_ENGINE.lock() = None;
+                if let Some(finished) = ACTIVE.lock().take() {
+                    finished.retire_all(env.host);
+                }
+                return Err("pe-prepare-failed");
             }
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-prepare-error {err:?}"
-            ));
-            if let Ok(retired) = env.host.retire_reserved(image_res) {
-                retired.release();
-            }
-            clear_pf_handler();
-            *SYNC_ENGINE.lock() = None;
-            if let Some(finished) = ACTIVE.lock().take() {
-                finished.retire_all(env.host);
-            }
-            return Err("pe-prepare-failed");
         }
     };
 
-    // SAFETY: image_res has `image_bytes >= plan.image.len()` committed RW pages exclusively owned here.
-    unsafe {
-        ptr::copy_nonoverlapping(plan.image.as_ptr(), load_base as *mut u8, plan.image.len());
-    }
+    drop(pe);
+    drop(raw);
 
     let mut page_access = vec![ReservationAccess::ReadOnly; image_pages];
     for (span, sec_access) in &plan.protections {
@@ -1340,24 +1681,16 @@ fn run_pe_file(env: &HostEnv, path: &str, launch_source: u64) -> Result<u32, &'s
             *slot = target;
         }
     }
-    for (idx, &access) in page_access.iter().enumerate() {
-        if access != ReservationAccess::ReadWrite {
-            if env
-                .host
-                .protect_reserved(&mut image_res, (idx as u64) * PAGE_BYTES, PAGE_BYTES, access)
-                .is_err()
-            {
-                if let Ok(retired) = env.host.retire_reserved(image_res) {
-                    retired.release();
-                }
-                clear_pf_handler();
-                *SYNC_ENGINE.lock() = None;
-                if let Some(finished) = ACTIVE.lock().take() {
-                    finished.retire_all(env.host);
-                }
-                return Err("pe-protect-failed");
-            }
+    if protect_pe_pages(env, &mut image_res, &page_access).is_err() {
+        if let Ok(retired) = env.host.retire_reserved(image_res) {
+            retired.release();
         }
+        clear_pf_handler();
+        *SYNC_ENGINE.lock() = None;
+        if let Some(finished) = ACTIVE.lock().take() {
+            finished.retire_all(env.host);
+        }
+        return Err("pe-protect-failed");
     }
 
     let mut tls_callbacks = Vec::new();
@@ -1581,6 +1914,23 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
         let Some(proc_state) = guard.as_mut() else {
             return 0;
         };
+        if frame.rip == 0 {
+            let caller = frame.rsp.checked_add(8).filter(|&end| {
+                frame.rsp != 0 && (proc_state.stacks.get(&frame.teb_va)
+                    .is_some_and(|stack| frame.rsp >= stack.start && end <= stack.end)
+                    || env.host.normal_physical_extent(aluminos_memory::VirtAddr::new(frame.rsp), 8)
+                        .ok().flatten().is_some())
+            })
+            // SAFETY: the complete interrupted stack word is in a known stack or normal RW mapping.
+            .map(|_| unsafe { (frame.rsp as *const u64).read_unaligned() });
+            let (name, rva) = caller.and_then(|addr| proc_state.modules.iter()
+                .find(|m| (m.base..m.end).contains(&addr))
+                .map(|m| (m.name.as_str(), addr - m.base))).unwrap_or(("unknown", 0));
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-null-call caller={name}+{rva:#x} rip=0 rsp={:#x} rcx={:#x} rdx={:#x}",
+                frame.rsp, frame.rcx, frame.rdx
+            ));
+        }
         let mut code = STATUS_ACCESS_VIOLATION;
         for region in &mut proc_state.regions {
             if region.contains(fault_addr) {
@@ -1838,6 +2188,9 @@ fn lookup_builtin_module(raw: &str) -> Option<(&'static str, u64)> {
         .rsplit(|c| c == '\\' || c == '/')
         .next()
         .unwrap_or(raw);
+    if let Some(entry) = EXTRA_MODULES.iter().find(|(dll, _)| base.eq_ignore_ascii_case(dll) || base.eq_ignore_ascii_case(&dll[..dll.len()-4])) {
+        return Some(*entry);
+    }
     let stem = base
         .strip_suffix(".dll")
         .or_else(|| base.strip_suffix(".DLL"))
@@ -1896,7 +2249,7 @@ fn builtin_dll_for_hmod(hmod: u64) -> Option<&'static str> {
         HMOD_SETUPAPI => Some("setupapi.dll"),
         HMOD_VERSION => Some("version.dll"),
         HMOD_PATH => Some("api-ms-win-core-path-l1-1-0.dll"),
-        _ => None,
+        _ => EXTRA_MODULES.iter().find(|(_, handle)| *handle == hmod).map(|(dll, _)| *dll),
     }
 }
 
@@ -1945,6 +2298,8 @@ fn vulkan_int_arity(name: &str) -> u8 {
         | "vkCmdBindVertexBuffers2EXT"
         | "vkCmdPushDescriptorSetKHR"
         | "vkGetPhysicalDeviceSparseImageFormatProperties" => 5,
+        "vkGetPhysicalDeviceSurfaceCapabilities2KHR" => 3,
+        "vkGetPhysicalDeviceSurfaceFormats2KHR" => 4,
         // Explicit <=4-arg hot commands
         "vkDeviceWaitIdle"
         | "vkQueueWaitIdle"
@@ -2097,9 +2452,16 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         return resolve_vulkan_proc(ptr::null_mut(), name);
     }
     if is_crt_dll(dll) {
+        if name == "_beginthreadex" {
+            return Some(win32_begin_thread_ex as *const () as u64);
+        }
         return crate::win64_crt::resolve_ucrt_symbol(name);
     }
-    let api = Win32Api::lookup(dll, name)?;
+    let Some(api) = Win32Api::lookup(dll, name) else {
+        return Cp2077Api::lookup(dll, name)
+            .map(crate::win64_cp2077::resolve_cp2077_symbol)
+            .or_else(|| crate::win64_cp2077::extra_symbol(dll, name));
+    };
     Some(match api {
         Win32Api::GetStdHandle => win32_get_std_handle as *const () as u64,
         Win32Api::WriteFile => win32_write_file as *const () as u64,
@@ -2127,9 +2489,8 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
             win32_get_system_time as *const () as u64
         }
         Win32Api::RtlDllShutdownInProgress => win32_zero_0 as *const () as u64,
-        Win32Api::SetThreadDescription | Win32Api::GetHandleInformation => {
-            win32_zero_2 as *const () as u64
-        }
+        Win32Api::SetThreadDescription => win32_zero_2 as *const () as u64,
+        Win32Api::GetHandleInformation => win32_get_handle_information as *const () as u64,
         Win32Api::NtQueryTimerResolution => win32_nt_query_timer_resolution as *const () as u64,
         Win32Api::NtSetTimerResolution => win32_nt_set_timer_resolution as *const () as u64,
         Win32Api::NtDelayExecution => win32_nt_delay_execution as *const () as u64,
@@ -2162,7 +2523,7 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::CreateThread => win32_create_thread as *const () as u64,
         Win32Api::ExitThread => win32_exit_process as *const () as u64,
         Win32Api::GetExitCodeThread => win32_get_exit_code_thread as *const () as u64,
-        Win32Api::ResumeThread => win32_one_1 as *const () as u64,
+        Win32Api::ResumeThread => win32_resume_thread as *const () as u64,
         Win32Api::SuspendThread => win32_zero_1 as *const () as u64,
         Win32Api::CreateEventA | Win32Api::CreateEventW => win32_create_event as *const () as u64,
         Win32Api::SetEvent => win32_set_event as *const () as u64,
@@ -2284,7 +2645,7 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::GetFileAttributesW => win32_get_file_attributes_w as *const () as u64,
         Win32Api::FindFirstFileA => win32_invalid_handle_2 as *const () as u64,
         Win32Api::FindNextFileA => win32_zero_2 as *const () as u64,
-        Win32Api::FindClose => win32_one_1 as *const () as u64,
+        Win32Api::FindClose => crate::win64_cp2077::find_close_address(),
         Win32Api::DeleteFileA => win32_zero_1 as *const () as u64,
         Win32Api::SetEndOfFile => win32_one_1 as *const () as u64,
         Win32Api::MultiByteToWideChar => win32_mb_to_wc as *const () as u64,
@@ -2434,15 +2795,22 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
     })
 }
 
+fn sync_handle_exists(sync: &mut NtSyncEngine, handle: u64) -> bool {
+    // The thread query also recognizes exited threads until the handle is closed.
+    if sync.get_thread_exit_code(handle).is_ok() {
+        return true;
+    }
+    // Validate other object types without polling or consuming their wait state.
+    // The caller holds the table lock for the lifetime of the temporary alias.
+    sync.duplicate_handle(handle).is_some_and(|alias| sync.close_handle(alias))
+}
+
 // --- Win32 M0+M1 ABI thunks ---
 win64_fn! {
 fn win32_get_std_handle(kind: u32) -> u64 {
-    match kind {
-        STD_INPUT_HANDLE => CONSOLE_STDIN_HANDLE,
-        STD_OUTPUT_HANDLE => CONSOLE_STDOUT_HANDLE,
-        STD_ERROR_HANDLE => CONSOLE_STDERR_HANDLE,
-        _ => INVALID_HANDLE_VALUE,
-    }
+    let index = STD_INPUT_HANDLE.wrapping_sub(kind) as usize;
+    if index >= 3 { return INVALID_HANDLE_VALUE; }
+    crate::win64_cp2077::kernel(|_| ACTIVE.lock().as_ref().map_or(INVALID_HANDLE_VALUE, |p| p.std_handles[index]))
 }
 
 fn win32_write_file(
@@ -2876,13 +3244,36 @@ fn win32_virtual_protect(
 
 fn win32_create_thread(
     _sec: u64,
-    _stack_size: usize,
+    stack_size: usize,
     start_routine: u64,
     param: u64,
-    _flags: u32,
+    flags: u32,
     out_tid: *mut u32,
 ) -> u64 {
-    unsafe { with_kernel_gs(|_| spawn_win64_thread_ex(start_routine, param, out_tid)) }
+    let handle = crate::win64_cp2077::kernel(|_| spawn_win64_thread(start_routine, param, out_tid, stack_size, flags));
+    if handle == 0 {
+        win32_set_last_error(if start_routine == 0 { 87 } else { 8 });
+    }
+    handle
+}
+
+fn win32_begin_thread_ex(sec: u64, stack_size: u32, entry: u64, arg: u64, flags: u32, tid: *mut u32) -> u64 {
+    win32_create_thread(sec, stack_size as usize, entry, arg, flags, tid)
+}
+
+fn win32_resume_thread(handle: u64) -> u32 {
+    worker_wait(|_| {
+        let resumed = ACTIVE.lock().as_mut().and_then(|p| p.suspended_starts.resume(handle));
+        if let Some(tid) = resumed {
+            wake_tids(&[tid]);
+            return 1;
+        }
+        if SYNC_ENGINE.lock().as_ref().is_some_and(|s| s.get_thread_exit_code(handle).is_ok()) {
+            0
+        } else {
+            u32::MAX
+        }
+    })
 }
 
 fn win32_get_exit_code_thread(handle: u64, out_code: *mut u32) -> i32 {
@@ -3036,7 +3427,11 @@ fn win32_release_semaphore(handle: u64, release_count: i32, prev_count: *mut i32
 }
 
 fn win32_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
-    worker_wait(|tid| wait_objects_impl(&[handle], false, timeout_ms, tid))
+    let result = worker_wait(|tid| wait_objects_impl(&[handle], false, timeout_ms, tid));
+    if result == WAIT_FAILED {
+        win32_set_last_error(6); // ERROR_INVALID_HANDLE
+    }
+    result
 }
 
 fn win32_wait_for_single_object_ex(handle: u64, timeout_ms: u32, _alertable: i32) -> u32 {
@@ -3068,6 +3463,25 @@ fn win32_wait_for_multiple_objects_ex(
     win32_wait_for_multiple_objects(count, handles_ptr, wait_all, timeout_ms)
 }
 
+fn win32_get_handle_information(handle: u64, flags: *mut u32) -> i32 {
+    if flags.is_null() {
+        win32_set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let valid = crate::win64_cp2077::kernel(|_| {
+        matches!(handle, CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE)
+            || ACTIVE.lock().as_ref().is_some_and(|p| p.mappings.contains_key(&handle))
+            || SYNC_ENGINE.lock().as_mut().is_some_and(|sync| sync_handle_exists(sync, handle))
+    });
+    if !valid {
+        win32_set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    // Runtime handles currently have neither inherit nor protect-from-close set.
+    unsafe { flags.write(0) };
+    1
+}
+
 fn win32_close_handle(handle: u64) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
@@ -3076,6 +3490,10 @@ fn win32_close_handle(handle: u64) -> i32 {
                 CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE
             ) {
                 return 1;
+            }
+            let mut active = ACTIVE.lock();
+            if let Some(p) = active.as_mut() {
+                p.suspended_starts.close(handle);
             }
             let closed = SYNC_ENGINE
                 .lock()
@@ -3104,6 +3522,7 @@ fn win32_duplicate_handle(
                 dst_handle.write(u64::MAX);
                 return 1;
             }
+            let mut active = ACTIVE.lock();
             let dup = if src_handle == u64::MAX - 1 {
                 let tid = current_win64_tid(teb_va);
                 SYNC_ENGINE
@@ -3117,6 +3536,9 @@ fn win32_duplicate_handle(
                     .and_then(|s| s.duplicate_handle(src_handle))
             };
             if let Some(h) = dup {
+                if let Some(p) = active.as_mut() {
+                    p.suspended_starts.duplicate(src_handle, h);
+                }
                 dst_handle.write(h);
                 1
             } else {
@@ -3256,7 +3678,7 @@ fn win32_sleep_cv_srw(cv_va: u64, srw_va: u64, timeout_ms: u32, flags: u32) -> i
         let observed = SYNC_EPOCH.load(Ordering::Acquire);
         let woken = {
             let mut lock = SYNC_ENGINE.lock();
-            let Some(sync) = lock.as_mut() else { return 0 };
+            let Some(sync) = lock.as_mut() else { return None };
             sync.cv_register_waiter(cv_va, tid);
             if shared {
                 sync.srw_release_shared(srw_va)
@@ -3274,54 +3696,121 @@ fn win32_sleep_cv_srw(cv_va: u64, srw_va: u64, timeout_ms: u32, flags: u32) -> i
                 .get()
                 .map(|e| Host::now_ns(e.host).saturating_add(u64::from(timeout_ms) * 1_000_000))
         };
-        if let (Some(tok), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
-            let _ = home.wait(tok, deadline, &mut || {
+        let timed_out = if let (Some(tok), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
+            home.wait(tok, deadline, &mut || {
                 !worker_exiting(tid) && SYNC_EPOCH.load(Ordering::Acquire) == observed
-            });
-        }
+            }) == aluminos_scheduler::WaitResult::TimedOut
+        } else {
+            timeout_ms == 0
+        };
         if let Some(sync) = SYNC_ENGINE.lock().as_mut() {
             sync.cv_unregister_waiter(cv_va, tid);
         }
-        1
+        Some(timed_out)
     });
-    if result != 0 {
+    if let Some(timed_out) = result {
         if flags & 1 != 0 {
             win32_acquire_srw_shared(srw_va);
         } else {
             win32_acquire_srw_exclusive(srw_va);
         }
+        if timed_out {
+            win32_set_last_error(1460); // ERROR_TIMEOUT
+            return 0;
+        }
+        return 1;
     }
-    result
+    win32_set_last_error(6); // ERROR_INVALID_HANDLE
+    0
 }
 
-fn win32_sleep_cv_cs(cv_va: u64, cs_va: u64, timeout_ms: u32) -> i32 {
-    win32_sleep_cv_srw(cv_va, cs_va, timeout_ms, 0)
+fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
+    let result = worker_wait(|tid| {
+        let env = HOST_ENV.get()?;
+        let deadline = (timeout_ms != INFINITE).then(|| {
+            Host::now_ns(env.host).saturating_add(u64::from(timeout_ms) * 1_000_000)
+        });
+        let token = tid_wait_token(tid);
+        let signaled = Arc::new(AtomicBool::new(false));
+        let depth = {
+            let mut engine = SYNC_ENGINE.lock();
+            let sync = engine.as_mut()?;
+            if cs == 0 || cv_va == 0 {
+                return None;
+            }
+            // SAFETY: the caller supplies an initialized CS. Only its owner
+            // accesses the recursion count while the lock word is held.
+            unsafe {
+                let owner = &*((cs + 8) as *const AtomicU64);
+                if owner.load(Ordering::Acquire) != tid.max(1) {
+                    return None;
+                }
+                let count = (cs + 16) as *mut u32;
+                let depth = count.read();
+                sync.cv_register_waiter(cv_va, tid);
+                CS_CV_SIGNALS.lock().insert(tid, signaled.clone());
+                count.write(0);
+                owner.store(0, Ordering::Release);
+                (*(cs as *const AtomicU64)).store(0, Ordering::Release);
+                depth
+            }
+        };
+        let mut pending = || !signaled.load(Ordering::Acquire) && !worker_exiting(tid);
+        while pending() && !deadline.is_some_and(|end| Host::now_ns(env.host) >= end) {
+            if let (Some(tok), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
+                if home.wait(tok, deadline, &mut pending) == aluminos_scheduler::WaitResult::TimedOut {
+                    break;
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        let mut engine = SYNC_ENGINE.lock();
+        if let Some(sync) = engine.as_mut() {
+            sync.cv_unregister_waiter(cv_va, tid);
+        }
+        CS_CV_SIGNALS.lock().remove(&tid);
+        Some((depth, signaled.load(Ordering::Acquire)))
+    });
+    let Some((depth, signaled)) = result else {
+        win32_set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    };
+    while !acquire_cs(cs, depth, false) {
+        worker_wait(|_| core::hint::spin_loop());
+    }
+    if !signaled {
+        win32_set_last_error(1460); // ERROR_TIMEOUT
+    }
+    i32::from(signaled)
+}
+
+fn wake_cv(cv_va: u64, all: bool) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let woken = {
+                let mut engine = SYNC_ENGINE.lock();
+                let Some(sync) = engine.as_mut() else { return };
+                let tids = if all { sync.cv_wake_all(cv_va) } else { sync.cv_wake_one(cv_va) };
+                let signals = CS_CV_SIGNALS.lock();
+                for tid in &tids {
+                    if let Some(signal) = signals.get(tid) {
+                        signal.store(true, Ordering::Release);
+                    }
+                }
+                tids
+            };
+            wake_tids(&woken);
+        });
+    }
 }
 
 fn win32_wake_cv_one(cv_va: u64) {
-    unsafe {
-        with_kernel_gs(|_| {
-            let woken = SYNC_ENGINE
-                .lock()
-                .as_mut()
-                .map(|s| s.cv_wake_one(cv_va))
-                .unwrap_or_default();
-            wake_tids(&woken);
-        });
-    }
+    wake_cv(cv_va, false);
 }
 
 fn win32_wake_cv_all(cv_va: u64) {
-    unsafe {
-        with_kernel_gs(|_| {
-            let woken = SYNC_ENGINE
-                .lock()
-                .as_mut()
-                .map(|s| s.cv_wake_all(cv_va))
-                .unwrap_or_default();
-            wake_tids(&woken);
-        });
-    }
+    wake_cv(cv_va, true);
 }
 
 fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeout_ms: u32) -> i32 {
@@ -3621,16 +4110,8 @@ fn win32_global_memory_status_ex(out: *mut u8) -> i32 {
     }
     // SAFETY: MEMORYSTATUSEX is 64 bytes on Win64.
     unsafe {
-        ptr::write_bytes(out, 0, 64);
-        (out as *mut u32).write(64);
-        (out.add(4) as *mut u32).write(25); // 25% load
-        let total = 32u64 * 1024 * 1024 * 1024;
-        (out.add(8) as *mut u64).write(total);
-        (out.add(16) as *mut u64).write(total / 2);
-        (out.add(24) as *mut u64).write(total);
-        (out.add(32) as *mut u64).write(total / 2);
-        (out.add(40) as *mut u64).write(0x7FFF_FFFF_0000);
-        (out.add(48) as *mut u64).write(0x7FFF_0000_0000);
+        out.cast::<[u64; 7]>().write_unaligned(crate::win64_cp2077::memory_status(64));
+        out.add(56).cast::<u64>().write_unaligned(0);
     }
     1
 }
@@ -3804,6 +4285,9 @@ fn win32_get_proc_address(module: u64, name: *const u8) -> u64 {
             }
             if (name as usize) < 0x10000 {
                 let ord = name as usize as u16;
+                if let Some(dll) = builtin_dll_for_hmod(module) {
+                    return resolve_win32_ordinal(dll, ord).unwrap_or(0);
+                }
                 return resolve_loaded_module_export(module, ImportSymbol::Ordinal(ord), teb_va, 0)
                     .unwrap_or(0);
             }
@@ -3980,63 +4464,41 @@ fn win32_init_cs_spin(cs: *mut u8, _spin: u32) -> i32 {
     1
 }
 
-fn win32_enter_cs(cs: u64) {
+fn acquire_cs(cs: u64, depth: u32, blocking: bool) -> bool {
     if cs == 0 {
-        return;
+        return false;
     }
     unsafe {
         with_kernel_gs(|teb_va| {
             let tid = current_win64_tid(teb_va).max(1);
-            let owner_ptr = (cs + 8) as *const AtomicU64;
-            let count_ptr = (cs + 16) as *mut u32;
-            if (*owner_ptr).load(Ordering::Acquire) == tid {
-                let c = count_ptr.read();
-                count_ptr.write(c.saturating_add(1));
-                return;
+            let owner = &*((cs + 8) as *const AtomicU64);
+            let count = (cs + 16) as *mut u32;
+            if owner.load(Ordering::Acquire) == tid {
+                count.write(count.read().saturating_add(depth));
+                return true;
             }
-            let srw_ptr = cs as *const AtomicU64;
+            let lock = &*(cs as *const AtomicU64);
             loop {
-                if (*srw_ptr)
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    (*owner_ptr).store(tid, Ordering::Release);
-                    count_ptr.write(1);
-                    return;
+                if lock.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    owner.store(tid, Ordering::Release);
+                    count.write(depth);
+                    return true;
+                }
+                if !blocking {
+                    return false;
                 }
                 core::hint::spin_loop();
             }
-        });
+        })
     }
 }
 
+fn win32_enter_cs(cs: u64) {
+    acquire_cs(cs, 1, true);
+}
+
 fn win32_try_enter_cs(cs: u64) -> i32 {
-    if cs == 0 {
-        return 0;
-    }
-    unsafe {
-        with_kernel_gs(|teb_va| {
-            let tid = current_win64_tid(teb_va).max(1);
-            let owner_ptr = (cs + 8) as *const AtomicU64;
-            let count_ptr = (cs + 16) as *mut u32;
-            if (*owner_ptr).load(Ordering::Acquire) == tid {
-                let c = count_ptr.read();
-                count_ptr.write(c.saturating_add(1));
-                return 1;
-            }
-            let srw_ptr = cs as *const AtomicU64;
-            if (*srw_ptr)
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                (*owner_ptr).store(tid, Ordering::Release);
-                count_ptr.write(1);
-                1
-            } else {
-                0
-            }
-        })
-    }
+    i32::from(acquire_cs(cs, 1, false))
 }
 
 fn win32_leave_cs(cs: u64) {
@@ -4675,13 +5137,13 @@ fn win32_create_window_ex_a(
     y: i32,
     width: i32,
     height: i32,
-    _parent: u64,
+    parent: u64,
     _menu: u64,
     _instance: u64,
     _param: u64,
 ) -> u64 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             let class_name = if class_arg >= 0x10000 {
                 read_ansi_string(class_arg as *const u8, 256)
             } else {
@@ -4698,6 +5160,8 @@ fn win32_create_window_ex_a(
                 y,
                 width,
                 height,
+                current_win64_tid(teb) as u32,
+                parent,
             )
         })
     }
@@ -4712,13 +5176,13 @@ fn win32_create_window_ex_w(
     y: i32,
     width: i32,
     height: i32,
-    _parent: u64,
+    parent: u64,
     _menu: u64,
     _instance: u64,
     _param: u64,
 ) -> u64 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             let class_name = if class_arg >= 0x10000 {
                 read_wide_string(class_arg as *const u16, 256)
             } else {
@@ -4735,6 +5199,8 @@ fn win32_create_window_ex_w(
                 y,
                 width,
                 height,
+                current_win64_tid(teb) as u32,
+                parent,
             )
         })
     }
@@ -4747,6 +5213,7 @@ fn win32_destroy_window(hwnd: u64) -> i32 {
                 let mut guard = ACTIVE.lock();
                 let Some(p) = guard.as_mut() else { return 0 };
                 let id = p.windows.destroy_window(hwnd);
+                p.window_owners.remove(&hwnd);
                 if let Some(nid) = id {
                     p.native_window_ids.retain(|&x| x != nid);
                 }
@@ -5136,14 +5603,7 @@ fn win32_vk_get_instance_proc_addr(instance: *mut c_void, name: *const c_char) -
             let Some(sym) = read_ansi_string(name.cast(), 256) else {
                 return 0;
             };
-            let res = resolve_vulkan_proc(instance, &sym).unwrap_or(0);
-            if res == 0 {
-                crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-vk-gipa-miss inst={:p} sym={sym}",
-                    instance
-                ));
-            }
-            res
+            resolve_vulkan_proc(instance, &sym).unwrap_or(0)
         })
     }
 }
@@ -5176,10 +5636,6 @@ fn win32_vk_get_device_proc_addr(device: *mut c_void, name: *const c_char) -> u6
             c_name.push(0);
             let native = native_gdpa(device, c_name.as_ptr().cast()) as u64;
             if native == 0 {
-                crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-vk-gdpa-miss dev={:p} sym={sym}",
-                    device
-                ));
                 return 0;
             }
             alloc_sysv_int_thunk(native, vulkan_int_arity(&sym)).unwrap_or(0)
@@ -5845,29 +6301,76 @@ fn win32_query_full_process_image_name_w(
 }
 
 fn win32_raise_exception(code: u32, flags: u32, num_args: u32, args: u64) {
+    let last_error = win32_get_last_error();
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
+            let active = ACTIVE.lock();
+            let Some(p) = active.as_ref() else { return };
+            let readable = |addr: u64, len: usize| {
+                let Some(end) = addr.checked_add(len as u64) else { return false };
+                if addr == 0 || len == 0 { return false; }
+                if p.stacks.get(&teb).is_some_and(|s| addr >= s.start && end <= s.end) {
+                    return true;
+                }
+                if let Some(r) = p.regions.iter().find(|r| r.contains(addr)) {
+                    if !r.contains(end - 1) { return false; }
+                    let first = ((addr - r.base()) / PAGE_BYTES) as usize;
+                    let last = ((end - 1 - r.base()) / PAGE_BYTES) as usize;
+                    return (first..=last).all(|i| r.page_committed[i] && !r.page_guard[i]
+                        && r.page_access[i] != ReservationAccess::NoAccess);
+                }
+                HOST_ENV.get().is_some_and(|e| e.host.normal_physical_extent(
+                    aluminos_memory::VirtAddr::new(addr), len as u64).ok().flatten().is_some())
+            };
+            let word = |addr| readable(addr, 8).then(|| (addr as *const u64).read_unaligned());
+            // Match the PE return address to its actual RIP-relative import
+            // call. Other PE pointers in saved registers are not call sites.
+            let sp = aluminos_scheduler::context::stack_pointer() as u64;
+            let caller = p.stacks.get(&teb).filter(|stack| stack.contains(&sp)).and_then(|stack| {
+                (sp..stack.end.saturating_sub(7).min(sp.saturating_add(4096))).step_by(8)
+                    .find_map(|slot| {
+                        let rip = word(slot)?;
+                        let call = rip.checked_sub(6)?;
+                        let module = p.modules.iter().find(|m| call >= m.base && rip <= m.end)?;
+                        if !readable(call, 6) || (call as *const u16).read_unaligned() != 0x15ff {
+                            return None;
+                        }
+                        let disp = ((call + 2) as *const i32).read_unaligned();
+                        let iat = rip.checked_add_signed(i64::from(disp))?;
+                        if iat < module.base || iat.checked_add(8)? > module.end
+                            || word(iat)? != win32_raise_exception as *const () as u64 {
+                            return None;
+                        }
+                        Some((module.name.as_str(), rip - module.base, rip))
+                    })
+            });
+            let (name, rva, rip) = caller.unwrap_or(("unknown", 0, 0));
             crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args}"
+                "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={name}+{rva:#x} rip={rip:#x}"
             ));
-            if code == 0x2047_4343 && num_args >= 1 && args >= 0x10000 {
-                let exc = *(args as *const u64);
-                if exc >= 0x10000 {
-                    // GCC x86_64 SEH _Unwind_Exception is followed by the thrown C++ object
-                    // (e.g., dxvk::DxvkError containing std::string { ptr, len, buf }).
-                    for off in [0x20usize, 0x28, 0x30, 0x38, 0x40] {
-                        let ptr_val = *((exc + off as u64) as *const u64);
-                        let len_val = *((exc + off as u64 + 8) as *const u64);
-                        if ptr_val >= 0x10000 && len_val > 0 && len_val < 512 {
-                            if let Some(s) = read_ansi_string(ptr_val as *const u8, len_val as usize)
-                            {
-                                if s.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t') {
-                                    crate::application_runtime::log_line(format_args!(
-                                        "AluminOS: win64-cxx-exc (+{off:#x}): {s}"
-                                    ));
-                                    break;
-                                }
-                            }
+            if code != 0x2047_4343 || num_args != 1 { return; }
+            // MinGW x64 GCC SEH passes the unwind header. A primary GNU C++
+            // exception has its type_info pointer 0x50 bytes before that header.
+            let Some(exc) = word(args) else { return };
+            if word(exc) != Some(0x474e_5543_432b_2b00) { return; }
+            let Some(name) = exc.checked_sub(0x50).and_then(word)
+                .and_then(|ty| ty.checked_add(8)).and_then(word) else { return };
+            let has_type = |expected: &[u8]| readable(name, expected.len())
+                && core::slice::from_raw_parts(name as *const u8, expected.len()) == expected;
+            let Some(object) = exc.checked_add(0x40) else { return };
+            if has_type(b"St12system_error\0") {
+                if let Some(addr) = object.checked_add(16).filter(|a| readable(*a, 4)) {
+                    let value = (addr as *const i32).read_unaligned();
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-cxx-exc std::system_error code={value} last_error={last_error}"
+                    ));
+                }
+            } else if has_type(b"N4dxvk9DxvkErrorE\0") {
+                if let (Some(data), Some(len)) = (word(object), object.checked_add(8).and_then(word)) {
+                    if (1..512).contains(&len) && readable(data, len as usize) {
+                        let bytes = core::slice::from_raw_parts(data as *const u8, len as usize);
+                        if let Ok(message) = core::str::from_utf8(bytes) {
+                            crate::application_runtime::log_line(format_args!("AluminOS: win64-cxx-exc (+0x40): {message}"));
                         }
                     }
                 }
@@ -5951,27 +6454,21 @@ fn win32_create_file_mapping(
             } else {
                 maximum
             };
-            if size == 0 || size > 128 * 1024 * 1024 {
+            if size == 0 || size > MAX_FILE_BYTES as u64 {
                 return 0;
             }
             let size = size as usize;
-            let mut data = Vec::new();
-            if data.try_reserve_exact(size).is_err() {
-                return 0;
-            }
-            data.resize(size, 0);
+            let Ok(mut data) = Ext4FileBuf::zeroed(size) else { return 0 };
             if let Some((path, file_size)) = backing {
                 let Ok(backend) = get_backend() else { return 0 };
                 let Ok(owned) = backend.open(path.as_bytes(), read_options()) else {
                     return 0;
                 };
                 let end = file_size.min(size as u64) as usize;
-                let mut offset = 0;
-                while offset < end {
-                    match backend.read_at(&owned, offset as u64, &mut data[offset..end]) {
-                        Ok(0) | Err(_) => return 0,
-                        Ok(n) => offset += n,
-                    }
+                if read_ext4_exact(&mut data[..end], |offset, dst| {
+                    backend.read_at(&owned, offset, dst).map_err(|_| "ext4-read-failed")
+                }).is_err() {
+                    return 0;
                 }
             }
             let Some(p) = &mut *ACTIVE.lock() else {
@@ -6278,7 +6775,7 @@ fn file_attributes_common(raw: &str) -> u32 {
     }
 }
 
-fn primary_output_size() -> (u32, u32) {
+pub(crate) fn primary_output_size() -> (u32, u32) {
     let mut out = NativeOutput {
         geometry: Geometry::default(),
         refresh: 0,
@@ -6304,6 +6801,8 @@ fn create_win32_window_common(
     y: i32,
     width: i32,
     height: i32,
+    owner_tid: u32,
+    parent: u64,
 ) -> u64 {
     let wx = if x == CW_USEDEFAULT { 0 } else { x };
     let wy = if y == CW_USEDEFAULT { 0 } else { y };
@@ -6345,6 +6844,7 @@ fn create_win32_window_common(
     if let Some(hwnd) = p.windows.create_window(
         class_id, title, wx, wy, ww, wh, style, ex_style, native_id,
     ) {
+        p.window_owners.insert(hwnd, (owner_tid, parent));
         if native_id != 0 {
             p.native_window_ids.push(native_id);
         }
@@ -6477,5 +6977,328 @@ fn drain_native_input() {
             }
             _ => {}
         }
+    }
+}
+
+// Called by the additional Win64 entry points. Process-state accessors run
+// inside their caller's kernel GS scope. ABI delegates manage GS themselves.
+pub(crate) mod cp2077 {
+    use super::*;
+
+    pub fn alloc(size: usize, zero: bool) -> u64 {
+        win32_heap_alloc(PROCESS_HEAP_HANDLE, if zero { 8 } else { 0 }, size)
+    }
+    pub fn free(address: u64) -> bool {
+        address == 0 || win32_heap_free(PROCESS_HEAP_HANDLE, 0, address) != 0
+    }
+    pub fn error(value: u32) {
+        win32_set_last_error(value);
+    }
+    pub fn pid() -> u32 {
+        win32_get_current_process_id()
+    }
+    pub fn tid() -> u32 {
+        win32_get_current_thread_id()
+    }
+    pub fn exit(code: u32) -> ! {
+        win32_exit_process(code)
+    }
+    pub fn sleep(ms: u32) {
+        win32_sleep(ms)
+    }
+    pub fn event(sec: u64, name: u64, flags: u32) -> u64 {
+        win32_create_event(sec, (flags & 1) as i32, ((flags >> 1) & 1) as i32, name)
+    }
+    pub fn tls_alloc() -> u32 {
+        win32_tls_alloc()
+    }
+    pub fn tls_set(slot: u32, value: u64) -> i32 {
+        win32_tls_set_value(slot, value)
+    }
+    pub fn clock() -> u64 {
+        let mut ticks = 0;
+        win32_get_system_time(&mut ticks);
+        ticks
+    }
+    pub fn memory_usage() -> (u64, u64) {
+        let free = HOST_ENV.get().map_or(0, |env| env.frames.memory_budget().1);
+        let reserved = ACTIVE.lock().as_ref().map_or(0, |p| p.regions.iter().map(VirtualRegion::len).sum());
+        (free, reserved)
+    }
+    pub fn file_metadata(path: &str) -> Option<(u32, u64)> {
+        let backend = get_backend().ok()?;
+        let path = normalize_win_path(path);
+        let meta = backend.path_metadata(path.as_bytes(), true).ok()?;
+        Some((
+            if meta.kind == aluminos_native_services::FileKind::Directory {
+                16
+            } else {
+                128
+            },
+            meta.length,
+        ))
+    }
+    pub fn set_std_handle(kind: u32, handle: u64) -> bool {
+        let index = STD_INPUT_HANDLE.wrapping_sub(kind) as usize;
+        let mut guard = ACTIVE.lock();
+        let Some(slot) = guard.as_mut().and_then(|p| p.std_handles.get_mut(index)) else {
+            return false;
+        };
+        *slot = handle;
+        true
+    }
+    pub fn find_files(pattern: &str) -> Option<u64> {
+        use aluminos_native_services::DirectorySnapshot;
+        let path = normalize_win_path(pattern);
+        let (dir, pattern) = path.rsplit_once('/')?;
+        let dir = if dir.is_empty() { "/" } else { dir };
+        let backend = get_backend().ok()?;
+        let mut options = read_options();
+        options.directory = true;
+        let directory = backend.open(dir.as_bytes(), options).ok()?;
+        let listing = backend.snapshot_directory(&directory).ok()?;
+        let mut entries = Vec::new();
+        for index in 0..listing.len() {
+            let item = listing.entry(index)?;
+            let name = core::str::from_utf8(item.name).ok()?;
+            if !crate::win64_cp2077::matches_filename(pattern, name) {
+                continue;
+            }
+            let (attributes, length) = file_metadata(&alloc::format!("{dir}/{name}"))?;
+            entries.push((String::from(name), attributes, length));
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let mut guard = ACTIVE.lock();
+        let p = guard.as_mut()?;
+        let handle = p.next_search;
+        p.next_search = handle.checked_add(1)?;
+        p.searches.insert(handle, entries.into_iter());
+        Some(handle)
+    }
+    pub fn find_next(handle: u64) -> Option<(String, u32, u64)> {
+        ACTIVE.lock().as_mut()?.searches.get_mut(&handle)?.next()
+    }
+    pub fn find_close(handle: u64) -> bool {
+        ACTIVE
+            .lock()
+            .as_mut()
+            .is_some_and(|p| p.searches.remove(&handle).is_some())
+    }
+    pub fn remove_directory(path: &str) -> bool {
+        get_backend().is_ok_and(|backend| {
+            backend
+                .remove(normalize_win_path(path).as_bytes(), true)
+                .is_ok()
+        })
+    }
+    pub fn socket_error(tid: u32, value: Option<i32>) -> i32 {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            return 10050;
+        };
+        if let Some(error) = value {
+            p.socket_errors.insert(tid, error);
+        }
+        p.socket_errors.get(&tid).copied().unwrap_or(10050)
+    }
+    pub fn address_string(tid: u32, text: &str) -> u64 {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            return 0;
+        };
+        let slot = p
+            .address_strings
+            .entry(tid)
+            .or_insert_with(|| Box::new([0; 16]));
+        slot[..text.len()].copy_from_slice(text.as_bytes());
+        slot[text.len()] = 0;
+        slot.as_ptr() as u64
+    }
+    pub fn modules() -> Vec<(String, u64, u64)> {
+        ACTIVE.lock().as_ref().map_or_else(Vec::new, |p| {
+            p.modules
+                .iter()
+                .map(|m| (m.name.clone(), m.base, m.end - m.base))
+                .collect()
+        })
+    }
+    pub fn file_path(handle: u64) -> Option<String> {
+        SYNC_ENGINE
+            .lock()
+            .as_mut()?
+            .file_mut(handle)
+            .map(|file| file.path.clone())
+    }
+    pub fn environment() -> Option<Vec<u16>> {
+        let guard = ACTIVE.lock();
+        let mut block = Vec::new();
+        for (key, value) in &guard.as_ref()?.env_vars {
+            block.extend(key.encode_utf16());
+            block.push(b'=' as u16);
+            block.extend(value.encode_utf16());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        Some(block)
+    }
+    pub fn set_environment(key: String, value: Option<String>) -> bool {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            return false;
+        };
+        if let Some(value) = value {
+            p.env_vars.insert(key, value);
+        } else {
+            p.env_vars.remove(&key);
+        }
+        true
+    }
+    pub fn error_mode(value: Option<u32>) -> u32 {
+        ACTIVE.lock().as_mut().map_or(0, |p| {
+            let previous = p.error_mode;
+            if let Some(mode) = value {
+                p.error_mode = mode;
+            }
+            previous
+        })
+    }
+    pub fn affinity(thread: u64, mask: u64, active_mask: u64) -> u64 {
+        if mask == 0 || mask & !active_mask != 0 {
+            return 0;
+        }
+        ACTIVE.lock().as_mut().map_or(0, |p| {
+            p.affinity_masks.insert(thread, mask).unwrap_or(active_mask)
+        })
+    }
+    pub fn module_base(pc: u64) -> u64 {
+        ACTIVE.lock().as_ref().map_or(0, |p| {
+            if (p.image_base..p.image_end).contains(&pc) {
+                return p.image_base;
+            }
+            p.modules
+                .iter()
+                .find(|m| (m.base..m.end).contains(&pc))
+                .map_or(0, |m| m.base)
+        })
+    }
+    pub fn window_title(hwnd: u64) -> Option<String> {
+        ACTIVE
+            .lock()
+            .as_ref()?
+            .windows
+            .get(hwnd)
+            .map(|w| w.title.clone())
+    }
+    pub fn window_handles() -> Vec<u64> {
+        ACTIVE.lock().as_ref().map_or_else(Vec::new, |p| p.window_owners.iter()
+            .filter_map(|(&hwnd, &(_, parent))| (parent == 0).then_some(hwnd)).collect())
+    }
+    pub fn window_owner(hwnd: u64) -> Option<(u32,u64)> {
+        ACTIVE.lock().as_ref()?.window_owners.get(&hwnd).copied()
+    }
+    pub fn wndproc(hwnd: u64) -> u64 {
+        ACTIVE
+            .lock()
+            .as_ref()
+            .and_then(|p| p.windows.get(hwnd).map(|w| w.wnd_proc))
+            .unwrap_or(0)
+    }
+    pub fn default_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> i64 {
+        win32_def_window_proc(hwnd, msg, w, l)
+    }
+    pub fn focus(hwnd: u64) -> i32 {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else { return 0; };
+        if p.windows.get(hwnd).is_none() { return 0; }
+        p.windows.foreground_hwnd = hwnd;
+        p.windows.focus_hwnd = hwnd;
+        1
+    }
+    pub fn window_exists(hwnd: u64) -> i32 {
+        win32_is_window(hwnd)
+    }
+    pub fn rect(hwnd: u64, out: *mut WinRect) -> i32 {
+        win32_get_client_rect(hwnd, out)
+    }
+    pub fn cursor() -> WinPoint {
+        let mut point = WinPoint::default();
+        win32_get_cursor_pos(&mut point);
+        point
+    }
+    pub fn console(handle: u64, bytes: &[u8]) -> i32 {
+        win32_write_console_a(
+            handle,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            ptr::null_mut(),
+            0,
+        )
+    }
+}
+
+#[cfg(test)]
+mod cp2077_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn handle_information_accepts_live_and_exited_threads_without_consuming_events() {
+        let mut sync = NtSyncEngine::new();
+        let thread = sync.create_thread_object(7).unwrap();
+        assert!(sync_handle_exists(&mut sync, thread));
+        sync.complete_thread(7, 0);
+        assert!(sync_handle_exists(&mut sync, thread));
+        assert!(sync.close_handle(thread));
+        assert!(!sync_handle_exists(&mut sync, thread));
+        let event = sync.create_event(false, true).unwrap();
+        assert!(sync_handle_exists(&mut sync, event));
+        assert!(matches!(sync.try_wait_single(event, 7), WaitPoll::Ready(_)));
+    }
+
+    #[test]
+    fn surface_query_thunks_forward_every_argument() {
+        assert_eq!(vulkan_int_arity("vkGetPhysicalDeviceSurfaceCapabilities2KHR"), 3);
+        assert_eq!(vulkan_int_arity("vkGetPhysicalDeviceSurfaceFormats2KHR"), 4);
+    }
+
+    #[test]
+    fn file_reads_resume_short_chunks_and_preserve_zero_tail() {
+        let end = EXT4_READ_CHUNK + 1;
+        let mut bytes = vec![0; end + 1];
+        let mut consumed = 0;
+        read_ext4_exact(&mut bytes[..end], |offset, dst| {
+            assert_eq!(offset as usize, consumed);
+            assert!(dst.len() <= EXT4_READ_CHUNK);
+            let n = dst.len().min(EXT4_READ_CHUNK / 2);
+            dst[..n].fill(42);
+            consumed += n;
+            Ok(n)
+        }).unwrap();
+        assert_eq!(consumed, end);
+        assert!(bytes[..end].iter().all(|&b| b == 42));
+        assert_eq!(bytes[end], 0);
+        assert!(read_ext4_exact(&mut bytes, |_, _| Ok(0)).is_err());
+        assert!(Ext4FileBuf::zeroed(MAX_FILE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn builtin_handles_round_trip_and_resolve_ordinals() {
+        for &(name, handle) in EXTRA_MODULES {
+            assert_eq!(lookup_builtin_module(name), Some((name, handle)));
+            assert_eq!(lookup_builtin_module(&name.to_ascii_uppercase()), Some((name, handle)));
+            assert_eq!(builtin_dll_for_hmod(handle), Some(name));
+        }
+        for (dll, ordinal, symbol) in [
+            ("ws2_32.dll", 9, "htons"),
+            ("oleaut32.dll", 2, "SysAllocString"),
+        ] {
+            let handler = resolve_win32_symbol(dll, symbol).expect("named handler");
+            assert_eq!(resolve_win32_ordinal(dll, ordinal), Some(handler));
+        }
+        assert_eq!(resolve_win32_ordinal("hid.dll", 9), None);
     }
 }

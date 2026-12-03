@@ -502,6 +502,9 @@ fn run_inner(
     };
     let mut input_evidence = InputEvidence::default();
     let mut text_evidence = TextEvidence::default();
+    let https_directory = log_path.with_file_name("https");
+    let require_websocket = https_directory.join("websocket-required").is_file();
+    let websocket_ready = || !require_websocket || https_directory.join("websocket-complete").is_file();
     let mut browser_sequence=browser::Sequence::default();
     let mut input_sent = 0u8;
     let mut worker_released = false;
@@ -789,7 +792,7 @@ fn run_inner(
                             text_evidence.input.baseline_checked = checked;
                             next_shot = Instant::now() + Duration::from_millis(250);
                         }
-                        if ready && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
+                        if ready && websocket_ready() && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
                             && started.elapsed() < timeout && Instant::now() >= next_shot {
                             let command = if protocol.evidence.screenshot_checked {
                                 protocol.evidence.quit_requested = true;
@@ -827,7 +830,7 @@ fn run_inner(
                             // delivery progress. Do not idle 250 ms after every physical edge.
                             next_shot=Instant::now()+Duration::from_millis(if id.starts_with("browser-action-"){50}else{250});
                         }
-                        if ready && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
+                        if ready && websocket_ready() && !protocol.lifecycle.rejected_event && protocol.lifecycle.shutdowns.is_empty()
                             && browser::advance(&serial,browser_sequence.evidence.input.commands_acknowledged)
                             && (!browser_sequence.evidence.input.final_checked || browser::navigated(&serial))
                             && started.elapsed()<timeout && Instant::now()>=next_shot {

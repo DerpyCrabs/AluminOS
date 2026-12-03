@@ -16,6 +16,7 @@ REQUIRED = {
     'nvk_video_cmd_decode_video_khr',
     'anv_DestroySurfaceKHR', 'anv_GetPhysicalDeviceSurfaceSupportKHR',
     'anv_GetPhysicalDeviceSurfaceCapabilitiesKHR', 'anv_GetPhysicalDeviceSurfaceFormatsKHR',
+    'anv_GetPhysicalDeviceSurfaceCapabilities2KHR', 'anv_GetPhysicalDeviceSurfaceFormats2KHR',
     'anv_GetPhysicalDeviceSurfacePresentModesKHR', 'anv_CreateSwapchainKHR', 'anv_DestroySwapchainKHR',
     'anv_GetSwapchainImagesKHR', 'anv_AcquireNextImageKHR', 'anv_AcquireNextImage2KHR', 'anv_QueuePresentKHR',
     'anv_CreateEvent', 'anv_DestroyEvent', 'anv_GetEventStatus', 'anv_SetEvent', 'anv_ResetEvent',

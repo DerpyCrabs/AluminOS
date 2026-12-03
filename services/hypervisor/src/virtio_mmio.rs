@@ -22,6 +22,30 @@ pub trait SectorIo {
     fn read_sector(&mut self, sector: u64, data: &mut [u8; 512]) -> bool;
     fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> bool;
 }
+impl SectorIo for &mut [u8] {
+    fn sectors(&self) -> u64 {
+        (self.len() / 512) as u64
+    }
+
+    fn read_sector(&mut self, sector: u64, data: &mut [u8; 512]) -> bool {
+        if sector >= self.sectors() {
+            return false;
+        }
+        let start = sector as usize * 512;
+        data.copy_from_slice(&self[start..start + 512]);
+        true
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; 512]) -> bool {
+        if sector >= self.sectors() {
+            return false;
+        }
+        let start = sector as usize * 512;
+        self[start..start + 512].copy_from_slice(data);
+        true
+    }
+}
+
 pub trait ConsoleIo {
     fn transmit(&mut self, data: &[u8]);
     /// Return bytes received, or zero when no input is available.

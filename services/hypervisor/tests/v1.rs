@@ -146,6 +146,23 @@ fn startup64_at_four_gib() {
         (entry.rip, entry.rsi, entry.cr3, entry.cs, entry.ss),
         (0x200200, ZERO_PAGE, PML4, 16, 24)
     );
+    let rsdp = u64::from_le_bytes(bytes(&m, ZERO_PAGE + 0x70));
+    let root = bytes::<20>(&m, rsdp);
+    let sum = |b: &[u8]| b.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    assert_eq!(&root[..8], b"RSD PTR ");
+    assert_eq!(sum(&root), 0);
+    let ptr = |a| u64::from(u32::from_le_bytes(bytes(&m, a)));
+    let rsdt = ptr(rsdp + 16);
+    let fadt = ptr(rsdt + 36);
+    let dsdt = ptr(fadt + 40);
+    for (addr, signature) in [(rsdt, b"RSDT"), (fadt, b"FACP"), (dsdt, b"DSDT")] {
+        assert_eq!(&bytes::<4>(&m, addr), signature);
+        let mut table = vec![0; ptr(addr + 4) as usize];
+        m.read(addr, &mut table).unwrap();
+        assert_eq!(sum(&table), 0);
+    }
+    assert_eq!(ptr(fadt + 64), 0x604);
+    assert_eq!(&bytes::<4>(&m, dsdt + 37), b"_S5_");
     assert_eq!(bytes::<1>(&m, entry.rip), [42]);
     assert_eq!(bytes::<6>(&m, 8 << 20), *b"initrd");
     assert_eq!(
@@ -202,6 +219,9 @@ impl SectorIo for Disk {
     }
 }
 fn setup<D: Device>(d: &mut VirtioMmio<D>, q: u32, m: &mut [u8]) {
+    setup_at(d, q, m, 0);
+}
+fn setup_at<D: Device>(d: &mut VirtioMmio<D>, q: u32, m: &mut [u8], base: u32) {
     for (reg, val) in [(0x70, 1), (0x70, 3), (0x14, 1)] {
         d.write(reg, val, m).unwrap()
     }
@@ -212,9 +232,9 @@ fn setup<D: Device>(d: &mut VirtioMmio<D>, q: u32, m: &mut [u8]) {
         (0x70, 11),
         (0x30, q),
         (0x38, 8),
-        (0x80, 0x100),
-        (0x90, 0x200),
-        (0xa0, 0x300),
+        (0x80, base + 0x100),
+        (0x90, base + 0x200),
+        (0xa0, base + 0x300),
         (0x44, 1),
         (0x70, 15),
     ] {
@@ -315,4 +335,62 @@ fn invalid_features_and_queue_cycle() {
     assert_eq!(d.read(0x60), 2);
     assert_eq!(d.read(0x70) & 64, 64);
     assert_eq!(m[0x302], 0);
+}
+
+#[test]
+fn legacy_power_commands_respect_port_and_width() {
+    let mut bus = IoBus::default();
+    bus.write(0xcf8, Width::Dword, 0x8000_0600);
+    bus.write(0xcf9, Width::Byte, 2);
+    bus.write(0x64, Width::Byte, 0xff);
+    bus.write(0x604, Width::Byte, 0x2000);
+    bus.write(0x604, Width::Word, 0x0400);
+    assert!(!bus.reset_requested && !bus.shutdown_requested);
+    assert_eq!(bus.read(0xcf8, Width::Dword), 0x8000_0600);
+    bus.advance_pit(42);
+    assert_eq!(bus.read(0x608, Width::Dword), 126);
+    let control = bus.read(0x604, Width::Word);
+    assert_eq!(control, 1);
+    bus.write(0x604, Width::Word, control | 0x2000);
+    assert!(bus.shutdown_requested && !bus.reset_requested);
+    for (port, value) in [(0x64, 0xfe), (0xcf9, 6), (0xcf9, 0x0e)] {
+        let mut bus = IoBus::default();
+        bus.write(port, Width::Byte, value);
+        assert!(bus.reset_requested && !bus.shutdown_requested);
+    }
+}
+
+#[test]
+fn console_and_ram_disk_negotiate_independently() {
+    let mut sectors = [0; 1024];
+    let mut block = VirtioMmio::new(Block(&mut sectors[..]));
+    let mut console = VirtioMmio::new(Console(Terminal(vec![], None)));
+    let mut ram = [0; 4096];
+    assert_eq!(
+        (console.read(8), block.read(8), block.read(0x100)),
+        (3, 2, 2)
+    );
+    setup(&mut console, 1, &mut ram);
+    desc(&mut ram, 0, 0x400, 1, 0, 0);
+    ram[0x202] = 1;
+    console.write(0x50, 1, &mut ram[..]).unwrap();
+    assert!(console.irq_pending());
+    assert!(!block.irq_pending());
+    assert_eq!(block.read(0x70), 0);
+    setup_at(&mut block, 0, &mut ram, 0x700);
+    desc(&mut ram[0x700..], 0, 0xb00, 16, 1, 1);
+    desc(&mut ram[0x700..], 1, 0xc00, 512, 3, 2);
+    desc(&mut ram[0x700..], 2, 0xe00, 1, 2, 0);
+    ram[0x902] = 1;
+    ram[0xe00] = 255;
+    block.write(0x50, 0, &mut ram[..]).unwrap();
+    assert_eq!((ram[0xe00], ram[0xa02], ram[0x302]), (0, 1, 1));
+    block.write(0x64, 1, &mut ram[..]).unwrap();
+    assert!(!block.irq_pending());
+    assert!(console.irq_pending());
+    assert!(block.device.0.write_sector(1, &[42; 512]));
+    let mut data = [0; 512];
+    assert!(block.device.0.read_sector(1, &mut data));
+    assert_eq!(data, [42; 512]);
+    assert!(!block.device.0.read_sector(u64::MAX, &mut data));
 }

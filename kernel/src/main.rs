@@ -128,6 +128,7 @@ mod native_http;
 mod remote_control;
 mod win64_crt;
 mod win64_runtime;
+mod win64_cp2077;
 mod linux_vm;
 mod browser_http;
 mod smp_http_probe;

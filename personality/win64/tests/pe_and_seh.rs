@@ -186,6 +186,33 @@ fn malformed() {
     ))
 }
 #[test]
+fn prepare_into_populates_caller_buffer_without_heap_copy() {
+    let bytes = fixture();
+    let pe = PeImage::parse(&bytes).unwrap();
+    let base = BASE + 0x10000;
+    let mut dest = vec![0xAAu8; pe.size_of_image as usize + 64];
+    let plan = LoadedImagePlan::prepare_into(&pe, base, &mut dest, &mut |dll, s| {
+        assert_eq!(dll, "KERNEL32.dll");
+        match s {
+            ImportSymbol::Name("WriteFile") => Some(101),
+            ImportSymbol::Ordinal(12) => Some(102),
+            _ => None,
+        }
+    })
+    .unwrap();
+    assert!(plan.image.is_empty());
+    assert_eq!(dest[0x3000..0x3008], (base + 0x1000).to_le_bytes());
+    assert_eq!(dest[0x6060..0x6068], 101u64.to_le_bytes());
+    assert_eq!(dest[0x6068..0x6070], 102u64.to_le_bytes());
+    assert_eq!(plan.tls_template, b"init");
+    assert!(dest[pe.size_of_image as usize..].iter().all(|&b| b == 0xAA));
+    let mut short = vec![0u8; (pe.size_of_image as usize).saturating_sub(1)];
+    assert!(matches!(
+        LoadedImagePlan::prepare_into(&pe, base, &mut short, &mut |_, _| Some(1)),
+        Err(PeError::Bounds)
+    ));
+}
+#[test]
 fn runtime_layout_and_dispatch() {
     assert_eq!(offset_of!(Teb, tls_slots), 0x1480);
     assert_eq!(offset_of!(Peb, os_platform_id), 0x124);

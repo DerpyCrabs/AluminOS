@@ -143,8 +143,8 @@ class Guest:
             raise RuntimeError("guest rebooted during verification")
         self.boot = identity
         if fatal:
-            raise RuntimeError("guest terminal fault: " + fatal.decode(errors="replace"))
-        return first, page[24:]
+            return first, page[24:], fatal.decode(errors="replace")
+        return first, page[24:], None
 
 
 def run_step(guest, step, deadline, observed=None):
@@ -153,7 +153,9 @@ def run_step(guest, step, deadline, observed=None):
     if observed is None:
         observed = bytearray()
     while True:
-        first, data = guest.journal(TAIL, deadline)
+        first, data, fatal = guest.journal(TAIL, deadline)
+        if fatal:
+            raise RuntimeError("guest terminal fault: " + fatal)
         if first != TAIL:
             cursor = first + len(data)
             break
@@ -161,10 +163,13 @@ def run_step(guest, step, deadline, observed=None):
     reply = guest.query("launch", deadline, step=step)
     if reply != b"queued\n":
         raise RuntimeError(f"launch rejected: {reply!r}")
+    pending_fatal = None
     while True:
-        first, data = guest.journal(cursor, deadline)
+        first, data, fatal = guest.journal(cursor, deadline)
         if first != cursor:
             raise RuntimeError(f"journal discontinuity at {cursor}, received {first}")
+        if fatal:
+            pending_fatal = fatal
         if data:
             cursor += len(data)
             observed.extend(data)
@@ -172,6 +177,8 @@ def run_step(guest, step, deadline, observed=None):
                 raise RuntimeError(match.group().decode(errors="replace"))
             if step.expect.search(observed):
                 return
+        elif pending_fatal:
+            raise RuntimeError("guest terminal fault: " + pending_fatal)
         else:
             time.sleep(min(.2, remaining(deadline)))
 
@@ -254,7 +261,7 @@ def main(argv=None):
         report["boot_seconds"] = round(time.monotonic() - started, 2)
         report["status"] = status.decode(errors="replace").strip()
         deadline = time.monotonic() + options.boot_timeout
-        _, initial = guest.journal(0, deadline)
+        _, initial, _ = guest.journal(0, deadline)
         snapshot = guest.query("log", deadline)
         report["markers"] = list(dict.fromkeys(line for line in (initial + b"\n" + snapshot).decode(
             errors="replace").splitlines() if any(m in line for m in ("engine_revision", "engine=", "ganesh-vulkan", "cpu-compose"))))

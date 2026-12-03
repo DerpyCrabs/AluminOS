@@ -351,13 +351,16 @@ impl<'a> PeImage<'a> {
     }
 }
 pub fn apply_relocations(image: &mut [u8], dir: DataDirectory, delta: i64) -> R<usize> {
-    let mut dir = dir.range()?;
-    let mut patches = Vec::new();
-    while !dir.is_empty() {
-        let rest = image.get(dir.clone()).ok_or(PeError::Bounds)?;
+    let dir_range = dir.range()?;
+    // Pass 1: validate every block and target bounds with zero heap allocation
+    // before mutating `image`.
+    let mut count = 0usize;
+    let mut cursor = dir_range.clone();
+    while !cursor.is_empty() {
+        let rest = image.get(cursor.clone()).ok_or(PeError::Bounds)?;
         let page = long(rest, 0)?;
         let len = long(rest, 4)? as usize;
-        if len < 8 || len % 2 != 0 {
+        if len < 8 || len % 2 != 0 || len > rest.len() {
             return Err(PeError::Invalid);
         }
         for e in slice(rest, 8, len - 8)?.chunks_exact(2) {
@@ -373,20 +376,40 @@ pub fn apply_relocations(image: &mut [u8], dir: DataDirectory, delta: i64) -> R<
                 _ => return Err(PeError::Unsupported),
             };
             slice(image, at, width)?;
-            patches.push((at, width))
+            if at < dir_range.end && at + width > dir_range.start {
+                return Err(PeError::Invalid);
+            }
+            count += 1;
         }
-        dir.start += len
+        cursor.start += len;
     }
-    for &(at, width) in &patches {
-        if width == 4 {
-            let v = long(image, at)?.wrapping_add(delta as u32);
-            image[at..at + 4].copy_from_slice(&v.to_le_bytes())
-        } else {
-            let v = quad(image, at)?.wrapping_add_signed(delta);
-            image[at..at + 8].copy_from_slice(&v.to_le_bytes())
+    // Pass 2: apply validated relocations in place.
+    let mut cursor = dir_range;
+    while !cursor.is_empty() {
+        let page = long(image, cursor.start)?;
+        let len = long(image, cursor.start + 4)? as usize;
+        let entries_start = cursor.start + 8;
+        let entries_end = cursor.start + len;
+        let mut off = entries_start;
+        while off + 2 <= entries_end {
+            let v = word(image, off)?;
+            off += 2;
+            let kind = v >> 12;
+            if kind == 0 {
+                continue;
+            }
+            let at = (page + (v & 4095) as u32) as usize;
+            if kind == 3 {
+                let val = long(image, at)?.wrapping_add(delta as u32);
+                image[at..at + 4].copy_from_slice(&val.to_le_bytes());
+            } else {
+                let val = quad(image, at)?.wrapping_add_signed(delta);
+                image[at..at + 8].copy_from_slice(&val.to_le_bytes());
+            }
         }
+        cursor.start += len;
     }
-    Ok(patches.len())
+    Ok(count)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSymbol<'a> {

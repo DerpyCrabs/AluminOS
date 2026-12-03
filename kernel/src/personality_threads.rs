@@ -31,16 +31,14 @@ pub struct Hooks {
 struct Mask { host:&'static BootstrapHost, saved:Option<InterruptState> }
 impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(host.disable_interrupts())} } }
 impl Drop for Mask { fn drop(&mut self) { if let Some(s)=self.saved.take(){self.host.restore_interrupts(s);} } }
-fn native_stack_floor() -> usize {
-    if crate::browser_diagnostics::BrowserProfile::speedometer() { 4*1024*1024 } else { 8*1024*1024 }
-}
+const NATIVE_STACK_FLOOR: usize = 4 * 1024 * 1024;
 pub(crate) fn admits_current_mapping_stack(bounds:Option<StackInfo>,sp:usize)->bool {
-    let floor=native_stack_floor();
+    let floor=NATIVE_STACK_FLOOR;
     admits_stack(bounds,sp) && bounds.is_some_and(|stack|
         stack.size>=floor && sp.checked_sub(stack.base).is_some_and(|n|n>=floor/2))
 }
 fn stack_bytes(requested:usize)->usize {
-    requested.max(native_stack_floor())
+    requested.max(NATIVE_STACK_FLOOR)
 }
 fn admit_mapping(stack:fn()->Option<StackInfo>)->Result<()> {
     let bounds=stack();

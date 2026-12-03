@@ -53,9 +53,9 @@ def adapt_instance(text):
     text = replace_once(text, '   instance->vk.physical_devices.try_create_for_drm = anv_physical_device_try_create;',
                         '   instance->vk.physical_devices.enumerate = aluminos_anv_enumerate;')
     surface = '   .KHR_surface                              = true,\n'
-    text = replace_once(text, surface, '')
-    text = replace_once(text, '#ifdef ANV_USE_WSI_PLATFORM\n   .KHR_get_surface_capabilities2',
-                        surface + '#ifdef ANV_USE_WSI_PLATFORM\n   .KHR_get_surface_capabilities2')
+    capabilities2 = '   .KHR_get_surface_capabilities2            = true,\n'
+    guard = '#ifdef ANV_USE_WSI_PLATFORM\n'
+    text = replace_once(text, guard + capabilities2 + surface, capabilities2 + surface + guard)
     text = replace_once(text, '.EXT_headless_surface                     = true,',
                         '.EXT_headless_surface                     = false,')
     text = replace_once(text, '   vk_instance_finish(&instance->vk);',

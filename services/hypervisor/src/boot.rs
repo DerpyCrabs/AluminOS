@@ -2,13 +2,73 @@
 use crate::guest_memory::{GuestMemory, MemoryError};
 use crate::linux_boot::{self, BootError, BzImageInfo, E820Entry};
 
-pub const CMDLINE: &str = "console=ttyS0 earlyprintk=serial,0x3f8,115200 nokaslr";
+pub const CMDLINE: &str = "console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200n8 nokaslr";
 pub const ZERO_PAGE: u64 = 0x7000;
 pub const COMMAND_LINE: u64 = 0x20000;
 pub const PML4: u64 = 0x10000;
 pub const GDT: u64 = 0x6000;
 const LOW_END: u64 = 0x9fc00;
 const ONE_MIB: u64 = 1 << 20;
+// Firmware tables live in the E820 reserved BIOS window.
+const RSDP: u64 = 0xf0000;
+const RSDT: u64 = RSDP + 64;
+const FADT: u64 = RSDP + 128;
+const FACS: u64 = RSDP + 256;
+const DSDT: u64 = RSDP + 320;
+
+fn checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b))
+}
+
+fn finish_table(table: &mut [u8], signature: &[u8; 4]) {
+    let len = table.len() as u32;
+    table[..4].copy_from_slice(signature);
+    table[4..8].copy_from_slice(&len.to_le_bytes());
+    table[8] = 1;
+    table[10..16].copy_from_slice(b"ALUMIN");
+    table[16..24].copy_from_slice(b"LINUXVM ");
+    table[9] = checksum(table);
+}
+
+fn write_power_tables<M: GuestMemory + ?Sized>(ram: &mut M) -> Result<(), MemoryError> {
+    let mut rsdp = [0; 20];
+    rsdp[..8].copy_from_slice(b"RSD PTR ");
+    rsdp[9..15].copy_from_slice(b"ALUMIN");
+    rsdp[16..20].copy_from_slice(&(RSDT as u32).to_le_bytes());
+    rsdp[8] = checksum(&rsdp);
+
+    let mut rsdt = [0; 40];
+    rsdt[36..].copy_from_slice(&(FADT as u32).to_le_bytes());
+    finish_table(&mut rsdt, b"RSDT");
+
+    let mut fadt = [0; 116];
+    fadt[36..40].copy_from_slice(&(FACS as u32).to_le_bytes());
+    fadt[40..44].copy_from_slice(&(DSDT as u32).to_le_bytes());
+    fadt[46] = 9; // SCI
+    fadt[56..60].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a event
+    fadt[64..68].copy_from_slice(&0x604u32.to_le_bytes()); // PM1a control
+    fadt[76..80].copy_from_slice(&0x608u32.to_le_bytes()); // PM timer
+    fadt[88] = 4;
+    fadt[89] = 2;
+    fadt[91] = 4;
+    finish_table(&mut fadt, b"FACP");
+
+    let mut facs = [0; 64];
+    facs[..4].copy_from_slice(b"FACS");
+    facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+
+    let mut dsdt = [0; 46];
+    // AML: Name (_S5_, Package (2) { Zero, Zero })
+    dsdt[36..].copy_from_slice(&[0x08, b'_', b'S', b'5', b'_', 0x12, 4, 2, 0, 0]);
+    finish_table(&mut dsdt, b"DSDT");
+
+    ram.write(RSDP, &rsdp)?;
+    ram.write(RSDT, &rsdt)?;
+    ram.write(FADT, &fadt)?;
+    ram.write(FACS, &facs)?;
+    ram.write(DSDT, &dsdt)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoadError {
     Header(BootError),
@@ -121,6 +181,8 @@ pub fn load_linux<M: GuestMemory + ?Sized>(
         linux_boot::build_boot_params(&info, COMMAND_LINE as u32, rd_addr, rd_len, &map)
             .map_err(LoadError::Header)?;
     params[0x214..0x218].copy_from_slice(&load_addr.to_le_bytes());
+    params[0x70..0x78].copy_from_slice(&RSDP.to_le_bytes());
+    write_power_tables(ram)?;
     ram.write(ZERO_PAGE, &params)?;
     ram.write(COMMAND_LINE, cmdline.as_bytes())?;
     ram.write(COMMAND_LINE + cmdline.len() as u64, &[0])?;

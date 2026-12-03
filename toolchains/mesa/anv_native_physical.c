@@ -2,6 +2,102 @@
 /* Included in the adapted physical-device implementation to retain Mesa's
  * compiler, ISL, VA layout and property calculations without DRM discovery. */
 
+/* Vulkan 1.1 + KHR_swapchain requires the device-group presentation queries.
+ * Each native ANV device presents its own images to one whole window. */
+VKAPI_ATTR VkResult VKAPI_CALL
+anv_GetDeviceGroupPresentCapabilitiesKHR(VkDevice device, VkDeviceGroupPresentCapabilitiesKHR *caps)
+{
+   (void)device;
+   memset(caps->presentMask, 0, sizeof(caps->presentMask));
+   caps->presentMask[0] = 1;
+   caps->modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+anv_GetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfaceKHR surface,
+                                         VkDeviceGroupPresentModeFlagsKHR *modes)
+{
+   VkSurfaceCapabilitiesKHR caps;
+   VkPhysicalDevice physical = vk_physical_device_to_handle(vk_device_from_handle(device)->physical);
+   VkResult result = anv_GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps);
+   if (result == VK_SUCCESS)
+      *modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+anv_GetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physical, VkSurfaceKHR surface,
+                                          uint32_t *count, VkRect2D *rects)
+{
+   VkSurfaceCapabilitiesKHR caps;
+   VkResult result = anv_GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps);
+   if (result != VK_SUCCESS) return result;
+   if (rects) {
+      if (!*count) return VK_INCOMPLETE;
+      rects[0] = (VkRect2D){ .extent = caps.currentExtent };
+   }
+   *count = 1;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+anv_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physical,
+                                             const VkPhysicalDeviceSurfaceInfo2KHR *info,
+                                             VkSurfaceCapabilities2KHR *caps)
+{
+   VkResult result = anv_GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, info->surface,
+                                                                 &caps->surfaceCapabilities);
+   if (result != VK_SUCCESS) return result;
+   for (VkBaseOutStructure *out = caps->pNext; out; out = out->pNext) {
+      switch (out->sType) {
+      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR:
+         ((VkSurfaceCapabilitiesPresentId2KHR *)out)->presentId2Supported = 0;
+         break;
+      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR:
+         ((VkSurfaceCapabilitiesPresentWait2KHR *)out)->presentWait2Supported = 0;
+         break;
+      case VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_KHR:
+         ((VkSharedPresentSurfaceCapabilitiesKHR *)out)->sharedPresentSupportedUsageFlags = 0;
+         break;
+      default:
+         break;
+      }
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+anv_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physical,
+                                        const VkPhysicalDeviceSurfaceInfo2KHR *info,
+                                        uint32_t *count, VkSurfaceFormat2KHR *formats)
+{
+   if (!formats)
+      return anv_GetPhysicalDeviceSurfaceFormatsKHR(physical, info->surface, count, NULL);
+
+   uint32_t available = 0;
+   VkResult result = anv_GetPhysicalDeviceSurfaceFormatsKHR(physical, info->surface, &available, NULL);
+   if (result != VK_SUCCESS) return result;
+   uint32_t written = *count < available ? *count : available;
+   if (!written) {
+      *count = 0;
+      return available ? VK_INCOMPLETE : VK_SUCCESS;
+   }
+
+   VkSurfaceFormatKHR *base = calloc(written, sizeof(*base));
+   if (!base) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   result = anv_GetPhysicalDeviceSurfaceFormatsKHR(physical, info->surface, &written, base);
+   if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
+      for (uint32_t i = 0; i < written; i++) {
+         formats[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+         formats[i].surfaceFormat = base[i];
+      }
+      *count = written;
+   }
+   free(base);
+   return result;
+}
+
 VkResult
 aluminos_anv_enumerate(struct vk_instance *base)
 {
@@ -94,6 +190,13 @@ aluminos_anv_enumerate(struct vk_instance *base)
    if (result != VK_SUCCESS) goto fail_compiler;
    get_device_extensions(device, &device->vk.supported_extensions);
    /* Mask Linux KMD / DRM / external-FD / unimplemented native extensions. */
+   device->vk.supported_extensions.EXT_device_generated_commands = false;
+   device->vk.supported_extensions.EXT_external_memory_acquire_unmodified = false;
+   device->vk.supported_extensions.KHR_global_priority = false;
+   device->vk.supported_extensions.EXT_global_priority = false;
+   device->vk.supported_extensions.EXT_global_priority_query = false;
+   device->vk.supported_extensions.EXT_image_compression_control_swapchain = false;
+   device->vk.supported_extensions.KHR_video_encode_av1 = false;
    device->vk.supported_extensions.KHR_external_fence_fd = false;
    device->vk.supported_extensions.KHR_external_memory_fd = false;
    device->vk.supported_extensions.KHR_external_semaphore_fd = false;
@@ -141,6 +244,16 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->vk.supported_extensions.KHR_incremental_present = true;
    get_features(device, &device->vk.supported_features);
    device->vk.supported_features.samplerYcbcrConversion = instance->native_vcs_ready;
+   device->vk.supported_features.deviceGeneratedCommands = false;
+   device->vk.supported_features.dynamicGeneratedPipelineLayout = false;
+   device->vk.supported_features.accelerationStructureCaptureReplay = false;
+   device->vk.supported_features.rayTracingPipelineShaderGroupHandleCaptureReplay = false;
+   device->vk.supported_features.globalPriorityQuery = false;
+   device->vk.supported_features.imageCompressionControlSwapchain = false;
+   device->vk.supported_features.videoEncodeAV1 = false;
+   device->vk.supported_features.presentTiming = false;
+   device->vk.supported_features.presentAtAbsoluteTime = false;
+   device->vk.supported_features.presentAtRelativeTime = false;
    device->vk.supported_features.memoryMapPlaced = false;
    device->vk.supported_features.memoryUnmapReserve = false;
    device->vk.supported_features.performanceCounterQueryPools = false;

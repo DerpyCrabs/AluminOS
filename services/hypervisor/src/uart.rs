@@ -21,8 +21,12 @@ impl Uart16550 {
     pub fn pop_tx(&mut self) -> Option<u8> {
         self.tx.pop_front()
     }
+    pub fn rx_space(&self) -> usize {
+        let capacity: usize = if self.fcr & 1 != 0 { 16 } else { 1 };
+        capacity.saturating_sub(self.rx.len())
+    }
     pub fn push_rx(&mut self, byte: u8) -> bool {
-        if self.rx.len() >= if self.fcr & 1 != 0 { 16 } else { 1 } {
+        if self.rx_space() == 0 {
             self.overrun = true;
             return false;
         }

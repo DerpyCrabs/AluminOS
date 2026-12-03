@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Per-invocation authenticated TLS fixture; stdout is an exact evidence protocol."""
+import base64
 import gzip
 import http.server
 import hashlib
@@ -274,6 +275,49 @@ document.getElementById('check').addEventListener('click', () => movie.play(), {
 </script>""").encode()
 
 
+def websocket_accept(headers):
+    key = headers.get('Sec-WebSocket-Key', '')
+    tokens = {token.strip().lower() for field in headers.get_all('Connection', [])
+              for token in field.split(',')}
+    if (headers.get('Upgrade', '').lower() != 'websocket' or 'upgrade' not in tokens
+            or headers.get_all('Sec-WebSocket-Version') != ['13']
+            or headers.get_all('Sec-WebSocket-Key') != [key]
+            or len(base64.b64decode(key, validate=True)) != 16):
+        raise ValueError('invalid WebSocket upgrade')
+    digest = hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii'))
+    return base64.b64encode(digest.digest()).decode('ascii')
+
+
+def echo_probe_frame(reader, writer, opcode, expected):
+    # This fixture exchanges one short, unfragmented text frame and a normal close.
+    size = len(expected)
+    if reader.read(2) != bytes([0x80 | opcode, 0x80 | size]):
+        raise ValueError('unexpected WebSocket frame header')
+    mask = reader.read(4)
+    data = reader.read(size)
+    if len(mask) != 4 or bytes(byte ^ mask[i % 4] for i, byte in enumerate(data)) != expected:
+        raise ValueError('unexpected WebSocket probe payload')
+    writer.write(bytes([0x80 | opcode, size]) + expected)
+    writer.flush()
+
+
+def websocket_probe_script(nonce):
+    return f"""<script>(() => {{
+      const message = 'echo-{nonce}';
+      const socket = new WebSocket('wss://' + location.host + '/ws-echo');
+      let echoed = false;
+      socket.onopen = () => socket.send(message);
+      socket.onmessage = event => {{
+        echoed = event.data === message;
+        if (echoed) socket.close(1000, 'echo verified');
+      }};
+      socket.onclose = event => {{
+        if (echoed && event.wasClean && event.code === 1000 && event.reason === 'echo verified')
+          fetch('/ws-complete?nonce={nonce}');
+      }};
+    }})();</script>""".encode()
+
+
 def browser_page(nonce):
     if len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce):
         raise ValueError('invalid browser nonce')
@@ -478,6 +522,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             print(f'TLS STRESS parallel=32 suite={stress_suite} nonce={nonce}', flush=True)
         first_batch = threading.Barrier(32, action=record_overlap, timeout=25)
         overlap_complete = threading.Event()
+    websocket_probe = (directory / "websocket-required").is_file()
+    websocket_closed = threading.Event()
     navigation_visit=0
     navigation_lock=threading.Lock()
     proxy_enabled = app_server is not None or os.environ.get('ALUMINOS_DERP_ORIGIN') is not None
@@ -592,6 +638,33 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
         do_DELETE = do_POST
         def do_GET(self):
             nonlocal navigation_visit
+            if websocket_probe and self.path in ('/ws-echo', '/ws-complete?nonce=' + nonce):
+                self.close_connection = True
+                if self.headers.get_all('Host') != ['aluminos.test']:
+                    self.send_error(400)
+                    return
+                if self.path == '/ws-echo':
+                    try:
+                        accept = websocket_accept(self.headers)
+                    except ValueError:
+                        self.send_error(400)
+                        return
+                    self.send_response(101)
+                    self.send_header('Connection', 'Upgrade')
+                    self.send_header('Upgrade', 'websocket')
+                    self.send_header('Sec-WebSocket-Accept', accept)
+                    self.end_headers()
+                    echo_probe_frame(self.rfile, self.wfile, 1, ('echo-' + nonce).encode())
+                    echo_probe_frame(self.rfile, self.wfile, 8, bytes([3, 232]) + b'echo verified')
+                    websocket_closed.set()
+                elif websocket_closed.is_set():
+                    (directory / 'websocket-complete').write_text(nonce)
+                    self.send_response(204)
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                else:
+                    self.send_error(409)
+                return
             # Explicit browser-test mode may coexist with a real app backend.
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
@@ -867,6 +940,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 return
             is_browser = self.path in ('/browser', '/input-latency', '/shell-input', '/browser-progress', '/browser-scroll')
             payload = browser_scroll_page(nonce) if self.path == '/browser-scroll' else browser_progress_page(nonce) if self.path == '/browser-progress' else shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
+            if self.path == '/browser' and websocket_probe and not websocket_closed.is_set():
+                payload += websocket_probe_script(nonce)
             if self.path=='/browser' and os.environ.get('ALUMINOS_USB_NETWORK')=='1':payload+=usb_network_script(nonce)
             if self.path=='/browser' and usb_audio_fixture_enabled():payload+=usb_audio_script(nonce)
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)

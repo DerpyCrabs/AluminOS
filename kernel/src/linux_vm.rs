@@ -1,10 +1,10 @@
-use crate::arch::vmx::{CONSOLE_MMIO, run_linux_guest};
+use crate::arch::vmx::{BLOCK_MMIO, CONSOLE_MMIO, run_linux_guest};
 use crate::{
     arch::vmx::{VMX_ARCH_SUPPORTED, probe_vmx_capabilities, read_feature_control, run_v0_guest},
     frame_owner::Frames,
     thread_runtime::{ClockIrq, PageStack, ProbeTls},
 };
-use alloc::{boxed::Box, string::String};
+use alloc::{boxed::Box, collections::VecDeque, string::String};
 use aluminos_hypervisor::boot;
 use aluminos_hypervisor::ept::{EptEntry, EptMemoryType, EptPermissions, EptPointer};
 use aluminos_scheduler::{Exit, JoinHandle, Scheduler, Task};
@@ -15,7 +15,31 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 static HANDLE: spin::Mutex<Option<JoinHandle>> = spin::Mutex::new(None);
 type Home = Scheduler<'static, ClockIrq<'static>>;
 
-type Images = (String, Option<String>);
+type Images = (String, Option<String>, Option<String>);
+// Independent cursors let a guest consume either console without blocking the other.
+static INPUT: spin::Mutex<[VecDeque<u8>; 2]> = spin::Mutex::new([VecDeque::new(), VecDeque::new()]);
+
+#[allow(dead_code)]
+pub(crate) fn push_console_input(bytes: &[u8]) {
+    let mut queues = INPUT.lock();
+    if STATE.load(Ordering::Acquire) == 2 {
+        for queue in queues.iter_mut() {
+            queue.extend(bytes.iter().copied().take(4096 - queue.len()));
+        }
+    }
+}
+
+fn receive_input(virtio: bool, out: &mut [u8]) -> usize {
+    let Some(mut queues) = INPUT.try_lock() else {
+        return 0;
+    };
+    let queue = &mut queues[usize::from(virtio)];
+    let count = out.len().min(queue.len());
+    for (dst, byte) in out.iter_mut().zip(queue.drain(..count)) {
+        *dst = byte;
+    }
+    count
+}
 static IMAGES: spin::Mutex<Option<Images>> = spin::Mutex::new(None);
 
 fn image_paths(arguments: &[u8]) -> Option<Images> {
@@ -31,10 +55,14 @@ fn image_paths(arguments: &[u8]) -> Option<Images> {
     };
     let kernel = path(args.next()?)?;
     let initrd = match args.next() {
+        None | Some(b"none") => None,
+        Some(bytes) => Some(path(bytes)?),
+    };
+    let disk = match args.next() {
         Some(bytes) => Some(path(bytes)?),
         None => None,
     };
-    args.next().is_none().then_some((kernel, initrd))
+    args.next().is_none().then_some((kernel, initrd, disk))
 }
 
 const COOKIE: u64 = 0x414c_554d_3030_3031;
@@ -82,6 +110,9 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
         .is_err()
     {
         return false;
+    }
+    for queue in INPUT.lock().iter_mut() {
+        queue.clear();
     }
     *IMAGES.lock() = images;
     STATE.store(1, Ordering::Release);
@@ -227,7 +258,7 @@ fn run(frames: &Frames) {
     }
 }
 
-fn run_linux(frames: &Frames, (kernel, initrd): &Images) -> Result<(), String> {
+fn run_linux(frames: &Frames, (kernel, initrd, disk): &Images) -> Result<(), String> {
     const RAM: usize = 128 << 20;
     let caps = probe_vmx_capabilities().map_err(|e| alloc::format!("VMX {e:?}"))?;
     let read = |path: &str| {
@@ -236,6 +267,13 @@ fn run_linux(frames: &Frames, (kernel, initrd): &Images) -> Result<(), String> {
     };
     let image = read(kernel)?;
     let initrd_bytes = initrd.as_deref().map(read).transpose()?;
+    let mut disk_bytes = disk.as_deref().map(read).transpose()?;
+    if disk_bytes
+        .as_ref()
+        .is_some_and(|b| b.is_empty() || b.len() % 512 != 0)
+    {
+        return Err("disk image must contain whole 512-byte sectors".into());
+    }
     let info = boot::parse_bzimage_header(&image).map_err(|e| alloc::format!("bzImage {e:?}"))?;
     let field = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
     let load = if info.relocatable_kernel {
@@ -258,10 +296,16 @@ fn run_linux(frames: &Frames, (kernel, initrd): &Images) -> Result<(), String> {
     let hpa = ram.range().start().get();
     let memory = ram.as_bytes_mut();
     // Frames::allocate zeroes the entire lease before exposing it.
-    let cmdline = alloc::format!(
+    let mut cmdline = alloc::format!(
         "{} noapic nolapic nosmp nomce virtio_mmio.device=4K@{CONSOLE_MMIO:#x}:5",
         boot::CMDLINE
     );
+    if disk_bytes.is_some() {
+        cmdline.push_str(&alloc::format!(" virtio_mmio.device=4K@{BLOCK_MMIO:#x}:6"));
+        if initrd.is_none() {
+            cmdline.push_str(" root=/dev/vda rw");
+        }
+    }
     let entry = boot::load_linux(memory, RAM as u64, &image, load, &cmdline, rd)
         .map_err(|e| alloc::format!("boot layout {e:?}"))?;
     drop(image);
@@ -305,8 +349,17 @@ fn run_linux(frames: &Frames, (kernel, initrd): &Images) -> Result<(), String> {
             String::from_utf8_lossy(line)
         ))
     };
-    let stop = run_linux_guest(&caps, base, eptp.0, &entry, memory, serial)
-        .map_err(|e| alloc::format!("VMX {e:?}"))?;
+    let stop = run_linux_guest(
+        &caps,
+        base,
+        eptp.0,
+        &entry,
+        memory,
+        disk_bytes.as_deref_mut(),
+        serial,
+        receive_input,
+    )
+    .map_err(|e| alloc::format!("VMX {e:?}"))?;
     crate::application_runtime::log_line(format_args!("linux-vm-v1 stop={stop:?}"));
     Ok(())
 }
@@ -318,9 +371,25 @@ mod tests {
     fn linux_image_argv() {
         assert_eq!(
             image_paths(b"/native/linux/bzImage\0/init rd\0"),
-            Some(("/native/linux/bzImage".into(), Some("/init rd".into())))
+            Some((
+                "/native/linux/bzImage".into(),
+                Some("/init rd".into()),
+                None
+            ))
         );
-        for bad in [&b"relative"[..], b"/kernel\0\0", b"/kernel\0/rd\0/extra"] {
+        assert_eq!(
+            image_paths(b"/kernel\0none\0/disk"),
+            Some(("/kernel".into(), None, Some("/disk".into())))
+        );
+        assert_eq!(
+            image_paths(b"/kernel\0/rd\0/disk"),
+            Some(("/kernel".into(), Some("/rd".into()), Some("/disk".into())))
+        );
+        for bad in [
+            &b"relative"[..],
+            b"/kernel\0\0",
+            b"/kernel\0/rd\0/disk\0/extra",
+        ] {
             assert!(image_paths(bad).is_none());
         }
     }

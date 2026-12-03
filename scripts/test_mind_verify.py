@@ -54,7 +54,7 @@ class MindVerifyTests(unittest.TestCase):
         guest = Mock()
         history = b"FAIL\nPASS\n"
         cursor = len(history)
-        guest.journal.side_effect = [(cursor, b""), (cursor, b"PA"), (cursor + 2, b"SS\n")]
+        guest.journal.side_effect = [(cursor, b"", None), (cursor, b"PA", None), (cursor + 2, b"SS\n", None)]
         guest.query.return_value = b"queued\n"
         step = verify.parse_step("name=test|app=win64|expect=PASS|fail=FAIL")
         verify.run_step(guest, step, time.monotonic() + 2)
@@ -62,9 +62,9 @@ class MindVerifyTests(unittest.TestCase):
                          [verify.TAIL, cursor, cursor + 2])
 
     def test_overwritten_bytes_and_new_failure(self):
-        for page, reason in [((101, b"PASS"), "discontinuity"), ((100, b"FAIL\nPASS"), "FAIL")]:
+        for page, reason in [((101, b"PASS", None), "discontinuity"), ((100, b"FAIL\nPASS", None), "FAIL")]:
             guest = Mock()
-            guest.journal.side_effect = [(100, b""), page]
+            guest.journal.side_effect = [(100, b"", None), page]
             guest.query.return_value = b"queued\n"
             with self.subTest(page=page), self.assertRaisesRegex(RuntimeError, reason):
                 verify.run_step(guest, verify.parse_step("name=test|app=win64|expect=PASS|fail=FAIL"),

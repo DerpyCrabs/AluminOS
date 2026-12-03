@@ -157,9 +157,12 @@ impl VmxVmcsField {
     pub const VM_INSTRUCTION_ERROR: u32 = 0x4400;
 }
 pub const CONSOLE_MMIO: u64 = 0xd000_0000;
+pub const BLOCK_MMIO: u64 = CONSOLE_MMIO + 0x1000;
 #[derive(Debug)]
 pub enum LinuxStop {
     Hypercall,
+    PowerOff,
+    Reboot,
     Idle,
     Budget,
     Exit {
@@ -647,7 +650,7 @@ mod hardware {
     use aluminos_hypervisor::{
         boot::EntryState,
         io_dispatch::{IoBus, MsrState, Width},
-        virtio_mmio::{Console, ConsoleIo, VirtioMmio},
+        virtio_mmio::{Block, Console, ConsoleIo, VirtioMmio},
     };
 
     const SYSCALL_MSRS: [u32; 4] = [0xc0000081, 0xc0000082, 0xc0000084, 0xc0000102];
@@ -657,6 +660,8 @@ mod hardware {
 
     struct Serial<F> {
         emit: F,
+        rx: [u8; 64],
+        rx_len: usize,
         line: [u8; 256],
         used: usize,
     }
@@ -684,8 +689,12 @@ mod hardware {
                 }
             }
         }
-        fn receive(&mut self, _: &mut [u8]) -> usize {
-            0
+        fn receive(&mut self, out: &mut [u8]) -> usize {
+            let count = out.len().min(self.rx_len);
+            out[..count].copy_from_slice(&self.rx[..count]);
+            self.rx.copy_within(count..self.rx_len, 0);
+            self.rx_len -= count;
+            count
         }
     }
 
@@ -849,7 +858,9 @@ mod hardware {
         eptp: u64,
         entry: &EntryState,
         ram: &mut [u8],
+        disk: Option<&mut [u8]>,
         serial: impl FnMut(&[u8]),
+        mut input: impl FnMut(bool, &mut [u8]) -> usize,
     ) -> Result<LinuxStop, VmxRunFailure> {
         use super::super::{runtime::mapping_ticks, smp::counter_frequency};
         use VmxVmcsField as F;
@@ -858,8 +869,11 @@ mod hardware {
             .ok_or((VmxError::Unsupported, None))?;
         let mut io = IoBus::default();
         let mut msrs = MsrState::default();
+        let mut block = disk.map(|bytes| VirtioMmio::new(Block(bytes)));
         let mut device = VirtioMmio::new(Console(Serial {
             emit: serial,
+            rx: [0; 64],
+            rx_len: 0,
             line: [0; 256],
             used: 0,
         }));
@@ -945,9 +959,33 @@ mod hardware {
                     last_timer = now;
                     pit_pending = true;
                 }
+                let mut uart_input = [0; 16];
+                let space = io.uart.rx_space();
+                if space > 0 {
+                    let count = input(false, &mut uart_input[..space]).min(space);
+                    for &byte in &uart_input[..count] {
+                        io.uart.push_rx(byte);
+                    }
+                }
+                let console = &mut device.device.0;
+                if console.rx_len == 0 {
+                    console.rx_len = input(true, &mut console.rx).min(console.rx.len());
+                    if console.rx_len != 0 {
+                        let mut mem = QueueMemory {
+                            ram,
+                            remaining: core::cell::Cell::new(65536),
+                            expired: &|| {
+                                mapping_ticks().wrapping_sub(start) >= hz.saturating_mul(5)
+                            },
+                        };
+                        // A transport error sets NEEDS_RESET and raises its config IRQ.
+                        let _ = device.service(0, &mut mem);
+                    }
+                }
                 let pending = (u8::from(pit_pending)
                     | u8::from(io.uart.irq_pending()) << 4
-                    | u8::from(device.irq_pending()) << 5)
+                    | u8::from(device.irq_pending()) << 5
+                    | u8::from(block.as_ref().is_some_and(VirtioMmio::irq_pending)) << 6)
                     & !(io.read(0x21, Width::Byte) as u8);
                 if pending != 0
                     && in_service == 0
@@ -1110,6 +1148,12 @@ mod hardware {
                             }
                         } else {
                             io.write(port, width, value);
+                            if io.shutdown_requested {
+                                return Ok(LinuxStop::PowerOff);
+                            }
+                            if io.reset_requested {
+                                return Ok(LinuxStop::Reboot);
+                            }
                             let byte = value as u8;
                             match port {
                                 0x20 if byte & 16 != 0 => {
@@ -1293,7 +1337,8 @@ mod hardware {
                     48 => {
                         let gpa = vmread(F::GUEST_PHYSICAL_ADDRESS)?;
                         let fault = || LinuxStop::Memory { gpa, rip };
-                        if !(CONSOLE_MMIO..CONSOLE_MMIO + 4096).contains(&gpa)
+                        let page = gpa & !0xfff;
+                        if !(page == CONSOLE_MMIO || page == BLOCK_MMIO && block.is_some())
                             || gpa & 3 != 0
                             || q & (1 << 8) == 0
                         {
@@ -1308,25 +1353,36 @@ mod hardware {
                         if q & 7 != if write { 2 } else { 1 } {
                             return Ok(fault());
                         }
-                        let offset = (gpa - CONSOLE_MMIO) as u32;
+                        let offset = (gpa - page) as u32;
                         if write {
                             let value = if index == 4 {
                                 vmread(F::GUEST_RSP)?
                             } else {
                                 *register(&mut regs, index).unwrap()
                             };
+                            // A block notification may cover several large BIOs.
+                            // Keep the time bound on every descriptor and sector transfer.
+                            let budget = if page == BLOCK_MMIO { ram.len() } else { 65536 };
                             let mut mem = QueueMemory {
                                 ram,
-                                remaining: core::cell::Cell::new(65536),
+                                remaining: core::cell::Cell::new(budget),
                                 expired: &|| {
                                     mapping_ticks().wrapping_sub(start) >= hz.saturating_mul(5)
                                 },
                             };
-                            if device.write(offset, value as u32, &mut mem).is_err() {
+                            let result = match block.as_mut().filter(|_| page == BLOCK_MMIO) {
+                                Some(block) => block.write(offset, value as u32, &mut mem),
+                                None => device.write(offset, value as u32, &mut mem),
+                            };
+                            if result.is_err() {
                                 return Ok(fault());
                             }
                         } else {
-                            let value = u64::from(device.read(offset));
+                            let value =
+                                u64::from(match block.as_ref().filter(|_| page == BLOCK_MMIO) {
+                                    Some(block) => block.read(offset),
+                                    None => device.read(offset),
+                                });
                             if index == 4 {
                                 vmwrite(F::GUEST_RSP, value)?;
                             } else {

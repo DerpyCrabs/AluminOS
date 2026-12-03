@@ -625,6 +625,9 @@ fn boot_once(
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), directory.join(name))?;
         }
+        if case == ImageCase::Browser {
+            fs::write(directory.join("websocket-required"), [])?;
+        }
         if case==ImageCase::BrowserExt4{
             fs::write(directory.join("ext4-profile-phase"),block_disk.as_ref().and_then(|disk|disk.browser_phase()).ok_or("missing browser phase")?)?;
         }
@@ -831,6 +834,11 @@ fn boot_once(
     if let Some(fixture) = &mut https_fixture {
         if !case.is_diagnostic_browser() {
             let nonce = fs::read_to_string(fat.join("https-nonce"))?;
+            if case == ImageCase::Browser
+                && fs::read_to_string(logs.join("https/websocket-complete")).ok().as_deref() != Some(nonce.as_str())
+            {
+                verdict = verdict.and(Err("guest WebSocket echo and clean close were not confirmed".into()));
+            }
             let evidence = fixture.evidence()?;
             verdict = verdict.and_then(|v| {
                 let transcript = fs::read_to_string(logs.join("qmp.jsonl")).map_err(|e| e.to_string())?;
@@ -1081,6 +1089,7 @@ fn browser_host_checks(root:&Path)->Result<()> {
     checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
     checked(Command::new("cargo").args(["test","--locked","-p","xtask","--test","browser","--lib","--bin","xtask"]).current_dir(root))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
+    checked(Command::new("python3").arg("-B").arg(root.join("xtask/test_https_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_navigation_fixture.py")))?;
     checked(Command::new("python3").arg("-B").arg(root.join("tests/board-network-clock/test_clock.py")))?;
     if std::env::consts::ARCH == "x86_64" {

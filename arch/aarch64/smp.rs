@@ -759,9 +759,8 @@ fn account_idle(cpu:usize,entered:u64,returned:u64,deadline:Option<u64>,timer:bo
     s.late.fetch_add(late,Ordering::Relaxed);s.max_late.fetch_max(late,Ordering::Relaxed);
     if timer {s.timer.fetch_add(1,Ordering::Relaxed);}
 }
-// Calibration candidate: largest measured deadline class, 5000 us. Acceptance
-// and the retained WFI/spin comparison live in ADR0120 and deadlines/ evidence.
-pub(crate) const SHORT_DEADLINE_SPIN_NS:u64=5_000_000;
+// Spin for deadlines within 250 µs. Longer waits use the programmed timer and WFI.
+pub(crate) const SHORT_DEADLINE_SPIN_NS:u64=250_000;
 static SPINS:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
 static SPIN_NS:[AtomicU64;MAX_CPUS]=[const{AtomicU64::new(0)};MAX_CPUS];
 pub(crate) fn spin_accounting(cpu:usize)->(u64,u64) {

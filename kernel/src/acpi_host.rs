@@ -1154,13 +1154,15 @@ pub(crate) mod native {
         /// The caller must separately retain allocation lifetime for DMA.
         pub(crate) fn normal_physical_extent(&self,address:aluminos_memory::VirtAddr,bytes:u64)
             -> Result<Option<aluminos_memory::PhysAddr>> {
-            self.with(|_|self.active.normal_physical_extent(address,bytes))
-                .map_err(|_|HostError::Denied)
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.normal_physical_extent(address,bytes).map_err(|_|HostError::Denied)
         }
         pub(crate) fn normal_physical(&self, address: aluminos_memory::VirtAddr)
             -> Result<aluminos_memory::PhysAddr> {
-            self.with(|_| self.active.normal_physical(address))
-                .map_err(|_| HostError::Denied)?.ok_or(HostError::Denied)
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.normal_physical(address).map_err(|_| HostError::Denied)?.ok_or(HostError::Denied)
         }
         pub(super) fn with_display<R>(&self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R)
             -> core::result::Result<R, crate::arch::memory::Error> {

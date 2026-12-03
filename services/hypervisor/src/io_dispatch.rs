@@ -9,6 +9,8 @@ pub enum Width {
 #[derive(Default)]
 pub struct IoBus {
     pub uart: Uart16550,
+    pub shutdown_requested: bool,
+    pub reset_requested: bool,
     pic_mask: [u8; 2],
     pic_init: [u8; 2],
     pci_addr: u32,
@@ -21,9 +23,12 @@ pub struct IoBus {
     pit_read_high: bool,
     pit_latch: Option<u16>,
     pit_elapsed: u32,
+    pm_timer: u32,
+    pm_enable: [u8; 2],
 }
 impl IoBus {
     pub fn advance_pit(&mut self, ticks: u32) {
+        self.pm_timer = self.pm_timer.wrapping_add(ticks.wrapping_mul(3)) & 0x00ff_ffff;
         let period = if self.pit_reload == 0 {
             65536
         } else {
@@ -59,6 +64,10 @@ impl IoBus {
                 0xd => 0x80,
                 i => self.rtc.get(i as usize).copied().unwrap_or(0),
             },
+            0x600 | 0x601 | 0x605 => 0,
+            0x602..=0x603 => self.pm_enable[(p - 0x602) as usize],
+            0x604 => 1, // SCI_EN: firmware starts in ACPI mode.
+            0x608..=0x60b => self.pm_timer.to_le_bytes()[(p - 0x608) as usize],
             0xcf8..=0xcfb => self.pci_addr.to_le_bytes()[(p - 0xcf8) as usize],
             _ => 255,
         }
@@ -71,6 +80,19 @@ impl IoBus {
         u32::from_le_bytes(b)
     }
     pub fn write(&mut self, port: u16, width: Width, value: u32) {
+        // CF9 overlaps the PCI configuration-address dword at CF8.
+        match (port, width) {
+            (0x604, Width::Word | Width::Dword) if value & 0x3c00 == 0x2000 => {
+                self.shutdown_requested = true;
+                return;
+            }
+            (0x64, Width::Byte) if value as u8 == 0xfe => self.reset_requested = true,
+            (0xcf9, Width::Byte) => {
+                self.reset_requested |= value & 4 != 0;
+                return;
+            }
+            _ => {}
+        }
         for (i, &v) in value.to_le_bytes()[..width as usize].iter().enumerate() {
             let p = port.wrapping_add(i as u16);
             match p {
@@ -119,6 +141,7 @@ impl IoBus {
                         *slot = v;
                     }
                 }
+                0x602..=0x603 => self.pm_enable[(p - 0x602) as usize] = v,
                 0xcf8..=0xcfb => {
                     let shift = (p - 0xcf8) * 8;
                     self.pci_addr = self.pci_addr & !(255 << shift) | u32::from(v) << shift;

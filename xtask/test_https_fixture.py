@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Real TLS client tests: no guest, QEMU or trust-all context."""
 import http.client
+from email.message import Message
+from io import BytesIO
 import importlib.util
 from pathlib import Path
 import socket
@@ -17,6 +19,26 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 class HttpsFixture(unittest.TestCase):
+    def test_websocket_upgrade_and_echo(self):
+        headers = Message()
+        headers['Connection'] = 'keep-alive, Upgrade'
+        headers['Upgrade'] = 'websocket'
+        headers['Sec-WebSocket-Version'] = '13'
+        headers['Sec-WebSocket-Key'] = 'dGhlIHNhbXBsZSBub25jZQ=='
+        self.assertEqual(fixture.websocket_accept(headers), 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=')
+        headers.replace_header('Sec-WebSocket-Key', 'AAAA')
+        with self.assertRaises(ValueError):
+            fixture.websocket_accept(headers)
+
+        # RFC 6455 section 5.7 masked client text and unmasked server echo.
+        frame = bytes.fromhex('818537fa213d7f9f4d5158')
+        output = BytesIO()
+        fixture.echo_probe_frame(BytesIO(frame), output, 1, b'Hello')
+        self.assertEqual(output.getvalue(), b'\x81\x05Hello')
+        for invalid in [frame[:-1], output.getvalue(), frame.replace(b'\x81', b'\x82')]:
+            with self.assertRaises(ValueError):
+                fixture.echo_probe_frame(BytesIO(invalid), BytesIO(), 1, b'Hello')
+
     def test_authenticated_request_identity_and_busy_port(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp) / 'https'

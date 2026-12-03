@@ -49,7 +49,9 @@ pub fn run_linux_guest(
     _eptp: u64,
     _entry: &aluminos_hypervisor::boot::EntryState,
     _ram: &mut [u8],
+    _disk: Option<&mut [u8]>,
     _serial: impl FnMut(&[u8]),
+    _input: impl FnMut(bool, &mut [u8]) -> usize,
 ) -> Result<LinuxStop, VmxRunFailure> {
     Err((VmxError::Unsupported, None))
 }
