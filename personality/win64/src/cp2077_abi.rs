@@ -26,6 +26,8 @@ pub fn canonical_system_dll(dll: &str) -> &str {
     }
     if stem.eq_ignore_ascii_case("kernelbase") {
         "kernel32"
+    } else if stem.eq_ignore_ascii_case("xinput1_4") || stem.eq_ignore_ascii_case("xinput1_3") {
+        "xinput9_1_0"
     } else {
         stem
     }
@@ -37,6 +39,8 @@ pub fn is_cp2077_builtin_dll(dll: &str) -> bool {
         "shell32",
         "shlwapi",
         "xinput9_1_0",
+        "xinput1_4",
+        "xinput1_3",
         "ole32",
         "oleaut32",
         "powrprof",
@@ -345,7 +349,13 @@ exports! {
         EnumerateLoadedModules64,
     ],
     "xinput9_1_0" => [
+        XInputEnable,
+        XInputGetBatteryInformation,
+        XInputGetCapabilities,
+        XInputGetDSoundAudioDeviceGuids,
+        XInputGetKeystroke,
         XInputGetState,
+        XInputSetState,
     ],
     "advapi32" => [
         CloseServiceHandle,

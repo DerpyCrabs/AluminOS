@@ -291,9 +291,9 @@ def main(argv=None):
                 row["seconds"] = round(time.monotonic() - started, 2)
                 if observed:
                     lines = observed.decode(errors="replace").splitlines()
-                    noisy = ("video-memory ns=", "gpu-composition stamp=", "gpu-painting backend=", "Intel render sequence=")
+                    noisy = ("video-memory ns=", "gpu-composition stamp=", "gpu-painting backend=", "Intel render sequence=", "owned-mapping")
                     interesting = [l for l in lines if not any(n in l for n in noisy)]
-                    tail = (interesting if interesting else lines)[-60:]
+                    tail = (interesting if interesting else lines)[-120:]
                     row["log_tail"] = tail
                     print(f"--- {step.name} ({row['result']}, {row['seconds']}s) ---", *tail, sep="\n", file=sys.stderr)
     except ERRORS as error:

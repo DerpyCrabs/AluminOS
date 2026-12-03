@@ -134,6 +134,8 @@ const EXTRA_MODULES: &[(&str, u64)] = &[
     ("shell32.dll", HMOD_SHELL32),
     ("shlwapi.dll", HMOD_SHLWAPI),
     ("xinput9_1_0.dll", HMOD_XINPUT),
+    ("xinput1_4.dll", HMOD_XINPUT),
+    ("xinput1_3.dll", HMOD_XINPUT),
     ("ole32.dll", HMOD_OLE32),
     ("oleaut32.dll", HMOD_OLEAUT32),
     ("powrprof.dll", HMOD_POWRPROF),
@@ -965,14 +967,17 @@ pub(crate) fn describe_terminal_win64(pc: u64, sp: u64, out: &mut impl core::fmt
         }
         None
     };
-    let Some((name, rva)) = find_mod(pc) else {
+    if let Some((name, rva)) = find_mod(pc) {
+        let _ = write!(out, " win64={name}+{rva:#x}");
+    } else if pc == 0 {
+        let _ = write!(out, " win64=null-pc");
+    } else {
         return;
-    };
-    let _ = write!(out, " win64={name}+{rva:#x}");
+    }
     if sp >= 0x1_0000 && sp & 7 == 0 {
         let _ = write!(out, " bt=[");
         let mut shown = 0usize;
-        for slot in 0..64u64 {
+        for slot in 0..128u64 {
             let Some(val) = crate::win64_cp2077::get::<u64>(sp.wrapping_add(slot * 8)) else {
                 break;
             };
@@ -982,7 +987,7 @@ pub(crate) fn describe_terminal_win64(pc: u64, sp: u64, out: &mut impl core::fmt
                 }
                 let _ = write!(out, "{mname}+{mrva:#x}");
                 shown += 1;
-                if shown >= 6 {
+                if shown >= 8 {
                     break;
                 }
             }

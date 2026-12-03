@@ -1995,7 +1995,17 @@ fixed_result!(31;
     ShellExecuteA(_a, _b, _c, _d, _e, _f),
 );
 fixed_result!(1167;
+    XInputGetBatteryInformation(_a, _b, _c),
+    XInputGetCapabilities(_a, _b, _c),
+    XInputGetDSoundAudioDeviceGuids(_a, _b, _c),
     XInputGetState(_a, _b),
+    XInputSetState(_a, _b),
+);
+fixed_result!(4306;
+    XInputGetKeystroke(_a, _b, _c),
+);
+fixed_result!(0;
+    XInputEnable(_a),
 );
 fixed_result!(0xc0110001;
     HidP_GetCaps(_a, _b),
@@ -2523,7 +2533,13 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::ShellExecuteA => ShellExecuteA as *const (),
         Cp2077Api::PathFileExistsW => PathFileExistsW as *const (),
         Cp2077Api::EnumerateLoadedModules64 => EnumerateLoadedModules64 as *const (),
+        Cp2077Api::XInputEnable => XInputEnable as *const (),
+        Cp2077Api::XInputGetBatteryInformation => XInputGetBatteryInformation as *const (),
+        Cp2077Api::XInputGetCapabilities => XInputGetCapabilities as *const (),
+        Cp2077Api::XInputGetDSoundAudioDeviceGuids => XInputGetDSoundAudioDeviceGuids as *const (),
+        Cp2077Api::XInputGetKeystroke => XInputGetKeystroke as *const (),
         Cp2077Api::XInputGetState => XInputGetState as *const (),
+        Cp2077Api::XInputSetState => XInputSetState as *const (),
         Cp2077Api::GetUserNameA => GetUserNameA as *const (),
         Cp2077Api::GetUserNameW => GetUserNameW as *const (),
         Cp2077Api::CoCreateGuid => CoCreateGuid as *const (),

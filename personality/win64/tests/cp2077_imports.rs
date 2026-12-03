@@ -688,7 +688,19 @@ const IMPORTS: &[(&str, &[&str], &[u16])] = &[
             52, 57, 111, 112, 115, 116, 151,
         ],
     ),
-    ("xinput9_1_0.dll", &["XInputGetState"], &[]),
+    (
+        "xinput9_1_0.dll",
+        &[
+            "XInputEnable",
+            "XInputGetBatteryInformation",
+            "XInputGetCapabilities",
+            "XInputGetDSoundAudioDeviceGuids",
+            "XInputGetKeystroke",
+            "XInputGetState",
+            "XInputSetState",
+        ],
+        &[],
+    ),
 ];
 
 #[test]
@@ -710,7 +722,7 @@ fn all_game_system_imports_resolve() {
             count += 1;
         }
     }
-    assert_eq!(count, 639);
+    assert_eq!(count, 645);
 }
 
 #[test]
