@@ -17,6 +17,10 @@ impl Event {
         crate::smp_runtime::homes().current().expect("event notification home").wake(&self.token,true);
     }
     pub(crate) fn wait(&self,observed:u64,deadline:u64) {
+        for _ in 0..4096 {
+            if self.closed.load(Ordering::Acquire) || self.snapshot()!=observed {return;}
+            core::hint::spin_loop();
+        }
         // The caller retains this Event across registration and suspension.
         // WaitDomain rechecks under its registration lock, closing the race
         // with an IRQ or host signal between the original poll and parking.

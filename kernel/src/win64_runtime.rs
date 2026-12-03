@@ -1353,6 +1353,10 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
 
     // Pre-load non-builtin DLL dependencies in topological order before resolving IAT.
     for dep in &pe.imports_dlls {
+        if is_ucrt_pe_contract(dep) {
+            let _ = load_pe_dll_into_active("ucrtbase.dll", teb_va);
+            continue;
+        }
         if !is_vulkan_dll(dep) && !is_crt_dll(dep) && lookup_builtin_module(dep).is_none() {
             let _ = load_pe_dll_into_active(dep, teb_va);
         }
@@ -1383,7 +1387,7 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
                     None
                 }
             }
-        }) {
+        }).and_then(validate_tls_callbacks) {
             Ok(p) => p,
             Err(err) => {
                 if let Some(m) = missing_import {
@@ -1444,7 +1448,7 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
                 if tls.address_of_index >= load_base
                     && tls.address_of_index + 4 <= load_base + image_bytes
                 {
-                    unsafe { (tls.address_of_index as *mut u32).write(slot as u32) };
+                    unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
                 }
                 tls_callbacks = tls.callback_vas.clone();
                 p.module_tls.push(ModuleTlsTemplate {
@@ -1479,19 +1483,16 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         ACTIVE.lock().as_ref().map_or(0, |p| p.main_teb_va)
     };
     if eff_teb != 0 {
-        for cb in tls_callbacks {
-            if cb >= load_base && cb < load_base + image_bytes {
-                unsafe { call_win64_callback(cb, load_base, 1, 0, 0, eff_teb) };
-            }
-        }
+        attach_tls_callbacks(lower, &tls_callbacks, load_base, eff_teb);
         if plan.entry_va != 0 {
             crate::application_runtime::log_line(format_args!(
                 "AluminOS: win64-dll-attach name={lower} base={load_base:#x} entry={:#x}",
                 plan.entry_va
             ));
-            unsafe {
-                call_win64_callback(plan.entry_va, load_base, 1, 0, 0, eff_teb);
-            }
+            let ok = unsafe { call_win64_callback(plan.entry_va, load_base, 1, 0, 0, eff_teb) } as u32;
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-dll-attached name={lower} ok={ok}"
+            ));
         }
         if let Some(p) = ACTIVE.lock().as_mut() {
             if let Some(m) = p.modules.iter_mut().find(|m| m.base == load_base) {
@@ -1500,6 +1501,39 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         }
     }
     Some(load_base)
+}
+
+fn validate_tls_callbacks(plan: LoadedImagePlan) -> Result<LoadedImagePlan, aluminos_win64::pe::PeError> {
+    if let Some(tls) = &plan.tls {
+        for &cb in &tls.callback_vas {
+            let executable = cb.checked_sub(plan.load_base).is_some_and(|offset| {
+                plan.protections.iter().any(|(span, access)| {
+                    span.contains(&(offset as usize))
+                        && matches!(access, SectionAccess::ReadExecute | SectionAccess::ReadWriteExecute)
+                })
+            });
+            if !executable {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-tls-invalid base={:#x} callback={cb:#x}", plan.load_base
+                ));
+                return Err(aluminos_win64::pe::PeError::Invalid);
+            }
+        }
+    }
+    Ok(plan)
+}
+
+fn attach_tls_callbacks(name: &str, callbacks: &[u64], base: u64, teb: u64) {
+    for &cb in callbacks {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-tls-attach name={name} callback={cb:#x}"
+        ));
+        // The loader validated each relocated callback before publishing the module.
+        unsafe { call_win64_callback(cb, base, 1, 0, 0, teb) };
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-tls-attached name={name} callback={cb:#x}"
+        ));
+    }
 }
 
 fn pe_command_line(path: &str, args: &[String]) -> String {
@@ -1671,6 +1705,10 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
 
     // Pre-load any statically imported non-builtin DLLs before resolving the EXE's IAT.
     for dep in &pe.imports_dlls {
+        if is_ucrt_pe_contract(dep) {
+            let _ = load_pe_dll_into_active("ucrtbase.dll", teb_va);
+            continue;
+        }
         if !is_vulkan_dll(dep) && !is_crt_dll(dep) && lookup_builtin_module(dep).is_none() {
             let _ = load_pe_dll_into_active(dep, teb_va);
         }
@@ -1692,7 +1730,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                     None
                 }
             }
-        }) {
+        }).and_then(validate_tls_callbacks) {
             Ok(p) => p,
             Err(err) => {
                 if let Some(m) = missing_import {
@@ -1757,7 +1795,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                     if tls.address_of_index >= load_base
                         && tls.address_of_index + 4 <= load_base + image_bytes
                     {
-                        unsafe { (tls.address_of_index as *mut u32).write(slot as u32) };
+                        unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
                     }
                     tls_callbacks = tls.callback_vas.clone();
                     p.tls_template = plan.tls_template.clone();
@@ -1790,15 +1828,12 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         }
     }
 
-    for cb in tls_callbacks {
-        if cb >= load_base && cb < load_base + image_bytes {
-            // SAFETY: callback VA verified inside relocated PE image; TEB is valid and pinned.
-            unsafe {
-                call_win64_callback(cb, load_base, 1, 0, 0, teb_va);
-            }
-        }
-    }
-
+    attach_tls_callbacks(path, &tls_callbacks, load_base, teb_va);
+    let count = ACTIVE.lock().as_ref().map_or(0, |p| p.modules.len());
+    let entry = plan.entry_va;
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: win64-exe-enter path={path} base={load_base:#x} entry={entry:#x} modules={count}"
+    ));
     // SAFETY: entry VA is relocated inside RX PE image; TEB/PEB remain live across the call.
     let exit_code = unsafe { call_win64_with_exit(plan.entry_va, 0, 0, 0, 0, teb_va) };
 
@@ -6778,8 +6813,12 @@ unsafe fn read_wide_string(ptr: *const u16, max_len: usize) -> Option<String> {
     }
     unsafe {
         let mut len = 0usize;
-        while len < max_len && *ptr.add(len) != 0 {
+        while len < max_len && ptr.add(len).read_unaligned() != 0 {
             len += 1;
+        }
+        if !ptr.is_aligned() {
+            let units: Vec<_> = (0..len).map(|i| ptr.add(i).read_unaligned()).collect();
+            return Some(String::from_utf16_lossy(&units));
         }
         let units = core::slice::from_raw_parts(ptr, len);
         Some(String::from_utf16_lossy(units))
@@ -6794,7 +6833,12 @@ unsafe fn read_wide_counted(ptr: *const u16, count: i32) -> String {
         if count < 0 {
             read_wide_string(ptr, 4096).unwrap_or_default()
         } else {
-            let slice = core::slice::from_raw_parts(ptr, (count as usize).min(4096));
+            let len = (count as usize).min(4096);
+            if !ptr.is_aligned() {
+                let units: Vec<_> = (0..len).map(|i| ptr.add(i).read_unaligned()).collect();
+                return String::from_utf16_lossy(&units);
+            }
+            let slice = core::slice::from_raw_parts(ptr, len);
             String::from_utf16_lossy(slice)
         }
     }
@@ -7167,6 +7211,14 @@ pub(crate) mod cp2077 {
         slot[..text.len()].copy_from_slice(text.as_bytes());
         slot[text.len()] = 0;
         slot.as_ptr() as u64
+    }
+    pub fn module_path(module: u64) -> Option<String> {
+        let guard = ACTIVE.lock();
+        let process = guard.as_ref()?;
+        if module == 0 {
+            return Some(process.exe_path.clone());
+        }
+        process.modules.iter().find(|m| m.base == module).map(|m| m.full_path.clone())
     }
     pub fn modules() -> Vec<(String, u64, u64)> {
         ACTIVE.lock().as_ref().map_or_else(Vec::new, |p| {

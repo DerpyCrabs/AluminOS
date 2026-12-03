@@ -70,6 +70,19 @@ class MindVerifyTests(unittest.TestCase):
                 verify.run_step(guest, verify.parse_step("name=test|app=win64|expect=PASS|fail=FAIL"),
                                 time.monotonic() + 2)
 
+    def test_active_poll_retains_progress_on_terminal_fault(self):
+        guest = Mock()
+        data = b"AluminOS: win64-dll-attach name=game.dll\nPASS\n"
+        guest.journal.side_effect = [(100, b"", None), (100, b"", None), (100, data, "page fault"),
+                                     (100 + len(data), b"last line\n", None), RuntimeError("rebooted")]
+        guest.query.return_value = b"queued\n"
+        step = verify.parse_step("name=game|app=win64|expect=PASS")
+        observed = bytearray()
+        with patch.object(verify.time, "sleep") as sleep, self.assertRaisesRegex(RuntimeError, "page fault"):
+            verify.run_step(guest, step, time.monotonic() + 2, observed)
+        sleep.assert_called_once_with(.05)
+        self.assertEqual(observed, data + b"last line\n")
+
     def test_reboot_invalidates_cursor(self):
         guest = verify.Guest(argparse.Namespace(target="localhost:1"))
         guest.boot = bytes([1]) * 16

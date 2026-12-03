@@ -581,7 +581,7 @@ fn format_date_time(time: u64, fmt: u64, out: u64, size: u32, clock: bool) -> u3
     let Some([y, m, w, d, h, min, s, _]) = date else {
         return fail(87);
     };
-    if !(1..=12).contains(&m) || w > 6 {
+    if !(1..=12).contains(&m) || w > 6 || h >= 24 || min >= 60 || s >= 60 {
         return fail(87);
     }
     kernel(|_| {
@@ -1224,28 +1224,6 @@ fn locale_text(address: u64, length: i32) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-fn module_path(module: u64) -> Option<String> {
-    let name = rt::modules()
-        .into_iter()
-        .find(|(name, base, _)| *base == module || (module == 0 && name.ends_with(".exe")))?
-        .0;
-    for directory in [
-        "/native/games/Cyberpunk 2077/bin/x64",
-        "/native/win64/dlls",
-        "/native/win64",
-    ] {
-        let Some(search) = rt::find_files(&format!("{directory}/{name}")) else {
-            continue;
-        };
-        let entry = rt::find_next(search);
-        rt::find_close(search);
-        if let Some((filename, _, _)) = entry {
-            return Some(format!("C:{}\\{filename}", directory.replace('/', "\\")));
-        }
-    }
-    None
-}
-
 win64_fn! {
 fn CryptGenRandom(_provider: u64, len: u32, dst: u64) -> u32 {
     if len != 0 && (dst == 0 || dst.checked_add(u64::from(len)).is_none()) { return fail(87); }
@@ -1282,35 +1260,35 @@ fn ResolveLocaleName(name: u64, out: u64, size: i32) -> u32 {
 fn CompareStringEx(_locale: u64, flags: u32, first: u64, nfirst: i32, second: u64, nsecond: i32,
                    _version: u64, _reserved: u64, _param: u64) -> u32 {
     kernel(|_| {
-        let Some(mut left) = locale_text(first, nfirst) else { return fail(87) };
-        let Some(mut right) = locale_text(second, nsecond) else { return fail(87) };
-        if flags & !0x10000001 != 0 { return fail(1004); }
+        let Some(mut left) = locale_text(first, nfirst) else { return Err(87) };
+        let Some(mut right) = locale_text(second, nsecond) else { return Err(87) };
+        if flags & !0x10000001 != 0 { return Err(1004); }
         if flags & 1 != 0 { left = left.to_lowercase(); right = right.to_lowercase(); }
-        match left.encode_utf16().cmp(right.encode_utf16()) {
+        Ok(match left.encode_utf16().cmp(right.encode_utf16()) {
             core::cmp::Ordering::Less => 1,
             core::cmp::Ordering::Equal => 2,
             core::cmp::Ordering::Greater => 3,
-        }
-    })
+        })
+    }).unwrap_or_else(fail)
 }
 fn LCMapStringEx(_locale: u64, flags: u32, src: u64, length: i32, dst: u64, size: i32,
                  _version: u64, _reserved: u64, _param: u64) -> u32 {
     if size < 0 || length == 0 { return fail(87); }
     kernel(|_| {
-        let Some(text) = locale_text(src, length) else { return fail(87) };
+        let Some(text) = locale_text(src, length) else { return Err(87) };
         let text = match flags & !0x01000000 {
             0x100 => text.to_lowercase(),
             0x200 => text.to_uppercase(),
-            _ => return fail(1004),
+            _ => return Err(1004),
         };
         let mut units: Vec<_> = text.encode_utf16().collect();
         if length == -1 { units.push(0); }
         if size > 0 {
-            if (size as usize) < units.len() { return fail(122); }
-            if !copy(dst, &units) { return fail(87); }
+            if (size as usize) < units.len() { return Err(122); }
+            if !copy(dst, &units) { return Err(87); }
         }
-        units.len() as u32
-    })
+        Ok(units.len() as u32)
+    }).unwrap_or_else(fail)
 }
 fn GetLocaleInfoEx(_locale: u64, kind: u32, out: u64, size: i32) -> u32 {
     if size < 0 { return fail(87); }
@@ -1327,12 +1305,13 @@ fn GetTimeFormatEx(_locale: u64, _flags: u32, time: u64, fmt: u64, out: u64, siz
 fn K32GetModuleFileNameExW(_process: u64, module: u64, dst: u64, size: u32) -> u32 {
     if dst == 0 || size == 0 { return fail(87); }
     kernel(|_| {
-        let Some(path) = module_path(module) else { return fail(126) };
+        let Some(path) = rt::module_path(module) else { return Err(126) };
+        let path = format!("C:{}", path.replace('/', r"\"));
         let units: Vec<_> = path.encode_utf16().take(size as usize - 1).collect();
         copy(dst, &units);
         put(dst + units.len() as u64 * 2, 0u16);
-        units.len() as u32
-    })
+        Ok(units.len() as u32)
+    }).unwrap_or_else(fail)
 }
 fn PathRemoveFileSpecW(path: u64) -> u32 {
     if path == 0 { return 0; }
@@ -1398,12 +1377,12 @@ win64_fn! {
 fn GetFinalPathNameByHandleW(handle: u64, out: u64, size: u32, flags: u32) -> u32 {
     if flags & !8 != 0 { return fail(50); }
     kernel(|_| {
-        let Some(path) = rt::file_path(handle) else { return fail(6) };
+        let Some(path) = rt::file_path(handle) else { return Err(6) };
         let path = format!(r"\\?\C:{}", path.replace('/', r"\"));
         let needed = path.encode_utf16().count() as u32 + 1;
-        if size < needed { return needed; }
-        write_text(&path, out, size).saturating_sub(1)
-    })
+        if size < needed { return Ok(needed); }
+        Ok(write_text(&path, out, size).saturating_sub(1))
+    }).unwrap_or_else(fail)
 }
 fn IntersectRect(dst: u64, lhs: u64, rhs: u64) -> u32 {
     let (Some(a), Some(b)) = (get::<[i32; 4]>(lhs), get::<[i32; 4]>(rhs)) else { return 0 };
@@ -2299,6 +2278,16 @@ mod tests {
         let out = upper.as_mut_ptr() as u64;
         assert_eq!(LCMapStringEx(0, 0x200, address, -1, out, 6, 0, 0, 0), 6);
         assert_eq!(CompareStringEx(0, 1, address, 5, out, 5, 0, 0, 0), 2);
+    }
+
+    #[test]
+    fn locale_name_accepts_unaligned_utf16_input() {
+        #[repr(align(2))]
+        struct Buffer([u8; 13]);
+        let mut bytes = Buffer([0; 13]);
+        let name = bytes.0.as_mut_ptr() as u64 + 1;
+        assert_eq!(write_text("en-US", name, 6), 6);
+        assert_eq!(LocaleNameToLCID(name, 0), 0x409);
     }
 
     #[test]

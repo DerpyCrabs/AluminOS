@@ -165,14 +165,20 @@ def run_step(guest, step, deadline, observed=None):
         raise RuntimeError(f"launch rejected: {reply!r}")
     pending_fatal = None
     while True:
-        first, data, fatal = guest.journal(cursor, deadline)
+        try:
+            first, data, fatal = guest.journal(cursor, deadline)
+        except ERRORS as error:
+            if pending_fatal:
+                raise RuntimeError("guest terminal fault: " + pending_fatal) from error
+            raise
         if first != cursor:
             raise RuntimeError(f"journal discontinuity at {cursor}, received {first}")
-        if fatal:
-            pending_fatal = fatal
+        pending_fatal = fatal or pending_fatal
         if data:
             cursor += len(data)
             observed.extend(data)
+            if pending_fatal:
+                continue  # Drain the remaining pages even if an earlier line matched.
             if step.fail and (match := step.fail.search(observed)):
                 raise RuntimeError(match.group().decode(errors="replace"))
             if step.expect.search(observed):
@@ -180,7 +186,7 @@ def run_step(guest, step, deadline, observed=None):
         elif pending_fatal:
             raise RuntimeError("guest terminal fault: " + pending_fatal)
         else:
-            time.sleep(min(.2, remaining(deadline)))
+            time.sleep(min(.05, remaining(deadline)))
 
 
 def wait_ready(probe, deadline):

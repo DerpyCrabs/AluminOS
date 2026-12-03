@@ -72,7 +72,7 @@ pub struct Provider<'a>{
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
     boosted:bool,boost_hold_until:u64,waitboosts:u64,
     scanout_slots:ggtt::ScanoutSlots,
-    prefix_receipt:Option<u64>, render_pairs:u64, overlapped_pairs:u64,
+    prefix_receipt:Option<u64>, consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
 impl<'a> Provider<'a>{
@@ -92,7 +92,7 @@ impl<'a> Provider<'a>{
             records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
+            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,consecutive_seals:0,render_pairs:0,overlapped_pairs:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
@@ -416,6 +416,22 @@ unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,
     render_packet(p,Some((address,hardware_sequence)),defer,out)
 }
 
+// A pending terminal leaves the prefix slot available for the next batch.
+// On an idle ring, periodically try pairing again after switching to terminals.
+fn start_with_prefix(consecutive_seals:u8,pending:bool,sequence:u64)->bool {
+    pending || consecutive_seals<2 || sequence%64==0
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_render_adapts_to_serial_and_overlapping_batches() {
+    assert!(start_with_prefix(0,false,1));
+    assert!(start_with_prefix(1,false,2));
+    assert!(!start_with_prefix(2,false,3));
+    assert!(start_with_prefix(2,true,4));
+    assert!(start_with_prefix(u8::MAX,false,64));
+}
+
 fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out:*mut Completion)->i32 {
     let out_is_null=out.is_null();
     let result=(||{
@@ -433,13 +449,16 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         if submission.is_none() && queue.pending_sequence().is_none() && queue.prefix_sequence().is_some() {
             queue.seal_prefix(&mut io,0x07400000).map_err(|error|match error{
                 crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})?;
+            p.consecutive_seals=p.consecutive_seals.saturating_add(1);
         }
+        let had_prefix=queue.prefix_sequence().is_some();
+        let pending=queue.pending_sequence().is_some();
         let result=match submission {
-            Some((address,sequence)) if defer && out_is_null && queue.prefix_sequence().is_none()=>{
+            Some((address,sequence)) if defer && out_is_null && !had_prefix
+                && start_with_prefix(p.consecutive_seals,pending,sequence)=>{
                 queue.submit_prefix(&mut io,address,0x07400040,sequence).map(|()|{
                     p.prefix_receipt=Some(sequence);
-                    p.disabled=false;
-                    memory.owner_disabled=None;
+                    if pending {p.consecutive_seals=0;}
                     None
                 })
             }
@@ -449,6 +468,11 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             None=>queue.retire(&mut io).map(Some),
         };
         if submission.is_some() && result.is_ok() {
+            if defer && out_is_null {
+                if had_prefix {p.consecutive_seals=0;}
+                p.disabled=false;
+                memory.owner_disabled=None;
+            }
             crate::browser_idle::gpu_submit();
             memory.scheduled = true;
             if p.boosted {
@@ -479,8 +503,8 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         Ok(None) if submission.is_none()=>BUSY,
         Ok(None)=>{
             if out_is_null && submission.is_some() && p.memory.rcs_queue.prefix_sequence().is_none() {
-                p.render_pairs+=1;
                 if let Some(first)=p.prefix_receipt {
+                    p.render_pairs+=1;
                     // SAFETY: coherent status word of the still-retained first packet.
                     match unsafe{p.memory.fence.read_u64(64)} {
                         Ok(value) if value!=first=>p.overlapped_pairs+=1,
