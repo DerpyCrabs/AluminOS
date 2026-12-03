@@ -739,7 +739,10 @@ aluminos_win64_restore_context:
     mov rax,[rdi+248]
     mov rsp,[rdi+152]
     push rax
-    mov rax,[rdi+120]
+    test dword ptr [rdi+68],0x200
+    jz 2f
+    sti
+2:  mov rax,[rdi+120]
     mov rdi,[rdi+176]
     ret
 

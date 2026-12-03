@@ -79,6 +79,9 @@ pub(crate) fn reset_location() -> Option<&'static core::panic::Location<'static>
     // Location::caller points to immutable static compiler metadata.
     unsafe { RESET_LOCATION.load(Ordering::Acquire).as_ref() }
 }
+pub(crate) fn deadline_ns() -> u64 {
+    DEADLINE.load(Ordering::Relaxed)
+}
 const HALT: u16 = 1 << 11;
 const NMI_NOW: u16 = 1 << 8;
 const NO_REBOOT: u16 = 1;

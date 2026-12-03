@@ -569,9 +569,15 @@ impl<'a> Channel<'a> {
         if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 80, offset, id, output.len().min(aluminos_ext4::MAX_READ_BYTES) as u64); }
         let result = self.call(thread, Request::Read { file, offset, length: output.len().min(aluminos_ext4::MAX_READ_BYTES) });
         if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 81, offset, id, 0); }
-        let _mask = Mask::new(self.host);
         let result = match result {
-            Ok(SessionEvent::Read(bytes)) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); READ_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed); Ok(bytes.len()) },
+            Ok(SessionEvent::Read(bytes)) if bytes.len() <= output.len() => {
+                let len = bytes.len();
+                output[..len].copy_from_slice(&bytes);
+                let _mask = Mask::new(self.host);
+                drop(bytes);
+                READ_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+                Ok(len)
+            }
             Err(error) => Err(error),
             _ => Err(Error::Corrupt),
         };

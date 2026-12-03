@@ -7,6 +7,13 @@ use aluminos_acpi::host::Host;
 use aluminos_ext4::{Error, ProgressState, mailbox::Worker, owner::Owner, service_progress::{Action, ReadyBurst}};
 use aluminos_scheduler::{Thread, ThreadId};
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static DIAG_EXT4_STAGE: AtomicU64 = AtomicU64::new(0);
+static DIAG_EXT4_OPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn diag_ext4() -> (u64, u64) {
+    (DIAG_EXT4_STAGE.load(Ordering::Relaxed), DIAG_EXT4_OPS.load(Ordering::Relaxed))
+}
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Phase { Ready, Running, Stopped }
@@ -52,8 +59,10 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
             // step never switches tasks; no RefCell borrow survives a wait.
+            DIAG_EXT4_STAGE.store(1, Ordering::Relaxed);
             let published=self.channel.step(thread,self.worker.borrow_mut().as_mut().ok_or(Error::State)?);
             if published {
+                DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
                 // A woken client must get a turn even if more work is ready.
                 if burst.after_step(ProgressState::Ready,true)==Action::Yield {
                     blocked_since=None;thread.yield_now();continue
@@ -71,6 +80,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     self.channel.seal(thread)?;
                     self.phase.set(Phase::Stopped);return Ok(())
                 }
+                DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
                 self.channel.wait_for_work(thread,&mut ||stopping()&&self.channel.retirement_status().0==0);
             }else{
                 // Without a completion event there is no arming contract.
@@ -96,7 +106,11 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 // share this event, and queued work is inspected without moving it.
                 let deadline=*blocked_since.get_or_insert_with(||self.host.now_ns().saturating_add(5_000_000_000));
                 if self.host.now_ns()>=deadline{crate::component_runtime::fatal("ext4 device completion timeout")}
-                if !self.channel.queued_work()&&!stopping(){self.io_waits.set(self.io_waits.get().saturating_add(1));event.wait(observed,deadline)}else{thread.yield_now();}
+                if !self.channel.queued_work()&&!stopping(){
+                    DIAG_EXT4_STAGE.store(2, Ordering::Relaxed);
+                    self.io_waits.set(self.io_waits.get().saturating_add(1));
+                    event.wait(observed,deadline);
+                }else{thread.yield_now();}
             }
         }
     }

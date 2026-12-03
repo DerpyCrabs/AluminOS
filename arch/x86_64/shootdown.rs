@@ -5,12 +5,30 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const CAPACITY: usize = 64;
 
+static DIAG_BUSY: AtomicBool = AtomicBool::new(false);
+static DIAG_EPOCH: AtomicU64 = AtomicU64::new(0);
+static DIAG_UNACKED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(test))]
+pub(crate) fn diag_state() -> (bool, u64, u64) {
+    (
+        DIAG_BUSY.load(Ordering::Relaxed),
+        DIAG_EPOCH.load(Ordering::Relaxed),
+        DIAG_UNACKED.load(Ordering::Relaxed),
+    )
+}
+
 /// The architecture adapter must authenticate CPU identity and perform a full
 /// local translation invalidation, including any global translations admitted
 /// by the root policy. IRQ service must not take the mapping owner's lock.
 pub(crate) trait Backend {
     fn invalidate_local(&self, cpu: usize);
     fn notify(&self, cpu: usize);
+    /// Return true when `cpu` is parked in idle with lazy TLB invalidation
+    /// armed (it will reload CR3 on wakeup if `epoch != acknowledged[cpu]`).
+    fn is_lazy(&self, _cpu: usize) -> bool {
+        false
+    }
     /// Bounded poll point; tests may force a vCPU interleaving here.
     fn poll(&self);
     /// Terminal fail-stop, with backing and mapping owner retained forever.
@@ -73,18 +91,34 @@ impl Shootdown {
             backend.fatal("shootdown epoch exhausted");
         };
         // Publishes the owner's descriptor writes to every destination handler.
-        self.epoch.store(epoch, Ordering::Release);
+        // SeqCst pairs with idle CPUs' SeqCst lazy-flag transition (Dekker).
+        DIAG_BUSY.store(true, Ordering::Relaxed);
+        DIAG_EPOCH.store(epoch, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::SeqCst);
         self.service(current, backend);
+        let mut awaited = [false; CAPACITY];
+        let mut awaited_mask = 0u64;
         for cpu in 0..self.count {
-            if cpu != current {
+            if cpu != current && !backend.is_lazy(cpu) {
+                awaited[cpu] = true;
+                awaited_mask |= 1u64 << cpu;
                 backend.notify(cpu);
             }
         }
+        DIAG_UNACKED.store(awaited_mask, Ordering::Relaxed);
         for attempt in 0..=budget {
-            if self.acknowledged[..self.count]
-                .iter()
-                .all(|ack| ack.load(Ordering::Acquire) == epoch)
-            {
+            let mut unacked = 0u64;
+            for cpu in 0..self.count {
+                if awaited[cpu]
+                    && self.acknowledged[cpu].load(Ordering::Acquire) != epoch
+                    && !backend.is_lazy(cpu)
+                {
+                    unacked |= 1u64 << cpu;
+                }
+            }
+            DIAG_UNACKED.store(unacked, Ordering::Relaxed);
+            if unacked == 0 {
+                DIAG_BUSY.store(false, Ordering::Relaxed);
                 self.busy.store(false, Ordering::Release);
                 return;
             }
@@ -283,5 +317,58 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn lazy_idle_cpus_skip_nmi_until_wakeup() {
+        use core::sync::atomic::AtomicUsize;
+        struct LazyModel<'a> {
+            protocol: &'a Shootdown,
+            lazy: [AtomicBool; 4],
+            notified: [AtomicUsize; 4],
+            flushed: [AtomicUsize; 4],
+        }
+        impl Backend for LazyModel<'_> {
+            fn invalidate_local(&self, cpu: usize) {
+                self.flushed[cpu].fetch_add(1, Ordering::Relaxed);
+            }
+            fn notify(&self, cpu: usize) {
+                self.notified[cpu].fetch_add(1, Ordering::Relaxed);
+                self.protocol.service(cpu, self);
+            }
+            fn is_lazy(&self, cpu: usize) -> bool {
+                self.lazy[cpu].load(Ordering::SeqCst)
+            }
+            fn poll(&self) {}
+            fn fatal(&self, reason: &'static str) -> ! {
+                panic!("{reason}")
+            }
+        }
+        let protocol = Shootdown::new(4);
+        let model = LazyModel {
+            protocol: &protocol,
+            lazy: [
+                AtomicBool::new(false),
+                AtomicBool::new(true),
+                AtomicBool::new(false),
+                AtomicBool::new(true),
+            ],
+            notified: [const { AtomicUsize::new(0) }; 4],
+            flushed: [const { AtomicUsize::new(0) }; 4],
+        };
+        protocol.flush(0, 10, &model);
+        assert_eq!(model.notified[1].load(Ordering::Relaxed), 0);
+        assert_eq!(model.notified[2].load(Ordering::Relaxed), 1);
+        assert_eq!(model.notified[3].load(Ordering::Relaxed), 0);
+        assert_eq!(model.flushed[0].load(Ordering::Relaxed), 1);
+        assert_eq!(model.flushed[2].load(Ordering::Relaxed), 1);
+        assert_eq!(model.flushed[1].load(Ordering::Relaxed), 0);
+        // Simulate lazy CPU 1 waking up and checking epoch vs ack.
+        model.lazy[1].store(false, Ordering::SeqCst);
+        let (ep, ack) = protocol.slots(1);
+        assert_ne!(ack.load(Ordering::Acquire), ep.load(Ordering::SeqCst));
+        protocol.service(1, &model);
+        assert_eq!(ack.load(Ordering::Acquire), ep.load(Ordering::SeqCst));
+        assert_eq!(model.flushed[1].load(Ordering::Relaxed), 1);
     }
 }

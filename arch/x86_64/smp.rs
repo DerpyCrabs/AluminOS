@@ -95,6 +95,7 @@ static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static NMI_PROBE: AtomicBool = AtomicBool::new(false);
 static NMI_TURN: AtomicUsize = AtomicUsize::new(0);
 static NMI_MASKED: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
+static TLB_LAZY: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
 static MEMORY_WORK: AtomicBool = AtomicBool::new(false);
 static MEMORY_DONE: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
 static ALL_ADMITTED: AtomicBool = AtomicBool::new(false);
@@ -223,7 +224,7 @@ x86_smp_entry:
     and rax,-13
     mov cr0,rax
     mov rax,cr4
-    or rax,512
+    or rax,576
     mov cr4,rax
     fninit
     sub rsp,16
@@ -1051,6 +1052,9 @@ fn flush_cpu(cpu: usize, boot: &Boot) {
                 self.fatal("NMI ICR timeout");
             }
         }
+        fn is_lazy(&self, cpu: usize) -> bool {
+            TLB_LAZY[cpu].load(Ordering::SeqCst)
+        }
         fn poll(&self) {
             if ticks().wrapping_sub(self.start) > self.boot.hz * 5 {
                 self.fatal("shootdown deadline");
@@ -1203,6 +1207,17 @@ pub(crate) fn irq_counts(cpu: usize) -> (u64, u64) {
         CPUS[cpu].timer.load(Ordering::Acquire),
         CPUS[cpu].ipi.load(Ordering::Acquire),
     )
+}
+pub(crate) fn diag_smp() -> (u64, u64) {
+    let mut lazy = 0u64;
+    let mut timers = 0u64;
+    for cpu in 0..CAPACITY {
+        if TLB_LAZY[cpu].load(Ordering::Relaxed) {
+            lazy |= 1u64 << cpu;
+        }
+        timers = timers.wrapping_add(CPUS[cpu].timer.load(Ordering::Relaxed));
+    }
+    (lazy, timers)
 }
 pub(crate) fn arm_local_deadline(target: u64) {
     let cpu = current_cpu_index().expect("deadline CPU");

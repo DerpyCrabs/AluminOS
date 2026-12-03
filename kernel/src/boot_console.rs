@@ -8,6 +8,10 @@ use crate::boot_journal::CAPACITY;
 struct Screen { display: ValidatedBootDisplay, x: usize, y: usize }
 struct Log { screen: Option<Screen>, journal: crate::boot_journal::Journal<CAPACITY> }
 static LOG: Mutex<Log> = Mutex::new(Log { screen: None, journal: crate::boot_journal::Journal::new() });
+static WRITTEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn is_locked() -> bool { LOG.is_locked() }
+pub(crate) fn written_bytes() -> u64 { WRITTEN.load(core::sync::atomic::Ordering::Relaxed) }
 
 impl Screen {
     fn put(&mut self, byte: u8) {
@@ -48,6 +52,7 @@ impl Screen {
 impl Log {
     fn put(&mut self, byte: u8) {
         self.journal.push(byte);
+        WRITTEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if let Some(screen) = &mut self.screen { screen.put(byte); }
     }
 }

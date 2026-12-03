@@ -5,13 +5,16 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static REQUESTS: [AtomicU64; super::CPU_CAPACITY] =
     [const { AtomicU64::new(0) }; super::CPU_CAPACITY];
 
-fn autonomous_request(capabilities: u64, previous: u64) -> Option<u64> {
+fn autonomous_request(capabilities: u64, previous: u64, has_epp: bool) -> Option<u64> {
     let highest = capabilities as u8;
     let lowest = (capabilities >> 24) as u8;
     if highest == 0 || highest < lowest { return None; }
-    // Per-thread limits, autonomous desired performance (zero). Preserve
-    // firmware EPP, activity window and unrelated model-specific fields.
-    Some((previous & !(0xff_ffff | (1 << 42))) | u64::from(highest) << 8 | u64::from(lowest))
+    // Per-thread limits, autonomous desired performance (zero). Set balanced
+    // EPP (0x80 = balance_performance, matching Linux) when supported so CPU
+    // cores share the package PL1/Psys budget fairly with integrated graphics.
+    let epp_mask = if has_epp { 0xffu64 << 24 } else { 0 };
+    let epp_value = if has_epp { 0x80u64 << 24 } else { 0 };
+    Some((previous & !(0xff_ffff | epp_mask | (1 << 42))) | epp_value | u64::from(highest) << 8 | u64::from(lowest))
 }
 
 pub(super) fn configure(cpu: usize) {
@@ -33,7 +36,8 @@ pub(super) fn configure(cpu: usize) {
         let enable = read_msr(0x770);
         if enable & 1 == 0 { write_msr(0x770, enable | 1); }
         let previous = read_msr(0x774);
-        if let Some(request) = autonomous_request(read_msr(0x771), previous) {
+        let has_epp = power.eax & (1 << 10) != 0;
+        if let Some(request) = autonomous_request(read_msr(0x771), previous, has_epp) {
             if previous != request { write_msr(0x774, request); }
             REQUESTS[cpu].store(read_msr(0x774), Ordering::Release);
         }

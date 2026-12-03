@@ -1037,7 +1037,7 @@ pub(crate) fn mapping_metric(pages: u64, action: &str) {
         _ => (),
     }
     let count=if action=="map" {MAPS.fetch_add(1,Ordering::Relaxed)+1} else {MAPS.load(Ordering::Relaxed)};
-    if action=="failed" || (crate::browser_diagnostics::verbose_diagnostics() && !crate::browser_diagnostics::measuring_memory() && action=="map" && count%64==0) {
+    if action=="failed" || (crate::browser_diagnostics::verbose_diagnostics() && !crate::browser_diagnostics::measuring_memory() && action=="map" && count%1024==0) {
         native_failure(format_args!("owned-mapping action={action} requested-pages={pages} live={} pages={} maps={count}",
             LIVE_MAPPINGS.load(Ordering::Relaxed),MAPPED_PAGES.load(Ordering::Relaxed)));
     }
@@ -1048,5 +1048,5 @@ pub(crate) fn mapping_time(ns:u64) {
     static COUNT:AtomicU64=AtomicU64::new(0);
     let total=TOTAL.fetch_add(ns,Ordering::Relaxed)+ns;
     let count=COUNT.fetch_add(1,Ordering::Relaxed)+1;
-    if crate::browser_diagnostics::verbose_diagnostics() && !crate::browser_diagnostics::measuring_memory() && count%64==0 {native_failure(format_args!("owned-mapping-time count={count} total-ns={total} last-ns={ns}"));}
+    if crate::browser_diagnostics::verbose_diagnostics() && !crate::browser_diagnostics::measuring_memory() && count%1024==0 {native_failure(format_args!("owned-mapping-time count={count} total-ns={total} last-ns={ns}"));}
 }

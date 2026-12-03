@@ -12,6 +12,54 @@ static IDLE_IPI: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY]
 static MEASURE_IDLE: AtomicBool = AtomicBool::new(false);
 static IDLE_TIMING: [[AtomicU64; 5]; CAPACITY] =
     [const { [const { AtomicU64::new(0) }; 5] }; CAPACITY];
+#[repr(C, align(64))]
+struct MonitorLine(AtomicU64);
+static MWAIT_LINES: [MonitorLine; CAPACITY] = [const { MonitorLine(AtomicU64::new(0)) }; CAPACITY];
+static MWAIT_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn mwait_hints() -> Option<(u32, u32)> {
+    let cached = MWAIT_MODE.load(Ordering::Relaxed);
+    let mode = if cached != 0 {
+        cached
+    } else {
+        let vendor = core::arch::x86_64::__cpuid(0);
+        let native_intel = vendor.eax >= 5
+            && (vendor.ebx, vendor.edx, vendor.ecx)
+                == (u32::from_le_bytes(*b"Genu"), u32::from_le_bytes(*b"ineI"), u32::from_le_bytes(*b"ntel"));
+        let leaf1 = core::arch::x86_64::__cpuid(1);
+        let supported = native_intel
+            && (leaf1.ecx & (1 << 31)) == 0
+            && (leaf1.ecx & (1 << 3)) != 0
+            && (core::arch::x86_64::__cpuid(5).ecx & 3) == 3;
+        let encoded = if supported {
+            let edx = core::arch::x86_64::__cpuid(5).edx;
+            let mid = if (edx >> 12) & 0xf != 0 {
+                0x20
+            } else if (edx >> 8) & 0xf != 0 {
+                0x10
+            } else {
+                0x00
+            };
+            let deep = if (edx >> 28) & 0xf != 0 {
+                0x60
+            } else if (edx >> 24) & 0xf != 0 {
+                0x50
+            } else {
+                mid
+            };
+            (1u32 << 31) | (deep << 8) | mid
+        } else {
+            1
+        };
+        MWAIT_MODE.store(encoded, Ordering::Relaxed);
+        encoded
+    };
+    if (mode & (1u32 << 31)) != 0 {
+        Some(((mode >> 8) & 0xff, mode & 0xff))
+    } else {
+        None
+    }
+}
 
 pub(crate) fn enable_idle_timing() { MEASURE_IDLE.store(true, Ordering::Release); }
 pub(crate) fn idle_counts(cpu: usize) -> (u64, u64) {
@@ -409,10 +457,49 @@ fn idle_inner(
     let timing = MEASURE_IDLE.load(Ordering::Acquire).then(|| (host.now_ns(), super::irq_counts(cpu).0));
     let before = CPUS[cpu].ipi.load(Ordering::Acquire);
     IDLE[cpu].fetch_add(1, Ordering::Release);
-    // SAFETY: token spans epoch recheck and real deadline. STI shadow closes the
-    // check-to-HLT window. No scheduler/Host borrow crosses the idle instruction.
+    let mwait_hint = mwait_hints().map(|(deep, mid)| match deadline {
+        None => deep,
+        Some(d) => {
+            let wait_ns = d.saturating_sub(now);
+            if wait_ns >= 500_000 { deep } else if wait_ns >= 80_000 { mid } else { 0x00 }
+        }
+    });
+    let epoch_ptr = CPUS[cpu].tlb_epoch.load(Ordering::Acquire) as *const AtomicU64;
+    let ack_ptr = CPUS[cpu].tlb_ack.load(Ordering::Acquire) as *const AtomicU64;
+    let root = CPUS[cpu].root.load(Ordering::Acquire);
+    // Enter lazy TLB mode while parked in MWAIT/HLT with IF=0. SeqCst pairs
+    // with Shootdown::flush's epoch store + is_lazy check (Dekker's protocol).
+    TLB_LAZY[cpu].store(true, Ordering::SeqCst);
+    // SAFETY: token spans epoch recheck and real deadline. Under MWAIT(ecx=1),
+    // interrupts break sleep with IF=0 so lazy TLB sync completes before STI.
+    // No scheduler/Host borrow crosses the idle instruction.
     unsafe {
-        asm!("sti", "hlt", "cli", options(nostack));
+        if let Some(hint) = mwait_hint {
+            let addr = core::ptr::addr_of!(MWAIT_LINES[cpu]) as usize;
+            asm!("monitor", in("rax") addr, in("ecx") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
+            if domain.epoch(cpu) == observed && irq_observed.is_current() {
+                asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack, preserves_flags));
+            }
+            TLB_LAZY[cpu].store(false, Ordering::SeqCst);
+            if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
+                let latest = (*epoch_ptr).load(Ordering::SeqCst);
+                if (*ack_ptr).load(Ordering::Acquire) != latest {
+                    asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+                    (*ack_ptr).fetch_max(latest, Ordering::AcqRel);
+                }
+            }
+            asm!("sti", "nop", "cli", options(nostack));
+        } else {
+            asm!("sti", "hlt", "cli", options(nostack));
+            TLB_LAZY[cpu].store(false, Ordering::SeqCst);
+            if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
+                let latest = (*epoch_ptr).load(Ordering::SeqCst);
+                if (*ack_ptr).load(Ordering::Acquire) != latest {
+                    asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+                    (*ack_ptr).fetch_max(latest, Ordering::AcqRel);
+                }
+            }
+        }
     }
     drop(mask);
     if let Some((entered, timer)) = timing {

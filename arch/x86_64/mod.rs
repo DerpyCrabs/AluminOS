@@ -23,7 +23,7 @@ _start:
     and rax,-13
     mov cr0,rax
     mov rax,cr4
-    or rax,512
+    or rax,576
     mov cr4,rax
     fninit
     ldmxcsr [rip+aluminos_initial_mxcsr]
@@ -160,6 +160,16 @@ pub(crate) fn arm_early_trial_reset(fadt: &[u8]) {
     if let Ok((port, value)) = reset_port(fadt) {
         tco::arm_early_reset(port, value);
     }
+}
+pub(crate) fn package_temp_c() -> Option<u32> {
+    package_energy::package_temp_c()
+}
+pub(crate) fn diag_stall_arch(now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
+    let (tlb_busy, tlb_epoch, tlb_unacked) = shootdown::diag_state();
+    let (lazy_mask, timers) = smp::diag_smp();
+    let deadline_ms = tco::deadline_ns() / 1_000_000;
+    let tco_rem_ms = deadline_ms.saturating_sub(now_ms);
+    (tlb_busy, tlb_epoch, tlb_unacked, lazy_mask, timers, tco_rem_ms)
 }
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     use core::fmt::Write;

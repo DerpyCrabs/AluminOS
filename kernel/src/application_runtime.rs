@@ -69,6 +69,9 @@ pub(crate) fn install(host:&'static BootstrapHost,frames:&'static Frames,
     }
     Ok(())
 }
+pub(crate) fn console_is_busy()->bool {
+    services().is_some_and(|s| s.console_busy.load(Ordering::Acquire))
+}
 pub(crate) fn with_console(f:impl FnOnce(&mut board::Console))->bool {
     arch::runtime::with_local_interrupts_masked(|| {
         let Some(s)=services() else{return false;};

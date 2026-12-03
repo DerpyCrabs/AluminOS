@@ -746,7 +746,7 @@ mod production {
             owner.0.prepare_commit(offset as u64, bytes as u64).map_err(|_| Error::Exhausted)
         }
         fn prepare_commit_pages(&self, count: usize) -> Result<NativePages> {
-            self.vm_admitted()?; let _mask = IrqMask::new(self.host);
+            self.vm_admitted()?;
             if count == 0 || count as u64 > arch::memory::owned::MAX_PAGES { return Err(Error::Invalid); }
             let bytes = count.checked_mul(4096).ok_or(Error::Overflow)?;
             let pages = self.frames.allocate_view(count as u64).map_err(|_| Error::Exhausted)?;
@@ -778,12 +778,13 @@ mod production {
         type Mapping = NativeMapping;
         fn map_zeroed(&self,count:usize,access:MappingAccess)->Result<Self::Mapping>{
             {
-                self.vm_admitted()?;let _mask=IrqMask::new(self.host);
+                self.vm_admitted()?;
                 if count==0 || count as u64>arch::memory::owned::MAX_PAGES{return Err(Error::Invalid);}
                 let pages=self.frames.allocate_view(count as u64).map_err(|error| {
                     crate::browser_guest::native_failure(format_args!("frame-allocation pages={count} error={error:?} availability={:?}",self.frames.availability()));
                     let _=error; Error::Exhausted
                 })?;
+                let _mask=IrqMask::new(self.host);
                 // Frames::allocate already initializes every byte to zero.
                 self.publish_view(pages,access)
             }
@@ -794,10 +795,7 @@ mod production {
                 if !file.access.readable(){return Err(Error::Denied);}
                 if let Some(disk)=self.disk_file(file)? {
                     let (count,copy)=disk_view_plan(disk.metadata()?,offset,length,access,view,arch::memory::owned::MAX_PAGES)?;
-                    let mut pages={
-                        let _mask=IrqMask::new(self.host);
-                        self.frames.allocate_view(count as u64).map_err(|_|Error::Exhausted)?
-                    };
+                    let mut pages=self.frames.allocate_view(count as u64).map_err(|_|Error::Exhausted)?;
                     // The owner can park this task. Neither IRQ masking nor a
                     // filesystem/allocator lock may survive the disk read.
                     let result=populate_view(pages.as_bytes_mut(),copy,offset,|at,out|disk.read_at(at,out));

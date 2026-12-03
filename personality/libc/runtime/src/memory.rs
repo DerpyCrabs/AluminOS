@@ -6,8 +6,8 @@ use core::{mem::ManuallyDrop, ptr::NonNull};
 pub const PAGE_BYTES: usize = 4096;
 /// Independent of live allocation capacity: retain at most this many retired
 /// backing owners and bytes, never a live foreign allocation or a pin.
-pub const CACHE_ENTRIES: usize = 16;
-pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const CACHE_ENTRIES: usize = 64;
+pub const CACHE_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Clone, Copy)]
 pub(crate) struct Plan { requested: usize, pages: usize, alignment: usize }
 impl Plan {

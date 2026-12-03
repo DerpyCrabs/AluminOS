@@ -565,20 +565,28 @@ struct Win64Process {
 }
 
 impl Win64Process {
-    fn flush_stdout_lines(&mut self, force: bool) {
+    fn drain_stdout_lines(&mut self, force: bool) -> Vec<String> {
+        let mut lines = Vec::new();
         while let Some(pos) = self.stdout_buf.iter().position(|&b| b == b'\n') {
             let line = core::str::from_utf8(&self.stdout_buf[..pos])
                 .unwrap_or("<non-utf8>")
                 .trim_end_matches('\r');
-            crate::application_runtime::log_line(format_args!("AluminOS: win64-stdout {line}"));
+            lines.push(String::from(line));
             self.stdout_buf.drain(..=pos);
         }
         if force && !self.stdout_buf.is_empty() {
             let line = core::str::from_utf8(&self.stdout_buf)
                 .unwrap_or("<non-utf8>")
                 .trim_end_matches('\r');
-            crate::application_runtime::log_line(format_args!("AluminOS: win64-stdout {line}"));
+            lines.push(String::from(line));
             self.stdout_buf.clear();
+        }
+        lines
+    }
+
+    fn flush_stdout_lines(&mut self, force: bool) {
+        for line in self.drain_stdout_lines(force) {
+            crate::application_runtime::log_line(format_args!("AluminOS: win64-stdout {line}"));
         }
     }
 
@@ -1081,9 +1089,17 @@ pub(crate) fn log_abort_backtrace(caller_rip: u64, caller_rsp: u64) {
 }
 
 pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
-    if let Some(proc_state) = ACTIVE.lock().as_mut() {
-        proc_state.stdout_buf.extend_from_slice(bytes);
-        proc_state.flush_stdout_lines(false);
+    let lines = {
+        let mut guard = ACTIVE.lock();
+        if let Some(proc_state) = guard.as_mut() {
+            proc_state.stdout_buf.extend_from_slice(bytes);
+            proc_state.drain_stdout_lines(false)
+        } else {
+            Vec::new()
+        }
+    };
+    for line in lines {
+        crate::application_runtime::log_line(format_args!("AluminOS: win64-stdout {line}"));
     }
 }
 
@@ -2040,10 +2056,10 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     cmd_line_w.push(0);
 
     let mut env_vars = BTreeMap::new();
-    env_vars.insert(String::from("DXVK_LOG_LEVEL"), String::from("info"));
+    env_vars.insert(String::from("DXVK_LOG_LEVEL"), String::from("error"));
     env_vars.insert(String::from("DXVK_LOG_PATH"), String::from("none"));
     env_vars.insert(String::from("DXVK_STATE_CACHE"), String::from("0"));
-    env_vars.insert(String::from("VKD3D_DEBUG"), String::from("info"));
+    env_vars.insert(String::from("VKD3D_DEBUG"), String::from("err"));
     env_vars.insert(String::from("USERPROFILE"), String::from(r"C:\home\browser\win64"));
     env_vars.insert(
         String::from("LOCALAPPDATA"),
@@ -2367,8 +2383,7 @@ fn context_from_trap(frame: &Win64TrapFrame) -> Win64Context {
 fn apply_context_to_trap(
     frame: &mut Win64TrapFrame,
     ctx: &Win64Context,
-    image_base: u64,
-    image_end: u64,
+    ranges: &[(u64, u64)],
 ) {
     frame.rax = ctx.rax;
     frame.rbx = ctx.rbx;
@@ -2386,7 +2401,7 @@ fn apply_context_to_trap(
     frame.r13 = ctx.r13;
     frame.r14 = ctx.r14;
     frame.r15 = ctx.r15;
-    if ctx.rip >= image_base && ctx.rip < image_end {
+    if ranges.iter().any(|&(s, e)| ctx.rip >= s && ctx.rip < e) {
         frame.rip = ctx.rip;
     }
     frame.rflags = (frame.rflags & !STATUS_ARITHMETIC_RFLAGS)
@@ -2400,7 +2415,7 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
     let fault_addr = frame.fault_addr;
     let write_flag = if (frame.error_code & 2) != 0 { 1u64 } else { 0u64 };
 
-    let (exception_code, handlers, image_base, image_end) = {
+    let (exception_code, handlers, ranges) = {
         let mut guard = ACTIVE.lock();
         let Some(proc_state) = guard.as_mut() else {
             return 0;
@@ -2449,7 +2464,12 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
             }
         }
         let handlers: Vec<u64> = proc_state.veh.iter().map(|&(_, va)| va).collect();
-        (code, handlers, proc_state.image_base, proc_state.image_end)
+        let mut ranges = Vec::with_capacity(1 + proc_state.modules.len());
+        ranges.push((proc_state.image_base, proc_state.image_end));
+        for m in &proc_state.modules {
+            ranges.push((m.base, m.end));
+        }
+        (code, handlers, ranges)
     };
 
     if handlers.is_empty() {
@@ -2475,10 +2495,10 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
     };
 
     for handler_va in handlers {
-        if handler_va < image_base || handler_va >= image_end {
+        if !ranges.iter().any(|&(s, e)| handler_va >= s && handler_va < e) {
             continue;
         }
-        // SAFETY: handler_va is inside active PE image; ACTIVE lock released before VEH call.
+        // SAFETY: handler_va is inside a loaded PE image; ACTIVE lock released before VEH call.
         let action = unsafe {
             call_win64_callback(
                 handler_va,
@@ -2490,7 +2510,7 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
             )
         } as i32;
         if action == EXCEPTION_CONTINUE_EXECUTION {
-            apply_context_to_trap(frame, &ctx, image_base, image_end);
+            apply_context_to_trap(frame, &ctx, &ranges);
             return 1;
         }
     }
@@ -2531,31 +2551,38 @@ fn srw_release_slow(lock_va: u64, shared: bool, sync: &mut NtSyncEngine) -> Vec<
             }
             continue;
         }
-        let woken = sync.srw_wake_waiters(lock_va);
         let next = if sync.srw_has_waiters(lock_va) { SRW_WAITERS } else { 0 };
-        let _ = atom.compare_exchange(cur, next, Ordering::Release, Ordering::Relaxed);
-        return woken;
+        if atom
+            .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            let woken = sync.srw_wake_waiters(lock_va);
+            if next != 0 && !sync.srw_has_waiters(lock_va) {
+                atom.fetch_and(!SRW_WAITERS, Ordering::Release);
+            }
+            return woken;
+        }
     }
 }
 
-fn srw_acquire_slow(lock_va: u64, exclusive: bool) {
-    let Some(atom) = srw_word(lock_va) else { return };
+fn srw_acquire_slow(lock_va: u64, exclusive: bool) -> bool {
+    let Some(atom) = srw_word(lock_va) else { return false };
     worker_wait(|tid| {
         let entry = tid_wait_entry(tid);
         loop {
             if worker_exiting(tid) {
-                return;
+                return false;
             }
             for _ in 0..32 {
                 let cur = atom.load(Ordering::Relaxed);
                 if exclusive && cur == 0 {
                     if atom.compare_exchange(0, SRW_LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                        return;
+                        return true;
                     }
                 } else if !exclusive && (cur & SRW_WAITERS) == 0 && (cur == 0 || (cur >> 2) > 0) {
                     let next = if cur == 0 { SRW_LOCKED | SRW_SHARED_UNIT } else { cur + SRW_SHARED_UNIT };
                     if atom.compare_exchange(cur, next, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                        return;
+                        return true;
                     }
                 }
                 core::hint::spin_loop();
@@ -2564,7 +2591,7 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) {
             let mut acquired = false;
             {
                 let mut lock = SYNC_ENGINE.lock();
-                let Some(sync) = lock.as_mut() else { return };
+                let Some(sync) = lock.as_mut() else { return false };
                 loop {
                     let cur = atom.load(Ordering::Acquire);
                     let can_take = if exclusive {
@@ -2590,14 +2617,14 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) {
                     }
                     sync.srw_register_waiter(lock_va, tid, exclusive);
                     let prev = atom.fetch_or(SRW_WAITERS, Ordering::AcqRel);
-                    if (prev & SRW_LOCKED) == 0 {
+                    if (prev & SRW_LOCKED) == 0 || (!exclusive && (prev >> 2) > 0) {
                         continue;
                     }
                     break;
                 }
             }
             if acquired {
-                return;
+                return true;
             }
             if let (Some((tok, ep)), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
                 let _ = home.wait(tok, None, &mut || {
@@ -3315,7 +3342,7 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::FindNextFileA => win32_zero_2 as *const () as u64,
         Win32Api::FindClose => crate::win64_cp2077::find_close_address(),
         Win32Api::DeleteFileA => crate::win64_cp2077::delete_file_a as *const () as u64,
-        Win32Api::SetEndOfFile => win32_one_1 as *const () as u64,
+        Win32Api::SetEndOfFile => win32_set_end_of_file as *const () as u64,
         Win32Api::MultiByteToWideChar => win32_mb_to_wc as *const () as u64,
         Win32Api::WideCharToMultiByte => win32_wc_to_mb as *const () as u64,
         Win32Api::GetACP => win32_get_acp as *const () as u64,
@@ -3501,10 +3528,7 @@ fn win32_write_file(
                 core::slice::from_raw_parts(buffer, bytes as usize)
             };
             if handle == CONSOLE_STDOUT_HANDLE || handle == CONSOLE_STDERR_HANDLE {
-                if let Some(proc_state) = ACTIVE.lock().as_mut() {
-                    proc_state.stdout_buf.extend_from_slice(slice);
-                    proc_state.flush_stdout_lines(false);
-                }
+                write_stdout_bytes(slice);
                 if !written.is_null() {
                     written.write(bytes);
                 }
@@ -3581,6 +3605,47 @@ fn win32_write_file(
             1
         })
     }
+}
+
+fn win32_set_end_of_file(handle: u64) -> i32 {
+    worker_wait(|_| {
+        let Ok(backend) = get_backend() else {
+            return 0;
+        };
+        let (path, cur_offset) = {
+            let mut lock = SYNC_ENGINE.lock();
+            let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) else {
+                return 0;
+            };
+            if !f.writable {
+                return 0;
+            }
+            (f.path.clone(), f.offset)
+        };
+        let options = OpenOptions {
+            access: FileAccess::ReadWrite,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            directory: false,
+            follow_links: true,
+            permissions: CreationPermissions::from(NativePermissions {
+                read: true,
+                write: true,
+                execute: false,
+            }),
+        };
+        let Ok(owned) = backend.open(path.as_bytes(), options) else {
+            return 0;
+        };
+        if backend.truncate_file(&owned, cur_offset).is_err() {
+            return 0;
+        }
+        if let Some(f) = SYNC_ENGINE.lock().as_mut().and_then(|s| s.file_mut(handle)) {
+            f.size = cur_offset;
+        }
+        1
+    })
 }
 
 fn win32_write_console_a(
@@ -4271,7 +4336,7 @@ fn win32_acquire_srw_exclusive(lock_va: u64) {
     if win32_try_acquire_srw_exclusive(lock_va) != 0 {
         return;
     }
-    srw_acquire_slow(lock_va, true);
+    let _ = srw_acquire_slow(lock_va, true);
 }
 
 fn win32_release_srw_exclusive(lock_va: u64) {
@@ -4297,7 +4362,7 @@ fn win32_acquire_srw_shared(lock_va: u64) {
     if win32_try_acquire_srw_shared(lock_va) != 0 {
         return;
     }
-    srw_acquire_slow(lock_va, false);
+    let _ = srw_acquire_slow(lock_va, false);
 }
 
 fn win32_release_srw_shared(lock_va: u64) {
@@ -4407,7 +4472,7 @@ fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
         });
         let token = tid_wait_token(tid);
         let signaled = Arc::new(AtomicBool::new(false));
-        let depth = {
+        let (depth, cs_woken) = {
             let mut engine = SYNC_ENGINE.lock();
             let sync = engine.as_mut()?;
             if cs == 0 || cv_va == 0 {
@@ -4426,10 +4491,13 @@ fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
                 CS_CV_SIGNALS.lock().insert(tid, signaled.clone());
                 count.write(0);
                 owner.store(0, Ordering::Release);
-                (*(cs as *const AtomicU64)).store(0, Ordering::Release);
-                depth
+                let cs_woken = srw_release_slow(cs, false, sync);
+                (depth, cs_woken)
             }
         };
+        if !cs_woken.is_empty() {
+            wake_tids(&cs_woken);
+        }
         let mut pending = || !signaled.load(Ordering::Acquire) && !worker_exiting(tid);
         while pending() && !deadline.is_some_and(|end| Host::now_ns(env.host) >= end) {
             if let (Some(tok), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
@@ -4451,9 +4519,7 @@ fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
         win32_set_last_error(6); // ERROR_INVALID_HANDLE
         return 0;
     };
-    while !acquire_cs(cs, depth, false) {
-        worker_wait(|_| core::hint::spin_loop());
-    }
+    let _ = acquire_cs(cs, depth, true);
     if !signaled {
         win32_set_last_error(1460); // ERROR_TIMEOUT
     }
@@ -4489,17 +4555,19 @@ fn win32_wake_cv_all(cv_va: u64) {
 }
 
 fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeout_ms: u32) -> i32 {
-    worker_wait(|tid| {
+    let timed_out = worker_wait(|tid| {
         if addr.is_null() || compare.is_null() || !matches!(size, 1 | 2 | 4 | 8) {
-            return 0;
+            return Some(false);
         }
         let matches_now = || unsafe {
             core::slice::from_raw_parts(addr, size) == core::slice::from_raw_parts(compare, size)
         };
         if !matches_now() {
-            return 1;
+            return Some(false);
         }
-        let token = tid_wait_token(tid);
+        let Some((tok, wake_epoch)) = tid_wait_entry(tid) else {
+            return Some(false);
+        };
         let va = addr as u64;
         let deadline = if timeout_ms == INFINITE {
             None
@@ -4508,22 +4576,31 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
                 .get()
                 .map(|e| Host::now_ns(e.host).saturating_add(u64::from(timeout_ms) * 1_000_000))
         };
-        let observed = SYNC_EPOCH.load(Ordering::Acquire);
+        let observed = wake_epoch.load(Ordering::Acquire);
         if let Some(sync) = SYNC_ENGINE.lock().as_mut() {
             sync.addr_register_waiter(va, tid);
         }
+        let mut expired = false;
         if matches_now() {
-            if let (Some(tok), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
-                let _ = home.wait(tok, deadline, &mut || {
-                    !worker_exiting(tid) && SYNC_EPOCH.load(Ordering::Acquire) == observed
-                });
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                if home.wait(&tok, deadline, &mut || {
+                    !worker_exiting(tid) && wake_epoch.load(Ordering::Acquire) == observed
+                }) == aluminos_scheduler::WaitResult::TimedOut
+                {
+                    expired = matches_now();
+                }
             }
         }
         if let Some(sync) = SYNC_ENGINE.lock().as_mut() {
             sync.addr_unregister_waiter(va, tid);
         }
-        1
-    })
+        Some(expired)
+    });
+    if timed_out == Some(true) {
+        win32_set_last_error(1460); // ERROR_TIMEOUT
+        return 0;
+    }
+    i32::from(timed_out.is_some())
 }
 
 fn win32_wake_addr_single(addr: u64) {
@@ -5187,39 +5264,36 @@ fn win32_init_cs_spin(cs: *mut u8, _spin: u32) -> i32 {
 }
 
 fn acquire_cs(cs: u64, depth: u32, blocking: bool) -> bool {
-    if cs == 0 {
+    let Some(lock) = srw_word(cs) else {
         return false;
-    }
+    };
+    let tid = current_win64_tid(current_teb_raw()).max(1);
+    // SAFETY: caller supplies an initialized 8-byte-aligned CRITICAL_SECTION
+    // (lock word at +0, owner tid at +8, recursion count at +16).
     unsafe {
-        with_kernel_gs(|teb_va| {
-            let tid = current_win64_tid(teb_va).max(1);
-            let owner = &*((cs + 8) as *const AtomicU64);
-            let count = (cs + 16) as *mut u32;
-            if owner.load(Ordering::Acquire) == tid {
-                count.write(count.read().saturating_add(depth));
-                return true;
-            }
-            let lock = &*(cs as *const AtomicU64);
-            let mut spins = 0;
-            loop {
-                if lock.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    owner.store(tid, Ordering::Release);
-                    count.write(depth);
-                    return true;
-                }
-                if !blocking {
-                    return false;
-                }
-                core::hint::spin_loop();
-                spins += 1;
-                if spins == 256 {
-                    spins = 0;
-                    if let Ok(home) = crate::browser_smp::homes().current() {
-                        home.yield_now();
-                    }
-                }
-            }
-        })
+        let owner = &*((cs + 8) as *const AtomicU64);
+        let count = (cs + 16) as *mut u32;
+        if owner.load(Ordering::Acquire) == tid {
+            count.write(count.read().saturating_add(depth));
+            return true;
+        }
+        if lock
+            .compare_exchange(0, SRW_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            owner.store(tid, Ordering::Release);
+            count.write(depth);
+            return true;
+        }
+        if !blocking {
+            return false;
+        }
+        if !srw_acquire_slow(cs, true) {
+            return false;
+        }
+        owner.store(tid, Ordering::Release);
+        count.write(depth);
+        true
     }
 }
 
@@ -5232,22 +5306,35 @@ fn win32_try_enter_cs(cs: u64) -> i32 {
 }
 
 fn win32_leave_cs(cs: u64) {
-    if cs == 0 {
+    let Some(lock) = srw_word(cs) else {
         return;
-    }
+    };
+    // SAFETY: caller owns this initialized CRITICAL_SECTION.
     unsafe {
+        let count_ptr = (cs + 16) as *mut u32;
+        let c = count_ptr.read();
+        if c > 1 {
+            count_ptr.write(c - 1);
+            return;
+        }
+        count_ptr.write(0);
+        let owner_ptr = (cs + 8) as *const AtomicU64;
+        (*owner_ptr).store(0, Ordering::Release);
+        if lock
+            .compare_exchange(SRW_LOCKED, 0, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
         with_kernel_gs(|_| {
-            let count_ptr = (cs + 16) as *mut u32;
-            let c = count_ptr.read();
-            if c > 1 {
-                count_ptr.write(c - 1);
-                return;
+            let woken = SYNC_ENGINE
+                .lock()
+                .as_mut()
+                .map(|s| srw_release_slow(cs, false, s))
+                .unwrap_or_default();
+            if !woken.is_empty() {
+                wake_tids(&woken);
             }
-            count_ptr.write(0);
-            let owner_ptr = (cs + 8) as *const AtomicU64;
-            (*owner_ptr).store(0, Ordering::Release);
-            let srw_ptr = cs as *const AtomicU64;
-            (*srw_ptr).store(0, Ordering::Release);
         });
     }
 }
@@ -9198,5 +9285,15 @@ mod cp2077_resolution_tests {
         assert_eq!(word.load(Ordering::Acquire), 0);
         assert_eq!(win32_try_acquire_srw_exclusive(va), 1);
         win32_release_srw_exclusive(va);
+
+        let mut sync = NtSyncEngine::new();
+        word.store(SRW_LOCKED | SRW_WAITERS | (2 * SRW_SHARED_UNIT), Ordering::Release);
+        sync.srw_register_waiter(va, 42, true);
+        assert!(srw_release_slow(va, true, &mut sync).is_empty());
+        assert_eq!(word.load(Ordering::Acquire), SRW_LOCKED | SRW_WAITERS | SRW_SHARED_UNIT);
+        assert!(sync.srw_has_waiters(va));
+        assert_eq!(srw_release_slow(va, true, &mut sync), vec![42]);
+        assert_eq!(word.load(Ordering::Acquire), 0);
+        assert!(!sync.srw_has_waiters(va));
     }
 }

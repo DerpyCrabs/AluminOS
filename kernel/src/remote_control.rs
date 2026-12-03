@@ -82,12 +82,16 @@ struct ControlServer {
     config: &'static Config,
     listeners: Vec<Connection>,
     active: Vec<(Connection, Session)>,
+    last_written: u64,
+    last_written_ms: u64,
+    last_quiet_report_ms: u64,
 }
 
 pub(crate) fn attach(net: &mut Network) {
     if let Some(config) = CONFIG.get() {
         net.install_service(alloc::boxed::Box::new(ControlServer {
             config, listeners: Vec::new(), active: Vec::new(),
+            last_written: 0, last_written_ms: 0, last_quiet_report_ms: 0,
         }));
     }
 }
@@ -96,6 +100,35 @@ static FAULT_PERSISTED: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 
 impl aluminos_network::RuntimeService for ControlServer {
     fn drive(&mut self, net: &mut Network, now: u64) -> u64 {
+        let written = crate::boot_console::written_bytes();
+        if written != self.last_written || self.last_written_ms == 0 {
+            self.last_written = written;
+            self.last_written_ms = now;
+            self.last_quiet_report_ms = 0;
+        } else if now > 30_000 && now.saturating_sub(self.last_written_ms) >= 2_000
+            && now.saturating_sub(self.last_quiet_report_ms) >= 1_000
+        {
+            self.last_quiet_report_ms = now;
+            let quiet_ms = now.saturating_sub(self.last_written_ms);
+            let log_locked = crate::boot_console::is_locked();
+            let console_busy = crate::application_runtime::console_is_busy();
+            let pkg_c = crate::arch::package_temp_c().unwrap_or(0);
+            if log_locked || console_busy {
+                crate::boot_journal::record_reason(format_args!(
+                    "console-stall quiet_ms={quiet_ms} log_locked={log_locked} console_busy={console_busy} pkg_c={pkg_c}"
+                ));
+            } else {
+                let (tlb_busy, tlb_ep, tlb_unack, lazy, timers, tco_rem) = crate::arch::diag_stall_arch(now);
+                let (gst, gseq, gpre, gpen) = crate::intel_memory::owner::diag_gpu();
+                let (est, eops) = crate::ext4_service::diag_ext4();
+                let fg = crate::browser_guest::FOREGROUND_TASK.state();
+                let park = crate::browser_guest::FOREGROUND_TASK.last_park();
+                crate::boot_console::journal_line(format_args!(
+                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C tco={tco_rem}ms"
+                ));
+                self.last_written = crate::boot_console::written_bytes();
+            }
+        }
         if let Some((vector, pc, cr2)) = crate::arch::terminal_exception() {
             if !FAULT_PERSISTED.swap(true, Ordering::AcqRel) {
                 crate::boot_journal::record_reason(format_args!(

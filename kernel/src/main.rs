@@ -386,7 +386,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             .max_by_key(|e| e.length).expect("media DMA control RAM");
         // Keep most of the extent for ordinary WB allocations. ANV can use
         // coherent backing when this optional WC capacity is exhausted.
-        let bytes = (entry.length / 8).min(256 << 20).min((1 << 40) - entry.base)
+        let bytes = (entry.length / 8).min(1024 << 20).min((1 << 40) - entry.base)
             .max(MEDIA_BYTES) & !4095;
         let range=aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(entry.base),bytes).unwrap();
         // SAFETY: the sole boot CPU owns these unused pages; remove any WB

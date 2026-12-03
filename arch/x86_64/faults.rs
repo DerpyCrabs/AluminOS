@@ -251,16 +251,24 @@ mod hardware {
             jmp aluminos_x86_exception_common
         .endm
         exception aluminos_x86_de, 256, 0
+        exception aluminos_x86_db, 1, 0
         exception aluminos_x86_bp, 3, 0
         exception aluminos_x86_of, 4, 0
         exception aluminos_x86_br, 5, 0
         exception aluminos_x86_ud, 6, 0
         exception aluminos_x86_nm, 7, 0
         exception aluminos_x86_df, 8, 1
+        exception aluminos_x86_ts, 10, 1
+        exception aluminos_x86_np, 11, 1
+        exception aluminos_x86_ss, 12, 1
         exception aluminos_x86_gp, 13, 1
         exception aluminos_x86_mf, 16, 0
+        exception aluminos_x86_ac, 17, 1
+        exception aluminos_x86_mc, 18, 0
         exception aluminos_x86_xm, 19, 0
+        exception aluminos_x86_cp, 21, 1
         exception aluminos_x86_fastfail, 41, 0
+        exception aluminos_x86_unknown, 255, 0
         .global aluminos_x86_pf
     aluminos_x86_pf:
         cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
@@ -359,17 +367,25 @@ mod hardware {
     unsafe extern "C" {
         fn aluminos_x86_fatal();
         fn aluminos_x86_de();
+        fn aluminos_x86_db();
         fn aluminos_x86_bp();
         fn aluminos_x86_of();
         fn aluminos_x86_br();
         fn aluminos_x86_ud();
         fn aluminos_x86_nm();
         fn aluminos_x86_df();
+        fn aluminos_x86_ts();
+        fn aluminos_x86_np();
+        fn aluminos_x86_ss();
         fn aluminos_x86_gp();
         fn aluminos_x86_pf();
         fn aluminos_x86_mf();
+        fn aluminos_x86_ac();
+        fn aluminos_x86_mc();
         fn aluminos_x86_xm();
+        fn aluminos_x86_cp();
         fn aluminos_x86_fastfail();
+        fn aluminos_x86_unknown();
     }
 
     /// Noncloneable, !Send/!Sync evidence for this CPU; not an interrupt handle.
@@ -619,18 +635,25 @@ mod hardware {
                         .add(vector),
                     final_gate(match vector {
                         0 => aluminos_x86_de as *const () as u64,
+                        1 => aluminos_x86_db as *const () as u64,
                         3 => aluminos_x86_bp as *const () as u64,
                         4 => aluminos_x86_of as *const () as u64,
                         5 => aluminos_x86_br as *const () as u64,
                         6 => aluminos_x86_ud as *const () as u64,
                         7 => aluminos_x86_nm as *const () as u64,
                         8 => aluminos_x86_df as *const () as u64,
+                        10 => aluminos_x86_ts as *const () as u64,
+                        11 => aluminos_x86_np as *const () as u64,
+                        12 => aluminos_x86_ss as *const () as u64,
                         13 => aluminos_x86_gp as *const () as u64,
                         14 => aluminos_x86_pf as *const () as u64,
                         16 => aluminos_x86_mf as *const () as u64,
+                        17 => aluminos_x86_ac as *const () as u64,
+                        18 => aluminos_x86_mc as *const () as u64,
                         19 => aluminos_x86_xm as *const () as u64,
+                        21 => aluminos_x86_cp as *const () as u64,
                         0x29 => aluminos_x86_fastfail as *const () as u64,
-                        _ => fatal_address(),
+                        _ => aluminos_x86_unknown as *const () as u64,
                     }, before.cs, vector),
                 );
             }
