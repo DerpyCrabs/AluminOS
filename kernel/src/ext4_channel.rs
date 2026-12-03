@@ -281,6 +281,8 @@ pub struct Channel<'a> {
     requests: WaitToken,
     completion:Option<alloc::sync::Arc<crate::completion_event::Event>>,
     replies: WaitToken,
+    capacity: WaitToken,
+    capacity_waiters: AtomicUsize,
     waits: AtomicUsize,
     wakes: AtomicUsize,
 }
@@ -291,7 +293,13 @@ impl<'a> Channel<'a> {
             locks: spin::Mutex::new(Default::default()),
             completion:None,
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
+            capacity: WaitToken::new().map_err(|_| Error::State)?, capacity_waiters: AtomicUsize::new(0),
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
+    }
+    fn wake_capacity(&self, thread: &dyn Thread) {
+        if self.capacity_waiters.load(Ordering::Acquire) != 0 {
+            self.wakes.fetch_add(thread.wake(&self.capacity, true), Ordering::Relaxed);
+        }
     }
     pub(super) fn set_local_progress(&self,owner:&'a dyn LocalProgress){self.local_progress.call_once(||crate::ext4_local::HomeProgress::new(owner));}
     pub(crate) fn local_counts(&self)->(usize,usize){(self.local_steps.load(Ordering::Relaxed),self.local_replies.load(Ordering::Relaxed))}
@@ -309,17 +317,38 @@ impl<'a> Channel<'a> {
     }
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
-    pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
+    pub fn call(&self, thread: &dyn Thread, mut request: Request) -> Result<SessionEvent, Error> {
         let mut observation=MetadataObservation::new(self.host,&request,thread.scheduler_id()==self.home);
-        let ticket = {
-            let _mask = Mask::new(self.host);
-            if !self.admits(thread) { drop(request); return Err(Error::State) }
-            let admitted = {
+        let ticket = loop {
+            let outcome = {
+                let _mask = Mask::new(self.host);
+                if !self.admits(thread) { drop(request); return Err(Error::State) }
                 let mut mailbox=self.mailbox.lock();
                 if self.sealed.load(Ordering::Acquire){drop(mailbox);drop(request);return Err(Error::State)}
-                mailbox.submit(request)
+                match mailbox.submit(request) {
+                    Ok(ticket) => Ok(ticket),
+                    Err((Error::Io(aluminos_block::Error::Resources), req))
+                        if mailbox.temporarily_full(&req) => Err(req),
+                    Err((error, req)) => { drop(mailbox); drop(req); return Err(error) }
+                }
             };
-            match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
+            match outcome {
+                Ok(ticket) => break ticket,
+                Err(req) => {
+                    request = req;
+                    struct CapacityWait<'c>(&'c AtomicUsize);
+                    impl Drop for CapacityWait<'_> {
+                        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+                    }
+                    self.capacity_waiters.fetch_add(1, Ordering::AcqRel);
+                    let _guard = CapacityWait(&self.capacity_waiters);
+                    self.notify_owner(thread);
+                    self.waits.fetch_add(1, Ordering::Relaxed);
+                    thread.wait(&self.capacity, None, &mut || {
+                        !self.sealed.load(Ordering::Acquire) && self.mailbox.lock().temporarily_full(&request)
+                    });
+                }
+            }
         };
         if let Some(observation)=&observation{observation.edge(84);}
         let mut completed=false;
@@ -345,6 +374,7 @@ impl<'a> Channel<'a> {
         loop {
             let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket)? };
             if let Some(result) = result {
+                self.wake_capacity(thread);
                 // Take the reply before testing quiescence: our own completed
                 // ticket is no longer outstanding. Other clients notify on
                 // admission; background reads/deferred closes still need the
@@ -403,6 +433,7 @@ impl<'a> Channel<'a> {
             worker.poll()
         };
         if let Some(reply) = reply {
+            let mut freed_capacity = false;
             {
                 let _mask = Mask::new(self.host);
                 let ticket = reply.ticket();
@@ -416,11 +447,13 @@ impl<'a> Channel<'a> {
                         Err(error) | Ok(Some(Err(error))) => Some(error),
                         _ => Some(Error::Corrupt),
                     };
+                    freed_capacity = true;
                     if retirement.error.is_none() { retirement.error = error; }
                     retirement.slots[index] = Lease::Vacant;
                 }
             }
             self.wakes.fetch_add(thread.wake(&self.replies, true), Ordering::Relaxed);
+            if freed_capacity { self.wake_capacity(thread); }
             return true
         }
         false
@@ -433,13 +466,17 @@ impl<'a> Channel<'a> {
     /// The fixed-home caller cannot switch during this bounded transaction.
     pub fn seal(&self,thread:&dyn Thread)->Result<(),Error>{
         if thread.scheduler_id()!=self.home{return Err(Error::State)}
-        let _mask=Mask::new(self.host);
-        let retirement=self.retirement.lock();
-        let mailbox=self.mailbox.lock();
-        let locks=self.locks.lock();
-        if retirement.slots.iter().any(|slot| !matches!(slot, Lease::Vacant))||mailbox.outstanding()!=0||locks.entries().next().is_some(){return Err(Error::State)}
-        if let Some(error)=retirement.error{return Err(error)}
-        self.sealed.store(true,Ordering::Release);Ok(())
+        {
+            let _mask=Mask::new(self.host);
+            let retirement=self.retirement.lock();
+            let mailbox=self.mailbox.lock();
+            let locks=self.locks.lock();
+            if retirement.slots.iter().any(|slot| !matches!(slot, Lease::Vacant))||mailbox.outstanding()!=0||locks.entries().next().is_some(){return Err(Error::State)}
+            if let Some(error)=retirement.error{return Err(error)}
+            self.sealed.store(true,Ordering::Release);
+        }
+        self.wake_capacity(thread);
+        Ok(())
     }
     pub fn retirement_status(&self) -> (usize, Option<Error>) {
         let _mask = Mask::new(self.host); let retirement = self.retirement.lock();

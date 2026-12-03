@@ -33,6 +33,15 @@ impl Mailbox {
     pub fn queued(&self)->bool {self.slots.iter().flatten().any(|s|matches!(s.state,State::Queued(_)))}
     pub fn outstanding(&self) -> usize { self.slots.iter().flatten().count() }
     pub fn reserved_payload(&self) -> usize { self.payload }
+    /// True when admission failed only because in-flight requests currently
+    /// occupy the slot or payload budget, so waiting for a completion can succeed.
+    pub fn temporarily_full(&self, request: &Request) -> bool {
+        let Ok(charge) = request.charge() else { return false };
+        self.next != 0
+            && charge <= MAX_PAYLOAD_BYTES
+            && self.outstanding() > 0
+            && (charge > MAX_PAYLOAD_BYTES - self.payload || self.slots.iter().all(Option::is_some))
+    }
     pub fn submit(&mut self, request: Request) -> Result<Ticket, (Error, Request)> {
         let charge = match request.charge() { Ok(n) => n, Err(e) => return Err((e, request)) };
         if self.next == 0 || charge > MAX_PAYLOAD_BYTES - self.payload { return Err((Error::Io(aluminos_block::Error::Resources), request)) }
@@ -126,5 +135,32 @@ impl<D: BlockDevice> Worker<D> {
     pub fn into_owner(self) -> Result<Owner<D>, Self> {
         if self.work.iter().any(Option::is_some) { return Err(self) }
         Ok(self.owner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use super::*;
+
+    #[test]
+    fn temporarily_full_distinguishes_transient_pressure_from_oversized() {
+        let mut mailbox = Mailbox::new().unwrap();
+        let small = Request::PathMetadata { path: alloc::string::String::from("/a"), follow: true };
+        let mut oversized_path = alloc::string::String::with_capacity(MAX_PAYLOAD_BYTES + 1);
+        oversized_path.push('/');
+        let oversized = Request::PathMetadata { path: oversized_path, follow: true };
+
+        assert!(!mailbox.temporarily_full(&small));
+        assert!(!mailbox.temporarily_full(&oversized));
+
+        for _ in 0..MAX_REQUESTS {
+            mailbox
+                .submit(Request::PathMetadata { path: alloc::string::String::from("/a"), follow: true })
+                .ok()
+                .expect("slot admission");
+        }
+        assert!(mailbox.temporarily_full(&small));
+        assert!(!mailbox.temporarily_full(&oversized));
     }
 }

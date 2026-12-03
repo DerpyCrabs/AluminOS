@@ -2847,7 +2847,7 @@ fn mailbox_keeps_capacity_until_client_consumes_and_rejects_foreign_tickets(){
     for _ in 0..MAX_REQUESTS{tickets.push(mailbox.submit(Request::Read{file,offset:0,length:4}).ok().unwrap());}
     assert_eq!(mailbox.ready(tickets[0]),Ok(false));assert!(mailbox.take(tickets[0]).unwrap().is_none());assert!(matches!(foreign.take(tickets[0]),Err(Error::State)));
     while let Some(request)=mailbox.dispatch(){assert!(worker.accept(request).is_ok());}
-    assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4096);assert!(mailbox.submit(Request::Metadata(file)).is_err());
+    assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4096);assert!(mailbox.temporarily_full(&Request::Metadata(file)));assert!(!mailbox.temporarily_full(&Request::Write{file,offset:Some(0),bytes:vec![0;aluminos_ext4::owner::MAX_PAYLOAD_BYTES+1],seconds:0,nanos:0}));assert!(mailbox.submit(Request::Metadata(file)).is_err());
     // Independent reads may retire out of order, but every live ticket must
     // be delivered exactly once and keep its charge until the client takes it.
     let mut seen=vec![false;MAX_REQUESTS];let mut count=0;
