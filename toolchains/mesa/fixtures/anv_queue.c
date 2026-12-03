@@ -65,7 +65,7 @@ static bool stale;
 static uint64_t expected_address, expected_bytes;
 uint64_t os_time_get_absolute_timeout(uint64_t ns)
 {
-   assert(ns == 1000000000);
+   assert(ns == 10000000000ull);
    return 12345678900ull;
 }
 VkResult vk_device_set_lost(struct vk_device *device, const char *fmt, ...)

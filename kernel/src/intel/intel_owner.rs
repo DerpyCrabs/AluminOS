@@ -904,7 +904,7 @@ unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,
             if let Some(registration)=&p.interrupts {
                 let event=registration.interrupt_event();
                 let observed=event.snapshot();
-                wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
+                wait=Some((event,observed,p.host.now_ns().saturating_add(crate::intel_rcs::TIMEOUT_NS)));
             }
             let status=execute_engine(context,address,bytes,sequence,out,false,wait.is_some());
             if status==OK && wait.is_some(){(&mut *context.cast::<Provider<'_>>()).boost_wait(status)}else{status}
@@ -966,7 +966,7 @@ unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u
             if let Some(registration)=&p.interrupts {
                 let event=registration.interrupt_event();
                 let observed=event.snapshot();
-                wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
+                wait=Some((event,observed,p.host.now_ns().saturating_add(crate::intel_rcs::TIMEOUT_NS)));
             }
             let status=render_packet(p,None,wait.is_some(),out);
             if status==BUSY && (*out).sequence==target{return OK;}

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 use super::intel_lrc as lrc;
 const PACKET_BYTES:usize=40*4;
-const TIMEOUT_NS:u64=1_000_000_000;
+pub(crate) const TIMEOUT_NS:u64=10_000_000_000;
 const POLLS:usize=10_000_000;
 pub struct Packet {
     pub start:usize,

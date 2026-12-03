@@ -1705,11 +1705,11 @@ fn rcs_queue_never_replays_after_any_hardware_io_failure(){
 #[test]
 fn rcs_queue_requires_fresh_full_fence_and_exact_irq_with_bounded_time(){
     for mut io in [
-        RcsModel{complete:false,fence:1,count:10,step:500_000_000,..Default::default()},
+        RcsModel{complete:false,fence:1,count:10,step:5_000_000_000,..Default::default()},
         // Matching low dword and a fresh IRQ must not hide a stale high dword.
-        RcsModel{fence_override:Some(1),step:500_000_000,..Default::default()},
+        RcsModel{fence_override:Some(1),step:5_000_000_000,..Default::default()},
         // Matching full fence without a fresh interrupt is also insufficient.
-        RcsModel{complete:false,fence:(1<<32)+1,step:500_000_000,..Default::default()},
+        RcsModel{complete:false,fence:(1<<32)+1,step:5_000_000_000,..Default::default()},
         RcsModel{extra_irq:1,..Default::default()},
         RcsModel{identity:0x80000002,..Default::default()},
         RcsModel{complete:false,time:u64::MAX-1,..Default::default()},
@@ -1721,6 +1721,11 @@ fn rcs_queue_requires_fresh_full_fence_and_exact_irq_with_bounded_time(){
         assert_eq!(q.execute(&mut io,0x101000,0x7400000,(1<<32)+2).unwrap_err(),rcs::Error::Protocol(rcs::Failure::Lost));
         assert_eq!(calls,io.calls.len());
     }
+    // A heavy 3D frame exceeding 1s must not trip the RCS timeout prematurely.
+    let mut slow=RcsModel{complete:false,fence:0,step:2_000_000_000,..Default::default()};
+    let mut q=rcs::Queue::default();
+    q.submit(&mut slow,0x101000,0x7400000,1).unwrap();
+    assert!(q.poll(&mut slow).unwrap().is_none());
 }
 
 #[test]

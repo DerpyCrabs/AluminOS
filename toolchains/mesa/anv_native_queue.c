@@ -193,7 +193,7 @@ aluminos_anv_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
    struct aluminos_anv_owner *owner = device->physical->instance->native_owner;
    bool queued = !queue->sync && queue->family->engine_class == INTEL_ENGINE_CLASS_RENDER &&
                  aluminos_anv_has_render_queue(owner);
-   uint64_t deadline = os_time_get_absolute_timeout(UINT64_C(1000000000));
+   uint64_t deadline = os_time_get_absolute_timeout(UINT64_C(10000000000));
    if (queued) {
       for (uint32_t i=0;i<wait_count;i++) {
          uint64_t receipt=0;
@@ -239,7 +239,7 @@ aluminos_anv_queue_exec_async(struct anv_async_submit *submit, uint32_t wait_cou
    if (start != (uintptr_t)last->map || next <= start || next - start > last->size || ((next - start) & 3))
       return VK_ERROR_UNKNOWN;
    result = vk_sync_wait_many(&device->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE,
-                              os_time_get_absolute_timeout(UINT64_C(1000000000)));
+                              os_time_get_absolute_timeout(UINT64_C(10000000000)));
    if (result != VK_SUCCESS) return lost(device, "native Intel internal dependency wait failed");
    return execute_and_signal(queue, first, count == 1 ? next - start : first->size,
                               signal_count, signals, &submit->signal);
