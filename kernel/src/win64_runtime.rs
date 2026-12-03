@@ -1646,6 +1646,16 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
     Some(load_base)
 }
 
+fn select_tls_slot(main_image: bool, next_dll_slot: usize) -> Result<usize, &'static str> {
+    if main_image {
+        return Ok(0);
+    }
+    if next_dll_slot == 0 || next_dll_slot >= MAX_TLS_MODULES {
+        return Err("pe-tls-slots-exhausted");
+    }
+    Ok(next_dll_slot)
+}
+
 // ACTIVE serializes slot assignment through protection and publication. On failure
 // the caller retires the private image; no TLS slot or pointer has been published.
 fn finish_pe_tls_and_protect(
@@ -1669,10 +1679,7 @@ fn finish_pe_tls_and_protect(
         protect_pe_pages(env, reservation, &pages)?;
         return Ok((pages, Vec::new()));
     };
-    let slot = p.next_tls_slot;
-    if slot >= MAX_TLS_MODULES {
-        return Err("pe-tls-slots-exhausted");
-    }
+    let slot = select_tls_slot(main_image, p.next_tls_slot)?;
     let zero_fill = tls.size_of_zero_fill as usize;
     let size = plan.tls_template.len().checked_add(zero_fill).ok_or("pe-tls-size-invalid")?.max(16);
     let mut block = Vec::new();
@@ -1684,7 +1691,9 @@ fn finish_pe_tls_and_protect(
     unsafe { (tls.address_of_index as *mut u32).write_unaligned(slot as u32) };
     protect_pe_pages(env, reservation, &pages)?;
 
-    p.next_tls_slot += 1;
+    if !main_image {
+        p.next_tls_slot += 1;
+    }
     p.tls_pointers[slot] = block.as_ptr() as u64;
     p.tls_blocks.push(block);
     if main_image {
@@ -1863,7 +1872,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         suspended_starts: SuspendedStarts::default(),
         stacks: stack.into_iter().map(|r| (teb_va, r)).collect(),
         module_tls: Vec::new(),
-        next_tls_slot: 0,
+        // Reserve TLS slot 0 for the main executable (MSVC EXE code hardcodes [gs:0x58][0]).
+        next_tls_slot: 1,
         mappings: BTreeMap::new(),
         current_dir: alloc::format!("C:{}", exe_dir.replace('/', "\\")),
         exe_path: String::from(path),
@@ -2439,7 +2449,8 @@ fn lookup_builtin_module(raw: &str) -> Option<(&'static str, u64)> {
         .or_else(|| base.strip_suffix(".DLL"))
         .unwrap_or(base);
     if stem.get(..30).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-localregistry-"))
-        || stem.get(..25).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-security-base-"))
+        || stem.get(..20).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-security-"))
+        || stem.eq_ignore_ascii_case("cryptbase")
     {
         Some(("advapi32.dll", HMOD_ADVAPI32))
     } else if stem.get(..26).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-devices-config-")) {
@@ -2447,6 +2458,7 @@ fn lookup_builtin_module(raw: &str) -> Option<(&'static str, u64)> {
     } else if stem.eq_ignore_ascii_case("kernel32")
         || stem.eq_ignore_ascii_case("kernelbase")
         || stem.get(..30).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-downlevel-kernel32-"))
+        || stem.get(..28).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-appmodel-runtime-"))
         || (stem
             .get(..16)
             .is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-"))
@@ -2457,7 +2469,10 @@ fn lookup_builtin_module(raw: &str) -> Option<(&'static str, u64)> {
         Some(("api-ms-win-core-path-l1-1-0.dll", HMOD_PATH))
     } else if stem.eq_ignore_ascii_case("ntdll") {
         Some(("ntdll.dll", HMOD_NTDLL))
-    } else if stem.eq_ignore_ascii_case("user32") {
+    } else if stem.eq_ignore_ascii_case("user32")
+        || stem.get(..25).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-rtcore-ntuser-"))
+        || stem.get(..18).is_some_and(|s| s.eq_ignore_ascii_case("ext-ms-win-ntuser-"))
+    {
         Some(("user32.dll", HMOD_USER32))
     } else if stem.eq_ignore_ascii_case("gdi32") {
         Some(("gdi32.dll", HMOD_GDI32))
@@ -2708,6 +2723,13 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         return crate::win64_crt::resolve_ucrt_symbol(name);
     }
     let canonical = aluminos_win64::cp2077_abi::canonical_system_dll(dll);
+    if name == "SystemFunction036"
+        && (canonical.eq_ignore_ascii_case("advapi32")
+            || dll.eq_ignore_ascii_case("cryptbase.dll")
+            || dll.get(..20).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-security-")))
+    {
+        return Some(win32_system_function_036 as *const () as u64);
+    }
     let name = match (canonical.eq_ignore_ascii_case("kernel32"), name) {
         (true, "GetTempPath2W") => "GetTempPathW",
         (true, "GetFileInformationByHandleExW") => "GetFileInformationByHandleEx",
@@ -3250,7 +3272,8 @@ fn win32_virtual_alloc(
                     && !guard
                     && base_access == ReservationAccess::ReadWrite
                     && aligned >= HUGEPAGE_BYTES;
-                let align = if use_huge { HUGEPAGE_BYTES } else { PAGE_BYTES };
+                // Windows VirtualAlloc guarantees 64 KiB allocation granularity.
+                let align = if use_huge { HUGEPAGE_BYTES } else { 64 * 1024 };
                 let Ok(pages) = PageStateMap::new(page_count, want_commit,
                     if want_commit { base_access } else { ReservationAccess::NoAccess }, want_commit && guard) else {
                     return 0;
@@ -4381,6 +4404,10 @@ fn win32_bcrypt_gen_random(_alg: u64, buf: *mut u8, len: u32, _flags: u32) -> i3
             }
         })
     }
+}
+
+fn win32_system_function_036(buf: *mut u8, len: u32) -> u8 {
+    u8::from(win32_bcrypt_gen_random(0, buf, len, 0) == 0)
 }
 
 fn win32_qpc(out: *mut i64) -> i32 {
@@ -7676,5 +7703,18 @@ mod cp2077_resolution_tests {
             assert_eq!(resolve_win32_ordinal(dll, ordinal), Some(handler));
         }
         assert_eq!(resolve_win32_ordinal("hid.dll", 9), None);
+    }
+
+    #[test]
+    fn main_executable_always_owns_tls_slot_zero() {
+        assert_eq!(select_tls_slot(false, 1), Ok(1));
+        assert_eq!(select_tls_slot(false, 2), Ok(2));
+        assert_eq!(select_tls_slot(true, 3), Ok(0));
+        assert!(select_tls_slot(false, 0).is_err());
+        assert!(select_tls_slot(false, MAX_TLS_MODULES).is_err());
+        assert_eq!(lookup_builtin_module("api-ms-win-security-systemfunctions-l1-1-0"), Some(("advapi32.dll", HMOD_ADVAPI32)));
+        assert_eq!(lookup_builtin_module("cryptbase.dll"), Some(("advapi32.dll", HMOD_ADVAPI32)));
+        assert!(resolve_win32_symbol("advapi32.dll", "SystemFunction036").is_some());
+        assert!(resolve_win32_symbol("api-ms-win-security-systemfunctions-l1-1-0", "SystemFunction036").is_some());
     }
 }
