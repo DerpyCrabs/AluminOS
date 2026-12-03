@@ -154,7 +154,7 @@ impl FirmwareReset {
         unsafe { firmware_reset(self.0, self.1) }
     }
 }
-pub(crate) use faults::{describe_terminal_frame, terminal_exception};
+pub(crate) use faults::{describe_terminal_frame, terminal_exception, terminal_frame_sp};
 pub(crate) use tco::{renew as renew_trial, reset_active_trial, reset_location, idle_deadline};
 pub(crate) fn arm_early_trial_reset(fadt: &[u8]) {
     if let Ok((port, value)) = reset_port(fadt) {

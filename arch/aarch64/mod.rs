@@ -244,7 +244,7 @@ impl FirmwareReset {
         unsafe { psci_power(self.0, 0x84000009) }
     }
 }
-pub(crate) use interrupt::{describe_terminal_frame, terminal_exception};
+pub(crate) use interrupt::{describe_terminal_frame, terminal_exception, terminal_frame_sp};
 pub(crate) fn renew_trial(_now_ns: u64) -> bool { false }
 pub(crate) fn reset_active_trial() {}
 pub(crate) fn arm_early_trial_reset(_fadt: &[u8]) {}

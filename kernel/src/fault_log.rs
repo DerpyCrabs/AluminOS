@@ -98,6 +98,7 @@ impl TerminalCause<'_> {
             TerminalCause::Exception { vector, pc, address } => {
                 let _ = write!(record, "terminal exception vector={vector:#x} pc={pc:#x} addr={address:#x}");
                 crate::arch::describe_terminal_frame(record);
+                crate::win64_runtime::describe_terminal_win64(pc, crate::arch::terminal_frame_sp(), record);
             }
             TerminalCause::Fatal(bytes) => {
                 let _ = record.write_str("terminal fatal: ");

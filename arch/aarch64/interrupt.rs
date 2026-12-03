@@ -30,6 +30,14 @@ pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
     ))
 }
 
+pub(crate) fn terminal_frame_sp() -> u64 {
+    if ARM_FAULT_READY.load(Ordering::Acquire) {
+        ARM_FAULT_SP.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 pub(crate) fn describe_terminal_frame(output: &mut impl core::fmt::Write) {
     if ARM_FAULT_READY.load(Ordering::Acquire) {
         let _ = write!(output, " spsr={:#x} sp={:#x} fp={:#x} lr={:#x}",

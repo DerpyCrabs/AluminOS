@@ -45,6 +45,14 @@ pub(crate) fn terminal_exception() -> Option<(u64, u64, u64)> {
 
 /// The entry stack can be an IST stack. Report the address of the hardware
 /// frame explicitly so postmortem tools do not mistake it for the old RSP.
+pub(crate) fn terminal_frame_sp() -> u64 {
+    if FAULT_VECTOR.load(AtomicOrdering::Acquire) != 0 {
+        FAULT_OLD_RSP.load(AtomicOrdering::Relaxed)
+    } else {
+        0
+    }
+}
+
 pub(crate) fn describe_terminal_frame(output: &mut impl core::fmt::Write) {
     if FAULT_VECTOR.load(AtomicOrdering::Acquire) != 0 {
         let _ = write!(output, concat!(

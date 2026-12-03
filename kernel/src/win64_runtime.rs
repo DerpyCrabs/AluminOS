@@ -899,6 +899,49 @@ pub(crate) fn read_ext4_file_opt(path: &str) -> Option<Vec<u8>> {
     read_ext4_file(&resolved).ok()
 }
 
+pub(crate) fn describe_terminal_win64(pc: u64, sp: u64, out: &mut impl core::fmt::Write) {
+    let Some(guard) = ACTIVE.try_lock() else {
+        return;
+    };
+    let Some(p) = guard.as_ref() else {
+        return;
+    };
+    let find_mod = |addr: u64| -> Option<(&str, u64)> {
+        if let Some(m) = p.modules.iter().find(|m| addr >= m.base && addr < m.end) {
+            return Some((m.name.as_str(), addr - m.base));
+        }
+        if addr >= p.image_base && addr < p.image_end {
+            let exe = p.exe_path.rsplit('/').next().unwrap_or(p.exe_path.as_str());
+            return Some((exe, addr - p.image_base));
+        }
+        None
+    };
+    let Some((name, rva)) = find_mod(pc) else {
+        return;
+    };
+    let _ = write!(out, " win64={name}+{rva:#x}");
+    if sp >= 0x1_0000 && sp & 7 == 0 {
+        let _ = write!(out, " bt=[");
+        let mut shown = 0usize;
+        for slot in 0..64u64 {
+            let Some(val) = crate::win64_cp2077::get::<u64>(sp.wrapping_add(slot * 8)) else {
+                break;
+            };
+            if let Some((mname, mrva)) = find_mod(val) {
+                if shown > 0 {
+                    let _ = write!(out, ",");
+                }
+                let _ = write!(out, "{mname}+{mrva:#x}");
+                shown += 1;
+                if shown >= 6 {
+                    break;
+                }
+            }
+        }
+        let _ = write!(out, "]");
+    }
+}
+
 pub(crate) fn log_abort_backtrace(caller_rip: u64, caller_rsp: u64) {
     let modules: Vec<(String, u64, u64)> = ACTIVE
         .lock()
@@ -1318,30 +1361,69 @@ fn basename_lower(raw: &str) -> String {
     out
 }
 
+fn canonical_dll_basename(dll_name: &str) -> String {
+    let base = dll_name
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(dll_name);
+    let mut lower = basename_lower(base);
+    if !lower.is_empty() && !lower.contains('.') {
+        lower.push_str(".dll");
+    }
+    lower
+}
+
 fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, Ext4FileBuf)> {
     let base = dll_name
         .rsplit(|c| c == '\\' || c == '/')
         .next()
         .unwrap_or(dll_name);
     let lower = basename_lower(base);
+    let with_ext_base = if !base.is_empty() && !base.contains('.') {
+        Some(alloc::format!("{base}.dll"))
+    } else {
+        None
+    };
+    let with_ext_lower = if !lower.is_empty() && !lower.contains('.') {
+        Some(alloc::format!("{lower}.dll"))
+    } else {
+        None
+    };
     let mut candidates: Vec<String> = Vec::new();
-    if !exe_dir.is_empty() {
-        candidates.push(alloc::format!("{exe_dir}/{base}"));
-        if lower != base {
-            candidates.push(alloc::format!("{exe_dir}/{lower}"));
+    if dll_name.contains('\\') || dll_name.contains('/') {
+        let full = normalize_win_path(dll_name);
+        candidates.push(full.clone());
+        if !base.is_empty() && !base.contains('.') {
+            candidates.push(alloc::format!("{full}.dll"));
         }
     }
-    candidates.push(alloc::format!("/native/win64/dlls/{base}"));
-    if lower != base {
-        candidates.push(alloc::format!("/native/win64/dlls/{lower}"));
+    let mut names: Vec<&str> = Vec::new();
+    names.push(base);
+    if let Some(ref s) = with_ext_base {
+        names.push(s.as_str());
     }
-    candidates.push(alloc::format!("/native/win64/{base}"));
     if lower != base {
-        candidates.push(alloc::format!("/native/win64/{lower}"));
+        names.push(lower.as_str());
     }
+    if let Some(ref s) = with_ext_lower {
+        if with_ext_base.as_deref() != Some(s.as_str()) {
+            names.push(s.as_str());
+        }
+    }
+    for name in names {
+        if !exe_dir.is_empty() {
+            candidates.push(alloc::format!("{exe_dir}/{name}"));
+        }
+        candidates.push(alloc::format!("/native/win64/dlls/{name}"));
+        candidates.push(alloc::format!("/native/win64/{name}"));
+    }
+    let backend = get_backend().ok();
     for cand in candidates {
-        if let Ok(bytes) = read_ext4_file_mapped(&cand) {
-            return Some((cand, bytes));
+        let resolved = backend
+            .and_then(|b| resolve_ext4_path(b, &cand))
+            .unwrap_or(cand);
+        if let Ok(bytes) = read_ext4_file_mapped(&resolved) {
+            return Some((resolved, bytes));
         }
     }
     None
@@ -1450,7 +1532,7 @@ fn resolve_import_symbol(
 
 fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
     let env = HOST_ENV.get()?;
-    let lower = basename_lower(dll_name);
+    let lower = canonical_dll_basename(dll_name);
     let exe_dir = {
         let mut guard = ACTIVE.lock();
         let p = guard.as_mut()?;
@@ -2370,6 +2452,21 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
             core::hint::spin_loop();
         }
     }
+}
+
+fn to_win_path(unix_path: &str) -> String {
+    if unix_path.len() >= 2 && unix_path.as_bytes()[1] == b':' {
+        return unix_path.replace('/', "\\");
+    }
+    let mut out = String::with_capacity(unix_path.len() + 2);
+    out.push_str("C:");
+    if !unix_path.starts_with('/') && !unix_path.starts_with('\\') {
+        out.push('\\');
+    }
+    for ch in unix_path.chars() {
+        out.push(if ch == '/' { '\\' } else { ch });
+    }
+    out
 }
 
 fn normalize_win_path_with_cwd(raw: &str, cwd: &str) -> String {
@@ -5151,15 +5248,16 @@ fn win32_get_module_file_name_a(hmod: u64, buf: *mut u8, size: u32) -> u32 {
                 .lock()
                 .as_ref()
                 .map(|p| {
-                    if hmod != 0 {
+                    let s = if hmod != 0 {
                         p.modules
                             .iter()
                             .find(|m| m.base == hmod)
-                            .map(|m| m.full_path.clone())
-                            .unwrap_or_else(|| p.exe_path.clone())
+                            .map(|m| m.full_path.as_str())
+                            .unwrap_or(p.exe_path.as_str())
                     } else {
-                        p.exe_path.clone()
-                    }
+                        p.exe_path.as_str()
+                    };
+                    to_win_path(s)
                 })
                 .unwrap_or_default();
             let n = path.len().min((size as usize).saturating_sub(1));
@@ -5189,7 +5287,7 @@ fn win32_get_module_file_name_w(hmod: u64, buf: *mut u16, size: u32) -> u32 {
                     } else {
                         p.exe_path.as_str()
                     };
-                    s.encode_utf16().collect()
+                    to_win_path(s).encode_utf16().collect()
                 })
                 .unwrap_or_default();
             let n = wide.len().min((size as usize).saturating_sub(1));
@@ -6794,7 +6892,7 @@ fn win32_query_full_process_image_name_w(
             let wide: Vec<u16> = ACTIVE
                 .lock()
                 .as_ref()
-                .map(|p| p.exe_path.encode_utf16().collect())
+                .map(|p| to_win_path(&p.exe_path).encode_utf16().collect())
                 .unwrap_or_default();
             let cap = size_ptr.read() as usize;
             if cap <= wide.len() {

@@ -98,6 +98,7 @@ fn read_log(log: &mut Log, cursor: u64, bytes: &mut [u8]) -> (u64, usize) {
         if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
             let _ = write!(log, "AluminOS: terminal exception vector={vector} rip={pc:#x} cr2={cr2:#x}");
             crate::arch::describe_terminal_frame(log);
+            crate::win64_runtime::describe_terminal_win64(pc, crate::arch::terminal_frame_sp(), log);
             let _ = writeln!(log);
         }
     }
