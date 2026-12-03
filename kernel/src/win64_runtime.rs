@@ -25,6 +25,7 @@ use aluminos_win64::{
     vulkan::{
         VK_KHR_WIN32_SURFACE_NAME, VkExtensionProperties, VkWin32SurfaceCreateInfoKHR,
         VulkanSpecial, classify_vulkan_proc, make_extension_properties, rewrite_instance_extensions,
+        vulkan_int_arity,
     },
     window::{
         ClassId, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
@@ -2801,161 +2802,6 @@ fn builtin_dll_for_hmod(hmod: u64) -> Option<&'static str> {
     }
 }
 
-fn vulkan_int_arity(name: &str) -> u8 {
-    match name {
-        // 11-arg commands
-        "vkCmdWaitEvents" => 11,
-        // 10-arg commands
-        "vkCmdPipelineBarrier" => 10,
-        // 8-arg commands
-        "vkCmdBindDescriptorSets"
-        | "vkCmdBlitImage"
-        | "vkGetQueryPoolResults"
-        | "vkCmdCopyQueryPoolResults" => 8,
-        // 7-arg commands
-        "vkCmdCopyImage"
-        | "vkCmdResolveImage"
-        | "vkCmdDrawIndirectCount"
-        | "vkCmdDrawIndexedIndirectCount"
-        | "vkCmdDrawIndirectCountKHR"
-        | "vkCmdDrawIndexedIndirectCountKHR"
-        | "vkGetPhysicalDeviceImageFormatProperties" => 7,
-        // 6-arg commands
-        "vkAcquireNextImageKHR"
-        | "vkCreateGraphicsPipelines"
-        | "vkCreateComputePipelines"
-        | "vkCmdDrawIndexed"
-        | "vkCmdPushConstants"
-        | "vkCmdCopyBufferToImage"
-        | "vkCmdCopyImageToBuffer"
-        | "vkCmdClearColorImage"
-        | "vkCmdClearDepthStencilImage"
-        | "vkMapMemory" => 6,
-        // 5-arg commands
-        "vkCmdDraw"
-        | "vkWaitForFences"
-        | "vkUpdateDescriptorSets"
-        | "vkCmdBindVertexBuffers"
-        | "vkCmdCopyBuffer"
-        | "vkCmdFillBuffer"
-        | "vkCmdUpdateBuffer"
-        | "vkCmdClearAttachments"
-        | "vkCmdDrawIndirect"
-        | "vkCmdDrawIndexedIndirect"
-        | "vkCmdBindVertexBuffers2"
-        | "vkCmdBindVertexBuffers2EXT"
-        | "vkCmdPushDescriptorSetKHR"
-        | "vkGetPhysicalDeviceSparseImageFormatProperties" => 5,
-        "vkGetPhysicalDeviceSurfaceCapabilities2KHR" => 3,
-        "vkGetPhysicalDeviceSurfaceFormats2KHR" => 4,
-        // Explicit <=4-arg hot commands
-        "vkDeviceWaitIdle"
-        | "vkQueueWaitIdle"
-        | "vkEndCommandBuffer"
-        | "vkCmdEndRenderPass"
-        | "vkBeginCommandBuffer"
-        | "vkDestroyDevice"
-        | "vkDestroyInstance"
-        | "vkGetPhysicalDeviceProperties"
-        | "vkGetPhysicalDeviceFeatures"
-        | "vkGetPhysicalDeviceMemoryProperties"
-        | "vkQueuePresentKHR"
-        | "vkAllocateCommandBuffers"
-        | "vkFreeCommandBuffers"
-        | "vkCmdBeginRenderPass"
-        | "vkCmdBindPipeline"
-        | "vkCmdBindIndexBuffer"
-        | "vkCmdNextSubpass"
-        | "vkCmdExecuteCommands"
-        | "vkCmdSetEvent"
-        | "vkCmdResetEvent"
-        | "vkCmdEndQuery"
-        | "vkCmdSetViewport"
-        | "vkCmdSetScissor"
-        | "vkCmdDispatch"
-        | "vkCmdDispatchIndirect"
-        | "vkCmdBeginQuery"
-        | "vkCmdResetQueryPool"
-        | "vkCmdWriteTimestamp"
-        | "vkCmdSetStencilCompareMask"
-        | "vkCmdSetStencilWriteMask"
-        | "vkCmdSetStencilReference"
-        | "vkCreateCommandPool"
-        | "vkCreateDevice"
-        | "vkCreateFence"
-        | "vkCreateFramebuffer"
-        | "vkCreateImageView"
-        | "vkCreatePipelineLayout"
-        | "vkCreateRenderPass"
-        | "vkCreateSemaphore"
-        | "vkCreateShaderModule"
-        | "vkCreateSwapchainKHR"
-        | "vkCreateBuffer"
-        | "vkCreateImage"
-        | "vkCreateSampler"
-        | "vkCreateDescriptorPool"
-        | "vkCreateDescriptorSetLayout"
-        | "vkCreatePipelineCache"
-        | "vkCreateQueryPool"
-        | "vkCreateEvent"
-        | "vkAllocateMemory"
-        | "vkFreeMemory"
-        | "vkUnmapMemory"
-        | "vkFlushMappedMemoryRanges"
-        | "vkInvalidateMappedMemoryRanges"
-        | "vkBindBufferMemory"
-        | "vkBindImageMemory"
-        | "vkGetBufferMemoryRequirements"
-        | "vkGetImageMemoryRequirements"
-        | "vkGetImageSubresourceLayout"
-        | "vkAllocateDescriptorSets"
-        | "vkFreeDescriptorSets"
-        | "vkResetDescriptorPool"
-        | "vkResetCommandPool"
-        | "vkResetCommandBuffer"
-        | "vkResetFences"
-        | "vkGetFenceStatus"
-        | "vkQueueSubmit"
-        | "vkQueueBindSparse"
-        | "vkDestroyCommandPool"
-        | "vkDestroyFence"
-        | "vkDestroyFramebuffer"
-        | "vkDestroyImageView"
-        | "vkDestroyPipeline"
-        | "vkDestroyPipelineLayout"
-        | "vkDestroyRenderPass"
-        | "vkDestroySemaphore"
-        | "vkDestroyShaderModule"
-        | "vkDestroySurfaceKHR"
-        | "vkDestroySwapchainKHR"
-        | "vkDestroyBuffer"
-        | "vkDestroyImage"
-        | "vkDestroySampler"
-        | "vkDestroyDescriptorPool"
-        | "vkDestroyDescriptorSetLayout"
-        | "vkDestroyPipelineCache"
-        | "vkDestroyQueryPool"
-        | "vkDestroyEvent"
-        | "vkEnumeratePhysicalDevices"
-        | "vkEnumerateDeviceExtensionProperties"
-        | "vkEnumerateDeviceLayerProperties"
-        | "vkEnumerateInstanceLayerProperties"
-        | "vkEnumerateInstanceVersion"
-        | "vkGetDeviceQueue"
-        | "vkGetPhysicalDeviceQueueFamilyProperties"
-        | "vkGetPhysicalDeviceFormatProperties"
-        | "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
-        | "vkGetPhysicalDeviceSurfaceFormatsKHR"
-        | "vkGetPhysicalDeviceSurfacePresentModesKHR"
-        | "vkGetPhysicalDeviceSurfaceSupportKHR"
-        | "vkGetSwapchainImagesKHR"
-        | "vkGetPipelineCacheData"
-        | "vkMergePipelineCaches" => 4,
-        // Safe upper bound for any unrecognized extension command
-        _ => 8,
-    }
-}
-
 fn special_vulkan_addr(special: VulkanSpecial) -> u64 {
     match special {
         VulkanSpecial::GetInstanceProcAddr => win32_vk_get_instance_proc_addr as *const () as u64,
@@ -2978,6 +2824,27 @@ fn special_vulkan_addr(special: VulkanSpecial) -> u64 {
         VulkanSpecial::CmdSetMinSampleShading => {
             win32_vk_cmd_set_min_sample_shading as *const () as u64
         }
+        VulkanSpecial::CmdSetExtraPrimitiveOverestimationSizeExt => {
+            win32_vk_cmd_set_extra_primitive_overestimation_size_ext as *const () as u64
+        }
+        VulkanSpecial::SetDeviceMemoryPriorityExt => {
+            win32_vk_set_device_memory_priority_ext as *const () as u64
+        }
+    }
+}
+
+fn call_vk_cmd_f32_1(name: &core::ffi::CStr, cmd: *mut c_void, value: f32) {
+    unsafe {
+        with_kernel_gs(|_| {
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            if let Some(raw) = aluminos_window_v1_vulkan_proc(instance, name.as_ptr()) {
+                let f: unsafe extern "C" fn(*mut c_void, f32) = core::mem::transmute(raw);
+                f(cmd, value);
+            }
+        });
     }
 }
 
@@ -6592,20 +6459,7 @@ fn win32_vk_win32_present_support(physical_device: *mut c_void, queue_family: u3
 }
 
 fn win32_vk_cmd_set_line_width(cmd: *mut c_void, width: f32) {
-    unsafe {
-        with_kernel_gs(|_| {
-            let instance = ACTIVE
-                .lock()
-                .as_ref()
-                .map_or(0, |p| p.last_vk_instance) as *mut c_void;
-            if let Some(raw) =
-                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetLineWidth".as_ptr())
-            {
-                let f: unsafe extern "C" fn(*mut c_void, f32) = core::mem::transmute(raw);
-                f(cmd, width);
-            }
-        });
-    }
+    call_vk_cmd_f32_1(c"vkCmdSetLineWidth", cmd, width);
 }
 
 fn win32_vk_cmd_set_depth_bias(cmd: *mut c_void, constant: f32, clamp: f32, slope: f32) {
@@ -6662,6 +6516,18 @@ fn win32_vk_cmd_set_depth_bounds(cmd: *mut c_void, min_bounds: f32, max_bounds: 
 }
 
 fn win32_vk_cmd_set_min_sample_shading(cmd: *mut c_void, min_shading: f32) {
+    call_vk_cmd_f32_1(c"vkCmdSetMinSampleShading", cmd, min_shading);
+}
+
+fn win32_vk_cmd_set_extra_primitive_overestimation_size_ext(cmd: *mut c_void, size: f32) {
+    call_vk_cmd_f32_1(c"vkCmdSetExtraPrimitiveOverestimationSizeEXT", cmd, size);
+}
+
+fn win32_vk_set_device_memory_priority_ext(
+    device: *mut c_void,
+    memory: *mut c_void,
+    priority: f32,
+) {
     unsafe {
         with_kernel_gs(|_| {
             let instance = ACTIVE
@@ -6669,10 +6535,11 @@ fn win32_vk_cmd_set_min_sample_shading(cmd: *mut c_void, min_shading: f32) {
                 .as_ref()
                 .map_or(0, |p| p.last_vk_instance) as *mut c_void;
             if let Some(raw) =
-                aluminos_window_v1_vulkan_proc(instance, c"vkCmdSetMinSampleShading".as_ptr())
+                aluminos_window_v1_vulkan_proc(instance, c"vkSetDeviceMemoryPriorityEXT".as_ptr())
             {
-                let f: unsafe extern "C" fn(*mut c_void, f32) = core::mem::transmute(raw);
-                f(cmd, min_shading);
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f32) =
+                    core::mem::transmute(raw);
+                f(device, memory, priority);
             }
         });
     }

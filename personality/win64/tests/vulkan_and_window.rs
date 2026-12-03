@@ -142,10 +142,32 @@ fn procedures_and_dll_names() {
         Some(VulkanSpecial::CmdSetBlendConstants)
     );
     assert_eq!(
+        classify_vulkan_proc("vkCmdSetExtraPrimitiveOverestimationSizeEXT"),
+        Some(VulkanSpecial::CmdSetExtraPrimitiveOverestimationSizeExt)
+    );
+    assert_eq!(
+        classify_vulkan_proc("vkSetDeviceMemoryPriorityEXT"),
+        Some(VulkanSpecial::SetDeviceMemoryPriorityExt)
+    );
+    assert_eq!(
         classify_vulkan_proc("vkGetPhysicalDeviceWin32PresentationSupportKHR"),
         Some(VulkanSpecial::GetPhysicalDeviceWin32PresentationSupportKhr)
     );
     assert_eq!(classify_vulkan_proc("vkCreateDevice"), Some(VulkanSpecial::CreateDevice));
     assert_eq!(classify_vulkan_proc("vkDestroyDevice"), Some(VulkanSpecial::DestroyDevice));
     assert_eq!(classify_vulkan_proc("vkQueueSubmit"), None);
+
+    // Regression: commands with >5 integer/pointer arguments must never be
+    // truncated (vkCmdBindVertexBuffers2EXT takes 7 args including stack pStrides).
+    use aluminos_win64::vulkan::vulkan_int_arity;
+    assert_eq!(vulkan_int_arity("vkCmdBindVertexBuffers2"), 7);
+    assert_eq!(vulkan_int_arity("vkCmdBindVertexBuffers2EXT"), 7);
+    assert_eq!(vulkan_int_arity("vkCmdPushDescriptorSet"), 6);
+    assert_eq!(vulkan_int_arity("vkCmdPushDescriptorSetKHR"), 6);
+    assert_eq!(vulkan_int_arity("vkGetPhysicalDeviceSparseImageFormatProperties"), 8);
+    assert_eq!(vulkan_int_arity("vkCmdBuildAccelerationStructureNV"), 9);
+    assert_eq!(vulkan_int_arity("vkCmdPipelineBarrier"), 10);
+    assert_eq!(vulkan_int_arity("vkCmdWaitEvents"), 11);
+    assert_eq!(vulkan_int_arity("vkCmdTraceRaysNV"), 12);
+    assert_eq!(vulkan_int_arity("vkCmdSomeUnknownExtension"), 8);
 }

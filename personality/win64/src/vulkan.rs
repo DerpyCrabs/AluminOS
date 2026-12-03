@@ -55,6 +55,8 @@ pub enum VulkanSpecial {
     CmdSetBlendConstants,
     CmdSetDepthBounds,
     CmdSetMinSampleShading,
+    CmdSetExtraPrimitiveOverestimationSizeExt,
+    SetDeviceMemoryPriorityExt,
 }
 pub fn classify_vulkan_proc(name: &str) -> Option<VulkanSpecial> {
     Some(match name {
@@ -78,6 +80,177 @@ pub fn classify_vulkan_proc(name: &str) -> Option<VulkanSpecial> {
         "vkCmdSetMinSampleShading" | "vkCmdSetMinSampleShadingEXT" => {
             VulkanSpecial::CmdSetMinSampleShading
         }
+        "vkCmdSetExtraPrimitiveOverestimationSizeEXT" => {
+            VulkanSpecial::CmdSetExtraPrimitiveOverestimationSizeExt
+        }
+        "vkSetDeviceMemoryPriorityEXT" => VulkanSpecial::SetDeviceMemoryPriorityExt,
         _ => return None,
     })
+}
+
+/// Integer/pointer argument count for Win64 -> SysV Vulkan thunks.
+///
+/// Must never underestimate the real parameter count of a Vulkan command, or
+/// SysV stack arguments (7th and beyond) and `r8`/`r9` (5th/6th) will hold
+/// caller garbage instead of the Win64 arguments.
+pub fn vulkan_int_arity(name: &str) -> u8 {
+    match name {
+        // 12+ arg commands (thunk supports up to 12 integer args)
+        "vkCmdTraceRaysNV" => 12,
+        // 11-arg commands
+        "vkCmdWaitEvents" => 11,
+        // 10-arg commands
+        "vkCmdPipelineBarrier" => 10,
+        // 9-arg commands
+        "vkCmdBuildAccelerationStructureNV" => 9,
+        // 8-arg commands
+        "vkCmdBindDescriptorSets"
+        | "vkCmdBlitImage"
+        | "vkGetQueryPoolResults"
+        | "vkCmdCopyQueryPoolResults"
+        | "vkGetPhysicalDeviceSparseImageFormatProperties" => 8,
+        // 7-arg commands
+        "vkCmdCopyImage"
+        | "vkCmdResolveImage"
+        | "vkCmdDrawIndirectCount"
+        | "vkCmdDrawIndexedIndirectCount"
+        | "vkCmdDrawIndirectCountKHR"
+        | "vkCmdDrawIndexedIndirectCountKHR"
+        | "vkCmdBindVertexBuffers2"
+        | "vkCmdBindVertexBuffers2EXT"
+        | "vkCmdDispatchBase"
+        | "vkCmdDispatchBaseKHR"
+        | "vkGetPhysicalDeviceImageFormatProperties" => 7,
+        // 6-arg commands
+        "vkAcquireNextImageKHR"
+        | "vkCreateGraphicsPipelines"
+        | "vkCreateComputePipelines"
+        | "vkCmdDrawIndexed"
+        | "vkCmdPushConstants"
+        | "vkCmdCopyBufferToImage"
+        | "vkCmdCopyImageToBuffer"
+        | "vkCmdClearColorImage"
+        | "vkCmdClearDepthStencilImage"
+        | "vkCmdPushDescriptorSet"
+        | "vkCmdPushDescriptorSetKHR"
+        | "vkMapMemory" => 6,
+        // 5-arg commands
+        "vkCmdDraw"
+        | "vkWaitForFences"
+        | "vkUpdateDescriptorSets"
+        | "vkCmdBindVertexBuffers"
+        | "vkCmdCopyBuffer"
+        | "vkCmdFillBuffer"
+        | "vkCmdUpdateBuffer"
+        | "vkCmdClearAttachments"
+        | "vkCmdDrawIndirect"
+        | "vkCmdDrawIndexedIndirect" => 5,
+        "vkGetPhysicalDeviceSurfaceCapabilities2KHR" => 3,
+        "vkGetPhysicalDeviceSurfaceFormats2KHR" => 4,
+        // Explicit <=4-arg hot commands
+        "vkDeviceWaitIdle"
+        | "vkQueueWaitIdle"
+        | "vkEndCommandBuffer"
+        | "vkCmdEndRenderPass"
+        | "vkBeginCommandBuffer"
+        | "vkDestroyDevice"
+        | "vkDestroyInstance"
+        | "vkGetPhysicalDeviceProperties"
+        | "vkGetPhysicalDeviceFeatures"
+        | "vkGetPhysicalDeviceMemoryProperties"
+        | "vkQueuePresentKHR"
+        | "vkAllocateCommandBuffers"
+        | "vkFreeCommandBuffers"
+        | "vkCmdBeginRenderPass"
+        | "vkCmdBindPipeline"
+        | "vkCmdBindIndexBuffer"
+        | "vkCmdNextSubpass"
+        | "vkCmdExecuteCommands"
+        | "vkCmdSetEvent"
+        | "vkCmdResetEvent"
+        | "vkCmdEndQuery"
+        | "vkCmdSetViewport"
+        | "vkCmdSetScissor"
+        | "vkCmdDispatch"
+        | "vkCmdDispatchIndirect"
+        | "vkCmdBeginQuery"
+        | "vkCmdResetQueryPool"
+        | "vkCmdWriteTimestamp"
+        | "vkCmdSetStencilCompareMask"
+        | "vkCmdSetStencilWriteMask"
+        | "vkCmdSetStencilReference"
+        | "vkCreateCommandPool"
+        | "vkCreateDevice"
+        | "vkCreateFence"
+        | "vkCreateFramebuffer"
+        | "vkCreateImageView"
+        | "vkCreatePipelineLayout"
+        | "vkCreateRenderPass"
+        | "vkCreateSemaphore"
+        | "vkCreateShaderModule"
+        | "vkCreateSwapchainKHR"
+        | "vkCreateBuffer"
+        | "vkCreateImage"
+        | "vkCreateSampler"
+        | "vkCreateDescriptorPool"
+        | "vkCreateDescriptorSetLayout"
+        | "vkCreatePipelineCache"
+        | "vkCreateQueryPool"
+        | "vkCreateEvent"
+        | "vkAllocateMemory"
+        | "vkFreeMemory"
+        | "vkUnmapMemory"
+        | "vkFlushMappedMemoryRanges"
+        | "vkInvalidateMappedMemoryRanges"
+        | "vkBindBufferMemory"
+        | "vkBindImageMemory"
+        | "vkGetBufferMemoryRequirements"
+        | "vkGetImageMemoryRequirements"
+        | "vkGetImageSubresourceLayout"
+        | "vkAllocateDescriptorSets"
+        | "vkFreeDescriptorSets"
+        | "vkResetDescriptorPool"
+        | "vkResetCommandPool"
+        | "vkResetCommandBuffer"
+        | "vkResetFences"
+        | "vkGetFenceStatus"
+        | "vkQueueSubmit"
+        | "vkQueueBindSparse"
+        | "vkDestroyCommandPool"
+        | "vkDestroyFence"
+        | "vkDestroyFramebuffer"
+        | "vkDestroyImageView"
+        | "vkDestroyPipeline"
+        | "vkDestroyPipelineLayout"
+        | "vkDestroyRenderPass"
+        | "vkDestroySemaphore"
+        | "vkDestroyShaderModule"
+        | "vkDestroySurfaceKHR"
+        | "vkDestroySwapchainKHR"
+        | "vkDestroyBuffer"
+        | "vkDestroyImage"
+        | "vkDestroySampler"
+        | "vkDestroyDescriptorPool"
+        | "vkDestroyDescriptorSetLayout"
+        | "vkDestroyPipelineCache"
+        | "vkDestroyQueryPool"
+        | "vkDestroyEvent"
+        | "vkEnumeratePhysicalDevices"
+        | "vkEnumerateDeviceExtensionProperties"
+        | "vkEnumerateDeviceLayerProperties"
+        | "vkEnumerateInstanceLayerProperties"
+        | "vkEnumerateInstanceVersion"
+        | "vkGetDeviceQueue"
+        | "vkGetPhysicalDeviceQueueFamilyProperties"
+        | "vkGetPhysicalDeviceFormatProperties"
+        | "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+        | "vkGetPhysicalDeviceSurfaceFormatsKHR"
+        | "vkGetPhysicalDeviceSurfacePresentModesKHR"
+        | "vkGetPhysicalDeviceSurfaceSupportKHR"
+        | "vkGetSwapchainImagesKHR"
+        | "vkGetPipelineCacheData"
+        | "vkMergePipelineCaches" => 4,
+        // Safe upper bound for any unrecognized extension command
+        _ => 8,
+    }
 }
