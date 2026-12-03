@@ -92,8 +92,18 @@ pub(crate) fn attach(net: &mut Network) {
     }
 }
 
+static FAULT_PERSISTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 impl aluminos_network::RuntimeService for ControlServer {
     fn drive(&mut self, net: &mut Network, now: u64) -> u64 {
+        if let Some((vector, pc, cr2)) = crate::arch::terminal_exception() {
+            if !FAULT_PERSISTED.swap(true, Ordering::AcqRel) {
+                crate::boot_journal::record_reason(format_args!(
+                    "CPU exception vector={vector} rip={pc:#x} cr2={cr2:#x}"
+                ));
+                crate::boot_console::persist_for_reset();
+            }
+        }
         // Bound unauthenticated handshakes and response buffers. Each client
         // gets one protocol step per network poll, including watchdog renewals.
         const MAX_CLIENTS: usize = 8;

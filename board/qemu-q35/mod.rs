@@ -91,7 +91,7 @@ pub(crate) fn start_trial_watchdog(host: &crate::acpi_host::BootstrapHost, fadt:
     use aluminos_acpi::host::{Host, PciAddress, Width};
     use core::fmt::Write;
     let (reset_port, reset_value) = crate::arch::reset_port(fadt).map_err(|_| Error::Resources)?;
-    crate::arch::faults::REPORT_TICKS.store(crate::arch::time::counter_frequency().unwrap_or(0).saturating_mul(2),core::sync::atomic::Ordering::Release);
+    crate::arch::faults::REPORT_TICKS.store(crate::arch::time::counter_frequency().unwrap_or(0).saturating_mul(6),core::sync::atomic::Ordering::Release);
     crate::arch::tco::start_lease(host.now_ns(), seconds, reset_port, reset_value);
     let arm = || -> Result<(), Error> {
         // Arrow Lake-H exposes the v6 TCO on the SMBus PCI function.
