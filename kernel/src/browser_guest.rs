@@ -663,6 +663,16 @@ fn initialize_libc(started:&Started){
         crate::ext4_read_diagnostic::run(started.disk_running.read_diagnostic());
     }
 }
+// The primary dispatcher owns the radio and runs between foreground time slices.
+static WIFI_QUIESCE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn quiesce_wifi() {
+    WIFI_QUIESCE_PENDING.store(true, Ordering::Release);
+    while WIFI_QUIESCE_PENDING.load(Ordering::Acquire) {
+        current_scheduler().yield_now();
+    }
+}
+
 fn finalize_libc() {
     wait_for_departed_children();
     foreground_console(|c| {writeln!(c,"AluminOS: browser-native shutdown-children joined").ok();});
@@ -722,6 +732,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             current_scheduler().yield_now();
         }
         smp_log(format_args!("AluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished"));
+        quiesce_wifi();
         finalize_libc();
         require(started.disk_running.stop_from_thread(services.host, current_scheduler()));
         started.owner.stop_usb_services();
@@ -760,6 +771,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         // Reap off departed child stacks, on the authentic initial owner stack.
         require(THREADS.get().reap());
         if shutdown_requested() {
+            crate::win64_runtime::request_shutdown();
             native_failure(format_args!("system-shutdown requested"));
             if crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() { crate::deadline_trace::report(native_failure); }
             unsafe {
@@ -791,6 +803,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             // All component services have closed and joined. Validate every
             // child home before finalizers, and again after finalizers return.
             foreground_console(|c| {writeln!(c,"AluminOS: browser-native shutdown-http retired").ok();});
+            quiesce_wifi();
             finalize_libc();
             let stats=require(started.disk_running.stop_from_thread(services().unwrap().host,current_scheduler()));
             native_failure(format_args!("ext4-shutdown completed handles=0 requests=0 dirty=0 device-writes={} flushes={}",stats.device_writes,stats.flushes));
@@ -947,6 +960,8 @@ pub unsafe fn run(
     drop(setup_mask);
     stage("dispatch");
     let mut home_services = crate::browser_smp::service(scheduler, frames);
+    // Retain the DMA backing through reboot even if master-disable fails.
+    let mut wifi = wifi.as_mut();
     loop {
         // Exactly one switch: Exit cannot be followed by another child in the
         // same scheduler batch. Terminal branch uses no Host/reap/fini calls.
@@ -973,6 +988,12 @@ pub unsafe fn run(
         require(host.dispatch());
         if crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some()) {
             crate::acpi_guest::power_reading(host);
+        }
+        if WIFI_QUIESCE_PENDING.load(Ordering::Acquire) {
+            if let Some(radio) = wifi.take() {
+                radio.quiesce(host);
+            }
+            WIFI_QUIESCE_PENDING.store(false, Ordering::Release);
         }
         if let Some(device) = wifi.as_mut() {
             match device.poll_association(host) {

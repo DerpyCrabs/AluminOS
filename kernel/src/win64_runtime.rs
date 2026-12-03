@@ -451,6 +451,12 @@ fn tid_wait_token(tid: u64) -> Option<Arc<WaitToken>> {
     Some(tok)
 }
 
+pub(crate) fn request_shutdown() {
+    PROCESS_EXITING.store(true, Ordering::Release);
+    let tids = TID_TOKENS.lock().keys().copied().collect::<Vec<_>>();
+    wake_tids(&tids);
+}
+
 fn wake_tids(woken: &[u64]) {
     SYNC_EPOCH.fetch_add(1, Ordering::Release);
     if woken.is_empty() {

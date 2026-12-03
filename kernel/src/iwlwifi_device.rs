@@ -69,6 +69,37 @@ impl WifiBoot {
         }
         Ok(())
     }
+    pub fn quiesce(&mut self, host: &crate::acpi_host::BootstrapHost) {
+        const DISABLE_REQUEST: u32 = 1 << 29;
+        const DISABLE_STATUS: u32 = 1 << 28;
+        const RESET: u32 = 1 << 31;
+        const SETTLE_NS: u64 = 10_000_000;
+
+        let _ = self.write(0x0c, 0);
+        let _ = self.write(0x2804, u32::MAX); // MSI-X flow-handler interrupt mask
+        let _ = self.write(0x280c, u32::MAX); // MSI-X hardware interrupt mask
+
+        let begin = host.now_ns();
+        let mut stopped = false;
+        if self.set(GP, DISABLE_REQUEST).is_ok() {
+            while host.now_ns().saturating_sub(begin) < SETTLE_NS {
+                match self.csr(GP) {
+                    Ok(value) if value == u32::MAX => break,
+                    Ok(value) if value & DISABLE_STATUS != 0 => { stopped = true; break; }
+                    Ok(_) => core::hint::spin_loop(),
+                    Err(_) => break,
+                }
+            }
+        }
+        // BZ requires a settling interval between master disable and software reset.
+        let settle = host.now_ns();
+        while host.now_ns().saturating_sub(settle) < SETTLE_NS { core::hint::spin_loop(); }
+        let reset = self.set(GP, RESET);
+        let settle = host.now_ns();
+        while host.now_ns().saturating_sub(settle) < SETTLE_NS { core::hint::spin_loop(); }
+        crate::application_runtime::log_line(format_args!("AluminOS: Wi-Fi shutdown master-disabled={stopped} reset={reset:?}"));
+    }
+
     pub fn start_rom(&mut self, host: &crate::acpi_host::BootstrapHost) -> Result<(), Error> {
         self.take_ownership()?;
         self.wake_mac(host)?;
