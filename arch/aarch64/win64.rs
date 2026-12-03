@@ -1,6 +1,6 @@
 macro_rules! win64_fn {
-    ($(fn $name:ident ($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
-        $(extern "C" fn $name ($($arg : $ty),*) $(-> $ret)? $body)*
+    ($($vis:vis fn $name:ident ($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
+        $($vis extern "C" fn $name ($($arg : $ty),*) $(-> $ret)? $body)*
     };
 }
 pub(crate) use win64_fn;

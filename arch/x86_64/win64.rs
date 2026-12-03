@@ -2,8 +2,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 macro_rules! win64_fn {
-    ($(fn $name:ident ($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
-        $(extern "win64" fn $name ($($arg : $ty),*) $(-> $ret)? $body)*
+    ($($vis:vis fn $name:ident ($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
+        $($vis extern "win64" fn $name ($($arg : $ty),*) $(-> $ret)? $body)*
     };
 }
 pub(crate) use win64_fn;

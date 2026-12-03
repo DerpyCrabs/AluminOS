@@ -2,9 +2,15 @@
 #![allow(non_snake_case)]
 use crate::{
     arch::win64::{call_win64_callback, win64_fn, with_kernel_gs},
+    win64_crypto::*,
+    win64_locale_ansi::*,
     win64_runtime::cp2077 as rt,
+    win64_sync_once::*,
+    win64_sysinfo_fs::*,
 };
 use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
     format,
     string::{String, ToString},
     vec,
@@ -15,20 +21,20 @@ use core::net::Ipv4Addr;
 
 // Win64 supplies addresses in the active process's shared address space.
 // ABI output structures may be packed, including FILETIME and WIN32_FIND_DATA.
-fn put<T: Copy>(address: u64, value: T) -> bool {
+pub(crate) fn put<T: Copy>(address: u64, value: T) -> bool {
     if address == 0 {
         return false;
     }
     unsafe { (address as *mut T).write_unaligned(value) };
     true
 }
-fn get<T: Copy>(address: u64) -> Option<T> {
+pub(crate) fn get<T: Copy>(address: u64) -> Option<T> {
     if address == 0 {
         return None;
     }
     Some(unsafe { (address as *const T).read_unaligned() })
 }
-fn copy<T: Copy>(address: u64, src: &[T]) -> bool {
+pub(crate) fn copy<T: Copy>(address: u64, src: &[T]) -> bool {
     if address == 0 {
         return false;
     }
@@ -41,21 +47,36 @@ fn copy<T: Copy>(address: u64, src: &[T]) -> bool {
     };
     true
 }
+pub(crate) fn read_bytes(address: u64, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if address == 0 {
+        return false;
+    }
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let Some(byte) = get::<u8>(address.wrapping_add(i as u64)) else {
+            return false;
+        };
+        *slot = byte;
+    }
+    true
+}
 #[allow(unused_unsafe)]
 pub(crate) fn kernel<R>(f: impl FnOnce(u64) -> R) -> R {
     unsafe { with_kernel_gs(f) }
 }
 #[allow(unused_unsafe)]
-fn callback(proc: u64, args: [u64; 4], teb: u64) -> u64 {
+pub(crate) fn callback(proc: u64, args: [u64; 4], teb: u64) -> u64 {
     unsafe { call_win64_callback(proc, args[0], args[1], args[2], args[3], teb) }
 }
-fn wide(p: u64) -> Option<String> {
+pub(crate) fn wide(p: u64) -> Option<String> {
     unsafe { crate::win64_runtime::read_wide_string_pub(p as *const u16, 32768) }
 }
-fn ansi(p: u64) -> Option<String> {
+pub(crate) fn ansi(p: u64) -> Option<String> {
     unsafe { crate::win64_runtime::read_ansi_string_pub(p as *const u8, 4096) }
 }
-fn write_text(text: &str, dst: u64, cap: u32) -> u32 {
+pub(crate) fn write_text(text: &str, dst: u64, cap: u32) -> u32 {
     let count = text.encode_utf16().count() as u32 + 1;
     if cap == 0 {
         return count;
@@ -68,23 +89,36 @@ fn write_text(text: &str, dst: u64, cap: u32) -> u32 {
     }
     count
 }
-fn alloc_copy<T: Copy>(src: &[T]) -> u64 {
+pub(crate) fn write_ansi(text: &str, dst: u64, cap: u32) -> u32 {
+    let bytes = text.as_bytes();
+    let count = bytes.len() as u32 + 1;
+    if cap == 0 {
+        return count;
+    }
+    if cap < count || dst == 0 {
+        return 0;
+    }
+    copy(dst, bytes);
+    put(dst + bytes.len() as u64, 0u8);
+    count
+}
+pub(crate) fn alloc_copy<T: Copy>(src: &[T]) -> u64 {
     let ptr = rt::alloc(core::mem::size_of_val(src), false);
     copy(ptr, src);
     ptr
 }
-fn fail(code: u32) -> u32 {
+pub(crate) fn fail(code: u32) -> u32 {
     rt::error(code);
     0
 }
 const SAVED_GAMES: &str = r"C:\Users\AluminOS\Saved Games";
-fn cpu_count() -> usize {
+pub(crate) fn cpu_count() -> usize {
     kernel(|_| crate::browser_smp::homes().cpu_count() as usize).max(1)
 }
-fn cpu_mask(count: usize) -> u64 {
+pub(crate) fn cpu_mask(count: usize) -> u64 {
     u64::MAX >> (64 - count.clamp(1, 64))
 }
-fn ram_bytes() -> u64 {
+pub(crate) fn ram_bytes() -> u64 {
     use limine::memmap::*;
     crate::MAP.response().map_or(0, |map| {
         map.entries()
@@ -473,7 +507,7 @@ fn SetEnvironmentVariableW(name: u64, value: u64) -> u32 {
 fn GetUserDefaultLocaleName(buf: u64, size: u32) -> u32 {
     write_text("en-US", buf, size)
 }
-fn GetLocaleInfoW(_locale: u32, kind: u32, buf: u64, size: u32) -> u32 {
+pub(crate) fn GetLocaleInfoW(_locale: u32, kind: u32, buf: u64, size: u32) -> u32 {
     let text = match kind & 0xffff {
         1 => "0409",
         2 => "English (United States)",
@@ -489,10 +523,36 @@ fn GetLocaleInfoW(_locale: u32, kind: u32, buf: u64, size: u32) -> u32 {
         0x28 => "AM",
         0x29 => "PM",
         0x5c => "en-US",
-        0x59 => "en",
+        0x59 => "0",
+        0xb => "437",
+        0x1004 => "1252",
+        9 => "0409",
+        0x10 | 0x18 => "3;0",
+        0x11 | 0x19 => "2",
+        0x12 | 0x1010 => "1",
+        0x15 => "USD",
+        0x16 => ".",
+        0x17 => ",",
+        0x1b | 0x1c | 0x23 | 0x55 | 0x57 | 0x100d => "0",
+        0x50 => "",
+        0x51 => "-",
+        0x58 => "3",
+        0x1003 => "h:mm:ss tt",
+        0x100c => "6",
+        i @ 0x2a..=0x30 => ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"][(i-0x2a) as usize],
+        i @ 0x31..=0x37 => ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][(i-0x31) as usize],
+        i @ 0x38..=0x43 => ["January","February","March","April","May","June","July","August","September","October","November","December"][(i-0x38) as usize],
+        i @ 0x44..=0x4f => ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][(i-0x44) as usize],
         0x5a => "US",
         _ => return fail(1004),
     };
+    if kind & 0x2000_0000 != 0 {
+        let radix = if matches!(kind & 0xffff, 1 | 9) { 16 } else { 10 };
+        let Ok(value) = u32::from_str_radix(text, radix) else { return fail(1004) };
+        if size == 0 { return 2; }
+        if size < 2 { return fail(122); }
+        return if put(buf, value) { 2 } else { fail(87) };
+    }
     write_text(text, buf, size)
 }
 fn lstrcmpA(a: u64, b: u64) -> i32 {
@@ -977,7 +1037,7 @@ fn WSAGetLastError() -> i32 {
     let tid = rt::tid();
     kernel(|_| rt::socket_error(tid, None))
 }
-fn WSASetLastError(err: i32) {
+pub(crate) fn WSASetLastError(err: i32) {
     let tid = rt::tid();
     kernel(|_| rt::socket_error(tid, Some(err)));
 }
@@ -1138,15 +1198,31 @@ fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32
 }
 }
 pub(crate) fn extra_symbol(dll: &str, name: &str) -> Option<u64> {
-    if aluminos_win64::cp2077_abi::canonical_system_dll(dll).eq_ignore_ascii_case("kernel32") {
+    let canonical = aluminos_win64::cp2077_abi::canonical_system_dll(dll);
+    if canonical.eq_ignore_ascii_case("kernel32") {
         return Some(match name {
             "GetCurrentPackageId" => GetCurrentPackageId as *const (),
             "AppPolicyGetThreadInitializationType" => AppPolicyGetThreadInitializationType as *const (),
             "SetDefaultDllDirectories" => SetDefaultDllDirectories as *const (),
+            "AddDllDirectory" => AddDllDirectory as *const (),
+            "RemoveDllDirectory" => RemoveDllDirectory as *const (),
             "IsValidLocaleName" => IsValidLocaleName as *const (),
             "EnumSystemLocalesEx" => EnumSystemLocalesEx as *const (),
             _ => return None,
         } as u64);
+    }
+    if canonical.eq_ignore_ascii_case("iphlpapi") {
+        return match name {
+            "if_nametoindex" => Some(if_nametoindex as *const () as u64),
+            _ => None,
+        };
+    }
+    if canonical.eq_ignore_ascii_case("secur32") || canonical.eq_ignore_ascii_case("security") {
+        return match name {
+            "InitSecurityInterfaceW" => Some(InitSecurityInterfaceW as *const () as u64),
+            "InitSecurityInterfaceA" => Some(InitSecurityInterfaceA as *const () as u64),
+            _ => None,
+        };
     }
     if !dll.eq_ignore_ascii_case("ws2_32") && !dll.eq_ignore_ascii_case("ws2_32.dll") {
         return None;
@@ -1221,6 +1297,359 @@ fn ReleaseStgMedium(_medium: u64) {}
 fn RtlUnwind(_frame: u64, _ip: u64, _record: u64, _value: u64) {}
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketAddress {
+    family: u16,
+    port_be: u16,
+    ip: [u8; 4],
+    padding: [u8; 8],
+}
+
+impl SocketAddress {
+    fn new(port: u16, ip: [u8; 4]) -> Self {
+        Self { family: 2, port_be: port.to_be(), ip, padding: [0; 8] }
+    }
+
+    fn local_port(ptr: u64, size: i32) -> Result<u16, i32> {
+        if size < 16 { return Err(10014); }
+        let addr = get::<Self>(ptr).ok_or(10014)?;
+        if addr.family != 2 { return Err(10047); }
+        if addr.ip[0] != 127 && addr.ip != [0; 4] { return Err(10049); }
+        Ok(u16::from_be(addr.port_be))
+    }
+
+    fn write(port: u16, ptr: u64, size: u64) -> Result<(), i32> {
+        if ptr == 0 || get::<i32>(size).unwrap_or(0) < 16 { return Err(10014); }
+        put(ptr, Self::new(port, [127, 0, 0, 1]));
+        put(size, 16i32);
+        Ok(())
+    }
+}
+
+#[repr(C)]
+struct AddrInfoBlock {
+    flags: i32,
+    family: i32,
+    sock_type: i32,
+    protocol: i32,
+    addr_len: usize,
+    canon_name: u64,
+    addr: u64,
+    next: u64,
+    address: SocketAddress,
+}
+
+struct LoopbackSocket {
+    sock_type: i32,
+    non_blocking: bool,
+    bound_port: Option<u16>,
+    peer: Option<u16>,
+    rx: VecDeque<(u16, Vec<u8>)>,
+}
+
+struct LoopbackSockets {
+    pid: u32,
+    next_handle: u64,
+    next_port: u16,
+    sockets: BTreeMap<u64, LoopbackSocket>,
+    addresses: BTreeMap<u64, Box<AddrInfoBlock>>,
+}
+
+impl LoopbackSockets {
+    const fn new(pid: u32) -> Self {
+        Self { pid, next_handle: 0x2000, next_port: 49152, sockets: BTreeMap::new(), addresses: BTreeMap::new() }
+    }
+
+    fn socket(&mut self, handle: u64) -> Result<&mut LoopbackSocket, i32> {
+        self.sockets.get_mut(&handle).ok_or(10038)
+    }
+
+    fn bind(&mut self, handle: u64, port: u16) -> Result<u16, i32> {
+        let socket = self.socket(handle)?;
+        if socket.bound_port.is_some() { return Err(10022); }
+        let ty = socket.sock_type;
+        let occupied = |port| self.sockets.values().any(|s| s.sock_type == ty && s.bound_port == Some(port));
+        let port = if port == 0 {
+            let start = self.next_port;
+            loop {
+                let candidate = self.next_port;
+                self.next_port = candidate.checked_add(1).unwrap_or(49152);
+                if !occupied(candidate) { break candidate; }
+                if self.next_port == start { return Err(10048); }
+            }
+        } else {
+            if occupied(port) { return Err(10048); }
+            port
+        };
+        self.socket(handle)?.bound_port = Some(port);
+        Ok(port)
+    }
+}
+
+static LOOPBACK: spin::Mutex<LoopbackSockets> = spin::Mutex::new(LoopbackSockets::new(0));
+
+fn with_sockets<R>(f: impl FnOnce(&mut LoopbackSockets) -> R) -> R {
+    let pid = rt::pid();
+    kernel(|_| {
+        let mut table = LOOPBACK.lock();
+        if table.pid != pid { *table = LoopbackSockets::new(pid); }
+        f(&mut table)
+    })
+}
+
+fn socket_failure(code: i32) -> i32 {
+    WSASetLastError(code);
+    -1
+}
+
+// Snapshot before checking readiness, so a send between the check and park
+// cannot be lost. Short deadlines also revisit the runtime's process-exit check.
+type SocketEvent = alloc::sync::Arc<crate::completion_event::Event>;
+static SOCKET_EVENT: spin::Once<Option<SocketEvent>> = spin::Once::new();
+
+fn socket_epoch() -> Option<u64> {
+    kernel(|_| {
+        if crate::application_runtime::services().is_none() || !crate::smp_runtime::admitted() { return None; }
+        SOCKET_EVENT.call_once(crate::completion_event::Event::new).as_ref().map(|event| event.snapshot())
+    })
+}
+
+fn notify_sockets() {
+    kernel(|_| {
+        if let Some(Some(event)) = SOCKET_EVENT.get() { event.notify(); }
+    });
+}
+
+fn socket_wait(epoch: Option<u64>, remaining_ticks: u64) {
+    let parked = kernel(|_| {
+        let (Some(epoch), Some(Some(event)), Some(services)) =
+            (epoch, SOCKET_EVENT.get(), crate::application_runtime::services()) else { return false; };
+        let now = aluminos_acpi::host::Host::now_ns(services.host);
+        event.wait(epoch, now.saturating_add(remaining_ticks.min(100_000) * 100));
+        true
+    });
+    rt::sleep(if parked { 0 } else { 1 });
+}
+
+fn read_fd_set(ptr: u64) -> Result<([u64; 64], usize), i32> {
+    let count = get::<u32>(ptr).unwrap_or(0) as usize;
+    if count > 64 { return Err(10022); }
+    let mut handles = [0; 64];
+    for (i, handle) in handles[..count].iter_mut().enumerate() {
+        *handle = get(ptr + 8 + i as u64 * 8).ok_or(10014)?;
+    }
+    Ok((handles, count))
+}
+
+win64_fn! {
+fn socket(af: i32, ty: i32, _proto: i32) -> u64 {
+    if af != 2 || !matches!(ty, 1 | 2) {
+        WSASetLastError(if af != 2 { 10047 } else { 10044 });
+        return u64::MAX;
+    }
+    with_sockets(|table| {
+        let handle = table.next_handle;
+        table.next_handle += 1;
+        table.sockets.insert(handle, LoopbackSocket {
+            sock_type: ty, non_blocking: false, bound_port: None, peer: None, rx: VecDeque::new(),
+        });
+        handle
+    })
+}
+fn WSASocketW(af: i32, ty: i32, proto: i32, _info: u64, _group: u32, _flags: u32) -> u64 {
+    socket(af, ty, proto)
+}
+fn bind(sock: u64, addr: u64, len: i32) -> i32 {
+    with_sockets(|t| t.bind(sock, SocketAddress::local_port(addr, len)?).map(|_| 0)).unwrap_or_else(socket_failure)
+}
+fn getsockname(sock: u64, addr: u64, size: u64) -> i32 {
+    with_sockets(|t| SocketAddress::write(t.socket(sock)?.bound_port.ok_or(10022)?, addr, size))
+        .map(|_| 0).unwrap_or_else(socket_failure)
+}
+fn getpeername(sock: u64, addr: u64, size: u64) -> i32 {
+    with_sockets(|t| SocketAddress::write(t.socket(sock)?.peer.ok_or(10057)?, addr, size))
+        .map(|_| 0).unwrap_or_else(socket_failure)
+}
+fn ioctlsocket(sock: u64, cmd: i32, arg: u64) -> i32 {
+    with_sockets(|t| {
+        let s = t.socket(sock)?;
+        match cmd as u32 {
+            0x8004667e => s.non_blocking = get::<u32>(arg).ok_or(10014)? != 0,
+            0x4004667f => {
+                let len = s.rx.front().map_or(0, |(_, bytes)| bytes.len() as u32);
+                if !put(arg, len) { return Err(10014); }
+            }
+            _ => return Err(10022),
+        }
+        Ok(0)
+    }).unwrap_or_else(socket_failure)
+}
+fn setsockopt(sock: u64, _level: i32, _opt: i32, _val: u64, _len: i32) -> i32 {
+    with_sockets(|t| t.socket(sock).map(|_| 0)).unwrap_or_else(socket_failure)
+}
+fn getsockopt(sock: u64, _level: i32, _opt: i32, val: u64, len: u64) -> i32 {
+    with_sockets(|t| {
+        t.socket(sock)?;
+        if val != 0 && get::<i32>(len).unwrap_or(0) >= 4 { put(val, 0u32); put(len, 4i32); }
+        Ok(0)
+    }).unwrap_or_else(socket_failure)
+}
+fn connect(sock: u64, addr: u64, len: i32) -> i32 {
+    with_sockets(|t| {
+        let s = t.socket(sock)?;
+        if s.sock_type != 2 { return Err(10061); }
+        s.peer = Some(SocketAddress::local_port(addr, len).map_err(|e| if e == 10049 { 10061 } else { e })?);
+        Ok(0)
+    }).unwrap_or_else(socket_failure)
+}
+pub(crate) fn sendto(sock: u64, buf: u64, len: i32, _flags: i32, to: u64, tolen: i32) -> i32 {
+    let result = with_sockets(|t| {
+        let s = t.socket(sock)?;
+        if s.sock_type != 2 { return Err(10057); }
+        if len < 0 || (len > 0 && buf == 0) { return Err(10014); }
+        if len > 65536 { return Err(10040); }
+        let port = if to == 0 { s.peer.ok_or(10039)? } else { SocketAddress::local_port(to, tolen)? };
+        let src = match s.bound_port { Some(port) => port, None => t.bind(sock, 0)? };
+        if let Some(dest) = t.sockets.values_mut().find(|s| s.sock_type == 2 && s.bound_port == Some(port)) {
+            if dest.rx.len() < 64 && dest.peer.is_none_or(|peer| peer == src) {
+                let mut payload = vec![0u8; len as usize];
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte = get(buf + i as u64).ok_or(10014)?;
+                }
+                dest.rx.push_back((src, payload));
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    });
+    match result {
+        Ok(delivered) => { if delivered { notify_sockets(); } len }
+        Err(e) => socket_failure(e),
+    }
+}
+fn send(sock: u64, buf: u64, len: i32, flags: i32) -> i32 {
+    sendto(sock, buf, len, flags, 0, 0)
+}
+pub(crate) fn recvfrom(sock: u64, buf: u64, len: i32, _flags: i32, from: u64, fromlen: u64) -> i32 {
+    let deadline = rt::clock() + 500_000;
+    loop {
+        let epoch = socket_epoch();
+        let result = with_sockets(|t| {
+            let s = t.socket(sock)?;
+            if s.sock_type != 2 { return Err(10057); }
+            if len < 0 || (len > 0 && buf == 0) { return Err(10014); }
+            let Some((src, data)) = s.rx.front() else {
+                return if s.non_blocking { Err(10035) } else { Ok(None) };
+            };
+            if from != 0 { SocketAddress::write(*src, from, fromlen)?; }
+            let count = data.len().min(len as usize);
+            if count > 0 { copy(buf, &data[..count]); }
+            s.rx.pop_front();
+            Ok(Some(count as i32))
+        });
+        match result {
+            Ok(Some(count)) => return count,
+            Err(e) => return socket_failure(e),
+            Ok(None) => {
+                let left = deadline.saturating_sub(rt::clock());
+                if left == 0 { break; }
+                socket_wait(epoch, left);
+            }
+        }
+    }
+    socket_failure(10035)
+}
+fn recv(sock: u64, buf: u64, len: i32, flags: i32) -> i32 {
+    recvfrom(sock, buf, len, flags, 0, 0)
+}
+fn __WSAFDIsSet(sock: u64, set: u64) -> i32 {
+    read_fd_set(set).is_ok_and(|(handles, n)| handles[..n].contains(&sock)) as i32
+}
+fn select(_nfds: i32, read: u64, write: u64, except: u64, timeout: u64) -> i32 {
+    let pointers = [read, write, except];
+    let [Ok(r), Ok(w), Ok(e)] = pointers.map(read_fd_set) else { return socket_failure(10022) };
+    let sets = [r,w,e];
+    let micros = match get::<[i32; 2]>(timeout) {
+        None => 50_000,
+        Some([sec, us]) if sec >= 0 && (0..1_000_000).contains(&us) => sec as u64 * 1_000_000 + us as u64,
+        _ => return socket_failure(10022),
+    };
+    let deadline = rt::clock() + micros * 10;
+    loop {
+        let epoch = socket_epoch();
+        let expired = rt::clock() >= deadline;
+        let result = with_sockets(|table| {
+            let mut ready = [[0u64; 64]; 3];
+            let mut counts = [0usize; 3];
+            for (index, (handles, n)) in sets.iter().enumerate() {
+                for &h in &handles[..*n] {
+                    let s = table.socket(h)?;
+                    if index == 1 || (index == 0 && !s.rx.is_empty()) {
+                        ready[index][counts[index]] = h;
+                        counts[index] += 1;
+                    }
+                }
+            }
+            let total = counts.iter().sum::<usize>();
+            if total == 0 && !expired { return Ok(None); }
+            for (i, &ptr) in pointers.iter().enumerate() {
+                if ptr != 0 {
+                    copy(ptr + 8, &ready[i][..counts[i]]);
+                    put(ptr, counts[i] as u32);
+                }
+            }
+            Ok(Some(total as i32))
+        });
+        match result {
+            Ok(Some(count)) => return count,
+            Err(e) => return socket_failure(e),
+            Ok(None) => socket_wait(epoch, deadline.saturating_sub(rt::clock())),
+        }
+    }
+}
+fn closesocket(sock: u64) -> i32 {
+    if with_sockets(|t| t.sockets.remove(&sock).is_some()) { notify_sockets(); 0 } else { socket_failure(10038) }
+}
+fn shutdown(sock: u64, _how: i32) -> i32 {
+    closesocket(sock)
+}
+fn getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 {
+    if !put(res, 0u64) { return 10014; }
+    with_sockets(|t| {
+        let ip = match ansi(node).as_deref() {
+            None if node == 0 => [127,0,0,1],
+            Some("0.0.0.0") => [0; 4],
+            Some(host) if host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") => [127,0,0,1],
+            _ => return 11001,
+        };
+        let port = if service == 0 { 0 } else {
+            let Some(port) = ansi(service).and_then(|s| s.parse::<u16>().ok()) else { return 10109 };
+            port
+        };
+        let [flags, family, ty, protocol] = get::<[i32; 4]>(hints).unwrap_or([0;4]);
+        if !matches!(family, 0 | 2) { return 10047; }
+        let (sock_type, protocol) = match (ty, protocol) {
+            (0 | 1, 6) | (1, 0) => (1, 6),
+            (0 | 2, 0 | 17) => (2, 17),
+            _ => return 10044,
+        };
+        let mut block = Box::new(AddrInfoBlock {
+            flags, family: 2, sock_type, protocol, addr_len: 16, canon_name: 0, addr: 0,
+            next: 0, address: SocketAddress::new(port, ip),
+        });
+        block.addr = &raw mut block.address as u64;
+        let ptr = &raw mut *block as u64;
+        t.addresses.insert(ptr, block);
+        put(res, ptr);
+        0
+    })
+}
+fn freeaddrinfo(ai: u64) {
+    with_sockets(|t| { t.addresses.remove(&ai); });
+}
+}
+
 fn locale_text(address: u64, length: i32) -> Option<String> {
     if length == -1 {
         return wide(address);
@@ -1272,8 +1701,8 @@ fn CompareStringEx(_locale: u64, flags: u32, first: u64, nfirst: i32, second: u6
     kernel(|_| {
         let Some(mut left) = locale_text(first, nfirst) else { return Err(87) };
         let Some(mut right) = locale_text(second, nsecond) else { return Err(87) };
-        if flags & !0x10000001 != 0 { return Err(1004); }
-        if flags & 1 != 0 { left = left.to_lowercase(); right = right.to_lowercase(); }
+        if flags & !0x1800101f != 0 { return Err(1004); }
+        if flags & 0x11 != 0 { left = left.to_lowercase(); right = right.to_lowercase(); }
         Ok(match left.encode_utf16().cmp(right.encode_utf16()) {
             core::cmp::Ordering::Less => 1,
             core::cmp::Ordering::Equal => 2,
@@ -1286,7 +1715,22 @@ fn LCMapStringEx(_locale: u64, flags: u32, src: u64, length: i32, dst: u64, size
     if size < 0 || length == 0 { return fail(87); }
     kernel(|_| {
         let Some(text) = locale_text(src, length) else { return Err(87) };
-        let text = match flags & !0x01000000 {
+        let operation = flags & !(0x0100_0000 | 0x1000_0000 | 0x1000 | 1);
+        if operation == 0x400 {
+            let text = if flags & 1 != 0 { text.to_lowercase() } else { text };
+            // Encode UTF-16 ordinal weights as nonzero bytes, reserving zero for the terminator.
+            let mut key = Vec::new();
+            for unit in text.encode_utf16() {
+                key.extend([(unit / 65025 + 1) as u8, (unit / 255 % 255 + 1) as u8, (unit % 255 + 1) as u8]);
+            }
+            key.push(0);
+            if size > 0 {
+                if (size as usize) < key.len() { return Err(122); }
+                if !copy(dst, &key) { return Err(87); }
+            }
+            return Ok(key.len() as u32);
+        }
+        let text = match operation {
             0x100 => text.to_lowercase(),
             0x200 => text.to_uppercase(),
             _ => return Err(1004),
@@ -1310,6 +1754,23 @@ fn AppPolicyGetThreadInitializationType(_token: u64, policy: u64) -> u32 {
 }
 fn SetDefaultDllDirectories(_flags: u32) -> i32 {
     1
+}
+fn AddDllDirectory(dir: u64) -> u64 {
+    if dir == 0 {
+        fail(87) as u64
+    } else {
+        1
+    }
+}
+fn RemoveDllDirectory(cookie: u64) -> i32 {
+    if cookie == 0 {
+        fail(87) as i32
+    } else {
+        1
+    }
+}
+fn if_nametoindex(name: u64) -> u32 {
+    if name == 0 { 0 } else { 1 }
 }
 fn IsValidLocaleName(name: u64) -> i32 {
     let mut name = name;
@@ -1489,7 +1950,6 @@ fixed_result!(0;
     CoSetProxyBlanket(_a, _b, _c, _d, _e, _f, _g, _h),
     RegisterDragDrop(_a, _b),
     WSACleanup(),
-    __WSAFDIsSet(_a, _b),
     HidD_FreePreparsedData(_a),
     HidD_GetAttributes(_a, _b),
     HidD_GetFeature(_a, _b, _c),
@@ -1504,15 +1964,8 @@ fixed_result!(0;
 );
 fixed_result!(fail(50) as u64;
     CopyFileW(_a, _b, _c),
-    CreatePipe(_a, _b, _c, _d),
     CreateProcessW(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
-    K32GetProcessMemoryInfo(_a, _b, _c),
     MoveFileExW(_a, _b, _c),
-    PeekNamedPipe(_a, _b, _c, _d, _e, _f),
-    ReadProcessMemory(_a, _b, _c, _d, _e),
-    SetFileAttributesW(_a, _b),
-    SetFileTime(_a, _b, _c, _d),
-    SetHandleInformation(_a, _b, _c),
     OpenClipboard(_a),
     EmptyClipboard(),
     CloseClipboard(),
@@ -1546,25 +1999,7 @@ fixed_result!(0xc0000002;
 );
 fixed_result!({WSASetLastError(10050);u64::MAX};
     accept(_a, _b, _c),
-    bind(_a, _b, _c),
-    closesocket(_a),
-    connect(_a, _b, _c),
-    getpeername(_a, _b, _c),
-    getsockname(_a, _b, _c),
-    getsockopt(_a, _b, _c, _d, _e),
-    ioctlsocket(_a, _b, _c),
     listen(_a, _b),
-    recv(_a, _b, _c, _d),
-    recvfrom(_a, _b, _c, _d, _e, _f),
-    select(_a, _b, _c, _d, _e),
-    send(_a, _b, _c, _d),
-    sendto(_a, _b, _c, _d, _e, _f),
-    setsockopt(_a, _b, _c, _d, _e),
-    shutdown(_a, _b),
-    socket(_a, _b, _c),
-    WSARecvFrom(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    WSASendTo(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    WSASocketW(_a, _b, _c, _d, _e, _f),
 );
 fixed_result!({WSASetLastError(10050);0};
     gethostbyaddr(_a, _b, _c),
@@ -1574,21 +2009,14 @@ fixed_result!({WSASetLastError(10050);0};
 fixed_result!(fail(50) as u64;
     CloseServiceHandle(_a),
     ControlService(_a, _b, _c),
-    CryptAcquireContextA(_a, _b, _c, _d, _e),
-    CryptAcquireContextW(_a, _b, _c, _d, _e),
-    CryptCreateHash(_a, _b, _c, _d, _e),
     CryptDecrypt(_a, _b, _c, _d, _e, _f),
-    CryptDestroyHash(_a),
     CryptDestroyKey(_a),
     CryptEncrypt(_a, _b, _c, _d, _e, _f, _g),
     CryptEnumProvidersW(_a, _b, _c, _d, _e, _f),
     CryptExportKey(_a, _b, _c, _d, _e, _f),
-    CryptGetHashParam(_a, _b, _c, _d, _e),
     CryptGetProvParam(_a, _b, _c, _d, _e),
     CryptGetUserKey(_a, _b, _c),
-    CryptHashData(_a, _b, _c, _d),
     CryptImportKey(_a, _b, _c, _d, _e, _f),
-    CryptReleaseContext(_a, _b),
     CryptSetHashParam(_a, _b, _c, _d),
     CryptSignHashW(_a, _b, _c, _d, _e, _f),
     DeregisterEventSource(_a),
@@ -1634,100 +2062,38 @@ fixed_result!(fail(50) as u64;
     CreateDirectoryExW(_a, _b, _c),
     CreateFiber(_a, _b, _c),
     CreateHardLinkW(_a, _b, _c),
-    CreateIoCompletionPort(_a, _b, _c, _d),
     CreateProcessA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
-    CreateSemaphoreExW(_a, _b, _c, _d, _e, _f),
     CreateSymbolicLinkW(_a, _b, _c),
-    CreateThreadpoolTimer(_a, _b, _c),
-    CreateThreadpoolWait(_a, _b, _c),
-    CreateThreadpoolWork(_a, _b, _c),
-    CreateWaitableTimerA(_a, _b, _c),
-    ExpandEnvironmentStringsA(_a, _b, _c),
-    FlushInstructionCache(_a, _b, _c),
-    FreeEnvironmentStringsA(_a),
-    GetCurrencyFormatEx(_a, _b, _c, _d, _e, _f),
-    GetEnvironmentStrings(),
-    GetFileInformationByHandle(_a, _b),
-    GetFileInformationByHandleEx(_a, _b, _c, _d),
-    GetFileTime(_a, _b, _c, _d),
-    GetGeoInfoW(_a, _b, _c, _d, _e),
-    GetLocaleInfoA(_a, _b, _c, _d),
-    GetLogicalProcessorInformation(_a, _b),
-    GetNumberFormatEx(_a, _b, _c, _d, _e, _f),
     GetNumberOfConsoleInputEvents(_a, _b),
-    GetQueuedCompletionStatus(_a, _b, _c, _d, _e),
-    GetStringTypeA(_a, _b, _c, _d, _e),
-    GetStringTypeExA(_a, _b, _c, _d, _e),
-    GetWindowsDirectoryA(_a, _b),
-    GetWindowsDirectoryW(_a, _b),
-    HeapCompact(_a, _b),
-    HeapSetInformation(_a, _b, _c, _d),
-    HeapValidate(_a, _b, _c),
     HeapWalk(_a, _b),
-    InitOnceBeginInitialize(_a, _b, _c, _d),
-    InitOnceComplete(_a, _b, _c),
-    LCMapStringA(_a, _b, _c, _d, _e, _f),
-    LockFileEx(_a, _b, _c, _d, _e, _f),
-    OpenEventA(_a, _b, _c),
     PeekConsoleInputA(_a, _b, _c, _d),
-    PostQueuedCompletionStatus(_a, _b, _c, _d),
-    QueryFullProcessImageNameA(_a, _b, _c, _d),
-    QueueUserAPC(_a, _b, _c),
     ReadConsoleA(_a, _b, _c, _d, _e),
     ReadConsoleInputA(_a, _b, _c, _d),
     ReadConsoleInputW(_a, _b, _c, _d),
     SetConsoleTextAttribute(_a, _b),
     SetConsoleTitleA(_a),
-    SetCurrentDirectoryW(_a),
-    SetFileInformationByHandle(_a, _b, _c, _d),
     SetHandleCount(_a),
     SetLocalTime(_a),
-    SetWaitableTimer(_a, _b, _c, _d, _e, _f),
-    SystemTimeToTzSpecificLocalTime(_a, _b, _c),
-    TzSpecificLocalTimeToSystemTime(_a, _b, _c),
-    UnlockFileEx(_a, _b, _c, _d, _e),
     IdnToAscii(_a, _b, _c, _d, _e),
     SetupGetInfDriverStoreLocationW(_a, _b, _c, _d, _e, _f),
-    EnumDisplayDevicesA(_a, _b, _c, _d),
-    GetProcessWindowStation(),
-    GetUserObjectInformationW(_a, _b, _c, _d, _e),
     GetWindow(_a, _b),
     LoadStringA(_a, _b, _c, _d),
     MessageBoxIndirectA(_a),
-    InternetGetConnectedState(_a, _b),
-);
-fixed_result!(50;
-    EventRegister(_a, _b, _c, _d),
-    EventSetInformation(_a, _b, _c, _d),
-    EventUnregister(_a),
-    EventWriteTransfer(_a, _b, _c, _d, _e, _f),
-    RegEnumKeyExA(_a, _b, _c, _d, _e, _f, _g, _h),
-    RegGetValueA(_a, _b, _c, _d, _e, _f, _g),
-    RegGetValueW(_a, _b, _c, _d, _e, _f, _g),
-    RegQueryInfoKeyA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l),
 );
 fixed_result!(0xc0000002;
-    BCryptCloseAlgorithmProvider(_a, _b),
-    BCryptCreateHash(_a, _b, _c, _d, _e, _f, _g),
     BCryptDecrypt(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     BCryptDeriveKey(_a, _b, _c, _d, _e, _f, _g),
-    BCryptDestroyHash(_a),
     BCryptDestroyKey(_a),
     BCryptDestroySecret(_a),
     BCryptEncrypt(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     BCryptExportKey(_a, _b, _c, _d, _e, _f, _g),
     BCryptFinalizeKeyPair(_a, _b),
-    BCryptFinishHash(_a, _b, _c, _d),
     BCryptGenerateKeyPair(_a, _b, _c, _d),
     BCryptGenerateSymmetricKey(_a, _b, _c, _d, _e, _f, _g),
-    BCryptGetProperty(_a, _b, _c, _d, _e, _f),
-    BCryptHashData(_a, _b, _c, _d),
     BCryptImportKeyPair(_a, _b, _c, _d, _e, _f, _g),
-    BCryptOpenAlgorithmProvider(_a, _b, _c, _d),
     BCryptSecretAgreement(_a, _b, _c, _d),
     BCryptSignHash(_a, _b, _c, _d, _e, _f, _g, _h),
     BCryptVerifySignature(_a, _b, _c, _d, _e, _f, _g),
-    RtlRunOnceExecuteOnce(_a, _b, _c, _d),
 );
 fixed_result!(0x34;
     CM_Get_DevNode_PropertyW(_a, _b, _c, _d, _e, _f),
@@ -1738,18 +2104,10 @@ fixed_result!(0x34;
 fixed_result!(0;
     CertFreeCertificateChain(_a),
     CertFreeCertificateChainEngine(_a),
-    CloseThreadpoolTimer(_a),
-    CloseThreadpoolWait(_a),
-    CloseThreadpoolWork(_a),
     DeleteFiber(_a),
     FreeLibraryWhenCallbackReturns(_a, _b),
-    GetCurrentProcessorNumber(),
     RtlCaptureStackBackTrace(_a, _b, _c, _d),
-    SetThreadpoolTimer(_a, _b, _c, _d),
-    SetThreadpoolWait(_a, _b, _c),
-    SubmitThreadpoolWork(_a),
     SwitchToFiber(_a),
-    WaitForThreadpoolTimerCallbacks(_a, _b),
     ldap_init(_a, _b),
     ldap_memfree(_a),
     ldap_sslinit(_a, _b, _c),
@@ -1763,11 +2121,9 @@ fixed_result!(0;
     ldap_get_values_len(_a, _b, _c),
     ldap_msgfree(_a),
     ldap_value_free_len(_a),
-    freeaddrinfo(_a),
 );
 fixed_result!({fail(50); u64::MAX};
     IcmpCreateFile(),
-    GetUserGeoID(_a),
     WaitForInputIdle(_a, _b),
 );
 fixed_result!(1;
@@ -1786,18 +2142,6 @@ fixed_result!(92;
     ldap_unbind_s(_a),
     ldap_search_s(_a, _b, _c, _d, _e, _f, _g),
     ldap_simple_bind_s(_a, _b, _c),
-);
-fixed_result!({WSASetLastError(10050);u64::MAX};
-    WSAAddressToStringW(_a, _b, _c, _d, _e),
-    WSAIoctl(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    WSARecv(_a, _b, _c, _d, _e, _f, _g),
-    WSASend(_a, _b, _c, _d, _e, _f, _g),
-    WSASendDisconnect(_a, _b),
-    WSAStringToAddressW(_a, _b, _c, _d, _e),
-);
-fixed_result!(10050;
-    getaddrinfo(_a, _b, _c, _d),
-    getnameinfo(_a, _b, _c, _d, _e, _f, _g),
 );
 
 pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
@@ -2251,6 +2595,81 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_udp_pingpong_uses_win64_socket_layouts() {
+        let mut ai = 0u64;
+        assert_eq!(getaddrinfo(c"localhost".as_ptr() as u64, c"0".as_ptr() as u64, 0, &raw mut ai as u64), 0);
+        let address = get::<u64>(ai + 32).unwrap();
+        assert_eq!(get::<u64>(ai + 16), Some(16));
+        assert_eq!(get::<[i32; 4]>(ai), Some([0, 2, 2, 17]));
+        let listener = socket(2, 2, 17);
+        let sender = WSASocketW(2, 2, 17, 0, 0, 0);
+        assert_ne!(listener, u64::MAX);
+        assert_ne!(sender, listener);
+        assert_eq!(bind(listener, address, 16), 0);
+        freeaddrinfo(ai);
+        assert!(with_sockets(|t| !t.addresses.contains_key(&ai)));
+
+        let mut local = [0u8; 16];
+        let mut size = 16;
+        let local_ptr = local.as_mut_ptr() as u64;
+        let size_ptr = &raw mut size as u64;
+        assert_eq!(getsockname(listener, local_ptr, size_ptr), 0);
+        assert_eq!(size, 16);
+        assert!(u16::from_be_bytes([local[2], local[3]]) >= 49152);
+        assert_eq!(local[4..8], [127, 0, 0, 1]);
+        let mut available = 1u32;
+        let arg = &raw mut available as u64;
+        assert_eq!(ioctlsocket(listener, 0x8004667eu32 as i32, arg), 0);
+        let mut buffer = [0u8; 4];
+        let buf = buffer.as_mut_ptr() as u64;
+        assert_eq!(recv(listener, buf, 4, 0), -1);
+        assert_eq!(sendto(sender, b"PING".as_ptr() as u64, 4, 0, local_ptr, 16), 4);
+        assert_eq!(ioctlsocket(listener, 0x4004667f, arg), 0);
+        assert_eq!(available, 4);
+        let mut read = [2u64, sender, listener];
+        let read_ptr = read.as_mut_ptr() as u64;
+        let poll = [0i32; 2];
+        assert_eq!(select(0, read_ptr, 0, 0, poll.as_ptr() as u64), 1);
+        assert_eq!(&read[..2], &[1, listener]);
+        assert_eq!(__WSAFDIsSet(listener, read_ptr), 1);
+        let mut source = [0u8; 16];
+        let src = source.as_mut_ptr() as u64;
+        assert_eq!(recvfrom(listener, buf, 4, 0, src, size_ptr), 4);
+        assert_eq!(buffer, *b"PING");
+        assert_eq!(select(0, read_ptr, 0, 0, poll.as_ptr() as u64), 0);
+        assert_eq!(connect(listener, src, 16), 0);
+        assert_eq!(send(listener, b"PONG".as_ptr() as u64, 4, 0), 4);
+        assert_eq!(recv(sender, buf, 4, 0), 4);
+        assert_eq!(buffer, *b"PONG");
+        assert_eq!(closesocket(listener), 0);
+        assert_eq!(closesocket(sender), 0);
+    }
+
+    #[test]
+    fn numeric_locale_and_sort_key_use_their_abi_buffer_units() {
+        let mut number = u32::MAX;
+        let ptr = &raw mut number as u64;
+        assert_eq!(GetLocaleInfoW(0x409, 0x20001004, 0, 0), 2);
+        assert_eq!(GetLocaleInfoW(0x409, 0x20001004, ptr, 1), 0);
+        assert_eq!(number, u32::MAX);
+        assert_eq!(GetLocaleInfoW(0x409, 0x20001004, ptr, 2), 2);
+        assert_eq!(number, 1252);
+
+        let text = [65u16, 233, 0];
+        let src = text.as_ptr() as u64;
+        let key = |dst, cap| LCMapStringEx(0, 0x401, src, -1, dst, cap, 0, 0, 0);
+        let required = key(0, 0) as usize;
+        assert!(required > 1);
+        let mut bytes = vec![0xccu8; required + 1];
+        let dst = bytes.as_mut_ptr() as u64;
+        assert_eq!(key(dst, required as i32 - 1), 0);
+        assert!(bytes.iter().all(|&b| b == 0xcc));
+        assert_eq!(key(dst, required as i32), required as u32);
+        assert!(bytes[..required-1].iter().all(|&b| b != 0));
+        assert_eq!(&bytes[required-1..], &[0, 0xcc]);
+    }
 
     #[test]
     fn slist_returns_the_previous_head_and_flushes_the_remaining_chain() {

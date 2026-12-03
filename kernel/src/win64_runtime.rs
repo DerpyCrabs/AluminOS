@@ -120,6 +120,8 @@ const HMOD_MSWSOCK: u64 = 0x7FFF_0019_0000;
 const HMOD_NORMALIZ: u64 = 0x7FFF_001A_0000;
 const HMOD_WININET: u64 = 0x7FFF_001B_0000;
 const HMOD_WLDAP32: u64 = 0x7FFF_001C_0000;
+const HMOD_SECUR32: u64 = 0x7FFF_001D_0000;
+const HMOD_SECURITY: u64 = 0x7FFF_001E_0000;
 
 const EXTRA_MODULES: &[(&str, u64)] = &[
     ("shell32.dll", HMOD_SHELL32),
@@ -138,6 +140,8 @@ const EXTRA_MODULES: &[(&str, u64)] = &[
     ("normaliz.dll", HMOD_NORMALIZ),
     ("wininet.dll", HMOD_WININET),
     ("wldap32.dll", HMOD_WLDAP32),
+    ("secur32.dll", HMOD_SECUR32),
+    ("security.dll", HMOD_SECURITY),
 ];
 
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1000);
@@ -6464,8 +6468,9 @@ fn win32_get_system_dir_a(buf: *mut u8, size: u32) -> u32 {
             ptr::copy_nonoverlapping(dir.as_ptr(), buf, dir.len());
             buf.add(dir.len()).write(0);
         }
+        return dir.len() as u32;
     }
-    dir.len() as u32
+    (dir.len() + 1) as u32
 }
 
 fn win32_get_system_dir_w(buf: *mut u16, size: u32) -> u32 {
@@ -6477,8 +6482,9 @@ fn win32_get_system_dir_w(buf: *mut u16, size: u32) -> u32 {
             }
             buf.add(dir.len()).write(0);
         }
+        return dir.len() as u32;
     }
-    dir.len() as u32
+    (dir.len() + 1) as u32
 }
 
 fn win32_get_temp_path_w(size: u32, buf: *mut u16) -> u32 {
@@ -6490,8 +6496,9 @@ fn win32_get_temp_path_w(size: u32, buf: *mut u16) -> u32 {
             }
             buf.add(dir.len()).write(0);
         }
+        return dir.len() as u32;
     }
-    dir.len() as u32
+    (dir.len() + 1) as u32
 }
 
 fn win32_free_library_and_exit_thread(_hmod: u64, code: u32) -> ! {
@@ -7341,6 +7348,42 @@ pub(crate) mod cp2077 {
     }
     pub fn event(sec: u64, name: u64, flags: u32) -> u64 {
         win32_create_event(sec, (flags & 1) as i32, ((flags >> 1) & 1) as i32, name)
+    }
+    pub fn semaphore(sec: u64, initial: i32, max: i32, name: u64) -> u64 {
+        win32_create_semaphore(sec, initial, max, name)
+    }
+    pub fn set_event(handle: u64) -> bool {
+        win32_set_event(handle) != 0
+    }
+    pub fn wait_single(handle: u64, timeout_ms: u32) -> u32 {
+        win32_wait_for_single_object(handle, timeout_ms)
+    }
+    pub fn file_size(handle: u64) -> Option<u64> {
+        let mut size = 0i64;
+        if win32_get_file_size_ex(handle, &mut size) != 0 && size >= 0 {
+            Some(size as u64)
+        } else {
+            None
+        }
+    }
+    pub fn set_current_dir(path: String) -> bool {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            return false;
+        };
+        p.current_dir = path;
+        true
+    }
+    pub fn env_map() -> Vec<(String, String)> {
+        ACTIVE.lock().as_ref().map_or_else(Vec::new, |p| {
+            p.env_vars
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+    }
+    pub fn cpu_index() -> u32 {
+        crate::arch::runtime::current_cpu_index().unwrap_or(0) as u32
     }
     #[allow(dead_code)]
     pub fn tls_alloc() -> u32 {
