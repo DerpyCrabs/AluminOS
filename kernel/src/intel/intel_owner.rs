@@ -35,6 +35,22 @@ const _:()={
     assert!(core::mem::offset_of!(Operations,zero_range)==40);
 };
 pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None,poll_render:None};
+impl BrowserScanout {
+    // Each call borrows BAR0 only for programming or observing the plane.
+    pub(crate) fn primary_linear_step(&mut self,address:u32,pitch:u32,arm:bool)
+        ->Result<Option<u64>,crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::{Error,PlaneLayout,frame_timestamp_ns};
+        let mut bus=self.output.registers();
+        let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
+        let latched=if arm {
+            phy.arm_surface(address,PlaneLayout::Linear,pitch,false).map(|()|false)
+        } else {
+            phy.poll_surface(address,PlaneLayout::Linear,pitch)
+        };
+        self.phy=Some(phy.suspend());
+        if latched? {frame_timestamp_ns(&mut bus,display_timing::Pipe::A).map(Some)} else {Ok(None)}
+    }
+}
 struct Record{token:u64,pat:u8,buffer:Rc<Buffer>,writable:bool,address:Option<u64>,scanout:Option<u32>}
 /// Bindings and completion numbering retained while another client uses RCS.
 #[derive(Default)]
@@ -122,13 +138,8 @@ impl<'a> Provider<'a>{
         }
     }
     fn boost_wait(&mut self,status:i32)->i32{
-        if let Some(sequence)=self.memory.rcs_queue.pending_sequence(){
-            // SAFETY: the retained coherent GGTT status page belongs to this render queue.
-            match unsafe{self.memory.fence.read_u64(128)} {
-                Ok(started) if started<sequence=>if let Err(error)=self.set_boost(true){return self.fail(error);},
-                Err(error)=>return self.fail(Error::Mapping(error)),
-                _=>{}
-            }
+        if self.memory.rcs_queue.pending_sequence().is_some() && let Err(error)=self.set_boost(true) {
+            return self.fail(error);
         }
         status
     }

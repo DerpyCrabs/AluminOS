@@ -901,6 +901,19 @@ impl State {
         self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));let rows=core::mem::replace(&mut self.gpu_needed[index],aluminos_scene::damage_rows::DamageRows::Clean);self.gpu_next=(index+1)%count;
         Ok(Some((index,frame,expected,self.gpu_frame[index],rows)))
     }
+    pub(crate) fn window_output_ready(&self,window:Option<aluminos_desktop::WindowId>)->bool {
+        use aluminos_scene::damage_rows::DamageRows;
+        let bounds=window.and_then(|id|self.desktop.bounds(id))
+            .unwrap_or_else(||aluminos_desktop::shell::active_output(&self.desktop));
+        let mut visible=false;
+        for (index,&viewport) in self.desktop.output_layout().outputs().iter().enumerate() {
+            if DamageRows::clipped(viewport,bounds)!=DamageRows::Clean {
+                visible=true;
+                if self.gpu_pending[index].is_none() {return true;}
+            }
+        }
+        !visible
+    }
     pub(crate) fn complete_gpu_frame(&mut self,index:usize,ns:u64)->Result<(),()> {
         let (layout,revision)=self.gpu_pending.get_mut(index).ok_or(())?.take().ok_or(())?;
         if revision>=self.gpu_observed_revision {

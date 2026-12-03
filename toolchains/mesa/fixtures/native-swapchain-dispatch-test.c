@@ -22,7 +22,7 @@ static VkResult VKAPI_CALL submit(VkQueue q,uint32_t count,const VkSubmitInfo *i
    if (fence) fenced_batches++; else wait_batches++;
    return submit_result;
 }
-struct owner {unsigned leases,submitted,waits; uint64_t completed,last_wait_receipt; VkResult wait_result; bool fail,owned,prepared;};
+struct owner {unsigned leases,submitted,waits; uint64_t completed,displaced,last_wait_receipt; VkResult wait_result; bool fail,owned,prepared;};
 static VkResult retain(void *p) {((struct owner *)p)->leases++;return VK_SUCCESS;}
 static void release(void *p) {assert(((struct owner *)p)->leases--);}
 static VkResult snapshot(void *p,VkExtent2D *e) {(void)p;*e=(VkExtent2D){1280,720};return VK_SUCCESS;}
@@ -31,7 +31,10 @@ static VkResult consume(void *p,VkQueue q,VkImage i,uint64_t *receipt) {
    if(o->fail)return VK_ERROR_SURFACE_LOST_KHR;
    *receipt=++o->submitted;return VK_SUCCESS;
 }
-static VkResult poll(void *p,uint64_t receipt) {return receipt<=((struct owner *)p)->completed?VK_SUCCESS:VK_NOT_READY;}
+static VkResult poll(void *p,uint64_t receipt) {
+   struct owner *o=p;
+   return receipt<=o->completed || receipt==o->displaced ? VK_SUCCESS : VK_NOT_READY;
+}
 static VkResult disconnect(void *p) {(void)p;assert(connections);connections--;return VK_SUCCESS;}
 static VkResult owned_create(void *p,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory) {
    assert(((struct owner *)p)->owned);owned_created++;
@@ -44,8 +47,11 @@ static void owned_destroy(void *p,VkImage image,VkDeviceMemory memory) {
 static VkResult prepare_destroy(void *p) {((struct owner *)p)->prepared=true;prepared++;return VK_SUCCESS;}
 static VkResult wait_retired(void *p,uint64_t receipt,uint64_t timeout) {
    struct owner *o=p;
-   assert(receipt && receipt<=o->submitted && timeout);wait_calls++;o->waits++;o->last_wait_receipt=receipt;
-   if(o->wait_result==VK_SUCCESS)o->completed=receipt;
+   assert((receipt || o->owned) && receipt<=o->submitted && timeout);wait_calls++;o->waits++;o->last_wait_receipt=receipt;
+   if(o->wait_result==VK_SUCCESS) {
+      if(receipt)o->completed=receipt;
+      else o->displaced=o->submitted;
+   }
    return o->wait_result;
 }
 static VkResult consume_region(void *p,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region,const VkSubmitInfo *info) {
@@ -58,7 +64,7 @@ static VkResult consume_region(void *p,VkQueue queue,VkImage image,uint64_t *rec
 static VkResult connect(void *p,VkDevice device,const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *out) {
    assert(device && info->minImageCount==2);connections++;
    *out=(struct aluminos_wsi_consumer){.context=p,.submit=consume,.poll=poll,.disconnect=disconnect};
-   if(((struct owner *)p)->owned) {out->create_image=owned_create;out->destroy_image=owned_destroy;out->prepare_destroy=prepare_destroy;out->wait_retired=wait_retired;}
+   if(((struct owner *)p)->owned) {out->submit_region=consume_region;out->create_image=owned_create;out->destroy_image=owned_destroy;out->prepare_destroy=prepare_destroy;out->wait_retired=wait_retired;}
    return VK_SUCCESS;
 }
 int main(void) {
@@ -71,12 +77,12 @@ int main(void) {
    VkSemaphore sem=(VkSemaphore)(uintptr_t)&semaphore;
    struct owner owners[2]={{.owned=true,.wait_result=VK_NOT_READY},{0}};VkSurfaceKHR surfaces[2];VkSwapchainKHR chains[2];uint32_t indices[2];
    for(unsigned i=0;i<2;i++) {
-      struct aluminos_wsi_window w={&owners[i],retain,release,snapshot,connect,0,0};
+      struct aluminos_wsi_window w={&owners[i],retain,release,snapshot,connect,i==0,0};
       assert(aluminos_wsi_surface_create((VkInstance)&instance,&w,(VkExtent2D){8192,8192},NULL,&surfaces[i])==VK_SUCCESS);
       VkSwapchainCreateInfoKHR info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,.surface=surfaces[i],.minImageCount=2,
          .imageFormat=VK_FORMAT_B8G8R8A8_UNORM,.imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,.imageExtent={1280,720},
          .imageArrayLayers=1,.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE,
-         .preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,.presentMode=VK_PRESENT_MODE_FIFO_KHR};
+         .preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,.presentMode=i==0 ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR};
       assert(nvk_CreateSwapchainKHR(d,&info,NULL,&chains[i])==VK_SUCCESS);
       assert(nvk_AcquireNextImageKHR(d,chains[i],0,sem,VK_NULL_HANDLE,&indices[i])==VK_SUCCESS);
    }
@@ -93,21 +99,25 @@ int main(void) {
    VkPresentRegionKHR region = {.rectangleCount=1,.pRectangles=&rect};
    VkPresentRegionsKHR regions = {.sType=VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR,.swapchainCount=1,.pRegions=&region};
    present.pNext=&regions;
-   swapchain(chains[0])->consumer.submit_region=consume_region;
    struct vk_semaphore second_sem={.base={&device},.type=VK_SEMAPHORE_TYPE_BINARY};
    VkSemaphore waits[]={sem,(VkSemaphore)(uintptr_t)&second_sem};
    present.waitSemaphoreCount=2; present.pWaitSemaphores=waits;
    present.swapchainCount=1;
    assert(nvk_QueuePresentKHR(q,&present)==VK_SUCCESS && owners[0].submitted==1 && wait_batches==1 && fenced_batches==1);
    uint32_t index=99;
-   assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
    uint32_t count=0;
-   assert(nvk_GetSwapchainImagesKHR(d,chains[0],&count,NULL)==VK_SUCCESS && count==3);
-   assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
+   assert(nvk_GetSwapchainImagesKHR(d,chains[0],&count,NULL)==VK_SUCCESS && count==4);
+   for (uint32_t slot=1;slot<count;slot++) {
+      assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&indices[0])==VK_SUCCESS);
+      assert(nvk_QueuePresentKHR(q,&present)==VK_SUCCESS);
+   }
    assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&index)==VK_NOT_READY);
    assert(nvk_AcquireNextImageKHR(d,chains[0],100000,sem,VK_NULL_HANDLE,&index)==VK_TIMEOUT);
-   owners[0].completed=1;
-   assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
+   owners[0].wait_result=VK_SUCCESS;
+   unsigned before=owners[0].waits;
+   assert(nvk_AcquireNextImageKHR(d,chains[0],1000000000,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
+   assert(index==indices[0] && owners[0].last_wait_receipt==0 && owners[0].waits==before+1);
+   assert(poll(&owners[0],1)==VK_NOT_READY && owners[0].displaced==4);
    /* A normal consumer without notifications can still poll, but cannot
     * service a blocking acquire once all producer slots are occupied. */
    assert(nvk_AcquireNextImageKHR(d,chains[1],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
@@ -117,7 +127,7 @@ int main(void) {
    assert(!owners[1].waits && !device.lost);
    present.pNext=NULL; present.swapchainCount=2; present.waitSemaphoreCount=1;
    submit_result=VK_ERROR_DEVICE_LOST;
-   assert(nvk_QueuePresentKHR(q,&present)==VK_ERROR_DEVICE_LOST && results[0]==VK_ERROR_DEVICE_LOST && owners[0].submitted==1);
+   assert(nvk_QueuePresentKHR(q,&present)==VK_ERROR_DEVICE_LOST && results[0]==VK_ERROR_DEVICE_LOST && owners[0].submitted==4);
    /* Missing or failed retirement notification must quarantine the complete
     * chain. A later successful notification retires the exact pending receipt. */
    unsigned live_images=images,live_allocations=allocations;
@@ -139,6 +149,6 @@ int main(void) {
    owners[0].completed=owners[0].submitted;
    nvk_DestroySwapchainKHR(d,chains[0],NULL);
    aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[0]);assert(!owners[0].leases);
-   assert(!images && !connections && !allocations && owned_created==3 && owned_destroyed==3 && prepared==1 && wait_calls>0);
+   assert(!images && !connections && !allocations && owned_created==4 && owned_destroyed==4 && prepared==1 && wait_calls>0);
    puts("Native WSI dispatch: batch waits, independent results, acquire notification requirements and retained teardown verified");
 }

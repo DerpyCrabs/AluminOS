@@ -111,6 +111,27 @@ static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
    uint64_t end=os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(2000000000)));
    timespec_from_nsec(&deadline,end);
    mtx_lock(&c->mutex);
+   if (!serial) {
+      for (;;) {
+         bool pending_fence=false;
+         for (struct desktop_slot *slot=c->slots; slot; slot=slot->next) {
+            if (!slot->serial || slot->retained) continue;
+            VkResult ready=desktop_ready(slot);
+            if (ready!=VK_NOT_READY) {mtx_unlock(&c->mutex);return ready;}
+            pending_fence=true;
+         }
+         uint64_t now=os_time_get_nano();
+         if (!timeout || now>=end) {mtx_unlock(&c->mutex);return VK_NOT_READY;}
+         // Release signals changed. Fence completion does not, so recheck
+         // released producers without sleeping past another slot's release.
+         struct timespec wake=deadline;
+         if (pending_fence && end-now>100000) timespec_from_nsec(&wake,now+100000);
+         int status=u_cnd_monotonic_timedwait(&c->changed,&c->mutex,&wake);
+         if (status!=thrd_success && status!=thrd_timedout) {
+            mtx_unlock(&c->mutex);return VK_ERROR_DEVICE_LOST;
+         }
+      }
+   }
    struct desktop_slot *s=c->slots;
    while (s && s->serial!=serial) s=s->next;
    VkResult r=serial && serial<=c->serial ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
@@ -122,6 +143,9 @@ static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
    if (r==VK_SUCCESS && s && s->serial==serial) {
       if (!timeout) {
          r=desktop_ready(s);
+         // The chain consumes a successful poll and may acquire this slot.
+         // Exclude that completed receipt from subsequent wait-any scans.
+         if (r==VK_SUCCESS) s->serial=0;
       } else {
          s->fence_waiters++;
          mtx_unlock(&c->mutex);

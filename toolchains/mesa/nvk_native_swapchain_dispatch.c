@@ -95,7 +95,9 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_CreateSwapchainKHR(VkDevice device,const VkSw
    }
    /* One scanned image plus two producer slots preserves CPU/GPU overlap.
     * minImageCount is a lower bound; enumeration reports the actual backing. */
-   struct aluminos_wsi_chain_ops ops={s,s->consumer.create_image ? 3 : 0,create_image,destroy_image,submit_image,poll_image,signal_acquire};
+   uint32_t preferred=s->consumer.create_image ? 3 : 0;
+   if (preferred && s->consumer.submit_region && info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR) preferred=4;
+   struct aluminos_wsi_chain_ops ops={s,preferred,create_image,destroy_image,submit_image,poll_image,signal_acquire};
    result=aluminos_wsi_chain_create(instance,info,&ops,alloc,&s->chain);
    if (result!=VK_SUCCESS) goto disconnect;
    *output=(VkSwapchainKHR)(uintptr_t)s; return VK_SUCCESS;
@@ -176,7 +178,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImageKHR(VkDevice device,VkSwapcha
       if (now>=deadline) return VK_TIMEOUT;
       uint64_t remaining=deadline-now;
       if(wait_receipt && s->consumer.wait_retired) {
-         result=s->consumer.wait_retired(s->consumer.context,wait_receipt,remaining);
+         result=s->consumer.wait_retired(s->consumer.context,s->consumer.submit_region ? 0 : wait_receipt,remaining);
          if(result<0)return result;
       } else return VK_ERROR_FEATURE_NOT_PRESENT;
    }

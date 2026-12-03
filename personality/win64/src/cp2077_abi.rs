@@ -7,6 +7,30 @@ fn dll_stem(dll: &str) -> &str {
     }
 }
 
+/// Returns the host DLL stem for an API-set contract, without allocation.
+pub fn canonical_system_dll(dll: &str) -> &str {
+    let stem = dll_stem(dll);
+    for (prefix, host) in [
+        ("api-ms-win-core-localregistry-", "advapi32"),
+        ("api-ms-win-security-base-", "advapi32"),
+        ("api-ms-win-devices-config-", "cfgmgr32"),
+        ("api-ms-win-core-", "kernel32"),
+        ("api-ms-win-downlevel-kernel32-", "kernel32"),
+    ] {
+        if stem
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            return host;
+        }
+    }
+    if stem.eq_ignore_ascii_case("kernelbase") {
+        "kernel32"
+    } else {
+        stem
+    }
+}
+
 pub fn is_cp2077_builtin_dll(dll: &str) -> bool {
     let stem = dll_stem(dll);
     [
@@ -19,6 +43,13 @@ pub fn is_cp2077_builtin_dll(dll: &str) -> bool {
         "ws2_32",
         "hid",
         "dbghelp",
+        "cfgmgr32",
+        "crypt32",
+        "iphlpapi",
+        "mswsock",
+        "normaliz",
+        "wininet",
+        "wldap32",
     ]
     .iter()
     .any(|candidate| stem.eq_ignore_ascii_case(candidate))
@@ -32,7 +63,18 @@ macro_rules! exports {
 
         impl Cp2077Api {
             pub fn lookup(dll: &str, name: &str) -> Option<Self> {
-                let stem = dll_stem(dll);
+                let stem = canonical_system_dll(dll);
+                if stem.eq_ignore_ascii_case("setupapi") {
+                    match name {
+                        "CM_Get_Device_ID_ListW" => return Some(Self::CM_Get_Device_ID_ListW),
+                        "CM_Get_Device_ID_List_SizeW" => return Some(Self::CM_Get_Device_ID_List_SizeW),
+                        "CM_Locate_DevNodeW" => return Some(Self::CM_Locate_DevNodeW),
+                        _ => {}
+                    }
+                }
+                if stem.eq_ignore_ascii_case("kernel32") && name == "RtlUnwind" {
+                    return Some(Self::RtlUnwind);
+                }
                 $(if stem.eq_ignore_ascii_case($dll) {
                     return match name {
                         $(stringify!($api) => Some(Self::$api),)*
@@ -43,7 +85,7 @@ macro_rules! exports {
             }
 
             pub fn lookup_ordinal(dll: &str, ordinal: u16) -> Option<Self> {
-                let stem = dll_stem(dll);
+                let stem = canonical_system_dll(dll);
                 $($($(if ordinal == $ordinal && stem.eq_ignore_ascii_case($dll) {
                     return Some(Self::$api);
                 })?)*)*
@@ -55,6 +97,106 @@ macro_rules! exports {
 
 exports! {
     "kernel32" => [
+        AllocConsole,
+        AreFileApisANSI,
+        Beep,
+        CloseThreadpoolTimer,
+        CloseThreadpoolWait,
+        CloseThreadpoolWork,
+        CompareStringEx,
+        ConvertFiberToThread,
+        ConvertThreadToFiber,
+        CopyFileExW,
+        CreateDirectoryExW,
+        CreateEventExW,
+        CreateFiber,
+        CreateHardLinkW,
+        CreateIoCompletionPort,
+        CreateProcessA,
+        CreateSemaphoreExW,
+        CreateSymbolicLinkW,
+        CreateThreadpoolTimer,
+        CreateThreadpoolWait,
+        CreateThreadpoolWork,
+        CreateWaitableTimerA,
+        DeleteFiber,
+        DisableThreadLibraryCalls,
+        ExpandEnvironmentStringsA,
+        FindFirstFileW,
+        FlsFree,
+        FlsGetValue,
+        FlushInstructionCache,
+        FlushProcessWriteBuffers,
+        FreeEnvironmentStringsA,
+        FreeLibraryWhenCallbackReturns,
+        GetConsoleCP,
+        GetCurrencyFormatEx,
+        GetCurrentProcessorNumber,
+        GetDateFormatEx,
+        GetDiskFreeSpaceExW,
+        GetDiskFreeSpaceW,
+        GetDriveTypeW,
+        GetDynamicTimeZoneInformation,
+        GetEnvironmentStrings,
+        GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+        GetFileTime,
+        GetFinalPathNameByHandleW,
+        GetGeoInfoW,
+        GetLocaleInfoA,
+        GetLocaleInfoEx,
+        GetLogicalDrives,
+        GetLogicalProcessorInformation,
+        GetNumberFormatEx,
+        GetNumberOfConsoleInputEvents,
+        GetQueuedCompletionStatus,
+        GetStartupInfoA,
+        GetStringTypeA,
+        GetStringTypeExA,
+        GetTimeFormatEx,
+        GetUserGeoID,
+        GetWindowsDirectoryA,
+        GetWindowsDirectoryW,
+        HeapCompact,
+        HeapSetInformation,
+        HeapValidate,
+        HeapWalk,
+        InitOnceBeginInitialize,
+        InitOnceComplete,
+        InterlockedFlushSList,
+        InterlockedPopEntrySList,
+        K32GetModuleFileNameExW,
+        LCIDToLocaleName,
+        LCMapStringA,
+        LCMapStringEx,
+        LocaleNameToLCID,
+        LockFileEx,
+        OpenEventA,
+        PeekConsoleInputA,
+        PostQueuedCompletionStatus,
+        QueryFullProcessImageNameA,
+        QueueUserAPC,
+        ReadConsoleA,
+        ReadConsoleInputA,
+        ReadConsoleInputW,
+        ResolveLocaleName,
+        RtlCaptureStackBackTrace,
+        SetConsoleTextAttribute,
+        SetConsoleTitleA,
+        SetCurrentDirectoryW,
+        SetFileInformationByHandle,
+        SetHandleCount,
+        SetLocalTime,
+        SetThreadpoolTimer,
+        SetThreadpoolWait,
+        SetWaitableTimer,
+        SubmitThreadpoolWork,
+        SwitchToFiber,
+        SystemTimeToTzSpecificLocalTime,
+        TzSpecificLocalTimeToSystemTime,
+        UnlockFileEx,
+        VerifyVersionInfoA,
+        WaitForThreadpoolTimerCallbacks,
         CancelIo,
         CancelIoEx,
         CopyFileW,
@@ -141,6 +283,17 @@ exports! {
         lstrcmpA,
     ],
     "user32" => [
+        EnumDisplayDevicesA,
+        GetProcessWindowStation,
+        GetTopWindow,
+        GetUserObjectInformationW,
+        GetWindow,
+        GetWindowLongA,
+        IntersectRect,
+        IsWindowVisible,
+        LoadStringA,
+        MessageBoxIndirectA,
+        WaitForInputIdle,
         BeginPaint,
         CallWindowProcW,
         CloseClipboard,
@@ -173,20 +326,67 @@ exports! {
         ValidateRect,
     ],
     "shell32" => [
+        SHGetFolderPathW,
         SHGetKnownFolderPath,
         SHGetSpecialFolderPathW,
         ShellExecuteA,
     ],
     "shlwapi" => [
+        PathRemoveFileSpecW,
         PathFileExistsW,
     ],
     "dbghelp" => [
+        MiniDumpWriteDump,
+        SymCleanup,
+        SymGetLineFromAddr64,
+        SymGetSymFromAddr64,
+        SymInitialize,
+        SymSetOptions,
         EnumerateLoadedModules64,
     ],
     "xinput9_1_0" => [
         XInputGetState,
     ],
     "advapi32" => [
+        CloseServiceHandle,
+        ControlService,
+        CryptAcquireContextA,
+        CryptAcquireContextW,
+        CryptCreateHash,
+        CryptDecrypt,
+        CryptDestroyHash,
+        CryptDestroyKey,
+        CryptEncrypt,
+        CryptEnumProvidersW,
+        CryptExportKey,
+        CryptGenRandom,
+        CryptGetHashParam,
+        CryptGetProvParam,
+        CryptGetUserKey,
+        CryptHashData,
+        CryptImportKey,
+        CryptReleaseContext,
+        CryptSetHashParam,
+        CryptSignHashW,
+        DeregisterEventSource,
+        EventRegister,
+        EventSetInformation,
+        EventUnregister,
+        EventWriteTransfer,
+        OpenSCManagerA,
+        OpenServiceA,
+        QueryServiceStatus,
+        RegEnumKeyExA,
+        RegGetValueA,
+        RegGetValueW,
+        RegQueryInfoKeyA,
+        RegisterEventSourceW,
+        ReportEventW,
+        StartServiceA,
+        AccessCheck,
+        ImpersonateSelf,
+        RevertToSelf,
+        GetFileSecurityW,
         GetUserNameA,
         GetUserNameW,
     ],
@@ -205,17 +405,31 @@ exports! {
         StringFromGUID2,
     ],
     "setupapi" => [
+        SetupGetInfDriverStoreLocationW,
         SetupDiDestroyDeviceInfoList,
         SetupDiEnumDeviceInfo,
         SetupDiGetDeviceRegistryPropertyW,
     ],
     "ntdll" => [
+        RtlRunOnceExecuteOnce,
+        RtlUTF8ToUnicodeN,
         RtlUnwind,
     ],
     "powrprof" => [
         CallNtPowerInformation,
     ],
     "ws2_32" => [
+        WSASetLastError = 112,
+        gethostname = 57,
+        WSAAddressToStringW,
+        WSAIoctl,
+        WSARecv,
+        WSASend,
+        WSASendDisconnect,
+        WSAStringToAddressW,
+        freeaddrinfo,
+        getaddrinfo,
+        getnameinfo,
         accept = 1,
         bind = 2,
         closesocket = 3,
@@ -272,5 +486,90 @@ exports! {
         SysFreeString = 6,
         VariantInit = 8,
         VariantClear = 9,
+    ],
+    "bcrypt" => [
+        BCryptCloseAlgorithmProvider,
+        BCryptCreateHash,
+        BCryptDecrypt,
+        BCryptDeriveKey,
+        BCryptDestroyHash,
+        BCryptDestroyKey,
+        BCryptDestroySecret,
+        BCryptEncrypt,
+        BCryptExportKey,
+        BCryptFinalizeKeyPair,
+        BCryptFinishHash,
+        BCryptGenerateKeyPair,
+        BCryptGenerateSymmetricKey,
+        BCryptGetProperty,
+        BCryptHashData,
+        BCryptImportKeyPair,
+        BCryptOpenAlgorithmProvider,
+        BCryptSecretAgreement,
+        BCryptSignHash,
+        BCryptVerifySignature,
+    ],
+    "cfgmgr32" => [
+        CM_Get_DevNode_PropertyW,
+        CM_Get_Device_ID_ListW,
+        CM_Get_Device_ID_List_SizeW,
+        CM_Locate_DevNodeW,
+        CM_MapCrToWin32Err,
+    ],
+    "crypt32" => [
+        CertAddCertificateContextToStore,
+        CertCloseStore,
+        CertCreateCertificateChainEngine,
+        CertDuplicateCertificateContext,
+        CertEnumCertificatesInStore,
+        CertFindCertificateInStore,
+        CertFindExtension,
+        CertFreeCertificateChain,
+        CertFreeCertificateChainEngine,
+        CertFreeCertificateContext,
+        CertGetCertificateChain,
+        CertGetCertificateContextProperty,
+        CertGetNameStringA,
+        CertGetNameStringW,
+        CertOpenStore,
+        CryptDecodeObjectEx,
+        CryptQueryObject,
+        CryptStringToBinaryA,
+        CryptStringToBinaryW,
+        PFXImportCertStore,
+    ],
+    "iphlpapi" => [
+        IcmpCreateFile,
+        IcmpSendEcho,
+    ],
+    "mswsock" => [
+        AcceptEx,
+        GetAcceptExSockaddrs,
+    ],
+    "normaliz" => [
+        IdnToAscii,
+    ],
+    "wininet" => [
+        InternetGetConnectedState,
+    ],
+    "wldap32" => [
+        ldap_init = 143,
+        ldap_memfree = 200,
+        ldap_set_option = 211,
+        ldap_sslinit = 217,
+        ldap_err2string = 22,
+        ldap_first_entry = 26,
+        ldap_next_entry = 27,
+        ldap_get_dn = 30,
+        ber_free = 301,
+        ldap_first_attribute = 32,
+        ldap_next_attribute = 33,
+        ldap_get_values_len = 35,
+        ldap_msgfree = 41,
+        ldap_bind_s = 45,
+        ldap_unbind_s = 46,
+        ldap_search_s = 50,
+        ldap_simple_bind_s = 60,
+        ldap_value_free_len = 79,
     ],
 }

@@ -404,7 +404,7 @@ pub(crate) struct BrowserRenderer {
     pub extent:(u32,u32),
     next_slot:Vec<usize>,
     dirty_rows:Vec<aluminos_scene::damage_rows::DamageRows>,
-    pending_dp:Vec<Option<(crate::intel_display_timing::Pipe,u32,u64)>>,
+    pending_flip:Vec<Option<(crate::intel_display_timing::Pipe,u32,u64)>>,
     next_crc_poll:u64,
     pub stamp:u64,
 }
@@ -458,7 +458,7 @@ impl BrowserRenderer {
         let direct = scanout.display.lock().supports_direct_tile4().then(|| core::ptr::from_ref(&*scanout) as usize);
         crate::desktop_window::install(direct,graphics.desktop.as_ref().unwrap().application,graphics.snapshot,frames,timing);
         Self{graphics,session,outputs,scene:unsafe {crate::intel_scene::Renderer::new(session,slot_count as usize/2)},
-            scanout,output_pitch,output_bytes,extent:(timing.width,timing.height),next_slot:alloc::vec![0;slot_count as usize/2],dirty_rows:alloc::vec![aluminos_scene::damage_rows::DamageRows::Full;slot_count as usize],pending_dp:alloc::vec![None;slot_count as usize/2],next_crc_poll:0,stamp:0}
+            scanout,output_pitch,output_bytes,extent:(timing.width,timing.height),next_slot:alloc::vec![0;slot_count as usize/2],dirty_rows:alloc::vec![aluminos_scene::damage_rows::DamageRows::Full;slot_count as usize],pending_flip:alloc::vec![None;slot_count as usize/2],next_crc_poll:0,stamp:0}
     }
 
     pub unsafe fn skia_context(&self,out:*mut c_void)->Result<(),i32> {
@@ -472,6 +472,7 @@ impl BrowserRenderer {
         match unsafe{aluminos_anv_session_restore_queue(self.session)}{0=>Ok(()),error=>Err(error)}
     }
     pub fn present(&mut self,index:usize,scene:&aluminos_scene::composition::Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {
+        if self.pending_flip.get(index).ok_or(-13)?.is_some() {return Err(-4);}
         let slot=2*index + *self.next_slot.get(index).ok_or(-13)?;
         let bytes=if index==0 {self.output_bytes} else {self.graphics.gpu.dp_sinks.iter().filter(|s|s.active()).nth(index-1).ok_or(-13)?.selected_mode().bytes};
         for damage in &mut self.dirty_rows[index*2..index*2+2] { damage.include(rows); }
@@ -490,9 +491,9 @@ impl BrowserRenderer {
             let sink=if index==0 {
                 primary=scanout.display.lock();
                 if primary.dp.is_none() {
-                    return match primary.flip_linear(base,self.output_pitch) {
-                        Ok(stamp)=>{primary.desktop_presented(base,self.output_pitch);self.stamp=stamp;0},Err(_)=>4
-                    };
+                    if primary.primary_linear_step(base,self.output_pitch,true).is_err(){return 4;}
+                    self.pending_flip[index]=Some((crate::intel_display_timing::Pipe::A,base,gpu.host.now_ns().saturating_add(75_000_000)));
+                    return 0;
                 }
                 primary.dp.as_mut()
             } else {
@@ -501,7 +502,7 @@ impl BrowserRenderer {
             let Some(sink)=sink else{return 4;};
             let Some(pipe)=sink.pipe() else{return 4;};
             if sink.arm(gpu.device,gpu.host,base).is_err(){return 4;}
-            self.pending_dp[index]=Some((pipe,base,gpu.host.now_ns().saturating_add(75_000_000)));
+            self.pending_flip[index]=Some((pipe,base,gpu.host.now_ns().saturating_add(75_000_000)));
             0
         })};
         if status!=0{return Err(-4);}
@@ -512,25 +513,30 @@ impl BrowserRenderer {
     }
 
     pub fn poll_output(&mut self,index:usize,submitted:u64)->Result<Option<u64>,i32> {
-        let pending=self.pending_dp.get_mut(index).ok_or(-13)?;
+        let pending=self.pending_flip.get_mut(index).ok_or(-13)?;
         let Some((pipe,address,deadline))=*pending else{return Ok(Some(submitted));};
         let gpu=&self.graphics.gpu;
         let mut stamp=None;
         let status=unsafe {crate::intel_memory::owner::on_home(self.graphics.dispatch(),|_| {
-            match crate::intel_memory::DisplayPortSink::poll(gpu.device,gpu.host,pipe,address) {
+            let result=if index==0 && self.scanout.display.lock().dp.is_none() {
+                self.scanout.display.lock().primary_linear_step(address,self.output_pitch,false)
+            } else {
+                crate::intel_memory::DisplayPortSink::poll(gpu.device,gpu.host,pipe,address)
+            };
+            match result {
                 Ok(result)=>{stamp=result;0},Err(_)=>4
             }
         })};
         if status!=0 || (stamp.is_none() && gpu.host.now_ns()>=deadline) {return Err(-4);}
-        if stamp.is_some(){
-            if index==0 { self.scanout.display.lock().desktop_presented(address,self.output_pitch); }
+        if let Some(latched)=stamp {
+            if index==0 { self.stamp=latched; self.scanout.display.lock().desktop_presented(address,self.output_pitch); }
             *pending=None;
         }
         Ok(stamp)
     }
     pub fn select_refresh(&mut self, output:usize, rate:u32)->Result<(),i32> {
         let next=*self.next_slot.get(output).ok_or(-13)?;
-        if self.pending_dp[output].is_some() {return Err(-4);}
+        if self.pending_flip[output].is_some() {return Err(-4);}
         let address=self.outputs[2*output+(next^1)].1;
         let home=self.graphics.dispatch();
         let gpu=&mut self.graphics.gpu;

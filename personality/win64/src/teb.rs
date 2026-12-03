@@ -81,6 +81,8 @@ pub struct Peb {
     pub os_build_number: u16,
     _reserved_122: [u8; 2],
     pub os_platform_id: u32,
+    _reserved_128: [u8; 0x400 - 0x128],
+    pub process_params_storage: [u8; 0x400],
 }
 const _: () = {
     assert!(core::mem::offset_of!(Peb, being_debugged) == 2);
@@ -93,9 +95,18 @@ const _: () = {
     assert!(core::mem::offset_of!(Peb, os_minor_version) == 284);
     assert!(core::mem::offset_of!(Peb, os_build_number) == 288);
     assert!(core::mem::offset_of!(Peb, os_platform_id) == 292);
+    assert!(core::mem::offset_of!(Peb, process_params_storage) == 0x400);
+    assert!(core::mem::size_of::<Peb>() == 4096);
 };
 impl Peb {
     pub fn init(image_base: u64, num_cpus: u32) -> Self {
+        let mut params = [0u8; 0x400];
+        params[0..4].copy_from_slice(&0x400u32.to_le_bytes()); // MaximumLength
+        params[4..8].copy_from_slice(&0x400u32.to_le_bytes()); // Length
+        params[8..12].copy_from_slice(&1u32.to_le_bytes()); // Flags: RTL_USER_PROC_PARAMS_NORMALIZED
+        params[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes()); // StandardInput
+        params[0x28..0x30].copy_from_slice(&0x1001u64.to_le_bytes()); // StandardOutput
+        params[0x30..0x38].copy_from_slice(&0x1002u64.to_le_bytes()); // StandardError
         Self {
             _reserved_0: [0; 2],
             being_debugged: 0,
@@ -110,9 +121,11 @@ impl Peb {
             _reserved_bc: [0; 92],
             os_major_version: 10,
             os_minor_version: 0,
-            os_build_number: 0,
+            os_build_number: 19045,
             _reserved_122: [0; 2],
             os_platform_id: 2,
+            _reserved_128: [0; 0x400 - 0x128],
+            process_params_storage: params,
         }
     }
 }

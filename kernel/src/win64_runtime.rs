@@ -113,6 +113,13 @@ const HMOD_POWRPROF: u64 = 0x7FFF_0012_0000;
 const HMOD_WS2_32: u64 = 0x7FFF_0013_0000;
 const HMOD_HID: u64 = 0x7FFF_0014_0000;
 const HMOD_DBGHELP: u64 = 0x7FFF_0015_0000;
+const HMOD_CFGMGR32: u64 = 0x7FFF_0016_0000;
+const HMOD_CRYPT32: u64 = 0x7FFF_0017_0000;
+const HMOD_IPHLPAPI: u64 = 0x7FFF_0018_0000;
+const HMOD_MSWSOCK: u64 = 0x7FFF_0019_0000;
+const HMOD_NORMALIZ: u64 = 0x7FFF_001A_0000;
+const HMOD_WININET: u64 = 0x7FFF_001B_0000;
+const HMOD_WLDAP32: u64 = 0x7FFF_001C_0000;
 
 const EXTRA_MODULES: &[(&str, u64)] = &[
     ("shell32.dll", HMOD_SHELL32),
@@ -124,6 +131,13 @@ const EXTRA_MODULES: &[(&str, u64)] = &[
     ("ws2_32.dll", HMOD_WS2_32),
     ("hid.dll", HMOD_HID),
     ("dbghelp.dll", HMOD_DBGHELP),
+    ("cfgmgr32.dll", HMOD_CFGMGR32),
+    ("crypt32.dll", HMOD_CRYPT32),
+    ("iphlpapi.dll", HMOD_IPHLPAPI),
+    ("mswsock.dll", HMOD_MSWSOCK),
+    ("normaliz.dll", HMOD_NORMALIZ),
+    ("wininet.dll", HMOD_WININET),
+    ("wldap32.dll", HMOD_WLDAP32),
 ];
 
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1000);
@@ -1249,12 +1263,37 @@ fn resolve_win32_ordinal(dll: &str, ordinal: u16) -> Option<u64> {
     Cp2077Api::lookup_ordinal(dll, ordinal).map(crate::win64_cp2077::resolve_cp2077_symbol)
 }
 
+fn is_ucrt_pe_contract(dll: &str) -> bool {
+    let base = dll.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(dll);
+    base.eq_ignore_ascii_case("ucrtbase.dll")
+        || (base.get(..15).is_some_and(|p| p.eq_ignore_ascii_case("api-ms-win-crt-"))
+            && base.get(base.len().saturating_sub(4)..).is_some_and(|p| p.eq_ignore_ascii_case(".dll")))
+}
+
 fn resolve_import_symbol(
     dll: &str,
     sym: ImportSymbol<'_>,
     teb_va: u64,
     depth: usize,
 ) -> Option<u64> {
+    if is_ucrt_pe_contract(dll) {
+        let existing_ucrt = ACTIVE.lock().as_ref().and_then(|p| {
+            p.modules
+                .iter()
+                .find(|m| m.name == "ucrtbase.dll")
+                .map(|m| m.base)
+        });
+        let ucrt_base = existing_ucrt.or_else(|| load_pe_dll_into_active("ucrtbase.dll", teb_va));
+        if let Some(base) = ucrt_base {
+            if let Some(addr) = resolve_loaded_module_export(base, sym, teb_va, depth + 1) {
+                return Some(addr);
+            }
+        }
+        if let ImportSymbol::Name(name) = sym {
+            return resolve_win32_symbol(dll, name);
+        }
+        return None;
+    }
     if let ImportSymbol::Name(name) = sym {
         if is_vulkan_dll(dll) || is_crt_dll(dll) {
             return resolve_win32_symbol(dll, name);
@@ -1541,6 +1580,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     ));
     peb.process_heap = PROCESS_HEAP_HANDLE;
     let peb_va = (&*peb as *const Peb) as u64;
+    peb.process_parameters = peb_va + 0x400;
 
     let stack = native_stack_bounds();
     let (stack_limit, stack_base) = stack.as_ref().map_or((0, 0), |r| (r.start, r.end));
@@ -2185,8 +2225,15 @@ fn lookup_builtin_module(raw: &str) -> Option<(&'static str, u64)> {
         .strip_suffix(".dll")
         .or_else(|| base.strip_suffix(".DLL"))
         .unwrap_or(base);
-    if stem.eq_ignore_ascii_case("kernel32")
+    if stem.get(..30).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-localregistry-"))
+        || stem.get(..25).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-security-base-"))
+    {
+        Some(("advapi32.dll", HMOD_ADVAPI32))
+    } else if stem.get(..26).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-devices-config-")) {
+        Some(("cfgmgr32.dll", HMOD_CFGMGR32))
+    } else if stem.eq_ignore_ascii_case("kernel32")
         || stem.eq_ignore_ascii_case("kernelbase")
+        || stem.get(..30).is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-downlevel-kernel32-"))
         || (stem
             .get(..16)
             .is_some_and(|s| s.eq_ignore_ascii_case("api-ms-win-core-"))
@@ -2447,7 +2494,13 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         }
         return crate::win64_crt::resolve_ucrt_symbol(name);
     }
-    let Some(api) = Win32Api::lookup(dll, name) else {
+    let canonical = aluminos_win64::cp2077_abi::canonical_system_dll(dll);
+    let win32_api = Win32Api::lookup(dll, name).or_else(|| match canonical {
+        "kernel32" => Win32Api::lookup("kernel32.dll", name),
+        "advapi32" => Win32Api::lookup("advapi32.dll", name),
+        _ => None,
+    });
+    let Some(api) = win32_api else {
         return Cp2077Api::lookup(dll, name)
             .map(crate::win64_cp2077::resolve_cp2077_symbol)
             .or_else(|| crate::win64_cp2077::extra_symbol(dll, name));
@@ -7006,9 +7059,11 @@ pub(crate) mod cp2077 {
     pub fn event(sec: u64, name: u64, flags: u32) -> u64 {
         win32_create_event(sec, (flags & 1) as i32, ((flags >> 1) & 1) as i32, name)
     }
+    #[allow(dead_code)]
     pub fn tls_alloc() -> u32 {
         win32_tls_alloc()
     }
+    #[allow(dead_code)]
     pub fn tls_set(slot: u32, value: u64) -> i32 {
         win32_tls_set_value(slot, value)
     }

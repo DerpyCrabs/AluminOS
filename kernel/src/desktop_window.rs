@@ -128,7 +128,7 @@ pub extern "C" fn aluminos_desktop_sdl_stop(){
 }
 
 enum Update {
-    Fullscreen(u64,bool), Resume, Frame(u64,usize,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),Retire(u64,usize),Close(u64),
+    Fullscreen(u64,bool), Resume, Frame(u64,usize,bool,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),Retire(u64,usize),Close(u64),
 }
 // Fence polling and release run on the compositor, and the WSI holds each slot
 // until its release and fence completion. No producer stack address is queued.
@@ -155,16 +155,16 @@ unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:b
     };
     let image = unsafe {image.read()};
     let displaced=UPDATES.with(|updates| {
-        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,_,_,_)) if *w==id && *c==chain){
+        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,true,_,_,_)) if *w==id && *c==chain){
             updates.pop_back()
         }else{None};
         // A skipped frame may contain changes outside this publication.
         let damage = if previous.is_some() { None } else { damage };
-        updates.push_back(Update::Frame(id,chain,SDL_APPLICATION.load(Ordering::Acquire),image,damage));
+        updates.push_back(Update::Frame(id,chain,mailbox,SDL_APPLICATION.load(Ordering::Acquire),image,damage));
         previous
     });
-    if let Some(Update::Frame(_,_,_,old,_))=displaced {unsafe{(old.release)(old.owner)};}
-    shell_owner().notify_compositor();
+    if let Some(Update::Frame(_,_,_,_,old,_))=displaced {unsafe{(old.release)(old.owner)};}
+    else {shell_owner().notify_compositor();}
     0
 }
 #[unsafe(no_mangle)]
@@ -222,6 +222,16 @@ pub(crate) fn take_close(id:u64)->bool {
     CLOSE_REQUESTS.with(|state| state.remove(&id))
 }
 pub(crate) fn tick(owner:&BrowserOwner)->bool {
+    // Only the compositor removes the head. Producers can replace a queued
+    // head in place only with another mailbox frame for the same window.
+    let Some(window)=UPDATES.with(|state|state.front().map(|update|match update {
+        Update::Frame(id,_,true,_,_,_)=>Some(*id),
+        _=>None,
+    })) else{return false;};
+    if let Some(id)=window && !owner.state(|s|{
+        let window=s.sdl_windows.mapped.get(&id).map(|entry|entry.0);
+        s.window_output_ready(window)
+    }) {return false;}
     let Some(update)=UPDATES.with(|state| state.pop_front()) else{return false};
     match update {
         Update::Fullscreen(id,enabled)=>owner.state(|s|{
@@ -237,19 +247,30 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             SCANOUT.store(DESKTOP,Ordering::Release);
             owner.state(|s|{s.desktop.invalidate_all();s.render()});
         }
-        Update::Frame(id,chain,application,image,damage)=>{
+        Update::Frame(id,chain,mailbox,application,image,damage)=>{
             let width=image.width;
             let height=image.height;
-            let imported=owner.import_window_image(&image);
-            if let Err(1)=imported {
-                UPDATES.with(|state| state.push_front(Update::Frame(id,chain,application,image,damage)));
-                return false;
-            }
-            let frame=match imported {
+            let frame=match owner.import_window_image(&image) {
                 Ok(frame)=>frame.with_opaque_alpha(),
                 Err(error)=>{
+                    let image=if error==1 {
+                        let displaced=UPDATES.with(|state|{
+                            if mailbox && let Some(Update::Frame(w,c,true,_,_,new_damage))=state.front_mut()
+                                && *w==id && *c==chain {
+                                *new_damage=None;
+                                Some(image)
+                            } else {
+                                state.push_front(Update::Frame(id,chain,mailbox,application,image,damage));
+                                None
+                            }
+                        });
+                        let Some(image)=displaced else{return false;};
+                        image
+                    } else {
+                        crate::application_runtime::record(format_args!("desktop window={id} import error={error}"));
+                        image
+                    };
                     unsafe{(image.release)(image.owner)};
-                    crate::application_runtime::record(format_args!("desktop window={id} import error={error}"));
                     return true;
                 }
             };
