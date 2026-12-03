@@ -5,6 +5,7 @@ use core::ffi::c_void;
 use alloc::{boxed::Box,vec::Vec};
 use aluminos_input::{InputSink,InputSource,Event};
 unsafe extern "C"{
+    fn aluminos_anv_owner_create_with_event(context:*mut c_void,ops:*const Operations,event:crate::completion_event_abi::Handle)->*mut c_void;
     fn aluminos_anv_owner_create(context:*mut c_void,ops:*const Operations)->*mut c_void;
     fn aluminos_anv_owner_claim(owner:*mut c_void)->i32;
     fn aluminos_anv_owner_unclaim(owner:*mut c_void)->i32;
@@ -335,17 +336,18 @@ impl GraphicsOwner {
         let mut provider=Box::new(Provider::new(unsafe{&mut *memory},gpu.device,gpu.host)
             .expect("Intel graphics provider"));
         provider.enable_irq_wait().expect("Intel RCS IRQ notification");
+        let event=provider.render_event();
         let home=Home::new(&mut provider);
         let mut desktop = None;
         let owner = if worker_access {
-            unsafe {aluminos_anv_owner_create(home.context(), &crate::intel_memory::owner::home::OPERATIONS)}
+            unsafe {aluminos_anv_owner_create_with_event(home.context(), &crate::intel_memory::owner::home::OPERATIONS,event)}
         } else {
             let mut switch=Box::new(unsafe {ClientSwitch::new(core::ptr::from_mut(&mut *provider).cast())});
             let mut clients=Box::new(switch.contexts());
             for client in clients.iter_mut() {client.attach(&home);}
             let [scene_client,app_client]=clients.each_mut();
             let scene=unsafe{aluminos_anv_owner_create(core::ptr::from_mut(scene_client).cast(),&crate::intel_memory::owner::client::OPERATIONS)};
-            let app=unsafe{aluminos_anv_owner_create(core::ptr::from_mut(app_client).cast(),&crate::intel_memory::owner::client::PIPELINED)};
+            let app=unsafe{aluminos_anv_owner_create_with_event(core::ptr::from_mut(app_client).cast(),&crate::intel_memory::owner::client::PIPELINED,event)};
             assert!(!app.is_null(),"Intel application graphics owner");
             // Render receipts belong to the application queue for both windowed and direct presentation.
             desktop=Some(DesktopClients{_switch:switch,clients,application:app});

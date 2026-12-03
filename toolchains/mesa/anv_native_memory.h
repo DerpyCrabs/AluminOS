@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef ALUMINOS_ANV_NATIVE_MEMORY_H
 #define ALUMINOS_ANV_NATIVE_MEMORY_H
+#include "native_completion_event.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,6 +43,11 @@ struct anv_native_memory_ops {
    enum anv_native_status (*poll_render)(void *, uint64_t receipt, struct anv_native_completion *);
 };
 struct aluminos_anv_owner *aluminos_anv_owner_create(void *, const struct anv_native_memory_ops *);
+/* Transfers the event lease, including on failure. The returned event is
+ * immutable and borrowed for the lifetime of the owner. */
+struct aluminos_anv_owner *aluminos_anv_owner_create_with_event(void *, const struct anv_native_memory_ops *,
+                                                               struct aluminos_completion_event_handle);
+struct aluminos_completion_event_handle aluminos_anv_render_event(const struct aluminos_anv_owner *);
 /* Exactly one instance borrows the owner; unclaim requires no live buffers. */
 enum anv_native_status aluminos_anv_owner_claim(struct aluminos_anv_owner *);
 enum anv_native_status aluminos_anv_owner_unclaim(struct aluminos_anv_owner *);

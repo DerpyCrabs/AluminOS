@@ -308,7 +308,11 @@ static VkResult wait_event(struct vk_device *dev, struct vk_sync *sync, uint64_t
          unref_completion(captured);
          continue;
       }
-      if (captured) {
+      struct native_completion *next = (sync->flags & VK_SYNC_IS_TIMELINE) ?
+         (s->length ? pending_at(s, 0) : NULL) : s->completion;
+      /* Publication may have raced the unlocked progress check. Snapshot the
+       * new event before parking so an IRQ cannot be lost in that window. */
+      if (captured || (next && next->event_ops)) {
          mtx_unlock(&s->mutex);unref_completion(captured);continue;
       }
       uint64_t interval = (s->completion || s->length) ? UINT64_C(1000000) : UINT64_C(100000000);

@@ -24,6 +24,7 @@ struct desktop_slot {
    VkFence fence;
    uint64_t serial;
    bool retained;
+   uint32_t fence_waiters;
 };
 
 static VkResult desktop_ready(void *owner)
@@ -65,16 +66,26 @@ VkDeviceMemory aluminos_desktop_nvk_backing(const struct aluminos_nvk_published_
       return VK_NULL_HANDLE;
    return s->memory;
 }
-static VkResult desktop_submit_region(void *context,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region)
+static VkResult desktop_submit_region(void *context,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region,const VkSubmitInfo *submit)
 {
    struct desktop_chain *c = context;
    struct desktop_slot *s = c->slots;
    while (s && s->image != image) s = s->next;
    if (!s || c->queue != queue || c->serial == UINT64_MAX) return VK_ERROR_INITIALIZATION_FAILED;
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(c->device)->dispatch_table;
+   /* Acquisition retired the old serial. Join any remaining fence observer
+    * before reusing its fence, then submit without holding the chain mutex. */
+   mtx_lock(&c->mutex);
+   s->serial=0;
+   while (s->fence_waiters) {
+      if (u_cnd_monotonic_wait(&c->changed,&c->mutex)!=thrd_success) {
+         mtx_unlock(&c->mutex);
+         return VK_ERROR_DEVICE_LOST;
+      }
+   }
+   mtx_unlock(&c->mutex);
    VkResult r = vk->ResetFences(c->device,1,&s->fence);
-   VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
-   if (r==VK_SUCCESS) r=vk->QueueSubmit(queue,1,&submit,s->fence);
+   if (r==VK_SUCCESS) r=vk->QueueSubmit(queue,1,submit,s->fence);
    if (r!=VK_SUCCESS) return r;
    struct aluminos_nvk_published_image publication = {image,s->format,s->extent.width,
       s->extent.height,s,desktop_ready,desktop_release};
@@ -90,23 +101,38 @@ static VkResult desktop_submit_region(void *context,VkQueue queue,VkImage image,
 }
 static VkResult desktop_submit(void *context,VkQueue queue,VkImage image,uint64_t *receipt)
 {
-   return desktop_submit_region(context,queue,image,receipt,NULL);
+   VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   return desktop_submit_region(context,queue,image,receipt,NULL,&submit);
 }
 static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
 {
    struct desktop_chain *c=context;
    struct timespec deadline;
-   timespec_from_nsec(&deadline,os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(2000000000))));
+   uint64_t end=os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(2000000000)));
+   timespec_from_nsec(&deadline,end);
    mtx_lock(&c->mutex);
    struct desktop_slot *s=c->slots;
    while (s && s->serial!=serial) s=s->next;
    VkResult r=serial && serial<=c->serial ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
-   while (s && s->retained) {
+   while (s && s->serial==serial && s->retained) {
       if (!timeout) {r=VK_NOT_READY;break;}
       int status=u_cnd_monotonic_timedwait(&c->changed,&c->mutex,&deadline);
       if (status!=thrd_success) {r=status==thrd_timedout?VK_NOT_READY:VK_ERROR_DEVICE_LOST;break;}
    }
-   if (r==VK_SUCCESS && s) r=desktop_ready(s);
+   if (r==VK_SUCCESS && s && s->serial==serial) {
+      if (!timeout) {
+         r=desktop_ready(s);
+      } else {
+         s->fence_waiters++;
+         mtx_unlock(&c->mutex);
+         uint64_t now=os_time_get_nano();
+         r=vk_device_from_handle(c->device)->dispatch_table.WaitForFences(c->device,1,&s->fence,
+                                                                     VK_TRUE,now<end ? end-now : 0);
+         mtx_lock(&c->mutex);
+         if (!--s->fence_waiters) u_cnd_monotonic_broadcast(&c->changed);
+         if (r==VK_TIMEOUT) r=VK_NOT_READY;
+      }
+   }
    mtx_unlock(&c->mutex);
    return r;
 }
@@ -182,7 +208,7 @@ VkResult aluminos_desktop_window_presenter(bool intel,uint64_t window,VkDevice d
    c->allocate=intel ? anv_window_allocate : nvk_window_allocate;
    c->device=device;
    c->window=window;
-   c->mailbox=info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR;
+   c->mailbox=info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR || info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR;
    vk_device_from_handle(device)->dispatch_table.GetDeviceQueue(device,0,0,&c->queue);
    *out=(struct aluminos_wsi_consumer){.context=c,.submit=desktop_submit,.submit_region=desktop_submit_region,.poll=desktop_poll,
       .disconnect=desktop_disconnect,.create_image=desktop_allocate,.destroy_image=desktop_free,

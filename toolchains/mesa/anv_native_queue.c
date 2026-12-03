@@ -64,9 +64,10 @@ static VkResult queued_render(struct anv_queue *queue, struct anv_bo *root, uint
       if (status != ANV_NATIVE_OK) return lost(device,"Intel render enqueue failed");
       queue->native_last_render = receipt;
    }
+   struct aluminos_completion_event_handle event = aluminos_anv_render_event(owner);
    for (uint32_t i=0;i<signal_count;i++) {
       VkResult result = receipt ? aluminos_nvk_sync_defer_event(signals[i].sync,
-         signals[i].signal_value,owner,poll_render_submission,receipt,NULL,NULL) :
+         signals[i].signal_value,owner,poll_render_submission,receipt,event.owner,event.ops) :
          vk_sync_signal(&device->vk,signals[i].sync,signals[i].signal_value);
       if (result == VK_NOT_READY && receipt) {
          if (aluminos_anv_retire_render(owner,receipt) != ANV_NATIVE_OK)

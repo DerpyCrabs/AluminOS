@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::objects::HandleTable;
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
@@ -353,14 +355,30 @@ impl NtSyncEngine {
             WAIT_ABANDONED_0 + n as u32
         }))
     }
+    fn take_completion(&mut self, handles: &[u64], all: bool, tid: u64) -> Option<u32> {
+        let (request, status) = self.completed.remove(&tid)?;
+        (request.handles == handles && request.all == all).then_some(status)
+    }
+
+    pub fn probe_wait_one(&mut self, handle: u64, tid: u64) -> WaitPoll {
+        self.probe_wait_multiple(&[handle], false, tid)
+    }
+
+    /// Consumes a matching grant or immediately available objects. A pending
+    /// probe leaves no new request and does not enqueue the thread for wakeup.
+    pub fn probe_wait_multiple(&mut self, handles: &[u64], all: bool, tid: u64) -> WaitPoll {
+        if let Some(status) = self.take_completion(handles, all, tid) {
+            return WaitPoll::Ready(status);
+        }
+        self.poll(handles, all, tid)
+    }
+
     pub fn try_wait_single(&mut self, h: u64, tid: u64) -> WaitPoll {
         self.try_wait_multiple(&[h], false, tid)
     }
     pub fn try_wait_multiple(&mut self, handles: &[u64], all: bool, tid: u64) -> WaitPoll {
-        if let Some((request, status)) = self.completed.remove(&tid) {
-            if request.handles == handles && request.all == all {
-                return WaitPoll::Ready(status);
-            }
+        if let Some(status) = self.take_completion(handles, all, tid) {
+            return WaitPoll::Ready(status);
         }
         self.clear_request(tid);
         let result = self.poll(handles, all, tid);

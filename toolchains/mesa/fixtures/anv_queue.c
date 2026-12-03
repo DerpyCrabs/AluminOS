@@ -21,6 +21,17 @@ static void notify(void *owner) {
 }
 static void release_event(void *owner) { assert(owner==&notifications && notifications==1); }
 static const struct aluminos_nvk_completion_event event_ops={.notify=notify,.release=release_event};
+static bool render_complete;
+static unsigned irq_references=1,irq_notifications;
+static void retain_irq(void *owner) { assert(owner == &render_complete && irq_references); irq_references++; }
+static uint64_t snapshot_irq(void *owner) { assert(owner == &render_complete); return irq_notifications; }
+static void wait_irq(void *owner,uint64_t epoch,uint64_t deadline) {
+   (void)owner; (void)epoch; (void)deadline;
+   abort(); /* This fixture drives the provider explicitly. */
+}
+static void notify_irq(void *owner) { assert(owner == &render_complete); irq_notifications++; }
+static void release_irq(void *owner) { assert(owner == &render_complete && irq_references); irq_references--; }
+static const struct aluminos_nvk_completion_event irq_ops = {retain_irq,release_irq,snapshot_irq,wait_irq,notify_irq};
 bool aluminos_completion_event_create(struct aluminos_completion_event_handle *event) {
    notifications=0;
    *event=(struct aluminos_completion_event_handle){&notifications,&event_ops};
@@ -29,6 +40,15 @@ bool aluminos_completion_event_create(struct aluminos_completion_event_handle *e
 VkResult aluminos_nvk_sync_defer_event(struct vk_sync *sync,uint64_t value,void *owner,
    aluminos_nvk_completion_poll poll,uint64_t receipt,void *event,const struct aluminos_nvk_completion_event *ops)
 {
+   if (ops==&irq_ops) {
+      assert(event==&render_complete && value==29 && sync->flags==VK_SYNC_IS_TIMELINE);
+      ops->retain(event);
+      assert(poll(owner,receipt)==VK_NOT_READY);
+      render_complete=true;
+      assert(poll(owner,receipt)==VK_SUCCESS);
+      ops->release(event);
+      return VK_SUCCESS;
+   }
    assert(event==&notifications && ops==&event_ops);
    assert(!executions && !value && !sync->flags && poll(owner,receipt)==VK_NOT_READY);
    deferred_poll=poll; deferred_owner=owner; deferred_receipt=receipt;
@@ -104,15 +124,37 @@ static enum anv_native_status execute_video(void *ctx, uint64_t addr, uint64_t s
    out->irq_identity = 0;
    return result;
 }
+static enum anv_native_status enqueue(void *ctx,uint64_t addr,uint64_t size,uint64_t sequence)
+{
+   assert(ctx==&waits && addr==expected_address && size==expected_bytes && sequence==1);
+   assert(aluminos_anv_poll_render(executing_owner,sequence)==ANV_NATIVE_BUSY);
+   return ANV_NATIVE_OK;
+}
+static enum anv_native_status poll_irq(void *ctx,uint64_t sequence,struct anv_native_completion *out)
+{
+   assert(ctx==&waits && sequence==1);
+   if (!render_complete) return ANV_NATIVE_BUSY;
+   *out=(struct anv_native_completion){sequence,0x80000001};
+   return ANV_NATIVE_OK;
+}
 int main(void)
 {
    const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, NULL, execute_video, NULL, NULL, NULL};
    const struct vk_sync_type sync_type = {VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL};
    const struct vk_sync_type unsupported_type = {0};
-   for (unsigned test = 0; test < 38; test++) {
+   for (unsigned test = 0; test < 39; test++) {
       waits = chains = executions = losses = signals = signal_failure = 0;
       wait_result = VK_SUCCESS; execute_result = ANV_NATIVE_OK; stale = false;
-      struct anv_instance instance = {.native_owner=aluminos_anv_owner_create(&waits, &ops)};
+      struct anv_instance instance = {0};
+      if (test==38) {
+         struct anv_native_memory_ops queued_ops=ops;
+         queued_ops.submit_render=enqueue;
+         queued_ops.poll_render=queued_ops.retire_render=poll_irq;
+         instance.native_owner=aluminos_anv_owner_create_with_event(&waits,&queued_ops,
+            (struct aluminos_completion_event_handle){&render_complete,&irq_ops});
+      } else {
+         instance.native_owner=aluminos_anv_owner_create(&waits,&ops);
+      }
       executing_owner=instance.native_owner;
       assert(instance.native_owner && aluminos_anv_owner_claim(instance.native_owner) == ANV_NATIVE_OK);
       assert(aluminos_anv_owner_device_claim(instance.native_owner) == ANV_NATIVE_OK);
@@ -141,7 +183,8 @@ int main(void)
       struct anv_cmd_buffer *cmds[] = {&cmd, &cmd2};
       uint32_t count = test == 1 ? 0 : test >= 18 ? 2 : 1;
       expected_address = bo.offset; expected_bytes = count ? 24 : 0;
-      if (test>=36) {instance.native_worker_access=true;done.flags=0;signal.signal_value=0;}
+      if (test==38) queue.sync=NULL;
+      if (test==36 || test==37) {instance.native_worker_access=true;done.flags=0;signal.signal_value=0;}
       if (test == 2) wait_result = VK_TIMEOUT;
       if (test == 3 || test==37) execute_result = ANV_NATIVE_LOST;
       if (test == 4) stale = true;
@@ -207,6 +250,8 @@ int main(void)
          assert(deferred_poll(deferred_owner,deferred_receipt)==VK_ERROR_DEVICE_LOST);
          assert(aluminos_anv_memory_unbind(instance.native_owner,handle)==ANV_NATIVE_LOST);
          continue;
+      } else if (test==38) {
+         assert(result==VK_SUCCESS && render_complete && !done.signals);
       } else if (test==36) {
          assert(result==VK_SUCCESS && !done.signals && executions==1 && debug.signals==1);
          assert(deferred_poll(deferred_owner,deferred_receipt)==VK_SUCCESS);
@@ -230,5 +275,10 @@ int main(void)
       assert(aluminos_anv_owner_unclaim(instance.native_owner) == ANV_NATIVE_OK);
       assert(aluminos_anv_owner_destroy(instance.native_owner) == ANV_NATIVE_OK);
    }
+   assert(!irq_references && irq_notifications==1);
+   irq_references=1;
+   assert(!aluminos_anv_owner_create_with_event(NULL,&ops,
+      (struct aluminos_completion_event_handle){&render_complete,&irq_ops}));
+   assert(!irq_references);
    return 0;
 }

@@ -139,3 +139,73 @@ fn import_libraries() {
     );
     assert_eq!(Win32Api::lookup("ntdll.dll", "CreateThread"), None);
 }
+
+#[test]
+fn probes_consume_available_objects_without_enqueuing_waiters() {
+    let mut s = NtSyncEngine::new();
+    let auto = s.create_event(false, false).unwrap();
+    let manual = s.create_event(true, false).unwrap();
+    let sem = s.create_semaphore(0, 1).unwrap();
+    let handles = [auto, manual, sem];
+
+    assert_eq!(s.probe_wait_multiple(&handles, true, 1), Pending);
+    assert!(s.set_event(auto).unwrap().is_empty());
+    assert_eq!(s.probe_wait_multiple(&handles, true, 1), Pending);
+    assert!(s.set_event(manual).unwrap().is_empty());
+    assert_eq!(s.release_semaphore(sem, 1).unwrap(), (0, vec![]));
+    assert_eq!(s.probe_wait_multiple(&handles, true, 1), Ready(0));
+    assert_eq!(s.probe_wait_one(auto, 2), Pending);
+    assert_eq!(s.probe_wait_one(sem, 2), Pending);
+    assert_eq!(s.probe_wait_multiple(&handles, false, 2), Ready(1));
+    assert_eq!(s.probe_wait_one(manual, 3), Ready(0));
+}
+
+#[test]
+fn pending_probe_does_not_save_a_wait_all_request() {
+    let mut s = NtSyncEngine::new();
+    let a = s.create_event(false, false).unwrap();
+    let b = s.create_event(false, false).unwrap();
+    let handles = [a, b];
+    assert_eq!(s.probe_wait_multiple(&handles, true, 7), Pending);
+    // Standalone registration defaults to WaitAny. A saved WaitAll request
+    // would instead prevent dispatch when only b is signaled.
+    s.register_waiter(&handles, 7);
+    assert_eq!(s.set_event(b).unwrap(), [7]);
+    assert_eq!(s.probe_wait_multiple(&handles, false, 7), Ready(1));
+    assert_eq!(s.probe_wait_multiple(&handles, false, 7), Pending);
+}
+
+#[test]
+fn probes_validate_before_consuming_and_discard_mismatched_grants() {
+    let mut s = NtSyncEngine::new();
+    let a = s.create_event(false, true).unwrap();
+    let alias = s.duplicate_handle(a).unwrap();
+    assert_eq!(s.probe_wait_multiple(&[a, u64::MAX], false, 1), Invalid);
+    assert_eq!(s.probe_wait_multiple(&[a, alias], true, 1), Invalid);
+    assert_eq!(s.probe_wait_one(a, 1), Ready(0));
+    s.register_waiter(&[a], 1);
+    assert_eq!(s.set_event(a).unwrap(), [1]);
+    assert_eq!(s.probe_wait_multiple(&[a], true, 1), Pending);
+    assert_eq!(s.probe_wait_one(a, 1), Pending);
+}
+
+#[test]
+fn probes_observe_recursive_mutex_release_and_thread_exit() {
+    let mut s = NtSyncEngine::new();
+    let mutex = s.create_mutex(Some(1)).unwrap();
+    let thread = s.create_thread_object(2).unwrap();
+    assert_eq!(s.probe_wait_one(mutex, 1), Ready(0));
+    assert!(s.release_mutex(mutex, 1).unwrap().is_empty());
+    assert_eq!(s.probe_wait_one(mutex, 2), Pending);
+    assert!(s.release_mutex(mutex, 1).unwrap().is_empty());
+    assert_eq!(s.probe_wait_one(mutex, 2), Ready(0));
+    assert_eq!(s.probe_wait_one(thread, 3), Pending);
+    s.unregister_waiter(&[thread], 3);
+    assert!(s.complete_thread(2, 42).is_empty());
+    assert_eq!(
+        s.probe_wait_multiple(&[thread, mutex], true, 3),
+        Ready(WAIT_ABANDONED_0 + 1)
+    );
+    assert_eq!(s.probe_wait_one(thread, 4), Ready(0));
+    assert_eq!(s.release_mutex(mutex, 3).unwrap(), vec![]);
+}

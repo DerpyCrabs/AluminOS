@@ -54,7 +54,7 @@ pub struct Provider<'a>{
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
-    boosted:bool,waitboosts:u64,
+    boosted:bool,boost_hold_until:u64,waitboosts:u64,
     scanout_slots:ggtt::ScanoutSlots,
     prefix_receipt:Option<u64>, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
@@ -76,7 +76,7 @@ impl<'a> Provider<'a>{
             records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,boosted:false,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
+            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
@@ -87,6 +87,10 @@ impl<'a> Provider<'a>{
         self.interrupts=Some(crate::completion_event::Registration::new(home,route.binding.source())
             .ok_or(Error::Io(HostError::NoMemory))?);
         Ok(())
+    }
+    pub(crate) fn render_event(&self)->crate::completion_event_abi::Handle {
+        let registration=self.interrupts.as_ref().expect("Intel render IRQ registration");
+        crate::completion_event_abi::Handle::new(registration.event())
     }
     pub fn allocation_count(&self)->usize {self.records.len()}
     pub fn allocated_bytes(&self)->u64 {self.records.iter().map(|r|r.buffer.len() as u64).sum()}
@@ -102,7 +106,16 @@ impl<'a> Provider<'a>{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut self.memory.ct,registers:regs};
                 Ok(queue.try_set_min_frequency(&mut io,if boost{max}else{min},&mut self.ct_send))
             }).map_err(Error::Wake)?.map_err(Error::Ct)?;
-            if sent{self.boosted=boost;if boost{self.waitboosts+=1;}return Ok(());}
+            if sent{
+                self.boosted=boost;
+                if boost{
+                    self.waitboosts+=1;
+                    self.boost_hold_until=self.host.now_ns().saturating_add(50_000_000);
+                }else{
+                    self.boost_hold_until=0;
+                }
+                return Ok(());
+            }
             if boost{return Ok(());}
             if self.host.now_ns().wrapping_sub(start)>=100_000_000{return Err(Error::Io(HostError::Denied));}
             core::hint::spin_loop();
@@ -424,7 +437,13 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             None if defer=>queue.poll(&mut io),
             None=>queue.retire(&mut io).map(Some),
         };
-        if submission.is_some() && result.is_ok() { crate::browser_idle::gpu_submit(); memory.scheduled = true; }
+        if submission.is_some() && result.is_ok() {
+            crate::browser_idle::gpu_submit();
+            memory.scheduled = true;
+            if p.boosted {
+                p.boost_hold_until = p.host.now_ns().saturating_add(50_000_000);
+            }
+        }
         super::sample_if_requested(&mut bus);
         // Sample on the submitting home while it still owns the BAR window.
         // MTL_MIRROR_TARGET_WP1 reports the actual GT ratio even under a
@@ -462,7 +481,9 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             OK
         },
         Ok(Some(receipt))=>{
-            if let Err(error)=p.set_boost(false){return p.fail(error);}
+            if p.boosted && p.host.now_ns()>=p.boost_hold_until {
+                if let Err(error)=p.set_boost(false){return p.fail(error);}
+            }
             if p.memory.rcs_queue.prefix_sequence().is_some() {
                 // A newer prefix follows this acknowledged terminal. Its batch
                 // and status slot stay live until a later terminal retires.
@@ -878,21 +899,24 @@ unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u6
             if (*out).sequence==receipt{return BUSY;}
             out.write(Completion::default());
         }
-        if let Some(first)=p.prefix_receipt {
-            if p.base_sequence.checked_add(receipt)==Some(first) {
-                match p.memory.fence.read_u64(64) {
-                    Ok(value) if value==first=>{
-                        out.write(Completion{sequence:receipt,irq_identity:0});
-                        return BUSY;
+        if p.memory.rcs_queue.prefix_sequence().is_some() {
+            if let Some(first)=p.prefix_receipt {
+                if p.base_sequence.checked_add(receipt)==Some(first) {
+                    match p.memory.fence.read_u64(64) {
+                        Ok(value) if value==first=>{
+                            out.write(Completion{sequence:receipt,irq_identity:0});
+                            return BUSY;
+                        }
+                        Err(error)=>return p.fail(Error::Mapping(error)),
+                        _=>{}
                     }
-                    Err(error)=>return p.fail(Error::Mapping(error)),
-                    _=>{}
+                    // An unfinished lone prefix has no IRQ of its own. Fall through
+                    // to render_packet to seal it before an event waiter parks.
                 }
-                // Leave the terminal slot available for the next real batch.
-                if p.memory.rcs_queue.prefix_sequence().is_some(){return BUSY;}
             }
         }
-        render_packet(p,None,true,out)
+        let status=render_packet(p,None,true,out);
+        if status==BUSY{p.boost_wait(status)}else{status}
     })}
 }
 unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Completion)->i32 {

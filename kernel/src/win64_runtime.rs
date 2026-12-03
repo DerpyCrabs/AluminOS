@@ -1,6 +1,6 @@
 //! Milestone M0+M1+M2 Win64 PE32+ runtime inside AluminOS's single address space.
 #![allow(unused_unsafe)]
-use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, string::String, sync::Arc, vec, vec::Vec};
 use aluminos_acpi::host::Host;
 use aluminos_native_services::{
     Access as FileAccess, CreationPermissions, NativeServices as _, OpenOptions,
@@ -90,6 +90,7 @@ const WIN64_MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
 const WIN64_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TLS_MODULES: usize = 32;
 const CW_USEDEFAULT: i32 = i32::MIN;
+const FILETIME_AT_BOOT: u64 = 134_118_720_000_000_000;
 
 const HMOD_KERNEL32: u64 = 0x7FFF_0001_0000;
 const HMOD_NTDLL: u64 = 0x7FFF_0002_0000;
@@ -316,6 +317,7 @@ struct Win64Process {
     native_window_ids: Vec<u64>,
     window_owners: BTreeMap<u64, (u32, u64)>,
     modules: Vec<LoadedModule>,
+    failed_dlls: BTreeSet<String>,
     stacks: BTreeMap<u64, core::ops::Range<u64>>,
     suspended_starts: SuspendedStarts,
     module_tls: Vec<ModuleTlsTemplate>,
@@ -1099,17 +1101,7 @@ fn win32_from_access(access: ReservationAccess, guard: bool) -> u32 {
 fn commit_pe_backing(env: &HostEnv, res: &mut OwnedReservation, pages: usize) -> Result<(), &'static str> {
     let mut done = 0;
     while done < pages {
-        let mut count = (pages - done).min(511);
-        let backing = loop {
-            match env.frames.allocate(count as u64, 1) {
-                Ok(backing) => break backing,
-                Err(_) if count > 1 => count /= 2,
-                Err(_) => return Err("frame-alloc-failed"),
-            }
-        };
-        env.host.commit_owned(res, done as u64 * PAGE_BYTES, backing)
-            .map_err(|_| "commit-owned-failed")?;
-        done += count;
+        done += commit_base_chunk(env, res, done as u64 * PAGE_BYTES, pages - done)?;
     }
     Ok(())
 }
@@ -1126,22 +1118,23 @@ fn protect_pe_pages(env: &HostEnv, res: &mut OwnedReservation, pages: &[Reservat
     Ok(())
 }
 
-fn commit_zeroed_range(
+fn commit_base_chunk(
     env: &HostEnv,
     res: &mut OwnedReservation,
     offset: u64,
-    page_count: usize,
-) -> Result<(), &'static str> {
-    for i in 0..page_count {
-        let page = env
-            .frames
-            .allocate(1, 1)
-            .map_err(|_| "frame-alloc-failed")?;
-        env.host
-            .commit_owned(res, offset + (i as u64) * PAGE_BYTES, page)
-            .map_err(|_| "commit-owned-failed")?;
-    }
-    Ok(())
+    pages: usize,
+) -> Result<usize, &'static str> {
+    let mut count = pages.min(511);
+    let backing = loop {
+        match env.frames.allocate(count as u64, 1) {
+            Ok(backing) => break backing,
+            Err(_) if count > 1 => count /= 2,
+            Err(_) => return Err("frame-alloc-failed"),
+        }
+    };
+    env.host.commit_owned(res, offset, backing)
+        .map_err(|_| "commit-owned-failed")?;
+    Ok(count)
 }
 
 fn commit_huge_range(
@@ -1296,9 +1289,22 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
         if let Some(m) = p.modules.iter().find(|m| m.name == lower) {
             return Some(m.base);
         }
+        if p.failed_dlls.contains(&lower) {
+            return None;
+        }
         p.exe_dir.clone()
     };
-    let (full_path, raw) = read_pe_dll_bytes(dll_name, &exe_dir)?;
+    let result = load_uncached_pe_dll(env, dll_name, &lower, &exe_dir, teb_va);
+    if result.is_none() {
+        if let Some(p) = ACTIVE.lock().as_mut() {
+            p.failed_dlls.insert(lower);
+        }
+    }
+    result
+}
+
+fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &str, teb_va: u64) -> Option<u64> {
+    let (full_path, raw) = read_pe_dll_bytes(dll_name, exe_dir)?;
     let pe = PeImage::parse(&raw).ok()?;
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
     if image_bytes == 0 || image_bytes > 128 * 1024 * 1024 {
@@ -1419,7 +1425,7 @@ fn load_pe_dll_into_active(dll_name: &str, teb_va: u64) -> Option<u64> {
             page_guard: vec![false; image_pages],
         });
         p.modules.push(LoadedModule {
-            name: lower.clone(),
+            name: String::from(lower),
             full_path,
             base: load_base,
             end: load_base + image_bytes,
@@ -1574,6 +1580,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         native_window_ids: Vec::new(),
         window_owners: BTreeMap::new(),
         modules: Vec::new(),
+        failed_dlls: BTreeSet::new(),
         suspended_starts: SuspendedStarts::default(),
         stacks: stack.into_iter().map(|r| (teb_va, r)).collect(),
         module_tls: Vec::new(),
@@ -2008,18 +2015,18 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
     if handles.is_empty() || handles.len() > 64 {
         return WAIT_FAILED;
     }
-    // 1. Immediate lock-and-try fast path (no spin, no scheduler).
-    let mut epoch = SYNC_EPOCH.load(Ordering::Acquire);
-    {
-        let mut lock = SYNC_ENGINE.lock();
-        let Some(sync) = lock.as_mut() else {
-            return WAIT_FAILED;
-        };
-        match sync.try_wait_multiple(handles, wait_all, tid) {
-            WaitPoll::Ready(code) => return code,
-            WaitPoll::Invalid => return WAIT_FAILED,
-            WaitPoll::Pending => {}
+    let probe = || {
+        let mut engine = SYNC_ENGINE.lock();
+        let Some(sync) = engine.as_mut() else { return Some(WAIT_FAILED) };
+        match sync.probe_wait_multiple(handles, wait_all, tid) {
+            WaitPoll::Ready(code) => Some(code),
+            WaitPoll::Invalid => Some(WAIT_FAILED),
+            WaitPoll::Pending => None,
         }
+    };
+    let mut observed = SYNC_EPOCH.load(Ordering::Acquire);
+    if let Some(status) = probe() {
+        return status;
     }
     if timeout_ms == 0 {
         return WAIT_TIMEOUT;
@@ -2027,77 +2034,60 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
 
     let env = HOST_ENV.get();
     let now = env.map_or(0, |e| Host::now_ns(e.host));
-    let deadline = if timeout_ms == INFINITE {
-        None
-    } else {
-        Some(now.saturating_add(u64::from(timeout_ms) * 1_000_000))
-    };
-
-    // 2. Short adaptive spin on SYNC_EPOCH before parking on WaitDomain.
+    let deadline = (timeout_ms != INFINITE)
+        .then(|| now.saturating_add(u64::from(timeout_ms) * 1_000_000));
     let spin_until = now.saturating_add(ADAPTIVE_SPIN_NS);
-    loop {
+    while env.is_some_and(|e| Host::now_ns(e.host) < spin_until) {
         if worker_exiting(tid) {
             return WAIT_FAILED;
         }
-        let cur = SYNC_EPOCH.load(Ordering::Acquire);
-        if cur != epoch {
-            epoch = cur;
-            let mut lock = SYNC_ENGINE.lock();
-            if let Some(sync) = lock.as_mut() {
-                match sync.try_wait_multiple(handles, wait_all, tid) {
-                    WaitPoll::Ready(code) => return code,
-                    WaitPoll::Invalid => return WAIT_FAILED,
-                    WaitPoll::Pending => {}
-                }
-            } else {
-                return WAIT_FAILED;
+        // Signals advance the epoch even when there are no registered waiters.
+        let epoch = SYNC_EPOCH.load(Ordering::Acquire);
+        if epoch != observed {
+            observed = epoch;
+            if let Some(status) = probe() {
+                return status;
             }
-        }
-        let t = env.map_or(spin_until, |e| Host::now_ns(e.host));
-        if deadline.is_some_and(|d| t >= d) {
-            return WAIT_TIMEOUT;
-        }
-        if t >= spin_until {
-            break;
         }
         core::hint::spin_loop();
     }
 
-    // 3. Park cleanly on AluminOS WaitDomain with zero polling.
     let token = tid_wait_token(tid);
+    let home = crate::browser_smp::homes().current().ok();
+    let mut registered = false;
     loop {
         let observed = SYNC_EPOCH.load(Ordering::Acquire);
-        if worker_exiting(tid) {
-            return WAIT_FAILED;
-        }
         {
             let mut lock = SYNC_ENGINE.lock();
-            let Some(sync) = lock.as_mut() else {
-                return WAIT_FAILED;
+            let Some(sync) = lock.as_mut() else { return WAIT_FAILED };
+            let exiting = worker_exiting(tid);
+            let expired = deadline.is_some_and(|d| env.is_some_and(|e| Host::now_ns(e.host) >= d));
+            let can_register = !registered && !expired && !exiting && token.is_some() && home.is_some();
+            let poll = if exiting {
+                WaitPoll::Invalid
+            } else if can_register {
+                sync.try_wait_multiple(handles, wait_all, tid)
+            } else {
+                sync.probe_wait_multiple(handles, wait_all, tid)
             };
-            match sync.try_wait_multiple(handles, wait_all, tid) {
-                WaitPoll::Ready(code) => {
+            let status = match poll {
+                WaitPoll::Ready(code) => Some(code),
+                WaitPoll::Invalid => Some(WAIT_FAILED),
+                WaitPoll::Pending if expired => Some(WAIT_TIMEOUT),
+                WaitPoll::Pending => None,
+            };
+            if let Some(code) = status {
+                if registered {
                     sync.unregister_waiter(handles, tid);
-                    return code;
                 }
-                WaitPoll::Invalid => {
-                    sync.unregister_waiter(handles, tid);
-                    return WAIT_FAILED;
-                }
-                WaitPoll::Pending => {
-                    sync.register_waiter(handles, tid);
-                }
+                return code;
+            }
+            if can_register {
+                sync.register_waiter(handles, tid);
+                registered = true;
             }
         }
-        if let Some(d) = deadline {
-            if env.is_some_and(|e| Host::now_ns(e.host) >= d) {
-                if let Some(sync) = SYNC_ENGINE.lock().as_mut() {
-                    sync.unregister_waiter(handles, tid);
-                }
-                return WAIT_TIMEOUT;
-            }
-        }
-        if let (Some(tok), Ok(home)) = (&token, crate::browser_smp::homes().current()) {
+        if let (Some(tok), Some(home)) = (&token, &home) {
             let _ = home.wait(tok, deadline, &mut || {
                 !worker_exiting(tid) && SYNC_EPOCH.load(Ordering::Acquire) == observed
             });
@@ -3014,7 +3004,7 @@ fn win32_virtual_alloc(
                     let res_commit = if use_huge {
                         commit_huge_range(env, &mut res, 0, page_count)
                     } else {
-                        commit_zeroed_range(env, &mut res, 0, page_count)
+                        commit_pe_backing(env, &mut res, page_count)
                     };
                     if res_commit.is_err() {
                         if let Ok(r) = env.host.retire_reserved(res) {
@@ -3028,24 +3018,13 @@ fn win32_virtual_alloc(
                     } else {
                         base_access
                     };
-                    if !use_huge && effective != ReservationAccess::ReadWrite {
-                        for i in 0..page_count {
-                            if env
-                                .host
-                                .protect_reserved(
-                                    &mut res,
-                                    (i as u64) * PAGE_BYTES,
-                                    PAGE_BYTES,
-                                    effective,
-                                )
-                                .is_err()
-                            {
-                                if let Ok(r) = env.host.retire_reserved(res) {
-                                    r.release();
-                                }
-                                return 0;
-                            }
+                    if !use_huge && effective != ReservationAccess::ReadWrite
+                        && env.host.protect_reserved(&mut res, 0, aligned, effective).is_err()
+                    {
+                        if let Ok(r) = env.host.retire_reserved(res) {
+                            r.release();
                         }
+                        return 0;
                     }
                 }
                 let base = res.address();
@@ -3075,33 +3054,42 @@ fn win32_virtual_alloc(
                     return 0;
                 };
                 let first = ((page_start - region.base()) / PAGE_BYTES) as usize;
-                let end = first.saturating_add(page_count).min(region.page_committed.len());
-                let effective = if guard {
-                    ReservationAccess::NoAccess
-                } else {
-                    base_access
-                };
-                for idx in first..end {
-                    let off = (idx as u64) * PAGE_BYTES;
-                    if !region.page_committed[idx] {
-                        let Ok(page) = env.frames.allocate(1, 1) else {
-                            return 0;
+                let Some(end_address) = address.checked_add(size as u64) else { return 0 };
+                let end = ((end_address - region.base()).div_ceil(PAGE_BYTES)) as usize;
+                if end > region.page_committed.len() {
+                    return 0;
+                }
+                let effective = if guard { ReservationAccess::NoAccess } else { base_access };
+                let mut idx = first;
+                while idx < end {
+                    let committed = region.page_committed[idx];
+                    let run_end = region.page_committed[idx..end].iter()
+                        .position(|&value| value != committed).map_or(end, |n| idx + n);
+                    while idx < run_end {
+                        let offset = idx as u64 * PAGE_BYTES;
+                        let count = if committed {
+                            run_end - idx
+                        } else {
+                            let Ok(count) = commit_base_chunk(env, &mut region.reservation, offset, run_end - idx)
+                                else { return 0 };
+                            // commit_owned publishes RW backing. Record it before the
+                            // fallible protection change so a retry sees the actual pages.
+                            let pages = idx..idx + count;
+                            region.page_committed[pages.clone()].fill(true);
+                            region.page_access[pages.clone()].fill(ReservationAccess::ReadWrite);
+                            region.page_guard[pages].fill(false);
+                            count
                         };
-                        if env.host.commit_owned(&mut region.reservation, off, page).is_err() {
+                        if !region.huge && (committed || effective != ReservationAccess::ReadWrite)
+                            && env.host.protect_reserved(&mut region.reservation, offset,
+                                count as u64 * PAGE_BYTES, effective).is_err()
+                        {
                             return 0;
                         }
-                        region.page_committed[idx] = true;
+                        region.page_access[idx..idx + count].fill(base_access);
+                        region.page_guard[idx..idx + count].fill(guard);
+                        idx += count;
                     }
-                    if !region.huge
-                        && env
-                            .host
-                            .protect_reserved(&mut region.reservation, off, PAGE_BYTES, effective)
-                            .is_err()
-                    {
-                        return 0;
-                    }
-                    region.page_access[idx] = base_access;
-                    region.page_guard[idx] = guard;
                 }
                 page_start
             } else {
@@ -3185,10 +3173,7 @@ fn win32_virtual_protect(
                 return 0;
             }
             let page_start = address & !(PAGE_BYTES - 1);
-            let page_end = address
-                .saturating_add(size as u64)
-                .saturating_add(PAGE_BYTES - 1)
-                & !(PAGE_BYTES - 1);
+            let Some(end_address) = address.checked_add(size as u64) else { return 0 };
             let mut lock = ACTIVE.lock();
             let Some(proc_state) = lock.as_mut() else {
                 return 0;
@@ -3198,43 +3183,35 @@ fn win32_virtual_protect(
                 return 0;
             };
             let first = ((page_start - region.base()) / PAGE_BYTES) as usize;
-            let last = (((page_end - region.base()) / PAGE_BYTES) as usize)
-                .min(region.page_committed.len());
-            if first >= last {
+            let last = (end_address - region.base()).div_ceil(PAGE_BYTES) as usize;
+            if last > region.page_committed.len() || region.page_committed[first..last].contains(&false) {
                 return 0;
             }
             let prev = win32_from_access(region.page_access[first], region.page_guard[first]);
             let want_rwx = (new_protect & 0xFF) == PAGE_EXECUTE_READWRITE;
-            for idx in first..last {
-                if !region.page_committed[idx] {
-                    return 0;
-                }
-                let target_access = if want_rwx
-                    && region.page_access[idx] != ReservationAccess::ReadExecute
-                {
+            let target = |old| {
+                if want_rwx && old != ReservationAccess::ReadExecute {
                     ReservationAccess::ReadWrite
                 } else {
                     base_access
-                };
-                let effective = if guard {
-                    ReservationAccess::NoAccess
-                } else {
-                    target_access
-                };
-                if env
-                    .host
-                    .protect_reserved(
-                        &mut region.reservation,
-                        (idx as u64) * PAGE_BYTES,
-                        PAGE_BYTES,
-                        effective,
-                    )
-                    .is_err()
+                }
+            };
+            let effective = |old| if guard { ReservationAccess::NoAccess } else { target(old) };
+            let mut idx = first;
+            while idx < last {
+                let access = effective(region.page_access[idx]);
+                let end = region.page_access[idx..last].iter()
+                    .position(|&old| effective(old) != access).map_or(last, |n| idx + n);
+                if env.host.protect_reserved(&mut region.reservation, idx as u64 * PAGE_BYTES,
+                    (end - idx) as u64 * PAGE_BYTES, access).is_err()
                 {
                     return 0;
                 }
-                region.page_access[idx] = target_access;
-                region.page_guard[idx] = guard;
+                for old in &mut region.page_access[idx..end] {
+                    *old = target(*old);
+                }
+                region.page_guard[idx..end].fill(guard);
+                idx = end;
             }
             old_protect.write(prev);
             1
@@ -4178,7 +4155,7 @@ fn win32_get_system_time(out: *mut u64) {
                 return;
             }
             let ns = HOST_ENV.get().map_or(0, |env| Host::now_ns(env.host));
-            out.write(134_118_720_000_000_000u64.saturating_add(ns / 100));
+            out.write(FILETIME_AT_BOOT.saturating_add(ns / 100));
         });
     }
 }
@@ -4207,23 +4184,35 @@ fn win32_remove_veh(handle: u64) -> u32 {
     }
 }
 
+fn sleep_until(env: &HostEnv, tid: u64, deadline: u64) {
+    if Host::now_ns(env.host) >= deadline {
+        return;
+    }
+    let token = tid_wait_token(tid);
+    let home = crate::browser_smp::homes().current().ok();
+    while !PROCESS_EXITING.load(Ordering::Acquire) && Host::now_ns(env.host) < deadline {
+        if let (Some(tok), Some(home)) = (&token, &home) {
+            if home.wait(tok, Some(deadline), &mut || !PROCESS_EXITING.load(Ordering::Acquire))
+                == aluminos_scheduler::WaitResult::TimedOut
+            {
+                break;
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 fn win32_sleep(ms: u32) {
     worker_wait(|tid| {
-        let yield_once = || {
+        if ms == 0 {
             if let Ok(home) = crate::browser_smp::homes().current() {
                 home.yield_now();
             } else {
                 core::hint::spin_loop();
             }
-        };
-        if ms == 0 {
-            yield_once();
-            return;
-        }
-        let Some(env) = HOST_ENV.get() else { return };
-        let deadline = Host::now_ns(env.host).saturating_add(u64::from(ms) * 1_000_000);
-        while !worker_exiting(tid) && Host::now_ns(env.host) < deadline {
-            yield_once();
+        } else if let Some(env) = HOST_ENV.get() {
+            sleep_until(env, tid, Host::now_ns(env.host).saturating_add(u64::from(ms) * 1_000_000));
         }
     })
 }
@@ -6044,13 +6033,21 @@ fn win32_nt_delay_execution(_alertable: u8, interval: *const i64) -> u32 {
             interval.read()
         }
     };
-    if raw < 0 {
-        let ms = ((-raw) as u64 / 10_000).min(u32::MAX as u64) as u32;
-        if ms > 0 {
-            win32_sleep(ms);
+    worker_wait(|tid| {
+        if let Some(env) = HOST_ENV.get() {
+            let now = Host::now_ns(env.host);
+            sleep_until(env, tid, nt_delay_deadline(now, raw));
         }
-    }
+    });
     0
+}
+
+fn nt_delay_deadline(now: u64, interval: i64) -> u64 {
+    if interval < 0 {
+        now.saturating_add(interval.unsigned_abs().saturating_mul(100))
+    } else {
+        (interval as u64).saturating_sub(FILETIME_AT_BOOT).saturating_mul(100)
+    }
 }
 
 fn win32_invalid_handle_4(_a: u64, _b: u64, _c: u64, _d: u64) -> u64 {
@@ -7244,6 +7241,15 @@ pub(crate) mod cp2077 {
 #[cfg(test)]
 mod cp2077_resolution_tests {
     use super::*;
+
+    #[test]
+    fn nt_delays_use_filetime_ticks_and_preserve_fractional_milliseconds() {
+        let now = 1_234_567;
+        assert_eq!(nt_delay_deadline(now, -5_000), now + 500_000);
+        assert_eq!(nt_delay_deadline(now, (FILETIME_AT_BOOT + 20_000) as i64), 2_000_000);
+        assert_eq!(nt_delay_deadline(now, 1), 0);
+        assert_eq!(nt_delay_deadline(now, i64::MIN), u64::MAX);
+    }
 
     #[test]
     fn handle_information_accepts_live_and_exited_threads_without_consuming_events() {

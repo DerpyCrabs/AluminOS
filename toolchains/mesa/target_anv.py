@@ -308,7 +308,7 @@ def run(work, sdk, env):
     write_changed(out / 'common/intel_gem.h', native_address_header(
         (source / 'src/intel/common/intel_gem.h').read_text()).encode())
     write_changed(out / 'anv_instance.c', adapt_instance((upstream / 'anv_instance.c').read_text()).encode())
-    for name in ('anv_native.h', 'anv_native_memory.h', 'anv_native_table.h', 'anv_native_state.c', 'anv_native_import.c', 'anv_native_wait.h',
+    for name in ('anv_native.h', 'anv_native_memory.h', 'native_completion_event.h', 'anv_native_table.h', 'anv_native_state.c', 'anv_native_import.c', 'anv_native_wait.h',
                  'anv_native_physical.c', 'anv_native_device.h', 'native_triangle_pixels.h', 'nvk_native_sync.h', 'intel_native_device.h'):
         write_changed(out / name, (here / name).read_bytes())
     xml = source / 'src/vulkan/registry/vk.xml'

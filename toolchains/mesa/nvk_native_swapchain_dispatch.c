@@ -19,6 +19,7 @@ struct native_swapchain {
    struct aluminos_wsi_consumer consumer;
    struct aluminos_wsi_chain *chain;
    mtx_t mutex;
+   const VkSubmitInfo *present_submit; /* borrowed under the same mutex */
    const VkPresentRegionKHR *region; /* borrowed under mutex during chain_present */
 };
 static struct native_swapchain *swapchain(VkSwapchainKHR handle) {return (void *)(uintptr_t)handle;}
@@ -40,7 +41,7 @@ static VkResult submit_image(void *context,VkQueue queue,VkImage image,uint32_t 
    if (count) return VK_ERROR_INITIALIZATION_FAILED; /* QueuePresent consumes the batch waits exactly once. */
    struct native_swapchain *s=context;
    if (s->consumer.submit_region)
-      return s->consumer.submit_region(s->consumer.context,queue,image,receipt,s->region);
+      return s->consumer.submit_region(s->consumer.context,queue,image,receipt,s->region,s->present_submit);
    return s->consumer.submit(s->consumer.context,queue,image,receipt);
 }
 static VkResult poll_image(void *context,uint64_t receipt)
@@ -196,29 +197,39 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
       return VK_ERROR_FEATURE_NOT_PRESENT;
    if (regions && (regions->swapchainCount != info->swapchainCount || !regions->pRegions))
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (info->waitSemaphoreCount) {
-      VkPipelineStageFlags *stages=calloc(info->waitSemaphoreCount,sizeof(*stages));
+   bool fuse = info->swapchainCount == 1 && swapchain(info->pSwapchains[0])->consumer.submit_region;
+   VkPipelineStageFlags single_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   VkPipelineStageFlags *stages = &single_stage;
+   if (info->waitSemaphoreCount > 1) {
+      stages = calloc(info->waitSemaphoreCount,sizeof(*stages));
       if (!stages) return VK_ERROR_OUT_OF_HOST_MEMORY;
       for (uint32_t i=0;i<info->waitSemaphoreCount;i++) stages[i]=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-      VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=info->waitSemaphoreCount,
-                          .pWaitSemaphores=info->pWaitSemaphores,.pWaitDstStageMask=stages};
-      overall=device->dispatch_table.QueueSubmit(queue,1,&submit,VK_NULL_HANDLE);
-      free(stages);
    }
+   VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
+   if (info->waitSemaphoreCount) {
+      submit.waitSemaphoreCount=info->waitSemaphoreCount;
+      submit.pWaitSemaphores=info->pWaitSemaphores;
+      submit.pWaitDstStageMask=stages;
+      if (!fuse) overall=device->dispatch_table.QueueSubmit(queue,1,&submit,VK_NULL_HANDLE);
+   }
+   VkSubmitInfo empty_submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
    const VkResult submit_result=overall;
    for (uint32_t i=0;i<info->swapchainCount;i++) {
       struct native_swapchain *s=swapchain(info->pSwapchains[i]);
       VkResult result=submit_result<0 ? submit_result : VK_ERROR_INITIALIZATION_FAILED;
       if (submit_result>=0 && s->device==handle) {
          mtx_lock(&s->mutex);
+         s->present_submit = fuse ? &submit : &empty_submit;
          s->region = regions ? &regions->pRegions[i] : NULL;
          result=aluminos_wsi_chain_present(s->chain,queue,info->pImageIndices[i],0,NULL);
          s->region = NULL;
+         s->present_submit = NULL;
          mtx_unlock(&s->mutex);
       }
       if (info->pResults) info->pResults[i]=result;
       if (result<0 && overall>=0) overall=result;
    }
+   if (stages != &single_stage) free(stages);
    return overall;
 }
 

@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include "nvk_native_swapchain_dispatch.c"
 
-static unsigned allocations,images,connections,wait_batches,owned_created,owned_destroyed,prepared,wait_calls;
+static unsigned allocations,images,connections,wait_batches,fenced_batches,owned_created,owned_destroyed,prepared,wait_calls;
 static VkResult submit_result=VK_SUCCESS;
 static void *VKAPI_CALL allocate(void *p,size_t n,size_t align,VkSystemAllocationScope scope) {
    (void)p;(void)align;(void)scope; allocations++; return malloc(n);
@@ -15,8 +15,12 @@ VkResult aluminos_nvk_swapchain_image_create(VkDevice d,const VkImageCreateInfo 
 }
 void aluminos_nvk_swapchain_image_destroy(VkDevice d,VkImage i,VkDeviceMemory m) {(void)d;assert(i&&m&&images);images--;}
 static VkResult VKAPI_CALL submit(VkQueue q,uint32_t count,const VkSubmitInfo *info,VkFence fence) {
-   assert(q && count==1 && !fence && !info->commandBufferCount && info->waitSemaphoreCount==1);
-   assert(info->pWaitDstStageMask[0]==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);wait_batches++;return submit_result;
+   assert(q && count==1 && !info->commandBufferCount);
+   assert(info->waitSemaphoreCount==(fence ? 2u : 1u));
+   for (uint32_t i=0;i<info->waitSemaphoreCount;i++)
+      assert(info->pWaitSemaphores[i] && info->pWaitDstStageMask[i]==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+   if (fence) fenced_batches++; else wait_batches++;
+   return submit_result;
 }
 struct owner {unsigned leases,submitted,waits; uint64_t completed,last_wait_receipt; VkResult wait_result; bool fail,owned,prepared;};
 static VkResult retain(void *p) {((struct owner *)p)->leases++;return VK_SUCCESS;}
@@ -44,7 +48,8 @@ static VkResult wait_retired(void *p,uint64_t receipt,uint64_t timeout) {
    if(o->wait_result==VK_SUCCESS)o->completed=receipt;
    return o->wait_result;
 }
-static VkResult consume_region(void *p,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region) {
+static VkResult consume_region(void *p,VkQueue queue,VkImage image,uint64_t *receipt,const VkPresentRegionKHR *region,const VkSubmitInfo *info) {
+   assert(submit(queue,1,info,(VkFence)(uintptr_t)1)==VK_SUCCESS);
    assert(region && region->rectangleCount == 1);
    const VkRectLayerKHR *r = region->pRectangles;
    assert(r->offset.x == 7 && r->offset.y == 11 && r->extent.width == 16 && r->extent.height == 32 && !r->layer);
@@ -89,8 +94,11 @@ int main(void) {
    VkPresentRegionsKHR regions = {.sType=VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR,.swapchainCount=1,.pRegions=&region};
    present.pNext=&regions;
    swapchain(chains[0])->consumer.submit_region=consume_region;
+   struct vk_semaphore second_sem={.base={&device},.type=VK_SEMAPHORE_TYPE_BINARY};
+   VkSemaphore waits[]={sem,(VkSemaphore)(uintptr_t)&second_sem};
+   present.waitSemaphoreCount=2; present.pWaitSemaphores=waits;
    present.swapchainCount=1;
-   assert(nvk_QueuePresentKHR(q,&present)==VK_SUCCESS && owners[0].submitted==1 && wait_batches==2);
+   assert(nvk_QueuePresentKHR(q,&present)==VK_SUCCESS && owners[0].submitted==1 && wait_batches==1 && fenced_batches==1);
    uint32_t index=99;
    assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
    uint32_t count=0;
@@ -107,6 +115,7 @@ int main(void) {
    assert(nvk_AcquireNextImageKHR(d,chains[1],0,sem,VK_NULL_HANDLE,&index)==VK_NOT_READY && index==99);
    assert(nvk_AcquireNextImageKHR(d,chains[1],UINT64_MAX,sem,VK_NULL_HANDLE,&index)==VK_ERROR_FEATURE_NOT_PRESENT && index==99);
    assert(!owners[1].waits && !device.lost);
+   present.pNext=NULL; present.swapchainCount=2; present.waitSemaphoreCount=1;
    submit_result=VK_ERROR_DEVICE_LOST;
    assert(nvk_QueuePresentKHR(q,&present)==VK_ERROR_DEVICE_LOST && results[0]==VK_ERROR_DEVICE_LOST && owners[0].submitted==1);
    /* Missing or failed retirement notification must quarantine the complete

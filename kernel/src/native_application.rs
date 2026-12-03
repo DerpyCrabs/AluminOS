@@ -65,8 +65,9 @@ static UI_OWNER:AtomicU64=AtomicU64::new(0);
 #[repr(C)] struct Consumer {context:*mut c_void,submit:unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64)->i32,poll:unsafe extern "C" fn(*mut c_void,u64)->i32,disconnect:unsafe extern "C" fn(*mut c_void)->i32,
  create_image:Option<unsafe extern "C" fn(*mut c_void,*const c_void,*mut u64,*mut u64)->i32>,
  destroy_image:Option<unsafe extern "C" fn(*mut c_void,u64,u64)>,prepare_destroy:Option<unsafe extern "C" fn(*mut c_void)->i32>,
- wait_retired:Option<unsafe extern "C" fn(*mut c_void,u64,u64)->i32>}
-const _:()=assert!(core::mem::size_of::<Consumer>()==8*core::mem::size_of::<usize>());
+ wait_retired:Option<unsafe extern "C" fn(*mut c_void,u64,u64)->i32>,
+ submit_region:Option<unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64,*const c_void,*const c_void)->i32>}
+const _:()=assert!(core::mem::size_of::<Consumer>()==9*core::mem::size_of::<usize>());
 #[repr(C)] struct SurfaceOwner {owner:*mut c_void,retain:unsafe extern "C" fn(*mut c_void)->i32,release:unsafe extern "C" fn(*mut c_void),snapshot:unsafe extern "C" fn(*mut c_void,*mut Extent)->i32,connect:unsafe extern "C" fn(*mut c_void,*mut c_void,*const c_void,*mut Consumer)->i32,immediate_present:u32,mailbox_present:u32}
 unsafe extern "C" {
  fn aluminos_nvk_owner_create(owner:*mut c_void,ops:*const Operations)->*mut c_void;
@@ -129,7 +130,7 @@ pub(crate) fn start_intel(gpu:Box<crate::intel_memory::Retained>,inputs:Vec<crat
 }
 pub(crate) fn start_desktop(scanout:Option<usize>,owner:*mut c_void,snapshot:crate::intel_application::Snapshot,mode:Output,frames:&'static crate::frame_owner::Frames) {
  let output=scanout.map_or(core::ptr::null_mut(), |context| unsafe { aluminos_anv_output_create(context as *const c_void) });
- let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output,intel:true},immediate_present:false});
+ let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Desktop{output,intel:true},immediate_present:true});
  install(Graphics::Desktop{owner,snapshot,output},&INTEL_PROVIDER,alloc::vec![screen],Vec::new(),frames);
 }
 pub(crate) fn start_nvidia_desktop(owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo,mode:Output,frames:&'static crate::frame_owner::Frames){
@@ -275,17 +276,18 @@ unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_co
 unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
 unsafe extern "C" fn snapshot(p:*mut c_void,e:*mut Extent)->i32 {let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}let g=w.bounds();unsafe{e.write(Extent{width:g.width,height:g.height})};0}
 struct Connection{inner:Consumer,screen:Arc<Screen>}
-unsafe extern "C" fn submit(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.submit)(c.inner.context,q,i,r)}}
-unsafe extern "C" fn poll(p:*mut c_void,r:u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.poll)(c.inner.context,r)}}
+unsafe extern "C" fn submit(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.submit)(c.inner.context,q,i,r)}}
+unsafe extern "C" fn poll(p:*mut c_void,r:u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.poll)(c.inner.context,r)}}
 unsafe extern "C" fn disconnect(p:*mut c_void)->i32 {
  let c=unsafe{&*p.cast::<Connection>()};let result=unsafe{(c.inner.disconnect)(c.inner.context)};
  if result!=0{return result;} // Quarantine the connection and screen with its GPU backing.
  let c=unsafe{Box::from_raw(p.cast::<Connection>())};c.screen.release();0
 }
-unsafe extern "C" fn create_image(p:*mut c_void,i:*const c_void,image:*mut u64,memory:*mut u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.create_image.unwrap())(c.inner.context,i,image,memory)}}
-unsafe extern "C" fn destroy_image(p:*mut c_void,image:u64,memory:u64){let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.destroy_image.unwrap())(c.inner.context,image,memory)}}
-unsafe extern "C" fn prepare_destroy(p:*mut c_void)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.prepare_destroy.unwrap())(c.inner.context)}}
-unsafe extern "C" fn wait_retired(p:*mut c_void,receipt:u64,timeout:u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.wait_retired.unwrap())(c.inner.context,receipt,timeout)}}
+unsafe extern "C" fn create_image(p:*mut c_void,i:*const c_void,image:*mut u64,memory:*mut u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.create_image.unwrap())(c.inner.context,i,image,memory)}}
+unsafe extern "C" fn destroy_image(p:*mut c_void,image:u64,memory:u64){unsafe{let c=&*p.cast::<Connection>();(c.inner.destroy_image.unwrap())(c.inner.context,image,memory)}}
+unsafe extern "C" fn prepare_destroy(p:*mut c_void)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.prepare_destroy.unwrap())(c.inner.context)}}
+unsafe extern "C" fn wait_retired(p:*mut c_void,receipt:u64,timeout:u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.wait_retired.unwrap())(c.inner.context,receipt,timeout)}}
+unsafe extern "C" fn submit_region(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64,region:*const c_void,sub:*const c_void)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.submit_region.unwrap())(c.inner.context,q,i,r,region,sub)}}
 unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:*mut Consumer)->i32 {
  let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}
  let screen=w.output();let g=w.bounds();if !matches!(screen.presenter,Presenter::Desktop{..}) && (g.width!=screen.mode.geometry.width || g.height!=screen.mode.geometry.height){return -3;}
@@ -310,7 +312,8 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
  let destroy_image=inner.destroy_image.map(|_|destroy_image as unsafe extern "C" fn(*mut c_void,u64,u64));
  let prepare_destroy=inner.prepare_destroy.map(|_|prepare_destroy as unsafe extern "C" fn(*mut c_void)->i32);
  let wait_retired=inner.wait_retired.map(|_|wait_retired as unsafe extern "C" fn(*mut c_void,u64,u64)->i32);
- let c=Box::new(Connection{inner,screen});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect,create_image,destroy_image,prepare_destroy,wait_retired})};0
+ let submit_region=inner.submit_region.map(|_|submit_region as unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64,*const c_void,*const c_void)->i32);
+ let c=Box::new(Connection{inner,screen});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect,create_image,destroy_image,prepare_destroy,wait_retired,submit_region})};0
 }
 unsafe extern "C" fn surface_owner(id:u64,out:*mut c_void)->i32 {
  let out=out.cast::<SurfaceOwner>();

@@ -23,6 +23,8 @@ struct aluminos_anv_owner {
    pthread_mutex_t mutex;
    void *context;
    struct anv_native_memory_ops ops;
+   struct aluminos_completion_event_handle render_event;
+   _Atomic bool poll_contended;
    struct allocation *allocations;
    uint32_t next_handle;
    uint64_t next_sequence, pending_render, previous_render, retired_render;
@@ -39,14 +41,24 @@ find(struct aluminos_anv_owner *owner, uint32_t handle)
       if (a->handle == handle) return a;
    return NULL;
 }
+static void
+unlock_owner(struct aluminos_anv_owner *owner)
+{
+   pthread_mutex_unlock(&owner->mutex);
+   if (owner->render_event.owner && atomic_load(&owner->poll_contended) &&
+       atomic_exchange(&owner->poll_contended, false))
+      owner->render_event.ops->notify(owner->render_event.owner);
+}
 static enum anv_native_status
 finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
 {
    if (status == ANV_NATIVE_LOST || (unsigned)status > ANV_NATIVE_LOST) {
-      owner->device_status = ANV_NATIVE_LOST;
+      if (atomic_exchange(&owner->device_status, ANV_NATIVE_LOST) != ANV_NATIVE_LOST &&
+          owner->render_event.owner)
+         owner->render_event.ops->notify(owner->render_event.owner);
       status = ANV_NATIVE_LOST;
    }
-   pthread_mutex_unlock(&owner->mutex);
+   unlock_owner(owner);
    return status;
 }
 static enum anv_native_status
@@ -149,12 +161,29 @@ aluminos_anv_owner_create(void *context, const struct anv_native_memory_ops *ops
    if (pthread_mutex_init(&owner->mutex, NULL)) { free(owner); return NULL; }
    owner->context = context;
    owner->ops = *ops;
+   atomic_init(&owner->poll_contended, false);
    atomic_init(&owner->pipeline, ops->submit_render && ops->poll_render);
    atomic_init(&owner->device_status, ANV_NATIVE_INVALID);
    owner->next_handle = 1;
    owner->next_sequence = 1;
    return owner;
 }
+struct aluminos_anv_owner *
+aluminos_anv_owner_create_with_event(void *context, const struct anv_native_memory_ops *ops,
+                                     struct aluminos_completion_event_handle event)
+{
+   struct aluminos_anv_owner *owner = aluminos_anv_owner_create(context, ops);
+   if (owner) owner->render_event = event;
+   else event.ops->release(event.owner);
+   return owner;
+}
+
+struct aluminos_completion_event_handle
+aluminos_anv_render_event(const struct aluminos_anv_owner *owner)
+{
+   return owner->render_event;
+}
+
 enum anv_native_status
 aluminos_anv_owner_destroy(struct aluminos_anv_owner *owner)
 {
@@ -164,6 +193,7 @@ aluminos_anv_owner_destroy(struct aluminos_anv_owner *owner)
    if (owner->allocations || owner->claimed || owner->zero_size) return finish(owner, ANV_NATIVE_BUSY);
    pthread_mutex_unlock(&owner->mutex);
    if (pthread_mutex_destroy(&owner->mutex)) return ANV_NATIVE_BUSY;
+   if (owner->render_event.owner) owner->render_event.ops->release(owner->render_event.owner);
    free(owner);
    return ANV_NATIVE_OK;
 }
@@ -274,7 +304,7 @@ aluminos_anv_memory_import_read(struct aluminos_anv_owner *dst, struct aluminos_
    if (status != ANV_NATIVE_OK) return status;
    status = enter(second);
    if (status != ANV_NATIVE_OK) {
-      pthread_mutex_unlock(&first->mutex);
+      unlock_owner(first);
       return status;
    }
 
@@ -299,7 +329,7 @@ aluminos_anv_memory_import_read(struct aluminos_anv_owner *dst, struct aluminos_
          }
       }
    }
-   pthread_mutex_unlock(&src->mutex);
+   unlock_owner(src);
    return finish(dst, status);
 }
 enum anv_native_status
@@ -477,6 +507,12 @@ aluminos_anv_poll_render(struct aluminos_anv_owner *owner, uint64_t receipt)
 {
    if (!owner || !receipt) return ANV_NATIVE_INVALID;
    int lock = pthread_mutex_trylock(&owner->mutex);
+   if (lock == EBUSY && owner->render_event.owner) {
+      /* A busy lock can hide an already completed receipt. Request a wake
+       * on unlock, then retry in case the holder has already released it. */
+      atomic_store(&owner->poll_contended, true);
+      lock = pthread_mutex_trylock(&owner->mutex);
+   }
    if (lock == EBUSY) return ANV_NATIVE_BUSY;
    if (lock) return ANV_NATIVE_LOST;
    if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
