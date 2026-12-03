@@ -57,6 +57,7 @@ struct Record{token:u64,pat:u8,buffer:Rc<Buffer>,writable:bool,address:Option<u6
 pub struct AddressSpace {
     records: Vec<Record>,
     zero: Option<crate::intel_ppgtt::ZeroRange>,
+    tree: crate::intel_ppgtt::LiveTree,
     sequence: u64,
 }
 pub struct Provider<'a>{
@@ -69,12 +70,20 @@ pub struct Provider<'a>{
     records:Vec<Record>,next_token:u64,
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
+    tree:crate::intel_ppgtt::LiveTree,
+    dirty_pages:Vec<usize>,
+    tlb_dirty:bool,
+    wake:Option<gt::RenderWake>,
+    wake_hold_until:u64,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
     boosted:bool,boost_hold_until:u64,waitboosts:u64,
     scanout_slots:ggtt::ScanoutSlots,
     prefix_receipt:Option<u64>, consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
+const WAKE_HOLD_NS: u64 = 20_000_000;
+const BOOST_HOLD_NS: u64 = 250_000_000;
+
 impl<'a> Provider<'a>{
     pub fn new(memory:&'a mut Memory,device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost)->Result<Self,Error>{
@@ -91,11 +100,25 @@ impl<'a> Provider<'a>{
             interrupts:None,
             records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
-            zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
+            zero_page:Some(zero.publish()),zero:None,
+            tree:crate::intel_ppgtt::LiveTree::default(),
+            dirty_pages:Vec::new(),
+            tlb_dirty:false,
+            wake:None,
+            wake_hold_until:0,
+            base_sequence,client_sequence:0,
             disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,consecutive_seals:0,render_pairs:0,overlapped_pairs:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
+    }
+    fn release_wake(&mut self) -> Result<(), Error> {
+        if let Some(wake) = self.wake.take() {
+            let mut bus = Registers { device: self.device, window: None, base: 0, pending_reads: 0, host: self.host };
+            wake.release(&mut bus).map_err(Error::Wake)?;
+        }
+        self.wake_hold_until = 0;
+        Ok(())
     }
     pub fn enable_irq_wait(&mut self)->Result<(),Error>{
         let route=self.route.as_ref().ok_or(Error::Io(HostError::Denied))?;
@@ -118,7 +141,7 @@ impl<'a> Provider<'a>{
         let queue=self.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let start=self.host.now_ns();
         loop {
-            let sent=gt::with_forcewake(&mut bus,|regs|{
+            let sent=gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut self.memory.ct,registers:regs};
                 Ok(queue.try_set_min_frequency(&mut io,if boost{max}else{min},&mut self.ct_send))
             }).map_err(Error::Wake)?.map_err(Error::Ct)?;
@@ -126,7 +149,7 @@ impl<'a> Provider<'a>{
                 self.boosted=boost;
                 if boost{
                     self.waitboosts+=1;
-                    self.boost_hold_until=self.host.now_ns().saturating_add(50_000_000);
+                    self.boost_hold_until=self.host.now_ns().saturating_add(BOOST_HOLD_NS);
                 }else{
                     self.boost_hold_until=0;
                 }
@@ -158,6 +181,8 @@ impl<'a> Provider<'a>{
     }
     /// Exchange the active PPGTT at an idle boundary. DMA buffers stay owned
     /// throughout the replacement and the required heavy TLB invalidation.
+    /// Each client retains its disjoint PPGTT sub-tree in `memory.ppgtt`, so
+    /// switching spaces copies and flushes only the 4 KiB PML4 root page.
     pub fn exchange_space(&mut self, other: &mut AddressSpace) -> Result<(), i32> {
         if self.lost {return Err(LOST);}
         let queue = &self.memory.rcs_queue;
@@ -165,13 +190,25 @@ impl<'a> Provider<'a>{
             return Err(BUSY);
         }
         let last = queue.last_sequence().ok_or(INVALID)?;
+        self.tree.save_root(self.memory.ppgtt_staging.as_bytes());
         core::mem::swap(&mut self.records, &mut other.records);
-        let status = self.mappings(None).map_or_else(|error| error, |maps| self.update(&maps, other.zero));
+        core::mem::swap(&mut self.zero, &mut other.zero);
+        core::mem::swap(&mut self.tree, &mut other.tree);
+        let status = if self.tree.activate_root(self.memory.ppgtt_staging.as_bytes_mut()) {
+            self.dirty_pages.clear();
+            self.dirty_pages.push(0);
+            self.publish_dirty_pages(true)
+        } else {
+            let zero = self.zero;
+            self.mappings(None).map_or_else(|error| error, |maps| self.rebuild_tree(&maps, zero))
+        };
         if status != OK {
+            core::mem::swap(&mut self.tree, &mut other.tree);
+            core::mem::swap(&mut self.zero, &mut other.zero);
             core::mem::swap(&mut self.records, &mut other.records);
+            let _ = self.tree.activate_root(self.memory.ppgtt_staging.as_bytes_mut());
             return Err(status);
         }
-        core::mem::swap(&mut self.zero, &mut other.zero);
         core::mem::swap(&mut self.client_sequence, &mut other.sequence);
         self.base_sequence = last.saturating_sub(self.client_sequence);
         Ok(())
@@ -209,9 +246,12 @@ impl<'a> Provider<'a>{
         let memory=&mut self.memory;
         let scratch=(!install).then(||memory.scratch.address().get());
         let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
-        // GGTT programming needs the GT awake. The display can keep scanning
-        // the published mapping after this register transaction finishes.
-        let wake=match gt::RenderWake::acquire(&mut bus){Ok(wake)=>wake,Err(e)=>return Err(self.fail(Error::Wake(e)))};
+        // GGTT programming needs the GT awake. Reuse the retained wake lease
+        // when active so we never clobber an active render wake.
+        let temp_wake=if self.wake.is_none() {
+            match gt::RenderWake::acquire(&mut bus){Ok(w)=>Some(w),Err(e)=>return Err(self.fail(Error::Wake(e)))}
+        } else { None };
+        let active_wake = self.wake.as_ref().or(temp_wake.as_ref());
         let result=(||{
             ggtt::write_range(&mut bus,memory.geometry,mapping,scratch).map_err(|e|match e{
                 ggtt::InstallError::Layout(_)=>Error::Io(HostError::Denied),
@@ -219,7 +259,7 @@ impl<'a> Provider<'a>{
             })?;
             let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
             let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
-            gt::RenderWake::with(Some(&wake),&mut bus,|regs|{
+            gt::RenderWake::with(active_wake,&mut bus,|regs|{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut memory.ct,registers:regs};
                 Ok(queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::GuC,&mut io,&mut self.ct_send,&mut self.ct_recv,&mut out))
             }).map_err(Error::Wake)?.map_err(Error::Ct)?;
@@ -231,34 +271,68 @@ impl<'a> Provider<'a>{
             }
             Ok(())
         })();
-        let release=wake.release(&mut bus).map_err(Error::Wake);
+        let release = if let Some(wake) = temp_wake {
+            wake.release(&mut bus).map_err(Error::Wake)
+        } else { Ok(()) };
         if let Err(e)=result.and(release){return Err(self.fail(e));}
         self.scanout_slots.published(base,bytes,install);
         self.records[index].scanout=install.then_some(base);
         Ok(())
     }
-    fn update(&mut self,mappings:&[crate::intel_ppgtt::Mapping],zero:Option<crate::intel_ppgtt::ZeroRange>)->i32{
-        let result=(||{
-            let memory=&mut self.memory;
-            let registers=self.device.bar_window(0,0,65536)?;
-            let mut bus=Registers{device:self.device,window:Some(registers),base:0,pending_reads:0,host:self.host};
-            let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+    fn rebuild_tree(&mut self, mappings: &[crate::intel_ppgtt::Mapping], zero: Option<crate::intel_ppgtt::ZeroRange>) -> i32 {
+        let root = self.memory.ppgtt.address().get();
+        match self.tree.rebuild(self.memory.ppgtt_staging.as_bytes_mut(), root, mappings, zero, &mut self.dirty_pages) {
+            Ok(()) => self.publish_dirty_pages(true),
+            Err(crate::intel_ppgtt::Error::Capacity) => NOMEM,
+            Err(_) => INVALID,
+        }
+    }
+    fn publish_dirty_pages(&mut self, invalidate_now: bool) -> i32 {
+        if self.dirty_pages.is_empty() && !invalidate_now {
+            return OK;
+        }
+        let result = (|| {
+            let memory = &mut self.memory;
+            let registers = self.device.bar_window(0, 0, 65536)?;
+            let mut bus = Registers { device: self.device, window: Some(registers), base: 0, pending_reads: 0, host: self.host };
+            if self.wake.is_none() {
+                self.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
+            }
+            self.wake_hold_until = self.host.now_ns().saturating_add(WAKE_HOLD_NS);
+            let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
             disable_vcs(memory, &mut bus, &mut self.ct_send, &mut self.ct_recv, &mut out)?;
-            let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
-            let root=memory.ppgtt.address().get();
-            let mut io=PpgttIo{tables:&mut memory.ppgtt,ct:&mut memory.ct,queue,registers:&mut bus,
-                send:&mut self.ct_send,recv:&mut self.ct_recv,out:&mut out,already_disabled:self.disabled};
-            Ok(memory.ppgtt_updates.replace(&mut io,memory.ppgtt_staging.as_bytes_mut(),root,mappings,zero))
+            let queue = memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+            let mut io = PpgttIo {
+                tables: &mut memory.ppgtt,
+                ct: &mut memory.ct,
+                queue,
+                registers: &mut bus,
+                send: &mut self.ct_send,
+                recv: &mut self.ct_recv,
+                out: &mut out,
+                already_disabled: self.disabled,
+                held_wake: self.wake.as_ref(),
+            };
+            use crate::intel_ppgtt::UpdateIo;
+            let disabled = io.disable()?;
+            if !self.dirty_pages.is_empty() {
+                io.publish_pages(memory.ppgtt_staging.as_bytes(), &self.dirty_pages)?;
+            }
+            if invalidate_now {
+                let _ = io.invalidate()?;
+                self.tlb_dirty = false;
+            } else {
+                self.tlb_dirty = true;
+            }
+            Ok(disabled)
         })();
-        match result{
-            Ok(Ok((disabled,_)))=>{
-                if let Some(reply)=disabled{self.memory.owner_disabled=Some(reply);}
-                self.disabled=true;OK
-            },
-            Ok(Err(crate::intel_ppgtt::UpdateError::Build(crate::intel_ppgtt::Error::Capacity)))=>NOMEM,
-            Ok(Err(crate::intel_ppgtt::UpdateError::Build(_)))=>INVALID,
-            Ok(Err(crate::intel_ppgtt::UpdateError::Lost))=>self.fail(Error::Io(HostError::Denied)),
-            Ok(Err(crate::intel_ppgtt::UpdateError::Io(e)))|Err(e)=>self.fail(e),
+        match result {
+            Ok(disabled) => {
+                if let Some(reply) = disabled { self.memory.owner_disabled = Some(reply); }
+                self.disabled = true;
+                OK
+            }
+            Err(e) => self.fail(e),
         }
     }
     pub fn flip_event(&mut self,pipe:usize)->Result<Option<(alloc::sync::Arc<crate::completion_event::Event>,u64)>,Error>{
@@ -293,6 +367,7 @@ impl<'a> Provider<'a>{
             crate::application_runtime::output(alloc::format!("AluminOS: Intel GuC waitboosts={} active={} range-mhz={:?}\n",self.waitboosts,self.boosted,self.memory.slpc_range_mhz).as_bytes());
             crate::application_runtime::output(alloc::format!("AluminOS: Intel render pairs={} first-fence-pending-after-second-kick={}\n",self.render_pairs,self.overlapped_pairs).as_bytes());
         }
+        self.release_wake()?;
         self.cleanup_irq()?;
         // SAFETY: the zero reservation was removed with heavy invalidation;
         // no allocation or C mapping ever exposes the private zero page.
@@ -303,6 +378,7 @@ impl<'a> Provider<'a>{
 impl Drop for Provider<'_>{
     fn drop(&mut self){
         if self.set_boost(false).is_err(){self.memory.render_lost=true;}
+        if self.release_wake().is_err(){self.memory.render_lost=true;}
         if self.cleanup_irq().is_err(){self.memory.render_lost=true;}
         // DeviceBuffer retains backing on every unfinished or failed path.
     }
@@ -356,16 +432,55 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
     let Some(index)=p.records.iter().position(|r|r.token==token)else{return INVALID;};
     if address==0 || address%4096!=0 || address>=1<<48 ||
         p.records[index].address.is_some() || bytes!=p.records[index].buffer.len() as u64 || pat!=p.records[index].pat{return INVALID;}
-    let mappings=match p.mappings(Some((token,Some(address)))){Ok(m)=>m,Err(e)=>return e};
-    let result=p.update(&mappings,p.zero);
+    let Some(end) = address.checked_add(bytes).filter(|&e| e <= (1 << 48)) else { return INVALID; };
+    for r in &p.records {
+        if let Some(gpu) = r.address && address < gpu + r.buffer.len() as u64 && gpu < end {
+            return INVALID;
+        }
+    }
+    let mapping = crate::intel_ppgtt::Mapping {
+        gpu: address,
+        dma: p.records[index].buffer.address().get(),
+        bytes,
+        writable: p.records[index].writable,
+        pat,
+    };
+    let result = if p.tree.is_initialized() {
+        let root = p.memory.ppgtt.address().get();
+        match p.tree.map_incremental(p.memory.ppgtt_staging.as_bytes_mut(), root, mapping, &mut p.dirty_pages) {
+            Ok(touched_zero) => p.publish_dirty_pages(touched_zero),
+            Err(crate::intel_ppgtt::Error::Capacity) => {
+                match p.mappings(Some((token, Some(address)))) {
+                    Ok(m) => p.rebuild_tree(&m, p.zero),
+                    Err(e) => e,
+                }
+            }
+            Err(_) => INVALID,
+        }
+    } else {
+        match p.mappings(Some((token, Some(address)))) {
+            Ok(m) => p.rebuild_tree(&m, p.zero),
+            Err(e) => e,
+        }
+    };
     if result==OK{p.records[index].address=Some(address);}result
 }
 unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     let index=match bound_index(&p.records,token,address,bytes){Ok(i)=>i,Err(e)=>return e};
-    let mappings=match p.mappings(Some((token,None))){Ok(m)=>m,Err(e)=>return e};
-    let result=p.update(&mappings,p.zero);
+    let result = if p.tree.is_initialized() {
+        let root = p.memory.ppgtt.address().get();
+        match p.tree.unmap_incremental(p.memory.ppgtt_staging.as_bytes_mut(), root, address, bytes, &mut p.dirty_pages) {
+            Ok(()) => p.publish_dirty_pages(true),
+            Err(_) => INVALID,
+        }
+    } else {
+        match p.mappings(Some((token, None))) {
+            Ok(m) => p.rebuild_tree(&m, p.zero),
+            Err(e) => e,
+        }
+    };
     if result==OK{p.records[index].address=None;}result
 }
 fn bound_index(records: &[Record], token: u64, address: u64, bytes: u64) -> Result<usize,i32> {
@@ -388,7 +503,7 @@ unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,instal
     let zero=if install{Some(crate::intel_ppgtt::ZeroRange{gpu:address,bytes,
         page_dma:p.zero_page.as_ref().unwrap().address().get()})}else{None};
     let mappings=match p.mappings(None){Ok(m)=>m,Err(e)=>return e};
-    let result=p.update(&mappings,zero);if result==OK{p.zero=zero;}result
+    let result=p.rebuild_tree(&mappings,zero);if result==OK{p.zero=zero;}result
 }
 unsafe extern "C" fn execute(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32{
     unsafe { execute_engine(context,address,bytes,sequence,out,false,false) }
@@ -438,13 +553,30 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         let memory=&mut p.memory;
         let mut bus=Registers{device:p.device,window:None,base:0,pending_reads:0,host:p.host};
         let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+        if submission.is_some() {
+            if p.wake.is_none() {
+                p.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
+            }
+            p.wake_hold_until = p.host.now_ns().saturating_add(WAKE_HOLD_NS);
+            if p.tlb_dirty {
+                let queue = memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+                let mut inv = None;
+                gt::RenderWake::with(p.wake.as_ref(), &mut bus, |registers| {
+                    let mut io = CtIo { notify: crate::intel_guc_mmio::NOTIFY, memory: &mut memory.ct, registers };
+                    inv = Some(queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::Engines, &mut io, &mut p.ct_send, &mut p.ct_recv, &mut out));
+                    Ok(())
+                }).map_err(Error::Wake)?;
+                inv.ok_or(Error::Io(HostError::Denied))?.map_err(Error::Ct)?;
+                p.tlb_dirty = false;
+            }
+        }
         let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let irq_event=p.interrupts.as_ref().map(|registration|registration.interrupt_event());
         let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
             fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,registers:&mut bus,
             interrupts:&mut p.irq_sources,route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
             irq_event:irq_event.as_deref(),
-            first:!memory.scheduled,resume:p.disabled};
+            first:!memory.scheduled,resume:p.disabled,held_wake:p.wake.as_ref()};
         let queue=&mut memory.rcs_queue;
         if submission.is_none() && queue.pending_sequence().is_none() && queue.prefix_sequence().is_some() {
             queue.seal_prefix(&mut io,0x07400000).map_err(|error|match error{
@@ -476,7 +608,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             crate::browser_idle::gpu_submit();
             memory.scheduled = true;
             if p.boosted {
-                p.boost_hold_until = p.host.now_ns().saturating_add(50_000_000);
+                p.boost_hold_until = p.host.now_ns().saturating_add(BOOST_HOLD_NS);
             }
         }
         super::sample_if_requested(&mut bus);
@@ -516,10 +648,15 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             OK
         },
         Ok(Some(receipt))=>{
-            if p.boosted && p.host.now_ns()>=p.boost_hold_until {
-                if let Err(error)=p.set_boost(false){return p.fail(error);}
+            let has_prefix = p.memory.rcs_queue.prefix_sequence().is_some();
+            if p.boosted {
+                if has_prefix {
+                    p.boost_hold_until = p.host.now_ns().saturating_add(BOOST_HOLD_NS);
+                } else if p.host.now_ns() >= p.boost_hold_until {
+                    if let Err(error)=p.set_boost(false){return p.fail(error);}
+                }
             }
-            if p.memory.rcs_queue.prefix_sequence().is_some() {
+            if has_prefix {
                 // A newer prefix follows this acknowledged terminal. Its batch
                 // and status slot stay live until a later terminal retires.
                 unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:0});}
@@ -530,6 +667,9 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
                 if unsafe{p.memory.fence.read_u64(64)}.ok()!=Some(expected){
                     return p.fail(Error::Io(HostError::Denied));
                 }
+            }
+            if p.wake.is_some() && p.host.now_ns() >= p.wake_hold_until {
+                if let Err(error) = p.release_wake() { return p.fail(error); }
             }
             p.disabled=false;p.memory.owner_disabled=None;
             unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:receipt.identity});}OK
@@ -558,7 +698,17 @@ impl ClientSwitch {
     // The provider and switch must outlive all C owners. The caller runs all
     // callbacks on one device home and joins them before releasing either.
     pub unsafe fn new(provider: *mut c_void) -> Self {
-        Self {provider, inactive: AddressSpace::default(), retired:[0;2], active: 0}
+        let p = unsafe { &mut *provider.cast::<Provider<'_>>() };
+        if !p.tree.is_initialized() {
+            // Partition the 8192-page PPGTT arena: Client 0 (compositor) owns
+            // pages 1..512 (~1 GiB of leaf PTs), Client 1 (app) owns 512..8192 (~15 GiB).
+            p.tree.set_pool(1, 512);
+        }
+        let inactive = AddressSpace {
+            tree: crate::intel_ppgtt::LiveTree::new(512, 8192),
+            ..AddressSpace::default()
+        };
+        Self {provider, inactive, retired:[0;2], active: 0}
     }
 
     pub fn contexts(&mut self) -> [ClientContext; 2] {
@@ -934,20 +1084,18 @@ unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u6
             if (*out).sequence==receipt{return BUSY;}
             out.write(Completion::default());
         }
-        if p.memory.rcs_queue.prefix_sequence().is_some() {
-            if let Some(first)=p.prefix_receipt {
-                if p.base_sequence.checked_add(receipt)==Some(first) {
-                    match p.memory.fence.read_u64(64) {
-                        Ok(value) if value==first=>{
-                            out.write(Completion{sequence:receipt,irq_identity:0});
-                            return BUSY;
-                        }
-                        Err(error)=>return p.fail(Error::Mapping(error)),
-                        _=>{}
+        if let Some(first)=p.prefix_receipt {
+            if p.base_sequence.checked_add(receipt)==Some(first) {
+                match p.memory.fence.read_u64(64) {
+                    Ok(value) if value==first=>{
+                        out.write(Completion{sequence:receipt,irq_identity:0});
+                        return BUSY;
                     }
-                    // An unfinished lone prefix has no IRQ of its own. Fall through
-                    // to render_packet to seal it before an event waiter parks.
+                    Err(error)=>return p.fail(Error::Mapping(error)),
+                    _=>{}
                 }
+                // An unfinished lone prefix has no IRQ of its own. Fall through
+                // to render_packet to seal it before an event waiter parks.
             }
         }
         let status=render_packet(p,None,true,out);

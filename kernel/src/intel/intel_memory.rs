@@ -779,6 +779,33 @@ struct PpgttIo<'a,'r>{
     registers:&'a mut Registers<'r>,
     send:&'a mut [u32],recv:&'a mut [u32],out:&'a mut [u32],
     already_disabled:bool,
+    held_wake:Option<&'a gt::RenderWake>,
+}
+impl PpgttIo<'_,'_>{
+    fn publish_at(&mut self, offset: usize, tables: &[u8]) -> Result<(), Error> {
+        if offset.checked_add(tables.len()).is_none_or(|end| end > self.tables.len()) {
+            return Err(Error::Io(HostError::Denied));
+        }
+        // SAFETY: callers invoke this only after acknowledged context disable;
+        // the sole context retired and no concurrent submitter owns the queue.
+        unsafe { self.tables.write_owned_table_pages(offset, tables) }.map_err(Error::Mapping)
+    }
+    fn publish_pages(&mut self, staging: &[u8], pages: &[usize]) -> Result<(), Error> {
+        let mut i = 0;
+        while i < pages.len() {
+            let start = pages[i];
+            let mut end = start + 1;
+            i += 1;
+            while i < pages.len() && pages[i] == end {
+                end += 1;
+                i += 1;
+            }
+            let byte_start = start * crate::intel_ppgtt::PAGE;
+            let byte_end = end * crate::intel_ppgtt::PAGE;
+            self.publish_at(byte_start, &staging[byte_start..byte_end])?;
+        }
+        Ok(())
+    }
 }
 impl crate::intel_ppgtt::UpdateIo for PpgttIo<'_,'_>{
     type Error=Error;
@@ -787,7 +814,7 @@ impl crate::intel_ppgtt::UpdateIo for PpgttIo<'_,'_>{
     fn disable(&mut self)->Result<Self::Disabled,Error>{
         if self.already_disabled{return Ok(None);}
         let mut result=None;
-        gt::with_forcewake(self.registers,|registers|{
+        gt::RenderWake::with(self.held_wake,self.registers,|registers|{
             let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
             result=Some(self.queue.disable(&mut io,1,self.send,self.recv,self.out));
             Ok(())
@@ -795,14 +822,11 @@ impl crate::intel_ppgtt::UpdateIo for PpgttIo<'_,'_>{
         result.ok_or(Error::Io(HostError::Denied))?.map(Some).map_err(Error::Ct)
     }
     fn publish(&mut self,tables:&[u8])->Result<(),Error>{
-        if tables.len()>self.tables.len(){return Err(Error::Io(HostError::Denied));}
-        // SAFETY: Updates invokes this only after acknowledged context disable;
-        // the sole context retired and no concurrent submitter owns the queue.
-        unsafe{self.tables.write_owned_table_pages(tables)}.map_err(Error::Mapping)
+        self.publish_at(0, tables)
     }
     fn invalidate(&mut self)->Result<Self::Invalidated,Error>{
         let mut result=None;
-        gt::with_forcewake(self.registers,|registers|{
+        gt::RenderWake::with(self.held_wake,self.registers,|registers|{
             let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
             result=Some(self.queue.invalidate_tlb(crate::intel_guc_ct::TlbTarget::Engines,&mut io,self.send,self.recv,self.out));
             Ok(())
@@ -878,6 +902,7 @@ struct RcsIo<'a,'r>{
     irq_event:Option<&'a crate::completion_event::Event>,
     interrupts:&'a mut crate::intel_irq::Interrupts,
     first:bool,resume:bool,
+    held_wake:Option<&'a gt::RenderWake>,
 }
 impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     type Error=Error;
@@ -901,7 +926,7 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
     }
     fn kick(&mut self)->Result<Self::Scheduled,Error>{
         let mut result=None;
-        gt::with_forcewake(self.registers,|registers|{
+        gt::RenderWake::with(self.held_wake,self.registers,|registers|{
             if self.first{self.hwsp.before_doorbell();gt::start_rcs(registers,0x07300000)?;}
             let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:self.ct,registers};
             result=Some(if self.resume {
@@ -957,7 +982,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 let root=memory.ppgtt.address().get();
                 let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
                 let mut updater=PpgttIo{tables:&mut memory.ppgtt,ct:&mut memory.ct,
-                    queue,registers:&mut bus,send:&mut send,recv:&mut recv,out:&mut out,already_disabled:false};
+                    queue,registers:&mut bus,send:&mut send,recv:&mut recv,out:&mut out,already_disabled:false,held_wake:None};
                 let (disable_reply,invalidated)=memory.ppgtt_updates.replace(&mut updater,
                     memory.ppgtt_staging.as_bytes_mut(),root,&[
                         crate::intel_ppgtt::Mapping{gpu:0x100000,dma:target.get(),bytes:4096,writable:true,pat:3},
@@ -975,7 +1000,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
                 irq_event:None,
-                first:index==0,resume:true};
+                first:index==0,resume:true,held_wake:None};
             let value=0x51c0ffee+index as u64;
             let result=memory.rcs_queue.execute(&mut io,0x101000+index as u64*64,0x07400000,value);
             let completed=match result {
@@ -1011,7 +1036,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
                 irq_event:None,
-                first:false,resume:false};
+                first:false,resume:false,held_wake:None};
             let sequence=(1u64<<32)+index+1;
             let receipt=memory.rcs_queue.execute(&mut io,0x101080,0x07400000,sequence)
                 .map_err(|error|match error {
@@ -1030,7 +1055,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
                 registers:&mut bus,route:&route,interrupts:&mut interrupts,send:&mut send,recv:&mut recv,out:&mut out,
                 irq_event:None,
-                first:false,resume:false};
+                first:false,resume:false,held_wake:None};
             let first=stream.sequence+1;
             memory.rcs_queue.submit_prefix(&mut io,0x101000,0x07400040,first)
                 .and_then(|()|memory.rcs_queue.execute(&mut io,0x101080,0x07400000,first+1))

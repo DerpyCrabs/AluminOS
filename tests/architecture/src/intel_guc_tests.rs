@@ -1971,3 +1971,52 @@ fn primary_plane_interrupt_route_restores_only_its_pipe_bits() {
     assert_eq!(io.writes,[(0x44428,8),(0x4442c,8),(0x44424,0xfff7),(0x44200,1<<31),
         (0x44424,0xfffe),(0x4442c,0x10),(0x44428,8),(0x44200,0)]);
 }
+
+#[test]
+fn live_tree_incremental_bind_unbind_and_dual_client_root_swap() {
+    let mut arena = vec![0u8; 32 * ppgtt::PAGE];
+    let dma = 0x1000_0000u64;
+    let zero = ppgtt::ZeroRange { gpu: 0x4000_0000, bytes: 0x40_0000, page_dma: 0x2000_0000 };
+    let mut client0 = ppgtt::LiveTree::new(1, 16);
+    let mut client1 = ppgtt::LiveTree::new(16, 32);
+    let mut dirty = Vec::new();
+
+    // Build client0 with one BO, save its root, then build client1 with zero range + BO.
+    let m0 = ppgtt::Mapping { gpu: 0x10_0000, dma: 0x3000_0000, bytes: 8192, writable: true, pat: 3 };
+    client0.rebuild(&mut arena, dma, &[m0], None, &mut dirty).unwrap();
+    assert!(dirty.iter().all(|&p| p == 0 || (1..16).contains(&p)));
+    client0.save_root(&arena);
+
+    let m1 = ppgtt::Mapping { gpu: 0x4000_0000, dma: 0x3100_0000, bytes: 4096, writable: true, pat: 3 };
+    client1.rebuild(&mut arena, dma, &[m1], Some(zero), &mut dirty).unwrap();
+    assert!(dirty.iter().all(|&p| p == 0 || (16..32).contains(&p)));
+
+    // Incremental bind outside zero range touches only new pages and reports touched_zero=false.
+    let m2 = ppgtt::Mapping { gpu: 0x20_0000, dma: 0x3200_0000, bytes: 4096, writable: false, pat: 3 };
+    let touched_zero = client1.map_incremental(&mut arena, dma, m2, &mut dirty).unwrap();
+    assert!(!touched_zero);
+    assert!(!dirty.is_empty() && dirty.len() <= 4);
+
+    // Incremental bind inside zero range reports touched_zero=true.
+    let m3 = ppgtt::Mapping { gpu: 0x4020_0000, dma: 0x3300_0000, bytes: 4096, writable: true, pat: 3 };
+    let touched_zero = client1.map_incremental(&mut arena, dma, m3, &mut dirty).unwrap();
+    assert!(touched_zero);
+
+    // Incremental unmap restores zero fallback page inside zero range and clears outside.
+    client1.unmap_incremental(&mut arena, dma, m3.gpu, m3.bytes, &mut dirty).unwrap();
+    assert_eq!(dirty.len(), 1);
+    let pt_page = dirty[0];
+    let pte = u64::from_le_bytes(arena[pt_page * ppgtt::PAGE..pt_page * ppgtt::PAGE + 8].try_into().unwrap());
+    assert_eq!(pte, zero.page_dma | 0x19);
+
+    // Swapping back to client0 only needs to activate page 0 (4 KiB PML4 root) while keeping client1 intact.
+    client1.save_root(&arena);
+    assert!(client0.activate_root(&mut arena));
+    let pml4_0 = u64::from_le_bytes(arena[0..8].try_into().unwrap());
+    let pdp_page = ((pml4_0 & !4095) - dma) as usize / ppgtt::PAGE;
+    assert!((1..16).contains(&pdp_page), "client0 root must still point into client0 pool");
+    assert!(client1.activate_root(&mut arena));
+    let pml4_1 = u64::from_le_bytes(arena[0..8].try_into().unwrap());
+    let pdp_page1 = ((pml4_1 & !4095) - dma) as usize / ppgtt::PAGE;
+    assert!((16..32).contains(&pdp_page1), "client1 root must still point into client1 pool");
+}

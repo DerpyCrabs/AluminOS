@@ -528,16 +528,18 @@ pub(crate) mod native {
             let surface = unsafe { core::slice::from_raw_parts_mut(self.base, self.length) };
             crate::arch::dma::write_scanout(surface, input)
         }
-        /// Replace the reachable page-table prefix after context retirement.
+        /// Replace page-aligned table pages after context retirement.
         /// # Safety
         /// The caller has exclusive ownership of the allocation. The input
-        /// covers all pages reachable from the replacement root, is disjoint
-        /// from the allocation, and no other dirty bytes require publication.
-        pub unsafe fn write_owned_table_pages(&mut self,input:&[u8])->Result<(),Error>{
-            if input.is_empty() || input.len()%4096!=0 {return Err(Error::Bounds);}
-            unsafe{self.write_owned_payload(0,input)}?;
-            // The bounds-checked prefix starts on the allocation's page boundary.
-            let pages=unsafe{core::slice::from_raw_parts_mut(self.base,input.len())};
+        /// covers page-aligned table bytes at `offset`, is disjoint from the
+        /// allocation, and no other dirty bytes require publication.
+        pub unsafe fn write_owned_table_pages(&mut self, offset: usize, input: &[u8]) -> Result<(), Error> {
+            if offset % 4096 != 0 || input.is_empty() || input.len() % 4096 != 0 {
+                return Err(Error::Bounds);
+            }
+            unsafe { self.write_owned_payload(offset, input) }?;
+            // The bounds-checked slice starts on a page boundary within this allocation.
+            let pages = unsafe { core::slice::from_raw_parts_mut(self.base.add(offset), input.len()) };
             crate::arch::dma::clean_owned_pages(pages)
         }
         /// # Safety

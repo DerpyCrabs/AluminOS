@@ -49,17 +49,21 @@ fn build_tree(arena:&mut[u8],dma:u64,mappings:&[Mapping],zero:Option<ZeroRange>)
         if overlaps(&page,&backing){return Err(Error::Overlap);}
         Some(page)
     }else{None};
-    for (i,m) in mappings.iter().enumerate(){
-        let gpu=range(m.gpu,m.bytes,1<<48)?;
-        let physical=range(m.dma,m.bytes,DMA_LIMIT)?;
-        if m.dma==0{return Err(Error::Address);}
+    let mut spans = alloc::vec::Vec::new();
+    spans.try_reserve_exact(mappings.len()).map_err(|_| Error::Capacity)?;
+    for m in mappings {
+        let gpu = range(m.gpu, m.bytes, 1 << 48)?;
+        let physical = range(m.dma, m.bytes, DMA_LIMIT)?;
+        if m.dma == 0 { return Err(Error::Address); }
         // These are precisely the programmed PAT entries, not arbitrary PTE bits.
-        if m.pat>4{return Err(Error::Cache);}
-        if overlaps(&physical,&backing){return Err(Error::Overlap);}
-        if zero_page.as_ref().is_some_and(|page|overlaps(&physical,page)){return Err(Error::Overlap);}
-        for other in &mappings[..i]{
-            if overlaps(&gpu,&(other.gpu..other.gpu+other.bytes)){return Err(Error::Overlap);}
-        }
+        if m.pat > 4 { return Err(Error::Cache); }
+        if overlaps(&physical, &backing) { return Err(Error::Overlap); }
+        if zero_page.as_ref().is_some_and(|page| overlaps(&physical, page)) { return Err(Error::Overlap); }
+        spans.push((gpu.start, gpu.end));
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 { return Err(Error::Overlap); }
     }
     arena[..PAGE].fill(0);let mut used=1;
     let mut shared_zero_table=None;
@@ -168,5 +172,305 @@ impl Updates {
         let invalidated=io.invalidate().map_err(UpdateError::Io)?;
         self.lost=false;
         Ok((disabled,invalidated))
+    }
+}
+
+/// Persistent per-client 4-level PPGTT page-table state sharing page 0 (live
+/// hardware PML4) while owning a disjoint sub-tree page pool `[pool_start..pool_end)`
+/// inside the hardware PPGTT arena.
+pub struct LiveTree {
+    pml4: alloc::boxed::Box<[u8; PAGE]>,
+    pool_start: usize,
+    pool_end: usize,
+    next_page: usize,
+    shared_zero_table: Option<usize>,
+    zero: Option<ZeroRange>,
+    initialized: bool,
+}
+
+impl Default for LiveTree {
+    fn default() -> Self {
+        Self::new(1, 8192)
+    }
+}
+
+impl LiveTree {
+    pub fn new(pool_start: usize, pool_end: usize) -> Self {
+        Self {
+            pml4: alloc::boxed::Box::new([0u8; PAGE]),
+            pool_start,
+            pool_end,
+            next_page: pool_start,
+            shared_zero_table: None,
+            zero: None,
+            initialized: false,
+        }
+    }
+
+    pub fn set_pool(&mut self, pool_start: usize, pool_end: usize) {
+        self.pool_start = pool_start;
+        self.pool_end = pool_end;
+        self.next_page = pool_start;
+        self.shared_zero_table = None;
+        self.initialized = false;
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn save_root(&mut self, staging: &[u8]) {
+        if self.initialized && staging.len() >= PAGE {
+            self.pml4.copy_from_slice(&staging[..PAGE]);
+        }
+    }
+
+    /// Swap this client's retained 4 KiB PML4 root page into `staging[0..PAGE]`.
+    /// Returns `true` if the retained tree is ready (only page 0 needs flushing).
+    pub fn activate_root(&self, staging: &mut [u8]) -> bool {
+        if !self.initialized || staging.len() < PAGE {
+            return false;
+        }
+        staging[..PAGE].copy_from_slice(&self.pml4[..]);
+        true
+    }
+
+    fn alloc_page(&mut self, arena: &mut [u8]) -> Result<usize, Error> {
+        let limit = self.pool_end.min(arena.len() / PAGE);
+        if self.next_page >= limit {
+            return Err(Error::Capacity);
+        }
+        let table = self.next_page;
+        arena[table * PAGE..(table + 1) * PAGE].fill(0);
+        self.next_page += 1;
+        Ok(table)
+    }
+
+    fn child_page(
+        &mut self,
+        arena: &mut [u8],
+        dma: u64,
+        parent_table: usize,
+        index: usize,
+        dirty: &mut alloc::vec::Vec<usize>,
+    ) -> Result<usize, Error> {
+        let slot = parent_table * 512 + index;
+        let entry = word(arena, slot);
+        if entry != 0 {
+            return Ok(((entry & !4095) - dma) as usize / PAGE);
+        }
+        let table = self.alloc_page(arena)?;
+        put(arena, slot, (dma + table as u64 * 4096) | 3);
+        dirty.push(parent_table);
+        dirty.push(table);
+        Ok(table)
+    }
+
+    fn ensure_pd(
+        &mut self,
+        arena: &mut [u8],
+        dma: u64,
+        gpu: u64,
+        dirty: &mut alloc::vec::Vec<usize>,
+    ) -> Result<usize, Error> {
+        let pdp = self.child_page(arena, dma, 0, ((gpu >> 39) & 511) as usize, dirty)?;
+        self.child_page(arena, dma, pdp, ((gpu >> 30) & 511) as usize, dirty)
+    }
+
+    /// Full build inside this partition's pool, returning the dirty page list
+    /// (`[0]` plus `pool_start..next_page`).
+    pub fn rebuild(
+        &mut self,
+        arena: &mut [u8],
+        dma: u64,
+        mappings: &[Mapping],
+        zero: Option<ZeroRange>,
+        dirty: &mut alloc::vec::Vec<usize>,
+    ) -> Result<(), Error> {
+        if arena.len() < PAGE || arena.len() % PAGE != 0 || dma == 0 {
+            return Err(Error::Arena);
+        }
+        let backing = range(dma, arena.len() as u64, DMA_LIMIT)?;
+        let zero_page = if let Some(z) = zero {
+            range(z.gpu, z.bytes, 1 << 48)?;
+            let page = range(z.page_dma, PAGE as u64, DMA_LIMIT)?;
+            if z.page_dma == 0 { return Err(Error::Address); }
+            if overlaps(&page, &backing) { return Err(Error::Overlap); }
+            Some(page)
+        } else { None };
+        let mut spans = alloc::vec::Vec::new();
+        spans.try_reserve_exact(mappings.len()).map_err(|_| Error::Capacity)?;
+        for m in mappings {
+            let gpu = range(m.gpu, m.bytes, 1 << 48)?;
+            let physical = range(m.dma, m.bytes, DMA_LIMIT)?;
+            if m.dma == 0 { return Err(Error::Address); }
+            if m.pat > 4 { return Err(Error::Cache); }
+            if overlaps(&physical, &backing) { return Err(Error::Overlap); }
+            if zero_page.as_ref().is_some_and(|p| overlaps(&physical, p)) { return Err(Error::Overlap); }
+            spans.push((gpu.start, gpu.end));
+        }
+        spans.sort_unstable_by_key(|&(start, _)| start);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 { return Err(Error::Overlap); }
+        }
+
+        arena[..PAGE].fill(0);
+        self.next_page = self.pool_start;
+        self.shared_zero_table = None;
+        self.zero = zero;
+        dirty.clear();
+        dirty.push(0);
+
+        if let Some(z) = zero {
+            let end = z.gpu + z.bytes;
+            let mut gpu = z.gpu;
+            while gpu < end {
+                let pd = self.ensure_pd(arena, dma, gpu, dirty)?;
+                let first = ((gpu >> 12) & 511) as usize;
+                let count = (512 - first).min(((end - gpu) / 4096) as usize);
+                let table = if count == 512 {
+                    if let Some(t) = self.shared_zero_table {
+                        t
+                    } else {
+                        let t = self.alloc_page(arena)?;
+                        self.shared_zero_table = Some(t);
+                        for entry in 0..512 {
+                            put(arena, t * 512 + entry, z.page_dma | 0x19);
+                        }
+                        dirty.push(t);
+                        t
+                    }
+                } else {
+                    let t = self.alloc_page(arena)?;
+                    for entry in first..first + count {
+                        put(arena, t * 512 + entry, z.page_dma | 0x19);
+                    }
+                    dirty.push(t);
+                    t
+                };
+                put(arena, pd * 512 + ((gpu >> 21) & 511) as usize, (dma + table as u64 * 4096) | 3);
+                dirty.push(pd);
+                gpu += count as u64 * 4096;
+            }
+        }
+
+        for &m in mappings {
+            self.write_mapping_unchecked(arena, dma, m, dirty)?;
+        }
+        self.pml4.copy_from_slice(&arena[..PAGE]);
+        self.initialized = true;
+        dirty.sort_unstable();
+        dirty.dedup();
+        Ok(())
+    }
+
+    fn write_mapping_unchecked(
+        &mut self,
+        arena: &mut [u8],
+        dma: u64,
+        m: Mapping,
+        dirty: &mut alloc::vec::Vec<usize>,
+    ) -> Result<(), Error> {
+        let pat = ((m.pat as u64 & 1) << 3) | ((m.pat as u64 & 2) << 3) | ((m.pat as u64 & 4) << 5);
+        let flags = pat | 1 | if m.writable { 2 } else { 0 };
+        let mut offset = 0u64;
+        while offset < m.bytes {
+            let gpu = m.gpu + offset;
+            let pd = self.ensure_pd(arena, dma, gpu, dirty)?;
+            let pd_idx = ((gpu >> 21) & 511) as usize;
+            let mut table = self.child_page(arena, dma, pd, pd_idx, dirty)?;
+            if Some(table) == self.shared_zero_table {
+                let private = self.alloc_page(arena)?;
+                arena.copy_within(table * PAGE..(table + 1) * PAGE, private * PAGE);
+                put(arena, pd * 512 + pd_idx, (dma + private as u64 * 4096) | 3);
+                dirty.push(pd);
+                dirty.push(private);
+                table = private;
+            }
+            let first = ((gpu >> 12) & 511) as usize;
+            let count = (512 - first).min(((m.bytes - offset) / 4096) as usize);
+            for entry in first..first + count {
+                put(arena, table * 512 + entry, (m.dma + offset) | flags);
+                offset += 4096;
+            }
+            dirty.push(table);
+        }
+        Ok(())
+    }
+
+    /// Incrementally map one new non-overlapping BO into the live tree.
+    /// Returns `Ok(touched_zero)` (`true` if any page overlapped `self.zero`).
+    pub fn map_incremental(
+        &mut self,
+        arena: &mut [u8],
+        dma: u64,
+        m: Mapping,
+        dirty: &mut alloc::vec::Vec<usize>,
+    ) -> Result<bool, Error> {
+        if !self.initialized || arena.len() < PAGE || arena.len() % PAGE != 0 || dma == 0 {
+            return Err(Error::Arena);
+        }
+        let backing = range(dma, arena.len() as u64, DMA_LIMIT)?;
+        let gpu_span = range(m.gpu, m.bytes, 1 << 48)?;
+        let physical = range(m.dma, m.bytes, DMA_LIMIT)?;
+        if m.dma == 0 { return Err(Error::Address); }
+        if m.pat > 4 { return Err(Error::Cache); }
+        if overlaps(&physical, &backing) { return Err(Error::Overlap); }
+        let touched_zero = if let Some(z) = self.zero {
+            let zpage = range(z.page_dma, PAGE as u64, DMA_LIMIT)?;
+            if overlaps(&physical, &zpage) { return Err(Error::Overlap); }
+            overlaps(&gpu_span, &(z.gpu..z.gpu + z.bytes))
+        } else { false };
+        dirty.clear();
+        self.write_mapping_unchecked(arena, dma, m, dirty)?;
+        self.pml4.copy_from_slice(&arena[..PAGE]);
+        dirty.sort_unstable();
+        dirty.dedup();
+        Ok(touched_zero)
+    }
+
+    /// Incrementally unmap one previously bound BO, restoring `ZeroRange`
+    /// fallback PTEs where applicable.
+    pub fn unmap_incremental(
+        &mut self,
+        arena: &mut [u8],
+        dma: u64,
+        gpu_start: u64,
+        bytes: u64,
+        dirty: &mut alloc::vec::Vec<usize>,
+    ) -> Result<(), Error> {
+        if !self.initialized || arena.len() < PAGE || arena.len() % PAGE != 0 || dma == 0 {
+            return Err(Error::Arena);
+        }
+        range(gpu_start, bytes, 1 << 48)?;
+        dirty.clear();
+        let mut offset = 0u64;
+        while offset < bytes {
+            let gpu = gpu_start + offset;
+            let e0 = word(arena, ((gpu >> 39) & 511) as usize);
+            if e0 == 0 { offset = (offset + (1 << 39)).min(bytes); continue; }
+            let pdp = ((e0 & !4095) - dma) as usize / PAGE;
+            let e1 = word(arena, pdp * 512 + ((gpu >> 30) & 511) as usize);
+            if e1 == 0 { offset = (offset + (1 << 30)).min(bytes); continue; }
+            let pd = ((e1 & !4095) - dma) as usize / PAGE;
+            let e2 = word(arena, pd * 512 + ((gpu >> 21) & 511) as usize);
+            if e2 == 0 { offset = (offset + (1 << 21)).min(bytes); continue; }
+            let pt = ((e2 & !4095) - dma) as usize / PAGE;
+            let first = ((gpu >> 12) & 511) as usize;
+            let count = (512 - first).min(((bytes - offset) / 4096) as usize);
+            for entry in first..first + count {
+                let page_gpu = gpu_start + offset;
+                let fallback = match self.zero {
+                    Some(z) if page_gpu >= z.gpu && page_gpu < z.gpu + z.bytes => z.page_dma | 0x19,
+                    _ => 0,
+                };
+                put(arena, pt * 512 + entry, fallback);
+                offset += 4096;
+            }
+            dirty.push(pt);
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        Ok(())
     }
 }

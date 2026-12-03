@@ -238,8 +238,27 @@ aluminos_anv_queue_exec_async(struct anv_async_submit *submit, uint32_t wait_cou
    uintptr_t start = (uintptr_t)submit->batch.start, next = (uintptr_t)submit->batch.next;
    if (start != (uintptr_t)last->map || next <= start || next - start > last->size || ((next - start) & 3))
       return VK_ERROR_UNKNOWN;
-   result = vk_sync_wait_many(&device->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE,
-                              os_time_get_absolute_timeout(UINT64_C(10000000000)));
+   struct aluminos_anv_owner *owner = device->physical->instance->native_owner;
+   bool queued = !queue->sync && queue->family->engine_class == INTEL_ENGINE_CLASS_RENDER &&
+                 aluminos_anv_has_render_queue(owner) && signal_count < 64;
+   uint64_t deadline = os_time_get_absolute_timeout(UINT64_C(10000000000));
+   if (queued) {
+      for (uint32_t i = 0; i < wait_count; i++) {
+         uint64_t receipt = 0;
+         result = aluminos_nvk_sync_ordered_receipt(waits[i].sync, waits[i].wait_value,
+            owner, poll_render_submission, true, &receipt);
+         if (result == VK_NOT_READY)
+            result = vk_sync_wait_many(&device->vk, 1, &waits[i], VK_SYNC_WAIT_COMPLETE, deadline);
+         if (result != VK_SUCCESS) return lost(device, "native Intel internal dependency wait failed");
+         if (receipt > queue->native_last_render) queue->native_last_render = receipt;
+      }
+      struct vk_sync_signal all_signals[64];
+      uint32_t total = signal_count;
+      for (uint32_t i = 0; i < signal_count; i++) all_signals[i] = signals[i];
+      if (submit->signal.sync) all_signals[total++] = submit->signal;
+      return queued_render(queue, first, count == 1 ? next - start : first->size, total, all_signals);
+   }
+   result = vk_sync_wait_many(&device->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE, deadline);
    if (result != VK_SUCCESS) return lost(device, "native Intel internal dependency wait failed");
    return execute_and_signal(queue, first, count == 1 ? next - start : first->size,
                               signal_count, signals, &submit->signal);
