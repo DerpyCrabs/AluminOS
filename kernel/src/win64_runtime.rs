@@ -27,9 +27,10 @@ use aluminos_win64::{
         VulkanSpecial, classify_vulkan_proc, make_extension_properties, rewrite_instance_extensions,
     },
     window::{
-        ClassId, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WM_SETFOCUS, WM_SIZE, WinMsg, WinPoint, WinRect, WindowManager,
+        ClassId, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WinMsg, WinPoint, WinRect,
+        WindowManager,
     },
 };
 use core::{
@@ -5800,9 +5801,9 @@ fn win32_create_window_ex_a(
     width: i32,
     height: i32,
     parent: u64,
-    _menu: u64,
-    _instance: u64,
-    _param: u64,
+    menu: u64,
+    instance: u64,
+    param: u64,
 ) -> u64 {
     unsafe {
         with_kernel_gs(|teb| {
@@ -5817,13 +5818,18 @@ fn win32_create_window_ex_a(
                 class_arg,
                 class_name.as_deref(),
                 &title,
+                title_ptr as u64,
                 style,
                 x,
                 y,
                 width,
                 height,
                 current_win64_tid(teb) as u32,
+                teb,
                 parent,
+                menu,
+                instance,
+                param,
             )
         })
     }
@@ -5839,9 +5845,9 @@ fn win32_create_window_ex_w(
     width: i32,
     height: i32,
     parent: u64,
-    _menu: u64,
-    _instance: u64,
-    _param: u64,
+    menu: u64,
+    instance: u64,
+    param: u64,
 ) -> u64 {
     unsafe {
         with_kernel_gs(|teb| {
@@ -5856,13 +5862,18 @@ fn win32_create_window_ex_w(
                 class_arg,
                 class_name.as_deref(),
                 &title,
+                title_ptr as u64,
                 style,
                 x,
                 y,
                 width,
                 height,
                 current_win64_tid(teb) as u32,
+                teb,
                 parent,
+                menu,
+                instance,
+                param,
             )
         })
     }
@@ -5920,6 +5931,9 @@ fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
 }
 
 fn win32_def_window_proc(hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> i64 {
+    if msg == WM_NCCREATE {
+        return 1;
+    }
     if msg == WM_CLOSE {
         win32_destroy_window(hwnd);
     } else if msg == WM_DESTROY {
@@ -6138,8 +6152,9 @@ fn win32_get_system_metrics(index: i32) -> i32 {
         with_kernel_gs(|_| {
             let (w, h) = primary_output_size();
             match index {
-                0 => w as i32, // SM_CXSCREEN
-                1 => h as i32, // SM_CYSCREEN
+                0 | 16 | 78 => w as i32, // SM_CXSCREEN / SM_CXFULLSCREEN / SM_CXVIRTUALSCREEN
+                1 | 17 | 79 => h as i32, // SM_CYSCREEN / SM_CYFULLSCREEN / SM_CYVIRTUALSCREEN
+                80 => 1,                 // SM_CMONITORS
                 _ => 0,
             }
         })
@@ -6544,9 +6559,19 @@ fn win32_vk_create_win32_surface(
                 .and_then(|p| p.windows.native_id(info.hwnd))
                 .unwrap_or(0);
             if native_id == 0 {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-vk-surface hwnd={:#x} native_id=0 rc=-1000000000",
+                    info.hwnd
+                ));
                 return -1000000000; // VK_ERROR_SURFACE_LOST_KHR
             }
-            aluminos_window_v1_vulkan_surface(native_id, instance, allocator, p_surface)
+            let rc = aluminos_window_v1_vulkan_surface(native_id, instance, allocator, p_surface);
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-vk-surface hwnd={:#x} native_id={native_id} rc={rc} surface={:#x}",
+                info.hwnd,
+                p_surface.read()
+            ));
+            rc
         })
     }
 }
@@ -7403,19 +7428,50 @@ pub(crate) fn primary_output_size() -> (u32, u32) {
     }
 }
 
+#[repr(C)]
+struct Win32CreateStruct {
+    lp_create_params: u64,
+    h_instance: u64,
+    h_menu: u64,
+    hwnd_parent: u64,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    _pad0: u32,
+    lpsz_name: u64,
+    lpsz_class: u64,
+    dw_ex_style: u32,
+    _pad1: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<Win32CreateStruct>() == 80);
+    assert!(core::mem::offset_of!(Win32CreateStruct, lp_create_params) == 0x00);
+    assert!(core::mem::offset_of!(Win32CreateStruct, h_instance) == 0x08);
+    assert!(core::mem::offset_of!(Win32CreateStruct, cy) == 0x20);
+    assert!(core::mem::offset_of!(Win32CreateStruct, lpsz_name) == 0x38);
+    assert!(core::mem::offset_of!(Win32CreateStruct, dw_ex_style) == 0x48);
+};
+
 #[allow(clippy::too_many_arguments)]
 fn create_win32_window_common(
     ex_style: u32,
     class_arg: u64,
     class_name: Option<&str>,
     title: &str,
+    title_ptr: u64,
     style: u32,
     x: i32,
     y: i32,
     width: i32,
     height: i32,
     owner_tid: u32,
+    teb: u64,
     parent: u64,
+    menu: u64,
+    instance: u64,
+    param: u64,
 ) -> u64 {
     let wx = if x == CW_USEDEFAULT { 0 } else { x };
     let wy = if y == CW_USEDEFAULT { 0 } else { y };
@@ -7442,33 +7498,85 @@ fn create_win32_window_common(
         c_title.push(0);
         native_id = unsafe { aluminos_window_v1_create(c_title.as_ptr().cast(), &mut geom) };
     }
-    let mut guard = ACTIVE.lock();
-    let Some(p) = guard.as_mut() else {
+    let created = {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            drop(guard);
+            if native_id != 0 {
+                unsafe { aluminos_window_v1_destroy(native_id) };
+            }
+            return 0;
+        };
+        let class_id = if let Some(n) = class_name {
+            ClassId::Name(n)
+        } else {
+            ClassId::Atom(class_arg as u16)
+        };
+        if let Some(hwnd) = p.windows.create_window(
+            class_id, title, wx, wy, ww, wh, style, ex_style, native_id,
+        ) {
+            p.window_owners.insert(hwnd, (owner_tid, parent));
+            if native_id != 0 {
+                p.native_window_ids.push(native_id);
+            }
+            let wnd_proc = p.windows.get(hwnd).map_or(0, |w| w.wnd_proc);
+            Some((hwnd, wnd_proc))
+        } else {
+            None
+        }
+    };
+    let Some((hwnd, wnd_proc)) = created else {
         if native_id != 0 {
             unsafe { aluminos_window_v1_destroy(native_id) };
         }
         return 0;
     };
-    let class_id = if let Some(n) = class_name {
-        ClassId::Name(n)
-    } else {
-        ClassId::Atom(class_arg as u16)
-    };
-    if let Some(hwnd) = p.windows.create_window(
-        class_id, title, wx, wy, ww, wh, style, ex_style, native_id,
-    ) {
-        p.window_owners.insert(hwnd, (owner_tid, parent));
-        if native_id != 0 {
-            p.native_window_ids.push(native_id);
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: win64-window-create hwnd={hwnd:#x} native_id={native_id} w={ww} h={wh} wndproc={wnd_proc:#x} param={param:#x}"
+    ));
+    if wnd_proc != 0 && teb != 0 {
+        let cs = Win32CreateStruct {
+            lp_create_params: param,
+            h_instance: instance,
+            h_menu: menu,
+            hwnd_parent: parent,
+            cy: wh as i32,
+            cx: ww as i32,
+            y: wy,
+            x: wx,
+            style: style as i32,
+            _pad0: 0,
+            lpsz_name: title_ptr,
+            lpsz_class: class_arg,
+            dw_ex_style: ex_style,
+            _pad1: 0,
+        };
+        let cs_ptr = &cs as *const Win32CreateStruct as u64;
+        let ok = unsafe {
+            let nc = call_win64_callback(wnd_proc, hwnd, u64::from(WM_NCCREATE), 0, cs_ptr, teb) as i64;
+            if nc == 0 {
+                false
+            } else {
+                let cr = call_win64_callback(wnd_proc, hwnd, u64::from(WM_CREATE), 0, cs_ptr, teb) as i64;
+                cr != -1
+            }
+        };
+        if !ok {
+            let nid = ACTIVE.lock().as_mut().and_then(|p| {
+                let id = p.windows.destroy_window(hwnd);
+                p.window_owners.remove(&hwnd);
+                if let Some(id) = id {
+                    p.native_window_ids.retain(|&x| x != id);
+                }
+                id
+            });
+            if let Some(id) = nid.filter(|&id| id != 0) {
+                unsafe { aluminos_window_v1_destroy(id) };
+            }
+            return 0;
         }
-        hwnd
-    } else {
-        drop(guard);
-        if native_id != 0 {
-            unsafe { aluminos_window_v1_destroy(native_id) };
-        }
-        0
     }
+    hwnd
 }
 
 static SEH_RESUME_LOGGED: AtomicUsize = AtomicUsize::new(0);

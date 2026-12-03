@@ -33,12 +33,14 @@ pub struct WinMsg {
 }
 const _: () = assert!(size_of::<WinMsg>() == 48);
 
+pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
+pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -159,7 +161,7 @@ impl WindowManager {
         ex_style: u32,
         native_id: u64,
     ) -> Option<u64> {
-        if self.hwnd_for_native(native_id).is_some() {
+        if native_id != 0 && self.hwnd_for_native(native_id).is_some() {
             return None;
         }
         let class = match class.into() {
