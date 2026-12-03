@@ -584,15 +584,27 @@ uint64_t aluminos_anv_session_output_address(struct aluminos_anv_session *s,unsi
    return intel_48b_address(anv_address_physical(buffer->address));
 }
 
-static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,VkExtent2D extent,VkBuffer destination,uint32_t first_row,uint32_t row_count)
+static VkResult submit_image_copy_rects(struct aluminos_anv_session *s, VkImage image, VkExtent2D extent,
+   VkBuffer destination, const struct aluminos_nvk_rect *rects, uint32_t rect_count)
 {
    VkDevice device=s->device;
    struct vk_device_dispatch_table *vk=&vk_device_from_handle(device)->dispatch_table;
    VkCommandBuffer cmd=s->command;
-   VkBufferImageCopy region = {.bufferOffset=(VkDeviceSize)first_row*extent.width*4,
-      .imageOffset={0,(int32_t)first_row,0}, .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
-      .imageExtent={extent.width,row_count,1}};
-   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, 1, &region);
+   VkBufferImageCopy stack_regions[64];
+   VkBufferImageCopy *regions = rect_count <= 64 ? stack_regions : calloc(rect_count, sizeof(*regions));
+   if (!regions) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   for (uint32_t i = 0; i < rect_count; i++) {
+      const struct aluminos_nvk_rect *rc = &rects[i];
+      regions[i] = (VkBufferImageCopy){
+         .bufferOffset = ((VkDeviceSize)rc->y * extent.width + rc->x) * 4,
+         .bufferRowLength = extent.width,
+         .imageOffset = {(int32_t)rc->x, (int32_t)rc->y, 0},
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {rc->width, rc->height, 1},
+      };
+   }
+   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination, rect_count, regions);
+   if (regions != stack_regions) free(regions);
    VkMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
    vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -612,12 +624,18 @@ static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,V
 
 VkResult
 aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *scene,
-                          uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity,uint32_t first_row,uint32_t row_count)
+                          uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity,
+                          const struct aluminos_nvk_rect *rects, uint32_t rect_count)
 {
    if (slot/2 >= s->output_count) return VK_ERROR_INITIALIZATION_FAILED;
    const struct aluminos_nvk_target *target = &s->outputs[slot/2].target;
    const size_t bytes = (size_t)target->width * target->height * 4;
-   if (!row_count || first_row>=target->height || row_count>target->height-first_row) return VK_ERROR_INITIALIZATION_FAILED;
+   if (!rect_count || !rects) return VK_ERROR_INITIALIZATION_FAILED;
+   for (uint32_t i = 0; i < rect_count; i++) {
+      if (!rects[i].width || !rects[i].height || rects[i].x >= target->width || rects[i].y >= target->height ||
+          rects[i].width > target->width - rects[i].x || rects[i].height > target->height - rects[i].y)
+         return VK_ERROR_INITIALIZATION_FAILED;
+   }
    if (!target->image || !s->outputs[slot/2].frames[slot%2].buffer || !output || capacity != bytes || !s->fence || !count || !scene)
       return VK_ERROR_INITIALIZATION_FAILED;
    struct aluminos_nvk_draw *draws = calloc(count, sizeof(*draws));
@@ -669,8 +687,8 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
       TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &d->texture->texture, &d->texture->descriptor));
       draws[i].texture = d->texture->descriptor;
    }
-   TRY(aluminos_nvk_compositor_record_groups(device, cmd, &s->memory, &s->compositor, target, draws, count, first_row, first_row+row_count));
-   result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot/2].frames[slot%2].buffer,first_row,row_count);
+   TRY(aluminos_nvk_compositor_record_groups_rects(device, cmd, &s->memory, &s->compositor, target, draws, count, rects, rect_count));
+   result=submit_image_copy_rects(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot/2].frames[slot%2].buffer,rects,rect_count);
    if(result!=VK_SUCCESS){free(draws);return result;}
    *output = s->outputs[slot/2].frames[slot%2].mapped;
 done:

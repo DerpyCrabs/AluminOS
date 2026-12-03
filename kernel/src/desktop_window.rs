@@ -33,15 +33,14 @@ pub(crate) fn install_nvidia(owner:usize,info:crate::nvidia_gsp_init::RenderInfo
         assert!(endpoint.replace(Endpoint::Nvidia{owner,info,mode}).is_none());
     });
 }
-pub(crate) fn uninstall(){FULLSCREEN_WINDOW.store(false,Ordering::Release);ENDPOINT.with(Option::take);}
+pub(crate) fn uninstall(){ENDPOINT.with(Option::take);}
 fn endpoint()->Option<Endpoint>{ENDPOINT.with(|endpoint| *endpoint)}
-use core::sync::atomic::{AtomicBool,AtomicU64,AtomicU8,Ordering};
+use core::sync::atomic::{AtomicU64,AtomicU8,Ordering};
 const DESKTOP:u8=0;
 const REQUESTED:u8=1;
 const EXCLUSIVE:u8=2;
 const RESTORING:u8=3;
 static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
-static FULLSCREEN_WINDOW:AtomicBool=AtomicBool::new(false);
 static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
 #[derive(Default)]
 struct FullscreenSeat {
@@ -72,7 +71,6 @@ pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
     }
 }
 pub(crate) fn scanout_requested()->bool{SCANOUT.load(Ordering::Acquire)!=DESKTOP}
-pub(crate) fn has_fullscreen_window()->bool{FULLSCREEN_WINDOW.load(Ordering::Acquire)}
 pub(crate) fn suspend_scanout(mut retired:impl FnMut()->Result<bool,i32>)->Result<bool,i32>{
     match SCANOUT.load(Ordering::Acquire){
         REQUESTED=>{
@@ -145,6 +143,20 @@ pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled
 pub(crate) fn close(id:u64){WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id));push(Update::Close(id));}
 #[repr(C)]
 struct PresentRect { x:i32, y:i32, width:u32, height:u32, layer:u32 }
+fn merge_present_damage(
+    previous: Option<alloc::vec::Vec<Rect>>,
+    next: Option<alloc::vec::Vec<Rect>>,
+) -> Option<alloc::vec::Vec<Rect>> {
+    let (Some(mut a), Some(b)) = (previous, next) else {
+        return None;
+    };
+    if a.len().saturating_add(b.len()) > 64 {
+        return None;
+    }
+    a.extend(b);
+    Some(a)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:bool,image:*const PublishedGpuImage,rectangles:*const PresentRect,count:u32)->i32 {
     if image.is_null() || chain==0 || id==0{return -3;}
@@ -165,11 +177,15 @@ unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,mailbox:b
         ));
     }
     let displaced=UPDATES.with(|updates| {
-        let previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,true,_,_,_)) if *w==id && *c==chain){
+        let mut previous=if mailbox && matches!(updates.back(),Some(Update::Frame(w,c,true,_,_,_)) if *w==id && *c==chain){
             updates.pop_back()
         }else{None};
-        // A skipped frame may contain changes outside this publication.
-        let damage = if previous.is_some() { None } else { damage };
+        // Union skipped mailbox damage with the new publication's damage so
+        // incremental updates stay tight instead of collapsing to full body.
+        let damage = match &mut previous {
+            Some(Update::Frame(_, _, _, _, _, prev_damage)) => merge_present_damage(prev_damage.take(), damage),
+            _ => damage,
+        };
         updates.push_back(Update::Frame(id,chain,mailbox,SDL_APPLICATION.load(Ordering::Acquire),image,damage));
         previous
     });
@@ -247,10 +263,9 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
         Update::Fullscreen(id,enabled)=>owner.state(|s|{
             let windows=&mut s.sdl_windows;
             if enabled {windows.fullscreen.insert(id);} else {windows.fullscreen.remove(&id);}
-            FULLSCREEN_WINDOW.store(!windows.fullscreen.is_empty(),Ordering::Release);
             if let Some(&(window,_,_))=windows.mapped.get(&id) {
                 s.desktop.set_fullscreen(window,enabled).expect("SDL fullscreen transition");
-                s.render();
+                if s.desktop.has_damage() { s.render(); }
             }
         }),
         Update::Resume=>{
@@ -268,7 +283,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
                         let displaced=UPDATES.with(|state|{
                             if mailbox && let Some(Update::Frame(w,c,true,_,_,new_damage))=state.front_mut()
                                 && *w==id && *c==chain {
-                                *new_damage=None;
+                                *new_damage=merge_present_damage(damage, new_damage.take());
                                 Some(image)
                             } else {
                                 state.push_front(Update::Frame(id,chain,mailbox,application,image,damage));
@@ -308,17 +323,17 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
                 });
                 entry.1=chain;
                 s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()).expect("SDL image");
-                s.render();
+                if s.desktop.has_damage() { s.render(); }
             });
         }
         Update::Retire(id,chain)=>owner.state(|s|{
             if let Some((w,current,_))=s.sdl_windows.mapped.get(&id) && *current==chain {
-                s.desktop.clear_content(*w).expect("SDL content retirement");s.render();
+                s.desktop.clear_content(*w).expect("SDL content retirement");
+                if s.desktop.has_damage() { s.render(); }
             }
         }),
         Update::Close(id)=>owner.state(|s|{
             s.sdl_windows.fullscreen.remove(&id);
-            FULLSCREEN_WINDOW.store(!s.sdl_windows.fullscreen.is_empty(),Ordering::Release);
             if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){let app=s.window_registry.live().find(|(_,_,window,_,_)|*window==w).expect("registered SDL window").0;
                 let close=s.window_registry.begin_close(app).expect("SDL close");
                 s.window_registry.finish_close(&mut s.desktop,close,true).expect("SDL window retirement");

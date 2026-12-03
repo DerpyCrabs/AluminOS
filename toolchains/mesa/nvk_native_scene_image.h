@@ -44,7 +44,9 @@ VkDeviceMemory aluminos_desktop_nvk_backing(const struct aluminos_nvk_published_
 VkResult aluminos_nvk_scene_import(struct aluminos_nvk_scene*,const struct aluminos_nvk_published_image*,struct aluminos_nvk_surface**);
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene*);
 VkResult aluminos_nvk_scene_release(struct aluminos_nvk_scene*,struct aluminos_nvk_surface*);
+struct aluminos_nvk_scanout_rect;
 VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *,const struct aluminos_nvk_scene_draw *,uint32_t,uint32_t,uint32_t);
+VkResult aluminos_nvk_scene_submit_rects(struct aluminos_nvk_scene *,const struct aluminos_nvk_scene_draw *,uint32_t,const struct aluminos_nvk_scanout_rect *,uint32_t);
 VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene*,const struct aluminos_nvk_scene_draw*,uint32_t);
 VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene*,uint64_t*);
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene*,void*,size_t,size_t);

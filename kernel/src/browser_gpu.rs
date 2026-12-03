@@ -61,13 +61,13 @@ impl Renderer {
     unsafe fn import_gpu_image(&mut self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32> {
         match self {Self::Nvidia(r)=>unsafe{r.import_gpu_image(image)},Self::Intel(r,_)=>unsafe{r.scene.import(image)}}
     }
-    fn submit_output(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {
+    fn submit_output(&mut self,index:usize,scene:&Composition,region:aluminos_scene::DamageRegion)->Result<(),i32> {
         match self {
-            Self::Nvidia(r)=>r.submit_output(index,scene,rows),
+            Self::Nvidia(r)=>r.submit_output(index,scene,region),
             Self::Intel(r,pending)=>{
                 let pending=pending.get_mut(index).ok_or(-13)?;
                 if pending.is_some() {return Err(-13);}
-                r.present(index,scene,rows)?;
+                r.present(index,scene,region)?;
                 let mut uploaded=0;let mut textures=0;
                 for draw in scene.draws() {
                     match draw.source {
@@ -178,12 +178,8 @@ impl Backend {
     }
     pub(crate) fn can_record(&mut self)->Result<bool,i32> {
         if crate::desktop_window::scanout_requested(){return Ok(false);}
-        if crate::desktop_window::has_fullscreen_window() {
-            if self.painting.is_none() && self.renderer.as_mut().ok_or(-13)?.render_ready()? {
-                self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()?;
-            }
-            return Ok(false);
-        }
+        // Per-view occlusion gating runs in aluminos_gpu_v1_live/enabled via
+        // State::gpu_view_visible so multi-monitor visible views never stall.
         // GPU producers may supply the first shell frame. Diagnostic CPU
         // readback is not a prerequisite for accepting a GPU publication.
         if self.painting.is_some() || !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(false);}
@@ -369,7 +365,7 @@ impl Backend {
         for &(kind,detail) in records {crate::ux_trace::record(ns,kind,self.current_output as u64,self.frame,detail);}
         self.host.restore_interrupts(saved);ns
     }
-    pub(crate) fn submit(&mut self,index:usize,scene:&Composition,expected:Option<Frame>,serial:u64,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {
+    pub(crate) fn submit(&mut self,index:usize,scene:&Composition,expected:Option<Frame>,serial:u64,region:aluminos_scene::DamageRegion)->Result<(),i32> {
         if self.pending.get(index)!=Some(&false) || serial<=self.serials[index] {return Err(-13);}
         self.frame=serial;self.current_output=index;self.serials[index]=serial;
         self.observe(&[(44,0)]);
@@ -382,7 +378,7 @@ impl Backend {
             }
         }
         self.observe(&[(61,sources)]);
-        self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene,rows)?;
+        self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene,region)?;
         self.observe(&[(45,0)]);
         self.pending[index]=true;self.expected[index]=expected;Ok(())
     }

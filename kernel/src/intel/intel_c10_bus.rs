@@ -360,6 +360,11 @@ impl<'a, B: Bus> Phy<'a, B> {
     }
 
     pub fn arm_surface(&mut self,address:u32,layout:PlaneLayout,pitch:u32,immediate:bool)->Result<(),Error<B::Fault>> {
+        self.arm_surface_damage(address, layout, pitch, immediate, &aluminos_scene::DamageRegion::Full)
+    }
+
+    pub fn arm_surface_damage(&mut self,address:u32,layout:PlaneLayout,pitch:u32,immediate:bool,
+        _damage:&aluminos_scene::DamageRegion)->Result<(),Error<B::Fault>> {
         if !self.state.primary_armed { return Err(Error::Active); }
         if address == 0 || address & 4095 != 0 { return Err(Error::Address); }
         let layout_change = self.state.layout != layout || self.state.pitch != pitch;

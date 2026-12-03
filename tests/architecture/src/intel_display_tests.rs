@@ -1148,3 +1148,18 @@ fn pipe_candidates_respect_individual_hardware_disable_bits() {
     assert_eq!(Pipe::available(1<<21).collect::<Vec<_>>(),[Pipe::A]);
     assert_eq!(Pipe::available(u32::MAX).count(),0);
 }
+
+#[test]
+fn psr2_selective_update_aligns_scanlines_and_preserves_clean_and_full() {
+    use aluminos_scene::{DamageRect, DamageRegion};
+    assert_eq!(dp_aux::Psr2SelectiveUpdate::from_damage(DamageRegion::Clean, 2880, 1920), None);
+    let full = dp_aux::Psr2SelectiveUpdate::from_damage(DamageRegion::Full, 2880, 1920).unwrap();
+    assert!(full.full_frame);
+    assert_eq!((full.su_y_start, full.su_y_end), (0, 1920));
+    let mut partial = DamageRegion::Clean;
+    partial.include_rect(DamageRect::new(100, 13, 40, 10));
+    let su = dp_aux::Psr2SelectiveUpdate::from_damage(partial, 2880, 1920).unwrap();
+    assert!(!su.full_frame);
+    assert_eq!((su.su_y_start, su.su_y_end), (12, 24));
+    assert_eq!(su.plane_rect, DamageRect::new(100, 12, 40, 12));
+}

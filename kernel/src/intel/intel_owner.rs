@@ -37,13 +37,13 @@ const _:()={
 pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None,poll_render:None};
 impl BrowserScanout {
     // Each call borrows BAR0 only for programming or observing the plane.
-    pub(crate) fn primary_linear_step(&mut self,address:u32,pitch:u32,arm:bool)
+    pub(crate) fn primary_linear_step(&mut self,address:u32,pitch:u32,arm:bool,damage:&aluminos_scene::DamageRegion)
         ->Result<Option<u64>,crate::intel_c10_bus::Error<Fault>> {
         use crate::intel_c10_bus::{Error,PlaneLayout,frame_timestamp_ns};
         let mut bus=self.output.registers();
         let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
         let latched=if arm {
-            phy.arm_surface(address,PlaneLayout::Linear,pitch,false).map(|()|false)
+            phy.arm_surface_damage(address,PlaneLayout::Linear,pitch,false,damage).map(|()|false)
         } else {
             phy.poll_surface(address,PlaneLayout::Linear,pitch)
         };

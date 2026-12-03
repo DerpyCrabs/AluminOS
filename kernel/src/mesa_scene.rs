@@ -26,7 +26,7 @@ unsafe extern "C" {
     fn aluminos_nvk_scene_surface(scene:*mut c_void,width:u32,height:u32,format:u32,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_release(scene:*mut c_void,surface:*mut c_void)->i32;
     fn aluminos_nvk_scene_upload(scene:*mut c_void,surface:*mut c_void,pixels:*const u8,bytes:usize,stride:usize,copied:*mut u64)->i32;
-    fn aluminos_nvk_scene_submit_rows(scene:*mut c_void,draws:*const Draw,count:u32,first:u32,end:u32)->i32;
+    fn aluminos_nvk_scene_submit_rects(scene:*mut c_void,draws:*const Draw,count:u32,rects:*const aluminos_scene::DamageRect,rect_count:u32)->i32;
     fn aluminos_nvk_scene_poll_output(scene:*mut c_void,index:u32,stamp:*mut u64)->i32;
 }
 fn check(status:i32)->Result<(),i32> {if status==0 {Ok(())}else{Err(status)}}
@@ -101,10 +101,12 @@ impl<'a> SceneRenderer<'a> {
     /// One output frame; GPU readers retire before another frame can record,
     /// but display retirement remains independent for every output.
     pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {
-        self.submit_rows(index,scene,aluminos_scene::damage_rows::DamageRows::Full)
+        self.submit_region(index,scene,aluminos_scene::DamageRegion::Full)
     }
-    fn submit_rows(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32>{
-        let range=rows.range(scene.extent().1).ok_or(-13)?;
+    fn submit_region(&mut self,index:usize,scene:&Composition,region:aluminos_scene::DamageRegion)->Result<(),i32>{
+        let (width, height) = scene.extent();
+        let rects = region.disjoint_rects(width, height);
+        if rects.is_empty() { return Err(-13); }
         if self.failed {return Err(-4);}
         if self.extents.get(index)!=Some(&scene.extent()) || self.pending[index].is_some() {return Err(-13);}
         if !self.render_ready()? {return Err(1);}
@@ -113,7 +115,7 @@ impl<'a> SceneRenderer<'a> {
                 if !self.gpu_domain.owns(image) || !self.gpu_images.contains_key(&image.serial()) {return Err(-13);}
             }
         }
-        match self.present_inner(index,scene,range) {
+        match self.present_inner(index,scene,&rects) {
             Ok(result)=>{self.pending[index]=Some(result);Ok(())},
             Err(error)=>{self.failed=true;Err(error)},
         }
@@ -134,7 +136,7 @@ impl<'a> SceneRenderer<'a> {
             1=>Ok(None),error=>{self.failed=true;Err(error)},
         }
     }
-    fn present_inner(&mut self,index:usize,scene:&Composition,rows:core::ops::Range<u32>)->Result<Presented,i32> {
+    fn present_inner(&mut self,index:usize,scene:&Composition,rects:&[aluminos_scene::DamageRect])->Result<Presented,i32> {
         self.collect_gpu_images()?;
         if let Some(image)=scene.direct_scanout_image() {
             let surface=self.gpu_images.get(&image.serial()).ok_or(-13)?.native;
@@ -200,7 +202,7 @@ impl<'a> SceneRenderer<'a> {
             }
             self.draws.push(native);
         }
-        check(unsafe {aluminos_nvk_scene_submit_rows(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32,rows.start,rows.end)})?;
+        check(unsafe {aluminos_nvk_scene_submit_rects(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32,rects.as_ptr(),rects.len() as u32)})?;
         Ok(Presented {stamp:0,uploaded,textures:self.textures.len()+self.gpu_images.len(),draws:self.draws.len()})
     }
 }
@@ -459,7 +461,7 @@ impl OwnedRenderer {
         }
         Ok(Self {renderer:Some(renderer),gpu:Some(gpu)})
     }
-    pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition,rows:aluminos_scene::damage_rows::DamageRows)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit_rows(index,scene,rows)}
+    pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition,region:aluminos_scene::DamageRegion)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit_region(index,scene,region)}
     pub(crate) fn poll_output(&mut self,index:usize)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll_output(index)}
     pub(crate) fn render_ready(&mut self)->Result<bool,i32> {self.renderer.as_mut().ok_or(-13)?.render_ready()}
 

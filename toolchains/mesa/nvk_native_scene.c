@@ -614,33 +614,94 @@ static bool record_direct_present_copy(struct aluminos_nvk_scene *s,
    return true;
 }
 
+static void slot_include_rect(struct aluminos_nvk_scanout *slot, struct aluminos_nvk_scanout_rect r)
+{
+   if (!r.width || !r.height || slot->dirty_full) return;
+   for (;;) {
+      bool merged = false;
+      for (uint32_t k = 0; k < slot->dirty_count; k++) {
+         struct aluminos_nvk_scanout_rect e = slot->dirty_rects[k];
+         if (r.x <= e.x + e.width && e.x <= r.x + r.width &&
+             r.y <= e.y + e.height && e.y <= r.y + r.height) {
+            uint32_t x0 = MIN2(r.x, e.x), y0 = MIN2(r.y, e.y);
+            uint32_t x1 = MAX2(r.x + r.width, e.x + e.width);
+            uint32_t y1 = MAX2(r.y + r.height, e.y + e.height);
+            r = (struct aluminos_nvk_scanout_rect){ x0, y0, x1 - x0, y1 - y0 };
+            slot->dirty_rects[k] = slot->dirty_rects[--slot->dirty_count];
+            merged = true;
+            break;
+         }
+      }
+      if (!merged) break;
+   }
+   if (slot->dirty_count < ALUMINOS_NVK_MAX_DIRTY_RECTS) {
+      slot->dirty_rects[slot->dirty_count++] = r;
+   } else {
+      slot->dirty_full = true;
+      slot->dirty_count = 0;
+   }
+}
+
 VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
    const struct aluminos_nvk_scene_draw *draws, uint32_t count)
 {
-   return aluminos_nvk_scene_submit_rows(s,draws,count,0,target(s)->height);
+   struct aluminos_nvk_scanout_rect full = { 0, 0, target(s)->width, target(s)->height };
+   return aluminos_nvk_scene_submit_rects(s, draws, count, &full, 1);
 }
 
 VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *s,
-   const struct aluminos_nvk_scene_draw *draws,uint32_t count,uint32_t first,uint32_t end)
+   const struct aluminos_nvk_scene_draw *draws, uint32_t count, uint32_t first, uint32_t end)
+{
+   if (!s->recording || s->failed) return VK_ERROR_DEVICE_LOST;
+   if (first >= end || end > target(s)->height) return VK_ERROR_INITIALIZATION_FAILED;
+   struct aluminos_nvk_scanout_rect band = { 0, first, target(s)->width, end - first };
+   return aluminos_nvk_scene_submit_rects(s, draws, count, &band, 1);
+}
+
+VkResult aluminos_nvk_scene_submit_rects(struct aluminos_nvk_scene *s,
+   const struct aluminos_nvk_scene_draw *draws, uint32_t count,
+   const struct aluminos_nvk_scanout_rect *rects, uint32_t rect_count)
 {
    if (!s->recording || s->failed || (count && !draws)) return VK_ERROR_DEVICE_LOST;
+   struct aluminos_nvk_scanout_rect full = { 0, 0, target(s)->width, target(s)->height };
    if (s->outputs[s->current_output].redraw_after_direct) {
-      first=0;end=target(s)->height;
-      s->outputs[s->current_output].redraw_after_direct=false;
+      rects = &full;
+      rect_count = 1;
+      s->outputs[s->current_output].redraw_after_direct = false;
    }
-   if (first>=end || end>target(s)->height) return VK_ERROR_INITIALIZATION_FAILED;
+   if (!rect_count || !rects) return VK_ERROR_INITIALIZATION_FAILED;
+   for (uint32_t i = 0; i < rect_count; i++) {
+      if (!rects[i].width || !rects[i].height ||
+          rects[i].x >= target(s)->width || rects[i].y >= target(s)->height ||
+          rects[i].width > target(s)->width - rects[i].x ||
+          rects[i].height > target(s)->height - rects[i].y)
+         return VK_ERROR_INITIALIZATION_FAILED;
+   }
    struct aluminos_nvk_scanout_pool *pool=&s->outputs[s->current_output].scanouts;
    for (uint32_t i=0;i<pool->count;i++) {
       struct aluminos_nvk_scanout *slot=&pool->slots[i];
       if (!slot->initialized) {
-         slot->dirty_first=0;
-         slot->dirty_end=target(s)->height;
+         slot->dirty_full = true;
+         slot->dirty_count = 0;
       } else {
-         slot->dirty_first=slot->dirty_end ? MIN2(slot->dirty_first,first) : first;
-         slot->dirty_end=MAX2(slot->dirty_end,end);
+         for (uint32_t r = 0; r < rect_count; r++) slot_include_rect(slot, rects[r]);
       }
    }
    struct aluminos_nvk_scanout *slot=output_scanout(s,s->current_output);
+   struct aluminos_nvk_rect submit_rects[ALUMINOS_NVK_MAX_DIRTY_RECTS];
+   uint32_t submit_count = 0;
+   if (slot->dirty_full || !slot->dirty_count) {
+      submit_rects[0] = (struct aluminos_nvk_rect){ 0, 0, target(s)->width, target(s)->height };
+      submit_count = 1;
+   } else {
+      for (uint32_t r = 0; r < slot->dirty_count; r++) {
+         submit_rects[r] = (struct aluminos_nvk_rect){
+            slot->dirty_rects[r].x, slot->dirty_rects[r].y,
+            slot->dirty_rects[r].width, slot->dirty_rects[r].height
+         };
+      }
+      submit_count = slot->dirty_count;
+   }
    VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "NVK scene " #call " failed: %d\n", result); goto fail; } } while (0)
    if (count > s->draw_capacity) {
@@ -676,7 +737,7 @@ VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *s,
          VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
          p->transitioned=true;
       }
-      CHECK(aluminos_nvk_compositor_record_groups(s->device, s->cmd, &s->heaps, &s->compositor, target(s), s->draws, count, slot->dirty_first, slot->dirty_end));
+      CHECK(aluminos_nvk_compositor_record_groups_rects(s->device, s->cmd, &s->heaps, &s->compositor, target(s), s->draws, count, submit_rects, submit_count));
       for (struct aluminos_nvk_surface *p=s->surfaces;p;p=p->next) if(p->transitioned) {
          VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask=VK_ACCESS_SHADER_READ_BIT,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT,
@@ -687,12 +748,17 @@ VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *s,
          p->transitioned=false;
       }
       if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
-      VkBufferImageCopy copy = { .bufferRowLength = slot->info.pitch / 4,
-         .bufferOffset = (VkDeviceSize)slot->dirty_first * slot->info.pitch,
-         .imageOffset = {0,(int32_t)slot->dirty_first,0},
-         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-         .imageExtent = {target(s)->width, slot->dirty_end-slot->dirty_first, 1} };
-      VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output_scanout(s,s->current_output)->buffer, 1, &copy);
+      VkBufferImageCopy copies[ALUMINOS_NVK_MAX_DIRTY_RECTS];
+      for (uint32_t r = 0; r < submit_count; r++) {
+         copies[r] = (VkBufferImageCopy){
+            .bufferRowLength = slot->info.pitch / 4,
+            .bufferOffset = (VkDeviceSize)submit_rects[r].y * slot->info.pitch + (VkDeviceSize)submit_rects[r].x * 4,
+            .imageOffset = {(int32_t)submit_rects[r].x, (int32_t)submit_rects[r].y, 0},
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageExtent = {submit_rects[r].width, submit_rects[r].height, 1},
+         };
+      }
+      VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output_scanout(s,s->current_output)->buffer, submit_count, copies);
    }
    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT };
@@ -706,7 +772,7 @@ VkResult aluminos_nvk_scene_submit_rows(struct aluminos_nvk_scene *s,
     * checkout while GPU writes may still reference the scanout. */
    s->outputs[s->current_output].scanouts.writing=true;
    CHECK(VK(s)->QueueSubmit(s->queue, 1, &submit, s->fence));
-   slot->initialized=true; slot->dirty_end=0;
+   slot->initialized=true; slot->dirty_full=false; slot->dirty_count=0;
    s->recording = false; s->pending = true; s->rendering = true; s->outputs[s->current_output].pending=true;
    return VK_SUCCESS;
 fail:

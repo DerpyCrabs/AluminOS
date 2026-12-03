@@ -571,12 +571,25 @@ impl Connection {
 
     pub fn arm_linear<B: Bus>(&mut self, bus: &mut B, mode: &super::intel_display_timing::DpMode,
         address: u32) -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
-        self.arm_surface(bus,mode,address,super::intel_c10_bus::PlaneLayout::Linear,mode.pitch,false)
+        self.arm_linear_damage(bus, mode, address, &aluminos_scene::DamageRegion::Full)
+    }
+
+    pub fn arm_linear_damage<B: Bus>(&mut self, bus: &mut B, mode: &super::intel_display_timing::DpMode,
+        address: u32, damage: &aluminos_scene::DamageRegion) -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
+        self.arm_surface_damage(bus,mode,address,super::intel_c10_bus::PlaneLayout::Linear,mode.pitch,false,damage)
     }
 
     pub fn arm_surface<B: Bus>(&mut self, bus:&mut B, mode:&super::intel_display_timing::DpMode,
         address:u32, layout:super::intel_c10_bus::PlaneLayout, pitch:u32, immediate:bool)
         -> Result<(),super::intel_c10_bus::Error<B::Fault>> {
+        self.arm_surface_damage(bus, mode, address, layout, pitch, immediate, &aluminos_scene::DamageRegion::Full)
+    }
+
+    pub fn arm_surface_damage<B: Bus>(&mut self, bus:&mut B, mode:&super::intel_display_timing::DpMode,
+        address:u32, layout:super::intel_c10_bus::PlaneLayout, pitch:u32, immediate:bool,
+        damage: &aluminos_scene::DamageRegion)
+        -> Result<(),super::intel_c10_bus::Error<B::Fault>> {
+        let _psr2_su = Psr2SelectiveUpdate::from_damage(*damage, mode.mode.width, mode.mode.height);
         use super::intel_c10_bus::{Error as E, PlaneLayout, poll_register};
         let pipe=self.transport.filter(|_|self.stream_running).ok_or(E::Active)?;
         let offset=pipe.offset();
@@ -706,5 +719,44 @@ impl Connection {
             }
         }
         Ok(())
+    }
+}
+
+/// Intel Display 14 PSR2 Selective Update (SU) tracking parameters computed from
+/// the per-frame panel RFB delta (`DamageRegion`), 4-scanline aligned for
+/// `PSR2_MAN_TRK_CTL` and `PLANE_SEL_FETCH_*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Psr2SelectiveUpdate {
+    pub su_y_start: u32,
+    pub su_y_end: u32,
+    pub plane_rect: aluminos_scene::DamageRect,
+    pub full_frame: bool,
+}
+
+impl Psr2SelectiveUpdate {
+    pub fn from_damage(damage: aluminos_scene::DamageRegion, width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 || damage.is_clean() {
+            return None;
+        }
+        let full = aluminos_scene::DamageRect::new(0, 0, width, height);
+        if damage.is_full() {
+            return Some(Self { su_y_start: 0, su_y_end: height, plane_rect: full, full_frame: true });
+        }
+        let rect = damage.bounding_rect(width, height)?;
+        let aligned_y0 = rect.y & !3;
+        let aligned_y1 = rect.bottom().saturating_add(3).min(height) & !3;
+        let su_y_end = if aligned_y1 <= aligned_y0 { height } else { aligned_y1 };
+        let full_frame = aligned_y0 == 0 && su_y_end == height && rect.x == 0 && rect.width == width;
+        Some(Self {
+            su_y_start: aligned_y0,
+            su_y_end,
+            plane_rect: aluminos_scene::DamageRect::new(
+                rect.x,
+                aligned_y0,
+                rect.width,
+                su_y_end - aligned_y0,
+            ),
+            full_frame,
+        })
     }
 }

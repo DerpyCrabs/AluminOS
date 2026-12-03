@@ -103,7 +103,7 @@ pub(crate) struct State {
     gpu_frame:Vec<u64>,
     gpu_verification_requested:bool,
     gpu_pending:Vec<Option<(OutputLayout,u64)>>,
-    gpu_needed:Vec<aluminos_scene::damage_rows::DamageRows>,
+    gpu_needed:Vec<aluminos_scene::DamageRegion>,
     gpu_next:usize,
     gpu_revision:u64,
     gpu_observed_revision:u64,
@@ -266,7 +266,7 @@ impl State {
             gpu_frame:alloc::vec![0;output_count],
             gpu_verification_requested:false,
             gpu_pending:(0..output_count).map(|_|None).collect(),
-            gpu_needed:alloc::vec![aluminos_scene::damage_rows::DamageRows::Full;output_count],
+            gpu_needed:alloc::vec![aluminos_scene::DamageRegion::Full;output_count],
             gpu_next:0,
             gpu_revision:0,
             gpu_observed_revision:0,
@@ -415,8 +415,8 @@ impl State {
         if moved || focus_changed || switched {self.invalidate_preedit();self.preedit=None;}
         if self.display.cursor_plane() {
             self.display.move_cursor(self.desktop.pointer().map(|p| (p.x as u32,p.y as u32))).map_err(|_| ())?;
-            if !moved && !focus_changed && !switched && self.desktop.direct_body(self.window).is_some() {
-                return Ok(false); // independent pointer plane; no changed shell pixels
+            if !moved && !focus_changed && !switched && !self.desktop.has_damage() {
+                return Ok(false); // independent pointer plane; no changed visible pixels (PSR1 idle)
             }
         }
         Ok(moved || switched || focus_changed || crate::browser_input::shell_redraw(events))
@@ -852,7 +852,7 @@ impl State {
     pub(crate) fn gpu_publication(&mut self,view:u64,revision:u64) {
         self.gpu_signals.publications.push((view,revision));self.gpu_dirty=true;
     }
-    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64,aluminos_scene::damage_rows::DamageRows)>,()> {
+    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64,aluminos_scene::DamageRegion)>,()> {
         if self.output_suspended {return Ok(None);}
         // Keep initial damage and receipts until the WebUI supplies its first
         // layout and pixels. Owner probes exit without starting a shell.
@@ -864,12 +864,12 @@ impl State {
             let (_,damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|_,_|Ok(())).map_err(|_|())?;
             let mut outputs=Vec::new();
             for index in 0..self.gpu_needed.len() {
-                use aluminos_scene::damage_rows::DamageRows;
+                use aluminos_scene::DamageRegion;
                 let viewport = self.desktop.output_layout().outputs()[index];
-                let mut rows = DamageRows::Clean;
-                for &rect in &damage { rows.include(DamageRows::clipped(viewport, rect)); }
-                if rows != DamageRows::Clean {
-                    self.gpu_needed[index].include(rows);
+                let mut region = DamageRegion::Clean;
+                for &rect in &damage { region.include(DamageRegion::clipped(viewport, rect)); }
+                if !region.is_clean() {
+                    self.gpu_needed[index].include(region);
                     outputs.push((index,self.gpu_frame[index].checked_add(1).ok_or(())?));
                 }
             }
@@ -880,7 +880,7 @@ impl State {
             self.complete_gpu_receipts(host.now_ns());
         }
         let count=self.gpu_pending.len();
-        let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|self.gpu_needed[i]!=aluminos_scene::damage_rows::DamageRows::Clean && self.gpu_pending[i].is_none()) else{return Ok(None);};
+        let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|!self.gpu_needed[i].is_clean() && self.gpu_pending[i].is_none()) else{return Ok(None);};
         let viewport=self.desktop.output_layout().outputs()[index];
         let verify=index==0 && self.shell_presented_frame!=0 && !self.gpu_verification_requested && crate::browser_diagnostics::scanout_verification_requested();
         self.gpu_frame[index]=self.gpu_frame[index].checked_add(1).ok_or(())?;
@@ -898,16 +898,19 @@ impl State {
         }
         let frame = self.desktop.capture_output(viewport).map_err(|_| ())?;
         self.gpu_verification_requested|=expected.is_some();
-        self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));let rows=core::mem::replace(&mut self.gpu_needed[index],aluminos_scene::damage_rows::DamageRows::Clean);self.gpu_next=(index+1)%count;
-        Ok(Some((index,frame,expected,self.gpu_frame[index],rows)))
+        self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));let region=core::mem::replace(&mut self.gpu_needed[index],aluminos_scene::DamageRegion::Clean);self.gpu_next=(index+1)%count;
+        Ok(Some((index,frame,expected,self.gpu_frame[index],region)))
     }
     pub(crate) fn window_output_ready(&self,window:Option<aluminos_desktop::WindowId>)->bool {
-        use aluminos_scene::damage_rows::DamageRows;
+        use aluminos_scene::DamageRegion;
+        if let Some(id) = window && self.desktop.window_is_occluded(id) {
+            return true;
+        }
         let bounds=window.and_then(|id|self.desktop.bounds(id))
             .unwrap_or_else(||aluminos_desktop::shell::active_output(&self.desktop));
         let mut visible=false;
         for (index,&viewport) in self.desktop.output_layout().outputs().iter().enumerate() {
-            if DamageRows::clipped(viewport,bounds)!=DamageRows::Clean {
+            if !DamageRegion::clipped(viewport,bounds).is_clean() {
                 visible=true;
                 if self.gpu_pending[index].is_none() {return true;}
             }
@@ -1132,6 +1135,31 @@ impl State {
     pub(crate) fn gpu_content_enabled(&self,view:u64)->bool {
         self.accepts_view(view) && (self.browser_frame_parent(view).is_some() || self.window_for_view(view).is_some() || self.shell_view==Some(view) || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some())
     }
+    pub(crate) fn gpu_view_visible(&self, view: u64) -> bool {
+        if !self.gpu_content_enabled(view) {
+            return false;
+        }
+        if self.shell_view == Some(view) {
+            return self.shell_presented_frame == 0 || !self.desktop.shell_is_occluded();
+        }
+        if self.desktop.popup_bounds(view).is_some() {
+            return true;
+        }
+        if let Some(&window) = self.decoration_views.get(&view) {
+            return self.desktop.waiting_for_group_frame(window) || !self.desktop.window_is_occluded(window);
+        }
+        if let Some(parent) = self.browser_frame_parent(view) {
+            return self.window_for_view(parent).is_none_or(|window| {
+                self.desktop.waiting_for_group_frame(window) || !self.desktop.window_is_occluded(window)
+            });
+        }
+        if let Some(window) = self.window_for_view(view) {
+            return self.header_target(view).is_some()
+                || self.desktop.waiting_for_group_frame(window)
+                || !self.desktop.window_is_occluded(window);
+        }
+        true
+    }
     pub(crate) fn adopt_gpu_image(&mut self,image:aluminos_scene::GpuImage,
         capture:&crate::browser_owner::shell_frames::Capture,revision:u64,damage:crate::browser_gpu::PaintDamage)->Result<bool,()> {
         let view=capture.view;
@@ -1150,7 +1178,8 @@ impl State {
             return Ok(published);
         }
         if self.desktop.popup_bounds(view).is_some() {
-            let published=self.desktop.publish_popup(view,capture.configure,image).map_err(|_|())?;
+            let partial = (damage.previous != 0).then_some(core::slice::from_ref(&damage.rect));
+            let published=self.desktop.publish_popup_damage(view,capture.configure,image,partial).map_err(|_|())?;
             if published {self.gpu_publication(view,revision);}
             return Ok(published);
         }
@@ -1162,7 +1191,8 @@ impl State {
         if self.shell_view==Some(view) {
             let Some((id,frame))=&capture.layout else{return Ok(false);};
             if *id<self.shell_presented_frame {return Ok(false);}
-            self.desktop.publish_gpu_shell_frame((**frame).clone(),image).map_err(|_|())?;
+            let partial = (damage.previous != 0).then_some(core::slice::from_ref(&damage.rect));
+            self.desktop.publish_gpu_shell_damage((**frame).clone(),image,partial).map_err(|_|())?;
             self.shell_presented_frame=*id;
             self.gpu_publication(view,revision);return Ok(true);
         }

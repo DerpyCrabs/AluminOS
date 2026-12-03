@@ -1160,9 +1160,9 @@ impl DisplayPortSink {
         self.connection.as_ref().is_some_and(|c| c.stream_running())
     }
     pub(crate) fn arm(&mut self, device:&'static crate::pci_device::Device<'static>,
-        host:&'static crate::acpi_host::BootstrapHost,address:u32)->Result<(),crate::intel_c10_bus::Error<Fault>> {
+        host:&'static crate::acpi_host::BootstrapHost,address:u32,damage:&aluminos_scene::DamageRegion)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         let mut bus=Registers{device,host,window:None,base:0,pending_reads:0};
-        self.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?.arm_linear(&mut bus,&self.modes[self.selected],address)
+        self.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?.arm_linear_damage(&mut bus,&self.modes[self.selected],address,damage)
     }
     pub(crate) fn poll(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,pipe:display_timing::Pipe,address:u32)->Result<Option<u64>,crate::intel_c10_bus::Error<Fault>> {

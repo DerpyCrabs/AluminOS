@@ -1353,7 +1353,7 @@ pub extern "C" fn aluminos_compositor_v1_surface(capture:u64,revision:u64,addres
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_gpu_v1_enabled(view:u64)->u32 {
-    let owner=SERVICES.get();owner.state(|s|u32::from(s.gpu_content_enabled(view)))
+    let owner=SERVICES.get();owner.state(|s|u32::from(s.gpu_view_visible(view)))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_gpu_v1_live(view:u64)->u32 {aluminos_gpu_v1_enabled(view)}

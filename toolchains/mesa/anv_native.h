@@ -53,9 +53,11 @@ VkResult aluminos_anv_session_import(struct aluminos_anv_session *, const struct
 VkResult aluminos_anv_session_release(struct aluminos_anv_session *, struct anv_publication *);
 struct desktop_draw;
 struct desktop_texture;
+struct aluminos_nvk_rect;
 void aluminos_anv_desktop_texture_release(struct aluminos_anv_session *, struct desktop_texture *);
 VkResult aluminos_anv_session_draw(struct aluminos_anv_session *, struct desktop_draw *,
-                                  uint32_t, uint32_t, const uint8_t **, size_t, uint32_t, uint32_t);
+                                  uint32_t, uint32_t, const uint8_t **, size_t,
+                                  const struct aluminos_nvk_rect *, uint32_t);
 uint64_t aluminos_anv_session_output_address(struct aluminos_anv_session *,unsigned);
 void aluminos_anv_session_close(struct aluminos_anv_session *);
 void aluminos_anv_release_instance_owner(struct aluminos_anv_owner *);

@@ -9,9 +9,13 @@ struct aluminos_nvk_target {
    VkFramebuffer framebuffer;
    uint32_t width, height;
 };
+struct aluminos_nvk_rect {
+   uint32_t x, y, width, height;
+};
 struct aluminos_nvk_compositor {
    struct aluminos_nvk_target target;
    VkRenderPass pass;
+   VkRenderPass pass_dont_care;
    VkFormat format;
    VkShaderModule shaders[3];
    VkPipelineLayout layout;
@@ -50,4 +54,12 @@ VkResult aluminos_nvk_compositor_record_groups(VkDevice, VkCommandBuffer,
 VkResult aluminos_nvk_compositor_record_rows(VkDevice, VkCommandBuffer,
    const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *,
    const struct aluminos_nvk_draw *, uint32_t count, uint32_t first, uint32_t end);
+VkResult aluminos_nvk_compositor_record_rects(VkDevice, VkCommandBuffer,
+   const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *,
+   const struct aluminos_nvk_draw *, uint32_t count,
+   const struct aluminos_nvk_rect *rects, uint32_t rect_count);
+VkResult aluminos_nvk_compositor_record_groups_rects(VkDevice, VkCommandBuffer,
+   const VkPhysicalDeviceMemoryProperties *, struct aluminos_nvk_compositor *,
+   const struct aluminos_nvk_target *, struct aluminos_nvk_draw *, uint32_t count,
+   const struct aluminos_nvk_rect *rects, uint32_t rect_count);
 #endif

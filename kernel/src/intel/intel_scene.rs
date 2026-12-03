@@ -5,7 +5,7 @@ use core::{ffi::c_void,ptr::NonNull};
 use aluminos_scene::{GpuImage,GpuImageDomain,GpuImageRetirement,PixelFormat};
 
 unsafe extern "C" {
-    fn aluminos_anv_session_draw(session:*mut c_void,draws:*mut DesktopDraw,count:u32,slot:u32,output:*mut *const u8,bytes:usize,first_row:u32,row_count:u32)->i32;
+    fn aluminos_anv_session_draw(session:*mut c_void,draws:*mut DesktopDraw,count:u32,slot:u32,output:*mut *const u8,bytes:usize,rects:*const aluminos_scene::DamageRect,rect_count:u32)->i32;
     fn aluminos_anv_desktop_texture_release(session:*mut c_void,texture:*mut c_void);
     fn aluminos_anv_session_import(session:*mut c_void,image:*const crate::mesa_gpu::PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_anv_session_release(session:*mut c_void,publication:*mut c_void)->i32;
@@ -72,25 +72,39 @@ impl Renderer {
         self.completed[output].map_or(&[], |(ptr,len)|unsafe {core::slice::from_raw_parts(ptr.as_ptr(),len)})
     }
 
-    pub(crate) fn render(&mut self, scene:&aluminos_scene::composition::Composition, slot:u32, bytes:usize, rows:core::ops::Range<u32>)->i32 {
+    pub(crate) fn render(&mut self, scene:&aluminos_scene::composition::Composition, slot:u32, bytes:usize, rects:&[aluminos_scene::DamageRect])->i32 {
+    if rects.is_empty() { return -13; }
     let Some(completed)=self.completed.get_mut(slot as usize / 2) else {return -13;};
     *completed=None;
-    use aluminos_scene::{composition::Source,PixelFormat};
+    use aluminos_scene::{composition::Source,DamageRect,PixelFormat};
     if let Err(status)=self.collect() {return status;}
     // Each output retains its own previous scene until its next submission.
     let textures=&mut self.textures[slot as usize / 2];
     let mut draws=Vec::with_capacity(scene.draws().len());
+    let mut submitted_ids: Vec<(DrawId, Option<ImagePublication>)> = Vec::with_capacity(scene.draws().len());
+    let mut live_ids: alloc::collections::BTreeSet<DrawId> = alloc::collections::BTreeSet::new();
     let mut uploads = BTreeMap::new();
     for draw in scene.draws() {
+        live_ids.insert(draw.id);
         let r=draw.destination;
+        // Skip non-isolated draws completely outside every dirty rect; retain
+        // their cached textures via live_ids so future dirty rects hit cache.
+        if draw.isolation.is_none() {
+            let draw_rect = DamageRect::new(r.x, r.y, r.width, r.height);
+            if !rects.iter().any(|&dirty| dirty.intersects(draw_rect)) {
+                continue;
+            }
+        }
         let mut d=DesktopDraw{layer:draw.isolation.map_or(0, |l| l.native_id()), opacity:draw.isolation.map_or(255, |l| u32::from(l.opacity)), x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,
             source_width:0,source_height:0,color:[0.;4],pixels:core::ptr::null(),bytes:0,stride:0,format:0,shared_texture:0,texture:core::ptr::null_mut(),publication:core::ptr::null_mut()};
+        let mut pub_meta = None;
         match draw.source {
             Source::Solid(c)=>{
                 let channel=|v:u8| ((u32::from(v)*u32::from(c.a)+127)/255) as f32/255.;
                 d.color=[channel(c.r),channel(c.g),channel(c.b),f32::from(c.a)/255.];
             }
             Source::Image{image,x,y}=>{
+                pub_meta = Some(image.publication());
                 d.source_x=x; d.source_y=y; d.source_width=image.width(); d.source_height=image.height();
                 if let Some((publication,texture))=textures.get(&draw.id)
                     && publication.matches(image) {
@@ -113,23 +127,31 @@ impl Renderer {
             }
         }
         draws.push(d);
+        submitted_ids.push((draw.id, pub_meta));
     }
     let count=u32::try_from(draws.len()).expect("Intel desktop draw count");
+    let rect_count=u32::try_from(rects.len()).expect("Intel desktop dirty rect count");
     let mut output=core::ptr::null();
-    let status=unsafe {aluminos_anv_session_draw(self.session,draws.as_mut_ptr(),count,slot,&mut output,bytes,rows.start,rows.end-rows.start)};
+    let status=unsafe {aluminos_anv_session_draw(self.session,draws.as_mut_ptr(),count,slot,&mut output,bytes,rects.as_ptr(),rect_count)};
     if status==0 {
         let mut retained=BTreeMap::new();
-        for (draw,d) in scene.draws().zip(&draws) {
-            if let Source::Image{image,..}=draw.source {
+        for ((draw_id, pub_meta), d) in submitted_ids.into_iter().zip(&draws) {
+            if let Some(publication) = pub_meta {
                 let texture=NonNull::new(d.texture).expect("ANV desktop texture");
                 if d.shared_texture != 0 { continue; }
-                if d.pixels.is_null() {textures.remove(&draw.id);}
-                retained.insert(draw.id,(image.publication(),texture));
+                if d.pixels.is_null() {textures.remove(&draw_id);}
+                retained.insert(draw_id,(publication,texture));
             }
         }
-        for (_,(_,texture)) in core::mem::replace(textures,retained) {
-            unsafe {aluminos_anv_desktop_texture_release(self.session,texture.as_ptr())};
+        // Keep cached textures for live off-damage draws so sub-rect updates do not churn uploads.
+        for (draw_id, entry) in core::mem::take(textures) {
+            if !retained.contains_key(&draw_id) && live_ids.contains(&draw_id) {
+                retained.insert(draw_id, entry);
+            } else {
+                unsafe {aluminos_anv_desktop_texture_release(self.session,entry.1.as_ptr())};
+            }
         }
+        *textures = retained;
         let Some(ptr)=NonNull::new(output.cast_mut()) else {return -13;};
         self.completed[slot as usize / 2]=Some((ptr,bytes));
     }

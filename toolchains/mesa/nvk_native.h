@@ -6,12 +6,18 @@
 /* Native display import. Caller completes GPU writes before present, excludes
  * subsequent writes until release/reacquire, and completes reads before release.
  * Presentation completion retires the previous display surface. */
+#define ALUMINOS_NVK_MAX_DIRTY_RECTS 16
+struct aluminos_nvk_scanout_rect {
+   uint32_t x, y, width, height;
+};
 struct aluminos_nvk_scanout {
    struct aluminos_nvk_scanout_info info;
    VkBuffer buffer;
    VkDeviceMemory memory;
    bool initialized;
-   uint32_t dirty_first, dirty_end;
+   bool dirty_full;
+   uint32_t dirty_count;
+   struct aluminos_nvk_scanout_rect dirty_rects[ALUMINOS_NVK_MAX_DIRTY_RECTS];
 };
 /* Slot mappings live until pool destroy; lease is a distinct write token. */
 struct aluminos_nvk_scanout_pool {

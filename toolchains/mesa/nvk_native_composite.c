@@ -91,6 +91,7 @@ void aluminos_nvk_compositor_destroy(VkDevice device, struct aluminos_nvk_compos
    if (c->set_layout) vk->DestroyDescriptorSetLayout(device, c->set_layout, NULL);
    for (unsigned i = 0; i < 3; i++) if (c->shaders[i]) vk->DestroyShaderModule(device, c->shaders[i], NULL);
    aluminos_nvk_target_destroy(device, &c->target);
+   if (c->pass_dont_care) vk->DestroyRenderPass(device, c->pass_dont_care, NULL);
    if (c->pass) vk->DestroyRenderPass(device, c->pass, NULL);
    memset(c, 0, sizeof(*c));
 }
@@ -132,6 +133,8 @@ VkResult aluminos_nvk_compositor_create(VkDevice device, const VkPhysicalDeviceM
       .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass,
       .dependencyCount = 2, .pDependencies = dependencies };
    CHECK(vk->CreateRenderPass(device, &pass_info, NULL, &c.pass));
+   attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   CHECK(vk->CreateRenderPass(device, &pass_info, NULL, &c.pass_dont_care));
    CHECK(aluminos_nvk_target_create(device, heaps, &c, width, height, &c.target));
    VkShaderModuleCreateInfo shader = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(composite_vert), .pCode = composite_vert };
@@ -219,14 +222,26 @@ VkResult aluminos_nvk_compositor_record_target(VkDevice device, VkCommandBuffer 
    return aluminos_nvk_compositor_record_rows(device,cmd,c,t,draws,count,0,t->height);
 }
 
-/* The attachment is transient between passes. Only these rows are copied
- * out afterwards. The scanout slot retains every row outside the copy. */
-VkResult aluminos_nvk_compositor_record_rows(VkDevice device, VkCommandBuffer cmd,
+/* The attachment is transient between passes. Only these disjoint rects are
+ * copied out afterwards. The scanout slot retains every pixel outside them. */
+VkResult aluminos_nvk_compositor_record_rects(VkDevice device, VkCommandBuffer cmd,
    const struct aluminos_nvk_compositor *c, const struct aluminos_nvk_target *t,
-   const struct aluminos_nvk_draw *draws, uint32_t count, uint32_t first, uint32_t end)
+   const struct aluminos_nvk_draw *draws, uint32_t count,
+   const struct aluminos_nvk_rect *rects, uint32_t rect_count)
 {
-   if (first >= end || end > t->height) return VK_ERROR_INITIALIZATION_FAILED;
+   if (!rect_count || !rects) return VK_ERROR_INITIALIZATION_FAILED;
    if (count && !draws) return VK_ERROR_UNKNOWN;
+   uint32_t bbox_x0 = t->width, bbox_y0 = t->height, bbox_x1 = 0, bbox_y1 = 0;
+   for (uint32_t r = 0; r < rect_count; r++) {
+      const struct aluminos_nvk_rect *rc = &rects[r];
+      if (!rc->width || !rc->height || rc->x >= t->width || rc->y >= t->height ||
+          rc->width > t->width - rc->x || rc->height > t->height - rc->y)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      if (rc->x < bbox_x0) bbox_x0 = rc->x;
+      if (rc->y < bbox_y0) bbox_y0 = rc->y;
+      if (rc->x + rc->width > bbox_x1) bbox_x1 = rc->x + rc->width;
+      if (rc->y + rc->height > bbox_y1) bbox_y1 = rc->y + rc->height;
+   }
    for (uint32_t i = 0; i < count; i++) {
       const struct aluminos_nvk_draw *d = &draws[i];
       if (!d->width || !d->height || d->x >= t->width || d->y >= t->height ||
@@ -242,38 +257,62 @@ VkResult aluminos_nvk_compositor_record_rows(VkDevice device, VkCommandBuffer cm
    }
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    VkClearValue clear = { .color = { .float32 = {0, 0, 0, 0} } };
-   VkRect2D area={.offset={0,(int32_t)first},.extent={t->width,end-first}};
+   VkRect2D area = { .offset = {(int32_t)bbox_x0, (int32_t)bbox_y0},
+                     .extent = {bbox_x1 - bbox_x0, bbox_y1 - bbox_y0} };
    VkRenderPassBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-      .renderPass = c->pass, .framebuffer = t->framebuffer, .renderArea = area,
-      .clearValueCount = 1, .pClearValues = &clear };
+      .renderPass = rect_count == 1 ? c->pass : c->pass_dont_care,
+      .framebuffer = t->framebuffer, .renderArea = area,
+      .clearValueCount = rect_count == 1 ? 1u : 0u,
+      .pClearValues = rect_count == 1 ? &clear : NULL };
    vk->CmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-   VkViewport viewport={.width=t->width,.height=t->height,.minDepth=0,.maxDepth=1};
-   vk->CmdSetViewport(cmd,0,1,&viewport);vk->CmdSetScissor(cmd,0,1,&area);
-   for (uint32_t i = 0; i < count; i++) {
-      const struct aluminos_nvk_draw *d = &draws[i];
-      if (d->y >= end || d->y+d->height <= first) continue;
-      struct { float rect[4]; int32_t offset[4]; float color[4]; } push = {
-         .rect = {2.0f * d->x / t->width - 1, 2.0f * d->y / t->height - 1,
-                  2.0f * d->width / t->width, 2.0f * d->height / t->height},
-         .offset = {(int32_t)d->source_x - (int32_t)d->x, (int32_t)d->source_y - (int32_t)d->y, 0, 0} };
-      memcpy(push.color, d->color, sizeof(push.color));
-      if (d->texture) push.color[3] = d->flattened ? d->opacity / 255.0f : 1.0f;
-      vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipelines[d->texture ? 0 : 1]);
-      if (d->texture) vk->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->layout, 0, 1, &d->texture, 0, NULL);
-      vk->CmdPushConstants(cmd, c->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-      vk->CmdDraw(cmd, 6, 1, 0, 0);
+   VkViewport viewport = { .width = t->width, .height = t->height, .minDepth = 0, .maxDepth = 1 };
+   vk->CmdSetViewport(cmd, 0, 1, &viewport);
+   for (uint32_t r = 0; r < rect_count; r++) {
+      const struct aluminos_nvk_rect *rc = &rects[r];
+      VkRect2D scissor = { .offset = {(int32_t)rc->x, (int32_t)rc->y}, .extent = {rc->width, rc->height} };
+      if (rect_count > 1) {
+         VkClearAttachment att = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue = clear };
+         VkClearRect cr = { .rect = scissor, .baseArrayLayer = 0, .layerCount = 1 };
+         vk->CmdClearAttachments(cmd, 1, &att, 1, &cr);
+      }
+      vk->CmdSetScissor(cmd, 0, 1, &scissor);
+      const uint32_t rx0 = rc->x, ry0 = rc->y, rx1 = rc->x + rc->width, ry1 = rc->y + rc->height;
+      for (uint32_t i = 0; i < count; i++) {
+         const struct aluminos_nvk_draw *d = &draws[i];
+         if (d->x >= rx1 || d->x + d->width <= rx0 || d->y >= ry1 || d->y + d->height <= ry0) continue;
+         struct { float rect[4]; int32_t offset[4]; float color[4]; } push = {
+            .rect = {2.0f * d->x / t->width - 1, 2.0f * d->y / t->height - 1,
+                     2.0f * d->width / t->width, 2.0f * d->height / t->height},
+            .offset = {(int32_t)d->source_x - (int32_t)d->x, (int32_t)d->source_y - (int32_t)d->y, 0, 0} };
+         memcpy(push.color, d->color, sizeof(push.color));
+         if (d->texture) push.color[3] = d->flattened ? d->opacity / 255.0f : 1.0f;
+         vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipelines[d->texture ? 0 : 1]);
+         if (d->texture) vk->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->layout, 0, 1, &d->texture, 0, NULL);
+         vk->CmdPushConstants(cmd, c->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+         vk->CmdDraw(cmd, 6, 1, 0, 0);
+      }
    }
    vk->CmdEndRenderPass(cmd);
    return VK_SUCCESS;
 }
 
+VkResult aluminos_nvk_compositor_record_rows(VkDevice device, VkCommandBuffer cmd,
+   const struct aluminos_nvk_compositor *c, const struct aluminos_nvk_target *t,
+   const struct aluminos_nvk_draw *draws, uint32_t count, uint32_t first, uint32_t end)
+{
+   if (first >= end || end > t->height) return VK_ERROR_INITIALIZATION_FAILED;
+   struct aluminos_nvk_rect r = { .x = 0, .y = first, .width = t->width, .height = end - first };
+   return aluminos_nvk_compositor_record_rects(device, cmd, c, t, draws, count, &r, 1);
+}
+
 // Both session owners have retired the previous command buffer before recording.
 // Each isolated root retains one sampled color attachment until that fence.
-VkResult aluminos_nvk_compositor_record_groups(VkDevice device, VkCommandBuffer cmd,
+VkResult aluminos_nvk_compositor_record_groups_rects(VkDevice device, VkCommandBuffer cmd,
    const VkPhysicalDeviceMemoryProperties *heaps, struct aluminos_nvk_compositor *c,
    const struct aluminos_nvk_target *target, struct aluminos_nvk_draw *draws,
-   uint32_t count, uint32_t first, uint32_t end)
+   uint32_t count, const struct aluminos_nvk_rect *rects, uint32_t rect_count)
 {
+   if (!rect_count || !rects) return VK_ERROR_INITIALIZATION_FAILED;
    struct aluminos_group_surface **next = &c->groups;
    uint32_t written = 0;
    for (uint32_t i = 0; i < count;) {
@@ -295,8 +334,32 @@ VkResult aluminos_nvk_compositor_record_groups(VkDevice device, VkCommandBuffer 
          if (right < d->x + d->width) right = d->x + d->width;
          if (bottom < d->y + d->height) bottom = d->y + d->height;
       }
-      if (top >= end || bottom <= first || !opacity) continue;
+      if (!opacity) continue;
+      struct aluminos_nvk_rect local_rects[64];
+      uint32_t local_count = 0;
+      bool overflow = false;
+      for (uint32_t r = 0; r < rect_count; r++) {
+         const uint32_t ix0 = rects[r].x > left ? rects[r].x : left;
+         const uint32_t iy0 = rects[r].y > top ? rects[r].y : top;
+         const uint32_t rx1 = rects[r].x + rects[r].width;
+         const uint32_t ry1 = rects[r].y + rects[r].height;
+         const uint32_t ix1 = rx1 < right ? rx1 : right;
+         const uint32_t iy1 = ry1 < bottom ? ry1 : bottom;
+         if (ix0 >= ix1 || iy0 >= iy1) continue;
+         if (local_count < 64) {
+            local_rects[local_count++] = (struct aluminos_nvk_rect){
+               .x = ix0 - left, .y = iy0 - top, .width = ix1 - ix0, .height = iy1 - iy0
+            };
+         } else {
+            overflow = true;
+         }
+      }
+      if (!local_count) continue;
       uint32_t width = right - left, height = bottom - top;
+      if (overflow) {
+         local_rects[0] = (struct aluminos_nvk_rect){ .x = 0, .y = 0, .width = width, .height = height };
+         local_count = 1;
+      }
       struct aluminos_group_surface *group = *next;
       if (group && (group->target.width != width || group->target.height != height)) {
          release_groups(device, c, next);
@@ -320,8 +383,8 @@ VkResult aluminos_nvk_compositor_record_groups(VkDevice device, VkCommandBuffer 
          draws[j].x -= left;
          draws[j].y -= top;
       }
-      VkResult status = aluminos_nvk_compositor_record_rows(device, cmd, c, &group->target,
-         &draws[start], i-start, 0, height);
+      VkResult status = aluminos_nvk_compositor_record_rects(device, cmd, c, &group->target,
+         &draws[start], i - start, local_rects, local_count);
       if (status != VK_SUCCESS) return status;
       VkImageMemoryBarrier barrier = {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
          .srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
@@ -335,5 +398,15 @@ VkResult aluminos_nvk_compositor_record_groups(VkDevice device, VkCommandBuffer 
          .source_width=width,.source_height=height,.texture=group->set,.flattened=true,.opacity=opacity};
    }
    release_groups(device, c, next);
-   return aluminos_nvk_compositor_record_rows(device, cmd, c, target, draws, written, first, end);
+   return aluminos_nvk_compositor_record_rects(device, cmd, c, target, draws, written, rects, rect_count);
+}
+
+VkResult aluminos_nvk_compositor_record_groups(VkDevice device, VkCommandBuffer cmd,
+   const VkPhysicalDeviceMemoryProperties *heaps, struct aluminos_nvk_compositor *c,
+   const struct aluminos_nvk_target *target, struct aluminos_nvk_draw *draws,
+   uint32_t count, uint32_t first, uint32_t end)
+{
+   if (first >= end || end > target->height) return VK_ERROR_INITIALIZATION_FAILED;
+   struct aluminos_nvk_rect r = { .x = 0, .y = first, .width = target->width, .height = end - first };
+   return aluminos_nvk_compositor_record_groups_rects(device, cmd, heaps, c, target, draws, count, &r, 1);
 }
