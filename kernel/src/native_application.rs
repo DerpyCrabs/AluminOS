@@ -58,7 +58,8 @@ struct State {gpu:Option<Graphics>,provider:&'static Provider,
  leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,
  inputs:alloc::vec::Vec<crate::input_device::NativeInput>,usb_services:Vec<crate::usb_service::Running>,events:VecDeque<Input>,position:[f32;2],visible:Option<u64>}
 static STATE:AtomicPtr<State>=AtomicPtr::new(core::ptr::null_mut());
-// Immutable identity is separate from the exclusively borrowed UI state.
+static STATE_LOCK:spin::Mutex<()>=spin::Mutex::new(());
+// Immutable identity tracks the installer while STATE_LOCK serializes multithreaded UI/WSI callers.
 static UI_OWNER:AtomicU64=AtomicU64::new(0);
 #[repr(C)] struct ApplicationGpu {owner:*mut c_void,ops:Operations,info:crate::nvidia_gsp_init::RenderInfo,release:unsafe extern "C" fn(*mut c_void)}
 #[repr(C)] struct Extent {width:u32,height:u32}
@@ -87,12 +88,11 @@ const WINDOW_PROVIDER:Provider=Provider{
  vulkan_proc:aluminos_nvk_application_proc,vulkan_surface:aluminos_nvk_application_surface,vulkan_support:aluminos_nvk_application_support,
 };
 fn current()->aluminos_scheduler::ThreadId {crate::smp_runtime::homes().current().expect("native application home").current_id()}
-fn state()->&'static mut State {
+fn with_state<R>(f:impl FnOnce(&mut State)->R)->R {
+ let _guard=STATE_LOCK.lock();
  let p=STATE.load(Ordering::Acquire);assert!(!p.is_null(),"native application not installed");
- // SAFETY: window mutations run on the sole authenticated UI task; callbacks
- // retain only independent Arc/atomic window metadata, never this mutable view.
- assert_eq!(current().get(),UI_OWNER.load(Ordering::Acquire),"native UI owner");
- unsafe{&mut *p}
+ // SAFETY: STATE_LOCK serializes all mutable access to State until stop() swaps STATE to null under STATE_LOCK.
+ f(unsafe{&mut *p})
 }
 fn window(s:&State,id:u64)->Option<Arc<Window>> {s.windows.iter().find(|w|w.id==id && !w.closed.load(Ordering::Acquire)).cloned()}
 pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
@@ -155,8 +155,14 @@ fn install(gpu:Graphics,provider:&'static Provider,screens:Vec<Arc<Screen>>,inpu
  crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=ready\n");
 }
 pub(crate) fn stop(){
- if STATE.load(Ordering::Acquire).is_null(){return;}
- let s=state();if s.gpu.is_none(){return;}
+ let mut s = {
+  let _guard=STATE_LOCK.lock();
+  let p=STATE.load(Ordering::Acquire);
+  if p.is_null(){return;}
+  let retired=STATE.swap(core::ptr::null_mut(),Ordering::AcqRel);
+  unsafe{Box::from_raw(retired)}
+ };
+ if s.gpu.is_none(){UI_OWNER.store(0,Ordering::Release);return;}
  assert_eq!(s.leases.load(Ordering::Acquire),0,"application Vulkan instances still alive");
  assert!(s.screens.iter().all(|o|!o.claimed()),"application swapchains still alive");
  assert!(crate::native_window::uninstall(s.provider));
@@ -170,27 +176,30 @@ pub(crate) fn stop(){
   Graphics::Nvidia{gpu,owner,..}=>{unsafe{aluminos_nvk_owner_destroy(owner)};gpu.shutdown().expect("application GPU shutdown");}
   Graphics::Intel{gpu,scanout}=>{unsafe{aluminos_anv_output_destroy(scanout.output)};gpu.finish(scanout.display.into_inner().stop()).expect("Intel application shutdown");}
  }
- let retired=STATE.swap(core::ptr::null_mut(),Ordering::AcqRel);
- unsafe {drop(Box::from_raw(retired));}
+ drop(s);
  UI_OWNER.store(0,Ordering::Release);
  crate::application_runtime::output(b"AluminOS: native-application shutdown=verified\n");
 }
-unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leases.fetch_sub(1,Ordering::AcqRel),1);}
+unsafe extern "C" fn release_gpu(_: *mut c_void){with_state(|s|{assert_eq!(s.leases.fetch_sub(1,Ordering::AcqRel),1);});}
 unsafe extern "C" fn nvidia_acquire(out:*mut c_void)->i32 {
  let out=out.cast::<ApplicationGpu>();
- let s=state();let Some(Graphics::Nvidia{owner,info,..}|Graphics::NvidiaDesktop{owner,info})=s.gpu.as_ref() else{return -3;};if s.leases.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return -3;}
- unsafe{out.write(ApplicationGpu{owner:*owner,ops:*aluminos_nvk_owner_callbacks(),info:*info,release:release_gpu});}0
+ with_state(|s|{
+  let Some(Graphics::Nvidia{owner,info,..}|Graphics::NvidiaDesktop{owner,info})=s.gpu.as_ref() else{return -3;};
+  if s.leases.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return -3;}
+  unsafe{out.write(ApplicationGpu{owner:*owner,ops:*aluminos_nvk_owner_callbacks(),info:*info,release:release_gpu});}
+  0
+ })
 }
 unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,out:*mut *mut c_void)->i32 {
  unsafe{out.write(core::ptr::null_mut());}
- match state().gpu.as_ref() {
+ with_state(|s| match s.gpu.as_ref() {
   Some(Graphics::Intel{gpu,..})=>unsafe{gpu.create_instance(info,allocator,out)},
   Some(Graphics::Desktop{owner,snapshot,..})=>{
    unsafe extern "C" {fn aluminos_anv_create_instance(owner:*mut c_void,snapshot:*const crate::intel_application::Snapshot,worker:bool,info:*const c_void,allocator:*const c_void,out:*mut *mut c_void)->i32;}
    unsafe{aluminos_anv_create_instance(*owner,snapshot,true,info,allocator,out)}
   }
   _=>-3,
- }
+ })
 }
 #[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_scanout_image(context:*const GameScanout,address:u64,install:bool)->i32 {
  let scanout=unsafe{&*context};
@@ -242,36 +251,52 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
  }
  -4
 }
-unsafe extern "C" fn window_output(index:u32,out:*mut Output)->i32 {let s=state();let Some(screen)=s.screens.get(index as usize)else{return 0;};unsafe{out.write(screen.mode)};1}
-unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {
- let s=state();let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}
- let Some(index)=geometry.initial_output(s.screens.iter().map(|screen|screen.mode.geometry)) else{return 0;};
- let screen=s.screens[index].clone();
- static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
- let id=NEXT_WINDOW.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("window identity exhausted");
- s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(crate::native_window::WindowBounds{windowed:geometry,output:None}),closed:AtomicBool::new(false),relative:AtomicBool::new(false)}));id
+unsafe extern "C" fn window_output(index:u32,out:*mut Output)->i32 {
+ with_state(|s|{let Some(screen)=s.screens.get(index as usize)else{return 0;};unsafe{out.write(screen.mode)};1})
 }
-unsafe extern "C" fn window_geometry(id:u64,g:*mut Geometry)->i32 {let Some(w)=window(state(),id)else{return 0;};let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}crate::arch::runtime::with_local_interrupts_masked(||{let mut bounds=w.geometry.lock();bounds.windowed=geometry;unsafe{g.write(bounds.current())};});1}
+unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {
+ let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}
+ with_state(|s|{
+  let Some(index)=geometry.initial_output(s.screens.iter().map(|screen|screen.mode.geometry)) else{return 0;};
+  let screen=s.screens[index].clone();
+  static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
+  let id=NEXT_WINDOW.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("window identity exhausted");
+  s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(crate::native_window::WindowBounds{windowed:geometry,output:None}),closed:AtomicBool::new(false),relative:AtomicBool::new(false)}));id
+ })
+}
+unsafe extern "C" fn window_geometry(id:u64,g:*mut Geometry)->i32 {
+ let Some(w)=with_state(|s|window(s,id))else{return 0;};let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}crate::arch::runtime::with_local_interrupts_masked(||{let mut bounds=w.geometry.lock();bounds.windowed=geometry;unsafe{g.write(bounds.current())};});1
+}
 unsafe extern "C" fn window_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geometry)->i32 {
- let s=state();let Some(w)=window(s,id)else{return 0;};let Some(screen)=s.screens.get(output as usize).cloned()else{return 0;};
  let enabled=enabled!=0;
- if enabled {
-     if !matches!(w.output().presenter,Presenter::Desktop{..}) && w.output().claimed(){return 0;}
-     w.set_output(screen.clone());
- }
- crate::arch::runtime::with_local_interrupts_masked(||w.geometry.lock().output=enabled.then_some(screen.mode.geometry));
- if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::fullscreen(id,enabled);}
+ let Some((w,is_desktop))=with_state(|s|{
+  let w=window(s,id)?;let screen=s.screens.get(output as usize).cloned()?;
+  if enabled {
+      if !matches!(w.output().presenter,Presenter::Desktop{..}) && w.output().claimed(){return None;}
+      w.set_output(screen.clone());
+  }
+  crate::arch::runtime::with_local_interrupts_masked(||w.geometry.lock().output=enabled.then_some(screen.mode.geometry));
+  Some((w,matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}))))
+ }) else{return 0;};
+ if is_desktop {crate::desktop_window::fullscreen(id,enabled);}
  unsafe{g.write(w.bounds())};1
 }
 extern "C" fn window_visible(id:u64,visible:i32)->i32 {
- let s=state();if window(s,id).is_none(){return 0;}s.visible=if visible!=0{Some(id)}else{None};
- s.events.push_back(Input{window:id,kind:5,flags:u32::from(visible!=0),..Default::default()});1
+ with_state(|s|{
+  if window(s,id).is_none(){return 0;}s.visible=if visible!=0{Some(id)}else{None};
+  s.events.push_back(Input{window:id,kind:5,flags:u32::from(visible!=0),..Default::default()});1
+ })
 }
-extern "C" fn window_title(id:u64,_:*const c_char)->i32 {i32::from(window(state(),id).is_some())}
-extern "C" fn window_relative(id:u64,enabled:i32)->i32 {let Some(w)=window(state(),id)else{return 0;};w.relative.store(enabled!=0,Ordering::Release);1}
-extern "C" fn window_destroy(id:u64){let s=state();
- if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::close(id);}
- if let Some(w)=window(s,id){w.closed.store(true,Ordering::Release);}s.windows.retain(|w|w.id!=id);if s.visible==Some(id){s.visible=None;}}
+extern "C" fn window_title(id:u64,_:*const c_char)->i32 {i32::from(with_state(|s|window(s,id).is_some()))}
+extern "C" fn window_relative(id:u64,enabled:i32)->i32 {let Some(w)=with_state(|s|window(s,id))else{return 0;};w.relative.store(enabled!=0,Ordering::Release);1}
+extern "C" fn window_destroy(id:u64){
+ let is_desktop=with_state(|s|{
+  let is_desktop=matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}));
+  if let Some(w)=window(s,id){w.closed.store(true,Ordering::Release);}s.windows.retain(|w|w.id!=id);if s.visible==Some(id){s.visible=None;}
+  is_desktop
+ });
+ if is_desktop {crate::desktop_window::close(id);}
+}
 unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_count(p.cast::<Window>())};0}
 unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
 unsafe extern "C" fn snapshot(p:*mut c_void,e:*mut Extent)->i32 {let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}let g=w.bounds();unsafe{e.write(Extent{width:g.width,height:g.height})};0}
@@ -317,7 +342,7 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
 }
 unsafe extern "C" fn surface_owner(id:u64,out:*mut c_void)->i32 {
  let out=out.cast::<SurfaceOwner>();
- let Some(w)=window(state(),id)else{return -1000000000;};
+ let Some(w)=with_state(|s|window(s,id))else{return -1000000000;};
  // Transfer one strong reference to the C bridge. It releases this temporary
  // lease after the surface acquires its own reference, including error paths.
  let direct_fullscreen=w.fullscreen() && matches!(w.output().presenter,Presenter::Desktop{output,..} if !output.is_null());
@@ -332,7 +357,7 @@ pub(crate) fn scancode(key:Key)->u32 {match key {
  Key::LeftControl=>224,Key::LeftShift=>225,Key::LeftAlt=>226,Key::LeftMeta=>227,Key::RightControl=>228,Key::RightShift=>229,Key::RightAlt=>230,Key::RightMeta=>231,_=>0}}
 struct Batch(Vec<Event>);impl InputSink for Batch{fn batch(&mut self,e:&[Event]){self.0.extend_from_slice(e);}}
 unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
- let s=state();
+ with_state(|s|{
  for w in &s.windows {
      if crate::desktop_window::take_close(w.id) {
          unsafe{out.write(Input{window:w.id,kind:6,..Default::default()})};
@@ -383,4 +408,5 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
  Event::Resynchronize=>{e.kind=5;e.flags=0;s.events.push_back(e);e.flags=1;},}
  s.events.push_back(e);}}}
  if let Some(e)=s.events.pop_front(){unsafe{out.write(e)};1}else{0}
+ })
 }
