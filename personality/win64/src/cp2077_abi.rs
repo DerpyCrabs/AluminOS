@@ -583,3 +583,33 @@ exports! {
         ldap_value_free_len = 79,
     ],
 }
+
+/// Maps Windows KNOWNFOLDERID `Data1` values to persistent user directories
+/// under the writable `/home/browser` profile root.
+pub fn known_folder_for_guid_data1(data1: u32) -> &'static str {
+    match data1 {
+        // FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+        0xfdd3_9ad0 => r"C:\home\browser\win64\Documents",
+        // FOLDERID_LocalAppData {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
+        0xf1b3_2785 => r"C:\home\browser\win64\AppData\Local",
+        // FOLDERID_LocalAppDataLow {A520A1A4-1780-4FF6-BD18-167343C5AF16}
+        0xa520_a1a4 => r"C:\home\browser\win64\AppData\LocalLow",
+        // FOLDERID_RoamingAppData {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}
+        0x3eb6_85db => r"C:\home\browser\win64\AppData\Roaming",
+        // FOLDERID_Profile {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+        0x5e6c_858f => r"C:\home\browser\win64",
+        // FOLDERID_SavedGames {4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4} and fallback
+        _ => r"C:\home\browser\win64\Saved Games",
+    }
+}
+
+/// Maps legacy CSIDL values (low byte) to persistent user directories.
+pub fn special_folder_for_csidl(csidl: u32) -> &'static str {
+    match csidl & 0xff {
+        0x05 => r"C:\home\browser\win64\Documents",
+        0x1a => r"C:\home\browser\win64\AppData\Roaming",
+        0x1c => r"C:\home\browser\win64\AppData\Local",
+        0x28 => r"C:\home\browser\win64",
+        _ => r"C:\home\browser\win64\Saved Games",
+    }
+}

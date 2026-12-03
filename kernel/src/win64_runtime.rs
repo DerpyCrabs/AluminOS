@@ -2006,6 +2006,17 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     env_vars.insert(String::from("DXVK_LOG_PATH"), String::from("none"));
     env_vars.insert(String::from("DXVK_STATE_CACHE"), String::from("0"));
     env_vars.insert(String::from("VKD3D_DEBUG"), String::from("info"));
+    env_vars.insert(String::from("USERPROFILE"), String::from(r"C:\home\browser\win64"));
+    env_vars.insert(
+        String::from("LOCALAPPDATA"),
+        String::from(r"C:\home\browser\win64\AppData\Local"),
+    );
+    env_vars.insert(
+        String::from("APPDATA"),
+        String::from(r"C:\home\browser\win64\AppData\Roaming"),
+    );
+    env_vars.insert(String::from("TEMP"), String::from(r"C:\tmp"));
+    env_vars.insert(String::from("TMP"), String::from(r"C:\tmp"));
 
     let proc_state = Win64Process {
         image_base: load_base,
@@ -2658,6 +2669,26 @@ fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> S
     String::from(normalized)
 }
 
+fn ensure_dir_tree(backend: &Backend, dir: &str) -> bool {
+    let perms = CreationPermissions::from(NativePermissions {
+        read: true,
+        write: true,
+        execute: true,
+    });
+    let mut cur = String::new();
+    for seg in dir.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(seg);
+        if backend.path_metadata(cur.as_bytes(), true).is_err() {
+            let _ = backend.create_directory(cur.as_bytes(), perms);
+        }
+    }
+    cur.is_empty()
+        || backend
+            .path_metadata(cur.as_bytes(), true)
+            .is_ok_and(|m| m.kind == aluminos_native_services::FileKind::Directory)
+}
+
 fn ensure_parent_dirs(backend: &Backend, path: &str) {
     let Some(parent_end) = path.rfind('/') else {
         return;
@@ -2665,20 +2696,7 @@ fn ensure_parent_dirs(backend: &Backend, path: &str) {
     if parent_end == 0 {
         return;
     }
-    let parent = &path[..parent_end];
-    let perms = CreationPermissions::from(NativePermissions {
-        read: true,
-        write: true,
-        execute: true,
-    });
-    let mut cur = String::new();
-    for seg in parent.split('/').filter(|s| !s.is_empty()) {
-        cur.push('/');
-        cur.push_str(seg);
-        if backend.path_metadata(cur.as_bytes(), true).is_err() {
-            let _ = backend.create_directory(cur.as_bytes(), perms);
-        }
-    }
+    let _ = ensure_dir_tree(backend, &path[..parent_end]);
 }
 
 fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
@@ -2728,7 +2746,9 @@ fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
     if create
         && (norm.contains("benchmark")
             || norm.contains("Benchmark")
-            || norm.contains("UserSettings"))
+            || norm.contains("UserSettings")
+            || norm.contains("summary.json")
+            || norm.contains("frames.csv"))
     {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-create-file path={norm}"
@@ -3117,7 +3137,8 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::GetCurrentDirectoryA => win32_get_current_dir_a as *const () as u64,
         Win32Api::GetCurrentDirectoryW => win32_get_current_dir_w as *const () as u64,
         Win32Api::SetCurrentDirectoryA => win32_set_current_dir_a as *const () as u64,
-        Win32Api::CreateDirectoryA | Win32Api::CreateDirectoryW => win32_one_2 as *const () as u64,
+        Win32Api::CreateDirectoryA => crate::win64_cp2077::create_directory_a as *const () as u64,
+        Win32Api::CreateDirectoryW => crate::win64_cp2077::create_directory_w as *const () as u64,
         Win32Api::GetFileAttributesA => win32_get_file_attributes_a as *const () as u64,
         Win32Api::GetFileAttributesW => win32_get_file_attributes_w as *const () as u64,
         Win32Api::FindFirstFileA => win32_invalid_handle_2 as *const () as u64,
@@ -4015,7 +4036,21 @@ fn win32_close_handle(handle: u64) -> i32 {
             let closed = SYNC_ENGINE
                 .lock()
                 .as_mut()
-                .is_some_and(|s| s.close_handle(handle));
+                .is_some_and(|s| {
+                    if let Some(f) = s.file_mut(handle) {
+                        if f.writable
+                            && (f.path.contains("summary.json")
+                                || f.path.contains("frames.csv")
+                                || f.path.contains("UserSettings.json"))
+                        {
+                            crate::application_runtime::log_line(format_args!(
+                                "AluminOS: win64-close-file path={}",
+                                f.path
+                            ));
+                        }
+                    }
+                    s.close_handle(handle)
+                });
             i32::from(closed)
         })
     }
@@ -8417,6 +8452,36 @@ pub(crate) mod cp2077 {
             Some(size as u64)
         } else {
             None
+        }
+    }
+    pub fn ensure_directory(win_path: &str) -> bool {
+        let Ok(backend) = get_backend() else {
+            return false;
+        };
+        let norm = normalize_win_path(win_path);
+        ensure_dir_tree(backend, &norm)
+    }
+    pub fn create_directory(win_path: &str) -> u32 {
+        let Ok(backend) = get_backend() else {
+            win32_set_last_error(3);
+            return 0;
+        };
+        let norm = normalize_win_path(win_path);
+        if backend.path_metadata(norm.as_bytes(), true).is_ok() {
+            win32_set_last_error(183); // ERROR_ALREADY_EXISTS
+            return 0;
+        }
+        if ensure_dir_tree(backend, &norm) {
+            if norm.contains("benchmark") || norm.contains("Benchmark") || norm.contains("Cyberpunk") {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-mkdir path={norm}"
+                ));
+            }
+            win32_set_last_error(0);
+            1
+        } else {
+            win32_set_last_error(3); // ERROR_PATH_NOT_FOUND
+            0
         }
     }
     pub fn set_current_dir(path: String) -> bool {

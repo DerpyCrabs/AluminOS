@@ -111,7 +111,6 @@ pub(crate) fn fail(code: u32) -> u32 {
     rt::error(code);
     0
 }
-const SAVED_GAMES: &str = r"C:\Users\AluminOS\Saved Games";
 pub(crate) fn cpu_count() -> usize {
     kernel(|_| crate::browser_smp::homes().cpu_count() as usize).max(1)
 }
@@ -830,13 +829,16 @@ fn GetFinalPathNameByHandleA(handle: u64, out: u64, size: u32, _flags: u32) -> u
         })
     })
 }
-fn SHGetKnownFolderPath(_id: u64, _flags: u32, _token: u64, out: u64) -> u32 {
+fn SHGetKnownFolderPath(id: u64, _flags: u32, _token: u64, out: u64) -> u32 {
     if out == 0 {
         return 0x80070057;
     }
+    let data1 = get::<u32>(id).unwrap_or(0);
+    let folder = aluminos_win64::cp2077_abi::known_folder_for_guid_data1(data1);
     let p = kernel(|_| {
+        rt::ensure_directory(folder);
         alloc_copy(
-            &SAVED_GAMES
+            &folder
                 .encode_utf16()
                 .chain(core::iter::once(0))
                 .collect::<Vec<_>>(),
@@ -845,8 +847,27 @@ fn SHGetKnownFolderPath(_id: u64, _flags: u32, _token: u64, out: u64) -> u32 {
     put(out, p);
     if p != 0 { 0 } else { 0x8007000e }
 }
-fn SHGetSpecialFolderPathW(_hwnd: u64, out: u64, _id: u32, _create: u32) -> u32 {
-    (write_text(SAVED_GAMES, out, 260) != 0) as u32
+fn SHGetSpecialFolderPathW(_hwnd: u64, out: u64, id: u32, _create: u32) -> u32 {
+    let folder = aluminos_win64::cp2077_abi::special_folder_for_csidl(id);
+    kernel(|_| {
+        rt::ensure_directory(folder);
+    });
+    (write_text(folder, out, 260) != 0) as u32
+}
+pub(crate) fn create_directory_a(path: u64, _sec: u64) -> u32 {
+    let Some(s) = ansi(path) else {
+        return fail(87);
+    };
+    kernel(|_| rt::create_directory(&s))
+}
+pub(crate) fn create_directory_w(path: u64, _sec: u64) -> u32 {
+    let Some(s) = wide(path) else {
+        return fail(87);
+    };
+    kernel(|_| rt::create_directory(&s))
+}
+fn create_directory_ex_w(_template: u64, path: u64, sec: u64) -> u32 {
+    create_directory_w(path, sec)
 }
 fn GetUserNameA(out: u64, size: u64) -> u32 {
     user_name(out, size, false)
@@ -2076,7 +2097,6 @@ fixed_result!(fail(50) as u64;
     ConvertFiberToThread(),
     ConvertThreadToFiber(_a),
     CopyFileExW(_a, _b, _c, _d, _e, _f),
-    CreateDirectoryExW(_a, _b, _c),
     CreateFiber(_a, _b, _c),
     CreateHardLinkW(_a, _b, _c),
     CreateProcessA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
@@ -2271,7 +2291,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::ConvertFiberToThread => ConvertFiberToThread as *const (),
         Cp2077Api::ConvertThreadToFiber => ConvertThreadToFiber as *const (),
         Cp2077Api::CopyFileExW => CopyFileExW as *const (),
-        Cp2077Api::CreateDirectoryExW => CreateDirectoryExW as *const (),
+        Cp2077Api::CreateDirectoryExW => create_directory_ex_w as *const (),
         Cp2077Api::CreateEventExW => CreateEventExW as *const (),
         Cp2077Api::CreateFiber => CreateFiber as *const (),
         Cp2077Api::CreateHardLinkW => CreateHardLinkW as *const (),

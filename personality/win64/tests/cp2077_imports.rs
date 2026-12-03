@@ -848,3 +848,27 @@ fn api_sets_select_their_host_before_the_generic_core_rule() {
         None
     );
 }
+
+#[test]
+fn known_and_special_folders_separate_documents_appdata_and_saved_games() {
+    use aluminos_win64::cp2077_abi::{known_folder_for_guid_data1, special_folder_for_csidl};
+    assert_eq!(
+        known_folder_for_guid_data1(0xfdd3_9ad0),
+        r"C:\home\browser\win64\Documents"
+    );
+    assert_eq!(
+        known_folder_for_guid_data1(0xf1b3_2785),
+        r"C:\home\browser\win64\AppData\Local"
+    );
+    assert_eq!(
+        known_folder_for_guid_data1(0x3eb6_85db),
+        r"C:\home\browser\win64\AppData\Roaming"
+    );
+    assert_eq!(
+        known_folder_for_guid_data1(0x4c5c_32ff),
+        r"C:\home\browser\win64\Saved Games"
+    );
+    assert_eq!(special_folder_for_csidl(0x8005), r"C:\home\browser\win64\Documents");
+    assert_eq!(special_folder_for_csidl(0x001c), r"C:\home\browser\win64\AppData\Local");
+    assert_eq!(special_folder_for_csidl(0x001a), r"C:\home\browser\win64\AppData\Roaming");
+}
