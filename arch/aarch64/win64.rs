@@ -73,3 +73,44 @@ pub fn reset_sysv_thunks() {}
 pub fn abort_thunk_addr() -> u64 {
     0
 }
+
+pub fn install_seh_handlers(
+    _raise: extern "C" fn(u32, u32, u32, u64, *mut u8),
+    _unwind_ex: extern "C" fn(u64, u64, u64, u64, u64, *mut u8),
+) {}
+
+pub fn clear_seh_handlers() {}
+
+pub fn capture_context_addr() -> u64 {
+    0
+}
+
+pub fn raise_exception_addr() -> u64 {
+    0
+}
+
+pub fn rtl_unwind_ex_addr() -> u64 {
+    0
+}
+
+pub fn rtl_unwind_addr() -> u64 {
+    0
+}
+
+pub fn aluminos_win64_restore_context(_ctx: *const u8) -> ! {
+    panic!("Win64 execution is unavailable on aarch64")
+}
+
+pub fn aluminos_win64_call_seh_handler(
+    _handler: u64,
+    _exc_rec: u64,
+    _establisher_frame: u64,
+    _ctx: u64,
+    _dispatcher_ctx: u64,
+) -> i32 {
+    1
+}
+
+pub fn aluminos_win64_call_consolidate(_cb: u64, _exc_rec: u64) -> u64 {
+    0
+}

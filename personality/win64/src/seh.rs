@@ -183,10 +183,50 @@ pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 pub const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 pub const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 pub const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+pub const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
+pub const EXCEPTION_UNWINDING: u32 = 0x2;
+pub const EXCEPTION_EXIT_UNWIND: u32 = 0x4;
+pub const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
+pub const EXCEPTION_COLLIDED_UNWIND: u32 = 0x40;
+pub const STATUS_UNWIND: u32 = 0xC000_0027;
+pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+pub const STATUS_LONGJUMP: u32 = 0x8000_0026;
+pub const DISPOSITION_CONTINUE_EXECUTION: i32 = 0;
+pub const DISPOSITION_CONTINUE_SEARCH: i32 = 1;
+pub const DISPOSITION_NESTED_EXCEPTION: i32 = 2;
+pub const DISPOSITION_COLLIDED_UNWIND: i32 = 3;
 pub const UNW_FLAG_EHANDLER: u8 = 1;
 pub const UNW_FLAG_UHANDLER: u8 = 2;
 pub const UNW_FLAG_CHAININFO: u8 = 4;
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DispatcherContext {
+    pub control_pc: u64,
+    pub image_base: u64,
+    pub function_entry: u64,
+    pub establisher_frame: u64,
+    pub target_ip: u64,
+    pub context_record: u64,
+    pub language_handler: u64,
+    pub handler_data: u64,
+    pub history_table: u64,
+    pub scope_index: u32,
+    pub fill0: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<DispatcherContext>() == 80);
+    assert!(core::mem::offset_of!(DispatcherContext, image_base) == 0x08);
+    assert!(core::mem::offset_of!(DispatcherContext, function_entry) == 0x10);
+    assert!(core::mem::offset_of!(DispatcherContext, establisher_frame) == 0x18);
+    assert!(core::mem::offset_of!(DispatcherContext, target_ip) == 0x20);
+    assert!(core::mem::offset_of!(DispatcherContext, context_record) == 0x28);
+    assert!(core::mem::offset_of!(DispatcherContext, language_handler) == 0x30);
+    assert!(core::mem::offset_of!(DispatcherContext, handler_data) == 0x38);
+    assert!(core::mem::offset_of!(DispatcherContext, history_table) == 0x40);
+    assert!(core::mem::offset_of!(DispatcherContext, scope_index) == 0x48);
+};
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct ExceptionRecord {
     pub exception_code: u32,
     pub exception_flags: u32,
@@ -210,7 +250,7 @@ fn function(b: &[u8]) -> R<RuntimeFunction> {
         unwind_info_address: long(b, 8)?,
     })
 }
-pub fn lookup_runtime_function(pdata: &[u8], rva: u32) -> Option<RuntimeFunction> {
+pub fn lookup_runtime_function_index(pdata: &[u8], rva: u32) -> Option<(usize, RuntimeFunction)> {
     let (mut lo, mut hi) = (0, pdata.len() / 12);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -220,10 +260,13 @@ pub fn lookup_runtime_function(pdata: &[u8], rva: u32) -> Option<RuntimeFunction
         } else if rva >= f.end_address {
             lo = mid + 1
         } else {
-            return Some(f);
+            return Some((mid, f));
         }
     }
     None
+}
+pub fn lookup_runtime_function(pdata: &[u8], rva: u32) -> Option<RuntimeFunction> {
+    lookup_runtime_function_index(pdata, rva).map(|(_, f)| f)
 }
 #[derive(Debug)]
 pub struct ScopeRecord {
@@ -249,6 +292,7 @@ pub struct UnwindInfo {
     pub frame_offset: u8,
     pub unwind_codes: Vec<UnwindCode>,
     pub handler_rva: Option<u32>,
+    pub handler_data_rva: Option<u32>,
     pub scopes: Vec<ScopeRecord>,
     pub chained: Option<RuntimeFunction>,
 }
@@ -258,7 +302,7 @@ impl UnwindInfo {
         let h = slice(image, at, 4)?;
         let version = h[0] & 7;
         let flags = h[0] >> 3;
-        if version != 1 || flags > 4 {
+        if (version != 1 && version != 2) || flags > 4 {
             return Err(PeError::Unsupported);
         }
         let count = h[2] as usize;
@@ -271,9 +315,9 @@ impl UnwindInfo {
             let info = raw[pos + 1] >> 4;
             pos += 2;
             let slots = match (opcode, info) {
-                (0 | 2, _) | (3, 0) => 0,
+                (0 | 2 | 3 | 6 | 10, _) => 0,
                 (1, 0) | (4 | 8, _) => 1,
-                (1, 1) | (5 | 9, _) => 2,
+                (1, 1) | (5 | 7 | 9, _) => 2,
                 _ => return Err(PeError::Unsupported),
             };
             let operand = match slots {
@@ -292,21 +336,35 @@ impl UnwindInfo {
         let tail = at + 4 + count.next_multiple_of(2) * 2;
         let mut scopes = Vec::new();
         let mut handler_rva = None;
+        let mut handler_data_rva = None;
         let mut chained = None;
         if flags == 4 {
             chained = Some(function(slice(image, tail, 12)?)?)
         } else if flags != 0 {
             handler_rva = Some(long(image, tail)?);
-            let n = long(image, tail + 4)? as usize;
-            for s in
-                slice(image, tail + 8, n.checked_mul(16).ok_or(PeError::Bounds)?)?.chunks_exact(16)
-            {
-                scopes.push(ScopeRecord {
-                    begin_address: long(s, 0)?,
-                    end_address: long(s, 4)?,
-                    handler_address: long(s, 8)?,
-                    jump_target: long(s, 12)?,
-                })
+            let data_at = tail.checked_add(4).ok_or(PeError::Bounds)?;
+            if data_at <= image.len() {
+                handler_data_rva = u32::try_from(data_at).ok();
+            }
+            // C SEH (__C_specific_handler) stores a scope table at tail+4, whereas
+            // C++ (__CxxFrameHandler3/4) stores a FuncInfo RVA. Parse scopes best-effort
+            // without failing on non-C handler data.
+            if let Ok(n) = long(image, data_at) {
+                let n = n as usize;
+                if n <= 256 {
+                    if let Some(byte_len) = n.checked_mul(16) {
+                        if let Ok(table) = slice(image, data_at + 4, byte_len) {
+                            for s in table.chunks_exact(16) {
+                                scopes.push(ScopeRecord {
+                                    begin_address: long(s, 0)?,
+                                    end_address: long(s, 4)?,
+                                    handler_address: long(s, 8)?,
+                                    jump_target: long(s, 12)?,
+                                })
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(Self {
@@ -318,18 +376,30 @@ impl UnwindInfo {
             frame_offset: h[3] >> 4,
             unwind_codes,
             handler_rva,
+            handler_data_rva,
             scopes,
             chained,
         })
     }
 }
-pub fn virtual_unwind_step(
+#[derive(Debug, Clone)]
+pub struct UnwindStep {
+    pub return_ip: u64,
+    pub establisher_frame: u64,
+    pub flags: u8,
+    pub in_prolog: bool,
+    pub handler_rva: Option<u32>,
+    pub handler_data_rva: Option<u32>,
+    pub saved_int: [u64; 16],
+    pub saved_xmm: [u64; 16],
+}
+pub fn virtual_unwind_detailed(
     image: &[u8],
     module_base: u64,
     func: &RuntimeFunction,
     ctx: &mut Win64Context,
     read_u64: &dyn Fn(u64) -> Option<u64>,
-) -> R<u64> {
+) -> R<UnwindStep> {
     let add = |a: u64, b: u64| a.checked_add(b).ok_or(PeError::Bounds);
     let read = |a| read_u64(a).ok_or(PeError::Bounds);
     let mut next = ctx.clone();
@@ -339,20 +409,52 @@ pub fn virtual_unwind_step(
         .rip
         .checked_sub(add(module_base, f.begin_address as u64)?)
         .ok_or(PeError::Bounds)?;
+    let mut saved_int = [0u64; 16];
+    let mut saved_xmm = [0u64; 16];
+    let mut establisher_frame;
+    let mut in_prolog = false;
+    let final_flags;
+    let final_handler_rva;
+    let final_handler_data_rva;
+    let mut mach_frame = false;
+    let mut first = true;
     loop {
         if visited.contains(&f.unwind_info_address) {
             return Err(PeError::Invalid);
         }
         visited.push(f.unwind_info_address);
         let u = UnwindInfo::parse(image, f.unwind_info_address)?;
-        for c in u.unwind_codes {
+        if first {
+            in_prolog = offset < u.size_of_prolog as u64;
+            first = false;
+        }
+        let fp_established = u.frame_register != 0
+            && (offset >= u.size_of_prolog as u64
+                || u.unwind_codes
+                    .iter()
+                    .any(|c| c.opcode == 3 && c.code_offset as u64 <= offset));
+        establisher_frame = if fp_established {
+            next.reg(u.frame_register)
+                .checked_sub(u.frame_offset as u64 * 16)
+                .ok_or(PeError::Bounds)?
+        } else {
+            next.rsp
+        };
+        for c in &u.unwind_codes {
+            if c.opcode == 6 || c.opcode == 7 {
+                continue;
+            }
             if c.code_offset as u64 > offset {
                 continue;
             }
             let op = c.operand as u64;
             match c.opcode {
                 0 => {
-                    *next.reg(c.info) = read(next.rsp)?;
+                    let at = next.rsp;
+                    *next.reg(c.info) = read(at)?;
+                    if saved_int[c.info as usize] == 0 {
+                        saved_int[c.info as usize] = at;
+                    }
                     next.rsp = add(next.rsp, 8)?
                 }
                 1 => next.rsp = add(next.rsp, if c.info == 0 { op * 8 } else { op })?,
@@ -364,12 +466,24 @@ pub fn virtual_unwind_step(
                         .ok_or(PeError::Bounds)?
                 }
                 4 | 5 => {
-                    *next.reg(c.info) =
-                        read(add(next.rsp, if c.opcode == 4 { op * 8 } else { op })?)?
+                    let at = add(next.rsp, if c.opcode == 4 { op * 8 } else { op })?;
+                    *next.reg(c.info) = read(at)?;
+                    if saved_int[c.info as usize] == 0 {
+                        saved_int[c.info as usize] = at;
+                    }
                 }
                 8 | 9 => {
                     let at = add(next.rsp, if c.opcode == 8 { op * 16 } else { op })?;
-                    *next.xmm(c.info) = [read(at)?, read(add(at, 8)?)?]
+                    *next.xmm(c.info) = [read(at)?, read(add(at, 8)?)?];
+                    if saved_xmm[c.info as usize] == 0 {
+                        saved_xmm[c.info as usize] = at;
+                    }
+                }
+                10 => {
+                    let delta = if c.info != 0 { 8 } else { 0 };
+                    next.rip = read(add(next.rsp, delta)?)?;
+                    next.rsp = read(add(next.rsp, delta + 24)?)?;
+                    mach_frame = true;
                 }
                 _ => return Err(PeError::Unsupported),
             }
@@ -378,11 +492,34 @@ pub fn virtual_unwind_step(
             f = parent;
             offset = u64::MAX
         } else {
+            final_flags = u.flags;
+            final_handler_rva = u.handler_rva;
+            final_handler_data_rva = u.handler_data_rva;
             break;
         }
     }
-    next.rip = read(next.rsp)?;
-    next.rsp = add(next.rsp, 8)?;
+    if !mach_frame {
+        next.rip = read(next.rsp)?;
+        next.rsp = add(next.rsp, 8)?;
+    }
     *ctx = next;
-    Ok(ctx.rip)
+    Ok(UnwindStep {
+        return_ip: ctx.rip,
+        establisher_frame,
+        flags: final_flags,
+        in_prolog,
+        handler_rva: final_handler_rva,
+        handler_data_rva: final_handler_data_rva,
+        saved_int,
+        saved_xmm,
+    })
+}
+pub fn virtual_unwind_step(
+    image: &[u8],
+    module_base: u64,
+    func: &RuntimeFunction,
+    ctx: &mut Win64Context,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+) -> R<u64> {
+    virtual_unwind_detailed(image, module_base, func, ctx, read_u64).map(|step| step.return_ip)
 }

@@ -298,3 +298,64 @@ fn partial_prolog_and_failed_reads() {
     virtual_unwind_step(&image, 0, &f, &mut c, &|a| Some(a)).unwrap();
     assert_eq!((c.rbx, c.rip, c.rsp), (0x200, 0x208, 0x210));
 }
+
+#[test]
+fn cxx_eh_handler_data_v2_epilog_and_establisher_frame() {
+    // Emulates MSVC __GSHandlerCheck_EH4: flags=3 (EHANDLER|UHANDLER),
+    // version=2 with UWOP_EPILOG, UWOP_SET_FPREG with non-zero info (seen in CP2077),
+    // and C++ FuncInfo RVA (0x049acadc) at tail+4 instead of a C SEH scope count.
+    let mut image = vec![0u8; 64];
+    // header: ver=2 | flags=3<<3 = 0x1a, prolog=0x10, count=4, frame_reg=5(rbp) | frame_off=2<<4 = 0x25
+    // codes:
+    //   slot 0: offset=0x20, UWOP_EPILOG (op=6, info=1)
+    //   slot 1: offset=0x10, UWOP_SET_FPREG (op=3, info=5)
+    //   slot 2: offset=0x08, UWOP_ALLOC_SMALL (op=2, info=3 => 32 bytes)
+    //   slot 3: offset=0x04, UWOP_PUSH_NONVOL rbx (op=0, info=3)
+    // tail at 4 + 4*2 = 12: handler_rva=0xedd0, handler_data=[0x049acadc, 0x31a]
+    put(
+        &mut image,
+        0,
+        &[
+            0x1a, 0x10, 4, 0x25, 0x20, 0x16, 0x10, 0x53, 0x08, 0x32, 0x04, 0x30,
+        ],
+    );
+    put(&mut image, 12, &0x0000_edd0u32.to_le_bytes());
+    put(&mut image, 16, &0x049a_cadcu32.to_le_bytes());
+    put(&mut image, 20, &0x0000_031au32.to_le_bytes());
+
+    let u = UnwindInfo::parse(&image, 0).unwrap();
+    assert_eq!(u.version, 2);
+    assert_eq!(u.flags, UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER);
+    assert_eq!(u.handler_rva, Some(0xedd0));
+    assert_eq!(u.handler_data_rva, Some(16));
+    assert!(u.scopes.is_empty());
+
+    let f = RuntimeFunction {
+        begin_address: 0x1000,
+        end_address: 0x1200,
+        unwind_info_address: 0,
+    };
+    let mut c = Win64Context::init();
+    c.rip = 0x1000_1040;
+    c.rsp = 0x7000;
+    c.rbp = 0x7060; // fp base = 0x7060 - 2*16 = 0x7040
+    let step = virtual_unwind_detailed(&image, 0x1000_0000, &f, &mut c, &|a| Some(a)).unwrap();
+    assert!(!step.in_prolog);
+    assert_eq!(step.establisher_frame, 0x7040);
+    assert_eq!(step.handler_rva, Some(0xedd0));
+    assert_eq!(step.handler_data_rva, Some(16));
+    // after SET_FPREG (rsp=0x7040) + ALLOC_SMALL(32 => 0x7060) + PUSH rbx ([0x7060], rsp=0x7068) + ret ([0x7068], rsp=0x7070)
+    assert_eq!(step.saved_int[3], 0x7060);
+    assert_eq!((c.rbx, c.rip, c.rsp), (0x7060, 0x7068, 0x7070));
+
+    // Also verify frame_register == 0 uses PRE-unwind RSP as establisher_frame (needed by __GSHandlerCheckCommon).
+    image[3] = 0; // frame_reg = 0
+    image[6] = 0x08;
+    image[7] = 0x06; // replace SET_FPREG with no-op EPILOG
+    let mut c2 = Win64Context::init();
+    c2.rip = 0x1000_1040;
+    c2.rsp = 0x7000;
+    let step2 = virtual_unwind_detailed(&image, 0x1000_0000, &f, &mut c2, &|a| Some(a)).unwrap();
+    assert_eq!(step2.establisher_frame, 0x7000);
+    assert_eq!((c2.rbx, c2.rip, c2.rsp), (0x7020, 0x7028, 0x7030));
+}

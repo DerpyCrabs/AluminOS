@@ -13,8 +13,12 @@ use aluminos_win64::{
     loader::LoadedImagePlan,
     pe::{ExportDirectory, ExportTarget, ImportSymbol, PeImage, SectionAccess},
     seh::{
-        EXCEPTION_CONTINUE_EXECUTION, ExceptionRecord, STATUS_ACCESS_VIOLATION,
-        STATUS_GUARD_PAGE_VIOLATION, Win64Context,
+        DISPOSITION_COLLIDED_UNWIND, DISPOSITION_CONTINUE_EXECUTION, DispatcherContext,
+        EXCEPTION_COLLIDED_UNWIND, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_EXIT_UNWIND,
+        EXCEPTION_NONCONTINUABLE, EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWINDING, ExceptionRecord,
+        RuntimeFunction, STATUS_ACCESS_VIOLATION, STATUS_GUARD_PAGE_VIOLATION, STATUS_LONGJUMP,
+        STATUS_UNWIND, STATUS_UNWIND_CONSOLIDATE, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
+        Win64Context, lookup_runtime_function_index, virtual_unwind_detailed,
     },
     sync::{INFINITE, NtSyncEngine, WAIT_FAILED, WAIT_TIMEOUT, WaitPoll},
     teb::{Peb, Teb},
@@ -40,9 +44,12 @@ use crate::{
     arch::{
         memory::owned::{OwnedReservation, ReservationAccess},
         win64::{
-            Win64TrapFrame, alloc_sysv_int_thunk, call_win64_callback, call_win64_with_exit,
-            clear_pf_handler, current_teb_raw, exit_win64_thread, install_pf_handler, is_supported,
-            reset_sysv_thunks, win64_fn, with_kernel_gs,
+            Win64TrapFrame, alloc_sysv_int_thunk, aluminos_win64_call_consolidate,
+            aluminos_win64_call_seh_handler, aluminos_win64_restore_context, call_win64_callback,
+            call_win64_with_exit, capture_context_addr, clear_pf_handler, clear_seh_handlers,
+            current_teb_raw, exit_win64_thread, install_pf_handler, install_seh_handlers,
+            is_supported, raise_exception_addr, reset_sysv_thunks, rtl_unwind_addr,
+            rtl_unwind_ex_addr, win64_fn, with_kernel_gs,
         },
     },
     frame_owner::Frames,
@@ -334,6 +341,8 @@ struct LoadedModule {
     full_path: String,
     base: u64,
     end: u64,
+    pdata_rva: u32,
+    pdata_size: u32,
     attached: bool,
     exports: Option<ExportDirectory>,
 }
@@ -473,6 +482,7 @@ struct Win64Process {
     tls_zero_fill: usize,
     tls_callbacks: Vec<u64>,
     veh: VehRegistry,
+    seh_dispatch_stacks: BTreeMap<u64, Vec<Win64Context>>,
     regions: Vec<VirtualRegion>,
     heap_blocks: BTreeMap<u64, HeapBlock>,
     stdout_buf: Vec<u8>,
@@ -1709,6 +1719,8 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
             full_path,
             base: load_base,
             end: load_base + image_bytes,
+            pdata_rva: plan.pdata.start as u32,
+            pdata_size: plan.pdata.len() as u32,
             attached: false,
             exports: plan.exports,
         });
@@ -1985,6 +1997,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         tls_zero_fill: 0,
         tls_callbacks: Vec::new(),
         veh: VehRegistry::new(),
+        seh_dispatch_stacks: BTreeMap::new(),
         regions: Vec::new(),
         heap_blocks: BTreeMap::new(),
         stdout_buf: Vec::new(),
@@ -2011,6 +2024,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     TLS_ALLOCATED.store(0, Ordering::Release);
     *SYNC_ENGINE.lock() = Some(NtSyncEngine::new());
     install_pf_handler(win64_pf_handler);
+    install_seh_handlers(win64_raise_exception_rust, win64_rtl_unwind_ex_rust);
 
     // Pre-load any statically imported non-builtin DLLs before resolving the EXE's IAT.
     for dep in &pe.imports_dlls {
@@ -2054,6 +2068,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                     retired.release();
                 }
                 clear_pf_handler();
+                clear_seh_handlers();
                 *SYNC_ENGINE.lock() = None;
                 let finished = ACTIVE.lock().take();
                 if let Some(finished) = finished {
@@ -2083,6 +2098,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                     retired.release();
                 }
                 clear_pf_handler();
+                clear_seh_handlers();
                 *SYNC_ENGINE.lock() = None;
                 if let Some(p) = finished {
                     p.retire_all(env.host);
@@ -2101,6 +2117,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                 full_path: String::from(path),
                 base: load_base,
                 end: load_base + image_bytes,
+                pdata_rva: plan.pdata.start as u32,
+                pdata_size: plan.pdata.len() as u32,
                 attached: true,
                 exports: plan.exports,
             });
@@ -2197,6 +2215,7 @@ fn retire_process(env: &HostEnv) {
     crate::win64_crt::reset_crt_state();
 
     clear_pf_handler();
+    clear_seh_handlers();
     *SYNC_ENGINE.lock() = None;
     TID_TOKENS.lock().clear();
     let finished = ACTIVE.lock().take();
@@ -3074,10 +3093,10 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::GetTickCount => win32_get_tick_count as *const () as u64,
         Win32Api::GetTickCount64 => win32_get_tick_count64 as *const () as u64,
         Win32Api::BCryptGenRandom => win32_bcrypt_gen_random as *const () as u64,
-        Win32Api::RtlCaptureContext
-        | Win32Api::RtlLookupFunctionEntry
-        | Win32Api::RtlVirtualUnwind
-        | Win32Api::RtlUnwindEx => win32_zero_4 as *const () as u64,
+        Win32Api::RtlCaptureContext => capture_context_addr(),
+        Win32Api::RtlLookupFunctionEntry => win32_rtl_lookup_function_entry as *const () as u64,
+        Win32Api::RtlVirtualUnwind => win32_rtl_virtual_unwind as *const () as u64,
+        Win32Api::RtlUnwindEx => rtl_unwind_ex_addr(),
         // M2+M3+M4 kernel32 additions
         Win32Api::CreateFileMappingA | Win32Api::CreateFileMappingW => {
             win32_create_file_mapping as *const () as u64
@@ -3111,7 +3130,7 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::QueryFullProcessImageNameW => {
             win32_query_full_process_image_name_w as *const () as u64
         }
-        Win32Api::RaiseException => win32_raise_exception as *const () as u64,
+        Win32Api::RaiseException => raise_exception_addr(),
         Win32Api::ReplaceFileA => win32_one_6 as *const () as u64,
         Win32Api::VirtualQuery => win32_virtual_query as *const () as u64,
         Win32Api::PathCchCombineEx => win32_path_cch_combine_ex as *const () as u64,
@@ -6906,112 +6925,33 @@ fn win32_query_full_process_image_name_w(
     }
 }
 
-fn win32_raise_exception(code: u32, flags: u32, num_args: u32, args: u64) {
-    let last_error = win32_get_last_error();
-    unsafe {
-        with_kernel_gs(|teb| {
-            let active = ACTIVE.lock();
-            let Some(p) = active.as_ref() else { return };
-            let readable = |addr: u64, len: usize| {
-                let Some(end) = addr.checked_add(len as u64) else { return false };
-                if addr == 0 || len == 0 { return false; }
-                if p.stacks.get(&teb).is_some_and(|s| addr >= s.start && end <= s.end) {
-                    return true;
-                }
-                if let Some(r) = p.regions.iter().find(|r| r.contains(addr)) {
-                    if !r.contains(end - 1) { return false; }
-                    let first = ((addr - r.base()) / PAGE_BYTES) as usize;
-                    let last = ((end - 1 - r.base()) / PAGE_BYTES) as usize;
-                    return r.pages.intersecting(first, last + 1).all(|s| s.committed && !s.guard
-                        && s.access != ReservationAccess::NoAccess);
-                }
-                HOST_ENV.get().is_some_and(|e| e.host.normal_physical_extent(
-                    aluminos_memory::VirtAddr::new(addr), len as u64).ok().flatten().is_some())
-            };
-            let word = |addr| readable(addr, 8).then(|| (addr as *const u64).read_unaligned());
-            // MS_VC_EXCEPTION (SetThreadName): log the thread name and return cleanly.
-            if code == 0x406d_1388 && num_args >= 3 && args != 0 {
-                if let (Some(name_ptr), Some(tid)) = (word(args.wrapping_add(8)), word(args.wrapping_add(16))) {
-                    let mut buf = [0u8; 64];
-                    let mut len = 0usize;
-                    while len < buf.len() && readable(name_ptr.wrapping_add(len as u64), 1) {
-                        let b = (name_ptr.wrapping_add(len as u64) as *const u8).read_unaligned();
-                        if b == 0 { break; }
-                        buf[len] = if b.is_ascii_graphic() || b == b' ' { b } else { b'?' };
-                        len += 1;
-                    }
-                    let name = core::str::from_utf8(&buf[..len]).unwrap_or("?");
-                    crate::application_runtime::log_line(format_args!(
-                        "AluminOS: win64-thread-name tid={} name={name}", tid as u32
-                    ));
-                }
-                return;
-            }
-            // Match the PE return address to its actual RIP-relative import
-            // call. Other PE pointers in saved registers are not call sites.
-            let sp = aluminos_scheduler::context::stack_pointer() as u64;
-            let scan_end = p.stacks.get(&teb).filter(|stack| stack.contains(&sp))
-                .map_or(sp, |stack| stack.end.saturating_sub(7).min(sp.saturating_add(4096)));
-            let mut slots = (sp..scan_end).step_by(8);
-            let all_slots = slots.clone();
-            let caller = slots.find_map(|slot| {
-                let rip = word(slot)?;
-                let call = rip.checked_sub(6)?;
-                let module = p.modules.iter().find(|m| call >= m.base && rip <= m.end)?;
-                if !readable(call, 6) || (call as *const u16).read_unaligned() != 0x15ff {
-                    return None;
-                }
-                let disp = ((call + 2) as *const i32).read_unaligned();
-                let iat = rip.checked_add_signed(i64::from(disp))?;
-                if iat < module.base || iat.checked_add(8)? > module.end
-                    || word(iat)? != win32_raise_exception as *const () as u64 {
-                    return None;
-                }
-                Some((module.name.as_str(), rip - module.base, rip))
-            });
-            let (name, rva, rip) = caller.unwrap_or(("unknown", 0, 0));
-            let is_crt = |name: &str| ["vcruntime140.dll", "vcruntime140_1.dll", "ucrtbase.dll"]
-                .iter().any(|crt| name.eq_ignore_ascii_case(crt));
-            let origin_slots = if caller.is_some() { slots } else { all_slots };
-            let origin = caller.filter(|(name, _, _)| !is_crt(name)).map(|(name, rva, _)| (name, rva))
-                .or_else(|| origin_slots.filter_map(|slot| {
-                    let pc = word(slot)?;
-                    let module = p.modules.iter().find(|m| (m.base..m.end).contains(&pc))?;
-                    Some((module.name.as_str(), pc - module.base))
-                }).take(4).find(|(name, _)| !is_crt(name)));
-            let (origin_name, origin_rva) = origin.unwrap_or(("unknown", 0));
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={name}+{rva:#x} rip={rip:#x} origin={origin_name}+{origin_rva:#x}"
-            ));
-            if code != 0x2047_4343 || num_args != 1 { return; }
-            // MinGW x64 GCC SEH passes the unwind header. A primary GNU C++
-            // exception has its type_info pointer 0x50 bytes before that header.
-            let Some(exc) = word(args) else { return };
-            if word(exc) != Some(0x474e_5543_432b_2b00) { return; }
-            let Some(name) = exc.checked_sub(0x50).and_then(word)
-                .and_then(|ty| ty.checked_add(8)).and_then(word) else { return };
-            let has_type = |expected: &[u8]| readable(name, expected.len())
-                && core::slice::from_raw_parts(name as *const u8, expected.len()) == expected;
-            let Some(object) = exc.checked_add(0x40) else { return };
-            if has_type(b"St12system_error\0") {
-                if let Some(addr) = object.checked_add(16).filter(|a| readable(*a, 4)) {
-                    let value = (addr as *const i32).read_unaligned();
-                    crate::application_runtime::log_line(format_args!(
-                        "AluminOS: win64-cxx-exc std::system_error code={value} last_error={last_error}"
-                    ));
-                }
-            } else if has_type(b"N4dxvk9DxvkErrorE\0") {
-                if let (Some(data), Some(len)) = (word(object), object.checked_add(8).and_then(word)) {
-                    if (1..512).contains(&len) && readable(data, len as usize) {
-                        let bytes = core::slice::from_raw_parts(data as *const u8, len as usize);
-                        if let Ok(message) = core::str::from_utf8(bytes) {
-                            crate::application_runtime::log_line(format_args!("AluminOS: win64-cxx-exc (+0x40): {message}"));
-                        }
-                    }
-                }
-            }
-        });
-    }
+fn win32_rtl_lookup_function_entry(control_pc: u64, image_base_out: u64, _history_table: u64) -> u64 {
+    seh_exec(SehOp::LookupFunctionEntry {
+        pc: control_pc,
+        image_base_out,
+    })
+}
+
+fn win32_rtl_virtual_unwind(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    func_entry: u64,
+    ctx_ptr: u64,
+    handler_data_out: u64,
+    establisher_out: u64,
+    ctx_ptrs: u64,
+) -> u64 {
+    seh_exec(SehOp::VirtualUnwind {
+        handler_type,
+        image_base,
+        control_pc,
+        func_entry,
+        ctx_ptr,
+        handler_data_out,
+        establisher_out,
+        ctx_ptrs,
+    })
 }
 
 fn win32_virtual_query(addr: u64, out_buf: *mut u8, len: usize) -> usize {
@@ -7483,6 +7423,763 @@ fn create_win32_window_common(
     }
 }
 
+static SEH_RESUME_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+enum SehOp {
+    LookupFunctionEntry {
+        pc: u64,
+        image_base_out: u64,
+    },
+    VirtualUnwind {
+        handler_type: u32,
+        image_base: u64,
+        control_pc: u64,
+        func_entry: u64,
+        ctx_ptr: u64,
+        handler_data_out: u64,
+        establisher_out: u64,
+        ctx_ptrs: u64,
+    },
+    RaiseException {
+        code: u32,
+        flags: u32,
+        num_args: u32,
+        args: u64,
+        ctx_ptr: *mut u8,
+    },
+    RtlUnwindEx {
+        target_frame: u64,
+        target_ip: u64,
+        exc_rec: u64,
+        ret_val: u64,
+        ctx_record: u64,
+        captured_ctx: *mut u8,
+    },
+}
+
+extern "C" fn win64_raise_exception_rust(
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: u64,
+    ctx_ptr: *mut u8,
+) {
+    let _ = seh_exec(SehOp::RaiseException {
+        code,
+        flags,
+        num_args,
+        args,
+        ctx_ptr,
+    });
+}
+
+extern "C" fn win64_rtl_unwind_ex_rust(
+    target_frame: u64,
+    target_ip: u64,
+    exc_rec: u64,
+    ret_val: u64,
+    ctx_record: u64,
+    captured_ctx: *mut u8,
+) {
+    let _ = seh_exec(SehOp::RtlUnwindEx {
+        target_frame,
+        target_ip,
+        exc_rec,
+        ret_val,
+        ctx_record,
+        captured_ctx,
+    });
+}
+
+fn seh_addr_readable(p: &Win64Process, teb: u64, addr: u64, len: usize) -> bool {
+    let Some(end) = addr.checked_add(len as u64) else {
+        return false;
+    };
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    if p.stacks
+        .get(&teb)
+        .is_some_and(|s| addr >= s.start && end <= s.end)
+    {
+        return true;
+    }
+    if let Some(r) = p.regions.iter().find(|r| r.contains(addr)) {
+        if !r.contains(end - 1) {
+            return false;
+        }
+        let first = ((addr - r.base()) / PAGE_BYTES) as usize;
+        let last = ((end - 1 - r.base()) / PAGE_BYTES) as usize;
+        return r
+            .pages
+            .intersecting(first, last + 1)
+            .all(|s| s.committed && !s.guard && s.access != ReservationAccess::NoAccess);
+    }
+    HOST_ENV.get().is_some_and(|e| {
+        e.host
+            .normal_physical_extent(aluminos_memory::VirtAddr::new(addr), len as u64)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+}
+
+fn seh_exec(op: SehOp) -> u64 {
+    unsafe {
+        let find_module = |pc: u64| -> Option<(u64, u64, u32, u32)> {
+            with_kernel_gs(|_| {
+                let guard = ACTIVE.lock();
+                guard
+                    .as_ref()?
+                    .modules
+                    .iter()
+                    .find(|m| pc >= m.base && pc < m.end)
+                    .map(|m| (m.base, m.end, m.pdata_rva, m.pdata_size))
+            })
+        };
+        let find_module_by_base = |base: u64| -> Option<(u64, u64)> {
+            with_kernel_gs(|_| {
+                let guard = ACTIVE.lock();
+                guard
+                    .as_ref()?
+                    .modules
+                    .iter()
+                    .find(|m| m.base == base || (base >= m.base && base < m.end))
+                    .map(|m| (m.base, m.end))
+            })
+        };
+        let lookup_entry = |pc: u64, image_base_out: u64| -> u64 {
+            let Some((base, end, pdata_rva, pdata_size)) = find_module(pc) else {
+                if image_base_out != 0 {
+                    (image_base_out as *mut u64).write_unaligned(0);
+                }
+                return 0;
+            };
+            if image_base_out != 0 {
+                (image_base_out as *mut u64).write_unaligned(base);
+            }
+            if pdata_size < 12 {
+                return 0;
+            }
+            let Some(pdata_va) = base.checked_add(u64::from(pdata_rva)) else {
+                return 0;
+            };
+            if pdata_va.checked_add(u64::from(pdata_size)).is_none_or(|e| e > end) {
+                return 0;
+            }
+            let pdata = core::slice::from_raw_parts(pdata_va as *const u8, pdata_size as usize);
+            let rva = (pc - base) as u32;
+            lookup_runtime_function_index(pdata, rva)
+                .map_or(0, |(idx, _)| pdata_va + (idx as u64) * 12)
+        };
+        let current_stack = || -> Option<core::ops::Range<u64>> {
+            with_kernel_gs(|teb| ACTIVE.lock().as_ref().and_then(|p| p.stacks.get(&teb).cloned()))
+        };
+        let read_u64_checked = |stack: &Option<core::ops::Range<u64>>, addr: u64| -> Option<u64> {
+            let end = addr.checked_add(8)?;
+            if let Some(s) = stack {
+                if addr >= s.start && end <= s.end {
+                    return Some((addr as *const u64).read_unaligned());
+                }
+            }
+            let ok = with_kernel_gs(|teb| {
+                let guard = ACTIVE.lock();
+                guard
+                    .as_ref()
+                    .is_some_and(|p| seh_addr_readable(p, teb, addr, 8))
+            });
+            ok.then(|| (addr as *const u64).read_unaligned())
+        };
+        let virtual_unwind_inner = |stack: &Option<core::ops::Range<u64>>,
+                                    handler_type: u32,
+                                    image_base: u64,
+                                    control_pc: u64,
+                                    func_entry: u64,
+                                    ctx: &mut Win64Context,
+                                    handler_data_out: u64,
+                                    establisher_out: u64,
+                                    ctx_ptrs: u64|
+         -> Option<(u64, u64, u64)> {
+            if func_entry == 0 || image_base == 0 {
+                return None;
+            }
+            let (base, end) = find_module_by_base(image_base)
+                .or_else(|| find_module(control_pc).map(|(b, e, _, _)| (b, e)))?;
+            let image = core::slice::from_raw_parts(base as *const u8, (end - base) as usize);
+            let func = (func_entry as *const RuntimeFunction).read_unaligned();
+            let old_rip = ctx.rip;
+            ctx.rip = control_pc;
+            let step = match virtual_unwind_detailed(image, base, &func, ctx, &|a| {
+                read_u64_checked(stack, a)
+            }) {
+                Ok(step) => step,
+                Err(_) => {
+                    ctx.rip = old_rip;
+                    return None;
+                }
+            };
+            if establisher_out != 0 {
+                (establisher_out as *mut u64).write_unaligned(step.establisher_frame);
+            }
+            if ctx_ptrs != 0 {
+                for i in 0..16usize {
+                    if step.saved_xmm[i] != 0 {
+                        ((ctx_ptrs + (i as u64) * 8) as *mut u64)
+                            .write_unaligned(step.saved_xmm[i]);
+                    }
+                    if step.saved_int[i] != 0 {
+                        ((ctx_ptrs + 128 + (i as u64) * 8) as *mut u64)
+                            .write_unaligned(step.saved_int[i]);
+                    }
+                }
+            }
+            let want = (handler_type as u8) & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER);
+            let (handler_va, handler_data_va) = if !step.in_prolog && (step.flags & want) != 0 {
+                if let Some(hrva) = step.handler_rva {
+                    (
+                        base + u64::from(hrva),
+                        step.handler_data_rva.map_or(0, |r| base + u64::from(r)),
+                    )
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            if handler_data_out != 0 {
+                (handler_data_out as *mut u64).write_unaligned(handler_data_va);
+            }
+            Some((handler_va, handler_data_va, step.establisher_frame))
+        };
+
+        match op {
+            SehOp::LookupFunctionEntry { pc, image_base_out } => lookup_entry(pc, image_base_out),
+            SehOp::VirtualUnwind {
+                handler_type,
+                image_base,
+                control_pc,
+                func_entry,
+                ctx_ptr,
+                handler_data_out,
+                establisher_out,
+                ctx_ptrs,
+            } => {
+                if ctx_ptr == 0 {
+                    return 0;
+                }
+                let stack = current_stack();
+                let ctx = &mut *(ctx_ptr as *mut Win64Context);
+                virtual_unwind_inner(
+                    &stack,
+                    handler_type,
+                    image_base,
+                    control_pc,
+                    func_entry,
+                    ctx,
+                    handler_data_out,
+                    establisher_out,
+                    ctx_ptrs,
+                )
+                .map_or(0, |(handler, _, _)| handler)
+            }
+            SehOp::RaiseException {
+                code,
+                flags,
+                num_args,
+                args,
+                ctx_ptr,
+            } => {
+                let last_error = win32_get_last_error();
+                let mut original_ctx = (*(ctx_ptr as *const Win64Context)).clone();
+                // MS_VC_EXCEPTION (SetThreadName): log thread name and return cleanly.
+                if code == 0x406d_1388 {
+                    with_kernel_gs(|teb| {
+                        let guard = ACTIVE.lock();
+                        let Some(p) = guard.as_ref() else { return };
+                        let word = |addr| {
+                            seh_addr_readable(p, teb, addr, 8)
+                                .then(|| (addr as *const u64).read_unaligned())
+                        };
+                        if num_args >= 3 && args != 0 {
+                            if let (Some(name_ptr), Some(tid)) =
+                                (word(args.wrapping_add(8)), word(args.wrapping_add(16)))
+                            {
+                                let mut buf = [0u8; 64];
+                                let mut len = 0usize;
+                                while len < buf.len()
+                                    && seh_addr_readable(p, teb, name_ptr.wrapping_add(len as u64), 1)
+                                {
+                                    let b = (name_ptr.wrapping_add(len as u64) as *const u8)
+                                        .read_unaligned();
+                                    if b == 0 {
+                                        break;
+                                    }
+                                    buf[len] = if b.is_ascii_graphic() || b == b' ' {
+                                        b
+                                    } else {
+                                        b'?'
+                                    };
+                                    len += 1;
+                                }
+                                let name = core::str::from_utf8(&buf[..len]).unwrap_or("?");
+                                crate::application_runtime::log_line(format_args!(
+                                    "AluminOS: win64-thread-name tid={} name={name}",
+                                    tid as u32
+                                ));
+                            }
+                        }
+                    });
+                    return 0;
+                }
+
+                let mut exc_rec = ExceptionRecord {
+                    exception_code: code,
+                    exception_flags: flags & EXCEPTION_NONCONTINUABLE,
+                    exception_record: 0,
+                    exception_address: original_ctx.rip,
+                    number_parameters: num_args.min(15),
+                    _pad: 0,
+                    exception_information: [0; 15],
+                };
+                if args != 0 && exc_rec.number_parameters > 0 {
+                    with_kernel_gs(|teb| {
+                        let guard = ACTIVE.lock();
+                        let Some(p) = guard.as_ref() else { return };
+                        for i in 0..exc_rec.number_parameters as usize {
+                            let addr = args.wrapping_add((i as u64) * 8);
+                            if seh_addr_readable(p, teb, addr, 8) {
+                                exc_rec.exception_information[i] =
+                                    (addr as *const u64).read_unaligned();
+                            }
+                        }
+                    });
+                }
+
+                let stack = current_stack();
+                // Log exception with caller and first non-CRT origin frame.
+                {
+                    let mut probe = original_ctx.clone();
+                    let mut origin_pc = original_ctx.rip;
+                    for _ in 0..4 {
+                        let mut ib = 0u64;
+                        let fe = lookup_entry(probe.rip, &mut ib as *mut u64 as u64);
+                        if fe == 0 {
+                            break;
+                        }
+                        if virtual_unwind_inner(&stack, 0, ib, probe.rip, fe, &mut probe, 0, 0, 0)
+                            .is_none()
+                        {
+                            break;
+                        }
+                        let is_crt = with_kernel_gs(|_| {
+                            ACTIVE.lock().as_ref().is_some_and(|p| {
+                                p.modules
+                                    .iter()
+                                    .find(|m| probe.rip >= m.base && probe.rip < m.end)
+                                    .is_some_and(|m| {
+                                        ["vcruntime140.dll", "vcruntime140_1.dll", "ucrtbase.dll"]
+                                            .iter()
+                                            .any(|c| m.name.eq_ignore_ascii_case(c))
+                                    })
+                            })
+                        });
+                        if !is_crt {
+                            origin_pc = probe.rip;
+                            break;
+                        }
+                    }
+                    with_kernel_gs(|teb| {
+                        let guard = ACTIVE.lock();
+                        let Some(p) = guard.as_ref() else { return };
+                        let fmt_pc = |pc: u64| -> (&str, u64) {
+                            p.modules
+                                .iter()
+                                .find(|m| pc >= m.base && pc < m.end)
+                                .map_or(("unknown", 0), |m| (m.name.as_str(), pc - m.base))
+                        };
+                        let (cname, crva) = fmt_pc(original_ctx.rip);
+                        let (oname, orva) = fmt_pc(origin_pc);
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: win64-raise-exception code={code:#x} flags={flags:#x} args={num_args} last_error={last_error} caller={cname}+{crva:#x} rip={:#x} origin={oname}+{orva:#x}",
+                            original_ctx.rip
+                        ));
+                        if code == 0x2047_4343 && exc_rec.number_parameters >= 1 {
+                            let exc = exc_rec.exception_information[0];
+                            let word = |addr| {
+                                seh_addr_readable(p, teb, addr, 8)
+                                    .then(|| (addr as *const u64).read_unaligned())
+                            };
+                            if word(exc) == Some(0x474e_5543_432b_2b00) {
+                                if let Some(name) = exc
+                                    .checked_sub(0x50)
+                                    .and_then(word)
+                                    .and_then(|ty| ty.checked_add(8))
+                                    .and_then(word)
+                                {
+                                    let has_type = |expected: &[u8]| {
+                                        seh_addr_readable(p, teb, name, expected.len())
+                                            && core::slice::from_raw_parts(
+                                                name as *const u8,
+                                                expected.len(),
+                                            ) == expected
+                                    };
+                                    if let Some(object) = exc.checked_add(0x40) {
+                                        if has_type(b"St12system_error\0") {
+                                            if let Some(addr) = object
+                                                .checked_add(16)
+                                                .filter(|a| seh_addr_readable(p, teb, *a, 4))
+                                            {
+                                                let value = (addr as *const i32).read_unaligned();
+                                                crate::application_runtime::log_line(format_args!(
+                                                    "AluminOS: win64-cxx-exc std::system_error code={value} last_error={last_error}"
+                                                ));
+                                            }
+                                        } else if has_type(b"N4dxvk9DxvkErrorE\0") {
+                                            if let (Some(data), Some(len)) =
+                                                (word(object), object.checked_add(8).and_then(word))
+                                            {
+                                                if (1..512).contains(&len)
+                                                    && seh_addr_readable(p, teb, data, len as usize)
+                                                {
+                                                    let bytes = core::slice::from_raw_parts(
+                                                        data as *const u8,
+                                                        len as usize,
+                                                    );
+                                                    if let Ok(message) = core::str::from_utf8(bytes)
+                                                    {
+                                                        crate::application_runtime::log_line(
+                                                            format_args!(
+                                                                "AluminOS: win64-cxx-exc (+0x40): {message}"
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Push saved RaiseException context so RtlUnwindEx can bridge across this kernel frame.
+                with_kernel_gs(|teb| {
+                    if let Some(p) = ACTIVE.lock().as_mut() {
+                        p.seh_dispatch_stacks
+                            .entry(teb)
+                            .or_default()
+                            .push(original_ctx.clone());
+                    }
+                });
+
+                // 1st-pass x64 SEH / C++ exception dispatch.
+                let mut unwind_ctx = original_ctx.clone();
+                for _ in 0..256 {
+                    let control_pc = unwind_ctx.rip;
+                    if control_pc == 0 {
+                        break;
+                    }
+                    let mut image_base = 0u64;
+                    let func_entry = lookup_entry(control_pc, &mut image_base as *mut u64 as u64);
+                    if func_entry != 0 {
+                        let Some((handler, handler_data, establisher_frame)) = virtual_unwind_inner(
+                            &stack,
+                            u32::from(UNW_FLAG_EHANDLER),
+                            image_base,
+                            control_pc,
+                            func_entry,
+                            &mut unwind_ctx,
+                            0,
+                            0,
+                            0,
+                        ) else {
+                            break;
+                        };
+                        if handler != 0 {
+                            let mut disp = DispatcherContext {
+                                control_pc,
+                                image_base,
+                                function_entry: func_entry,
+                                establisher_frame,
+                                target_ip: 0,
+                                context_record: &mut original_ctx as *mut Win64Context as u64,
+                                language_handler: handler,
+                                handler_data,
+                                history_table: 0,
+                                scope_index: 0,
+                                fill0: 0,
+                            };
+                            let disposition = aluminos_win64_call_seh_handler(
+                                handler,
+                                &mut exc_rec as *mut ExceptionRecord as u64,
+                                establisher_frame,
+                                &mut original_ctx as *mut Win64Context as u64,
+                                &mut disp as *mut DispatcherContext as u64,
+                            );
+                            if disposition == DISPOSITION_CONTINUE_EXECUTION
+                                && (exc_rec.exception_flags & EXCEPTION_NONCONTINUABLE) == 0
+                            {
+                                with_kernel_gs(|teb| {
+                                    if let Some(p) = ACTIVE.lock().as_mut() {
+                                        if let Some(s) = p.seh_dispatch_stacks.get_mut(&teb) {
+                                            s.pop();
+                                        }
+                                    }
+                                });
+                                aluminos_win64_restore_context(
+                                    &original_ctx as *const Win64Context as *const u8,
+                                );
+                            }
+                            if disposition == DISPOSITION_COLLIDED_UNWIND && disp.context_record != 0
+                            {
+                                unwind_ctx = (*(disp.context_record as *const Win64Context)).clone();
+                            }
+                        }
+                    } else if find_module(control_pc).is_some() {
+                        let Some(next_rip) = read_u64_checked(&stack, unwind_ctx.rsp) else {
+                            break;
+                        };
+                        unwind_ctx.rip = next_rip;
+                        unwind_ctx.rsp = unwind_ctx.rsp.wrapping_add(8);
+                    } else {
+                        break;
+                    }
+                }
+
+                with_kernel_gs(|teb| {
+                    if let Some(p) = ACTIVE.lock().as_mut() {
+                        if let Some(s) = p.seh_dispatch_stacks.get_mut(&teb) {
+                            s.pop();
+                        }
+                    }
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-seh-unhandled code={code:#x} rip={:#x}",
+                        original_ctx.rip
+                    ));
+                });
+                0
+            }
+            SehOp::RtlUnwindEx {
+                target_frame,
+                target_ip,
+                exc_rec,
+                ret_val,
+                ctx_record,
+                captured_ctx,
+            } => {
+                let mut ctx = (*(captured_ctx as *const Win64Context)).clone();
+                let mut local_rec = ExceptionRecord {
+                    exception_code: STATUS_UNWIND,
+                    exception_flags: 0,
+                    exception_record: 0,
+                    exception_address: target_ip,
+                    number_parameters: 0,
+                    _pad: 0,
+                    exception_information: [0; 15],
+                };
+                let rec_ptr: *mut ExceptionRecord = if exc_rec != 0 {
+                    exc_rec as *mut ExceptionRecord
+                } else {
+                    &mut local_rec as *mut ExceptionRecord
+                };
+                (*rec_ptr).exception_flags |= EXCEPTION_UNWINDING;
+                if target_frame == 0 {
+                    (*rec_ptr).exception_flags |= EXCEPTION_EXIT_UNWIND;
+                }
+                let stack = current_stack();
+                let mut cur_target_ip = target_ip;
+                let mut reached = false;
+
+                for _ in 0..256 {
+                    let control_pc = ctx.rip;
+                    if control_pc == 0 {
+                        break;
+                    }
+                    let mut image_base = 0u64;
+                    let func_entry =
+                        lookup_entry(control_pc, &mut image_base as *mut u64 as u64);
+                    // Bridge across our Rust kernel RaiseException frame back to saved PE context.
+                    if func_entry == 0 && find_module(control_pc).is_none() {
+                        let bridged = with_kernel_gs(|teb| {
+                            let mut guard = ACTIVE.lock();
+                            let s = guard.as_mut()?.seh_dispatch_stacks.get_mut(&teb)?;
+                            while let Some(top) = s.last() {
+                                if top.rsp > ctx.rsp {
+                                    return s.pop();
+                                }
+                                s.pop();
+                            }
+                            None
+                        });
+                        if let Some(saved) = bridged {
+                            ctx = saved;
+                            continue;
+                        }
+                        break;
+                    }
+                    if func_entry == 0 {
+                        let Some(next_rip) = read_u64_checked(&stack, ctx.rsp) else {
+                            break;
+                        };
+                        ctx.rip = next_rip;
+                        ctx.rsp = ctx.rsp.wrapping_add(8);
+                        continue;
+                    }
+                    let mut next_ctx = ctx.clone();
+                    let Some((mut handler, handler_data, mut establisher_frame)) =
+                        virtual_unwind_inner(
+                            &stack,
+                            u32::from(UNW_FLAG_UHANDLER),
+                            image_base,
+                            control_pc,
+                            func_entry,
+                            &mut next_ctx,
+                            0,
+                            0,
+                            0,
+                        )
+                    else {
+                        break;
+                    };
+                    if target_frame != 0 && establisher_frame > target_frame {
+                        with_kernel_gs(|_| {
+                            crate::application_runtime::log_line(format_args!(
+                                "AluminOS: win64-seh-overshoot target={target_frame:#x} est={establisher_frame:#x} rip={control_pc:#x}"
+                            ));
+                        });
+                        break;
+                    }
+                    let is_target = target_frame != 0 && establisher_frame == target_frame;
+                    if is_target {
+                        (*rec_ptr).exception_flags |= EXCEPTION_TARGET_UNWIND;
+                    }
+                    if handler != 0 {
+                        if ctx_record != 0 {
+                            (ctx_record as *mut Win64Context).write_unaligned(ctx.clone());
+                        }
+                        let ctx_arg_ptr = if ctx_record != 0 {
+                            ctx_record
+                        } else {
+                            &mut ctx as *mut Win64Context as u64
+                        };
+                        let mut disp = DispatcherContext {
+                            control_pc,
+                            image_base,
+                            function_entry: func_entry,
+                            establisher_frame,
+                            target_ip: cur_target_ip,
+                            context_record: ctx_arg_ptr,
+                            language_handler: handler,
+                            handler_data,
+                            history_table: 0,
+                            scope_index: 0,
+                            fill0: 0,
+                        };
+                        for _ in 0..32 {
+                            let disposition = aluminos_win64_call_seh_handler(
+                                handler,
+                                rec_ptr as u64,
+                                establisher_frame,
+                                ctx_arg_ptr,
+                                &mut disp as *mut DispatcherContext as u64,
+                            );
+                            cur_target_ip = disp.target_ip;
+                            if ctx_record != 0 {
+                                ctx = (ctx_record as *const Win64Context).read_unaligned();
+                            }
+                            if disposition == DISPOSITION_COLLIDED_UNWIND {
+                                establisher_frame = disp.establisher_frame;
+                                handler = disp.language_handler;
+                                if disp.context_record != 0 {
+                                    next_ctx = (disp.context_record as *const Win64Context)
+                                        .read_unaligned();
+                                }
+                                (*rec_ptr).exception_flags |= EXCEPTION_COLLIDED_UNWIND;
+                                if handler == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    if is_target {
+                        reached = true;
+                        break;
+                    }
+                    ctx = next_ctx;
+                }
+
+                // RtlRestoreContext semantics (including STATUS_UNWIND_CONSOLIDATE & STATUS_LONGJUMP).
+                ctx.rax = ret_val;
+                ctx.rip = cur_target_ip;
+                let exc_code = (*rec_ptr).exception_code;
+                if exc_code == STATUS_UNWIND_CONSOLIDATE && (*rec_ptr).number_parameters >= 1 {
+                    let cb = (*rec_ptr).exception_information[0];
+                    if cb != 0 {
+                        ctx.rip = aluminos_win64_call_consolidate(cb, rec_ptr as u64);
+                    }
+                } else if exc_code == STATUS_LONGJUMP && (*rec_ptr).number_parameters >= 1 {
+                    let jb = (*rec_ptr).exception_information[0];
+                    if jb != 0 {
+                        let rd = |off: u64| ((jb + off) as *const u64).read_unaligned();
+                        ctx.rbx = rd(0x08);
+                        ctx.rsp = rd(0x10);
+                        ctx.rbp = rd(0x18);
+                        ctx.rsi = rd(0x20);
+                        ctx.rdi = rd(0x28);
+                        ctx.r12 = rd(0x30);
+                        ctx.r13 = rd(0x38);
+                        ctx.r14 = rd(0x40);
+                        ctx.r15 = rd(0x48);
+                        ctx.rip = rd(0x50);
+                        ctx.mxcsr = ((jb + 0x58) as *const u32).read_unaligned();
+                        let xmms = [
+                            &mut ctx.xmm6,
+                            &mut ctx.xmm7,
+                            &mut ctx.xmm8,
+                            &mut ctx.xmm9,
+                            &mut ctx.xmm10,
+                            &mut ctx.xmm11,
+                            &mut ctx.xmm12,
+                            &mut ctx.xmm13,
+                            &mut ctx.xmm14,
+                            &mut ctx.xmm15,
+                        ];
+                        for (i, slot) in xmms.into_iter().enumerate() {
+                            let off = 0x60 + (i as u64) * 16;
+                            *slot = [rd(off), rd(off + 8)];
+                        }
+                    }
+                }
+                if ctx_record != 0 {
+                    (ctx_record as *mut Win64Context).write_unaligned(ctx.clone());
+                }
+                with_kernel_gs(|teb| {
+                    if let Some(p) = ACTIVE.lock().as_mut() {
+                        if let Some(s) = p.seh_dispatch_stacks.get_mut(&teb) {
+                            while s.last().is_some_and(|c| c.rsp < ctx.rsp) {
+                                s.pop();
+                            }
+                        }
+                    }
+                    if SEH_RESUME_LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: win64-seh-resume code={exc_code:#x} reached={reached} target={target_frame:#x} rip={:#x} rsp={:#x}",
+                            ctx.rip, ctx.rsp
+                        ));
+                    }
+                });
+                if ctx.rip != 0 {
+                    aluminos_win64_restore_context(&ctx as *const Win64Context as *const u8);
+                }
+                0
+            }
+        }
+    }
+}
+
 fn set_window_title_common(hwnd: u64, title: String) -> i32 {
     let native_id = {
         let mut guard = ACTIVE.lock();
@@ -7630,6 +8327,9 @@ pub(crate) mod cp2077 {
     }
     pub fn sleep(ms: u32) {
         win32_sleep(ms)
+    }
+    pub fn rtl_unwind_address() -> u64 {
+        rtl_unwind_addr()
     }
     pub fn event(sec: u64, name: u64, flags: u32) -> u64 {
         win32_create_event(sec, (flags & 1) as i32, ((flags >> 1) & 1) as i32, name)

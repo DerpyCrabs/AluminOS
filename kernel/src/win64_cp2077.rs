@@ -1302,7 +1302,6 @@ fn FillRect(_hdc: u64, _rect: u64, _brush: u64) -> i32 {
 fn CoUninitialize() {}
 fn DisableProcessWindowsGhosting() {}
 fn ReleaseStgMedium(_medium: u64) {}
-fn RtlUnwind(_frame: u64, _ip: u64, _record: u64, _value: u64) {}
 }
 
 #[repr(C)]
@@ -2544,7 +2543,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::SetupDiGetDeviceRegistryPropertyW => {
             SetupDiGetDeviceRegistryPropertyW as *const ()
         }
-        Cp2077Api::RtlUnwind => RtlUnwind as *const (),
+        Cp2077Api::RtlUnwind => rt::rtl_unwind_address() as *const (),
         Cp2077Api::CallNtPowerInformation => CallNtPowerInformation as *const (),
         Cp2077Api::accept => accept as *const (),
         Cp2077Api::bind => bind as *const (),

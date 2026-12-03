@@ -483,13 +483,58 @@ fn with_thunk_lock<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
+static SEH_RAISE_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static SEH_UNWIND_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn install_seh_handlers(
+    raise: extern "C" fn(u32, u32, u32, u64, *mut u8),
+    unwind_ex: extern "C" fn(u64, u64, u64, u64, u64, *mut u8),
+) {
+    SEH_RAISE_HANDLER.store(raise as usize, Ordering::Release);
+    SEH_UNWIND_HANDLER.store(unwind_ex as usize, Ordering::Release);
+}
+
+pub fn clear_seh_handlers() {
+    SEH_RAISE_HANDLER.store(0, Ordering::Release);
+    SEH_UNWIND_HANDLER.store(0, Ordering::Release);
+}
+
 unsafe extern "C" {
     static aluminos_sysv_stubs: u8;
     fn aluminos_win64_abort_stub();
+    fn aluminos_win64_capture_context();
+    fn aluminos_win64_raise_exception_trampoline();
+    fn aluminos_win64_rtl_unwind_ex_trampoline();
+    fn aluminos_win64_rtl_unwind_trampoline();
+    pub fn aluminos_win64_restore_context(ctx: *const u8) -> !;
+    pub fn aluminos_win64_call_seh_handler(
+        handler: u64,
+        exc_rec: u64,
+        establisher_frame: u64,
+        ctx: u64,
+        dispatcher_ctx: u64,
+    ) -> i32;
+    pub fn aluminos_win64_call_consolidate(cb: u64, exc_rec: u64) -> u64;
 }
 
 pub fn abort_thunk_addr() -> u64 {
     aluminos_win64_abort_stub as *const () as u64
+}
+
+pub fn capture_context_addr() -> u64 {
+    aluminos_win64_capture_context as *const () as u64
+}
+
+pub fn raise_exception_addr() -> u64 {
+    aluminos_win64_raise_exception_trampoline as *const () as u64
+}
+
+pub fn rtl_unwind_ex_addr() -> u64 {
+    aluminos_win64_rtl_unwind_ex_trampoline as *const () as u64
+}
+
+pub fn rtl_unwind_addr() -> u64 {
+    aluminos_win64_rtl_unwind_trampoline as *const () as u64
 }
 
 pub fn alloc_sysv_int_thunk(sysv_target: u64, arg_count: u8) -> Option<u64> {
@@ -620,6 +665,195 @@ aluminos_win64_to_sysv_common:
     ret
 "#, slots = const SYSV_THUNK_SLOTS, targets = sym THUNK_TARGETS, counts = sym THUNK_COUNTS,
     generation = sym RESET_GENERATION, kernel = const cfg!(all(target_os = "none", not(test))) as u8);
+
+core::arch::global_asm!(r#"
+.text
+.global aluminos_win64_capture_context
+aluminos_win64_capture_context:
+    test rcx,rcx
+    jz 1f
+    mov [rcx+120],rax
+    mov [rcx+128],rcx
+    mov [rcx+136],rdx
+    mov [rcx+144],rbx
+    lea rax,[rsp+8]
+    mov [rcx+152],rax
+    mov [rcx+160],rbp
+    mov [rcx+168],rsi
+    mov [rcx+176],rdi
+    mov [rcx+184],r8
+    mov [rcx+192],r9
+    mov [rcx+200],r10
+    mov [rcx+208],r11
+    mov [rcx+216],r12
+    mov [rcx+224],r13
+    mov [rcx+232],r14
+    mov [rcx+240],r15
+    mov rax,[rsp]
+    mov [rcx+248],rax
+    mov dword ptr [rcx+48],0x10001f
+    stmxcsr [rcx+52]
+    pushfq
+    pop rax
+    mov [rcx+68],eax
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movups [rcx+416+16*\n],xmm\n
+    .endr
+    mov rax,[rcx+120]
+1:  ret
+
+.global aluminos_win64_restore_context
+aluminos_win64_restore_context:
+    cld
+    mov eax,[rdi+52]
+    test eax,eax
+    jz 1f
+    ldmxcsr [rdi+52]
+1:  .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movups xmm\n,[rdi+416+16*\n]
+    .endr
+    mov r15,[rdi+240]
+    mov r14,[rdi+232]
+    mov r13,[rdi+224]
+    mov r12,[rdi+216]
+    mov r11,[rdi+208]
+    mov r10,[rdi+200]
+    mov r9,[rdi+192]
+    mov r8,[rdi+184]
+    mov rsi,[rdi+168]
+    mov rbp,[rdi+160]
+    mov rbx,[rdi+144]
+    mov rdx,[rdi+136]
+    mov rcx,[rdi+128]
+    mov rax,[rdi+248]
+    mov rsp,[rdi+152]
+    push rax
+    mov rax,[rdi+120]
+    mov rdi,[rdi+176]
+    ret
+
+.global aluminos_win64_raise_exception_trampoline
+aluminos_win64_raise_exception_trampoline:
+    sub rsp,1240
+    mov [rsp+120],rax
+    mov [rsp+128],rcx
+    mov [rsp+136],rdx
+    mov [rsp+144],rbx
+    lea rax,[rsp+1248]
+    mov [rsp+152],rax
+    mov [rsp+160],rbp
+    mov [rsp+168],rsi
+    mov [rsp+176],rdi
+    mov [rsp+184],r8
+    mov [rsp+192],r9
+    mov [rsp+200],r10
+    mov [rsp+208],r11
+    mov [rsp+216],r12
+    mov [rsp+224],r13
+    mov [rsp+232],r14
+    mov [rsp+240],r15
+    mov rax,[rsp+1240]
+    mov [rsp+248],rax
+    mov dword ptr [rsp+48],0x10001f
+    stmxcsr [rsp+52]
+    pushfq
+    pop rax
+    mov [rsp+68],eax
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movups [rsp+416+16*\n],xmm\n
+    .endr
+    mov rax,[rip+{raise_handler}]
+    test rax,rax
+    jz .Lseh_trampoline_ret
+    mov edi,ecx
+    mov esi,edx
+    mov edx,r8d
+    mov rcx,r9
+    mov r8,rsp
+    call rax
+    jmp .Lseh_trampoline_ret
+
+.global aluminos_win64_rtl_unwind_trampoline
+aluminos_win64_rtl_unwind_trampoline:
+    xor r10d,r10d
+    jmp .Lunwind_trampoline_save
+
+.global aluminos_win64_rtl_unwind_ex_trampoline
+aluminos_win64_rtl_unwind_ex_trampoline:
+    mov r10,[rsp+40]
+.Lunwind_trampoline_save:
+    sub rsp,1240
+    mov [rsp+120],rax
+    mov [rsp+128],rcx
+    mov [rsp+136],rdx
+    mov [rsp+144],rbx
+    lea rax,[rsp+1248]
+    mov [rsp+152],rax
+    mov [rsp+160],rbp
+    mov [rsp+168],rsi
+    mov [rsp+176],rdi
+    mov [rsp+184],r8
+    mov [rsp+192],r9
+    mov [rsp+200],r10
+    mov [rsp+208],r11
+    mov [rsp+216],r12
+    mov [rsp+224],r13
+    mov [rsp+232],r14
+    mov [rsp+240],r15
+    mov rax,[rsp+1240]
+    mov [rsp+248],rax
+    mov dword ptr [rsp+48],0x10001f
+    stmxcsr [rsp+52]
+    pushfq
+    pop rax
+    mov [rsp+68],eax
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movups [rsp+416+16*\n],xmm\n
+    .endr
+    mov rax,[rip+{unwind_handler}]
+    test rax,rax
+    jz .Lseh_trampoline_ret
+    mov rdi,rcx
+    mov rsi,rdx
+    mov rdx,r8
+    mov rcx,r9
+    mov r8,r10
+    mov r9,rsp
+    call rax
+
+.Lseh_trampoline_ret:
+    mov rbx,[rsp+144]
+    mov rbp,[rsp+160]
+    mov rsi,[rsp+168]
+    mov rdi,[rsp+176]
+    mov r12,[rsp+216]
+    mov r13,[rsp+224]
+    mov r14,[rsp+232]
+    mov r15,[rsp+240]
+    .irp n,6,7,8,9,10,11,12,13,14,15
+        movups xmm\n,[rsp+416+16*\n]
+    .endr
+    add rsp,1240
+    ret
+
+.global aluminos_win64_call_seh_handler
+aluminos_win64_call_seh_handler:
+    sub rsp,40
+    mov r9,r8
+    mov r8,rcx
+    mov rcx,rsi
+    call rdi
+    add rsp,40
+    ret
+
+.global aluminos_win64_call_consolidate
+aluminos_win64_call_consolidate:
+    sub rsp,40
+    mov rcx,rsi
+    call rdi
+    add rsp,40
+    ret
+"#, raise_handler = sym SEH_RAISE_HANDLER, unwind_handler = sym SEH_UNWIND_HANDLER);
 
 #[cfg(test)]
 core::arch::global_asm!(r#"
