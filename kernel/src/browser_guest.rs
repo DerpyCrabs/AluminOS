@@ -340,22 +340,62 @@ pub(crate) fn with_win64_launch_home<R>(f: impl FnOnce() -> R) -> R {
     }
     result
 }
-pub(crate) fn with_win64_worker_home<R>(f: impl FnOnce() -> R) -> R {
+static WIN64_CPU_LOAD: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+static WIN64_LOAD_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+pub(crate) struct Win64HomeLease {
+    home: usize,
+}
+impl Win64HomeLease {
+    pub(crate) fn home(&self) -> usize {
+        self.home
+    }
+}
+impl Drop for Win64HomeLease {
+    fn drop(&mut self) {
+        if self.home < WIN64_CPU_LOAD.len() {
+            let _ = WIN64_CPU_LOAD[self.home].try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+        }
+    }
+}
+
+pub(crate) fn reset_win64_worker_loads() {
+    crate::arch::runtime::with_local_interrupts_masked(|| {
+        let _guard = WIN64_LOAD_LOCK.lock();
+        for slot in &WIN64_CPU_LOAD {
+            slot.store(0, Ordering::Release);
+        }
+    });
+}
+
+pub(crate) fn reserve_win64_worker_home() -> Option<Win64HomeLease> {
+    let backend = children()?;
+    let cpus = crate::browser_smp::homes().cpu_count();
+    let main_home = backend.preferred_worker_home();
+    let home = crate::arch::runtime::with_local_interrupts_masked(|| {
+        let _guard = WIN64_LOAD_LOCK.lock();
+        let home = crate::thread_affinity::pick_least_loaded_worker(
+            cpus,
+            0,
+            main_home,
+            crate::arch::runtime::cpu_performance_tier,
+            |c| WIN64_CPU_LOAD.get(c).map_or(0, |a| a.load(Ordering::Acquire)),
+        )?;
+        if home < WIN64_CPU_LOAD.len() {
+            WIN64_CPU_LOAD[home].fetch_add(1, Ordering::AcqRel);
+        }
+        Some(home)
+    })?;
+    Some(Win64HomeLease { home })
+}
+
+pub(crate) fn with_win64_creation_home<R>(home: Option<usize>, f: impl FnOnce() -> R) -> R {
     let Some(backend) = children() else {
         return f();
     };
-    let cpus = crate::browser_smp::homes().cpu_count();
-    let main_home = backend.preferred_worker_home();
-    let home = crate::thread_affinity::Placement::excluding_ranked(
-        cpus,
-        &[0, main_home],
-        main_home,
-        crate::arch::runtime::cpu_performance_tier,
-    )
-    .map(|p| {
-        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        p.worker(NEXT.fetch_add(1, Ordering::Relaxed))
-    });
     let previous = home.and_then(|h| {
         aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(h)).ok()
     });

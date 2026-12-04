@@ -98,6 +98,47 @@ pub(crate) fn performance_cpu_count(cpus: usize, tier_of: impl Fn(usize) -> u8) 
     if count > 0 { count } else { cpus }
 }
 
+/// Pick the least-loaded eligible non-owner CPU for a Win64 worker thread.
+/// Excludes no-L3 LP-E cores (tier <= 1) when L3-backed non-owner cores exist
+/// so workloads stay on L3-coherent cores and keep the LP-E SoC island asleep.
+/// Prefers lower live worker load first, then higher architectural tier
+/// (P-core > E-core), then lower CPU index. The main thread's home carries a
+/// +1 base load so it stays dedicated until all other eligible CPUs have a worker.
+pub(crate) fn pick_least_loaded_worker(
+    cpus: usize,
+    owner: usize,
+    main_home: usize,
+    tier_of: impl Fn(usize) -> u8,
+    load_of: impl Fn(usize) -> u32,
+) -> Option<usize> {
+    if cpus == 0 || cpus > 64 {
+        return None;
+    }
+    let has_l3_non_owner = (0..cpus).any(|c| (cpus == 1 || c != owner) && tier_of(c) >= 2);
+    let mut best: Option<(u32, u8, usize)> = None;
+    for cpu in 0..cpus {
+        if cpus > 1 && cpu == owner {
+            continue;
+        }
+        let tier = tier_of(cpu);
+        if has_l3_non_owner && tier < 2 {
+            continue;
+        }
+        let eff_load = load_of(cpu).saturating_add(u32::from(cpu == main_home));
+        let better = match best {
+            None => true,
+            Some((best_load, best_tier, best_cpu)) => {
+                eff_load < best_load
+                    || (eff_load == best_load && (tier > best_tier || (tier == best_tier && cpu < best_cpu)))
+            }
+        };
+        if better {
+            best = Some((eff_load, tier, cpu));
+        }
+    }
+    best.map(|(_, _, cpu)| cpu)
+}
+
 /// Per-parent creation policy. Changing it never migrates a running task and
 /// does not change another parent's policy. New children start with no override.
 #[derive(Clone,Copy,Default)]
@@ -175,6 +216,26 @@ mod tests {
         // Homogeneous systems preserve exact existing behavior.
         assert_eq!(super::web_content_home_ranked(4, 0, |_| 2), Some(3));
         assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
+    }
+    #[test]
+    fn least_loaded_win64_placement_uses_l3_non_owner_tiers_without_collisions() {
+        let tier = |cpu: usize| if cpu < 6 { 3 } else if cpu < 14 { 2 } else { 1 };
+        let mut loads = [0u32; 16];
+        let mut assigned = Vec::new();
+        // Main thread runs on CPU 1; 12 workers fill P-cores 2..5 and E-cores 6..13 (LP-E 14..15 stay asleep).
+        for _ in 0..12 {
+            let cpu = super::pick_least_loaded_worker(16, 0, 1, tier, |c| loads[c]).unwrap();
+            loads[cpu] += 1;
+            assigned.push(cpu);
+        }
+        assert_eq!(assigned, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        // When a P-core worker exits (cpu 3), the next spawned worker reclaims cpu 3 immediately.
+        loads[3] -= 1;
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, tier, |c| loads[c]), Some(3));
+        loads[3] += 1;
+        // Once all 12 dedicated worker L3 cores have 1 task, 13th worker picks main_home P-core 1, never LP-E.
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, tier, |c| loads[c]), Some(1));
+        assert_eq!(super::pick_least_loaded_worker(1, 0, 0, |_| 2, |_| 0), Some(0));
     }
 }
 

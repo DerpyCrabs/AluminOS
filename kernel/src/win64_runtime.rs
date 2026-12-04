@@ -1259,6 +1259,7 @@ fn suspended_thread_resumes_once_through_a_duplicate() {
 
 struct PthreadWorkerJob {
     suspended: Option<Arc<AtomicBool>>,
+    _home_lease: Option<crate::browser_guest::Win64HomeLease>,
     pid: u64,
     tid: u64,
     entry: u64,
@@ -1411,8 +1412,11 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
     } else {
         None
     };
+    let home_lease = crate::browser_guest::reserve_win64_worker_home();
+    let target_home = home_lease.as_ref().map(|l| l.home());
     let raw_job = Box::into_raw(Box::new(PthreadWorkerJob {
         suspended,
+        _home_lease: home_lease,
         pid,
         tid,
         entry: start_routine,
@@ -1421,7 +1425,7 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
     }));
     let mut pt = ptr::null_mut();
     let reserve = win64_worker_stack_bytes(stack_size);
-    let status = crate::browser_guest::with_win64_worker_home(|| unsafe {
+    let status = crate::browser_guest::with_win64_creation_home(target_home, || unsafe {
         aluminos_libc_thread_create(
             reserve,
             run_win64_pthread_worker,
@@ -2961,6 +2965,7 @@ fn retire_process(env: &HostEnv) {
     SEH_RESUME_LOGGED.store(0, Ordering::Release);
     if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
         NEXT_TID.store(1000, Ordering::Release);
+        crate::browser_guest::reset_win64_worker_loads();
     }
     for slot in [
         &VK_CMD_LINE_WIDTH,

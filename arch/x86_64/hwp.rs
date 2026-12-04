@@ -20,6 +20,9 @@ static HWP_ENABLED: [AtomicBool; super::CPU_CAPACITY] =
 #[cfg(not(test))]
 static HWP_HAS_EPP: [AtomicBool; super::CPU_CAPACITY] =
     [const { AtomicBool::new(false) }; super::CPU_CAPACITY];
+#[cfg(not(test))]
+static HWP_HAS_EPB: [AtomicBool; super::CPU_CAPACITY] =
+    [const { AtomicBool::new(false) }; super::CPU_CAPACITY];
 // Bit 0: fullscreen GPU-priority mode (0 = normal uncapped, 1 = GPU-priority).
 // Bits 63:1: monotonic transition counter incremented on every profile switch.
 #[cfg(not(test))]
@@ -84,8 +87,9 @@ fn autonomous_request(
         highest
     };
     // Per-thread limits, autonomous desired performance (zero). Normal mode
-    // uses balanced hybrid EPP (0x90/0xa8/0xc0); fullscreen GPU-priority raises
-    // EPP further (0xb8/0xc8/0xd8) alongside the Maximum_Performance cap.
+    // uses responsive performance-biased EPP (0x40/0x60/0x80) for fast turbo
+    // without triggering VRM/thermal spikes; fullscreen GPU-priority raises
+    // EPP (0xb8/0xc8/0xd8) alongside the Maximum_Performance cap for iGPU.
     let epp = if gpu_priority {
         match tier {
             3 => 0xb8u64,
@@ -94,9 +98,9 @@ fn autonomous_request(
         }
     } else {
         match tier {
-            3 => 0x90u64,
-            1 => 0xc0u64,
-            _ => 0xa8u64,
+            3 => 0x40u64,
+            1 => 0x80u64,
+            _ => 0x60u64,
         }
     };
     let epp_mask = if has_epp { 0xffu64 << 24 } else { 0 };
@@ -128,7 +132,7 @@ fn profile_generation(state: u64) -> u64 {
 #[cfg(not(test))]
 fn program_local_msr(
     cpu: usize,
-    init_epb: bool,
+    has_epb: bool,
     init_enable: bool,
     has_epp: bool,
     gpu_priority: bool,
@@ -137,10 +141,10 @@ fn program_local_msr(
     let tier = performance_tier(cpu);
     // SAFETY: CPL0 on the owning CPU. configure verified native Intel and CPUID.06H:EAX.HWP.
     unsafe {
-        if init_epb {
-            // IA32_ENERGY_PERF_BIAS: 6 = normal balanced (matches Linux default).
+        if has_epb {
+            // IA32_ENERGY_PERF_BIAS: 6 = normal balanced (matches Linux default on Mind).
             let epb = read_msr(0x1b0);
-            if (epb & 0xf) < 6 {
+            if (epb & 0xf) != 6 {
                 write_msr(0x1b0, (epb & !0xf) | 6);
             }
         }
@@ -213,6 +217,7 @@ pub(super) fn configure(cpu: usize) {
     }
     let has_epb = power.ecx & (1 << 3) != 0;
     let has_epp = power.eax & (1 << 10) != 0;
+    HWP_HAS_EPB[cpu].store(has_epb, Ordering::Release);
     HWP_HAS_EPP[cpu].store(has_epp, Ordering::Release);
     let state = PROFILE_STATE.load(Ordering::Acquire);
     let _ = program_local_msr(cpu, has_epb, true, has_epp, profile_gpu_priority(state));
@@ -234,8 +239,9 @@ fn sync_local_inner(cpu: usize) -> Option<(u8, u64)> {
             slot.store(state, Ordering::Release);
             return None;
         }
+        let has_epb = HWP_HAS_EPB[cpu].load(Ordering::Acquire);
         let has_epp = HWP_HAS_EPP[cpu].load(Ordering::Acquire);
-        let applied = program_local_msr(cpu, false, false, has_epp, profile_gpu_priority(state));
+        let applied = program_local_msr(cpu, has_epb, false, has_epp, profile_gpu_priority(state));
         slot.store(state, Ordering::Release);
         applied.map(|request| (performance_tier(cpu), request))
     })
@@ -398,9 +404,9 @@ mod tests {
         let p = autonomous_request(caps, prev, true, 3, false).unwrap();
         let e = autonomous_request(caps, prev, true, 2, false).unwrap();
         let lpe = autonomous_request(caps, prev, true, 1, false).unwrap();
-        assert_eq!((p >> 24) & 0xff, 0x90);
-        assert_eq!((e >> 24) & 0xff, 0xa8);
-        assert_eq!((lpe >> 24) & 0xff, 0xc0);
+        assert_eq!((p >> 24) & 0xff, 0x40);
+        assert_eq!((e >> 24) & 0xff, 0x60);
+        assert_eq!((lpe >> 24) & 0xff, 0x80);
         assert_eq!(p & 0xff, 1);
         assert_eq!((p >> 8) & 0xff, 82);
         assert_eq!((p >> 16) & 0xff, 0);
