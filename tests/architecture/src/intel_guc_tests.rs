@@ -1364,7 +1364,7 @@ fn intel_rcs_irq_acknowledges_shared_identity_before_bank(){
     use intel_irq::*;
     let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0),(IDENTITY,0x80000001),(TILE,1<<31)]);
     assert_eq!(acknowledge(&mut io),Ok(0x80000001));
-    assert_eq!(io.writes,[(TILE,0),(SELECTOR,1),(TILE,1),(MASTER,1),(IDENTITY,1<<31),(BANK,1),(TILE,1<<31)]);
+    assert_eq!(io.writes,[(TILE,0),(TILE,1),(SELECTOR,1),(MASTER,1),(IDENTITY,1<<31),(BANK,1),(TILE,1<<31)]);
     for identity in [0x80010001,0x80100001,0x80000002,0xffffffff]{
         let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,identity)]);
         assert_eq!(acknowledge(&mut io),Err(Error::Identity(identity)));
@@ -1374,10 +1374,11 @@ fn intel_rcs_irq_acknowledges_shared_identity_before_bank(){
 #[test]
 fn intel_rcs_irq_preserves_unowned_summary_bits() {
     use intel_irq::*;
-    for (tile,master,bank) in [(3,1,1),(1,3,1),(1,1,3),(1,0,0)] {
+    for (tile,master,bank,expected_bank) in [(3,1,1,0),(1,3,1,0),(1,1,3,3),(1,0,0,0)] {
         let mut io=irq_bus(&[(TILE,tile),(MASTER,master),(BANK,bank)]);
-        assert_eq!(acknowledge(&mut io),Err(Error::Pending{tile,master,bank}));
-        assert_eq!(io.writes,[(TILE,0)]);
+        assert_eq!(acknowledge(&mut io),Err(Error::Pending{tile,master,bank:expected_bank}));
+        assert!(!io.writes.iter().any(|(r,_)|matches!(*r,MASTER|BANK|IDENTITY)));
+        assert!(!io.writes.contains(&(TILE,1<<31)));
     }
 }
 #[test]
@@ -1955,9 +1956,9 @@ fn shared_display_irq_reports_only_owned_plane_completions() {
     use intel_irq::*;
     for render in [false, true] {
         let master = (1 << 16) | u32::from(render);
-        let mut reads = vec![(TILE,1),(MASTER,master),(BANK,u32::from(render)),
+        let mut reads = vec![(TILE,1),(MASTER,master),
             (0x44200,(1 << 31) | (1 << 17)),(0x44418,(1 << 31) | 8)];
-        if render { reads.push((IDENTITY,0x80000001)); } else { reads.push((MASTER,0)); }
+        if render { reads.extend([(BANK,1),(IDENTITY,0x80000001)]); }
         reads.push((TILE,1<<31));
         let mut io = irq_bus(&reads);
         assert_eq!(acknowledge_sources(&mut io,2),Ok(Sources{
@@ -1966,17 +1967,17 @@ fn shared_display_irq_reports_only_owned_plane_completions() {
         assert!(io.writes.contains(&(0x44418,8)));
         assert!(!io.writes.contains(&(0x44418,(1<<31)|8)));
     }
-    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<18)]);
+    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(0x44200,1<<18)]);
     assert!(acknowledge_sources(&mut io,2).is_err());
-    assert_eq!(io.writes,[(TILE,0)]);
+    assert_eq!(io.writes,[(TILE,0),(TILE,1)]);
 }
 
 #[test]
 fn display_msi_does_not_advance_render_receipt() {
     use intel_irq::*;
     let mut irq = Interrupts::new(10);
-    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<16),
-        (0x44408,8),(MASTER,0),(TILE,1<<31),(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
+    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(0x44200,1<<16),
+        (0x44408,8),(TILE,1<<31),(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
     assert_eq!(irq.service(&mut io,11,1),Ok(0));
     assert_eq!(irq.take_render(),None);
     assert_eq!(irq.service(&mut io,12,1),Ok(1));
@@ -2007,28 +2008,35 @@ fn display_msi_does_not_advance_render_receipt() {
 fn render_arriving_during_display_ack_is_not_lost() {
     use intel_irq::*;
     let mut irq = Interrupts::new(10);
-    // Display arrived first (MASTER=1<<16); RCS arrived before TILE=1 cleared
-    // the tile latch (BANK=1, follow-up MASTER=1, IDENTITY=0x80000001).
-    let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,1),(0x44200,1<<16),
-        (0x44408,8),(MASTER,1),(IDENTITY,0x80000001),(TILE,1<<31)]);
-    assert_eq!(irq.service(&mut io,11,1),Ok(1));
+    // Display arrived first (MASTER=1<<16); we must NOT read BANK (which
+    // locks DW(0) in hardware) when render is unset. RCS arrives right after
+    // TILE=1 was cleared and delivers MSI 12 for RCS.
+    let mut io = irq_bus(&[
+        (TILE,1),(MASTER,1<<16),(0x44200,1<<16),(0x44408,8),(TILE,1<<31),
+        (TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31),
+    ]);
+    assert_eq!(irq.service(&mut io,11,1),Ok(0));
     assert_eq!(irq.take_flips(1),1);
+    assert_eq!(irq.take_render(),None);
+    assert_eq!(irq.service(&mut io,12,1),Ok(1));
     assert_eq!(irq.take_render(),Some(0x80000001));
     assert!(io.reads.is_empty());
-    // A subsequent empty re-latched TILE edge is harmlessly re-armed.
-    let mut empty = irq_bus(&[(TILE,1),(MASTER,0),(BANK,0),(TILE,1<<31)]);
-    assert_eq!(irq.service(&mut empty,12,1),Ok(1));
-    assert_eq!(irq.observed_msi(),12);
+    // A subsequent empty re-latched TILE edge is harmlessly re-armed without
+    // touching BANK or clearing TILE again after reading MASTER=0.
+    let mut empty = irq_bus(&[(TILE,1),(MASTER,0),(TILE,1<<31)]);
+    assert_eq!(irq.service(&mut empty,13,1),Ok(1));
+    assert_eq!(irq.observed_msi(),13);
+    assert_eq!(empty.writes, [(TILE,0),(TILE,1),(TILE,1<<31)]);
     assert!(empty.reads.is_empty());
 }
 
 #[test]
 fn invalid_render_identity_preserves_simultaneous_display_completion() {
     use intel_irq::*;
-    let mut io = irq_bus(&[(TILE,1),(MASTER,0x10001),(BANK,1),
-        (0x44200,1 << 16),(0x44408,8),(IDENTITY,0x80000002)]);
+    let mut io = irq_bus(&[(TILE,1),(MASTER,0x10001),
+        (0x44200,1 << 16),(0x44408,8),(BANK,1),(IDENTITY,0x80000002)]);
     assert_eq!(acknowledge_sources(&mut io,1),Err(Error::Identity(0x80000002)));
-    assert_eq!(io.writes,[(TILE,0),(SELECTOR,1)]);
+    assert_eq!(io.writes,[(TILE,0),(TILE,1),(SELECTOR,1)]);
 }
 
 #[test]
@@ -2036,9 +2044,9 @@ fn display_summary_cannot_alias_the_port_interrupt_bank() {
     use intel_irq::*;
     // Even an overbroad ownership mask must never make a port IIR a pipe IIR.
     for bit in 20..24 {
-        let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(BANK,0),(0x44200,1<<bit)]);
+        let mut io = irq_bus(&[(TILE,1),(MASTER,1<<16),(0x44200,1<<bit)]);
         assert!(matches!(acknowledge_sources(&mut io,u8::MAX),Err(Error::Pending{..})));
-        assert_eq!(io.writes,[(TILE,0)]);
+        assert_eq!(io.writes,[(TILE,0),(TILE,1)]);
     }
 }
 

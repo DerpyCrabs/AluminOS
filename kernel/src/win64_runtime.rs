@@ -57,9 +57,10 @@ use crate::{
     frame_owner::Frames,
     native_window::{
         Geometry, Input as NativeInput, Output as NativeOutput, aluminos_window_v1_create,
-        aluminos_window_v1_destroy, aluminos_window_v1_output, aluminos_window_v1_poll,
-        aluminos_window_v1_title, aluminos_window_v1_visible, aluminos_window_v1_vulkan_proc,
-        aluminos_window_v1_vulkan_support, aluminos_window_v1_vulkan_surface,
+        aluminos_window_v1_destroy, aluminos_window_v1_geometry, aluminos_window_v1_output,
+        aluminos_window_v1_poll, aluminos_window_v1_title, aluminos_window_v1_visible,
+        aluminos_window_v1_vulkan_proc, aluminos_window_v1_vulkan_support,
+        aluminos_window_v1_vulkan_surface,
     },
     personality_backend::Backend,
     thread_runtime::{ClockIrq, PageStack, ProbeTls},
@@ -876,7 +877,9 @@ struct Win64Process {
     desktop_started: bool,
     last_vk_instance: u64,
     vk_instance_refs: u32,
-    vk_devices: Vec<u64>,
+    vk_devices: Vec<(u64, u64)>,
+    vk_surfaces: Vec<(u64, u64)>,
+    vk_swapchains: Vec<(u64, u64)>,
     windows: WindowManager,
     native_window_ids: Vec<u64>,
     window_owners: BTreeMap<u64, (u32, u64)>,
@@ -1017,6 +1020,24 @@ fn wake_all_tids() {
 pub(crate) fn request_shutdown() {
     PROCESS_EXITING.store(true, Ordering::Release);
     wake_all_tids();
+    win32_msg_wake();
+}
+
+pub(crate) fn join_shutdown(host: &BootstrapHost) {
+    request_shutdown();
+    let deadline = host.now_ns().saturating_add(5_000_000_000);
+    while (LAUNCH_RUNNING.load(Ordering::Acquire) || LIVE_WORKERS.load(Ordering::Acquire) != 0)
+        && host.now_ns() < deadline
+    {
+        wake_all_tids();
+        win32_msg_wake();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    crate::desktop_window::release_scanout();
 }
 
 fn wake_tids(woken: &[u64]) {
@@ -1104,6 +1125,9 @@ pub(crate) fn spawn_pending_on_home(
             Box::new(tls),
             Task::new(move |_thread| {
                 run_win64_worker(job);
+                if cpu < WORKER_REAP_PENDING.len() {
+                    WORKER_REAP_PENDING[cpu].fetch_add(1, Ordering::Release);
+                }
                 Exit(0)
             }),
         ) {
@@ -1117,6 +1141,8 @@ pub(crate) fn spawn_pending_on_home(
     }
 }
 
+static WORKER_REAP_PENDING: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
 pub(crate) fn reap_finished_on_home(scheduler: &'static Scheduler<'static, ClockIrq<'static>>) {
     if WORKER_HANDLES_COUNT.load(Ordering::Acquire) == 0 {
         return;
@@ -1124,16 +1150,24 @@ pub(crate) fn reap_finished_on_home(scheduler: &'static Scheduler<'static, Clock
     let Some(cpu) = crate::arch::runtime::current_cpu_index() else {
         return;
     };
+    if cpu < WORKER_REAP_PENDING.len() && WORKER_REAP_PENDING[cpu].load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut handles = WORKER_HANDLES.lock();
+    let mut reaped = 0usize;
     let mut i = 0;
     while i < handles.len() {
         if handles[i].0 == cpu {
             if let Ok(Some(_)) = scheduler.try_join(&mut handles[i].1) {
                 let _ = handles.remove(i);
+                reaped += 1;
                 continue;
             }
         }
         i += 1;
+    }
+    if reaped > 0 && cpu < WORKER_REAP_PENDING.len() {
+        WORKER_REAP_PENDING[cpu].fetch_sub(reaped, Ordering::AcqRel);
     }
     WORKER_HANDLES_COUNT.store(handles.len(), Ordering::Release);
 }
@@ -1313,7 +1347,9 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
     if !valid {
         return fail("invalid-start-routine", format_args!("n/a"));
     }
+    LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
     if PROCESS_EXITING.load(Ordering::Acquire) {
+        LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
         return fail("process-exiting", format_args!("n/a"));
     }
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
@@ -1322,6 +1358,7 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
         .as_mut()
         .and_then(|s| s.create_thread_object(tid))
     else {
+        LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
         return fail("sync-thread-object", format_args!("n/a"));
     };
     const CREATE_SUSPENDED: u32 = 0x4;
@@ -1330,7 +1367,6 @@ fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_s
     } else {
         None
     };
-    LIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
     let raw_job = Box::into_raw(Box::new(PthreadWorkerJob {
         suspended,
         pid,
@@ -2519,6 +2555,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         last_vk_instance: 0,
         vk_instance_refs: 0,
         vk_devices: Vec::new(),
+        vk_surfaces: Vec::new(),
+        vk_swapchains: Vec::new(),
         windows: WindowManager::new(),
         native_window_ids: Vec::new(),
         window_owners: BTreeMap::new(),
@@ -2719,10 +2757,35 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     Ok(exit_code)
 }
 
+unsafe fn lookup_vk_device_proc(
+    inst: *mut c_void,
+    device: *mut c_void,
+    name: &core::ffi::CStr,
+) -> Option<*const c_void> {
+    if inst.is_null() {
+        return None;
+    }
+    unsafe {
+        if !device.is_null() {
+            if let Some(raw_gdpa) =
+                aluminos_window_v1_vulkan_proc(inst, c"vkGetDeviceProcAddr".as_ptr())
+            {
+                let gdpa: unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_void =
+                    core::mem::transmute(raw_gdpa);
+                let f = gdpa(device, name.as_ptr());
+                if !f.is_null() {
+                    return Some(f);
+                }
+            }
+        }
+        aluminos_window_v1_vulkan_proc(inst, name.as_ptr()).map(|f| f as *const c_void)
+    }
+}
+
 type VkDestroyHandle = unsafe extern "C" fn(*mut c_void, *const c_void);
 
 fn retire_process(env: &HostEnv) {
-    let (desktop_started, leftover_windows, leftover_vk_instance, leftover_vk_devices) = {
+    let (desktop_started, leftover_windows, leftover_vk_instance, leftover_vk_devices, leftover_vk_surfaces, leftover_vk_swapchains) = {
         let mut guard = ACTIVE.lock();
         if let Some(p) = guard.as_mut() {
             p.vk_instance_refs = 0;
@@ -2731,29 +2794,68 @@ fn retire_process(env: &HostEnv) {
                 core::mem::take(&mut p.native_window_ids),
                 core::mem::replace(&mut p.last_vk_instance, 0),
                 core::mem::take(&mut p.vk_devices),
+                core::mem::take(&mut p.vk_surfaces),
+                core::mem::take(&mut p.vk_swapchains),
             )
         } else {
-            (false, Vec::new(), 0, Vec::new())
+            (false, Vec::new(), 0, Vec::new(), Vec::new(), Vec::new())
         }
     };
     if desktop_started {
         unsafe {
-            for native_id in leftover_windows {
-                aluminos_window_v1_destroy(native_id);
-            }
+            // Strict Vulkan teardown order: idle devices -> destroy swapchains ->
+            // destroy devices -> destroy surfaces -> destroy instance -> destroy windows.
+            let mut instances: Vec<u64> = Vec::new();
             if leftover_vk_instance != 0 {
-                let inst = leftover_vk_instance as *mut c_void;
-                for device in leftover_vk_devices {
-                    let device = device as *mut c_void;
-                    if let Some(raw) = aluminos_window_v1_vulkan_proc(inst, c"vkDeviceWaitIdle".as_ptr()) {
-                        let wait: unsafe extern "C" fn(*mut c_void) -> i32 = core::mem::transmute(raw);
-                        wait(device);
-                    }
-                    if let Some(raw) = aluminos_window_v1_vulkan_proc(inst, c"vkDestroyDevice".as_ptr()) {
-                        let destroy: VkDestroyHandle = core::mem::transmute(raw);
-                        destroy(device, ptr::null());
+                instances.push(leftover_vk_instance);
+            }
+            for &(inst, _) in &leftover_vk_devices {
+                if inst != 0 && !instances.contains(&inst) { instances.push(inst); }
+            }
+            for &(inst, _) in &leftover_vk_surfaces {
+                if inst != 0 && !instances.contains(&inst) { instances.push(inst); }
+            }
+            let primary_inst = instances.first().copied().unwrap_or(0) as *mut c_void;
+            for &(inst_u64, device_u64) in &leftover_vk_devices {
+                let inst = if inst_u64 != 0 { inst_u64 as *mut c_void } else { primary_inst };
+                let device = device_u64 as *mut c_void;
+                if let Some(raw) = lookup_vk_device_proc(inst, device, c"vkDeviceWaitIdle") {
+                    let wait: unsafe extern "C" fn(*mut c_void) -> i32 = core::mem::transmute(raw);
+                    wait(device);
+                }
+            }
+            for &(device_u64, swapchain) in &leftover_vk_swapchains {
+                let inst = leftover_vk_devices
+                    .iter()
+                    .find(|&&(_, d)| d == device_u64)
+                    .map(|&(i, _)| i as *mut c_void)
+                    .filter(|p| !p.is_null())
+                    .unwrap_or(primary_inst);
+                let device = device_u64 as *mut c_void;
+                if let Some(raw) = lookup_vk_device_proc(inst, device, c"vkDestroySwapchainKHR") {
+                    let destroy: unsafe extern "C" fn(*mut c_void, u64, *const c_void) = core::mem::transmute(raw);
+                    destroy(device, swapchain, ptr::null());
+                }
+            }
+            for &(inst_u64, device_u64) in &leftover_vk_devices {
+                let inst = if inst_u64 != 0 { inst_u64 as *mut c_void } else { primary_inst };
+                let device = device_u64 as *mut c_void;
+                if let Some(raw) = lookup_vk_device_proc(inst, device, c"vkDestroyDevice") {
+                    let destroy: VkDestroyHandle = core::mem::transmute(raw);
+                    destroy(device, ptr::null());
+                }
+            }
+            for &(inst_u64, surface) in &leftover_vk_surfaces {
+                let inst = if inst_u64 != 0 { inst_u64 as *mut c_void } else { primary_inst };
+                if !inst.is_null() {
+                    if let Some(raw) = aluminos_window_v1_vulkan_proc(inst, c"vkDestroySurfaceKHR".as_ptr()) {
+                        let destroy: unsafe extern "C" fn(*mut c_void, u64, *const c_void) = core::mem::transmute(raw);
+                        destroy(inst, surface, ptr::null());
                     }
                 }
+            }
+            for inst_u64 in instances {
+                let inst = inst_u64 as *mut c_void;
                 if let Some(raw_fn) =
                     aluminos_window_v1_vulkan_proc(inst, c"vkDestroyInstance".as_ptr())
                 {
@@ -2761,17 +2863,36 @@ fn retire_process(env: &HostEnv) {
                     native(inst, ptr::null());
                 }
             }
+            for native_id in leftover_windows {
+                aluminos_window_v1_destroy(native_id);
+            }
         }
         crate::desktop_window::aluminos_desktop_sdl_stop();
     }
     reset_sysv_thunks();
     crate::win64_crt::reset_crt_state();
+    crate::win64_sync_once::reset_process_state();
+    crate::win64_sysinfo_fs::reset_process_state();
+    crate::win64_crypto::reset_process_state();
+    crate::win64_cp2077::reset_process_state();
 
     clear_pf_handler();
     clear_seh_handlers();
     fast_sync_reset_all();
     *SYNC_ENGINE.lock() = None;
     TID_TOKENS.lock().clear();
+    CS_CV_SIGNALS.lock().clear();
+    CV_WAITERS_MAP.lock().clear();
+    ADDR_WAITERS_MAP.lock().clear();
+    CV_WAITERS.store(0, Ordering::Release);
+    ADDR_WAITERS.store(0, Ordering::Release);
+    OPEN_READ_FILES.lock().clear();
+    WIN32_HAS_MESSAGES.store(false, Ordering::Release);
+    SEH_RAISE_LOGGED.store(0, Ordering::Release);
+    SEH_RESUME_LOGGED.store(0, Ordering::Release);
+    if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
+        NEXT_TID.store(1000, Ordering::Release);
+    }
     for slot in [
         &VK_CMD_LINE_WIDTH,
         &VK_CMD_DEPTH_BIAS,
@@ -3850,6 +3971,9 @@ fn special_vulkan_addr(special: VulkanSpecial) -> u64 {
             win32_vk_enum_instance_exts as *const () as u64
         }
         VulkanSpecial::CreateWin32SurfaceKhr => win32_vk_create_win32_surface as *const () as u64,
+        VulkanSpecial::DestroySurfaceKhr => win32_vk_destroy_surface as *const () as u64,
+        VulkanSpecial::CreateSwapchainKhr => win32_vk_create_swapchain as *const () as u64,
+        VulkanSpecial::DestroySwapchainKhr => win32_vk_destroy_swapchain as *const () as u64,
         VulkanSpecial::GetPhysicalDeviceWin32PresentationSupportKhr => {
             win32_vk_win32_present_support as *const () as u64
         }
@@ -3998,7 +4122,7 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::Sleep => win32_sleep as *const () as u64,
         Win32Api::SwitchToThread => win32_switch_to_thread as *const () as u64,
         Win32Api::CreateThread => win32_create_thread as *const () as u64,
-        Win32Api::ExitThread => win32_exit_process as *const () as u64,
+        Win32Api::ExitThread => win32_exit_thread as *const () as u64,
         Win32Api::GetExitCodeThread => win32_get_exit_code_thread as *const () as u64,
         Win32Api::ResumeThread => win32_resume_thread as *const () as u64,
         Win32Api::SuspendThread => win32_zero_1 as *const () as u64,
@@ -4668,7 +4792,18 @@ fn win32_write_console_a(
 }
 
 fn win32_exit_process(code: u32) -> ! {
-    // SAFETY: invoked directly from Win64 ExitProcess/ExitThread thunk with TEB GS active.
+    // SAFETY: invoked directly from Win64 ExitProcess thunk (or unhandled SEH)
+    // with TEB GS active. Mark process exiting and wake all peers before unwinding.
+    unsafe {
+        with_kernel_gs(|_| {
+            request_shutdown();
+        });
+        exit_win64_thread(code)
+    }
+}
+
+fn win32_exit_thread(code: u32) -> ! {
+    // SAFETY: invoked directly from Win64 ExitThread thunk with TEB GS active.
     unsafe { exit_win64_thread(code) }
 }
 
@@ -7525,7 +7660,7 @@ fn win32_set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
                 }
             };
             if let Some((native_id, enabled)) = fullscreen_update {
-                crate::desktop_window::fullscreen(native_id, enabled);
+                crate::native_application::set_scaled_fullscreen(native_id, enabled);
             }
             prev
         })
@@ -7919,7 +8054,7 @@ fn win32_vk_create_device(
             let rc = create(physical, info, allocator, p_device);
             if rc == 0 {
                 if let Some(p) = ACTIVE.lock().as_mut() {
-                    p.vk_devices.push(p_device.read() as u64);
+                    p.vk_devices.push((instance as u64, p_device.read() as u64));
                 }
             }
             rc
@@ -7933,10 +8068,20 @@ fn win32_vk_destroy_device(device: *mut c_void, allocator: *const c_void) {
             if device.is_null() {
                 return;
             }
-            let instance = ACTIVE.lock().as_ref().map_or(0, |p| p.last_vk_instance) as *mut c_void;
+            let instance = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| {
+                    p.vk_devices
+                        .iter()
+                        .find(|&&(_, d)| d == device as u64)
+                        .map(|&(i, _)| i)
+                        .filter(|&i| i != 0)
+                        .unwrap_or(p.last_vk_instance)
+                }) as *mut c_void;
             if let Some(raw) = aluminos_window_v1_vulkan_proc(instance, c"vkDestroyDevice".as_ptr()) {
                 if let Some(p) = ACTIVE.lock().as_mut() {
-                    p.vk_devices.retain(|&d| d != device as u64);
+                    p.vk_devices.retain(|&(_, d)| d != device as u64);
                 }
                 let destroy: VkDestroyHandle = core::mem::transmute(raw);
                 destroy(device, allocator);
@@ -8008,12 +8153,121 @@ fn win32_vk_create_win32_surface(
                 return -1000000000; // VK_ERROR_SURFACE_LOST_KHR
             }
             let rc = aluminos_window_v1_vulkan_surface(native_id, instance, allocator, p_surface);
+            if rc == 0 {
+                let surface = p_surface.read();
+                if let Some(p) = ACTIVE.lock().as_mut() {
+                    p.vk_surfaces.push((instance as u64, surface));
+                }
+            }
             crate::application_runtime::log_line(format_args!(
                 "AluminOS: win64-vk-surface hwnd={:#x} native_id={native_id} rc={rc} surface={:#x}",
                 info.hwnd,
                 p_surface.read()
             ));
             rc
+        })
+    }
+}
+
+fn win32_vk_destroy_surface(instance: *mut c_void, surface: u64, allocator: *const c_void) {
+    unsafe {
+        with_kernel_gs(|_| {
+            if surface == 0 {
+                return;
+            }
+            let inst = if !instance.is_null() {
+                instance
+            } else {
+                ACTIVE
+                    .lock()
+                    .as_ref()
+                    .map_or(0, |p| {
+                        p.vk_surfaces
+                            .iter()
+                            .find(|&&(_, s)| s == surface)
+                            .map(|&(i, _)| i)
+                            .filter(|&i| i != 0)
+                            .unwrap_or(p.last_vk_instance)
+                    }) as *mut c_void
+            };
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.vk_surfaces.retain(|&(_, s)| s != surface);
+            }
+            if !inst.is_null() {
+                if let Some(raw) = aluminos_window_v1_vulkan_proc(inst, c"vkDestroySurfaceKHR".as_ptr()) {
+                    let destroy: unsafe extern "C" fn(*mut c_void, u64, *const c_void) =
+                        core::mem::transmute(raw);
+                    destroy(inst, surface, allocator);
+                }
+            }
+        })
+    }
+}
+
+fn win32_vk_create_swapchain(
+    device: *mut c_void,
+    info: *const c_void,
+    allocator: *const c_void,
+    p_swapchain: *mut u64,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            if device.is_null() || info.is_null() || p_swapchain.is_null() {
+                return -3;
+            }
+            let inst = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| {
+                    p.vk_devices
+                        .iter()
+                        .find(|&&(_, d)| d == device as u64)
+                        .map(|&(i, _)| i)
+                        .filter(|&i| i != 0)
+                        .unwrap_or(p.last_vk_instance)
+                }) as *mut c_void;
+            let Some(raw) = lookup_vk_device_proc(inst, device, c"vkCreateSwapchainKHR") else {
+                return -3;
+            };
+            let create: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut u64) -> i32 =
+                core::mem::transmute(raw);
+            let rc = create(device, info, allocator, p_swapchain);
+            if rc == 0 {
+                let sc = p_swapchain.read();
+                if let Some(p) = ACTIVE.lock().as_mut() {
+                    p.vk_swapchains.push((device as u64, sc));
+                }
+            }
+            rc
+        })
+    }
+}
+
+fn win32_vk_destroy_swapchain(device: *mut c_void, swapchain: u64, allocator: *const c_void) {
+    unsafe {
+        with_kernel_gs(|_| {
+            if device.is_null() || swapchain == 0 {
+                return;
+            }
+            let inst = ACTIVE
+                .lock()
+                .as_ref()
+                .map_or(0, |p| {
+                    p.vk_devices
+                        .iter()
+                        .find(|&&(_, d)| d == device as u64)
+                        .map(|&(i, _)| i)
+                        .filter(|&i| i != 0)
+                        .unwrap_or(p.last_vk_instance)
+                }) as *mut c_void;
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.vk_swapchains.retain(|&(_, sc)| sc != swapchain);
+            }
+            if let Some(raw) = lookup_vk_device_proc(inst, device, c"vkDestroySwapchainKHR") {
+                let destroy: unsafe extern "C" fn(*mut c_void, u64, *const c_void) =
+                    core::mem::transmute(raw);
+                destroy(device, swapchain, allocator);
+            }
         })
     }
 }
@@ -8700,7 +8954,7 @@ fn win32_is_window(hwnd: u64) -> i32 {
 fn win32_move_window(hwnd: u64, x: i32, y: i32, width: i32, height: i32, _repaint: i32) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
-            if let Some(w) = ACTIVE.lock().as_mut().and_then(|p| p.windows.get_mut(hwnd)) {
+            let sync = if let Some(w) = ACTIVE.lock().as_mut().and_then(|p| p.windows.get_mut(hwnd)) {
                 w.x = x;
                 w.y = y;
                 if width > 0 {
@@ -8708,6 +8962,14 @@ fn win32_move_window(hwnd: u64, x: i32, y: i32, width: i32, height: i32, _repain
                 }
                 if height > 0 {
                     w.height = height as u32;
+                }
+                Some((w.native_id, Geometry { x: w.x, y: w.y, width: w.width, height: w.height }))
+            } else {
+                None
+            };
+            if let Some((native_id, mut geom)) = sync {
+                if native_id != 0 && geom.width > 0 && geom.height > 0 {
+                    aluminos_window_v1_geometry(native_id, &mut geom);
                 }
                 1
             } else {
@@ -8758,7 +9020,7 @@ fn win32_set_window_pos(
 ) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
-            if let Some(w) = ACTIVE.lock().as_mut().and_then(|p| p.windows.get_mut(hwnd)) {
+            let sync = if let Some(w) = ACTIVE.lock().as_mut().and_then(|p| p.windows.get_mut(hwnd)) {
                 if (flags & 0x0002) == 0 {
                     // !SWP_NOMOVE
                     w.x = x;
@@ -8768,6 +9030,14 @@ fn win32_set_window_pos(
                     // !SWP_NOSIZE
                     w.width = cx as u32;
                     w.height = cy as u32;
+                }
+                Some((w.native_id, Geometry { x: w.x, y: w.y, width: w.width, height: w.height }))
+            } else {
+                None
+            };
+            if let Some((native_id, mut geom)) = sync {
+                if native_id != 0 && geom.width > 0 && geom.height > 0 {
+                    aluminos_window_v1_geometry(native_id, &mut geom);
                 }
                 1
             } else {
@@ -8997,8 +9267,14 @@ fn create_win32_window_common(
         }
         return 0;
     };
-    if native_id != 0 && is_borderless_fullscreen_style(style) {
-        crate::desktop_window::fullscreen(native_id, true);
+    if native_id != 0 {
+        if (style & 0x1000_0000) != 0 {
+            // WS_VISIBLE: ensure native exclusive-scanout input routing sees the window.
+            unsafe { aluminos_window_v1_visible(native_id, 1) };
+        }
+        if is_borderless_fullscreen_style(style) {
+            crate::native_application::set_scaled_fullscreen(native_id, true);
+        }
     }
     crate::application_runtime::log_line(format_args!(
         "AluminOS: win64-window-create hwnd={hwnd:#x} native_id={native_id} w={ww} h={wh} style={style:#x} wndproc={wnd_proc:#x} param={param:#x}"
@@ -9585,7 +9861,9 @@ fn seh_exec(op: SehOp) -> u64 {
                         original_ctx.rip
                     ));
                 });
-                0
+                // Terminate only this Win64 process cleanly instead of returning
+                // into MinGW/MSVC `ud2` and crashing the whole OS.
+                win32_exit_process(code)
             }
             SehOp::RtlUnwindEx {
                 target_frame,

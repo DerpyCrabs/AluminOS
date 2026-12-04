@@ -36,6 +36,7 @@ fn valid_sequence(page: &[u8; SIZE], slot: usize) -> Option<u64> {
 }
 static ROOT: spin::Once<&'static Channel<'static>> = spin::Once::new();
 static WRITING: AtomicBool = AtomicBool::new(false);
+static PERSISTED: AtomicBool = AtomicBool::new(false);
 static RECORDS: [spin::Mutex<Record>; crate::arch::CPU_CAPACITY] =
     [const { spin::Mutex::new(Record { bytes: [0; SIZE], used: HEADER }) }; crate::arch::CPU_CAPACITY];
 
@@ -50,6 +51,14 @@ impl Write for Record {
 }
 pub(crate) fn install(channel: &'static Channel<'static>) {
     ROOT.call_once(|| channel);
+}
+#[allow(dead_code, reason = "Queried by arch trial-reset grace window when supported")]
+pub(crate) fn is_installed() -> bool {
+    ROOT.get().is_some()
+}
+#[allow(dead_code, reason = "Queried by arch trial-reset grace window when supported")]
+pub(crate) fn is_persisted() -> bool {
+    PERSISTED.load(Ordering::Acquire)
 }
 pub(crate) fn capture(info: &core::panic::PanicInfo<'_>) {
     let Some(cpu) = crate::arch::runtime::current_cpu_index() else { return };
@@ -84,7 +93,9 @@ pub(crate) fn observe_terminal(thread: &dyn Thread) {
         }
     };
     if CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return }
-    if persist_terminal(thread, cause).is_err() {
+    if persist_terminal(thread, cause).is_ok() {
+        PERSISTED.store(true, Ordering::Release);
+    } else {
         CLAIMED.store(false, Ordering::Release);
     }
 }

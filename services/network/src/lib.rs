@@ -604,6 +604,11 @@ impl Network {
         if let Some(mut service) = self.service.take() {
             self.service_at = Some(service.drive(self, now_ms));
             self.service = Some(service);
+            // Packetize any challenge or control response queued by `service.drive()`
+            // into `self.adapter.tx` immediately so it goes out in this same poll.
+            self.adapter.remaining = WORK;
+            self.interface
+                .poll(now, &mut self.adapter, &mut self.sockets);
         }
         for _ in 0..adapter::FRAMES {
             let Some(frame) = self.adapter.tx.front() else {

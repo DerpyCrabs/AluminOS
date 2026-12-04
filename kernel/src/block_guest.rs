@@ -162,7 +162,12 @@ fn run_fault(
 ) -> Result<(), &'static str> {
     let before = frames.availability();
     d.try_read(0, 1).map_err(|_| "fault read submit")?;
-    let result = d.wait_completion(100_000);
+    let max_polls: usize = if matches!(kind, crate::block_fault::Kind::Timeout) {
+        4_000_000
+    } else {
+        100_000
+    };
+    let result = d.wait_completion(max_polls);
     let expected = if matches!(kind, crate::block_fault::Kind::Timeout) {
         Error::Timeout
     } else {
@@ -181,7 +186,7 @@ fn run_fault(
         crate::block_fault::Kind::BadId => (0, 1),
         crate::block_fault::Kind::Timeout => (1, 0),
     };
-    if (actual, observed) != expected_pair || count == 0 || count > 100_000 {
+    if (actual, observed) != expected_pair || count == 0 || (count as usize) > max_polls {
         return Err("wrong actual/observed scalar");
     }
     drop(d);

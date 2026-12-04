@@ -1985,6 +1985,9 @@ fn projected_fullscreen(window:&Window,projection:GeometryProjection)->bool {
     projection.fullscreen.filter(|(id,_)|*id==window.id).map_or(window.fullscreen_restore.is_some(),|(_,enabled)|enabled)
 }
 fn projected_bounds(window:&Window,prospective:GeometryProjection)->Rect {
+    if let Some((width,height))=prospective.output && window.fullscreen_restore.is_some() {
+        return Rect { x: 0, y: 0, width, height };
+    }
     let mut bounds=prospective.bounds.filter(|(id,_)|*id==window.id).map_or(window.bounds,|(_,bounds)|bounds);
     if let Some((width,height))=prospective.output {
         bounds.width=bounds.width.min(width);bounds.height=bounds.height.min(height);

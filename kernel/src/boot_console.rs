@@ -73,6 +73,13 @@ pub fn set_screen(display: Option<ValidatedBootDisplay>) {
 pub(crate) fn journal_line(args: fmt::Arguments<'_>) {
     with_log(|log| { let _ = writeln!(log.journal, "{args}"); });
 }
+pub(crate) fn try_journal_line(args: fmt::Arguments<'_>) {
+    crate::arch::runtime::with_local_interrupts_masked(|| {
+        if let Some(mut log) = LOG.try_lock() {
+            let _ = writeln!(log.journal, "{args}");
+        }
+    });
+}
 pub fn release_screen() { set_screen(None); }
 pub fn put(byte: u8) { write_bytes(core::slice::from_ref(&byte)); }
 pub(crate) fn write_bytes(bytes: &[u8]) {

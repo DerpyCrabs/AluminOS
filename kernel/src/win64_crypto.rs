@@ -389,6 +389,15 @@ static CRYPTO: Mutex<CryptoTable> = Mutex::new(CryptoTable {
     legacy_hashes: Handles::new(0x4700_0000),
 });
 
+pub(crate) fn reset_process_state() {
+    *CRYPTO.lock() = CryptoTable {
+        providers: Handles::new(0x4400_0000),
+        hashes: Handles::new(0x4500_0000),
+        contexts: Handles::new(0x4600_0000),
+        legacy_hashes: Handles::new(0x4700_0000),
+    };
+}
+
 const BAD_PARAM: u32 = 0xc000000d;
 const BAD_HANDLE: u32 = 0xc0000008;
 const TOO_SMALL: u32 = 0xc0000023;

@@ -491,7 +491,27 @@ int main(void)
       assert(aluminos_anv_memory_unbind(owner, a) == ANV_NATIVE_LOST);
       assert(aluminos_anv_memory_release(owner, a) == ANV_NATIVE_LOST);
       assert(aluminos_anv_owner_destroy(owner) == ANV_NATIVE_LOST);
+      assert(aluminos_anv_owner_reclaim(owner) == ANV_NATIVE_LOST);
       assert(p->executes == 1 && !p->unbinds && !p->releases && p->pages[1]);
+   }
+   /* Software teardown with leaked allocations (no hardware failure) can be
+    * cleanly reclaimed on process exit so the next launch can re-claim owner. */
+   {
+      struct provider *p = calloc(1, sizeof(*p));
+      owner = aluminos_anv_owner_create(p, &ops);
+      assert(aluminos_anv_owner_claim(owner) == ANV_NATIVE_OK);
+      assert(aluminos_anv_owner_device_claim(owner) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_allocate(owner, 4096, 3, &a, &size) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_bind(owner, a, 0x100000) == ANV_NATIVE_OK);
+      assert(aluminos_anv_owner_device_unclaim(owner) == ANV_NATIVE_BUSY);
+      assert(aluminos_anv_owner_mark_lost(owner) == ANV_NATIVE_LOST);
+      assert(aluminos_anv_owner_claim(owner) == ANV_NATIVE_LOST);
+      assert(aluminos_anv_owner_reclaim(owner) == ANV_NATIVE_OK);
+      assert(p->unbinds == 1 && p->releases == 1);
+      assert(aluminos_anv_owner_claim(owner) == ANV_NATIVE_OK);
+      assert(aluminos_anv_owner_unclaim(owner) == ANV_NATIVE_OK);
+      assert(aluminos_anv_owner_destroy(owner) == ANV_NATIVE_OK);
+      free(p);
    }
    return 0;
 }

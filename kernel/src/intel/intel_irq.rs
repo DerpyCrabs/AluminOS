@@ -115,11 +115,12 @@ impl Interrupts {
         if self.observed_msi.checked_add(1) != Some(msi) {return Err(Error::Count);}
         let sources = match acknowledge_sources(bus, pipes) {
             Ok(sources) => sources,
-            // A source that arrived after TILE=1 was already consumed by the
-            // follow-up MASTER check can leave TILE bit 0 latched with MASTER=0
-            // on the next edge. Re-arm TILE cleanly and advance observed_msi.
-            Err(Error::Pending { tile: 1, master: 0, bank: 0 }) if pipes != 0 => {
-                bus.write(TILE, 1).map_err(Error::Io)?;
+            // Because TILE bit 0 is acknowledged before reading MASTER/BANK,
+            // a source that arrived right after TILE=1 and was already consumed
+            // by that same pass can leave TILE bit 0 re-latched with MASTER=0
+            // on the next edge. Re-arm TILE cleanly (TILE=1 was already written
+            // before reading MASTER in this call) and advance observed_msi.
+            Err(Error::Pending { tile: 1, master: 0, bank: 0 }) => {
                 bus.write(TILE, 1 << 31).map_err(Error::Io)?;
                 bus.read(TILE).map_err(Error::Io)?;
                 Sources { render: None, flipped_pipes: 0 }
@@ -158,23 +159,28 @@ pub fn acknowledge_sources<B:Bus>(bus:&mut B, owned_pipes:u8)->Result<Sources,Er
 
     bus.write(TILE,0).map_err(Error::Io)?;
     let tile=bus.read(TILE).map_err(Error::Io)?;
+    if tile != 1 {
+        let master=bus.read(MASTER).map_err(Error::Io)?;
+        return Err(Error::Pending{tile,master,bank:0});
+    }
+    // Acknowledge TILE bit 0 BEFORE reading MASTER (matching Linux
+    // dg1_irq_handler). Any new render or display interrupt arriving after this
+    // write re-latches TILE bit 0 and fires a fresh MSI when TILE bit 31 is
+    // re-enabled below.
+    bus.write(TILE,1).map_err(Error::Io)?;
     let master=bus.read(MASTER).map_err(Error::Io)?;
-    let bank=bus.read(BANK).map_err(Error::Io)?;
     let render = master & 1 != 0;
     let display = master & DISPLAY != 0;
     let allowed = 1 | if owned_pipes != 0 { DISPLAY } else { 0 };
-    // An RCS interrupt can latch BANK bit 0 between read(MASTER) and read(BANK)
-    // when this MSI originally carried only Display; the post-TILE follow-up
-    // check below consumes it so it is never lost.
-    if tile != 1 || master == 0 || master & !allowed != 0 || bank & !1 != 0 || (render && bank != 1) {
-        return Err(Error::Pending{tile,master,bank});
+    if master == 0 || master & !allowed != 0 {
+        return Err(Error::Pending{tile,master,bank:0});
     }
     let mut flipped_pipes = 0;
     if display {
         let summary = bus.read(DISPLAY_CTL).map_err(Error::Io)? & !(1 << 31);
         let pipes = (summary >> 16) & PIPE_MASK;
         if pipes == 0 || summary != pipes << 16 || pipes & !u32::from(owned_pipes) != 0 {
-            return Err(Error::Pending{tile,master,bank});
+            return Err(Error::Pending{tile,master,bank:0});
         }
         for pipe in 0..PIPE_COUNT {
             if pipes & (1 << pipe) == 0 {continue;}
@@ -184,10 +190,23 @@ pub fn acknowledge_sources<B:Bus>(bus:&mut B, owned_pipes:u8)->Result<Sources,Er
             flipped_pipes |= 1 << pipe;
         }
     }
-    let mut identity = if render { Some(render_identity(bus)?) } else { None };
-    // Acknowledge TILE first (matching Linux dg1_master_intr_disable) and
-    // MASTER for only the bits we validated, then clear leaf sources.
-    bus.write(TILE,1).map_err(Error::Io)?;
+    // Only read GEN11_GT_INTR_DW(0) (`BANK`) when `MASTER` reports Bank 0:
+    // hardware locks DW(0) upon reading a non-zero value until it is written
+    // back. Reading `BANK` on a display-only MSI would lock and wedge future
+    // RCS interrupts if RCS completed between `read(MASTER)` and `read(BANK)`.
+    let identity = if render {
+        let bank=bus.read(BANK).map_err(Error::Io)?;
+        if bank != 1 {
+            return Err(Error::Pending{tile,master,bank});
+        }
+        Some(render_identity(bus)?)
+    } else {
+        None
+    };
+    // Acknowledge MASTER before clearing leaf sources (`DISPLAY` pipe IIR,
+    // `IDENTITY`, and `BANK`) so any interrupt that re-asserts once a leaf is
+    // unlocked re-latches MASTER and TILE instead of being cleared by a late
+    // `MASTER` write.
     bus.write(MASTER,master).map_err(Error::Io)?;
     if display {
         bus.write(DISPLAY_CTL,0).map_err(Error::Io)?;
@@ -201,20 +220,6 @@ pub fn acknowledge_sources<B:Bus>(bus:&mut B, owned_pipes:u8)->Result<Sources,Er
     if render {
         bus.write(IDENTITY,1<<31).map_err(Error::Io)?;
         bus.write(BANK,1).map_err(Error::Io)?;
-    }
-    // Any RCS interrupt that arrived between read(MASTER) and write(TILE, 1)
-    // had its TILE latch cleared without being in `master`. Re-read MASTER
-    // once after write(TILE, 1) when display sharing is active and consume any
-    // newly-arrived RCS interrupt so it can never be dropped.
-    if owned_pipes != 0 && identity.is_none() {
-        let follow = bus.read(MASTER).map_err(Error::Io)?;
-        if follow & 1 != 0 {
-            let id = render_identity(bus)?;
-            bus.write(MASTER, 1).map_err(Error::Io)?;
-            bus.write(IDENTITY, 1 << 31).map_err(Error::Io)?;
-            bus.write(BANK, 1).map_err(Error::Io)?;
-            identity = Some(id);
-        }
     }
     bus.write(TILE,1<<31).map_err(Error::Io)?;
     bus.read(TILE).map_err(Error::Io)?;

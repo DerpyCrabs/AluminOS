@@ -58,6 +58,9 @@ enum anv_native_status aluminos_anv_owner_device_claim(struct aluminos_anv_owner
 enum anv_native_status aluminos_anv_owner_device_unclaim(struct aluminos_anv_owner *);
 enum anv_native_status aluminos_anv_owner_device_status(struct aluminos_anv_owner *);
 enum anv_native_status aluminos_anv_owner_mark_lost(struct aluminos_anv_owner *);
+/* Process-exit reclaim for a shared desktop owner: only after all guest threads
+ * and swapchains have been joined. Rejects genuinely hardware-lost owners. */
+enum anv_native_status aluminos_anv_owner_reclaim(struct aluminos_anv_owner *);
 /* BUSY/LOST preserve the owner and all records; no implicit draining/freeing. */
 enum anv_native_status aluminos_anv_owner_destroy(struct aluminos_anv_owner *);
 /* Allocation requires an active instance claim. */

@@ -259,6 +259,20 @@ impl<'a> Provider<'a>{
     fn fail(&mut self,error:Error)->i32{
         fast_poll_disable();
         let loc = core::panic::Location::caller();
+        if matches!(error, Error::Irq(_)) {
+            let mut bus = Registers { device: self.device, window: None, base: 0, pending_reads: 0, host: self.host };
+            let tile = bus.read(crate::intel_irq::TILE).ok();
+            let master = bus.read(crate::intel_irq::MASTER).ok();
+            let bank = bus.read(crate::intel_irq::BANK).ok();
+            let ident = bus.read(crate::intel_irq::IDENTITY).ok();
+            let disp = bus.read(0x44200).ok();
+            crate::application_runtime::output(alloc::format!(
+                "AluminOS: Intel IRQ diag tile={tile:x?} master={master:x?} bank={bank:x?} ident={ident:x?} disp={disp:x?} msi={} obs={} pipes={:#x}\n",
+                self.route.as_ref().map_or(0, |r| r.binding.count()),
+                self.irq_sources.observed_msi(),
+                self.irq_sources.owned_pipes()
+            ).as_bytes());
+        }
         crate::boot_journal::record_reason(format_args!("Intel GPU owner lost: {error:?} at {loc}"));
         crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?} at {loc}\n").as_bytes());
         self.lost=true;self.memory.render_lost=true;self.error=Some(error);LOST}

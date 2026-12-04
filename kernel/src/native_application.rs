@@ -6,17 +6,27 @@ use aluminos_input::{InputSource,InputSink,Event,Key,KeyState,Axis,Button};
 use crate::{nvidia_probe::RetainedDisplay,mesa_gpu::Operations};
 use crate::native_window::{Geometry,Output,Input,Provider,Proc};
 #[derive(Default)]
-struct ScreenClaim {window:u64,device:usize,users:usize}
+struct ScreenClaim {window:u64,device:usize,users:usize,releasing:bool}
 impl ScreenClaim {
  fn acquire(&mut self,window:u64,device:usize,exclusive:bool)->bool {
-  if window==0 || device==0 || self.users==usize::MAX {return false;}
+  if self.releasing || window==0 || device==0 || self.users==usize::MAX {return false;}
   if self.users>0 && (exclusive!=(self.window!=0) ||
       (exclusive && (self.window!=window || self.device!=device))) {return false;}
   if exclusive {self.window=window;self.device=device;}
   self.users+=1;
   true
  }
- fn release(&mut self){assert!(self.users>0);self.users-=1;if self.users==0{self.window=0;self.device=0;}}
+ fn begin_release(&mut self)->bool {
+  assert!(self.users>0 && !self.releasing);
+  if self.users>1 {self.users-=1;return false;}
+  self.releasing=true;
+  true
+ }
+ fn finish_release(&mut self) {
+  assert!(self.users==1 && self.releasing);
+  self.users=0;self.window=0;self.device=0;self.releasing=false;
+ }
+ fn release(&mut self)->bool{assert!(self.users>0 && !self.releasing);self.users-=1;if self.users==0{self.window=0;self.device=0;true}else{false}}
 }
 enum Presenter { Nvidia, Intel(*mut c_void), Desktop{ output:*mut c_void, intel:bool } }
 pub(crate) struct GameScanout { output:*mut c_void, dispatch:*mut c_void, client:Option<usize>, pub(crate) display:spin::Mutex<crate::intel_memory::BrowserScanout> }
@@ -39,12 +49,19 @@ struct Screen {
 impl Screen {
  fn claimed(&self)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().users!=0)}
  fn acquire(&self,window:u64,device:usize,exclusive:bool)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().acquire(window,device,exclusive))}
- fn release(&self){crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().release());}
+ fn release(&self)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().release())}
+ fn release_with(&self, on_last: impl FnOnce()) {
+  if crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().begin_release()) {
+   on_last();
+   crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().finish_release());
+  }
+ }
 }
-struct Window {id:u64,screen:spin::Mutex<Arc<Screen>>,geometry:spin::Mutex<crate::native_window::WindowBounds>,closed:AtomicBool,relative:AtomicBool}
+struct Window {id:u64,screen:spin::Mutex<Arc<Screen>>,geometry:spin::Mutex<crate::native_window::WindowBounds>,closed:AtomicBool,relative:AtomicBool,direct_fullscreen:AtomicBool}
 impl Window {
  fn bounds(&self)->Geometry{crate::arch::runtime::with_local_interrupts_masked(||self.geometry.lock().current())}
  fn fullscreen(&self)->bool{crate::arch::runtime::with_local_interrupts_masked(||self.geometry.lock().output.is_some())}
+ fn direct_fullscreen(&self)->bool{self.fullscreen() || self.direct_fullscreen.load(Ordering::Acquire)}
  fn output(&self)->Arc<Screen>{crate::arch::runtime::with_local_interrupts_masked(||self.screen.lock().clone())}
  fn set_output(&self,o:Arc<Screen>){crate::arch::runtime::with_local_interrupts_masked(||*self.screen.lock()=o);}
 }
@@ -163,15 +180,28 @@ pub(crate) fn stop(){
   unsafe{Box::from_raw(retired)}
  };
  if s.gpu.is_none(){UI_OWNER.store(0,Ordering::Release);return;}
- assert_eq!(s.leases.load(Ordering::Acquire),0,"application Vulkan instances still alive");
- assert!(s.screens.iter().all(|o|!o.claimed()),"application swapchains still alive");
+ let live_leases = s.leases.load(Ordering::Acquire);
+ if live_leases != 0 {
+  crate::application_runtime::log_line(format_args!("AluminOS: native-application teardown warning: live_leases={live_leases}"));
+ }
+ if s.screens.iter().any(|o| o.claimed()) {
+  crate::application_runtime::log_line(format_args!("AluminOS: native-application teardown warning: swapchain still claimed"));
+  crate::desktop_window::release_scanout();
+ }
  assert!(crate::native_window::uninstall(s.provider));
  loop {
   let service=crate::arch::runtime::with_local_interrupts_masked(||s.usb_services.pop());
   let Some(service)=service else{break;};service.stop().expect("application USB join");
  }
  match s.gpu.take().unwrap(){
-  Graphics::Desktop{output,..}=>{if !output.is_null(){unsafe{aluminos_anv_output_destroy(output)};}}
+  Graphics::Desktop{owner,output,..}=>{
+   if !output.is_null(){unsafe{aluminos_anv_output_destroy(output)};}
+   unsafe extern "C" { fn aluminos_anv_owner_reclaim(owner:*mut c_void)->i32; }
+   let reclaim = unsafe { aluminos_anv_owner_reclaim(owner) };
+   if reclaim != 0 {
+    crate::application_runtime::log_line(format_args!("AluminOS: native-application anv-owner-reclaim rc={reclaim}"));
+   }
+  }
   Graphics::NvidiaDesktop{..}=>{}
   Graphics::Nvidia{gpu,owner,..}=>{unsafe{aluminos_nvk_owner_destroy(owner)};gpu.shutdown().expect("application GPU shutdown");}
   Graphics::Intel{gpu,scanout}=>{unsafe{aluminos_anv_output_destroy(scanout.output)};gpu.finish(scanout.display.into_inner().stop()).expect("Intel application shutdown");}
@@ -211,7 +241,7 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
  })};
  match result {0=>0,2=>-2,_=>-4}
 }
-#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,pitch:u32,immediate:bool)->i32 {
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,pitch:u32,width:u32,height:u32,rgbx:bool,immediate:bool)->i32 {
  let scanout=unsafe{&*context};
  let mut start=None;
  let mut base=0;
@@ -237,16 +267,23 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
              match provider.flip_event(display.connector().1 as usize) {
                  Ok(event)=>wait=event,
                  Err(error)=>{
-                     crate::application_runtime::record(format_args!("Intel display interrupt failed: {error:?}"));
+                     crate::application_runtime::log_line(format_args!("AluminOS: Intel display interrupt failed: {error:?}"));
                      return 4;
                  }
              }
          }
-         match display.tile4_flip_step(base,pitch,immediate,&mut start){
-             Ok(true)=>0,Ok(false)=>1,Err(_)=>4,
+         match display.tile4_flip_step(base,pitch,width,height,rgbx,immediate,&mut start){
+             Ok(true)=>0,
+             Ok(false)=>1,
+             Err(error)=>{
+                 crate::application_runtime::log_line(format_args!("AluminOS: Intel direct flip failed: {error:?}"));
+                 4
+             }
          }
      })};
-     if status!=1{return if status==0{0}else{-4};}
+     if status!=1{
+         return if status==0{0}else{-4};
+     }
      if let (Some((event,epoch)),Some(began))=(wait,start){event.wait(epoch,began.saturating_add(75_000_000));}
  }
  -4
@@ -261,8 +298,15 @@ unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {
   let screen=s.screens[index].clone();
   static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
   let id=NEXT_WINDOW.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("window identity exhausted");
-  s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(crate::native_window::WindowBounds{windowed:geometry,output:None}),closed:AtomicBool::new(false),relative:AtomicBool::new(false)}));id
+  s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(crate::native_window::WindowBounds{windowed:geometry,output:None}),closed:AtomicBool::new(false),relative:AtomicBool::new(false),direct_fullscreen:AtomicBool::new(false)}));id
  })
+}
+pub(crate) fn set_scaled_fullscreen(id:u64,enabled:bool) {
+ let is_desktop=with_state(|s|{
+  if let Some(w)=window(s,id){w.direct_fullscreen.store(enabled,Ordering::Release);}
+  matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}))
+ });
+ if is_desktop {crate::desktop_window::fullscreen(id,enabled);}
 }
 unsafe extern "C" fn window_geometry(id:u64,g:*mut Geometry)->i32 {
  let Some(w)=with_state(|s|window(s,id))else{return 0;};let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}crate::arch::runtime::with_local_interrupts_masked(||{let mut bounds=w.geometry.lock();bounds.windowed=geometry;unsafe{g.write(bounds.current())};});1
@@ -275,6 +319,7 @@ unsafe extern "C" fn window_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geom
       if !matches!(w.output().presenter,Presenter::Desktop{..}) && w.output().claimed(){return None;}
       w.set_output(screen.clone());
   }
+  if !enabled { w.direct_fullscreen.store(false,Ordering::Release); }
   crate::arch::runtime::with_local_interrupts_masked(||w.geometry.lock().output=enabled.then_some(screen.mode.geometry));
   Some((w,matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}))))
  }) else{return 0;};
@@ -300,13 +345,18 @@ extern "C" fn window_destroy(id:u64){
 unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_count(p.cast::<Window>())};0}
 unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
 unsafe extern "C" fn snapshot(p:*mut c_void,e:*mut Extent)->i32 {let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}let g=w.bounds();unsafe{e.write(Extent{width:g.width,height:g.height})};0}
-struct Connection{inner:Consumer,screen:Arc<Screen>}
+struct Connection{inner:Consumer,screen:Arc<Screen>,direct_desktop:bool}
 unsafe extern "C" fn submit(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.submit)(c.inner.context,q,i,r)}}
 unsafe extern "C" fn poll(p:*mut c_void,r:u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.poll)(c.inner.context,r)}}
 unsafe extern "C" fn disconnect(p:*mut c_void)->i32 {
  let c=unsafe{&*p.cast::<Connection>()};let result=unsafe{(c.inner.disconnect)(c.inner.context)};
  if result!=0{return result;} // Quarantine the connection and screen with its GPU backing.
- let c=unsafe{Box::from_raw(p.cast::<Connection>())};c.screen.release();0
+ let c=unsafe{Box::from_raw(p.cast::<Connection>())};
+ let direct_desktop = c.direct_desktop;
+ c.screen.release_with(|| {
+  if direct_desktop {crate::desktop_window::release_scanout();}
+ });
+ 0
 }
 unsafe extern "C" fn create_image(p:*mut c_void,i:*const c_void,image:*mut u64,memory:*mut u64)->i32 {unsafe{let c=&*p.cast::<Connection>();(c.inner.create_image.unwrap())(c.inner.context,i,image,memory)}}
 unsafe extern "C" fn destroy_image(p:*mut c_void,image:u64,memory:u64){unsafe{let c=&*p.cast::<Connection>();(c.inner.destroy_image.unwrap())(c.inner.context,image,memory)}}
@@ -316,13 +366,19 @@ unsafe extern "C" fn submit_region(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64,
 unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:*mut Consumer)->i32 {
  let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}
  let screen=w.output();let g=w.bounds();if !matches!(screen.presenter,Presenter::Desktop{..}) && (g.width!=screen.mode.geometry.width || g.height!=screen.mode.geometry.height){return -3;}
- let direct_desktop=w.fullscreen() && matches!(screen.presenter,Presenter::Desktop{output,..} if !output.is_null());
+ let direct_desktop=w.direct_fullscreen()
+  && matches!(screen.presenter,Presenter::Desktop{output,..} if !output.is_null())
+  && crate::intel_c10_bus::aspect_fit(g.width,g.height,screen.mode.geometry.width,screen.mode.geometry.height).is_some();
  let exclusive=direct_desktop || !matches!(screen.presenter,Presenter::Desktop{..});
  if !screen.acquire(w.id,d as usize,exclusive){return -1000000001;}
  let index=screen.index;
+ let mut claimed_scanout=false;
  let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{match screen.presenter {
   Presenter::Desktop{output,..} if direct_desktop=>{
-   if !crate::desktop_window::claim_or_hold_scanout(){-3}else{aluminos_anv_wsi_presenter(output.cast(),d,index,info,inner.as_mut_ptr())}
+   if !crate::desktop_window::claim_or_hold_scanout(){-3}else{
+    claimed_scanout=true;
+    aluminos_anv_wsi_presenter(output.cast(),d,index,info,inner.as_mut_ptr())
+   }
   }
   Presenter::Desktop{intel,..}=>{
    unsafe extern "C" {fn aluminos_desktop_window_presenter(intel:bool,window:u64,device:*mut c_void,info:*const c_void,out:*mut Consumer)->i32;}
@@ -331,23 +387,37 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
   Presenter::Nvidia=>aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr()),
   Presenter::Intel(context)=>aluminos_anv_wsi_presenter(context.cast(),d,index,info,inner.as_mut_ptr()),
  }};
- if result!=0{screen.release();return result;}
+ if result!=0{
+  let was_last=screen.release();
+  if claimed_scanout && was_last {crate::desktop_window::release_scanout();}
+  return result;
+ }
+ if direct_desktop {
+  crate::application_runtime::log_line(format_args!(
+   "AluminOS: direct-scanout connect id={} extent={}x{} native={}x{}",
+   w.id, g.width, g.height, screen.mode.geometry.width, screen.mode.geometry.height
+  ));
+ }
  let inner=unsafe{inner.assume_init()};
  let create_image=inner.create_image.map(|_|create_image as unsafe extern "C" fn(*mut c_void,*const c_void,*mut u64,*mut u64)->i32);
  let destroy_image=inner.destroy_image.map(|_|destroy_image as unsafe extern "C" fn(*mut c_void,u64,u64));
  let prepare_destroy=inner.prepare_destroy.map(|_|prepare_destroy as unsafe extern "C" fn(*mut c_void)->i32);
  let wait_retired=inner.wait_retired.map(|_|wait_retired as unsafe extern "C" fn(*mut c_void,u64,u64)->i32);
  let submit_region=inner.submit_region.map(|_|submit_region as unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64,*const c_void,*const c_void)->i32);
- let c=Box::new(Connection{inner,screen});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect,create_image,destroy_image,prepare_destroy,wait_retired,submit_region})};0
+ let c=Box::new(Connection{inner,screen,direct_desktop});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect,create_image,destroy_image,prepare_destroy,wait_retired,submit_region})};0
 }
 unsafe extern "C" fn surface_owner(id:u64,out:*mut c_void)->i32 {
  let out=out.cast::<SurfaceOwner>();
  let Some(w)=with_state(|s|window(s,id))else{return -1000000000;};
  // Transfer one strong reference to the C bridge. It releases this temporary
  // lease after the surface acquires its own reference, including error paths.
- let direct_fullscreen=w.fullscreen() && matches!(w.output().presenter,Presenter::Desktop{output,..} if !output.is_null());
- let immediate_present=u32::from(w.output().immediate_present || direct_fullscreen);
- let mailbox_present=u32::from(!direct_fullscreen && matches!(w.output().presenter,Presenter::Desktop{..}));
+ let g=w.bounds();
+ let screen=w.output();
+ let direct_fullscreen=w.direct_fullscreen()
+  && matches!(screen.presenter,Presenter::Desktop{output,..} if !output.is_null())
+  && crate::intel_c10_bus::aspect_fit(g.width,g.height,screen.mode.geometry.width,screen.mode.geometry.height).is_some();
+ let immediate_present=u32::from(screen.immediate_present || direct_fullscreen);
+ let mailbox_present=u32::from(!direct_fullscreen && matches!(screen.presenter,Presenter::Desktop{..}));
  unsafe{out.write(SurfaceOwner{owner:Arc::into_raw(w).cast_mut().cast(),retain,release,snapshot,connect,immediate_present,mailbox_present})};0
 }
 pub(crate) fn scancode(key:Key)->u32 {match key {

@@ -28,6 +28,9 @@ pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
         DISPLAY_HOME.store(target, core::sync::atomic::Ordering::Release);
     }
     notify_home(home);
+    if let Some((target, _)) = display && target != home {
+        notify_home(target);
+    }
 }
 /// Serialize with the short Rust-only notification. No reference to the owner
 /// leaves this lock; after return a late device IRQ cannot enter its executor.
@@ -63,7 +66,12 @@ impl HomeService for Services {
         {
             INPUT.with(|input| {
                 let Some(input) = input.as_ref() else { return };
-                if let Some((target,source))=input.display {if target==home {assert!(result.add(source.observe()));}}
+                if !crate::desktop_window::scanout_exclusive()
+                    && let Some((target,source))=input.display
+                    && target==home
+                {
+                    assert!(result.add(source.observe()));
+                }
                 for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
                     assert!(result.add(irq.observe()));
                 }
@@ -78,12 +86,18 @@ impl HomeService for Services {
             || DISPLAY_HOME.load(core::sync::atomic::Ordering::Acquire) == home
         {
             let mut delivered=alloc::vec::Vec::new();
+            let mut wake_compositor: Option<&'static crate::browser_owner::BrowserOwner> = None;
+            let mut wake_input: Option<&'static crate::browser_owner::BrowserOwner> = None;
             INPUT.with(|input| {
                 if let Some(input)=input.as_ref() {
                     if let Some((target,source))=input.display {
                         if target==home {
                             let current=source.observe();
-                            if self.display_seen.is_none_or(|old|!old.is_current()) {input.owner.notify_compositor();}
+                            if self.display_seen.is_none_or(|old|!old.is_current())
+                                && !crate::desktop_window::scanout_exclusive()
+                            {
+                                wake_compositor = Some(input.owner);
+                            }
                             self.display_seen=Some(current);
                         }
                     }
@@ -92,7 +106,7 @@ impl HomeService for Services {
                     for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
                         let current=irq.observe();
                         if self.input_seen[index].is_none_or(|old|!old.is_current()) {
-                            input.owner.notify_input();
+                            wake_input = Some(input.owner);
                         }
                         self.input_seen[index]=Some(current);
                         let local=irq.delivered();
@@ -103,6 +117,8 @@ impl HomeService for Services {
                     }
                 }
             });
+            if let Some(owner) = wake_compositor { owner.notify_compositor(); }
+            if let Some(owner) = wake_input { owner.notify_input(); }
             for (index,id,count,local) in delivered {
                     crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
             }

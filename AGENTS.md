@@ -79,7 +79,7 @@
 
 ## System builds and deployment
 
-- Use spark-3 as the default aarch64 runner. Avoid builds on spark-1, which runs personal services.
+- Use **spark-3** as the ONLY aarch64 runner. NEVER run builds, tests, VMs, or any workloads on **spark-1** (personal services) or **spark-2** (hosts an LLM requiring 100% of RAM).
 - For bare-metal Mind deployments use `scripts/remote.sh deploy-physical` and its installer
   `toolchains/boot/install_physical.py`. Never hand-copy EFI files alone. Sync ext4
   `/res/` and `/licenses/` from the same build and verify Linux stays first in BootOrder.

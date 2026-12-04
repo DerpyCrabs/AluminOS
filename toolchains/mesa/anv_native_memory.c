@@ -12,7 +12,7 @@ _Static_assert(sizeof(struct anv_native_completion)==16 && offsetof(struct anv_n
 _Static_assert(sizeof(struct anv_native_memory_ops)==80 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
 
 #define ANV_NATIVE_HANDLE_BUCKETS 1024u
-#define ANV_NATIVE_BATCH_CACHE 8u
+#define ANV_NATIVE_BATCH_CACHE 32u
 #define ANV_NATIVE_MAX_IN_FLIGHT 16u
 
 struct allocation {
@@ -39,6 +39,7 @@ struct aluminos_anv_owner {
    uint64_t zero_address, zero_size;
    unsigned render_count;
    bool claimed;
+   bool hw_lost;
    _Atomic bool pipeline;
    _Atomic enum anv_native_status device_status;
 };
@@ -73,9 +74,10 @@ unlock_owner(struct aluminos_anv_owner *owner)
       owner->render_event.ops->notify(owner->render_event.owner);
 }
 static enum anv_native_status
-finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
+finish_mode(struct aluminos_anv_owner *owner, enum anv_native_status status, bool mark_hw)
 {
    if (status == ANV_NATIVE_LOST || (unsigned)status > ANV_NATIVE_LOST) {
+      if (mark_hw) owner->hw_lost = true;
       if (atomic_exchange(&owner->device_status, ANV_NATIVE_LOST) != ANV_NATIVE_LOST &&
           owner->render_event.owner)
          owner->render_event.ops->notify(owner->render_event.owner);
@@ -85,11 +87,16 @@ finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
    return status;
 }
 static enum anv_native_status
+finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
+{
+   return finish_mode(owner, status, true);
+}
+static enum anv_native_status
 lock_owner(struct aluminos_anv_owner *owner)
 {
    if (!owner) return ANV_NATIVE_INVALID;
    if (pthread_mutex_lock(&owner->mutex)) return ANV_NATIVE_LOST;
-   if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
+   if (owner->device_status == ANV_NATIVE_LOST) return finish_mode(owner, ANV_NATIVE_LOST, false);
    return ANV_NATIVE_OK;
 }
 
@@ -275,7 +282,53 @@ aluminos_anv_owner_mark_lost(struct aluminos_anv_owner *owner)
 {
    /* Quarantine pending allocations. The failed engine may never retire. */
    enum anv_native_status status = lock_owner(owner);
-   return status == ANV_NATIVE_OK ? finish(owner, ANV_NATIVE_LOST) : status;
+   return status == ANV_NATIVE_OK ? finish_mode(owner, ANV_NATIVE_LOST, false) : status;
+}
+
+enum anv_native_status
+aluminos_anv_owner_reclaim(struct aluminos_anv_owner *owner)
+{
+   if (!owner) return ANV_NATIVE_INVALID;
+   if (pthread_mutex_lock(&owner->mutex)) return ANV_NATIVE_LOST;
+   if (owner->hw_lost) return finish_mode(owner, ANV_NATIVE_LOST, true);
+   if (owner->pending_render) {
+      enum anv_native_status status = retire_through(owner, owner->pending_render);
+      if (status != ANV_NATIVE_OK) return finish_mode(owner, ANV_NATIVE_LOST, true);
+   }
+   unsigned reclaimed = 0;
+   while (owner->allocations) {
+      struct allocation *a = owner->allocations;
+      if (a->bound) {
+         enum anv_native_status status =
+            owner->ops.unbind(owner->context, a->memory.token, a->address, a->memory.size);
+         if (status != ANV_NATIVE_OK) return finish_mode(owner, ANV_NATIVE_LOST, true);
+         a->bound = false;
+         a->address = 0;
+      }
+      enum anv_native_status status = owner->ops.release(owner->context, a->memory.token);
+      if (status != ANV_NATIVE_OK) return finish_mode(owner, ANV_NATIVE_LOST, true);
+      evict_batch_cache(owner, a);
+      owner->allocations = a->next;
+      struct allocation **hlink = &owner->by_handle[a->handle & (ANV_NATIVE_HANDLE_BUCKETS - 1)];
+      while (*hlink && *hlink != a) hlink = &(*hlink)->hash_next;
+      if (*hlink == a) *hlink = a->hash_next;
+      free(a);
+      reclaimed++;
+   }
+   if (owner->zero_size && owner->ops.zero_range) {
+      enum anv_native_status status =
+         owner->ops.zero_range(owner->context, owner->zero_address, owner->zero_size, false);
+      if (status != ANV_NATIVE_OK) return finish_mode(owner, ANV_NATIVE_LOST, true);
+      owner->zero_address = 0;
+      owner->zero_size = 0;
+   }
+   owner->claimed = false;
+   atomic_store_explicit(&owner->device_status, ANV_NATIVE_INVALID, memory_order_release);
+   if (reclaimed) {
+      fprintf(stderr, "AluminOS: anv-owner-reclaimed leaked_allocations=%u\n", reclaimed);
+   }
+   unlock_owner(owner);
+   return ANV_NATIVE_OK;
 }
 
 enum anv_native_status
@@ -554,7 +607,7 @@ aluminos_anv_poll_render(struct aluminos_anv_owner *owner, uint64_t receipt)
    }
    if (lock == EBUSY) return ANV_NATIVE_BUSY;
    if (lock) return ANV_NATIVE_LOST;
-   if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
+   if (owner->device_status == ANV_NATIVE_LOST) return finish_mode(owner, ANV_NATIVE_LOST, false);
    return finish(owner, poll_locked(owner, receipt));
 }
 

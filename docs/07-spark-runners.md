@@ -6,9 +6,9 @@
 | Machine | CPU ABI | Graphics and role |
 | --- | --- | --- |
 | mind | x86_64 | Intel Core Ultra 7 255H iGPU via VFIO or bare metal, optional NVIDIA A2000 via VFIO |
-| spark-3 | aarch64 | Primary ARM development runner and preferred physical Mind journal and supervision host |
-| spark-2 | aarch64 | Secondary ARM development runner |
-| spark-1 | aarch64 | Secondary host reserved for personal services. Avoid builds here. |
+| spark-3 | aarch64 | The ONLY permitted ARM development runner and physical Mind journal/supervision host |
+
+> **Do not use `spark-1` or `spark-2`**: `spark-1` runs personal services and `spark-2` runs an LLM that requires 100% of system RAM. Never run builds, tests, or VMs on either host.
 
 The Sparks run ARM guests through KVM with CPU/Skia rendering and virtio-gpu 2D scanout.
 For Wi-Fi deployment to Mind's internal disk, follow the [physical boot runbook](physical-boot.md).

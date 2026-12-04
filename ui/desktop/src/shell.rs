@@ -150,16 +150,18 @@ impl Registry {
             entry.live.filter(|_|entry.role!=WindowRole::Shell).map(|(window,_)|(index,entry,window)))
             .map(|(index,entry,window)|{
                 let current=desktop.bounds(window).ok_or(Error::InvalidNode)?;
+                let fullscreen=desktop.is_fullscreen(window);
                 // A display contraction is temporary. A subsequent explicit
                 // move/resize replaces the preferred geometry instead.
-                let preferred=if entry.reflow_pending || entry.reflowed==Some(current) {entry.bounds} else {current};
-                Ok((index,window,preferred,fit_to_output(preferred,width,height)?))
+                let preferred=if fullscreen || entry.reflow_pending || entry.reflowed==Some(current) {entry.bounds} else {current};
+                let target=if fullscreen {Rect{x:0,y:0,width,height}} else {fit_to_output(preferred,width,height)?};
+                Ok((index,window,preferred,target,fullscreen))
             })
             .collect::<Result<Vec<_>,Error>>()?;
         let deferred=desktop.presented.is_some();
         desktop.resize_output(width,height)?;
-        for (index,window,preferred,bounds) in placements {
-            if !deferred && desktop.bounds(window)!=Some(bounds) {desktop.set_bounds(window,bounds)?;}
+        for (index,window,preferred,bounds,fullscreen) in placements {
+            if !deferred && !fullscreen && desktop.bounds(window)!=Some(bounds) {desktop.set_bounds(window,bounds)?;}
             self.entries[index].bounds=preferred;self.entries[index].reflowed=Some(bounds);
             self.entries[index].reflow_pending=deferred;
         }
@@ -174,7 +176,10 @@ impl Registry {
         let entry=self.entries.iter_mut().find(|e|e.app==id && e.closing.is_none()).ok_or(Error::InvalidNode)?;
         if entry.reflowed!=Some(bounds) {return Err(Error::InvalidNode);}
         let window=entry.live.ok_or(Error::InvalidNode)?.0;
-        desktop.set_bounds(window,bounds)?;entry.reflow_pending=false;Ok(())
+        if !(desktop.is_fullscreen(window) && desktop.bounds(window)==Some(bounds)) {
+            desktop.set_bounds(window,bounds)?;
+        }
+        entry.reflow_pending=false;Ok(())
     }
     /// An explicit user geometry request supersedes any pre-contraction size,
     /// even when it happens to equal the current clamped bounds.

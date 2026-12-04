@@ -1651,8 +1651,8 @@ impl BrowserScanout {
         self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,pitch,false)?;
         crate::intel_c10_bus::frame_timestamp_ns(&mut self.output.registers(),display_timing::Pipe::A)
     }
-    pub fn tile4_flip_step(&mut self,base:u32,pitch:u32,immediate:bool,start:&mut Option<u64>)->Result<bool,crate::intel_c10_bus::Error<Fault>> {
-        use crate::intel_c10_bus::{Error,PlaneLayout};
+    pub fn tile4_flip_step(&mut self,base:u32,pitch:u32,width:u32,height:u32,rgbx:bool,immediate:bool,start:&mut Option<u64>)->Result<bool,crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::{Error,PlaneLayout,PlaneSurface};
         let mut bus=self.output.registers();
         let live=0x701ac+self.dp.as_ref().and_then(DisplayPortSink::pipe).map_or(0,|pipe|pipe.offset());
         let now=bus.now_ns();
@@ -1667,7 +1667,14 @@ impl BrowserScanout {
         if let Some(sink)=&mut self.dp {
             if start.is_none() {
                 let mode=&sink.modes[sink.selected];
-                sink.connection.as_mut().ok_or(Error::Active)?.arm_surface(&mut bus,mode,base,PlaneLayout::Tile4,pitch,immediate)?;
+                let surface=PlaneSurface{
+                    width:if width!=0 {width} else {mode.mode.width},
+                    height:if height!=0 {height} else {mode.mode.height},
+                    rgbx,
+                };
+                sink.connection.as_mut().ok_or(Error::Active)?.arm_surface_scaled(
+                    &mut bus,mode,base,PlaneLayout::Tile4,pitch,surface,immediate,&aluminos_scene::DamageRegion::Full,
+                )?;
                 crate::browser_idle::page_flip();
                 *start=Some(now);
             }
@@ -1676,7 +1683,13 @@ impl BrowserScanout {
         let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
         let result=(||{
             if start.is_none(){
-                phy.arm_surface(base,PlaneLayout::Tile4,pitch,immediate)?;
+                let (nw,nh)=phy.native_extent();
+                let surface=PlaneSurface{
+                    width:if width!=0 {width} else {nw},
+                    height:if height!=0 {height} else {nh},
+                    rgbx,
+                };
+                phy.arm_surface_scaled(base,PlaneLayout::Tile4,pitch,surface,immediate)?;
                 crate::browser_idle::page_flip();
                 *start=Some(now);
             }

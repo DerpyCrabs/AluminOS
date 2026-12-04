@@ -280,7 +280,6 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
     crate::wifi_network::subscribe(&channel);
     let mut ready_polls = 0u8;
     loop {
-        crate::fault_log::observe_terminal(thread);
         let observed = channel.epoch.load(Ordering::Acquire);
         let irq_observed = channel.irq_observation();
         if crate::browser_diagnostics::BrowserProfile::owner_probe() && crate::browser_http_probe::panic_requested() { worker.probe_fail_next(); }
@@ -303,6 +302,9 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
             Ok(result) => result,
             Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
         };
+        // Persist terminal faults AFTER driving ControlServer so `journal`/`reboot`
+        // RPCs are served immediately even if ext4/NVMe is slow or contended.
+        crate::fault_log::observe_terminal(thread);
         if ws_published || result.published != 0 { channel.notify_owner(); }
         let (closed, pending, cancelling) = channel.supervisor.with(|supervisor|
             (supervisor.closed(), supervisor.pending() != 0, supervisor.cancellation().is_some()));

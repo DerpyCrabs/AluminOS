@@ -77,6 +77,15 @@ pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
     }
 }
 pub(crate) fn scanout_requested()->bool{SCANOUT.load(Ordering::Acquire)!=DESKTOP}
+pub(crate) fn scanout_exclusive()->bool{SCANOUT.load(Ordering::Acquire)==EXCLUSIVE}
+pub(crate) fn release_scanout(){
+    if SCANOUT.compare_exchange(EXCLUSIVE,RESTORING,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+        INPUT.with(Option::take);
+        push(Update::Resume);
+    } else {
+        let _=SCANOUT.compare_exchange(REQUESTED,DESKTOP,Ordering::AcqRel,Ordering::Acquire);
+    }
+}
 pub(crate) fn suspend_scanout(mut retired:impl FnMut()->Result<bool,i32>)->Result<bool,i32>{
     match SCANOUT.load(Ordering::Acquire){
         REQUESTED=>{
@@ -91,17 +100,32 @@ pub(crate) fn claim_or_hold_scanout()->bool{
     SCANOUT.load(Ordering::Acquire)==EXCLUSIVE || claim_scanout()
 }
 fn claim_scanout()->bool{
-    if SCANOUT.compare_exchange(DESKTOP,REQUESTED,Ordering::AcqRel,Ordering::Acquire).is_err(){return false;}
     let owner=shell_owner();
-    owner.notify_compositor();
     let deadline=owner.application_time().saturating_add(2_000_000_000);
-    while SCANOUT.load(Ordering::Acquire)!=EXCLUSIVE{
-        if owner.application_time()>=deadline{
-            if SCANOUT.compare_exchange(REQUESTED,DESKTOP,Ordering::AcqRel,Ordering::Acquire).is_ok(){return false;}
+    loop {
+        match SCANOUT.compare_exchange(DESKTOP,REQUESTED,Ordering::AcqRel,Ordering::Acquire) {
+            Ok(_)|Err(REQUESTED)=>break,
+            Err(EXCLUSIVE)=>return true,
+            Err(RESTORING)=>{
+                if owner.application_time()>=deadline {return false;}
+                owner.notify_compositor();
+                crate::smp_runtime::homes().current().unwrap().yield_now();
+            }
+            Err(_)=>return false,
+        }
+    }
+    owner.notify_compositor();
+    loop {
+        let state = SCANOUT.load(Ordering::Acquire);
+        if state == EXCLUSIVE { return true; }
+        if state != REQUESTED { return false; }
+        if owner.application_time() >= deadline {
+            if SCANOUT.compare_exchange(REQUESTED, DESKTOP, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return false;
+            }
         }
         crate::smp_runtime::homes().current().unwrap().yield_now();
     }
-    true
 }
 pub(crate) fn launch_camera()->bool {
     unsafe extern "C" {fn aluminos_camera_launch(source:u64)->bool;}
@@ -116,6 +140,7 @@ static SDL_APPLICATION: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->bool {
     let Some(e)=endpoint() else{return false};
     if application == 0 || SDL_APPLICATION.compare_exchange(0, (source << 8) | u64::from(application), Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    CLOSED_WINDOWS.with(|set| set.clear());
     match e {
         Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
         Endpoint::Nvidia{owner,info,mode}=>{
@@ -127,10 +152,8 @@ pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->boo
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_stop(){
     crate::native_application::stop();
-    if SCANOUT.compare_exchange(EXCLUSIVE,RESTORING,Ordering::AcqRel,Ordering::Acquire).is_ok(){
-        INPUT.with(Option::take);
-        push(Update::Resume);
-    }
+    release_scanout();
+    CLOSED_WINDOWS.with(|set| set.clear());
     SDL_APPLICATION.store(0, Ordering::Release);
 }
 
@@ -141,12 +164,25 @@ enum Update {
 // until its release and fence completion. No producer stack address is queued.
 unsafe impl Send for Update {}
 static UPDATES:LocalLock<VecDeque<Update>>=LocalLock::new(VecDeque::new());
+static RESUME_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+static CLOSED_WINDOWS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
+pub(crate) fn has_pending_updates()->bool{
+    RESUME_PENDING.load(Ordering::Acquire) || UPDATES.with(|state| !state.is_empty())
+}
 fn push(update:Update){
-    UPDATES.with(|state| state.push_back(update));
+    if matches!(update, Update::Resume) {
+        RESUME_PENDING.store(true, Ordering::Release);
+    } else {
+        UPDATES.with(|state| state.push_back(update));
+    }
     shell_owner().notify_compositor();
 }
 pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled));}
-pub(crate) fn close(id:u64){WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id));push(Update::Close(id));}
+pub(crate) fn close(id:u64){
+    CLOSED_WINDOWS.with(|set| { set.insert(id); });
+    WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id));
+    push(Update::Close(id));
+}
 #[repr(C)]
 struct PresentRect { x:i32, y:i32, width:u32, height:u32, layer:u32 }
 fn merge_present_damage(
@@ -214,9 +250,6 @@ impl Windows {
     pub(crate) fn native_id(&self, window:WindowId)->Option<u64>{
         self.mapped.iter().find_map(|(&id,&(w,_,_))|(w==window).then_some(id))
     }
-    pub(crate) fn has_fullscreen(&self) -> bool {
-        !self.fullscreen.is_empty()
-    }
 }
 static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
 static WINDOW_INPUT:LocalLock<VecDeque<crate::native_window::Input>>=LocalLock::new(VecDeque::new());
@@ -259,6 +292,19 @@ pub(crate) fn take_close(id:u64)->bool {
     CLOSE_REQUESTS.with(|state| state.remove(&id))
 }
 pub(crate) fn tick(owner:&BrowserOwner)->bool {
+    // Handle Resume out-of-band before queued Update::Frame entries so a
+    // mailbox frame waiting for window_output_ready can never deadlock
+    // SCANOUT == RESTORING.
+    if RESUME_PENDING.swap(false, Ordering::AcqRel) {
+        if let Err(error) = owner.with_gpu(|gpu| gpu.restore_desktop_queue()) {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: desktop restore_desktop_queue warning: {error}"
+            ));
+        }
+        SCANOUT.store(DESKTOP, Ordering::Release);
+        owner.state(|s| { s.desktop.invalidate_all(); s.render(); });
+        return true;
+    }
     // Only the compositor removes the head. Producers can replace a queued
     // head in place only with another mailbox frame for the same window.
     let Some(window)=UPDATES.with(|state|state.front().map(|update|match update {
@@ -280,14 +326,19 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             }
         }),
         Update::Resume=>{
-            owner.with_gpu(|gpu|gpu.restore_desktop_queue()).expect("restore desktop graphics queue");
+            if let Err(error) = owner.with_gpu(|gpu| gpu.restore_desktop_queue()) {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: desktop restore_desktop_queue warning: {error}"
+                ));
+            }
             SCANOUT.store(DESKTOP,Ordering::Release);
             owner.state(|s|{s.desktop.invalidate_all();s.render()});
         }
         Update::Frame(id,chain,mailbox,application,image,damage)=>{
             let width=image.width;
             let height=image.height;
-            let frame=match owner.import_window_image(&image) {
+            let closed = CLOSED_WINDOWS.with(|set| set.contains(&id));
+            let frame=match if closed { Err(0) } else { owner.import_window_image(&image) } {
                 Ok(frame)=>frame.with_opaque_alpha(),
                 Err(error)=>{
                     let image=if error==1 {
@@ -304,7 +355,9 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
                         let Some(image)=displaced else{return false;};
                         image
                     } else {
-                        crate::application_runtime::record(format_args!("desktop window={id} import error={error}"));
+                        if !closed {
+                            crate::application_runtime::record(format_args!("desktop window={id} import error={error}"));
+                        }
                         image
                     };
                     unsafe{(image.release)(image.owner)};

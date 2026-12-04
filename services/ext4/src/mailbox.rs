@@ -163,4 +163,113 @@ mod tests {
         assert!(mailbox.temporarily_full(&small));
         assert!(!mailbox.temporarily_full(&oversized));
     }
+
+    #[test]
+    fn stress_concurrent_mailbox_submit_dispatch_publish_take_under_pressure() {
+        extern crate std;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::vec::Vec;
+
+        let shared = Arc::new((Mutex::new(Mailbox::new().unwrap()), Condvar::new()));
+        let clients = 6usize;
+        let per_client = 200usize;
+        let total = clients * per_client;
+        let foreign_mailbox = Mailbox::new().unwrap();
+        let foreign_ticket = Ticket { mailbox: foreign_mailbox.identity, sequence: 1 };
+        let heavy_capacity = (MAX_PAYLOAD_BYTES / 3).max(64);
+
+        std::thread::scope(|scope| {
+            // Worker thread: FIFO dispatch verification, out-of-order completion publication.
+            let worker_shared = shared.clone();
+            scope.spawn(move || {
+                let (lock, cv) = &*worker_shared;
+                let mut completed = 0usize;
+                let mut last_seq = 0u64;
+                let mut in_flight: Vec<(Ticket, alloc::vec::Vec<u8>)> = Vec::new();
+                while completed < total {
+                    {
+                        let mut mb = lock.lock().unwrap();
+                        while in_flight.is_empty() && !mb.queued() && completed < total {
+                            mb = cv.wait(mb).unwrap();
+                        }
+                        while let Some(sub) = mb.dispatch() {
+                            assert!(sub.ticket.sequence > last_seq, "FIFO violated: {} <= {}", sub.ticket.sequence, last_seq);
+                            last_seq = sub.ticket.sequence;
+                            let bytes = match sub.request {
+                                Request::PathMetadata { path, .. } => path.into_bytes(),
+                                _ => unreachable!(),
+                            };
+                            in_flight.push((sub.ticket, bytes));
+                        }
+                    }
+                    // Publish completions out-of-order (LIFO) to stress slot/ticket matching.
+                    if let Some((ticket, bytes)) = in_flight.pop() {
+                        let mut mb = lock.lock().unwrap();
+                        // Foreign ticket must always be rejected without disturbing live slots.
+                        let rejected = mb.publish(Reply { ticket: foreign_ticket, result: Ok(SessionEvent::Path(alloc::vec![])) });
+                        assert!(rejected.is_err());
+                        let published = mb.publish(Reply { ticket, result: Ok(SessionEvent::Path(bytes)) });
+                        assert_eq!(published.ok(), Some(ticket));
+                        // Duplicate publication for the same finished ticket must fail cleanly.
+                        assert!(mb.publish(Reply { ticket, result: Err(Error::State) }).is_err());
+                        completed += 1;
+                        cv.notify_all();
+                    }
+                }
+            });
+
+            // 6 concurrent client threads racing submit (under slot+payload pressure), ready(), and take().
+            for client in 0..clients {
+                let client_shared = shared.clone();
+                scope.spawn(move || {
+                    let (lock, cv) = &*client_shared;
+                    for seq in 0..per_client {
+                        let cap = if (client + seq) % 4 == 0 { heavy_capacity } else { 64 };
+                        let mut path = alloc::string::String::with_capacity(cap);
+                        path.push('/');
+                        use core::fmt::Write as _;
+                        let _ = write!(&mut path, "c{client}_s{seq}");
+                        let expected_bytes = path.as_bytes().to_vec();
+                        let mut req = Request::PathMetadata { path, follow: true };
+                        let ticket = loop {
+                            let mut mb = lock.lock().unwrap();
+                            match mb.submit(req) {
+                                Ok(t) => {
+                                    cv.notify_all();
+                                    break t;
+                                }
+                                Err((Error::Io(aluminos_block::Error::Resources), returned)) => {
+                                    assert!(mb.temporarily_full(&returned));
+                                    req = returned;
+                                    drop(cv.wait(mb).unwrap());
+                                }
+                                Err((other, _)) => panic!("unexpected submit error: {other:?}"),
+                            }
+                        };
+                        let reply = loop {
+                            let mut mb = lock.lock().unwrap();
+                            if mb.ready(ticket).unwrap() {
+                                let taken = mb.take(ticket).unwrap().expect("ready reply missing");
+                                // Second take must report Error::State, never duplicate or hang.
+                                assert_eq!(mb.take(ticket).err(), Some(Error::State));
+                                assert_eq!(mb.ready(ticket).err(), Some(Error::State));
+                                cv.notify_all();
+                                break taken;
+                            }
+                            drop(cv.wait(mb).unwrap());
+                        };
+                        match reply.unwrap() {
+                            SessionEvent::Path(actual) => assert_eq!(actual, expected_bytes),
+                            _ => panic!("unexpected reply variant"),
+                        }
+                    }
+                });
+            }
+        });
+
+        let mb = shared.0.lock().unwrap();
+        assert_eq!(mb.outstanding(), 0);
+        assert_eq!(mb.reserved_payload(), 0);
+        assert!(!mb.queued());
+    }
 }

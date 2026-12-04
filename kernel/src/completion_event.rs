@@ -70,14 +70,16 @@ impl Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        crate::arch::runtime::with_local_interrupts_masked(||{
+        let close_shared_event = crate::arch::runtime::with_local_interrupts_masked(||{
             let mut entries=EVENTS.lock();
             for slot in entries.iter_mut() {
-                if slot.as_ref().is_some_and(|entry|entry.event.as_ptr()==Arc::as_ptr(&self.event)){*slot=None;break;}
+                if slot.as_ref().is_some_and(|entry|entry.interrupt.as_ptr()==Arc::as_ptr(&self.interrupt)){*slot=None;break;}
             }
             refresh_events_mask(&entries);
+            !entries.iter().flatten().any(|entry| entry.event.as_ptr() == Arc::as_ptr(&self.event))
         });
-        self.interrupt.close();self.event.close();
+        self.interrupt.close();
+        if close_shared_event { self.event.close(); }
     }
 }
 /// Capture before servicing; the idle boundary rechecks these observations.

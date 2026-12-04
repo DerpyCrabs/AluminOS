@@ -49,6 +49,9 @@ pub enum VulkanSpecial {
     DestroyDevice,
     EnumerateInstanceExtensionProperties,
     CreateWin32SurfaceKhr,
+    DestroySurfaceKhr,
+    CreateSwapchainKhr,
+    DestroySwapchainKhr,
     GetPhysicalDeviceWin32PresentationSupportKhr,
     CmdSetLineWidth,
     CmdSetDepthBias,
@@ -70,6 +73,9 @@ pub fn classify_vulkan_proc(name: &str) -> Option<VulkanSpecial> {
             VulkanSpecial::EnumerateInstanceExtensionProperties
         }
         "vkCreateWin32SurfaceKHR" => VulkanSpecial::CreateWin32SurfaceKhr,
+        "vkDestroySurfaceKHR" => VulkanSpecial::DestroySurfaceKhr,
+        "vkCreateSwapchainKHR" => VulkanSpecial::CreateSwapchainKhr,
+        "vkDestroySwapchainKHR" => VulkanSpecial::DestroySwapchainKhr,
         "vkGetPhysicalDeviceWin32PresentationSupportKHR" => {
             VulkanSpecial::GetPhysicalDeviceWin32PresentationSupportKhr
         }

@@ -13,6 +13,15 @@ static ONCE_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) static NAMED_EVENTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIMERS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
+pub(crate) fn reset_process_state() {
+    NAMED_EVENTS.lock().clear();
+    TIMERS.lock().clear();
+    PORTS.lock().clear();
+    WORK.lock().clear();
+    POOL_TIMERS.lock().clear();
+    WAITS.lock().clear();
+}
+
 enum OnceState {
     Initialize,
     Complete(u64),

@@ -278,6 +278,33 @@ def verify_shader_callback(symbols):
             raise ValueError('ANV shader compiler implementation absent: ' + name)
 
 
+def anv_shader_build_id(root):
+    # Hash only inputs that can affect compiled ANV shader/pipeline binaries
+    # (pinned Mesa version, compiler build rules, and device limits/features),
+    # so WSI/swapchain/dispatch or test edits do not invalidate the shader cache.
+    import hashlib
+    digest = hashlib.sha256()
+    for name in (
+        'mesa.json',
+        'build_target.py',
+        'target_anv.py',
+        'anv_native.h',
+        'anv_native_device.h',
+        'anv_native_device.c',
+        'anv_native_physical.c',
+        'anv_native_kmd.c',
+        'anv_native_render.c',
+        'intel_native_device.h',
+    ):
+        path = root / name
+        if path.is_file():
+            data = path.read_bytes()
+            digest.update(name.encode() + b'\0')
+            digest.update(len(data).to_bytes(8, 'little'))
+            digest.update(data)
+    return digest.digest()
+
+
 def run(work, sdk, env):
     source, build = work / 'target-source', work / 'target-build'
     upstream = source / 'src/intel/vulkan'
@@ -287,7 +314,7 @@ def run(work, sdk, env):
     here = Path(__file__).resolve().parent
     write_changed(out / 'anv_native_build_id.h',
                   ('static const uint8_t anv_native_build_id[] = {' +
-                   ','.join(map(str, native_build_id(here))) + '};\n').encode())
+                   ','.join(map(str, anv_shader_build_id(here))) + '};\n').encode())
     shader_header = '#include <stdint.h>\n'
     for name in ('triangle.vert', 'triangle.frag'):
         assembly = here / 'fixtures' / (name + '.spvasm')

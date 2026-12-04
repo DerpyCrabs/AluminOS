@@ -1018,7 +1018,28 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     bus.writes.clear();
     connection.arm_surface(&mut bus,&plan,0x5000000,tile,tiled_pitch,true).unwrap();
     assert_eq!(bus.writes, [(0x71180,tile.registers(tiled_pitch,true).unwrap().0),(0x7119c,0x5000000)]);
+    // Hardware-scaled 1280x720 Tile4 RGBX surface on 1920x1280 DP Pipe B (letterboxed to 1920x1080 at y=100).
+    let scaled_surface = c10::PlaneSurface { width: 1280, height: 720, rgbx: true };
+    let scaled_pitch = 1280 * 4;
+    connection.arm_surface_scaled(&mut bus,&plan,0x6000000,tile,scaled_pitch,scaled_surface,true,&aluminos_scene::DamageRegion::Full).unwrap();
+    assert_eq!(bus.regs[&0x68980], 0x8200_0000);
+    assert_eq!(bus.regs[&0x68970], 100);
+    assert_eq!(bus.regs[&0x68974], (1920 << 16) | 1080);
+    assert_eq!(bus.regs[&0x68988], 0);
+    assert_eq!(bus.regs[&0x68994], 0);
+    assert_eq!(bus.regs[&0x7118c], 0);
+    assert_eq!(bus.regs[&0x71190], ((720 - 1) << 16) | (1280 - 1));
+    assert_eq!(bus.regs[&0x71180], tile.registers_with_order(scaled_pitch, false, true).unwrap().0);
+    // Steady-state scaled flip touches only PLANE_SURF (sync flip enforced, no scaler churn).
+    bus.writes.clear();
+    connection.arm_surface_scaled(&mut bus,&plan,0x7000000,tile,scaled_pitch,scaled_surface,true,&aluminos_scene::DamageRegion::Full).unwrap();
+    assert_eq!(bus.writes, [(0x7119c, 0x7000000)]);
+    // Returning to native desktop scanout detaches Pipe B Scaler 1 and restores native plane geometry.
     connection.present_linear(&mut bus,&plan,0x2000000).unwrap();
+    assert_eq!(bus.regs[&0x68980], 0);
+    assert_eq!(bus.regs[&0x68970], 0);
+    assert_eq!(bus.regs[&0x68974], 0);
+    assert_eq!(bus.regs[&0x71190], ((plan.mode.height - 1) << 16) | (plan.mode.width - 1));
     assert_eq!(bus.regs[&0x71180],linear_control);
     assert_eq!(bus.regs[&0x71240],linear_watermark);
     assert!(!bus.regs.contains_key(&0x7019c));
@@ -1162,4 +1183,38 @@ fn psr2_selective_update_aligns_scanlines_and_preserves_clean_and_full() {
     assert!(!su.full_frame);
     assert_eq!((su.su_y_start, su.su_y_end), (12, 24));
     assert_eq!(su.plane_rect, DamageRect::new(100, 12, 40, 12));
+}
+
+#[test]
+fn plane_scaler_aspect_fit_and_rgbx_plane_ctl() {
+    use c10::{PlaneLayout, ScalerPlan, ScalerRect, aspect_fit, write_plane_scaler};
+    assert_eq!(aspect_fit(2880, 1920, 2880, 1920), Some(ScalerPlan::Native));
+    assert_eq!(
+        aspect_fit(1280, 720, 2880, 1920),
+        Some(ScalerPlan::Scaled(ScalerRect { x: 0, y: 150, width: 2880, height: 1620 }))
+    );
+    assert_eq!(
+        aspect_fit(1024, 768, 2880, 1920),
+        Some(ScalerPlan::Scaled(ScalerRect { x: 160, y: 0, width: 2560, height: 1920 }))
+    );
+    assert_eq!(aspect_fit(3840, 2160, 2880, 1920), None);
+    assert_eq!(aspect_fit(4, 4, 2880, 1920), None);
+    let bgrx = PlaneLayout::Tile4.registers_with_order(5120, false, false).unwrap();
+    let rgbx = PlaneLayout::Tile4.registers_with_order(5120, false, true).unwrap();
+    assert_eq!(bgrx.1, 40);
+    assert_eq!(rgbx.1, 40);
+    assert_eq!(rgbx.0 ^ bgrx.0, 1 << 20);
+    let mut bus = messages();
+    let rect = ScalerRect { x: 0, y: 150, width: 2880, height: 1620 };
+    write_plane_scaler(&mut bus, timing::Pipe::A, Some(rect)).unwrap();
+    assert_eq!(bus.wells.regs[&0x68180], 0x8200_0000);
+    assert_eq!(bus.wells.regs[&0x68170], 150);
+    assert_eq!(bus.wells.regs[&0x68174], (2880 << 16) | 1620);
+    write_plane_scaler(&mut bus, timing::Pipe::B, Some(rect)).unwrap();
+    assert_eq!(bus.wells.regs[&0x68980], 0x8200_0000);
+    assert_eq!(bus.wells.regs[&0x68970], 150);
+    assert_eq!(bus.wells.regs[&0x68974], (2880 << 16) | 1620);
+    write_plane_scaler(&mut bus, timing::Pipe::A, None).unwrap();
+    assert_eq!(bus.wells.regs[&0x68180], 0);
+    assert_eq!(bus.wells.regs[&0x68174], 0);
 }

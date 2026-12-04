@@ -123,7 +123,7 @@ impl aluminos_network::RuntimeService for ControlServer {
                 let (est, eops) = crate::ext4_service::diag_ext4();
                 let fg = crate::browser_guest::FOREGROUND_TASK.state();
                 let park = crate::browser_guest::FOREGROUND_TASK.last_park();
-                crate::boot_console::journal_line(format_args!(
+                crate::boot_console::try_journal_line(format_args!(
                     "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C tco={tco_rem}ms"
                 ));
                 self.last_written = crate::boot_console::written_bytes();
@@ -147,7 +147,7 @@ impl aluminos_network::RuntimeService for ControlServer {
                 Ok(State::Connecting) => return true,
                 Ok(State::Connected) => self.active.push((id, Session {
                     config: self.config, challenge: None, request: Vec::new(),
-                    output: Vec::new(), sent: 0, deadline: 0, command: None, pending_snapshot: None,
+                    output: Vec::new(), sent: 0, deadline: now.saturating_add(5000), command: None, pending_snapshot: None,
                 })),
                 _ => { let _ = net.release(id); }
             }
@@ -173,14 +173,23 @@ impl Session {
             State::Closing if self.command.is_some() => (),
             _ => return None,
         }
+        if now >= self.deadline { return None; }
         if self.challenge.is_none() {
             let mut nonce = [0; 32];
-            crate::arch::entropy::fill(&mut nonce).ok()?;
-            net.write(id, nonce.to_vec()).ok()?;
-            self.challenge = Some(nonce);
-            self.deadline = now.saturating_add(5000);
+            if crate::arch::entropy::fill(&mut nonce).is_err() {
+                return Some(());
+            }
+            match net.write(id, nonce.to_vec()) {
+                Ok(()) => {
+                    self.challenge = Some(nonce);
+                    self.deadline = now.saturating_add(5000);
+                }
+                Err(error) if matches!(error.error, aluminos_network::Error::WouldBlock) => {
+                    return Some(());
+                }
+                Err(_) => return None,
+            }
         }
-        if now >= self.deadline { return None; }
         if self.command.is_some() && self.sent < self.output.len() {
             self.sent += net.write_some(id, &self.output[self.sent..]).ok()?;
             return Some(());

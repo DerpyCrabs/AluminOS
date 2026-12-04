@@ -801,7 +801,7 @@ done:
 }
 
 extern VkResult aluminos_anv_application_create(const VkInstanceCreateInfo *,const VkAllocationCallbacks *,VkInstance *);
-extern VkResult aluminos_anv_flip_image(const void *,uint64_t,uint32_t,bool);
+extern VkResult aluminos_anv_flip_image(const void *,uint64_t,uint32_t,uint32_t,uint32_t,bool,bool);
 extern VkResult aluminos_anv_scanout_image(const void *,uint64_t,bool);
 
 PFN_vkVoidFunction aluminos_anv_application_proc(VkInstance instance,const char *name)
@@ -818,7 +818,7 @@ struct anv_present_job {
    struct anv_presenter *owner;
    VkFence fence;
    uint64_t address, receipt;
-   uint32_t pitch;
+   uint32_t pitch, width, height;
    bool queued;
 };
 
@@ -838,7 +838,7 @@ struct anv_presenter {
    VkQueue queue;
    struct anv_output *output;
    struct anv_present_job *images;
-   bool immediate;
+   bool immediate, rgbx;
    uint64_t submitted, completed;
 };
 
@@ -855,9 +855,21 @@ static int output_worker(void *context)
       mtx_unlock(&o->mutex);
       struct anv_presenter *p=job->owner;
       VkDevice device=p->device;
-      VkResult r=vk_device_from_handle(device)->dispatch_table.WaitForFences(
-         device,1,&job->fence,VK_TRUE,UINT64_C(2000000000));
-      if (r==VK_SUCCESS) r=aluminos_anv_flip_image(o->scanout,job->address,job->pitch,p->immediate);
+      const char *stage="wait-fence";
+      VkResult r=VK_TIMEOUT;
+      for (unsigned attempt=0; attempt<10; attempt++) {
+         r=vk_device_from_handle(device)->dispatch_table.WaitForFences(
+            device,1,&job->fence,VK_TRUE,UINT64_C(2000000000));
+         if (r!=VK_TIMEOUT) break;
+         mtx_lock(&o->mutex);
+         bool stop=o->stopping || o->lost;
+         mtx_unlock(&o->mutex);
+         if (stop) break;
+      }
+      if (r==VK_SUCCESS) {
+         stage="flip-image";
+         r=aluminos_anv_flip_image(o->scanout,job->address,job->pitch,job->width,job->height,p->rgbx,p->immediate);
+      }
       mtx_lock(&o->mutex);
       if (r==VK_SUCCESS) {
          if (o->current) o->current->completed=o->current_receipt;
@@ -866,7 +878,10 @@ static int output_worker(void *context)
          o->pending=job->next;
          if (!o->pending) o->tail=NULL;
          job->queued=false;
-      } else o->lost=true;
+      } else {
+         fprintf(stderr,"AluminOS: anv-output-lost stage=%s r=%d\n",stage,(int)r);
+         o->lost=true;
+      }
       u_cnd_monotonic_broadcast(&o->changed);
    }
    u_cnd_monotonic_broadcast(&o->changed);
@@ -896,11 +911,16 @@ void aluminos_anv_output_destroy(void *context)
 {
    struct anv_output *o=context;
    mtx_lock(&o->mutex);
-   assert(!o->pending && !o->current);
    o->stopping=true;
    u_cnd_monotonic_broadcast(&o->changed);
    mtx_unlock(&o->mutex);
    thrd_join(o->worker,NULL);
+   if (o->current) {
+      aluminos_anv_flip_image(o->scanout,0,0,0,0,false,false);
+      o->current=NULL;
+   }
+   o->pending=NULL;
+   o->tail=NULL;
    u_cnd_monotonic_destroy(&o->changed);
    mtx_destroy(&o->mutex);
    free(o);
@@ -1023,6 +1043,8 @@ static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkI
          return r;
       }
       job->pitch=plane->primary_surface.isl.row_pitch_B;
+      job->width=info->extent.width;
+      job->height=info->extent.height;
       job->owner=p;
       job->image=handle;
       job->image_next=p->images;
@@ -1057,14 +1079,14 @@ static VkResult retire_present_images(void *ctx)
    struct anv_presenter *p=ctx;
    struct anv_output *o=p->output;
    struct timespec deadline;
-   timespec_from_nsec(&deadline,os_time_get_absolute_timeout(UINT64_C(2000000000)));
+   timespec_from_nsec(&deadline,os_time_get_absolute_timeout(UINT64_C(10000000000)));
    mtx_lock(&o->mutex);
    while (o->pending && !o->lost) {
       if (u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline)!=thrd_success && o->pending)
          o->lost=true;
    }
    if (!o->lost && o->current==p) {
-      if (aluminos_anv_flip_image(o->scanout,0,0,false)!=VK_SUCCESS) o->lost=true;
+      if (aluminos_anv_flip_image(o->scanout,0,0,0,0,false,false)!=VK_SUCCESS) o->lost=true;
       else {
          p->completed=o->current_receipt;
          o->current=NULL;
@@ -1078,11 +1100,25 @@ static VkResult retire_present_images(void *ctx)
 VkResult aluminos_anv_wsi_presenter(const void *scanout,VkDevice device,uint32_t index,const VkSwapchainCreateInfoKHR *info,
                                     struct aluminos_wsi_consumer *out)
 {
-   if(!scanout || index || info->imageFormat!=VK_FORMAT_B8G8R8A8_UNORM)return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if(!scanout || index)return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   bool rgbx=false;
+   switch (info->imageFormat) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      rgbx=false;
+      break;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      rgbx=true;
+      break;
+   default:
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
    struct anv_presenter *p=calloc(1,sizeof(*p));
    if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
    p->output=(struct anv_output *)scanout;
    p->immediate=info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR;
+   p->rgbx=rgbx;
    p->device=device;
    struct vk_device *dev=vk_device_from_handle(device);
    dev->dispatch_table.GetDeviceQueue(device,0,0,&p->queue);

@@ -208,8 +208,9 @@ impl BrowserOwner {
     }
     #[track_caller]
     pub fn die(&self) -> ! {
-        crate::boot_journal::record_reason(format_args!("browser-owner"));
-        crate::browser_guest::native_failure(format_args!("owner-failure at={}", core::panic::Location::caller()));
+        let loc = core::panic::Location::caller();
+        crate::boot_journal::record_reason(format_args!("browser-owner at {loc}"));
+        crate::browser_guest::native_failure(format_args!("owner-failure at={loc}"));
         (self.hooks.fatal)()
     }
     #[track_caller]
@@ -299,7 +300,9 @@ impl BrowserOwner {
     }
     pub(crate) fn notify_http(&self) { self.runtime.get().notify_source(); }
     pub(crate) fn notify_input(&self) {
-        self.runtime.get().notify_source();
+        if self.gpu.is_none() {
+            self.runtime.get().notify_source();
+        }
         self.notify_compositor();
     }
     pub(crate) fn wake_foreground(&self) {
@@ -436,11 +439,17 @@ impl BrowserOwner {
         // still draining IPC/release/shutdown messages without deadlocking.
         if self.gpu.is_some() {
             let should_pump = crate::browser_guest::shutdown_requested()
-                || self.state(|s| s.has_visible_gpu_view())
+                || (!crate::desktop_window::scanout_exclusive()
+                    && self.state(|s| s.has_visible_gpu_view()))
                 || {
                     let now = self.host.now_ns();
                     let last = self.last_occluded_gpu_pump.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) >= 2_000_000_000 {
+                    let interval = if crate::desktop_window::scanout_exclusive() {
+                        500_000_000
+                    } else {
+                        2_000_000_000
+                    };
+                    if now.saturating_sub(last) >= interval {
                         self.last_occluded_gpu_pump.store(now, Ordering::Relaxed);
                         true
                     } else {
@@ -598,8 +607,15 @@ impl BrowserOwner {
         // exactly once, after run returns or when discarding the queued task.
         let owner=unsafe {&*capture.cast::<Self>()};
         owner.assert_owner();
-        let _mask=owner.irq_mask();
-        if !owner.inputs.lock().delivery.retire() {owner.die();}
+        let has_more = {
+            let _mask=owner.irq_mask();
+            let mut input = owner.inputs.lock();
+            if !input.delivery.retire() {owner.die();}
+            !input.pending.is_empty()
+        };
+        if has_more {
+            owner.notify_compositor();
+        }
     }
     fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
         use crate::browser_input::{Command,Dispatch};
@@ -901,7 +917,10 @@ unsafe impl NativeServices for BrowserOwner {
     }
     fn wait_ns(&self, epoch: &AtomicU64, observed: u64, deadline_ns: Option<u64>) {
         self.assert_owner();
-        let (interrupt_input,input_ready)={
+        let (interrupt_input,input_ready)=if self.gpu.is_some() {
+            // The dedicated GPU compositor owns and drains physical input devices.
+            (true, false)
+        } else {
             let _mask=self.irq_mask();
             let mut input=self.inputs.lock();
             let arm=input.pending.is_empty();
@@ -1304,17 +1323,40 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
         return 1;
     }
     if !owner.poll_input() {
-        // Render/display IRQs, input and producers notify this same epoch.
-        // The timer is a bounded recovery poll, not a mandatory frame delay.
-        // When the browser shell is occluded by a fullscreen application, relax
-        // the recovery poll from 250 Hz (4 ms) to 20 Hz (50 ms) so CPU 0 stays
-        // in deeper C-states instead of waking continuously during gameplay.
-        let visible = owner.state(|s| s.has_visible_gpu_view());
-        let poll_ns = if visible { 4_000_000 } else { 50_000_000 };
-        let renderer_deadline = if visible { owner.compositor_deadline.load(Ordering::Relaxed) } else { 0 };
-        let deadline=compositor_deadline::next_with_poll(owner.host.now_ns(),renderer_deadline,poll_ns).unwrap_or_else(||owner.die());
+        let (all_irq, input_ready, has_pending_input) = {
+            let _mask = owner.irq_mask();
+            let mut input = owner.inputs.lock();
+            let pending = !input.pending.is_empty();
+            let mut ready = input.leds != input.routing.lock_leds();
+            for device in &mut input.devices {
+                ready |= device.prepare_wait(true).unwrap_or_else(|_| owner.die());
+            }
+            (
+                !input.devices.is_empty() && input.devices.iter().all(|device| device.irq().is_some()),
+                ready,
+                pending,
+            )
+        };
+        if input_ready {
+            return 1;
+        }
+        // Under exclusive fullscreen scanout, use a low-frequency 250 ms safety
+        // deadline (well above C10's 3 ms residency threshold) so CPU 0 stays in
+        // deep C10 while IPC/release/input/Resume can never suffer a lost wakeup.
+        let deadline = if crate::desktop_window::scanout_exclusive()
+            && all_irq
+            && !has_pending_input
+            && !crate::desktop_window::has_pending_updates()
+        {
+            Some(compositor_deadline::next_with_poll(owner.host.now_ns(), 0, 250_000_000).unwrap_or_else(|| owner.die()))
+        } else {
+            let visible = owner.state(|s| s.has_visible_gpu_view());
+            let poll_ns = if visible { 4_000_000 } else { 50_000_000 };
+            let renderer_deadline = if visible { owner.compositor_deadline.load(Ordering::Relaxed) } else { 0 };
+            Some(compositor_deadline::next_with_poll(owner.host.now_ns(), renderer_deadline, poll_ns).unwrap_or_else(|| owner.die()))
+        };
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
-            .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
+            .wait(&owner.compositor_epoch,observed,deadline).unwrap_or_else(|_|owner.die());
     }
     // Nonzero means this tick already handled progress or idle waiting; the
     // existing native ABI must not add a second userspace sleep afterwards.

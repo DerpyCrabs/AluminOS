@@ -30,7 +30,8 @@ pub struct Connection {
     stream_requested: bool,
     stream_running: bool,
     plane_armed: bool,
-    surface_format: Option<(super::intel_c10_bus::PlaneLayout,u32,bool)>,
+    scaler_active: bool,
+    surface_format: Option<(super::intel_c10_bus::PlaneLayout,u32,bool,super::intel_c10_bus::PlaneSurface)>,
     transport: Option<super::intel_display_timing::Pipe>,
 }
 
@@ -124,7 +125,7 @@ impl Port {
         let original = bus.read(port).map_err(Error::Io)?;
         if original == u32::MAX { return Err(Error::Unavailable); }
         let mut connection = Connection {
-            port: self, caps: [0;16], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, plane_armed: false, surface_format: None, transport: None,
+            port: self, caps: [0;16], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, plane_armed: false, scaler_active: false, surface_format: None, transport: None,
         };
         let power_up = original & (1 << 5) == 0;
         if power_up {
@@ -554,6 +555,27 @@ impl Connection {
         poll_register(bus, 0x60540 + offset, (1 << 31) | (7 << 8), (1 << 31) | (3 << 8), 0)?;
         poll_register(bus, 0x70008 + offset, 3 << 30, 0, 0)?;
         bus.write(0x70030 + offset, 0).map_err(E::Io)?;
+        // Explicitly clear background color, cursor, overlay planes 2..5,
+        // secondary pipe scaler, and Plane 1 auxiliary/upper watermark slots
+        // so no firmware-inherited state can bleed into letterboxed regions.
+        let ps2_base = pipe.index() * 0x800;
+        for reg in [
+            0x70034 + offset, // PIPE_BOTTOM_COLOR (black)
+            0x70080 + offset, // CUR_CTL (disabled)
+            0x70280 + offset, // PLANE_CTL_2
+            0x70380 + offset, // PLANE_CTL_3
+            0x70480 + offset, // PLANE_CTL_4
+            0x70580 + offset, // PLANE_CTL_5
+            0x68280 + ps2_base, // PS_2_CTRL
+            0x701c0 + offset, // PLANE_AUX_DIST_1
+            0x70244 + offset, // PLANE_WM_1
+            0x70248 + offset, // PLANE_WM_2
+            0x7024c + offset, // PLANE_WM_3
+            0x70250 + offset, // PLANE_WM_4
+            0x70254 + offset, // PLANE_WM_5
+        ] {
+            bus.write(reg, 0).map_err(E::Io)?;
+        }
         update_phy(bus, 0x604e0 + offset, 1 << 4, 1 << 15)?;
         self.stream_requested = true;
         update_phy(bus, 0x60400 + offset, 0, 1 << 31)?;
@@ -579,6 +601,7 @@ impl Connection {
         self.arm_surface_damage(bus,mode,address,super::intel_c10_bus::PlaneLayout::Linear,mode.pitch,false,damage)
     }
 
+    #[allow(dead_code, reason = "Native-extent shorthand exercised by host display tests")]
     pub fn arm_surface<B: Bus>(&mut self, bus:&mut B, mode:&super::intel_display_timing::DpMode,
         address:u32, layout:super::intel_c10_bus::PlaneLayout, pitch:u32, immediate:bool)
         -> Result<(),super::intel_c10_bus::Error<B::Fault>> {
@@ -589,21 +612,42 @@ impl Connection {
         address:u32, layout:super::intel_c10_bus::PlaneLayout, pitch:u32, immediate:bool,
         damage: &aluminos_scene::DamageRegion)
         -> Result<(),super::intel_c10_bus::Error<B::Fault>> {
+        let surface = super::intel_c10_bus::PlaneSurface {
+            width: mode.mode.width,
+            height: mode.mode.height,
+            rgbx: false,
+        };
+        self.arm_surface_scaled(bus, mode, address, layout, pitch, surface, immediate, damage)
+    }
+
+    pub fn arm_surface_scaled<B: Bus>(&mut self, bus:&mut B, mode:&super::intel_display_timing::DpMode,
+        address:u32, layout:super::intel_c10_bus::PlaneLayout, pitch:u32,
+        surface: super::intel_c10_bus::PlaneSurface, immediate:bool,
+        damage: &aluminos_scene::DamageRegion)
+        -> Result<(),super::intel_c10_bus::Error<B::Fault>> {
         let _psr2_su = Psr2SelectiveUpdate::from_damage(*damage, mode.mode.width, mode.mode.height);
-        use super::intel_c10_bus::{Error as E, PlaneLayout, poll_register};
+        use super::intel_c10_bus::{Error as E, PlaneLayout, ScalerPlan, aspect_fit, poll_register, write_plane_scaler};
         let pipe=self.transport.filter(|_|self.stream_running).ok_or(E::Active)?;
         let offset=pipe.offset();
         if address == 0 || address & 4095 != 0 { return Err(E::Address); }
+        let min_pitch = surface.width.checked_mul(4).ok_or(E::Address)?;
+        if pitch < min_pitch { return Err(E::Address); }
+        let plan = aspect_fit(surface.width, surface.height, mode.mode.width, mode.mode.height)
+            .ok_or(E::Address)?;
+        let scaled = match plan {
+            ScalerPlan::Native => None,
+            ScalerPlan::Scaled(rect) => Some(rect),
+        };
         if !self.plane_armed {
             poll_register(bus, 0x4438c, 1 << 31, 0, 0)?; // independent DBUF banks
             poll_register(bus, 0x70180 + offset, 1 << 31, 0, 0)?;
         }
-        let same_layout=self.surface_format.is_some_and(|(old,stride,_)|old==layout && stride==pitch);
-        let asynchronous=immediate && same_layout;
-        let (control,stride)=layout.registers(pitch,asynchronous).ok_or(E::Address)?;
-        if pitch < mode.pitch {return Err(E::Address);}
+        let same_layout=self.surface_format.is_some_and(|(old,stride,_,old_surface)|old==layout && stride==pitch && old_surface==surface);
+        // Display 14 forbids async page flips while a plane scaler is bound.
+        let asynchronous=immediate && same_layout && scaled.is_none();
+        let (control,stride)=layout.registers_with_order(pitch,asynchronous,surface.rgbx).ok_or(E::Address)?;
         if !same_layout {
-            let (size,_) = mode.timings.linear_plane(mode.bytes).ok_or(E::Address)?;
+            let size = ((surface.height - 1) << 16) | (surface.width - 1);
             let latency=bus.read(0x45780).map_err(E::Io)? & 0x1fff;
             // WaWmMemoryReadLatency: display 14 firmware can omit the
             // six-microsecond read latency from the level-zero response.
@@ -634,13 +678,17 @@ impl Connection {
                 (0x70188 + offset,stride),(0x7018c + offset,0),(0x70190 + offset,size),(0x701a4 + offset,0)] {
                 bus.write(register,value).map_err(E::Io)?;
             }
+            if scaled.is_some() || self.scaler_active {
+                write_plane_scaler(bus, pipe, scaled)?;
+                self.scaler_active = scaled.is_some();
+            }
         }
-        if asynchronous || self.surface_format!=Some((layout,pitch,asynchronous)) {
+        if asynchronous || self.surface_format!=Some((layout,pitch,asynchronous,surface)) {
             bus.write(0x70180 + offset,control).map_err(E::Io)?;
         }
         self.plane_armed=true;
         bus.write(0x7019c + offset,address).map_err(E::Io)?;
-        self.surface_format=Some((layout,pitch,asynchronous));
+        self.surface_format=Some((layout,pitch,asynchronous,surface));
         Ok(())
     }
     pub fn poll_linear<B: Bus>(bus: &mut B, pipe:super::intel_display_timing::Pipe, address:u32) -> Result<Option<u64>,super::intel_c10_bus::Error<B::Fault>> {
@@ -661,7 +709,11 @@ impl Connection {
         -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         use super::intel_c10_bus::poll_register;
         if self.plane_armed {
-            use super::intel_c10_bus::Error as E;
+            use super::intel_c10_bus::{Error as E, write_plane_scaler};
+            if self.scaler_active {
+                write_plane_scaler(bus, pipe, None)?;
+                self.scaler_active = false;
+            }
             bus.write(0x70180 + pipe.offset(),0).map_err(E::Io)?;
             bus.write(0x7019c + pipe.offset(),0).map_err(E::Io)?;
             let frame = poll_register(bus,0x70040 + pipe.offset(),0,0,0)?;

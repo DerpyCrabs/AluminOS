@@ -15,6 +15,7 @@ pub(crate) fn arm_early_reset(port: u16, value: u8) {
 
 pub(crate) fn start_lease(now: u64, seconds: u16, port: u16, value: u8) {
     TRIAL_RESET.store((u32::from(port) << 8) | u32::from(value), Ordering::Release);
+    super::faults::REPORT_TICKS.store(8_000_000_000, Ordering::Release);
     INTERVAL.store(u64::from(seconds) * 1_000_000_000, Ordering::Release);
     DEADLINE.store(now.saturating_add(u64::from(seconds) * 1_000_000_000), Ordering::Release);
 }
@@ -57,10 +58,25 @@ pub(crate) fn reset_active_trial() {
             }
         }
         let grace = super::faults::REPORT_TICKS.load(Ordering::Acquire);
-        // Only an armed physical trial publishes a grace interval.
-        if grace != 0 {
+        #[cfg(not(test))]
+        let wait_ticks = if grace != 0 {
+            grace
+        } else if crate::fault_log::is_installed() {
+            6_000_000_000
+        } else {
+            0
+        };
+        #[cfg(test)]
+        let wait_ticks = grace;
+        // Give the surviving network/ext4 worker a bounded window to persist
+        // the terminal reason and journal tail into /kernel-faults before reset.
+        if wait_ticks != 0 {
             let start = unsafe { core::arch::x86_64::_rdtsc() };
-            while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < grace {
+            while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < wait_ticks {
+                #[cfg(not(test))]
+                if crate::fault_log::is_persisted() {
+                    break;
+                }
                 core::hint::spin_loop();
             }
         }

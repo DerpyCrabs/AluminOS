@@ -1136,6 +1136,9 @@ impl State {
         self.accepts_view(view) && (self.browser_frame_parent(view).is_some() || self.window_for_view(view).is_some() || self.shell_view==Some(view) || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some())
     }
     pub(crate) fn gpu_view_visible(&self, view: u64) -> bool {
+        if crate::desktop_window::scanout_exclusive() {
+            return false;
+        }
         if !self.gpu_content_enabled(view) {
             return false;
         }
@@ -1161,7 +1164,7 @@ impl State {
         true
     }
     pub(crate) fn has_visible_gpu_view(&self) -> bool {
-        if self.sdl_windows.has_fullscreen() {
+        if crate::desktop_window::scanout_exclusive() {
             return false;
         }
         if self.shell_presented_frame == 0 || !self.desktop.shell_is_occluded() {

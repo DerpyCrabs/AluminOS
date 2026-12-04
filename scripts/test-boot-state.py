@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Require complete read-only boot-state diagnostics in retained serial logs.
 
-Run on spark-2/3: python3 scripts/test-boot-state.py ARCH SERIAL_LOG [...].
+Run on spark-3: python3 scripts/test-boot-state.py ARCH SERIAL_LOG [...].
 This checks evidence presence, not paging support or takeover correctness.
 """
 import re

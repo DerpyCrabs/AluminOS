@@ -88,14 +88,15 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     install(cpu);
     let s=state();let scheduler=require(s.homes.current());
     let mut service = (s.hooks.service)(scheduler, frames);
-    while !STOP.load(Ordering::Acquire){
+    loop {
         let observed=s.domain.epoch(cpu);
+        if STOP.load(Ordering::Acquire) { break; }
         let mut irq_observed=service.irq_observations();
         let observed_all=irq_observed.merge(crate::completion_event::observations(cpu));
         service.before_run();
         let result=require(scheduler.run(1));
         service.after_run();
-        if let RunResult::Idle{next_deadline}=result && observed_all {
+        if let RunResult::Idle{next_deadline}=result && observed_all && !STOP.load(Ordering::Acquire) {
             idle_wait(cpu, host, || { require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed)); });
         }
     }

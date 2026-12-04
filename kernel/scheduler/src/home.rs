@@ -124,11 +124,20 @@ mod tests {
     fn package(target:SpawnTarget)->TaskTransfer<'static>{
         TaskTransfer::new(target.prepare_thread().unwrap(),Box::new(ModelStack(std::vec![0;512].into_boxed_slice())),Box::new(ModelTls),crate::SendTask::new(|_|crate::Exit(0)))
     }
+    fn make_homes(domain: Arc<crate::wait::WaitDomain>, capacity: usize) -> Homes<ModelHost> {
+        // SAFETY: host-only immutable thread-local identity, no migration/IRQ.
+        unsafe { Homes::<ModelHost>::new(domain, capacity, cpu) }.unwrap()
+    }
+    fn make_scheduler(id: usize, domain: Arc<crate::wait::WaitDomain>) -> &'static Scheduler<'static, ModelHost> {
+        // SAFETY: model scheduler never dispatches and stays on this host thread.
+        // Permanent retention preserves pinned address.
+        let scheduler = unsafe { Scheduler::new_on_cpu(ModelHost(id), 1, domain, id) }.unwrap();
+        Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) })
+    }
     #[test]
     fn concurrent_homes_never_expose_a_peer_scheduler() {
-        // SAFETY: host-only immutable thread-local identity, no migration/IRQ.
         let domain=crate::wait::WaitDomain::new(4,4,Arc::new(Notify)).unwrap();
-        let homes=Arc::new(unsafe{Homes::<ModelHost>::new(domain.clone(),2,cpu)}.unwrap());
+        let homes=Arc::new(make_homes(domain.clone(),2));
         assert!(homes.current().is_err());
         assert!(homes.target(0).is_err());
         let before=domain.epoch(2);
@@ -141,10 +150,7 @@ mod tests {
                 let homes=&homes; let domain=domain.clone(); let barrier=&barrier;
                 scope.spawn(move || {
                     CPU.set(Some(id));
-                    // SAFETY: model scheduler never dispatches and stays on this
-                    // host thread. Permanent retention preserves pinned address.
-                    let scheduler=unsafe{Scheduler::new_on_cpu(ModelHost(id),1,domain,id)}.unwrap();
-                    let scheduler=Box::leak(unsafe{Pin::into_inner_unchecked(scheduler)});
+                    let scheduler=make_scheduler(id,domain);
                     homes.install(scheduler).unwrap();
                     assert_eq!(homes.install(scheduler),Err(Error::Busy));
                     barrier.wait();
@@ -185,15 +191,12 @@ mod tests {
     fn retained_thread_access_resolves_each_executing_home() {
         use crate::Thread;
         let domain=crate::wait::WaitDomain::new(4,2,Arc::new(Notify)).unwrap();
-        // SAFETY: the model changes CPU identity only between calls; it never
-        // dispatches a task or retains a scheduler reference across calls.
-        let homes=Box::leak(Box::new(unsafe{Homes::<ModelHost>::new(domain.clone(),2,cpu)}.unwrap()));
+        let homes=Box::leak(Box::new(make_homes(domain.clone(),2)));
         let access=Access::Homes(homes);
         let mut identities=std::vec![];
         for id in 0..2 {
             CPU.set(Some(id));
-            let scheduler=unsafe{Scheduler::new_on_cpu(ModelHost(id),1,domain.clone(),id)}.unwrap();
-            let scheduler=Box::leak(unsafe{Pin::into_inner_unchecked(scheduler)});
+            let scheduler=make_scheduler(id,domain.clone());
             homes.install(scheduler).unwrap();
             identities.push((scheduler.scheduler_id(),scheduler.id()));
         }
@@ -207,6 +210,93 @@ mod tests {
         CPU.set(None);
         assert!(access.current().is_err());
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||access.id())).is_err());
+    }
+
+    #[test]
+    fn stress_cross_home_submit_take_notify_capacity_and_accounting() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::collections::BTreeSet;
+        use std::sync::{Barrier, Mutex};
+        let cpus = 4usize;
+        let per_peer = 80usize;
+        let expected_per_cpu = per_peer * (cpus - 1);
+        let domain = crate::wait::WaitDomain::new(16, cpus, Arc::new(Notify)).unwrap();
+        let homes = Arc::new(make_homes(domain.clone(), 4));
+        let ready = Arc::new(Barrier::new(cpus));
+        let sent_ids: Arc<[Mutex<BTreeSet<u64>>; 4]> = Arc::new(core::array::from_fn(|_| Mutex::new(BTreeSet::new())));
+        let taken_ids: Arc<[Mutex<BTreeSet<u64>>; 4]> = Arc::new(core::array::from_fn(|_| Mutex::new(BTreeSet::new())));
+        let total_capacity_retries = Arc::new(AtomicUsize::new(0));
+        let done_senders = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for id in 0..cpus {
+                let homes = &homes;
+                let domain = domain.clone();
+                let ready = &ready;
+                let sent_ids = &sent_ids;
+                let taken_ids = &taken_ids;
+                let retries = &total_capacity_retries;
+                let done_senders = &done_senders;
+                scope.spawn(move || {
+                    CPU.set(Some(id));
+                    let scheduler = make_scheduler(id, domain.clone());
+                    homes.install(scheduler).unwrap();
+                    ready.wait();
+
+                    let targets: std::vec::Vec<_> = (0..cpus).map(|c| homes.target(c).unwrap()).collect();
+                    let mut my_taken = 0usize;
+                    let drain_own = |taken_count: &mut usize| {
+                        while let Some(pkg) = homes.take().unwrap() {
+                            let tid = pkg.id().get();
+                            assert!(taken_ids[id].lock().unwrap().insert(tid), "duplicate task transfer {tid} on cpu {id}");
+                            *taken_count += 1;
+                            drop(pkg);
+                        }
+                    };
+
+                    for round in 0..per_peer {
+                        for step in 0..(cpus - 1) {
+                            let actual_dest = (id + 1 + ((step + round) % (cpus - 1))) % cpus;
+                            let mut pkg = package(targets[actual_dest]);
+                            let tid = pkg.id().get();
+                            loop {
+                                match homes.submit(actual_dest, pkg) {
+                                    Ok(()) => {
+                                        assert!(sent_ids[actual_dest].lock().unwrap().insert(tid));
+                                        break;
+                                    }
+                                    Err((Error::Capacity, returned)) => {
+                                        assert_eq!(returned.id().get(), tid);
+                                        retries.fetch_add(1, Ordering::Relaxed);
+                                        pkg = returned;
+                                        drain_own(&mut my_taken);
+                                        std::thread::yield_now();
+                                    }
+                                    Err((other, _)) => panic!("unexpected submit error: {other:?}"),
+                                }
+                            }
+                            drain_own(&mut my_taken);
+                        }
+                    }
+                    done_senders.fetch_add(1, Ordering::Release);
+                    while done_senders.load(Ordering::Acquire) < cpus || my_taken < expected_per_cpu {
+                        drain_own(&mut my_taken);
+                        std::thread::yield_now();
+                    }
+                    drain_own(&mut my_taken);
+                    assert_eq!(homes.pending(id), Ok(0));
+                    assert!(homes.domain.epoch(id) >= expected_per_cpu as u64);
+                    CPU.set(None);
+                });
+            }
+        });
+        for cpu in 0..cpus {
+            let sent = sent_ids[cpu].lock().unwrap();
+            let taken = taken_ids[cpu].lock().unwrap();
+            assert_eq!(*sent, *taken, "sent/taken mismatch on cpu {cpu}");
+            assert_eq!(taken.len(), expected_per_cpu);
+            assert_eq!(homes.pending(cpu), Ok(0));
+        }
     }
 }
 

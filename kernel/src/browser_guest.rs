@@ -846,9 +846,9 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         // Reap off departed child stacks, on the authentic initial owner stack.
         require(THREADS.get().reap());
         if shutdown_requested() {
-            crate::win64_runtime::request_shutdown();
             native_failure(format_args!("system-shutdown requested"));
             if crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() { crate::deadline_trace::report(native_failure); }
+            crate::win64_runtime::join_shutdown(services().unwrap().host);
             unsafe {
                 unsafe extern "C" {fn aluminos_camera_join();}
                 aluminos_camera_join();
@@ -1000,7 +1000,11 @@ pub unsafe fn run(
         // mapping mutation spans the actual AP root/scheduler admission join.
         unsafe {crate::smp_runtime::start(smp_prepared,host,crate::browser_smp::hooks())}
     };
-    if crate::browser_diagnostics::BrowserProfile::WorkerPanic.selected() || crate::browser_diagnostics::BrowserProfile::owner_probe() { with_console(|c|require(running.report_start(c))); }
+    if crate::browser_diagnostics::BrowserProfile::WorkerPanic.selected() || crate::browser_diagnostics::BrowserProfile::owner_probe() {
+        let mut report = Ok(());
+        with_console(|c| { report = running.report_start(c); });
+        require(report);
+    }
     crate::smp_runtime::enter_primary(move || {
     if let Some(device) = namespace_fixture {
         let mut report = alloc::string::String::new();
@@ -1046,6 +1050,16 @@ pub unsafe fn run(
         let result = require(scheduler.run(1));
         if TERMINAL.load(Ordering::Acquire) {
             with_console(|c| {writeln!(c,"AluminOS: BROWSER terminal status={} owners=quarantined",STATUS.load(Ordering::Relaxed)).ok();c.drain().ok();});
+            if let Some(device) = wifi.as_mut() {
+                loop {
+                    let _ = device.poll_association(host);
+                    let _ = host.dispatch();
+                    if crate::system_power::reboot_requested() {
+                        crate::system_power::reset_machine();
+                    }
+                    core::hint::spin_loop();
+                }
+            }
             arch::halt();
         }
         if crate::browser_diagnostics::BrowserProfile::IdleCounters.selected() { crate::browser_idle::scheduler(host.now_ns(),result); }
@@ -1061,7 +1075,9 @@ pub unsafe fn run(
         }
         home_services.after_run();
         require(host.dispatch());
-        if crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some()) {
+        if !crate::desktop_window::scanout_exclusive()
+            && crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some())
+        {
             crate::acpi_guest::power_reading(host);
         }
         if WIFI_QUIESCE_PENDING.load(Ordering::Acquire) {
@@ -1092,7 +1108,10 @@ pub unsafe fn run(
             // The AX211 RX ring currently has a polling owner. Network replies
             // can arrive while every application task is waiting for input.
             let next_deadline = if wifi.as_ref().is_some_and(|device| device.association.is_some() || device.scanning()) {
-                let receive_poll = host.now_ns().saturating_add(2_000_000);
+                // Keep >= 4 ms so CPU 0 can enter deep C10 (>= 3 ms threshold);
+                // relax further to 10 ms under exclusive fullscreen scanout.
+                let poll_ns = if crate::desktop_window::scanout_exclusive() { 10_000_000 } else { 4_000_000 };
+                let receive_poll = host.now_ns().saturating_add(poll_ns);
                 Some(next_deadline.map_or(receive_poll, |due| due.min(receive_poll)))
             } else { next_deadline };
             crate::browser_smp::primary_idle(observed,next_deadline,irq_observed);

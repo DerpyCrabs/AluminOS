@@ -303,4 +303,204 @@ mod tests {
             assert!(!deferred_irq_round(arrival, false), "counterexample missing at {arrival}");
         }
     }
+
+    #[test]
+    fn stress_multi_cpu_park_any_wake_n_and_deadlines_never_lose_waiters() {
+        use std::sync::{Arc, Barrier};
+        use std::vec::Vec;
+        let signals = Arc::new(Signals(AtomicU64::new(0)));
+        let cpus = 4;
+        let waiters = 8;
+        let domain = WaitDomain::new(waiters, cpus, signals.clone()).unwrap();
+        let tokens: Arc<Vec<WaitToken>> = Arc::new((0..4).map(|_| WaitToken::new().unwrap()).collect());
+        let epochs: Arc<Vec<AtomicU64>> = Arc::new((0..4).map(|_| AtomicU64::new(0)).collect());
+        let clock = Arc::new(AtomicU64::new(1));
+        let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let rounds = 800u64;
+        let start = Arc::new(Barrier::new(waiters + 4));
+
+        std::thread::scope(|outer| {
+            // 4 waker threads publishing state changes and firing mixed wake/wake_n while waiters run.
+            for w in 0..4usize {
+                let domain = domain.clone();
+                let tokens = tokens.clone();
+                let epochs = epochs.clone();
+                let clock = clock.clone();
+                let stop = stop.clone();
+                let start = start.clone();
+                outer.spawn(move || {
+                    start.wait();
+                    let mut r = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        r = r.wrapping_add(1);
+                        let tok_idx = (w + (r as usize)) % tokens.len();
+                        epochs[tok_idx].fetch_add(1, Ordering::Release);
+                        match r % 4 {
+                            0 => { domain.wake(&tokens[tok_idx], true); }
+                            1 => { domain.wake(&tokens[tok_idx], false); }
+                            2 => { domain.wake_n(&tokens[tok_idx], 2); }
+                            _ => {
+                                domain.wake_n(&tokens[tok_idx], 3);
+                                domain.wake(&tokens[(tok_idx + 1) % tokens.len()], true);
+                            }
+                        }
+                        if r % 8 == 0 {
+                            clock.fetch_add(5, Ordering::Release);
+                        }
+                        if r % 16 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    for t in 0..tokens.len() {
+                        epochs[t].fetch_add(1, Ordering::Release);
+                        domain.wake(&tokens[t], true);
+                    }
+                });
+            }
+
+            // 8 waiter threads distributed across 4 CPUs racing park_any, deadlines, and result polling.
+            std::thread::scope(|waiter_scope| {
+                for idx in 0..waiters {
+                    let domain = domain.clone();
+                    let tokens = tokens.clone();
+                    let epochs = epochs.clone();
+                    let clock = clock.clone();
+                    let start = start.clone();
+                    waiter_scope.spawn(move || {
+                        let cpu = idx % cpus;
+                        let tid = id();
+                        domain.register(tid, cpu).unwrap();
+                        start.wait();
+                        let mut woke = 0usize;
+                        let mut changed = 0usize;
+                        let mut timed_out = 0usize;
+                        for r in 0..rounds {
+                            let t0 = (idx + (r as usize)) % tokens.len();
+                            let t1 = (t0 + 1) % tokens.len();
+                            let seen0 = epochs[t0].load(Ordering::Acquire);
+                            let seen1 = epochs[t1].load(Ordering::Acquire);
+                            let now = clock.load(Ordering::Acquire);
+                            let deadline = if r % 3 == 0 { Some(now.saturating_add(10)) } else { None };
+                            let pair = [&tokens[t0], &tokens[t1]];
+                            let park_res = if r % 2 == 0 {
+                                domain.park_any(tid, &pair, deadline, now, &mut || {
+                                    epochs[t0].load(Ordering::Acquire) == seen0
+                                        && epochs[t1].load(Ordering::Acquire) == seen1
+                                })
+                            } else {
+                                domain.park(tid, &tokens[t0], deadline, now, &mut || {
+                                    epochs[t0].load(Ordering::Acquire) == seen0
+                                })
+                            };
+                            match park_res {
+                                Err(WaitResult::Changed) => changed += 1,
+                                Err(WaitResult::TimedOut) => timed_out += 1,
+                                Err(WaitResult::Woken) => panic!("park returned Woken directly"),
+                                Ok(()) => {
+                                    let mut spins = 0u64;
+                                    loop {
+                                        let cur = clock.load(Ordering::Acquire);
+                                        if let Some(outcome) = domain.result(tid, cur) {
+                                            match outcome {
+                                                WaitResult::Woken => woke += 1,
+                                                WaitResult::TimedOut => {
+                                                    assert!(deadline.is_some(), "timed out without deadline");
+                                                    timed_out += 1;
+                                                }
+                                                WaitResult::Changed => panic!("result returned Changed"),
+                                            }
+                                            // Result must be consumed exactly once.
+                                            assert_eq!(domain.result(tid, cur.saturating_add(100)), None);
+                                            break;
+                                        }
+                                        spins += 1;
+                                        assert!(spins < 2_000_000, "lost wakeup on tid={:?} round={r}", tid);
+                                        std::thread::yield_now();
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(woke + changed + timed_out, rounds as usize);
+                        domain.unregister(tid);
+                    });
+                }
+            });
+            stop.store(true, Ordering::Release);
+        });
+
+        // No waiter buckets may remain after every thread has unregistered.
+        for token in tokens.iter() {
+            assert_eq!(domain.wake(token, true), 0);
+        }
+        assert_ne!(signals.0.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn stress_bounded_capacity_register_park_unregister_churn() {
+        use std::sync::{Arc, Barrier};
+        let domain = WaitDomain::new(4, 4, Arc::new(Signals(AtomicU64::new(0)))).unwrap();
+        let token = Arc::new(WaitToken::new().unwrap());
+        let start = Arc::new(Barrier::new(5));
+        let stop = Arc::new(core::sync::atomic::AtomicBool::new(false));
+
+        std::thread::scope(|outer| {
+            {
+                let domain = domain.clone();
+                let token = token.clone();
+                let start = start.clone();
+                let stop = stop.clone();
+                outer.spawn(move || {
+                    start.wait();
+                    while !stop.load(Ordering::Acquire) {
+                        domain.wake(&token, true);
+                        std::thread::yield_now();
+                    }
+                    domain.wake(&token, true);
+                });
+            }
+            std::thread::scope(|workers| {
+                for cpu in 0..4usize {
+                    let domain = domain.clone();
+                    let token = token.clone();
+                    let start = start.clone();
+                    workers.spawn(move || {
+                        start.wait();
+                        for round in 0..500u64 {
+                            let tid = id();
+                            loop {
+                                match domain.register(tid, cpu) {
+                                    Ok(()) => break,
+                                    Err(Error::Capacity) => std::thread::yield_now(),
+                                    Err(other) => panic!("unexpected register error: {other:?}"),
+                                }
+                            }
+                            if domain.park(tid, &token, Some(round + 5), round, &mut || true).is_ok() {
+                                let mut now = round;
+                                loop {
+                                    if let Some(outcome) = domain.result(tid, now) {
+                                        assert!(matches!(outcome, WaitResult::Woken | WaitResult::TimedOut));
+                                        break;
+                                    }
+                                    now += 1;
+                                    std::thread::yield_now();
+                                }
+                            }
+                            domain.unregister(tid);
+                        }
+                    });
+                }
+            });
+            stop.store(true, Ordering::Release);
+        });
+        assert_eq!(domain.wake(&token, true), 0);
+        // Full capacity must be reclaimed.
+        let ids: std::vec::Vec<_> = (0..4).map(|_| id()).collect();
+        for (cpu, &tid) in ids.iter().enumerate() {
+            domain.register(tid, cpu).unwrap();
+        }
+        assert_eq!(domain.register(id(), 0), Err(Error::Capacity));
+        for tid in ids {
+            domain.unregister(tid);
+        }
+    }
 }

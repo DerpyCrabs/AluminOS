@@ -118,7 +118,7 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
    if(s->consumer.prepare_destroy && s->consumer.prepare_destroy(s->consumer.context)!=VK_SUCCESS) {
       vk_device_set_lost(vk_device_from_handle(device),"direct scanout teardown failed");return;
    }
-   uint64_t deadline=monotonic_ns()+UINT64_C(2000000000);
+   uint64_t deadline=monotonic_ns()+UINT64_C(10000000000);
    for (;;) {
       mtx_lock(&s->mutex);
       uint64_t receipt=aluminos_wsi_chain_wait_target(s->chain);

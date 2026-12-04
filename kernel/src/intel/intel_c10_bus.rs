@@ -36,7 +36,91 @@ pub fn frame_timestamp_ns<B: Bus>(bus: &mut B, pipe: super::intel_display_timing
 pub struct Phy<'a, B> { bus: &'a mut B, _power: &'a Power, state:PhyState }
 
 #[derive(Default)]
-pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32, width:u32, minimal_ddb:bool, normal_ddb:u32 }
+pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32, width:u32, height:u32, src_width:u32, src_height:u32, rgbx:bool, scaler_active:bool, minimal_ddb:bool, normal_ddb:u32 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneSurface {
+    pub width: u32,
+    pub height: u32,
+    pub rgbx: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScalerRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalerPlan {
+    Native,
+    Scaled(ScalerRect),
+}
+
+/// Aspect-preserving upscale plan for Intel Display 14 Pipe Scaler 1.
+/// Upscaling keeps the vertical/horizontal downscale ratio at 1.0, requiring
+/// no extra CDCLK or watermark margin beyond the native pipe configuration.
+pub fn aspect_fit(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<ScalerPlan> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Some(ScalerPlan::Native);
+    }
+    if src_w < 8 || src_h < 8 || src_w > dst_w || src_h > dst_h || src_w > 4096 || dst_w > 5120 || src_h > 4096 {
+        return None;
+    }
+    let lhs = u64::from(src_w) * u64::from(dst_h);
+    let rhs = u64::from(dst_w) * u64::from(src_h);
+    let (win_w, win_h) = if lhs >= rhs {
+        let h = ((u64::from(dst_w) * u64::from(src_h) + u64::from(src_w) / 2) / u64::from(src_w)) as u32;
+        (dst_w, h.clamp(src_h, dst_h))
+    } else {
+        let w = ((u64::from(dst_h) * u64::from(src_w) + u64::from(src_h) / 2) / u64::from(src_h)) as u32;
+        (w.clamp(src_w, dst_w), dst_h)
+    };
+    Some(ScalerPlan::Scaled(ScalerRect {
+        x: (dst_w - win_w) / 2,
+        y: (dst_h - win_h) / 2,
+        width: win_w,
+        height: win_h,
+    }))
+}
+
+/// Program or detach Intel Display 14 Pipe Scaler 1 bound to Primary Plane 1.
+/// Register contract: Linux i915 skl_scaler.c / skl_scaler_regs.h (MIT).
+/// Pipe scaler banks are spaced by 0x800 per pipe (distinct from 0x1000 plane stride).
+pub fn write_plane_scaler<B: Bus>(
+    bus: &mut B,
+    pipe: super::intel_display_timing::Pipe,
+    rect: Option<ScalerRect>,
+) -> Result<(), Error<B::Fault>> {
+    let base = pipe.index() * 0x800;
+    const PS_WIN_POS_1A: u32 = 0x68170;
+    const PS_WIN_SZ_1A: u32 = 0x68174;
+    const PS_1A_CTRL: u32 = 0x68180;
+    const PS_VPHASE_1A: u32 = 0x68188;
+    const PS_HPHASE_1A: u32 = 0x68194;
+    // PS_SCALER_EN (bit 31) | PS_BINDING_PLANE(0) (1 << 25) | NORMAL mode | MEDIUM filter.
+    const PS_CTRL_PLANE1: u32 = (1 << 31) | (1 << 25);
+    match rect {
+        Some(r) => {
+            bus.write(PS_1A_CTRL + base, PS_CTRL_PLANE1).map_err(Error::Io)?;
+            bus.write(PS_VPHASE_1A + base, 0).map_err(Error::Io)?;
+            bus.write(PS_HPHASE_1A + base, 0).map_err(Error::Io)?;
+            bus.write(PS_WIN_POS_1A + base, (r.x << 16) | r.y).map_err(Error::Io)?;
+            bus.write(PS_WIN_SZ_1A + base, (r.width << 16) | r.height).map_err(Error::Io)?;
+        }
+        None => {
+            bus.write(PS_1A_CTRL + base, 0).map_err(Error::Io)?;
+            bus.write(PS_WIN_POS_1A + base, 0).map_err(Error::Io)?;
+            bus.write(PS_WIN_SZ_1A + base, 0).map_err(Error::Io)?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlaneLayout {
@@ -62,16 +146,24 @@ impl PlaneLayout {
         ((1 << 31) | (lines << 14) | blocks, last << 16)
     }
 
-    /// Display 14 XRGB8888 stride uses 64-byte units for linear surfaces
+    /// Display 14 XRGB8888/XBGR8888 stride uses 64-byte units for linear surfaces
     /// and 128-byte tile widths for uncompressed Tile4.
-    pub fn registers(self, pitch: u32, asynchronous: bool) -> Option<(u32,u32)> {
+    pub fn registers_with_order(self, pitch: u32, asynchronous: bool, rgbx: bool) -> Option<(u32,u32)> {
         let (unit, tiling) = match self {
             Self::Linear => (64, 0),
             Self::Tile4 => (128, 5 << 10),
         };
         let stride = pitch / unit;
         if pitch % unit != 0 || !(1..=0xfff).contains(&stride) { return None; }
-        Some((0x84000000 | tiling | (u32::from(asynchronous) << 9), stride))
+        // Bit 20 is PLANE_CTL_ORDER_RGBX (0 = BGRX / B8G8R8A8, 1 = RGBX / R8G8B8A8).
+        Some((0x84000000 | (u32::from(rgbx) << 20) | tiling | (u32::from(asynchronous) << 9), stride))
+    }
+
+    /// Display 14 XRGB8888 stride uses 64-byte units for linear surfaces
+    /// and 128-byte tile widths for uncompressed Tile4.
+    #[allow(dead_code, reason = "Shorthand exercised by host display tests")]
+    pub fn registers(self, pitch: u32, asynchronous: bool) -> Option<(u32,u32)> {
+        self.registers_with_order(pitch, asynchronous, false)
     }
 }
 
@@ -107,6 +199,8 @@ impl<'a, B: Bus> Phy<'a, B> {
     pub(crate) fn idle_bus(&mut self) -> &mut B { self.bus }
 
     pub fn suspend(self)->PhyState {self.state}
+
+    pub fn native_extent(&self) -> (u32, u32) { (self.state.width, self.state.height) }
 
     fn mmio(&mut self, register: u32) -> Result<u32, Error<B::Fault>> {
         let value = self.bus.read(register).map_err(Error::Io)?;
@@ -317,8 +411,14 @@ impl<'a, B: Bus> Phy<'a, B> {
             || self.mmio(0x70180)? >> 31 != 0 || self.mmio(0x7019c)? != SCANOUT_GGTT {
             return Err(Error::Active);
         }
-        self.state.width = (timings.linear_plane(super::intel_display_timing::SCANOUT_BYTES)
-            .ok_or(Error::Address)?.0 & 0xffff) + 1;
+        let (size, _) = timings.linear_plane(super::intel_display_timing::SCANOUT_BYTES)
+            .ok_or(Error::Address)?;
+        self.state.width = (size & 0xffff) + 1;
+        self.state.height = (size >> 16) + 1;
+        self.state.src_width = self.state.width;
+        self.state.src_height = self.state.height;
+        self.state.rgbx = false;
+        self.state.scaler_active = false;
         self.state.normal_ddb = self.mmio(0x7027c)? & 0x0fff0fff;
         self.state.minimal_ddb = false;
         self.state.primary_armed = true;
@@ -365,12 +465,36 @@ impl<'a, B: Bus> Phy<'a, B> {
 
     pub fn arm_surface_damage(&mut self,address:u32,layout:PlaneLayout,pitch:u32,immediate:bool,
         _damage:&aluminos_scene::DamageRegion)->Result<(),Error<B::Fault>> {
+        let surface = PlaneSurface { width: self.state.width, height: self.state.height, rgbx: false };
+        self.arm_surface_scaled(address, layout, pitch, surface, immediate)
+    }
+
+    pub fn arm_surface_scaled(&mut self, address: u32, layout: PlaneLayout, pitch: u32,
+        surface: PlaneSurface, immediate: bool) -> Result<(), Error<B::Fault>> {
         if !self.state.primary_armed { return Err(Error::Active); }
         if address == 0 || address & 4095 != 0 { return Err(Error::Address); }
-        let layout_change = self.state.layout != layout || self.state.pitch != pitch;
-        // Stride and tiling changes must latch at vblank together with SURF.
+        let min_pitch = surface.width.checked_mul(4).ok_or(Error::Address)?;
+        if pitch < min_pitch { return Err(Error::Address); }
+        let plan = aspect_fit(surface.width, surface.height, self.state.width, self.state.height)
+            .ok_or(Error::Address)?;
+        let scaled = match plan {
+            ScalerPlan::Native => None,
+            ScalerPlan::Scaled(rect) => Some(rect),
+        };
+        // Display 14 forbids async page flips while a plane scaler is bound.
+        let immediate = immediate && scaled.is_none();
+        let geometry_change = self.state.src_width != surface.width
+            || self.state.src_height != surface.height
+            || self.state.scaler_active != scaled.is_some();
+        let layout_change = self.state.layout != layout
+            || self.state.pitch != pitch
+            || self.state.rgbx != surface.rgbx
+            || geometry_change;
+        // Stride, tiling, color order and scaler changes must latch at vblank together with SURF.
         let allocation_change = self.state.minimal_ddb != immediate;
-        let (control,stride) = layout.registers(pitch, immediate && !layout_change && !allocation_change).ok_or(Error::Address)?;
+        let (control,stride) = layout
+            .registers_with_order(pitch, immediate && !layout_change && !allocation_change, surface.rgbx)
+            .ok_or(Error::Address)?;
         if layout_change || allocation_change {
             let (watermark, minimum) = layout.async_watermark(self.state.width);
             self.bus.write(0x70240,watermark).map_err(Error::Io)?;
@@ -379,9 +503,21 @@ impl<'a, B: Bus> Phy<'a, B> {
         if layout_change {
             self.bus.write(0x70188,stride).map_err(Error::Io)?;
         }
+        if geometry_change {
+            let size = ((surface.height - 1) << 16) | (surface.width - 1);
+            self.bus.write(0x7018c, 0).map_err(Error::Io)?;
+            self.bus.write(0x70190, size).map_err(Error::Io)?;
+            if scaled.is_some() || self.state.scaler_active {
+                write_plane_scaler(self.bus, super::intel_display_timing::Pipe::A, scaled)?;
+            }
+        }
         self.bus.write(0x70180,control).map_err(Error::Io)?;
         self.bus.write(0x7019c,address).map_err(Error::Io)?;
         self.state.minimal_ddb = immediate;
+        self.state.src_width = surface.width;
+        self.state.src_height = surface.height;
+        self.state.rgbx = surface.rgbx;
+        self.state.scaler_active = scaled.is_some();
         Ok(())
     }
 
@@ -396,6 +532,10 @@ impl<'a, B: Bus> Phy<'a, B> {
     /// its display well. Do not silently turn off a live producer.
     pub fn disable(&mut self) -> Result<(), Error<B::Fault>> {
         if self.state.primary_armed {
+            if self.state.scaler_active {
+                write_plane_scaler(self.bus, super::intel_display_timing::Pipe::A, None)?;
+                self.state.scaler_active = false;
+            }
             self.bus.write(0x60050, 0).map_err(Error::Io)?;
             self.bus.write(0x70180, 0).map_err(Error::Io)?;
             self.bus.write(0x7019c, 0).map_err(Error::Io)?;

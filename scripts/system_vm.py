@@ -627,8 +627,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 sent = fixture_dir/'derpbird-download-sent'
                 await_stage(lambda _: sent.exists() and sent.read_text() == nonce)
                 outcome["derpbird_inspector"] = capture_derpbird_inspector(capture, directory, deadline, progress)
-                control = fixture_dir/'derpbird-tracker-control'
-                if not control.exists() or control.read_text() != nonce or (fixture_dir/'derpbird-tracker-blocked').exists():
+                tracker_control = fixture_dir/'derpbird-tracker-control'
+                if not tracker_control.exists() or tracker_control.read_text() != nonce or (fixture_dir/'derpbird-tracker-blocked').exists():
                     raise ValueError('The HTTPS tracker must be reached before the blocking rule and suppressed after it')
                 outcome['derpbird_content_blocking'] = {'control_received': True, 'filtered_request_received': False}
             usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)

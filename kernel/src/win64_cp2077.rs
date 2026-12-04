@@ -1572,6 +1572,10 @@ impl LoopbackSockets {
 
 static LOOPBACK: spin::Mutex<LoopbackSockets> = spin::Mutex::new(LoopbackSockets::new(0));
 
+pub(crate) fn reset_process_state() {
+    *LOOPBACK.lock() = LoopbackSockets::new(0);
+}
+
 fn with_sockets<R>(f: impl FnOnce(&mut LoopbackSockets) -> R) -> R {
     let pid = rt::pid();
     kernel(|_| {

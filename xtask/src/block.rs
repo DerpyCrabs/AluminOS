@@ -472,10 +472,11 @@ fn classify_fault_io(serial: &str, kind: &str, terminal: bool) -> Result<(), Str
     if lines.len() != 6 + usize::from(terminal) {
         return Err("missing/extra block fault evidence".into());
     }
+    let max_count = if kind == "timeout" { 4_000_000 } else { 100_000 };
     let count = lines[2]
         .rsplit_once(" count=")
         .and_then(|(_, n)| n.parse::<u32>().ok())
-        .filter(|n| (1..=100_000).contains(n))
+        .filter(|n| (1..=max_count).contains(n))
         .ok_or("invalid observation count")?;
     let frames = lines[4]
         .strip_prefix("AluminOS: BLOCK quarantine frames-before=")

@@ -82,6 +82,10 @@ static PIPES: Mutex<PipeTable> = Mutex::new(PipeTable {
     buffers: BTreeMap::new(),
 });
 
+pub(crate) fn reset_process_state() {
+    PIPES.lock().buffers.clear();
+}
+
 win64_fn! {
 pub(crate) fn GetLogicalProcessorInformation(buf: u64, len_ptr: u64) -> u32 {
     let Some(cap) = get::<u32>(len_ptr) else { return fail(87) };
