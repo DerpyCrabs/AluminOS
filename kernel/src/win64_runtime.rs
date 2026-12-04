@@ -753,7 +753,7 @@ struct ModuleTlsTemplate {
 }
 
 const EXT4_HEAP_LIMIT: usize = 64 * 1024;
-const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 const EXT4_READ_CHUNK: usize = 1024 * 1024;
 
 enum Ext4FileBuf {
@@ -2175,7 +2175,7 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
             pe.imports_dlls.len()
         ));
     }
-    if image_bytes == 0 || image_bytes > 128 * 1024 * 1024 {
+    if image_bytes == 0 || image_bytes > MAX_FILE_BYTES as u64 {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-dll-error name={lower} stage=size image_bytes={image_bytes}"
         ));
@@ -2492,7 +2492,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         raw.len(), pe.size_of_image, pe.imports_dlls.len()
     ));
     let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
-    if image_bytes == 0 || image_bytes > 128 * 1024 * 1024 {
+    if image_bytes == 0 || image_bytes > MAX_FILE_BYTES as u64 {
         return Err("pe-image-size-invalid");
     }
     let image_pages = (image_bytes / PAGE_BYTES) as usize;

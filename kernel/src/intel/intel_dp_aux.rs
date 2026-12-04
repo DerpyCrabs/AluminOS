@@ -555,18 +555,37 @@ impl Connection {
         poll_register(bus, 0x60540 + offset, (1 << 31) | (7 << 8), (1 << 31) | (3 << 8), 0)?;
         poll_register(bus, 0x70008 + offset, 3 << 30, 0, 0)?;
         bus.write(0x70030 + offset, 0).map_err(E::Io)?;
-        // Explicitly clear background color, cursor, overlay planes 2..5,
-        // secondary pipe scaler, and Plane 1 auxiliary/upper watermark slots
-        // so no firmware-inherited state can bleed into letterboxed regions.
-        let ps2_base = pipe.index() * 0x800;
+        super::intel_c10_bus::configure_pipe_chicken(bus, pipe)?;
+        super::intel_c10_bus::write_pipe_misc2_bubble(bus, pipe, false)?;
+        // Explicitly clear background color, cursor (with CUR_BASE arming + DDB),
+        // overlay planes 2..5 (with PLANE_SURF arming + DDB), both pipe scalers
+        // (with PS_WIN_SZ arming), and Plane 1 auxiliary/upper watermark slots
+        // so no firmware-inherited state or DDB overlap can bleed into letterboxed regions.
+        let ps_base = pipe.index() * 0x800;
         for reg in [
             0x70034 + offset, // PIPE_BOTTOM_COLOR (black)
             0x70080 + offset, // CUR_CTL (disabled)
+            0x70088 + offset, // CUR_POS
+            0x7017c + offset, // CUR_BUF_CFG (DDB empty)
+            0x70084 + offset, // CUR_BASE (arming write for CUR_CTL)
             0x70280 + offset, // PLANE_CTL_2
+            0x7037c + offset, // PLANE_BUF_CFG_2
+            0x7029c + offset, // PLANE_SURF_2 (arming)
             0x70380 + offset, // PLANE_CTL_3
+            0x7047c + offset, // PLANE_BUF_CFG_3
+            0x7039c + offset, // PLANE_SURF_3 (arming)
             0x70480 + offset, // PLANE_CTL_4
+            0x7057c + offset, // PLANE_BUF_CFG_4
+            0x7049c + offset, // PLANE_SURF_4 (arming)
             0x70580 + offset, // PLANE_CTL_5
-            0x68280 + ps2_base, // PS_2_CTRL
+            0x7067c + offset, // PLANE_BUF_CFG_5
+            0x7059c + offset, // PLANE_SURF_5 (arming)
+            0x68180 + ps_base, // PS_1_CTRL
+            0x68170 + ps_base, // PS_1_WIN_POS
+            0x68174 + ps_base, // PS_1_WIN_SZ (arming)
+            0x68280 + ps_base, // PS_2_CTRL
+            0x68270 + ps_base, // PS_2_WIN_POS
+            0x68274 + ps_base, // PS_2_WIN_SZ (arming)
             0x701c0 + offset, // PLANE_AUX_DIST_1
             0x70244 + offset, // PLANE_WM_1
             0x70248 + offset, // PLANE_WM_2
@@ -672,14 +691,21 @@ impl Connection {
             };
             update_phy(bus, 0x7003c + offset, 0x01ffdfef, 0x0103ca48)?;
             update_phy(bus, 0x7026c + offset, 0, 1 << 19)?;
+            let ddb_start = pipe.index() * 2048;
+            let ddb_cfg = ((ddb_start + allocation - 1) << 16) | ddb_start;
             for (register,value) in [(0x45270 + offset / 0x400,mode.timings.line_time().ok_or(E::Address)?),
-                (0x7027c + offset,(allocation-1) << 16),(0x70258 + offset,sagv),(0x7025c + offset,transition(sagv)),
+                (0x7027c + offset,ddb_cfg),(0x70258 + offset,sagv),(0x7025c + offset,transition(sagv)),
                 (0x70268 + offset,transition(watermark)),(0x70240 + offset,watermark),(0x701cc + offset,1 << 13),
                 (0x70188 + offset,stride),(0x7018c + offset,0),(0x70190 + offset,size),(0x701a4 + offset,0)] {
                 bus.write(register,value).map_err(E::Io)?;
             }
             if scaled.is_some() || self.scaler_active {
-                write_plane_scaler(bus, pipe, scaled)?;
+                write_plane_scaler(
+                    bus,
+                    pipe,
+                    scaled.map(|_| (surface.width, surface.height)),
+                    scaled,
+                )?;
                 self.scaler_active = scaled.is_some();
             }
         }
@@ -711,7 +737,7 @@ impl Connection {
         if self.plane_armed {
             use super::intel_c10_bus::{Error as E, write_plane_scaler};
             if self.scaler_active {
-                write_plane_scaler(bus, pipe, None)?;
+                write_plane_scaler(bus, pipe, None, None)?;
                 self.scaler_active = false;
             }
             bus.write(0x70180 + pipe.offset(),0).map_err(E::Io)?;

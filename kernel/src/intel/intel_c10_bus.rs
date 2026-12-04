@@ -89,12 +89,62 @@ pub fn aspect_fit(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Scal
     }))
 }
 
+/// Program Display 13/14 `PIPE_CHICKEN` workarounds for `pipe`:
+/// - bit 30: `UNDERRUN_RECOVERY_DISABLE_ADLP` (required disabled on Display 13+)
+/// - bit 15: `PIXEL_ROUNDING_TRUNC_FB_PASSTHRU` (WA #1605353570)
+/// - bit 7: `PER_PIXEL_ALPHA_BYPASS_EN` (WA #1153)
+pub fn configure_pipe_chicken<B: Bus>(
+    bus: &mut B,
+    pipe: super::intel_display_timing::Pipe,
+) -> Result<(), Error<B::Fault>> {
+    let reg = 0x70038 + pipe.offset();
+    let old = bus.read(reg).map_err(Error::Io)?;
+    if old == u32::MAX {
+        return Err(Error::Unavailable(reg));
+    }
+    const BITS: u32 = (1 << 30) | (1 << 15) | (1 << 7);
+    bus.write(reg, old | BITS).map_err(Error::Io)
+}
+
+/// Program Display 13/14 `PIPE_MISC2` scaler bubble counter (`bits 31:24`):
+/// `0x50` when any pipe scaler is enabled, `0x14` when disabled (i915 `intel_display.c`).
+pub fn write_pipe_misc2_bubble<B: Bus>(
+    bus: &mut B,
+    pipe: super::intel_display_timing::Pipe,
+    scaler_enabled: bool,
+) -> Result<(), Error<B::Fault>> {
+    let reg = 0x7002c + pipe.offset();
+    let old = bus.read(reg).map_err(Error::Io)?;
+    if old == u32::MAX {
+        return Err(Error::Unavailable(reg));
+    }
+    let counter = if scaler_enabled { 0x50u32 << 24 } else { 0x14u32 << 24 };
+    bus.write(reg, (old & 0x00ff_ffff) | counter).map_err(Error::Io)
+}
+
+/// Compute Intel Display 14 initial scaler phase (`skl_scaler_calc_phase(1, scale, false)`).
+pub fn scaler_phase(src: u32, dst: u32) -> u32 {
+    if src == 0 || dst == 0 {
+        return 0;
+    }
+    let scale = ((u64::from(src) << 16) / u64::from(dst)) as i32;
+    let mut phase = -0x8000 + scale / 2;
+    let trip = if phase < 0 {
+        phase += 0x10000;
+        0u32
+    } else {
+        1u32
+    };
+    (((phase as u32) >> 2) & 0xfffe) | trip
+}
+
 /// Program or detach Intel Display 14 Pipe Scaler 1 bound to Primary Plane 1.
 /// Register contract: Linux i915 skl_scaler.c / skl_scaler_regs.h (MIT).
 /// Pipe scaler banks are spaced by 0x800 per pipe (distinct from 0x1000 plane stride).
 pub fn write_plane_scaler<B: Bus>(
     bus: &mut B,
     pipe: super::intel_display_timing::Pipe,
+    src: Option<(u32, u32)>,
     rect: Option<ScalerRect>,
 ) -> Result<(), Error<B::Fault>> {
     let base = pipe.index() * 0x800;
@@ -105,11 +155,16 @@ pub fn write_plane_scaler<B: Bus>(
     const PS_HPHASE_1A: u32 = 0x68194;
     // PS_SCALER_EN (bit 31) | PS_BINDING_PLANE(0) (1 << 25) | NORMAL mode | MEDIUM filter.
     const PS_CTRL_PLANE1: u32 = (1 << 31) | (1 << 25);
+    write_pipe_misc2_bubble(bus, pipe, rect.is_some())?;
     match rect {
         Some(r) => {
+            let (vphase, hphase) = match src {
+                Some((sw, sh)) => (scaler_phase(sh, r.height), scaler_phase(sw, r.width)),
+                None => (0, 0),
+            };
             bus.write(PS_1A_CTRL + base, PS_CTRL_PLANE1).map_err(Error::Io)?;
-            bus.write(PS_VPHASE_1A + base, 0).map_err(Error::Io)?;
-            bus.write(PS_HPHASE_1A + base, 0).map_err(Error::Io)?;
+            bus.write(PS_VPHASE_1A + base, vphase).map_err(Error::Io)?;
+            bus.write(PS_HPHASE_1A + base, hphase).map_err(Error::Io)?;
             bus.write(PS_WIN_POS_1A + base, (r.x << 16) | r.y).map_err(Error::Io)?;
             bus.write(PS_WIN_SZ_1A + base, (r.width << 16) | r.height).map_err(Error::Io)?;
         }
@@ -305,6 +360,8 @@ impl<'a, B: Bus> Phy<'a, B> {
             return Err(Error::Active);
         }
         self.bus.write(0x70030, 0).map_err(Error::Io)?; // progressive 8 bpc RGB
+        configure_pipe_chicken(self.bus, super::intel_display_timing::Pipe::A)?;
+        write_pipe_misc2_bubble(self.bus, super::intel_display_timing::Pipe::A, false)?;
         self.update(0x604e0, 1 << 4, 1 << 15)?; // display version 14
         self.state.transcoder_running = true;
         self.bus.write(0x60400, timings.hdmi_b_function()).map_err(Error::Io)?;
@@ -508,7 +565,12 @@ impl<'a, B: Bus> Phy<'a, B> {
             self.bus.write(0x7018c, 0).map_err(Error::Io)?;
             self.bus.write(0x70190, size).map_err(Error::Io)?;
             if scaled.is_some() || self.state.scaler_active {
-                write_plane_scaler(self.bus, super::intel_display_timing::Pipe::A, scaled)?;
+                write_plane_scaler(
+                    self.bus,
+                    super::intel_display_timing::Pipe::A,
+                    scaled.map(|_| (surface.width, surface.height)),
+                    scaled,
+                )?;
             }
         }
         self.bus.write(0x70180,control).map_err(Error::Io)?;
@@ -533,7 +595,7 @@ impl<'a, B: Bus> Phy<'a, B> {
     pub fn disable(&mut self) -> Result<(), Error<B::Fault>> {
         if self.state.primary_armed {
             if self.state.scaler_active {
-                write_plane_scaler(self.bus, super::intel_display_timing::Pipe::A, None)?;
+                write_plane_scaler(self.bus, super::intel_display_timing::Pipe::A, None, None)?;
                 self.state.scaler_active = false;
             }
             self.bus.write(0x60050, 0).map_err(Error::Io)?;

@@ -1025,8 +1025,10 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     assert_eq!(bus.regs[&0x68980], 0x8200_0000);
     assert_eq!(bus.regs[&0x68970], 100);
     assert_eq!(bus.regs[&0x68974], (1920 << 16) | 1080);
-    assert_eq!(bus.regs[&0x68988], 0);
-    assert_eq!(bus.regs[&0x68994], 0);
+    assert_eq!(bus.regs[&0x68988], c10::scaler_phase(720, 1080));
+    assert_eq!(bus.regs[&0x68994], c10::scaler_phase(1280, 1920));
+    assert_eq!(bus.regs[&0x7102c], 0x50 << 24);
+    assert_eq!(bus.regs[&0x7127c], ((2048 + 2003 - 1) << 16) | 2048);
     assert_eq!(bus.regs[&0x7118c], 0);
     assert_eq!(bus.regs[&0x71190], ((720 - 1) << 16) | (1280 - 1));
     assert_eq!(bus.regs[&0x71180], tile.registers_with_order(scaled_pitch, false, true).unwrap().0);
@@ -1039,6 +1041,7 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     assert_eq!(bus.regs[&0x68980], 0);
     assert_eq!(bus.regs[&0x68970], 0);
     assert_eq!(bus.regs[&0x68974], 0);
+    assert_eq!(bus.regs[&0x7102c], 0x14 << 24);
     assert_eq!(bus.regs[&0x71190], ((plan.mode.height - 1) << 16) | (plan.mode.width - 1));
     assert_eq!(bus.regs[&0x71180],linear_control);
     assert_eq!(bus.regs[&0x71240],linear_watermark);
@@ -1187,7 +1190,10 @@ fn psr2_selective_update_aligns_scanlines_and_preserves_clean_and_full() {
 
 #[test]
 fn plane_scaler_aspect_fit_and_rgbx_plane_ctl() {
-    use c10::{PlaneLayout, ScalerPlan, ScalerRect, aspect_fit, write_plane_scaler};
+    use c10::{
+        PlaneLayout, ScalerPlan, ScalerRect, aspect_fit, configure_pipe_chicken, scaler_phase,
+        write_pipe_misc2_bubble, write_plane_scaler,
+    };
     assert_eq!(aspect_fit(2880, 1920, 2880, 1920), Some(ScalerPlan::Native));
     assert_eq!(
         aspect_fit(1280, 720, 2880, 1920),
@@ -1199,22 +1205,37 @@ fn plane_scaler_aspect_fit_and_rgbx_plane_ctl() {
     );
     assert_eq!(aspect_fit(3840, 2160, 2880, 1920), None);
     assert_eq!(aspect_fit(4, 4, 2880, 1920), None);
+    assert_eq!(scaler_phase(1280, 2880), 0x2e38);
+    assert_eq!(scaler_phase(720, 1620), 0x2e38);
     let bgrx = PlaneLayout::Tile4.registers_with_order(5120, false, false).unwrap();
     let rgbx = PlaneLayout::Tile4.registers_with_order(5120, false, true).unwrap();
     assert_eq!(bgrx.1, 40);
     assert_eq!(rgbx.1, 40);
     assert_eq!(rgbx.0 ^ bgrx.0, 1 << 20);
     let mut bus = messages();
+    configure_pipe_chicken(&mut bus, timing::Pipe::A).unwrap();
+    assert_eq!(bus.wells.regs[&0x70038], (1 << 30) | (1 << 15) | (1 << 7));
+    configure_pipe_chicken(&mut bus, timing::Pipe::B).unwrap();
+    assert_eq!(bus.wells.regs[&0x71038], (1 << 30) | (1 << 15) | (1 << 7));
+    write_pipe_misc2_bubble(&mut bus, timing::Pipe::A, false).unwrap();
+    assert_eq!(bus.wells.regs[&0x7002c], 0x14 << 24);
     let rect = ScalerRect { x: 0, y: 150, width: 2880, height: 1620 };
-    write_plane_scaler(&mut bus, timing::Pipe::A, Some(rect)).unwrap();
+    write_plane_scaler(&mut bus, timing::Pipe::A, Some((1280, 720)), Some(rect)).unwrap();
+    assert_eq!(bus.wells.regs[&0x7002c], 0x50 << 24);
     assert_eq!(bus.wells.regs[&0x68180], 0x8200_0000);
+    assert_eq!(bus.wells.regs[&0x68188], 0x2e38);
+    assert_eq!(bus.wells.regs[&0x68194], 0x2e38);
     assert_eq!(bus.wells.regs[&0x68170], 150);
     assert_eq!(bus.wells.regs[&0x68174], (2880 << 16) | 1620);
-    write_plane_scaler(&mut bus, timing::Pipe::B, Some(rect)).unwrap();
+    write_plane_scaler(&mut bus, timing::Pipe::B, Some((1280, 720)), Some(rect)).unwrap();
+    assert_eq!(bus.wells.regs[&0x7102c], 0x50 << 24);
     assert_eq!(bus.wells.regs[&0x68980], 0x8200_0000);
+    assert_eq!(bus.wells.regs[&0x68988], 0x2e38);
+    assert_eq!(bus.wells.regs[&0x68994], 0x2e38);
     assert_eq!(bus.wells.regs[&0x68970], 150);
     assert_eq!(bus.wells.regs[&0x68974], (2880 << 16) | 1620);
-    write_plane_scaler(&mut bus, timing::Pipe::A, None).unwrap();
+    write_plane_scaler(&mut bus, timing::Pipe::A, None, None).unwrap();
+    assert_eq!(bus.wells.regs[&0x7002c], 0x14 << 24);
     assert_eq!(bus.wells.regs[&0x68180], 0);
     assert_eq!(bus.wells.regs[&0x68174], 0);
 }
