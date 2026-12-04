@@ -18,6 +18,9 @@ fn current()->Option<&'static Local> {
     unsafe {pointer.as_ref()}
 }
 extern "C" fn prepare()->u32 {
+    if let Some(cpu)=arch::runtime::current_cpu_index() {
+        arch::runtime::sync_cpu_power_profile(cpu);
+    }
     // Owned native operations keep their unwind boundary on this CPU. Their
     // explicit operation exit consumes a retained request after cleanup.
     if !crate::component_runtime::native_threads_allowed() {
@@ -48,6 +51,9 @@ pub(crate) fn register(scheduler:&'static Local) {
 }
 
 pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
+    if let Some(cpu)=arch::runtime::current_cpu_index() {
+        arch::runtime::sync_cpu_power_profile(cpu);
+    }
     if current().is_none() {return;}
     if crate::ux_trace::scanout_started() {
         let task=current().expect("retained scheduler").current_id().get();

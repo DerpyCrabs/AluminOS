@@ -8,6 +8,17 @@
 #include <stdio.h>
 #include <time.h>
 
+#if defined(__has_builtin)
+#if !__has_builtin(__builtin_ia32_pause) && !__has_builtin(__builtin_arm_yield)
+#if defined(__has_include)
+#if __has_include(<arm_acle.h>)
+#include <arm_acle.h>
+#define ALUMINOS_HAS_ARM_ACLE_YIELD 1
+#endif
+#endif
+#endif
+#endif
+
 
 /* One process-lifetime capture. End closes admission, never waits for writers.
  * Published slots are immutable; unpublished slots are never read by End. */
@@ -107,7 +118,19 @@ struct service {
 };
 static inline void cpu_pause(void)
 {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_ia32_pause)
+   __builtin_ia32_pause();
+#elif __has_builtin(__builtin_arm_yield)
+   __builtin_arm_yield();
+#elif defined(ALUMINOS_HAS_ARM_ACLE_YIELD)
+   __yield();
+#else
    atomic_signal_fence(memory_order_seq_cst);
+#endif
+#else
+   atomic_signal_fence(memory_order_seq_cst);
+#endif
 }
 struct aluminos_nvk_dispatch {struct service *service;void *context;};
 /* Fixed scheduler capacity, not a presumed hardware topology. Services retain
@@ -149,8 +172,12 @@ static int serve(void *argument)
       atomic_store_explicit(&r->done, true, memory_order_release);
       if (!s->pending && !atomic_load_explicit(&s->stopping, memory_order_acquire)) {
          check(mtx_unlock(&s->mutex));
-         for (unsigned i = 0; i < 128; i++) {
-            if (atomic_load_explicit(&s->pending, memory_order_relaxed)) break;
+         /* Real hardware pause (~40-140 cycles on modern x86) makes 32
+          * iterations ~1-2 us: enough for back-to-back dispatches without
+          * burning package power before parking into C-states. */
+         for (unsigned i = 0; i < 32; i++) {
+            if (atomic_load_explicit(&s->pending, memory_order_relaxed) ||
+                atomic_load_explicit(&s->stopping, memory_order_relaxed)) break;
             cpu_pause();
          }
          check(mtx_lock(&s->mutex));
@@ -230,7 +257,9 @@ int32_t aluminos_nvk_dispatch_call_named(struct aluminos_nvk_dispatch *d, const 
    if (profile) profile->posted = profile_now();
    if (s->parked) check(cnd_signal(&s->changed));
    check(mtx_unlock(&s->mutex));
-   for (unsigned i = 0; i < 256; i++) {
+   /* 64 real pauses (~2.5-4.5 us) cover fast cross-home replies while
+    * parking promptly on blocking GPU waits/allocations to save Psys power. */
+   for (unsigned i = 0; i < 64; i++) {
       if (atomic_load_explicit(&r.done, memory_order_acquire)) break;
       cpu_pause();
    }

@@ -89,6 +89,7 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     let s=state();let scheduler=require(s.homes.current());
     let mut service = (s.hooks.service)(scheduler, frames);
     loop {
+        arch::runtime::sync_cpu_power_profile(cpu);
         let observed=s.domain.epoch(cpu);
         if STOP.load(Ordering::Acquire) { break; }
         let mut irq_observed=service.irq_observations();

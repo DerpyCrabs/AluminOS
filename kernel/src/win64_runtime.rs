@@ -213,6 +213,7 @@ static SYNC_ENGINE: spin::Mutex<Option<NtSyncEngine>> = spin::Mutex::new(None);
 static CS_CV_SIGNALS: spin::Mutex<BTreeMap<u64, Arc<AtomicBool>>> = spin::Mutex::new(BTreeMap::new());
 static CV_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
 static ADDR_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
+static INIT_ONCE_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
 static TLS_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 
 fn map_register_waiter(map: &spin::Mutex<BTreeMap<u64, Vec<u64>>>, key: u64, tid: u64) {
@@ -701,6 +702,7 @@ static HEAP_LARGE: spin::Mutex<BTreeMap<u64, HeapBlock>> = spin::Mutex::new(BTre
 static HEAP_LARGE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ADDR_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static CV_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static INIT_ONCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 enum HeapBacking {
     Mapped(OwnedReservation),
@@ -1255,6 +1257,8 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
         while gate.load(Ordering::Acquire) && !worker_exiting(job.tid) {
             if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
                 let _ = home.wait(entry.token(), None, &mut || gate.load(Ordering::Acquire) && !worker_exiting(job.tid));
+            } else if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
             } else {
                 core::hint::spin_loop();
             }
@@ -2884,8 +2888,10 @@ fn retire_process(env: &HostEnv) {
     CS_CV_SIGNALS.lock().clear();
     CV_WAITERS_MAP.lock().clear();
     ADDR_WAITERS_MAP.lock().clear();
+    INIT_ONCE_WAITERS_MAP.lock().clear();
     CV_WAITERS.store(0, Ordering::Release);
     ADDR_WAITERS.store(0, Ordering::Release);
+    INIT_ONCE_WAITERS.store(0, Ordering::Release);
     OPEN_READ_FILES.lock().clear();
     WIN32_HAS_MESSAGES.store(false, Ordering::Release);
     SEH_RAISE_LOGGED.store(0, Ordering::Release);
@@ -3133,7 +3139,7 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) -> bool {
             if worker_exiting(tid) {
                 return false;
             }
-            for _ in 0..32 {
+            for _ in 0..16 {
                 let cur = atom.load(Ordering::Relaxed);
                 if exclusive && cur == 0 {
                     if atom.compare_exchange(0, SRW_LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
@@ -3190,6 +3196,8 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) -> bool {
                 let _ = home.wait(entry.token(), None, &mut || {
                     !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
                 });
+            } else if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
             }
         }
     })
@@ -3253,6 +3261,8 @@ fn wait_single_fast(handle: u64, timeout_ms: u32, tid: u64) -> u32 {
             let _ = home.wait(entry.token(), deadline, &mut || {
                 !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
             });
+        } else if let Some(home) = &home {
+            home.yield_now();
         } else {
             core::hint::spin_loop();
         }
@@ -3421,6 +3431,8 @@ fn wait_multiple_with_fast(handles: &[u64], wait_all: bool, timeout_ms: u32, tid
                 let _ = home.wait(entry.token(), deadline, &mut || {
                     !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
                 });
+            } else if let Some(home) = &home {
+                home.yield_now();
             } else {
                 core::hint::spin_loop();
             }
@@ -3541,6 +3553,8 @@ fn wait_multiple_with_fast(handles: &[u64], wait_all: bool, timeout_ms: u32, tid
                 let _ = home.wait(entry.token(), deadline, &mut || {
                     !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
                 });
+            } else if let Some(home) = &home {
+                home.yield_now();
             } else {
                 core::hint::spin_loop();
             }
@@ -3612,6 +3626,8 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
             let _ = home.wait(entry.token(), deadline, &mut || {
                 !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
             });
+        } else if let Some(home) = &home {
+            home.yield_now();
         } else {
             core::hint::spin_loop();
         }
@@ -5794,6 +5810,8 @@ fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
                 if home.wait(entry.token(), deadline, &mut pending) == aluminos_scheduler::WaitResult::TimedOut {
                     break;
                 }
+            } else if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
             } else {
                 core::hint::spin_loop();
             }
@@ -6284,6 +6302,8 @@ fn sleep_until(env: &HostEnv, tid: u64, deadline: u64) {
             {
                 break;
             }
+        } else if let Some(home) = &home {
+            home.yield_now();
         } else {
             core::hint::spin_loop();
         }
@@ -7491,6 +7511,8 @@ fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32)
                     && !WIN32_HAS_MESSAGES.load(Ordering::Acquire)
                     && !crate::desktop_window::has_pending_input()
             });
+        } else if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
         } else {
             core::hint::spin_loop();
         }
@@ -8640,18 +8662,57 @@ fn win32_init_once_execute_once(
                             true
                         };
                         if ok {
-                            slot.store((ctx_val & !3) | 2, Ordering::Release);
+                            slot.store((ctx_val & !3) | 2, Ordering::SeqCst);
+                            if INIT_ONCE_WAITERS.load(Ordering::SeqCst) != 0 {
+                                let woken = map_wake_waiters(&INIT_ONCE_WAITERS_MAP, init_once as u64, true);
+                                wake_tids(&woken);
+                            }
                             if !context.is_null() {
                                 context.write(ctx_val);
                             }
                             return 1;
                         } else {
-                            slot.store(0, Ordering::Release);
+                            slot.store(0, Ordering::SeqCst);
+                            if INIT_ONCE_WAITERS.load(Ordering::SeqCst) != 0 {
+                                let woken = map_wake_waiters(&INIT_ONCE_WAITERS_MAP, init_once as u64, true);
+                                wake_tids(&woken);
+                            }
                             return 0;
                         }
                     }
                 } else {
-                    core::hint::spin_loop();
+                    let mut changed = false;
+                    for _ in 0..16 {
+                        if (slot.load(Ordering::Acquire) & 3) != 1 {
+                            changed = true;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if changed {
+                        continue;
+                    }
+                    let tid = current_win64_tid(teb_va);
+                    if worker_exiting(tid) {
+                        return 0;
+                    }
+                    let key = init_once as u64;
+                    if let (Some(entry), Ok(home)) = (tid_wait_entry(tid), crate::browser_smp::homes().current()) {
+                        let observed = entry.epoch().load(Ordering::Acquire);
+                        INIT_ONCE_WAITERS.fetch_add(1, Ordering::SeqCst);
+                        map_register_waiter(&INIT_ONCE_WAITERS_MAP, key, tid);
+                        if (slot.load(Ordering::SeqCst) & 3) == 1 {
+                            let _ = home.wait(entry.token(), None, &mut || {
+                                !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed
+                            });
+                        }
+                        map_unregister_waiter(&INIT_ONCE_WAITERS_MAP, key, tid);
+                        INIT_ONCE_WAITERS.fetch_sub(1, Ordering::AcqRel);
+                    } else if let Ok(home) = crate::browser_smp::homes().current() {
+                        home.yield_now();
+                    } else {
+                        core::hint::spin_loop();
+                    }
                 }
             }
         })

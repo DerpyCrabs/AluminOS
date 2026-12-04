@@ -751,3 +751,15 @@ pub(crate) fn cpu_performance_tier(cpu: usize) -> u8 {
 pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
     2
 }
+
+/// Switch CPU HWP between Normal (desktop/CPU benchmarks) and Fullscreen GPU-Priority.
+#[cfg(not(test))]
+pub(crate) fn set_gpu_priority(enabled: bool) {
+    super::hwp::set_gpu_priority(enabled);
+}
+
+/// Lazily apply any pending HWP profile switch on the current logical CPU.
+#[cfg(not(test))]
+pub(crate) fn sync_cpu_power_profile(cpu: usize) {
+    super::hwp::sync_local_if_needed(cpu);
+}

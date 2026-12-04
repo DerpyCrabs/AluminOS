@@ -197,7 +197,12 @@ impl<'a> Provider<'a>{
     pub fn allocation_count(&self)->usize {self.records.len()}
     pub fn allocated_bytes(&self)->u64 {self.records.iter().map(|r|r.buffer.len() as u64).sum()}
     fn set_boost(&mut self,boost:bool)->Result<(),Error>{
-        if self.boosted==boost{return Ok(());}
+        if self.boosted==boost{
+            if boost {
+                self.boost_hold_until=self.host.now_ns().saturating_add(BOOST_HOLD_NS);
+            }
+            return Ok(());
+        }
         let (min,max)=self.memory.slpc_range_mhz;
         if min==0 || min>=max{return Ok(());}
         // Match Linux i915 waitboost (RP0): allow SLPC/PCODE to boost up to the
@@ -206,6 +211,7 @@ impl<'a> Provider<'a>{
         let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
         let queue=self.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let start=self.host.now_ns();
+        let mut spins=0u32;
         loop {
             let sent=gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
                 let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut self.memory.ct,registers:regs};
@@ -223,7 +229,18 @@ impl<'a> Provider<'a>{
             }
             if boost{return Ok(());}
             if self.host.now_ns().wrapping_sub(start)>=100_000_000{return Err(Error::Io(HostError::Denied));}
-            core::hint::spin_loop();
+            if spins < 16 {
+                spins += 1;
+                core::hint::spin_loop();
+            } else if crate::smp_runtime::admitted() {
+                if let Ok(home) = crate::smp_runtime::homes().current() {
+                    aluminos_scheduler::Thread::yield_now(home);
+                } else {
+                    core::hint::spin_loop();
+                }
+            } else {
+                core::hint::spin_loop();
+            }
         }
     }
     fn boost_wait(&mut self,status:i32)->i32{

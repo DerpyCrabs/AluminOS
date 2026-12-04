@@ -80,6 +80,7 @@ pub(crate) fn scanout_requested()->bool{SCANOUT.load(Ordering::Acquire)!=DESKTOP
 pub(crate) fn scanout_exclusive()->bool{SCANOUT.load(Ordering::Acquire)==EXCLUSIVE}
 pub(crate) fn release_scanout(){
     if SCANOUT.compare_exchange(EXCLUSIVE,RESTORING,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+        crate::arch::runtime::set_gpu_priority(false);
         INPUT.with(Option::take);
         push(Update::Resume);
     } else {
@@ -89,7 +90,9 @@ pub(crate) fn release_scanout(){
 pub(crate) fn suspend_scanout(mut retired:impl FnMut()->Result<bool,i32>)->Result<bool,i32>{
     match SCANOUT.load(Ordering::Acquire){
         REQUESTED=>{
-            if retired()?{let _=SCANOUT.compare_exchange(REQUESTED,EXCLUSIVE,Ordering::AcqRel,Ordering::Acquire);}
+            if retired()? && SCANOUT.compare_exchange(REQUESTED,EXCLUSIVE,Ordering::AcqRel,Ordering::Acquire).is_ok(){
+                crate::arch::runtime::set_gpu_priority(true);
+            }
             Ok(true)
         }
         EXCLUSIVE|RESTORING=>Ok(true),

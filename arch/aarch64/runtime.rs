@@ -689,3 +689,11 @@ pub(crate) fn cpu_count() -> usize {
 pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
     2
 }
+
+/// No-op on aarch64; x86_64 switches Intel HWP between normal and GPU-priority profiles.
+#[cfg(not(test))]
+pub(crate) fn set_gpu_priority(_enabled: bool) {}
+
+/// No-op on aarch64; x86_64 lazily applies pending HWP profile transitions per CPU.
+#[cfg(not(test))]
+pub(crate) fn sync_cpu_power_profile(_cpu: usize) {}

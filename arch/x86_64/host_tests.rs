@@ -29,6 +29,8 @@ mod smp_topology;
 mod shootdown;
 #[path = "owned_mapping_tests.rs"]
 mod owned_mapping_tests;
+#[path = "hwp.rs"]
+mod hwp;
 
 #[cfg(target_arch="x86_64")]
 #[path = "tco.rs"]

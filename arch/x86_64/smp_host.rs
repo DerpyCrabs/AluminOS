@@ -445,6 +445,7 @@ fn idle_inner(
         return Err("idle dispatcher admission");
     }
     super::super::hwp::sample_if_requested(cpu);
+    super::super::hwp::sync_local_if_needed(cpu);
     let deadline = super::super::tco::idle_deadline(host.now_ns(), deadline);
     let mask = HostMask(host, Some(host.disable_interrupts()));
     if domain.epoch(cpu) != observed || !irq_observed.is_current() {
