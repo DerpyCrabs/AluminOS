@@ -51,6 +51,11 @@ pub unsafe trait NativeServices {
     /// accesses. No other foreign reference may access this terminated thread.
     /// The native owner must still wait for scheduler departure before freeing.
     unsafe fn release_joined_tcb(&self,_tcb:usize)->Result<()> {Err(Error::Unsupported)}
+    /// # Safety
+    /// Libc transitioned this thread to detached state so no future joiner can
+    /// read its return value or TCB handle. Non-blocking: the native owner
+    /// reclaims TLS/slot only after scheduler departure completes.
+    unsafe fn release_detached_tcb(&self,_tcb:usize)->Result<()> {Err(Error::Unsupported)}
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack>;
     fn spawn(&self,tcb:usize,cookie:usize)->Result<i32>;
     fn validate_current_tcb(&self,tcb:usize)->Result<()>;
@@ -115,6 +120,11 @@ macro_rules! export_threads {
         pub unsafe extern "C" fn aluminos_thread_v1_release_joined(tcb:*mut core::ffi::c_void)->i32 {
             use $crate::NativeServices;
             unsafe{$slot.get().release_joined_tcb(tcb as usize)}.map_or_else(|e|e.errno(),|_|0)
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_thread_v1_release_detached(tcb:*mut core::ffi::c_void)->i32 {
+            use $crate::NativeServices;
+            unsafe{$slot.get().release_detached_tcb(tcb as usize)}.map_or_else(|e|e.errno(),|_|0)
         }
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_libc_v1_PrepareStack(stack:*mut *mut core::ffi::c_void,entry:*mut core::ffi::c_void,arg:*mut core::ffi::c_void,tcb:*mut core::ffi::c_void,bytes:*mut usize,guard:*mut usize,base:*mut *mut core::ffi::c_void)->i32 {

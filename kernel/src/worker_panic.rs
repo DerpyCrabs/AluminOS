@@ -29,10 +29,14 @@ fn owned_operation(clock: arch::time::CounterReader) {
     panic!("deliberate owned secondary worker panic");
 }
 pub(crate) fn exercise(worker: usize, homes: &'static Homes<ClockIrq<'static>>) -> usize {
+    exercise_on(worker, homes, 2, 3)
+}
+pub(crate) fn exercise_on(worker: usize, homes: &'static Homes<ClockIrq<'static>>, panic_cpu: usize, peer_cpu: usize) -> usize {
+    assert_ne!(panic_cpu, peer_cpu);
     let clock = arch::time::CounterReader::for_current().expect("worker counter");
     let scheduler = homes.current().expect("worker home");
     if worker == 0 {
-        assert_eq!(arch::runtime::current_cpu_index(), Some(2));
+        assert_eq!(arch::runtime::current_cpu_index(), Some(panic_cpu));
         assert_eq!(arch::runtime::host_mask_depth(), 0);
         let id = scheduler.current_id().get();
         // This pure owned operation is caught before control returns to the
@@ -48,7 +52,7 @@ pub(crate) fn exercise(worker: usize, homes: &'static Homes<ClockIrq<'static>>) 
         // Return immediately; mlibc performs its normal thread teardown. The
         // failed operation is terminal and never resumed or retried.
     } else if worker == 1 {
-        assert_eq!(arch::runtime::current_cpu_index(), Some(3));
+        assert_eq!(arch::runtime::current_cpu_index(), Some(peer_cpu));
         let start = clock.now_ns().expect("peer clock");
         while !IN_DROP.load(Ordering::Acquire) {
             assert!(clock.now_ns().expect("peer clock").saturating_sub(start) < 5_000_000_000);
@@ -74,7 +78,13 @@ static PTHREAD_PROBE_DONE:AtomicBool=AtomicBool::new(false);
 pub(crate) fn probe_done()->bool{PTHREAD_PROBE_DONE.load(Ordering::Acquire)}
 pub(crate) fn probe_cpu()->usize{arch::runtime::current_cpu_index().expect("pthread probe home")}
 pub(crate) fn probe_work(worker:usize)->usize{
-    match worker {1=>exercise(0,crate::browser_smp::homes()),2=>exercise(1,crate::browser_smp::homes()),_=>0}
+    let panic_cpu = crate::browser_guest::worker_home(1);
+    let peer_cpu = crate::browser_guest::worker_home(2);
+    match worker {
+        1 => exercise_on(0, crate::browser_smp::homes(), panic_cpu, peer_cpu),
+        2 => exercise_on(1, crate::browser_smp::homes(), panic_cpu, peer_cpu),
+        _ => 0,
+    }
 }
 pub(crate) fn probe_drive(){
     // The Browser owner has no executor work before engine entry. Yield once,
@@ -83,10 +93,10 @@ pub(crate) fn probe_drive(){
     // to the mutex/condition fixture under round-robin TCG.
     crate::browser_smp::homes().current().expect("probe owner").yield_now();
 }
-pub(crate) fn report_pthreads(report:aluminos_libc_thread_runtime::smp_probe::Report){
-    assert_eq!(arch::runtime::current_cpu_index(),Some(0));assert_eq!(report.homes,[1,2,3,1]);assert_eq!(report.sync_rounds,1024);
+pub(crate) fn report_pthreads(report:aluminos_libc_thread_runtime::smp_probe::Report, expected_homes:[usize;4]){
+    assert_eq!(arch::runtime::current_cpu_index(),Some(0));assert_eq!(report.homes,expected_homes);assert_eq!(report.sync_rounds,1024);
     assert!(report.condition_waits>0&&TERMINATED.load(Ordering::Acquire)&&PEER.load(Ordering::Acquire));assert_eq!(DROPS.load(Ordering::Acquire),1);
-    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits={} joins=4",report.condition_waits));
-    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4"));
+    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes={},{},{},{} tls=isolated mutex-turns=1024 condition-waits={} joins=4",expected_homes[0],expected_homes[1],expected_homes[2],expected_homes[3],report.condition_waits));
+    crate::browser_guest::smp_log(format_args!("AluminOS: SMP-WORKER-PANIC PASS home={} caught=1 drops=1 peer={}-progress terminal=returned-to-pthread joins=4",expected_homes[1],expected_homes[2]));
     PTHREAD_PROBE_DONE.store(true,Ordering::Release);
 }

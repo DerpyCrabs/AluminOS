@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <AluminOSNativeRuntime/NativeComponent.h>
+#include <AK/Atomic.h>
 #include <AK/ScopeGuard.h>
+#include <AK/Time.h>
+#include <time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/Timer.h>
@@ -65,6 +68,50 @@ uint32_t current_process_probe()
     manager.remove_all_processes();
     Core::ThreadEventQueue::current().process();
     if (starts != 2 || exits != 2) return 113;
+    // Regression: remove_all_processes() must retire WebContent before helper
+    // servers (e.g. Compositor) and pump the owner loop so in-flight sync work
+    // completes without EPIPE or join timeout.
+    {
+        Atomic<bool> server_stopped { false };
+        Atomic<bool> client_saw_live_server { false };
+        Atomic<bool> owner_replied { false };
+        auto owner_loop = Core::EventLoop::current_weak();
+        class OrderedService final : public AluminOS::ComponentService {
+        public:
+            OrderedService(NonnullOwnPtr<IPC::Transport> transport, Function<void()> on_stop)
+                : m_transport(move(transport)), m_on_stop(move(on_stop)) { }
+            void shutdown() override { m_on_stop(); m_transport->close(); }
+        private:
+            NonnullOwnPtr<IPC::Transport> m_transport;
+            Function<void()> m_on_stop;
+        };
+        Process::set_native_factory([&](ProcessType type, Core::ProcessSpawnOptions const&, IPC::TransportHandle handle)
+            -> ErrorOr<NonnullOwnPtr<AluminOS::NativeComponent>> {
+            return AluminOS::NativeComponent::start([type, handle = move(handle), &server_stopped, &client_saw_live_server, &owner_replied, owner_loop]() mutable -> AluminOS::NativeComponent::InitResult {
+                return make<OrderedService>(TRY(handle.create_transport()), [type, &server_stopped, &client_saw_live_server, &owner_replied, owner_loop] {
+                    if (type == ProcessType::WebContent) {
+                        client_saw_live_server.store(!server_stopped.load(AK::MemoryOrder::memory_order_acquire), AK::MemoryOrder::memory_order_release);
+                        if (auto owner = owner_loop->take(); owner)
+                            owner->deferred_invoke([&owner_replied] { owner_replied.store(true, AK::MemoryOrder::memory_order_release); });
+                        auto deadline = MonotonicTime::now() + AK::Duration::from_seconds(1);
+                        while (!owner_replied.load(AK::MemoryOrder::memory_order_acquire) && MonotonicTime::now() < deadline) {
+                            timespec ts { 0, 1000000 };
+                            nanosleep(&ts, nullptr);
+                        }
+                    } else if (type == ProcessType::Compositor) {
+                        server_stopped.store(true, AK::MemoryOrder::memory_order_release);
+                    }
+                });
+            }, 2 * MiB);
+        });
+        WebView::ProcessManager ordered;
+        auto server = MUST(Process::spawn_with_transport(ProcessType::Compositor, {}, false));
+        auto client = MUST(Process::spawn_with_transport(ProcessType::WebContent, {}, false));
+        ordered.add_process(move(server.process));
+        ordered.add_process(move(client.process));
+        ordered.remove_all_processes();
+        if (!client_saw_live_server.load() || !owner_replied.load() || !server_stopped.load()) return 114;
+    }
     fprintf(stderr, "current-process: upstream-manager=verified native-components=2 monotonic-child-ids=verified unix-sockets=0 fabricated-pids=0 exit-removal=verified\n");
     return 0;
 }

@@ -16,7 +16,9 @@ fn validate_topology_with_admission(serial: &str, cpus: usize, online: bool) -> 
         expected.push(format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"));
     }
     expected.push(format!("AluminOS: SMP PASS cpus={cpus}"));
-    let observed: Vec<_> = serial.lines().filter(|line| line.starts_with("AluminOS: SMP ")).collect();
+    let observed: Vec<_> = serial.lines().filter(|line| {
+        line.starts_with("AluminOS: SMP ") && !line.starts_with("AluminOS: SMP TIERS ")
+    }).collect();
     if !serial.ends_with('\n') || serial.contains("FAIL") || observed != expected {
         return Err("missing, failed, duplicate or reordered per-CPU SMP evidence".into());
     }
@@ -55,6 +57,8 @@ mod tests {
         }
         assert!(validate(&valid.replace("timer=true", "timer=false")).is_err());
         assert!(validate(&valid.replace("sgi=true", "sgi=false")).is_err());
+        let with_tiers = format!("AluminOS: SMP TIERS cpus=4 p=0 e=4 lpe=0 web_home=Some(3)\n{valid}");
+        assert!(validate(&with_tiers).is_ok());
     }
 }
 
@@ -449,7 +453,7 @@ fn validate_browser_owner_mode(serial: &str, stress: bool) -> Result<(), String>
     if serial.lines().filter(|line|*line==console).count()!=1{return Err("missing concurrent console progress evidence".into());}
     let sync="AluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024";
     if serial.lines().filter(|line|*line==sync).count()!=1{return Err("missing actual pthread mutex/condition evidence".into());}
-    validate_browser_threads(serial, &[1,2,3,1], 64)?;
+    validate_browser_threads(serial, &[&[1,2,1,2], &[1,2,3,1]], 64)?;
     let idle:Vec<_>=serial.lines().filter(|l|l.starts_with("AluminOS: SMP-BROWSER-IDLE ")).collect();
     if idle.len()!=1{return Err("missing primary browser WFI/SGI evidence".into());}
     let (wfi,sgi)=idle[0].strip_prefix("AluminOS: SMP-BROWSER-IDLE wfi=").and_then(|s|s.split_once(" sgi=")).ok_or("invalid primary idle counts")?;
@@ -458,19 +462,25 @@ fn validate_browser_owner_mode(serial: &str, stress: bool) -> Result<(), String>
     Ok(())
 }
 
-fn validate_browser_threads(serial: &str, homes: &[usize;4], remote_notify: u64) -> Result<(),String>{
+fn validate_browser_threads(serial: &str, allowed_homes: &[&[usize;4]], remote_notify: u64) -> Result<(),String>{
     let notification="AluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true";
     if serial.lines().filter(|line|*line==notification).count()!=1{return Err("missing distinct enqueue/source wake regression".into());}
     let workers:Vec<_>=serial.lines().filter(|l|l.starts_with("AluminOS: SMP-BROWSER-WORKER ")).collect();
     if workers.len()!=4{return Err("missing or duplicate actual browser workers".into());}
-    let mut tls_seen=Vec::new();let mut ids=Vec::new();
+    let mut tls_seen=Vec::new();let mut ids=Vec::new();let mut actual_homes=[0usize;4];
     for (id,line) in workers.iter().enumerate(){
-        let prefix=format!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls=",homes[id]);
-        let (tls,identity)=line.strip_prefix(&prefix).and_then(|s|s.strip_suffix(" rounds=128")).and_then(|s|s.split_once(" identity=")).ok_or("invalid browser worker placement")?;
+        let prefix=format!("AluminOS: SMP-BROWSER-WORKER id={id} home=");
+        let (home_str,rest)=line.strip_prefix(&prefix).and_then(|s|s.split_once(" tls=")).ok_or("invalid browser worker placement")?;
+        let home=home_str.parse::<usize>().map_err(|_|"invalid browser worker home")?;
+        actual_homes[id]=home;
+        let (tls,identity)=rest.strip_suffix(" rounds=128").and_then(|s|s.split_once(" identity=")).ok_or("invalid browser worker placement")?;
         let tls=tls.parse::<u64>().map_err(|_|"invalid browser TLS")?;
         let identity=identity.parse::<u64>().map_err(|_|"invalid browser identity")?;
         if tls==0 || identity==0 || tls_seen.contains(&tls) || ids.contains(&identity){return Err("nonexclusive browser worker TLS/identity".into());}
         tls_seen.push(tls);ids.push(identity);
+    }
+    if !allowed_homes.iter().any(|expected| *expected == &actual_homes) {
+        return Err("invalid browser worker placement".into());
     }
     let executor:Vec<_>=serial.lines().filter(|l|l.starts_with("AluminOS: SMP-BROWSER-EXECUTOR ")).collect();
     if executor.len()!=1{return Err("missing or duplicate real browser executor".into());}
@@ -491,6 +501,11 @@ mod browser_owner_tests {
         serial+="AluminOS: SMP-HTTP-TERMINAL PASS published-before-notify=true\nAluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true\nAluminOS: SMP-HTTP-OWNER PASS worker=2 owner=0 headers=1 bytes=54 finish=1 nested=true\nAluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished\nAluminOS: SMP-HTTP-WORKER joined cpu=2 exit=42\nAluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained\nAluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=64 waits=64\nAluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true\nAluminOS: SMP-BROWSER-IDLE wfi=64 sgi=64\nAluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024\nAluminOS: SMP-BROWSER-CONSOLE PASS stdout=peer diagnostic=held progress=true\n";
         for id in 0..4{serial+=&format!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128\n",1+id%3,100+id,200+id);}
         assert!(validate_browser_owner(&serial).is_ok());
+        // With web_home=Some(3) reserving CPU 3, general browser workers round-robin across CPUs 1 and 2.
+        let reserved_web = serial
+            .replace("id=2 home=3", "id=2 home=1")
+            .replace("id=3 home=1", "id=3 home=2");
+        assert!(validate_browser_owner(&reserved_web).is_ok());
         let stress_marker="AluminOS: SMP-HTTP-STRESS PASS requests=10000 complete=8971 cancelled=997 shutdown=32 terminals=10000 owner=0";
         let stress=String::from("AluminOS: SMP-HTTP-EXT4 PASS batch=0 readers=2 joined=2\nAluminOS: SMP-HTTP-HEAP warm=100 peak=300 retired=110\n")+&serial.replace("AluminOS: SMP-HTTP-OWNER-PANIC PASS worker=2 owner=0 unwind=true destroyed=true peers=0,1,3 terminal=8 rejected=true",stress_marker)
             .replace("SMP-HTTP-WORKER joined cpu=2 exit=42","SMP-HTTP-WORKER joined cpu=2 exit=0");
@@ -842,7 +857,6 @@ mod x86_scheduler_tests{
 pub fn validate_x86_browser(serial:&str)->Result<(),String>{
     validate_x86_cpus(serial)?;
     for marker in ["AluminOS: SMP BEGIN cpus=4","AluminOS: SMP-HOST STARTED cpus=4 primary-runtime=retained mappings=shared roots=admitted",
-        "AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4",
         "AluminOS: SMP-RESPONSE-CONSOLE PASS owner=0 peer=2 contended=true headers=retained",
         "AluminOS: SMP-EXECUTOR NOTIFY source=2 owner=0 after-publication=true wake=ipi"]{
         if serial.lines().filter(|line|*line==marker).count()!=1{return Err(format!("missing/duplicate preserved SMP evidence: {marker}"));}
@@ -859,13 +873,20 @@ pub fn validate_x86_browser(serial:&str)->Result<(),String>{
         if (f[3]=="phase=fixture" && position>=joined)||(f[3]=="phase=browser" && (position<=joined||position<=panic)){return Err("pthread entry crossed its joined phase".into());}
         if f[3]=="phase=fixture" {if !fixture_tcbs.insert(tcb){return Err("duplicate live fixture TLS".into());}fixture_homes.push(home);} else {browser_workers+=1;}
     }
-    // Preserve the archive's existing engine parallelism. All APs are proved by
-    // the real public-pthread fixture, with its own phase and joined footer.
+    // Accept both legacy all-AP fixture [1,1,2,3] and web_home-reserved [1,1,2,2].
     fixture_homes.sort_unstable();
-    if fixture_homes!=[1,1,2,3]||browser_workers==0{return Err("missing all-AP pthread fixture or preserved Browser worker".into());}
+    let (expected_homes, expected_peer) = match fixture_homes.as_slice() {
+        [1, 1, 2, 3] => ("1,2,3,1", "3"),
+        [1, 1, 2, 2] => ("1,2,1,2", "1"),
+        _ => return Err("missing all-AP pthread fixture or preserved Browser worker".into()),
+    };
+    if browser_workers==0{return Err("missing all-AP pthread fixture or preserved Browser worker".into());}
+    let panic_marker = format!("AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer={expected_peer}-progress terminal=returned-to-pthread joins=4");
+    if serial.lines().filter(|line|*line==panic_marker).count()!=1{return Err(format!("missing/duplicate preserved SMP evidence: {panic_marker}"));}
     let probe:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: SMP-PTHREAD-PROBE ")).collect();
     if probe.len()!=1{return Err("missing or duplicate public pthread fixture".into());}
-    let count=probe[0].strip_prefix("AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits=").and_then(|s|s.strip_suffix(" joins=4")).and_then(|s|s.parse::<u64>().ok());
+    let probe_prefix = format!("AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes={expected_homes} tls=isolated mutex-turns=1024 condition-waits=");
+    let count=probe[0].strip_prefix(&probe_prefix).and_then(|s|s.strip_suffix(" joins=4")).and_then(|s|s.parse::<u64>().ok());
     if count.is_none_or(|v|v==0){return Err("incomplete mlibc mutex/condition/join fixture".into());}Ok(())
 }
 
@@ -880,6 +901,12 @@ mod preserved_smp_tests{
         s+="AluminOS: SMP-PTHREAD-PROBE PASS owner=0 children=4 homes=1,2,3,1 tls=isolated mutex-turns=1024 condition-waits=30 joins=4\nAluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=3-progress terminal=returned-to-pthread joins=4\nAluminOS: SMP-PTHREAD ENTRY phase=browser home=2 id=5 tcb=0x1000 tls=validated\nAluminOS: SMP-EXECUTOR NOTIFY source=2 owner=0 after-publication=true wake=ipi\n";
         s+="AluminOS: SMP-RESPONSE-CONSOLE PASS owner=0 peer=2 contended=true headers=retained\n";
         validate_x86_browser(&s).unwrap();
+        let reserved = s
+            .replace("home=3 id=3", "home=1 id=3")
+            .replace("home=1 id=4", "home=2 id=4")
+            .replace("homes=1,2,3,1", "homes=1,2,1,2")
+            .replace("peer=3-progress", "peer=1-progress");
+        validate_x86_browser(&reserved).unwrap();
         for (old,new) in [("home=3 id=3","home=2 id=3"),("tcb=0x3000","tcb=0x2000"),("source=2","source=0"),("joins=4","joins=1"),("tls=validated","tls=unknown"),("timer=2","timer=0"),("condition-waits=30","condition-waits=0"),("phase=browser","phase=fixture")]{assert!(validate_x86_browser(&s.replace(old,new)).is_err(),"{old}");}
         for row in s.lines(){assert!(validate_x86_browser(&s.replace(&format!("{row}\n"),"")).is_err(),"{row}");}
     }

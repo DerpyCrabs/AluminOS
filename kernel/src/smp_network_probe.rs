@@ -47,6 +47,7 @@ pub(crate) struct Primary {
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
     state: crate::input_guest::State,
     announced: bool,
+    settled: bool,
     complete: bool,
     batches: u64,
     presents: u64,
@@ -57,7 +58,7 @@ impl Primary {
         let _mask = crate::virtio_device::Mask::new(host);
         let mut state = crate::input_guest::State::new().map_err(|_| "input scene")?;
         display.present(state.render()).map_err(|_| "input baseline")?;
-        Ok(Self { display, devices, state, announced: false, complete: false, batches: 0, presents: 0 })
+        Ok(Self { display, devices, state, announced: false, settled: false, complete: false, batches: 0, presents: 0 })
     }
     fn poll(&mut self, host: &'static BootstrapHost) -> bool {
         use aluminos_input::InputSource;
@@ -78,6 +79,10 @@ impl Primary {
             let _mask = crate::virtio_device::Mask::new(host);
             if self.display.present(self.state.render()).is_err() { return false; }
             self.presents += 1;
+        }
+        if !self.settled && self.state.pointer_settled() {
+            self.settled = true;
+            crate::smp_foreign::diagnostic(format_args!("AluminOS: input pointer settled"));
         }
         if self.state.complete() {
             self.complete = true;

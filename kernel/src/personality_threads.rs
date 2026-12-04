@@ -126,6 +126,9 @@ impl Backend {
     pub(crate) fn preferred_worker_home(&self) -> usize {
         self.placement.worker(0)
     }
+    pub(crate) fn worker_home(&self, index: usize) -> usize {
+        self.placement.worker(index)
+    }
     pub(crate) fn reset_worker_sequence(&self, start: usize) {
         self.next_worker.store(start, Ordering::Relaxed);
     }
@@ -442,6 +445,40 @@ unsafe impl NativeServices for Backend {
             if self.host.now_ns()>=deadline{return Err(Error::Busy);}
             self.scheduler().wait(&self.reclaimed,Some(deadline),&mut || still_registered());
         }
+    }
+    unsafe fn release_detached_tcb(&self,tcb:usize)->Result<()> {
+        self.check("native-threads/release-detached/context");admit_mapping(self.hooks.mapping_stack)?;
+        let deadline=self.host.now_ns().saturating_add(5_000_000_000);
+        let (home,retired)=loop {
+          let released={
+            let _mask=Mask::new(self.host);
+            match self.with_record(tcb,|r|{
+                if r.prepared.is_some() || r.released {return Err(Error::Denied);}
+                r.released=true;
+                Ok((r.home,!r.published && r.handle.is_none()))
+            }) {
+                Err(Error::Denied) if self.initial.lock().as_ref().is_some_and(|i|i.tls.tcb_pointer()==tcb) => {
+                    return Ok(());
+                }
+                other => other,
+            }
+          };
+          match released {
+            Ok(value)=>break value,
+            Err(Error::Busy) if self.host.now_ns()<deadline=>{self.scheduler().yield_now();},
+            Err(error)=>return Err(error),
+          }
+        };
+        self.pending_release[home].fetch_add(1, Ordering::Release);
+        if retired {
+            let current_home = self.scheduler().target().cpu().unwrap_or(0);
+            if home == current_home {
+                let _ = self.reap();
+            } else if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler {
+                let _ = homes.notify_home(home);
+            }
+        }
+        Ok(())
     }
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack> {
         self.check("native-threads/prepare_stack/context");admit_mapping(self.hooks.mapping_stack)?;

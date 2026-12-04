@@ -119,6 +119,7 @@ class Interaction(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'guest failure'):
                 check_guest('shell-start status=0\n'+failure)
         check_guest('shell-start status=0')
+        check_guest('AluminOS: SMP-WORKER-PANIC PASS home=2 caught=1 drops=1 peer=1-progress terminal=returned-to-pthread joins=4\n')
         for codes in ((0, None), (None, 1)):
             with self.assertRaises(RuntimeError): check_guest('', *codes)
 

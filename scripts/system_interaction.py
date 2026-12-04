@@ -109,9 +109,9 @@ def capture_derpbird_inspector(capture, directory, deadline, progress):
     # Compare against this boot's split frame so pre-existing chrome cannot satisfy the oracle.
     from oracle import parse_ppm
     _, _, before = parse_ppm((directory/'derpbird-split.ppm').read_bytes())
-    background = bytes.fromhex('202224')
-    underline = bytes.fromhex('9cbaad') * 24
-    selected_tab = bytes.fromhex('2b3330') * 24
+    background = bytes.fromhex('1c1c1f')
+    underline = bytes.fromhex('68b9ff') * 24
+    selected_tab = bytes.fromhex('252529') * 24
     baseline = before.count(background)
     while time.monotonic() < deadline:
         progress()

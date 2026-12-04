@@ -1069,6 +1069,34 @@ class AssignmentTests(unittest.TestCase):
                 exercise_input(qmp,'input',lambda:'AluminOS: SMP-FOREIGN error="input baseline"\n',monotonic()+1)
         qmp.call.assert_not_called()
 
+    def test_input_diagnostic_waits_for_pointer_settled_before_keyboard_events(self):
+        from runtime_diagnostics import exercise_input
+        from time import monotonic
+        import json as _json
+        commands = [{'execute': 'input-send-event', 'arguments': {'events': [{'idx': i}]}} for i in range(13)]
+        serial_lines = ['AluminOS: INPUT ready keyboard=1 pointer=1']
+        sent = []
+        class FakeQmp:
+            def call(self, execute, arguments):
+                idx = arguments['events'][0]['idx']
+                sent.append(idx)
+                if idx == 8:
+                    serial_lines.append('AluminOS: input pointer settled')
+                if idx == 12:
+                    serial_lines.append('AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220')
+        with patch('runtime_diagnostics.subprocess.check_output', return_value=_json.dumps(commands).encode()):
+            exercise_input(FakeQmp(), 'input', lambda: '\n'.join(serial_lines) + '\n', monotonic() + 2)
+        self.assertEqual(sent, list(range(13)))
+        # Without the settled marker, keyboard event index 9 must not be sent.
+        blocked_sent = []
+        class BlockingQmp:
+            def call(self, execute, arguments):
+                blocked_sent.append(arguments['events'][0]['idx'])
+        with patch('runtime_diagnostics.subprocess.check_output', return_value=_json.dumps(commands).encode()):
+            with self.assertRaisesRegex(TimeoutError, 'input pointer settled'):
+                exercise_input(BlockingQmp(), 'input', lambda: 'AluminOS: INPUT ready keyboard=1 pointer=1\n', monotonic() + 0.05)
+        self.assertEqual(blocked_sent, list(range(9)))
+
     def test_network_diagnostic_requires_this_boot_response(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)

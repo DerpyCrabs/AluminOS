@@ -113,7 +113,18 @@
  ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)
 --- a/Libraries/LibWebView/ProcessManager.cpp
 +++ b/Libraries/LibWebView/ProcessManager.cpp
-@@ -111,6 +111,9 @@
+@@ -12,6 +12,10 @@
+ #include <LibCore/System.h>
+ #include <LibIPC/Connection.h>
+ #include <LibWebView/ProcessManager.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AK/Time.h>
++#    include <time.h>
++#endif
+
+ namespace WebView {
+
+@@ -111,6 +115,9 @@
  {
      verify_event_loop();
      auto pid = process.pid();
@@ -123,7 +134,7 @@
      u64 child_id = 0;
      if (process.type() != ProcessType::Browser) {
          VERIFY(m_next_child_id < NumericLimits<u64>::max());
-@@ -119,6 +122,15 @@
+@@ -119,6 +126,15 @@
      process.did_register({}, child_id);
      on_process_added(process);
      VERIFY(m_processes.set(child_id, move(process)) == AK::HashSetResult::InsertedNewEntry);
@@ -139,7 +150,7 @@
      VERIFY(m_child_ids_by_pid.set(pid, child_id) == AK::HashSetResult::InsertedNewEntry);
      m_statistics.processes.append(make<Core::Platform::ProcessInfo>(pid));
      m_process_monitor.add_process(pid);
-@@ -134,6 +146,14 @@
+@@ -134,6 +150,14 @@
          return Error::from_errno(ESRCH);
      // NB: The process is still in the table, so its exit has not been handled yet. On POSIX it has not been reaped,
      //     and on Windows its Process keeps the handle open, so its PID cannot belong to another process yet.
@@ -153,7 +164,65 @@
 +#endif
      return Core::Process::terminate_process(process->pid(), mode);
  }
- 
+
+@@ -201,6 +225,57 @@
+ {
+     verify_event_loop();
+
++#ifdef AK_OS_ALUMINOS
++    m_forced_exit_timers.clear();
++    // Native components share one address space and can still have in-flight
++    // synchronous IPC requests to Browser or helper servers. Retire clients
++    // before the servers they depend on, pumping Browser's event loop so
++    // in-flight sync IPC completes instead of hitting EPIPE or deadlocking.
++    auto stop_phase = [this](auto matches) {
++        Vector<u64> phase_ids;
++        for (auto const& entry : m_processes) {
++            if (entry.value.native_component() && matches(entry.value.type()))
++                phase_ids.append(entry.key);
++        }
++        if (phase_ids.is_empty())
++            return;
++        for (auto child_id : phase_ids) {
++            if (auto process = m_processes.get(child_id); process.has_value()) {
++                if (auto* native = process->native_component()) {
++                    native->on_exit({});
++                    native->request_stop();
++                }
++            }
++        }
++        auto deadline = MonotonicTime::now() + AK::Duration::from_seconds(2);
++        auto& loop = Core::EventLoop::current();
++        while (MonotonicTime::now() < deadline) {
++            bool all_finished = true;
++            for (auto child_id : phase_ids) {
++                auto process = m_processes.get(child_id);
++                if (process.has_value() && process->native_component() && !process->native_component()->finished()) {
++                    all_finished = false;
++                    break;
++                }
++            }
++            if (all_finished)
++                break;
++            if (!loop.pump(Core::EventLoop::WaitMode::PollForEvents)) {
++                timespec ts { 0, 1000000 };
++                nanosleep(&ts, nullptr);
++            }
++        }
++        for (auto child_id : phase_ids) {
++            if (auto process = m_processes.take(child_id); process.has_value()) {
++                if (auto connection = process->client<IPC::ConnectionBase>())
++                    connection->shutdown();
++            }
++        }
++    };
++    stop_phase([](ProcessType type) { return type == ProcessType::WebContent; });
++    stop_phase([](ProcessType type) { return type == ProcessType::MediaServer || type == ProcessType::ImageDecoder; });
++    stop_phase([](ProcessType) { return true; });
++#endif
+     // NB: Shutting down a connection runs its die() handler, which looks up its process, for example to end a worker
+     //     that did not notice the connection closing. Shut the connections down while the table is intact.
+     Vector<u64> child_ids;
 --- a/Libraries/LibWebView/ProcessMonitor.cpp
 +++ b/Libraries/LibWebView/ProcessMonitor.cpp
 @@ -6,7 +6,7 @@

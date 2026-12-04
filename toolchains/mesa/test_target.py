@@ -1,8 +1,8 @@
 import unittest
 from build_target import (
     verify_machines, verify_symbols, enable_intel_compiler, INTEL_ARCHIVES,
-    native_isl_drm, native_fossilize_header, native_disk_cache_os,
-    native_disk_cache_source, native_u_thread_source,
+    native_isl_drm, native_fossilize_header, native_fossilize_source,
+    native_disk_cache_os, native_disk_cache_source, native_u_thread_source,
 )
 
 
@@ -67,6 +67,7 @@ class NativeDiskCache(unittest.TestCase):
         adapted_h = native_fossilize_header(header)
         self.assertIn('defined(HAVE_FLOCK) || defined(__aluminos__)', adapted_h)
         self.assertIn('aluminos_dat_flushed', adapted_h)
+        self.assertIn('bool aluminos_loaded;', adapted_h)
         for bad in ('', header + header):
             with self.assertRaises(ValueError): native_fossilize_header(bad)
         os_c = (
@@ -92,6 +93,384 @@ class NativeDiskCache(unittest.TestCase):
         self.assertIn('!defined(__aluminos__)', native_u_thread_source(ut_c))
         for bad in ('', ut_c + ut_c):
             with self.assertRaises(ValueError): native_u_thread_source(bad)
+
+    def test_fossilize_lazy_load_skips_probe_and_loads_once(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+
+        header_in = (
+            '#define _GNU_SOURCE\n'
+            '#pragma once\n'
+            '#ifdef HAVE_FLOCK\n#define FOZ_DB_UTIL 1\n#endif\n'
+            '#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
+            '#define FOZ_MAX_DBS 9\n'
+            '#define FOSSILIZE_BLOB_HASH_LENGTH 40\n'
+            '#define BLAKE3_KEY_LEN 32\n'
+            '#define BLAKE3_HEX_LEN 65\n'
+            'enum { FOSSILIZE_COMPRESSION_NONE = 1 };\n'
+            'typedef int simple_mtx_t;\n'
+            '#define SIMPLE_MTX_INITIALIZER 0\n'
+            'static inline void simple_mtx_lock(simple_mtx_t *m) { (void)m; }\n'
+            'static inline void simple_mtx_unlock(simple_mtx_t *m) { (void)m; }\n'
+            'extern unsigned g_pread_calls, g_pwrite_calls;\n'
+            'static inline ssize_t tracked_pread(int fd, void *buf, size_t count, off_t offset) { g_pread_calls++; return pread(fd, buf, count, offset); }\n'
+            'static inline ssize_t tracked_pwrite(int fd, const void *buf, size_t count, off_t offset) { g_pwrite_calls++; return pwrite(fd, buf, count, offset); }\n'
+            '#define pread tracked_pread\n'
+            '#define pwrite tracked_pwrite\n'
+            'struct hash_table_u64;\n'
+            'struct foz_payload_header { uint32_t payload_size, format, crc, uncompressed_size; };\n'
+            'struct foz_db_entry { uint8_t file_idx; uint8_t key[BLAKE3_KEY_LEN]; uint64_t offset; struct foz_payload_header header; };\n'
+            'struct foz_dbs_list_updater { int thrd; };\n'
+            'struct foz_db {\n'
+            '   FILE *file[FOZ_MAX_DBS];\n'
+            '   FILE *db_idx;\n'
+            '   simple_mtx_t mtx;\n'
+            '   simple_mtx_t flock_mtx;\n'
+            '   void *mem_ctx;\n'
+            '   struct hash_table_u64 *index_db;\n'
+            '   bool alive;\n'
+            '   const char *cache_path;\n'
+            '   struct foz_dbs_list_updater updater;\n'
+            '};\n'
+        )
+        source_in = r'''#define _GNU_SOURCE
+#include "fossilize_db.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+static unsigned g_index_updates = 0;
+unsigned g_pread_calls = 0;
+unsigned g_pwrite_calls = 0;
+
+static void *ralloc_context(void *p) { (void)p; return calloc(1, 1); }
+static void ralloc_free(void *p) { free(p); }
+#define ralloc(ctx, type) ((type *)calloc(1, sizeof(type)))
+
+struct hash_table_u64 { uint64_t keys[16]; struct foz_db_entry *vals[16]; size_t len; };
+static struct hash_table_u64 *_mesa_hash_table_u64_create(void *p) { (void)p; return calloc(1, sizeof(struct hash_table_u64)); }
+static void _mesa_hash_table_u64_destroy(struct hash_table_u64 *ht) {
+   for (size_t i = 0; i < ht->len; i++) free(ht->vals[i]);
+   free(ht);
+}
+static struct foz_db_entry *_mesa_hash_table_u64_search(struct hash_table_u64 *ht, uint64_t k) {
+   for (size_t i = 0; i < ht->len; i++) if (ht->keys[i] == k) return ht->vals[i];
+   return NULL;
+}
+static void _mesa_hash_table_u64_insert(struct hash_table_u64 *ht, uint64_t k, struct foz_db_entry *e) {
+   assert(ht->len < 16);
+   ht->keys[ht->len] = k;
+   ht->vals[ht->len++] = e;
+}
+static uint64_t truncate_hash_to_64bits(const uint8_t *k) {
+   uint64_t v = 0;
+   for (int i = 0; i < 8; i++) v = (v << 8) | k[i];
+   return v;
+}
+static void _mesa_blake3_format(char out[BLAKE3_HEX_LEN], const uint8_t *k) {
+   static const char hex[] = "0123456789abcdef";
+   for (int i = 0; i < 20; i++) {
+      out[i * 2] = hex[k[i] >> 4];
+      out[i * 2 + 1] = hex[k[i] & 0xf];
+   }
+   memset(out + 40, '0', BLAKE3_HEX_LEN - 41);
+   out[BLAKE3_HEX_LEN - 1] = '\0';
+}
+static void _mesa_blake3_hex_to_blake3(uint8_t out[BLAKE3_KEY_LEN], const char *hex) {
+   memset(out, 0, BLAKE3_KEY_LEN);
+   for (int i = 0; i < 20; i++) {
+      char buf[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
+      out[i] = (uint8_t)strtoul(buf, NULL, 16);
+   }
+}
+static uint32_t util_hash_crc32(const void *p, size_t n) {
+   const uint8_t *b = p; uint32_t h = 1;
+   for (size_t i = 0; i < n; i++) h = h * 33u + b[i];
+   return h ? h : 1;
+}
+
+static void
+update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
+{
+   g_index_updates++;
+   uint64_t offset = (uint64_t)ftell(db_idx);
+   fseek(db_idx, 0, SEEK_END);
+   uint64_t len = (uint64_t)ftell(db_idx);
+   fseek(db_idx, (long)offset, SEEK_SET);
+   while (offset + FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header) + sizeof(uint64_t) <= len) {
+      char hash_str[BLAKE3_HEX_LEN] = {0};
+      struct foz_payload_header hdr;
+      uint64_t cache_offset = 0;
+      if (fread(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, db_idx) != FOSSILIZE_BLOB_HASH_LENGTH) break;
+      if (fread(&hdr, 1, sizeof(hdr), db_idx) != sizeof(hdr)) break;
+      if (fread(&cache_offset, 1, sizeof(cache_offset), db_idx) != sizeof(cache_offset)) break;
+      offset += FOSSILIZE_BLOB_HASH_LENGTH + sizeof(hdr) + sizeof(cache_offset);
+      struct foz_db_entry *e = ralloc(foz_db->mem_ctx, struct foz_db_entry);
+      e->header = hdr;
+      e->file_idx = (uint8_t)file_idx;
+      e->offset = cache_offset;
+      _mesa_blake3_hex_to_blake3(e->key, hash_str);
+      _mesa_hash_table_u64_insert(foz_db->index_db, truncate_hash_to_64bits(e->key), e);
+   }
+}
+
+static const uint8_t magic_hdr[16] = "FOSSILIZE_MAGIC";
+
+static bool
+load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx, bool read_only)
+{
+   fseek(db_idx, 0, SEEK_END);
+   size_t len = (size_t)ftell(db_idx);
+   rewind(db_idx);
+   if (len == 0) {
+      fwrite(magic_hdr, 1, sizeof(magic_hdr), foz_db->file[file_idx]);
+      fwrite(magic_hdr, 1, sizeof(magic_hdr), db_idx);
+      fflush(foz_db->file[file_idx]);
+      fflush(db_idx);
+   } else {
+      uint8_t got[16];
+      if (fread(got, 1, sizeof(got), db_idx) != sizeof(got)) return false;
+      if (memcmp(got, magic_hdr, sizeof(got)) != 0) return false;
+   }
+   if (foz_db->updater.thrd) {
+   /* If MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST is enabled, access to
+    * the foz_db hash table requires locking to prevent racing between this
+    * updated thread loading DBs at runtime and cache entry read/writes. */
+      simple_mtx_lock(&foz_db->mtx);
+      update_foz_index(foz_db, db_idx, file_idx);
+      simple_mtx_unlock(&foz_db->mtx);
+   } else {
+      update_foz_index(foz_db, db_idx, file_idx);
+   }
+
+   foz_db->alive = true;
+   return true;
+}
+
+static bool foz_prepare_test(struct foz_db *foz_db, const char *dir) {
+   memset(foz_db, 0, sizeof(*foz_db));
+   foz_db->mem_ctx = ralloc_context(NULL);
+   foz_db->index_db = _mesa_hash_table_u64_create(NULL);
+   foz_db->cache_path = dir;
+   char p0[256], p1[256];
+   snprintf(p0, sizeof(p0), "%s/foz_cache.foz", dir);
+   snprintf(p1, sizeof(p1), "%s/foz_cache_idx.foz", dir);
+   foz_db->file[0] = fopen(p0, "a+b");
+   foz_db->db_idx = fopen(p1, "a+b");
+   if (!foz_db->file[0] || !foz_db->db_idx) goto fail;
+      if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))
+         goto fail;
+   return true;
+fail:
+   return false;
+}
+
+static void foz_destroy_test(struct foz_db *foz_db) {
+   if (foz_db->db_idx)
+      fclose(foz_db->db_idx);
+   if (foz_db->file[0])
+      fclose(foz_db->file[0]);
+   if (foz_db->mem_ctx) {
+      _mesa_hash_table_u64_destroy(foz_db->index_db);
+      ralloc_free(foz_db->mem_ctx);
+   }
+   memset(foz_db, 0, sizeof(*foz_db));
+}
+
+static void *foz_read_entry_test(struct foz_db *foz_db, const uint8_t *cache_key_160bit, size_t *size) {
+   uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
+   void *data = NULL;
+   if (!foz_db->alive) return NULL;
+   simple_mtx_lock(&foz_db->mtx);
+   struct foz_db_entry *entry =
+      _mesa_hash_table_u64_search(foz_db->index_db, hash);
+   if (!entry && foz_db->db_idx) {
+      update_foz_index(foz_db, foz_db->db_idx, 0);
+      entry = _mesa_hash_table_u64_search(foz_db->index_db, hash);
+   }
+   if (!entry) {
+      simple_mtx_unlock(&foz_db->mtx);
+      return NULL;
+   }
+   uint8_t file_idx = entry->file_idx;
+   if (fseek(foz_db->file[file_idx], entry->offset, SEEK_SET) < 0)
+      goto fail;
+
+   uint32_t header_size = sizeof(struct foz_payload_header);
+   if (fread(&entry->header, 1, header_size, foz_db->file[file_idx]) !=
+       header_size)
+      goto fail;
+
+   /* Check for collision using full 160bit hash for increased assurance
+    * against potential collisions.
+    */
+   for (int i = 0; i < 20; i++) {
+      if (cache_key_160bit[i] != entry->key[i])
+         goto fail;
+   }
+
+   uint32_t data_sz = entry->header.payload_size;
+   data = malloc(data_sz);
+   if (fread(data, 1, data_sz, foz_db->file[file_idx]) != data_sz)
+      goto fail;
+   if (entry->header.crc != 0 && util_hash_crc32(data, data_sz) != entry->header.crc)
+      goto fail;
+   simple_mtx_unlock(&foz_db->mtx);
+   if (size) *size = data_sz;
+   return data;
+fail:
+   free(data);
+   simple_mtx_unlock(&foz_db->mtx);
+   return NULL;
+}
+
+static bool foz_write_entry_test(struct foz_db *foz_db, const uint8_t *cache_key_160bit, const void *blob, size_t blob_size) {
+   uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
+   simple_mtx_lock(&foz_db->flock_mtx);
+   simple_mtx_lock(&foz_db->mtx);
+   update_foz_index(foz_db, foz_db->db_idx, 0);
+
+   struct foz_db_entry *entry =
+      _mesa_hash_table_u64_search(foz_db->index_db, hash);
+   if (entry) {
+      simple_mtx_unlock(&foz_db->mtx);
+      simple_mtx_unlock(&foz_db->flock_mtx);
+      return true;
+   }
+   struct foz_payload_header header;
+   header.uncompressed_size = (uint32_t)blob_size;
+   header.format = FOSSILIZE_COMPRESSION_NONE;
+   header.payload_size = (uint32_t)blob_size;
+   header.crc = util_hash_crc32(blob, blob_size);
+   fseek(foz_db->file[0], 0, SEEK_END);
+
+   /* Write hash header to db */
+   char hash_str[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(hash_str, cache_key_160bit);
+   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->file[0]) !=
+       FOSSILIZE_BLOB_HASH_LENGTH)
+      goto fail;
+
+   uint64_t offset = ftell(foz_db->file[0]);
+
+   /* Write db entry header */
+   if (fwrite(&header, 1, sizeof(header), foz_db->file[0]) != sizeof(header))
+      goto fail;
+
+   /* Now write the db entry blob */
+   if (fwrite(blob, 1, blob_size, foz_db->file[0]) != blob_size)
+      goto fail;
+
+   /* Flush everything to file to reduce chance of cache corruption */
+   fflush(foz_db->file[0]);
+
+   /* Write hash header to index db */
+   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->db_idx) !=
+       FOSSILIZE_BLOB_HASH_LENGTH)
+      goto fail;
+
+   header.uncompressed_size = sizeof(uint64_t);
+   header.format = FOSSILIZE_COMPRESSION_NONE;
+   header.payload_size = sizeof(uint64_t);
+   header.crc = 0;
+
+   if (fwrite(&header, 1, sizeof(header), foz_db->db_idx) !=
+       sizeof(header))
+      goto fail;
+
+   if (fwrite(&offset, 1, sizeof(uint64_t), foz_db->db_idx) !=
+       sizeof(uint64_t))
+      goto fail;
+
+   /* Flush everything to file to reduce chance of cache corruption */
+   fflush(foz_db->db_idx);
+
+   entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);
+   entry->header = header;
+   entry->offset = offset;
+   entry->file_idx = 0;
+   _mesa_blake3_hex_to_blake3(entry->key, hash_str);
+   _mesa_hash_table_u64_insert(foz_db->index_db, hash, entry);
+
+   simple_mtx_unlock(&foz_db->mtx);
+   flock(fileno(foz_db->file[0]), LOCK_UN);
+   simple_mtx_unlock(&foz_db->flock_mtx);
+   return true;
+fail:
+   simple_mtx_unlock(&foz_db->mtx);
+   simple_mtx_unlock(&foz_db->flock_mtx);
+   return false;
+}
+
+int main(int argc, char **argv) {
+   assert(argc == 2);
+   const char *dir = argv[1];
+   uint8_t k1[20] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20};
+   uint8_t k2[20] = {20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+   const char payload1[] = "compiled-shader-blob-one";
+   const char payload2[] = "compiled-shader-blob-two-larger";
+   struct foz_db db;
+
+   /* Seed cache with one entry via lazy-loaded write + flush on destroy. */
+   assert(foz_prepare_test(&db, dir));
+   assert(g_index_updates == 0 && g_pread_calls == 0);
+   assert(foz_write_entry_test(&db, k1, payload1, sizeof(payload1)));
+   assert(g_index_updates == 1 && g_pread_calls == 1);
+   foz_destroy_test(&db);
+   assert(g_pwrite_calls >= 2);
+
+   /* Probe VkPhysicalDevice pattern: open + destroy with 0 reads/writes must do 0 loads. */
+   g_index_updates = 0; g_pread_calls = 0; g_pwrite_calls = 0;
+   assert(foz_prepare_test(&db, dir));
+   assert(g_index_updates == 0 && g_pread_calls == 0);
+   foz_destroy_test(&db);
+   assert(g_index_updates == 0 && g_pread_calls == 0 && g_pwrite_calls == 0);
+
+   /* Real VkDevice pattern: loads exactly once on first read, serves hits from RAM, flushes new writes. */
+   assert(foz_prepare_test(&db, dir));
+   assert(g_index_updates == 0 && g_pread_calls == 0);
+   size_t sz = 0;
+   void *got = foz_read_entry_test(&db, k1, &sz);
+   assert(got && sz == sizeof(payload1) && memcmp(got, payload1, sz) == 0);
+   free(got);
+   assert(g_index_updates == 1 && g_pread_calls == 1);
+   assert(foz_read_entry_test(&db, k2, &sz) == NULL);
+   assert(g_index_updates == 1 && g_pread_calls == 1);
+   assert(foz_write_entry_test(&db, k2, payload2, sizeof(payload2)));
+   assert(g_index_updates == 1 && g_pread_calls == 1);
+   got = foz_read_entry_test(&db, k2, &sz);
+   assert(got && sz == sizeof(payload2) && memcmp(got, payload2, sz) == 0);
+   free(got);
+   foz_destroy_test(&db);
+
+   /* Reopen after flush and confirm both entries persist. */
+   g_index_updates = 0; g_pread_calls = 0;
+   assert(foz_prepare_test(&db, dir));
+   assert(g_index_updates == 0 && g_pread_calls == 0);
+   got = foz_read_entry_test(&db, k2, &sz);
+   assert(got && sz == sizeof(payload2) && memcmp(got, payload2, sz) == 0);
+   free(got);
+   assert(g_index_updates == 1 && g_pread_calls == 1);
+   foz_destroy_test(&db);
+   return 0;
+}
+'''
+        adapted_h = native_fossilize_header(header_in)
+        adapted_c = native_fossilize_source(source_in)
+        self.assertIn('aluminos_foz_ensure_loaded', adapted_c)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'fossilize_db.h').write_text(adapted_h)
+            (root / 'fossilize_db.c').write_text(adapted_c)
+            cache_dir = root / 'cache'
+            cache_dir.mkdir()
+            binary = str(root / 'foz-lazy-test')
+            subprocess.run(['cc', '-std=c11', '-D__aluminos__', '-Wall', '-Wextra', '-Wno-unused-value', '-Werror',
+                            '-I' + str(root), str(root / 'fossilize_db.c'), '-o', binary], check=True)
+            subprocess.run([binary, str(cache_dir)], check=True, timeout=10)
 
 
 class NativeAnvSymbols(unittest.TestCase):

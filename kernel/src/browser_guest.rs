@@ -373,6 +373,7 @@ pub(crate) fn smp_fatal()->!{fatal()}
 pub(crate) fn smp_log(args:core::fmt::Arguments<'_>){foreground_console(|c|{writeln!(c,"{args}").ok();});}
 pub(crate) fn smp_drain(){if let Some(children)=children(){require(children.drain_ready());}}
 pub(crate) fn smp_reap()->usize{children().map_or(0,|children|require(children.reap()))}
+pub(crate) fn worker_home(index:usize)->usize{children().unwrap_or_else(||fatal()).worker_home(index)}
 pub(crate) fn smp_thread_entry(id:aluminos_scheduler::ThreadId,tcb:usize){
     let home=arch::runtime::current_cpu_index().unwrap_or_else(||fatal());
     if home==0||current_scheduler().current_id()!=id{fatal();}
@@ -857,10 +858,11 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         // SAFETY: initialized owner mlibc TCB with no mask or service borrow.
         // The unchanged fixture retains records until all public pthread_join
         // calls finish; trusted callbacks never unwind through the C ABI.
+        let expected_homes = core::array::from_fn(worker_home);
         let report=require(unsafe{aluminos_libc_thread_runtime::smp_probe::run(crate::worker_panic::probe_cpu,smp_fatal,
             crate::worker_panic::probe_drive,crate::worker_panic::probe_work,
-            aluminos_libc_thread_runtime::smp_probe::Expected{owner:0,homes:[1,2,3,1],outcomes:[0,42,0,0],console:None})});
-        crate::worker_panic::report_pthreads(report);
+            aluminos_libc_thread_runtime::smp_probe::Expected{owner:0,homes:expected_homes,outcomes:[0,42,0,0],console:None})});
+        crate::worker_panic::report_pthreads(report,expected_homes);
     }
     stage("entry");
     crate::copy_profile::enable();

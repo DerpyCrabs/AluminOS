@@ -61,6 +61,8 @@ def vm_inputs(root, arch, vfio, diagnostic=None):
 
 def guest_failure(serial):
     for line in serial.splitlines():
+        if line.startswith(('AluminOS: SMP-WORKER-PANIC PASS ', 'AluminOS: SMP-HTTP-PANIC PASS ', 'AluminOS: SMP-HTTP-OWNER-PANIC PASS ')):
+            continue
         if line.startswith(('UNEXPECTED ERROR:', 'panicked at ', 'AluminOS: kernel panic at ')) or any(marker in line for marker in ('AluminOS: TEST FAIL', 'PANIC', 'VERIFICATION FAILED:')):
             return line
     return None

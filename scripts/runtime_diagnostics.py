@@ -248,6 +248,8 @@ def exercise_input(qmp, diagnostic, read_serial, deadline):
             await_line('AluminOS: TEXT preedit=acute text=caf')
         if text and index == 31:
             await_line('AluminOS: TEXT preedit=pinyin spelling=nihao')
+        if not text and index == 9:
+            await_line('AluminOS: input pointer settled')
         qmp.call(command['execute'], command['arguments'])
     await_line('AluminOS: TEXT result source=café 你好 destination=café 你好 composition=system clipboard=system'
                if text else 'AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220')

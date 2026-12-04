@@ -91,7 +91,7 @@
      ResourceLoader::shut_down();
      Platform::ImageCodecPlugin::shut_down();
  
-@@ -909,6 +930,34 @@
+@@ -909,6 +930,35 @@
  
      --s_worker_agent_count;
  }
@@ -115,6 +115,7 @@
 +    Compositor::RenderClock::shutdown_native_owner();
 +    aluminos_web_stage_threads_shutdown();
 +    Core::ThreadEventQueue::current().discard_pending_events();
++    DOM::unregister_rust_rooted_node_lists();
 +    main_thread_vm_ptr() = nullptr;
 +    main_thread_similar_origin_window_agent_ptr() = nullptr;
 +    aluminos_css_worker_shutdown();
@@ -535,3 +536,42 @@
      bool m_is_closed { false };
      bool m_did_start_using_gamepads { false };
  
+--- a/Libraries/LibWeb/DOM/RootedNodeList.h
++++ b/Libraries/LibWeb/DOM/RootedNodeList.h
+@@ -29,5 +29,8 @@
+ // Registers the root of the lists of nodes that Rust code makes in frames of its own with the heap of the main thread,
+ // which must be the current heap. See with_rooted_node_list() in Rust/src/dom/rooted_nodes.rs.
+ void register_rust_rooted_node_lists();
++#ifdef AK_OS_ALUMINOS
++void unregister_rust_rooted_node_lists();
++#endif
+
+ }
+--- a/Libraries/LibWeb/DOM/RootedNodeList.cpp
++++ b/Libraries/LibWeb/DOM/RootedNodeList.cpp
+@@ -37,12 +37,23 @@
+     }
+ };
+
++static RustRootedNodeLists* s_root = nullptr;
++
+ void register_rust_rooted_node_lists()
+ {
+     // NB: The root lives as long as the heap of the main thread, which lives as long as the process.
+-    static RustRootedNodeLists* s_root = nullptr;
+     VERIFY(!s_root);
+     s_root = new RustRootedNodeLists;
+ }
+
++#ifdef AK_OS_ALUMINOS
++void unregister_rust_rooted_node_lists()
++{
++    if (s_root) {
++        delete s_root;
++        s_root = nullptr;
++    }
++}
++#endif
++
+ }
+

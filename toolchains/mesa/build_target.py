@@ -125,6 +125,7 @@ def native_fossilize_header(text):
         '   uint32_t aluminos_hits;\n'
         '   uint32_t aluminos_misses;\n'
         '   uint32_t aluminos_writes;\n'
+        '   bool aluminos_loaded;\n'
         '#endif\n'
         '};',
     )
@@ -253,6 +254,41 @@ aluminos_foz_register_and_sync(struct foz_db *foz_db)
 }
 
 static void
+update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx);
+
+static void
+aluminos_foz_ensure_loaded(struct foz_db *foz_db)
+{
+   if (foz_db->aluminos_loaded)
+      return;
+   if (!foz_db->file[0] || !foz_db->db_idx) {
+      foz_db->aluminos_loaded = true;
+      return;
+   }
+   update_foz_index(foz_db, foz_db->db_idx, 0);
+   foz_db->aluminos_idx_flushed = (size_t)ftell(foz_db->db_idx);
+   fseek(foz_db->file[0], 0, SEEK_END);
+   size_t dat_len = (size_t)ftell(foz_db->file[0]);
+   if (dat_len > 0) {
+      if (aluminos_reserve(&foz_db->aluminos_dat, &foz_db->aluminos_dat_cap, dat_len) &&
+          aluminos_pread_all(fileno(foz_db->file[0]), foz_db->aluminos_dat, dat_len, 0)) {
+         foz_db->aluminos_dat_len = dat_len;
+         foz_db->aluminos_dat_flushed = dat_len;
+      } else {
+         free(foz_db->aluminos_dat);
+         foz_db->aluminos_dat = NULL;
+         foz_db->aluminos_dat_cap = 0;
+         foz_db->aluminos_dat_len = 0;
+         foz_db->aluminos_dat_flushed = 0;
+      }
+   }
+   foz_db->aluminos_loaded = true;
+   fprintf(stderr, "AluminOS: foz-cache loaded entries=%zu dat=%zu idx=%zu\\n",
+           foz_db->aluminos_idx_flushed >= 16 ? (foz_db->aluminos_idx_flushed - 16) / 64 : 0,
+           foz_db->aluminos_dat_len, foz_db->aluminos_idx_flushed);
+}
+
+static void
 aluminos_foz_unregister(struct foz_db *foz_db)
 {
    simple_mtx_lock(&aluminos_foz_dbs_mtx);
@@ -267,24 +303,40 @@ aluminos_foz_unregister(struct foz_db *foz_db)
 #endif'''
     replacements = [
         ('#include <sys/file.h>', helpers),
-        ('   foz_db->alive = true;\n   return true;',
+        ('   if (foz_db->updater.thrd) {\n'
+         '   /* If MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST is enabled, access to\n'
+         '    * the foz_db hash table requires locking to prevent racing between this\n'
+         '    * updated thread loading DBs at runtime and cache entry read/writes. */\n'
+         '      simple_mtx_lock(&foz_db->mtx);\n'
+         '      update_foz_index(foz_db, db_idx, file_idx);\n'
+         '      simple_mtx_unlock(&foz_db->mtx);\n'
+         '   } else {\n'
+         '      update_foz_index(foz_db, db_idx, file_idx);\n'
+         '   }\n\n'
+         '   foz_db->alive = true;\n'
+         '   return true;',
          '#ifdef __aluminos__\n'
          '   if (file_idx == 0 && !read_only) {\n'
-         '      foz_db->aluminos_idx_flushed = (size_t)ftell(db_idx);\n'
-         '      fseek(foz_db->file[0], 0, SEEK_END);\n'
-         '      size_t dat_len = (size_t)ftell(foz_db->file[0]);\n'
-         '      if (dat_len > 0 && aluminos_reserve(&foz_db->aluminos_dat, &foz_db->aluminos_dat_cap, dat_len)) {\n'
-         '         if (aluminos_pread_all(fileno(foz_db->file[0]), foz_db->aluminos_dat, dat_len, 0)) {\n'
-         '            foz_db->aluminos_dat_len = dat_len;\n'
-         '            foz_db->aluminos_dat_flushed = dat_len;\n'
-         '         }\n'
-         '      }\n'
-         '      fprintf(stderr, "AluminOS: foz-cache loaded entries=%zu dat=%zu idx=%zu\\n",\n'
-         '              foz_db->aluminos_idx_flushed >= 16 ? (foz_db->aluminos_idx_flushed - 16) / 64 : 0,\n'
-         '              foz_db->aluminos_dat_len, foz_db->aluminos_idx_flushed);\n'
+         '      /* Lazy-load index and payload on first actual lookup/store so probe\n'
+         '       * VkPhysicalDevice instances that never query the shader cache do not\n'
+         '       * read and discard the full foz_cache.foz from disk. */\n'
+         '      foz_db->aluminos_loaded = false;\n'
+         '      foz_db->alive = true;\n'
+         '      return true;\n'
          '   }\n'
          '#endif\n'
-         '   foz_db->alive = true;\n   return true;'),
+         '   if (foz_db->updater.thrd) {\n'
+         '   /* If MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST is enabled, access to\n'
+         '    * the foz_db hash table requires locking to prevent racing between this\n'
+         '    * updated thread loading DBs at runtime and cache entry read/writes. */\n'
+         '      simple_mtx_lock(&foz_db->mtx);\n'
+         '      update_foz_index(foz_db, db_idx, file_idx);\n'
+         '      simple_mtx_unlock(&foz_db->mtx);\n'
+         '   } else {\n'
+         '      update_foz_index(foz_db, db_idx, file_idx);\n'
+         '   }\n\n'
+         '   foz_db->alive = true;\n'
+         '   return true;'),
         ('      if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))\n         goto fail;',
          '#ifdef __aluminos__\n'
          '      aluminos_foz_register_and_sync(foz_db);\n'
@@ -294,10 +346,12 @@ aluminos_foz_unregister(struct foz_db *foz_db)
          '#ifdef __aluminos__\n'
          '   if (foz_db->mem_ctx) {\n'
          '      aluminos_foz_unregister(foz_db);\n'
-         '      aluminos_foz_flush(foz_db, true);\n'
-         '      fprintf(stderr, "AluminOS: foz-cache flushed hits=%u misses=%u writes=%u dat=%zu\\n",\n'
-         '              foz_db->aluminos_hits, foz_db->aluminos_misses,\n'
-         '              foz_db->aluminos_writes, foz_db->aluminos_dat_flushed);\n'
+         '      if (foz_db->aluminos_loaded) {\n'
+         '         aluminos_foz_flush(foz_db, true);\n'
+         '         fprintf(stderr, "AluminOS: foz-cache flushed hits=%u misses=%u writes=%u dat=%zu\\n",\n'
+         '                 foz_db->aluminos_hits, foz_db->aluminos_misses,\n'
+         '                 foz_db->aluminos_writes, foz_db->aluminos_dat_flushed);\n'
+         '      }\n'
          '   }\n'
          '   free(foz_db->aluminos_dat);\n'
          '   free(foz_db->aluminos_idx);\n'
@@ -313,6 +367,9 @@ aluminos_foz_unregister(struct foz_db *foz_db)
          '      simple_mtx_unlock(&foz_db->mtx);\n'
          '      return NULL;\n'
          '   }',
+         '#ifdef __aluminos__\n'
+         '   aluminos_foz_ensure_loaded(foz_db);\n'
+         '#endif\n'
          '   struct foz_db_entry *entry =\n'
          '      _mesa_hash_table_u64_search(foz_db->index_db, hash);\n'
          '#ifndef __aluminos__\n'
@@ -384,7 +441,14 @@ aluminos_foz_unregister(struct foz_db *foz_db)
          '         goto fail;\n'
          '   }'),
         ('   update_foz_index(foz_db, foz_db->db_idx, 0);\n\n   struct foz_db_entry *entry =',
-         '#ifndef __aluminos__\n'
+         '#ifdef __aluminos__\n'
+         '   aluminos_foz_ensure_loaded(foz_db);\n'
+         '   if (!foz_db->aluminos_dat) {\n'
+         '      fseek(foz_db->file[0], 0, SEEK_END);\n'
+         '      if (ftell(foz_db->file[0]) > 0)\n'
+         '         goto fail;\n'
+         '   }\n'
+         '#else\n'
          '   update_foz_index(foz_db, foz_db->db_idx, 0);\n'
          '#endif\n\n'
          '   struct foz_db_entry *entry ='),

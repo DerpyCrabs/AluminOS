@@ -137,6 +137,6 @@ pub(crate) fn selected() -> Diagnostic {
     BOOT_DIAGNOSTIC.get().copied().unwrap_or(Diagnostic::None)
 }
 pub(crate) fn qualify_cpu_irqs() -> bool {
-    BrowserProfile::owner_probe() || matches!(selected(), Diagnostic::SmpMemory | Diagnostic::SmpTopology | Diagnostic::SmpScheduler | Diagnostic::SmpPersonality | Diagnostic::SmpHost
+    BrowserProfile::owner_probe() || BrowserProfile::WorkerPanic.selected() || matches!(selected(), Diagnostic::SmpMemory | Diagnostic::SmpTopology | Diagnostic::SmpScheduler | Diagnostic::SmpPersonality | Diagnostic::SmpHost
         | Diagnostic::SmpRuntime | Diagnostic::SmpDeadlines | Diagnostic::SmpForeign)
 }

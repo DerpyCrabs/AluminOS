@@ -1,7 +1,7 @@
 --- a/Libraries/LibCore/ThreadEventQueue.h
 +++ b/Libraries/LibCore/ThreadEventQueue.h
 @@ -35,6 +35,11 @@
- 
+
      // Process all queued events. Returns the number of events that were processed.
      size_t process();
 +#ifdef AK_OS_ALUMINOS
@@ -9,18 +9,69 @@
 +    // callbacks while their VM and other captured resources are still alive.
 +    void discard_pending_events();
 +#endif
- 
+
      // Posts an event to the event queue.
      void post_event(EventReceiver*, Core::Event::Type);
 --- a/Libraries/LibCore/ThreadEventQueue.cpp
 +++ b/Libraries/LibCore/ThreadEventQueue.cpp
-@@ -165,6 +165,23 @@
+@@ -51,6 +51,14 @@
+     Vector<QueuedEvent> queued_events;
+     // Only the queue's own thread reads and writes this.
+     size_t processing_depth { 0 };
++#ifdef AK_OS_ALUMINOS
++    struct ActiveBatch {
++        Vector<QueuedEvent>* events { nullptr };
++        size_t next_index { 0 };
++        ActiveBatch* previous { nullptr };
++    };
++    ActiveBatch* active_batches { nullptr };
++#endif
+ };
+
+ static pthread_key_t s_current_thread_event_queue_key;
+@@ -137,7 +145,20 @@
+     ++m_private->processing_depth;
+     ScopeGuard leave = [this] { --m_private->processing_depth; };
+
++#ifdef AK_OS_ALUMINOS
++    auto processed = events.size();
++    Private::ActiveBatch batch { &events, 0, m_private->active_batches };
++    m_private->active_batches = &batch;
++    ScopeGuard pop_batch = [this, &batch] {
++        VERIFY(m_private->active_batches == &batch);
++        m_private->active_batches = batch.previous;
++    };
++
++    while (batch.next_index < events.size()) {
++        auto queued_event = move(events[batch.next_index++]);
++#else
+     for (auto& queued_event : events) {
++#endif
+         if (auto receiver = queued_event.receiver.strong_ref()) {
+             switch (queued_event.event_type) {
+             case Event::Type::Timer: {
+@@ -162,9 +183,38 @@
+         }
+     }
+
++#ifdef AK_OS_ALUMINOS
++    return processed;
++#else
      return events.size();
++#endif
  }
- 
+
 +#ifdef AK_OS_ALUMINOS
 +void ThreadEventQueue::discard_pending_events()
 +{
++    // Release already-taken batch events on this thread while the VM and its
++    // heap are still alive, including any outer nested process() batches.
++    for (auto* batch = m_private->active_batches; batch; batch = batch->previous) {
++        while (batch->next_index < batch->events->size()) {
++            auto dropped = move((*batch->events)[batch->next_index++]);
++            (void)dropped;
++        }
++    }
 +    // Destructors may post cleanup events. Destroy outside the queue lock and
 +    // keep draining until every captured owner has been released.
 +    for (;;) {
@@ -43,7 +94,7 @@
 @@ -4,6 +4,7 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
- 
+
 +#include <AK/HashMap.h>
  #include <AK/Function.h>
  #include <LibCore/EventLoop.h>
@@ -51,7 +102,7 @@
 @@ -47,20 +48,42 @@
      });
  }
- 
+
 +#ifdef AK_OS_ALUMINOS
 +// A hosted VM may retire inside a batch already taken by Core's event loop.
 +// Keep its heap roots on the agent thread, never in the batch itself.
@@ -59,7 +110,7 @@
 +static thread_local u64 s_next_invocation;
 +#endif
  static thread_local bool s_discard_deferred_invocations_on_this_thread { false };
- 
+
  void EventLoopPlugin::set_discard_deferred_invocations_on_this_thread(bool discard)
  {
      s_discard_deferred_invocations_on_this_thread = discard;
@@ -68,7 +119,7 @@
 +        s_pending_invocations.clear();
 +#endif
  }
- 
+
  void EventLoopPlugin::deferred_invoke(GC::Root<GC::Function<void()>> function)
  {
 +#ifdef AK_OS_ALUMINOS
@@ -89,5 +140,5 @@
      });
 +#endif
  }
- 
+
  void EventLoopPlugin::quit()

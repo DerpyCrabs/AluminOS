@@ -67,6 +67,42 @@ extern "C" uint32_t aluminos_native_entry_v1()
     queue.deferred_invoke([capture = make<Capture>(released), &cancelled_called] { cancelled_called = true; });
     queue.discard_pending_events();
     if (cancelled_called || released != 1 || queue.has_pending_events()) return 62;
+    // Regression: captures in an already-taken process() batch (both earlier
+    // completed events and later pending events, including outer nested batches)
+    // must be destroyed before discard_pending_events() returns, while the VM
+    // they reference is still alive, and later batch events must never run.
+    bool vm_alive = true;
+    bool stale_ran = false;
+    bool released_while_dead = false;
+    unsigned batch_released = 0;
+    struct VmCapture {
+        AK_ALLOC_WITH_KMALLOC;
+        bool const& vm_alive;
+        bool& released_while_dead;
+        unsigned& count;
+        ~VmCapture()
+        {
+            if (!vm_alive) released_while_dead = true;
+            ++count;
+        }
+    };
+    queue.deferred_invoke([c = make<VmCapture>(vm_alive, released_while_dead, batch_released)] { });
+    queue.deferred_invoke([&] {
+        // Nested batch with its own teardown call.
+        queue.deferred_invoke([&] {
+            queue.discard_pending_events();
+            vm_alive = false;
+        });
+        queue.deferred_invoke([c = make<VmCapture>(vm_alive, released_while_dead, batch_released), &stale_ran] {
+            stale_ran = true;
+        });
+        queue.process();
+    });
+    queue.deferred_invoke([c = make<VmCapture>(vm_alive, released_while_dead, batch_released), &stale_ran] {
+        stale_ran = true;
+    });
+    queue.process();
+    if (stale_ran || released_while_dead || batch_released != 3 || queue.has_pending_events()) return 63;
     bool timer_fired = false;
     auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(5), [&] { timer_fired = true; loop.quit(0); });
     timer->start();

@@ -17,6 +17,11 @@ impl State {
   Ok(Self{desktop,frame:Frame::new(1024,768,4096)?,top,registry,app,first_view,reopened:false,keys:0,releases:0,held:[false;2],gestures:0,pointer_held:false,invalid:false})
  }
  pub fn render(&mut self)->&Frame {self.desktop.render(&mut self.frame);&self.frame}
+ pub fn pointer_settled(&self)->bool {
+  !self.invalid && self.gestures==2 && !self.pointer_held
+   && self.desktop.pointer()==Some(Point{x:620,y:335})
+   && self.desktop.bounds(self.top)==Some(Rect{x:568,y:320,width:300,height:220})
+ }
  pub fn complete(&self)->bool {
   !self.invalid && self.reopened && self.registry.view(self.app).is_some_and(|v|v!=self.first_view) && self.keys==2 && self.releases==2 && self.held==[false,false] && self.gestures==2 && !self.pointer_held
    && self.desktop.pointer()==Some(Point{x:620,y:335})
@@ -92,10 +97,15 @@ impl core::fmt::Display for Error {
   {let _mask=Mask::new(host);display.present(state.render()).map_err(|_|Error::Display)?;}
   writeln!(serial,"AluminOS: INPUT ready keyboard=1 pointer=1").map_err(|_|Error::Serial)?;
   let deadline=host.now_ns().saturating_add(60_000_000_000);
+  let mut settled=false;
   loop {
    let mut received=0;
    for device in devices.iter_mut(){received+=device.poll(256,&mut *state).map_err(Error::Input)?;}
    if received!=0 {let _mask=Mask::new(host);display.present(state.render()).map_err(|_|Error::Display)?;}
+   if !settled && state.pointer_settled() {
+    settled=true;
+    writeln!(serial,"AluminOS: input pointer settled").map_err(|_|Error::Serial)?;
+   }
    if state.complete(){
     writeln!(serial,"AluminOS: INPUT result keys=ab pointer=620,335 window=568,320 size=300x220").map_err(|_|Error::Serial)?;
     return Ok(());

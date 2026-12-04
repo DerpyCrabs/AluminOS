@@ -189,7 +189,7 @@ version = 1
 
 # Thread R3 and browser image source reviews, 2026-10-27.
 "kernel/src/personality_threads.rs" = 30 # Joined TCB release contract and off-stack, exclusive TLS reclaim.
-"personality/libc/thread-runtime/src/lib.rs" = 30 # Joined-TCB trait, exported ABI declaration/attribute and forwarding call.
+"personality/libc/thread-runtime/src/lib.rs" = 34 # Joined/detached TCB traits, exported ABI declarations/attributes and forwarding calls.
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.

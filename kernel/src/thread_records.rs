@@ -210,4 +210,83 @@ mod tests {
         let mut views=records.views().into_iter().flatten().collect::<Vec<_>>();views.sort_unstable();
         assert_eq!(views,(0..400).collect::<Vec<_>>());
     }
+    #[test]
+    fn detached_thread_reclamation_reuses_slots_across_repeated_lifecycles() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct TlsBacking { reclaimed: Arc<AtomicUsize> }
+        impl Drop for TlsBacking { fn drop(&mut self) { self.reclaimed.fetch_add(1, Ordering::SeqCst); } }
+        #[derive(Clone, Copy)]
+        struct View { id: usize, home: usize, live: bool, prepared: bool, has_handle: bool, released: bool }
+        struct Record { id: usize, home: usize, live: bool, prepared: bool, has_handle: bool, released: bool, _tls: TlsBacking }
+        impl Record {
+            fn view(&self) -> View {
+                View { id: self.id, home: self.home, live: self.live, prepared: self.prepared, has_handle: self.has_handle, released: self.released }
+            }
+        }
+        let reclaimed = Arc::new(AtomicUsize::new(0));
+        let records = Records::<Record, View, 0>::memory_backed();
+        let reap_home = |home: usize| {
+            for index in 0..records.len() {
+                let Some(v) = records.view(index).filter(|v| v.home == home && v.released && !v.live && !v.prepared && !v.has_handle) else { continue };
+                let mut lease = records.edit(|c| c.id == v.id).expect("unleased retired record");
+                let r = lease.take().expect("owned record");
+                drop(r);
+                drop(lease);
+            }
+        };
+        let mut next_id = 1usize;
+        // Simulate 16 sequential app launches x 36 detached threads = 576 threads
+        // (both detach-before-exit and detach-after-exit orderings). Peak slots
+        // must remain bounded by live concurrency (36 << 128), never leaking.
+        for launch in 0..16usize {
+            let mut ids = Vec::with_capacity(36);
+            for i in 0..36usize {
+                let id = next_id;
+                next_id += 1;
+                let home = 1 + (i % 3);
+                let mut lease = records.reserve().unwrap();
+                let rec = Record { id, home, live: true, prepared: false, has_handle: true, released: false, _tls: TlsBacking { reclaimed: reclaimed.clone() } };
+                let view = rec.view();
+                lease.set(rec, view);
+                drop(lease);
+                ids.push((id, home, (launch + i) % 2 == 0));
+            }
+            for &(id, home, detach_before_exit) in &ids {
+                if detach_before_exit {
+                    // Detach while still running: must NOT reclaim until thread exits.
+                    let mut lease = records.edit(|v| v.id == id).unwrap();
+                    lease.value().released = true;
+                    let view = lease.value().view();
+                    lease.update(view);
+                    drop(lease);
+                    reap_home(home);
+                    assert!(records.find(|v| v.id == id).is_some(), "live detached thread must not be reclaimed");
+                }
+                // Thread exits and scheduler try_join retires handle/published state.
+                {
+                    let mut lease = records.edit(|v| v.id == id).unwrap();
+                    lease.value().live = false;
+                    lease.value().has_handle = false;
+                    let view = lease.value().view();
+                    lease.update(view);
+                }
+                reap_home(home);
+                if !detach_before_exit {
+                    // Before detach, exited thread stays quarantined (unsafe to free).
+                    assert!(records.find(|v| v.id == id).is_some(), "unreleased exited thread must stay quarantined");
+                    let mut lease = records.edit(|v| v.id == id).unwrap();
+                    lease.value().released = true;
+                    let view = lease.value().view();
+                    lease.update(view);
+                    drop(lease);
+                    reap_home(home);
+                }
+                assert!(records.find(|v| v.id == id).is_none(), "detached retired thread must be reclaimed");
+            }
+            assert!(records.len() <= 36, "slot count grew to {} across launch {}", records.len(), launch);
+            assert!(records.views().iter().all(Option::is_none));
+        }
+        assert_eq!(reclaimed.load(Ordering::SeqCst), 16 * 36);
+        assert!(records.len() <= 36, "576 threads across 16 lifecycles reused <=36 slots (far below 128)");
+    }
 }

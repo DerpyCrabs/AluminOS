@@ -57,8 +57,7 @@ unsafe extern "C" fn destroy(pointer:*mut c_void){
     drop(payload);
 }
 fn produce(worker:usize)->usize{
-    let placement=crate::thread_affinity::Placement::new(browser_smp::homes().cpu_count(),0).unwrap();
-    assert_eq!(cpu(),placement.worker(worker));
+    assert_eq!(cpu(),browser_guest::worker_home(worker));
     let o=owner();let start=o.now_ms();
     for round in 0..16 {
         let sequence=round*4+worker as u64;
@@ -116,12 +115,11 @@ fn drive(){
 pub(crate) fn exercise(o:&'static BrowserOwner, readers:crate::ext4_read_diagnostic::Binding){
     o.assert_owner();assert_eq!(cpu(),0);
     assert!(OWNER.compare_exchange(ptr::null_mut(),core::ptr::from_ref(o).cast_mut(),Ordering::Release,Ordering::Relaxed).is_ok());
-    let placement=crate::thread_affinity::Placement::new(browser_smp::homes().cpu_count(),0).unwrap();
     let console=Some(aluminos_libc_thread_runtime::smp_probe::ConsoleProbe{before:before_stdout,after:after_stdout});
     // SAFETY: initialized authentic mlibc owner/exports; callbacks unwind nowhere
     // and actual joins retain every borrowed probe record until child teardown.
     let report=unsafe{aluminos_libc_thread_runtime::smp_probe::run(cpu,browser_guest::smp_fatal,drive,produce,
-        aluminos_libc_thread_runtime::smp_probe::Expected{owner:0,homes:core::array::from_fn(|id|placement.worker(id)),outcomes:[0;4],console})}.unwrap_or_else(|_|browser_guest::smp_fatal());
+        aluminos_libc_thread_runtime::smp_probe::Expected{owner:0,homes:core::array::from_fn(browser_guest::worker_home),outcomes:[0;4],console})}.unwrap_or_else(|_|browser_guest::smp_fatal());
     assert_eq!(report.sync_rounds,1024);assert!(report.condition_waits>0);
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024"));
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SYNC-WAITS count={}",report.condition_waits));
