@@ -289,4 +289,52 @@ mod tests {
         assert_eq!(reclaimed.load(Ordering::SeqCst), 16 * 36);
         assert!(records.len() <= 36, "576 threads across 16 lifecycles reused <=36 slots (far below 128)");
     }
+    #[test]
+    fn drain_ready_waits_for_concurrent_detach_lease() {
+        use std::sync::{Arc, Barrier};
+        #[derive(Clone, Copy)]
+        struct View { id: usize, released: bool, has_handle: bool }
+        struct Record { _id: usize, released: bool, has_handle: bool }
+        let records = Arc::new(Records::<Record, View, 0>::memory_backed());
+        for id in 1..=64usize {
+            let mut lease = records.reserve().unwrap();
+            lease.set(
+                Record { _id: id, released: false, has_handle: false },
+                View { id, released: false, has_handle: false },
+            );
+            drop(lease);
+            let barrier = Arc::new(Barrier::new(2));
+            let r_detach = records.clone();
+            let b_detach = barrier.clone();
+            let detacher = std::thread::spawn(move || {
+                b_detach.wait();
+                loop {
+                    if let Some(mut lease) = r_detach.edit(|v| v.id == id) {
+                        lease.value().released = true;
+                        let v = View { id, released: true, has_handle: lease.value().has_handle };
+                        lease.update(v);
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            });
+            barrier.wait();
+            let mut lease = loop {
+                if let Some(lease) = records.edit(|v| v.id == id) {
+                    break lease;
+                }
+                assert!(records.find(|v| v.id == id).is_some(), "leased record must remain visible to find()");
+                core::hint::spin_loop();
+            };
+            lease.value().has_handle = true;
+            let v = View { id, released: lease.value().released, has_handle: true };
+            lease.update(v);
+            drop(lease);
+            detacher.join().unwrap();
+            let view = records.find(|v| v.id == id).unwrap();
+            assert!(view.released && view.has_handle);
+            let mut lease = records.edit(|v| v.id == id).unwrap();
+            let _ = lease.take();
+        }
+    }
 }

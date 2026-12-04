@@ -186,7 +186,15 @@ impl Backend {
         let mut count=0;
         while let Some(package)=homes.take().map_err(|_|Error::Denied)?{
             let id=package.id();
-            let mut lease=self.records.edit(|v|v.id==id).unwrap_or_else(||(self.hooks.fatal_reason)("native-threads/drain_ready/record"));
+            let mut lease = loop {
+                if let Some(lease) = self.records.edit(|v| v.id == id) {
+                    break lease;
+                }
+                if self.records.find(|v| v.id == id).is_none() {
+                    (self.hooks.fatal_reason)("native-threads/drain_ready/record");
+                }
+                core::hint::spin_loop();
+            };
             let r=lease.value();
             if r.home!=home || !r.published || r.handle.is_some(){(self.hooks.fatal_reason)("native-threads/drain_ready");}
             let handle=scheduler.spawn_transfer(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));

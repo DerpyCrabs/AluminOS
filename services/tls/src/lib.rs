@@ -165,7 +165,7 @@ impl Client {
             Arc::new(runtime.provider()),
             Arc::new(Time(config.time)),
         )
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(Error::Tls)?
         .with_root_certificates(roots)
         .with_no_client_auth();

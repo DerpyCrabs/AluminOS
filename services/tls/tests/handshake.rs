@@ -807,3 +807,56 @@ fn corrupt_record_produces_no_prefix_and_old_advance_still_returns_terminal_erro
         assert_eq!(client.state(),State::Failed);
     }
 }
+
+#[test]
+fn tls12_ecdhe_aead_handshake_and_roundtrip() {
+    for suite in [
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    ] {
+        let root_key = rcgen::KeyPair::generate().unwrap();
+        let mut root_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = root_params.self_signed(&root_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&root_params, &root_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites.retain(|s| s.suite() == suite);
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.der().to_vec())],
+                PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let mut client = client(root.der().to_vec(), "localhost", now());
+        exchange(&mut client, &mut server).unwrap();
+        assert_eq!(client.state(), State::Connected);
+        assert_eq!(server.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_2));
+        assert_eq!(server.negotiated_cipher_suite().unwrap().suite(), suite);
+
+        let req = b"POST /v7/cpu/upload.json HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let out = client.write(Plaintext(req.to_vec())).unwrap();
+        let mut cursor = std::io::Cursor::new(out.0);
+        server.read_tls(&mut cursor).unwrap();
+        server.process_new_packets().unwrap();
+        let mut got = vec![0u8; req.len()];
+        std::io::Read::read_exact(&mut server.reader(), &mut got).unwrap();
+        assert_eq!(got, req);
+
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        server.writer().write_all(resp).unwrap();
+        let mut wire = Vec::new();
+        server.write_tls(&mut wire).unwrap();
+        let prog = client.advance(EncryptedInput(wire)).unwrap();
+        assert_eq!(prog.plaintext.0, resp);
+    }
+}

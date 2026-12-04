@@ -34,7 +34,17 @@ impl Runtime {
     }
     pub(crate) fn provider(&'static self) -> crypto::CryptoProvider {
         crypto::CryptoProvider {
-            cipher_suites: vec![CHACHA20, AES128, AES256],
+            cipher_suites: vec![
+                CHACHA20,
+                AES128,
+                AES256,
+                TLS12_ECDHE_ECDSA_AES128_GCM,
+                TLS12_ECDHE_ECDSA_AES256_GCM,
+                TLS12_ECDHE_ECDSA_CHACHA20,
+                TLS12_ECDHE_RSA_AES128_GCM,
+                TLS12_ECDHE_RSA_AES256_GCM,
+                TLS12_ECDHE_RSA_CHACHA20,
+            ],
             kx_groups: vec![&self.hybrid, self],
             signature_verification_algorithms: verify::ALGORITHMS,
             secure_random: self,
@@ -122,3 +132,73 @@ macro_rules! suite {
 static CHACHA20: rustls::SupportedCipherSuite = suite!(TLS13_CHACHA20_POLY1305_SHA256, Sha256, ChaCha20, u64::MAX);
 static AES128: rustls::SupportedCipherSuite = suite!(TLS13_AES_128_GCM_SHA256, Sha256, Aes128, 1 << 24);
 static AES256: rustls::SupportedCipherSuite = suite!(TLS13_AES_256_GCM_SHA384, Sha384, Aes256, 1 << 24);
+
+static TLS12_ECDSA_SCHEMES: &[rustls::SignatureScheme] = &[
+    rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+    rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+];
+static TLS12_RSA_SCHEMES: &[rustls::SignatureScheme] = &[
+    rustls::SignatureScheme::RSA_PSS_SHA512,
+    rustls::SignatureScheme::RSA_PSS_SHA384,
+    rustls::SignatureScheme::RSA_PSS_SHA256,
+    rustls::SignatureScheme::RSA_PKCS1_SHA512,
+    rustls::SignatureScheme::RSA_PKCS1_SHA384,
+    rustls::SignatureScheme::RSA_PKCS1_SHA256,
+];
+macro_rules! suite12 {
+    ($id:ident, $hash:ident, $sign:ident, $aead:expr, $limit:expr) => {
+        rustls::SupportedCipherSuite::Tls12(&rustls::Tls12CipherSuite {
+            common: crypto::CipherSuiteCommon {
+                suite: rustls::CipherSuite::$id,
+                hash_provider: &hash::Algorithm::$hash,
+                confidentiality_limit: $limit,
+            },
+            kx: crypto::KeyExchangeAlgorithm::ECDHE,
+            sign: $sign,
+            aead_alg: $aead,
+            prf_provider: &crypto::tls12::PrfUsingHmac(&hmac::Algorithm::$hash),
+        })
+    };
+}
+static TLS12_ECDHE_ECDSA_AES128_GCM: rustls::SupportedCipherSuite = suite12!(
+    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    Sha256,
+    TLS12_ECDSA_SCHEMES,
+    &aead::Tls12Gcm(aead::Aes128),
+    1 << 24
+);
+static TLS12_ECDHE_ECDSA_AES256_GCM: rustls::SupportedCipherSuite = suite12!(
+    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    Sha384,
+    TLS12_ECDSA_SCHEMES,
+    &aead::Tls12Gcm(aead::Aes256),
+    1 << 24
+);
+static TLS12_ECDHE_ECDSA_CHACHA20: rustls::SupportedCipherSuite = suite12!(
+    TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    Sha256,
+    TLS12_ECDSA_SCHEMES,
+    &aead::Tls12ChaCha20,
+    u64::MAX
+);
+static TLS12_ECDHE_RSA_AES128_GCM: rustls::SupportedCipherSuite = suite12!(
+    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    Sha256,
+    TLS12_RSA_SCHEMES,
+    &aead::Tls12Gcm(aead::Aes128),
+    1 << 24
+);
+static TLS12_ECDHE_RSA_AES256_GCM: rustls::SupportedCipherSuite = suite12!(
+    TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    Sha384,
+    TLS12_RSA_SCHEMES,
+    &aead::Tls12Gcm(aead::Aes256),
+    1 << 24
+);
+static TLS12_ECDHE_RSA_CHACHA20: rustls::SupportedCipherSuite = suite12!(
+    TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    Sha256,
+    TLS12_RSA_SCHEMES,
+    &aead::Tls12ChaCha20,
+    u64::MAX
+);
