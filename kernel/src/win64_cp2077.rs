@@ -330,6 +330,31 @@ fn SysFreeString(p: u64) {
         rt::free(p - 4);
     }
 }
+fn SysStringLen(p: u64) -> u32 {
+    if p < 4 {
+        return 0;
+    }
+    get::<u32>(p - 4).unwrap_or(0) / 2
+}
+fn SysAllocStringByteLen(s: u64, len: u32) -> u64 {
+    let total = match (len as usize).checked_add(6) {
+        Some(t) => t,
+        None => return 0,
+    };
+    let base = rt::alloc(total, true);
+    if !put(base, len) {
+        return 0;
+    }
+    if s != 0 && len != 0 {
+        for i in 0..u64::from(len) {
+            if let Some(b) = get::<u8>(s + i) {
+                put(base + 4 + i, b);
+            }
+        }
+    }
+    put(base + 4 + u64::from(len), 0u16);
+    base + 4
+}
 fn VariantInit(p: u64) {
     put(p, 0u16);
 }
@@ -2835,6 +2860,8 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::HidP_GetValueCaps => HidP_GetValueCaps as *const (),
         Cp2077Api::SysAllocString => SysAllocString as *const (),
         Cp2077Api::SysFreeString => SysFreeString as *const (),
+        Cp2077Api::SysStringLen => SysStringLen as *const (),
+        Cp2077Api::SysAllocStringByteLen => SysAllocStringByteLen as *const (),
         Cp2077Api::VariantInit => VariantInit as *const (),
         Cp2077Api::VariantClear => VariantClear as *const (),
     };

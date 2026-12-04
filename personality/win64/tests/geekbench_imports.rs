@@ -528,6 +528,86 @@ fn all_geekbench7_non_crt_imports_and_ordinals_resolve() {
 }
 
 #[test]
+fn all_geekbench7_companion_dll_imports_resolve() {
+    // Companion DLLs loaded dynamically by Geekbench 7 (cpuidsdk64.dll, pl_opencl_x86_64.dll, amd_ags_x64.dll).
+    let companion: &[(&str, &[&str], &[u16])] = &[
+        (
+            "kernel32.dll",
+            &[
+                "CompareStringA",
+                "FindResourceA",
+                "GetCommState",
+                "GetCommTimeouts",
+                "OpenMutexA",
+                "PurgeComm",
+                "SetDllDirectoryA",
+                "SizeofResource",
+                "lstrcmpiA",
+                "lstrlenA",
+            ],
+            &[],
+        ),
+        (
+            "advapi32.dll",
+            &[
+                "AddAccessAllowedAce",
+                "CreateServiceW",
+                "DeleteService",
+                "GetLengthSid",
+                "GetSidSubAuthority",
+                "GetSidSubAuthorityCount",
+                "GetTokenInformation",
+                "InitializeAcl",
+                "InitializeSecurityDescriptor",
+                "IsValidSecurityDescriptor",
+                "OpenThreadToken",
+                "RegEnumValueA",
+                "SetSecurityDescriptorDacl",
+                "SetSecurityDescriptorGroup",
+                "SetSecurityDescriptorOwner",
+            ],
+            &[],
+        ),
+        ("gdi32.dll", &["CreateDCA"], &[]),
+        ("iphlpapi.dll", &["GetAdaptersInfo", "GetIfEntry"], &[]),
+        ("oleaut32.dll", &["SysStringLen", "SysAllocStringByteLen"], &[7, 150]),
+        (
+            "setupapi.dll",
+            &[
+                "CM_Get_Child",
+                "CM_Get_DevNode_Registry_PropertyW",
+                "CM_Get_DevNode_Status",
+                "CM_Get_Device_IDW",
+                "CM_Get_Sibling",
+                "CM_Open_DevNode_Key",
+            ],
+            &[],
+        ),
+        ("shlwapi.dll", &["PathAppendA"], &[]),
+        ("user32.dll", &["wsprintfA"], &[]),
+    ];
+
+    let mut total = 0usize;
+    for &(dll, names, ordinals) in companion {
+        for &name in names {
+            total += 1;
+            let resolved = Win32Api::lookup(dll, name).is_some()
+                || Cp2077Api::lookup(dll, name).is_some()
+                || GeekbenchApi::lookup(dll, name).is_some();
+            assert!(resolved, "missing Geekbench 7 companion import {dll}!{name}");
+        }
+        for &ordinal in ordinals {
+            total += 1;
+            assert!(
+                Cp2077Api::lookup_ordinal(dll, ordinal).is_some(),
+                "missing Geekbench 7 companion ordinal {dll}!#{ordinal}"
+            );
+        }
+    }
+    assert_eq!(total, 40);
+}
+
+#[test]
 fn geekbench_dynamic_lookups_and_builtin_dlls_resolve() {
     assert!(is_vulkan_dll("vulkan-1.dll"));
     assert!(is_cp2077_builtin_dll("ws2_32.dll"));

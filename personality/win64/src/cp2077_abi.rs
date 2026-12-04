@@ -494,8 +494,10 @@ exports! {
     "oleaut32" => [
         SysAllocString = 2,
         SysFreeString = 6,
+        SysStringLen = 7,
         VariantInit = 8,
         VariantClear = 9,
+        SysAllocStringByteLen = 150,
     ],
     "bcrypt" => [
         BCryptCloseAlgorithmProvider,

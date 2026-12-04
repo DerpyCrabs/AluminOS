@@ -1584,6 +1584,307 @@ fn WSADuplicateSocketW(_sock: u64, _pid: u32, _info: u64) -> i32 {
     WSASetLastError(10045);
     -1
 }
+
+// --- cpuidsdk64.dll / pl_opencl_x86_64.dll companion Win32 APIs ---
+fn lstrlenA(s: u64) -> i32 {
+    if s == 0 {
+        return 0;
+    }
+    let mut n = 0usize;
+    while n < 0x10_0000 && get::<u8>(s + n as u64).unwrap_or(0) != 0 {
+        n += 1;
+    }
+    n as i32
+}
+
+fn lstrcmpiA(a: u64, b: u64) -> i32 {
+    if a == b {
+        return 0;
+    }
+    if a == 0 {
+        return -1;
+    }
+    if b == 0 {
+        return 1;
+    }
+    let mut i = 0u64;
+    while i < 0x10_0000 {
+        let ca = get::<u8>(a + i).unwrap_or(0).to_ascii_lowercase();
+        let cb = get::<u8>(b + i).unwrap_or(0).to_ascii_lowercase();
+        if ca != cb {
+            return i32::from(ca) - i32::from(cb);
+        }
+        if ca == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn CompareStringA(_locale: u32, flags: u32, s1: u64, c1: i32, s2: u64, c2: i32) -> i32 {
+    if s1 == 0 || s2 == 0 {
+        return fail(87) as i32;
+    }
+    let ignore_case = (flags & 1) != 0;
+    let len1 = if c1 < 0 { lstrlenA(s1).max(0) as usize } else { c1 as usize };
+    let len2 = if c2 < 0 { lstrlenA(s2).max(0) as usize } else { c2 as usize };
+    let common = len1.min(len2);
+    for i in 0..common {
+        let mut a = get::<u8>(s1 + i as u64).unwrap_or(0);
+        let mut b = get::<u8>(s2 + i as u64).unwrap_or(0);
+        if ignore_case {
+            a = a.to_ascii_lowercase();
+            b = b.to_ascii_lowercase();
+        }
+        if a < b {
+            return 1; // CSTR_LESS_THAN
+        }
+        if a > b {
+            return 3; // CSTR_GREATER_THAN
+        }
+    }
+    if len1 < len2 { 1 } else if len1 > len2 { 3 } else { 2 }
+}
+
+fn OpenMutexA(_access: u32, _inherit: u32, _name: u64) -> u64 {
+    fail(2);
+    0
+}
+
+fn SetDllDirectoryA(_path: u64) -> u32 {
+    1
+}
+
+fn GetCommState(_h: u64, _dcb: u64) -> u32 {
+    fail(1)
+}
+
+fn GetCommTimeouts(_h: u64, _timeouts: u64) -> u32 {
+    fail(1)
+}
+
+fn PurgeComm(_h: u64, _flags: u32) -> u32 {
+    fail(1)
+}
+
+fn FindResourceA(_hmod: u64, _name: u64, _ty: u64) -> u64 {
+    fail(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+    0
+}
+
+fn SizeofResource(_hmod: u64, _hres: u64) -> u32 {
+    0
+}
+
+fn CreateServiceW(
+    _scm: u64, _name: u64, _disp: u64, _acc: u32, _stype: u32, _start: u32, _err: u32,
+    _bin: u64, _grp: u64, _tag: u64, _dep: u64, _usr: u64, _pwd: u64,
+) -> u64 {
+    fail(5); // ERROR_ACCESS_DENIED
+    0
+}
+
+fn DeleteService(_svc: u64) -> u32 {
+    fail(5)
+}
+
+fn OpenThreadToken(_thread: u64, _access: u32, _as_self: u32, out: u64) -> u32 {
+    put(out, 0u64);
+    fail(1008) // ERROR_NO_TOKEN
+}
+
+fn InitializeSecurityDescriptor(sd: u64, rev: u32) -> u32 {
+    if sd == 0 || rev != 1 {
+        return fail(87);
+    }
+    copy(sd, &[0u8; 40]);
+    put(sd, 1u8);
+    1
+}
+
+fn IsValidSecurityDescriptor(sd: u64) -> u32 {
+    u32::from(sd != 0 && get::<u8>(sd) == Some(1))
+}
+
+fn SetSecurityDescriptorDacl(sd: u64, _present: u32, _dacl: u64, _defaulted: u32) -> u32 {
+    u32::from(sd != 0)
+}
+
+fn SetSecurityDescriptorGroup(sd: u64, _grp: u64, _defaulted: u32) -> u32 {
+    u32::from(sd != 0)
+}
+
+fn SetSecurityDescriptorOwner(sd: u64, _owner: u64, _defaulted: u32) -> u32 {
+    u32::from(sd != 0)
+}
+
+fn GetLengthSid(sid: u64) -> u32 {
+    if sid == 0 {
+        return 0;
+    }
+    let count = u32::from(get::<u8>(sid + 1).unwrap_or(1));
+    8 + 4 * count
+}
+
+fn GetSidSubAuthorityCount(sid: u64) -> u64 {
+    if sid == 0 { 0 } else { sid + 1 }
+}
+
+fn GetSidSubAuthority(sid: u64, idx: u32) -> u64 {
+    if sid == 0 { 0 } else { sid + 8 + 4 * u64::from(idx) }
+}
+
+fn InitializeAcl(acl: u64, len: u32, rev: u32) -> u32 {
+    if acl == 0 || len < 8 {
+        return fail(87);
+    }
+    put(acl, rev as u8);
+    put(acl + 1, 0u8);
+    put(acl + 2, len as u16);
+    put(acl + 4, 0u32);
+    1
+}
+
+fn AddAccessAllowedAce(_acl: u64, _rev: u32, _mask: u32, _sid: u64) -> u32 {
+    1
+}
+
+fn GetTokenInformation(_tok: u64, _class: u32, _buf: u64, _len: u32, ret_len: u64) -> u32 {
+    put(ret_len, 0u32);
+    fail(5)
+}
+
+fn RegEnumValueA(
+    _hkey: u64, _idx: u32, _name: u64, _name_len: u64, _res: u64, _ty: u64, _data: u64, _data_len: u64,
+) -> u32 {
+    259 // ERROR_NO_MORE_ITEMS
+}
+
+fn CreateDCA(_driver: u64, _device: u64, _port: u64, _devmode: u64) -> u64 {
+    0
+}
+
+fn GetIfEntry(_row: u64) -> u32 {
+    1168 // ERROR_NOT_FOUND
+}
+
+fn GetAdaptersInfo(_info: u64, size_ptr: u64) -> u32 {
+    put(size_ptr, 0u32);
+    232 // ERROR_NO_DATA
+}
+
+fn CM_Get_Child(_child: u64, _devinst: u32, _flags: u32) -> u32 {
+    13 // CR_NO_SUCH_DEVNODE
+}
+
+fn CM_Get_Sibling(_sib: u64, _devinst: u32, _flags: u32) -> u32 {
+    13
+}
+
+fn CM_Get_DevNode_Status(_status: u64, _problem: u64, _devinst: u32, _flags: u32) -> u32 {
+    13
+}
+
+fn CM_Get_DevNode_Registry_PropertyW(
+    _devinst: u32, _prop: u32, _reg_type: u64, _buf: u64, _len: u64, _flags: u32,
+) -> u32 {
+    13
+}
+
+fn CM_Open_DevNode_Key(
+    _devinst: u32, _access: u32, _profile: u32, _disp: u32, _hkey: u64, _flags: u32,
+) -> u32 {
+    13
+}
+
+fn CM_Get_Device_IDW(_devinst: u32, _buf: u64, _len: u32, _flags: u32) -> u32 {
+    13
+}
+
+fn PathAppendA(dst: u64, more: u64) -> u32 {
+    kernel(|_| {
+        let Some(mut base) = ansi(dst) else { return 0 };
+        let Some(part) = ansi(more) else { return 0 };
+        let trimmed = part.trim_start_matches(['\\', '/']);
+        if !base.is_empty() && !base.ends_with('\\') && !base.ends_with('/') {
+            base.push('\\');
+        }
+        base.push_str(trimmed);
+        write_ansi(&base, dst, 260);
+        1
+    })
+}
+
+fn wsprintfA(out: u64, fmt_ptr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i32 {
+    kernel(|_| {
+        let Some(fmt) = ansi(fmt_ptr) else { return 0 };
+        if out == 0 {
+            return 0;
+        }
+        let args = [a0, a1, a2, a3, a4, a5];
+        let mut arg_i = 0usize;
+        let mut res = String::new();
+        let bytes = fmt.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && res.len() < 1024 {
+            if bytes[i] != b'%' {
+                res.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'%' {
+                res.push('%');
+                i += 1;
+                continue;
+            }
+            let mut zero_pad = false;
+            let mut width = 0usize;
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                if bytes[i] == b'0' { zero_pad = true; }
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                width = width.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+            }
+            while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'I' | b'6' | b'4' | b'3' | b'2') {
+                i += 1;
+            }
+            if i >= bytes.len() { break; }
+            let spec = bytes[i];
+            i += 1;
+            let val = args.get(arg_i).copied().unwrap_or(0);
+            arg_i += 1;
+            let piece = match spec {
+                b'd' | b'i' => format!("{}", val as i32),
+                b'u' => format!("{}", val as u32),
+                b'x' => format!("{:x}", val as u32),
+                b'X' => format!("{:X}", val as u32),
+                b'p' => format!("{:016X}", val),
+                b'c' => String::from((val as u8) as char),
+                b's' => ansi(val).unwrap_or_default(),
+                _ => String::new(),
+            };
+            if piece.len() < width {
+                let pad = if zero_pad { '0' } else { ' ' };
+                for _ in 0..(width - piece.len()).min(64) {
+                    res.push(pad);
+                }
+            }
+            res.push_str(&piece);
+        }
+        let max_len = res.len().min(1024);
+        copy(out, &res.as_bytes()[..max_len]);
+        put(out + max_len as u64, 0u8);
+        max_len as i32
+    })
+}
 }
 
 pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
@@ -1758,6 +2059,44 @@ pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
         GeekbenchApi::WinHttpWriteData => win64_winhttp::WinHttpWriteData as *const (),
         GeekbenchApi::WSADuplicateSocketW => WSADuplicateSocketW as *const (),
         GeekbenchApi::WSAGetOverlappedResult => WSAGetOverlappedResult as *const (),
+        GeekbenchApi::CompareStringA => CompareStringA as *const (),
+        GeekbenchApi::FindResourceA => FindResourceA as *const (),
+        GeekbenchApi::GetCommState => GetCommState as *const (),
+        GeekbenchApi::GetCommTimeouts => GetCommTimeouts as *const (),
+        GeekbenchApi::OpenMutexA => OpenMutexA as *const (),
+        GeekbenchApi::PurgeComm => PurgeComm as *const (),
+        GeekbenchApi::SetDllDirectoryA => SetDllDirectoryA as *const (),
+        GeekbenchApi::SizeofResource => SizeofResource as *const (),
+        GeekbenchApi::lstrcmpiA => lstrcmpiA as *const (),
+        GeekbenchApi::lstrlenA => lstrlenA as *const (),
+        GeekbenchApi::AddAccessAllowedAce => AddAccessAllowedAce as *const (),
+        GeekbenchApi::CreateServiceW => CreateServiceW as *const (),
+        GeekbenchApi::DeleteService => DeleteService as *const (),
+        GeekbenchApi::GetLengthSid => GetLengthSid as *const (),
+        GeekbenchApi::GetSidSubAuthority => GetSidSubAuthority as *const (),
+        GeekbenchApi::GetSidSubAuthorityCount => GetSidSubAuthorityCount as *const (),
+        GeekbenchApi::GetTokenInformation => GetTokenInformation as *const (),
+        GeekbenchApi::InitializeAcl => InitializeAcl as *const (),
+        GeekbenchApi::InitializeSecurityDescriptor => InitializeSecurityDescriptor as *const (),
+        GeekbenchApi::IsValidSecurityDescriptor => IsValidSecurityDescriptor as *const (),
+        GeekbenchApi::OpenThreadToken => OpenThreadToken as *const (),
+        GeekbenchApi::RegEnumValueA => RegEnumValueA as *const (),
+        GeekbenchApi::SetSecurityDescriptorDacl => SetSecurityDescriptorDacl as *const (),
+        GeekbenchApi::SetSecurityDescriptorGroup => SetSecurityDescriptorGroup as *const (),
+        GeekbenchApi::SetSecurityDescriptorOwner => SetSecurityDescriptorOwner as *const (),
+        GeekbenchApi::CreateDCA => CreateDCA as *const (),
+        GeekbenchApi::GetAdaptersInfo => GetAdaptersInfo as *const (),
+        GeekbenchApi::GetIfEntry => GetIfEntry as *const (),
+        GeekbenchApi::CM_Get_Child => CM_Get_Child as *const (),
+        GeekbenchApi::CM_Get_DevNode_Registry_PropertyW => {
+            CM_Get_DevNode_Registry_PropertyW as *const ()
+        }
+        GeekbenchApi::CM_Get_DevNode_Status => CM_Get_DevNode_Status as *const (),
+        GeekbenchApi::CM_Get_Device_IDW => CM_Get_Device_IDW as *const (),
+        GeekbenchApi::CM_Get_Sibling => CM_Get_Sibling as *const (),
+        GeekbenchApi::CM_Open_DevNode_Key => CM_Open_DevNode_Key as *const (),
+        GeekbenchApi::PathAppendA => PathAppendA as *const (),
+        GeekbenchApi::wsprintfA => wsprintfA as *const (),
     };
     ptr as u64
 }
