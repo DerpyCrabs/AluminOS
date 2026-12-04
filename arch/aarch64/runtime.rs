@@ -684,3 +684,8 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
 pub(crate) fn cpu_count() -> usize {
     super::smp::cpu_count()
 }
+
+/// Architectural performance tier (uniform default on aarch64).
+pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
+    2
+}

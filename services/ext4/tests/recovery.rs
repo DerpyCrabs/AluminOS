@@ -1865,7 +1865,7 @@ fn live_orphan_owner_resolves_other_paths_and_deleted_name_stays_absent(){
 #[test]
 fn fresh_inode_admission_detects_changed_disk_authority_without_publishing_a_handle(){
     use aluminos_ext4::{ReadSession,SessionEvent};
-    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,_file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     session.path_metadata("/lost+found/nested",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(_)));
@@ -1899,7 +1899,7 @@ fn live_owner_overwrites_orphan_and_neighbor_with_coherent_aliases(){
 #[test]
 fn acknowledged_live_write_survives_restart_and_orphan_cleanup(){
     use aluminos_ext4::{ReadSession,SessionEvent};
-    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,_file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(neighbor,_)=session_event(&mut session)else{panic!("neighbor")};
@@ -2788,9 +2788,10 @@ fn owner_payload_budget_counts_capacities_and_unconsumed_reads(){
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
     let mut oversized=Vec::with_capacity(MAX_PAYLOAD_BYTES+1);oversized.push(1);let pointer=oversized.as_ptr();
     let Err((Error::Io(Io::Resources),Request::Write{bytes,..}))=owner.submit(Request::Write{file,offset:Some(0),bytes:oversized,seconds:123456789,nanos:0})else{panic!("capacity admission")};assert_eq!(bytes.as_ptr(),pointer);assert_eq!(owner.outstanding(),0);
-    for _ in 0..4{assert!(owner.submit(Request::Read{file,offset:0,length:aluminos_ext4::MAX_READ_BYTES}).is_ok());}
+    let slots=MAX_PAYLOAD_BYTES/aluminos_ext4::MAX_READ_BYTES;
+    for _ in 0..slots{assert!(owner.submit(Request::Read{file,offset:0,length:aluminos_ext4::MAX_READ_BYTES}).is_ok());}
     assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);assert!(matches!(owner.submit(Request::Read{file,offset:0,length:1}),Err((Error::Io(Io::Resources),_))));
-    let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==4{break}}assert_eq!(completed,4);assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);
+    let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==slots{break}}assert_eq!(completed,slots);assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);
     assert!(owner.take().unwrap().1.is_ok());assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES-aluminos_ext4::MAX_READ_BYTES);assert!(owner.submit(Request::Read{file,offset:0,length:1}).is_ok());
     while owner.take().is_some(){}for _ in 0..1000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
@@ -4557,8 +4558,9 @@ fn parallel_read_failure_keeps_device_quarantined_and_fails_queued_close(){
 fn read_lane_limit_alias_overlap_and_close_preserve_admission_order(){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,state,expected)=contiguous_regular_file_size(16384);
+    let count = aluminos_ext4::MAX_PARALLEL_READS + 2;
     let (session,first)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();let mut session=session.into_writable().ok().unwrap();let mut files=vec![first];
-    for _ in 1..6 {session.open_path("/batch-data").unwrap();let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!()};files.push(file);}
+    for _ in 1..count {session.open_path("/batch-data").unwrap();let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!()};files.push(file);}
     let mut owner=Owner::new(session).ok().unwrap();state.borrow_mut().peak_reads=0;
     let mut requests=Vec::new();
     for &file in &files{requests.push(owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap());}
@@ -4568,12 +4570,12 @@ fn read_lane_limit_alias_overlap_and_close_preserve_admission_order(){
     let mut finished=Vec::new();
     for _ in 0..10000{owner.poll();while let Some((id,result))=owner.take(){
         if requests.contains(&id){assert!(!finished.contains(&id));assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));}
-        else if id==closed {assert_eq!(finished.len(),6);assert!(matches!(result,Ok(SessionEvent::Closed(f)) if f==first));}
+        else if id==closed {assert_eq!(finished.len(),count);assert!(matches!(result,Ok(SessionEvent::Closed(f)) if f==first));}
         else if id==stale {assert!(matches!(result,Err(Error::State)));}
         else {assert_eq!(id,eof);assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes.is_empty()));}
         finished.push(id);
-    }if finished.len()==9{break}}
-    assert_eq!(finished.len(),9);assert_eq!(owner.read_stats().peak_active,4);assert_eq!(state.borrow().peak_reads,1);
+    }if finished.len()==count+3{break}}
+    assert_eq!(finished.len(),count+3);assert_eq!(owner.read_stats().peak_active,aluminos_ext4::MAX_PARALLEL_READS);assert_eq!(state.borrow().peak_reads,1);
     assert_eq!(owner.outstanding(),0);
     for _ in 0..10000{
         if !owner.has_background_reads(){break}

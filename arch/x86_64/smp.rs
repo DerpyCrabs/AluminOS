@@ -455,7 +455,7 @@ fn ticks() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: x86 CPL0, architectural TSC feature was admitted by Runtime.
     unsafe {
-        asm!("lfence","rdtsc","lfence",out("eax")lo,out("edx")hi,options(nostack,preserves_flags));
+        asm!("lfence","rdtsc",out("eax")lo,out("edx")hi,options(nostack,preserves_flags));
     }
     (u64::from(hi) << 32) | u64::from(lo)
 }
@@ -1025,9 +1025,14 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
     }
     // SAFETY: admitted CPL0 MSR; only compare numeric addresses, no dereference.
     let address = unsafe { aluminos_scheduler::context::base_read::<true>() as u64 };
-    CPUS.iter().position(|cpu| {
-        cpu as *const Cpu as u64 == address && cpu.ready.load(Ordering::Acquire) != 0
-    })
+    let base = CPUS.as_ptr() as u64;
+    let stride = core::mem::size_of::<Cpu>() as u64;
+    let offset = address.checked_sub(base)?;
+    if offset % stride != 0 {
+        return None;
+    }
+    let index = (offset / stride) as usize;
+    (index < CAPACITY && CPUS[index].ready.load(Ordering::Acquire) != 0).then_some(index)
 }
 fn flush_cpu(cpu: usize, boot: &Boot) {
     struct Backend<'a> {
@@ -1180,10 +1185,13 @@ pub(crate) fn irq_vector_current(cpu: usize) -> bool {
     descriptor.limit == 4095 && descriptor.base == CPUS[cpu].irq_base.load(Ordering::Acquire)
 }
 pub(crate) fn counter_frequency() -> Option<u64> {
+    current_cpu_index()?;
+    counter_frequency_raw()
+}
+pub(crate) fn counter_frequency_raw() -> Option<u64> {
     if !ALL_ADMITTED.load(Ordering::Acquire) {
         return None;
     }
-    current_cpu_index()?;
     // SAFETY: immutable Boot was Release-published before any CPU was admitted.
     Some(unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() }.hz)
 }
@@ -1197,6 +1205,9 @@ pub(crate) fn notify_cpu(target: usize) {
     let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
     if !ALL_ADMITTED.load(Ordering::Acquire) || target >= boot.count {
         park_after_failure();
+    }
+    if native::wake_mwait(target) {
+        return;
     }
     if unsafe { notify(source, target, boot) }.is_err() {
         park_after_failure();

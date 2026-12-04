@@ -321,8 +321,49 @@ fn current_scheduler()->&'static NativeScheduler {require(scheduler_access().cur
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_browser_v1_web_content_home() -> usize {
     let owner = current_scheduler().target().cpu().unwrap_or(0);
-    require(crate::thread_affinity::web_content_home(crate::browser_smp::homes().cpu_count(), owner)
-        .ok_or("WebContent placement"))
+    require(crate::thread_affinity::web_content_home_ranked(
+        crate::browser_smp::homes().cpu_count(),
+        owner,
+        crate::arch::runtime::cpu_performance_tier,
+    ).ok_or("WebContent placement"))
+}
+pub(crate) fn with_win64_launch_home<R>(f: impl FnOnce() -> R) -> R {
+    let Some(backend) = children() else {
+        return f();
+    };
+    let preferred = backend.preferred_worker_home();
+    let previous = aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(preferred));
+    backend.reset_worker_sequence(1);
+    let result = f();
+    if let Ok(old) = previous {
+        let _ = aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, old);
+    }
+    result
+}
+pub(crate) fn with_win64_worker_home<R>(f: impl FnOnce() -> R) -> R {
+    let Some(backend) = children() else {
+        return f();
+    };
+    let cpus = crate::browser_smp::homes().cpu_count();
+    let main_home = backend.preferred_worker_home();
+    let home = crate::thread_affinity::Placement::excluding_ranked(
+        cpus,
+        &[0, main_home],
+        main_home,
+        crate::arch::runtime::cpu_performance_tier,
+    )
+    .map(|p| {
+        static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        p.worker(NEXT.fetch_add(1, Ordering::Relaxed))
+    });
+    let previous = home.and_then(|h| {
+        aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(h)).ok()
+    });
+    let result = f();
+    if let Some(old) = previous {
+        let _ = aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, old);
+    }
+    result
 }
 fn children()->Option<&'static personality_threads::Backend>{
     // SAFETY: complete immutable backend is published once and retained forever.
@@ -556,9 +597,23 @@ fn setup(boot: Boot) -> Started {
     let argv = Box::leak(Box::new([argument.as_mut_ptr().cast::<c_char>(),ptr::null_mut()]));
 
     let envp = {
-        let root=Box::leak(Box::new(*b"ALUMINOS_PROFILE_ROOT=/home/browser/profiles\0"));
+        let root = Box::leak(Box::new(*b"ALUMINOS_PROFILE_ROOT=/home/browser/profiles\0"));
         let downloads = Box::leak(Box::new(*b"XDG_DOWNLOAD_DIR=/home/browser/Downloads\0"));
-        Box::leak(Box::new([root.as_mut_ptr().cast::<c_char>(), downloads.as_mut_ptr().cast::<c_char>(), ptr::null_mut()]))
+        let home = Box::leak(Box::new(*b"HOME=/home/browser\0"));
+        let cache = Box::leak(Box::new(*b"XDG_CACHE_HOME=/home/browser/.cache\0"));
+        let mesa_cache = Box::leak(Box::new(*b"MESA_SHADER_CACHE_DIR=/home/browser/.cache\0"));
+        let mesa_cache_max = Box::leak(Box::new(*b"MESA_SHADER_CACHE_MAX_SIZE=2G\0"));
+        let mesa_single = Box::leak(Box::new(*b"MESA_DISK_CACHE_SINGLE_FILE=1\0"));
+        Box::leak(Box::new([
+            root.as_mut_ptr().cast::<c_char>(),
+            downloads.as_mut_ptr().cast::<c_char>(),
+            home.as_mut_ptr().cast::<c_char>(),
+            cache.as_mut_ptr().cast::<c_char>(),
+            mesa_cache.as_mut_ptr().cast::<c_char>(),
+            mesa_cache_max.as_mut_ptr().cast::<c_char>(),
+            mesa_single.as_mut_ptr().cast::<c_char>(),
+            ptr::null_mut(),
+        ]))
     };
     let streams = [Some((require(backend.empty_input()),Access::Read)),
         Some((require(backend.diagnostic_sink()),Access::Write)),
@@ -584,9 +639,29 @@ fn setup(boot: Boot) -> Started {
     let owner = current_scheduler().target().cpu().unwrap_or(0);
     let cpus = crate::browser_smp::homes().cpu_count();
     let mut reserved_workers = alloc::vec![owner];
-    if cpus > 2 {
-        reserved_workers.push(require(crate::thread_affinity::web_content_home(cpus, owner).ok_or("WebContent placement")));
+    let web_home = if cpus > 2 {
+        let h = require(crate::thread_affinity::web_content_home_ranked(
+            cpus,
+            owner,
+            crate::arch::runtime::cpu_performance_tier,
+        ).ok_or("WebContent placement"));
+        reserved_workers.push(h);
+        Some(h)
+    } else {
+        None
+    };
+    let (mut p_cores, mut e_cores, mut lpe_cores) = (0usize, 0usize, 0usize);
+    for c in 0..cpus {
+        match crate::arch::runtime::cpu_performance_tier(c) {
+            3 => p_cores += 1,
+            1 => lpe_cores += 1,
+            _ => e_cores += 1,
+        }
     }
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: SMP TIERS cpus={cpus} p={p_cores} e={e_cores} lpe={lpe_cores} web_home={:?}",
+        web_home
+    ));
     let children: &'static personality_threads::Backend = Box::leak(Box::new(require(unsafe {
         personality_threads::Backend::new(host,frames,scheduler_access(),backend,prepared.tls,
             prepared.initialized(),&aluminos_libc_tcb_layout_v1,

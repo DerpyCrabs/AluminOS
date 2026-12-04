@@ -12,7 +12,7 @@ use crate::{
     arch::win64::{call_win64_callback, exit_win64_thread, win64_fn, with_kernel_gs},
     win64_runtime::{
         get_env_var_cstr, read_ansi_string_pub, read_ext4_file_opt, read_wide_string_pub,
-        spawn_win64_thread_ex, write_stdout_bytes,
+        spawn_win64_thread_ex, write_ext4_file_opt, write_stdout_bytes,
     },
 };
 
@@ -38,9 +38,11 @@ unsafe extern "C" {
 }
 
 struct CrtFile {
+    path: String,
     data: Vec<u8>,
     pos: usize,
     writable: bool,
+    dirty: bool,
     eof: bool,
     unget: Option<u8>,
 }
@@ -264,9 +266,11 @@ fn open_crt_file_common(path: &str, mode: &str) -> u64 {
     CRT_FILES.lock().insert(
         id,
         CrtFile {
+            path: String::from(path),
             data,
             pos,
             writable: write_mode,
+            dirty: mode.contains('w'),
             eof: false,
             unget: None,
         },
@@ -322,6 +326,7 @@ fn write_to_stream(stream: u64, bytes: &[u8]) -> usize {
     }
     f.data[f.pos..end].copy_from_slice(bytes);
     f.pos = end;
+    f.dirty = true;
     bytes.len()
 }
 
@@ -1259,17 +1264,44 @@ fn crt_fdopen(handle_id: i32, _mode: *const u8) -> u64 {
     if handle_id < 0 { 0 } else { handle_id as u64 }
 }
 
-fn crt_fclose(stream: u64) -> i32 {
+fn flush_crt_file(stream: u64, remove: bool) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
-            CRT_FILES.lock().remove(&stream);
+            let pending = {
+                let mut files = CRT_FILES.lock();
+                if remove {
+                    files.remove(&stream).and_then(|f| {
+                        if f.writable && f.dirty && !f.path.is_empty() {
+                            Some((f.path, f.data))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    files.get_mut(&stream).and_then(|f| {
+                        if f.writable && f.dirty && !f.path.is_empty() {
+                            f.dirty = false;
+                            Some((f.path.clone(), f.data.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                }
+            };
+            if let Some((path, data)) = pending {
+                let _ = write_ext4_file_opt(&path, &data);
+            }
             0
         })
     }
 }
 
-fn crt_fflush(_stream: u64) -> i32 {
-    0
+fn crt_fclose(stream: u64) -> i32 {
+    flush_crt_file(stream, true)
+}
+
+fn crt_fflush(stream: u64) -> i32 {
+    flush_crt_file(stream, false)
 }
 
 fn crt_fread(dst: *mut u8, size: usize, nmemb: usize, stream: u64) -> usize {

@@ -1082,7 +1082,9 @@ mod production {
         fn fatal(&self) -> ! { backend_failure!(self.hooks.fatal) }
         fn compare_park(&self, word: &AtomicI32, expected: i32, timeout: Option<Duration>) -> Result<()> {
             self.check();
-            let _task = self.task_id();
+            if word.load(Ordering::Acquire) != expected {
+                return Err(Error::CompareMismatch);
+            }
             let deadline = match timeout {
                 None => None,
                 Some(t) => { if t.nanos >= 1_000_000_000 { return Err(Error::Invalid); }
@@ -1099,8 +1101,9 @@ mod production {
             // callbacks cannot enter the backend. Scheduler performs atomic
             // compare + registration + switch under its own transferred mask.
             let _trace = if deadline.is_none() && crate::browser_guest::wait_tracing::enabled() {
+                let task = self.task_id();
                 let mut name = [0u8;32];
-                let len = self.task_name(_task,&mut name).unwrap_or(0);
+                let len = self.task_name(task,&mut name).unwrap_or(0);
                 crate::browser_guest::wait_tracing::enter(&name[..len],address,expected)
             } else { None };
             let result = self.scheduler().wait(&token, deadline, &mut || word.load(Ordering::Acquire) == expected);
@@ -1118,7 +1121,7 @@ mod production {
             fence(Ordering::Release);
             Ok(token.map_or(0, |token| self.scheduler().wake(&token, wake == Wake::All)))
         }
-        fn yield_now(&self) { let _task = self.task_id(); self.scheduler().yield_now(); }
+        fn yield_now(&self) { self.check(); self.scheduler().yield_now(); }
         fn exit_task(&self) -> ! {
             self.check();
             let allowed = {

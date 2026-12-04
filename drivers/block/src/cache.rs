@@ -1,10 +1,10 @@
 //! Bounded, exclusively owned block cache. Write completion is volatile;
 //! FLUSH drains every accepted write and then awaits the real device barrier.
 //! No locks, background threads, filesystem format or implicit durable claims.
-use alloc::{collections::{BTreeSet,VecDeque},vec::Vec};
+use alloc::{collections::{BTreeMap,BTreeSet,VecDeque},vec::Vec};
 use crate::{BlockDevice,Completion,Error,Geometry,ReadBuffer,SECTOR_BYTES};
 pub const MAX_DIRTY_BYTES:usize=1024*1024;
-pub const MAX_CLEAN_BYTES:usize=256*1024*1024;
+pub const MAX_CLEAN_BYTES:usize=2*1024*1024*1024;
 pub const DEFAULT_CLEAN_BYTES:usize=64*1024*1024;
 const MAX_CLEAN_RANGES:usize=16384;
 pub const MAX_DIRTY_RANGES:usize=64;
@@ -27,51 +27,52 @@ fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
     if output.capacity()>bytes.len(){return Err(Error::Resources)}
     output.extend_from_slice(bytes);Ok(output)
 }
-struct CleanEntry { sector:u64, bytes:ReadBuffer, used:u64 }
+struct CleanEntry { bytes:ReadBuffer, used:u64 }
 impl CleanEntry {
-    fn touch(&mut self,lru:&mut BTreeSet<(u64,u64)>,used:u64) {
-        lru.remove(&(self.used,self.sector));
+    fn touch(&mut self,sector:u64,lru:&mut BTreeSet<(u64,u64)>,used:u64) {
+        lru.remove(&(self.used,sector));
         self.used=used;
-        lru.insert((used,self.sector));
+        lru.insert((used,sector));
     }
 }
-struct Clean { entries:Vec<CleanEntry>, lru:BTreeSet<(u64,u64)>, bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64, adopted:u64 }
+struct Clean { entries:BTreeMap<u64,CleanEntry>, lru:BTreeSet<(u64,u64)>, bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64, adopted:u64 }
 impl Clean {
     fn new(limit:usize)->Result<Self,Error>{
         let slots=(limit/SECTOR_BYTES).clamp(1,MAX_CLEAN_RANGES);
-        let mut entries=Vec::new();entries.try_reserve_exact(slots).map_err(|_|Error::Resources)?;
-        Ok(Self{entries,lru:BTreeSet::new(),bytes:0,limit,slots,clock:0,shared:0,assembled:0,adopted:0})
+        Ok(Self{entries:BTreeMap::new(),lru:BTreeSet::new(),bytes:0,limit,slots,clock:0,shared:0,assembled:0,adopted:0})
     }
     fn tick(&mut self)->u64 {
         if self.clock==u64::MAX {self.entries.clear();self.lru.clear();self.bytes=0;self.clock=0;}
         self.clock+=1;self.clock
     }
+    fn first_key(&self,sector:u64)->Option<u64> {
+        self.entries.range(..=sector).next_back().map(|(&k,_)|k)
+    }
     fn get(&mut self,sector:u64,sectors:u32)->Result<Option<ReadBuffer>,Error>{
         let used=self.tick();let end=sector+u64::from(sectors);
-        let first=self.entries.partition_point(|e|e.sector<=sector);
-        if first==0{return Ok(None)}
-        let mut cursor=sector;let mut count=0;
+        let Some(first)=self.first_key(sector) else {return Ok(None)};
+        let mut cursor=sector;let mut count=0usize;
         // First establish complete coverage, without allocating on a miss.
-        for entry in &self.entries[first-1..] {
-            if entry.sector>cursor{return Ok(None)}
-            let next=entry.sector+(entry.bytes.len()/SECTOR_BYTES) as u64;
+        for (&entry_sector,entry) in self.entries.range(first..end) {
+            if entry_sector>cursor{return Ok(None)}
+            let next=entry_sector+(entry.bytes.len()/SECTOR_BYTES) as u64;
             if next<=cursor{return Ok(None)}
             cursor=next.min(end);count+=1;if cursor==end{break}
         }
         if cursor!=end{return Ok(None)}
         if count==1 {
-            let entry=&mut self.entries[first-1];entry.touch(&mut self.lru,used);
-            let offset=(sector-entry.sector) as usize*SECTOR_BYTES;
+            let entry=self.entries.get_mut(&first).unwrap();entry.touch(first,&mut self.lru,used);
+            let offset=(sector-first) as usize*SECTOR_BYTES;
             let data=entry.bytes.slice(offset..offset+sectors as usize*SECTOR_BYTES)?;
             self.shared=self.shared.saturating_add(data.len() as u64);return Ok(Some(data));
         }
         let mut data=Vec::new();data.try_reserve_exact(sectors as usize*SECTOR_BYTES).map_err(|_|Error::Resources)?;
         if data.capacity()>sectors as usize*SECTOR_BYTES{return Err(Error::Resources)}
         cursor=sector;
-        for entry in &mut self.entries[first-1..first-1+count] {
-            let offset=(cursor-entry.sector) as usize*SECTOR_BYTES;
+        for (&entry_sector,entry) in self.entries.range_mut(first..end).take(count) {
+            let offset=(cursor-entry_sector) as usize*SECTOR_BYTES;
             let bytes=(entry.bytes.len()-offset).min((end-cursor) as usize*SECTOR_BYTES);
-            data.extend_from_slice(&entry.bytes[offset..offset+bytes]);entry.touch(&mut self.lru,used);cursor+= (bytes/SECTOR_BYTES) as u64;
+            data.extend_from_slice(&entry.bytes[offset..offset+bytes]);entry.touch(entry_sector,&mut self.lru,used);cursor+= (bytes/SECTOR_BYTES) as u64;
         }
         self.assembled=self.assembled.saturating_add(data.len() as u64);
         Ok(Some(data.into()))
@@ -81,40 +82,44 @@ impl Clean {
     // bounded by one transport request, preserving the existing DMA bound.
     fn partial(&mut self,sector:u64,sectors:u32)->Result<(u64,u32,Option<Vec<u8>>),Error>{
         let end=sector+u64::from(sectors);
-        let first=self.entries.partition_point(|e|e.sector<=sector).saturating_sub(1);
-        let last=self.entries.partition_point(|e|e.sector<end);
-        let entries=&self.entries[first..last];
+        let range_start=self.first_key(sector).unwrap_or(sector);
         let mut start=sector;
-        for e in entries {
-            if e.sector>start {break}
-            start=start.max((e.sector+(e.bytes.len()/SECTOR_BYTES) as u64).min(end));
+        for (&e_sector,e) in self.entries.range(range_start..end) {
+            if e_sector>start {break}
+            start=start.max((e_sector+(e.bytes.len()/SECTOR_BYTES) as u64).min(end));
         }
         let mut stop=end;
-        for e in entries.iter().rev() {
-            let next=e.sector+(e.bytes.len()/SECTOR_BYTES) as u64;
+        for (&e_sector,e) in self.entries.range(range_start..end).rev() {
+            let next=e_sector+(e.bytes.len()/SECTOR_BYTES) as u64;
             if next<stop {break}
-            if e.sector<stop {stop=e.sector.max(start);}
+            if e_sector<stop {stop=e_sector.max(start);}
         }
         if start==sector&&stop==end{return Ok((sector,sectors,None))}
         let mut data=Vec::new();let len=sectors as usize*SECTOR_BYTES;
         data.try_reserve_exact(len).map_err(|_|Error::Resources)?;
         if data.capacity()>len{return Err(Error::Resources)}
         data.resize(len,0);
-        for e in entries {
-            let a=e.sector.max(sector);let b=(e.sector+(e.bytes.len()/SECTOR_BYTES) as u64).min(end);
-            if a<b {data[(a-sector) as usize*SECTOR_BYTES..(b-sector) as usize*SECTOR_BYTES].copy_from_slice(&e.bytes[(a-e.sector) as usize*SECTOR_BYTES..(b-e.sector) as usize*SECTOR_BYTES]);}
+        for (&e_sector,e) in self.entries.range(range_start..end) {
+            let a=e_sector.max(sector);let b=(e_sector+(e.bytes.len()/SECTOR_BYTES) as u64).min(end);
+            if a<b {data[(a-sector) as usize*SECTOR_BYTES..(b-sector) as usize*SECTOR_BYTES].copy_from_slice(&e.bytes[(a-e_sector) as usize*SECTOR_BYTES..(b-e_sector) as usize*SECTOR_BYTES]);}
         }
         Ok((start,(stop-start) as u32,Some(data)))
     }
-    fn remove(&mut self,index:usize){
-        let entry=self.entries.remove(index);
-        self.bytes-=entry.bytes.capacity();
-        self.lru.remove(&(entry.used,entry.sector));
+    fn remove_key(&mut self,sector:u64){
+        if let Some(entry)=self.entries.remove(&sector) {
+            self.bytes-=entry.bytes.capacity();
+            self.lru.remove(&(entry.used,sector));
+        }
     }
     fn invalidate(&mut self,start:u64,end:u64){
-        let mut first=self.entries.partition_point(|e|e.sector<start);
-        if first>0 {let e=&self.entries[first-1];if e.sector+(e.bytes.len()/SECTOR_BYTES) as u64>start{first-=1;}}
-        while first<self.entries.len()&&self.entries[first].sector<end{self.remove(first);}
+        let first=self.entries.range(..start).next_back()
+            .filter(|&(&s,e)|s+(e.bytes.len()/SECTOR_BYTES) as u64>start)
+            .map(|(&s,_)|s)
+            .unwrap_or(start);
+        loop {
+            let Some((&k,_))=self.entries.range(first..end).next() else {break};
+            self.remove_key(k);
+        }
     }
     fn insert(&mut self,sector:u64,data:&mut ReadBuffer) {
         if data.capacity()>self.limit{return}
@@ -127,12 +132,11 @@ impl Clean {
         self.invalidate(sector,sector+(bytes.len()/SECTOR_BYTES) as u64);
         while self.bytes+bytes.capacity()>self.limit||self.entries.len()==self.slots {
             let (_,victim_sector)=self.lru.first().copied().unwrap();
-            let oldest=self.entries.binary_search_by_key(&victim_sector,|e|e.sector).unwrap();
-            self.remove(oldest);
+            self.remove_key(victim_sector);
         }
-        let index=self.entries.partition_point(|e|e.sector<sector);
         self.lru.insert((used,sector));
-        self.bytes+=bytes.capacity();self.entries.insert(index,CleanEntry{sector,bytes,used});
+        self.bytes+=bytes.capacity();
+        self.entries.insert(sector,CleanEntry{bytes,used});
     }
 }
 impl<D:BlockDevice> Cache<D> {

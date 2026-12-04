@@ -74,7 +74,7 @@ impl<D: BlockDevice> Probe<D> {
 }
 
 /// Bounded cooperative regular-file reads; all mutation requests are barriers.
-pub const MAX_PARALLEL_READS:usize=4;
+pub const MAX_PARALLEL_READS:usize=8;
 pub mod owner;
 mod owner_path;
 mod metadata;

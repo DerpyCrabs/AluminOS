@@ -117,11 +117,11 @@ pub fn program_pat<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>> {
 /// hardware table: unused indices 10..13 use cached entry 1. MOCS index 9 is
 /// uncached; it is independent of the PTE's PAT index. Caller holds forcewake.
 pub fn setup_mocs<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
-    for (index,value) in [0,0x100,0x100,0x10c,0x100,0x10c,0x100,0x10c,
-        0x100,0x10c,0x100,0x100,0x100,0x100,0x104,0x100].into_iter().enumerate(){
-        bus.write(0x4000+index as u32*4,value).map_err(Error::Io)?;
-    }
     with_multicast(bus,|bus|{
+        for (index,value) in [0,0x100,0x100,0x10c,0x100,0x10c,0x100,0x10c,
+            0x100,0x10c,0x100,0x100,0x100,0x100,0x104,0x100].into_iter().enumerate(){
+            bus.write(0x4000+index as u32*4,value).map_err(Error::Io)?;
+        }
         for (index,value) in [0x00b000b0,0x00900090,0x00d000d0,0x00100010,
             0x00500050,0x00b000b0,0x00b000b0,0x005000b0].into_iter().enumerate(){
             bus.write(0xb020+index as u32*4,value).map_err(Error::Io)?;
@@ -152,14 +152,15 @@ pub fn apply_rcs_workarounds<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
         // Masked multicast-only writes (no read needed):
         // 0x7004 CACHE_MODE_1 (Wa_18019271663), 0x7044 XEHP_PSS_CHICKEN (Wa_14019877138),
         // 0x6208 CHICKEN_RASTER_2 (TBIMR_FAST_CLIP),
-        // 0xe18c GEN10_SAMPLER_MODE (GEN11_INDIRECT_STATE_BASE_ADDR_OVERRIDE, BSpec 46052),
+        // 0xe18c GEN10_SAMPLER_MODE (GEN11_INDIRECT_STATE_BASE_ADDR_OVERRIDE | ENABLE_SMALLPL),
         // 0xe49c GEN9_ROW_CHICKEN3 (Wa_14017856879: MTL_DISABLE_FIX_FOR_EOT_FLUSH),
         // 0xe4f4 GEN8_ROW_CHICKEN2 (Wa_14020495402: XELPG_DISABLE_TDL_SVHS_GATING).
         for (reg, val) in [
             (0x7004, 0x0800_0800),
             (0x7044, 0x0020_0020),
             (0x6208, 0x0020_0020),
-            (0xe18c, 0x0001_0001),
+            (0x7304, 0x2000_2000),
+            (0xe18c, 0x0021_0021),
             (0xe49c, 0x0200_0200),
             (0xe4f4, 0x0002_0002),
         ] {
@@ -167,14 +168,19 @@ pub fn apply_rcs_workarounds<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
         }
         // MCR read-modify-write requires unicast steering (0, 0) for the read
         // before switching back to multicast broadcast (bit 31) for the write.
-        // Covers XEHP_FF_MODE2 (0x6604), xelpg_gt_workarounds_init (0xcf2c, 0xcf30,
-        // 0x8718), XEHP_L3SQCREG5 (0xb158), and RT_CTRL STACKID_CTRL_512 (0xe530).
+        // Covers XEHP_FF_MODE2 (0x6604), Wa_22016670082 (0x8718),
+        // XEHP_SQCM EN_32B_ACCESS (0x8724), XEHP_L3SQCREG5 (0xb158, ARL-H 0x1ff),
+        // XEHP_L3SCQREG7 BLEND_FILL_CACHING_OPT_DIS (0xb188), and
+        // RT_CTRL STACKID_CTRL_512 (0xe530).
+        // Do NOT set FORCE_MISS_FTLB (bit 3) on RENDER_MOD_CTRL (0xcf2c) or
+        // COMP_MOD_CTRL (0xcf30): Wa_18018781329 applies only to early MTL
+        // steppings, not ARL-H IP 12.74 rev 4, and disabling FTLB cripples 3D.
         for (reg, clear, set) in [
             (0x6604, 0x00ff_0000, 0x0004_0000),
-            (0xcf2c, 0u32, 1 << 3),
-            (0xcf30, 0u32, 1 << 3),
             (0x8718, 0u32, 1 << 23),
-            (0xb158, 0x3ff, 0x7f),
+            (0x8724, 0u32, 1 << 30),
+            (0xb158, 0x3ff, 0x1ff),
+            (0xb188, 0u32, 1 << 3),
             (0xe530, 0x60, 0x40),
         ] {
             bus.write(0xfd4, 0).map_err(Error::Io)?;

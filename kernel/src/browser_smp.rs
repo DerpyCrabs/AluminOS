@@ -11,6 +11,8 @@ struct InputWake {
     display:Option<(usize,aluminos_platform::IrqSource)>,
 }
 static INPUT: crate::local_lock::LocalLock<Option<InputWake>> = crate::local_lock::LocalLock::new(None);
+static INPUT_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static DISPLAY_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>) {
     assert!(!irqs.is_empty());
@@ -21,12 +23,20 @@ pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
         assert!(input.is_none());
         *input=Some(InputWake {owner,irqs,display});
     });
+    INPUT_HOME.store(home, core::sync::atomic::Ordering::Release);
+    if let Some((target, _)) = display {
+        DISPLAY_HOME.store(target, core::sync::atomic::Ordering::Release);
+    }
     notify_home(home);
 }
 /// Serialize with the short Rust-only notification. No reference to the owner
 /// leaves this lock; after return a late device IRQ cannot enter its executor.
 /// Call before publishing terminal context or stopping native producers.
-pub(crate) fn detach_input() { drop(INPUT.with(Option::take)); }
+pub(crate) fn detach_input() {
+    INPUT_HOME.store(usize::MAX, core::sync::atomic::Ordering::Release);
+    DISPLAY_HOME.store(usize::MAX, core::sync::atomic::Ordering::Release);
+    drop(INPUT.with(Option::take));
+}
 struct Services {
     namespace: crate::ext4_smp::Home,
     scheduler: &'static Scheduler<'static, ClockIrq<'static>>,
@@ -48,46 +58,54 @@ impl HomeService for Services {
     fn irq_observations(&self) -> aluminos_platform::IrqObservations {
         let mut result:aluminos_platform::IrqObservations=self.irq_observation().into();
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
-        INPUT.with(|input| {
-            let Some(input) = input.as_ref() else { return };
-            if let Some((target,source))=input.display {if target==home {assert!(result.add(source.observe()));}}
-            for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
-                assert!(result.add(irq.observe()));
-            }
-        });
+        if INPUT_HOME.load(core::sync::atomic::Ordering::Acquire) == home
+            || DISPLAY_HOME.load(core::sync::atomic::Ordering::Acquire) == home
+        {
+            INPUT.with(|input| {
+                let Some(input) = input.as_ref() else { return };
+                if let Some((target,source))=input.display {if target==home {assert!(result.add(source.observe()));}}
+                for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
+                    assert!(result.add(irq.observe()));
+                }
+            });
+        }
         result
     }
     fn before_run(&mut self) {
         if crate::ext4_smp::active() {self.namespace.before_run();return;}
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
-        let mut delivered=alloc::vec::Vec::new();
-        INPUT.with(|input| {
-            if let Some(input)=input.as_ref() {
-                if let Some((target,source))=input.display {
-                    if target==home {
-                        let current=source.observe();
-                        if self.display_seen.is_none_or(|old|!old.is_current()) {input.owner.notify_compositor();}
-                        self.display_seen=Some(current);
+        if INPUT_HOME.load(core::sync::atomic::Ordering::Acquire) == home
+            || DISPLAY_HOME.load(core::sync::atomic::Ordering::Acquire) == home
+        {
+            let mut delivered=alloc::vec::Vec::new();
+            INPUT.with(|input| {
+                if let Some(input)=input.as_ref() {
+                    if let Some((target,source))=input.display {
+                        if target==home {
+                            let current=source.observe();
+                            if self.display_seen.is_none_or(|old|!old.is_current()) {input.owner.notify_compositor();}
+                            self.display_seen=Some(current);
+                        }
+                    }
+                    self.input_seen.resize(input.irqs.len(), None);
+                    self.input_logged.resize(input.irqs.len(), false);
+                    for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
+                        let current=irq.observe();
+                        if self.input_seen[index].is_none_or(|old|!old.is_current()) {
+                            input.owner.notify_input();
+                        }
+                        self.input_seen[index]=Some(current);
+                        let local=irq.delivered();
+                        if !self.input_logged[index] && local!=0 {
+                            delivered.push((index,irq.id(),irq.count(),local));
+                            self.input_logged[index]=true;
+                        }
                     }
                 }
-                self.input_seen.resize(input.irqs.len(), None);
-                self.input_logged.resize(input.irqs.len(), false);
-                for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
-                    let current=irq.observe();
-                    if self.input_seen[index].is_none_or(|old|!old.is_current()) {
-                        input.owner.notify_input();
-                    }
-                    self.input_seen[index]=Some(current);
-                    let local=irq.delivered();
-                    if !self.input_logged[index] && local!=0 {
-                        delivered.push((index,irq.id(),irq.count(),local));
-                        self.input_logged[index]=true;
-                    }
-                }
+            });
+            for (index,id,count,local) in delivered {
+                    crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
             }
-        });
-        for (index,id,count,local) in delivered {
-                crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
         }
         if self.http.is_none() { self.http = crate::browser_http::spawn(self.scheduler, self.frames); }
         if let Some((_, channel)) = &self.http {

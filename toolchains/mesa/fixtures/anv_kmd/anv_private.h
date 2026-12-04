@@ -47,7 +47,8 @@ enum anv_bo_alloc_flags {
    ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL = 1u << 10,
    ANV_BO_ALLOC_INTERNAL = 1u << 11,
    ANV_BO_ALLOC_SLAB_PARENT = 1u << 12,
-   ANV_BO_ALLOC_NULL_INITIALIZED_HEAP = 1u << 13
+   ANV_BO_ALLOC_NULL_INITIALIZED_HEAP = 1u << 13,
+   ANV_BO_ALLOC_AUX_CCS = 1u << 14
 };
 struct anv_kmd_backend {
    

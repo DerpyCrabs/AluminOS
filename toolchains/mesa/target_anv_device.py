@@ -79,8 +79,7 @@ def adapt_device(text):
                 '   return (alloc_flags & ANV_BO_ALLOC_HOST_CACHED) ?\n'
                 '      &device->info->pat.cached_coherent :\n'
                 '      (alloc_flags & (ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_MAPPED |\n'
-                '                      ANV_BO_ALLOC_INTERNAL | ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL |\n'
-                '                      ANV_BO_ALLOC_DESCRIPTOR_POOL)) ?\n'
+                '                      ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL)) ?\n'
                 '      &device->info->pat.writecombining : &device->info->pat.writeback_incoherent;')
     start = text.index('struct intel_pagefault_buffer *\nanv_device_alloc_get_vm_faults(')
     opening = text.index('\n{', start)

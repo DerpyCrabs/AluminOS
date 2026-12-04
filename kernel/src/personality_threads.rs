@@ -85,6 +85,11 @@ pub struct Backend {
     host:&'static BootstrapHost, frames:&'static Frames, scheduler:NativeSchedulerAccess,
     services:&'static Services, image:TlsMetadata, initialized:&'static [u8], descriptor:&'static TcbLayoutV1,
     reclaimed:aluminos_scheduler::WaitToken, next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,0>, initial:spin::Mutex<Option<Initial>>,
+    pending_spawn:[core::sync::atomic::AtomicU64;64],
+    drained_spawn:[core::sync::atomic::AtomicU64;64],
+    pending_release:[core::sync::atomic::AtomicU64;64],
+    reaped_exited:[core::sync::atomic::AtomicU64;64],
+    reaped_release:[core::sync::atomic::AtomicU64;64],
 }
 impl Backend {
     /// # Safety
@@ -108,10 +113,21 @@ impl Backend {
         let scheduler=scheduler.into();
         let owner=scheduler.current().map_err(|_|Error::Denied)?.target().cpu().unwrap_or(0);
         let cpus=match scheduler {aluminos_scheduler::home::Access::Local(_)=>1,aluminos_scheduler::home::Access::Homes(homes)=>homes.cpu_count()};
-        let placement=crate::thread_affinity::Placement::excluding(cpus,reserved_workers,owner).ok_or(Error::Unsupported)?;
+        let placement=crate::thread_affinity::Placement::excluding_ranked(cpus,reserved_workers,owner,crate::arch::runtime::cpu_performance_tier).ok_or(Error::Unsupported)?;
         arch::personality_tls::Layout::calculate(image,descriptor).map_err(|_|Error::Invalid)?;
         if image.file_size as usize != initialized.len(){return Err(Error::Invalid);}
-        Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,reclaimed:aluminos_scheduler::WaitToken::new().map_err(|_|Error::Exhausted)?,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None)})
+        Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,reclaimed:aluminos_scheduler::WaitToken::new().map_err(|_|Error::Exhausted)?,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None),
+            pending_spawn:[const{core::sync::atomic::AtomicU64::new(0)};64],
+            drained_spawn:[const{core::sync::atomic::AtomicU64::new(0)};64],
+            pending_release:[const{core::sync::atomic::AtomicU64::new(0)};64],
+            reaped_exited:[const{core::sync::atomic::AtomicU64::new(0)};64],
+            reaped_release:[const{core::sync::atomic::AtomicU64::new(0)};64]})
+    }
+    pub(crate) fn preferred_worker_home(&self) -> usize {
+        self.placement.worker(0)
+    }
+    pub(crate) fn reset_worker_sequence(&self, start: usize) {
+        self.next_worker.store(start, Ordering::Relaxed);
     }
     fn scheduler(&self)->&'static NativeScheduler {
         self.scheduler.current().unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/scheduler"))
@@ -136,8 +152,13 @@ impl Backend {
         unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/tcb"));
         r.published=true;
         let view=r.view();lease.update(view);drop(lease);
+        self.pending_spawn[home].fetch_add(1, Ordering::Release);
         match homes.submit(home,package){
-            Ok(())=>Ok(id.get() as i32),
+            Ok(())=>{
+                self.pending_spawn[home].fetch_add(1, Ordering::Release);
+                let _ = homes.notify_home(home);
+                Ok(id.get() as i32)
+            }
             Err((_,package))=>{
                 // SAFETY: rejection retained all owners and the child was never
                 // queued/runnable. Remove TCB first, then its prepared identity.
@@ -151,10 +172,14 @@ impl Backend {
     /// Home dispatcher only, before run. Install handles before any queued child
     /// can execute; no queue or record lock spans spawn or stack disposal.
     pub fn drain_ready(&self)->Result<usize>{
-        self.check("native-threads/drain_ready/context");admit_mapping(self.hooks.mapping_stack)?;
         let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler else{return Ok(0)};
-        let _mask=Mask::new(self.host);
         let scheduler=self.scheduler();let home=scheduler.target().cpu().unwrap_or(0);
+        let sp = self.pending_spawn[home].load(Ordering::Acquire);
+        if sp == self.drained_spawn[home].load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        self.check("native-threads/drain_ready/context");admit_mapping(self.hooks.mapping_stack)?;
+        let _mask=Mask::new(self.host);
         let mut count=0;
         while let Some(package)=homes.take().map_err(|_|Error::Denied)?{
             let id=package.id();
@@ -164,6 +189,7 @@ impl Backend {
             let handle=scheduler.spawn_transfer(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));
             r.handle=Some(handle);let view=r.view();lease.update(view);drop(lease);count+=1;
         }
+        self.drained_spawn[home].store(sp, Ordering::Release);
         Ok(count)
     }
     #[track_caller]
@@ -228,43 +254,58 @@ impl Backend {
     /// drops the departed scheduler stack after upstream ThreadExit switched out.
     /// TLS is reclaimed only after the independent libc joiner release.
     pub fn reap(&self)->Result<usize> {
+        let scheduler = self.scheduler();
+        let home = scheduler.target().cpu().unwrap_or(0);
+        let ex = scheduler.exited_epoch();
+        let rel = self.pending_release[home].load(Ordering::Acquire);
+        if ex == self.reaped_exited[home].load(Ordering::Relaxed)
+            && rel == self.reaped_release[home].load(Ordering::Relaxed)
+        {
+            return Ok(0);
+        }
         self.check("native-threads/reap/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         let mut count=0;
+        let mut skipped=false;
         for index in 0..self.records.len() {
-            let home=self.scheduler().target().cpu().unwrap_or(0);
             // Before home-side spawn installs a handle, the parent may hold
             // this record's construction/publication lease on another CPU.
             // Only the home owns handle mutation after installation.
             let tcb=self.records.view(index).filter(|v|v.home==home && v.has_handle).map(|r|r.tcb);
             let Some(tcb)=tcb else{continue;};
-            let Some(mut lease)=self.records.edit(|v|v.tcb==tcb) else{continue;};
+            let Some(mut lease)=self.records.edit(|v|v.tcb==tcb) else{skipped=true;continue;};
+            let mut reaped_one = false;
             { let r=lease.value();
                 if let Some(handle)=r.handle.as_mut() {
-                    if self.scheduler().try_join(handle).map_err(|_|Error::Invalid)?.is_some() {
+                    if scheduler.try_join(handle).map_err(|_|Error::Invalid)?.is_some() {
                         unsafe {
                             (self.hooks.unregister_tcb)(r.tls.tcb_pointer() as *mut c_void).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/reap/tcb"));
                             self.services.unregister_joined_task(r.id).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/reap/unregister-task"));
                         }
-                        r.handle=None;r.published=false;count+=1;
+                        r.handle=None;r.published=false;count+=1;reaped_one=true;
                     }
                 }
             }
             let view=lease.value().view();lease.update(view);drop(lease);
-            self.scheduler().wake(&self.reclaimed,true);
+            if reaped_one {
+                scheduler.wake(&self.reclaimed,true);
+            }
         }
         // A joiner can release before or after scheduler retirement. Consume
         // the exclusive record only on its home, after both conditions hold.
-        let home=self.scheduler().target().cpu().unwrap_or(0);
         for index in 0..self.records.len() {
             let Some(v)=self.records.view(index).filter(|v|v.home==home && v.released && !v.live && !v.prepared && !v.has_handle) else{continue;};
-            let Some(mut lease)=self.records.edit(|current|current.id==v.id) else{continue;};
+            let Some(mut lease)=self.records.edit(|current|current.id==v.id) else{skipped=true;continue;};
             let r=lease.take().ok_or(Error::Invalid)?;
             // SAFETY: libc relinquished its last joiner access; try_join above
             // removed every saved context and registry reference. Mask held.
             unsafe{r.tls.reclaim();}drop(r.stack);
             drop(lease); // Publish removal only after backing was released.
-            self.scheduler().wake(&self.reclaimed,true);
+            scheduler.wake(&self.reclaimed,true);
+        }
+        if !skipped {
+            self.reaped_exited[home].store(ex, Ordering::Release);
+            self.reaped_release[home].store(rel, Ordering::Release);
         }
         Ok(count)
     }
@@ -387,6 +428,7 @@ unsafe impl NativeServices for Backend {
             Err(error)=>return Err(error),
           }
         };
+        self.pending_release[home].fetch_add(1, Ordering::Release);
         if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler {
             homes.notify_home(home).map_err(|_|Error::Denied)?;
         }

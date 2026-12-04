@@ -42,6 +42,11 @@ const EXCLUSIVE:u8=2;
 const RESTORING:u8=3;
 static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
 static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
+static INPUT_EPOCH:AtomicU64=AtomicU64::new(0);
+static DRAINED_EPOCH:AtomicU64=AtomicU64::new(0);
+pub(crate) fn input_epoch()->u64{INPUT_EPOCH.load(Ordering::Acquire)}
+pub(crate) fn has_pending_input()->bool{INPUT_EPOCH.load(Ordering::Acquire)!=DRAINED_EPOCH.load(Ordering::Acquire)}
+pub(crate) fn mark_input_drained(epoch:u64){DRAINED_EPOCH.store(epoch,Ordering::Release);}
 #[derive(Default)]
 struct FullscreenSeat {
     reports: aluminos_usb::input_queue::Queue,
@@ -59,6 +64,7 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
             for event in &batch{shutdown|=seat.keys.observe(*event);}
             seat.reports.push(&batch);
         }
+        INPUT_EPOCH.fetch_add(1,Ordering::Release);
         shutdown
     });
     if shutdown{crate::browser_guest::request_shutdown();}
@@ -208,6 +214,9 @@ impl Windows {
     pub(crate) fn native_id(&self, window:WindowId)->Option<u64>{
         self.mapped.iter().find_map(|(&id,&(w,_,_))|(w==window).then_some(id))
     }
+    pub(crate) fn has_fullscreen(&self) -> bool {
+        !self.fullscreen.is_empty()
+    }
 }
 static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
 static WINDOW_INPUT:LocalLock<VecDeque<crate::native_window::Input>>=LocalLock::new(VecDeque::new());
@@ -237,12 +246,14 @@ pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)
             if queue.len()>=256{return Dispatch::Busy;}
             queue.push_back(event);
         }
+        INPUT_EPOCH.fetch_add(1,Ordering::Release);
         Dispatch::Completed
     })
 }
 pub(crate) fn next_window_input()->Option<crate::native_window::Input>{WINDOW_INPUT.with(VecDeque::pop_front)}
 pub(crate) fn request_close(id:u64) {
     CLOSE_REQUESTS.with(|state| state.insert(id));
+    INPUT_EPOCH.fetch_add(1,Ordering::Release);
 }
 pub(crate) fn take_close(id:u64)->bool {
     CLOSE_REQUESTS.with(|state| state.remove(&id))

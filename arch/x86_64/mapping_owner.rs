@@ -210,7 +210,7 @@ impl Active {
         // This entry is private to authentic OwnedMapping methods: no safe
         // numeric caller can request removal/protection of kernel mappings.
         self.verify_mapping_faults()?;
-        let before = mapping_capture(self.mapping_snapshot)?;
+        let before = mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs);
         self.check_mapping_state(&before)?;
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
@@ -254,7 +254,7 @@ impl Active {
             Err(_)=>{self._tables=None;return Err("owned change publication failed; quarantined".into());}
         };
         let completed=(||->Result<(),Error>{
-            let after = mapping_capture(self.mapping_snapshot)?;
+            let after = mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs);
             self.check_mapping_state(&after)?;
             if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
                 return Err("owned change controls changed".into());

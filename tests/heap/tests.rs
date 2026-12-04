@@ -410,25 +410,33 @@ fn cpu_slab_is_aligned_reusable_across_homes_and_falls_back_when_full() {
     let whole = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
     let page = Layout::from_size_align(3000, 4096).unwrap();
     unsafe {
-        let a = HEAP.alloc(page);
-        let fallback = HEAP.alloc(page);
         let (start, end) = HEAP.arena_virtual_extent();
-        assert!(!(start..end).contains(&(a as u64)));
+        let mut cpu0_slots = [core::ptr::null_mut(); 4];
+        for slot in &mut cpu0_slots {
+            *slot = HEAP.alloc(page);
+            assert!(!slot.is_null() && !(start..end).contains(&(*slot as u64)));
+        }
+        let a = cpu0_slots[0];
+        let fallback = HEAP.alloc(page);
         assert!((start..end).contains(&(fallback as u64)));
         HEAP.dealloc(fallback, page);
         let main = HEAP.alloc(whole);
         assert!(!main.is_null());
         CPU.set(1);
-        let b = HEAP.alloc(page);
-        assert!(!b.is_null() && a != b);
+        let mut cpu1_slots = [core::ptr::null_mut(); 4];
+        for slot in &mut cpu1_slots {
+            *slot = HEAP.alloc(page);
+            assert!(!slot.is_null() && *slot != a && (*slot as usize % 4096) == 0);
+        }
+        let b = cpu1_slots[0];
         assert_eq!((a as usize % 4096, b as usize % 4096), (0, 0));
         HEAP.dealloc(a, page);
         assert!(!HEAP.can_allocate(page));
         CPU.set(0);
         assert!(HEAP.can_allocate(page));
         assert_eq!(HEAP.alloc(page), a);
-        HEAP.dealloc(a, page);
-        HEAP.dealloc(b, page);
+        for slot in cpu0_slots { HEAP.dealloc(slot, page); }
+        for slot in cpu1_slots { HEAP.dealloc(slot, page); }
         HEAP.dealloc(main, whole);
         assert_eq!(HEAP.used_bytes(), 0);
     }

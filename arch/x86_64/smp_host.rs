@@ -15,7 +15,19 @@ static IDLE_TIMING: [[AtomicU64; 5]; CAPACITY] =
 #[repr(C, align(64))]
 struct MonitorLine(AtomicU64);
 static MWAIT_LINES: [MonitorLine; CAPACITY] = [const { MonitorLine(AtomicU64::new(0)) }; CAPACITY];
+static IN_MWAIT: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
 static MWAIT_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn wake_mwait(cpu: usize) -> bool {
+    // SeqCst pairs with idle_inner's IN_MWAIT[cpu].store(true, SeqCst) and
+    // domain.epoch recheck: if the target is armed in MONITOR/MWAIT, writing
+    // its cache-line-aligned MonitorLine breaks MWAIT without a LAPIC IPI.
+    if IN_MWAIT[cpu].load(Ordering::SeqCst) {
+        MWAIT_LINES[cpu].0.fetch_add(1, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
 
 fn mwait_hints() -> Option<(u32, u32)> {
     let cached = MWAIT_MODE.load(Ordering::Relaxed);
@@ -33,16 +45,20 @@ fn mwait_hints() -> Option<(u32, u32)> {
             && (core::arch::x86_64::__cpuid(5).ecx & 3) == 3;
         let encoded = if supported {
             let edx = core::arch::x86_64::__cpuid(5).edx;
-            let mid = if (edx >> 12) & 0xf != 0 {
-                0x20
-            } else if (edx >> 8) & 0xf != 0 {
+            // Match ACPI _CST on Intel Core Ultra:
+            //   C2_ACPI = MWAIT 0x21 (residency 381 us), avoiding unadvertised 0x20.
+            //   C3_ACPI = MWAIT 0x60 (residency 3144 us), enabling Package C10 on
+            //   long idle periods so integrated graphics receives package TDP.
+            let mid = if ((edx >> 12) & 0xf) >= 2 {
+                0x21
+            } else if ((edx >> 8) & 0xf) != 0 {
                 0x10
             } else {
                 0x00
             };
-            let deep = if (edx >> 28) & 0xf != 0 {
+            let deep = if ((edx >> 28) & 0xf) != 0 {
                 0x60
-            } else if (edx >> 24) & 0xf != 0 {
+            } else if ((edx >> 24) & 0xf) != 0 {
                 0x50
             } else {
                 mid
@@ -457,11 +473,20 @@ fn idle_inner(
     let timing = MEASURE_IDLE.load(Ordering::Acquire).then(|| (host.now_ns(), super::irq_counts(cpu).0));
     let before = CPUS[cpu].ipi.load(Ordering::Acquire);
     IDLE[cpu].fetch_add(1, Ordering::Release);
+    // Match Intel Core Ultra ACPI _CST residencies (C2=381us, C3/C10=3144us):
+    // untimed sleeps (deadline == None) enter deep C10 immediately so idle cores
+    // release package PL1/TDP to active cores and integrated graphics.
     let mwait_hint = mwait_hints().map(|(deep, mid)| match deadline {
         None => deep,
         Some(d) => {
             let wait_ns = d.saturating_sub(now);
-            if wait_ns >= 500_000 { deep } else if wait_ns >= 80_000 { mid } else { 0x00 }
+            if wait_ns >= 3_000_000 {
+                deep
+            } else if wait_ns >= 400_000 {
+                mid
+            } else {
+                0x00
+            }
         }
     });
     let epoch_ptr = CPUS[cpu].tlb_epoch.load(Ordering::Acquire) as *const AtomicU64;
@@ -470,16 +495,22 @@ fn idle_inner(
     // Enter lazy TLB mode while parked in MWAIT/HLT with IF=0. SeqCst pairs
     // with Shootdown::flush's epoch store + is_lazy check (Dekker's protocol).
     TLB_LAZY[cpu].store(true, Ordering::SeqCst);
+    let mwait_before = MWAIT_LINES[cpu].0.load(Ordering::Relaxed);
     // SAFETY: token spans epoch recheck and real deadline. Under MWAIT(ecx=1),
     // interrupts break sleep with IF=0 so lazy TLB sync completes before STI.
     // No scheduler/Host borrow crosses the idle instruction.
     unsafe {
         if let Some(hint) = mwait_hint {
-            let addr = core::ptr::addr_of!(MWAIT_LINES[cpu]) as usize;
+            let addr = core::ptr::addr_of!(MWAIT_LINES[cpu].0) as usize;
             asm!("monitor", in("rax") addr, in("ecx") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
-            if domain.epoch(cpu) == observed && irq_observed.is_current() {
+            IN_MWAIT[cpu].store(true, Ordering::SeqCst);
+            if domain.epoch(cpu) == observed
+                && irq_observed.is_current()
+                && MWAIT_LINES[cpu].0.load(Ordering::SeqCst) == mwait_before
+            {
                 asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack, preserves_flags));
             }
+            IN_MWAIT[cpu].store(false, Ordering::SeqCst);
             TLB_LAZY[cpu].store(false, Ordering::SeqCst);
             if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
                 let latest = (*epoch_ptr).load(Ordering::SeqCst);
@@ -512,7 +543,9 @@ fn idle_inner(
         max_late.fetch_max(late, Ordering::Relaxed);
         if super::irq_counts(cpu).0 != timer { timers.fetch_add(1, Ordering::Relaxed); }
     }
-    if CPUS[cpu].ipi.load(Ordering::Acquire) > before {
+    if CPUS[cpu].ipi.load(Ordering::Acquire) > before
+        || MWAIT_LINES[cpu].0.load(Ordering::Acquire) != mwait_before
+    {
         IDLE_IPI[cpu].fetch_add(1, Ordering::Release);
     }
     Ok(())

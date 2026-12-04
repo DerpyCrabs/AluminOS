@@ -29,6 +29,22 @@ impl CounterReader {
         self.scale.ticks_to_ns(self.now_ticks()?)
     }
 }
+#[cfg(not(test))]
+static FAST_CLOCK: spin::Once<CounterReader> = spin::Once::new();
+#[cfg(not(test))]
+pub(crate) fn fast_now_ns() -> Option<u64> {
+    let reader = FAST_CLOCK
+        .try_call_once(|| {
+            super::smp::counter_frequency_raw()
+                .map(TickScale::new)
+                .transpose()?
+                .map(|scale| CounterReader { scale })
+                .ok_or(Error::Unsupported)
+        })
+        .ok()?;
+    let ticks = super::smp::counter_ticks();
+    reader.scale.ticks_to_ns(ticks).ok()
+}
 pub fn cpuid_frequency(denominator: u32, numerator: u32, crystal: u32) -> Result<u64, Error> {
     if denominator == 0 || numerator == 0 || crystal == 0 {
         return Err(Error::Unsupported);
@@ -70,7 +86,7 @@ mod hardware {
         let lo: u32;
         let hi: u32;
         unsafe {
-            asm!("lfence","rdtsc","lfence",out("eax") lo,out("edx") hi,options(nostack,preserves_flags));
+            asm!("lfence","rdtsc",out("eax") lo,out("edx") hi,options(nostack,preserves_flags));
         }
         ((hi as u64) << 32) | lo as u64
     }

@@ -20,9 +20,10 @@ enum { VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 
 struct list_head { struct list_head *next, *prev; };
 static void list_addtail(struct list_head *node, struct list_head *head)
 { node->prev = head->prev; node->next = head; head->prev->next = node; head->prev = node; }
-struct vk_instance { int alloc; struct {struct list_head list;} physical_devices; };
+struct vk_instance { int alloc; struct {const char *app_name;} app_info; struct {struct list_head list;} physical_devices; };
 struct intel_device_info {
-   int kmd_type, verx10; uint64_t gtt_size; bool no_jay, has_ray_tracing, has_userptr_uapi, has_mmap_offset;
+   int kmd_type, verx10; uint64_t gtt_size; bool no_jay, has_ray_tracing, has_userptr_uapi, has_mmap_offset,
+        has_aux_map, has_systolic;
    struct {struct {int mem; struct {uint64_t size, free;} mappable;} sram;} mem;
 };
 struct anv_instance { struct vk_instance vk; void *native_owner; struct intel_device_info native_info; bool native_vcs_ready; };
@@ -76,6 +77,7 @@ struct vk_physical_device {
    const void *pipeline_cache_import_ops; struct vk_properties properties;
    struct vk_features supported_features;
    struct vk_device_extension_table supported_extensions;
+   void *disk_cache;
 };
 struct vk_physical_device_dispatch_table { int initialized; };
 struct anv_memory_heap { uint64_t size; unsigned flags; };
@@ -86,12 +88,15 @@ struct isl_device { bool buffer_length_in_aux_addr, sampler_route_to_lsc, l1_sto
 struct anv_physical_device {
    struct vk_physical_device vk; struct anv_instance *instance; struct intel_device_info info;
    int local_fd, master_fd, sparse_type; uint64_t gtt_size, page_size;
-   bool brw_disable_subgroup_size_control, uses_relocs, has_scratch_page, indirect_descriptors,
+   bool brw_disable_subgroup_size_control, uses_relocs, has_scratch_page, alloc_aux_tt_mem,
+        has_cooperative_matrix, has_compression_control, expose_compression_control, indirect_descriptors,
         rt_change_needs_flush, always_flush_cache, has_astc_ldr, has_protected_contexts,
         has_reg_timestamp, can_get_vm_faults;
    struct {struct {bool force_indirect_descriptors, always_flush_cache, limit_trig_input_range,
-                        sampler_route_to_lsc, storage_l1_wt, no_16bit, disable_subgroup_size_control; unsigned shader_spilling_rate;} debug;
-           struct {bool disable_jay;} perf;} drirc;
+                        sampler_route_to_lsc, storage_l1_wt, no_16bit, disable_subgroup_size_control,
+                        force_filter_addr_rounding; unsigned shader_spilling_rate; int force_vk_vendor;} debug;
+           struct {bool disable_jay, promote_cbv_push_buffer;} perf;
+           struct {bool compression_control_enabled, fully_covered;} features;} drirc;
    struct {const int *region; uint64_t size, available;} sys;
    struct {unsigned heap_count, type_count, default_buffer_mem_types, dynamic_visible_mem_types;
            struct anv_memory_heap heaps[1]; struct anv_memory_type types[6]; int *heaps_budget;} memory;
@@ -141,6 +146,9 @@ static void anv_physical_device_init_va_ranges(struct anv_physical_device *d)
 { assert(d->gtt_size == (1ull << 48) && d->page_size == 4096); layouts++; }
 static VkResult anv_physical_device_init_uuids(struct anv_physical_device *d)
 { (void)d; return failure == 6 ? -1 : VK_SUCCESS; }
+static void anv_physical_device_init_disk_cache(struct anv_physical_device *d)
+{ (void)d; }
+static void disk_cache_destroy(void *c) { (void)c; }
 static void get_device_extensions(const struct anv_physical_device *d, struct vk_device_extension_table *ext)
 {
    assert(d->compiler && layouts);
@@ -280,9 +288,11 @@ int main(void)
       allocations = live = bases = drircs = layouts = properties = generations = 0;
       struct anv_instance instance = {.native_owner = &failure, .native_info = {
          .kmd_type = INTEL_KMD_TYPE_ALUMINOS, .verx10 = 125, .gtt_size = 1ull << 48,
+         .has_aux_map = true, .has_systolic = true,
          .mem.sram.mappable = {.size = 1ull << 30, .free = 1ull << 29},
       }};
       instance.native_vcs_ready = failure == 10;
+      if (failure == 10) instance.vk.app_info.app_name = "Cyberpunk2077.exe";
       struct list_head *head = &instance.vk.physical_devices.list;
       head->next = head->prev = head;
       if (failure == 7) instance.native_owner = NULL;
@@ -338,7 +348,11 @@ int main(void)
       assert(!d->vk.supported_features.presentAtAbsoluteTime);
       assert(!d->vk.supported_features.presentAtRelativeTime);
       assert(d->vk.properties.apiVersion == VK_API_VERSION_1_3);
-      assert(!d->uses_relocs && d->rt_change_needs_flush && d->isl_dev.requires_padding && !d->has_scratch_page);
+      assert(!d->uses_relocs && !d->rt_change_needs_flush && !d->isl_dev.requires_padding && d->has_scratch_page);
+      assert(d->alloc_aux_tt_mem && d->has_cooperative_matrix && d->has_compression_control && d->expose_compression_control);
+      assert(d->drirc.perf.promote_cbv_push_buffer && d->drirc.debug.force_filter_addr_rounding);
+      assert(d->drirc.features.compression_control_enabled && d->drirc.features.fully_covered);
+      assert(d->drirc.debug.force_vk_vendor == (instance.vk.app_info.app_name ? -1 : 0));
       test_surface_queries2(&d->vk);
       struct fixture_device device = { &d->vk };
       VkDeviceGroupPresentCapabilitiesKHR caps;

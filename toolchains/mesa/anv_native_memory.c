@@ -11,8 +11,13 @@ _Static_assert(sizeof(struct anv_native_allocation)==24 && offsetof(struct anv_n
 _Static_assert(sizeof(struct anv_native_completion)==16 && offsetof(struct anv_native_completion,irq_identity)==8,"native completion ABI");
 _Static_assert(sizeof(struct anv_native_memory_ops)==80 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
 
+#define ANV_NATIVE_HANDLE_BUCKETS 1024u
+#define ANV_NATIVE_BATCH_CACHE 8u
+#define ANV_NATIVE_MAX_IN_FLIGHT 16u
+
 struct allocation {
    struct allocation *next;
+   struct allocation *hash_next;
    struct anv_native_allocation memory;
    uint64_t address;
    uint32_t handle;
@@ -26,6 +31,9 @@ struct aluminos_anv_owner {
    struct aluminos_completion_event_handle render_event;
    _Atomic bool poll_contended;
    struct allocation *allocations;
+   struct allocation *by_handle[ANV_NATIVE_HANDLE_BUCKETS];
+   struct allocation *batch_cache[ANV_NATIVE_BATCH_CACHE];
+   unsigned batch_cache_next;
    uint32_t next_handle;
    uint64_t next_sequence, pending_render, previous_render, retired_render;
    uint64_t zero_address, zero_size;
@@ -37,9 +45,24 @@ struct aluminos_anv_owner {
 static struct allocation *
 find(struct aluminos_anv_owner *owner, uint32_t handle)
 {
-   for (struct allocation *a = owner->allocations; a; a = a->next)
+   for (struct allocation *a = owner->by_handle[handle & (ANV_NATIVE_HANDLE_BUCKETS - 1)]; a; a = a->hash_next)
       if (a->handle == handle) return a;
    return NULL;
+}
+static void
+insert_allocation(struct aluminos_anv_owner *owner, struct allocation *a)
+{
+   unsigned bucket = a->handle & (ANV_NATIVE_HANDLE_BUCKETS - 1);
+   a->next = owner->allocations;
+   owner->allocations = a;
+   a->hash_next = owner->by_handle[bucket];
+   owner->by_handle[bucket] = a;
+}
+static void
+evict_batch_cache(struct aluminos_anv_owner *owner, struct allocation *a)
+{
+   for (unsigned i = 0; i < ANV_NATIVE_BATCH_CACHE; i++)
+      if (owner->batch_cache[i] == a) owner->batch_cache[i] = NULL;
 }
 static void
 unlock_owner(struct aluminos_anv_owner *owner)
@@ -96,25 +119,23 @@ observe_completion(struct aluminos_anv_owner *owner, const char *operation,
       return ANV_NATIVE_BUSY;
    bool terminal = status == ANV_NATIVE_OK && result->irq_identity == UINT32_C(0x80000001);
    bool prefix = (status == ANV_NATIVE_BUSY || status == ANV_NATIVE_OK) && !result->irq_identity;
-   if (owner->render_count == 2 && result->sequence == owner->previous_render &&
-       result->sequence == target && (terminal || prefix)) {
+   if (!(terminal || prefix) || !result->sequence || result->sequence > owner->pending_render ||
+       result->sequence < owner->retired_render)
+      return completion_error(owner, operation, target, status, result);
+   if (result->sequence > owner->retired_render)
       owner->retired_render = result->sequence;
-      owner->render_count = 1;
-      return ANV_NATIVE_OK;
+   if (owner->pending_render && owner->retired_render >= owner->pending_render) {
+      if (terminal) {
+         owner->pending_render = 0;
+         owner->render_count = 0;
+      }
+   } else if (owner->pending_render) {
+      owner->render_count = (unsigned)(owner->pending_render - owner->retired_render);
    }
-   if (terminal && result->sequence == owner->pending_render) {
-      owner->retired_render = result->sequence;
-      owner->pending_render = 0;
-      owner->render_count = 0;
+   if (owner->retired_render >= target)
       return ANV_NATIVE_OK;
-   }
-   if (status == ANV_NATIVE_BUSY && prefix && result->sequence == target &&
-       target == owner->pending_render) {
-      // The payload is visible. The kernel still owns the terminal retirement
-      // and it must be drained before resources or the address space change.
-      owner->retired_render = target;
-      return ANV_NATIVE_OK;
-   }
+   if (status == ANV_NATIVE_BUSY)
+      return ANV_NATIVE_BUSY;
    return completion_error(owner, operation, target, status, result);
 }
 
@@ -134,13 +155,18 @@ enter_for(struct aluminos_anv_owner *owner, bool enqueue)
 {
    enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
-   if (enqueue && owner->render_count == 2 && owner->ops.poll_render) {
-      status = poll_locked(owner, owner->previous_render);
-      if (status == ANV_NATIVE_OK && owner->pending_render) owner->render_count = 1;
+   if (enqueue && owner->pending_render > owner->retired_render &&
+       owner->pending_render - owner->retired_render >= ANV_NATIVE_MAX_IN_FLIGHT &&
+       owner->ops.poll_render) {
+      uint64_t oldest_needed = owner->pending_render - (ANV_NATIVE_MAX_IN_FLIGHT - 1);
+      status = poll_locked(owner, oldest_needed);
       if (status != ANV_NATIVE_OK && status != ANV_NATIVE_BUSY) return finish(owner, status);
    }
-   if (owner->pending_render && (!enqueue || owner->render_count == 2)) {
-      status = retire_through(owner, enqueue ? owner->previous_render : owner->pending_render);
+   if (owner->pending_render &&
+       (!enqueue || (owner->pending_render > owner->retired_render &&
+                     owner->pending_render - owner->retired_render >= ANV_NATIVE_MAX_IN_FLIGHT))) {
+      uint64_t target = enqueue ? (owner->pending_render - (ANV_NATIVE_MAX_IN_FLIGHT - 1)) : owner->pending_render;
+      status = retire_through(owner, target);
       if (status != ANV_NATIVE_OK) return finish(owner, status);
    }
    return ANV_NATIVE_OK;
@@ -277,8 +303,7 @@ aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size, ui
     * never guess a safe release and never publish its handle to ANV. */
    a->pat = pat;
    a->handle = owner->next_handle++;
-   a->next = owner->allocations;
-   owner->allocations = a;
+   insert_allocation(owner, a);
    if (status != ANV_NATIVE_OK || !a->memory.token || !a->memory.cpu ||
        ((uintptr_t)a->memory.cpu & 4095) || a->memory.size != size ||
        (uintptr_t)a->memory.cpu > UINTPTR_MAX - size)
@@ -321,8 +346,7 @@ aluminos_anv_memory_import_read(struct aluminos_anv_owner *dst, struct aluminos_
             alias->memory.size = source->memory.size;
             alias->pat = source->pat;
             alias->handle = dst->next_handle++;
-            alias->next = dst->allocations;
-            dst->allocations = alias;
+            insert_allocation(dst, alias);
             *handle = alias->handle;
          } else {
             free(alias);
@@ -374,7 +398,7 @@ aluminos_anv_memory_unbind(struct aluminos_anv_owner *owner, uint32_t handle)
    struct allocation *a = find(owner, handle);
    if (!a || !a->bound) return finish(owner, ANV_NATIVE_INVALID);
    status = owner->ops.unbind(owner->context, a->memory.token, a->address, a->memory.size);
-   if (status == ANV_NATIVE_OK) { a->bound = false; a->address = 0; }
+   if (status == ANV_NATIVE_OK) { evict_batch_cache(owner, a); a->bound = false; a->address = 0; }
    return finish(owner, status);
 }
 enum anv_native_status
@@ -388,9 +412,13 @@ aluminos_anv_memory_release(struct aluminos_anv_owner *owner, uint32_t handle)
    if (a->bound) return finish(owner, ANV_NATIVE_BUSY);
    status = owner->ops.release(owner->context, a->memory.token);
    if (status == ANV_NATIVE_OK) {
+      evict_batch_cache(owner, a);
       struct allocation **link = &owner->allocations;
       while (*link != a) link = &(*link)->next;
       *link = a->next;
+      struct allocation **hlink = &owner->by_handle[a->handle & (ANV_NATIVE_HANDLE_BUCKETS - 1)];
+      while (*hlink != a) hlink = &(*hlink)->hash_next;
+      *hlink = a->hash_next;
       free(a);
    }
    return finish(owner, status);
@@ -438,10 +466,21 @@ execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size,
    __typeof__(owner->ops.execute) submit = video ? owner->ops.execute_video : owner->ops.execute;
    if (!owner->claimed || !submit)
       return finish(owner, ANV_NATIVE_INVALID);
-   struct allocation *a;
-   for (a = owner->allocations; a; a = a->next)
-      if (a->bound && raw >= a->address && raw - a->address < a->memory.size &&
-          size <= a->memory.size - (raw - a->address)) break;
+   struct allocation *a = NULL;
+   for (unsigned i = 0; i < ANV_NATIVE_BATCH_CACHE; i++) {
+      struct allocation *c = owner->batch_cache[i];
+      if (c && c->bound && raw >= c->address && raw - c->address < c->memory.size &&
+          size <= c->memory.size - (raw - c->address)) { a = c; break; }
+   }
+   if (!a) {
+      for (a = owner->allocations; a; a = a->next)
+         if (a->bound && raw >= a->address && raw - a->address < a->memory.size &&
+             size <= a->memory.size - (raw - a->address)) {
+            owner->batch_cache[owner->batch_cache_next] = a;
+            owner->batch_cache_next = (owner->batch_cache_next + 1) & (ANV_NATIVE_BATCH_CACHE - 1);
+            break;
+         }
+   }
    if (!a) {fprintf(stderr,"ANV batch outside bound memory address=%llx bytes=%llu\n",(unsigned long long)raw,(unsigned long long)size); return finish(owner, ANV_NATIVE_INVALID);}
    if (!owner->next_sequence) return finish(owner, ANV_NATIVE_LOST);
    uint64_t sequence = owner->next_sequence++;

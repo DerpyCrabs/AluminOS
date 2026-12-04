@@ -384,9 +384,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         let entry = memory.entries().iter().filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE
             && e.base >= 0x100000 && e.length > MEDIA_BYTES && e.base < (1 << 40) - MEDIA_BYTES)
             .max_by_key(|e| e.length).expect("media DMA control RAM");
-        // Keep most of the extent for ordinary WB allocations. ANV can use
-        // coherent backing when this optional WC capacity is exhausted.
-        let bytes = (entry.length / 8).min(1024 << 20).min((1 << 40) - entry.base)
+        // Keep most of the extent for ordinary WB allocations. On 64 GiB systems,
+        // up to 6 GiB of WC backing prevents large D3D12/Vulkan host-visible
+        // pools from overflowing into CPU-snooped PAT[3].
+        let bytes = (entry.length / 8).min(6144 << 20).min((1 << 40) - entry.base)
             .max(MEDIA_BYTES) & !4095;
         let range=aluminos_memory::PhysRange::new(aluminos_memory::PhysAddr::new(entry.base),bytes).unwrap();
         // SAFETY: the sole boot CPU owns these unused pages; remove any WB
@@ -1053,7 +1054,8 @@ fn initial_heap_growth(free_pages: u64, largest_pages: u64) -> usize {
     const MIB: usize = 1024 * 1024;
     const PAGES_PER_MIB: u64 = MIB as u64 / aluminos_memory::PAGE_SIZE;
 
-    // Both larger tiers leave at least 256 MiB for contiguous boot allocations.
+    // Both larger tiers leave at least 256 MiB for contiguous boot allocations
+    // while keeping BootstrapHeap's bitmap/segment-tree metadata within L3.
     if free_pages >= 16 * 1024 * PAGES_PER_MIB && largest_pages >= 768 * PAGES_PER_MIB {
         512 * MIB
     } else if free_pages >= 6 * 1024 * PAGES_PER_MIB && largest_pages >= 512 * PAGES_PER_MIB {

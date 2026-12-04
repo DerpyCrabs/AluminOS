@@ -1,5 +1,9 @@
 import unittest
-from build_target import verify_machines, verify_symbols, enable_intel_compiler, INTEL_ARCHIVES, native_isl_drm
+from build_target import (
+    verify_machines, verify_symbols, enable_intel_compiler, INTEL_ARCHIVES,
+    native_isl_drm, native_fossilize_header, native_disk_cache_os,
+    native_disk_cache_source, native_u_thread_source,
+)
 
 
 class CompileCommand(unittest.TestCase):
@@ -52,6 +56,42 @@ class NativeIsl(unittest.TestCase):
         self.assertIn('#define I915_TILING_Y 2', adapted)
         for changed_source, changed_drm in [(source + 'I915_TILING_NEW', drm), (source, ''), (source, drm + drm), ('', drm)]:
             with self.assertRaises(ValueError):native_isl_drm(changed_source, changed_drm)
+
+
+class NativeDiskCache(unittest.TestCase):
+    def test_enables_fossilize_single_file_and_heap_index_on_aluminos(self):
+        header = (
+            '#ifdef HAVE_FLOCK\n#define FOZ_DB_UTIL 1\n#endif\n'
+            'struct foz_db {\n   struct foz_dbs_list_updater updater;\n};\n'
+        )
+        adapted_h = native_fossilize_header(header)
+        self.assertIn('defined(HAVE_FLOCK) || defined(__aluminos__)', adapted_h)
+        self.assertIn('aluminos_dat_flushed', adapted_h)
+        for bad in ('', header + header):
+            with self.assertRaises(ValueError): native_fossilize_header(bad)
+        os_c = (
+            'bool\ndisk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)\n{\n   return false;\n}\n'
+            'void\ndisk_cache_destroy_mmap(struct disk_cache *cache)\n{\n   munmap(cache->index_reserve, 0);\n}\n'
+        )
+        adapted_c = native_disk_cache_os(os_c)
+        self.assertIn('cache->index_mmap = calloc(1, index_size);', adapted_c)
+        self.assertIn('free(cache->index_mmap);', adapted_c)
+        for bad in ('', os_c + os_c):
+            with self.assertRaises(ValueError): native_disk_cache_os(bad)
+        dc_c = (
+            '   return util_queue_init(&cache->cache_queue, "disk$", 32, 4,\n'
+            '   if (strcmp(driver_id, "make_check_uncompressed") == 0)\n'
+            '      cache->compression_disabled = true;\n'
+        )
+        adapted_dc = native_disk_cache_source(dc_c)
+        self.assertIn('util_queue_init(&cache->cache_queue, "disk$", 32, 1,', adapted_dc)
+        self.assertIn('cache->compression_disabled = true;', adapted_dc)
+        for bad in ('', dc_c + dc_c):
+            with self.assertRaises(ValueError): native_disk_cache_source(bad)
+        ut_c = '#if defined(HAVE_PTHREAD) && !DETECT_OS_FUCHIA\n'
+        self.assertIn('!defined(__aluminos__)', native_u_thread_source(ut_c))
+        for bad in ('', ut_c + ut_c):
+            with self.assertRaises(ValueError): native_u_thread_source(bad)
 
 
 class NativeAnvSymbols(unittest.TestCase):
@@ -279,9 +319,9 @@ int main(void) {
     assert(usage(color,target,display)==(display|disable));
     assert(usage(color,target,disable)==disable);
     assert(usage(VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR,0)==0);
-    assert(usage(VK_IMAGE_ASPECT_DEPTH_BIT,target,0)==disable);
-    assert(usage(color,0,0)==disable);
-    assert(usage(0,target,0)==disable);
+    assert(usage(VK_IMAGE_ASPECT_DEPTH_BIT,target,0)==0);
+    assert(usage(color,0,0)==0);
+    assert(usage(0,target,display)==(display|disable));
 }
 """
         with tempfile.TemporaryDirectory() as directory:

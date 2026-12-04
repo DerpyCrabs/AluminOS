@@ -337,8 +337,17 @@ static void check_pending_unbind(void)
    p.completed_prefix=2;
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==4);
    assert(p.executes==0);
-   // Waiting for the third releases its slot while the fourth remains pending.
-   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==5);
+   // Fill the remaining 16-deep pipeline slots without retiring; the 19th
+   // (17th in-flight past retired=1, since 4 did not poll) triggers backpressure.
+   for (uint64_t seq = 5; seq <= 17; seq++) {
+      assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==seq);
+      assert(p.executes==0);
+   }
+   // Submitting 18 polls completed_prefix=2, freeing one slot without retiring.
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==18);
+   assert(p.executes==0);
+   // Submitting 19 hits full depth (16 in-flight: 3..18) and retires oldest (3).
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==19);
    assert(p.executes==1);
    assert(aluminos_anv_poll_render(o,4)==ANV_NATIVE_BUSY);
    assert(aluminos_anv_has_render_queue(o));

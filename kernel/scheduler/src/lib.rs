@@ -368,6 +368,7 @@ pub struct Scheduler<'a, H: Host> {
     dispatched: Cell<bool>,
     task_active: Cell<bool>,
     deferred_preemption: AtomicBool,
+    exited_epoch: AtomicU64,
     shared: Option<(Arc<wait::WaitDomain>, usize)>,
     observed_wake_epoch: Cell<u64>,
     _pin: PhantomPinned,
@@ -426,6 +427,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
             dispatched: Cell::new(false),
             task_active: Cell::new(false),
             deferred_preemption: AtomicBool::new(false),
+            exited_epoch: AtomicU64::new(0),
             shared,
             observed_wake_epoch: Cell::new(0),
             core: UnsafeCell::new(Core {
@@ -551,6 +553,9 @@ impl<'a, H: Host> Scheduler<'a, H> {
             c.current
                 .map_or(self.owner, |i| c.slots[i].as_ref().unwrap().id)
         })
+    }
+    pub fn exited_epoch(&self) -> u64 {
+        self.exited_epoch.load(Ordering::Acquire)
     }
     /// True only on the initial dispatcher before any task context was entered.
     /// Idle queries and task construction do not consume this startup state.
@@ -701,6 +706,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 s.dispatch_time.finish(returned_ns);
                 if let Some(clock) = &s.cpu_clock { clock.stop(s.dispatch_time.completed_ns); }
                 if matches!(s.state, State::Exited(_)) {
+                    self.exited_epoch.fetch_add(1, Ordering::Release);
                     let id = s.id.0;
                     wake_slots(&mut c.slots, id, true);
                 }

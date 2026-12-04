@@ -39,6 +39,7 @@ int main(void)
    assert(info.ppipe_subslices[2] == 2 && info.ppipe_subslices[3] == 0);
    assert(info.max_cs_threads == 128 && info.urb.min_entries[MESA_SHADER_GEOMETRY] == 16);
    assert(info.timestamp_frequency == snapshot.timestamp_frequency);
+   assert(info.has_context_isolation);
    assert(info.mem.sram.mappable.free == snapshot.memory_available);
    snapshot.geometry_dss = 0x80; snapshot.compute_dss = 0x81;
    snapshot.eu_mask = 0x000f;

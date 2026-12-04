@@ -171,6 +171,9 @@ pub(crate) fn diag_stall_arch(now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
     let tco_rem_ms = deadline_ms.saturating_sub(now_ms);
     (tlb_busy, tlb_epoch, tlb_unacked, lazy_mask, timers, tco_rem_ms)
 }
+pub(crate) fn fast_now_ns() -> Option<u64> {
+    time::fast_now_ns()
+}
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     use core::fmt::Write;
     let sample = package_energy::sample();

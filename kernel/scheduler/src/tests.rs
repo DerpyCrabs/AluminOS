@@ -7,6 +7,7 @@ fn prepared_identity_is_scheduler_bound_and_survives_tls_setup() {
         Scheduler::new(TestHost { depth: Rc::new(Cell::new(0)) }, 1).unwrap()
     };
     let first = make();
+    assert_eq!(first.exited_epoch(), 0);
     let second = make();
     assert_ne!(first.scheduler_id(),second.scheduler_id());
     let home=first.scheduler_id();

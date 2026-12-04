@@ -66,6 +66,7 @@ pub struct BrowserOwner {
     compositor_deadline:AtomicU64,
     compositor_wait:spin::Once<ExecutorWake>,
     foreground_wake:core::sync::atomic::AtomicBool,
+    last_occluded_gpu_pump:AtomicU64,
 }
 struct NativeSeat {
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
@@ -188,6 +189,7 @@ impl BrowserOwner {
             compositor_deadline:AtomicU64::new(0),
             compositor_wait:spin::Once::new(),
             foreground_wake:core::sync::atomic::AtomicBool::new(false),
+            last_occluded_gpu_pump:AtomicU64::new(0),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
             inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,editor_snapshot:None}),
         };
@@ -428,7 +430,28 @@ impl BrowserOwner {
         // Admit page work after retiring the previous composition and before
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
-        if self.gpu.is_some() {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};}
+        // When a native fullscreen window occludes every browser/shell view,
+        // throttle the Skia renderer pump to 0.5 Hz so occluded tabs do not
+        // contend with the fullscreen app for GPU contexts or PL1 power while
+        // still draining IPC/release/shutdown messages without deadlocking.
+        if self.gpu.is_some() {
+            let should_pump = crate::browser_guest::shutdown_requested()
+                || self.state(|s| s.has_visible_gpu_view())
+                || {
+                    let now = self.host.now_ns();
+                    let last = self.last_occluded_gpu_pump.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) >= 2_000_000_000 {
+                        self.last_occluded_gpu_pump.store(now, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                };
+            if should_pump {
+                unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;}
+                gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};
+            }
+        }
         if self.gpu.is_some() && let Some((image,capture,revision,damage))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-painting import error={error}"));self.die()
         }) {
@@ -1283,7 +1306,13 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     if !owner.poll_input() {
         // Render/display IRQs, input and producers notify this same epoch.
         // The timer is a bounded recovery poll, not a mandatory frame delay.
-        let deadline=compositor_deadline::next(owner.host.now_ns(),owner.compositor_deadline.load(Ordering::Relaxed)).unwrap_or_else(||owner.die());
+        // When the browser shell is occluded by a fullscreen application, relax
+        // the recovery poll from 250 Hz (4 ms) to 20 Hz (50 ms) so CPU 0 stays
+        // in deeper C-states instead of waking continuously during gameplay.
+        let visible = owner.state(|s| s.has_visible_gpu_view());
+        let poll_ns = if visible { 4_000_000 } else { 50_000_000 };
+        let renderer_deadline = if visible { owner.compositor_deadline.load(Ordering::Relaxed) } else { 0 };
+        let deadline=compositor_deadline::next_with_poll(owner.host.now_ns(),renderer_deadline,poll_ns).unwrap_or_else(||owner.die());
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
             .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
     }

@@ -51,7 +51,7 @@ int main(void)
       assert(!atomic_load(&live));
    }
    atomic_store(&fail_after, -1);
-   for (int failure = 0; failure < 3; failure++) {
+   for (int failure = 0; failure < 2; failure++) {
       assert(anv_native_table_init(&table, sizeof(struct entry), 4096, 1));
       uint32_t first;
       assert(anv_native_table_add(&table, 1, &first) && first == 0);

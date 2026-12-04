@@ -112,6 +112,7 @@ aluminos_intel_device_info(const struct aluminos_intel_device_snapshot *s,
       return false;
    init_max_scratch_ids(&info);
    info.gtt_size = 1ull << 48;
+   info.has_context_isolation = true;
    info.timestamp_frequency = s->timestamp_frequency;
    info.mem.sram.mappable.size = s->memory_size;
    info.mem.sram.mappable.free = s->memory_available;

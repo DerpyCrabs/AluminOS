@@ -12,7 +12,7 @@ struct anv_native_table {
    pthread_mutex_t mutex;
    void **chunks;
    size_t element_size;
-   uint32_t chunk_count, count, limit;
+   uint32_t max_chunks, chunk_count, count, limit;
 };
 bool anv_native_table_init(struct anv_native_table *, size_t, uint32_t, uint32_t);
 void anv_native_table_finish(struct anv_native_table *);

@@ -109,4 +109,12 @@ impl<T> HandleTable<T> {
             .flatten()
             .map(|slot| &mut slot.value)
     }
+    pub(crate) fn iter_handles(&self) -> impl Iterator<Item = (u64, &T)> {
+        self.handles.iter().enumerate().filter_map(|(index, id)| {
+            let id = (*id)?;
+            let slot = self.objects.get(id)?.as_ref()?;
+            let handle = (index as u64).checked_mul(4)?.checked_add(0x100)?;
+            Some((handle, &slot.value))
+        })
+    }
 }

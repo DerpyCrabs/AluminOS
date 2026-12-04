@@ -104,17 +104,19 @@ fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usiz
     // there because hardware executes its length. PER_CTX_BB requires END and
     // executes privileged on every context restore, ensuring context-saved
     // IP 12.74 masked workarounds survive LRC resets and RC6 restores:
-    //   0x209c RING_MI_MODE:     clear TGL_NESTED_BB_EN (bit 12)
-    //   0x6208 CHICKEN_RASTER_2: TBIMR_FAST_CLIP (bit 5)
-    //   0x7004 CACHE_MODE_1:     Wa_18019271663 MSAA_OPTIMIZATION_REDUC_DISABLE (bit 11)
-    //   0x7044 XEHP_PSS_CHICKEN: Wa_14019877138 FD_END_COLLECT (bit 5)
+    //   0x209c RING_MI_MODE:          clear TGL_NESTED_BB_EN (bit 12)
+    //   0x6208 CHICKEN_RASTER_2:      TBIMR_FAST_CLIP (bit 5)
+    //   0x7004 CACHE_MODE_1:          Wa_18019271663 MSAA_OPTIMIZATION_REDUC_DISABLE (bit 11)
+    //   0x7044 XEHP_PSS_CHICKEN:      Wa_14019877138 FD_END_COLLECT (bit 5)
+    //   0x7304 COMMON_SLICE_CHICKEN3: StateCachePerfFixDisabled (bit 13, enables rt_change_needs_flush=false)
     let per_ctx = [
         0u32,
-        (0x22 << 23) | (2 * 4 - 1),
+        (0x22 << 23) | (2 * 5 - 1),
         0x209c, 0x1000_0000,
         0x6208, 0x0020_0020,
         0x7004, 0x0800_0800,
         0x7044, 0x0020_0020,
+        0x7304, 0x2000_2000,
         0,
         0x0a << 23,
     ];
@@ -205,6 +207,26 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
     // Match the completion contract: drain caches first, then write the
     // receipt with a separate PIPE_CONTROL to the kernel GGTT status page.
     // PPGTT TLBs are invalidated explicitly via GuC on unmap/switch, not per batch.
+    words[24..30].copy_from_slice(&[0x7a000204,0x101010a1,0,0,0,0]);
+    Ok(words)
+}
+
+/// Pipelined intra-client Vulkan batch dispatch: omits the redundant full GPU
+/// cache drain (`0x101010a1`) because ANV emits exact Vulkan barrier flushes
+/// inside its command buffers. Cross-client switches and unbinds emit
+/// `cache_flush_packet` to drain all caches before ownership changes.
+pub fn pipelined_batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
+    let mut words=batch_commands(batch,address,value)?;
+    words[18..30].fill(0);
+    Ok(words)
+}
+
+/// Standalone full GPU cache drain (`Wa_14016712196` + `0x101010a1`) followed
+/// by a post-sync receipt write and user interrupt. Issued once at cross-client
+/// switch or unbind boundaries after pipelined batches.
+pub fn cache_flush_packet(address:u64,value:u64)->Result<[u32;40],Error>{
+    let mut words=retirement_packet(address,value)?;
+    words[18..24].copy_from_slice(&[0x7a000004,1,0,0,0,0]);
     words[24..30].copy_from_slice(&[0x7a000204,0x101010a1,0,0,0,0]);
     Ok(words)
 }

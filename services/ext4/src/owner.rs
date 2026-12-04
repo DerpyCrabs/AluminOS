@@ -9,7 +9,7 @@ use aluminos_block::BlockDevice;
 use crate::{CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSession};
 
 pub const MAX_REQUESTS: usize = 32;
-pub const MAX_PAYLOAD_BYTES: usize = 4 * crate::MAX_READ_BYTES;
+pub const MAX_PAYLOAD_BYTES: usize = 8 * crate::MAX_READ_BYTES;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ReadStats {pub started:u64,pub peak_active:usize}
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);

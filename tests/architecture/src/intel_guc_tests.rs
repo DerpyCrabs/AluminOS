@@ -142,9 +142,9 @@ fn intel_rcs_restore_batches_use_owned_state_and_bounded_extents(){
     assert_eq!((w(24),w(25),w(26),w(27),w(28)),(0x0e01c003,0,0x4208,0,0));
     assert!(image[lrc::INDIRECT+29*4..lrc::INDIRECT+2048].iter().all(|&b|b==0));
     let pc = |at: usize| word(lrc::PER_CONTEXT + at * 4);
-    assert_eq!([pc(0), pc(1), pc(2), pc(3), pc(4), pc(5), pc(6), pc(7), pc(8), pc(9), pc(10), pc(11)],
-        [0, 0x1100_0007, 0x209c, 0x1000_0000, 0x6208, 0x0020_0020, 0x7004, 0x0800_0800, 0x7044, 0x0020_0020, 0, 0x0500_0000]);
-    assert!(image[lrc::PER_CONTEXT+12*4..].iter().all(|&b|b==0));
+    assert_eq!([pc(0), pc(1), pc(2), pc(3), pc(4), pc(5), pc(6), pc(7), pc(8), pc(9), pc(10), pc(11), pc(12), pc(13)],
+        [0, 0x1100_0009, 0x209c, 0x1000_0000, 0x6208, 0x0020_0020, 0x7004, 0x0800_0800, 0x7044, 0x0020_0020, 0x7304, 0x2000_2000, 0, 0x0500_0000]);
+    assert!(image[lrc::PER_CONTEXT+14*4..].iter().all(|&b|b==0));
     let helper=lrc::INDIRECT+2048;
     assert_eq!(word(helper+4),0x0700eff8);assert_eq!(word(helper+7*4),0x0700eff8);
     assert_eq!(word(helper+4*4),0x05008000);assert_eq!(word(helper+5*4),0x00800000);
@@ -655,13 +655,13 @@ fn mtl_pat_and_mocs_arbitrate_firmware_and_release_on_write_failure() {
         assert_eq!((address,value),(0x4000+i as u32*4,expected));
     }
     let entries=[0xb0u32,0xb0,0x90,0x90,0xd0,0xd0,0x10,0x10,0x50,0x50,0xb0,0xb0,0xb0,0xb0,0xb0,0x50];
-    assert_eq!(bus.writes[16],(0xfd4,1<<31));
+    assert_eq!(bus.writes[0],(0xfd4,1<<31));
     for pair in 0..8 {assert_eq!(bus.writes[17+pair],(0xb020+pair as u32*4,entries[pair*2]|entries[pair*2+1]<<16));}
     assert_eq!(bus.writes.last(),Some(&(0xfd0,1)));assert!(!bus.locked);
     for fail in (0x4000..0x4040).step_by(4).chain((0xb020..0xb040).step_by(4)).chain([0xfd4]){
         let mut bus=fresh(true,fail);
         assert_eq!(gt::setup_mocs(&mut bus),Err(gt::Error::Io(())));assert!(!bus.locked);
-        if fail>=0xb020 || fail==0xfd4{assert_eq!(bus.writes.last(),Some(&(0xfd0,1)));}
+        assert_eq!(bus.writes.last(),Some(&(0xfd0,1)));
     }
 }
 
@@ -1317,10 +1317,10 @@ fn rcs_workarounds_apply_gt_and_mcr_unicast_rmw() {
         (0x26c0, 0x1000),
         (0xfd0, 1),
         (0x6604, 0x00ff_0010),
-        (0xcf2c, 0x80),
-        (0xcf30, 0x40),
         (0x8718, 0x10),
+        (0x8724, 0x0),
         (0xb158, 0x1234_0200),
+        (0xb188, 0x0),
         (0xe530, 0x0000_0025),
     ]);
     gt::apply_rcs_workarounds(&mut bus).unwrap();
@@ -1333,14 +1333,15 @@ fn rcs_workarounds_apply_gt_and_mcr_unicast_rmw() {
         (0x7004, 0x0800_0800),
         (0x7044, 0x0020_0020),
         (0x6208, 0x0020_0020),
-        (0xe18c, 0x0001_0001),
+        (0x7304, 0x2000_2000),
+        (0xe18c, 0x0021_0021),
         (0xe49c, 0x0200_0200),
         (0xe4f4, 0x0002_0002),
         (0xfd4, 0), (0xfd4, 1 << 31), (0x6604, 0x0004_0010),
-        (0xfd4, 0), (0xfd4, 1 << 31), (0xcf2c, 0x88),
-        (0xfd4, 0), (0xfd4, 1 << 31), (0xcf30, 0x48),
         (0xfd4, 0), (0xfd4, 1 << 31), (0x8718, 0x0080_0010),
-        (0xfd4, 0), (0xfd4, 1 << 31), (0xb158, 0x1234_007f),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0x8724, 0x4000_0000),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0xb158, 0x1234_01ff),
+        (0xfd4, 0), (0xfd4, 1 << 31), (0xb188, 0x0000_0008),
         (0xfd4, 0), (0xfd4, 1 << 31), (0xe530, 0x0000_0045),
         (0xfd0, 1),
     ]);
@@ -1986,6 +1987,18 @@ fn display_msi_does_not_advance_render_receipt() {
     assert_eq!(irq.take_render(),Some(0x80000001));
     assert_eq!(irq.take_render(),None);
     assert_eq!(irq.service(&mut io,14,1),Err(Error::Count));
+    // Back-to-back streaming render completions with the same identity coalesce
+    // cleanly without raising Error::Count before take_render().
+    let mut irq2 = Interrupts::new(10);
+    let mut io2 = irq_bus(&[
+        (TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31),
+        (TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0x80000001),(TILE,1<<31),
+    ]);
+    assert_eq!(irq2.service(&mut io2, 11, 1), Ok(1));
+    assert_eq!(irq2.service(&mut io2, 12, 1), Ok(2));
+    assert_eq!(irq2.take_render(), Some(0x80000001));
+    assert_eq!(irq2.take_render(), None);
+    assert!(io2.reads.is_empty());
     assert_eq!(irq.observed_msi(),12);
     assert!(io.reads.is_empty());
 }
@@ -2085,10 +2098,13 @@ fn live_tree_incremental_bind_unbind_and_dual_client_root_swap() {
     let touched_zero = client1.map_incremental(&mut arena, dma, m3, &mut dirty).unwrap();
     assert!(touched_zero);
 
-    // Incremental unmap restores zero fallback page inside zero range and clears outside.
+    // Incremental unmap restores zero fallback page inside zero range (collapsing
+    // an all-zero private PT back to the shared zero table).
     client1.unmap_incremental(&mut arena, dma, m3.gpu, m3.bytes, &mut dirty).unwrap();
     assert_eq!(dirty.len(), 1);
-    let pt_page = dirty[0];
+    let pd_page = dirty[0];
+    let pde = u64::from_le_bytes(arena[pd_page * ppgtt::PAGE + (((m3.gpu >> 21) & 511) as usize) * 8..][..8].try_into().unwrap());
+    let pt_page = ((pde & !4095) - dma) as usize / ppgtt::PAGE;
     let pte = u64::from_le_bytes(arena[pt_page * ppgtt::PAGE..pt_page * ppgtt::PAGE + 8].try_into().unwrap());
     assert_eq!(pte, zero.page_dma | 0x19);
 
@@ -2158,6 +2174,140 @@ fn ppgtt_live_tree_scratch_tables_cover_unmapped_holes_and_preserve_zero_range()
     let m2 = ppgtt::Mapping { gpu: 0x4000_0000, dma: 0x3200_0000, bytes: 4096, writable: true, pat: 3 };
     assert!(tree.map_incremental(&mut arena, dma, m2, &mut dirty).unwrap());
     tree.unmap_incremental(&mut arena, dma, m2.gpu, m2.bytes, &mut dirty).unwrap();
-    let pt_z = dirty[0];
+    let pd_z = dirty[0];
+    let pde_z = word(&arena, pd_z, ((m2.gpu >> 21) & 511) as usize);
+    let pt_z = ((pde_z & !4095) - dma) as usize / ppgtt::PAGE;
     assert_eq!(word(&arena, pt_z, 0), zero.page_dma | 0x19);
+}
+
+#[test]
+fn rcs_queue_16_deep_stream_pipeline_and_flush_drain() {
+    struct StreamIo {
+        fence0: u64,
+        fence64: u64,
+        packets: Vec<[u32; 40]>,
+        clock: u64,
+        irqs: u64,
+    }
+    impl rcs::Io for StreamIo {
+        type Error = ();
+        type Scheduled = ();
+        fn publish(&mut self, packet: &rcs::Packet) -> Result<(), ()> {
+            self.packets.push(packet.words);
+            Ok(())
+        }
+        fn kick(&mut self) -> Result<(), ()> { Ok(()) }
+        fn fence(&mut self) -> Result<u64, ()> { Ok(self.fence0) }
+        fn fence_slot(&mut self, offset: usize) -> Result<u64, ()> {
+            Ok(if offset == 64 { self.fence64 } else { self.fence0 })
+        }
+        fn irq_count(&mut self) -> Result<u64, ()> { Ok(self.irqs) }
+        fn acknowledge(&mut self) -> Result<u32, ()> { Ok(0x8000_0001) }
+        fn try_acknowledge(&mut self) -> Result<Option<u32>, ()> {
+            if self.irqs > 0 { self.irqs -= 1; Ok(Some(0x8000_0001)) } else { Ok(None) }
+        }
+        fn now_ns(&mut self) -> u64 { self.clock += 1000; self.clock }
+        fn relax(&mut self) {}
+        fn wait_irq(&mut self, _: u64, _: u64) {
+            // Simulate GPU finishing the latest published flush or batch packet.
+            if let Some(last) = self.packets.last() {
+                let addr = last[32];
+                let val = (u64::from(last[35]) << 32) | u64::from(last[34]);
+                if addr == 0x0740_0040 { self.fence64 = val; } else { self.fence0 = val; }
+                self.irqs += 1;
+            }
+        }
+    }
+    let mut io = StreamIo { fence0: 0, fence64: 0, packets: Vec::new(), clock: 0, irqs: 0 };
+    let mut q = rcs::Queue::default();
+    for seq in 1..=16u64 {
+        q.submit_stream(&mut io, 0x10_0000, 0x0740_0000, seq).unwrap();
+    }
+    assert_eq!(q.stream_depth(), 16);
+    assert!(q.needs_flush());
+    // Pipelined packets omit the per-batch 0x101010a1 cache drain.
+    assert!(io.packets[0][18..30].iter().all(|&w| w == 0));
+    // 17th concurrent submission is rejected until at least one retires.
+    assert_eq!(q.submit_stream(&mut io, 0x10_0000, 0x0740_0000, 17), Err(rcs::Error::Protocol(rcs::Failure::Pending)));
+    // Advance fence to 10 -> 10 batches retire, 6 remain in-flight.
+    io.fence0 = 10;
+    io.irqs = 4;
+    assert_eq!(q.poll_stream(&mut io).unwrap(), 10);
+    assert_eq!(q.stream_depth(), 6);
+    assert_eq!(io.irqs, 0);
+    // Enqueue 17 now succeeds.
+    q.submit_stream(&mut io, 0x10_0000, 0x0740_0000, 17).unwrap();
+    assert_eq!(q.stream_depth(), 7);
+    // Flush & drain retires 17 and emits one standalone 0x101010a1 cache drain packet.
+    assert_eq!(q.flush_and_drain_stream(&mut io, 0x0740_0040, 64).unwrap(), 17);
+    assert_eq!(q.stream_depth(), 0);
+    assert!(!q.needs_flush());
+    assert_eq!(q.last_sequence(), Some(17));
+    let flush_pkt = io.packets.last().unwrap();
+    assert_eq!(flush_pkt[24], 0x7a00_0204);
+    assert_eq!(flush_pkt[25], 0x1010_10a1);
+}
+
+#[test]
+fn ppgtt_maps_and_unmaps_2m_hugepages_and_splits_on_partial_unmap() {
+    use ppgtt::{LiveTree, Mapping, PAGE, ScratchTables};
+    let dma = 0x1000_0000u64;
+    let mut arena = vec![0u8; 64 * PAGE];
+    let scratch = ScratchTables {
+        page_dma: 0x0800_0000,
+        pt_dma: 0x0800_1000,
+        pd_dma: 0x0800_2000,
+        pdp_dma: 0x0800_3000,
+    };
+    let mut tree = LiveTree::new(1, 64);
+    tree.set_scratch(Some(scratch));
+    let mut dirty = Vec::new();
+    tree.rebuild(&mut arena, dma, &[], None, &mut dirty).unwrap();
+
+    let two_m = 2 * 1024 * 1024u64;
+    let gpu = 0x4000_0000u64; // 2 MiB aligned
+    let phys = 0x2000_0000u64; // 2 MiB aligned
+    // Map a 4 MiB aligned buffer with PAT[1] (WC): must use 2 MiB leaf PDEs (PS=1, bit 7)
+    // and touch only PML4 -> PDP -> PD (3 dirty pages), NOT 2 leaf PTs.
+    let m = Mapping { gpu, dma: phys, bytes: 2 * two_m, writable: true, pat: 1 };
+    tree.map_incremental(&mut arena, dma, m, &mut dirty).unwrap();
+    assert_eq!(dirty.len(), 3); // PML4(0), PDP(1), PD(2) only — zero PT pages!
+
+    let word = |a: &[u8], i: usize| u64::from_le_bytes(a[i * 8..i * 8 + 8].try_into().unwrap());
+    let e0 = word(&arena, ((gpu >> 39) & 511) as usize);
+    let pdp = ((e0 & !4095) - dma) as usize / PAGE;
+    let e1 = word(&arena, pdp * 512 + ((gpu >> 30) & 511) as usize);
+    let pd = ((e1 & !4095) - dma) as usize / PAGE;
+    let pde0 = word(&arena, pd * 512 + ((gpu >> 21) & 511) as usize);
+    let pde1 = word(&arena, pd * 512 + (((gpu + two_m) >> 21) & 511) as usize);
+    // PAT[1] = bit 3, PS_2M = bit 7, RW = bit 1, Present = bit 0 -> 0x8b
+    assert_eq!(pde0, phys | 0x8b);
+    assert_eq!(pde1, (phys + two_m) | 0x8b);
+
+    // Partial unmap of 4 KiB inside the second 2 MiB slot must split that PDE into a 4 KiB PT.
+    tree.unmap_incremental(&mut arena, dma, gpu + two_m + 4096, 4096, &mut dirty).unwrap();
+    let pde1_after = word(&arena, pd * 512 + (((gpu + two_m) >> 21) & 511) as usize);
+    assert_eq!(pde1_after & (1 << 7), 0); // now points to a 4 KiB PT
+    let split_pt = ((pde1_after & !4095) - dma) as usize / PAGE;
+    assert_eq!(word(&arena, split_pt * 512 + 0), (phys + two_m) | 0x0b); // untouched 4 KiB page
+    assert_eq!(word(&arena, split_pt * 512 + 1), scratch.page_dma | 3);   // unmapped page -> scratch
+    assert_eq!(word(&arena, split_pt * 512 + 2), (phys + two_m + 8192) | 0x0b);
+
+    // Full unmap of the first 2 MiB slot restores scratch PD entry directly without allocating a PT.
+    tree.unmap_incremental(&mut arena, dma, gpu, two_m, &mut dirty).unwrap();
+    assert_eq!(dirty, vec![pd]);
+    assert_eq!(word(&arena, pd * 512 + ((gpu >> 21) & 511) as usize), scratch.pt_dma | 3);
+    assert_eq!(tree.page_counts(), (0, 511));
+
+    // Unmapping the remaining 4 KiB entries in the second 2 MiB slot collapses its private
+    // 4 KiB PT back to scratch so a subsequent 2 MiB mapping in that slot uses a 2 MiB PDE.
+    tree.unmap_incremental(&mut arena, dma, gpu + two_m, 4096, &mut dirty).unwrap();
+    tree.unmap_incremental(&mut arena, dma, gpu + two_m + 8192, two_m - 8192, &mut dirty).unwrap();
+    assert_eq!(tree.page_counts(), (0, 0));
+    assert_eq!(word(&arena, pd * 512 + (((gpu + two_m) >> 21) & 511) as usize), scratch.pt_dma | 3);
+
+    let reused = Mapping { gpu: gpu + two_m, dma: phys + two_m, bytes: two_m, writable: true, pat: 1 };
+    tree.map_incremental(&mut arena, dma, reused, &mut dirty).unwrap();
+    assert_eq!(tree.page_counts(), (1, 0));
+    assert_eq!(word(&arena, pd * 512 + (((gpu + two_m) >> 21) & 511) as usize), (phys + two_m) | 0x8b);
 }

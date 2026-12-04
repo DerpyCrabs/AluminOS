@@ -87,7 +87,39 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 // Preserve cooperative polling rather than poisoning a native
                 // transport whose notification route was never configured.
                 let (Some(event),Some(observed))=(self.channel.completion_event(),observed) else {
-                    burst.reset();blocked_since=None;thread.yield_now();continue
+                    // Polled NVMe completions typically land in 30-150 us; spin
+                    // briefly before yielding CPU 0 behind multi-ms GPU turns.
+                    let spin_until = self.host.now_ns().saturating_add(250_000);
+                    let mut made_progress = false;
+                    while self.host.now_ns() < spin_until {
+                        core::hint::spin_loop();
+                        if self.channel.step(thread, self.worker.borrow_mut().as_mut().ok_or(Error::State)?) {
+                            DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
+                            made_progress = true;
+                            break;
+                        }
+                        let bg = {
+                            let worker = self.worker.borrow();
+                            let worker = worker.as_ref().ok_or(Error::State)?;
+                            if worker.failed() { return Err(Error::State) }
+                            worker.has_background_reads()
+                        };
+                        if self.channel.idle() && !bg {
+                            made_progress = true;
+                            break;
+                        }
+                    }
+                    if made_progress {
+                        if burst.after_step(ProgressState::Ready, true) == Action::Yield {
+                            blocked_since = None;
+                            thread.yield_now();
+                        }
+                    } else {
+                        burst.reset();
+                        blocked_since = None;
+                        thread.yield_now();
+                    }
+                    continue
                 };
                 let ready={
                     let _mask=crate::ext4_channel::Mask::new(self.host);

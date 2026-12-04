@@ -4,7 +4,9 @@
 //! the next packet never overwrites any byte of the preceding packet.
 #![forbid(unsafe_code)]
 use super::intel_lrc as lrc;
+use alloc::collections::VecDeque;
 const PACKET_BYTES:usize=40*4;
+pub const MAX_STREAM_DEPTH:usize=16;
 pub(crate) const TIMEOUT_NS:u64=10_000_000_000;
 const POLLS:usize=10_000_000;
 pub struct Packet {
@@ -20,9 +22,14 @@ pub trait Io {
     fn publish(&mut self,packet:&Packet)->Result<(),Self::Error>;
     fn kick(&mut self)->Result<Self::Scheduled,Self::Error>;
     fn fence(&mut self)->Result<u64,Self::Error>;
+    fn fence_slot(&mut self,offset:usize)->Result<u64,Self::Error>{
+        let _=offset;self.fence()
+    }
     fn irq_count(&mut self)->Result<u64,Self::Error>;
     /// Must acknowledge this RCS user interrupt, not an unrelated GT source.
     fn acknowledge(&mut self)->Result<u32,Self::Error>;
+    /// Drain one pending RCS user interrupt if present without failing when none.
+    fn try_acknowledge(&mut self)->Result<Option<u32>,Self::Error>{Ok(None)}
     fn now_ns(&mut self)->u64;
     fn relax(&mut self);
     /// Wake on a change to the sampled IRQ count, bounded by the submission
@@ -41,13 +48,24 @@ pub enum Error<E>{Io(E),Protocol(Failure)}
 #[derive(Debug)]
 pub struct Receipt<S>{pub sequence:u64,pub identity:u32,pub tail:u32,pub scheduled:S}
 #[derive(Default)]
-pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,prefix:Option<Prefix>,pending:Option<Pending<S>>}
+pub struct Queue<S>{
+    tail:usize,sequence:u64,lost:bool,
+    prefix:Option<Prefix>,pending:Option<Pending<S>>,
+    stream:VecDeque<StreamSlot>,stream_stall_stage:u8,
+    stream_needs_flush:bool,flush_tag:u64,
+}
 struct Prefix{tail:u32,sequence:u64,status:u64,baseline:u64}
 struct Pending<S>{sequence:u64,status:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,stall_stage:u8,scheduled:S}
+struct StreamSlot{sequence:u64,tail:u32,start_time:u64}
 
 impl<S> Queue<S> {
     pub fn pending_sequence(&self)->Option<u64>{self.pending.as_ref().map(|packet|packet.sequence)}
-    pub fn last_sequence(&self)->Option<u64>{if self.lost || self.prefix.is_some() || self.pending.is_some(){None}else{Some(self.sequence)}}
+    pub fn stream_depth(&self)->usize{self.stream.len()}
+    pub fn stream_tail_sequence(&self)->Option<u64>{self.stream.back().map(|s|s.sequence)}
+    pub fn needs_flush(&self)->bool{self.stream_needs_flush}
+    pub fn has_in_flight(&self)->bool{self.pending.is_some() || self.prefix.is_some() || !self.stream.is_empty()}
+    pub fn last_sequence(&self)->Option<u64>{if self.lost || self.has_in_flight(){None}else{Some(self.sequence)}}
+    pub fn retired_sequence(&self)->u64{self.sequence}
     /// `batch` must be a validated, retained PPGTT root command stream. This
     /// queue cannot validate its contents or ownership from a numeric address.
     /// Completion lives in the owner's private GGTT status page.
@@ -186,6 +204,129 @@ impl<S> Queue<S> {
                 let slice = io.now_ns().saturating_add(2_000_000_000).min(deadline);
                 io.wait_irq(p.baseline, slice);
             } else {io.relax();}
+        }
+    }
+
+    /// Enqueue a pipelined intra-client batch up to `MAX_STREAM_DEPTH` deep.
+    /// Uses a monotonic 64-bit fence slot (`status`, offset 0) and omits
+    /// redundant per-batch full cache flushes (ANV emits Vulkan barriers).
+    pub fn submit_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I,batch:u64,status:u64,sequence:u64)
+        ->Result<(),Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        if self.pending.is_some() || self.prefix.is_some() || self.stream.len()>=MAX_STREAM_DEPTH {
+            return Err(Error::Protocol(Failure::Pending));
+        }
+        let (prev_tail,prev_seq)=match self.stream.back() {
+            Some(last)=>(last.tail as usize,last.sequence),
+            None=>(self.tail,self.sequence),
+        };
+        if sequence<=prev_seq{return Err(Error::Protocol(Failure::Sequence));}
+        let words=lrc::pipelined_batch_commands(batch,status,sequence)
+            .map_err(|e|Error::Protocol(Failure::Command(e)))?;
+        let packet=Self::packet(prev_tail,words);
+        let tail=packet.tail;
+        self.lost=true;
+        io.publish(&packet).map_err(Error::Io)?;
+        let _=io.kick().map_err(Error::Io)?;
+        let start_time=io.now_ns();
+        self.stream.push_back(StreamSlot{sequence,tail,start_time});
+        self.stream_needs_flush=true;
+        self.lost=false;
+        Ok(())
+    }
+
+    /// Observe progress of the pipelined stream without blocking. Returns the
+    /// highest retired hardware sequence.
+    pub fn poll_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<u64,Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        let _=io.irq_count().map_err(Error::Io)?;
+        while io.try_acknowledge().map_err(Error::Io)?.is_some() {}
+        let fence=io.fence().map_err(Error::Io)?;
+        while let Some(front)=self.stream.front() {
+            if fence>=front.sequence {
+                let done=self.stream.pop_front().unwrap();
+                self.tail=done.tail as usize;
+                self.sequence=done.sequence;
+                self.stream_stall_stage=0;
+            } else {
+                break;
+            }
+        }
+        if let Some(front)=self.stream.front() {
+            let now=io.now_ns();
+            let elapsed=now.saturating_sub(front.start_time);
+            if elapsed>=TIMEOUT_NS {
+                io.on_stall(front.sequence,elapsed,fence,0);
+                self.lost=true;
+                return Err(Error::Protocol(Failure::Timeout{fence,irqs:0}));
+            }
+            if (elapsed>=2_000_000_000 && self.stream_stall_stage==0)
+                || (elapsed>=6_000_000_000 && self.stream_stall_stage==1)
+            {
+                self.stream_stall_stage+=1;
+                io.on_stall(front.sequence,elapsed,fence,0);
+            }
+        }
+        Ok(self.sequence)
+    }
+
+    /// Wait until `target` (or all in-flight batches) retires from the stream.
+    pub fn retire_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I,target:u64)->Result<u64,Error<I::Error>> {
+        loop {
+            let retired=self.poll_stream(io)?;
+            if retired>=target || self.stream.is_empty() {return Ok(retired);}
+            let front=self.stream.front().expect("non-empty stream");
+            let deadline=front.start_time.saturating_add(TIMEOUT_NS);
+            let slice=io.now_ns().saturating_add(2_000_000_000).min(deadline);
+            io.wait_irq(0,slice);
+        }
+    }
+
+    /// Drain all in-flight streamed batches and, if any ran without a trailing
+    /// cache drain, emit one standalone `0x101010a1` flush packet to `flush_status`
+    /// (GGTT offset `flush_offset` in the fence page) before client switch/unbind.
+    pub fn flush_and_drain_stream<I:Io<Scheduled=S>>(
+        &mut self,io:&mut I,flush_status:u64,flush_offset:usize,
+    )->Result<u64,Error<I::Error>> {
+        if let Some(last)=self.stream.back().map(|s|s.sequence) {
+            self.retire_stream(io,last)?;
+        }
+        if !self.stream_needs_flush {return Ok(self.sequence);}
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        let tag=self.flush_tag.wrapping_add(1).max(1);
+        let words=lrc::cache_flush_packet(flush_status,tag)
+            .map_err(|e|Error::Protocol(Failure::Command(e)))?;
+        let packet=Self::packet(self.tail,words);
+        let tail=packet.tail;
+        self.lost=true;
+        io.publish(&packet).map_err(Error::Io)?;
+        let _=io.kick().map_err(Error::Io)?;
+        let start=io.now_ns();
+        let mut stage=0u8;
+        loop {
+            let _=io.irq_count().map_err(Error::Io)?;
+            while io.try_acknowledge().map_err(Error::Io)?.is_some() {}
+            let observed=io.fence_slot(flush_offset).map_err(Error::Io)?;
+            if observed==tag {
+                self.tail=tail as usize;
+                self.flush_tag=tag;
+                self.stream_needs_flush=false;
+                self.lost=false;
+                return Ok(self.sequence);
+            }
+            let now=io.now_ns();
+            let elapsed=now.saturating_sub(start);
+            if elapsed>=TIMEOUT_NS {
+                io.on_stall(self.sequence,elapsed,observed,0);
+                return Err(Error::Protocol(Failure::Timeout{fence:observed,irqs:0}));
+            }
+            if (elapsed>=2_000_000_000 && stage==0) || (elapsed>=6_000_000_000 && stage==1) {
+                stage+=1;
+                io.on_stall(self.sequence,elapsed,observed,0);
+            }
+            let deadline=start.saturating_add(TIMEOUT_NS);
+            let slice=now.saturating_add(2_000_000_000).min(deadline);
+            io.wait_irq(0,slice);
         }
     }
 }

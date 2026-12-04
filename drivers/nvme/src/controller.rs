@@ -5,7 +5,7 @@ pub use io::{Cancelled, IoCompletion, Operation};
 use crate::{queue::Pair, wire::{Capabilities, Command, Completion}, Error, Result};
 pub const PAGE: usize = 4096;
 pub const IO_SLOTS: usize = 16;
-pub const IO_PAYLOAD_BYTES: usize = 16 * PAGE;
+pub const IO_PAYLOAD_BYTES: usize = 256 * PAGE;
 const PRP_LISTS: usize = 5 * PAGE + IO_SLOTS * IO_PAYLOAD_BYTES;
 pub const DMA_BYTES: usize = PRP_LISTS + IO_SLOTS * PAGE;
 const IO_SQ: usize = 3 * PAGE;
@@ -110,7 +110,8 @@ impl<B: Bus> Controller<B> {
     fn setup(&mut self, entries: u32) -> Result<()> {
         self.bus().write_reg(0x0c, u32::MAX)?;
         self.disable()?;
-        for offset in (0..DMA_BYTES).step_by(64) { self.bus().write_bytes(offset, &[0;64])?; }
+        let zeros = [0u8; PAGE];
+        for offset in (0..DMA_BYTES).step_by(PAGE) { self.bus().write_bytes(offset, &zeros)?; }
         let base = self.bus().dma_base();
         // From publication onward, failure must prove quiescence before Drop.
         self.armed = true;

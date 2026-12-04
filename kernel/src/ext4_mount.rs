@@ -13,9 +13,12 @@ type Device<T=Transport>=aluminos_block::cache::Cache<aluminos_block::partition:
 type Owner<T=Transport>=aluminos_ext4::owner::Owner<Device<T>>;
 pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnostic)->usize {
     // Program qualification exercises eviction against its historical 64 KiB
-    // clean-cache budget while ordinary applications retain their working set.
-    if matches!(diagnostic,crate::browser_diagnostics::Diagnostic::Program(_)) {65536}
-    else {aluminos_block::cache::DEFAULT_CLEAN_BYTES}
+    // clean-cache budget while ordinary applications keep the clean block cache
+    // bounded to a third of the kernel heap (64 MiB on 2 GiB VMs up to ~173 MiB
+    // on a 520 MiB heap), leaving generous headroom to avoid heap fragmentation.
+    if matches!(diagnostic,crate::browser_diagnostics::Diagnostic::Program(_)) {return 65536;}
+    let third_heap = crate::HEAP.capacity_bytes() / 3;
+    third_heap.clamp(aluminos_block::cache::DEFAULT_CLEAN_BYTES, aluminos_block::cache::MAX_CLEAN_BYTES)
 }
 pub fn mount<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,clean_bytes:usize)->Result<Owner<T>,&'static str>{
     mount_with_progress(device,host,cache_bytes,clean_bytes,||Ok(()))

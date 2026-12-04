@@ -4,6 +4,8 @@
 //! success. This does not edit a live address space or invalidate GPU TLBs.
 #![forbid(unsafe_code)]
 pub const PAGE:usize=4096;
+const TWO_MIB: u64 = 2 * 1024 * 1024;
+const PDE_PS_2M: u64 = 1 << 7;
 const DMA_LIMIT:u64=1<<40; // admitted Intel DMA-domain limit
 #[derive(Debug,Clone,Copy)]
 pub struct Mapping{pub gpu:u64,pub dma:u64,pub bytes:u64,pub writable:bool,pub pat:u8}
@@ -226,6 +228,9 @@ pub struct LiveTree {
     pool_start: usize,
     pool_end: usize,
     next_page: usize,
+    free_pages: alloc::vec::Vec<usize>,
+    mapped_2m: u64,
+    mapped_4k: u64,
     shared_zero_table: Option<usize>,
     zero: Option<ZeroRange>,
     scratch: Option<ScratchTables>,
@@ -245,11 +250,19 @@ impl LiveTree {
             pool_start,
             pool_end,
             next_page: pool_start,
+            free_pages: alloc::vec::Vec::new(),
+            mapped_2m: 0,
+            mapped_4k: 0,
             shared_zero_table: None,
             zero: None,
             scratch: None,
             initialized: false,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn page_counts(&self) -> (u64, u64) {
+        (self.mapped_2m, self.mapped_4k)
     }
 
     pub fn set_scratch(&mut self, scratch: Option<ScratchTables>) {
@@ -265,6 +278,9 @@ impl LiveTree {
         self.pool_start = pool_start;
         self.pool_end = pool_end;
         self.next_page = pool_start;
+        self.free_pages.clear();
+        self.mapped_2m = 0;
+        self.mapped_4k = 0;
         self.shared_zero_table = None;
         self.initialized = false;
     }
@@ -295,10 +311,16 @@ impl LiveTree {
 
     fn alloc_page_filled(&mut self, arena: &mut [u8], fill_word: u64) -> Result<usize, Error> {
         let limit = self.pool_end.min(arena.len() / PAGE);
-        if self.next_page >= limit {
-            return Err(Error::Capacity);
-        }
-        let table = self.next_page;
+        let table = if let Some(recycled) = self.free_pages.pop() {
+            recycled
+        } else {
+            if self.next_page >= limit {
+                return Err(Error::Capacity);
+            }
+            let t = self.next_page;
+            self.next_page += 1;
+            t
+        };
         if fill_word == 0 {
             arena[table * PAGE..(table + 1) * PAGE].fill(0);
         } else {
@@ -306,7 +328,6 @@ impl LiveTree {
                 put(arena, table * 512 + entry, fill_word);
             }
         }
-        self.next_page += 1;
         Ok(table)
     }
 
@@ -408,6 +429,9 @@ impl LiveTree {
             }
         }
         self.next_page = self.pool_start;
+        self.free_pages.clear();
+        self.mapped_2m = 0;
+        self.mapped_4k = 0;
         self.shared_zero_table = None;
         self.zero = zero;
         dirty.clear();
@@ -463,16 +487,37 @@ impl LiveTree {
     ) -> Result<(), Error> {
         let pat = ((m.pat as u64 & 1) << 3) | ((m.pat as u64 & 2) << 3) | ((m.pat as u64 & 4) << 5);
         let flags = pat | 1 | if m.writable { 2 } else { 0 };
+        let pat_2m = ((m.pat as u64 & 1) << 3) | ((m.pat as u64 & 2) << 3) | ((m.pat as u64 & 4) << 10);
+        let flags_2m = pat_2m | PDE_PS_2M | 1 | if m.writable { 2 } else { 0 };
         let mut offset = 0u64;
         while offset < m.bytes {
             let gpu = m.gpu + offset;
             let pd = self.ensure_pd(arena, dma, gpu, dirty)?;
             let pd_idx = ((gpu >> 21) & 511) as usize;
+            let pd_slot = pd * 512 + pd_idx;
+            let cur_pde = word(arena, pd_slot);
+            // Emit a 2 MiB leaf PDE (GEN8_PDE_PS_2M) whenever both GPU VA and
+            // physical DMA address are 2 MiB-aligned, at least 2 MiB remains,
+            // and the PD slot holds no private 4 KiB page table.
+            if ((gpu | (m.dma + offset)) & (TWO_MIB - 1)) == 0
+                && (m.bytes - offset) >= TWO_MIB
+                && (cur_pde & PDE_PS_2M) == 0
+                && (self.is_scratch_or_empty(cur_pde, 1)
+                    || self.shared_zero_table.is_some_and(|zt| {
+                        (cur_pde & !4095) == dma + zt as u64 * 4096
+                    }))
+            {
+                put(arena, pd_slot, (m.dma + offset) | flags_2m);
+                dirty.push(pd);
+                self.mapped_2m += 1;
+                offset += TWO_MIB;
+                continue;
+            }
             let mut table = self.child_page(arena, dma, pd, pd_idx, 1, dirty)?;
             if Some(table) == self.shared_zero_table {
                 let private = self.alloc_page_filled(arena, 0)?;
                 arena.copy_within(table * PAGE..(table + 1) * PAGE, private * PAGE);
-                put(arena, pd * 512 + pd_idx, (dma + private as u64 * 4096) | 3);
+                put(arena, pd_slot, (dma + private as u64 * 4096) | 3);
                 dirty.push(pd);
                 dirty.push(private);
                 table = private;
@@ -483,6 +528,7 @@ impl LiveTree {
                 put(arena, table * 512 + entry, (m.dma + offset) | flags);
                 offset += 4096;
             }
+            self.mapped_4k += count as u64;
             dirty.push(table);
         }
         Ok(())
@@ -548,11 +594,49 @@ impl LiveTree {
             let e1 = word(arena, pdp * 512 + ((gpu >> 30) & 511) as usize);
             if self.is_scratch_or_empty(e1, 2) { offset = (offset + (1 << 30)).min(bytes); continue; }
             let pd = ((e1 & !4095) - dma) as usize / PAGE;
-            let e2 = word(arena, pd * 512 + ((gpu >> 21) & 511) as usize);
-            if self.is_scratch_or_empty(e2, 1) { offset = (offset + (1 << 21)).min(bytes); continue; }
-            let pt = ((e2 & !4095) - dma) as usize / PAGE;
+            let pd_idx = ((gpu >> 21) & 511) as usize;
+            let e2 = word(arena, pd * 512 + pd_idx);
+            if self.is_scratch_or_empty(e2, 1) { offset = (offset + TWO_MIB).min(bytes); continue; }
             let first = ((gpu >> 12) & 511) as usize;
             let count = (512 - first).min(((bytes - offset) / 4096) as usize);
+            let pt = if (e2 & PDE_PS_2M) != 0 {
+                if first == 0 && count == 512 {
+                    let zero_full = self.zero.is_some_and(|z| gpu >= z.gpu && gpu + TWO_MIB <= z.gpu + z.bytes);
+                    let restore = if zero_full {
+                        if let Some(zt) = self.shared_zero_table {
+                            (dma + zt as u64 * 4096) | 3
+                        } else {
+                            let z = self.zero.unwrap();
+                            let t = self.alloc_page_filled(arena, z.page_dma | 0x19)?;
+                            self.shared_zero_table = Some(t);
+                            dirty.push(t);
+                            (dma + t as u64 * 4096) | 3
+                        }
+                    } else {
+                        self.scratch.map_or(0, |s| s.fill_word_for_level(1))
+                    };
+                    put(arena, pd * 512 + pd_idx, restore);
+                    dirty.push(pd);
+                    self.mapped_2m = self.mapped_2m.saturating_sub(1);
+                    offset += TWO_MIB;
+                    continue;
+                }
+                // Partial unmap of a 2 MiB leaf: split into a private 4 KiB PT.
+                let base_dma = e2 & !(TWO_MIB - 1) & ((1u64 << 48) - 1);
+                let pat = ((e2 >> 3) & 1) | (((e2 >> 4) & 1) << 1) | (((e2 >> 12) & 1) << 2);
+                let leaf_flags = ((pat & 1) << 3) | ((pat & 2) << 3) | ((pat & 4) << 5) | (e2 & 3);
+                let split_pt = self.alloc_page_filled(arena, 0)?;
+                for entry in 0..512usize {
+                    put(arena, split_pt * 512 + entry, (base_dma + entry as u64 * 4096) | leaf_flags);
+                }
+                put(arena, pd * 512 + pd_idx, (dma + split_pt as u64 * 4096) | 3);
+                dirty.push(pd);
+                self.mapped_2m = self.mapped_2m.saturating_sub(1);
+                self.mapped_4k += 512;
+                split_pt
+            } else {
+                ((e2 & !4095) - dma) as usize / PAGE
+            };
             for entry in first..first + count {
                 let page_gpu = gpu_start + offset;
                 let fallback = match self.zero {
@@ -562,7 +646,40 @@ impl LiveTree {
                 put(arena, pt * 512 + entry, fallback);
                 offset += 4096;
             }
-            dirty.push(pt);
+            self.mapped_4k = self.mapped_4k.saturating_sub(count as u64);
+            // Collapse an all-scratch or all-shared-zero private 4 KiB PT back
+            // to its scratch/shared-zero PDE so future 2 MiB BOs mapped into
+            // this VA slot can use 2 MiB leaf PDEs instead of permanent 4 KiB PTs.
+            if Some(pt) != self.shared_zero_table {
+                let slot_base = gpu & !(TWO_MIB - 1);
+                let zero_full = self.zero.is_some_and(|z| slot_base >= z.gpu && slot_base + TWO_MIB <= z.gpu + z.bytes);
+                let collapsed = if zero_full {
+                    let z = self.zero.unwrap();
+                    let z_pte = z.page_dma | 0x19;
+                    if let Some(zt) = self.shared_zero_table && (0..512usize).all(|i| word(arena, pt * 512 + i) == z_pte) {
+                        put(arena, pd * 512 + pd_idx, (dma + zt as u64 * 4096) | 3);
+                        true
+                    } else {
+                        false
+                    }
+                } else if (0..512usize).all(|i| word(arena, pt * 512 + i) == scratch_leaf) {
+                    let restore = self.scratch.map_or(0, |s| s.fill_word_for_level(1));
+                    put(arena, pd * 512 + pd_idx, restore);
+                    true
+                } else {
+                    false
+                };
+                if collapsed {
+                    dirty.push(pd);
+                    if self.free_pages.len() < 4096 {
+                        self.free_pages.push(pt);
+                    }
+                } else {
+                    dirty.push(pt);
+                }
+            } else {
+                dirty.push(pt);
+            }
         }
         dirty.sort_unstable();
         dirty.dedup();

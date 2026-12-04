@@ -117,14 +117,34 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->local_fd = device->master_fd = -1;
    result = anv_physical_device_init_drirc(device);
    if (result != VK_SUCCESS) goto fail_base;
+   /* With xmlconfig disabled, apply upstream 00-anv-defaults.conf VKD3D/DXVK
+    * performance defaults and application workarounds. */
+   device->drirc.perf.promote_cbv_push_buffer = true;
+   device->drirc.debug.force_filter_addr_rounding = true;
+   device->drirc.features.compression_control_enabled = true;
+   device->drirc.features.fully_covered = true;
+   const char *app_name = base->app_info.app_name;
+   if (app_name && (strcmp(app_name, "Cyberpunk2077.exe") == 0 ||
+                    strcmp(app_name, "Cyberpunk 2077") == 0 ||
+                    strcmp(app_name, "Spider-Man.exe") == 0 ||
+                    strcmp(app_name, "hitman3.exe") == 0 ||
+                    strcmp(app_name, "DriveBeyondHorizons.exe") == 0)) {
+      device->drirc.debug.force_vk_vendor = -1;
+   }
    device->gtt_size = device->info.gtt_size;
    device->page_size = 4096;
    device->uses_relocs = false;
-   /* Native PPGTT holes are not mapped to a shared scratch page. */
-   device->has_scratch_page = false;
+   /* Native PPGTT maps unmapped holes to a 4-level scratch hierarchy. */
+   device->has_scratch_page = true;
+   device->alloc_aux_tt_mem = device->info.has_aux_map;
+   device->has_cooperative_matrix = device->info.has_systolic;
+   device->has_compression_control = true;
+   device->expose_compression_control =
+      device->has_compression_control && device->drirc.features.compression_control_enabled;
    device->indirect_descriptors = !intel_has_extended_bindless(&device->info) ||
                                   device->drirc.debug.force_indirect_descriptors;
-   device->rt_change_needs_flush = true;
+   /* PER_CTX_BB sets COMMON_SLICE_CHICKEN3[13] on every context restore. */
+   device->rt_change_needs_flush = false;
    device->always_flush_cache = device->drirc.debug.always_flush_cache;
    device->info.no_jay = device->drirc.perf.disable_jay;
    device->has_astc_ldr = isl_format_supports_sampling(&device->info, ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16);
@@ -189,16 +209,20 @@ aluminos_anv_enumerate(struct vk_instance *base)
    if (!device->compiler) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_budget; }
    device->compiler->shader_debug_log = compiler_debug_log;
    device->compiler->shader_perf_log = compiler_perf_log;
-   device->compiler->spilling_rate = device->drirc.debug.shader_spilling_rate;
+   /* With xmlconfig disabled, drirc leaves shader_spilling_rate at Mesa's
+    * default (11); match 00-anv-defaults.conf's 15 for large D3D12 titles. */
+   device->compiler->spilling_rate =
+      device->drirc.debug.shader_spilling_rate == 11 ? 15 : device->drirc.debug.shader_spilling_rate;
    device->compiler->limit_trig_input_range = device->drirc.debug.limit_trig_input_range;
    isl_device_init(&device->isl_dev, &device->info);
    device->isl_dev.buffer_length_in_aux_addr = !intel_needs_workaround(&device->info, 14019708328);
    device->isl_dev.sampler_route_to_lsc = device->drirc.debug.sampler_route_to_lsc;
    device->isl_dev.l1_storage_wt = device->drirc.debug.storage_l1_wt;
-   device->isl_dev.requires_padding = true;
+   device->isl_dev.requires_padding = !device->has_scratch_page;
    anv_physical_device_init_va_ranges(device);
    result = anv_physical_device_init_uuids(device);
    if (result != VK_SUCCESS) goto fail_compiler;
+   anv_physical_device_init_disk_cache(device);
    get_device_extensions(device, &device->vk.supported_extensions);
    /* Mask Linux KMD / DRM / external-FD / unimplemented native extensions. */
    device->vk.supported_extensions.EXT_device_generated_commands = false;
@@ -301,6 +325,7 @@ void
 anv_physical_device_destroy(struct vk_physical_device *base)
 {
    struct anv_physical_device *device = container_of(base, struct anv_physical_device, vk);
+   disk_cache_destroy(device->vk.disk_cache);
    ralloc_free(device->compiler);
    free(device->memory.heaps_budget);
    anv_physical_device_finish_drirc(device);

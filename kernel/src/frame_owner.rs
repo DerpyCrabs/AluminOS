@@ -224,7 +224,10 @@ mod owned {
             self.allocate_from(&self.pool,pages,alignment_pages)
         }
         pub fn allocate_wc(&self,pages:u64)->Result<Pages<'_>,Error>{
-            self.allocate_from(self.wc_pool.as_ref().ok_or(Error::InvalidBacking)?,pages,1)
+            self.allocate_wc_aligned(pages, 1)
+        }
+        pub fn allocate_wc_aligned(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
+            self.allocate_from(self.wc_pool.as_ref().ok_or(Error::InvalidBacking)?, pages, alignment_pages)
         }
         fn allocate_from<'a>(&'a self,pool:&'a NumericFramePool<0>,pages:u64,alignment_pages:u64)->Result<Pages<'a>,Error>{
             // A preempted holder cannot release the pool lock while another

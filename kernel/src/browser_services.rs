@@ -1160,6 +1160,23 @@ impl State {
         }
         true
     }
+    pub(crate) fn has_visible_gpu_view(&self) -> bool {
+        if self.sdl_windows.has_fullscreen() {
+            return false;
+        }
+        if self.shell_presented_frame == 0 || !self.desktop.shell_is_occluded() {
+            return true;
+        }
+        if self.desktop.popup_views().next().is_some() {
+            return true;
+        }
+        if self.decoration_views.keys().any(|&view| self.gpu_view_visible(view)) {
+            return true;
+        }
+        self.window_registry.live().any(|(_, view, window, _, _)| {
+            self.sdl_windows.native_id(window).is_none() && self.gpu_view_visible(view.0)
+        })
+    }
     pub(crate) fn adopt_gpu_image(&mut self,image:aluminos_scene::GpuImage,
         capture:&crate::browser_owner::shell_frames::Capture,revision:u64,damage:crate::browser_gpu::PaintDamage)->Result<bool,()> {
         let view=capture.view;

@@ -740,3 +740,14 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
 pub(crate) fn cpu_count() -> usize {
     super::smp::cpu_count()
 }
+
+/// Architectural performance tier (3 = P-core, 2 = uniform/E-core, 1 = no-L3 LP-E).
+#[cfg(not(test))]
+pub(crate) fn cpu_performance_tier(cpu: usize) -> u8 {
+    super::hwp::performance_tier(cpu)
+}
+
+#[cfg(test)]
+pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
+    2
+}

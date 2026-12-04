@@ -10,6 +10,25 @@ static DIAG_STAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static DIAG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_PREFIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAST_POLL_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAST_FENCE_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static FAST_BASE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAST_POLL_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static FAST_RETIRED: [core::sync::atomic::AtomicU64; 2] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+static FAST_ACK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static FAST_ACK_HW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static FAST_ACK_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn fast_poll_disable() {
+    use core::sync::atomic::Ordering;
+    FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
+    FAST_POLL_ACTIVE.store(0, Ordering::Release);
+    FAST_FENCE_PTR.store(0, Ordering::Release);
+    FAST_ACK_EPOCH.store(u64::MAX, Ordering::Release);
+    FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
+}
 pub(crate) fn diag_gpu() -> (u64, u64, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
     (DIAG_STAGE.load(Relaxed), DIAG_SEQ.load(Relaxed), DIAG_PREFIX.load(Relaxed), DIAG_PENDING.load(Relaxed))
@@ -78,6 +97,7 @@ pub struct Provider<'a>{
     irq_sources:crate::intel_irq::Interrupts,
     interrupts:Option<crate::completion_event::Registration>,
     records:Vec<Record>,next_token:u64,
+    batch_cache:[usize;8],batch_cache_next:usize,
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     scratch_tables:Option<Buffer>,
@@ -90,7 +110,7 @@ pub struct Provider<'a>{
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
     boosted:bool,boost_hold_until:u64,waitboosts:u64,
     scanout_slots:ggtt::ScanoutSlots,
-    prefix_receipt:Option<u64>, consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
+    consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
 const WAKE_HOLD_NS: u64 = 200_000_000;
@@ -139,6 +159,7 @@ impl<'a> Provider<'a>{
         let provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
             interrupts:None,
             records:Vec::new(),next_token:1,
+            batch_cache:[usize::MAX;8],batch_cache_next:0,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,
             scratch_tables:Some(scratch_buf.publish()),
@@ -149,7 +170,7 @@ impl<'a> Provider<'a>{
             wake:None,
             wake_hold_until:0,
             base_sequence,client_sequence:0,
-            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),prefix_receipt:None,consecutive_seals:0,render_pairs:0,overlapped_pairs:0,error:None};
+            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),consecutive_seals:0,render_pairs:0,overlapped_pairs:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
@@ -179,7 +200,9 @@ impl<'a> Provider<'a>{
         if self.boosted==boost{return Ok(());}
         let (min,max)=self.memory.slpc_range_mhz;
         if min==0 || min>=max{return Ok(());}
-        let target = if boost { min.max(1000).min(max) } else { min };
+        // Match Linux i915 waitboost (RP0): allow SLPC/PCODE to boost up to the
+        // full thermal/power envelope whenever render batches are in flight.
+        let target = if boost { max } else { min };
         let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
         let queue=self.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let start=self.host.now_ns();
@@ -204,13 +227,37 @@ impl<'a> Provider<'a>{
         }
     }
     fn boost_wait(&mut self,status:i32)->i32{
-        if self.memory.rcs_queue.pending_sequence().is_some() && let Err(error)=self.set_boost(true) {
+        if self.memory.rcs_queue.has_in_flight() && let Err(error)=self.set_boost(true) {
             return self.fail(error);
         }
         status
     }
+    fn clear_batch_cache(&mut self) {
+        self.batch_cache = [usize::MAX; 8];
+        self.batch_cache_next = 0;
+    }
+    fn contains_bound_batch(&mut self, address: u64, bytes: u64) -> bool {
+        let matches = |r: &Record| {
+            r.address.is_some_and(|gpu| {
+                address >= gpu && address - gpu < r.buffer.len() as u64
+                    && bytes <= r.buffer.len() as u64 - (address - gpu)
+            })
+        };
+        for &idx in &self.batch_cache {
+            if let Some(r) = self.records.get(idx) && matches(r) {
+                return true;
+            }
+        }
+        if let Some(idx) = self.records.iter().position(matches) {
+            self.batch_cache[self.batch_cache_next] = idx;
+            self.batch_cache_next = (self.batch_cache_next + 1) & 7;
+            return true;
+        }
+        false
+    }
     #[track_caller]
     fn fail(&mut self,error:Error)->i32{
+        fast_poll_disable();
         let loc = core::panic::Location::caller();
         crate::boot_journal::record_reason(format_args!("Intel GPU owner lost: {error:?} at {loc}"));
         crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?} at {loc}\n").as_bytes());
@@ -220,7 +267,8 @@ impl<'a> Provider<'a>{
         for record in &self.records{
             let address=match change{Some((token,address)) if token==record.token=>address,_=>record.address};
             if let Some(gpu)=address{mappings.push(crate::intel_ppgtt::Mapping{
-                gpu,dma:record.buffer.address().get(),bytes:record.buffer.len() as u64,writable:record.writable,pat:record.pat});}
+                gpu,dma:record.buffer.address().get(),bytes:record.buffer.len() as u64,writable:record.writable,
+                pat: if record.pat == 1 { 0 } else { record.pat }});}
         }
         Ok(mappings)
     }
@@ -231,13 +279,14 @@ impl<'a> Provider<'a>{
     pub fn exchange_space(&mut self, other: &mut AddressSpace) -> Result<(), i32> {
         if self.lost {return Err(LOST);}
         let queue = &self.memory.rcs_queue;
-        if queue.pending_sequence().is_some() || queue.prefix_sequence().is_some() {
+        if queue.has_in_flight() {
             return Err(BUSY);
         }
         let last = queue.last_sequence().ok_or(INVALID)?;
         if other.tree.scratch().is_none() {
             other.tree.set_scratch(self.tree.scratch());
         }
+        self.clear_batch_cache();
         self.tree.save_root(self.memory.ppgtt_staging.as_bytes());
         core::mem::swap(&mut self.records, &mut other.records);
         core::mem::swap(&mut self.zero, &mut other.zero);
@@ -469,6 +518,7 @@ impl<'a> Provider<'a>{
         Ok(())
     }
     pub fn finish(mut self)->Result<(),Error>{
+        fast_poll_disable();
         if self.lost || !self.records.is_empty() || self.zero.is_some(){return Err(Error::Io(HostError::Denied));}
         if self.render_pairs!=0 {
             crate::application_runtime::output(alloc::format!("AluminOS: Intel GuC waitboosts={} active={} range-mhz={:?}\n",self.waitboosts,self.boosted,self.memory.slpc_range_mhz).as_bytes());
@@ -508,14 +558,35 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
     if bytes==0 || bytes%4096!=0 || bytes>isize::MAX as u64{return INVALID;}
     if *next_token==0{return NOMEM;}
     if records.try_reserve(1).is_err(){return NOMEM;}
+    let pages_count = bytes / 4096;
+    let align_pages = if pages_count >= 512 { 512 } else { 1 };
     let backing = match pat {
-        0 | 3 => memory.frames.allocate(bytes/4096,1),
-        1 => memory.frames.allocate_wc(bytes/4096),
+        0 | 3 => {
+            if align_pages > 1 {
+                memory.frames.allocate(pages_count, align_pages)
+                    .or_else(|_| memory.frames.allocate(pages_count, 1))
+            } else {
+                memory.frames.allocate(pages_count, 1)
+            }
+        }
+        1 => {
+            if align_pages > 1 {
+                memory.frames.allocate_wc_aligned(pages_count, align_pages)
+                    .or_else(|_| memory.frames.allocate_wc(pages_count))
+            } else {
+                memory.frames.allocate_wc(pages_count)
+            }
+        }
         _ => return INVALID,
     };
-    let pages=match backing{Ok(pages)=>pages,Err(_)=>return NOMEM};
+    let pages=match backing{
+        Ok(pages)=>pages,
+        Err(_)=>return NOMEM,
+    };
     let mut cpu=match memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1){Ok(cpu)=>cpu,Err(_)=>return INVALID};
-    cpu.as_bytes_mut().fill(0);let pointer=cpu.as_bytes_mut().as_mut_ptr();
+    // Frames::allocate / allocate_wc already zero-initializes every page before
+    // returning Pages, so a second full-buffer zero pass over WC/WB memory is redundant.
+    let pointer=cpu.as_bytes_mut().as_mut_ptr();
     let published = if pat == 0 {
         match cpu.publish_nonsnooping() { Ok(buf) => buf, Err(_) => return INVALID }
     } else {
@@ -529,6 +600,7 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
+    p.clear_batch_cache();
     unsafe { release_record(&mut p.records,token) }
 }
 
@@ -558,7 +630,7 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
         dma: p.records[index].buffer.address().get(),
         bytes,
         writable: p.records[index].writable,
-        pat,
+        pat: if pat == 1 { 0 } else { pat },
     };
     let result = if p.tree.is_initialized() {
         let root = p.memory.ppgtt.address().get();
@@ -578,11 +650,17 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
             Err(e) => e,
         }
     };
-    if result==OK{p.records[index].address=Some(address);}result
+    if result==OK{p.records[index].address=Some(address);}
+    result
 }
 unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
+    if p.memory.rcs_queue.needs_flush() {
+        let status = stream_flush_and_drain(p);
+        if status != OK { return status; }
+    }
+    p.clear_batch_cache();
     let index=match bound_index(&p.records,token,address,bytes){Ok(i)=>i,Err(e)=>return e};
     let result = if p.tree.is_initialized() {
         let root = p.memory.ppgtt.address().get();
@@ -596,7 +674,8 @@ unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)
             Err(e) => e,
         }
     };
-    if result==OK{p.records[index].address=None;}result
+    if result==OK{p.records[index].address=None;}
+    result
 }
 fn bound_index(records: &[Record], token: u64, address: u64, bytes: u64) -> Result<usize,i32> {
     let Some(index)=records.iter().position(|r|r.token==token)else{return Err(INVALID);};
@@ -608,6 +687,10 @@ fn bound_index(records: &[Record], token: u64, address: u64, bytes: u64) -> Resu
 unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,install:bool)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
+    if p.memory.rcs_queue.needs_flush() {
+        let status = stream_flush_and_drain(p);
+        if status != OK { return status; }
+    }
     if install && p.zero.is_some(){return BUSY;}
     if !install && !p.zero.is_some_and(|z|z.gpu==address && z.bytes==bytes){return INVALID;}
     let end=match address.checked_add(bytes){Some(e) if e<=1<<48=>e,_=>return INVALID};
@@ -630,8 +713,7 @@ unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     if address==0 || address%8!=0 || sequence==0 || sequence<=p.client_sequence || bytes==0 || bytes%4!=0{return INVALID;}
-    if !p.records.iter().any(|r|r.address.is_some_and(|gpu|
-        address>=gpu && address-gpu<r.buffer.len() as u64 && bytes<=r.buffer.len() as u64-(address-gpu))){return INVALID;}
+    if !p.contains_bound_batch(address, bytes){return INVALID;}
     let Some(hardware_sequence)=p.base_sequence.checked_add(sequence)else{return p.fail(Error::Io(HostError::Denied));};
     p.client_sequence=sequence;
     // All admitted batch resources use coherent PAT[3]. This publication
@@ -646,17 +728,12 @@ unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,
     render_packet(p,Some((address,hardware_sequence)),defer,out)
 }
 
-// A pending terminal leaves the prefix slot available for the next batch.
-// On an idle ring, periodically try pairing again after switching to terminals.
+#[cfg(test)]
 fn start_with_prefix(consecutive_seals:u8,pending:bool,sequence:u64)->bool {
     pending || consecutive_seals<2 || sequence%64==0
 }
 
-// A prefix fence write at offset 64 may satisfy poll_for when the prefix is
-// still unsealed, or when it was paired ahead of a strictly newer pending
-// terminal (pend > first). Never satisfy a sealed lone prefix (pend == first)
-// before its terminal retirement IRQ, or ANV's retired_render would advance
-// past pending_sequence and permit a third concurrent enqueue -> Rcs(Pending).
+#[cfg(test)]
 fn can_observe_prefix_fence(prefix: Option<u64>, pending: Option<u64>, first: u64) -> bool {
     prefix == Some(first) || (prefix.is_none() && pending.is_some_and(|pend| pend > first))
 }
@@ -715,8 +792,6 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
                 crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})?;
             p.consecutive_seals=p.consecutive_seals.saturating_add(1);
         }
-        let had_prefix=queue.prefix_sequence().is_some();
-        let pending=queue.pending_sequence().is_some();
         if let Some((_, seq)) = submission {
             DIAG_SEQ.store(seq, core::sync::atomic::Ordering::Relaxed);
             DIAG_STAGE.store(if defer { 1 } else { 3 }, core::sync::atomic::Ordering::Relaxed);
@@ -724,13 +799,11 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             DIAG_STAGE.store(6, core::sync::atomic::Ordering::Relaxed);
         }
         let result=match submission {
-            Some((address,sequence)) if defer && out_is_null && !had_prefix
-                && start_with_prefix(p.consecutive_seals,pending,sequence)=>{
-                queue.submit_prefix(&mut io,address,0x07400040,sequence).map(|()|{
-                    p.prefix_receipt=Some(sequence);
-                    if pending {p.consecutive_seals=0;}
-                    None
-                })
+            Some((address,sequence)) if defer && out_is_null => {
+                if queue.stream_depth() >= 12 {
+                    let _ = queue.poll_stream(&mut io);
+                }
+                queue.submit_stream(&mut io,address,0x07400000,sequence).map(|()|None)
             }
             Some((address,sequence)) if defer=>queue.submit(&mut io,address,0x07400000,sequence).map(|()|None),
             Some((address,sequence))=>queue.execute(&mut io,address,0x07400000,sequence).map(Some),
@@ -739,7 +812,6 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         };
         if submission.is_some() && result.is_ok() {
             if defer && out_is_null {
-                if had_prefix {p.consecutive_seals=0;}
                 p.disabled=false;
                 memory.owner_disabled=None;
             }
@@ -748,8 +820,8 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         }
         {
             use core::sync::atomic::Ordering::Relaxed;
-            DIAG_PREFIX.store(memory.rcs_queue.prefix_sequence().unwrap_or(0), Relaxed);
-            DIAG_PENDING.store(memory.rcs_queue.pending_sequence().unwrap_or(0), Relaxed);
+            DIAG_PREFIX.store(memory.rcs_queue.stream_depth() as u64, Relaxed);
+            DIAG_PENDING.store(memory.rcs_queue.stream_tail_sequence().or(memory.rcs_queue.pending_sequence()).unwrap_or(0), Relaxed);
             if let Some((_, seq)) = submission { DIAG_SEQ.store(seq, Relaxed); }
             DIAG_STAGE.store(if submission.is_some() { 1 } else if defer { 2 } else { 3 }, Relaxed);
         }
@@ -766,7 +838,8 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
                     let limits = limit & 0xde3;
                     let pkg_c = crate::arch::package_temp_c().unwrap_or(0);
                     crate::application_runtime::output(alloc::format!(
-                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} pkg-c={pkg_c} waitboost={}\n", p.boosted
+                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} pkg-c={pkg_c} waitboost={}\n",
+                        p.boosted
                     ).as_bytes());
                 }
             }
@@ -777,47 +850,110 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
     match result{
         Ok(None) if submission.is_none()=>BUSY,
         Ok(None)=>{
-            if out_is_null && submission.is_some() && p.memory.rcs_queue.prefix_sequence().is_none() {
-                if let Some(first)=p.prefix_receipt {
-                    p.render_pairs+=1;
-                    // SAFETY: coherent status word of the still-retained first packet.
-                    match unsafe{p.memory.fence.read_u64(64)} {
-                        Ok(value) if value!=first=>p.overlapped_pairs+=1,
-                        Err(error)=>return p.fail(Error::Mapping(error)),
-                        _=>{}
-                    }
-                }
+            if p.memory.rcs_queue.stream_depth() >= 2 {
+                p.boost_wait(OK)
+            } else {
+                OK
             }
-            OK
-        },
+        }
         Ok(Some(receipt))=>{
-            let has_prefix = p.memory.rcs_queue.prefix_sequence().is_some();
-            if p.boosted {
-                if has_prefix {
-                    p.boost_hold_until = p.host.now_ns().saturating_add(BOOST_HOLD_NS);
-                } else if p.host.now_ns() >= p.boost_hold_until {
-                    if let Err(error)=p.set_boost(false){return p.fail(error);}
-                }
+            if p.boosted && !p.memory.rcs_queue.has_in_flight() && p.host.now_ns() >= p.boost_hold_until {
+                if let Err(error)=p.set_boost(false){return p.fail(error);}
             }
-            if has_prefix {
-                // A newer prefix follows this acknowledged terminal. Its batch
-                // and status slot stay live until a later terminal retires.
-                unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:0});}
-                return BUSY;
-            }
-            if let Some(expected)=p.prefix_receipt.take(){
-                // SAFETY: the terminal GPU receipt retired this coherent write.
-                if unsafe{p.memory.fence.read_u64(64)}.ok()!=Some(expected){
-                    return p.fail(Error::Io(HostError::Denied));
-                }
-            }
-            if p.wake.is_some() && p.host.now_ns() >= p.wake_hold_until {
+            if p.wake.is_some() && !p.memory.rcs_queue.has_in_flight() && p.host.now_ns() >= p.wake_hold_until {
                 if let Err(error) = p.release_wake() { return p.fail(error); }
             }
             p.disabled=false;p.memory.owner_disabled=None;
             unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:receipt.identity});}OK
         },
         Err(e)=>p.fail(e),
+    }
+}
+
+fn stream_poll_step(p: &mut Provider<'_>, target: u64, blocking: bool) -> Result<(u64, bool), Error> {
+    let irq_epoch = crate::completion_event::service_epoch();
+    let retired_hw = {
+        let mut bus = Registers { device: p.device, window: None, base: 0, pending_reads: 0, host: p.host };
+        let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+        let queue = p.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+        let irq_event = p.interrupts.as_ref().map(|registration| registration.interrupt_event());
+        let mut io = RcsIo {
+            ring: &mut p.memory.ring, context: &mut p.memory.context,
+            fence: &p.memory.fence, hwsp: &p.memory.hwsp, ct: &mut p.memory.ct, queue, registers: &mut bus,
+            interrupts: &mut p.irq_sources, route: p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,
+            send: &mut p.ct_send, recv: &mut p.ct_recv, out: &mut out,
+            irq_event: irq_event.as_deref(),
+            first: !p.memory.scheduled, resume: p.disabled, held_wake: p.wake.as_ref(), records: Some(&p.records),
+        };
+        let target_hw = p.base_sequence.saturating_add(target);
+        if blocking {
+            p.memory.rcs_queue.retire_stream(&mut io, target_hw)
+        } else {
+            p.memory.rcs_queue.poll_stream(&mut io)
+        }.map_err(|error| match error {
+            crate::intel_rcs::Error::Io(e) => e,
+            crate::intel_rcs::Error::Protocol(e) => Error::Rcs(e),
+        })?
+    };
+    let now = p.host.now_ns();
+    {
+        use core::sync::atomic::Ordering::Release;
+        FAST_ACK_HW.store(retired_hw, Release);
+        FAST_ACK_NS.store(now, Release);
+        FAST_ACK_EPOCH.store(irq_epoch, Release);
+    }
+    let empty = p.memory.rcs_queue.stream_depth() == 0;
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        DIAG_PREFIX.store(p.memory.rcs_queue.stream_depth() as u64, Relaxed);
+        DIAG_PENDING.store(p.memory.rcs_queue.stream_tail_sequence().unwrap_or(0), Relaxed);
+        DIAG_STAGE.store(if blocking { 6 } else { 2 }, Relaxed);
+    }
+    if empty {
+        if p.boosted && p.host.now_ns() >= p.boost_hold_until {
+            p.set_boost(false)?;
+        }
+        if p.wake.is_some() && p.host.now_ns() >= p.wake_hold_until {
+            p.release_wake()?;
+        }
+    }
+    Ok((retired_hw.saturating_sub(p.base_sequence), empty))
+}
+
+fn stream_flush_and_drain(p: &mut Provider<'_>) -> i32 {
+    if p.lost { return LOST; }
+    let result = (|| {
+        let memory = &mut p.memory;
+        let mut bus = Registers { device: p.device, window: None, base: 0, pending_reads: 0, host: p.host };
+        let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
+        if p.wake.is_none() {
+            p.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
+            if memory.scheduled {
+                gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
+            }
+        }
+        p.wake_hold_until = p.host.now_ns().saturating_add(WAKE_HOLD_NS);
+        let queue = memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+        let irq_event = p.interrupts.as_ref().map(|registration| registration.interrupt_event());
+        let mut io = RcsIo {
+            ring: &mut memory.ring, context: &mut memory.context,
+            fence: &memory.fence, hwsp: &memory.hwsp, ct: &mut memory.ct, queue, registers: &mut bus,
+            interrupts: &mut p.irq_sources, route: p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,
+            send: &mut p.ct_send, recv: &mut p.ct_recv, out: &mut out,
+            irq_event: irq_event.as_deref(),
+            first: !memory.scheduled, resume: p.disabled, held_wake: p.wake.as_ref(), records: Some(&p.records),
+        };
+        memory.rcs_queue.flush_and_drain_stream(&mut io, 0x07400040, 64).map_err(|error| match error {
+            crate::intel_rcs::Error::Io(e) => e,
+            crate::intel_rcs::Error::Protocol(e) => Error::Rcs(e),
+        })?;
+        p.disabled = false;
+        memory.owner_disabled = None;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => OK,
+        Err(e) => p.fail(e),
     }
 }
 
@@ -853,6 +989,16 @@ impl ClientSwitch {
             tree: inactive_tree,
             ..AddressSpace::default()
         };
+        {
+            use core::sync::atomic::Ordering;
+            FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
+            FAST_FENCE_PTR.store(p.memory.fence.virtual_base(), Ordering::Release);
+            FAST_BASE_SEQ.store(p.base_sequence, Ordering::Release);
+            FAST_RETIRED[0].store(0, Ordering::Release);
+            FAST_RETIRED[1].store(0, Ordering::Release);
+            FAST_POLL_ACTIVE.store(1, Ordering::Release);
+            FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
+        }
         Self {provider, inactive, retired:[0;2], active: 0}
     }
 
@@ -866,6 +1012,14 @@ impl ClientSwitch {
             // Another client may release a retained texture while this queue
             // owns an in-flight batch. Retire on the same device home before
             // replacing its PPGTT, retaining the proof for its Vulkan fence.
+            if provider.memory.rcs_queue.stream_depth() > 0 || provider.memory.rcs_queue.needs_flush() {
+                let status = stream_flush_and_drain(provider);
+                if status != OK { return Err(status); }
+                let retired_client = provider.memory.rcs_queue.retired_sequence().saturating_sub(provider.base_sequence);
+                if retired_client > self.retired[self.active] {
+                    self.retired[self.active] = retired_client;
+                }
+            }
             while provider.memory.rcs_queue.pending_sequence().is_some()
                 || provider.memory.rcs_queue.prefix_sequence().is_some(){
                 let mut completion=Completion::default();
@@ -873,9 +1027,23 @@ impl ClientSwitch {
                 if status!=OK && !(status==BUSY && completion.sequence!=0){return Err(status);}
                 if status==OK{self.retired[self.active]=completion.sequence;}
             }
+            {
+                use core::sync::atomic::Ordering;
+                FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
+                FAST_POLL_ACTIVE.store(0, Ordering::Release);
+            }
             if let Err(status)=provider.exchange_space(&mut self.inactive){
                 crate::application_runtime::record(format_args!("Intel address-space switch {} to {} failed status={status}",self.active,id));
+                FAST_POLL_GEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                 return Err(status);
+            }
+            {
+                use core::sync::atomic::Ordering;
+                FAST_RETIRED[self.active].store(self.retired[self.active], Ordering::Release);
+                FAST_BASE_SEQ.store(provider.base_sequence, Ordering::Release);
+                FAST_ACK_EPOCH.store(u64::MAX, Ordering::Release);
+                FAST_POLL_ACTIVE.store(id + 1, Ordering::Release);
+                FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
             }
             self.active = id;
         }
@@ -1226,35 +1394,64 @@ unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Compl
     unsafe{poll_for(dispatch,None,receipt,out)}
 }
 unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u64,out:*mut Completion)->i32 {
-    unsafe{on_home_named(dispatch,c"intel-render-poll",|context|{
-        if client.is_some_and(|c|c.retired_receipt(receipt,out)){return OK;}
-        let p=&mut *context.cast::<Provider<'_>>();
-        if p.memory.rcs_queue.pending_sequence().is_some() && p.memory.rcs_queue.prefix_sequence().is_some() {
-            let status=render_packet(p,None,true,out);
-            if status!=BUSY || (*out).sequence==0{return status;}
-            if (*out).sequence==receipt{return BUSY;}
-            out.write(Completion::default());
-        }
-        if let Some(first)=p.prefix_receipt {
-            let prefix_seq = p.memory.rcs_queue.prefix_sequence();
-            let pending_seq = p.memory.rcs_queue.pending_sequence();
-            if p.base_sequence.checked_add(receipt)==Some(first)
-                && can_observe_prefix_fence(prefix_seq, pending_seq, first)
-            {
-                match p.memory.fence.read_u64(64) {
-                    Ok(value) if value==first=>{
-                        out.write(Completion{sequence:receipt,irq_identity:0});
-                        return BUSY;
+    unsafe {
+        if let Some(c) = client {
+            use core::sync::atomic::Ordering;
+            let prev_retired = FAST_RETIRED[c.id].load(Ordering::Acquire);
+            if receipt <= prev_retired {
+                out.write(Completion { sequence: prev_retired, irq_identity: 0x80000001 });
+                return OK;
+            }
+            let gen1 = FAST_POLL_GEN.load(Ordering::Acquire);
+            if (gen1 & 1) == 0 && FAST_POLL_ACTIVE.load(Ordering::Acquire) == c.id + 1 {
+                let ptr = FAST_FENCE_PTR.load(Ordering::Acquire);
+                let base = FAST_BASE_SEQ.load(Ordering::Acquire);
+                if ptr != 0 {
+                    let hw = (*(ptr as *const core::sync::atomic::AtomicU64)).load(Ordering::Acquire);
+                    if FAST_POLL_GEN.load(Ordering::Acquire) == gen1
+                        && FAST_POLL_ACTIVE.load(Ordering::Acquire) == c.id + 1
+                    {
+                        let retired = hw.saturating_sub(base);
+                        if retired >= receipt {
+                            out.write(Completion { sequence: retired, irq_identity: 0 });
+                            return OK;
+                        }
+                        let ack_epoch = FAST_ACK_EPOCH.load(Ordering::Acquire);
+                        if ack_epoch != u64::MAX
+                            && hw == FAST_ACK_HW.load(Ordering::Acquire)
+                            && crate::completion_event::service_epoch() == ack_epoch
+                            && crate::arch::fast_now_ns()
+                                .is_some_and(|now| now.saturating_sub(FAST_ACK_NS.load(Ordering::Acquire)) < 2_000_000)
+                        {
+                            if retired > 0 {
+                                out.write(Completion { sequence: retired, irq_identity: 0 });
+                            }
+                            return BUSY;
+                        }
                     }
-                    Err(error)=>return p.fail(Error::Mapping(error)),
-                    _=>{}
                 }
-                // An unfinished lone prefix has no IRQ of its own. Fall through
-                // to render_packet to seal it before an event waiter parks.
             }
         }
-        render_packet(p,None,true,out)
-    })}
+        on_home_named(dispatch,c"intel-render-poll",|context|{
+            if client.is_some_and(|c|c.retired_receipt(receipt,out)){return OK;}
+            let p=&mut *context.cast::<Provider<'_>>();
+            if p.lost { return LOST; }
+            match stream_poll_step(p, receipt, false) {
+                Ok((retired, empty)) => {
+                    if retired >= receipt {
+                        out.write(Completion { sequence: retired, irq_identity: if empty { 0x80000001 } else { 0 } });
+                        OK
+                    } else {
+                        if retired > 0 {
+                            out.write(Completion { sequence: retired, irq_identity: 0 });
+                        }
+                        BUSY
+                    }
+                }
+                Err(e) => p.fail(e),
+            }
+        })
+    }
 }
 unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Completion)->i32 {
     unsafe{retire_for(dispatch,None,target,out)}
@@ -1267,6 +1464,7 @@ unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u
         let status = unsafe { on_home_named(dispatch, c"intel-render-retire", |context| {
             if client.is_some_and(|c| c.retired_receipt(target, out)) { return OK; }
             let p = &mut *context.cast::<Provider<'_>>();
+            if p.lost { return LOST; }
             let now = p.host.now_ns();
             let deadline = *overall_deadline.get_or_insert_with(|| now.saturating_add(crate::intel_rcs::TIMEOUT_NS));
             if let Some(registration) = &p.interrupts {
@@ -1281,13 +1479,19 @@ unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u
             } else {
                 done_waiting = true;
             }
-            let status = render_packet(p, None, wait.is_some(), out);
-            if status == BUSY && (*out).sequence == target { return OK; }
-            let status = if status == BUSY && (*out).sequence != 0 {
-                out.write(Completion::default());
-                render_packet(p, None, wait.is_some(), out)
-            } else { status };
-            if status == BUSY && wait.is_some() { p.boost_wait(status) } else { status }
+            match stream_poll_step(p, target, false) {
+                Ok((retired, empty)) => {
+                    if retired >= target || empty {
+                        out.write(Completion { sequence: retired, irq_identity: if empty { 0x80000001 } else { 0 } });
+                        OK
+                    } else if wait.is_some() {
+                        p.boost_wait(BUSY)
+                    } else {
+                        BUSY
+                    }
+                }
+                Err(e) => p.fail(e),
+            }
         }) };
         if status != BUSY { return status; }
         if let Some((event, observed, slice)) = wait {
@@ -1301,9 +1505,14 @@ unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u
     unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{
         if client.is_some_and(|c|c.retired_receipt(target,out)){return OK;}
         let p=&mut *context.cast::<Provider<'_>>();
-        let status=render_packet(p,None,false,out);
-        if status==BUSY && (*out).sequence==target{return OK;}
-        if status==BUSY && (*out).sequence!=0{render_packet(p,None,false,out)}else{status}
+        if p.lost { return LOST; }
+        match stream_poll_step(p, target, true) {
+            Ok((retired, empty)) => {
+                out.write(Completion { sequence: retired, irq_identity: if empty { 0x80000001 } else { 0 } });
+                OK
+            }
+            Err(e) => p.fail(e),
+        }
     })}
 }
 

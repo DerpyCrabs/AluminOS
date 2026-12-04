@@ -45,6 +45,7 @@ pub(crate) struct Channel {
 struct Pending { host: &'static BootstrapHost, net: Option<FixedNet>, home: usize, config: aluminos_network::Config }
 struct Job {channel:Arc<Channel>,pending:Pending}
 static JOB: crate::local_lock::LocalLock<Option<Job>> = crate::local_lock::LocalLock::new(None);
+static JOB_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
 impl Channel {
     /// Prepare the channel before BrowserOwner construction. Publish its worker
@@ -63,6 +64,7 @@ impl Channel {
         JOB.with(|job| {
             if job.is_some() { return Err(()); }
             *job = Some(Job { channel: self.clone(), pending });
+            JOB_HOME.store(home, Ordering::Release);
             Ok(())
         })?;
         crate::application_runtime::record(format_args!("HTTP worker job published home={home}"));
@@ -205,8 +207,13 @@ impl Channel {
     pub(crate) fn irq_counts(&self) -> Option<(usize, u64, u64)> { self.irq.map(|i| (i.home(), i.count(), i.delivered())) }
 }
 pub(crate) fn spawn(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Option<(JoinHandle, Arc<Channel>)> {
+    let target = JOB_HOME.load(Ordering::Acquire);
+    if target == usize::MAX || crate::arch::runtime::current_cpu_index() != Some(target) {
+        return None;
+    }
     let job = JOB.with(|pending| {
         if crate::arch::runtime::current_cpu_index() != Some(pending.as_ref()?.pending.home) { return None; }
+        JOB_HOME.store(usize::MAX, Ordering::Release);
         pending.take()
     })?;
     let _mask = crate::virtio_device::Mask::new(job.pending.host);

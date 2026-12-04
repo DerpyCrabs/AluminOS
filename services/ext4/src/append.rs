@@ -30,7 +30,7 @@ pub struct Append<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,input:Vec<u8>,seconds:u64,ns:u32,
     stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
-    group:u32,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
+    group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
     journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
 }
 fn owned(bytes:&[u8])->Result<Vec<u8>,Error> {
@@ -64,11 +64,13 @@ impl<D:BlockDevice> ReadHandle<D> {
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
-            superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
+            superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
             fragmented:false,journal:None,blocks,open:None,commit:None})
     }
 }
 impl<D:BlockDevice> Append<D> {
+    pub(crate) fn with_group_hint(mut self,hint:u32)->Self{self.group_hint=hint;self}
+    pub(crate) fn allocated_group(&self)->Option<u32>{self.last_allocated_group}
     pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.journal=Some((journal,orphan));self}
     pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
     fn submit(&mut self,block:u64,stage:u8)->Result<(),Error> {
@@ -116,7 +118,7 @@ impl<D:BlockDevice> Append<D> {
                 self.allocation_count=u32::try_from(count.min(bound.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?)).map_err(|_|Error::Unsupported)?;
                 if self.allocation_count==0{return Err(Error::Corrupt)}
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();
-                self.group=0;self.fragmented=false;
+                self.group=if self.groups>0{self.group_hint%self.groups}else{0};self.groups_scanned=0;self.fragmented=false;
                 self.stage=3;Ok(())
             },
             1=>{
@@ -183,7 +185,7 @@ impl<D:BlockDevice> Append<D> {
             },
             2=>if let Some(data)=self.read()?{self.map(data)?;},
             3=>{
-                if self.group>=self.groups{return Err(if self.fragmented{Error::Unsupported}else{Error::NoSpace});}
+                if self.groups_scanned>=self.groups{return Err(if self.fragmented{Error::Unsupported}else{Error::NoSpace});}
                 let page=1+u64::from(self.group)/64;
                 if self.descriptor_block==Some(page){self.bitmap_read()?;}else{self.submit(page,4)?;}
             },
@@ -192,8 +194,16 @@ impl<D:BlockDevice> Append<D> {
                 let offset=(self.group as usize%64)*64;let count=self.allocation_count;
                 let view=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,blocks:&self.blocks,metadata:&self.metadata};let owner=(&view as *const AllocationView<'_>).cast_mut().cast();
                 let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),count,alloc_valid,owner,&mut self.physical)};
-                if result==-28||result==-95 {self.fragmented|=result==-95;self.group+=1;self.stage=3;return Ok(None);}
+                if result==-28||result==-95 {
+                    self.fragmented|=result==-95;
+                    self.groups_scanned+=1;
+                    self.group=if self.group+1<self.groups{self.group+1}else{0};
+                    self.stage=3;
+                    return Ok(None);
+                }
                 status(result)?;
+                self.last_allocated_group=Some(self.group);
+                self.group_hint=self.group;
                 let per_group=u32::from_le_bytes(self.superpage[1024+32..1024+36].try_into().unwrap());
                 let first=u32::try_from(self.physical-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
                 status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,first,count,1,alloc_valid,owner)})?;

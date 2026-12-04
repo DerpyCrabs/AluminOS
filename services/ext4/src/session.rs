@@ -50,7 +50,7 @@ enum State<D:BlockDevice> {
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
 pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
-pub struct ReadSession<D:BlockDevice> {read_ahead:readahead::History,lookup_cache:super::lookup_cache::LookupCache,directory_cache:Option<(u32,u64,aluminos_block::ReadBuffer)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
+pub struct ReadSession<D:BlockDevice> {read_ahead:readahead::History,lookup_cache:super::lookup_cache::LookupCache,directory_cache:Option<(u32,u64,aluminos_block::ReadBuffer)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>,alloc_group_hint:u32}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
@@ -193,7 +193,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let file=s.files[index].file.take().ok_or(Error::State)?;
         s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
         let handle=resume(device,ranges,file);
-        let op=handle.write_allocating_at(start,input,seconds,ns)?;
+        let op=handle.write_allocating_at(start,input,seconds,ns)?.with_group_hint(s.alloc_group_hint);
         let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
         s.state=State::Appending(op,number,input.len(),id,next);
         Ok(())
@@ -347,7 +347,7 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
         let identity=NEXT_SESSION.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::State)?;
-        Ok(Self{read_ahead:Default::default(),lookup_cache:Default::default(),directory_cache:None,version:0,state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new()})
+        Ok(Self{read_ahead:Default::default(),lookup_cache:Default::default(),directory_cache:None,version:0,state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new(),alloc_group_hint:0})
     }
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
@@ -615,7 +615,10 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id,next);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
+                Ok(Some(done))=>{
+                    if let Some(group)=op.allocated_group(){self.alloc_group_hint=group;}
+                    self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)
+                },
                 Err(error)=>{
                     let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}
                     Err(error)

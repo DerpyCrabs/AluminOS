@@ -945,11 +945,18 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
         // SAFETY: aligned coherent PAT[3] status page, written only by GPU.
         unsafe{self.fence.read_u64(0)}.map_err(Error::Mapping)
     }
+    fn fence_slot(&mut self,offset:usize)->Result<u64,Error>{
+        // SAFETY: aligned coherent PAT[3] status page, written only by GPU.
+        unsafe{self.fence.read_u64(offset)}.map_err(Error::Mapping)
+    }
     fn irq_count(&mut self)->Result<u64,Error>{
         self.interrupts.service(self.registers,self.route.binding.count(),self.interrupts.owned_pipes()).map_err(Error::Irq)
     }
     fn acknowledge(&mut self)->Result<u32,Error>{
         self.interrupts.take_render().ok_or(Error::Irq(crate::intel_irq::Error::Count))
+    }
+    fn try_acknowledge(&mut self)->Result<Option<u32>,Error>{
+        Ok(self.interrupts.take_render())
     }
     fn now_ns(&mut self)->u64{self.registers.now_ns()}
     fn relax(&mut self){core::hint::spin_loop();}

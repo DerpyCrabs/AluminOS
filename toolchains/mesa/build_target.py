@@ -102,6 +102,493 @@ def native_isl_drm(text, drm):
     return text.replace(anchor, '\n'.join(constants))
 
 
+def native_fossilize_header(text):
+    anchor = '#ifdef HAVE_FLOCK\n#define FOZ_DB_UTIL 1\n#endif'
+    if text.count(anchor) != 1:
+        raise ValueError('Mesa fossilize_db header guard changed')
+    text = text.replace(anchor, '#if defined(HAVE_FLOCK) || defined(__aluminos__)\n#define FOZ_DB_UTIL 1\n#endif')
+    struct_anchor = '   struct foz_dbs_list_updater updater;\n};'
+    if text.count(struct_anchor) != 1:
+        raise ValueError('Mesa struct foz_db layout changed')
+    return text.replace(
+        struct_anchor,
+        '   struct foz_dbs_list_updater updater;\n'
+        '#ifdef __aluminos__\n'
+        '   uint8_t *aluminos_dat;\n'
+        '   size_t aluminos_dat_len;\n'
+        '   size_t aluminos_dat_cap;\n'
+        '   size_t aluminos_dat_flushed;\n'
+        '   uint8_t *aluminos_idx;\n'
+        '   size_t aluminos_idx_len;\n'
+        '   size_t aluminos_idx_cap;\n'
+        '   size_t aluminos_idx_flushed;\n'
+        '   uint32_t aluminos_hits;\n'
+        '   uint32_t aluminos_misses;\n'
+        '   uint32_t aluminos_writes;\n'
+        '#endif\n'
+        '};',
+    )
+
+
+def native_fossilize_source(text):
+    # AluminOS runs in a single address space where foz_db->flock_mtx already
+    # serializes threads (mlibc lacks sys_flock), and every ext4 write() commits
+    # a JBD2 transaction (up to 64 KiB per commit). Pre-load foz_cache.foz into
+    # RAM for lock-light zero-syscall reads, stage writes in RAM, and flush in
+    # 64 KiB pwrite chunks outside foz_db->mtx so readers never stall on disk.
+    helpers = '''#include <sys/file.h>
+#ifdef __aluminos__
+#include <unistd.h>
+#define flock(fd, op) (0)
+static simple_mtx_t aluminos_foz_dbs_mtx = SIMPLE_MTX_INITIALIZER;
+static struct foz_db *aluminos_foz_dbs[8];
+
+static bool
+aluminos_reserve(uint8_t **buf, size_t *cap, size_t need)
+{
+   if (need <= *cap)
+      return true;
+   size_t next = *cap ? *cap : (256 * 1024);
+   while (next < need)
+      next *= 2;
+   uint8_t *grown = realloc(*buf, next);
+   if (!grown)
+      return false;
+   *buf = grown;
+   *cap = next;
+   return true;
+}
+
+static bool
+aluminos_pwrite_all(int fd, const uint8_t *buf, size_t len, uint64_t off)
+{
+   size_t done = 0;
+   while (done < len) {
+      size_t chunk = len - done;
+      if (chunk > 65536)
+         chunk = 65536;
+      ssize_t n = pwrite(fd, buf + done, chunk, (off_t)(off + done));
+      if (n <= 0)
+         return false;
+      done += (size_t)n;
+   }
+   return true;
+}
+
+static bool
+aluminos_pread_all(int fd, uint8_t *buf, size_t len, uint64_t off)
+{
+   size_t done = 0;
+   while (done < len) {
+      size_t chunk = len - done;
+      if (chunk > 65536)
+         chunk = 65536;
+      ssize_t n = pread(fd, buf + done, chunk, (off_t)(off + done));
+      if (n <= 0)
+         return false;
+      done += (size_t)n;
+   }
+   return true;
+}
+
+static void
+aluminos_foz_flush(struct foz_db *foz_db, bool force)
+{
+   if (!foz_db->file[0] || !foz_db->db_idx)
+      return;
+   simple_mtx_lock(&foz_db->mtx);
+   size_t dat_pending = foz_db->aluminos_dat_len - foz_db->aluminos_dat_flushed;
+   size_t idx_pending = foz_db->aluminos_idx_len;
+   if ((!force && dat_pending < (4 * 1024 * 1024)) || (dat_pending == 0 && idx_pending == 0)) {
+      simple_mtx_unlock(&foz_db->mtx);
+      return;
+   }
+   uint8_t *dat_copy = dat_pending ? malloc(dat_pending) : NULL;
+   uint8_t *idx_copy = idx_pending ? malloc(idx_pending) : NULL;
+   if ((dat_pending && !dat_copy) || (idx_pending && !idx_copy)) {
+      free(dat_copy);
+      free(idx_copy);
+      simple_mtx_unlock(&foz_db->mtx);
+      return;
+   }
+   uint64_t dat_off = (uint64_t)foz_db->aluminos_dat_flushed;
+   uint64_t idx_off = (uint64_t)foz_db->aluminos_idx_flushed;
+   if (dat_pending)
+      memcpy(dat_copy, foz_db->aluminos_dat + dat_off, dat_pending);
+   if (idx_pending)
+      memcpy(idx_copy, foz_db->aluminos_idx, idx_pending);
+   foz_db->aluminos_dat_flushed = foz_db->aluminos_dat_len;
+   foz_db->aluminos_idx_flushed += idx_pending;
+   foz_db->aluminos_idx_len = 0;
+   simple_mtx_unlock(&foz_db->mtx);
+
+   if (dat_pending)
+      aluminos_pwrite_all(fileno(foz_db->file[0]), dat_copy, dat_pending, dat_off);
+   if (idx_pending)
+      aluminos_pwrite_all(fileno(foz_db->db_idx), idx_copy, idx_pending, idx_off);
+   free(dat_copy);
+   free(idx_copy);
+}
+
+static void
+aluminos_foz_register_and_sync(struct foz_db *foz_db)
+{
+   simple_mtx_lock(&aluminos_foz_dbs_mtx);
+   for (unsigned i = 0; i < 8; i++) {
+      struct foz_db *other = aluminos_foz_dbs[i];
+      if (other && other != foz_db && other->cache_path && foz_db->cache_path &&
+          strcmp(other->cache_path, foz_db->cache_path) == 0) {
+         simple_mtx_lock(&other->flock_mtx);
+         aluminos_foz_flush(other, true);
+         simple_mtx_unlock(&other->flock_mtx);
+      }
+   }
+   for (unsigned i = 0; i < 8; i++) {
+      if (!aluminos_foz_dbs[i]) {
+         aluminos_foz_dbs[i] = foz_db;
+         break;
+      }
+   }
+   simple_mtx_unlock(&aluminos_foz_dbs_mtx);
+}
+
+static void
+aluminos_foz_unregister(struct foz_db *foz_db)
+{
+   simple_mtx_lock(&aluminos_foz_dbs_mtx);
+   for (unsigned i = 0; i < 8; i++) {
+      if (aluminos_foz_dbs[i] == foz_db) {
+         aluminos_foz_dbs[i] = NULL;
+         break;
+      }
+   }
+   simple_mtx_unlock(&aluminos_foz_dbs_mtx);
+}
+#endif'''
+    replacements = [
+        ('#include <sys/file.h>', helpers),
+        ('   foz_db->alive = true;\n   return true;',
+         '#ifdef __aluminos__\n'
+         '   if (file_idx == 0 && !read_only) {\n'
+         '      foz_db->aluminos_idx_flushed = (size_t)ftell(db_idx);\n'
+         '      fseek(foz_db->file[0], 0, SEEK_END);\n'
+         '      size_t dat_len = (size_t)ftell(foz_db->file[0]);\n'
+         '      if (dat_len > 0 && aluminos_reserve(&foz_db->aluminos_dat, &foz_db->aluminos_dat_cap, dat_len)) {\n'
+         '         if (aluminos_pread_all(fileno(foz_db->file[0]), foz_db->aluminos_dat, dat_len, 0)) {\n'
+         '            foz_db->aluminos_dat_len = dat_len;\n'
+         '            foz_db->aluminos_dat_flushed = dat_len;\n'
+         '         }\n'
+         '      }\n'
+         '      fprintf(stderr, "AluminOS: foz-cache loaded entries=%zu dat=%zu idx=%zu\\n",\n'
+         '              foz_db->aluminos_idx_flushed >= 16 ? (foz_db->aluminos_idx_flushed - 16) / 64 : 0,\n'
+         '              foz_db->aluminos_dat_len, foz_db->aluminos_idx_flushed);\n'
+         '   }\n'
+         '#endif\n'
+         '   foz_db->alive = true;\n   return true;'),
+        ('      if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))\n         goto fail;',
+         '#ifdef __aluminos__\n'
+         '      aluminos_foz_register_and_sync(foz_db);\n'
+         '#endif\n'
+         '      if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))\n         goto fail;'),
+        ('   if (foz_db->db_idx)\n      fclose(foz_db->db_idx);',
+         '#ifdef __aluminos__\n'
+         '   if (foz_db->mem_ctx) {\n'
+         '      aluminos_foz_unregister(foz_db);\n'
+         '      aluminos_foz_flush(foz_db, true);\n'
+         '      fprintf(stderr, "AluminOS: foz-cache flushed hits=%u misses=%u writes=%u dat=%zu\\n",\n'
+         '              foz_db->aluminos_hits, foz_db->aluminos_misses,\n'
+         '              foz_db->aluminos_writes, foz_db->aluminos_dat_flushed);\n'
+         '   }\n'
+         '   free(foz_db->aluminos_dat);\n'
+         '   free(foz_db->aluminos_idx);\n'
+         '#endif\n'
+         '   if (foz_db->db_idx)\n      fclose(foz_db->db_idx);'),
+        ('   struct foz_db_entry *entry =\n'
+         '      _mesa_hash_table_u64_search(foz_db->index_db, hash);\n'
+         '   if (!entry && foz_db->db_idx) {\n'
+         '      update_foz_index(foz_db, foz_db->db_idx, 0);\n'
+         '      entry = _mesa_hash_table_u64_search(foz_db->index_db, hash);\n'
+         '   }\n'
+         '   if (!entry) {\n'
+         '      simple_mtx_unlock(&foz_db->mtx);\n'
+         '      return NULL;\n'
+         '   }',
+         '   struct foz_db_entry *entry =\n'
+         '      _mesa_hash_table_u64_search(foz_db->index_db, hash);\n'
+         '#ifndef __aluminos__\n'
+         '   if (!entry && foz_db->db_idx) {\n'
+         '      update_foz_index(foz_db, foz_db->db_idx, 0);\n'
+         '      entry = _mesa_hash_table_u64_search(foz_db->index_db, hash);\n'
+         '   }\n'
+         '#endif\n'
+         '   if (!entry) {\n'
+         '#ifdef __aluminos__\n'
+         '      foz_db->aluminos_misses++;\n'
+         '#endif\n'
+         '      simple_mtx_unlock(&foz_db->mtx);\n'
+         '      return NULL;\n'
+         '   }'),
+        ('   uint8_t file_idx = entry->file_idx;\n'
+         '   if (fseek(foz_db->file[file_idx], entry->offset, SEEK_SET) < 0)\n'
+         '      goto fail;\n\n'
+         '   uint32_t header_size = sizeof(struct foz_payload_header);\n'
+         '   if (fread(&entry->header, 1, header_size, foz_db->file[file_idx]) !=\n'
+         '       header_size)\n'
+         '      goto fail;\n\n'
+         '   /* Check for collision using full 160bit hash for increased assurance\n'
+         '    * against potential collisions.\n'
+         '    */\n'
+         '   for (int i = 0; i < 20; i++) {\n'
+         '      if (cache_key_160bit[i] != entry->key[i])\n'
+         '         goto fail;\n'
+         '   }\n\n'
+         '   uint32_t data_sz = entry->header.payload_size;\n'
+         '   data = malloc(data_sz);\n'
+         '   if (fread(data, 1, data_sz, foz_db->file[file_idx]) != data_sz)\n'
+         '      goto fail;',
+         '   uint8_t file_idx = entry->file_idx;\n'
+         '   uint32_t header_size = sizeof(struct foz_payload_header);\n'
+         '   uint32_t data_sz = 0;\n'
+         '#ifdef __aluminos__\n'
+         '   if (file_idx == 0 && foz_db->aluminos_dat) {\n'
+         '      if (entry->offset + header_size > foz_db->aluminos_dat_len)\n'
+         '         goto fail;\n'
+         '      memcpy(&entry->header, foz_db->aluminos_dat + entry->offset, header_size);\n'
+         '      for (int i = 0; i < 20; i++) {\n'
+         '         if (cache_key_160bit[i] != entry->key[i])\n'
+         '            goto fail;\n'
+         '      }\n'
+         '      data_sz = entry->header.payload_size;\n'
+         '      if (entry->offset + header_size + data_sz > foz_db->aluminos_dat_len)\n'
+         '         goto fail;\n'
+         '      data = malloc(data_sz);\n'
+         '      if (!data)\n'
+         '         goto fail;\n'
+         '      memcpy(data, foz_db->aluminos_dat + entry->offset + header_size, data_sz);\n'
+         '      foz_db->aluminos_hits++;\n'
+         '   } else\n'
+         '#endif\n'
+         '   {\n'
+         '      if (fseek(foz_db->file[file_idx], entry->offset, SEEK_SET) < 0)\n'
+         '         goto fail;\n'
+         '      if (fread(&entry->header, 1, header_size, foz_db->file[file_idx]) !=\n'
+         '          header_size)\n'
+         '         goto fail;\n'
+         '      for (int i = 0; i < 20; i++) {\n'
+         '         if (cache_key_160bit[i] != entry->key[i])\n'
+         '            goto fail;\n'
+         '      }\n'
+         '      data_sz = entry->header.payload_size;\n'
+         '      data = malloc(data_sz);\n'
+         '      if (!data || fread(data, 1, data_sz, foz_db->file[file_idx]) != data_sz)\n'
+         '         goto fail;\n'
+         '   }'),
+        ('   update_foz_index(foz_db, foz_db->db_idx, 0);\n\n   struct foz_db_entry *entry =',
+         '#ifndef __aluminos__\n'
+         '   update_foz_index(foz_db, foz_db->db_idx, 0);\n'
+         '#endif\n\n'
+         '   struct foz_db_entry *entry ='),
+        ('   fseek(foz_db->file[0], 0, SEEK_END);\n\n'
+         '   /* Write hash header to db */\n'
+         '   char hash_str[BLAKE3_HEX_LEN];\n'
+         '   _mesa_blake3_format(hash_str, cache_key_160bit);\n'
+         '   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->file[0]) !=\n'
+         '       FOSSILIZE_BLOB_HASH_LENGTH)\n'
+         '      goto fail;\n\n'
+         '   uint64_t offset = ftell(foz_db->file[0]);\n\n'
+         '   /* Write db entry header */\n'
+         '   if (fwrite(&header, 1, sizeof(header), foz_db->file[0]) != sizeof(header))\n'
+         '      goto fail;\n\n'
+         '   /* Now write the db entry blob */\n'
+         '   if (fwrite(blob, 1, blob_size, foz_db->file[0]) != blob_size)\n'
+         '      goto fail;\n\n'
+         '   /* Flush everything to file to reduce chance of cache corruption */\n'
+         '   fflush(foz_db->file[0]);\n\n'
+         '   /* Write hash header to index db */\n'
+         '   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->db_idx) !=\n'
+         '       FOSSILIZE_BLOB_HASH_LENGTH)\n'
+         '      goto fail;\n\n'
+         '   header.uncompressed_size = sizeof(uint64_t);\n'
+         '   header.format = FOSSILIZE_COMPRESSION_NONE;\n'
+         '   header.payload_size = sizeof(uint64_t);\n'
+         '   header.crc = 0;\n\n'
+         '   if (fwrite(&header, 1, sizeof(header), foz_db->db_idx) !=\n'
+         '       sizeof(header))\n'
+         '      goto fail;\n\n'
+         '   if (fwrite(&offset, 1, sizeof(uint64_t), foz_db->db_idx) !=\n'
+         '       sizeof(uint64_t))\n'
+         '      goto fail;\n\n'
+         '   /* Flush everything to file to reduce chance of cache corruption */\n'
+         '   fflush(foz_db->db_idx);\n\n'
+         '   entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);\n'
+         '   entry->header = header;\n'
+         '   entry->offset = offset;\n'
+         '   entry->file_idx = 0;\n'
+         '   _mesa_blake3_hex_to_blake3(entry->key, hash_str);\n'
+         '   _mesa_hash_table_u64_insert(foz_db->index_db, hash, entry);\n\n'
+         '   simple_mtx_unlock(&foz_db->mtx);\n'
+         '   flock(fileno(foz_db->file[0]), LOCK_UN);\n'
+         '   simple_mtx_unlock(&foz_db->flock_mtx);',
+         '   char hash_str[BLAKE3_HEX_LEN];\n'
+         '   _mesa_blake3_format(hash_str, cache_key_160bit);\n'
+         '#ifdef __aluminos__\n'
+         '   size_t dat_add = FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header) + blob_size;\n'
+         '   size_t idx_add = FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header) + sizeof(uint64_t);\n'
+         '   if (!aluminos_reserve(&foz_db->aluminos_dat, &foz_db->aluminos_dat_cap,\n'
+         '                         foz_db->aluminos_dat_len + dat_add) ||\n'
+         '       !aluminos_reserve(&foz_db->aluminos_idx, &foz_db->aluminos_idx_cap,\n'
+         '                         foz_db->aluminos_idx_len + idx_add))\n'
+         '      goto fail;\n'
+         '   uint64_t offset = (uint64_t)(foz_db->aluminos_dat_len + FOSSILIZE_BLOB_HASH_LENGTH);\n'
+         '   uint8_t *dp = foz_db->aluminos_dat + foz_db->aluminos_dat_len;\n'
+         '   memcpy(dp, hash_str, FOSSILIZE_BLOB_HASH_LENGTH);\n'
+         '   dp += FOSSILIZE_BLOB_HASH_LENGTH;\n'
+         '   memcpy(dp, &header, sizeof(header));\n'
+         '   dp += sizeof(header);\n'
+         '   memcpy(dp, blob, blob_size);\n'
+         '   foz_db->aluminos_dat_len += dat_add;\n\n'
+         '   header.uncompressed_size = sizeof(uint64_t);\n'
+         '   header.format = FOSSILIZE_COMPRESSION_NONE;\n'
+         '   header.payload_size = sizeof(uint64_t);\n'
+         '   header.crc = 0;\n\n'
+         '   uint8_t *ip = foz_db->aluminos_idx + foz_db->aluminos_idx_len;\n'
+         '   memcpy(ip, hash_str, FOSSILIZE_BLOB_HASH_LENGTH);\n'
+         '   ip += FOSSILIZE_BLOB_HASH_LENGTH;\n'
+         '   memcpy(ip, &header, sizeof(header));\n'
+         '   ip += sizeof(header);\n'
+         '   memcpy(ip, &offset, sizeof(uint64_t));\n'
+         '   foz_db->aluminos_idx_len += idx_add;\n\n'
+         '   entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);\n'
+         '   entry->header = header;\n'
+         '   entry->offset = offset;\n'
+         '   entry->file_idx = 0;\n'
+         '   _mesa_blake3_hex_to_blake3(entry->key, hash_str);\n'
+         '   _mesa_hash_table_u64_insert(foz_db->index_db, hash, entry);\n'
+         '   foz_db->aluminos_writes++;\n\n'
+         '   simple_mtx_unlock(&foz_db->mtx);\n'
+         '   aluminos_foz_flush(foz_db, false);\n'
+         '   flock(fileno(foz_db->file[0]), LOCK_UN);\n'
+         '   simple_mtx_unlock(&foz_db->flock_mtx);\n'
+         '#else\n'
+         '   fseek(foz_db->file[0], 0, SEEK_END);\n\n'
+         '   /* Write hash header to db */\n'
+         '   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->file[0]) !=\n'
+         '       FOSSILIZE_BLOB_HASH_LENGTH)\n'
+         '      goto fail;\n\n'
+         '   uint64_t offset = ftell(foz_db->file[0]);\n\n'
+         '   /* Write db entry header */\n'
+         '   if (fwrite(&header, 1, sizeof(header), foz_db->file[0]) != sizeof(header))\n'
+         '      goto fail;\n\n'
+         '   /* Now write the db entry blob */\n'
+         '   if (fwrite(blob, 1, blob_size, foz_db->file[0]) != blob_size)\n'
+         '      goto fail;\n\n'
+         '   /* Flush everything to file to reduce chance of cache corruption */\n'
+         '   fflush(foz_db->file[0]);\n\n'
+         '   /* Write hash header to index db */\n'
+         '   if (fwrite(hash_str, 1, FOSSILIZE_BLOB_HASH_LENGTH, foz_db->db_idx) !=\n'
+         '       FOSSILIZE_BLOB_HASH_LENGTH)\n'
+         '      goto fail;\n\n'
+         '   header.uncompressed_size = sizeof(uint64_t);\n'
+         '   header.format = FOSSILIZE_COMPRESSION_NONE;\n'
+         '   header.payload_size = sizeof(uint64_t);\n'
+         '   header.crc = 0;\n\n'
+         '   if (fwrite(&header, 1, sizeof(header), foz_db->db_idx) !=\n'
+         '       sizeof(header))\n'
+         '      goto fail;\n\n'
+         '   if (fwrite(&offset, 1, sizeof(uint64_t), foz_db->db_idx) !=\n'
+         '       sizeof(uint64_t))\n'
+         '      goto fail;\n\n'
+         '   /* Flush everything to file to reduce chance of cache corruption */\n'
+         '   fflush(foz_db->db_idx);\n\n'
+         '   entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);\n'
+         '   entry->header = header;\n'
+         '   entry->offset = offset;\n'
+         '   entry->file_idx = 0;\n'
+         '   _mesa_blake3_hex_to_blake3(entry->key, hash_str);\n'
+         '   _mesa_hash_table_u64_insert(foz_db->index_db, hash, entry);\n\n'
+         '   simple_mtx_unlock(&foz_db->mtx);\n'
+         '   flock(fileno(foz_db->file[0]), LOCK_UN);\n'
+         '   simple_mtx_unlock(&foz_db->flock_mtx);\n'
+         '#endif'),
+    ]
+    for old, new in replacements:
+        if text.count(old) != 1:
+            raise ValueError('Mesa fossilize_db source anchor changed: ' + old[:60])
+        text = text.replace(old, new)
+    return text
+
+
+def native_disk_cache_source(text):
+    # On AluminOS, avoid slow zlib Z_BEST_COMPRESSION (level 9) on shader cache
+    # writes/reads and use 1 background disk$ thread so shader compilers keep
+    # full access to performance cores.
+    queue_anchor = '   return util_queue_init(&cache->cache_queue, "disk$", 32, 4,'
+    if text.count(queue_anchor) != 1:
+        raise ValueError('Mesa disk_cache_init_queue anchor changed')
+    text = text.replace(
+        queue_anchor,
+        '#ifdef __aluminos__\n'
+        '   return util_queue_init(&cache->cache_queue, "disk$", 32, 1,\n'
+        '#else\n'
+        '   return util_queue_init(&cache->cache_queue, "disk$", 32, 4,\n'
+        '#endif',
+    )
+    comp_anchor = (
+        '   if (strcmp(driver_id, "make_check_uncompressed") == 0)\n'
+        '      cache->compression_disabled = true;'
+    )
+    if text.count(comp_anchor) != 1:
+        raise ValueError('Mesa disk_cache compression anchor changed')
+    return text.replace(
+        comp_anchor,
+        comp_anchor + '\n#ifdef __aluminos__\n'
+        '   cache->compression_disabled = true;\n'
+        '#endif',
+    )
+
+
+def native_u_thread_source(text):
+    anchor = '#if defined(HAVE_PTHREAD) && !DETECT_OS_FUCHIA'
+    if text.count(anchor) != 1:
+        raise ValueError('Mesa u_thread sigmask guard changed')
+    return text.replace(anchor, '#if defined(HAVE_PTHREAD) && !DETECT_OS_FUCHIA && !defined(__aluminos__)')
+
+
+def native_disk_cache_os(text):
+    # Single-process AluminOS lacks file-backed MAP_SHARED|MAP_FIXED mmap;
+    # keep the in-memory index table heap-backed while fossilize_db persists
+    # shader payloads via ordinary buffered stdio on ext4.
+    mmap_anchor = 'bool\ndisk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)\n{'
+    if text.count(mmap_anchor) != 1:
+        raise ValueError('Mesa disk_cache_mmap_cache_index signature changed')
+    text = text.replace(
+        mmap_anchor,
+        mmap_anchor + '\n#ifdef __aluminos__\n'
+        '   {\n'
+        '      (void)mem_ctx;\n'
+        '      size_t index_size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;\n'
+        '      cache->index_mmap = calloc(1, index_size);\n'
+        '      if (!cache->index_mmap)\n'
+        '         return false;\n'
+        '      cache->size = (p_atomic_uint64_t *) cache->index_mmap;\n'
+        '      cache->stored_keys = cache->index_mmap + sizeof(uint64_t);\n'
+        '      return true;\n'
+        '   }\n'
+        '#endif',
+    )
+    destroy_anchor = 'void\ndisk_cache_destroy_mmap(struct disk_cache *cache)\n{'
+    if text.count(destroy_anchor) != 1:
+        raise ValueError('Mesa disk_cache_destroy_mmap signature changed')
+    text = text.replace(
+        destroy_anchor,
+        destroy_anchor + '\n#ifdef __aluminos__\n'
+        '   free(cache->index_mmap);\n'
+        '   return;\n'
+        '#endif',
+    )
+    return text
+
+
 def run(work, sdk):
     arch = architecture()
     intel_archives = list(INTEL_ARCHIVES)
@@ -135,7 +622,8 @@ def run(work, sdk):
             i915_drm = tar.extractfile(archive_root(pin) + '/include/drm-uapi/i915_drm.h').read().decode()
             log = tar.extractfile(archive_root(pin) + '/src/util/log.c').read().decode()
             native_sources = {name: tar.extractfile(archive_root(pin) + '/src/util/' + name).read().decode()
-                              for name in ('os_time.c', 'os_misc.c')}
+                              for name in ('os_time.c', 'os_misc.c', 'fossilize_db.c', 'fossilize_db.h',
+                                           'disk_cache.c', 'disk_cache_os.c', 'u_thread.c')}
     write_changed(source / 'src/intel/common/intel_native_address.h', native_address_header(intel_gem).encode())
     decoder_header = '#include "intel/common/intel_gem.h"'
     if intel_decoder.count(decoder_header) != 1:
@@ -161,6 +649,16 @@ def run(work, sdk):
             text = text.replace('#if DETECT_OS_POSIX_LITE', '#if DETECT_OS_POSIX_LITE || defined(__aluminos__)')
             text = text.replace('#include "os_time.h"', '#include "os_time.h"\n#ifdef __aluminos__\n#include "aluminos_native_time.h"\n#endif')
             text = text.replace('#elif DETECT_OS_POSIX\n   usleep(usecs);', '#elif defined(__aluminos__)\n   aluminos_mesa_sleep_us(usecs);\n#elif DETECT_OS_POSIX\n   usleep(usecs);')
+        elif name == 'fossilize_db.c':
+            text = native_fossilize_source(text)
+        elif name == 'fossilize_db.h':
+            text = native_fossilize_header(text)
+        elif name == 'disk_cache.c':
+            text = native_disk_cache_source(text)
+        elif name == 'disk_cache_os.c':
+            text = native_disk_cache_os(text)
+        elif name == 'u_thread.c':
+            text = native_u_thread_source(text)
         else:
             text = text.replace('#elif DETECT_OS_FUCHSIA\n#include <unistd.h>', '#elif defined(__aluminos__)\n#include <unistd.h>\n#elif DETECT_OS_FUCHSIA\n#include <unistd.h>')
         path = source / 'src/util' / name
@@ -241,9 +739,10 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dgallium-drivers=', '-Dvulkan-drivers=', '-Dplatforms=',
                         '-Dglx=disabled', '-Degl=disabled', '-Dopengl=false', '-Dgles1=disabled',
                         '-Dgles2=disabled', '-Dgbm=disabled', '-Dbuild-tests=false',
-                        '-Dmesa-clc=system', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
+                        '-Dmesa-clc=system', '-Dllvm=disabled', '-Dshader-cache=enabled'], env=env, check=True)
     subprocess.run(['python3', '-m', 'mesonbuild.mesonmain', 'configure', str(build),
-                    '-Dxmlconfig=disabled', '-Dvideo-codecs=h264dec', '-Dintel-elk=false', '-Dmesa-clc=system'], env=env, check=True)
+                    '-Dxmlconfig=disabled', '-Dvideo-codecs=h264dec', '-Dintel-elk=false',
+                    '-Dmesa-clc=system', '-Dshader-cache=enabled'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j', str(mesa_jobs()), 'src/compiler/nir/libnir.a',
                     'src/compiler/spirv/libvtn.a', 'src/util/libxmlconfig.a', 'src/util/blake3/libblake3.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',

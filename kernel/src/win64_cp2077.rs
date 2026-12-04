@@ -18,6 +18,7 @@ use alloc::{
 };
 use aluminos_win64::cp2077_abi::Cp2077Api;
 use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // Win64 supplies addresses in the active process's shared address space.
 // ABI output structures may be packed, including FILETIME and WIN32_FIND_DATA.
@@ -112,7 +113,12 @@ pub(crate) fn fail(code: u32) -> u32 {
     0
 }
 pub(crate) fn cpu_count() -> usize {
-    kernel(|_| crate::browser_smp::homes().cpu_count() as usize).max(1)
+    kernel(|_| {
+        crate::thread_affinity::performance_cpu_count(
+            crate::browser_smp::homes().cpu_count(),
+            crate::arch::runtime::cpu_performance_tier,
+        )
+    }).max(1)
 }
 pub(crate) fn cpu_mask(count: usize) -> u64 {
     u64::MAX >> (64 - count.clamp(1, 64))
@@ -205,12 +211,33 @@ struct FlsTable {
     values: alloc::collections::BTreeMap<(u32, u32), u64>,
 }
 
+const FLS_FAST_ROWS: usize = 256;
+const SLIST_SHARDS: usize = 64;
+
 static FLS: spin::Mutex<FlsTable> = spin::Mutex::new(FlsTable {
     pid: 0,
     callbacks: [None; 128],
     values: alloc::collections::BTreeMap::new(),
 });
-static SLIST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static FLS_FAST_PID: AtomicU32 = AtomicU32::new(0);
+static FLS_ALLOC_MASK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FLS_ROW_TID: [AtomicU32; FLS_FAST_ROWS] = [const { AtomicU32::new(0) }; FLS_FAST_ROWS];
+static FLS_FAST: [[AtomicU64; 128]; FLS_FAST_ROWS] =
+    [const { [const { AtomicU64::new(0) }; 128] }; FLS_FAST_ROWS];
+static SLIST_LOCKS: [spin::Mutex<()>; SLIST_SHARDS] =
+    [const { spin::Mutex::new(()) }; SLIST_SHARDS];
+
+fn fls_slot_allocated(slot: u32) -> bool {
+    if slot >= 128 {
+        return false;
+    }
+    let word = FLS_ALLOC_MASK[(slot >> 6) as usize].load(Ordering::Acquire);
+    (word & (1u64 << (slot & 63))) != 0
+}
+
+fn slist_lock(head: u64) -> spin::MutexGuard<'static, ()> {
+    SLIST_LOCKS[((head >> 4) as usize) & (SLIST_SHARDS - 1)].lock()
+}
 
 impl FlsTable {
     fn select_process(&mut self, pid: u32) {
@@ -218,6 +245,15 @@ impl FlsTable {
             self.pid = pid;
             self.callbacks.fill(None);
             self.values.clear();
+            FLS_ALLOC_MASK[0].store(0, Ordering::Release);
+            FLS_ALLOC_MASK[1].store(0, Ordering::Release);
+            for row in 0..FLS_FAST_ROWS {
+                FLS_ROW_TID[row].store(0, Ordering::Release);
+                for slot in 0..128 {
+                    FLS_FAST[row][slot].store(0, Ordering::Relaxed);
+                }
+            }
+            FLS_FAST_PID.store(pid, Ordering::Release);
         }
     }
 
@@ -232,27 +268,25 @@ fn unlink_slist(head: u64, flush: bool) -> u64 {
     if head == 0 || head & 15 != 0 {
         return 0;
     }
-    kernel(|_| {
-        let _lock = SLIST_LOCK.lock();
-        let Some([counts, link]) = get::<[u64; 2]>(head) else {
-            return 0;
-        };
-        let first = link & !15;
-        if first == 0 {
-            return 0;
-        }
-        let (next, depth) = if flush {
-            (0, 0)
-        } else {
-            (
-                get::<u64>(first).unwrap_or(0),
-                (counts as u16).wrapping_sub(1),
-            )
-        };
-        let sequence = counts.wrapping_add(1 << 16) & !0xffff;
-        put(head, [sequence | u64::from(depth), next | 1]);
-        first
-    })
+    let _lock = slist_lock(head);
+    let Some([counts, link]) = get::<[u64; 2]>(head) else {
+        return 0;
+    };
+    let first = link & !15;
+    if first == 0 {
+        return 0;
+    }
+    let (next, depth) = if flush {
+        (0, 0)
+    } else {
+        (
+            get::<u64>(first).unwrap_or(0),
+            (counts as u16).wrapping_sub(1),
+        )
+    };
+    let sequence = counts.wrapping_add(1 << 16) & !0xffff;
+    put(head, [sequence | u64::from(depth), next | 1]);
+    first
 }
 
 win64_fn! {
@@ -387,6 +421,7 @@ fn FlsAlloc(proc: u64) -> u32 {
         table.select_process(pid);
         let index = table.callbacks.iter().position(Option::is_none)?;
         table.callbacks[index] = Some(proc);
+        FLS_ALLOC_MASK[index >> 6].fetch_or(1u64 << (index & 63), Ordering::Release);
         Some(index as u32)
     });
     slot.unwrap_or_else(|| { fail(8); u32::MAX })
@@ -394,6 +429,22 @@ fn FlsAlloc(proc: u64) -> u32 {
 fn FlsSetValue(slot: u32, value: u64) -> i32 {
     let pid = rt::pid();
     let tid = rt::tid();
+    if tid != 0 && slot < 128 && FLS_FAST_PID.load(Ordering::Acquire) == pid {
+        if !fls_slot_allocated(slot) {
+            return fail(87) as i32;
+        }
+        let row = (tid as usize) & (FLS_FAST_ROWS - 1);
+        let owner = FLS_ROW_TID[row].load(Ordering::Acquire);
+        if owner == tid
+            || (owner == 0
+                && FLS_ROW_TID[row]
+                    .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok())
+        {
+            FLS_FAST[row][slot as usize].store(value, Ordering::Release);
+            return 1;
+        }
+    }
     let ok = kernel(|_| {
         let mut table = FLS.lock();
         table.select_process(pid);
@@ -410,6 +461,22 @@ fn FlsSetValue(slot: u32, value: u64) -> i32 {
 fn FlsGetValue(slot: u32) -> u64 {
     let pid = rt::pid();
     let tid = rt::tid();
+    if tid != 0 && slot < 128 && FLS_FAST_PID.load(Ordering::Acquire) == pid {
+        if !fls_slot_allocated(slot) {
+            rt::error(87);
+            return 0;
+        }
+        let row = (tid as usize) & (FLS_FAST_ROWS - 1);
+        let owner = FLS_ROW_TID[row].load(Ordering::Acquire);
+        if owner == tid {
+            rt::error(0);
+            return FLS_FAST[row][slot as usize].load(Ordering::Acquire);
+        }
+        if owner == 0 {
+            rt::error(0);
+            return 0;
+        }
+    }
     let value = kernel(|_| {
         let mut table = FLS.lock();
         table.select_process(pid);
@@ -426,7 +493,21 @@ fn FlsFree(slot: u32) -> i32 {
         let Some(proc) = table.callbacks.get_mut(slot as usize).and_then(Option::take) else {
             return false;
         };
+        if (slot as usize) < 128 {
+            FLS_ALLOC_MASK[(slot >> 6) as usize]
+                .fetch_and(!(1u64 << (slot & 63)), Ordering::Release);
+        }
         let mut pending = Vec::new();
+        if (slot as usize) < 128 {
+            for row in 0..FLS_FAST_ROWS {
+                if FLS_ROW_TID[row].load(Ordering::Acquire) != 0 {
+                    let v = FLS_FAST[row][slot as usize].swap(0, Ordering::AcqRel);
+                    if v != 0 && proc != 0 {
+                        pending.push(v);
+                    }
+                }
+            }
+        }
         table.values.retain(|&(index, _), value| {
             if index != slot { return true; }
             if proc != 0 { pending.push(*value); }
@@ -442,27 +523,26 @@ fn InterlockedPopEntrySList(head: u64) -> u64 { unlink_slist(head, false) }
 fn InterlockedFlushSList(head: u64) -> u64 { unlink_slist(head, true) }
 fn InitializeSListHead(head: u64) {
     if head != 0 && head & 15 == 0 {
-        kernel(|_| { let _lock = SLIST_LOCK.lock(); put(head, [0u64; 2]); });
+        let _lock = slist_lock(head);
+        put(head, [0u64; 2]);
     }
 }
 fn InterlockedPushEntrySList(head: u64, entry: u64) -> u64 {
     if head == 0 || entry == 0 || (head | entry) & 15 != 0 {
         return 0;
     }
-    kernel(|_| {
-        let _lock = SLIST_LOCK.lock();
-        let [counts, link] = get::<[u64; 2]>(head).unwrap();
-        let prev = link & !15;
-        put(entry, prev);
-        put(
-            head,
-            [
-                counts.wrapping_add(1 << 16) & !0xffff | u64::from((counts as u16).wrapping_add(1)),
-                entry | 1,
-            ],
-        );
-        prev
-    })
+    let _lock = slist_lock(head);
+    let [counts, link] = get::<[u64; 2]>(head).unwrap();
+    let prev = link & !15;
+    put(entry, prev);
+    put(
+        head,
+        [
+            counts.wrapping_add(1 << 16) & !0xffff | u64::from((counts as u16).wrapping_add(1)),
+            entry | 1,
+        ],
+    );
+    prev
 }
 fn GetPhysicallyInstalledSystemMemory(out: u64) -> u32 {
     put(out, kernel(|_| ram_bytes()) / 1024) as u32
@@ -858,13 +938,13 @@ pub(crate) fn create_directory_a(path: u64, _sec: u64) -> u32 {
     let Some(s) = ansi(path) else {
         return fail(87);
     };
-    kernel(|_| rt::create_directory(&s))
+    kernel(|teb| rt::create_directory(teb, &s))
 }
 pub(crate) fn create_directory_w(path: u64, _sec: u64) -> u32 {
     let Some(s) = wide(path) else {
         return fail(87);
     };
-    kernel(|_| rt::create_directory(&s))
+    kernel(|teb| rt::create_directory(teb, &s))
 }
 fn create_directory_ex_w(_template: u64, path: u64, sec: u64) -> u32 {
     create_directory_w(path, sec)
@@ -873,31 +953,44 @@ pub(crate) fn delete_file_a(path: u64) -> u32 {
     let Some(s) = ansi(path) else {
         return fail(87);
     };
-    kernel(|_| rt::delete_file(&s))
+    kernel(|teb| rt::delete_file(teb, &s))
 }
 pub(crate) fn delete_file_w(path: u64) -> u32 {
     let Some(s) = wide(path) else {
         return fail(87);
     };
-    kernel(|_| rt::delete_file(&s))
+    kernel(|teb| rt::delete_file(teb, &s))
 }
 pub(crate) fn move_file_a(src: u64, dst: u64) -> u32 {
     let (Some(s), Some(d)) = (ansi(src), ansi(dst)) else {
         return fail(87);
     };
-    kernel(|_| rt::move_file(&s, &d, false))
+    kernel(|teb| rt::move_file(teb, &s, &d, false))
+}
+pub(crate) fn replace_file_a(
+    replaced: u64,
+    replacement: u64,
+    _backup: u64,
+    _flags: u32,
+    _exclude: u64,
+    _reserved: u64,
+) -> u32 {
+    let (Some(dst), Some(src)) = (ansi(replaced), ansi(replacement)) else {
+        return fail(87);
+    };
+    kernel(|teb| rt::move_file(teb, &src, &dst, true))
 }
 pub(crate) fn move_file_w(src: u64, dst: u64) -> u32 {
     let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
         return fail(87);
     };
-    kernel(|_| rt::move_file(&s, &d, false))
+    kernel(|teb| rt::move_file(teb, &s, &d, false))
 }
 fn move_file_ex_w(src: u64, dst: u64, flags: u32) -> u32 {
     let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
         return fail(87);
     };
-    kernel(|_| rt::move_file(&s, &d, (flags & 1) != 0))
+    kernel(|teb| rt::move_file(teb, &s, &d, (flags & 1) != 0))
 }
 pub(crate) fn change_display_settings_ex_w(
     _dev: u64,

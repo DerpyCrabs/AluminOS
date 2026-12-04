@@ -442,6 +442,9 @@ pub(crate) mod native {
         pub fn address(&self) -> DmaAddr {
             self.address
         }
+        pub fn virtual_base(&self) -> usize {
+            self.base as usize
+        }
         pub fn len(&self) -> usize {
             self.length
         }

@@ -24,10 +24,12 @@ const BOOT_SHAPE: Shape = match Shape::new(UNITS) { Some(shape) => shape, None =
 
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; ARENA_BYTES]>);
-const SLAB_HOMES: usize = 64;
+const SLAB_HOMES: usize = 32;
 const SIZE_CLASSES: usize = 9; // 16, 32, ..., 4096 bytes
-const SLAB_BYTES: usize = SLAB_HOMES * SIZE_CLASSES * PAGE;
-const SLAB_WORDS: usize = PAGE / UNIT / 64;
+const SLAB_PAGES_PER_CLASS: usize = 4;
+const CLASS_BYTES: usize = SLAB_PAGES_PER_CLASS * PAGE;
+const SLAB_BYTES: usize = SLAB_HOMES * SIZE_CLASSES * CLASS_BYTES;
+const SLAB_WORDS: usize = CLASS_BYTES / UNIT / 64;
 
 #[repr(align(4096))]
 struct SlabStorage(UnsafeCell<[u8; SLAB_BYTES]>);
@@ -65,9 +67,10 @@ impl SmallAllocations {
     fn slot(&self, layout: Layout, reserve: bool) -> Option<*mut u8> {
         let (cpu, class) = self.class(layout)?;
         let size = UNIT << class;
-        let slots = PAGE / size;
+        let slots = CLASS_BYTES / size;
         for (index, word) in self.homes[cpu].used[class][..slots.div_ceil(64)].iter().enumerate() {
-            let valid = u64::MAX >> (64 - slots.min(64));
+            let remaining = slots - index * 64;
+            let valid = u64::MAX >> (64 - remaining.min(64));
             let mut used = word.load(Ordering::Relaxed);
             loop {
                 let free = !used & valid;
@@ -79,8 +82,8 @@ impl SmallAllocations {
                         Err(now) => { used = now; continue; }
                     }
                 }
-                let page = (cpu * SIZE_CLASSES + class) * PAGE;
-                return Some(self.storage.0.get().cast::<u8>().wrapping_add(page + (64 * index + bit) * size));
+                let base = (cpu * SIZE_CLASSES + class) * CLASS_BYTES;
+                return Some(self.storage.0.get().cast::<u8>().wrapping_add(base + (64 * index + bit) * size));
             }
         }
         None
@@ -89,10 +92,10 @@ impl SmallAllocations {
     fn release(&self, pointer: *mut u8) -> bool {
         let offset = (pointer as usize).wrapping_sub(self.storage.0.get() as usize);
         if offset >= SLAB_BYTES { return false; }
-        let page = offset / PAGE;
-        let class = page % SIZE_CLASSES;
-        let slot = (offset % PAGE) / (UNIT << class);
-        self.homes[page / SIZE_CLASSES].used[class][slot / 64].fetch_and(!(1 << (slot % 64)), Ordering::Release);
+        let region = offset / CLASS_BYTES;
+        let class = region % SIZE_CLASSES;
+        let slot = (offset % CLASS_BYTES) / (UNIT << class);
+        self.homes[region / SIZE_CLASSES].used[class][slot / 64].fetch_and(!(1 << (slot % 64)), Ordering::Release);
         true
     }
 
@@ -216,7 +219,7 @@ impl BootstrapHeap {
             self.small.used_bytes() + occupied_bytes(&state.used)
                 + state
                     .regions()
-                    .map(|r| occupied_bytes(&r.used))
+                    .map(|r| r.allocated_units * UNIT)
                     .sum::<usize>()
         })
     }

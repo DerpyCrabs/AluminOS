@@ -29,6 +29,8 @@ pub struct FileState {
     pub readable: bool,
     pub writable: bool,
     pub size: u64,
+    pub write_buf: Vec<u8>,
+    pub write_buf_offset: u64,
 }
 pub enum NtObject {
     Event {
@@ -174,6 +176,9 @@ impl NtSyncEngine {
             return Err(NtError::InvalidHandle);
         };
         *signaled = true;
+        if e.waiters.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = if *manual_reset { usize::MAX } else { 1 };
         let candidates = e.waiters.clone();
         Ok(self.dispatch(candidates, limit))
@@ -215,6 +220,9 @@ impl NtSyncEngine {
             return Ok(Vec::new());
         }
         *owner_tid = None;
+        if e.waiters.is_empty() {
+            return Ok(Vec::new());
+        }
         let candidates = e.waiters.clone();
         Ok(self.dispatch(candidates, 1))
     }
@@ -241,6 +249,9 @@ impl NtSyncEngine {
             .checked_add(n)
             .filter(|c| c <= max_count)
             .ok_or(NtError::LimitExceeded)?;
+        if e.waiters.is_empty() {
+            return Ok((prev, Vec::new()));
+        }
         let candidates = e.waiters.clone();
         Ok((prev, self.dispatch(candidates, n as usize)))
     }
@@ -299,6 +310,8 @@ impl NtSyncEngine {
             readable,
             writable,
             size,
+            write_buf: Vec::new(),
+            write_buf_offset: 0,
         }))
     }
     pub fn file_mut(&mut self, h: u64) -> Option<&mut FileState> {
@@ -306,6 +319,24 @@ impl NtSyncEngine {
             NtObject::File(file) => Some(file),
             _ => None,
         }
+    }
+    pub fn dirty_file_handles(&self) -> Vec<u64> {
+        self.table
+            .iter_handles()
+            .filter_map(|(h, e)| match &e.object {
+                NtObject::File(f) if !f.write_buf.is_empty() => Some(h),
+                _ => None,
+            })
+            .collect()
+    }
+    pub fn dirty_file_handles_for_path(&self, path: &str) -> Vec<u64> {
+        self.table
+            .iter_handles()
+            .filter_map(|(h, e)| match &e.object {
+                NtObject::File(f) if !f.write_buf.is_empty() && f.path == path => Some(h),
+                _ => None,
+            })
+            .collect()
     }
 
     fn poll(&mut self, handles: &[u64], all: bool, tid: u64) -> WaitPoll {
@@ -356,6 +387,9 @@ impl NtSyncEngine {
         }))
     }
     fn take_completion(&mut self, handles: &[u64], all: bool, tid: u64) -> Option<u32> {
+        if self.completed.is_empty() {
+            return None;
+        }
         let (request, status) = self.completed.remove(&tid)?;
         (request.handles == handles && request.all == all).then_some(status)
     }
@@ -415,6 +449,9 @@ impl NtSyncEngine {
         }
     }
     fn clear_request(&mut self, tid: u64) -> Option<Request> {
+        if self.requests.is_empty() {
+            return None;
+        }
         let request = self.requests.remove(&tid)?;
         for &h in &request.handles {
             if let Some(e) = self.table.get_mut(h) {
@@ -551,5 +588,63 @@ impl NtSyncEngine {
     }
     pub fn addr_wake_all(&mut self, va: u64) -> Vec<u64> {
         self.addresses.remove(&va).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod write_buffer_tests {
+    use super::NtSyncEngine;
+    use alloc::string::String;
+
+    #[test]
+    fn dirty_file_handle_queries_track_buffered_writes_per_path() {
+        let mut engine = NtSyncEngine::new();
+        let h1 = engine
+            .open_file(String::from("/cache/a.bin"), true, true, 0)
+            .unwrap();
+        let h2 = engine
+            .open_file(String::from("/cache/b.bin"), true, true, 0)
+            .unwrap();
+        assert!(engine.dirty_file_handles().is_empty());
+
+        let f1 = engine.file_mut(h1).unwrap();
+        f1.write_buf_offset = 64;
+        f1.write_buf.extend_from_slice(b"hello");
+        assert_eq!(engine.dirty_file_handles(), alloc::vec![h1]);
+        assert_eq!(
+            engine.dirty_file_handles_for_path("/cache/a.bin"),
+            alloc::vec![h1]
+        );
+        assert!(engine.dirty_file_handles_for_path("/cache/b.bin").is_empty());
+
+        engine.file_mut(h2).unwrap().write_buf.extend_from_slice(b"world");
+        assert_eq!(engine.dirty_file_handles().len(), 2);
+        assert_eq!(
+            engine.dirty_file_handles_for_path("/cache/b.bin"),
+            alloc::vec![h2]
+        );
+
+        engine.file_mut(h1).unwrap().write_buf.clear();
+        assert_eq!(engine.dirty_file_handles(), alloc::vec![h2]);
+    }
+
+    #[test]
+    fn uncontended_sync_fast_paths_signal_and_acquire_without_waiters() {
+        let mut engine = NtSyncEngine::new();
+        let ev = engine.create_event(false, false).unwrap();
+        assert_eq!(engine.probe_wait_one(ev, 1000), super::WaitPoll::Pending);
+        assert!(engine.set_event(ev).unwrap().is_empty());
+        assert_eq!(engine.probe_wait_one(ev, 1000), super::WaitPoll::Ready(0));
+        assert_eq!(engine.probe_wait_one(ev, 1000), super::WaitPoll::Pending);
+
+        let sem = engine.create_semaphore(0, 2).unwrap();
+        assert_eq!(engine.release_semaphore(sem, 2).unwrap(), (0, alloc::vec![]));
+        assert_eq!(engine.probe_wait_one(sem, 1000), super::WaitPoll::Ready(0));
+        assert_eq!(engine.probe_wait_one(sem, 1000), super::WaitPoll::Ready(0));
+        assert_eq!(engine.probe_wait_one(sem, 1000), super::WaitPoll::Pending);
+
+        let mtx = engine.create_mutex(Some(1000)).unwrap();
+        assert!(engine.release_mutex(mtx, 1000).unwrap().is_empty());
+        assert_eq!(engine.probe_wait_one(mtx, 1001), super::WaitPoll::Ready(0));
     }
 }

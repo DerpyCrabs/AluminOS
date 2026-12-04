@@ -1,7 +1,7 @@
 //! Caller-selected eligible homes over the discovered logical CPU topology.
 #![forbid(unsafe_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Placement { eligible: u64, count: usize }
+pub(crate) struct Placement { homes: [u8; 64], count: usize }
 impl Placement {
     /// Default policy: share the owner on one CPU, otherwise exclude it.
     pub(crate) fn new(cpus: usize, owner: usize) -> Option<Self> {
@@ -11,23 +11,91 @@ impl Placement {
     /// homes are reserved, cooperative execution may share the explicit fallback.
     /// The 64-bit ceiling matches WaitDomain; it is not the actual CPU count.
     pub(crate) fn excluding(cpus: usize, reserved: &[usize], fallback: usize) -> Option<Self> {
+        Self::excluding_ranked(cpus, reserved, fallback, |_| 2)
+    }
+    /// Tier-aware worker placement. Prefers higher architectural performance
+    /// tiers (P-cores before E-cores) and excludes no-L3 low-power cores
+    /// (tier <= 1) from the general worker pool when L3-backed cores exist.
+    pub(crate) fn excluding_ranked(
+        cpus: usize,
+        reserved: &[usize],
+        fallback: usize,
+        tier_of: impl Fn(usize) -> u8,
+    ) -> Option<Self> {
         if cpus == 0 || cpus > 64 || fallback >= cpus || reserved.iter().any(|id| *id >= cpus) {return None;}
         let mut eligible = u64::MAX >> (64 - cpus);
         for id in reserved {eligible &= !(1u64 << id);}
         if eligible == 0 {eligible = 1u64 << fallback;}
-        Some(Self { eligible, count: eligible.count_ones() as usize })
+        let mut max_tier = 0u8;
+        let mut scan = eligible;
+        while scan != 0 {
+            let cpu = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            max_tier = max_tier.max(tier_of(cpu));
+        }
+        if max_tier >= 2 {
+            let mut filtered = 0u64;
+            let mut bits = eligible;
+            while bits != 0 {
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if tier_of(cpu) >= 2 {
+                    filtered |= 1u64 << cpu;
+                }
+            }
+            if filtered != 0 {
+                eligible = filtered;
+            }
+        }
+        let mut homes = [0u8; 64];
+        let mut count = 0usize;
+        for target_tier in (0..=max_tier).rev() {
+            let mut bits = eligible;
+            while bits != 0 {
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if tier_of(cpu) == target_tier {
+                    homes[count] = cpu as u8;
+                    count += 1;
+                }
+            }
+        }
+        Some(Self { homes, count })
     }
     pub(crate) fn worker(self, sequence: usize) -> usize {
-        let mut bits = self.eligible;
-        for _ in 0..sequence % self.count {bits &= bits - 1;}
-        bits.trailing_zeros() as usize
+        usize::from(self.homes[sequence % self.count])
     }
 }
 /// Keep the renderer away from the desktop owner. Prefer the last eligible
 /// home so the first worker homes remain available for IO.
+#[cfg(test)]
 pub(crate) fn web_content_home(cpus: usize, owner: usize) -> Option<usize> {
-    let placement = Placement::new(cpus, owner)?;
-    Some(placement.worker(placement.count - 1))
+    web_content_home_ranked(cpus, owner, |_| 2)
+}
+/// Tier-aware renderer home: pick the last eligible CPU in the highest
+/// available performance tier so foreground rendering gets a fast L3-backed
+/// core while leaving the first fast cores free for IO and application tasks.
+pub(crate) fn web_content_home_ranked(
+    cpus: usize,
+    owner: usize,
+    tier_of: impl Fn(usize) -> u8,
+) -> Option<usize> {
+    let placement = Placement::excluding_ranked(cpus, &[owner], owner, &tier_of)?;
+    let max_tier = tier_of(placement.worker(0));
+    let mut chosen = placement.worker(0);
+    for i in 0..placement.count {
+        let cpu = placement.worker(i);
+        if tier_of(cpu) == max_tier {
+            chosen = cpu;
+        }
+    }
+    Some(chosen)
+}
+/// Count L3-backed performance/efficiency CPUs (tier >= 2), falling back to
+/// the total discovered CPU count when no tier differentiation exists.
+pub(crate) fn performance_cpu_count(cpus: usize, tier_of: impl Fn(usize) -> u8) -> usize {
+    let count = (0..cpus).filter(|&cpu| tier_of(cpu) >= 2).count();
+    if count > 0 { count } else { cpus }
 }
 
 /// Per-parent creation policy. Changing it never migrates a running task and
@@ -87,6 +155,26 @@ mod tests {
         for (cpus, owner) in [(0,0),(1,1),(2,2),(65,0)] {
             assert_eq!(Placement::new(cpus, owner), None);
         }
+    }
+    #[test]
+    fn hybrid_topology_prefers_p_cores_and_excludes_no_l3_lpe_cores() {
+        // 6 P-cores (0..6, tier 3), 8 E-cores (6..14, tier 2), 2 LP-E (14..16, tier 1)
+        let tier = |cpu: usize| if cpu < 6 { 3 } else if cpu < 14 { 2 } else { 1 };
+        // WebContent must land on last P-core (cpu 5), never LP-E cpu 15.
+        let web = super::web_content_home_ranked(16, 0, tier).unwrap();
+        assert_eq!(web, 5);
+        // General worker pool excludes owner (0), web (5), and no-L3 LP-E (14, 15).
+        let p = Placement::excluding_ranked(16, &[0, web], 0, tier).unwrap();
+        let cycle: Vec<_> = (0..12).map(|n| p.worker(n)).collect();
+        assert_eq!(cycle, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13]);
+        // First 4 workers are P-cores, and LP-E cores never appear.
+        for n in 0..32 {
+            assert!(p.worker(n) < 14);
+        }
+        assert_eq!(super::performance_cpu_count(16, tier), 14);
+        // Homogeneous systems preserve exact existing behavior.
+        assert_eq!(super::web_content_home_ranked(4, 0, |_| 2), Some(3));
+        assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
     }
 }
 

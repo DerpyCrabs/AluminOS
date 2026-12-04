@@ -129,7 +129,12 @@ impl Interrupts {
         self.pending_flips |= sources.flipped_pipes;
         self.observed_msi = msi;
         if let Some(identity) = sources.render {
-            if self.render_identity.is_some() {return Err(Error::Count);}
+            // Pipelined RCS streaming can retire multiple batches on the same
+            // engine identity before a caller drains take_render(); coalesce
+            // matching identities while still rejecting mismatched ones.
+            if let Some(previous) = self.render_identity {
+                if previous != identity { return Err(Error::Count); }
+            }
             self.render_count = self.render_count.checked_add(1).ok_or(Error::Count)?;
             self.render_identity = Some(identity);
         }

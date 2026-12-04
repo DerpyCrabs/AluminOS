@@ -69,17 +69,48 @@ aluminos_x86_memcpy:
     movq %r10, -8(%rdi,%rdx)
     ret
 .Lcopy_bulk:
+    cmpq $256, %rdx
+    ja .Lcopy_large
+.Lcopy_loop32:
+    movq (%rsi), %rcx
+    movq 8(%rsi), %r8
+    movq 16(%rsi), %r9
+    movq 24(%rsi), %r10
+    movq %rcx, (%rdi)
+    movq %r8, 8(%rdi)
+    movq %r9, 16(%rdi)
+    movq %r10, 24(%rdi)
+    addq $32, %rsi
+    addq $32, %rdi
+    subq $32, %rdx
+    cmpq $32, %rdx
+    ja .Lcopy_loop32
+    movq -32(%rsi,%rdx), %rcx
+    movq -24(%rsi,%rdx), %r8
+    movq -16(%rsi,%rdx), %r9
+    movq -8(%rsi,%rdx), %r10
+    movq %rcx, -32(%rdi,%rdx)
+    movq %r8, -24(%rdi,%rdx)
+    movq %r9, -16(%rdi,%rdx)
+    movq %r10, -8(%rdi,%rdx)
+    ret
+.Lcopy_large:
+    testl $7, %edi
+    jz .Lcopy_aligned
     movl %edi, %ecx
     negl %ecx
     andl $7, %ecx
     subq %rcx, %rdx
     rep movsb
+.Lcopy_aligned:
     movq %rdx, %rcx
     shrq $3, %rcx
     rep movsq
-    movq %rdx, %rcx
+    movl %edx, %ecx
     andl $7, %ecx
+    jz .Lcopy_large_done
     rep movsb
+.Lcopy_large_done:
     ret
     .cfi_endproc
 .size aluminos_x86_memcpy,.-aluminos_x86_memcpy

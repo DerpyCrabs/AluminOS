@@ -177,7 +177,11 @@ impl Active {
             boot_store::extension_allowed_bounded::<W>(self.retained, mapping)?;
         }
         self.verify_mapping_faults()?;
-        let before = mapping_capture(self.mapping_snapshot)?;
+        let before = if mapping.kind() == MemoryKind::Normal {
+            mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs)
+        } else {
+            mapping_capture(self.mapping_snapshot)?
+        };
         self.check_mapping_state(&before)?;
         let range = Range {
             start: mapping.physical_range().start().get(),
@@ -229,7 +233,11 @@ impl Active {
             Err(_)=>{self._tables=None;return Err("x86 publication failed; owner poisoned".into());}
         };
         let completed=(||->Result<(),Error>{
-            let after = mapping_capture(self.mapping_snapshot)?;
+            let after = if mapping.kind() == MemoryKind::Normal {
+                mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs)
+            } else {
+                mapping_capture(self.mapping_snapshot)?
+            };
             self.check_mapping_state(&after)?;
             if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
                 return Err("x86 controls changed during publication; owner poisoned".into());
@@ -342,14 +350,17 @@ fn mapping_mtrrs(bits: u8) -> Result<transition::cache::Mtrrs, Error> {
         .map(mapping_msr),
     })
 }
-fn mapping_capture(base: Snapshot) -> Result<MappingState, Error> {
+fn mapping_capture_cached_mtrrs(
+    base: Snapshot,
+    mtrrs: &transition::cache::Mtrrs,
+) -> MappingState {
     let (cr0, root, cr4, flags);
     // SAFETY: private readback under the unsafe entry's CPL0/retained-stack contract.
     unsafe {
         core::arch::asm!("mov {}, cr0", "mov {}, cr3", "mov {}, cr4", "pushfq", "pop {}",
         out(reg) cr0, out(reg) root, out(reg) cr4, out(reg) flags);
     }
-    Ok(MappingState {
+    MappingState {
         snapshot: Snapshot {
             cr0,
             cr4,
@@ -359,8 +370,12 @@ fn mapping_capture(base: Snapshot) -> Result<MappingState, Error> {
         },
         root,
         flags,
-        mtrrs: mapping_mtrrs(base.physical_bits)?,
-    })
+        mtrrs: mtrrs.clone(),
+    }
+}
+fn mapping_capture(base: Snapshot) -> Result<MappingState, Error> {
+    let mtrrs = mapping_mtrrs(base.physical_bits)?;
+    Ok(mapping_capture_cached_mtrrs(base, &mtrrs))
 }
 fn device_cache(mtrrs: &transition::cache::Mtrrs, pat: u64, range: Range) -> Result<(), Error> {
     if (pat >> 24) & 255 != 0 {
