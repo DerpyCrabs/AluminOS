@@ -160,6 +160,9 @@ const HMOD_WININET: u64 = 0x7FFF_001B_0000;
 const HMOD_WLDAP32: u64 = 0x7FFF_001C_0000;
 const HMOD_SECUR32: u64 = 0x7FFF_001D_0000;
 const HMOD_SECURITY: u64 = 0x7FFF_001E_0000;
+const HMOD_WINHTTP: u64 = 0x7FFF_001F_0000;
+const HMOD_USERENV: u64 = 0x7FFF_0020_0000;
+const HMOD_RPCRT4: u64 = 0x7FFF_0021_0000;
 
 const EXTRA_MODULES: &[(&str, u64)] = &[
     ("shell32.dll", HMOD_SHELL32),
@@ -182,6 +185,9 @@ const EXTRA_MODULES: &[(&str, u64)] = &[
     ("wldap32.dll", HMOD_WLDAP32),
     ("secur32.dll", HMOD_SECUR32),
     ("security.dll", HMOD_SECURITY),
+    ("winhttp.dll", HMOD_WINHTTP),
+    ("userenv.dll", HMOD_USERENV),
+    ("rpcrt4.dll", HMOD_RPCRT4),
 ];
 
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x1000);
@@ -2879,6 +2885,8 @@ fn retire_process(env: &HostEnv) {
     crate::win64_sysinfo_fs::reset_process_state();
     crate::win64_crypto::reset_process_state();
     crate::win64_cp2077::reset_process_state();
+    crate::win64_geekbench::reset_process_state();
+    crate::win64_winhttp::reset_process_state();
 
     clear_pf_handler();
     clear_seh_handlers();
@@ -4077,6 +4085,10 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
     let Some(api) = win32_api else {
         return Cp2077Api::lookup(dll, name)
             .map(crate::win64_cp2077::resolve_cp2077_symbol)
+            .or_else(|| {
+                aluminos_win64::geekbench_abi::GeekbenchApi::lookup(dll, name)
+                    .map(crate::win64_geekbench::resolve_geekbench_symbol)
+            })
             .or_else(|| crate::win64_cp2077::extra_symbol(dll, name));
     };
     Some(match api {
@@ -4262,8 +4274,8 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::CreateDirectoryW => crate::win64_cp2077::create_directory_w as *const () as u64,
         Win32Api::GetFileAttributesA => win32_get_file_attributes_a as *const () as u64,
         Win32Api::GetFileAttributesW => win32_get_file_attributes_w as *const () as u64,
-        Win32Api::FindFirstFileA => win32_invalid_handle_2 as *const () as u64,
-        Win32Api::FindNextFileA => win32_zero_2 as *const () as u64,
+        Win32Api::FindFirstFileA => crate::win64_geekbench::FindFirstFileA as *const () as u64,
+        Win32Api::FindNextFileA => crate::win64_geekbench::FindNextFileA as *const () as u64,
         Win32Api::FindClose => crate::win64_cp2077::find_close_address(),
         Win32Api::DeleteFileA => crate::win64_cp2077::delete_file_a as *const () as u64,
         Win32Api::SetEndOfFile => win32_set_end_of_file as *const () as u64,
@@ -6755,10 +6767,6 @@ fn win32_zero_5(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> u32 {
 
 fn win32_zero_6(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u32 {
     0
-}
-
-fn win32_invalid_handle_2(_a: u64, _b: u64) -> u64 {
-    INVALID_HANDLE_VALUE
 }
 
 fn win32_reg_not_found_5(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> u32 {
@@ -10696,6 +10704,65 @@ pub(crate) mod cp2077 {
             0,
         )
     }
+    pub fn thread_id_for_handle(handle: u64) -> Option<u32> {
+        SYNC_ENGINE
+            .lock()
+            .as_ref()?
+            .get_thread_id(handle)
+            .ok()
+            .map(|tid| tid as u32)
+    }
+    pub fn get_affinity(thread: u64, active_mask: u64) -> u64 {
+        ACTIVE
+            .lock()
+            .as_ref()
+            .and_then(|p| p.affinity_masks.get(&thread).copied())
+            .unwrap_or(active_mask)
+    }
+    pub fn spawn_thread(entry: u64, param: u64) -> u64 {
+        spawn_win64_thread(entry, param, ptr::null_mut(), 0, 0)
+    }
+    pub fn open_win32_file_path(path: &str, access: u32, disp: u32) -> u64 {
+        open_win32_file(path, access, disp)
+    }
+    pub fn copy_file(teb: u64, src_win: &str, dst_win: &str, fail_if_exists: bool) -> u32 {
+        let Ok(backend) = get_backend() else {
+            win32_set_last_error_teb(teb, 2);
+            return 0;
+        };
+        let src = resolve_ext4_for_open(backend, &normalize_win_path(src_win), false);
+        let dst = resolve_ext4_for_open(backend, &normalize_win_path(dst_win), true);
+        flush_win32_files_for_path(&src);
+        flush_win32_files_for_path(&dst);
+        if fail_if_exists && backend.path_metadata(dst.as_bytes(), true).is_ok() {
+            win32_set_last_error_teb(teb, 80); // ERROR_FILE_EXISTS
+            return 0;
+        }
+        let Some(bytes) = read_ext4_file_opt(src_win) else {
+            win32_set_last_error_teb(teb, 2);
+            return 0;
+        };
+        evict_open_read_files_for_path(&dst);
+        if write_ext4_file_opt(dst_win, &bytes) {
+            win32_set_last_error_teb(teb, 0);
+            1
+        } else {
+            win32_set_last_error_teb(teb, 5);
+            0
+        }
+    }
+    pub fn current_dir() -> String {
+        ACTIVE
+            .lock()
+            .as_ref()
+            .map(|p| p.current_dir.clone())
+            .unwrap_or_else(|| String::from(r"C:\"))
+    }
+    pub fn now_ns() -> u64 {
+        HOST_ENV
+            .get()
+            .map_or(0, |env| Host::now_ns(env.host))
+    }
 }
 
 #[cfg(test)]
@@ -10840,6 +10907,21 @@ mod cp2077_resolution_tests {
             assert_eq!(resolve_win32_ordinal(dll, ordinal), Some(handler));
         }
         assert_eq!(resolve_win32_ordinal("hid.dll", 9), None);
+        for (dll, symbol) in [
+            ("winhttp.dll", "WinHttpOpen"),
+            ("winhttp.dll", "WinHttpSendRequest"),
+            ("winhttp.dll", "WinHttpQueryHeaders"),
+            ("userenv.dll", "GetUserProfileDirectoryW"),
+            ("rpcrt4.dll", "UuidCreate"),
+            ("api-ms-win-core-path-l1-1-0.dll", "PathCchSkipRoot"),
+            ("kernel32.dll", "GetActiveProcessorCount"),
+            ("ntdll.dll", "RtlGetVersion"),
+        ] {
+            assert!(
+                resolve_win32_symbol(dll, symbol).is_some(),
+                "missing Geekbench handler for {dll}!{symbol}"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,1868 @@
+//! Additional Win32 entry points used by Geekbench 7.
+#![forbid(unsafe_code)]
+#![allow(non_snake_case)]
+
+use crate::arch::win64::win64_fn;
+use crate::win64_cp2077::{
+    WSASetLastError, ansi, copy, cpu_count, cpu_mask, fail, get, kernel, put, wide, write_ansi,
+    write_text,
+};
+use crate::win64_runtime::cp2077 as rt;
+use crate::win64_sync_once::{CreateWaitableTimerExW, OpenEventW, SetWaitableTimer};
+use crate::win64_winhttp;
+use alloc::{format, string::String, vec::Vec};
+use aluminos_win64::geekbench_abi::GeekbenchApi;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
+const PROFILE_DIR: &str = r"C:\home\browser\win64";
+const COMPUTER_NAME: &str = "ALUMINOS";
+const POWER_PLAN_NAME: &str = "High performance";
+// GUID_MIN_POWER_SAVINGS {8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C}
+const HIGH_PERF_GUID: [u8; 16] = [
+    0xda, 0x7f, 0x5e, 0x8c, 0xbf, 0xe8, 0x96, 0x4a, 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c,
+];
+
+static EXEC_STATE: AtomicU32 = AtomicU32::new(0x8000_0000);
+static NEXT_JOB_HANDLE: AtomicU64 = AtomicU64::new(0x4500_0001);
+static NEXT_WAIT_HANDLE: AtomicU64 = AtomicU64::new(0x4510_0001);
+static PROCESS_START_FILETIME: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reset_process_state() {
+    EXEC_STATE.store(0x8000_0000, Ordering::Release);
+    NEXT_JOB_HANDLE.store(0x4500_0001, Ordering::Release);
+    NEXT_WAIT_HANDLE.store(0x4510_0001, Ordering::Release);
+    PROCESS_START_FILETIME.store(0, Ordering::Release);
+}
+
+fn process_creation_filetime() -> u64 {
+    let existing = PROCESS_START_FILETIME.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
+    let now = rt::clock();
+    match PROCESS_START_FILETIME.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => now,
+        Err(prev) => prev,
+    }
+}
+
+fn fill_times(creation: u64, exit: u64, kernel_time: u64, user_time: u64) -> u32 {
+    let created = process_creation_filetime();
+    let now = rt::clock();
+    let elapsed = now.saturating_sub(created);
+    put(creation, created);
+    put(exit, 0u64);
+    put(kernel_time, elapsed / 16);
+    put(user_time, elapsed);
+    1
+}
+
+fn read_wide_units_opt(ptr: u64, len: i32) -> Option<Vec<u16>> {
+    if ptr == 0 {
+        return if len == 0 { Some(Vec::new()) } else { None };
+    }
+    let mut out = Vec::new();
+    if len < 0 {
+        for i in 0..32768u64 {
+            let ch = get::<u16>(ptr + i * 2)?;
+            if ch == 0 {
+                break;
+            }
+            out.push(ch);
+        }
+    } else {
+        let count = (len as usize).min(32768);
+        out.reserve(count);
+        for i in 0..count {
+            out.push(get::<u16>(ptr + (i * 2) as u64)?);
+        }
+    }
+    Some(out)
+}
+
+fn fold_u16_ascii(ch: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&ch) {
+        ch - 32
+    } else {
+        ch
+    }
+}
+
+fn skip_root_offset(units: &[u16]) -> Option<usize> {
+    if units.is_empty() {
+        return None;
+    }
+    let is_sep = |c: u16| c == b'\\' as u16 || c == b'/' as u16;
+    // Extended-length prefix: \\?\X:\ or \\?\UNC\server\share\
+    if units.len() >= 4
+        && units[0] == b'\\' as u16
+        && units[1] == b'\\' as u16
+        && units[2] == b'?' as u16
+        && units[3] == b'\\' as u16
+    {
+        if units.len() >= 8
+            && units[4].eq(&('U' as u16))
+            && units[5].eq(&('N' as u16))
+            && units[6].eq(&('C' as u16))
+            && units[7] == b'\\' as u16
+        {
+            let rest = &units[8..];
+            let s1 = rest.iter().position(|&c| is_sep(c))?;
+            let after_server = &rest[s1 + 1..];
+            let s2 = after_server
+                .iter()
+                .position(|&c| is_sep(c))
+                .map(|i| i + 1)
+                .unwrap_or(after_server.len());
+            return Some(8 + s1 + 1 + s2);
+        }
+        if units.len() >= 6 && units[5] == b':' as u16 {
+            return Some(if units.get(6).copied().is_some_and(is_sep) {
+                7
+            } else {
+                6
+            });
+        }
+    }
+    // Drive root: X:\ or X:
+    if units.len() >= 2
+        && ((b'A' as u16..=b'Z' as u16).contains(&units[0])
+            || (b'a' as u16..=b'z' as u16).contains(&units[0]))
+        && units[1] == b':' as u16
+    {
+        return Some(if units.get(2).copied().is_some_and(is_sep) {
+            3
+        } else {
+            2
+        });
+    }
+    // UNC root: \\server\share\
+    if units.len() >= 2 && is_sep(units[0]) && is_sep(units[1]) {
+        let rest = &units[2..];
+        let s1 = rest.iter().position(|&c| is_sep(c))?;
+        let after_server = &rest[s1 + 1..];
+        let s2 = after_server
+            .iter()
+            .position(|&c| is_sep(c))
+            .map(|i| i + 1)
+            .unwrap_or(after_server.len());
+        return Some(2 + s1 + 1 + s2);
+    }
+    // Leading separator: \ or /
+    if is_sep(units[0]) {
+        return Some(1);
+    }
+    None
+}
+
+fn fill_version_info_w(info: u64) -> bool {
+    let Some(size) = get::<u32>(info) else {
+        return false;
+    };
+    if size < 276 {
+        return false;
+    }
+    put(info + 4, 10u32); // dwMajorVersion
+    put(info + 8, 0u32); // dwMinorVersion
+    put(info + 12, 19045u32); // dwBuildNumber
+    put(info + 16, 2u32); // VER_PLATFORM_WIN32_NT
+    put(info + 20, 0u16); // szCSDVersion = ""
+    if size >= 284 {
+        put(info + 276, 0u16); // wServicePackMajor
+        put(info + 278, 0u16); // wServicePackMinor
+        put(info + 280, 0u16); // wSuiteMask
+        put(info + 282, 1u8); // VER_NT_WORKSTATION
+        put(info + 283, 0u8);
+    }
+    true
+}
+
+fn write_find_data_a(data: u64, name: &str, attr: u32, len: u64) -> bool {
+    put(data, [0u8; 320]);
+    put(data, attr);
+    put(data + 4, DEFAULT_FILETIME);
+    put(data + 12, DEFAULT_FILETIME);
+    put(data + 20, DEFAULT_FILETIME);
+    put(data + 28, (len >> 32) as u32);
+    put(data + 32, len as u32);
+    write_ansi(name, data + 44, 260) != 0
+}
+
+fn search_file_candidate(search_dirs: Option<&str>, file_name: &str, ext: Option<&str>) -> Option<String> {
+    let target = if let Some(ext) = ext.filter(|e| !e.is_empty()) {
+        if file_name.contains('.') {
+            String::from(file_name)
+        } else {
+            format!("{file_name}{ext}")
+        }
+    } else {
+        String::from(file_name)
+    };
+    let mut dirs = Vec::new();
+    if let Some(list) = search_dirs.filter(|s| !s.is_empty()) {
+        for part in list.split(';') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                dirs.push(String::from(trimmed));
+            }
+        }
+    } else {
+        dirs.push(rt::current_dir());
+        dirs.push(String::from(r"C:\Windows\System32"));
+        dirs.push(String::from(r"C:\Windows"));
+    }
+    for dir in dirs {
+        let sep = if dir.ends_with('\\') || dir.ends_with('/') {
+            ""
+        } else {
+            "\\"
+        };
+        let candidate = format!("{dir}{sep}{target}");
+        if rt::file_metadata(&candidate).is_some() {
+            return Some(candidate);
+        }
+    }
+    if rt::file_metadata(&target).is_some() {
+        return Some(target);
+    }
+    None
+}
+
+win64_fn! {
+// --- CPU / Topology / Threading ---
+fn GetActiveProcessorCount(group_number: u16) -> u32 {
+    let n = cpu_count();
+    match group_number {
+        0xffff => n as u32,
+        0 => n.min(64) as u32,
+        _ => fail(87),
+    }
+}
+
+fn GetActiveProcessorGroupCount() -> u16 {
+    cpu_count().div_ceil(64).max(1) as u16
+}
+
+fn GetMaximumProcessorCount(group_number: u16) -> u32 {
+    GetActiveProcessorCount(group_number)
+}
+
+fn GetMaximumProcessorGroupCount() -> u16 {
+    GetActiveProcessorGroupCount()
+}
+
+fn GetProcessGroupAffinity(_proc: u64, group_count_ptr: u64, group_array: u64) -> u32 {
+    let Some(cap) = get::<u16>(group_count_ptr) else {
+        return fail(87);
+    };
+    let groups = cpu_count().div_ceil(64).max(1) as u16;
+    put(group_count_ptr, groups);
+    if cap < groups || group_array == 0 {
+        return fail(122);
+    }
+    for i in 0..groups {
+        put(group_array + u64::from(i) * 2, i);
+    }
+    1
+}
+
+fn GetThreadGroupAffinity(thread: u64, affinity_ptr: u64) -> u32 {
+    if affinity_ptr == 0 {
+        return fail(87);
+    }
+    let key = if thread == u64::MAX - 1 {
+        u64::from(rt::tid())
+    } else {
+        thread
+    };
+    let active = cpu_mask(cpu_count().min(64));
+    let mask = kernel(|_| rt::get_affinity(key, active));
+    put(affinity_ptr, [0u8; 16]);
+    put(affinity_ptr, mask);
+    put(affinity_ptr + 8, 0u16);
+    1
+}
+
+fn SetThreadGroupAffinity(thread: u64, group_affinity: u64, prev_group_affinity: u64) -> u32 {
+    let (Some(mask), Some(group)) = (get::<u64>(group_affinity), get::<u16>(group_affinity + 8))
+    else {
+        return fail(87);
+    };
+    if group != 0 || mask == 0 {
+        return fail(87);
+    }
+    let key = if thread == u64::MAX - 1 {
+        u64::from(rt::tid())
+    } else {
+        thread
+    };
+    let active = cpu_mask(cpu_count().min(64));
+    let effective = mask & active;
+    if effective == 0 {
+        return fail(87);
+    }
+    let prev = kernel(|_| rt::affinity(key, effective, active));
+    if prev == 0 {
+        return fail(87);
+    }
+    if prev_group_affinity != 0 {
+        put(prev_group_affinity, [0u8; 16]);
+        put(prev_group_affinity, prev);
+        put(prev_group_affinity + 8, 0u16);
+    }
+    1
+}
+
+fn GetNumaHighestNodeNumber(highest_node: u64) -> u32 {
+    if highest_node == 0 {
+        return fail(87);
+    }
+    put(highest_node, 0u32);
+    1
+}
+
+fn GetNumaNodeProcessorMask(node: u8, mask_ptr: u64) -> u32 {
+    if mask_ptr == 0 || node != 0 {
+        return fail(87);
+    }
+    put(mask_ptr, cpu_mask(cpu_count().min(64)));
+    1
+}
+
+fn GetThreadId(thread: u64) -> u32 {
+    if thread == u64::MAX - 1 {
+        return rt::tid();
+    }
+    match kernel(|_| rt::thread_id_for_handle(thread)) {
+        Some(tid) => tid,
+        None => fail(6),
+    }
+}
+
+fn GetThreadTimes(
+    _thread: u64,
+    creation: u64,
+    exit: u64,
+    kernel_time: u64,
+    user_time: u64,
+) -> u32 {
+    fill_times(creation, exit, kernel_time, user_time)
+}
+
+fn GetProcessTimes(
+    _proc: u64,
+    creation: u64,
+    exit: u64,
+    kernel_time: u64,
+    user_time: u64,
+) -> u32 {
+    fill_times(creation, exit, kernel_time, user_time)
+}
+
+fn GetProcessIoCounters(_proc: u64, counters: u64) -> u32 {
+    if counters == 0 {
+        return fail(87);
+    }
+    put(counters, [0u64; 6]);
+    1
+}
+
+fn GetLargePageMinimum() -> usize {
+    0
+}
+
+fn GetCurrentThreadStackLimits(low_limit: u64, high_limit: u64) {
+    kernel(|teb| {
+        let base = if teb != 0 { get::<u64>(teb + 8).unwrap_or(0) } else { 0 };
+        let limit = if teb != 0 { get::<u64>(teb + 16).unwrap_or(0) } else { 0 };
+        put(low_limit, limit);
+        put(high_limit, base);
+    });
+}
+
+fn SetPriorityClass(_proc: u64, _class: u32) -> u32 {
+    1
+}
+
+fn GetPriorityClass(_proc: u64) -> u32 {
+    0x0000_0020 // NORMAL_PRIORITY_CLASS
+}
+
+fn SetProcessInformation(_proc: u64, _class: u32, _info: u64, _size: u32) -> u32 {
+    1
+}
+
+fn SetThreadExecutionState(flags: u32) -> u32 {
+    if flags == 0 {
+        EXEC_STATE.load(Ordering::Acquire)
+    } else {
+        EXEC_STATE.swap(flags, Ordering::AcqRel)
+    }
+}
+
+fn SetWaitableTimerEx(
+    handle: u64,
+    due_time: u64,
+    period: i32,
+    completion: u64,
+    arg: u64,
+    _wake_context: u64,
+    _tolerable_delay: u32,
+) -> u32 {
+    SetWaitableTimer(handle, due_time, period, completion, arg, 0)
+}
+
+fn CreateSemaphoreExA(
+    sec: u64,
+    initial: i32,
+    max: i32,
+    name: u64,
+    _flags: u32,
+    _access: u32,
+) -> u64 {
+    rt::semaphore(sec, initial, max, name)
+}
+
+fn OpenMutexW(_access: u32, _inherit: i32, _name: u64) -> u64 {
+    fail(2) as u64
+}
+
+fn QueueUserWorkItem(func: u64, ctx: u64, _flags: u32) -> u32 {
+    if func == 0 {
+        return fail(87);
+    }
+    let handle = kernel(|_| rt::spawn_thread(func, ctx));
+    if handle != 0 {
+        1
+    } else {
+        fail(8)
+    }
+}
+
+fn IsThreadAFiber() -> u32 {
+    0
+}
+
+fn ConvertThreadToFiberEx(_param: u64, _flags: u32) -> u64 {
+    fail(50) as u64
+}
+
+fn DebugBreak() {}
+
+// --- Filesystem / Path / Environment / Console ---
+fn ExpandEnvironmentStringsW(src: u64, dst: u64, size: u32) -> u32 {
+    kernel(|_| {
+        let Some(source) = wide(src) else {
+            return Err(87);
+        };
+        let vars = rt::env_map();
+        let mut text = String::new();
+        let mut tail = source.as_str();
+        while let Some((prefix, token)) = tail.split_once('%') {
+            text.push_str(prefix);
+            let Some((key, rest)) = token.split_once('%') else {
+                text.push('%');
+                tail = token;
+                break;
+            };
+            if let Some((_, value)) = vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                text.push_str(value);
+            } else {
+                text.push('%');
+                text.push_str(key);
+                text.push('%');
+            }
+            tail = rest;
+        }
+        text.push_str(tail);
+        let needed = text.encode_utf16().count() as u32 + 1;
+        if size >= needed && dst != 0 {
+            write_text(&text, dst, size);
+        }
+        Ok(needed)
+    })
+    .unwrap_or_else(fail)
+}
+
+fn CreateFile2(name: u64, access: u32, _share: u32, disp: u32, _ext_params: u64) -> u64 {
+    match kernel(|_| {
+        let Some(path) = wide(name) else {
+            return Err(87u32);
+        };
+        Ok(rt::open_win32_file_path(&path, access, disp))
+    }) {
+        Ok(handle) => handle,
+        Err(code) => {
+            fail(code);
+            u64::MAX
+        }
+    }
+}
+
+fn ReOpenFile(orig: u64, access: u32, _share: u32, _flags: u32) -> u64 {
+    match kernel(|_| {
+        let Some(path) = rt::file_path(orig) else {
+            return Err(6u32);
+        };
+        Ok(rt::open_win32_file_path(&path, access, 3))
+    }) {
+        Ok(handle) => handle,
+        Err(code) => {
+            fail(code);
+            u64::MAX
+        }
+    }
+}
+
+fn CopyFileA(src: u64, dst: u64, fail_if_exists: u32) -> u32 {
+    kernel(|teb| {
+        let (Some(s), Some(d)) = (ansi(src), ansi(dst)) else {
+            return Err(87u32);
+        };
+        Ok(rt::copy_file(teb, &s, &d, fail_if_exists != 0))
+    })
+    .unwrap_or_else(fail)
+}
+
+fn CopyFile2(src: u64, dst: u64, params: u64) -> i32 {
+    let flags = if params != 0 {
+        get::<u32>(params + 4).unwrap_or(0)
+    } else {
+        0
+    };
+    let ok = kernel(|teb| {
+        let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
+            return Err(-2147024809i32);
+        };
+        Ok(rt::copy_file(teb, &s, &d, (flags & 1) != 0))
+    });
+    match ok {
+        Ok(v) if v != 0 => 0,
+        Ok(_) => (0x8007_0000u32 | 2u32) as i32,
+        Err(hr) => hr,
+    }
+}
+
+fn MoveFileExA(src: u64, dst: u64, flags: u32) -> u32 {
+    kernel(|teb| {
+        let (Some(s), Some(d)) = (ansi(src), ansi(dst)) else {
+            return Err(87u32);
+        };
+        Ok(rt::move_file(teb, &s, &d, (flags & 1) != 0))
+    })
+    .unwrap_or_else(fail)
+}
+
+pub(crate) fn FindFirstFileA(pattern: u64, data: u64) -> u64 {
+    FindFirstFileExA(pattern, 0, data, 0, 0, 0)
+}
+
+fn FindFirstFileExA(
+    path: u64,
+    level: u32,
+    data: u64,
+    op: u32,
+    _filter: u64,
+    _flags: u32,
+) -> u64 {
+    if data == 0 || level > 1 || op != 0 {
+        fail(87);
+        return u64::MAX;
+    }
+    let Some(handle) = kernel(|_| ansi(path).and_then(|p| rt::find_files(&p))) else {
+        fail(2);
+        return u64::MAX;
+    };
+    if FindNextFileA(handle, data) == 0 {
+        kernel(|_| rt::find_close(handle));
+        return u64::MAX;
+    }
+    handle
+}
+
+pub(crate) fn FindNextFileA(handle: u64, data: u64) -> u32 {
+    if data == 0 {
+        return fail(87);
+    }
+    let ok = kernel(|_| {
+        let Some((name, attr, len)) = rt::find_next(handle) else {
+            return false;
+        };
+        write_find_data_a(data, &name, attr, len)
+    });
+    if ok { 1 } else { fail(18) }
+}
+
+fn GetLongPathNameW(short_path: u64, long_path: u64, cch: u32) -> u32 {
+    kernel(|_| {
+        let Some(path) = wide(short_path).filter(|s| !s.is_empty()) else {
+            return Err(87);
+        };
+        let len = path.encode_utf16().count() as u32;
+        if long_path == 0 || cch <= len {
+            return Ok(len + 1);
+        }
+        write_text(&path, long_path, cch);
+        Ok(len)
+    })
+    .unwrap_or_else(fail)
+}
+
+fn GetShortPathNameW(long_path: u64, short_path: u64, cch: u32) -> u32 {
+    GetLongPathNameW(long_path, short_path, cch)
+}
+
+fn GetDiskFreeSpaceA(_path: u64, sectors: u64, bytes: u64, free: u64, total: u64) -> u32 {
+    put(sectors, 8u32);
+    put(bytes, 512u32);
+    put(free, 1u32 << 24);
+    put(total, 1u32 << 25);
+    1
+}
+
+fn GetDiskFreeSpaceExA(_path: u64, available: u64, total: u64, free: u64) -> u32 {
+    put(available, 64u64 << 30);
+    put(total, 128u64 << 30);
+    put(free, 64u64 << 30);
+    1
+}
+
+fn GetVolumePathNameW(file_name: u64, volume_path: u64, cch: u32) -> u32 {
+    if file_name == 0 || volume_path == 0 {
+        return fail(87);
+    }
+    if cch < 4 {
+        return fail(122);
+    }
+    write_text("C:\\", volume_path, cch);
+    1
+}
+
+fn GetLogicalDriveStringsW(buf_len: u32, buf: u64) -> u32 {
+    let units: [u16; 5] = [b'C' as u16, b':' as u16, b'\\' as u16, 0, 0];
+    if buf == 0 || buf_len < 5 {
+        return 5;
+    }
+    copy(buf, &units);
+    4
+}
+
+fn FindFirstVolumeW(_buf: u64, _len: u32) -> u64 {
+    fail(18);
+    u64::MAX
+}
+
+fn FindNextVolumeW(_h: u64, _buf: u64, _len: u32) -> u32 {
+    fail(18)
+}
+
+fn FindVolumeClose(_h: u64) -> u32 {
+    1
+}
+
+fn GetVolumePathNamesForVolumeNameW(
+    _vol: u64,
+    _buf: u64,
+    _len: u32,
+    ret_len: u64,
+) -> u32 {
+    put(ret_len, 0u32);
+    fail(2)
+}
+
+fn SearchPathA(
+    path: u64,
+    file_name: u64,
+    ext: u64,
+    buf_len: u32,
+    buf: u64,
+    file_part: u64,
+) -> u32 {
+    kernel(|_| {
+        let Some(name) = ansi(file_name).filter(|s| !s.is_empty()) else {
+            return Err(87);
+        };
+        let dirs = if path != 0 { ansi(path) } else { None };
+        let extension = if ext != 0 { ansi(ext) } else { None };
+        let Some(found) = search_file_candidate(dirs.as_deref(), &name, extension.as_deref())
+        else {
+            return Err(2);
+        };
+        let len = found.len() as u32;
+        if buf == 0 || buf_len <= len {
+            return Ok(len + 1);
+        }
+        write_ansi(&found, buf, buf_len);
+        if file_part != 0 {
+            let off = found.rfind(|c| c == '\\' || c == '/').map_or(0, |i| i + 1);
+            put(file_part, buf + off as u64);
+        }
+        Ok(len)
+    })
+    .unwrap_or_else(fail)
+}
+
+fn SearchPathW(
+    path: u64,
+    file_name: u64,
+    ext: u64,
+    buf_len: u32,
+    buf: u64,
+    file_part: u64,
+) -> u32 {
+    kernel(|_| {
+        let Some(name) = wide(file_name).filter(|s| !s.is_empty()) else {
+            return Err(87);
+        };
+        let dirs = if path != 0 { wide(path) } else { None };
+        let extension = if ext != 0 { wide(ext) } else { None };
+        let Some(found) = search_file_candidate(dirs.as_deref(), &name, extension.as_deref())
+        else {
+            return Err(2);
+        };
+        let len = found.encode_utf16().count() as u32;
+        if buf == 0 || buf_len <= len {
+            return Ok(len + 1);
+        }
+        write_text(&found, buf, buf_len);
+        if file_part != 0 {
+            let off = found
+                .rfind(|c| c == '\\' || c == '/')
+                .map_or(0, |i| found[..=i].encode_utf16().count());
+            put(file_part, buf + (off * 2) as u64);
+        }
+        Ok(len)
+    })
+    .unwrap_or_else(fail)
+}
+
+fn CompareStringOrdinal(s1: u64, len1: i32, s2: u64, len2: i32, ignore_case: u32) -> i32 {
+    let Some(res) = kernel(|_| {
+        let a = read_wide_units_opt(s1, len1)?;
+        let b = read_wide_units_opt(s2, len2)?;
+        let fold = ignore_case != 0;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let lx = if fold { fold_u16_ascii(x) } else { x };
+            let ly = if fold { fold_u16_ascii(y) } else { y };
+            if lx < ly {
+                return Some(1); // CSTR_LESS_THAN
+            }
+            if lx > ly {
+                return Some(3); // CSTR_GREATER_THAN
+            }
+        }
+        Some(if a.len() < b.len() {
+            1
+        } else if a.len() > b.len() {
+            3
+        } else {
+            2 // CSTR_EQUAL
+        })
+    }) else {
+        fail(87);
+        return 0;
+    };
+    res
+}
+
+fn PathCchSkipRoot(path: u64, root_end_out: u64) -> i32 {
+    const E_INVALIDARG: i32 = -2147024809;
+    if path == 0 || root_end_out == 0 {
+        return E_INVALIDARG;
+    }
+    kernel(|_| {
+        let Some(units) = read_wide_units_opt(path, -1) else {
+            put(root_end_out, 0u64);
+            return E_INVALIDARG;
+        };
+        let Some(offset) = skip_root_offset(&units) else {
+            put(root_end_out, 0u64);
+            return E_INVALIDARG;
+        };
+        put(root_end_out, path + (offset * 2) as u64);
+        0 // S_OK
+    })
+}
+
+fn GetComputerNameA(buf: u64, size_ptr: u64) -> u32 {
+    let Some(cap) = get::<u32>(size_ptr) else {
+        return fail(87);
+    };
+    let needed = COMPUTER_NAME.len() as u32 + 1;
+    if buf == 0 || cap < needed {
+        put(size_ptr, needed);
+        return fail(234); // ERROR_MORE_DATA
+    }
+    write_ansi(COMPUTER_NAME, buf, cap);
+    put(size_ptr, COMPUTER_NAME.len() as u32);
+    1
+}
+
+fn FlushViewOfFile(_base: u64, _bytes: usize) -> u32 {
+    1
+}
+
+fn LockFile(_h: u64, _off_lo: u32, _off_hi: u32, _len_lo: u32, _len_hi: u32) -> u32 {
+    1
+}
+
+fn UnlockFile(_h: u64, _off_lo: u32, _off_hi: u32, _len_lo: u32, _len_hi: u32) -> u32 {
+    1
+}
+
+fn NeedCurrentDirectoryForExePathW(_exe: u64) -> u32 {
+    1
+}
+
+fn SetFileCompletionNotificationModes(_h: u64, _flags: u8) -> u32 {
+    1
+}
+
+fn CancelSynchronousIo(_thread: u64) -> u32 {
+    fail(1168) // ERROR_NOT_FOUND
+}
+
+fn ReadDirectoryChangesW(
+    _dir: u64,
+    _buf: u64,
+    _len: u32,
+    _watch_subtree: u32,
+    _filter: u32,
+    _bytes: u64,
+    _overlapped: u64,
+    _completion: u64,
+) -> u32 {
+    fail(50)
+}
+
+// --- Console ---
+fn GetConsoleScreenBufferInfo(_h: u64, info: u64) -> u32 {
+    if info == 0 {
+        return fail(87);
+    }
+    // CONSOLE_SCREEN_BUFFER_INFO (22 bytes)
+    put(info, [120i16, 40i16]); // dwSize
+    put(info + 4, [0i16, 0i16]); // dwCursorPosition
+    put(info + 8, 7u16); // wAttributes
+    put(info + 10, [0i16, 0i16, 119i16, 39i16]); // srWindow
+    put(info + 18, [120i16, 40i16]); // dwMaximumWindowSize
+    1
+}
+
+fn GetConsoleCursorInfo(_h: u64, info: u64) -> u32 {
+    if info == 0 {
+        return fail(87);
+    }
+    put(info, [25u32, 1u32]);
+    1
+}
+
+fn SetConsoleCursorInfo(_h: u64, _info: u64) -> u32 {
+    1
+}
+
+fn SetConsoleCursorPosition(_h: u64, _coord: u32) -> u32 {
+    1
+}
+
+fn FillConsoleOutputCharacterW(_h: u64, _ch: u16, len: u32, _coord: u32, written: u64) -> u32 {
+    put(written, len);
+    1
+}
+
+fn FillConsoleOutputAttribute(_h: u64, _attr: u16, len: u32, _coord: u32, written: u64) -> u32 {
+    put(written, len);
+    1
+}
+
+fn GetConsoleTitleW(buf: u64, size: u32) -> u32 {
+    let title = "AluminOS";
+    if buf == 0 || size <= title.len() as u32 {
+        return 0;
+    }
+    write_text(title, buf, size).saturating_sub(1)
+}
+
+fn SetConsoleTitleW(_title: u64) -> u32 {
+    1
+}
+
+fn WriteConsoleInputW(_h: u64, _buf: u64, len: u32, written: u64) -> u32 {
+    put(written, len);
+    1
+}
+
+fn GenerateConsoleCtrlEvent(_event: u32, _group: u32) -> u32 {
+    1
+}
+
+// --- Version / System / Power ---
+fn GetVersion() -> u32 {
+    // Windows 10.0 build 19045
+    (19045u32 << 16) | 10u32
+}
+
+fn GetVersionExA(info: u64) -> u32 {
+    let Some(size) = get::<u32>(info) else {
+        return fail(87);
+    };
+    if size < 148 {
+        return fail(87);
+    }
+    put(info + 4, 10u32);
+    put(info + 8, 0u32);
+    put(info + 12, 19045u32);
+    put(info + 16, 2u32);
+    put(info + 20, 0u8);
+    if size >= 156 {
+        put(info + 148, 0u16);
+        put(info + 150, 0u16);
+        put(info + 152, 0u16);
+        put(info + 154, 1u8); // VER_NT_WORKSTATION
+        put(info + 155, 0u8);
+    }
+    1
+}
+
+fn GetVersionExW(info: u64) -> u32 {
+    if fill_version_info_w(info) {
+        1
+    } else {
+        fail(87)
+    }
+}
+
+fn RtlGetVersion(info: u64) -> u32 {
+    if fill_version_info_w(info) {
+        0 // STATUS_SUCCESS
+    } else {
+        0xc000_000d // STATUS_INVALID_PARAMETER
+    }
+}
+
+fn RtlNtStatusToDosError(status: u32) -> u32 {
+    match status {
+        0 => 0,
+        0xc000_0008 => 6,
+        0xc000_000d => 87,
+        0xc000_0017 => 8,
+        0xc000_0022 => 5,
+        0xc000_0034 => 2,
+        0xc000_003a => 3,
+        _ => 50,
+    }
+}
+
+fn GetSystemPowerStatus(status: u64) -> u32 {
+    if status == 0 {
+        return fail(87);
+    }
+    // SYSTEM_POWER_STATUS (12 bytes): AC online, no battery
+    put(status, [1u8, 128u8, 255u8, 0u8]);
+    put(status + 4, u32::MAX);
+    put(status + 8, u32::MAX);
+    1
+}
+
+// --- Process / Job / Modules / Snapshot / Pipes / Wait ---
+fn K32EnumProcessModulesEx(
+    _proc: u64,
+    modules_out: u64,
+    cb: u32,
+    needed_out: u64,
+    _filter: u32,
+) -> u32 {
+    if needed_out == 0 {
+        return fail(87);
+    }
+    kernel(|_| {
+        let mods = rt::modules();
+        let needed = (mods.len() * 8) as u32;
+        put(needed_out, needed);
+        if modules_out != 0 {
+            let max_slots = (cb as usize) / 8;
+            for (i, (_, base, _)) in mods.into_iter().take(max_slots).enumerate() {
+                put(modules_out + (i * 8) as u64, base);
+            }
+        }
+        1
+    })
+}
+
+fn Process32First(_snap: u64, _entry: u64) -> u32 {
+    fail(18)
+}
+
+fn Process32Next(_snap: u64, _entry: u64) -> u32 {
+    fail(18)
+}
+
+fn PssCaptureSnapshot(_proc: u64, _flags: u32, _ctx_flags: u32, out: u64) -> u32 {
+    put(out, 0u64);
+    50
+}
+
+fn PssQuerySnapshot(_snap: u64, _class: u32, _buf: u64, _len: u32) -> u32 {
+    50
+}
+
+fn PssFreeSnapshot(_proc: u64, _snap: u64) -> u32 {
+    0
+}
+
+fn CreateJobObjectW(_sec: u64, _name: u64) -> u64 {
+    NEXT_JOB_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn SetInformationJobObject(_job: u64, _class: u32, _info: u64, _len: u32) -> u32 {
+    1
+}
+
+fn AssignProcessToJobObject(_job: u64, _proc: u64) -> u32 {
+    1
+}
+
+fn InitializeProcThreadAttributeList(list: u64, _count: u32, _flags: u32, size: u64) -> u32 {
+    if size == 0 {
+        return fail(87);
+    }
+    let cap = get::<usize>(size).unwrap_or(0);
+    put(size, 64usize);
+    if list == 0 || cap < 64 {
+        return fail(122);
+    }
+    1
+}
+
+fn UpdateProcThreadAttribute(
+    _list: u64,
+    _flags: u32,
+    _attr: usize,
+    _val: u64,
+    _cb: usize,
+    _prev: u64,
+    _ret: u64,
+) -> u32 {
+    1
+}
+
+fn DeleteProcThreadAttributeList(_list: u64) {}
+
+fn CreateNamedPipeA(
+    _name: u64,
+    _open_mode: u32,
+    _pipe_mode: u32,
+    _max_inst: u32,
+    _out_buf: u32,
+    _in_buf: u32,
+    _timeout: u32,
+    _sec: u64,
+) -> u64 {
+    fail(50);
+    u64::MAX
+}
+
+fn CreateNamedPipeW(
+    _name: u64,
+    _open_mode: u32,
+    _pipe_mode: u32,
+    _max_inst: u32,
+    _out_buf: u32,
+    _in_buf: u32,
+    _timeout: u32,
+    _sec: u64,
+) -> u64 {
+    fail(50);
+    u64::MAX
+}
+
+fn ConnectNamedPipe(_pipe: u64, _overlapped: u64) -> u32 {
+    fail(50)
+}
+
+fn GetNamedPipeHandleStateA(
+    _pipe: u64,
+    _state: u64,
+    _cur: u64,
+    _max_count: u64,
+    _collect_time: u64,
+    _user: u64,
+    _max_user: u32,
+) -> u32 {
+    fail(50)
+}
+
+fn GetNamedPipeHandleStateW(
+    _pipe: u64,
+    _state: u64,
+    _cur: u64,
+    _max_count: u64,
+    _collect_time: u64,
+    _user: u64,
+    _max_user: u32,
+) -> u32 {
+    fail(50)
+}
+
+fn SetNamedPipeHandleState(_pipe: u64, _mode: u64, _max_count: u64, _collect_time: u64) -> u32 {
+    fail(50)
+}
+
+fn WaitNamedPipeW(_name: u64, _timeout: u32) -> u32 {
+    fail(2)
+}
+
+fn RegisterWaitForSingleObject(
+    out_handle: u64,
+    _obj: u64,
+    _cb: u64,
+    _ctx: u64,
+    _ms: u32,
+    _flags: u32,
+) -> u32 {
+    if out_handle == 0 {
+        return fail(87);
+    }
+    put(out_handle, NEXT_WAIT_HANDLE.fetch_add(1, Ordering::Relaxed));
+    1
+}
+
+fn UnregisterWait(_handle: u64) -> u32 {
+    1
+}
+
+fn UnregisterWaitEx(_handle: u64, _completion_event: u64) -> u32 {
+    1
+}
+
+// --- ADVAPI32: Registry & Security ---
+fn RegConnectRegistryW(_machine: u64, _key: u64, result: u64) -> u32 {
+    put(result, 0u64);
+    2
+}
+
+fn RegCreateKeyExA(
+    _key: u64,
+    _sub: u64,
+    _reserved: u32,
+    _class: u64,
+    _opts: u32,
+    _sam: u32,
+    _sec: u64,
+    result: u64,
+    _disp: u64,
+) -> u32 {
+    put(result, 0u64);
+    5
+}
+
+fn RegCreateKeyExW(
+    _key: u64,
+    _sub: u64,
+    _reserved: u32,
+    _class: u64,
+    _opts: u32,
+    _sam: u32,
+    _sec: u64,
+    result: u64,
+    _disp: u64,
+) -> u32 {
+    put(result, 0u64);
+    5
+}
+
+fn RegCreateKeyW(_key: u64, _sub: u64, result: u64) -> u32 {
+    put(result, 0u64);
+    5
+}
+
+fn RegDeleteKeyExW(_key: u64, _sub: u64, _sam: u32, _reserved: u32) -> u32 {
+    2
+}
+
+fn RegDeleteKeyW(_key: u64, _sub: u64) -> u32 {
+    2
+}
+
+fn RegDeleteValueW(_key: u64, _val: u64) -> u32 {
+    2
+}
+
+fn RegEnumKeyExW(
+    _key: u64,
+    _idx: u32,
+    _name: u64,
+    _name_len: u64,
+    _reserved: u64,
+    _class: u64,
+    _class_len: u64,
+    _last_write: u64,
+) -> u32 {
+    259 // ERROR_NO_MORE_ITEMS
+}
+
+fn RegEnumValueW(
+    _key: u64,
+    _idx: u32,
+    _name: u64,
+    _name_len: u64,
+    _reserved: u64,
+    _kind: u64,
+    _data: u64,
+    _data_len: u64,
+) -> u32 {
+    259 // ERROR_NO_MORE_ITEMS
+}
+
+fn RegFlushKey(_key: u64) -> u32 {
+    0
+}
+
+fn RegLoadKeyW(_key: u64, _sub: u64, _file: u64) -> u32 {
+    5
+}
+
+fn RegQueryInfoKeyW(
+    _key: u64,
+    _class: u64,
+    _class_len: u64,
+    _reserved: u64,
+    subkeys: u64,
+    max_subkey: u64,
+    max_class: u64,
+    values: u64,
+    max_val_name: u64,
+    max_val_len: u64,
+    sec_len: u64,
+    last_write: u64,
+) -> u32 {
+    for out in [subkeys, max_subkey, max_class, values, max_val_name, max_val_len, sec_len] {
+        put(out, 0u32);
+    }
+    put(last_write, 0u64);
+    2
+}
+
+fn RegSaveKeyW(_key: u64, _file: u64, _sec: u64) -> u32 {
+    5
+}
+
+fn RegSetValueExA(_key: u64, _name: u64, _reserved: u32, _kind: u32, _data: u64, _cb: u32) -> u32 {
+    5
+}
+
+fn RegSetValueExW(_key: u64, _name: u64, _reserved: u32, _kind: u32, _data: u64, _cb: u32) -> u32 {
+    5
+}
+
+fn OpenProcessToken(_proc: u64, _access: u32, out_token: u64) -> u32 {
+    if out_token == 0 {
+        return fail(87);
+    }
+    put(out_token, 0x4600_0001u64);
+    1
+}
+
+fn LookupPrivilegeValueA(_sys: u64, _name: u64, luid_out: u64) -> u32 {
+    if luid_out == 0 {
+        return fail(87);
+    }
+    put(luid_out, 1u64);
+    1
+}
+
+fn LookupPrivilegeValueW(_sys: u64, _name: u64, luid_out: u64) -> u32 {
+    if luid_out == 0 {
+        return fail(87);
+    }
+    put(luid_out, 1u64);
+    1
+}
+
+fn AdjustTokenPrivileges(
+    _token: u64,
+    _disable: u32,
+    _new_state: u64,
+    _buf_len: u32,
+    _prev: u64,
+    ret_len: u64,
+) -> u32 {
+    put(ret_len, 0u32);
+    rt::error(0);
+    1
+}
+
+fn AllocateAndInitializeSid(
+    _auth: u64,
+    count: u8,
+    s0: u32,
+    _s1: u32,
+    _s2: u32,
+    _s3: u32,
+    _s4: u32,
+    _s5: u32,
+    _s6: u32,
+    _s7: u32,
+    sid_out: u64,
+) -> u32 {
+    if sid_out == 0 {
+        return fail(87);
+    }
+    let ptr = rt::alloc(16, true);
+    if ptr == 0 {
+        return fail(8);
+    }
+    put(ptr, [1u8, count.min(1)]);
+    put(ptr + 8, s0);
+    put(sid_out, ptr);
+    1
+}
+
+fn FreeSid(sid: u64) -> u64 {
+    rt::free(sid);
+    0
+}
+
+fn GetSecurityInfo(
+    _handle: u64,
+    _obj_type: u32,
+    _sec_info: u32,
+    owner: u64,
+    group: u64,
+    dacl: u64,
+    sacl: u64,
+    sd: u64,
+) -> u32 {
+    for out in [owner, group, dacl, sacl, sd] {
+        put(out, 0u64);
+    }
+    50
+}
+
+fn SetSecurityInfo(
+    _handle: u64,
+    _obj_type: u32,
+    _sec_info: u32,
+    _owner: u64,
+    _group: u64,
+    _dacl: u64,
+    _sacl: u64,
+) -> u32 {
+    0
+}
+
+fn SetEntriesInAclA(_count: u32, _entries: u64, _old_acl: u64, new_acl: u64) -> u32 {
+    put(new_acl, 0u64);
+    50
+}
+
+fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    _str: u64,
+    _rev: u32,
+    sd_out: u64,
+    size_out: u64,
+) -> u32 {
+    put(sd_out, 0u64);
+    put(size_out, 0u32);
+    fail(50)
+}
+
+// --- POWRPROF.dll ---
+fn PowerGetActiveScheme(_user_root: u64, active_policy_guid_out: u64) -> u32 {
+    if active_policy_guid_out == 0 {
+        return 87;
+    }
+    let ptr = rt::alloc(16, false);
+    if ptr == 0 {
+        return 8;
+    }
+    copy(ptr, &HIGH_PERF_GUID);
+    put(active_policy_guid_out, ptr);
+    0
+}
+
+fn PowerReadFriendlyName(
+    _root: u64,
+    _scheme: u64,
+    _subgroup: u64,
+    _setting: u64,
+    buffer: u64,
+    buffer_size_ptr: u64,
+) -> u32 {
+    let Some(cap) = get::<u32>(buffer_size_ptr) else {
+        return 87;
+    };
+    let required_bytes = (POWER_PLAN_NAME.encode_utf16().count() as u32 + 1) * 2;
+    put(buffer_size_ptr, required_bytes);
+    if buffer == 0 {
+        return 0;
+    }
+    if cap < required_bytes {
+        return 234; // ERROR_MORE_DATA
+    }
+    write_text(POWER_PLAN_NAME, buffer, cap / 2);
+    0
+}
+
+// --- RPCRT4.dll ---
+fn UuidCreate(uuid_out: u64) -> u32 {
+    if uuid_out == 0 {
+        return 87;
+    }
+    let mut bytes = [0u8; 16];
+    if !kernel(|_| crate::arch::entropy::fill(&mut bytes).is_ok()) {
+        let now = rt::clock();
+        bytes[..8].copy_from_slice(&now.to_le_bytes());
+        bytes[8..].copy_from_slice(&now.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+    }
+    bytes[7] = (bytes[7] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    put(uuid_out, bytes);
+    0
+}
+
+fn UuidToStringA(uuid_ptr: u64, string_out: u64) -> u32 {
+    let Some(id) = get::<[u8; 16]>(uuid_ptr) else {
+        return 87;
+    };
+    if string_out == 0 {
+        return 87;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 37];
+    let mut pos = 0usize;
+    let push_byte = |buf: &mut [u8; 37], pos: &mut usize, b: u8| {
+        buf[*pos] = HEX[(b >> 4) as usize];
+        buf[*pos + 1] = HEX[(b & 0x0f) as usize];
+        *pos += 2;
+    };
+    for idx in [3, 2, 1, 0] {
+        push_byte(&mut buf, &mut pos, id[idx]);
+    }
+    buf[pos] = b'-';
+    pos += 1;
+    for idx in [5, 4] {
+        push_byte(&mut buf, &mut pos, id[idx]);
+    }
+    buf[pos] = b'-';
+    pos += 1;
+    for idx in [7, 6] {
+        push_byte(&mut buf, &mut pos, id[idx]);
+    }
+    buf[pos] = b'-';
+    pos += 1;
+    for idx in [8, 9] {
+        push_byte(&mut buf, &mut pos, id[idx]);
+    }
+    buf[pos] = b'-';
+    pos += 1;
+    for idx in 10..16 {
+        push_byte(&mut buf, &mut pos, id[idx]);
+    }
+    let ptr = rt::alloc(buf.len(), false);
+    if ptr == 0 {
+        return 14; // RPC_S_OUT_OF_MEMORY
+    }
+    copy(ptr, &buf);
+    put(string_out, ptr);
+    0
+}
+
+fn RpcStringFreeA(string_ptr_ptr: u64) -> u32 {
+    if let Some(ptr) = get::<u64>(string_ptr_ptr) {
+        rt::free(ptr);
+        put(string_ptr_ptr, 0u64);
+    }
+    0
+}
+
+// --- USERENV.dll ---
+fn GetUserProfileDirectoryW(_token: u64, buf: u64, size_ptr: u64) -> u32 {
+    let Some(cap) = get::<u32>(size_ptr) else {
+        return fail(87);
+    };
+    let needed = PROFILE_DIR.encode_utf16().count() as u32 + 1;
+    put(size_ptr, needed);
+    if buf == 0 || cap < needed {
+        return fail(122);
+    }
+    kernel(|_| {
+        rt::ensure_directory(PROFILE_DIR);
+    });
+    write_text(PROFILE_DIR, buf, cap);
+    1
+}
+
+// --- SHELL32.dll ---
+fn SHGetFolderPathA(_hwnd: u64, csidl: u32, _token: u64, _flags: u32, out: u64) -> u32 {
+    if out == 0 {
+        return 0x8007_0057;
+    }
+    let folder = aluminos_win64::cp2077_abi::special_folder_for_csidl(csidl);
+    kernel(|_| {
+        rt::ensure_directory(folder);
+    });
+    if write_ansi(folder, out, 260) != 0 {
+        0
+    } else {
+        0x8007_0057
+    }
+}
+
+fn SHFileOperationW(_op: u64) -> i32 {
+    50
+}
+
+// --- IPHLPAPI.DLL ---
+fn GetAdaptersAddresses(
+    _family: u32,
+    _flags: u32,
+    _reserved: u64,
+    _buf: u64,
+    size_ptr: u64,
+) -> u32 {
+    put(size_ptr, 0u32);
+    232 // ERROR_NO_DATA
+}
+
+// --- VERSION.dll ---
+fn GetFileVersionInfoSizeW(_path: u64, handle_out: u64) -> u32 {
+    put(handle_out, 0u32);
+    fail(1812) // ERROR_RESOURCE_DATA_NOT_FOUND
+}
+
+fn GetFileVersionInfoW(_path: u64, _handle: u32, _len: u32, _data: u64) -> u32 {
+    fail(1812)
+}
+
+// --- SETUPAPI.dll ---
+fn SetupDiGetClassDevsA(_guid: u64, _enumerator: u64, _hwnd: u64, _flags: u32) -> u64 {
+    fail(259);
+    u64::MAX
+}
+
+fn SetupDiGetDeviceInterfaceDetailA(
+    _set: u64,
+    _data: u64,
+    _detail: u64,
+    _size: u32,
+    req_size: u64,
+    _dev_info: u64,
+) -> u32 {
+    put(req_size, 0u32);
+    fail(259)
+}
+
+// --- ole32.dll ---
+fn CoInitialize(_reserved: u64) -> u32 {
+    0
+}
+
+fn OleRun(_unknown: u64) -> u32 {
+    0
+}
+
+// --- WS2_32.dll ---
+fn WSAGetOverlappedResult(
+    _sock: u64,
+    overlapped: u64,
+    transferred: u64,
+    _wait: u32,
+    flags_out: u64,
+) -> u32 {
+    if overlapped == 0 {
+        WSASetLastError(10014);
+        return 0;
+    }
+    put(transferred, get::<u64>(overlapped + 8).unwrap_or(0) as u32);
+    put(flags_out, 0u32);
+    1
+}
+
+fn WSADuplicateSocketW(_sock: u64, _pid: u32, _info: u64) -> i32 {
+    WSASetLastError(10045);
+    -1
+}
+}
+
+pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
+    let ptr: *const () = match api {
+        GeekbenchApi::AssignProcessToJobObject => AssignProcessToJobObject as *const (),
+        GeekbenchApi::CancelSynchronousIo => CancelSynchronousIo as *const (),
+        GeekbenchApi::CompareStringOrdinal => CompareStringOrdinal as *const (),
+        GeekbenchApi::ConnectNamedPipe => ConnectNamedPipe as *const (),
+        GeekbenchApi::ConvertThreadToFiberEx => ConvertThreadToFiberEx as *const (),
+        GeekbenchApi::CopyFile2 => CopyFile2 as *const (),
+        GeekbenchApi::CopyFileA => CopyFileA as *const (),
+        GeekbenchApi::CreateFile2 => CreateFile2 as *const (),
+        GeekbenchApi::CreateJobObjectW => CreateJobObjectW as *const (),
+        GeekbenchApi::CreateNamedPipeA => CreateNamedPipeA as *const (),
+        GeekbenchApi::CreateNamedPipeW => CreateNamedPipeW as *const (),
+        GeekbenchApi::CreateSemaphoreExA => CreateSemaphoreExA as *const (),
+        GeekbenchApi::CreateWaitableTimerExW => CreateWaitableTimerExW as *const (),
+        GeekbenchApi::DebugBreak => DebugBreak as *const (),
+        GeekbenchApi::DeleteProcThreadAttributeList => DeleteProcThreadAttributeList as *const (),
+        GeekbenchApi::ExpandEnvironmentStringsW => ExpandEnvironmentStringsW as *const (),
+        GeekbenchApi::FillConsoleOutputAttribute => FillConsoleOutputAttribute as *const (),
+        GeekbenchApi::FillConsoleOutputCharacterW => FillConsoleOutputCharacterW as *const (),
+        GeekbenchApi::FindFirstFileExA => FindFirstFileExA as *const (),
+        GeekbenchApi::FindFirstVolumeW => FindFirstVolumeW as *const (),
+        GeekbenchApi::FindNextVolumeW => FindNextVolumeW as *const (),
+        GeekbenchApi::FindVolumeClose => FindVolumeClose as *const (),
+        GeekbenchApi::FlushViewOfFile => FlushViewOfFile as *const (),
+        GeekbenchApi::GenerateConsoleCtrlEvent => GenerateConsoleCtrlEvent as *const (),
+        GeekbenchApi::GetActiveProcessorCount => GetActiveProcessorCount as *const (),
+        GeekbenchApi::GetActiveProcessorGroupCount => GetActiveProcessorGroupCount as *const (),
+        GeekbenchApi::GetComputerNameA => GetComputerNameA as *const (),
+        GeekbenchApi::GetConsoleCursorInfo => GetConsoleCursorInfo as *const (),
+        GeekbenchApi::GetConsoleScreenBufferInfo => GetConsoleScreenBufferInfo as *const (),
+        GeekbenchApi::GetConsoleTitleW => GetConsoleTitleW as *const (),
+        GeekbenchApi::GetCurrentThreadStackLimits => GetCurrentThreadStackLimits as *const (),
+        GeekbenchApi::GetDiskFreeSpaceA => GetDiskFreeSpaceA as *const (),
+        GeekbenchApi::GetDiskFreeSpaceExA => GetDiskFreeSpaceExA as *const (),
+        GeekbenchApi::GetLargePageMinimum => GetLargePageMinimum as *const (),
+        GeekbenchApi::GetLogicalDriveStringsW => GetLogicalDriveStringsW as *const (),
+        GeekbenchApi::GetLongPathNameW => GetLongPathNameW as *const (),
+        GeekbenchApi::GetMaximumProcessorCount => GetMaximumProcessorCount as *const (),
+        GeekbenchApi::GetMaximumProcessorGroupCount => GetMaximumProcessorGroupCount as *const (),
+        GeekbenchApi::GetNamedPipeHandleStateA => GetNamedPipeHandleStateA as *const (),
+        GeekbenchApi::GetNamedPipeHandleStateW => GetNamedPipeHandleStateW as *const (),
+        GeekbenchApi::GetNumaHighestNodeNumber => GetNumaHighestNodeNumber as *const (),
+        GeekbenchApi::GetNumaNodeProcessorMask => GetNumaNodeProcessorMask as *const (),
+        GeekbenchApi::GetPriorityClass => GetPriorityClass as *const (),
+        GeekbenchApi::GetProcessGroupAffinity => GetProcessGroupAffinity as *const (),
+        GeekbenchApi::GetProcessIoCounters => GetProcessIoCounters as *const (),
+        GeekbenchApi::GetProcessTimes => GetProcessTimes as *const (),
+        GeekbenchApi::GetShortPathNameW => GetShortPathNameW as *const (),
+        GeekbenchApi::GetSystemPowerStatus => GetSystemPowerStatus as *const (),
+        GeekbenchApi::GetThreadGroupAffinity => GetThreadGroupAffinity as *const (),
+        GeekbenchApi::GetThreadId => GetThreadId as *const (),
+        GeekbenchApi::GetThreadTimes => GetThreadTimes as *const (),
+        GeekbenchApi::GetVersion => GetVersion as *const (),
+        GeekbenchApi::GetVersionExA => GetVersionExA as *const (),
+        GeekbenchApi::GetVersionExW => GetVersionExW as *const (),
+        GeekbenchApi::GetVolumePathNameW => GetVolumePathNameW as *const (),
+        GeekbenchApi::GetVolumePathNamesForVolumeNameW => {
+            GetVolumePathNamesForVolumeNameW as *const ()
+        }
+        GeekbenchApi::InitializeProcThreadAttributeList => {
+            InitializeProcThreadAttributeList as *const ()
+        }
+        GeekbenchApi::IsThreadAFiber => IsThreadAFiber as *const (),
+        GeekbenchApi::K32EnumProcessModulesEx => K32EnumProcessModulesEx as *const (),
+        GeekbenchApi::LockFile => LockFile as *const (),
+        GeekbenchApi::MoveFileExA => MoveFileExA as *const (),
+        GeekbenchApi::NeedCurrentDirectoryForExePathW => {
+            NeedCurrentDirectoryForExePathW as *const ()
+        }
+        GeekbenchApi::OpenEventW => OpenEventW as *const (),
+        GeekbenchApi::OpenMutexW => OpenMutexW as *const (),
+        GeekbenchApi::PathCchSkipRoot => PathCchSkipRoot as *const (),
+        GeekbenchApi::Process32First => Process32First as *const (),
+        GeekbenchApi::Process32Next => Process32Next as *const (),
+        GeekbenchApi::PssCaptureSnapshot => PssCaptureSnapshot as *const (),
+        GeekbenchApi::PssFreeSnapshot => PssFreeSnapshot as *const (),
+        GeekbenchApi::PssQuerySnapshot => PssQuerySnapshot as *const (),
+        GeekbenchApi::QueueUserWorkItem => QueueUserWorkItem as *const (),
+        GeekbenchApi::ReOpenFile => ReOpenFile as *const (),
+        GeekbenchApi::ReadDirectoryChangesW => ReadDirectoryChangesW as *const (),
+        GeekbenchApi::RegisterWaitForSingleObject => RegisterWaitForSingleObject as *const (),
+        GeekbenchApi::SearchPathA => SearchPathA as *const (),
+        GeekbenchApi::SearchPathW => SearchPathW as *const (),
+        GeekbenchApi::SetConsoleCursorInfo => SetConsoleCursorInfo as *const (),
+        GeekbenchApi::SetConsoleCursorPosition => SetConsoleCursorPosition as *const (),
+        GeekbenchApi::SetConsoleTitleW => SetConsoleTitleW as *const (),
+        GeekbenchApi::SetFileCompletionNotificationModes => {
+            SetFileCompletionNotificationModes as *const ()
+        }
+        GeekbenchApi::SetInformationJobObject => SetInformationJobObject as *const (),
+        GeekbenchApi::SetNamedPipeHandleState => SetNamedPipeHandleState as *const (),
+        GeekbenchApi::SetPriorityClass => SetPriorityClass as *const (),
+        GeekbenchApi::SetProcessInformation => SetProcessInformation as *const (),
+        GeekbenchApi::SetThreadExecutionState => SetThreadExecutionState as *const (),
+        GeekbenchApi::SetThreadGroupAffinity => SetThreadGroupAffinity as *const (),
+        GeekbenchApi::SetWaitableTimerEx => SetWaitableTimerEx as *const (),
+        GeekbenchApi::UnlockFile => UnlockFile as *const (),
+        GeekbenchApi::UnregisterWait => UnregisterWait as *const (),
+        GeekbenchApi::UnregisterWaitEx => UnregisterWaitEx as *const (),
+        GeekbenchApi::UpdateProcThreadAttribute => UpdateProcThreadAttribute as *const (),
+        GeekbenchApi::WaitNamedPipeW => WaitNamedPipeW as *const (),
+        GeekbenchApi::WriteConsoleInputW => WriteConsoleInputW as *const (),
+        GeekbenchApi::RtlGetVersion => RtlGetVersion as *const (),
+        GeekbenchApi::RtlNtStatusToDosError => RtlNtStatusToDosError as *const (),
+        GeekbenchApi::AdjustTokenPrivileges => AdjustTokenPrivileges as *const (),
+        GeekbenchApi::AllocateAndInitializeSid => AllocateAndInitializeSid as *const (),
+        GeekbenchApi::ConvertStringSecurityDescriptorToSecurityDescriptorW => {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW as *const ()
+        }
+        GeekbenchApi::FreeSid => FreeSid as *const (),
+        GeekbenchApi::GetSecurityInfo => GetSecurityInfo as *const (),
+        GeekbenchApi::LookupPrivilegeValueA => LookupPrivilegeValueA as *const (),
+        GeekbenchApi::LookupPrivilegeValueW => LookupPrivilegeValueW as *const (),
+        GeekbenchApi::OpenProcessToken => OpenProcessToken as *const (),
+        GeekbenchApi::RegConnectRegistryW => RegConnectRegistryW as *const (),
+        GeekbenchApi::RegCreateKeyExA => RegCreateKeyExA as *const (),
+        GeekbenchApi::RegCreateKeyExW => RegCreateKeyExW as *const (),
+        GeekbenchApi::RegCreateKeyW => RegCreateKeyW as *const (),
+        GeekbenchApi::RegDeleteKeyExW => RegDeleteKeyExW as *const (),
+        GeekbenchApi::RegDeleteKeyW => RegDeleteKeyW as *const (),
+        GeekbenchApi::RegDeleteValueW => RegDeleteValueW as *const (),
+        GeekbenchApi::RegEnumKeyExW => RegEnumKeyExW as *const (),
+        GeekbenchApi::RegEnumValueW => RegEnumValueW as *const (),
+        GeekbenchApi::RegFlushKey => RegFlushKey as *const (),
+        GeekbenchApi::RegLoadKeyW => RegLoadKeyW as *const (),
+        GeekbenchApi::RegQueryInfoKeyW => RegQueryInfoKeyW as *const (),
+        GeekbenchApi::RegSaveKeyW => RegSaveKeyW as *const (),
+        GeekbenchApi::RegSetValueExA => RegSetValueExA as *const (),
+        GeekbenchApi::RegSetValueExW => RegSetValueExW as *const (),
+        GeekbenchApi::SetEntriesInAclA => SetEntriesInAclA as *const (),
+        GeekbenchApi::SetSecurityInfo => SetSecurityInfo as *const (),
+        GeekbenchApi::GetAdaptersAddresses => GetAdaptersAddresses as *const (),
+        GeekbenchApi::CoInitialize => CoInitialize as *const (),
+        GeekbenchApi::OleRun => OleRun as *const (),
+        GeekbenchApi::PowerGetActiveScheme => PowerGetActiveScheme as *const (),
+        GeekbenchApi::PowerReadFriendlyName => PowerReadFriendlyName as *const (),
+        GeekbenchApi::RpcStringFreeA => RpcStringFreeA as *const (),
+        GeekbenchApi::UuidCreate => UuidCreate as *const (),
+        GeekbenchApi::UuidToStringA => UuidToStringA as *const (),
+        GeekbenchApi::SetupDiGetClassDevsA => SetupDiGetClassDevsA as *const (),
+        GeekbenchApi::SetupDiGetDeviceInterfaceDetailA => {
+            SetupDiGetDeviceInterfaceDetailA as *const ()
+        }
+        GeekbenchApi::SHFileOperationW => SHFileOperationW as *const (),
+        GeekbenchApi::SHGetFolderPathA => SHGetFolderPathA as *const (),
+        GeekbenchApi::GetUserProfileDirectoryW => GetUserProfileDirectoryW as *const (),
+        GeekbenchApi::GetFileVersionInfoSizeW => GetFileVersionInfoSizeW as *const (),
+        GeekbenchApi::GetFileVersionInfoW => GetFileVersionInfoW as *const (),
+        GeekbenchApi::WinHttpAddRequestHeaders => {
+            win64_winhttp::WinHttpAddRequestHeaders as *const ()
+        }
+        GeekbenchApi::WinHttpCloseHandle => win64_winhttp::WinHttpCloseHandle as *const (),
+        GeekbenchApi::WinHttpConnect => win64_winhttp::WinHttpConnect as *const (),
+        GeekbenchApi::WinHttpCrackUrl => win64_winhttp::WinHttpCrackUrl as *const (),
+        GeekbenchApi::WinHttpGetIEProxyConfigForCurrentUser => {
+            win64_winhttp::WinHttpGetIEProxyConfigForCurrentUser as *const ()
+        }
+        GeekbenchApi::WinHttpGetProxyForUrl => win64_winhttp::WinHttpGetProxyForUrl as *const (),
+        GeekbenchApi::WinHttpOpen => win64_winhttp::WinHttpOpen as *const (),
+        GeekbenchApi::WinHttpOpenRequest => win64_winhttp::WinHttpOpenRequest as *const (),
+        GeekbenchApi::WinHttpQueryDataAvailable => {
+            win64_winhttp::WinHttpQueryDataAvailable as *const ()
+        }
+        GeekbenchApi::WinHttpQueryHeaders => win64_winhttp::WinHttpQueryHeaders as *const (),
+        GeekbenchApi::WinHttpReadData => win64_winhttp::WinHttpReadData as *const (),
+        GeekbenchApi::WinHttpReceiveResponse => win64_winhttp::WinHttpReceiveResponse as *const (),
+        GeekbenchApi::WinHttpSendRequest => win64_winhttp::WinHttpSendRequest as *const (),
+        GeekbenchApi::WinHttpSetOption => win64_winhttp::WinHttpSetOption as *const (),
+        GeekbenchApi::WinHttpWriteData => win64_winhttp::WinHttpWriteData as *const (),
+        GeekbenchApi::WSADuplicateSocketW => WSADuplicateSocketW as *const (),
+        GeekbenchApi::WSAGetOverlappedResult => WSAGetOverlappedResult as *const (),
+    };
+    ptr as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_string_ordinal_handles_case_and_lengths() {
+        let a: Vec<u16> = "Geekbench\0".encode_utf16().collect();
+        let b: Vec<u16> = "geekbench\0".encode_utf16().collect();
+        let c: Vec<u16> = "geekbench7\0".encode_utf16().collect();
+        assert_eq!(CompareStringOrdinal(a.as_ptr() as u64, -1, b.as_ptr() as u64, -1, 1), 2);
+        assert_eq!(CompareStringOrdinal(a.as_ptr() as u64, -1, b.as_ptr() as u64, -1, 0), 1);
+        assert_eq!(CompareStringOrdinal(b.as_ptr() as u64, -1, c.as_ptr() as u64, -1, 1), 1);
+        assert_eq!(CompareStringOrdinal(c.as_ptr() as u64, -1, b.as_ptr() as u64, -1, 1), 3);
+        assert_eq!(CompareStringOrdinal(b.as_ptr() as u64, 9, c.as_ptr() as u64, 9, 1), 2);
+    }
+
+    #[test]
+    fn path_cch_skip_root_handles_drive_unc_and_relative_paths() {
+        let drive: Vec<u16> = "C:\\geekbench\\gb.exe\0".encode_utf16().collect();
+        let mut out = 0u64;
+        assert_eq!(PathCchSkipRoot(drive.as_ptr() as u64, &raw mut out as u64), 0);
+        assert_eq!(out, drive.as_ptr() as u64 + 6);
+
+        let unc: Vec<u16> = "\\\\server\\share\\file.bin\0".encode_utf16().collect();
+        out = 0;
+        assert_eq!(PathCchSkipRoot(unc.as_ptr() as u64, &raw mut out as u64), 0);
+        assert_eq!(out, unc.as_ptr() as u64 + 15 * 2);
+
+        let rel: Vec<u16> = "relative\\file.bin\0".encode_utf16().collect();
+        out = 123;
+        assert_ne!(PathCchSkipRoot(rel.as_ptr() as u64, &raw mut out as u64), 0);
+        assert_eq!(out, 0);
+    }
+
+    #[test]
+    fn version_power_and_computer_name_populate_valid_structures() {
+        assert_eq!(GetVersion() & 0xffff, 10);
+        assert_eq!(GetVersion() >> 16, 19045);
+
+        let mut ver = [0u8; 284];
+        ver[..4].copy_from_slice(&284u32.to_le_bytes());
+        assert_eq!(RtlGetVersion(ver.as_mut_ptr() as u64), 0);
+        assert_eq!(u32::from_le_bytes(ver[4..8].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(ver[12..16].try_into().unwrap()), 19045);
+        assert_eq!(ver[282], 1);
+
+        let mut power = [0u8; 12];
+        assert_eq!(GetSystemPowerStatus(power.as_mut_ptr() as u64), 1);
+        assert_eq!(power[0], 1);
+        assert_eq!(power[1], 128);
+
+        let mut plan_size = 0u32;
+        assert_eq!(
+            PowerReadFriendlyName(0, 0, 0, 0, 0, &raw mut plan_size as u64),
+            0
+        );
+        assert_eq!(plan_size, 34);
+        let mut plan_buf = [0u16; 32];
+        assert_eq!(
+            PowerReadFriendlyName(
+                0,
+                0,
+                0,
+                0,
+                plan_buf.as_mut_ptr() as u64,
+                &raw mut plan_size as u64
+            ),
+            0
+        );
+        assert!(
+            plan_buf[..17]
+                .iter()
+                .copied()
+                .eq("High performance\0".encode_utf16())
+        );
+
+        let mut name = [0u8; 16];
+        let mut name_len = 16u32;
+        assert_eq!(
+            GetComputerNameA(name.as_mut_ptr() as u64, &raw mut name_len as u64),
+            1
+        );
+        assert_eq!(name_len, 8);
+        assert_eq!(&name[..9], b"ALUMINOS\0");
+    }
+
+    #[test]
+    fn processor_group_and_numa_queries_match_cpu_count() {
+        let n = cpu_count();
+        assert_eq!(GetActiveProcessorCount(0xffff), n as u32);
+        assert_eq!(GetActiveProcessorCount(0), n.min(64) as u32);
+        assert_eq!(GetActiveProcessorCount(7), 0);
+        assert_eq!(GetActiveProcessorGroupCount(), n.div_ceil(64).max(1) as u16);
+
+        let mut highest = u32::MAX;
+        assert_eq!(GetNumaHighestNodeNumber(&raw mut highest as u64), 1);
+        assert_eq!(highest, 0);
+
+        let mut mask = 0u64;
+        assert_eq!(GetNumaNodeProcessorMask(0, &raw mut mask as u64), 1);
+        assert_eq!(mask, cpu_mask(n.min(64)));
+        assert_eq!(GetNumaNodeProcessorMask(1, &raw mut mask as u64), 0);
+    }
+}

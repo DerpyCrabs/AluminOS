@@ -1,6 +1,12 @@
 //! Native HTTP worker composition; foreign captures are built only on BrowserOwner.
 use aluminos_http::worker::{WsCommand, WsError, WsEvent, WsOutput, WsWork};
-use alloc::{collections::VecDeque, boxed::Box, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    sync::Arc,
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use aluminos_acpi::host::Host;
 use aluminos_http::{client::Error, worker::{Supervisor, Work, Key, Delivery, Data, Output, Terminal}};
@@ -31,8 +37,34 @@ impl WsMailbox {
         self.events.push_back((id, WsOutput::Event(WsEvent::Closed { code: 1006, reason: Default::default(), clean: false })));
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KernelHttpError {
+    CannotConnect,
+    NameNotResolved,
+    Timeout,
+    SecureFailure,
+    InvalidUrl,
+    InvalidServerResponse,
+}
+
+#[derive(Default)]
+pub(crate) struct KernelHttpResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) done: bool,
+    pub(crate) error: Option<KernelHttpError>,
+    abandoned: bool,
+}
+
+struct KernelMailbox {
+    requests: BTreeMap<u64, KernelHttpResponse>,
+    browser_overflow: VecDeque<Delivery>,
+}
+
 pub(crate) struct Channel {
     ws: crate::local_lock::LocalLock<WsMailbox>,
+    kernel_http: crate::local_lock::LocalLock<KernelMailbox>,
     supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>,
     owner: crate::local_lock::LocalLock<Option<&'static BrowserOwner>>,
     epoch: AtomicU64,
@@ -47,15 +79,45 @@ struct Job {channel:Arc<Channel>,pending:Pending}
 static JOB: crate::local_lock::LocalLock<Option<Job>> = crate::local_lock::LocalLock::new(None);
 static JOB_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_CHANNEL: crate::local_lock::LocalLock<Option<Arc<Channel>>> = crate::local_lock::LocalLock::new(None);
+
+pub(crate) fn global() -> Option<Arc<Channel>> {
+    GLOBAL_CHANNEL.with(|slot| slot.clone())
+}
+
+fn map_terminal_error(terminal: &Terminal) -> Option<KernelHttpError> {
+    match terminal {
+        Terminal::Complete => None,
+        Terminal::Cancelled | Terminal::Shutdown | Terminal::WorkerFailed => Some(KernelHttpError::CannotConnect),
+        Terminal::Http(error) => Some(match error {
+            Error::Timeout => KernelHttpError::Timeout,
+            Error::Tls(_) => KernelHttpError::SecureFailure,
+            Error::Http(_) => KernelHttpError::InvalidServerResponse,
+            Error::InvalidRoute => KernelHttpError::InvalidUrl,
+            Error::Network(
+                aluminos_network::Error::InvalidName
+                | aluminos_network::Error::DnsFailed
+                | aluminos_network::Error::DnsTimeout,
+            ) => KernelHttpError::NameNotResolved,
+            _ => KernelHttpError::CannotConnect,
+        }),
+    }
+}
+
 impl Channel {
     /// Prepare the channel before BrowserOwner construction. Publish its worker
     /// job only after device-owner registration, via start().
     pub(crate) fn launch(host: &'static BootstrapHost, net: Option<NativeNet>, config: aluminos_network::Config, home: usize) -> Result<Arc<Self>, ()> {
         if crate::arch::runtime::current_cpu_index() != Some(0) || LAUNCHED.swap(true, Ordering::AcqRel) { return Err(()); }
-        let channel = Arc::new(Self { ws: crate::local_lock::LocalLock::new(WsMailbox { next: 1, live: Vec::new(), commands: VecDeque::new(), events: VecDeque::new(), leases: 0, closed: false }), supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
-            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:crate::local_lock::LocalLock::new(None), remote_notified:AtomicBool::new(false) });
+        let channel = Arc::new(Self {
+            ws: crate::local_lock::LocalLock::new(WsMailbox { next: 1, live: Vec::new(), commands: VecDeque::new(), events: VecDeque::new(), leases: 0, closed: false }),
+            kernel_http: crate::local_lock::LocalLock::new(KernelMailbox { requests: BTreeMap::new(), browser_overflow: VecDeque::new() }),
+            supervisor: Arc::new(crate::local_lock::LocalLock::new(Supervisor::new(REQUESTS, DATA, 8*1024*1024).map_err(|_| ())?)),
+            owner: crate::local_lock::LocalLock::new(None), epoch: AtomicU64::new(0), token: WaitToken::new().map_err(|_| ())?, finished: AtomicBool::new(false), irq: net.as_ref().and_then(NativeNet::irq), pending:crate::local_lock::LocalLock::new(None), remote_notified:AtomicBool::new(false)
+        });
         let pending = Pending{host,net:net.map(|n|n.into_fixed(home)).transpose().map_err(|_|())?,home,config};
         channel.pending.with(|slot| *slot = Some(pending));
+        GLOBAL_CHANNEL.with(|slot| *slot = Some(channel.clone()));
         Ok(channel)
     }
     pub(crate) fn start(self:&Arc<Self>)->Result<(),()> {
@@ -183,18 +245,141 @@ impl Channel {
         self.wake_worker();
         self.notify_owner();
     }
+    fn record_kernel_completion(entry: &mut KernelHttpResponse, output: &Output) {
+        match output {
+            Output::Data(Data::Headers { status, fields }) => {
+                entry.status = *status;
+                entry.headers.clear();
+                for h in fields {
+                    entry.headers.push((
+                        String::from_utf8_lossy(&h.name).into_owned(),
+                        String::from_utf8_lossy(&h.value).into_owned(),
+                    ));
+                }
+            }
+            Output::Data(Data::Body(bytes)) => {
+                if !entry.abandoned {
+                    entry.body.extend_from_slice(bytes);
+                }
+            }
+            Output::Data(Data::Destination(_)) => {}
+            Output::Terminal(terminal) => {
+                entry.error = map_terminal_error(terminal);
+                entry.done = true;
+            }
+        }
+    }
+    pub(crate) fn submit_kernel(&self, work: Work) -> Result<Key, Error> {
+        let result = self.kernel_http.with(|mailbox| {
+            let key = self
+                .supervisor
+                .with(|state| state.submit(work))
+                .map_err(|_| Error::Capacity)?;
+            mailbox.requests.insert(key.get(), KernelHttpResponse::default());
+            Ok(key)
+        });
+        if result.is_ok() {
+            self.wake_worker();
+        }
+        result
+    }
+    pub(crate) fn poll_kernel(&self, key: Key) -> Option<KernelHttpResponse> {
+        let mut woke_worker = false;
+        let mut notify_browser = false;
+        let done = self.kernel_http.with(|mailbox| {
+            while let Some(delivery) = self.supervisor.with(|state| state.take_completion()) {
+                let dkey = delivery.completion().key.get();
+                if let Some(entry) = mailbox.requests.get_mut(&dkey) {
+                    Self::record_kernel_completion(entry, &delivery.completion().output);
+                    let remove_abandoned = entry.done && entry.abandoned;
+                    if self.supervisor.with(|state| state.complete_delivery(delivery)).is_err() {
+                        crate::browser_guest::smp_fatal();
+                    }
+                    woke_worker = true;
+                    if remove_abandoned {
+                        mailbox.requests.remove(&dkey);
+                    }
+                } else {
+                    mailbox.browser_overflow.push_back(delivery);
+                    notify_browser = true;
+                }
+            }
+            if mailbox.requests.get(&key.get()).is_some_and(|e| e.done) {
+                mailbox.requests.remove(&key.get())
+            } else {
+                None
+            }
+        });
+        if woke_worker {
+            self.wake_worker();
+        }
+        if notify_browser {
+            self.notify_owner();
+        }
+        done
+    }
+    pub(crate) fn abandon_kernel(&self, key: Key) {
+        let needs_cancel = self.kernel_http.with(|mailbox| {
+            if let Some(entry) = mailbox.requests.get_mut(&key.get()) {
+                if entry.done {
+                    mailbox.requests.remove(&key.get());
+                    false
+                } else {
+                    entry.abandoned = true;
+                    entry.body.clear();
+                    true
+                }
+            } else {
+                false
+            }
+        });
+        if needs_cancel {
+            self.cancel(key);
+        }
+    }
     pub(crate) fn shutdown(&self) {
         self.stop_ws();
         self.supervisor.with(|state| state.shutdown());
         self.wake_worker(); self.notify_owner();
     }
-    pub(crate) fn take(&self) -> Option<Delivery> { self.supervisor.with(|state| state.take_completion()) }
+    pub(crate) fn take(&self) -> Option<Delivery> {
+        loop {
+            let mut woke_worker = false;
+            let result = self.kernel_http.with(|mailbox| {
+                if let Some(delivery) = mailbox.browser_overflow.pop_front() {
+                    return Some(delivery);
+                }
+                let delivery = self.supervisor.with(|state| state.take_completion())?;
+                let dkey = delivery.completion().key.get();
+                if let Some(entry) = mailbox.requests.get_mut(&dkey) {
+                    Self::record_kernel_completion(entry, &delivery.completion().output);
+                    let remove_abandoned = entry.done && entry.abandoned;
+                    if self.supervisor.with(|state| state.complete_delivery(delivery)).is_err() {
+                        crate::browser_guest::smp_fatal();
+                    }
+                    woke_worker = true;
+                    if remove_abandoned {
+                        mailbox.requests.remove(&dkey);
+                    }
+                    None
+                } else {
+                    Some(delivery)
+                }
+            });
+            if woke_worker {
+                self.wake_worker();
+                continue;
+            }
+            return result;
+        }
+    }
     pub(crate) fn acknowledge(&self, delivery: Delivery) {
         if self.supervisor.with(|state| state.complete_delivery(delivery)).is_err() { crate::browser_guest::smp_fatal(); }
         self.wake_worker();
     }
     pub(crate) fn retired(&self) -> bool {
         self.supervisor.with(|state| state.retired())
+            && self.kernel_http.with(|m| m.browser_overflow.is_empty())
             && self.ws.with(|ws| ws.live.is_empty() && ws.events.is_empty() && ws.leases == 0 && ws.commands.is_empty())
     }
     pub(crate) fn probe_retirement(&self) -> (usize, usize, bool, bool) {

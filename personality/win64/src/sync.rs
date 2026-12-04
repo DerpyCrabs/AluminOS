@@ -297,6 +297,12 @@ impl NtSyncEngine {
             _ => Err(NtError::InvalidHandle),
         }
     }
+    pub fn get_thread_id(&self, h: u64) -> Result<u64, NtError> {
+        match self.table.get(h).map(|e| &e.object) {
+            Some(NtObject::Thread { tid, .. }) => Ok(*tid),
+            _ => Err(NtError::InvalidHandle),
+        }
+    }
     pub fn open_file(
         &mut self,
         path: String,

@@ -198,12 +198,36 @@ win64_fn! {
         }).unwrap_or_else(|code| fail(code) as u64)
     }
 
+    pub(crate) fn OpenEventW(_access: u32, _inherit: i32, name: u64) -> u64 {
+        kernel(|_| {
+            let name = crate::win64_cp2077::wide(name)
+                .filter(|s| !s.is_empty())
+                .ok_or(87u32)?;
+            NAMED_EVENTS.lock().get(&name).copied().ok_or(2)
+        })
+        .unwrap_or_else(|code| fail(code) as u64)
+    }
+
     pub(crate) fn CreateWaitableTimerA(sec: u64, manual_reset: i32, name: u64) -> u64 {
         let handle = rt::event(sec, name, u32::from(manual_reset != 0));
         if handle != 0 {
             kernel(|_| {
                 TIMERS.lock().insert(handle);
                 if let Some(name) = ansi(name).filter(|s| !s.is_empty()) {
+                    NAMED_EVENTS.lock().insert(name, handle);
+                }
+            });
+        }
+        handle
+    }
+
+    pub(crate) fn CreateWaitableTimerExW(sec: u64, name: u64, flags: u32, _access: u32) -> u64 {
+        let manual_reset = u32::from((flags & 1) != 0);
+        let handle = rt::event(sec, 0, manual_reset);
+        if handle != 0 {
+            kernel(|_| {
+                TIMERS.lock().insert(handle);
+                if let Some(name) = crate::win64_cp2077::wide(name).filter(|s| !s.is_empty()) {
                     NAMED_EVENTS.lock().insert(name, handle);
                 }
             });

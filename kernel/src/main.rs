@@ -133,6 +133,8 @@ mod win64_crypto;
 mod win64_locale_ansi;
 mod win64_sync_once;
 mod win64_sysinfo_fs;
+mod win64_geekbench;
+mod win64_winhttp;
 mod linux_vm;
 mod browser_http;
 mod smp_http_probe;

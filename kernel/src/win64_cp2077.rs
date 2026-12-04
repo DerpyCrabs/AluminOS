@@ -341,13 +341,21 @@ fn GetLogicalProcessorInformationEx(relation: u32, buf: u64, length: u64) -> u32
         return fail(87);
     };
     let cores = matches!(relation, 0 | 0xffff);
+    let numa = matches!(relation, 1 | 0xffff);
+    let caches = matches!(relation, 2 | 0xffff);
+    let packages = matches!(relation, 3 | 0xffff);
     let groups = matches!(relation, 4 | 0xffff);
-    if !cores && !groups {
+    if !cores && !numa && !caches && !packages && !groups {
         return fail(87);
     }
     let n = cpu_count();
     let ng = n.div_ceil(64);
-    let required = usize::from(cores) * 48 * n + usize::from(groups) * (32 + 48 * ng);
+    let cache_records = 3 * n + 1;
+    let required = usize::from(cores) * 48 * n
+        + usize::from(numa) * 48
+        + usize::from(caches) * 56 * cache_records
+        + usize::from(packages) * 48
+        + usize::from(groups) * (32 + 48 * ng);
     put(length, required as u32);
     if buf == 0 || (cap as usize) < required {
         return fail(122);
@@ -363,6 +371,46 @@ fn GetLogicalProcessorInformationEx(relation: u32, buf: u64, length: u64) -> u32
             put(p + 40, (i / 64) as u16);
             p += 48;
         }
+    }
+    if numa {
+        put(p, 1u32);
+        put(p + 4, 48u32);
+        put(p + 8, 0u32);
+        put(p + 30, 1u16);
+        put(p + 32, cpu_mask(n.min(64)));
+        put(p + 40, 0u16);
+        p += 48;
+    }
+    if caches {
+        let mut emit_cache = |level: u8, ways: u8, bytes: u32, kind: u32, mask: u64, group: u16| {
+            put(p, 2u32);
+            put(p + 4, 56u32);
+            put(p + 8, level);
+            put(p + 9, ways);
+            put(p + 10, 64u16);
+            put(p + 12, bytes);
+            put(p + 16, kind);
+            put(p + 38, 1u16);
+            put(p + 40, mask);
+            put(p + 48, group);
+            p += 56;
+        };
+        for i in 0..n {
+            let mask = 1u64 << (i % 64);
+            let group = (i / 64) as u16;
+            emit_cache(1, 8, 32 << 10, 2, mask, group);
+            emit_cache(1, 8, 32 << 10, 1, mask, group);
+            emit_cache(2, 16, 2 << 20, 0, mask, group);
+        }
+        emit_cache(3, 12, 24 << 20, 0, cpu_mask(n.min(64)), 0);
+    }
+    if packages {
+        put(p, 3u32);
+        put(p + 4, 48u32);
+        put(p + 30, 1u16);
+        put(p + 32, cpu_mask(n.min(64)));
+        put(p + 40, 0u16);
+        p += 48;
     }
     if groups {
         put(p, 4u32);
