@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* Included in the adapted physical-device implementation to retain Mesa's
  * compiler, ISL, VA layout and property calculations without DRM discovery. */
+#ifdef ALUMINOS_ANV_NATIVE_H
+#include <stdio.h>
+#endif
 
 /* Vulkan 1.1 + KHR_swapchain requires the device-group presentation queries.
  * Each native ANV device presents its own images to one whole window. */
@@ -306,6 +309,11 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->vk.properties.apiVersion = VK_API_VERSION_1_3;
    gfx125_init_physical_device_state(device);
    gfx125_init_instructions(device);
+#ifdef ALUMINOS_ANV_NATIVE_H
+   fprintf(stderr, "AluminOS: ANV device info has_aux_map=%d alloc_aux_tt=%d has_flat_ccs=%d compression_ctrl=%d\n",
+           (int)device->info.has_aux_map, (int)device->alloc_aux_tt_mem,
+           (int)device->info.has_flat_ccs, (int)device->expose_compression_control);
+#endif
    list_addtail(&device->vk.link, &base->physical_devices.list);
    return VK_SUCCESS;
 fail_compiler:

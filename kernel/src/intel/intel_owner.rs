@@ -89,6 +89,8 @@ pub struct AddressSpace {
     lrc: Option<alloc::boxed::Box<[u8; crate::intel_lrc::CLIENT_STATE_BYTES]>>,
     sequence: u64,
 }
+const BATCH_CACHE_SIZE: usize = 32;
+
 pub struct Provider<'a>{
     memory:&'a mut Memory,
     device:&'static crate::pci_device::Device<'static>,
@@ -97,7 +99,7 @@ pub struct Provider<'a>{
     irq_sources:crate::intel_irq::Interrupts,
     interrupts:Option<crate::completion_event::Registration>,
     records:Vec<Record>,next_token:u64,
-    batch_cache:[usize;8],batch_cache_next:usize,
+    batch_cache:[usize;BATCH_CACHE_SIZE],batch_cache_next:usize,
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     scratch_tables:Option<Buffer>,
@@ -111,6 +113,9 @@ pub struct Provider<'a>{
     boosted:bool,boost_hold_until:u64,waitboosts:u64,
     scanout_slots:ggtt::ScanoutSlots,
     consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
+    pat0_bytes:u64, pat1_bytes:u64, pat3_bytes:u64,
+    align_2m_fallbacks:u64,
+    bind_calls:u64, bind_fast:u64, bind_drains:u64,
     pub error:Option<Error>,
 }
 const WAKE_HOLD_NS: u64 = 200_000_000;
@@ -159,7 +164,7 @@ impl<'a> Provider<'a>{
         let provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
             interrupts:None,
             records:Vec::new(),next_token:1,
-            batch_cache:[usize::MAX;8],batch_cache_next:0,
+            batch_cache:[usize::MAX;BATCH_CACHE_SIZE],batch_cache_next:0,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,
             scratch_tables:Some(scratch_buf.publish()),
@@ -170,7 +175,8 @@ impl<'a> Provider<'a>{
             wake:None,
             wake_hold_until:0,
             base_sequence,client_sequence:0,
-            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),consecutive_seals:0,render_pairs:0,overlapped_pairs:0,error:None};
+            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),consecutive_seals:0,render_pairs:0,overlapped_pairs:0,
+            pat0_bytes:0,pat1_bytes:0,pat3_bytes:0,align_2m_fallbacks:0,bind_calls:0,bind_fast:0,bind_drains:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
@@ -250,7 +256,7 @@ impl<'a> Provider<'a>{
         status
     }
     fn clear_batch_cache(&mut self) {
-        self.batch_cache = [usize::MAX; 8];
+        self.batch_cache = [usize::MAX; BATCH_CACHE_SIZE];
         self.batch_cache_next = 0;
     }
     fn contains_bound_batch(&mut self, address: u64, bytes: u64) -> bool {
@@ -267,7 +273,7 @@ impl<'a> Provider<'a>{
         }
         if let Some(idx) = self.records.iter().position(matches) {
             self.batch_cache[self.batch_cache_next] = idx;
-            self.batch_cache_next = (self.batch_cache_next + 1) & 7;
+            self.batch_cache_next = (self.batch_cache_next + 1) & (BATCH_CACHE_SIZE - 1);
             return true;
         }
         false
@@ -475,6 +481,27 @@ impl<'a> Provider<'a>{
         if self.dirty_pages.is_empty() && !invalidate_now {
             return OK;
         }
+        // Fast path for non-overlapping, scratch-only incremental bind():
+        // publish dirty PPGTT pages strictly bottom-up (L1 PT -> L2 PD ->
+        // L3 PDP -> L4 PML4) with CLFLUSHOPT+MFENCE per level so no parent
+        // pointer becomes visible before its child table, then defer TLB
+        // invalidation to the next submission while keeping GuC scheduling
+        // enabled for FAST_SUBMIT.
+        if !invalidate_now && !self.memory.vcs_scheduled {
+            let level_ends = self.tree.dirty_level_ends();
+            return match publish_ppgtt_pages_leveled(
+                &mut self.memory.ppgtt,
+                self.memory.ppgtt_staging.as_bytes(),
+                &self.dirty_pages,
+                level_ends,
+            ) {
+                Ok(()) => {
+                    self.tlb_dirty = true;
+                    OK
+                }
+                Err(e) => self.fail(e),
+            };
+        }
         let result = (|| {
             let memory = &mut self.memory;
             let registers = self.device.bar_window(0, 0, 65536)?;
@@ -574,6 +601,46 @@ impl Drop for Provider<'_>{
         // DeviceBuffer retains backing on every unfinished or failed path.
     }
 }
+fn batch_cache_on_unbind(cache: &mut [usize; BATCH_CACHE_SIZE], index: usize) {
+    for slot in cache.iter_mut() {
+        if *slot == index {
+            *slot = usize::MAX;
+        }
+    }
+}
+
+fn batch_cache_on_swap_remove(cache: &mut [usize; BATCH_CACHE_SIZE], removed: usize, moved_from: usize) {
+    for slot in cache.iter_mut() {
+        if *slot == removed {
+            *slot = usize::MAX;
+        } else if *slot == moved_from {
+            *slot = removed;
+        }
+    }
+}
+
+fn bind_requires_drain(tree_initialized: bool, overlaps_zero: bool, vcs_scheduled: bool) -> bool {
+    !tree_initialized || overlaps_zero || vcs_scheduled
+}
+
+fn add_pat_bytes(pat0: &mut u64, pat1: &mut u64, pat3: &mut u64, pat: u8, bytes: u64) {
+    match pat {
+        0 => *pat0 = pat0.saturating_add(bytes),
+        1 => *pat1 = pat1.saturating_add(bytes),
+        3 => *pat3 = pat3.saturating_add(bytes),
+        _ => {}
+    }
+}
+
+fn sub_pat_bytes(pat0: &mut u64, pat1: &mut u64, pat3: &mut u64, pat: u8, bytes: u64) {
+    match pat {
+        0 => *pat0 = pat0.saturating_sub(bytes),
+        1 => *pat1 = pat1.saturating_sub(bytes),
+        3 => *pat3 = pat3.saturating_sub(bytes),
+        _ => {}
+    }
+}
+
 // SAFETY of every callback: the C adapter lends this live provider exclusively,
 // and output structures for this synchronous call. Returned CPU views are held
 // until release and joined before execute/release; no callback may reenter it.
@@ -581,11 +648,15 @@ unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allo
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
     let Some(out) = (unsafe { out.cast::<core::mem::MaybeUninit<Allocation>>().as_mut() }) else { return INVALID; };
-    allocate_record(p.memory,&mut p.next_token,&mut p.records,bytes,pat,out)
+    let status = allocate_record(p.memory,&mut p.next_token,&mut p.records,&mut p.align_2m_fallbacks,bytes,pat,out);
+    if status == OK {
+        add_pat_bytes(&mut p.pat0_bytes, &mut p.pat1_bytes, &mut p.pat3_bytes, pat, bytes);
+    }
+    status
 }
 
 fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Record>,
-    bytes:u64,pat:u8,out:&mut core::mem::MaybeUninit<Allocation>)->i32 {
+    align_2m_fallbacks:&mut u64,bytes:u64,pat:u8,out:&mut core::mem::MaybeUninit<Allocation>)->i32 {
     if bytes==0 || bytes%4096!=0 || bytes>isize::MAX as u64{return INVALID;}
     if *next_token==0{return NOMEM;}
     if records.try_reserve(1).is_err(){return NOMEM;}
@@ -595,7 +666,10 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
         0 | 3 => {
             if align_pages > 1 {
                 memory.frames.allocate(pages_count, align_pages)
-                    .or_else(|_| memory.frames.allocate(pages_count, 1))
+                    .or_else(|_| {
+                        *align_2m_fallbacks = align_2m_fallbacks.saturating_add(1);
+                        memory.frames.allocate(pages_count, 1)
+                    })
             } else {
                 memory.frames.allocate(pages_count, 1)
             }
@@ -603,7 +677,10 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
         1 => {
             if align_pages > 1 {
                 memory.frames.allocate_wc_aligned(pages_count, align_pages)
-                    .or_else(|_| memory.frames.allocate_wc(pages_count))
+                    .or_else(|_| {
+                        *align_2m_fallbacks = align_2m_fallbacks.saturating_add(1);
+                        memory.frames.allocate_wc(pages_count)
+                    })
             } else {
                 memory.frames.allocate_wc(pages_count)
             }
@@ -631,18 +708,34 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
     if p.lost{return LOST;}
-    p.clear_batch_cache();
-    unsafe { release_record(&mut p.records,token) }
+    match unsafe { release_record(&mut p.records,token) } {
+        Ok((removed, moved_from, pat, bytes, reclaimed)) => {
+            batch_cache_on_swap_remove(&mut p.batch_cache, removed, moved_from);
+            if reclaimed {
+                sub_pat_bytes(&mut p.pat0_bytes, &mut p.pat1_bytes, &mut p.pat3_bytes, pat, bytes);
+            }
+            OK
+        }
+        Err(status) => status,
+    }
 }
 
-unsafe fn release_record(records: &mut Vec<Record>, token: u64) -> i32 {
-    let Some(index)=records.iter().position(|r|r.token==token) else {return INVALID;};
-    if records[index].address.is_some(){return BUSY;}
-    let record=records.remove(index);
+unsafe fn release_record(records: &mut Vec<Record>, token: u64) -> Result<(usize, usize, u8, u64, bool), i32> {
+    let Some(index)=records.iter().position(|r|r.token==token) else {return Err(INVALID);};
+    if records[index].address.is_some(){return Err(BUSY);}
+    let record=records.swap_remove(index);
+    let moved_from=records.len();
+    let pat=record.pat;
+    let bytes=record.buffer.len() as u64;
     // SAFETY: either never bound, or unbound after GPU retirement and heavy
     // invalidation. The C owner has joined all mapped CPU users before release.
-    if let Ok(buffer)=Rc::try_unwrap(record.buffer) {drop(unsafe{buffer.reclaim_quiesced()});}
-    OK
+    let reclaimed = if let Ok(buffer)=Rc::try_unwrap(record.buffer) {
+        drop(unsafe{buffer.reclaim_quiesced()});
+        true
+    } else {
+        false
+    };
+    Ok((index, moved_from, pat, bytes, reclaimed))
 }
 unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pat:u8)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
@@ -663,25 +756,75 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
         writable: p.records[index].writable,
         pat: if pat == 1 { 0 } else { pat },
     };
-    let result = if p.tree.is_initialized() {
+    let needs_drain = bind_requires_drain(
+        p.tree.is_initialized(),
+        p.tree.overlaps_zero(address, bytes),
+        p.memory.vcs_scheduled,
+    );
+    let (result, fast_path) = if !needs_drain {
         let root = p.memory.ppgtt.address().get();
         match p.tree.map_incremental(p.memory.ppgtt_staging.as_bytes_mut(), root, mapping, &mut p.dirty_pages) {
-            Ok(touched_zero) => p.publish_dirty_pages(touched_zero),
+            Ok(false) => (p.publish_dirty_pages(false), true),
+            Ok(true) => {
+                if p.memory.rcs_queue.has_in_flight() || p.memory.rcs_queue.needs_flush() {
+                    let status = stream_flush_and_drain(p);
+                    if status != OK { return status; }
+                }
+                (p.publish_dirty_pages(true), false)
+            }
             Err(crate::intel_ppgtt::Error::Capacity) => {
-                match p.mappings(Some((token, Some(address)))) {
+                if p.memory.rcs_queue.has_in_flight() {
+                    return BUSY;
+                }
+                if p.memory.rcs_queue.needs_flush() {
+                    let status = stream_flush_and_drain(p);
+                    if status != OK { return status; }
+                }
+                let status = match p.mappings(Some((token, Some(address)))) {
                     Ok(m) => p.rebuild_tree(&m, p.zero),
                     Err(e) => e,
-                }
+                };
+                (status, false)
             }
-            Err(_) => INVALID,
+            Err(_) => (INVALID, false),
         }
     } else {
-        match p.mappings(Some((token, Some(address)))) {
-            Ok(m) => p.rebuild_tree(&m, p.zero),
-            Err(e) => e,
+        if p.memory.rcs_queue.has_in_flight() {
+            return BUSY;
         }
+        if p.memory.rcs_queue.needs_flush() {
+            let status = stream_flush_and_drain(p);
+            if status != OK { return status; }
+        }
+        let status = if p.tree.is_initialized() {
+            let root = p.memory.ppgtt.address().get();
+            match p.tree.map_incremental(p.memory.ppgtt_staging.as_bytes_mut(), root, mapping, &mut p.dirty_pages) {
+                Ok(_) => p.publish_dirty_pages(true),
+                Err(crate::intel_ppgtt::Error::Capacity) => {
+                    match p.mappings(Some((token, Some(address)))) {
+                        Ok(m) => p.rebuild_tree(&m, p.zero),
+                        Err(e) => e,
+                    }
+                }
+                Err(_) => INVALID,
+            }
+        } else {
+            match p.mappings(Some((token, Some(address)))) {
+                Ok(m) => p.rebuild_tree(&m, p.zero),
+                Err(e) => e,
+            }
+        };
+        (status, false)
     };
-    if result==OK{p.records[index].address=Some(address);}
+    if result == OK {
+        p.records[index].address = Some(address);
+        p.bind_calls = p.bind_calls.saturating_add(1);
+        if fast_path {
+            p.bind_fast = p.bind_fast.saturating_add(1);
+        } else {
+            p.bind_drains = p.bind_drains.saturating_add(1);
+        }
+    }
     result
 }
 unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)->i32{
@@ -691,7 +834,6 @@ unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)
         let status = stream_flush_and_drain(p);
         if status != OK { return status; }
     }
-    p.clear_batch_cache();
     let index=match bound_index(&p.records,token,address,bytes){Ok(i)=>i,Err(e)=>return e};
     let result = if p.tree.is_initialized() {
         let root = p.memory.ppgtt.address().get();
@@ -705,7 +847,10 @@ unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)
             Err(e) => e,
         }
     };
-    if result==OK{p.records[index].address=None;}
+    if result==OK{
+        p.records[index].address=None;
+        batch_cache_on_unbind(&mut p.batch_cache, index);
+    }
     result
 }
 fn bound_index(records: &[Record], token: u64, address: u64, bytes: u64) -> Result<usize,i32> {
@@ -784,6 +929,47 @@ fn deferred_render_adapts_to_serial_and_overlapping_batches() {
     assert!(!can_observe_prefix_fence(None, None, 10));
 }
 
+#[cfg(test)]
+#[test]
+fn batch_cache_targeted_eviction_and_bind_drain_policy() {
+    let mut cache = [usize::MAX; BATCH_CACHE_SIZE];
+    cache[0] = 2;
+    cache[1] = 5;
+    cache[2] = 7;
+    cache[31] = 5;
+
+    batch_cache_on_unbind(&mut cache, 2);
+    assert_eq!(cache[0], usize::MAX);
+    assert_eq!(cache[1], 5);
+    assert_eq!(cache[2], 7);
+
+    // swap_remove(3) when len becomes 7 (moved_from == 7): slot holding 7 remaps to 3.
+    cache[3] = 3;
+    batch_cache_on_swap_remove(&mut cache, 3, 7);
+    assert_eq!(cache[3], usize::MAX);
+    assert_eq!(cache[2], 3);
+    assert_eq!(cache[1], 5);
+
+    // swap_remove(5) when 5 was the last element (moved_from == 5): evicted cleanly.
+    batch_cache_on_swap_remove(&mut cache, 5, 5);
+    assert_eq!(cache[1], usize::MAX);
+    assert_eq!(cache[31], usize::MAX);
+    assert_eq!(cache[2], 3);
+
+    // Fast non-draining bind only when initialized, outside ZeroRange, and VCS idle.
+    assert!(!bind_requires_drain(true, false, false));
+    assert!(bind_requires_drain(false, false, false));
+    assert!(bind_requires_drain(true, true, false));
+    assert!(bind_requires_drain(true, false, true));
+
+    let (mut p0, mut p1, mut p3) = (0u64, 0u64, 0u64);
+    add_pat_bytes(&mut p0, &mut p1, &mut p3, 0, 4 << 20);
+    add_pat_bytes(&mut p0, &mut p1, &mut p3, 1, 2 << 20);
+    add_pat_bytes(&mut p0, &mut p1, &mut p3, 3, 1 << 20);
+    sub_pat_bytes(&mut p0, &mut p1, &mut p3, 1, 1 << 20);
+    assert_eq!((p0, p1, p3), (4 << 20, 1 << 20, 1 << 20));
+}
+
 fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out:*mut Completion)->i32 {
     let out_is_null=out.is_null();
     let result=(||{
@@ -832,7 +1018,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         let result=match submission {
             Some((address,sequence)) if defer && out_is_null => {
                 if queue.stream_depth() >= 12 {
-                    let _ = queue.poll_stream(&mut io);
+                    let _ = queue.reap_stream_fence(&mut io);
                 }
                 queue.submit_stream(&mut io,address,0x07400000,sequence).map(|()|None)
             }
@@ -862,14 +1048,22 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         // platform power limit. SLPC's requested range alone cannot show that.
         if let Some((_, sequence)) = submission {
             if result.is_ok() && sequence % 256 == 0 {
-                if let (Ok(workpoint), Ok(request), Ok(limit), Ok(rc6)) = (Bus::read(&mut bus, 0xc60),
-                    Bus::read(&mut bus, 0xa008), Bus::read(&mut bus, 0x1381a8), Bus::read(&mut bus, 0x138108)) {
+                if let (Ok(workpoint), Ok(request), Ok(aux_lo), Ok(limit), Ok(rc6)) = (
+                    Bus::read(&mut bus, 0xc60),
+                    Bus::read(&mut bus, 0xa008),
+                    Bus::read(&mut bus, 0x4200),
+                    Bus::read(&mut bus, 0x1381a8),
+                    Bus::read(&mut bus, 0x138108),
+                ) {
                     let mhz = ((workpoint & 0x1ff) * 50 + 1) / 3;
                     let requested = ((request >> 23) * 50 + 1) / 3;
                     let limits = limit & 0xde3;
                     let pkg_c = crate::arch::package_temp_c().unwrap_or(0);
+                    let (large, small) = p.tree.page_counts();
+                    let (p0, p1, p3) = (p.pat0_bytes >> 20, p.pat1_bytes >> 20, p.pat3_bytes >> 20);
+                    let (binds, fast, drains, fb2m) = (p.bind_calls, p.bind_fast, p.bind_drains, p.align_2m_fallbacks);
                     crate::application_runtime::output(alloc::format!(
-                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} pkg-c={pkg_c} waitboost={}\n",
+                        "AluminOS: Intel render sequence={sequence} gt-mhz={mhz} requested-mhz={requested} limits={limits:#x} rc6-ticks={rc6} pkg-c={pkg_c} waitboost={} aux={aux_lo:#x} pg2m={large} pg4k={small} pat_mb=({p0},{p1},{p3}) binds={binds}({fast}) drains={drains} fb2m={fb2m}\n",
                         p.boosted
                     ).as_bytes());
                 }
@@ -1162,7 +1356,11 @@ macro_rules! client_operations {
                     if provider.lost {return LOST;}
                     let records=if s.active==client.id {&mut provider.records} else {&mut s.inactive.records};
                     let Some(out) = out.cast::<core::mem::MaybeUninit<Allocation>>().as_mut() else { return INVALID; };
-                    allocate_record(provider.memory,&mut provider.next_token,records,bytes,pat,out)
+                    let status = allocate_record(provider.memory,&mut provider.next_token,records,&mut provider.align_2m_fallbacks,bytes,pat,out);
+                    if status == OK {
+                        add_pat_bytes(&mut provider.pat0_bytes, &mut provider.pat1_bytes, &mut provider.pat3_bytes, pat, bytes);
+                    }
+                    status
                 })}
             }
 
@@ -1170,8 +1368,17 @@ macro_rules! client_operations {
                 let client=unsafe {&*context.cast::<ClientContext>()};
                 unsafe {client.with_switch(c"intel-release", |s| {
                     if s.active==client.id {return super::release(s.provider,token);}
-                    if (*s.provider.cast::<Provider<'_>>()).lost {return LOST;}
-                    release_record(&mut s.inactive.records,token)
+                    let provider = &mut *s.provider.cast::<Provider<'_>>();
+                    if provider.lost {return LOST;}
+                    match release_record(&mut s.inactive.records,token) {
+                        Ok((_, _, pat, bytes, reclaimed)) => {
+                            if reclaimed {
+                                sub_pat_bytes(&mut provider.pat0_bytes, &mut provider.pat1_bytes, &mut provider.pat3_bytes, pat, bytes);
+                            }
+                            OK
+                        }
+                        Err(status) => status,
+                    }
                 })}
             }
 

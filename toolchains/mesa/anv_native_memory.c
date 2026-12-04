@@ -431,7 +431,10 @@ aluminos_anv_memory_bind(struct aluminos_anv_owner *owner, uint32_t handle, uint
    uint64_t canonical = raw | ((raw & (UINT64_C(1) << 47)) ? UINT64_C(0xffff000000000000) : 0);
    if (!raw || (raw & 4095) || (address != raw && address != canonical))
       return ANV_NATIVE_INVALID;
-   enum anv_native_status status = enter(owner);
+   /* Populating a brand-new, non-overlapping VA range does not disturb in-flight
+    * GPU batches. Only drain on provider request (BUSY: zero-range overlay or
+    * full tree rebuild). */
+   enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
    struct allocation *a = find(owner, handle);
    if (!a || a->bound || a->memory.size > (UINT64_C(1) << 48) - raw)
@@ -440,6 +443,11 @@ aluminos_anv_memory_bind(struct aluminos_anv_owner *owner, uint32_t handle, uint
       if (b->bound && raw < b->address + b->memory.size && b->address < raw + a->memory.size)
          return finish(owner, ANV_NATIVE_INVALID);
    status = owner->ops.bind(owner->context, a->memory.token, raw, a->memory.size, a->pat);
+   if (status == ANV_NATIVE_BUSY && owner->pending_render) {
+      status = retire_through(owner, owner->pending_render);
+      if (status != ANV_NATIVE_OK) return finish(owner, status);
+      status = owner->ops.bind(owner->context, a->memory.token, raw, a->memory.size, a->pat);
+   }
    if (status == ANV_NATIVE_OK) { a->bound = true; a->address = raw; }
    return finish(owner, status);
 }

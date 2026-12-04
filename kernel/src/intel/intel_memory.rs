@@ -785,30 +785,75 @@ struct PpgttIo<'a,'r>{
     already_disabled:bool,
     held_wake:Option<&'a gt::RenderWake>,
 }
-impl PpgttIo<'_,'_>{
-    fn publish_at(&mut self, offset: usize, tables: &[u8]) -> Result<(), Error> {
-        if offset.checked_add(tables.len()).is_none_or(|end| end > self.tables.len()) {
+fn publish_ppgtt_at(
+    dst: &mut dma::DeviceBuffer<'static, 'static, 'static, 'static>,
+    offset: usize,
+    tables: &[u8],
+) -> Result<(), Error> {
+    if offset.checked_add(tables.len()).is_none_or(|end| end > dst.len()) {
+        return Err(Error::Io(HostError::Denied));
+    }
+    // SAFETY: callers either disabled context scheduling or publish newly
+    // populated non-overlapping PPGTT entries strictly bottom-up (L1..L4)
+    // with CLFLUSHOPT+MFENCE per level; Intel PPGTT pages are GPU read-only.
+    unsafe { dst.write_owned_table_pages(offset, tables) }.map_err(Error::Mapping)
+}
+
+fn publish_ppgtt_pages(
+    dst: &mut dma::DeviceBuffer<'static, 'static, 'static, 'static>,
+    staging: &[u8],
+    pages: &[usize],
+) -> Result<(), Error> {
+    let mut i = 0;
+    while i < pages.len() {
+        let start = pages[i];
+        let mut end = start + 1;
+        i += 1;
+        while i < pages.len() && pages[i] == end {
+            end += 1;
+            i += 1;
+        }
+        let byte_start = start * crate::intel_ppgtt::PAGE;
+        let byte_end = end * crate::intel_ppgtt::PAGE;
+        if byte_end > staging.len() {
             return Err(Error::Io(HostError::Denied));
         }
-        // SAFETY: callers invoke this only after acknowledged context disable;
-        // the sole context retired and no concurrent submitter owns the queue.
-        unsafe { self.tables.write_owned_table_pages(offset, tables) }.map_err(Error::Mapping)
+        publish_ppgtt_at(dst, byte_start, &staging[byte_start..byte_end])?;
+    }
+    Ok(())
+}
+
+/// Publish dirty PPGTT pages strictly bottom-up by level (L1 PT -> L2 PD ->
+/// L3 PDP -> L4 PML4), completing `CLFLUSHOPT + MFENCE` on every child level
+/// before writing any parent level that references it.
+fn publish_ppgtt_pages_leveled(
+    dst: &mut dma::DeviceBuffer<'static, 'static, 'static, 'static>,
+    staging: &[u8],
+    pages: &[usize],
+    level_ends: [usize; 4],
+) -> Result<(), Error> {
+    let mut start = 0;
+    for end in level_ends {
+        if end < start || end > pages.len() {
+            return Err(Error::Io(HostError::Denied));
+        }
+        if end > start {
+            publish_ppgtt_pages(dst, staging, &pages[start..end])?;
+        }
+        start = end;
+    }
+    if start != pages.len() {
+        publish_ppgtt_pages(dst, staging, &pages[start..])?;
+    }
+    Ok(())
+}
+
+impl PpgttIo<'_,'_>{
+    fn publish_at(&mut self, offset: usize, tables: &[u8]) -> Result<(), Error> {
+        publish_ppgtt_at(self.tables, offset, tables)
     }
     fn publish_pages(&mut self, staging: &[u8], pages: &[usize]) -> Result<(), Error> {
-        let mut i = 0;
-        while i < pages.len() {
-            let start = pages[i];
-            let mut end = start + 1;
-            i += 1;
-            while i < pages.len() && pages[i] == end {
-                end += 1;
-                i += 1;
-            }
-            let byte_start = start * crate::intel_ppgtt::PAGE;
-            let byte_end = end * crate::intel_ppgtt::PAGE;
-            self.publish_at(byte_start, &staging[byte_start..byte_end])?;
-        }
-        Ok(())
+        publish_ppgtt_pages(self.tables, staging, pages)
     }
 }
 impl crate::intel_ppgtt::UpdateIo for PpgttIo<'_,'_>{

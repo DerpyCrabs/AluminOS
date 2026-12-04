@@ -235,13 +235,7 @@ impl<S> Queue<S> {
         Ok(())
     }
 
-    /// Observe progress of the pipelined stream without blocking. Returns the
-    /// highest retired hardware sequence.
-    pub fn poll_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<u64,Error<I::Error>> {
-        if self.lost{return Err(Error::Protocol(Failure::Lost));}
-        let _=io.irq_count().map_err(Error::Io)?;
-        while io.try_acknowledge().map_err(Error::Io)?.is_some() {}
-        let fence=io.fence().map_err(Error::Io)?;
+    fn advance_stream(&mut self, fence: u64) {
         while let Some(front)=self.stream.front() {
             if fence>=front.sequence {
                 let done=self.stream.pop_front().unwrap();
@@ -251,6 +245,34 @@ impl<S> Queue<S> {
             } else {
                 break;
             }
+        }
+    }
+
+    /// Reclaim completed stream slots using only the coherent HWSP fence,
+    /// avoiding BAR0 interrupt register reads on the submission hot path.
+    pub fn reap_stream_fence<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<u64,Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        let fence=io.fence().map_err(Error::Io)?;
+        self.advance_stream(fence);
+        Ok(self.sequence)
+    }
+
+    /// Observe progress of the pipelined stream without blocking. Checks the
+    /// coherent HWSP fence first, services pending interrupts to keep IRQ
+    /// delivery unmasked, and re-checks the fence if an interrupt was
+    /// acknowledged so `retire_stream` never misses a wakeup before `wait_irq`.
+    pub fn poll_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<u64,Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        let mut fence=io.fence().map_err(Error::Io)?;
+        self.advance_stream(fence);
+        let _=io.irq_count().map_err(Error::Io)?;
+        let mut acked=false;
+        while io.try_acknowledge().map_err(Error::Io)?.is_some() {
+            acked=true;
+        }
+        if acked && !self.stream.is_empty() {
+            fence=io.fence().map_err(Error::Io)?;
+            self.advance_stream(fence);
         }
         if let Some(front)=self.stream.front() {
             let now=io.now_ns();
@@ -272,6 +294,8 @@ impl<S> Queue<S> {
 
     /// Wait until `target` (or all in-flight batches) retires from the stream.
     pub fn retire_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I,target:u64)->Result<u64,Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        if self.sequence>=target || self.stream.is_empty() {return Ok(self.sequence);}
         loop {
             let retired=self.poll_stream(io)?;
             if retired>=target || self.stream.is_empty() {return Ok(retired);}
@@ -328,5 +352,101 @@ impl<S> Queue<S> {
             let slice=now.saturating_add(2_000_000_000).min(deadline);
             io.wait_irq(0,slice);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestStreamIo {
+        fence: u64,
+        irqs: u64,
+        irq_count_calls: usize,
+        try_ack_calls: usize,
+        fence_calls: usize,
+        advance_on_irq_count: Option<u64>,
+        clock: u64,
+    }
+
+    impl Io for TestStreamIo {
+        type Error = ();
+        type Scheduled = ();
+        fn publish(&mut self, _: &Packet) -> Result<(), ()> { Ok(()) }
+        fn kick(&mut self) -> Result<(), ()> { Ok(()) }
+        fn fence(&mut self) -> Result<u64, ()> {
+            self.fence_calls += 1;
+            Ok(self.fence)
+        }
+        fn irq_count(&mut self) -> Result<u64, ()> {
+            self.irq_count_calls += 1;
+            if let Some(seq) = self.advance_on_irq_count.take() {
+                self.fence = seq;
+                self.irqs += 1;
+            }
+            Ok(self.irqs)
+        }
+        fn acknowledge(&mut self) -> Result<u32, ()> { Ok(0x8000_0001) }
+        fn try_acknowledge(&mut self) -> Result<Option<u32>, ()> {
+            self.try_ack_calls += 1;
+            if self.irqs > 0 {
+                self.irqs -= 1;
+                Ok(Some(0x8000_0001))
+            } else {
+                Ok(None)
+            }
+        }
+        fn now_ns(&mut self) -> u64 {
+            self.clock += 1000;
+            self.clock
+        }
+        fn relax(&mut self) {}
+    }
+
+    #[test]
+    fn reap_stream_fence_avoids_irq_mmio_and_retire_stream_fast_returns() {
+        let mut q = Queue::default();
+        let mut io = TestStreamIo {
+            fence: 0,
+            irqs: 2,
+            irq_count_calls: 0,
+            try_ack_calls: 0,
+            fence_calls: 0,
+            advance_on_irq_count: None,
+            clock: 0,
+        };
+        q.submit_stream(&mut io, 0x10_0000, 0x0740_0000, 1).unwrap();
+        q.submit_stream(&mut io, 0x10_0000, 0x0740_0000, 2).unwrap();
+        io.fence = 1;
+        assert_eq!(q.reap_stream_fence(&mut io).unwrap(), 1);
+        assert_eq!(q.stream_depth(), 1);
+        assert_eq!(io.irq_count_calls, 0);
+        assert_eq!(io.try_ack_calls, 0);
+        // Fast-return on already-retired target touches neither fence nor IRQ.
+        let prev_fences = io.fence_calls;
+        assert_eq!(q.retire_stream(&mut io, 1).unwrap(), 1);
+        assert_eq!(io.fence_calls, prev_fences);
+        assert_eq!(io.irq_count_calls, 0);
+    }
+
+    #[test]
+    fn poll_stream_rechecks_fence_when_completion_races_with_irq_ack() {
+        let mut q = Queue::default();
+        let mut io = TestStreamIo {
+            fence: 0,
+            irqs: 0,
+            irq_count_calls: 0,
+            try_ack_calls: 0,
+            fence_calls: 0,
+            // Simulate GPU writing fence=1 and raising IRQ right between the
+            // initial fence read and irq_count() acknowledgment.
+            advance_on_irq_count: Some(1),
+            clock: 0,
+        };
+        q.submit_stream(&mut io, 0x10_0000, 0x0740_0000, 1).unwrap();
+        assert_eq!(q.poll_stream(&mut io).unwrap(), 1);
+        assert_eq!(q.stream_depth(), 0);
+        assert_eq!(io.irqs, 0);
+        assert_eq!(io.fence_calls, 2);
     }
 }

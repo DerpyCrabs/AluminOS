@@ -2,9 +2,13 @@
 #include "anv_private.h"
 #include "anv_native_memory.h"
 #include "anv_native.h"
+#include <stdatomic.h>
+#include <stdio.h>
 #include <sys/mman.h>
 
 #include "anv_native_queue.h"
+
+static _Atomic uint64_t wc_fallback_to_pat3;
 
 static struct aluminos_anv_owner *owner(struct anv_device *device)
 {
@@ -40,12 +44,21 @@ static uint32_t create(struct anv_device *device,
        !regions[0] || regions[0]->klass != 0 || regions[0]->instance != 0)
       return 0;
    uint32_t handle = 0;
-   const uint32_t host_wc = ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_MAPPED |
-      ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL;
+   /* Pure DEVICE_LOCAL allocations (including dynamic_visible type 3) are never
+    * CPU-mapped and stay on PAT[0] instead of consuming the finite WC pool. */
+   const uint32_t host_wc = ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_MAPPED;
    uint8_t pat = (flags & ANV_BO_ALLOC_HOST_CACHED) ? 3 : ((flags & host_wc) ? 1 : 0);
    enum anv_native_status status = aluminos_anv_memory_allocate(owner(device), bytes, pat, &handle, actual);
-   if (pat == 1 && status == ANV_NATIVE_NOMEM)
+   if (pat == 1 && status == ANV_NATIVE_NOMEM) {
       status = aluminos_anv_memory_allocate(owner(device), bytes, 3, &handle, actual);
+      if (status == ANV_NATIVE_OK) {
+         uint64_t count = atomic_fetch_add_explicit(&wc_fallback_to_pat3, 1, memory_order_relaxed) + 1;
+         if ((count & (count - 1)) == 0) {
+            fprintf(stderr, "AluminOS: ANV wc_fallback_to_pat3=%llu bytes=%llu\n",
+                    (unsigned long long)count, (unsigned long long)bytes);
+         }
+      }
+   }
    if (status == ANV_NATIVE_LOST) result(device, status);
    return status == ANV_NATIVE_OK ? handle : 0;
 }

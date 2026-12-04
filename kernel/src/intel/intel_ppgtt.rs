@@ -229,6 +229,8 @@ pub struct LiveTree {
     pool_end: usize,
     next_page: usize,
     free_pages: alloc::vec::Vec<usize>,
+    level_dirty: [alloc::vec::Vec<usize>; 4],
+    dirty_level_ends: [usize; 4],
     mapped_2m: u64,
     mapped_4k: u64,
     shared_zero_table: Option<usize>,
@@ -251,6 +253,13 @@ impl LiveTree {
             pool_end,
             next_page: pool_start,
             free_pages: alloc::vec::Vec::new(),
+            level_dirty: [
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+                alloc::vec::Vec::new(),
+            ],
+            dirty_level_ends: [0; 4],
             mapped_2m: 0,
             mapped_4k: 0,
             shared_zero_table: None,
@@ -260,9 +269,45 @@ impl LiveTree {
         }
     }
 
-    #[allow(dead_code)]
     pub fn page_counts(&self) -> (u64, u64) {
         (self.mapped_2m, self.mapped_4k)
+    }
+
+    /// Cumulative slice ends inside the last emitted `dirty` vector for levels
+    /// 1 (PT), 2 (PD), 3 (PDP), and 4 (PML4) in bottom-up publication order.
+    pub fn dirty_level_ends(&self) -> [usize; 4] {
+        self.dirty_level_ends
+    }
+
+    /// Returns `true` if `[gpu, gpu + bytes)` overlaps the active `ZeroRange`.
+    pub fn overlaps_zero(&self, gpu: u64, bytes: u64) -> bool {
+        let Some(z) = self.zero else { return false; };
+        let Some(end) = gpu.checked_add(bytes) else { return false; };
+        gpu < z.gpu + z.bytes && z.gpu < end
+    }
+
+    fn clear_level_dirty(&mut self) {
+        for bucket in &mut self.level_dirty {
+            bucket.clear();
+        }
+        self.dirty_level_ends = [0; 4];
+    }
+
+    fn mark_dirty(&mut self, level: u8, page: usize) {
+        debug_assert!((1..=4).contains(&level));
+        self.level_dirty[(level - 1) as usize].push(page);
+    }
+
+    fn finish_dirty(&mut self, dirty: &mut alloc::vec::Vec<usize>) {
+        dirty.clear();
+        for lvl in 0..4 {
+            let bucket = &mut self.level_dirty[lvl];
+            bucket.sort_unstable();
+            bucket.dedup();
+            dirty.extend_from_slice(bucket);
+            self.dirty_level_ends[lvl] = dirty.len();
+            bucket.clear();
+        }
     }
 
     pub fn set_scratch(&mut self, scratch: Option<ScratchTables>) {
@@ -345,7 +390,6 @@ impl LiveTree {
         parent_table: usize,
         index: usize,
         child_level: u8,
-        dirty: &mut alloc::vec::Vec<usize>,
     ) -> Result<usize, Error> {
         let slot = parent_table * 512 + index;
         let entry = word(arena, slot);
@@ -357,8 +401,8 @@ impl LiveTree {
         let fill = self.scratch.map_or(0, |s| s.fill_word_for_level(child_level - 1));
         let table = self.alloc_page_filled(arena, fill)?;
         put(arena, slot, (dma + table as u64 * 4096) | 3);
-        dirty.push(parent_table);
-        dirty.push(table);
+        self.mark_dirty(child_level + 1, parent_table);
+        self.mark_dirty(child_level, table);
         Ok(table)
     }
 
@@ -367,14 +411,13 @@ impl LiveTree {
         arena: &mut [u8],
         dma: u64,
         gpu: u64,
-        dirty: &mut alloc::vec::Vec<usize>,
     ) -> Result<usize, Error> {
-        let pdp = self.child_page(arena, dma, 0, ((gpu >> 39) & 511) as usize, 3, dirty)?;
-        self.child_page(arena, dma, pdp, ((gpu >> 30) & 511) as usize, 2, dirty)
+        let pdp = self.child_page(arena, dma, 0, ((gpu >> 39) & 511) as usize, 3)?;
+        self.child_page(arena, dma, pdp, ((gpu >> 30) & 511) as usize, 2)
     }
 
     /// Full build inside this partition's pool, returning the dirty page list
-    /// (`[0]` plus `pool_start..next_page`).
+    /// ordered bottom-up by PPGTT level (L1 PT -> L2 PD -> L3 PDP -> L4 PML4).
     pub fn rebuild(
         &mut self,
         arena: &mut [u8],
@@ -434,15 +477,15 @@ impl LiveTree {
         self.mapped_4k = 0;
         self.shared_zero_table = None;
         self.zero = zero;
-        dirty.clear();
-        dirty.push(0);
+        self.clear_level_dirty();
+        self.mark_dirty(4, 0);
 
         if let Some(z) = zero {
             let leaf_fill = self.scratch.map_or(0, |s| s.leaf_pte());
             let end = z.gpu + z.bytes;
             let mut gpu = z.gpu;
             while gpu < end {
-                let pd = self.ensure_pd(arena, dma, gpu, dirty)?;
+                let pd = self.ensure_pd(arena, dma, gpu)?;
                 let first = ((gpu >> 12) & 511) as usize;
                 let count = (512 - first).min(((end - gpu) / 4096) as usize);
                 let table = if count == 512 {
@@ -451,7 +494,7 @@ impl LiveTree {
                     } else {
                         let t = self.alloc_page_filled(arena, z.page_dma | 0x19)?;
                         self.shared_zero_table = Some(t);
-                        dirty.push(t);
+                        self.mark_dirty(1, t);
                         t
                     }
                 } else {
@@ -459,22 +502,21 @@ impl LiveTree {
                     for entry in first..first + count {
                         put(arena, t * 512 + entry, z.page_dma | 0x19);
                     }
-                    dirty.push(t);
+                    self.mark_dirty(1, t);
                     t
                 };
                 put(arena, pd * 512 + ((gpu >> 21) & 511) as usize, (dma + table as u64 * 4096) | 3);
-                dirty.push(pd);
+                self.mark_dirty(2, pd);
                 gpu += count as u64 * 4096;
             }
         }
 
         for &m in mappings {
-            self.write_mapping_unchecked(arena, dma, m, dirty)?;
+            self.write_mapping_unchecked(arena, dma, m)?;
         }
         self.pml4.copy_from_slice(&arena[..PAGE]);
         self.initialized = true;
-        dirty.sort_unstable();
-        dirty.dedup();
+        self.finish_dirty(dirty);
         Ok(())
     }
 
@@ -483,7 +525,6 @@ impl LiveTree {
         arena: &mut [u8],
         dma: u64,
         m: Mapping,
-        dirty: &mut alloc::vec::Vec<usize>,
     ) -> Result<(), Error> {
         let pat = ((m.pat as u64 & 1) << 3) | ((m.pat as u64 & 2) << 3) | ((m.pat as u64 & 4) << 5);
         let flags = pat | 1 | if m.writable { 2 } else { 0 };
@@ -492,7 +533,7 @@ impl LiveTree {
         let mut offset = 0u64;
         while offset < m.bytes {
             let gpu = m.gpu + offset;
-            let pd = self.ensure_pd(arena, dma, gpu, dirty)?;
+            let pd = self.ensure_pd(arena, dma, gpu)?;
             let pd_idx = ((gpu >> 21) & 511) as usize;
             let pd_slot = pd * 512 + pd_idx;
             let cur_pde = word(arena, pd_slot);
@@ -508,18 +549,18 @@ impl LiveTree {
                     }))
             {
                 put(arena, pd_slot, (m.dma + offset) | flags_2m);
-                dirty.push(pd);
+                self.mark_dirty(2, pd);
                 self.mapped_2m += 1;
                 offset += TWO_MIB;
                 continue;
             }
-            let mut table = self.child_page(arena, dma, pd, pd_idx, 1, dirty)?;
+            let mut table = self.child_page(arena, dma, pd, pd_idx, 1)?;
             if Some(table) == self.shared_zero_table {
                 let private = self.alloc_page_filled(arena, 0)?;
                 arena.copy_within(table * PAGE..(table + 1) * PAGE, private * PAGE);
                 put(arena, pd_slot, (dma + private as u64 * 4096) | 3);
-                dirty.push(pd);
-                dirty.push(private);
+                self.mark_dirty(2, pd);
+                self.mark_dirty(1, private);
                 table = private;
             }
             let first = ((gpu >> 12) & 511) as usize;
@@ -529,13 +570,14 @@ impl LiveTree {
                 offset += 4096;
             }
             self.mapped_4k += count as u64;
-            dirty.push(table);
+            self.mark_dirty(1, table);
         }
         Ok(())
     }
 
     /// Incrementally map one new non-overlapping BO into the live tree.
     /// Returns `Ok(touched_zero)` (`true` if any page overlapped `self.zero`).
+    /// Emits `dirty` strictly bottom-up by level (L1 PT -> L2 PD -> L3 PDP -> L4 PML4).
     pub fn map_incremental(
         &mut self,
         arena: &mut [u8],
@@ -558,14 +600,14 @@ impl LiveTree {
             if overlaps(&physical, &zpage) { return Err(Error::Overlap); }
             overlaps(&gpu_span, &(z.gpu..z.gpu + z.bytes))
         } else { false };
-        dirty.clear();
-        if let Err(error) = self.write_mapping_unchecked(arena, dma, m, dirty) {
+        self.clear_level_dirty();
+        if let Err(error) = self.write_mapping_unchecked(arena, dma, m) {
+            self.clear_level_dirty();
             self.invalidate();
             return Err(error);
         }
         self.pml4.copy_from_slice(&arena[..PAGE]);
-        dirty.sort_unstable();
-        dirty.dedup();
+        self.finish_dirty(dirty);
         Ok(touched_zero)
     }
 
@@ -583,7 +625,7 @@ impl LiveTree {
             return Err(Error::Arena);
         }
         range(gpu_start, bytes, 1 << 48)?;
-        dirty.clear();
+        self.clear_level_dirty();
         let scratch_leaf = self.scratch.map_or(0, |s| s.leaf_pte());
         let mut offset = 0u64;
         while offset < bytes {
@@ -609,14 +651,14 @@ impl LiveTree {
                             let z = self.zero.unwrap();
                             let t = self.alloc_page_filled(arena, z.page_dma | 0x19)?;
                             self.shared_zero_table = Some(t);
-                            dirty.push(t);
+                            self.mark_dirty(1, t);
                             (dma + t as u64 * 4096) | 3
                         }
                     } else {
                         self.scratch.map_or(0, |s| s.fill_word_for_level(1))
                     };
                     put(arena, pd * 512 + pd_idx, restore);
-                    dirty.push(pd);
+                    self.mark_dirty(2, pd);
                     self.mapped_2m = self.mapped_2m.saturating_sub(1);
                     offset += TWO_MIB;
                     continue;
@@ -630,7 +672,7 @@ impl LiveTree {
                     put(arena, split_pt * 512 + entry, (base_dma + entry as u64 * 4096) | leaf_flags);
                 }
                 put(arena, pd * 512 + pd_idx, (dma + split_pt as u64 * 4096) | 3);
-                dirty.push(pd);
+                self.mark_dirty(2, pd);
                 self.mapped_2m = self.mapped_2m.saturating_sub(1);
                 self.mapped_4k += 512;
                 split_pt
@@ -670,19 +712,88 @@ impl LiveTree {
                     false
                 };
                 if collapsed {
-                    dirty.push(pd);
+                    self.mark_dirty(2, pd);
                     if self.free_pages.len() < 4096 {
                         self.free_pages.push(pt);
                     }
                 } else {
-                    dirty.push(pt);
+                    self.mark_dirty(1, pt);
                 }
             } else {
-                dirty.push(pt);
+                self.mark_dirty(1, pt);
             }
         }
-        dirty.sort_unstable();
-        dirty.dedup();
+        self.finish_dirty(dirty);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_bind_orders_dirty_pages_bottom_up_even_with_recycled_pt() {
+        let dma = 0x1000_0000u64;
+        let mut arena = alloc::vec![0u8; 32 * PAGE];
+        let scratch = ScratchTables {
+            page_dma: 0x0500_0000,
+            pt_dma: 0x0500_1000,
+            pd_dma: 0x0500_2000,
+            pdp_dma: 0x0500_3000,
+        };
+        let mut tree = LiveTree::new(1, 32);
+        tree.set_scratch(Some(scratch));
+        let mut dirty = alloc::vec::Vec::new();
+        let zero = ZeroRange { gpu: 0x80_0000_0000, bytes: 0x40_0000, page_dma: 0x0600_0000 };
+        tree.rebuild(&mut arena, dma, &[], Some(zero), &mut dirty).unwrap();
+
+        assert!(tree.overlaps_zero(0x80_0000_0000, 4096));
+        assert!(tree.overlaps_zero(0x7f_ffff_f000, 8192));
+        assert!(!tree.overlaps_zero(0x80_0040_0000, 4096));
+        assert!(!tree.overlaps_zero(0x00_1000_0000, 4096));
+
+        // Fresh non-overlapping 4 KiB mapping in a brand-new PML4 slot allocates
+        // PDP, PD, and PT. Dirty pages must be ordered strictly L1(PT) -> L2(PD) -> L3(PDP) -> L4(PML4).
+        let m1 = Mapping { gpu: (2u64 << 39) + 0x1000, dma: 0x2000_0000, bytes: 4096, writable: true, pat: 0 };
+        assert!(!tree.map_incremental(&mut arena, dma, m1, &mut dirty).unwrap());
+        let ends = tree.dirty_level_ends();
+        assert_eq!(ends, [1, 2, 3, 4]);
+        let pt1 = dirty[0];
+        let pd1 = dirty[1];
+        let pdp1 = dirty[2];
+        let pml4 = dirty[3];
+        assert_eq!(pml4, 0);
+        assert_eq!(((word(&arena, 2) & !4095) - dma) as usize / PAGE, pdp1);
+        assert_eq!(((word(&arena, pdp1 * 512) & !4095) - dma) as usize / PAGE, pd1);
+        assert_eq!(((word(&arena, pd1 * 512) & !4095) - dma) as usize / PAGE, pt1);
+
+        // Unmap m1 so pt1 is collapsed and pushed onto `free_pages` (lower page index than future PD/PDP).
+        tree.unmap_incremental(&mut arena, dma, m1.gpu, m1.bytes, &mut dirty).unwrap();
+        assert_eq!(dirty, alloc::vec![pd1]);
+
+        // Map a new 4 KiB BO in a different PML4 slot (slot 3): it will allocate
+        // PDP (recycles pt1!), PD (fresh higher index), PT (fresh higher index).
+        // Regardless of page indices, dirty_level_ends must keep L1 < L2 < L3 < L4!
+        let m2 = Mapping { gpu: (3u64 << 39) + 0x2000, dma: 0x2100_0000, bytes: 4096, writable: true, pat: 0 };
+        assert!(!tree.map_incremental(&mut arena, dma, m2, &mut dirty).unwrap());
+        let ends = tree.dirty_level_ends();
+        assert_eq!(ends, [1, 2, 3, 4]);
+        let pt2 = dirty[0];
+        let pd2 = dirty[1];
+        let pdp2 = dirty[2];
+        assert_eq!(dirty[3], 0);
+        assert_eq!(pdp2, pt1); // recycled lower index used for parent PDP
+        assert!(pt2 > pdp2 && pd2 > pdp2);
+        assert_eq!(((word(&arena, 3) & !4095) - dma) as usize / PAGE, pdp2);
+        assert_eq!(((word(&arena, pdp2 * 512) & !4095) - dma) as usize / PAGE, pd2);
+        assert_eq!(((word(&arena, pd2 * 512) & !4095) - dma) as usize / PAGE, pt2);
+
+        // 2 MiB aligned mapping touches no L1 PT (ends[0] == 0), only L2(PD) -> L3(PDP) -> L4(PML4).
+        let m3 = Mapping { gpu: (4u64 << 39), dma: 0x2200_0000, bytes: TWO_MIB, writable: true, pat: 0 };
+        assert!(!tree.map_incremental(&mut arena, dma, m3, &mut dirty).unwrap());
+        assert_eq!(tree.dirty_level_ends(), [0, 1, 2, 3]);
+        assert_eq!(dirty[2], 0);
+        assert_eq!(tree.page_counts(), (1, 1));
     }
 }
