@@ -20,6 +20,10 @@ pub(crate) struct SharedMappings<T> {
     locked: AtomicBool,
     poisoned: AtomicBool,
     metrics: [AtomicU64; 7],
+    table_pages: AtomicU64,
+    table_capacity: AtomicU64,
+    extent_count: AtomicU64,
+    extent_capacity: AtomicU64,
 }
 // SAFETY: data access is exclusively through the unsafe local transaction API;
 // safe methods expose atomic metrics only. No blanket Send qualification: a
@@ -36,6 +40,10 @@ impl<T> SharedMappings<T> {
             locked: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             metrics: [const { AtomicU64::new(0) }; 7],
+            table_pages: AtomicU64::new(0),
+            table_capacity: AtomicU64::new(0),
+            extent_count: AtomicU64::new(0),
+            extent_capacity: AtomicU64::new(0),
         }
     }
     pub(crate) fn metrics(&self) -> [u64; 7] {
@@ -43,6 +51,34 @@ impl<T> SharedMappings<T> {
     }
     pub(crate) fn add_blocks(&self, count: u64) {
         self.metrics[6].fetch_add(count, Ordering::Relaxed);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_table_pages(&self, count: usize) {
+        self.table_pages.store(count as u64, Ordering::Release);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn table_pages(&self) -> usize {
+        self.table_pages.load(Ordering::Acquire) as usize
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_table_capacity(&self, capacity: usize) {
+        self.table_capacity.store(capacity as u64, Ordering::Release);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn table_capacity(&self) -> usize {
+        self.table_capacity.load(Ordering::Acquire) as usize
+    }
+    #[allow(dead_code)]
+    pub(crate) fn set_extent_stats(&self, count: usize, capacity: usize) {
+        self.extent_count.store(count as u64, Ordering::Release);
+        self.extent_capacity.store(capacity as u64, Ordering::Release);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn extent_stats(&self) -> (usize, usize) {
+        (
+            self.extent_count.load(Ordering::Acquire) as usize,
+            self.extent_capacity.load(Ordering::Acquire) as usize,
+        )
     }
     /// # Safety
     /// Caller holds an authenticated CPU-local mapping boundary for the whole
@@ -61,6 +97,7 @@ impl<T> SharedMappings<T> {
     }
     /// As with_local; the native observer must be bounded, nonallocating and
     /// nonreentrant. It never receives owner data or grants mapping authority.
+    #[cfg(test)]
     pub(crate) unsafe fn with_events<R, E>(
         &self,
         ticks: fn() -> u64,

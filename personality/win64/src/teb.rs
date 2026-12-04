@@ -1,3 +1,5 @@
+pub const TEB_HOME_CPU_OFFSET: u64 = 0x1880;
+
 #[repr(C, align(4096))]
 #[derive(Debug, Clone)]
 pub struct Teb {
@@ -17,6 +19,8 @@ pub struct Teb {
     pub last_error: u32,
     _reserved_6c: [u8; 5140],
     pub tls_slots: [u64; 64],
+    _reserved_1680: [u8; 512],
+    pub home_cpu: u32,
 }
 const _: () = {
     assert!(core::mem::offset_of!(Teb, exception_list) == 0);
@@ -32,6 +36,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Teb, peb) == 96);
     assert!(core::mem::offset_of!(Teb, last_error) == 104);
     assert!(core::mem::offset_of!(Teb, tls_slots) == 5248);
+    assert!(core::mem::offset_of!(Teb, home_cpu) == TEB_HOME_CPU_OFFSET as usize);
 };
 impl Teb {
     pub fn init(
@@ -59,6 +64,8 @@ impl Teb {
             last_error: 0,
             _reserved_6c: [0; 5140],
             tls_slots: [0; 64],
+            _reserved_1680: [0; 512],
+            home_cpu: u32::MAX,
         }
     }
 }

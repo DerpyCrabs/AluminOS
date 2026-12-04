@@ -136,6 +136,36 @@ sudo() {
         with patch.object(guest, "query", return_value=payload), self.assertRaisesRegex(RuntimeError, "rebooted"):
             guest.journal(0, time.monotonic() + 2)
 
+    def test_deploy_builds_before_installing_and_aborts_on_build_error(self):
+        ok_build = subprocess.CompletedProcess([], 0, b"ok\n", b"")
+        bad_build = subprocess.CompletedProcess([], 1, b"compile error\n", b"")
+        ok_deploy = subprocess.CompletedProcess([], 0, b'{"verified": true}\n', b"")
+
+        # Default --deploy runs build before deploy-physical.
+        guest = Mock()
+        guest.query.side_effect = [b"ready", b""]
+        guest.journal.return_value = (0, b"", None)
+        with patch.object(verify, "Guest", return_value=guest), \
+                patch.object(verify.subprocess, "run", side_effect=[ok_build, ok_deploy]) as run, \
+                patch("builtins.print"):
+            self.assertEqual(verify.main(["--deploy"]), 0)
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["build", "deploy-physical"])
+
+        # A failing build aborts before deploy-physical.
+        with patch.object(verify, "Guest", return_value=guest), \
+                patch.object(verify.subprocess, "run", return_value=bad_build) as run, \
+                patch("builtins.print"):
+            self.assertEqual(verify.main(["--deploy"]), 1)
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["build"])
+
+        # --no-build skips build explicitly.
+        guest.query.side_effect = [b"ready", b""]
+        with patch.object(verify, "Guest", return_value=guest), \
+                patch.object(verify.subprocess, "run", return_value=ok_deploy) as run, \
+                patch("builtins.print"):
+            self.assertEqual(verify.main(["--deploy", "--no-build"]), 0)
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["deploy-physical"])
+
 
 if __name__ == "__main__":
     unittest.main()

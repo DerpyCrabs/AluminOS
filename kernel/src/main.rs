@@ -127,6 +127,7 @@ mod smp_network_probe;
 mod native_http;
 mod remote_control;
 mod win64_crt;
+mod win64_heap;
 mod win64_runtime;
 mod win64_cp2077;
 mod win64_crypto;

@@ -1498,7 +1498,7 @@ fn GetUserProfileDirectoryW(_token: u64, buf: u64, size_ptr: u64) -> u32 {
 }
 
 // --- SHELL32.dll ---
-fn SHGetFolderPathA(_hwnd: u64, csidl: u32, _token: u64, _flags: u32, out: u64) -> u32 {
+pub(crate) fn SHGetFolderPathA(_hwnd: u64, csidl: u32, _token: u64, _flags: u32, out: u64) -> u32 {
     if out == 0 {
         return 0x8007_0057;
     }

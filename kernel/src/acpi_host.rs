@@ -955,7 +955,7 @@ pub(crate) mod native {
                         live_allocations: state.allocations.len(),
                         ledger_capacity: state.allocations.capacity(),
                         heap_used_bytes: self.heap.used_bytes(),
-                        heap_capacity_bytes: crate::heap::ARENA_BYTES,
+                        heap_capacity_bytes: self.heap.capacity_bytes(),
                     });
                 }
             }
@@ -1035,6 +1035,7 @@ pub(crate) mod native {
             heap: &'static BootstrapHeap,
             active: &'static mut Active,
             runtime: &'static mut Runtime,
+            frames: &'static crate::frame_owner::Frames,
             acpi: &Acpi,
             config: Config,
         ) -> core::result::Result<Self, InitError> {
@@ -1108,7 +1109,7 @@ pub(crate) mod native {
                 .ok_or(InitError::Capacity)?;
             // SAFETY: Host construction permanently consumes the sole Active
             // borrow after all bootstrap users finish; only CPU0 is admitted yet.
-            let active = unsafe { crate::arch::memory::host::HostMappings::new(active, runtime) }
+            let active = unsafe { crate::arch::memory::host::HostMappings::new(active, runtime, frames) }
                 .map_err(|_| InitError::Resource)?;
             Ok(Self {
                 active,
@@ -1185,7 +1186,13 @@ pub(crate) mod native {
             offset: u64, pages: crate::frame_owner::Pages<'static>) -> Result<()> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
-            self.active.commit(owner, offset, pages).map_err(|_| { self.admission.poison(); HostError::Denied })
+            self.active.commit(owner, offset, pages).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("commit-owned error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("commit-owned error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
         }
         pub fn protect_reserved(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess) -> Result<()> {
@@ -1203,9 +1210,16 @@ pub(crate) mod native {
             -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
-            self.active.retire(owner).map_err(|_| { self.admission.poison(); HostError::Denied })
+            self.active.retire(owner).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("retire-reserved error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("retire-reserved error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
         }
         pub(crate) fn mapping_metrics(&self) -> [u64;7] { self.active.metrics() }
+        pub(crate) fn table_pages(&self) -> (usize, usize) { self.active.table_pages() }
         pub fn map_owned(&self, pages: crate::frame_owner::Pages<'static>,
             layout: crate::arch::memory::owned::Layout,
         ) -> Result<crate::arch::memory::owned::OwnedMapping> {
@@ -1221,8 +1235,10 @@ pub(crate) mod native {
             }
             crate::browser_guest::mapping_metric(page_count,if result.is_ok(){"map"}else{"failed"});
             result.map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("owned-map error={error:?} tables={used}/{cap}"));
                 self.admission.poison();
-                crate::browser_guest::native_failure(format_args!("owned-map error={error:?}"));
+                crate::browser_guest::native_failure(format_args!("owned-map error={error:?} tables={used}/{cap}"));
                 HostError::Denied
             })
         }

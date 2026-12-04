@@ -2,9 +2,23 @@
 use super::*;
 use crate::Mapping;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableExtent {
+    id_start: usize,
+    pages: usize,
+    phys_start: u64,
+}
+impl TableExtent {
+    fn phys_end(self) -> u64 {
+        self.phys_start + (self.pages as u64) * PAGE_SIZE
+    }
+}
+
 pub struct OwnedTables<S, E, const P: usize, const N: usize> {
     verified: VerifiedTables<S, E, P, N>,
-    base: PhysAddr,
+    bootstrap: TableExtent,
+    extents: alloc::vec::Vec<TableExtent>,
+    by_phys: alloc::vec::Vec<TableExtent>,
     capacity: usize,
     healthy: bool,
 }
@@ -41,12 +55,22 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         let capacity = P.min(t.store.capacity());
         if capacity == 0 { return Err(TableError::Capacity); }
         let base=physical(&t.store,&t.encoder,TableId(0))?;
+        let total_bytes=(capacity as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?;
+        base.get().checked_add(total_bytes).ok_or(TableError::Allocation)?;
         for id in 0..capacity {
             let expected=base.get().checked_add((id as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?).ok_or(TableError::Allocation)?;
             if physical(&t.store,&t.encoder,TableId(id))?.get()!=expected { return Err(TableError::Allocation); }
         }
         verified.report = report;
-        Ok(Self { verified, base, capacity, healthy:true })
+        let bootstrap = TableExtent { id_start: 0, pages: capacity, phys_start: base.get() };
+        Ok(Self {
+            verified,
+            bootstrap,
+            extents: alloc::vec::Vec::new(),
+            by_phys: alloc::vec::Vec::new(),
+            capacity,
+            healthy: true,
+        })
     }
     /// Promote only numeric intentions after the caller initializes its heap.
     /// Store, roots, descriptor identities and journals are unchanged.
@@ -58,15 +82,64 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         self.ready()?;
         self.verified.tables.manifest.reserve_intentions(additional).map_err(TableError::Manifest)
     }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn extent_count(&self) -> usize {
+        self.extents.len()
+    }
+    pub fn extent_capacity(&self) -> usize {
+        self.extents.capacity().min(self.by_phys.capacity())
+    }
+    /// Replace internal dynamic-extent metadata buffers without allocating.
+    /// Returns the old buffers so callers can drop them outside mapping locks.
+    pub fn swap_extent_buffers(
+        &mut self,
+        mut extents: alloc::vec::Vec<TableExtent>,
+        mut by_phys: alloc::vec::Vec<TableExtent>,
+    ) -> (alloc::vec::Vec<TableExtent>, alloc::vec::Vec<TableExtent>) {
+        if extents.capacity() < self.extents.len() || by_phys.capacity() < self.by_phys.len() {
+            return (extents, by_phys);
+        }
+        extents.clear();
+        by_phys.clear();
+        extents.extend_from_slice(&self.extents);
+        by_phys.extend_from_slice(&self.by_phys);
+        let old_extents = core::mem::replace(&mut self.extents, extents);
+        let old_by_phys = core::mem::replace(&mut self.by_phys, by_phys);
+        (old_extents, old_by_phys)
+    }
     fn address(&self,id:TableId) -> Result<PhysAddr,TableError> {
+        if id.0 < self.bootstrap.pages {
+            return self.bootstrap.phys_start
+                .checked_add((id.0 as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?)
+                .map(PhysAddr::new)
+                .ok_or(TableError::Allocation);
+        }
         if id.0>=self.capacity { return Err(TableError::Allocation); }
-        self.base.get().checked_add((id.0 as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?).map(PhysAddr::new).ok_or(TableError::Allocation)
+        let pos = self.extents.partition_point(|e| e.id_start <= id.0);
+        let extent = pos.checked_sub(1).and_then(|i| self.extents.get(i)).ok_or(TableError::Allocation)?;
+        let local = id.0.checked_sub(extent.id_start).ok_or(TableError::Allocation)?;
+        if local >= extent.pages { return Err(TableError::Allocation); }
+        extent.phys_start
+            .checked_add((local as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?)
+            .map(PhysAddr::new)
+            .ok_or(TableError::Allocation)
     }
     fn resolve(&self,pa:PhysAddr,allocated:usize) -> Result<TableId,TableError> {
-        let offset=pa.get().checked_sub(self.base.get()).ok_or(TableError::Allocation)?;
-        if offset%PAGE_SIZE!=0 { return Err(TableError::Allocation); }
-        let id=usize::try_from(offset/PAGE_SIZE).map_err(|_|TableError::Allocation)?;
-        if id>=allocated || id>=self.capacity { return Err(TableError::Allocation); }
+        let addr = pa.get();
+        if addr % PAGE_SIZE != 0 { return Err(TableError::Allocation); }
+        if addr >= self.bootstrap.phys_start && addr < self.bootstrap.phys_end() {
+            let id = usize::try_from((addr - self.bootstrap.phys_start) / PAGE_SIZE).map_err(|_| TableError::Allocation)?;
+            if id >= allocated || id >= self.capacity { return Err(TableError::Allocation); }
+            return Ok(TableId(id));
+        }
+        let pos = self.by_phys.partition_point(|e| e.phys_start <= addr);
+        let extent = pos.checked_sub(1).and_then(|i| self.by_phys.get(i)).ok_or(TableError::Allocation)?;
+        if addr >= extent.phys_end() { return Err(TableError::Allocation); }
+        let local = usize::try_from((addr - extent.phys_start) / PAGE_SIZE).map_err(|_| TableError::Allocation)?;
+        let id = extent.id_start.checked_add(local).ok_or(TableError::Allocation)?;
+        if id >= allocated || id >= self.capacity { return Err(TableError::Allocation); }
         Ok(TableId(id))
     }
     fn ready(&self) -> Result<(),TableError> { if self.healthy { Ok(()) } else { Err(TableError::Mismatch) } }
@@ -167,6 +240,105 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
             page=page.checked_add(span).ok_or(TableError::Geometry)?;
         }
         Ok(plan)
+    }
+}
+impl<S: GrowableTableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables<S, E, P, N> {
+    pub fn store_extent_capacity(&self) -> usize {
+        self.verified.tables.store.extent_capacity()
+    }
+    /// Replace the inner store's extent buffer without exposing `&mut S`.
+    pub fn swap_store_extent_buffer(&mut self, buffer: S::Buffer) -> Result<S::Buffer, TableError> {
+        self.ready()?;
+        Ok(self.verified.tables.store.swap_extent_buffer(buffer))
+    }
+    /// Permanently attach a contiguous physical extent to the backing store
+    /// without performing any heap allocation. Callers must pre-reserve extent
+    /// buffers via `swap_extent_buffers` and `swap_store_extent_buffer`.
+    pub fn attach_extent(&mut self, extent: S::Extent) -> Result<usize, TableError> {
+        self.ready()?;
+        if !self.verified.tables.manifest.is_memory_backed() {
+            return Err(TableError::Capacity);
+        }
+        if self.extents.len() >= self.extents.capacity()
+            || self.by_phys.len() >= self.by_phys.capacity()
+        {
+            return Err(TableError::Capacity);
+        }
+        let old_cap = self.capacity;
+        let t = &mut self.verified.tables;
+        if t.store.capacity() != old_cap {
+            return Err(TableError::Allocation);
+        }
+        let (phys_start, pages) = match t.store.attach_extent(extent) {
+            Ok(result) => result,
+            Err(error) => {
+                if t.store.capacity() != old_cap {
+                    self.healthy = false;
+                }
+                return Err(error);
+            }
+        };
+        let validate = (|| -> Result<TableExtent, TableError> {
+            if pages == 0 {
+                return Err(TableError::Allocation);
+            }
+            let new_cap = old_cap.checked_add(pages).ok_or(TableError::Allocation)?;
+            if t.store.capacity() != new_cap {
+                return Err(TableError::Allocation);
+            }
+            let bytes = (pages as u64).checked_mul(PAGE_SIZE).ok_or(TableError::Allocation)?;
+            let phys_end = phys_start.get().checked_add(bytes).ok_or(TableError::Allocation)?;
+            if phys_start.get() % PAGE_SIZE != 0 {
+                return Err(TableError::Allocation);
+            }
+            for local in 0..pages {
+                let expected = phys_start.get() + (local as u64) * PAGE_SIZE;
+                let pa = physical(&t.store, &t.encoder, TableId(old_cap + local))?;
+                if pa.get() != expected {
+                    return Err(TableError::Allocation);
+                }
+            }
+            let overlaps = |a_start: u64, a_end: u64, b_start: u64, b_end: u64| {
+                a_start < b_end && b_start < a_end
+            };
+            if overlaps(
+                phys_start.get(),
+                phys_end,
+                self.bootstrap.phys_start,
+                self.bootstrap.phys_end(),
+            ) {
+                return Err(TableError::Allocation);
+            }
+            let insert_pos = self.by_phys.partition_point(|e| e.phys_start < phys_start.get());
+            if insert_pos > 0 {
+                let prev = self.by_phys[insert_pos - 1];
+                if overlaps(phys_start.get(), phys_end, prev.phys_start, prev.phys_end()) {
+                    return Err(TableError::Allocation);
+                }
+            }
+            if let Some(&next) = self.by_phys.get(insert_pos) {
+                if overlaps(phys_start.get(), phys_end, next.phys_start, next.phys_end()) {
+                    return Err(TableError::Allocation);
+                }
+            }
+            Ok(TableExtent {
+                id_start: old_cap,
+                pages,
+                phys_start: phys_start.get(),
+            })
+        })();
+        let record = match validate {
+            Ok(record) => record,
+            Err(error) => {
+                self.healthy = false;
+                return Err(error);
+            }
+        };
+        let insert_pos = self.by_phys.partition_point(|e| e.phys_start < record.phys_start);
+        self.extents.push(record);
+        self.by_phys.insert(insert_pos, record);
+        self.capacity = old_cap + record.pages;
+        Ok(self.capacity)
     }
 }
 impl<S:TableStore,E:TableEncoder,const P:usize,const N:usize,const W:usize> OwnedPlan<'_,S,E,P,N,W> {

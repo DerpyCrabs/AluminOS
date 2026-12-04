@@ -407,6 +407,7 @@ fn cpu_slab_is_aligned_reusable_across_homes_and_falls_back_when_full() {
     static HEAP: BootstrapHeap = BootstrapHeap::with_cpu_identity(|| Some(CPU.get()));
     ready(&HEAP);
     HEAP.enable_cpu_slabs(2);
+    assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES + 2 * 9 * 4 * 4096);
     let whole = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
     let page = Layout::from_size_align(3000, 4096).unwrap();
     unsafe {
@@ -440,4 +441,13 @@ fn cpu_slab_is_aligned_reusable_across_homes_and_falls_back_when_full() {
         HEAP.dealloc(main, whole);
         assert_eq!(HEAP.used_bytes(), 0);
     }
+}
+
+#[test]
+fn cpu_slabs_support_64_homes_and_exact_capacity_accounting() {
+    static HEAP: BootstrapHeap = BootstrapHeap::with_cpu_identity(|| Some(63));
+    ready(&HEAP);
+    HEAP.enable_cpu_slabs(64);
+    assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES + 64 * 9 * 4 * 4096);
+    assert!(HEAP.can_allocate(Layout::from_size_align(64, 16).unwrap()));
 }

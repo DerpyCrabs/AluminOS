@@ -26,6 +26,11 @@ macro_rules! geekbench_exports {
         impl GeekbenchApi {
             pub fn lookup(dll: &str, name: &str) -> Option<Self> {
                 let stem = canonical_system_dll(dll);
+                if stem.eq_ignore_ascii_case("psapi")
+                    && (name == "EnumProcessModulesEx" || name == "K32EnumProcessModulesEx")
+                {
+                    return Some(Self::K32EnumProcessModulesEx);
+                }
                 $(if stem.eq_ignore_ascii_case($dll) {
                     return match name {
                         $(stringify!($api) => Some(Self::$api),)*

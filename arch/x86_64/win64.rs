@@ -484,7 +484,7 @@ fn bridge_returns_or_exits_from_nested_callback() {
     assert_eq!(ALUMINOS_WIN64_GS_ACTIVE.load(Ordering::Acquire), 0);
 }
 
-const SYSV_THUNK_SLOTS: usize = 1024;
+const SYSV_THUNK_SLOTS: usize = 4096;
 static THUNK_TARGETS: [AtomicUsize; SYSV_THUNK_SLOTS] =
     [const { AtomicUsize::new(0) }; SYSV_THUNK_SLOTS];
 static THUNK_COUNTS: [AtomicUsize; SYSV_THUNK_SLOTS] =

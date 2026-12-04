@@ -421,6 +421,7 @@ version = 1
 "arch/x86_64/win64.rs" = 29 # M0 Win64 GS_BASE TEB bridge, recoverable #PF dispatch, and ExitProcess jump.
 "kernel/src/win64_crt.rs" = 86
 "kernel/src/win64_cp2077.rs" = 8
+"kernel/src/win64_heap.rs" = 16 # Per-CPU lock-free Win64 slab allocator on 2 MiB OwnedMapping huge pages.
 "kernel/src/win64_runtime.rs" = 222 # M0+M1+M2+M3+M4 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, Vulkan instance/surface/swapchain lifecycle, NT timer/delay, and Win32 ABI thunks.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.

@@ -60,6 +60,85 @@ impl Active {
         self.owned_ranges.enable_memory_backed()
     }
 
+    pub(crate) fn tables_healthy(&self) -> bool {
+        self._tables.as_ref().is_some_and(|tables| tables.is_healthy())
+    }
+
+    pub(crate) fn table_capacity(&self) -> usize {
+        self._tables.as_ref().map_or(TABLE_PAGES, |tables| tables.capacity())
+    }
+
+    pub(crate) fn table_headroom(&self) -> usize {
+        self.table_capacity().saturating_sub(self.report.table_pages)
+    }
+
+    pub(crate) fn extent_count(&self) -> usize {
+        self._tables.as_ref().map_or(0, |tables| tables.extent_count())
+    }
+
+    pub(crate) fn extent_capacity(&self) -> usize {
+        self._tables.as_ref().map_or(0, |tables| {
+            tables
+                .extent_capacity()
+                .min(tables.store_extent_capacity())
+                .min(self.publication.extent_capacity())
+        })
+    }
+
+    pub(crate) fn verify_table_chunk(&self, chunk: &boot_store::PreparedTableChunk) -> Result<(), Error> {
+        if !self.tables_healthy() {
+            return Err("x86 mapping owner poisoned".into());
+        }
+        let (start, end) = chunk.physical_range();
+        self.mapping_mtrrs
+            .verify(&[Range { start, end }])
+            .map_err(|e| Error::State(e.into()))?;
+        Ok(())
+    }
+
+    pub(crate) fn swap_extent_buffers(
+        &mut self,
+        buffers: boot_store::PreparedExtentBuffers,
+    ) -> Result<boot_store::PreparedExtentBuffers, Error> {
+        let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
+        let (owned_extents, owned_by_phys) =
+            tables.swap_extent_buffers(buffers.owned_extents, buffers.owned_by_phys);
+        let store = tables
+            .swap_store_extent_buffer(buffers.store)
+            .map_err(|_| "x86 store extent buffer swap")?;
+        let publication = self.publication.swap_extent_buffer(buffers.publication);
+        Ok(boot_store::PreparedExtentBuffers {
+            owned_extents,
+            owned_by_phys,
+            store,
+            publication,
+        })
+    }
+
+    pub(crate) fn attach_table_chunk(
+        &mut self,
+        chunk: boot_store::PreparedTableChunk,
+    ) -> Result<usize, Error> {
+        self.verify_table_chunk(&chunk)?;
+        let pub_extent = chunk.publication_extent();
+        let previous = self.report;
+        let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
+        let new_cap = match tables.attach_extent(chunk) {
+            Ok(cap) => cap,
+            Err(error) => {
+                if !tables.is_healthy() {
+                    self._tables = None;
+                }
+                return Err(Error::Tables("x86 table extent attach", error, previous));
+            }
+        };
+        if self.publication.attach_extent(pub_extent).is_err() {
+            self._tables = None;
+            return Err("x86 publication extent attach failed; owner poisoned".into());
+        }
+        Ok(new_cap)
+    }
+
     pub(crate) fn secondary_boot(&self) -> Result<transition::SecondaryBoot, &'static str> {
         let now=mapping_capture(self.mapping_snapshot).map_err(|_|"secondary controls")?;
         self.check_mapping_state(&now).map_err(|_|"secondary mapping state")?;

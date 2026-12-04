@@ -375,12 +375,21 @@ pub(crate) fn reserve_win64_worker_home() -> Option<Win64HomeLease> {
     let backend = children()?;
     let cpus = crate::browser_smp::homes().cpu_count();
     let main_home = backend.preferred_worker_home();
+    // Keep Win64 workers on L3-backed P/E cores so pinned-home multi-core
+    // barriers never stall on slower no-L3 LP-E cores and the LP-E SoC island
+    // stays asleep in 28W power budgets. Allow CPU 0 (an additional P-core) in
+    // normal desktop/compute mode, while keeping CPU 0 free for display/GPU/input
+    // interrupts during fullscreen exclusive 3D scanout.
+    let allow_owner = !crate::desktop_window::scanout_exclusive();
+    let allow_lpe = false;
     let home = crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
         let home = crate::thread_affinity::pick_least_loaded_worker(
             cpus,
             0,
             main_home,
+            allow_owner,
+            allow_lpe,
             crate::arch::runtime::cpu_performance_tier,
             |c| WIN64_CPU_LOAD.get(c).map_or(0, |a| a.load(Ordering::Acquire)),
         )?;

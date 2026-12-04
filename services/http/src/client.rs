@@ -203,7 +203,7 @@ struct ConnectionSetup {
 struct Session {
     setup: ConnectionSetup,
     id: RequestId,
-    tls: Client,
+    tls: Option<Client>,
     pending: Ciphertext,
     request: Vec<u8>,
     sent: usize,
@@ -354,7 +354,7 @@ impl Manager {
                 setup_progress_ms: now_ms,
             },
             id,
-            tls,
+            tls: Some(tls),
             pending: Ciphertext::new(),
             request: bytes,
             sent: 0,
@@ -401,7 +401,7 @@ impl Manager {
             runtime,
             limits,
             now_ms,
-            false, None, false,
+            false, None, false, true,
         )
     }
     /// Accept an owned DNS request into a bounded FIFO when transport slots are
@@ -432,7 +432,7 @@ impl Manager {
             runtime,
             limits,
             now_ms,
-            true, None, false,
+            true, None, false, true,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -450,9 +450,11 @@ impl Manager {
         match destination {
             Destination::Resolved(route) => self.fixed_inner(route, request, roots, time, runtime, limits, now_ms, true, needs_decision),
             Destination::Resolve { server_name, authority, port, dns_server } => self.resolving_inner(
-                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, None, needs_decision),
+                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, None, needs_decision, true),
+            Destination::ResolvePlain { server_name, authority, port, dns_server } => self.resolving_inner(
+                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, None, needs_decision, false),
             Destination::HttpProxy { server_name, authority, port, proxy_host, proxy_port, dns_server } => self.resolving_inner(
-                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, Some((proxy_host, proxy_port)), needs_decision),
+                server_name, authority, port, dns_server, request, roots, time, runtime, limits, now_ms, true, Some((proxy_host, proxy_port)), needs_decision, true),
         }
     }
 
@@ -472,6 +474,7 @@ impl Manager {
         queue: bool,
         proxy: Option<(String, u16)>,
         needs_decision: bool,
+        use_tls: bool,
     ) -> Result<RequestId, Error> {
         let deadline = self.acceptance_with_capacity(
             limits,
@@ -509,15 +512,22 @@ impl Manager {
             &request.body,
         )
         .map_err(Error::Http)?;
-        let tls = self.tls_cache.prepare(
-            aluminos_tls::Config {
-                trusted_roots,
-                server_name: route.server_name.clone(),
-                time,
-            },
-            runtime,
-        )
-        .map_err(Error::Tls)?;
+        let tls = if use_tls {
+            Some(
+                self.tls_cache
+                    .prepare(
+                        aluminos_tls::Config {
+                            trusted_roots,
+                            server_name: route.server_name.clone(),
+                            time,
+                        },
+                        runtime,
+                    )
+                    .map_err(Error::Tls)?,
+            )
+        } else {
+            None
+        };
         // Validate DNS inputs even when no Network slot is available. Matches
         // Network::start_resolve_ipv4 admission, without allocating a socket.
         let origin = route.server_name.clone();
@@ -532,7 +542,7 @@ impl Manager {
         let host = peer
             .strip_suffix('.')
             .unwrap_or(&peer);
-        let fixed_endpoint = if (tunnel.is_some() || needs_decision) && host.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        let fixed_endpoint = if (tunnel.is_some() || needs_decision || !use_tls) && host.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
             let address = host.parse::<core::net::Ipv4Addr>().map_err(|_| Error::InvalidRoute)?;
             Some(Endpoint { address: address.octets(), port })
         } else {
@@ -676,10 +686,17 @@ impl Manager {
     /// Used by owners whose ABI does not yet convey a network partition key.
     pub fn disable_session_resumption(&mut self, id: RequestId) -> bool {
         if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
-            return session.tls.disable_resumption_before_handshake();
+            return session
+                .tls
+                .as_mut()
+                .map_or(true, |tls| tls.disable_resumption_before_handshake());
         }
         if let Some(queued) = self.queued.iter_mut().find(|q| q.session.id == id) {
-            return queued.session.tls.disable_resumption_before_handshake();
+            return queued
+                .session
+                .tls
+                .as_mut()
+                .map_or(true, |tls| tls.disable_resumption_before_handshake());
         }
         false
     }
@@ -741,6 +758,14 @@ impl Manager {
                 return Ok(Some(now_ms));
             }
             if !session.response_paused && session.response.needs_drain() { return Ok(Some(now_ms)); }
+            if let Transport::Connected(connection) = session.setup.transport
+                && session.tls.is_none()
+                && session.sent < session.request.len()
+                && session.pending.chunks.is_empty()
+                && self.network.state(connection) == Ok(TcpState::Connected)
+            {
+                return Ok(Some(now_ms));
+            }
             if let Transport::Connected(connection) = session.setup.transport
                 && !session.response_paused && session.pending.chunks.is_empty()
                 && self.network.read_ready(connection).unwrap_or(true)
@@ -886,7 +911,12 @@ impl Session {
         events
     }
     fn alternate_deadline(&self) -> Option<u64> {
-        (matches!(self.setup.transport, Transport::Connected(_)) && !self.setup.alternate_addresses.is_empty() && self.tls.state() == TlsState::Handshaking)
+        (matches!(self.setup.transport, Transport::Connected(_))
+            && !self.setup.alternate_addresses.is_empty()
+            && self
+                .tls
+                .as_ref()
+                .is_some_and(|tls| tls.state() == TlsState::Handshaking))
             .then(|| self.setup.setup_progress_ms.saturating_add(ALTERNATE_ADDRESS_DELAY_MS))
     }
     fn can_retry(&self, error: &Error) -> bool {
@@ -910,7 +940,9 @@ impl Session {
             tunnel.established = false;
             tunnel.response.clear();
         }
-        self.tls = self.tls.fresh_connection().map_err(Error::Tls)?;
+        if let Some(tls) = &mut self.tls {
+            *tls = tls.fresh_connection().map_err(Error::Tls)?;
+        }
         self.response = Response::new(self.response_limits.0, self.response_limits.1);
         self.sent = 0;
         let mut endpoint = self.setup.endpoint.unwrap();
@@ -942,14 +974,42 @@ impl Session {
         }
         if self.response_paused { return Ok(Vec::new()); }
         if let Some(tunnel) = &mut self.setup.tunnel && !tunnel.advance(network, connection)? { return Ok(Vec::new()); }
-        let credit = self.tls.input_capacity();
+        if self.tls.is_none() {
+            if self.sent < self.request.len() {
+                let end = self
+                    .request
+                    .len()
+                    .min(self.sent + aluminos_network::BUFFER_BYTES);
+                let chunk = crate::copy(&self.request[self.sent..end]).map_err(Error::Http)?;
+                self.pending.append(chunk)?;
+                self.sent = end;
+                self.pending.send_one(network, connection)?;
+                return Ok(Vec::new());
+            }
+            let bytes = match network.receive_up_to(connection, 16384).map_err(Error::Network)? {
+                Received::Bytes(bytes) => bytes,
+                Received::Pending => Vec::new(),
+                Received::End => {
+                    self.response.eof().map_err(Error::Http)?;
+                    return Ok(Vec::new());
+                }
+            };
+            if !bytes.is_empty() {
+                self.setup.setup_progress_ms = now_ms;
+                self.response_started = true;
+            }
+            let batch = self.response.feed(&bytes).map_err(Error::Http)?;
+            return Ok(self.deliver(batch));
+        }
+        let credit = self.tls.as_ref().unwrap().input_capacity();
         if credit == 0 { return Err(Error::Tls(aluminos_tls::Error::Capacity)); }
         let bytes = match network.receive_up_to(connection, credit).map_err(Error::Network)? {
             Received::Bytes(bytes) => bytes,
             Received::Pending => Vec::new(),
             Received::End => {
-                let state = self.tls.state();
-                self.tls.transport_eof().map_err(|error| {
+                let tls = self.tls.as_mut().unwrap();
+                let state = tls.state();
+                tls.transport_eof().map_err(|error| {
                     if state == TlsState::Connected && error == aluminos_tls::Error::Closed {
                         Error::Http(crate::Error::Incomplete)
                     } else {
@@ -961,7 +1021,7 @@ impl Session {
             }
         };
         if !bytes.is_empty() { self.setup.setup_progress_ms = now_ms; }
-        let (progress, terminal_error) = match self.tls.advance_preserving(EncryptedInput(bytes)) {
+        let (progress, terminal_error) = match self.tls.as_mut().unwrap().advance_preserving(EncryptedInput(bytes)) {
             Ok(progress) => (progress, None),
             Err(failure) => (aluminos_tls::Progress {
                 encrypted: aluminos_tls::EncryptedOutput(Vec::new()),
@@ -998,6 +1058,8 @@ impl Session {
                 .min(self.sent + aluminos_tls::MAX_PLAINTEXT);
             let encrypted = self
                 .tls
+                .as_mut()
+                .unwrap()
                 .write(Plaintext(crate::copy(&self.request[self.sent..end]).map_err(Error::Http)?))
                 .map_err(|e| Error::Tls(e.error))?;
             self.pending.append(encrypted.0)?;

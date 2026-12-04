@@ -1,7 +1,7 @@
 //! Serialized table ownership with CPU-local execution guards (ADR0116).
 //! No Host/Runtime reference or mutable table reference leaves this adapter.
 use super::{Active, State, capture, capture_runtime, owned::{Access, Layout, OwnedMapping, OwnedReservation, RetiredReservation}};
-use crate::frame_owner::Pages;
+use crate::frame_owner::{Frames, Pages};
 use core::{arch::asm, marker::PhantomData};
 #[path="../../kernel/src/shared_mappings.rs"]
 mod owner;
@@ -9,6 +9,7 @@ mod owner;
 pub(crate) struct SharedMappings {
     owner: owner::SharedMappings<&'static mut Active>,
     expected: State,
+    frames: &'static Frames,
 }
 impl SharedMappings {
     /// # Safety
@@ -16,16 +17,27 @@ impl SharedMappings {
     /// the first operation. No later CPU may join from a stale root. The active
     /// owner and all boot resources remain permanent; no preexisting display or
     /// table borrows, alternate publication tokens, IRQ or fault service callers.
-    pub(crate) unsafe fn new(active: &'static mut Active) -> Result<Self, &'static str> {
+    pub(crate) unsafe fn new(active: &'static mut Active, frames: &'static Frames) -> Result<Self, &'static str> {
         if active._final_tables.is_none() { return Err("shared mapping owner poisoned"); }
         let expected = active.mapping_state;
+        let used = active.report().table_pages;
+        let cap = active.table_capacity();
+        let ext_count = active.extent_count();
+        let ext_cap = active.extent_capacity();
         // SAFETY: this constructor consumes the unique retained Active; the
         // existing authenticated local boundary remains mandatory below.
-        Ok(Self { owner: unsafe { owner::SharedMappings::new(active) }, expected })
+        let owner = unsafe { owner::SharedMappings::new(active) };
+        owner.set_table_pages(used);
+        owner.set_table_capacity(cap);
+        owner.set_extent_stats(ext_count, ext_cap);
+        Ok(Self { owner, expected, frames })
     }
     // Read only after all workers publish DONE; fields are atomic regardless.
     pub(crate) fn metrics(&self) -> [u64; 7] {
         self.owner.metrics()
+    }
+    pub(crate) fn table_pages(&self) -> (usize, usize) {
+        (self.owner.table_pages(), self.owner.table_capacity())
     }
     /// Authenticate the current CPU's privately registered IRQ vector and roots.
     /// No caller-provided pointer or CPU0 Runtime borrow grants this authority.
@@ -51,13 +63,39 @@ impl LocalMapping<'_> {
     pub(crate) fn reserve(&mut self, bytes: u64, alignment: u64) -> Result<OwnedReservation, &'static str> {
         self.transaction(|active| active.reserve_owned_inner(bytes, alignment))?
     }
-    pub(crate) fn commit(&mut self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), &'static str> {
+    pub(crate) fn commit(&mut self, owner: &mut OwnedReservation, offset: u64, mut pages: Pages<'static>) -> Result<(), &'static str> {
         owner.prepare_commit(offset, pages.range().page_count() * 4096)?;
-        self.transaction(|active| {
-            // SAFETY: current authenticated table transaction; prepared exclusive
-            // capability and consumed initialized Pages, with no new byte alias.
-            unsafe { active.commit_owned_inner(owner, offset, pages) }
-        })
+        let needed = crate::boot_store::worst_case_tables(pages.range().page_count());
+        let shared = self.shared;
+        for _ in 0..8 {
+            self.ensure_table_capacity(needed)?;
+            let mut slot = Some(pages);
+            let result = self.transaction_checked(|err: &(&'static str, bool)| err.1, |active| {
+                if active.table_headroom() < needed {
+                    return Err(("table capacity retry", false));
+                }
+                let pages = slot.take().ok_or(("missing pages", true))?;
+                // SAFETY: current authenticated table transaction; prepared exclusive
+                // capability and consumed initialized Pages, with no new byte alias.
+                let res = unsafe { active.commit_owned_inner(owner, offset, pages) }
+                    .map_err(|error| (error, true));
+                shared.owner.set_table_pages(active.report().table_pages);
+                res
+            })?;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(owner::Error::Poisoned) => return Err("shared mapping poisoned"),
+                Err(owner::Error::Operation((_, false))) => {
+                    if let Some(returned) = slot.take() {
+                        pages = returned;
+                        continue;
+                    }
+                    return Err("table capacity exhausted");
+                }
+                Err(owner::Error::Operation((error, true))) => return Err(error),
+            }
+        }
+        Err("table capacity retries exhausted")
     }
     pub(crate) fn decommit(&mut self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, &'static str> {
         let retired = owner.prepare_decommit(offset, bytes)?;
@@ -74,20 +112,49 @@ impl LocalMapping<'_> {
             unsafe { active.retire_reserved_inner(owner) }
         })
     }
-    pub(crate) fn map_profiled(&mut self, pages: Pages<'static>, layout: Layout,
+    pub(crate) fn map_profiled(&mut self, mut pages: Pages<'static>, layout: Layout,
         clock: Option<&super::MappingProfileClock>,
     ) -> Result<OwnedMapping, &'static str> {
-        let owner = &self.shared.owner;
-        self.transaction(|active| {
-            // SAFETY: transaction owns the complete journal and local boundary;
-            // consumed authentic Pages supplies exclusive initialized backing.
-            let before = active.report().block_leaves;
-            let result = unsafe { active.map_owned_inner(pages, layout, clock) };
-            if result.is_ok() {
-                owner.add_blocks((active.report().block_leaves - before) as u64);
+        let needed = crate::boot_store::worst_case_tables(pages.range().page_count());
+        let shared = self.shared;
+        for _ in 0..8 {
+            self.ensure_table_capacity(needed)?;
+            let mut slot = Some(pages);
+            let result = self.transaction_checked(|err: &(&'static str, bool)| err.1, |active| {
+                if active.table_headroom() < needed {
+                    return Err(("table capacity retry", false));
+                }
+                let pages = slot.take().ok_or(("missing pages", true))?;
+                // SAFETY: transaction owns the complete journal and local boundary;
+                // consumed authentic Pages supplies exclusive initialized backing.
+                let before = active.report().block_leaves;
+                let res = unsafe { active.map_owned_inner(pages, layout, clock) };
+                shared.owner.set_table_pages(active.report().table_pages);
+                match res {
+                    Ok(mapping) => {
+                        shared.owner.add_blocks((active.report().block_leaves - before) as u64);
+                        Ok(mapping)
+                    }
+                    Err(error) => {
+                        let fatal = !(error == "ARM extension preflight capacity" && active.tables_healthy());
+                        Err((error, fatal))
+                    }
+                }
+            })?;
+            match result {
+                Ok(mapping) => return Ok(mapping),
+                Err(owner::Error::Poisoned) => return Err("shared mapping poisoned"),
+                Err(owner::Error::Operation((_, false))) => {
+                    if let Some(returned) = slot.take() {
+                        pages = returned;
+                        continue;
+                    }
+                    return Err("table capacity exhausted");
+                }
+                Err(owner::Error::Operation((error, true))) => return Err(error),
             }
-            result
-        })
+        }
+        Err("table capacity retries exhausted")
     }
     pub(crate) fn protect(&mut self, owner: &mut OwnedMapping, access: Access) -> Result<(), &'static str> {
         self.transaction(|active| {
@@ -110,11 +177,34 @@ impl LocalMapping<'_> {
         if super::owned::overlaps_window(mapping.virtual_range()) {
             return Err("extension overlaps reserved owned-view window");
         }
-        self.transaction(|active| {
-            // SAFETY: caller supplies backing authority; this transaction owns
-            // the journal, local vector/mask boundary and broadcast completion.
-            unsafe { active.extend_mapping_inner::<{ crate::boot_store::EXTENSION_WRITES }>(mapping, None) }
-        })
+        let needed = crate::boot_store::worst_case_tables(mapping.virtual_range().page_count());
+        let shared = self.shared;
+        for _ in 0..8 {
+            self.ensure_table_capacity(needed)?;
+            let result = self.transaction_checked(|err: &(&'static str, bool)| err.1, |active| {
+                if active.table_headroom() < needed {
+                    return Err(("table capacity retry", false));
+                }
+                // SAFETY: caller supplies backing authority; this transaction owns
+                // the journal, local vector/mask boundary and broadcast completion.
+                let res = unsafe { active.extend_mapping_inner::<{ crate::boot_store::EXTENSION_WRITES }>(mapping, None) };
+                shared.owner.set_table_pages(active.report().table_pages);
+                match res {
+                    Ok(report) => Ok(report),
+                    Err(error) => {
+                        let fatal = !(error == "ARM extension preflight capacity" && active.tables_healthy());
+                        Err((error, fatal))
+                    }
+                }
+            })?;
+            match result {
+                Ok(report) => return Ok(report),
+                Err(owner::Error::Poisoned) => return Err("shared mapping poisoned"),
+                Err(owner::Error::Operation((_, false))) => continue,
+                Err(owner::Error::Operation((error, true))) => return Err(error),
+            }
+        }
+        Err("table capacity retries exhausted")
     }
     pub(crate) fn normal_physical_extent(&mut self,address:aluminos_memory::VirtAddr,bytes:u64)
         -> Result<Option<aluminos_memory::PhysAddr>, &'static str> {
@@ -127,14 +217,126 @@ impl LocalMapping<'_> {
     pub(crate) fn with_display<R>(&mut self, operation: impl FnOnce(&mut dyn aluminos_display::Display) -> R) -> Result<R, &'static str> {
         self.transaction(|active| active.with_display(operation))
     }
-    fn transaction<R>(&mut self, operation: impl FnOnce(&mut Active) -> Result<R, &'static str>) -> Result<R, &'static str> {
+    fn ensure_table_capacity(&mut self, needed_tables: usize) -> Result<(), &'static str> {
+        let target = needed_tables.saturating_add(crate::boot_store::TABLE_LOW_WATERMARK);
+        let shared = self.shared;
+        for _ in 0..256 {
+            let (used, cap) = shared.table_pages();
+            if cap.saturating_sub(used) >= target {
+                return Ok(());
+            }
+            let chunk = match crate::boot_store::allocate_table_chunk(shared.frames) {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    let (used, cap) = shared.table_pages();
+                    if cap.saturating_sub(used) >= needed_tables {
+                        return Ok(());
+                    }
+                    return Err("table chunk frame allocation");
+                }
+            };
+            let (ext_count, ext_cap) = shared.owner.extent_stats();
+            let buffers = if ext_count + 1 > ext_cap {
+                let new_cap = ext_cap.saturating_mul(2).max(16);
+                match crate::boot_store::PreparedExtentBuffers::allocate(new_cap) {
+                    Ok(bufs) => Some(bufs),
+                    Err(_) => {
+                        drop(chunk);
+                        let (used, cap) = shared.table_pages();
+                        if cap.saturating_sub(used) >= needed_tables {
+                            return Ok(());
+                        }
+                        return Err("table extent buffer allocation");
+                    }
+                }
+            } else {
+                None
+            };
+            let mut pending_chunk = Some(chunk);
+            let mut pending_buffers = buffers;
+            let outcome = self.transaction_checked(|err: &(&'static str, bool)| err.1, |active| {
+                if !active.tables_healthy() {
+                    return Err(("shared mapping poisoned", true));
+                }
+                if active.table_headroom() >= target {
+                    return Ok((pending_chunk.take(), pending_buffers.take()));
+                }
+                let mut retired = None;
+                if let Some(bufs) = pending_buffers.take() {
+                    if bufs.capacity() > active.extent_capacity() {
+                        match active.swap_extent_buffers(bufs) {
+                            Ok(old) => {
+                                retired = Some(old);
+                                shared.owner.set_extent_stats(active.extent_count(), active.extent_capacity());
+                            }
+                            Err(error) => {
+                                let fatal = !active.tables_healthy();
+                                return Err((error, fatal));
+                            }
+                        }
+                    } else {
+                        retired = Some(bufs);
+                    }
+                }
+                if active.extent_count() >= active.extent_capacity() {
+                    return Ok((pending_chunk.take(), retired));
+                }
+                let Some(chunk) = pending_chunk.take() else {
+                    return Ok((None, retired));
+                };
+                match active.attach_table_chunk(chunk) {
+                    Ok(new_cap) => {
+                        shared.owner.set_table_capacity(new_cap);
+                        shared.owner.set_extent_stats(active.extent_count(), active.extent_capacity());
+                        Ok((None, retired))
+                    }
+                    Err(error) => {
+                        let fatal = !active.tables_healthy();
+                        Err((error, fatal))
+                    }
+                }
+            })?;
+            // Drop any unused chunk or retired buffers strictly outside Boundary.
+            drop(pending_chunk);
+            drop(pending_buffers);
+            match outcome {
+                Ok((unused, retired)) => {
+                    drop(unused);
+                    drop(retired);
+                }
+                Err(owner::Error::Poisoned) => return Err("shared mapping poisoned"),
+                Err(owner::Error::Operation((error, _))) => return Err(error),
+            }
+        }
+        let (used, cap) = shared.table_pages();
+        if cap.saturating_sub(used) >= needed_tables {
+            Ok(())
+        } else {
+            Err("table capacity growth exhausted")
+        }
+    }
+    fn transaction_checked<R, E>(
+        &mut self,
+        is_fatal: fn(&E) -> bool,
+        operation: impl FnOnce(&mut Active) -> Result<R, E>,
+    ) -> Result<Result<R, owner::Error<E>>, &'static str> {
         let boundary = Boundary::enter(self)?;
         // SAFETY: same CPU-local guard as before the shared-owner extraction;
         // private operations preserve ARM broadcast BBM and never expose Active.
-        let result=unsafe{self.shared.owner.with_events(ticks, |_| {}, |active|operation(active))}
-            .map_err(|error|match error {owner::Error::Poisoned=>"shared mapping poisoned",owner::Error::Operation(error)=>error});
+        let result = unsafe {
+            self.shared
+                .owner
+                .with_events_checked(ticks, |_| {}, is_fatal, |active| operation(active))
+        };
         drop(boundary);
-        result
+        Ok(result)
+    }
+    fn transaction<R>(&mut self, operation: impl FnOnce(&mut Active) -> Result<R, &'static str>) -> Result<R, &'static str> {
+        match self.transaction_checked(|_| true, operation)? {
+            Ok(value) => Ok(value),
+            Err(owner::Error::Poisoned) => Err("shared mapping poisoned"),
+            Err(owner::Error::Operation(error)) => Err(error),
+        }
     }
 }
 struct Boundary { irq: State, fatal: State, saved: u64 }

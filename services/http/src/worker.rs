@@ -13,6 +13,7 @@ pub enum Destination {
     Resolved(Route),
     HttpProxy { server_name: String, authority: Vec<u8>, port: u16, proxy_host: String, proxy_port: u16, dns_server: [u8; 4] },
     Resolve { server_name: String, authority: Vec<u8>, port: u16, dns_server: [u8; 4] },
+    ResolvePlain { server_name: String, authority: Vec<u8>, port: u16, dns_server: [u8; 4] },
 }
 /// Policy-authenticated by the caller before submission, like client::Route.
 pub struct Work {
@@ -28,7 +29,8 @@ impl Work {
         let destination = match &self.destination {
             Destination::HttpProxy { server_name, authority, proxy_host, .. } => server_name.capacity().saturating_add(authority.capacity()).saturating_add(proxy_host.capacity()),
             Destination::Resolved(r) => r.server_name.capacity().saturating_add(r.authority.capacity()),
-            Destination::Resolve { server_name, authority, .. } => server_name.capacity().saturating_add(authority.capacity()),
+            Destination::Resolve { server_name, authority, .. }
+            | Destination::ResolvePlain { server_name, authority, .. } => server_name.capacity().saturating_add(authority.capacity()),
         };
         let roots = self.roots.iter().fold(self.roots.capacity().saturating_mul(core::mem::size_of::<Vec<u8>>()),
             |n, root| n.saturating_add(root.capacity()));
@@ -171,7 +173,8 @@ impl Supervisor {
         let submission = self.input.front()?;
         if submission.needs_decision { return None; }
         match &submission.work.destination {
-            Destination::Resolve { server_name, port, dns_server, .. } => Some((server_name.clone(), *port, *dns_server)),
+            Destination::Resolve { server_name, port, dns_server, .. }
+            | Destination::ResolvePlain { server_name, port, dns_server, .. } => Some((server_name.clone(), *port, *dns_server)),
             Destination::HttpProxy { proxy_host, proxy_port, dns_server, .. } => {
                 // Reachability probes must follow the configured proxy. Numeric
                 // proxy endpoints need no DNS lookup.

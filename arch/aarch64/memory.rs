@@ -176,6 +176,67 @@ fn invalidate_mapping(range: VirtRange) {
 
 #[cfg(not(test))]
 impl Active {
+    pub(crate) fn tables_healthy(&self) -> bool {
+        self._final_tables.as_ref().is_some_and(|tables| tables.is_healthy())
+    }
+    pub(crate) fn table_capacity(&self) -> usize {
+        self._final_tables
+            .as_ref()
+            .map_or(boot_store::TABLE_PAGES, |tables| tables.capacity())
+    }
+    pub(crate) fn table_headroom(&self) -> usize {
+        self.table_capacity().saturating_sub(self.report.table_pages)
+    }
+    pub(crate) fn extent_count(&self) -> usize {
+        self._final_tables.as_ref().map_or(0, |tables| tables.extent_count())
+    }
+    pub(crate) fn extent_capacity(&self) -> usize {
+        self._final_tables.as_ref().map_or(0, |tables| {
+            tables
+                .extent_capacity()
+                .min(tables.store_extent_capacity())
+                .min(self.publication.extent_capacity())
+        })
+    }
+    pub(crate) fn swap_extent_buffers(
+        &mut self,
+        buffers: boot_store::PreparedExtentBuffers,
+    ) -> Result<boot_store::PreparedExtentBuffers, &'static str> {
+        let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
+        let (owned_extents, owned_by_phys) =
+            tables.swap_extent_buffers(buffers.owned_extents, buffers.owned_by_phys);
+        let store = tables
+            .swap_store_extent_buffer(buffers.store)
+            .map_err(|_| "ARM store extent buffer swap")?;
+        let publication = self.publication.swap_extent_buffer(buffers.publication);
+        Ok(boot_store::PreparedExtentBuffers {
+            owned_extents,
+            owned_by_phys,
+            store,
+            publication,
+        })
+    }
+    pub(crate) fn attach_table_chunk(
+        &mut self,
+        chunk: boot_store::PreparedTableChunk,
+    ) -> Result<usize, &'static str> {
+        let pub_extent = chunk.publication_extent();
+        let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
+        let new_cap = match tables.attach_extent(chunk) {
+            Ok(cap) => cap,
+            Err(_) => {
+                if !tables.is_healthy() {
+                    self._final_tables = None;
+                }
+                return Err("ARM table extent attach failed");
+            }
+        };
+        if self.publication.attach_extent(pub_extent).is_err() {
+            self._final_tables = None;
+            return Err("ARM publication extent attach failed; owner poisoned");
+        }
+        Ok(new_cap)
+    }
     /// Add bounded RW/NX pages without replacing any existing mapping.
     /// Returns the fresh post-publication report. Preflight failures retain the
     /// exact owner; failures after staging poison this owner permanently.
@@ -225,8 +286,11 @@ impl Active {
         let started = mapping_profile_start(profile_clock);
         let plan = tables.prepare_extension::<W>(mapping).map_err(|error| {
             crate::browser_guest::native_failure(format_args!("ARM incremental preflight error={error:?} tables={allocated}"));
-            let _=error;
-            "ARM extension preflight rejected"
+            if matches!(error, aluminos_memory::tables::TableError::Capacity) {
+                "ARM extension preflight capacity"
+            } else {
+                "ARM extension preflight rejected"
+            }
         })?;
         mapping_profile_end(profile_clock, 1, started);
         let started = mapping_profile_start(profile_clock);

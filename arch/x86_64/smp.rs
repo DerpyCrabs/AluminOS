@@ -782,7 +782,7 @@ pub unsafe fn exercise(
     // remains closed until every CPU joins and NMI retirement is qualified.
     let maps = if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpMemory {
         Some(&*alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
-            super::memory::host::HostMappings::new(active, runtime)
+            super::memory::host::HostMappings::new(active, runtime, frames)
         }?)))
     } else {None};
     let boot = Boot {

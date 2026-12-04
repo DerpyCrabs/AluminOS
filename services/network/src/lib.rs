@@ -242,6 +242,10 @@ impl Network {
         (self.config.address != [0; 4]).then_some(self.config)
     }
 
+    pub fn dns_server(&self) -> Option<[u8; 4]> {
+        self.lease_dns
+    }
+
     pub fn needs_background_poll(&self) -> bool { self.dhcp.is_some() || self.has_service() || self.time_client.is_some() }
 
     fn update_lease(&mut self) -> Result<(), Error> {

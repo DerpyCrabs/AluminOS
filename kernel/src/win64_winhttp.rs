@@ -78,26 +78,39 @@ enum PollOutcome {
 }
 
 fn submit_prepared_in_kernel(req: PreparedRequest) -> Result<SubmitOutcome, u32> {
-    if !req.secure {
-        return Err(ERROR_WINHTTP_CANNOT_CONNECT);
-    }
     let Some(channel) = browser_http::global() else {
         return Err(ERROR_WINHTTP_CANNOT_CONNECT);
     };
-    let Some(roots) = cached_public_roots() else {
-        return Err(ERROR_WINHTTP_SECURE_FAILURE);
+    let roots = if req.secure {
+        let Some(roots) = cached_public_roots() else {
+            return Err(ERROR_WINHTTP_SECURE_FAILURE);
+        };
+        roots
+    } else {
+        Vec::new()
     };
     let timeout_ms = req.timeout_ms.max(5_000);
     let method_log = req.method.clone();
     let authority_log = req.authority.clone();
     let path_log = req.path.clone();
-    let work = aluminos_http::worker::Work {
-        destination: aluminos_http::worker::Destination::Resolve {
+    let dns_server = browser_http::active_dns_server();
+    let destination = if req.secure {
+        aluminos_http::worker::Destination::Resolve {
             server_name: req.host,
             authority: req.authority.into_bytes(),
             port: req.port,
-            dns_server: [10, 0, 2, 3],
-        },
+            dns_server,
+        }
+    } else {
+        aluminos_http::worker::Destination::ResolvePlain {
+            server_name: req.host,
+            authority: req.authority.into_bytes(),
+            port: req.port,
+            dns_server,
+        }
+    };
+    let work = aluminos_http::worker::Work {
+        destination,
         request: aluminos_http::client::Request {
             method: req.method.into_bytes(),
             path: req.path.into_bytes(),
@@ -112,7 +125,8 @@ fn submit_prepared_in_kernel(req: PreparedRequest) -> Result<SubmitOutcome, u32>
         limits: aluminos_http::client::Limits::unbounded(),
     };
     crate::application_runtime::log_line(format_args!(
-        "AluminOS: winhttp-send method={method_log} host={authority_log} path={path_log}"
+        "AluminOS: winhttp-send scheme={} method={method_log} host={authority_log} path={path_log}",
+        if req.secure { "https" } else { "http" }
     ));
     let key = channel
         .submit_kernel(work)

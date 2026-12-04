@@ -50,15 +50,24 @@ struct Store {
     identities: Rc<Cell<usize>>,
     scatter: bool,
     fail_write: Rc<Cell<bool>>,
+    phys_base: u64,
+    bootstrap_pages: usize,
+    extents: Rc<RefCell<Vec<(usize, usize, u64)>>>,
 }
 impl Store {
     fn new(capacity: usize) -> Self {
+        Self::with_base(capacity, 4096)
+    }
+    fn with_base(capacity: usize, phys_base: u64) -> Self {
         Self {
             pages: Rc::new(RefCell::new(vec![[0; 512]; capacity])),
             reads: Rc::new(Cell::new(0)),
             identities: Rc::new(Cell::new(0)),
             scatter: false,
             fail_write: Rc::new(Cell::new(false)),
+            phys_base,
+            bootstrap_pages: capacity,
+            extents: Rc::new(RefCell::new(Vec::new())),
         }
     }
     fn reset(&self) {
@@ -75,9 +84,22 @@ impl TableStore for Store {
         if id.0 >= self.capacity() {
             return Err(TableError::Storage);
         }
-        Ok(PhysAddr::new(
-            (id.0 as u64 + 1) * 4096 * if self.scatter { 2 } else { 1 },
-        ))
+        if id.0 < self.bootstrap_pages {
+            return Ok(PhysAddr::new(
+                self.phys_base + (id.0 as u64) * 4096 * if self.scatter { 2 } else { 1 },
+            ));
+        }
+        let extents = self.extents.borrow();
+        let pos = extents.partition_point(|&(start, _, _)| start <= id.0);
+        let &(start, pages, phys) = pos
+            .checked_sub(1)
+            .and_then(|i| extents.get(i))
+            .ok_or(TableError::Storage)?;
+        let local = id.0 - start;
+        if local >= pages {
+            return Err(TableError::Storage);
+        }
+        Ok(PhysAddr::new(phys + (local as u64) * 4096))
     }
     fn read(&self, id: TableId, slot: usize) -> Result<u64, TableError> {
         self.reads.set(self.reads.get() + 1);
@@ -99,6 +121,36 @@ impl TableStore for Store {
             .and_then(|p| p.get_mut(slot))
             .ok_or(TableError::Storage)? = value;
         Ok(())
+    }
+}
+impl GrowableTableStore for Store {
+    type Extent = (PhysAddr, usize);
+    type Buffer = Vec<(usize, usize, u64)>;
+    fn extent_count(&self) -> usize {
+        self.extents.borrow().len()
+    }
+    fn extent_capacity(&self) -> usize {
+        self.extents.borrow().capacity()
+    }
+    fn swap_extent_buffer(&mut self, mut buffer: Self::Buffer) -> Self::Buffer {
+        let mut extents = self.extents.borrow_mut();
+        if buffer.capacity() < extents.len() {
+            return buffer;
+        }
+        buffer.clear();
+        buffer.extend_from_slice(&extents);
+        core::mem::replace(&mut *extents, buffer)
+    }
+    fn attach_extent(&mut self, (phys_start, count): Self::Extent) -> Result<(PhysAddr, usize), TableError> {
+        let mut extents = self.extents.borrow_mut();
+        if extents.len() >= extents.capacity() {
+            return Err(TableError::Capacity);
+        }
+        let id_start = self.pages.borrow().len();
+        extents.push((id_start, count, phys_start.get()));
+        drop(extents);
+        self.pages.borrow_mut().resize(id_start + count, [0; 512]);
+        Ok((phys_start, count))
     }
 }
 fn mapping(va: u64, pa: u64, pages: u64, p: Permissions) -> Mapping {
@@ -437,4 +489,167 @@ fn partial_retirement<F: TableEncoder + Copy>(f:F) {
         assert_eq!(*store.pages.borrow(),before);
         publish(owner.prepare_change::<16>(whole,None).unwrap(),|w|apply(&mut store,w)).unwrap();
         assert_eq!(owner.audit().unwrap().leaf_pages,0);
+}
+
+#[test]
+fn dynamic_table_extents_grow_past_bootstrap_across_non_monotonic_physical_ranges() {
+    dynamic_growth(arm());
+    dynamic_growth(x86());
+}
+fn dynamic_growth<F: TableEncoder + Copy>(f: F) {
+    // Bootstrap arena starts at 0x8000_0000 with 64 pages (= P).
+    let initial = mapping(0, 0x100000, 1, Permissions::ReadWrite);
+    let mut store = Store::with_base(64, 0x8000_0000);
+    let mut manifest = Manifest::new();
+    manifest.insert(initial).unwrap();
+    let v = build(store.clone(), f, manifest).unwrap().verify().unwrap();
+    let mut owner = admit(v).unwrap();
+    assert_eq!(owner.capacity(), 64);
+
+    // Must promote intentions to memory-backed before attaching dynamic extents.
+    assert_eq!(owner.attach_extent((PhysAddr::new(0x20_0000), 16)), Err(TableError::Capacity));
+    assert!(owner.is_healthy());
+    owner.enable_memory_backed_metadata().unwrap();
+
+    // Exhaust the 64-page bootstrap arena using sparse 2 MiB slots (1 new L3 PT each).
+    let mut mapped = Vec::new();
+    let mut next_slot = 1u64;
+    let blocked_req = loop {
+        let req = mapping(next_slot << 21, 0x1000_0000 + next_slot * 4096, 1, Permissions::ReadWrite);
+        match owner.prepare_extension::<16>(req) {
+            Ok(plan) => {
+                publish(plan, |w| apply(&mut store, w)).unwrap();
+                mapped.push(req);
+                next_slot += 1;
+            }
+            Err(TableError::Capacity) => break req,
+            Err(other) => panic!("unexpected error before capacity exhaustion: {other:?}"),
+        }
+    };
+    // Preflight TableError::Capacity must NOT poison the owner or mutate storage.
+    assert!(owner.is_healthy());
+    assert_eq!(owner.report().table_pages, 64);
+
+    // Attach without pre-allocated extent buffers fails closed without poisoning.
+    assert_eq!(owner.attach_extent((PhysAddr::new(0x20_0000), 32)), Err(TableError::Capacity));
+    assert!(owner.is_healthy());
+    assert_eq!(owner.capacity(), 64);
+
+    // Pre-allocate small extent buffers (cap 2), then attach disjoint NON-MONOTONIC extents:
+    // Extent 1 at 0x0020_0000 (BELOW bootstrap 0x8000_0000!)
+    // Extent 2 at 0xF000_0000 (ABOVE bootstrap 0x8000_0000!)
+    let (old_e, old_p) = owner.swap_extent_buffers(Vec::with_capacity(2), Vec::with_capacity(2));
+    assert!(old_e.is_empty() && old_p.is_empty());
+    let old_s = owner.swap_store_extent_buffer(Vec::with_capacity(2)).unwrap();
+    assert!(old_s.is_empty());
+
+    assert_eq!(owner.attach_extent((PhysAddr::new(0x0020_0000), 32)).unwrap(), 96);
+    assert_eq!(owner.attach_extent((PhysAddr::new(0xF000_0000), 32)).unwrap(), 128);
+    assert_eq!(owner.capacity(), 128);
+    assert_eq!(owner.extent_count(), 2);
+
+    // Grow extent buffers from cap 2 -> cap 4 without allocating inside swap/attach,
+    // and attach Extent 3 at 0x4000_0000 (BETWEEN Extent 1 and bootstrap!).
+    let (old_e, old_p) = owner.swap_extent_buffers(Vec::with_capacity(4), Vec::with_capacity(4));
+    assert_eq!(old_e.len(), 2);
+    assert_eq!(old_p.len(), 2);
+    let old_s = owner.swap_store_extent_buffer(Vec::with_capacity(4)).unwrap();
+    assert_eq!(old_s.len(), 2);
+    assert_eq!(owner.attach_extent((PhysAddr::new(0x4000_0000), 32)).unwrap(), 160);
+    assert_eq!(owner.capacity(), 160);
+    assert_eq!(owner.extent_count(), 3);
+
+    // Retry the exact request that previously failed with TableError::Capacity.
+    let plan = owner.prepare_extension::<16>(blocked_req).unwrap();
+    publish(plan, |w| apply(&mut store, w)).unwrap();
+    mapped.push(blocked_req);
+    next_slot += 1;
+
+    // Allocate across all three dynamic extents (past 2 * P = 128 tables!).
+    while owner.report().table_pages < 140 {
+        let req = mapping(next_slot << 21, 0x1000_0000 + next_slot * 4096, 1, Permissions::ReadWrite);
+        let plan = owner.prepare_extension::<16>(req).unwrap();
+        publish(plan, |w| apply(&mut store, w)).unwrap();
+        mapped.push(req);
+        next_slot += 1;
+    }
+    assert!(owner.report().table_pages >= 140);
+
+    // Exercise resolve() across bootstrap + all 3 non-monotonic dynamic extents by adding
+    // an adjacent leaf inside existing L3 PTs located in each extent, then changing & removing.
+    let mut extra_leaves = 0u64;
+    for &m in &[mapped[0], mapped[63], mapped[96], mapped[128]] {
+        let adjacent = mapping(
+            m.virtual_range().start().get() + 4096,
+            m.physical_range().start().get() + 0x4000_0000,
+            1,
+            Permissions::ReadWrite,
+        );
+        let tables_before = owner.report().table_pages;
+        let plan = owner.prepare_extension::<16>(adjacent).unwrap();
+        publish(plan, |w| apply(&mut store, w)).unwrap();
+        assert_eq!(owner.report().table_pages, tables_before);
+        // Protect RO and then unmap the adjacent leaf inside the dynamic-extent L3 PT.
+        let plan = owner.prepare_change::<16>(adjacent, Some(Permissions::ReadOnly)).unwrap();
+        publish(plan, |w| apply(&mut store, w)).unwrap();
+        let ro = mapping(
+            adjacent.virtual_range().start().get(),
+            adjacent.physical_range().start().get(),
+            1,
+            Permissions::ReadOnly,
+        );
+        assert!(owner.covers(ro));
+        let plan = owner.prepare_change::<16>(ro, None).unwrap();
+        publish(plan, |w| apply(&mut store, w)).unwrap();
+        assert!(!owner.covers(ro));
+        extra_leaves += 0;
+    }
+
+    // Full audit() and inspect_roots() must succeed cleanly with allocated > P!
+    let expected_leaves = 1 + mapped.len() as u64 + extra_leaves;
+    let audit = owner.audit().unwrap();
+    assert_eq!(audit.table_pages, owner.report().table_pages);
+    assert_eq!(audit.leaf_pages, expected_leaves);
+    let roots: Vec<_> = (0..owner.roots().len())
+        .map(|r| owner.root_physical_address(r).unwrap())
+        .collect();
+    let inspected = owner.inspect_roots(&roots).unwrap();
+    assert_eq!(inspected.table_pages, audit.table_pages);
+    assert_eq!(inspected.leaf_pages, expected_leaves);
+}
+
+#[test]
+fn overlapping_dynamic_extent_fails_closed_and_poisons_owner() {
+    for f in [true, false] {
+        let initial = mapping(0, 0x100000, 1, Permissions::ReadWrite);
+        let store = Store::with_base(64, 0x8000_0000);
+        let mut manifest = Manifest::new();
+        manifest.insert(initial).unwrap();
+        if f {
+            let v = build(store.clone(), x86(), manifest).unwrap().verify().unwrap();
+            let mut owner = admit(v).unwrap();
+            owner.enable_memory_backed_metadata().unwrap();
+            owner.swap_extent_buffers(Vec::with_capacity(4), Vec::with_capacity(4));
+            owner.swap_store_extent_buffer(Vec::with_capacity(4)).unwrap();
+            // Overlaps bootstrap [0x8000_0000, 0x8004_0000).
+            assert_eq!(
+                owner.attach_extent((PhysAddr::new(0x8002_0000), 16)),
+                Err(TableError::Allocation)
+            );
+            assert!(!owner.is_healthy());
+        } else {
+            let v = build(store.clone(), arm(), manifest).unwrap().verify().unwrap();
+            let mut owner = admit(v).unwrap();
+            owner.enable_memory_backed_metadata().unwrap();
+            owner.swap_extent_buffers(Vec::with_capacity(4), Vec::with_capacity(4));
+            owner.swap_store_extent_buffer(Vec::with_capacity(4)).unwrap();
+            assert_eq!(owner.attach_extent((PhysAddr::new(0x1000_0000), 16)).unwrap(), 80);
+            // Overlaps first dynamic extent [0x1000_0000, 0x1001_0000).
+            assert_eq!(
+                owner.attach_extent((PhysAddr::new(0x1000_8000), 16)),
+                Err(TableError::Allocation)
+            );
+            assert!(!owner.is_healthy());
+        }
+    }
 }

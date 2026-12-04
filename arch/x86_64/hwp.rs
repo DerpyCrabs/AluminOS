@@ -87,8 +87,8 @@ fn autonomous_request(
         highest
     };
     // Per-thread limits, autonomous desired performance (zero). Normal mode
-    // uses responsive performance-biased EPP (0x40/0x60/0x80) for fast turbo
-    // without triggering VRM/thermal spikes; fullscreen GPU-priority raises
+    // uses responsive performance-biased EPP (0x20/0x40/0x80) for fast turbo
+    // with EPB=6 to avoid VRM/thermal spikes; fullscreen GPU-priority raises
     // EPP (0xb8/0xc8/0xd8) alongside the Maximum_Performance cap for iGPU.
     let epp = if gpu_priority {
         match tier {
@@ -98,10 +98,22 @@ fn autonomous_request(
         }
     } else {
         match tier {
-            3 => 0x40u64,
+            3 => 0x20u64,
             1 => 0x80u64,
-            _ => 0x60u64,
+            _ => 0x40u64,
         }
+    };
+    let min_perf = if !gpu_priority && tier == 3 {
+        // Keep P-cores at or above their architectural most-efficient ratio in
+        // normal desktop/CPU mode so brief waits between bursts do not drop to
+        // lowest frequency; idle cores still enter deep C-states under HLT.
+        if efficient == 0 {
+            lowest
+        } else {
+            efficient.clamp(lowest, max_perf)
+        }
+    } else {
+        lowest
     };
     let epp_mask = if has_epp { 0xffu64 << 24 } else { 0 };
     let epp_value = if has_epp { epp << 24 } else { 0 };
@@ -109,7 +121,7 @@ fn autonomous_request(
         (previous & !(0xff_ffff | epp_mask | (1 << 42)))
             | epp_value
             | (u64::from(max_perf) << 8)
-            | u64::from(lowest),
+            | u64::from(min_perf),
     )
 }
 
@@ -404,10 +416,12 @@ mod tests {
         let p = autonomous_request(caps, prev, true, 3, false).unwrap();
         let e = autonomous_request(caps, prev, true, 2, false).unwrap();
         let lpe = autonomous_request(caps, prev, true, 1, false).unwrap();
-        assert_eq!((p >> 24) & 0xff, 0x40);
-        assert_eq!((e >> 24) & 0xff, 0x60);
+        assert_eq!((p >> 24) & 0xff, 0x20);
+        assert_eq!((e >> 24) & 0xff, 0x40);
         assert_eq!((lpe >> 24) & 0xff, 0x80);
-        assert_eq!(p & 0xff, 1);
+        assert_eq!(p & 0xff, 29);
+        assert_eq!(e & 0xff, 1);
+        assert_eq!(lpe & 0xff, 1);
         assert_eq!((p >> 8) & 0xff, 82);
         assert_eq!((p >> 16) & 0xff, 0);
         assert_eq!((e >> 8) & 0xff, 82);

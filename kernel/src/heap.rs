@@ -24,7 +24,7 @@ const BOOT_SHAPE: Shape = match Shape::new(UNITS) { Some(shape) => shape, None =
 
 #[repr(C, align(4096))]
 struct Arena(UnsafeCell<[u8; ARENA_BYTES]>);
-const SLAB_HOMES: usize = 32;
+const SLAB_HOMES: usize = 64;
 const SIZE_CLASSES: usize = 9; // 16, 32, ..., 4096 bytes
 const SLAB_PAGES_PER_CLASS: usize = 4;
 const CLASS_BYTES: usize = SLAB_PAGES_PER_CLASS * PAGE;
@@ -167,7 +167,7 @@ impl BootstrapHeap {
         assert!((1..=SLAB_HOMES).contains(&cpus));
         self.with_state(|state| {
             assert!(state.ready && self.small.online.load(Ordering::Relaxed) == 0);
-            state.capacity += cpus * SIZE_CLASSES * PAGE;
+            state.capacity += cpus * SIZE_CLASSES * CLASS_BYTES;
             self.small.online.store(cpus, Ordering::Release);
         });
     }

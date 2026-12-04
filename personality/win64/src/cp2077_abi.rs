@@ -1,21 +1,37 @@
 //! Additional Win32 export identities used by Cyberpunk 2077.
 
 fn dll_stem(dll: &str) -> &str {
-    match dll.rsplit_once('.') {
+    let base = dll.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(dll);
+    match base.rsplit_once('.') {
         Some((stem, suffix)) if suffix.eq_ignore_ascii_case("dll") => stem,
-        _ => dll,
+        _ => base,
     }
 }
 
-/// Returns the host DLL stem for an API-set contract, without allocation.
+/// Returns the host DLL stem for an API-set contract or system alias, without allocation.
 pub fn canonical_system_dll(dll: &str) -> &str {
     let stem = dll_stem(dll);
     for (prefix, host) in [
         ("api-ms-win-core-localregistry-", "advapi32"),
-        ("api-ms-win-security-base-", "advapi32"),
+        ("api-ms-win-core-com-", "ole32"),
+        ("api-ms-win-core-winrt-", "ole32"),
+        ("api-ms-win-security-", "advapi32"),
+        ("api-ms-win-eventing-", "advapi32"),
+        ("api-ms-win-service-", "advapi32"),
         ("api-ms-win-devices-config-", "cfgmgr32"),
+        ("api-ms-win-appmodel-runtime-", "kernel32"),
         ("api-ms-win-core-", "kernel32"),
         ("api-ms-win-downlevel-kernel32-", "kernel32"),
+        ("api-ms-win-downlevel-advapi32-", "advapi32"),
+        ("api-ms-win-downlevel-ole32-", "ole32"),
+        ("api-ms-win-downlevel-shlwapi-", "shlwapi"),
+        ("api-ms-win-downlevel-user32-", "user32"),
+        ("api-ms-win-downlevel-version-", "version"),
+        ("api-ms-win-downlevel-normaliz-", "normaliz"),
+        ("api-ms-win-rtcore-ntuser-", "user32"),
+        ("ext-ms-win-ntuser-", "user32"),
+        ("api-ms-win-shcore-", "shcore"),
+        ("api-ms-win-crt-", "ucrtbase"),
     ] {
         if stem
             .get(..prefix.len())
@@ -26,6 +42,12 @@ pub fn canonical_system_dll(dll: &str) -> &str {
     }
     if stem.eq_ignore_ascii_case("kernelbase") {
         "kernel32"
+    } else if stem.eq_ignore_ascii_case("cryptbase") {
+        "advapi32"
+    } else if stem.eq_ignore_ascii_case("combase") {
+        "ole32"
+    } else if stem.eq_ignore_ascii_case("msvcrt") {
+        "ucrtbase"
     } else if stem.eq_ignore_ascii_case("xinput1_4") || stem.eq_ignore_ascii_case("xinput1_3") {
         "xinput9_1_0"
     } else {
@@ -54,6 +76,15 @@ pub fn is_cp2077_builtin_dll(dll: &str) -> bool {
         "normaliz",
         "wininet",
         "wldap32",
+        "psapi",
+        "dwmapi",
+        "shcore",
+        "imm32",
+        "uxtheme",
+        "dxcore",
+        "wintrust",
+        "wtsapi32",
+        "avrt",
     ]
     .iter()
     .any(|candidate| stem.eq_ignore_ascii_case(candidate))
@@ -73,6 +104,36 @@ macro_rules! exports {
                         "CM_Get_Device_ID_ListW" => return Some(Self::CM_Get_Device_ID_ListW),
                         "CM_Get_Device_ID_List_SizeW" => return Some(Self::CM_Get_Device_ID_List_SizeW),
                         "CM_Locate_DevNodeW" => return Some(Self::CM_Locate_DevNodeW),
+                        _ => {}
+                    }
+                }
+                if stem.eq_ignore_ascii_case("psapi") {
+                    match name {
+                        "EnumProcesses" | "K32EnumProcesses" => return Some(Self::K32EnumProcesses),
+                        "EnumProcessModules" | "K32EnumProcessModules" => {
+                            return Some(Self::K32EnumProcessModules)
+                        }
+                        "GetModuleBaseNameA" | "K32GetModuleBaseNameA" => {
+                            return Some(Self::K32GetModuleBaseNameA)
+                        }
+                        "GetModuleBaseNameW" | "K32GetModuleBaseNameW" => {
+                            return Some(Self::K32GetModuleBaseNameW)
+                        }
+                        "GetModuleFileNameExA" | "K32GetModuleFileNameExA" => {
+                            return Some(Self::K32GetModuleFileNameExA)
+                        }
+                        "GetModuleFileNameExW" | "K32GetModuleFileNameExW" => {
+                            return Some(Self::K32GetModuleFileNameExW)
+                        }
+                        "GetModuleInformation" | "K32GetModuleInformation" => {
+                            return Some(Self::K32GetModuleInformation)
+                        }
+                        "GetProcessMemoryInfo" | "K32GetProcessMemoryInfo" => {
+                            return Some(Self::K32GetProcessMemoryInfo)
+                        }
+                        "GetPerformanceInfo" | "K32GetPerformanceInfo" => {
+                            return Some(Self::K32GetPerformanceInfo)
+                        }
                         _ => {}
                     }
                 }
@@ -252,7 +313,18 @@ exports! {
         K32EnumProcessModules,
         K32EnumProcesses,
         K32GetModuleBaseNameA,
+        K32GetModuleBaseNameW,
+        K32GetModuleFileNameExA,
+        K32GetModuleInformation,
+        K32GetPerformanceInfo,
         K32GetProcessMemoryInfo,
+        AppPolicyGetProcessTerminationMethod,
+        GetPerformanceInfo,
+        GetProductInfo,
+        GetThreadDescription,
+        IsWow64Process,
+        IsWow64Process2,
+        SetSearchPathMode,
         LocalAlloc,
         MoveFileExW,
         OpenFileMappingW,
@@ -301,6 +373,7 @@ exports! {
         BeginPaint,
         CallWindowProcW,
         CloseClipboard,
+        CopyRect,
         DisableProcessWindowsGhosting,
         EmptyClipboard,
         EndPaint,
@@ -332,6 +405,7 @@ exports! {
     "shell32" => [
         SHGetFolderPathW,
         SHGetKnownFolderPath,
+        SHGetSpecialFolderPathA,
         SHGetSpecialFolderPathW,
         ShellExecuteA,
     ],
@@ -421,6 +495,8 @@ exports! {
         SetupDiGetDeviceRegistryPropertyW,
     ],
     "ntdll" => [
+        NtQuerySystemInformation,
+        RtlGetNtVersionNumbers,
         RtlRunOnceExecuteOnce,
         RtlUTF8ToUnicodeN,
         RtlUnwind,
@@ -545,6 +621,7 @@ exports! {
         CertGetNameStringW,
         CertOpenStore,
         CryptDecodeObjectEx,
+        CryptMsgClose,
         CryptQueryObject,
         CryptStringToBinaryA,
         CryptStringToBinaryW,
@@ -584,6 +661,54 @@ exports! {
         ldap_simple_bind_s = 60,
         ldap_value_free_len = 79,
     ],
+    "dwmapi" => [
+        DwmExtendFrameIntoClientArea,
+        DwmFlush,
+        DwmGetWindowAttribute,
+        DwmIsCompositionEnabled,
+        DwmSetWindowAttribute,
+    ],
+    "shcore" => [
+        GetDpiForMonitor,
+        GetProcessDpiAwareness,
+        GetScaleFactorForMonitor,
+        SetProcessDpiAwareness,
+    ],
+    "imm32" => [
+        ImmAssociateContext,
+        ImmAssociateContextEx,
+        ImmGetCompositionStringW,
+        ImmGetContext,
+        ImmReleaseContext,
+        ImmSetCompositionWindow,
+    ],
+    "uxtheme" => [
+        CloseThemeData,
+        IsAppThemed,
+        IsThemeActive,
+        OpenThemeData,
+        SetWindowTheme,
+    ],
+    "dxcore" => [
+        DXCoreCreateAdapterFactory,
+    ],
+    "wintrust" => [
+        WinVerifyTrust,
+    ],
+    "wtsapi32" => [
+        WTSEnumerateSessionsW,
+        WTSFreeMemory,
+        WTSQuerySessionInformationA,
+        WTSQuerySessionInformationW,
+        WTSRegisterSessionNotification,
+        WTSUnRegisterSessionNotification,
+    ],
+    "avrt" => [
+        AvRevertMmThreadCharacteristics,
+        AvSetMmThreadCharacteristicsA,
+        AvSetMmThreadCharacteristicsW,
+        AvSetMmThreadPriority,
+    ],
 }
 
 /// Maps Windows KNOWNFOLDERID `Data1` values to persistent user directories
@@ -613,5 +738,116 @@ pub fn special_folder_for_csidl(csidl: u32) -> &'static str {
         0x1c => r"C:\home\browser\win64\AppData\Local",
         0x28 => r"C:\home\browser\win64",
         _ => r"C:\home\browser\win64\Saved Games",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geekbench_abi::GeekbenchApi;
+
+    #[test]
+    fn canonical_system_dll_unifies_api_sets_and_paths() {
+        assert_eq!(canonical_system_dll("KERNELBASE.dll"), "kernel32");
+        assert_eq!(
+            canonical_system_dll(r"C:\Windows\System32\api-ms-win-core-synch-l1-2-0.dll"),
+            "kernel32"
+        );
+        assert_eq!(
+            canonical_system_dll("api-ms-win-appmodel-runtime-l1-1-2.dll"),
+            "kernel32"
+        );
+        assert_eq!(
+            canonical_system_dll("api-ms-win-security-systemfunctions-l1-1-0.dll"),
+            "advapi32"
+        );
+        assert_eq!(
+            canonical_system_dll("api-ms-win-eventing-provider-l1-1-0.dll"),
+            "advapi32"
+        );
+        assert_eq!(
+            canonical_system_dll("api-ms-win-service-management-l1-1-0.dll"),
+            "advapi32"
+        );
+        assert_eq!(canonical_system_dll("cryptbase.dll"), "advapi32");
+        assert_eq!(
+            canonical_system_dll("api-ms-win-core-com-l1-1-0.dll"),
+            "ole32"
+        );
+        assert_eq!(canonical_system_dll("combase.dll"), "ole32");
+        assert_eq!(
+            canonical_system_dll("api-ms-win-rtcore-ntuser-window-l1-1-0.dll"),
+            "user32"
+        );
+        assert_eq!(
+            canonical_system_dll("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll"),
+            "user32"
+        );
+        assert_eq!(
+            canonical_system_dll("api-ms-win-shcore-scaling-l1-1-1.dll"),
+            "shcore"
+        );
+        assert_eq!(
+            canonical_system_dll("api-ms-win-crt-runtime-l1-1-0.dll"),
+            "ucrtbase"
+        );
+        assert_eq!(canonical_system_dll("xinput1_4.dll"), "xinput9_1_0");
+    }
+
+    #[test]
+    fn psapi_aliases_k32_exports_and_new_builtin_dlls_register() {
+        assert_eq!(
+            Cp2077Api::lookup("psapi.dll", "GetModuleInformation"),
+            Some(Cp2077Api::K32GetModuleInformation)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("KERNEL32.dll", "K32GetModuleInformation"),
+            Some(Cp2077Api::K32GetModuleInformation)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("psapi.dll", "EnumProcessModules"),
+            Some(Cp2077Api::K32EnumProcessModules)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("psapi.dll", "GetProcessMemoryInfo"),
+            Some(Cp2077Api::K32GetProcessMemoryInfo)
+        );
+        assert_eq!(
+            GeekbenchApi::lookup("psapi.dll", "EnumProcessModulesEx"),
+            Some(GeekbenchApi::K32EnumProcessModulesEx)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("USER32.dll", "CopyRect"),
+            Some(Cp2077Api::CopyRect)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("ntdll.dll", "NtQuerySystemInformation"),
+            Some(Cp2077Api::NtQuerySystemInformation)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("ntdll.dll", "RtlGetNtVersionNumbers"),
+            Some(Cp2077Api::RtlGetNtVersionNumbers)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("crypt32.dll", "CryptMsgClose"),
+            Some(Cp2077Api::CryptMsgClose)
+        );
+        assert_eq!(
+            Cp2077Api::lookup("shell32.dll", "SHGetSpecialFolderPathA"),
+            Some(Cp2077Api::SHGetSpecialFolderPathA)
+        );
+        for dll in [
+            "psapi.dll",
+            "dwmapi.dll",
+            "shcore.dll",
+            "imm32.dll",
+            "uxtheme.dll",
+            "dxcore.dll",
+            "wintrust.dll",
+            "wtsapi32.dll",
+            "avrt.dll",
+        ] {
+            assert!(is_cp2077_builtin_dll(dll), "missing builtin {dll}");
+        }
     }
 }

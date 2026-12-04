@@ -89,6 +89,12 @@ mod port_events {
             .as_mut()
             .is_some_and(|engine| engine.set_event(wake).is_ok())
     }
+
+    pub(super) fn close(wake: u64) {
+        if let Some(engine) = ENGINE.lock().as_mut() {
+            let _ = engine.close_handle(wake);
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -101,6 +107,28 @@ mod port_events {
     pub(super) fn signal(wake: u64) -> bool {
         rt::set_event(wake)
     }
+    pub(super) fn close(wake: u64) {
+        rt::close_sync_handle(wake);
+    }
+}
+
+pub(crate) fn is_iocp_handle(handle: u64) -> bool {
+    PORTS.lock().contains_key(&handle)
+}
+
+pub(crate) fn close_iocp_handle(handle: u64) -> bool {
+    let removed = PORTS.lock().remove(&handle);
+    if let Some(port) = removed {
+        port_events::signal(port.wake);
+        port_events::close(port.wake);
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn cleanup_timer_handle(handle: u64) {
+    TIMERS.lock().remove(&handle);
 }
 
 #[derive(Clone, Copy)]
@@ -423,7 +451,10 @@ mod tests {
         }
         assert_eq!(GetQueuedCompletionStatus(port, b, k, o, 0), 0);
         assert_eq!(overlapped, 0);
-        PORTS.lock().remove(&port);
+        assert!(is_iocp_handle(port));
+        assert!(close_iocp_handle(port));
+        assert!(!is_iocp_handle(port));
+        assert!(!close_iocp_handle(port));
     }
 
     #[test]

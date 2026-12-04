@@ -62,6 +62,12 @@ impl WsClientSession {
                 authority,
                 port,
                 dns_server,
+            }
+            | Destination::ResolvePlain {
+                server_name,
+                authority,
+                port,
+                dns_server,
             } => (
                 target(server_name.clone(), port, dns_server)?,
                 None,

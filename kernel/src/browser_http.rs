@@ -79,10 +79,24 @@ struct Job {channel:Arc<Channel>,pending:Pending}
 static JOB: crate::local_lock::LocalLock<Option<Job>> = crate::local_lock::LocalLock::new(None);
 static JOB_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DNS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GLOBAL_CHANNEL: crate::local_lock::LocalLock<Option<Arc<Channel>>> = crate::local_lock::LocalLock::new(None);
 
 pub(crate) fn global() -> Option<Arc<Channel>> {
     GLOBAL_CHANNEL.with(|slot| slot.clone())
+}
+
+pub(crate) fn publish_dns_server(dns: Option<[u8; 4]>) {
+    ACTIVE_DNS.store(dns.map_or(0, u32::from_be_bytes), Ordering::Release);
+}
+
+pub(crate) fn active_dns_server() -> [u8; 4] {
+    let packed = ACTIVE_DNS.load(Ordering::Acquire);
+    if packed != 0 {
+        packed.to_be_bytes()
+    } else {
+        [10, 0, 2, 3]
+    }
 }
 
 fn map_terminal_error(terminal: &Terminal) -> Option<KernelHttpError> {

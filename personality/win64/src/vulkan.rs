@@ -108,7 +108,7 @@ pub fn vulkan_int_arity(name: &str) -> u8 {
         // 10-arg commands
         "vkCmdPipelineBarrier" => 10,
         // 9-arg commands
-        "vkCmdBuildAccelerationStructureNV" => 9,
+        "vkCmdBuildAccelerationStructureNV" | "vkCmdTraceRaysKHR" => 9,
         // 8-arg commands
         "vkCmdBindDescriptorSets"
         | "vkCmdBlitImage"
@@ -258,5 +258,19 @@ pub fn vulkan_int_arity(name: &str) -> u8 {
         | "vkMergePipelineCaches" => 4,
         // Safe upper bound for any unrecognized extension command
         _ => 8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vulkan_int_arity;
+
+    #[test]
+    fn vulkan_raytracing_and_barrier_arities_do_not_truncate_args() {
+        assert_eq!(vulkan_int_arity("vkCmdTraceRaysKHR"), 9);
+        assert_eq!(vulkan_int_arity("vkCmdTraceRaysNV"), 12);
+        assert_eq!(vulkan_int_arity("vkCmdBuildAccelerationStructureNV"), 9);
+        assert_eq!(vulkan_int_arity("vkCmdPipelineBarrier"), 10);
+        assert_eq!(vulkan_int_arity("vkCmdWaitEvents"), 11);
     }
 }

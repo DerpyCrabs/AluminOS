@@ -249,6 +249,8 @@ def linux_checks(guest, options, report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deploy", action="store_true")
+    parser.add_argument("--no-build", action="store_true",
+                        help="Skip `remote.sh build --machine mind` before `--deploy`")
     parser.add_argument("--supervisor", default="spark-3", help="SSH host, or none for direct TCP")
     parser.add_argument("--target", default="192.168.8.130:48162")
     parser.add_argument("--key", default="~/.local/share/aluminos/journal.key",
@@ -268,6 +270,12 @@ def main(argv=None):
     try:
         guest = Guest(options)
         if options.deploy:
+            if not options.no_build:
+                build_cmd = [str(ROOT / "scripts/remote.sh"), "build", "--machine", "mind"]
+                built = subprocess.run(build_cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if built.returncode != 0:
+                    print(built.stdout.decode(errors="replace"), file=sys.stderr)
+                    raise RuntimeError(f"build failed before deploy (exit {built.returncode})")
             cmd = [str(ROOT / "scripts/remote.sh"), "deploy-physical", "--machine", "mind",
                    "--ext4", DEVICE, "--bootnext", "0006", "--reboot"]
             deployed = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

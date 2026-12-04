@@ -443,7 +443,7 @@ pub unsafe fn exercise(active: &'static mut Active, runtime: &Runtime, acpi: &al
         _frames.reserve_extent_slots(2 * 16 * count).map_err(|_|"frame metadata capacity")?;
         active.reserve_diagnostic_metadata(count)?;
         Some(&*alloc::boxed::Box::leak(alloc::boxed::Box::new(unsafe {
-            super::memory::host::HostMappings::new(active,runtime)?
+            super::memory::host::HostMappings::new(active, runtime, _frames)?
         })))
     } else {None};
     let boot = Boot { mappings, ..boot };

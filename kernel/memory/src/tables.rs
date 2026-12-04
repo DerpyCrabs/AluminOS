@@ -11,7 +11,7 @@ use crate::{
     Manifest, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,
 };
 mod owned;
-pub use owned::{OwnedPlan, OwnedTables};
+pub use owned::{OwnedPlan, OwnedTables, TableExtent};
 
 pub const LEVELS: usize = 4;
 pub const SLOTS: usize = 512;
@@ -40,6 +40,20 @@ pub trait TableStore {
     fn physical_address(&self, table: TableId) -> Result<PhysAddr, TableError>;
     fn read(&self, table: TableId, slot: usize) -> Result<u64, TableError>;
     fn write(&mut self, table: TableId, slot: usize, raw: u64) -> Result<(), TableError>;
+}
+/// Safe extension trait for stores that can permanently attach additional
+/// contiguous physical page-table extents after bootstrap admission.
+pub trait GrowableTableStore: TableStore {
+    type Extent;
+    type Buffer;
+    fn extent_count(&self) -> usize;
+    fn extent_capacity(&self) -> usize;
+    /// Replace the store's internal extent buffer with a pre-allocated buffer,
+    /// returning the old buffer to be dropped outside any mapping lock.
+    fn swap_extent_buffer(&mut self, buffer: Self::Buffer) -> Self::Buffer;
+    /// Permanently attach a contiguous physical extent at `old_cap..old_cap + pages`.
+    /// Returns `(physical_start, pages)`. Must perform zero heap allocations.
+    fn attach_extent(&mut self, extent: Self::Extent) -> Result<(PhysAddr, usize), TableError>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
@@ -311,14 +325,15 @@ fn location<E: TableEncoder>(
     }
     Ok(loc)
 }
-fn intentions<E: TableEncoder, const P: usize, const N: usize>(
+fn intentions<E: TableEncoder, const N: usize>(
     encoder: &E,
     manifest: &Manifest<N>,
     roots: usize,
+    capacity: usize,
 ) -> Result<u64, TableError> {
     // Budget leaf descriptors before validating spans. Aligned Normal blocks
     // consume one descriptor apiece; account for both unaligned ends in pages.
-    let mut remaining = (P as u64).checked_mul(SLOTS as u64).ok_or(TableError::Capacity)?;
+    let mut remaining = (capacity as u64).checked_mul(SLOTS as u64).ok_or(TableError::Capacity)?;
     let mut count = 0u64;
     for m in manifest.iter() {
         let pages = m.virtual_range().page_count();
@@ -476,18 +491,64 @@ fn allocate<S: TableStore, E: TableEncoder, const P: usize>(
     *allocated += 1;
     Ok(id)
 }
+enum TableBuf<T, const P: usize> {
+    Fixed([T; P]),
+    Memory(alloc::vec::Vec<T>),
+}
+impl<T, const P: usize> core::ops::Deref for TableBuf<T, P> {
+    type Target = [T];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Fixed(entries) => entries,
+            Self::Memory(entries) => entries,
+        }
+    }
+}
+impl<T, const P: usize> core::ops::DerefMut for TableBuf<T, P> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Fixed(entries) => entries,
+            Self::Memory(entries) => entries,
+        }
+    }
+}
+impl<T: Copy, const P: usize> TableBuf<T, P> {
+    fn new(len: usize, fill: T, memory_backed: bool) -> Result<Self, TableError> {
+        if memory_backed {
+            let mut entries = alloc::vec::Vec::new();
+            entries.try_reserve_exact(len).map_err(|_| TableError::Capacity)?;
+            entries.resize(len, fill);
+            Ok(Self::Memory(entries))
+        } else {
+            if len > P {
+                return Err(TableError::Allocation);
+            }
+            Ok(Self::Fixed([fill; P]))
+        }
+    }
+}
 // Private, operation-local numeric index. It is rebuilt from the same freshly
 // queried by-ID identities; it never certifies backing across operations.
 struct IdentityIndex<const P: usize> {
-    ids: [usize; P],
+    ids: TableBuf<usize, P>,
     count: usize,
 }
 impl<const P: usize> IdentityIndex<P> {
     fn new(addresses: &[Option<PhysAddr>; P], count: usize) -> Result<Self, TableError> {
-        if count > P || addresses[..count].iter().any(Option::is_none) {
+        Self::new_with_mode(addresses, count, false)
+    }
+    fn new_with_mode(
+        addresses: &[Option<PhysAddr>],
+        count: usize,
+        memory_backed: bool,
+    ) -> Result<Self, TableError> {
+        if count > addresses.len()
+            || (!memory_backed && count > P)
+            || addresses[..count].iter().any(Option::is_none)
+        {
             return Err(TableError::Allocation);
         }
-        let mut ids = [0; P];
+        let mut ids = TableBuf::new(count, 0, memory_backed)?;
         for (id, entry) in ids[..count].iter_mut().enumerate() {
             *entry = id;
         }
@@ -501,7 +562,7 @@ impl<const P: usize> IdentityIndex<P> {
     }
     fn resolve(
         &self,
-        addresses: &[Option<PhysAddr>; P],
+        addresses: &[Option<PhysAddr>],
         allocated: usize,
         pa: PhysAddr,
     ) -> Result<TableId, TableError> {
@@ -525,7 +586,7 @@ pub fn required_pages<S: TableStore, E: TableEncoder, const P: usize, const N: u
     manifest: &Manifest<N>,
 ) -> Result<usize, TableError> {
     let roots = root_count(encoder)?;
-    intentions::<E, P, N>(encoder, manifest, roots)?;
+    intentions::<E, N>(encoder, manifest, roots, P)?;
     preflight::<S, E, P, N>(store, encoder, manifest, roots).map(|(_, needed)| needed)
 }
 
@@ -537,7 +598,7 @@ pub fn build<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     manifest: Manifest<N>,
 ) -> Result<InactiveTables<S, E, P, N>, TableError> {
     let root_count = root_count(&encoder)?;
-    intentions::<E, P, N>(&encoder, &manifest, root_count)?;
+    intentions::<E, N>(&encoder, &manifest, root_count, P)?;
     let mut allocated = 0;
     let (addresses, needed) = preflight::<S, E, P, N>(&store, &encoder, &manifest, root_count)?;
     let identities = IdentityIndex::new(&addresses, needed)?;
@@ -650,16 +711,23 @@ fn inspect_tree<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
     if roots.len() != root_count {
         return Err(TableError::Geometry);
     }
-    if allocated > P || allocated > store.capacity() || allocated < roots.len() {
+    let memory_backed = manifest.is_memory_backed();
+    let capacity = if memory_backed {
+        store.capacity()
+    } else {
+        P.min(store.capacity())
+    };
+    if allocated > capacity || allocated < roots.len() {
         return Err(TableError::Allocation);
     }
-    let expected = intentions::<E, P, N>(encoder, manifest, root_count)?;
-    let mut addresses = [None; P];
+    let expected = intentions::<E, N>(encoder, manifest, root_count, capacity)?;
+    let mut addresses = TableBuf::<Option<PhysAddr>, P>::new(allocated, None, memory_backed)?;
     for id in 0..allocated {
         let pa = physical(store, encoder, TableId(id))?;
         addresses[id] = Some(pa);
     }
-    let identities = IdentityIndex::new(&addresses, allocated)?;
+    let identities = IdentityIndex::<P>::new_with_mode(&addresses, allocated, memory_backed)?;
+    let seen = TableBuf::<bool, P>::new(allocated, false, memory_backed)?;
     let mut walker = Walker {
         store,
         encoder,
@@ -667,7 +735,7 @@ fn inspect_tree<S: TableStore, E: TableEncoder, const P: usize, const N: usize>(
         addresses,
         identities,
         allocated,
-        seen: [false; P],
+        seen,
         retain_empty,
         report: InspectionReport {
             table_pages: 0,
@@ -753,10 +821,10 @@ struct Walker<'a, S, E: TableEncoder, const P: usize, const N: usize> {
     store: &'a S,
     encoder: &'a E,
     lookup: ManifestLookup<'a, N>,
-    addresses: [Option<PhysAddr>; P],
+    addresses: TableBuf<Option<PhysAddr>, P>,
     identities: IdentityIndex<P>,
     allocated: usize,
-    seen: [bool; P],
+    seen: TableBuf<bool, P>,
     retain_empty: bool,
     report: InspectionReport,
 }
@@ -1051,7 +1119,7 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> VerifiedTab
         // new request still receives the full ordinary insertion/alias checks.
         let mut manifest = t.manifest.clone();
         manifest.insert(requested).map_err(TableError::Manifest)?;
-        intentions::<E, P, N>(&t.encoder, &manifest, t.root_count)?;
+        intentions::<E, N>(&t.encoder, &manifest, t.root_count, P)?;
         let mut addresses = [None; P];
         let capacity = P.min(t.store.capacity());
         for id in 0..capacity {

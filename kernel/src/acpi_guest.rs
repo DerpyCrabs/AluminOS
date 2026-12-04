@@ -122,6 +122,7 @@ fn stage(console:&mut crate::board::Console,host:&BootstrapHost,previous:&mut u6
 #[inline(never)]
 unsafe fn install_host(
     heap:&'static BootstrapHeap,active:&'static mut Active,runtime:&'static mut Runtime,
+    frames:&'static crate::frame_owner::Frames,
     acpi:&mut Acpi,shared:Option<SharedFirmware>,image:Image,
     entries:&'static [&'static limine::memmap::Entry],
     display:Option<aluminos_display::ValidatedBootDisplay>,
@@ -158,7 +159,7 @@ unsafe fn install_host(
     // Host checks complete RAM/cache/exclusion and actual FACS mapping coverage.
     // No borrowed service state or lock survives the interpreter callback boundary.
     unsafe {
-        let host=Box::leak(Box::new(BootstrapHost::new(heap,active,runtime,acpi,config).map_err(Error::Host)?));
+        let host=Box::leak(Box::new(BootstrapHost::new(heap,active,runtime,frames,acpi,config).map_err(Error::Host)?));
         aluminos_acpi::host::install(host).map_err(Error::Native)?;
         host.enable_interrupts().map_err(Error::Native)?;
         Ok(host)
@@ -181,7 +182,7 @@ pub unsafe fn start(
     let mut previous=runtime.now_ns().expect("boot stage clock");
     // SAFETY: same permanent boot ownership contract as this entry. Keep the
     // large construction frame out of the interpreter/mapping call chain.
-    let host=unsafe {install_host(heap,active,runtime,acpi,shared,image,entries,display)?};
+    let host=unsafe {install_host(heap,active,runtime,frames,acpi,shared,image,entries,display)?};
     crate::board::network::capture_rtc(host, acpi.fadt());
     stage(console,host,&mut previous,"host-installed");
     unsafe {

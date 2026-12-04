@@ -35,6 +35,10 @@ pub(crate) fn idle_deadline(now: u64, scheduler: Option<u64>) -> Option<u64> {
         // A network CPU can renew after our load. Only reset if this is
         // still the deadline we actually observed expiring.
         if DEADLINE.compare_exchange(expiry, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            #[cfg(not(test))]
+            crate::boot_journal::record_reason(format_args!(
+                "trial-watchdog expired now={now} expiry={expiry}"
+            ));
             reset_active_trial();
         }
         return Some(scheduler.map_or(now, |deadline| deadline.min(now)));

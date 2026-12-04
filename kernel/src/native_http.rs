@@ -181,7 +181,14 @@ impl Worker {
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();
-        let owned=owned.map_err(|_| Failed)??;
+        let mut owned=owned.map_err(|_| Failed)??;
+        let init_config = owned.engine.network_mut().ipv4_configuration();
+        let init_dns = owned.engine.network_mut().dns_server().or_else(|| {
+            init_config.and_then(|c| c.gateway).map(|gw| {
+                if gw == [10, 0, 2, 2] { [10, 0, 2, 3] } else { gw }
+            })
+        });
+        crate::browser_http::publish_dns_server(init_dns);
         Ok(Self { owned: Some(owned), clock, random, ws_failures: Vec::new(), tls, host, supervisor, _affine: core::marker::PhantomData,
             fail_next: false,
         })
@@ -272,6 +279,12 @@ impl Worker {
         let result=result.map_err(|_| Failed)?;
         let mut owned = result?;
         let config = owned.engine.network_mut().ipv4_configuration();
+        let dns = owned.engine.network_mut().dns_server().or_else(|| {
+            config.and_then(|c| c.gateway).map(|gw| {
+                if gw == [10, 0, 2, 2] { [10, 0, 2, 3] } else { gw }
+            })
+        });
+        crate::browser_http::publish_dns_server(dns);
         crate::shell_native::publish_network_lease(config.map(|c| c.address), matches!(owned.net, Net::Wifi { .. }));
         if previous_address != config.map(|c| c.address) {
             crate::application_runtime::record(format_args!("network IPv4 lease {:?}", config.map(|c| (c.address, c.prefix_len, c.gateway))));

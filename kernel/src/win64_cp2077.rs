@@ -118,7 +118,8 @@ pub(crate) fn cpu_count() -> usize {
             crate::browser_smp::homes().cpu_count(),
             crate::arch::runtime::cpu_performance_tier,
         )
-    }).max(1)
+    })
+    .max(1)
 }
 pub(crate) fn cpu_mask(count: usize) -> u64 {
     u64::MAX >> (64 - count.clamp(1, 64))
@@ -1067,6 +1068,9 @@ fn SHGetSpecialFolderPathW(_hwnd: u64, out: u64, id: u32, _create: u32) -> u32 {
     });
     (write_text(folder, out, 260) != 0) as u32
 }
+fn SHGetSpecialFolderPathA(hwnd: u64, out: u64, id: u32, _create: u32) -> u32 {
+    u32::from(crate::win64_geekbench::SHGetFolderPathA(hwnd, id, 0, 0, out) == 0)
+}
 pub(crate) fn create_directory_a(path: u64, _sec: u64) -> u32 {
     let Some(s) = ansi(path) else {
         return fail(87);
@@ -1517,6 +1521,303 @@ fn K32GetModuleBaseNameA(_proc: u64, module: u64, buf: u64, size: u32) -> u32 {
                 n as u32
             })
     })
+}
+fn K32GetModuleBaseNameW(_proc: u64, module: u64, buf: u64, size: u32) -> u32 {
+    kernel(|_| {
+        rt::modules()
+            .into_iter()
+            .find(|(_, base, _)| *base == module)
+            .map_or(0, |(name, _, _)| {
+                if buf == 0 || size == 0 {
+                    return 0;
+                }
+                let units: Vec<_> = name.encode_utf16().take(size as usize - 1).collect();
+                copy(buf, &units);
+                put(buf + units.len() as u64 * 2, 0u16);
+                units.len() as u32
+            })
+    })
+}
+fn K32GetModuleFileNameExA(_process: u64, module: u64, dst: u64, size: u32) -> u32 {
+    if dst == 0 || size == 0 {
+        return fail(87);
+    }
+    kernel(|_| {
+        let Some(path) = rt::module_path(module) else {
+            return Err(126);
+        };
+        let path = format!("C:{}", path.replace('/', r"\"));
+        let n = path.len().min(size as usize - 1);
+        copy(dst, &path.as_bytes()[..n]);
+        put(dst + n as u64, 0u8);
+        Ok(n as u32)
+    })
+    .unwrap_or_else(fail)
+}
+fn K32GetModuleInformation(_proc: u64, module: u64, info: u64, cb: u32) -> u32 {
+    if info == 0 {
+        return fail(87);
+    }
+    if cb < 24 {
+        return fail(122);
+    }
+    kernel(|_| {
+        let Some((base, size, entry)) = rt::module_info(module) else {
+            return Err(6);
+        };
+        // MODULEINFO on x64 (24 bytes): lpBaseOfDll (u64), SizeOfImage (u32), pad (u32), EntryPoint (u64).
+        put(info, base);
+        put(info + 8, [size, 0u32]);
+        put(info + 16, entry);
+        Ok(1)
+    })
+    .unwrap_or_else(fail)
+}
+fn K32GetPerformanceInfo(info: u64, cb: u32) -> u32 {
+    if info == 0 {
+        return fail(87);
+    }
+    if cb < 104 {
+        return fail(122);
+    }
+    let (total_pages, avail_pages, commit_pages) = kernel(|_| {
+        let (free, reserved) = rt::memory_usage();
+        let total = ram_bytes() / 4096;
+        (total, free / 4096, reserved / 4096)
+    });
+    // PERFORMANCE_INFORMATION on x64 (104 bytes)
+    put(info, [0u8; 104]);
+    put(info, 104u32); // cb
+    put(info + 8, commit_pages); // CommitTotal
+    put(info + 16, total_pages); // CommitLimit
+    put(info + 24, commit_pages); // CommitPeak
+    put(info + 32, total_pages); // PhysicalTotal
+    put(info + 40, avail_pages); // PhysicalAvailable
+    put(info + 80, 4096u64); // PageSize
+    put(info + 88, [64u32, 1u32, cpu_count().max(1) as u32]); // HandleCount, ProcessCount, ThreadCount
+    1
+}
+fn CopyRect(dst: u64, src: u64) -> u32 {
+    if dst == 0 || src == 0 {
+        return 0;
+    }
+    match get::<[i32; 4]>(src) {
+        Some(rect) => u32::from(put(dst, rect)),
+        None => 0,
+    }
+}
+fn CopyFileW(src: u64, dst: u64, fail_if_exists: u32) -> u32 {
+    kernel(|teb| {
+        let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
+            return Err(87u32);
+        };
+        Ok(rt::copy_file(teb, &s, &d, fail_if_exists != 0))
+    })
+    .unwrap_or_else(fail)
+}
+fn CopyFileExW(
+    src: u64,
+    dst: u64,
+    _progress: u64,
+    _data: u64,
+    cancel: u64,
+    flags: u32,
+) -> u32 {
+    if cancel != 0 && get::<i32>(cancel).unwrap_or(0) != 0 {
+        return fail(1235); // ERROR_REQUEST_ABORTED
+    }
+    kernel(|teb| {
+        let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
+            return Err(87u32);
+        };
+        // COPY_FILE_FAIL_IF_EXISTS = 0x00000001
+        Ok(rt::copy_file(teb, &s, &d, (flags & 1) != 0))
+    })
+    .unwrap_or_else(fail)
+}
+pub(crate) fn LCMapStringW(
+    _locale: u32,
+    flags: u32,
+    src: u64,
+    length: i32,
+    dst: u64,
+    size: i32,
+) -> u32 {
+    LCMapStringEx(0, flags, src, length, dst, size, 0, 0, 0)
+}
+pub(crate) fn EnumDisplaySettingsA(_dev: u64, mode_num: u32, devmode: u64) -> u32 {
+    if devmode == 0 {
+        return 0;
+    }
+    kernel(|_| {
+        let Some((w, h)) = aluminos_win64::window::display_mode_for_index(
+            rt::physical_output_size(),
+            crate::win64_runtime::primary_output_size(),
+            mode_num,
+        ) else {
+            return 0;
+        };
+        // DEVMODEA layout on Win64 (156 bytes): dmSize @ 36 (u16), dmFields @ 40 (u32),
+        // dmBitsPerPel @ 104 (u32), dmPelsWidth @ 108 (u32), dmPelsHeight @ 112 (u32),
+        // dmDisplayFrequency @ 120 (u32).
+        put(devmode, [0u8; 156]);
+        put(devmode + 36, 156u16);
+        put(devmode + 40, 0x005C_0000u32);
+        put(devmode + 104, 32u32);
+        put(devmode + 108, w);
+        put(devmode + 112, h);
+        put(devmode + 120, 60u32);
+        1
+    })
+}
+fn IsWow64Process(_proc: u64, wow64_out: u64) -> u32 {
+    if wow64_out == 0 {
+        return fail(87);
+    }
+    put(wow64_out, 0i32);
+    1
+}
+fn IsWow64Process2(_proc: u64, proc_machine: u64, native_machine: u64) -> u32 {
+    if proc_machine == 0 {
+        return fail(87);
+    }
+    put(proc_machine, 0u16); // IMAGE_FILE_MACHINE_UNKNOWN (native 64-bit)
+    if native_machine != 0 {
+        put(native_machine, 0x8664u16); // IMAGE_FILE_MACHINE_AMD64
+    }
+    1
+}
+fn AppPolicyGetProcessTerminationMethod(_token: u64, policy: u64) -> u32 {
+    if policy == 0 {
+        return 87;
+    }
+    put(policy, 0u32); // AppPolicyProcessTerminationMethod_ExitProcess
+    0
+}
+fn SetSearchPathMode(_flags: u32) -> u32 {
+    1
+}
+fn GetThreadDescription(_thread: u64, desc_out: u64) -> u32 {
+    if desc_out == 0 {
+        return 0x8007_0057; // E_INVALIDARG
+    }
+    let ptr = kernel(|_| rt::alloc(2, true));
+    if ptr == 0 {
+        return 0x8007_000E; // E_OUTOFMEMORY
+    }
+    put(ptr, 0u16);
+    put(desc_out, ptr);
+    0 // S_OK
+}
+fn GetProductInfo(_major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32, product_type: u64) -> u32 {
+    if product_type == 0 {
+        return 0;
+    }
+    put(product_type, 0x30u32); // PRODUCT_PROFESSIONAL
+    1
+}
+fn RtlGetNtVersionNumbers(major: u64, minor: u64, build: u64) -> u64 {
+    if major != 0 {
+        put(major, 10u32);
+    }
+    if minor != 0 {
+        put(minor, 0u32);
+    }
+    if build != 0 {
+        put(build, 19045u32);
+    }
+    0
+}
+fn NtQuerySystemInformation(class: u32, buf: u64, len: u32, ret_len: u64) -> u32 {
+    match class {
+        0 => {
+            // SystemBasicInformation (64 bytes on x64)
+            put(ret_len, 64u32);
+            if buf == 0 || len < 64 {
+                return 0xC000_0004; // STATUS_INFO_LENGTH_MISMATCH
+            }
+            let pages = (ram_bytes() / 4096).min(u32::MAX as u64) as u32;
+            let n = cpu_count().min(64);
+            put(buf, [0u8; 64]);
+            put(buf + 4, 156_250u32); // TimerResolution (15.625ms)
+            put(buf + 8, 4096u32); // PageSize
+            put(buf + 12, pages); // NumberOfPhysicalPages
+            put(buf + 16, 1u32); // LowestPhysicalPageNumber
+            put(buf + 20, pages); // HighestPhysicalPageNumber
+            put(buf + 24, 65536u32); // AllocationGranularity
+            put(buf + 32, 0x0001_0000u64); // MinimumUserModeAddress
+            put(buf + 40, 0x0000_7FFF_FFFE_FFFFu64); // MaximumUserModeAddress
+            put(buf + 48, cpu_mask(n)); // ActiveProcessorsAffinityMask
+            put(buf + 56, n.min(127) as u8); // NumberOfProcessors
+            0
+        }
+        1 => {
+            // SystemProcessorInformation (12 bytes)
+            put(ret_len, 12u32);
+            if buf == 0 || len < 12 {
+                return 0xC000_0004;
+            }
+            put(buf, [9u16, 6u16, 0x5504u16, cpu_count().min(64) as u16]);
+            put(buf + 8, 0u32);
+            0
+        }
+        3 => {
+            // SystemTimeOfDayInformation (48 bytes)
+            put(ret_len, 48u32);
+            if buf == 0 || len < 48 {
+                return 0xC000_0004;
+            }
+            let (now_ft, uptime_100ns) = kernel(|_| (rt::clock(), rt::now_ns() / 100));
+            let boot_ft = now_ft.saturating_sub(uptime_100ns);
+            put(buf, [0u8; 48]);
+            put(buf, boot_ft);
+            put(buf + 8, now_ft);
+            0
+        }
+        _ => 0xC000_0003, // STATUS_INVALID_INFO_CLASS
+    }
+}
+fn CryptMsgClose(_msg: u64) -> u32 {
+    1
+}
+fn DwmIsCompositionEnabled(enabled: u64) -> u32 {
+    if enabled == 0 {
+        return 0x8007_0057;
+    }
+    put(enabled, 1i32);
+    0
+}
+fn GetDpiForMonitor(_monitor: u64, _dpi_type: u32, dpi_x: u64, dpi_y: u64) -> u32 {
+    if dpi_x != 0 {
+        put(dpi_x, 96u32);
+    }
+    if dpi_y != 0 {
+        put(dpi_y, 96u32);
+    }
+    0
+}
+fn GetProcessDpiAwareness(_proc: u64, value: u64) -> u32 {
+    if value == 0 {
+        return 0x8007_0057;
+    }
+    put(value, 2u32); // PROCESS_PER_MONITOR_DPI_AWARE
+    0
+}
+fn GetScaleFactorForMonitor(_monitor: u64, scale: u64) -> u32 {
+    if scale == 0 {
+        return 0x8007_0057;
+    }
+    put(scale, 100u32); // DEVICE_SCALE_FACTOR = 100%
+    0
+}
+fn AvSetMmThreadCharacteristicsW(_task_name: u64, task_index: u64) -> u64 {
+    if task_index != 0 {
+        put(task_index, 1u32);
+    }
+    1
+}
+fn AvSetMmThreadCharacteristicsA(task_name: u64, task_index: u64) -> u64 {
+    AvSetMmThreadCharacteristicsW(task_name, task_index)
 }
 fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32 {
     match action {
@@ -2314,9 +2615,42 @@ fixed_result!(0;
     IsClipboardFormatAvailable(_a),
     GetClipboardData(_a),
     SetClipboardData(_a, _b),
+    DwmExtendFrameIntoClientArea(_a, _b),
+    DwmFlush(),
+    DwmSetWindowAttribute(_a, _b, _c, _d),
+    SetProcessDpiAwareness(_a),
+    ImmAssociateContext(_a, _b),
+    ImmGetCompositionStringW(_a, _b, _c, _d),
+    ImmGetContext(_a),
+    CloseThemeData(_a),
+    IsAppThemed(),
+    IsThemeActive(),
+    OpenThemeData(_a, _b),
+    SetWindowTheme(_a, _b, _c),
+    WinVerifyTrust(_a, _b, _c),
+    WTSFreeMemory(_a),
+);
+fixed_result!(1;
+    ImmAssociateContextEx(_a, _b, _c),
+    ImmReleaseContext(_a, _b),
+    ImmSetCompositionWindow(_a, _b),
+    WTSRegisterSessionNotification(_a, _b),
+    WTSUnRegisterSessionNotification(_a),
+    AvRevertMmThreadCharacteristics(_a),
+    AvSetMmThreadPriority(_a, _b),
+);
+fixed_result!(0x8000_4001;
+    DwmGetWindowAttribute(_a, _b, _c, _d),
+);
+fixed_result!(0x8000_4002;
+    DXCoreCreateAdapterFactory(_a, _b),
 );
 fixed_result!(fail(50) as u64;
-    CopyFileW(_a, _b, _c),
+    WTSEnumerateSessionsW(_a, _b, _c, _d, _e),
+    WTSQuerySessionInformationA(_a, _b, _c, _d, _e),
+    WTSQuerySessionInformationW(_a, _b, _c, _d, _e),
+);
+fixed_result!(fail(50) as u64;
     CreateProcessW(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     OpenClipboard(_a),
     EmptyClipboard(),
@@ -2420,7 +2754,6 @@ fixed_result!(fail(50) as u64;
     Beep(_a, _b),
     ConvertFiberToThread(),
     ConvertThreadToFiber(_a),
-    CopyFileExW(_a, _b, _c, _d, _e, _f),
     CreateFiber(_a, _b, _c),
     CreateHardLinkW(_a, _b, _c),
     CreateProcessA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
@@ -2808,7 +3141,21 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::K32EnumProcessModules => K32EnumProcessModules as *const (),
         Cp2077Api::K32EnumProcesses => K32EnumProcesses as *const (),
         Cp2077Api::K32GetModuleBaseNameA => K32GetModuleBaseNameA as *const (),
+        Cp2077Api::K32GetModuleBaseNameW => K32GetModuleBaseNameW as *const (),
+        Cp2077Api::K32GetModuleFileNameExA => K32GetModuleFileNameExA as *const (),
+        Cp2077Api::K32GetModuleInformation => K32GetModuleInformation as *const (),
+        Cp2077Api::K32GetPerformanceInfo | Cp2077Api::GetPerformanceInfo => {
+            K32GetPerformanceInfo as *const ()
+        }
         Cp2077Api::K32GetProcessMemoryInfo => K32GetProcessMemoryInfo as *const (),
+        Cp2077Api::AppPolicyGetProcessTerminationMethod => {
+            AppPolicyGetProcessTerminationMethod as *const ()
+        }
+        Cp2077Api::GetProductInfo => GetProductInfo as *const (),
+        Cp2077Api::GetThreadDescription => GetThreadDescription as *const (),
+        Cp2077Api::IsWow64Process => IsWow64Process as *const (),
+        Cp2077Api::IsWow64Process2 => IsWow64Process2 as *const (),
+        Cp2077Api::SetSearchPathMode => SetSearchPathMode as *const (),
         Cp2077Api::LocalAlloc => LocalAlloc as *const (),
         Cp2077Api::MoveFileExW => move_file_ex_w as *const (),
         Cp2077Api::OpenFileMappingW => OpenFileMappingW as *const (),
@@ -2844,6 +3191,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::BeginPaint => BeginPaint as *const (),
         Cp2077Api::CallWindowProcW => CallWindowProcW as *const (),
         Cp2077Api::CloseClipboard => CloseClipboard as *const (),
+        Cp2077Api::CopyRect => CopyRect as *const (),
         Cp2077Api::DisableProcessWindowsGhosting => DisableProcessWindowsGhosting as *const (),
         Cp2077Api::EmptyClipboard => EmptyClipboard as *const (),
         Cp2077Api::EndPaint => EndPaint as *const (),
@@ -2872,6 +3220,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::UnregisterDeviceNotification => UnregisterDeviceNotification as *const (),
         Cp2077Api::ValidateRect => ValidateRect as *const (),
         Cp2077Api::SHGetKnownFolderPath => SHGetKnownFolderPath as *const (),
+        Cp2077Api::SHGetSpecialFolderPathA => SHGetSpecialFolderPathA as *const (),
         Cp2077Api::SHGetSpecialFolderPathW => SHGetSpecialFolderPathW as *const (),
         Cp2077Api::ShellExecuteA => ShellExecuteA as *const (),
         Cp2077Api::PathFileExistsW => PathFileExistsW as *const (),
@@ -2902,6 +3251,8 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::SetupDiGetDeviceRegistryPropertyW => {
             SetupDiGetDeviceRegistryPropertyW as *const ()
         }
+        Cp2077Api::NtQuerySystemInformation => NtQuerySystemInformation as *const (),
+        Cp2077Api::RtlGetNtVersionNumbers => RtlGetNtVersionNumbers as *const (),
         Cp2077Api::RtlUnwind => rt::rtl_unwind_address() as *const (),
         Cp2077Api::CallNtPowerInformation => CallNtPowerInformation as *const (),
         Cp2077Api::accept => accept as *const (),
@@ -2956,6 +3307,39 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::SysAllocStringByteLen => SysAllocStringByteLen as *const (),
         Cp2077Api::VariantInit => VariantInit as *const (),
         Cp2077Api::VariantClear => VariantClear as *const (),
+        Cp2077Api::CryptMsgClose => CryptMsgClose as *const (),
+        Cp2077Api::DwmExtendFrameIntoClientArea => DwmExtendFrameIntoClientArea as *const (),
+        Cp2077Api::DwmFlush => DwmFlush as *const (),
+        Cp2077Api::DwmGetWindowAttribute => DwmGetWindowAttribute as *const (),
+        Cp2077Api::DwmIsCompositionEnabled => DwmIsCompositionEnabled as *const (),
+        Cp2077Api::DwmSetWindowAttribute => DwmSetWindowAttribute as *const (),
+        Cp2077Api::GetDpiForMonitor => GetDpiForMonitor as *const (),
+        Cp2077Api::GetProcessDpiAwareness => GetProcessDpiAwareness as *const (),
+        Cp2077Api::GetScaleFactorForMonitor => GetScaleFactorForMonitor as *const (),
+        Cp2077Api::SetProcessDpiAwareness => SetProcessDpiAwareness as *const (),
+        Cp2077Api::ImmAssociateContext => ImmAssociateContext as *const (),
+        Cp2077Api::ImmAssociateContextEx => ImmAssociateContextEx as *const (),
+        Cp2077Api::ImmGetCompositionStringW => ImmGetCompositionStringW as *const (),
+        Cp2077Api::ImmGetContext => ImmGetContext as *const (),
+        Cp2077Api::ImmReleaseContext => ImmReleaseContext as *const (),
+        Cp2077Api::ImmSetCompositionWindow => ImmSetCompositionWindow as *const (),
+        Cp2077Api::CloseThemeData => CloseThemeData as *const (),
+        Cp2077Api::IsAppThemed => IsAppThemed as *const (),
+        Cp2077Api::IsThemeActive => IsThemeActive as *const (),
+        Cp2077Api::OpenThemeData => OpenThemeData as *const (),
+        Cp2077Api::SetWindowTheme => SetWindowTheme as *const (),
+        Cp2077Api::DXCoreCreateAdapterFactory => DXCoreCreateAdapterFactory as *const (),
+        Cp2077Api::WinVerifyTrust => WinVerifyTrust as *const (),
+        Cp2077Api::WTSEnumerateSessionsW => WTSEnumerateSessionsW as *const (),
+        Cp2077Api::WTSFreeMemory => WTSFreeMemory as *const (),
+        Cp2077Api::WTSQuerySessionInformationA => WTSQuerySessionInformationA as *const (),
+        Cp2077Api::WTSQuerySessionInformationW => WTSQuerySessionInformationW as *const (),
+        Cp2077Api::WTSRegisterSessionNotification => WTSRegisterSessionNotification as *const (),
+        Cp2077Api::WTSUnRegisterSessionNotification => WTSUnRegisterSessionNotification as *const (),
+        Cp2077Api::AvRevertMmThreadCharacteristics => AvRevertMmThreadCharacteristics as *const (),
+        Cp2077Api::AvSetMmThreadCharacteristicsA => AvSetMmThreadCharacteristicsA as *const (),
+        Cp2077Api::AvSetMmThreadCharacteristicsW => AvSetMmThreadCharacteristicsW as *const (),
+        Cp2077Api::AvSetMmThreadPriority => AvSetMmThreadPriority as *const (),
     };
     handler as u64
 }

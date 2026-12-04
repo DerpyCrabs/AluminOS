@@ -597,6 +597,39 @@ impl NtSyncEngine {
     }
 }
 
+pub const FILE_READ_DATA: u32 = 0x0000_0001;
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
+pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
+pub const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+pub const GENERIC_ALL: u32 = 0x1000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const GENERIC_READ: u32 = 0x8000_0000;
+
+/// Decodes a Win32 `CreateFile` desired-access mask into `(readable, writable)`.
+pub fn decode_file_access(access_mask: u32) -> (bool, bool) {
+    let readable = access_mask == 0
+        || (access_mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) != 0
+        || (access_mask & FILE_GENERIC_READ) == FILE_GENERIC_READ;
+    let writable = (access_mask
+        & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL))
+        != 0
+        || (access_mask & FILE_GENERIC_WRITE) == FILE_GENERIC_WRITE;
+    (readable, writable)
+}
+
+/// Decodes `SetFilePointer(lDistanceToMove, lpDistanceToMoveHigh)` into a signed 64-bit delta.
+///
+/// When `dist_hi` is `None` (`lpDistanceToMoveHigh == NULL`), Win32 treats `dist_lo`
+/// as a signed 32-bit offset so negative backward seeks (`FILE_CURRENT`/`FILE_END`) work.
+pub fn decode_set_file_pointer_distance(dist_lo: i32, dist_hi: Option<i32>) -> i64 {
+    match dist_hi {
+        None => i64::from(dist_lo),
+        Some(hi) => (i64::from(hi) << 32) | i64::from(dist_lo as u32),
+    }
+}
+
 #[cfg(test)]
 mod write_buffer_tests {
     use super::NtSyncEngine;
@@ -652,5 +685,41 @@ mod write_buffer_tests {
         let mtx = engine.create_mutex(Some(1000)).unwrap();
         assert!(engine.release_mutex(mtx, 1000).unwrap().is_empty());
         assert_eq!(engine.probe_wait_one(mtx, 1001), super::WaitPoll::Ready(0));
+    }
+
+    #[test]
+    fn decode_file_access_handles_specific_and_generic_masks() {
+        use super::*;
+        assert_eq!(decode_file_access(0), (true, false));
+        assert_eq!(decode_file_access(GENERIC_READ), (true, false));
+        assert_eq!(decode_file_access(GENERIC_WRITE), (false, true));
+        assert_eq!(decode_file_access(GENERIC_ALL), (true, true));
+        assert_eq!(decode_file_access(FILE_READ_DATA), (true, false));
+        assert_eq!(decode_file_access(FILE_GENERIC_READ), (true, false));
+        assert_eq!(decode_file_access(MAXIMUM_ALLOWED), (true, false));
+        assert_eq!(decode_file_access(FILE_WRITE_DATA), (false, true));
+        assert_eq!(decode_file_access(FILE_APPEND_DATA), (false, true));
+        assert_eq!(decode_file_access(FILE_GENERIC_WRITE), (false, true));
+        assert_eq!(
+            decode_file_access(FILE_GENERIC_READ | FILE_GENERIC_WRITE),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn decode_set_file_pointer_distance_sign_extends_without_high_word() {
+        use super::decode_set_file_pointer_distance;
+        assert_eq!(decode_set_file_pointer_distance(-16, None), -16);
+        assert_eq!(decode_set_file_pointer_distance(-1, None), -1);
+        assert_eq!(decode_set_file_pointer_distance(128, None), 128);
+        assert_eq!(
+            decode_set_file_pointer_distance(-1, Some(0)),
+            0x0000_0000_FFFF_FFFF
+        );
+        assert_eq!(decode_set_file_pointer_distance(-16, Some(-1)), -16);
+        assert_eq!(
+            decode_set_file_pointer_distance(0x1000, Some(1)),
+            (1i64 << 32) | 0x1000
+        );
     }
 }

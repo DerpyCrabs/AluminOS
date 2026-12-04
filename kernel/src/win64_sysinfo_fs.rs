@@ -75,15 +75,129 @@ struct PipeTable {
     next: u64,
     // Keyed by process ID and the read end of each anonymous byte pipe.
     buffers: BTreeMap<(u32, u64), VecDeque<u8>>,
+    // Tracks (read_closed, write_closed) per live pipe so EOF / broken-pipe
+    // semantics work cleanly and the entry is removed once both ends close.
+    closed: BTreeMap<(u32, u64), (bool, bool)>,
 }
 
 static PIPES: Mutex<PipeTable> = Mutex::new(PipeTable {
     next: 0x4300_0000,
     buffers: BTreeMap::new(),
+    closed: BTreeMap::new(),
 });
 
 pub(crate) fn reset_process_state() {
-    PIPES.lock().buffers.clear();
+    let mut table = PIPES.lock();
+    table.buffers.clear();
+    table.closed.clear();
+}
+
+pub(crate) fn is_pipe_handle(handle: u64) -> bool {
+    let pid = rt::pid();
+    let table = PIPES.lock();
+    let read_end = handle & !1;
+    let is_write = (handle & 1) != 0;
+    if !table.buffers.contains_key(&(pid, read_end)) {
+        return false;
+    }
+    let (read_closed, write_closed) = table.closed.get(&(pid, read_end)).copied().unwrap_or((false, false));
+    if is_write { !write_closed } else { !read_closed }
+}
+
+pub(crate) fn pipe_write(handle: u64, data: &[u8]) -> Option<Result<usize, u32>> {
+    let pid = rt::pid();
+    let mut table = PIPES.lock();
+    let read_end = handle & !1;
+    if !table.buffers.contains_key(&(pid, read_end)) {
+        return None;
+    }
+    if (handle & 1) == 0 {
+        return Some(Err(5)); // ERROR_ACCESS_DENIED: write to read end
+    }
+    let (read_closed, write_closed) = table.closed.get(&(pid, read_end)).copied().unwrap_or((false, false));
+    if write_closed {
+        return Some(Err(6)); // ERROR_INVALID_HANDLE
+    }
+    if read_closed {
+        return Some(Err(109)); // ERROR_BROKEN_PIPE
+    }
+    if let Some(buf) = table.buffers.get_mut(&(pid, read_end)) {
+        buf.extend(data);
+    }
+    Some(Ok(data.len()))
+}
+
+pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32>> {
+    let pid = rt::pid();
+    let read_end = handle & !1;
+    loop {
+        {
+            let mut table = PIPES.lock();
+            if !table.buffers.contains_key(&(pid, read_end)) {
+                return None;
+            }
+            if (handle & 1) != 0 {
+                return Some(Err(5)); // ERROR_ACCESS_DENIED: read from write end
+            }
+            let (read_closed, write_closed) = table
+                .closed
+                .get(&(pid, read_end))
+                .copied()
+                .unwrap_or((false, false));
+            if read_closed {
+                return Some(Err(6)); // ERROR_INVALID_HANDLE
+            }
+            let buf = table.buffers.get_mut(&(pid, read_end)).unwrap();
+            if dst.is_empty() {
+                return Some(Ok(0));
+            }
+            let avail = buf.len().min(dst.len());
+            if avail > 0 {
+                for slot in &mut dst[..avail] {
+                    *slot = buf.pop_front().unwrap();
+                }
+                return Some(Ok(avail));
+            }
+            if write_closed {
+                return Some(Err(109)); // ERROR_BROKEN_PIPE (EOF)
+            }
+        }
+        #[cfg(test)]
+        {
+            return Some(Ok(0));
+        }
+        #[cfg(not(test))]
+        {
+            rt::sleep(1);
+        }
+    }
+}
+
+pub(crate) fn pipe_close(handle: u64) -> bool {
+    let pid = rt::pid();
+    let mut table = PIPES.lock();
+    let read_end = handle & !1;
+    let is_write = (handle & 1) != 0;
+    if !table.buffers.contains_key(&(pid, read_end)) {
+        return false;
+    }
+    let state = table.closed.entry((pid, read_end)).or_insert((false, false));
+    if is_write {
+        if state.1 {
+            return false;
+        }
+        state.1 = true;
+    } else {
+        if state.0 {
+            return false;
+        }
+        state.0 = true;
+    }
+    if state.0 && state.1 {
+        table.buffers.remove(&(pid, read_end));
+        table.closed.remove(&(pid, read_end));
+    }
+    true
 }
 
 win64_fn! {
@@ -330,6 +444,7 @@ pub(crate) fn CreatePipe(read_out: u64, write_out: u64, _sec: u64, _size: u32) -
         let Some(next) = read.checked_add(2) else { return Err(8) };
         table.next = next;
         table.buffers.insert((pid, read), VecDeque::new());
+        table.closed.remove(&(pid, read));
         put(read_out, read);
         put(write_out, read + 1);
         Ok(1)
@@ -340,6 +455,9 @@ pub(crate) fn PeekNamedPipe(pipe: u64, buf: u64, buf_size: u32, read_out: u64, a
     let pid = rt::pid();
     kernel(|_| {
         let table = PIPES.lock();
+        if table.closed.get(&(pid, pipe)).is_some_and(|&(read_closed, _)| read_closed) {
+            return Err(6);
+        }
         let Some(bytes) = table.buffers.get(&(pid, pipe)) else { return Err(6) };
         let count = if buf == 0 { 0 } else { bytes.len().min(buf_size as usize) };
         let (front, back) = bytes.as_slices();
@@ -492,5 +610,33 @@ mod tests {
             assert_eq!(counts, [2, 5, 0]);
         }
         PIPES.lock().buffers.remove(&key);
+    }
+
+    #[test]
+    fn anonymous_pipe_supports_write_read_eof_and_close_cleanup() {
+        let mut read = 0u64;
+        let mut write = 0u64;
+        assert_eq!(
+            CreatePipe(&raw mut read as u64, &raw mut write as u64, 0, 0),
+            1
+        );
+        assert!(is_pipe_handle(read));
+        assert!(is_pipe_handle(write));
+        assert_eq!(pipe_write(read, b"no"), Some(Err(5)));
+        assert_eq!(pipe_write(write, b"hello world"), Some(Ok(11)));
+        let mut buf = [0u8; 5];
+        assert_eq!(pipe_read(write, &mut buf), Some(Err(5)));
+        assert_eq!(pipe_read(read, &mut buf), Some(Ok(5)));
+        assert_eq!(&buf, b"hello");
+        assert!(pipe_close(write));
+        assert!(!is_pipe_handle(write));
+        assert!(!pipe_close(write));
+        let mut rest = [0u8; 16];
+        assert_eq!(pipe_read(read, &mut rest), Some(Ok(6)));
+        assert_eq!(&rest[..6], b" world");
+        assert_eq!(pipe_read(read, &mut rest), Some(Err(109)));
+        assert!(pipe_close(read));
+        assert!(!is_pipe_handle(read));
+        assert!(!PIPES.lock().buffers.contains_key(&(rt::pid(), read)));
     }
 }

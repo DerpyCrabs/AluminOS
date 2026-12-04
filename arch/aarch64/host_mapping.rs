@@ -1,6 +1,6 @@
 //! Host-facing mapping ownership; see ADR0116.
 use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation}};
-use crate::{arch::runtime::{Runtime, Error}, frame_owner::Pages};
+use crate::{arch::runtime::{Runtime, Error}, frame_owner::{Frames, Pages}};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 pub(crate) struct HostMappings(super::shared::SharedMappings);
 impl HostMappings {
@@ -21,12 +21,17 @@ impl HostMappings {
         self.0.admit_current().map_err(Error::OwnedMemory)?.retire(owner).map_err(Error::OwnedMemory)
     }
     pub(crate) fn metrics(&self) -> [u64; 7] { self.0.metrics() }
+    pub(crate) fn table_pages(&self) -> (usize, usize) { self.0.table_pages() }
     /// # Safety
     /// Permanently consumes the exclusive Active owner, after all bootstrap
     /// borrowers finish. Every CPU joins retained roots before parallel work.
-    pub(crate) unsafe fn new(active: &'static mut Active, _runtime: &Runtime) -> Result<Self, &'static str> {
+    pub(crate) unsafe fn new(
+        active: &'static mut Active,
+        _runtime: &Runtime,
+        frames: &'static Frames,
+    ) -> Result<Self, &'static str> {
         // SAFETY: identical retained-owner and CPU-join contract.
-        unsafe { super::shared::SharedMappings::new(active) }.map(Self)
+        unsafe { super::shared::SharedMappings::new(active, frames) }.map(Self)
     }
     pub(crate) fn map(&self, pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, Error> {
         let clock = crate::arch::time::CounterReader::for_current().map_err(Error::Clock)?;

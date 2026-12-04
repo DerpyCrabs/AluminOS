@@ -93,50 +93,62 @@ pub(crate) fn web_content_home_ranked(
 }
 /// Count L3-backed performance/efficiency CPUs (tier >= 2), falling back to
 /// the total discovered CPU count when no tier differentiation exists.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn performance_cpu_count(cpus: usize, tier_of: impl Fn(usize) -> u8) -> usize {
     let count = (0..cpus).filter(|&cpu| tier_of(cpu) >= 2).count();
     if count > 0 { count } else { cpus }
 }
 
-/// Pick the least-loaded eligible non-owner CPU for a Win64 worker thread.
-/// Excludes no-L3 LP-E cores (tier <= 1) when L3-backed non-owner cores exist
-/// so workloads stay on L3-coherent cores and keep the LP-E SoC island asleep.
+/// Pick the least-loaded eligible CPU for a Win64 worker thread.
 /// Prefers lower live worker load first, then higher architectural tier
-/// (P-core > E-core), then lower CPU index. The main thread's home carries a
-/// +1 base load so it stays dedicated until all other eligible CPUs have a worker.
+/// (P-core > E-core > LP-E), then non-owner before owner, then lower CPU index.
+/// The main thread's home carries a +1 base load so it stays dedicated until
+/// all other eligible CPUs have a worker. When `allow_owner` is true (normal
+/// desktop / CPU compute mode), the owner CPU (e.g., 6th P-core) is eligible
+/// after non-owner cores of the same tier; during exclusive fullscreen scanout
+/// `allow_owner` is false so CPU 0 stays free for display/GPU/input interrupts.
+/// When `allow_lpe` is false, no-L3 LP-E cores (tier <= 1) are excluded
+/// whenever L3-backed eligible cores exist.
 pub(crate) fn pick_least_loaded_worker(
     cpus: usize,
     owner: usize,
     main_home: usize,
+    allow_owner: bool,
+    allow_lpe: bool,
     tier_of: impl Fn(usize) -> u8,
     load_of: impl Fn(usize) -> u32,
 ) -> Option<usize> {
     if cpus == 0 || cpus > 64 {
         return None;
     }
-    let has_l3_non_owner = (0..cpus).any(|c| (cpus == 1 || c != owner) && tier_of(c) >= 2);
-    let mut best: Option<(u32, u8, usize)> = None;
+    let has_l3 = (0..cpus).any(|c| (cpus == 1 || allow_owner || c != owner) && tier_of(c) >= 2);
+    let mut best: Option<(u32, u8, bool, usize)> = None;
     for cpu in 0..cpus {
-        if cpus > 1 && cpu == owner {
+        if cpus > 1 && !allow_owner && cpu == owner {
             continue;
         }
         let tier = tier_of(cpu);
-        if has_l3_non_owner && tier < 2 {
+        if !allow_lpe && has_l3 && tier < 2 {
             continue;
         }
+        let is_owner = cpu == owner;
         let eff_load = load_of(cpu).saturating_add(u32::from(cpu == main_home));
         let better = match best {
             None => true,
-            Some((best_load, best_tier, best_cpu)) => {
+            Some((best_load, best_tier, best_owner, best_cpu)) => {
                 eff_load < best_load
-                    || (eff_load == best_load && (tier > best_tier || (tier == best_tier && cpu < best_cpu)))
+                    || (eff_load == best_load
+                        && (tier > best_tier
+                            || (tier == best_tier
+                                && ((!is_owner && best_owner)
+                                    || (is_owner == best_owner && cpu < best_cpu)))))
             }
         };
         if better {
-            best = Some((eff_load, tier, cpu));
+            best = Some((eff_load, tier, is_owner, cpu));
         }
     }
-    best.map(|(_, _, cpu)| cpu)
+    best.map(|(_, _, _, cpu)| cpu)
 }
 
 /// Per-parent creation policy. Changing it never migrates a running task and
@@ -218,24 +230,41 @@ mod tests {
         assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
     }
     #[test]
-    fn least_loaded_win64_placement_uses_l3_non_owner_tiers_without_collisions() {
+    fn least_loaded_win64_placement_uses_l3_tiers_without_collisions() {
         let tier = |cpu: usize| if cpu < 6 { 3 } else if cpu < 14 { 2 } else { 1 };
         let mut loads = [0u32; 16];
         let mut assigned = Vec::new();
-        // Main thread runs on CPU 1; 12 workers fill P-cores 2..5 and E-cores 6..13 (LP-E 14..15 stay asleep).
-        for _ in 0..12 {
-            let cpu = super::pick_least_loaded_worker(16, 0, 1, tier, |c| loads[c]).unwrap();
+        // Normal CPU mode (allow_owner=true, allow_lpe=false): main thread runs on CPU 1;
+        // 13 workers fill non-owner P-cores 2..5, then owner P-core 0, then E-cores 6..13.
+        for _ in 0..13 {
+            let cpu = super::pick_least_loaded_worker(16, 0, 1, true, false, tier, |c| loads[c]).unwrap();
             loads[cpu] += 1;
             assigned.push(cpu);
         }
-        assert_eq!(assigned, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(assigned, [2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11, 12, 13]);
         // When a P-core worker exits (cpu 3), the next spawned worker reclaims cpu 3 immediately.
         loads[3] -= 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, tier, |c| loads[c]), Some(3));
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, false, tier, |c| loads[c]), Some(3));
         loads[3] += 1;
-        // Once all 12 dedicated worker L3 cores have 1 task, 13th worker picks main_home P-core 1, never LP-E.
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, tier, |c| loads[c]), Some(1));
-        assert_eq!(super::pick_least_loaded_worker(1, 0, 0, |_| 2, |_| 0), Some(0));
+        // 14th worker picks main_home P-core 1, never LP-E when allow_lpe=false.
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, false, tier, |c| loads[c]), Some(1));
+        // Exclusive fullscreen GPU mode (allow_owner=false, allow_lpe=false) keeps CPU 0 free.
+        let mut gpu_loads = [0u32; 16];
+        let mut gpu_assigned = Vec::new();
+        for _ in 0..12 {
+            let cpu = super::pick_least_loaded_worker(16, 0, 1, false, false, tier, |c| gpu_loads[c]).unwrap();
+            gpu_loads[cpu] += 1;
+            gpu_assigned.push(cpu);
+        }
+        assert_eq!(gpu_assigned, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, false, false, tier, |c| gpu_loads[c]), Some(1));
+        // With allow_lpe=true, LP-E cores 14..15 are used before oversubscribing.
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, true, tier, |c| loads[c]), Some(14));
+        loads[14] += 1;
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, true, tier, |c| loads[c]), Some(15));
+        loads[15] += 1;
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, true, tier, |c| loads[c]), Some(1));
+        assert_eq!(super::pick_least_loaded_worker(1, 0, 0, false, true, |_| 2, |_| 0), Some(0));
     }
 }
 
