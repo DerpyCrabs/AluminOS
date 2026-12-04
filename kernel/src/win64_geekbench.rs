@@ -486,11 +486,11 @@ fn ExpandEnvironmentStringsW(src: u64, dst: u64, size: u32) -> u32 {
 }
 
 fn CreateFile2(name: u64, access: u32, _share: u32, disp: u32, _ext_params: u64) -> u64 {
-    match kernel(|_| {
+    match kernel(|teb| {
         let Some(path) = wide(name) else {
             return Err(87u32);
         };
-        Ok(rt::open_win32_file_path(&path, access, disp))
+        Ok(rt::open_win32_file_path(teb, &path, access, disp))
     }) {
         Ok(handle) => handle,
         Err(code) => {
@@ -501,11 +501,11 @@ fn CreateFile2(name: u64, access: u32, _share: u32, disp: u32, _ext_params: u64)
 }
 
 fn ReOpenFile(orig: u64, access: u32, _share: u32, _flags: u32) -> u64 {
-    match kernel(|_| {
+    match kernel(|teb| {
         let Some(path) = rt::file_path(orig) else {
             return Err(6u32);
         };
-        Ok(rt::open_win32_file_path(&path, access, 3))
+        Ok(rt::open_win32_file_path(teb, &path, access, 3))
     }) {
         Ok(handle) => handle,
         Err(code) => {
@@ -837,9 +837,12 @@ fn ReadDirectoryChangesW(
 }
 
 // --- Console ---
-fn GetConsoleScreenBufferInfo(_h: u64, info: u64) -> u32 {
+fn GetConsoleScreenBufferInfo(h: u64, info: u64) -> u32 {
     if info == 0 {
         return fail(87);
+    }
+    if h == 0x1000 {
+        return fail(6); // CONSOLE_STDIN_HANDLE is an input buffer, not a screen buffer
     }
     // CONSOLE_SCREEN_BUFFER_INFO (22 bytes)
     put(info, [120i16, 40i16]); // dwSize
@@ -1885,6 +1888,156 @@ fn wsprintfA(out: u64, fmt_ptr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64
         max_len as i32
     })
 }
+}
+
+// Minimal COM WMI stub (CLSID_WbemLocator -> IWbemLocator -> IWbemServices -> IEnumWbemClassObject)
+// so Geekbench 7's WMI queries complete cleanly with zero rows instead of dereferencing a null pointer.
+pub(crate) const CLSID_WBEM_LOCATOR: [u8; 16] = [
+    0x11, 0xf8, 0x90, 0x45, 0x3a, 0x1d, 0xd0, 0x11,
+    0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24,
+];
+
+mod wbem_com {
+    use crate::arch::win64::{win64_fn, win64_fn_ty};
+    use crate::win64_cp2077::put;
+
+    const S_OK: u32 = 0;
+    const WBEM_S_FALSE: u32 = 1;
+    const E_NOTIMPL: u32 = 0x8000_4001;
+    const E_NOINTERFACE: u32 = 0x8000_4002;
+
+    win64_fn! {
+        fn query_interface(_this: u64, _riid: u64, ppv: u64) -> u32 {
+            put(ppv, 0u64);
+            E_NOINTERFACE
+        }
+        fn add_ref(_this: u64) -> u32 {
+            1
+        }
+        fn release(_this: u64) -> u32 {
+            0
+        }
+        fn not_impl(_this: u64) -> u32 {
+            E_NOTIMPL
+        }
+        fn enum_reset(_this: u64) -> u32 {
+            S_OK
+        }
+        fn enum_next(
+            _this: u64,
+            _timeout: i32,
+            _count: u32,
+            _objects: u64,
+            pu_returned: u64,
+        ) -> u32 {
+            put(pu_returned, 0u32);
+            WBEM_S_FALSE
+        }
+        fn services_exec_query(
+            _this: u64,
+            _lang: u64,
+            _query: u64,
+            _flags: u32,
+            _ctx: u64,
+            pp_enum: u64,
+        ) -> u32 {
+            put(pp_enum, core::ptr::addr_of!(WBEM_ENUM_OBJ) as u64);
+            S_OK
+        }
+        fn locator_connect_server(
+            _this: u64,
+            _resource: u64,
+            _user: u64,
+            _password: u64,
+            _locale: u64,
+            _flags: u32,
+            _authority: u64,
+            _ctx: u64,
+            pp_namespace: u64,
+        ) -> u32 {
+            put(pp_namespace, core::ptr::addr_of!(WBEM_SERVICES_OBJ) as u64);
+            S_OK
+        }
+    }
+
+    #[repr(C)]
+    struct WbemEnumVtable {
+        qi: win64_fn_ty!((u64, u64, u64) -> u32),
+        add_ref: win64_fn_ty!((u64) -> u32),
+        release: win64_fn_ty!((u64) -> u32),
+        reset: win64_fn_ty!((u64) -> u32),
+        next: win64_fn_ty!((u64, i32, u32, u64, u64) -> u32),
+        rest: [win64_fn_ty!((u64) -> u32); 3],
+    }
+    #[repr(C)]
+    struct WbemEnumObj {
+        vtable: &'static WbemEnumVtable,
+    }
+    static WBEM_ENUM_VTABLE: WbemEnumVtable = WbemEnumVtable {
+        qi: query_interface,
+        add_ref,
+        release,
+        reset: enum_reset,
+        next: enum_next,
+        rest: [not_impl; 3],
+    };
+    static WBEM_ENUM_OBJ: WbemEnumObj = WbemEnumObj {
+        vtable: &WBEM_ENUM_VTABLE,
+    };
+
+    #[repr(C)]
+    struct WbemServicesVtable {
+        qi: win64_fn_ty!((u64, u64, u64) -> u32),
+        add_ref: win64_fn_ty!((u64) -> u32),
+        release: win64_fn_ty!((u64) -> u32),
+        pad_before: [win64_fn_ty!((u64) -> u32); 17],
+        exec_query: win64_fn_ty!((u64, u64, u64, u32, u64, u64) -> u32),
+        pad_after: [win64_fn_ty!((u64) -> u32); 5],
+    }
+    #[repr(C)]
+    struct WbemServicesObj {
+        vtable: &'static WbemServicesVtable,
+    }
+    static WBEM_SERVICES_VTABLE: WbemServicesVtable = WbemServicesVtable {
+        qi: query_interface,
+        add_ref,
+        release,
+        pad_before: [not_impl; 17],
+        exec_query: services_exec_query,
+        pad_after: [not_impl; 5],
+    };
+    static WBEM_SERVICES_OBJ: WbemServicesObj = WbemServicesObj {
+        vtable: &WBEM_SERVICES_VTABLE,
+    };
+
+    #[repr(C)]
+    struct WbemLocatorVtable {
+        qi: win64_fn_ty!((u64, u64, u64) -> u32),
+        add_ref: win64_fn_ty!((u64) -> u32),
+        release: win64_fn_ty!((u64) -> u32),
+        connect_server: win64_fn_ty!((u64, u64, u64, u64, u64, u32, u64, u64, u64) -> u32),
+    }
+    #[repr(C)]
+    struct WbemLocatorObj {
+        vtable: &'static WbemLocatorVtable,
+    }
+    static WBEM_LOCATOR_VTABLE: WbemLocatorVtable = WbemLocatorVtable {
+        qi: query_interface,
+        add_ref,
+        release,
+        connect_server: locator_connect_server,
+    };
+    static WBEM_LOCATOR_OBJ: WbemLocatorObj = WbemLocatorObj {
+        vtable: &WBEM_LOCATOR_VTABLE,
+    };
+
+    pub(crate) fn locator_object() -> u64 {
+        core::ptr::addr_of!(WBEM_LOCATOR_OBJ) as u64
+    }
+}
+
+pub(crate) fn wbem_locator_object() -> u64 {
+    wbem_com::locator_object()
 }
 
 pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {

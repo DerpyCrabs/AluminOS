@@ -8,6 +8,13 @@ macro_rules! win64_fn {
 }
 pub(crate) use win64_fn;
 
+macro_rules! win64_fn_ty {
+    (($($ty:ty),* $(,)?) -> $ret:ty) => {
+        extern "win64" fn($($ty),*) -> $ret
+    };
+}
+pub(crate) use win64_fn_ty;
+
 #[unsafe(no_mangle)]
 pub(crate) static ALUMINOS_WIN64_GS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]

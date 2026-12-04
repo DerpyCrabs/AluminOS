@@ -1078,13 +1078,23 @@ fn worker_exiting(tid: u64) -> bool {
 
 // Return through with_kernel_gs and release wait tokens and locks before
 // jumping back to the worker entry boundary with its TEB in GS.
+pub(crate) fn status_summary() -> (bool, usize) {
+    (
+        LAUNCH_RUNNING.load(Ordering::Acquire),
+        LIVE_WORKERS.load(Ordering::Acquire),
+    )
+}
+
+#[track_caller]
 fn worker_wait<R>(wait: impl FnOnce(u64) -> R) -> R {
+    let caller = core::panic::Location::caller();
     let result = unsafe {
         with_kernel_gs(|teb| {
             let tid = current_win64_tid(teb);
             if worker_exiting(tid) {
                 return None;
             }
+            let _trace = crate::browser_guest::wait_tracing::enter_win64(tid, caller);
             let value = wait(tid);
             (!worker_exiting(tid)).then_some(value)
         })
@@ -1313,8 +1323,31 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     let exit_code = if PROCESS_EXITING.load(Ordering::Acquire) {
         0
     } else {
-        unsafe { call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va) }
+        unsafe {
+            let code = call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va);
+            if !PROCESS_EXITING.load(Ordering::Acquire) {
+                for _ in 0..4 {
+                    let cbs = crate::win64_cp2077::take_fls_callbacks_for_thread(
+                        job.pid as u32,
+                        job.tid as u32,
+                    );
+                    if cbs.is_empty() {
+                        break;
+                    }
+                    for (cb, val) in cbs {
+                        call_win64_callback(cb, val, 0, 0, 0, teb_va);
+                    }
+                }
+                for m in tls_templates.iter().rev() {
+                    for &cb in m.callbacks.iter().rev() {
+                        call_win64_callback(cb, m.load_base, 3, 0, 0, teb_va);
+                    }
+                }
+            }
+            code
+        }
     };
+    crate::win64_cp2077::clear_fls_for_thread(job.pid as u32, job.tid as u32);
     if let Some(p) = ACTIVE.lock().as_mut() {
         p.worker_tls.remove(&teb_va);
         p.stacks.remove(&teb_va);
@@ -1637,8 +1670,29 @@ fn run_win64_worker(job: PendingWorker) {
     let exit_code = if PROCESS_EXITING.load(Ordering::Acquire) {
         0
     } else {
-        unsafe { call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va) }
+        unsafe {
+            let code = call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va);
+            if !PROCESS_EXITING.load(Ordering::Acquire) {
+                for _ in 0..4 {
+                    let cbs = crate::win64_cp2077::take_fls_callbacks_for_thread(
+                        job.pid as u32,
+                        job.tid as u32,
+                    );
+                    if cbs.is_empty() {
+                        break;
+                    }
+                    for (cb, val) in cbs {
+                        call_win64_callback(cb, val, 0, 0, 0, teb_va);
+                    }
+                }
+                for &cb in job.tls_callbacks.iter().rev() {
+                    call_win64_callback(cb, job.load_base, 3, 0, 0, teb_va);
+                }
+            }
+            code
+        }
     };
+    crate::win64_cp2077::clear_fls_for_thread(job.pid as u32, job.tid as u32);
     drop(tls_pointers);
     drop(tls_data);
     drop(teb);
@@ -3705,6 +3759,137 @@ fn normalize_win_path_with_cwd(raw: &str, cwd: &str) -> String {
     }
 }
 
+fn canonicalize_win_path(raw: &str) -> String {
+    let s = raw.replace('/', "\\");
+    let (prefix, rest) = if let Some(after) = s.strip_prefix(r"\\?\") {
+        if after.len() >= 2 && after.as_bytes()[1] == b':' {
+            let p_len = if after.as_bytes().get(2) == Some(&b'\\') { 7 } else { 6 };
+            (&s[..p_len], &s[p_len..])
+        } else {
+            (r"\\?\", after)
+        }
+    } else if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        if s.as_bytes().get(2) == Some(&b'\\') {
+            (&s[..3], &s[3..])
+        } else {
+            (&s[..2], &s[2..])
+        }
+    } else if let Some(after) = s.strip_prefix(r"\\") {
+        (r"\\", after)
+    } else if let Some(after) = s.strip_prefix('\\') {
+        ("\\", after)
+    } else {
+        ("", s.as_str())
+    };
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segs.last().is_some_and(|&last| last != "..") {
+                segs.pop();
+            } else if prefix.is_empty() {
+                segs.push("..");
+            }
+        } else {
+            segs.push(seg);
+        }
+    }
+    let mut out = String::from(prefix);
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 || (!out.is_empty() && !out.ends_with('\\') && !out.ends_with(':')) {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    if out.is_empty() && !raw.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
+fn resolve_full_win_path(raw: &str, current_dir: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let s = raw.replace('/', "\\");
+    let drive = if current_dir.len() >= 2 && current_dir.as_bytes()[1] == b':' {
+        &current_dir[..2]
+    } else {
+        "C:"
+    };
+    let joined = if s.starts_with(r"\\") {
+        s
+    } else if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        if s.as_bytes().get(2) == Some(&b'\\') {
+            s
+        } else {
+            let mut base = if current_dir.len() >= 2
+                && current_dir.as_bytes()[0].eq_ignore_ascii_case(&s.as_bytes()[0])
+                && current_dir.as_bytes()[1] == b':'
+            {
+                String::from(current_dir)
+            } else {
+                alloc::format!("{}\\", &s[..2])
+            };
+            if !s[2..].is_empty() {
+                if !base.ends_with('\\') {
+                    base.push('\\');
+                }
+                base.push_str(&s[2..]);
+            }
+            base
+        }
+    } else if s.starts_with('\\') {
+        alloc::format!("{drive}{s}")
+    } else {
+        let mut base = if current_dir.is_empty() {
+            String::from("C:\\")
+        } else {
+            current_dir.replace('/', "\\")
+        };
+        if !base.ends_with('\\') {
+            base.push('\\');
+        }
+        base.push_str(&s);
+        base
+    };
+    let mut res = canonicalize_win_path(&joined);
+    if (raw.ends_with('\\') || raw.ends_with('/')) && !res.ends_with('\\') {
+        res.push('\\');
+    }
+    Some(res)
+}
+
+fn combine_win_paths(base: &str, more: &str) -> String {
+    let a = base.replace('/', "\\");
+    let b = more.replace('/', "\\");
+    if b.is_empty() {
+        return canonicalize_win_path(&a);
+    }
+    let b_has_drive =
+        b.len() >= 2 && b.as_bytes()[0].is_ascii_alphabetic() && b.as_bytes()[1] == b':';
+    if b.starts_with(r"\\") || (b_has_drive && b.as_bytes().get(2) == Some(&b'\\')) {
+        return canonicalize_win_path(&b);
+    }
+    if b.starts_with('\\') {
+        if a.len() >= 2 && a.as_bytes()[0].is_ascii_alphabetic() && a.as_bytes()[1] == b':' {
+            return canonicalize_win_path(&alloc::format!("{}{}", &a[..2], b));
+        }
+        return canonicalize_win_path(&b);
+    }
+    if a.is_empty() {
+        return canonicalize_win_path(&b);
+    }
+    let mut joined = a;
+    if !joined.ends_with('\\') && !joined.ends_with(':') {
+        joined.push('\\');
+    }
+    joined.push_str(&b);
+    canonicalize_win_path(&joined)
+}
+
 fn normalize_win_path(raw: &str) -> String {
     let cwd = ACTIVE
         .lock()
@@ -3808,9 +3993,9 @@ fn ensure_parent_dirs(backend: &Backend, path: &str) {
     let _ = ensure_dir_tree(backend, &path[..parent_end]);
 }
 
-fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
+fn open_win32_file(teb: u64, path_str: &str, access_mask: u32, disp: u32) -> u64 {
     let Ok(backend) = get_backend() else {
-        win32_set_last_error(2);
+        win32_set_last_error_teb(teb, 2);
         return INVALID_HANDLE_VALUE;
     };
     let readable = (access_mask & 0x8000_0000) != 0 || access_mask == 0;
@@ -3825,12 +4010,18 @@ fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
         (false, true) => FileAccess::Write,
         _ => FileAccess::Read,
     };
+    let is_existing_dir = !create
+        && !writable
+        && !truncate
+        && backend
+            .path_metadata(norm.as_bytes(), true)
+            .is_ok_and(|m| m.kind == aluminos_native_services::FileKind::Directory);
     let options = OpenOptions {
         access,
         create,
         exclusive,
         truncate,
-        directory: false,
+        directory: is_existing_dir,
         follow_links: true,
         permissions: CreationPermissions::from(NativePermissions {
             read: true,
@@ -3844,13 +4035,13 @@ fn open_win32_file(path_str: &str, access_mask: u32, disp: u32) -> u64 {
         Err(_) if create => {
             ensure_parent_dirs(backend, &norm);
             let Ok(f) = backend.open(norm.as_bytes(), options) else {
-                win32_set_last_error(2);
+                win32_set_last_error_teb(teb, 2);
                 return INVALID_HANDLE_VALUE;
             };
             f
         }
         Err(_) => {
-            win32_set_last_error(2);
+            win32_set_last_error_teb(teb, 2);
             return INVALID_HANDLE_VALUE;
         }
     };
@@ -5955,8 +6146,9 @@ fn win32_create_file_a(
     _template: u64,
 ) -> u64 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             if name.is_null() {
+                win32_set_last_error_teb(teb, 87);
                 return INVALID_HANDLE_VALUE;
             }
             let mut len = 0usize;
@@ -5964,9 +6156,10 @@ fn win32_create_file_a(
                 len += 1;
             }
             let Ok(path_str) = core::str::from_utf8(core::slice::from_raw_parts(name, len)) else {
+                win32_set_last_error_teb(teb, 87);
                 return INVALID_HANDLE_VALUE;
             };
-            open_win32_file(path_str, access, disp)
+            open_win32_file(teb, path_str, access, disp)
         })
     }
 }
@@ -5981,8 +6174,9 @@ fn win32_create_file_w(
     _template: u64,
 ) -> u64 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             if name.is_null() {
+                win32_set_last_error_teb(teb, 87);
                 return INVALID_HANDLE_VALUE;
             }
             let mut len = 0usize;
@@ -5994,10 +6188,13 @@ fn win32_create_file_w(
             for ch in char::decode_utf16(units.iter().copied()) {
                 match ch {
                     Ok(c) => path_str.push(c),
-                    Err(_) => return INVALID_HANDLE_VALUE,
+                    Err(_) => {
+                        win32_set_last_error_teb(teb, 87);
+                        return INVALID_HANDLE_VALUE;
+                    }
                 }
             }
-            open_win32_file(&path_str, access, disp)
+            open_win32_file(teb, &path_str, access, disp)
         })
     }
 }
@@ -6322,6 +6519,10 @@ fn sleep_until(env: &HostEnv, tid: u64, deadline: u64) {
 
 fn win32_sleep(ms: u32) {
     worker_wait(|tid| {
+        let traced = ms >= 100 && crate::browser_guest::wait_tracing::enabled();
+        if traced {
+            crate::application_runtime::log_line(format_args!("AluminOS: win64-sleep-enter tid={tid} ms={ms}"));
+        }
         if ms == 0 {
             if let Ok(home) = crate::browser_smp::homes().current() {
                 home.yield_now();
@@ -6330,6 +6531,9 @@ fn win32_sleep(ms: u32) {
             }
         } else if let Some(env) = HOST_ENV.get() {
             sleep_until(env, tid, Host::now_ns(env.host).saturating_add(u64::from(ms) * 1_000_000));
+        }
+        if traced {
+            crate::application_runtime::log_line(format_args!("AluminOS: win64-sleep-exit tid={tid} ms={ms}"));
         }
     })
 }
@@ -7017,22 +7221,24 @@ fn win32_set_current_dir_a(path: *const u8) -> i32 {
 
 fn win32_get_file_attributes_a(path: *const u8) -> u32 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             let Some(s) = read_ansi_string(path, 512) else {
+                win32_set_last_error_teb(teb, 87);
                 return u32::MAX;
             };
-            file_attributes_common(&s)
+            file_attributes_common(teb, &s)
         })
     }
 }
 
 fn win32_get_file_attributes_w(path: *const u16) -> u32 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             let Some(s) = read_wide_string(path, 512) else {
+                win32_set_last_error_teb(teb, 87);
                 return u32::MAX;
             };
-            file_attributes_common(&s)
+            file_attributes_common(teb, &s)
         })
     }
 }
@@ -7134,7 +7340,14 @@ fn win32_get_cp_info(_cp: u32, info: *mut u8) -> i32 {
     1
 }
 
-fn win32_get_console_mode(_h: u64, out: *mut u32) -> i32 {
+fn win32_get_console_mode(h: u64, out: *mut u32) -> i32 {
+    if !matches!(
+        h,
+        CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE
+    ) {
+        win32_set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
     if !out.is_null() {
         unsafe { out.write(0) };
     }
@@ -7143,8 +7356,18 @@ fn win32_get_console_mode(_h: u64, out: *mut u32) -> i32 {
 
 fn win32_get_full_path_a(name: *const u8, len: u32, buf: *mut u8, file_part: *mut *mut u8) -> u32 {
     unsafe {
-        with_kernel_gs(|_| {
-            let Some(s) = read_ansi_string(name, 512) else {
+        with_kernel_gs(|teb| {
+            let Some(raw) = read_ansi_string(name, 4096) else {
+                win32_set_last_error_teb(teb, 87);
+                return 0;
+            };
+            let cwd = ACTIVE
+                .lock()
+                .as_ref()
+                .map(|p| p.current_dir.clone())
+                .unwrap_or_else(|| String::from("C:\\"));
+            let Some(s) = resolve_full_win_path(&raw, &cwd) else {
+                win32_set_last_error_teb(teb, 123);
                 return 0;
             };
             if buf.is_null() || (len as usize) <= s.len() {
@@ -7153,8 +7376,12 @@ fn win32_get_full_path_a(name: *const u8, len: u32, buf: *mut u8, file_part: *mu
             ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
             buf.add(s.len()).write(0);
             if !file_part.is_null() {
-                let off = s.rfind(|c| c == '\\' || c == '/').map_or(0, |i| i + 1);
-                file_part.write(buf.add(off));
+                if s.ends_with('\\') {
+                    file_part.write(ptr::null_mut());
+                } else {
+                    let off = s.rfind('\\').map_or(0, |i| i + 1);
+                    file_part.write(buf.add(off));
+                }
             }
             s.len() as u32
         })
@@ -7168,8 +7395,18 @@ fn win32_get_full_path_w(
     file_part: *mut *mut u16,
 ) -> u32 {
     unsafe {
-        with_kernel_gs(|_| {
-            let Some(s) = read_wide_string(name, 512) else {
+        with_kernel_gs(|teb| {
+            let Some(raw) = read_wide_string(name, 4096) else {
+                win32_set_last_error_teb(teb, 87);
+                return 0;
+            };
+            let cwd = ACTIVE
+                .lock()
+                .as_ref()
+                .map(|p| p.current_dir.clone())
+                .unwrap_or_else(|| String::from("C:\\"));
+            let Some(s) = resolve_full_win_path(&raw, &cwd) else {
+                win32_set_last_error_teb(teb, 123);
                 return 0;
             };
             let wide: Vec<u16> = s.encode_utf16().collect();
@@ -7179,7 +7416,14 @@ fn win32_get_full_path_w(
             ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
             buf.add(wide.len()).write(0);
             if !file_part.is_null() {
-                file_part.write(buf);
+                if s.ends_with('\\') {
+                    file_part.write(ptr::null_mut());
+                } else {
+                    let off = s
+                        .rfind('\\')
+                        .map_or(0, |i| s[..=i].encode_utf16().count());
+                    file_part.write(buf.add(off));
+                }
             }
             wide.len() as u32
         })
@@ -7512,6 +7756,10 @@ fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32)
             .get()
             .map(|e| Host::now_ns(e.host).saturating_add(4_000_000));
         if let (Some(tok), Ok(home)) = (tok, crate::browser_smp::homes().current()) {
+            let _trace = crate::browser_guest::wait_tracing::enter_win64(
+                0,
+                core::panic::Location::caller(),
+            );
             let _ = home.wait(tok, deadline, &mut || {
                 !PROCESS_EXITING.load(Ordering::Acquire)
                     && !WIN32_HAS_MESSAGES.load(Ordering::Acquire)
@@ -8708,6 +8956,10 @@ fn win32_init_once_execute_once(
                         INIT_ONCE_WAITERS.fetch_add(1, Ordering::SeqCst);
                         map_register_waiter(&INIT_ONCE_WAITERS_MAP, key, tid);
                         if (slot.load(Ordering::SeqCst) & 3) == 1 {
+                            let _trace = crate::browser_guest::wait_tracing::enter_win64(
+                                tid,
+                                core::panic::Location::caller(),
+                            );
                             let _ = home.wait(entry.token(), None, &mut || {
                                 !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed
                             });
@@ -8918,17 +9170,16 @@ fn win32_path_cch_combine_ex(
     }
     unsafe {
         with_kernel_gs(|_| {
-            let a = read_wide_string(base, 512).unwrap_or_default();
-            let b = read_wide_string(more, 512).unwrap_or_default();
-            let mut combined = a;
-            if !combined.is_empty() && !combined.ends_with('\\') && !combined.ends_with('/') {
-                combined.push('\\');
-            }
-            combined.push_str(&b);
+            let a = read_wide_string(base, 4096).unwrap_or_default();
+            let b = read_wide_string(more, 4096).unwrap_or_default();
+            let combined = combine_win_paths(&a, &b);
             let wide: Vec<u16> = combined.encode_utf16().collect();
-            let n = wide.len().min(out_cch - 1);
-            ptr::copy_nonoverlapping(wide.as_ptr(), out, n);
-            out.add(n).write(0);
+            if wide.len() >= out_cch {
+                out.write(0);
+                return 0x8007_007au32 as i32; // STRSAFE_E_INSUFFICIENT_BUFFER
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
+            out.add(wide.len()).write(0);
             0
         })
     }
@@ -9183,18 +9434,18 @@ unsafe fn read_wide_counted(ptr: *const u16, count: i32) -> String {
     }
 }
 
-fn file_attributes_common(raw: &str) -> u32 {
+fn file_attributes_common(teb: u64, raw: &str) -> u32 {
     let Ok(backend) = get_backend() else {
-        win32_set_last_error(2);
+        win32_set_last_error_teb(teb, 2);
         return u32::MAX;
     };
     let norm = normalize_win_path(raw);
     let Some(resolved) = resolve_ext4_path(backend, &norm) else {
-        win32_set_last_error(2);
+        win32_set_last_error_teb(teb, 2);
         return u32::MAX;
     };
     let Ok(meta) = backend.path_metadata(resolved.as_bytes(), true) else {
-        win32_set_last_error(2);
+        win32_set_last_error_teb(teb, 2);
         return u32::MAX;
     };
     if meta.kind == aluminos_native_services::FileKind::Directory {
@@ -10720,8 +10971,8 @@ pub(crate) mod cp2077 {
     pub fn spawn_thread(entry: u64, param: u64) -> u64 {
         spawn_win64_thread(entry, param, ptr::null_mut(), 0, 0)
     }
-    pub fn open_win32_file_path(path: &str, access: u32, disp: u32) -> u64 {
-        open_win32_file(path, access, disp)
+    pub fn open_win32_file_path(teb: u64, path: &str, access: u32, disp: u32) -> u64 {
+        open_win32_file(teb, path, access, disp)
     }
     pub fn copy_file(teb: u64, src_win: &str, dst_win: &str, fail_if_exists: bool) -> u32 {
         let Ok(backend) = get_backend() else {

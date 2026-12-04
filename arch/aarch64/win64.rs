@@ -5,6 +5,13 @@ macro_rules! win64_fn {
 }
 pub(crate) use win64_fn;
 
+macro_rules! win64_fn_ty {
+    (($($ty:ty),* $(,)?) -> $ret:ty) => {
+        extern "C" fn($($ty),*) -> $ret
+    };
+}
+pub(crate) use win64_fn_ty;
+
 #[repr(C)]
 pub struct Win64TrapFrame {
     pub rax: u64,

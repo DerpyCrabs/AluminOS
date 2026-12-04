@@ -476,6 +476,8 @@ pub(crate) mod wait_tracing {
     use super::*;
     type Slot = spin::Mutex<Option<(usize,i32,ExitTrace)>>;
     static SLOTS: [Slot;3] = [const { spin::Mutex::new(None) };3];
+    type Win64Slot = spin::Mutex<Option<(u64, &'static core::panic::Location<'static>)>>;
+    static WIN64_SLOTS: [Win64Slot;8] = [const { spin::Mutex::new(None) };8];
     static UNTIL_MS: AtomicU64 = AtomicU64::new(0);
     pub(crate) fn arm(now_ms:u64) {
         UNTIL_MS.store(now_ms.saturating_add(120_000),Ordering::Release);
@@ -489,6 +491,29 @@ pub(crate) mod wait_tracing {
         fn drop(&mut self) {
             crate::arch::runtime::with_local_interrupts_masked(|| SLOTS[self.0].lock().take());
         }
+    }
+    pub(crate) struct Win64TraceGuard(usize);
+    impl Drop for Win64TraceGuard {
+        fn drop(&mut self) {
+            crate::arch::runtime::with_local_interrupts_masked(|| WIN64_SLOTS[self.0].lock().take());
+        }
+    }
+    pub(crate) fn enter_win64(tid: u64, loc: &'static core::panic::Location<'static>) -> Option<Win64TraceGuard> {
+        if !enabled() {
+            return None;
+        }
+        let mut chosen = None;
+        crate::arch::runtime::with_local_interrupts_masked(|| {
+            for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
+                let mut guard = slot.lock();
+                if guard.is_none() {
+                    *guard = Some((tid, loc));
+                    chosen = Some(idx);
+                    break;
+                }
+            }
+        });
+        chosen.map(Win64TraceGuard)
     }
     pub(crate) fn enter(name:&[u8],word:usize,expected:i32) -> Option<TraceGuard> {
         let index = match name {
@@ -508,6 +533,14 @@ pub(crate) mod wait_tracing {
             let snapshot = slot.try_lock().and_then(|guard| *guard);
             if let Some((word,expected,trace)) = snapshot {
                 let _ = writeln!(out,"{name}-futex={word:#x} expected={expected} pcs={:x?}", &trace.pcs[..trace.count]);
+            }
+        }
+        let (running, workers) = crate::win64_runtime::status_summary();
+        let _ = writeln!(out, "win64-state=running:{running} live_workers:{workers}");
+        for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
+            let snapshot = slot.try_lock().and_then(|guard| *guard);
+            if let Some((tid, loc)) = snapshot {
+                let _ = writeln!(out,"win64-wait-{idx}=tid:{tid} loc:{}:{}", loc.file(), loc.line());
             }
         }
     }

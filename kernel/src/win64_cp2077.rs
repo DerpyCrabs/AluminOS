@@ -264,6 +264,66 @@ impl FlsTable {
     }
 }
 
+pub(crate) fn take_fls_callbacks_for_thread(pid: u32, tid: u32) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut table = FLS.lock();
+    if table.pid != pid || tid == 0 {
+        return out;
+    }
+    let row = (tid as usize) & (FLS_FAST_ROWS - 1);
+    if FLS_FAST_PID.load(Ordering::Acquire) == pid
+        && FLS_ROW_TID[row].load(Ordering::Acquire) == tid
+    {
+        for slot in 0..128 {
+            let val = FLS_FAST[row][slot].swap(0, Ordering::AcqRel);
+            if val != 0 {
+                if let Some(cb) = table.callbacks[slot].filter(|&cb| cb != 0) {
+                    out.push((cb, val));
+                }
+            }
+        }
+    }
+    let keys: Vec<(u32, u32)> = table
+        .values
+        .keys()
+        .copied()
+        .filter(|&(_, t)| t == tid)
+        .collect();
+    for key in keys {
+        if let Some(val) = table.values.remove(&key) {
+            if val != 0 {
+                if let Some(cb) = table
+                    .callbacks
+                    .get(key.0 as usize)
+                    .copied()
+                    .flatten()
+                    .filter(|&cb| cb != 0)
+                {
+                    out.push((cb, val));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn clear_fls_for_thread(pid: u32, tid: u32) {
+    let mut table = FLS.lock();
+    if table.pid != pid || tid == 0 {
+        return;
+    }
+    let row = (tid as usize) & (FLS_FAST_ROWS - 1);
+    if FLS_FAST_PID.load(Ordering::Acquire) == pid
+        && FLS_ROW_TID[row].load(Ordering::Acquire) == tid
+    {
+        for slot in 0..128 {
+            FLS_FAST[row][slot].store(0, Ordering::Relaxed);
+        }
+        FLS_ROW_TID[row].store(0, Ordering::Release);
+    }
+    table.values.retain(|&(_, t), _| t != tid);
+}
+
 fn unlink_slist(head: u64, flush: bool) -> u64 {
     if head == 0 || head & 15 != 0 {
         return 0;
@@ -1222,6 +1282,9 @@ fn SetStdHandle(kind: u32, handle: u64) -> u32 {
     kernel(|_| rt::set_std_handle(kind, handle) as u32)
 }
 fn WriteConsoleW(handle: u64, buf: u64, len: u32, written: u64, _reserved: u64) -> u32 {
+    if !matches!(handle, 0x1001 | 0x1002) {
+        return fail(6);
+    }
     if buf == 0 && len != 0 {
         return fail(87);
     }
@@ -1272,7 +1335,19 @@ fn StringFromGUID2(id: u64, out: u64, size: i32) -> i32 {
         })
     })
 }
-fn CoCreateInstance(_class: u64, _outer: u64, _ctx: u32, _iid: u64, out: u64) -> u32 {
+fn CoCreateInstance(class: u64, _outer: u64, _ctx: u32, _iid: u64, out: u64) -> u32 {
+    if out == 0 {
+        return 0x8000_4003; // E_POINTER
+    }
+    if let Some(clsid) = get::<[u8; 16]>(class) {
+        if clsid == crate::win64_geekbench::CLSID_WBEM_LOCATOR {
+            let obj = crate::win64_geekbench::wbem_locator_object();
+            if obj != 0 {
+                put(out, obj);
+                return 0; // S_OK
+            }
+        }
+    }
     put(out, 0u64);
     0x80040111
 }
@@ -1506,8 +1581,11 @@ fn LoadStringW(_module: u64, _id: u32, out: u64, size: i32) -> i32 {
 fn GetConsoleWindow() -> u64 {
     0
 }
-fn ReadConsoleW(_handle: u64, _buf: u64, _size: u32, count: u64, _control: u64) -> u32 {
+fn ReadConsoleW(handle: u64, _buf: u64, _size: u32, count: u64, _control: u64) -> u32 {
     put(count, 0u32);
+    if handle == 0x1000 {
+        return 1;
+    }
     fail(6)
 }
 fn OpenFileMappingW(_access: u32, _inherit: u32, _name: u64) -> u64 {
@@ -2136,12 +2214,17 @@ fn FlushProcessWriteBuffers() { core::sync::atomic::fence(core::sync::atomic::Or
 
 win64_fn! {
 fn GetFinalPathNameByHandleW(handle: u64, out: u64, size: u32, flags: u32) -> u32 {
-    if flags & !8 != 0 { return fail(50); }
+    if flags & !0x0f != 0 { return fail(50); }
     kernel(|_| {
         let Some(path) = rt::file_path(handle) else { return Err(6) };
-        let path = format!(r"\\?\C:{}", path.replace('/', r"\"));
+        let win_rel = path.replace('/', r"\");
+        let path = if (flags & 0x07) == 4 {
+            win_rel
+        } else {
+            format!(r"\\?\C:{win_rel}")
+        };
         let needed = path.encode_utf16().count() as u32 + 1;
-        if size < needed { return Ok(needed); }
+        if out == 0 || size < needed { return Ok(needed); }
         Ok(write_text(&path, out, size).saturating_sub(1))
     }).unwrap_or_else(fail)
 }
@@ -2156,6 +2239,16 @@ fn CreateEventExW(sec: u64, name: u64, flags: u32, access: u32) -> u64 {
 }
 fn SHGetFolderPathW(hwnd: u64, folder: u32, _token: u64, _flags: u32, out: u64) -> u32 {
     if SHGetSpecialFolderPathW(hwnd, out, folder, 0) != 0 { 0 } else { 0x80070057 }
+}
+fn GetNumberOfConsoleInputEvents(handle: u64, out: u64) -> u32 {
+    if handle != 0x1000 {
+        return fail(6); // ERROR_INVALID_HANDLE
+    }
+    if out == 0 {
+        return fail(87);
+    }
+    put(out, 0u32);
+    1
 }
 fn GetDynamicTimeZoneInformation(out: u64) -> u32 {
     if !put(out, [0u8; 432]) { return u32::MAX; }
@@ -2332,7 +2425,6 @@ fixed_result!(fail(50) as u64;
     CreateHardLinkW(_a, _b, _c),
     CreateProcessA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     CreateSymbolicLinkW(_a, _b, _c),
-    GetNumberOfConsoleInputEvents(_a, _b),
     HeapWalk(_a, _b),
     PeekConsoleInputA(_a, _b, _c, _d),
     ReadConsoleA(_a, _b, _c, _d, _e),
