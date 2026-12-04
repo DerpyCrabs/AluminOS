@@ -547,7 +547,10 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             local_write(cpu, 0x80, 0);
         }
         // SAFETY: local_start follows the final root transition on each CPU.
-        if cpu!=0 {CPUS[cpu].base_reads.store(aluminos_scheduler::context::admit_base_reads(), Ordering::Release);}
+        if cpu!=0 {
+            CPUS[cpu].base_reads.store(aluminos_scheduler::context::admit_base_reads(), Ordering::Release);
+            let _ = aluminos_scheduler::context::admit_xsave();
+        }
         // No SWAPGS: all admitted execution is CPL0, no GS-based foreign TLS.
         // Never repurpose FS; ADR0059 retains it for mlibc TCB/context switches.
         if super::interrupt::read_msr(0xc0000100) != 0

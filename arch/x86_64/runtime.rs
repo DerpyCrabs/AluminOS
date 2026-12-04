@@ -177,10 +177,16 @@ mod hardware {
             let before = capture();
             // SAFETY: the primary is in its final owned root, serialized by
             // Host before shared execution; subsequent restoration is forbidden.
-            let enabled = unsafe { aluminos_scheduler::context::admit_base_reads() };
+            let (enabled, xsave) = unsafe {
+                (
+                    aluminos_scheduler::context::admit_base_reads(),
+                    aluminos_scheduler::context::admit_xsave(),
+                )
+            };
             let after = capture();
             let mut expected = before;
-            if enabled {expected.cr4 |= aluminos_scheduler::context::FSGSBASE;}
+            if enabled { expected.cr4 |= aluminos_scheduler::context::FSGSBASE; }
+            if xsave.is_some() { expected.cr4 |= aluminos_scheduler::context::OSXSAVE; }
             if after != expected {self.poisoned=true;return Err(Error::ChangedState)}
             self.boundary.irq.cr4=after.cr4;
             self.boundary.fatal.cr4=after.cr4;
