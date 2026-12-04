@@ -39,12 +39,12 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     crate::mesa_runtime::panic_if_active();
     crate::native_operation::panic_if_active(info);
     if !BOUNDARY.load(Ordering::SeqCst) {
-        crate::boot_journal::record_panic(info);
         if let Some(location)=info.location() {
             crate::application_runtime::with_console(|console| {
                 writeln!(console,"AluminOS: kernel panic at {location}: {}",info.message()).ok();
             });
         }
+        crate::boot_journal::record_panic(info);
     }
     if PANICKING.swap(true, Ordering::SeqCst) {
         fatal("recursive-panic");

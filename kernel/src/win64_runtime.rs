@@ -977,6 +977,7 @@ pub(crate) fn install(
     frames: &'static Frames,
     backend: &'static Backend,
 ) {
+    let _ = crate::arch::fast_now_ns();
     let _ = BACKEND_PTR.compare_exchange(
         ptr::null_mut(),
         (backend as *const Backend).cast_mut(),
@@ -6267,12 +6268,9 @@ fn win32_get_system_time(out: *mut u64) {
     if out.is_null() {
         return;
     }
-    if let Some(ns) = crate::arch::fast_now_ns() {
-        crate::win64_cp2077::put(out as u64, current_system_filetime(ns));
-        return;
-    }
     crate::win64_cp2077::kernel(|_| {
-        let ns = HOST_ENV.get().map_or(0, |env| Host::now_ns(env.host));
+        let ns = crate::arch::fast_now_ns()
+            .unwrap_or_else(|| HOST_ENV.get().map_or(0, |env| Host::now_ns(env.host)));
         crate::win64_cp2077::put(out as u64, current_system_filetime(ns));
     });
 }
