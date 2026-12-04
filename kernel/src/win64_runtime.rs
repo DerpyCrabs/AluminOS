@@ -885,7 +885,7 @@ struct Win64Process {
     desktop_started: bool,
     last_vk_instance: u64,
     vk_instance_refs: u32,
-    vk_devices: Vec<(u64, u64)>,
+    vk_devices: Vec<(u64, u64, u32)>,
     vk_surfaces: Vec<(u64, u64)>,
     vk_swapchains: Vec<(u64, u64)>,
     windows: WindowManager,
@@ -2874,14 +2874,14 @@ fn retire_process(env: &HostEnv) {
             if leftover_vk_instance != 0 {
                 instances.push(leftover_vk_instance);
             }
-            for &(inst, _) in &leftover_vk_devices {
+            for &(inst, _, _) in &leftover_vk_devices {
                 if inst != 0 && !instances.contains(&inst) { instances.push(inst); }
             }
             for &(inst, _) in &leftover_vk_surfaces {
                 if inst != 0 && !instances.contains(&inst) { instances.push(inst); }
             }
             let primary_inst = instances.first().copied().unwrap_or(0) as *mut c_void;
-            for &(inst_u64, device_u64) in &leftover_vk_devices {
+            for &(inst_u64, device_u64, _) in &leftover_vk_devices {
                 let inst = if inst_u64 != 0 { inst_u64 as *mut c_void } else { primary_inst };
                 let device = device_u64 as *mut c_void;
                 if let Some(raw) = lookup_vk_device_proc(inst, device, c"vkDeviceWaitIdle") {
@@ -2892,8 +2892,8 @@ fn retire_process(env: &HostEnv) {
             for &(device_u64, swapchain) in &leftover_vk_swapchains {
                 let inst = leftover_vk_devices
                     .iter()
-                    .find(|&&(_, d)| d == device_u64)
-                    .map(|&(i, _)| i as *mut c_void)
+                    .find(|&&(_, d, _)| d == device_u64)
+                    .map(|&(i, _, _)| i as *mut c_void)
                     .filter(|p| !p.is_null())
                     .unwrap_or(primary_inst);
                 let device = device_u64 as *mut c_void;
@@ -2902,7 +2902,7 @@ fn retire_process(env: &HostEnv) {
                     destroy(device, swapchain, ptr::null());
                 }
             }
-            for &(inst_u64, device_u64) in &leftover_vk_devices {
+            for &(inst_u64, device_u64, _) in &leftover_vk_devices {
                 let inst = if inst_u64 != 0 { inst_u64 as *mut c_void } else { primary_inst };
                 let device = device_u64 as *mut c_void;
                 if let Some(raw) = lookup_vk_device_proc(inst, device, c"vkDestroyDevice") {
@@ -8322,15 +8322,34 @@ fn win32_vk_create_device(
             if instance.is_null() || physical.is_null() || info.is_null() || p_device.is_null() {
                 return -3;
             }
+            if let Some((existing, refs)) = ACTIVE.lock().as_mut().and_then(|p| {
+                p.vk_devices
+                    .iter_mut()
+                    .find(|(inst, _, _)| *inst == instance as u64)
+                    .map(|(_, dev, refs)| {
+                        *refs = refs.saturating_add(1);
+                        (*dev, *refs)
+                    })
+            }) {
+                p_device.write(existing as *mut c_void);
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-vk-create-device reused dev={existing:#x} refs={refs}"
+                ));
+                return 0;
+            }
             let Some(raw) = aluminos_window_v1_vulkan_proc(instance, c"vkCreateDevice".as_ptr()) else {
                 return -3;
             };
             let create: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut *mut c_void) -> i32 =
                 core::mem::transmute(raw);
             let rc = create(physical, info, allocator, p_device);
+            let dev = if rc == 0 { p_device.read() as u64 } else { 0 };
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-vk-create-device rc={rc} dev={dev:#x}"
+            ));
             if rc == 0 {
                 if let Some(p) = ACTIVE.lock().as_mut() {
-                    p.vk_devices.push((instance as u64, p_device.read() as u64));
+                    p.vk_devices.push((instance as u64, dev, 1));
                 }
             }
             rc
@@ -8344,21 +8363,30 @@ fn win32_vk_destroy_device(device: *mut c_void, allocator: *const c_void) {
             if device.is_null() {
                 return;
             }
-            let instance = ACTIVE
-                .lock()
-                .as_ref()
-                .map_or(0, |p| {
-                    p.vk_devices
-                        .iter()
-                        .find(|&&(_, d)| d == device as u64)
-                        .map(|&(i, _)| i)
-                        .filter(|&i| i != 0)
-                        .unwrap_or(p.last_vk_instance)
-                }) as *mut c_void;
-            if let Some(raw) = aluminos_window_v1_vulkan_proc(instance, c"vkDestroyDevice".as_ptr()) {
-                if let Some(p) = ACTIVE.lock().as_mut() {
-                    p.vk_devices.retain(|&(_, d)| d != device as u64);
+            let (instance, should_destroy) = {
+                let mut guard = ACTIVE.lock();
+                if let Some(p) = guard.as_mut() {
+                    if let Some(pos) = p.vk_devices.iter().position(|&(_, d, _)| d == device as u64) {
+                        let inst = p.vk_devices[pos].0;
+                        let inst = if inst != 0 { inst } else { p.last_vk_instance };
+                        if p.vk_devices[pos].2 > 1 {
+                            p.vk_devices[pos].2 -= 1;
+                            (inst as *mut c_void, false)
+                        } else {
+                            p.vk_devices.remove(pos);
+                            (inst as *mut c_void, true)
+                        }
+                    } else {
+                        (p.last_vk_instance as *mut c_void, true)
+                    }
+                } else {
+                    (ptr::null_mut(), false)
                 }
+            };
+            if !should_destroy {
+                return;
+            }
+            if let Some(raw) = aluminos_window_v1_vulkan_proc(instance, c"vkDestroyDevice".as_ptr()) {
                 let destroy: VkDestroyHandle = core::mem::transmute(raw);
                 destroy(device, allocator);
             }
@@ -8497,8 +8525,8 @@ fn win32_vk_create_swapchain(
                 .map_or(0, |p| {
                     p.vk_devices
                         .iter()
-                        .find(|&&(_, d)| d == device as u64)
-                        .map(|&(i, _)| i)
+                        .find(|&&(_, d, _)| d == device as u64)
+                        .map(|&(i, _, _)| i)
                         .filter(|&i| i != 0)
                         .unwrap_or(p.last_vk_instance)
                 }) as *mut c_void;
@@ -8531,8 +8559,8 @@ fn win32_vk_destroy_swapchain(device: *mut c_void, swapchain: u64, allocator: *c
                 .map_or(0, |p| {
                     p.vk_devices
                         .iter()
-                        .find(|&&(_, d)| d == device as u64)
-                        .map(|&(i, _)| i)
+                        .find(|&&(_, d, _)| d == device as u64)
+                        .map(|&(i, _, _)| i)
                         .filter(|&i| i != 0)
                         .unwrap_or(p.last_vk_instance)
                 }) as *mut c_void;
