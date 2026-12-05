@@ -26,7 +26,8 @@ selects applications/diagnostics at runtime.
 - **Bare-metal Mind (`x86_64`, Core Ultra 7 255H / Arc 140T)**: DerpBird +
   Display 14 HDMI scanout + VCS0 decode, native ext4+JBD2 (`e2fsck -fn` clean),
   Intel AX211 Wi-Fi, vkQuake (258–283 FPS bare-metal HDMI), Cyberpunk 2077
-  (19.79 avg FPS at 720p Custom vs 18.54 avg FPS on Linux Wine+ANV),
+  (**44.29 avg / 32.44 min / 57.31 max FPS** at 720p Custom vs 18.54 avg FPS on Linux Wine+ANV — **2.39× faster**),
+  Win64 Firefox Speedometer 3.0 (**22.2 ± 1.5**),
   Geekbench 7.1.0, ripgrep, SQLite and PostgreSQL 17.4.
 - **`spark-3` (`aarch64`, KVM + VirtIO-GPU)**: Shared OS builds, host test
   suites, DerpBird browser + HTTPS/input/shutdown validation and persistent

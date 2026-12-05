@@ -25,15 +25,15 @@ typed function calls and ownership transfer.
 ## Real-world workloads & measured results
 
 All bare-metal `x86_64` measurements below were captured on a **Khadas Mind**
-(**Intel Core Ultra 7 255H**, **Arc 140T iGPU**, 60W PL1) running AluminOS
-from NVMe ext4, compared on the same hardware against Linux (`CachyOS` / Linux
-7.3 + Wine/ANV):
+(**Intel Core Ultra 7 255H**, **Arc 140T iGPU**, 28W Psys PL1 / 60W package PL1)
+running AluminOS from NVMe ext4, compared on the same hardware against Linux
+(`CachyOS` / Linux 7.3 + Wine/ANV):
 
 ### Gaming & 3D graphics (bare-metal Intel Core Ultra 7 255H / Arc 140T)
 
-- **Cyberpunk 2077 (720p Custom, FSR2 Auto, RT off, identical `UserSettings.json`)**:
-  - **AluminOS**: **19.79 avg** / 15.08 min / 26.85 max FPS (106.55 s total, `e2fsck` clean)
-  - **Linux (Wine + ANV)**: **18.54 avg** / 13.62 min / 23.03 max FPS
+- **Cyberpunk 2077 (720p Custom, FSR2 Auto, RT off, 28W Psys, identical `UserSettings.json`)**:
+  - **AluminOS**: **44.29 avg** / 32.44 min / 57.31 max FPS (2,845 frames in 64 s, 105.6 s full warm run, `e2fsck` clean) — **2.39× (+138.9%) faster than Linux**
+  - **Linux (Wine + ANV)**: **18.54 avg** / 13.62 min / 23.03 max FPS (~1,190 frames)
 - **Win64 microbenchmarks & graphics APIs (same silicon vs Linux 7.3 + Wine 11.21)**:
   - `ntsync_bench.exe`: **3.44M ops/s** (14.5 ms) vs Linux 347k ops/s (144 ms) — **9.9× faster**
   - `vk_triangle.exe` (Vulkan): **1,607–1,646 FPS** (0.234 s wall vs Linux 7.40 s)
@@ -45,17 +45,16 @@ from NVMe ext4, compared on the same hardware against Linux (`CachyOS` / Linux
 
 ### Real Windows applications (Flat-Space Win64 personality)
 
+- **Firefox (Win64 `firefox.exe`) — Speedometer 3.0**: **22.2 ± 1.5** across a
+  full 10-iteration bare-metal run, exercising on-demand 2 MiB→4 KiB huge-page
+  demotion, scoped `INVLPG` shootdowns, GDI32 2D, WASAPI/waveOut audio,
+  Winsock2 and Registry.
 - **Geekbench 7.1.0** — native PE64 execution with XSAVE/AVX2, 2 MiB huge pages,
-  14-core L3/LRU worker placement and native WinHTTP HTTPS bridge.
-- **ripgrep (`rg.exe`)** — **~17–22 ms** warm search over native ext4.
-- **SQLite (`sqlite3.exe`)** — **~730 ms** on native ext4 disk with full JBD2 journaling.
-- **PostgreSQL 17.4 (`postgres.exe`)** — **~1.88 s** end-to-end database run on
-  native ext4 + Winsock2 + SASOS multi-process core.
-- **Browser & desktop foundations** — native **DerpBird** browser runs
-  **Speedometer 3.0** directly on Vulkan/Skia GPU compositing; the Win64
-  personality adds on-demand 2 MiB→4 KiB huge-page demotion, scoped `INVLPG`
-  shootdowns, GDI32 2D, WASAPI/waveOut audio, Winsock2, Registry and the SASOS
-  multi-process core toward full Win64 Firefox and Steam support.
+  and native WinHTTP HTTPS bridge (**2,701 Single-Core / 10,038 Multi-Core** on
+  bare-metal Mind, actively optimizing toward +5% over Linux).
+- **ripgrep (`rg.exe -j 14`, 41 MiB corpus)** — **~17–22 ms** warm search over native ext4.
+- **SQLite (`sqlite3.exe`, 300K rows + index + `integrity_check`)** — **~730 ms** on native ext4 disk with full JBD2 journaling.
+- **PostgreSQL 17.4 (`postgres.exe`, 200K rows + 49 MB WAL + 30 fsyncs)** — **~1.88 s** end-to-end database run on native ext4 + Winsock2 + SASOS multi-process core.
 
 ### Native ext4 + JBD2 reliability
 

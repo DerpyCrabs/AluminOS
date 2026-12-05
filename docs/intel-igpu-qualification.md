@@ -44,7 +44,7 @@ HDMI scanout (with hardware scaling and async flips) and VCS0 Vulkan Video.
 
 | Workload | Configuration | Measured result | Reference / notes |
 | --- | --- | --- | --- |
-| **Cyberpunk 2077** | Bare-metal Mind (720p Custom, FSR2 Auto, RT off, 28W Psys PL1) | **19.79 avg** / 15.08 min / 26.85 max FPS (106.55 s, `e2fsck` clean) | Linux Wine+ANV on same silicon: 18.54 avg / 13.62 min / 23.03 max FPS (commit `d8f40880`) |
+| **Cyberpunk 2077** | Bare-metal Mind (720p Custom, FSR2 Auto, RT off, 28W Psys PL1) | **44.29 avg** / 32.44 min / 57.31 max FPS (2,845 frames, 105.6 s warm run, `e2fsck` clean) | Linux Wine+ANV on same silicon: 18.54 avg / 13.62 min / 23.03 max FPS (**2.39× faster** after `05a2e416` GPU-Priority HWP + `8c8c3de1` non-draining incremental bind + `a2f405b8` Display 14 scaler fix; initial baseline `d8f40880` was 19.79 avg) |
 | **Win64 graphics microbenchmarks** | Bare-metal Mind (Arc 140T vs Linux 7.3 + Wine 11.21) | Vulkan `1607–1646 FPS`, D3D12 `811 FPS`, D3D11 `638 FPS` | vs Linux wall time: Vulkan 0.234 s vs 7.40 s, D3D12 0.973 s vs 1.43 s, D3D11 0.615 s vs 1.38 s (commit `af48aee1`) |
 | **vkQuake `demo1`** | Bare-metal Mind HDMI (1920×1280, IMMEDIATE, `-pinnedworkers 0,1,2,3`) | **258.2–283.2 FPS** (969 frames, clean exits across repeated launches) | Intel VFIO QEMU: 301.0–324.1 FPS vs Linux 201.0–307.3 FPS; A2000 VFIO: 620.7 FPS |
 | **VCS0 H.264 decode & HDMI desktop** | Mind Intel VFIO (1920×1280 HDMI) | 527 frames decoded with zero CPU uploads; fullscreen/restore, scroll and two consecutive clean shutdowns | Verified alongside NVIDIA A2000 and `spark-3` VirtIO runs |
