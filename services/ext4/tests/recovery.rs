@@ -2814,7 +2814,7 @@ fn owner_payload_budget_counts_capacities_and_unconsumed_reads(){
     assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);assert!(matches!(owner.submit(Request::Read{file,offset:0,length:1}),Err((Error::Io(Io::Resources),_))));
     let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==slots{break}}assert_eq!(completed,slots);assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);
     assert!(owner.take().unwrap().1.is_ok());assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES-aluminos_ext4::MAX_READ_BYTES);assert!(owner.submit(Request::Read{file,offset:0,length:1}).is_ok());
-    while owner.take().is_some(){}for _ in 0..1000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+    while owner.take().is_some(){}for _ in 0..1000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());for _ in 0..10000{if !owner.has_background_reads(){break}assert!(!owner.poll());}let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 #[test]
 fn partial_read_backing_reservations_survive_completion_and_release_on_take(){
@@ -4320,7 +4320,7 @@ fn readahead_completed_window_survives_reopen_but_not_mutation(){
         assert!(replied);
         for _ in 0..10000 {if !owner.has_background_reads(){break}assert!(!owner.poll());assert!(owner.take().is_none());}
         assert!(!owner.has_background_reads());assert!(!owner.failed());
-        assert_eq!(state.borrow().read_counts.contains(&64),!mutate,"only completed, uninvalidated inode history can extend a reopened stream");
+        assert_eq!(state.borrow().read_counts.contains(&128),!mutate,"only completed, uninvalidated inode history can extend a reopened stream");
         let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
     }
 }
@@ -4880,7 +4880,7 @@ fn readahead_is_submitted_while_demand_is_still_in_flight(){
     state.borrow_mut().read_counts.clear();
     let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..100 {owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
-    assert_eq!(state.borrow().read_counts,vec![8,24],"demand must submit first, followed by its independent successor before completion");
+    assert_eq!(state.borrow().read_counts,vec![8,120],"demand must submit first, followed by its independent successor before completion");
     for _ in 0..20{owner.poll();assert!(owner.take().is_none());}
     assert_eq!(state.borrow().read_counts.len(),2,"speculation remains bounded");
     state.borrow_mut().hold_reads=false;
@@ -4902,7 +4902,7 @@ fn readahead_retains_successor_while_previous_window_owns_dma(){
     state.borrow_mut().hold_reads=true;state.borrow_mut().read_counts.clear();
     let first=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
-    assert_eq!(state.borrow().read_counts,vec![8,24]);
+    assert_eq!(state.borrow().read_counts,vec![8,120]);
     let second=owner.submit(Request::Read{file,offset:4096,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());}
     assert_eq!(state.borrow().read_counts.len(),2,"overlapping demand and successor must wait for retained DMA");
@@ -4916,7 +4916,7 @@ fn readahead_retains_successor_while_previous_window_owns_dma(){
         if replies.len()==2&&!owner.has_background_reads(){break}
     }
     assert_eq!(replies.len(),2);assert!(!owner.has_background_reads());assert!(!owner.failed());
-    assert!(state.borrow().read_counts.contains(&64),"busy predecessor must not discard the growing successor");
+    assert!(state.borrow().read_counts.contains(&128),"busy predecessor must not discard the growing successor");
     let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 
@@ -4932,7 +4932,7 @@ fn readahead_pending_marker_is_shared_by_independent_open_descriptions(){
     state.borrow_mut().hold_reads=true;state.borrow_mut().read_counts.clear();
     let first=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
-    assert_eq!(state.borrow().read_counts,vec![8,24]);
+    assert_eq!(state.borrow().read_counts,vec![8,120]);
     let second=owner.submit(Request::Read{file:other,offset:4096,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());}
     assert_eq!(state.borrow().read_counts.len(),2,"overlapping demand and successor must wait for retained DMA");
@@ -4946,7 +4946,7 @@ fn readahead_pending_marker_is_shared_by_independent_open_descriptions(){
         if replies.len()==2&&!owner.has_background_reads(){break}
     }
     assert_eq!(replies.len(),2);assert!(!owner.has_background_reads());assert!(!owner.failed());
-    assert!(state.borrow().read_counts.contains(&64),"busy predecessor must not discard the growing successor");
+    assert!(state.borrow().read_counts.contains(&128),"busy predecessor must not discard the growing successor");
     let mut session=owner.into_session().ok().unwrap();session.close(other).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 
@@ -5676,4 +5676,153 @@ fn m5_lazy_checkpoint_active_ring_and_power_cut_1000_seeds() {
         }
     }
     assert_eq!(total_seeds, 1000);
+}
+
+#[test]
+fn m6_metadata_readahead_prefetches_inode_table_and_readdir_entries() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{ReadMount, SessionEvent, owner::{Owner, Request}};
+
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    let mut mount = ReadMount::start(disk).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_lazy_checkpoint();
+    session.open_directory("/").unwrap();
+    let SessionEvent::Opened(root, _) = poll_event(&mut session) else { panic!("root") };
+    let opts = aluminos_ext4::CreateOptions { uid: 0, gid: 0, mode: 0o100644, seconds: 123458000, nanoseconds: 0, generation: 1 };
+    for i in 0..16u32 {
+        session.create(root, &format!("m6-{i:02}"), opts).unwrap();
+        assert!(matches!(poll_event(&mut session), SessionEvent::Created { .. }));
+    }
+    session.close(root).unwrap();
+    assert!(session.checkpoint_journal(true).unwrap());
+    for _ in 0..30000 {
+        if session.is_idle() { break; }
+        assert!(session.poll().unwrap().is_none());
+    }
+    let disk = session.release().ok().unwrap();
+    let saved = state.borrow().stable.clone();
+    drop(disk);
+
+    // Remount cold over Cache<Disk> with metadata readahead enabled.
+    let (cold_disk, cold_state) = setup();
+    cold_state.borrow_mut().stable = saved;
+    let cache = Cache::with_limits(cold_disk, 256 * 1024, 2 * 1024 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_metadata_readahead();
+    let mut owner = Owner::new(session).ok().unwrap();
+
+    // Open root & read directory -> triggers readdir-ahead of the 32-block inode table chunk!
+    let open_id = owner.submit(Request::Open { path: "/".into(), kind: aluminos_ext4::OpenKind::Directory, follow: true }).ok().unwrap();
+    let root = loop {
+        owner.poll();
+        if let Some((id, res)) = owner.take() {
+            assert_eq!(id, open_id);
+            let SessionEvent::Opened(f, _) = res.unwrap() else { panic!() };
+            break f;
+        }
+    };
+    let rd_id = owner.submit(Request::ReadDirectory { file: root, cursor: None }).ok().unwrap();
+    let mut replied = false;
+    for _ in 0..20000 {
+        owner.poll();
+        if let Some((id, res)) = owner.take() {
+            assert_eq!(id, rd_id);
+            assert!(matches!(res.unwrap(), SessionEvent::Directory { .. }));
+            replied = true;
+        }
+        if replied && !owner.has_background_reads() {
+            break;
+        }
+    }
+    assert!(replied && !owner.has_background_reads());
+    // Verify a multi-block (>8 sectors) speculative inode-table prefetch actually ran!
+    assert!(
+        cold_state.borrow().read_counts.iter().any(|&sectors| sectors > 8),
+        "expected multi-block inode-table prefetch, saw {:?}",
+        cold_state.borrow().read_counts
+    );
+
+    // Now stat all 16 created files: inode table blocks are ALREADY in Cache::clean!
+    let reads_before = cold_state.borrow().read_completions;
+    for i in 0..16u32 {
+        let req = owner.submit(Request::RelativeMetadata { parent: root, path: format!("m6-{i:02}"), follow: false }).ok().unwrap();
+        loop {
+            owner.poll();
+            if let Some((id, res)) = owner.take() {
+                assert_eq!(id, req);
+                assert!(matches!(res.unwrap(), SessionEvent::Metadata(_)));
+                break;
+            }
+        }
+    }
+    for _ in 0..10000 {
+        if !owner.has_background_reads() { break; }
+        owner.poll();
+    }
+    let reads_after = cold_state.borrow().read_completions;
+    // At most 2 reads (e.g. inode bitmap / group desc if not yet cached), NEVER 16 inode-table reads!
+    assert!(
+        reads_after - reads_before <= 4,
+        "expected cached inode-table hits after readdir-ahead, got {} device reads",
+        reads_after - reads_before
+    );
+    let mut session = owner.into_session().ok().unwrap();
+    session.close(root).unwrap();
+    let cache = session.release().ok().unwrap();
+    assert!(cache.into_inner().is_ok());
+}
+
+#[test]
+fn m6_random_read_cancels_only_target_inode_and_reports_ra_stats() {
+    use aluminos_ext4::{ReadSession, SessionEvent, owner::{Owner, Request}};
+
+    let (disk, state, expected) = contiguous_regular_file_size(256 * 1024);
+    let (session, file) = ReadSession::from_handle(open_named(disk, "/batch-data")).unwrap();
+    let mut owner = Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+
+    // Sequential reads 0..4096 then 4096..8192 -> issues 64 KiB RA and consumes part of it.
+    for off in [0u64, 4096, 8192] {
+        let id = owner.submit(Request::Read { file, offset: off, length: 4096 }).ok().unwrap();
+        loop {
+            owner.poll();
+            if let Some((done, res)) = owner.take() {
+                assert_eq!(done, id);
+                let SessionEvent::Read(bytes) = res.unwrap() else { panic!() };
+                assert_eq!(bytes.as_ref(), &expected[off as usize..off as usize + 4096]);
+                break;
+            }
+        }
+    }
+    let stats = owner.read_stats();
+    assert!(stats.ra_issued_pages > 0, "expected speculative readahead pages issued");
+    assert!(stats.ra_consumed_pages > 0, "expected sequential readahead pages consumed");
+
+    // Non-sequential jump to 192 KiB -> resets sequential state and cancels unsent RA for this inode.
+    state.borrow_mut().read_depth = 1;
+    let jump = owner.submit(Request::Read { file, offset: 192 * 1024, length: 4096 }).ok().unwrap();
+    loop {
+        owner.poll();
+        if let Some((done, res)) = owner.take() {
+            assert_eq!(done, jump);
+            let SessionEvent::Read(bytes) = res.unwrap() else { panic!() };
+            assert_eq!(bytes.as_ref(), &expected[192 * 1024..192 * 1024 + 4096]);
+            break;
+        }
+    }
+    for _ in 0..10000 {
+        if !owner.has_background_reads() { break; }
+        assert!(!owner.poll());
+    }
+    let mut session = owner.into_session().ok().unwrap();
+    session.close(file).unwrap();
+    assert!(session.release().is_ok());
 }

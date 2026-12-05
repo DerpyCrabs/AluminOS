@@ -84,6 +84,8 @@ pub struct ReadSession<D:BlockDevice> {
     orphans:Vec<(u32,u64,u32)>,
     alloc_group_hint:u32,
     lazy_checkpoint:bool,
+    metadata_readahead:bool,
+    prefetched_inode_chunks:Vec<(u32,u32)>,
 }
 /// Explicit write capability over the same bounded open-handle table. One
 /// mutation is active at a time while non-conflicting read lanes run
@@ -103,6 +105,11 @@ impl<D:BlockDevice> WriteSession<D> {
     /// ring high-watermark (>75%), idle timeout, or explicit clean checkpoint.
     pub fn enable_lazy_checkpoint(&mut self) {
         self.session.lazy_checkpoint = true;
+    }
+    /// Enable speculative inode-table (32 blocks / 128 KiB) and readdir-ahead
+    /// metadata prefetching into the block cache.
+    pub fn enable_metadata_readahead(&mut self) {
+        self.session.metadata_readahead = true;
     }
     /// Flush buffered home writes and empty the active journal ring. When
     /// `clean` is true and no live orphan inodes remain, clears `INCOMPAT_RECOVER`
@@ -364,6 +371,35 @@ impl<D:BlockDevice> ReadSession<D> {
     pub(crate) fn demand_read_on_file(&self,id:FileId)->bool{self.mux.demand_read_on_file(id)}
     pub(crate) fn has_demand_reads(&self)->bool{self.mux.has_demand_reads()}
     pub(crate) fn mux_pump(&mut self)->Result<PumpResult,Error>{self.mux.pump()}
+    pub(crate) fn ra_stats(&self)->(u64,u64){(self.read_ahead.total_issued_pages,self.read_ahead.total_consumed_pages)}
+
+    fn prefetch_inode_chunk(&mut self, inode: u32) {
+        if !self.metadata_readahead {
+            return;
+        }
+        let Some((group, chunk_idx, start_block, count)) = self.mux.ranges.inode_table_chunk(inode) else {
+            return;
+        };
+        if self.prefetched_inode_chunks.contains(&(group, chunk_idx)) {
+            return;
+        }
+        if self.prefetched_inode_chunks.len() >= 64 {
+            self.prefetched_inode_chunks.remove(0);
+        }
+        if self.prefetched_inode_chunks.try_reserve(1).is_err() {
+            return;
+        }
+        self.prefetched_inode_chunks.push((group, chunk_idx));
+        let max_blocks = (self.mux.device.max_transfer_sectors() / 8).max(1);
+        let mut block = start_block;
+        let mut rem = count;
+        while rem > 0 {
+            let take = rem.min(max_blocks);
+            self.mux.enqueue_meta_prefetch(block * 8, take * 8);
+            block += u64::from(take);
+            rem -= take;
+        }
+    }
 
     pub(crate) fn begin_read_lane(&mut self,token:u64,id:FileId,offset:u64,length:usize)->Result<(),Error>{
         if matches!(self.state,State::Failed){return Err(Error::State)}
@@ -382,15 +418,38 @@ impl<D:BlockDevice> ReadSession<D> {
         }
         let ranges=self.mux.prepare_read_lane()?;
         let file=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
-        let mut sequential=self.files[index].sequential;
-        let max=readahead::maximum(self.mux.device.max_transfer_sectors());
-        let stream=sequential.admit(offset,length,file.inode.size,max);
-        let ahead=self.read_ahead.admit(file.inode.number,offset,length,file.inode.size,max).or(stream);
         let inode=file.inode.number;
         let size=file.inode.size;
-        if self.mux.insert_read_lane(token,id,file,ranges,offset,length,ahead.and_then(|w|w.tail(offset,length,size)))? {
+        self.read_ahead.record_demand(inode,offset,length);
+        let mut sequential=self.files[index].sequential;
+        let max=readahead::maximum(
+            self.mux.device.max_transfer_sectors(),
+            self.mux.device.read_queue_depth(),
+            sequential.consumed_bytes(),
+        );
+        let (stream, random_miss) = sequential.admit(offset,length,size,max);
+        let ahead = if self.read_ahead.is_disabled(inode) {
+            None
+        } else {
+            let from_history = self.read_ahead.admit(inode,offset,length,size,max);
+            if from_history.is_some() {
+                from_history
+            } else if random_miss {
+                self.mux.cancel_background_reads_for_inode(inode);
+                self.read_ahead.cancel_inode(inode);
+                None
+            } else {
+                stream.map(|w| {
+                    let demand_end = offset.saturating_add(length as u64).min(size).div_ceil(4096) * 4096;
+                    w.scale(self.read_ahead.scale_shift(inode), demand_end)
+                })
+            }
+        };
+        let tail = ahead.and_then(|w| w.tail(offset,length,size));
+        if self.mux.insert_read_lane(token,id,file,ranges,offset,length,tail)? {
             self.read_ahead.consume(inode,offset,length);
             if let Some(window)=ahead{self.read_ahead.remember(inode,window);}
+            if let Some((tail_start,tail_len))=tail{self.read_ahead.record_issued(inode,tail_start,tail_len);}
         }
         self.files[index].sequential=sequential;
         Ok(())
@@ -413,6 +472,7 @@ impl<D:BlockDevice> ReadSession<D> {
     fn invalidate_namespace_caches(&mut self){
         self.lookup_cache.clear();
         self.directory_cache=None;
+        self.prefetched_inode_chunks.clear();
         // Cancel speculative background reads cleanly while preserving active
         // demand reads on unrelated open regular files.
         self.mux.cancel_background_reads();
@@ -421,12 +481,9 @@ impl<D:BlockDevice> ReadSession<D> {
     fn invalidate_data_write(&mut self,written_inode:u32){
         // LookupCache holds inode metadata and admission authority as one epoch.
         self.lookup_cache.clear();
+        self.prefetched_inode_chunks.clear();
         self.mux.cancel_background_reads_for_inode(written_inode);
-        // History holds at most 64 markers. Each consume removes one matching
-        // marker across the entire file address range on our 64-bit targets.
-        for _ in 0..64 {
-            self.read_ahead.consume(written_inode,0,usize::MAX);
-        }
+        self.read_ahead.cancel_inode(written_inode);
         for entry in &mut self.files {
             if let Some(file)=&mut entry.file {
                 if file.inode.number==written_inode {
@@ -495,6 +552,8 @@ impl<D:BlockDevice> ReadSession<D> {
             orphans:Vec::new(),
             alloc_group_hint:0,
             lazy_checkpoint:false,
+            metadata_readahead:false,
+            prefetched_inode_chunks:Vec::new(),
         })
     }
     /// Return the device only when every handle is closed and no I/O is owned.
@@ -940,18 +999,27 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Stat(mut op)=>match op.poll(self.journal.as_ref(),&mut self.lookup_cache){
                 Ok(None)=>{self.state=State::Stat(op);Ok(None)},
-                Ok(Some((port,_,inode)))=>{drop(port);self.return_idle();Ok(Some(SessionEvent::Metadata(inode.metadata())))},
+                Ok(Some((port,_,inode)))=>{
+                    let number=inode.number;
+                    drop(port);self.return_idle();
+                    self.prefetch_inode_chunk(number);
+                    Ok(Some(SessionEvent::Metadata(inode.metadata())))
+                },
                 Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (port,_)=op.into_idle()?;drop(port);self.return_idle();Err(e)},
                 Err(e)=>Err(e),
             },
             State::Resolving(mut op)=>match op.poll(self.journal.as_ref(),&mut self.lookup_cache){
                 Ok(None)=>{self.state=State::Resolving(op);Ok(None)},
                 Ok(Some((port,_,inode)))=>{
+                    let number=inode.number;
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
                     let metadata=inode.metadata();
+                    self.read_ahead.reset_inode_on_open(number);
                     self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()})});
-                    drop(port);self.return_idle();Ok(Some(SessionEvent::Opened(id,metadata)))
+                    drop(port);self.return_idle();
+                    self.prefetch_inode_chunk(number);
+                    Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
                 Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (port,_)=op.into_idle()?;drop(port);self.return_idle();Err(e)},
                 Err(e)=>Err(e),
@@ -959,6 +1027,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Opening(mut op)=>match op.poll() {
                 Ok(None)=>{self.state=State::Opening(op);Ok(None)},
                 Ok(Some(inode))=>{
+                    let number=inode.number;
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let port=op.into_device();
                     if inode.flags&0x80000==0||inode.mode&0xf000!=0x8000||inode.size.div_ceil(4096)>u64::from(u32::MAX)||depth>5 {
@@ -966,13 +1035,26 @@ impl<D:BlockDevice> ReadSession<D> {
                     }
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
                     let metadata=inode.metadata();
+                    self.read_ahead.reset_inode_on_open(number);
                     self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()})});
-                    drop(port);self.return_idle();Ok(Some(SessionEvent::Opened(id,metadata)))
+                    drop(port);self.return_idle();
+                    self.prefetch_inode_chunk(number);
+                    Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
                 Err(Error::NotFound)=>{let port=op.into_device();drop(port);self.return_idle();Err(Error::NotFound)},
                 Err(error)=>Err(error),
             },
-            State::DirectoryReady(event)=>{self.state=State::Idle;self.active_conflict=ActiveConflict::None;Ok(Some(event))},
+            State::DirectoryReady(event)=>{
+                self.state=State::Idle;self.active_conflict=ActiveConflict::None;
+                if let SessionEvent::Directory{ref entries,..}=event {
+                    for entry in entries {
+                        if entry.name.as_slice()!=b"."&&entry.name.as_slice()!=b".." {
+                            self.prefetch_inode_chunk(entry.inode);
+                        }
+                    }
+                }
+                Ok(Some(event))
+            },
             State::DirectoryRead(mut handle,id,offset)=>match handle.poll_read()?{
                 None=>{self.state=State::DirectoryRead(handle,id,offset);Ok(None)},
                 Some(bytes)=>{
@@ -982,6 +1064,11 @@ impl<D:BlockDevice> ReadSession<D> {
                     let (port,_,file)=park(handle)?;
                     let index=self.index(id)?;self.files[index].file=Some(file);
                     drop(port);self.return_idle();
+                    for entry in &entries {
+                        if entry.name.as_slice()!=b"."&&entry.name.as_slice()!=b".." {
+                            self.prefetch_inode_chunk(entry.inode);
+                        }
+                    }
                     Ok(Some(SessionEvent::Directory{file:id,entries,next:if next<size{Some(crate::DirectoryCursor{file:id,version:self.version,offset:next})}else{None}}))
                 },
             },

@@ -201,6 +201,7 @@ impl MuxPort {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlightKind {
     Read { sector: u64, sectors: u32 },
+    MetaPrefetch { sector: u64, sectors: u32 },
     Write { sector: u64, sectors: u32 },
     Flush,
 }
@@ -209,7 +210,7 @@ struct InFlight {
     kind: FlightKind,
     is_foreground: bool,
     is_speculative: bool,
-    port: Rc<RefCell<PortChannel>>,
+    port: Option<Rc<RefCell<PortChannel>>>,
 }
 
 struct ReadLane {
@@ -238,6 +239,7 @@ pub(super) struct Mux<D: BlockDevice> {
     pub ranges: ReservedRanges,
     fg_port: Option<Rc<RefCell<PortChannel>>>,
     lanes: Vec<ReadLane>,
+    meta_prefetch: VecDeque<(u64, u32)>,
     in_flight: Vec<InFlight>,
     cursor: usize,
     failed: Option<Error>,
@@ -250,15 +252,56 @@ impl<D: BlockDevice> Mux<D> {
             ranges,
             fg_port: None,
             lanes: Vec::new(),
+            meta_prefetch: VecDeque::new(),
             in_flight: Vec::new(),
             cursor: 0,
             failed: None,
         }
     }
 
+    fn spec_cap(&self) -> usize {
+        let qd = self.device.read_queue_depth();
+        if qd >= 16 { 4 } else if qd >= 4 { 2 } else { 1 }
+    }
+
+    pub fn enqueue_meta_prefetch(&mut self, sector: u64, sectors: u32) {
+        if self.failed.is_some() || sectors == 0 {
+            return;
+        }
+        let geom = self.device.geometry();
+        let max_xfer = self.device.max_transfer_sectors();
+        if sectors > max_xfer
+            || sector
+                .checked_add(u64::from(sectors))
+                .is_none_or(|end| end > geom.sectors)
+        {
+            return;
+        }
+        if self
+            .meta_prefetch
+            .iter()
+            .any(|&(s, n)| overlap(sector, sectors, s, n))
+            || self.in_flight.iter().any(|f| match f.kind {
+                FlightKind::Read { sector: s, sectors: n }
+                | FlightKind::MetaPrefetch { sector: s, sectors: n }
+                | FlightKind::Write { sector: s, sectors: n } => overlap(sector, sectors, s, n),
+                FlightKind::Flush => false,
+            })
+        {
+            return;
+        }
+        if self.meta_prefetch.len() >= 8 {
+            let _ = self.meta_prefetch.pop_front();
+        }
+        if self.meta_prefetch.try_reserve(1).is_ok() {
+            self.meta_prefetch.push_back((sector, sectors));
+        }
+    }
+
     pub fn into_device(self) -> Result<D, Self> {
         if self.fg_port.is_some()
             || !self.lanes.is_empty()
+            || !self.meta_prefetch.is_empty()
             || !self.in_flight.is_empty()
             || self.failed.is_some()
         {
@@ -318,10 +361,20 @@ impl<D: BlockDevice> Mux<D> {
 
     pub fn has_background_reads(&self) -> bool {
         self.lanes.iter().any(|l| l.token == 0)
+            || !self.meta_prefetch.is_empty()
+            || self
+                .in_flight
+                .iter()
+                .any(|f| matches!(f.kind, FlightKind::MetaPrefetch { .. }))
     }
 
     pub fn lanes_empty(&self) -> bool {
         self.lanes.is_empty()
+            && self.meta_prefetch.is_empty()
+            && !self
+                .in_flight
+                .iter()
+                .any(|f| matches!(f.kind, FlightKind::MetaPrefetch { .. }))
     }
 
     pub fn demand_read_on_inode(&self, inode: u32) -> bool {
@@ -333,6 +386,7 @@ impl<D: BlockDevice> Mux<D> {
     }
 
     pub fn cancel_background_reads(&mut self) {
+        self.meta_prefetch.clear();
         self.lanes.retain_mut(|lane| {
             if lane.token != 0 {
                 return true;
@@ -392,14 +446,15 @@ impl<D: BlockDevice> Mux<D> {
         }
         let inode = file.inode.number;
         let speculative = ahead.and_then(|(start, len)| {
-            if len == 0 || len > crate::MAX_READ_BYTES {
+            if len == 0 {
                 return None;
             }
+            let capped = len.min(2 * crate::MAX_READ_BYTES);
             Some((
                 file.read_snapshot().ok()?,
                 self.ranges.try_copy().ok()?,
                 start,
-                len,
+                capped,
             ))
         });
         let shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Demand)));
@@ -423,7 +478,7 @@ impl<D: BlockDevice> Mux<D> {
             ahead: None,
         });
         let mut retained = false;
-        if let Some((snapshot, ranges, start, len)) = speculative {
+        if let Some((mut snapshot, ranges, start, len)) = speculative {
             if self.lanes.iter().any(|lane| {
                 lane.token == 0
                     && !lane.cancelled
@@ -434,11 +489,34 @@ impl<D: BlockDevice> Mux<D> {
             }) {
                 return Ok(true);
             }
-            let waiting = self
+            let cap = self.spec_cap();
+            let mut active_spec = self
                 .lanes
                 .iter()
-                .position(|l| l.token == 0 && l.port.borrow().in_flight == 0 && !l.cancelled);
-            if waiting.is_none() && self.lanes.try_reserve(1).is_ok() {
+                .filter(|l| l.token == 0 && !l.cancelled)
+                .count();
+            let mut chunk_start = start;
+            let mut rem = len;
+            while rem > 0 && active_spec < cap {
+                let take = rem.min(crate::MAX_READ_BYTES);
+                if self.lanes.try_reserve(1).is_err() {
+                    break;
+                }
+                let lane_snap = if rem > take {
+                    match snapshot.read_snapshot() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    }
+                } else {
+                    snapshot.read_snapshot().unwrap_or_else(|_| Parked {
+                        inode: snapshot.inode.clone(),
+                        depth: snapshot.depth,
+                        cache: Vec::new(),
+                    })
+                };
+                let Ok(lane_ranges) = ranges.try_copy() else {
+                    break;
+                };
                 let spec_shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Speculative)));
                 let spec_port = MuxPort::new(
                     spec_shared.clone(),
@@ -448,8 +526,8 @@ impl<D: BlockDevice> Mux<D> {
                     false,
                     false,
                 );
-                let mut handle = resume(spec_port, ranges, snapshot);
-                if handle.read_at(start, len).is_ok() {
+                let mut handle = resume(spec_port, lane_ranges, lane_snap);
+                if handle.read_at(chunk_start, take).is_ok() {
                     self.lanes.push(ReadLane {
                         token: 0,
                         file_id,
@@ -457,10 +535,15 @@ impl<D: BlockDevice> Mux<D> {
                         handle,
                         port: spec_shared,
                         cancelled: false,
-                        ahead: Some((start, len)),
+                        ahead: Some((chunk_start, take)),
                     });
                     retained = true;
+                    active_spec += 1;
+                } else {
+                    break;
                 }
+                chunk_start = chunk_start.saturating_add(take as u64);
+                rem -= take;
             }
         }
         Ok(retained)
@@ -473,6 +556,7 @@ impl<D: BlockDevice> Mux<D> {
                 // Allowed concurrently with in-flight Flush!
                 !self.in_flight.iter().any(|f| match f.kind {
                     FlightKind::Read { sector: s, sectors: n }
+                    | FlightKind::MetaPrefetch { sector: s, sectors: n }
                     | FlightKind::Write { sector: s, sectors: n } => overlap(*sector, *sectors, s, n),
                     FlightKind::Flush => false,
                 })
@@ -482,6 +566,7 @@ impl<D: BlockDevice> Mux<D> {
                 !self.in_flight.iter().any(|f| match f.kind {
                     FlightKind::Flush => true,
                     FlightKind::Read { sector: s, sectors: n }
+                    | FlightKind::MetaPrefetch { sector: s, sectors: n }
                     | FlightKind::Write { sector: s, sectors: n } => overlap(*sector, sectors, s, n),
                 })
             }
@@ -495,6 +580,15 @@ impl<D: BlockDevice> Mux<D> {
         }
     }
 
+    fn can_submit_meta(&self, sector: u64, sectors: u32) -> bool {
+        !self.in_flight.iter().any(|f| match f.kind {
+            FlightKind::Read { sector: s, sectors: n }
+            | FlightKind::MetaPrefetch { sector: s, sectors: n }
+            | FlightKind::Write { sector: s, sectors: n } => overlap(sector, sectors, s, n),
+            FlightKind::Flush => false,
+        })
+    }
+
     fn unsent_demand(&self) -> bool {
         self.lanes
             .iter()
@@ -504,7 +598,7 @@ impl<D: BlockDevice> Mux<D> {
     fn in_flight_reads(&self) -> usize {
         self.in_flight
             .iter()
-            .filter(|f| matches!(f.kind, FlightKind::Read { .. }))
+            .filter(|f| matches!(f.kind, FlightKind::Read { .. } | FlightKind::MetaPrefetch { .. }))
             .count()
     }
 
@@ -566,7 +660,7 @@ impl<D: BlockDevice> Mux<D> {
                     kind,
                     is_foreground,
                     is_speculative,
-                    port: port.clone(),
+                    port: Some(port.clone()),
                 });
                 Ok(true)
             }
@@ -612,19 +706,47 @@ impl<D: BlockDevice> Mux<D> {
             while self.submit_port_head(&fg, true, false)? {}
         }
 
-        // 3. Speculative read lanes (only when no demand read was unsent).
+        // 3. Speculative read lanes and metadata prefetch (only when no demand read was unsent).
+        let spec_cap = self.spec_cap();
         if !had_unsent_demand
             && !self.unsent_demand()
-            && self.in_flight_speculative() == 0
+            && self.in_flight_speculative() < spec_cap
             && self.in_flight_reads() < read_cap
         {
             for idx in 0..self.lanes.len() {
+                if self.in_flight_speculative() >= spec_cap || self.in_flight_reads() >= read_cap {
+                    break;
+                }
                 if self.lanes[idx].token != 0 || self.lanes[idx].cancelled {
                     continue;
                 }
                 let port = self.lanes[idx].port.clone();
-                if self.submit_port_head(&port, false, true)? {
+                let _ = self.submit_port_head(&port, false, true)?;
+            }
+            while self.in_flight_speculative() < spec_cap && self.in_flight_reads() < read_cap {
+                let Some(&(sector, sectors)) = self.meta_prefetch.front() else {
                     break;
+                };
+                if !self.can_submit_meta(sector, sectors) {
+                    break;
+                }
+                self.device.set_io_class(IoClass::Speculative);
+                match self.device.try_read(sector, sectors) {
+                    Ok(()) => {
+                        let _ = self.meta_prefetch.pop_front();
+                        self.in_flight.push(InFlight {
+                            kind: FlightKind::MetaPrefetch { sector, sectors },
+                            is_foreground: false,
+                            is_speculative: true,
+                            port: None,
+                        });
+                    }
+                    Err(Io::Busy) => break,
+                    Err(_) => {
+                        // Drop failing speculative metadata prefetch without poisoning mount.
+                        let _ = self.meta_prefetch.pop_front();
+                        break;
+                    }
                 }
             }
         }
@@ -650,9 +772,11 @@ impl<D: BlockDevice> Mux<D> {
             .in_flight
             .iter()
             .position(|f| match (f.kind, &done) {
-                (FlightKind::Read { sector, sectors }, Completion::Read { sector: s, data }) => {
-                    sector == *s && data.len() == sectors as usize * SECTOR_BYTES
-                }
+                (
+                    FlightKind::Read { sector, sectors }
+                    | FlightKind::MetaPrefetch { sector, sectors },
+                    Completion::Read { sector: s, data },
+                ) => sector == *s && data.len() == sectors as usize * SECTOR_BYTES,
                 (FlightKind::Write { sector, sectors }, Completion::Write { sector: s, sectors: n }) => {
                     sector == *s && sectors == *n
                 }
@@ -664,8 +788,8 @@ impl<D: BlockDevice> Mux<D> {
                 Error::Corrupt
             })?;
         let flight = self.in_flight.swap_remove(pos);
-        {
-            let mut ch = flight.port.borrow_mut();
+        if let Some(port) = flight.port {
+            let mut ch = port.borrow_mut();
             ch.in_flight -= 1;
             if matches!(flight.kind, FlightKind::Write { .. }) {
                 ch.in_flight_writes -= 1;
@@ -762,18 +886,26 @@ impl<D: BlockDevice> Mux<D> {
             }
         }
         let read_cap = self.device.read_queue_depth();
+        let spec_cap = self.spec_cap();
         if self.in_flight_reads() < read_cap {
             let unsent_demand = self.unsent_demand();
             for lane in &self.lanes {
                 if lane.cancelled {
                     continue;
                 }
-                if lane.token == 0 && (unsent_demand || self.in_flight_speculative() != 0) {
+                if lane.token == 0 && (unsent_demand || self.in_flight_speculative() >= spec_cap) {
                     continue;
                 }
                 let ch = lane.port.borrow();
                 if ch.outbox.front().is_some_and(|req| self.can_submit_req(req, &ch)) {
                     return Ok(crate::ProgressState::Ready);
+                }
+            }
+            if !unsent_demand && self.in_flight_speculative() < spec_cap {
+                if let Some(&(sector, sectors)) = self.meta_prefetch.front() {
+                    if self.can_submit_meta(sector, sectors) {
+                        return Ok(crate::ProgressState::Ready);
+                    }
                 }
             }
         }

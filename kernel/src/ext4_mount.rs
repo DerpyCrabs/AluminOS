@@ -67,6 +67,7 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
         if let Some(session)=mount.poll().map_err(|_|"ext4 mount")?{
             let mut writable=session.into_writable().map_err(|_|"ext4 writable mount")?;
             writable.enable_lazy_checkpoint();
+            writable.enable_metadata_readahead();
             return aluminos_ext4::owner::Owner::new(writable).map_err(|_|"ext4 owner")
         }
         if host.now_ns()>=deadline{return Err("ext4 mount timeout")}
@@ -129,10 +130,16 @@ impl<T:BlockDevice+'static> Running<T>{
         let stats=device.stats();
         let device=device.into_inner().map_err(|_|"ext4 dirty block cache")?;
         drop(device);
+        let ra_pct = if reads.ra_issued_pages != 0 {
+            reads.ra_consumed_pages.saturating_mul(100) / reads.ra_issued_pages
+        } else {
+            0
+        };
         crate::application_runtime::diagnostic(format_args!(
-            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={}",
+            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={} ra-issued={} ra-consumed={} ra-hit-pct={}",
             m.io_waits, m.irq_wakes, m.spin_ns / 1000, m.spin_hits, m.yields, m.busy_ns / 1000,
-            reads.barrier_waits, stats.flushes, stats.device_writes));
+            reads.barrier_waits, stats.flushes, stats.device_writes,
+            reads.ra_issued_pages, reads.ra_consumed_pages, ra_pct));
         crate::application_runtime::diagnostic(format_args!(
             "ext4-read-progress started={} peak-active={} cache-shared-bytes={} cache-assembly-bytes={} cache-adopted-bytes={} device-read-bytes={} peak-device-reads={}",
             reads.started,reads.peak_active,stats.cache_shared_bytes,stats.cache_assembly_bytes,

@@ -17,7 +17,13 @@ pub const MAX_PAYLOAD_BYTES: usize = 8 * crate::MAX_READ_BYTES;
 const MAX_CONSECUTIVE_OVERTAKES: usize = 8;
 
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
-pub struct ReadStats {pub started:u64,pub peak_active:usize,pub barrier_waits:u64}
+pub struct ReadStats {
+    pub started: u64,
+    pub peak_active: usize,
+    pub barrier_waits: u64,
+    pub ra_issued_pages: u64,
+    pub ra_consumed_pages: u64,
+}
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId { owner: u64, sequence: u64 }
@@ -220,7 +226,10 @@ impl<D:BlockDevice> Owner<D> {
         self.session.checkpoint_journal(clean)
     }
     pub fn failed(&self)->bool {self.failed}
-    pub fn read_stats(&self)->ReadStats{self.read_stats}
+    pub fn read_stats(&self)->ReadStats{
+        let (ra_issued_pages, ra_consumed_pages) = self.session.ra_stats();
+        ReadStats { ra_issued_pages, ra_consumed_pages, ..self.read_stats }
+    }
     /// No I/O. Failure returns the original request and allocates no ID.
     pub fn submit(&mut self,request:Request)->Result<RequestId,(Error,Request)> {
         let charge=match request.charge(){Ok(n)=>n,Err(e)=>return Err((e,request))};

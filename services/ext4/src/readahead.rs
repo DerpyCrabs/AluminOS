@@ -1,152 +1,453 @@
-//! Policy windows include demand; only their speculative tails own lanes.
+//! Adaptive sequential readahead with per-inode efficiency throttling and
+//! random-access detection. Policy windows include demand; only speculative
+//! tails own lanes.
 extern crate alloc;
 use alloc::vec::Vec;
-const PAGE:u64=4096;
-pub(super) fn maximum(sectors:u32)->usize {
-    // Linux blk_apply_bdi_limits scales the policy horizon to two I/Os.
-    // Keep that growth horizon separate from our retained lane's byte bound:
-    // a speculative ReadHandle still never owns more than MAX_READ_BYTES.
-    (u64::from(sectors)*1024).clamp(256*1024,2*crate::MAX_READ_BYTES as u64) as usize/PAGE as usize*PAGE as usize
-}
-fn initial(bytes:usize,max:usize)->usize {
-    let pages=bytes.div_ceil(PAGE as usize).max(1).next_power_of_two();
-    let limit=max/PAGE as usize;
-    ((if pages<=limit/32{pages*4}else if pages<=limit/4{pages*2}else{limit})*PAGE as usize).min(crate::MAX_READ_BYTES)
-}
-fn next(span:usize,max:usize)->usize {
-    (if span<max/16{span*4}else if span<=max/2{span*2}else{max}).min(crate::MAX_READ_BYTES)
-}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) struct Window {start:u64,total:usize,marker:u64}
-impl Window {
-    fn end(self)->u64{self.start.saturating_add(self.total as u64)}
-    // A large demand can cross several async markers in one RPC. Linux's
-    // page-cache walk advances at each such marker; skip already demanded
-    // windows here without issuing duplicate speculative reads for them.
-    fn after_demand(mut self,demand_end:u64,max:usize)->Self{
-        while self.end()<=demand_end {
-            self.start=self.end();
-            self.total=next(self.total,max).min(max);
+
+const PAGE: u64 = 4096;
+const MIN_INITIAL: usize = 64 * 1024;
+const VIRTIO_MAX: usize = 512 * 1024;
+const NVME_MAX: usize = crate::MAX_READ_BYTES; // 1 MiB
+const NVME_LARGE_MAX: usize = 2 * crate::MAX_READ_BYTES; // 2 MiB after >= 8 MiB consumed
+const LARGE_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+/// Device-scaled readahead horizon:
+/// - 512 KiB on constrained/virtio transports (`queue_depth < 16` or `max_transfer < 128 KiB`)
+/// - 1 MiB on NVMe (`queue_depth >= 16` and `max_transfer >= 128 KiB`)
+/// - 2 MiB on NVMe once a sequential stream has consumed >= 8 MiB
+pub(super) fn maximum(sectors: u32, queue_depth: usize, consumed_bytes: u64) -> usize {
+    if queue_depth >= 16 && sectors >= 256 {
+        if consumed_bytes >= LARGE_STREAM_THRESHOLD {
+            NVME_LARGE_MAX
+        } else {
+            NVME_MAX
         }
-        self.marker=self.start.max(demand_end);
+    } else if sectors == 0 {
+        256 * 1024
+    } else {
+        (u64::from(sectors) * 1024)
+            .clamp(256 * 1024, VIRTIO_MAX as u64) as usize
+            / PAGE as usize
+            * PAGE as usize
+    }
+}
+
+fn initial(bytes: usize, max: usize) -> usize {
+    let want = bytes.saturating_mul(4).max(MIN_INITIAL);
+    let pages = want.div_ceil(PAGE as usize).max(1).next_power_of_two();
+    (pages * PAGE as usize).min(max).max(PAGE as usize)
+}
+
+fn next(span: usize, max: usize) -> usize {
+    span.saturating_mul(2).min(max).max(PAGE as usize)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Window {
+    pub(super) start: u64,
+    pub(super) total: usize,
+    pub(super) marker: u64,
+}
+
+impl Window {
+    fn end(self) -> u64 {
+        self.start.saturating_add(self.total as u64)
+    }
+
+    // A large demand can cross several async markers in one RPC. Advance past
+    // already demanded regions without issuing duplicate speculative reads.
+    fn after_demand(mut self, demand_end: u64, max: usize) -> Self {
+        while self.end() <= demand_end {
+            self.start = self.end();
+            self.total = next(self.total, max).min(max);
+        }
+        self.marker = self.start.max(demand_end);
         self
     }
-    pub fn tail(self,offset:u64,length:usize,size:u64)->Option<(u64,usize)>{
-        let demand_end=offset.saturating_add(length as u64).min(size).div_ceil(PAGE)*PAGE;
-        let start=self.start.max(demand_end);
-        let end=self.end().min(size);
-        (start<end).then_some((start,end.saturating_sub(start) as usize))
+
+    pub fn tail(self, offset: u64, length: usize, size: u64) -> Option<(u64, usize)> {
+        let demand_end = offset
+            .saturating_add(length as u64)
+            .min(size)
+            .div_ceil(PAGE)
+            .saturating_mul(PAGE);
+        let start = self.start.max(demand_end);
+        let end = self.end().min(size);
+        (start < end).then_some((start, end.saturating_sub(start) as usize))
+    }
+
+    pub fn scale(mut self, shift: u8, demand_end: u64) -> Self {
+        if shift == 0 {
+            return self;
+        }
+        let scaled = (self.total >> shift.min(4)).max(16 * 1024);
+        let min_end = demand_end.saturating_add(PAGE);
+        self.total = scaled.max(min_end.saturating_sub(self.start) as usize);
+        self
     }
 }
-#[derive(Clone,Copy,Default)]
-pub(super) struct Sequential {end:Option<u64>}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sequential {
+    end: Option<u64>,
+    consumed: u64,
+}
+
 impl Sequential {
-    pub fn admit(&mut self,offset:u64,length:usize,size:u64,max:usize)->Option<Window>{
-        if length==0||offset>=size{return None}
-        let end=offset.saturating_add(length as u64).min(size);
-        let sequential=self.end.is_some_and(|old|offset==old && end.div_ceil(PAGE)>old.div_ceil(PAGE));
-        self.end=Some(end);
-        if offset!=0&&!sequential{return None}
-        let start=offset/PAGE*PAGE;
-        let total=initial((end.div_ceil(PAGE)*PAGE-start).min(max as u64) as usize,max);
-        Some(Window{start,total,marker:0}.after_demand(end.div_ceil(PAGE)*PAGE,max))
+    pub fn consumed_bytes(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Returns `(window, random_miss)`. When `random_miss` is true, the caller
+    /// should cancel any unsubmitted speculative readahead for this inode.
+    pub fn admit(&mut self, offset: u64, length: usize, size: u64, max: usize) -> (Option<Window>, bool) {
+        if length == 0 || offset >= size {
+            return (None, false);
+        }
+        let end = offset.saturating_add(length as u64).min(size);
+        let sequential = self
+            .end
+            .is_some_and(|old| offset == old && end.div_ceil(PAGE) > old.div_ceil(PAGE));
+        let had_prior = self.end.is_some();
+        self.end = Some(end);
+        if offset != 0 && !sequential {
+            self.consumed = 0;
+            return (None, had_prior);
+        }
+        if offset == 0 {
+            self.consumed = end;
+        } else {
+            self.consumed = self.consumed.saturating_add(end.saturating_sub(offset));
+        }
+        let start = offset / PAGE * PAGE;
+        let demand_end = end.div_ceil(PAGE).saturating_mul(PAGE);
+        let req_span = demand_end.saturating_sub(start).min(max as u64) as usize;
+        let total = initial(req_span, max);
+        (
+            Some(Window { start, total, marker: 0 }.after_demand(demand_end, max)),
+            false,
+        )
     }
 }
-/// Inode markers survive close and are removed only after lane admission.
+
+#[derive(Clone, Copy, Debug)]
+struct InodeEfficiency {
+    inode: u32,
+    issued_pages: u64,
+    consumed_pages: u64,
+    windows: u32,
+    scale_shift: u8,
+    disabled: bool,
+    /// Unconsumed tail range `[start, end)` from the most recent speculative issue.
+    tail_start: u64,
+    tail_end: u64,
+}
+
+/// Inode markers and per-inode efficiency state survive close; markers are
+/// removed after lane admission and efficiency resets on fresh open.
 #[derive(Default)]
-pub(super) struct History {windows:Vec<(u32,Window)>}
+pub(super) struct History {
+    windows: Vec<(u32, Window)>,
+    efficiency: Vec<InodeEfficiency>,
+    pub(super) total_issued_pages: u64,
+    pub(super) total_consumed_pages: u64,
+}
+
 impl History {
-    pub fn clear(&mut self){self.windows.clear();}
-    pub fn remember(&mut self,inode:u32,window:Window){
-        if self.windows.contains(&(inode,window)){return}
-        if self.windows.len()==64{self.windows.remove(0);}
-        if self.windows.try_reserve(1).is_ok(){self.windows.push((inode,window));}
+    pub fn clear(&mut self) {
+        self.windows.clear();
+        self.efficiency.clear();
     }
-    fn trigger(&self,inode:u32,offset:u64,length:usize)->Option<usize>{
-        self.windows.iter().position(|&(number,w)|number==inode&&offset/PAGE<=w.marker/PAGE
-            &&offset.saturating_add(length as u64)>w.marker)
+
+    pub fn cancel_inode(&mut self, inode: u32) {
+        self.windows.retain(|&(number, _)| number != inode);
     }
-    pub fn consume(&mut self,inode:u32,offset:u64,length:usize){
-        if let Some(i)=self.trigger(inode,offset,length){self.windows.remove(i);}
+
+    pub fn reset_inode_on_open(&mut self, inode: u32) {
+        if let Some(eff) = self.efficiency.iter_mut().find(|e| e.inode == inode) {
+            eff.disabled = false;
+            eff.scale_shift = 0;
+            eff.windows = 0;
+            eff.issued_pages = 0;
+            eff.consumed_pages = 0;
+            eff.tail_start = 0;
+            eff.tail_end = 0;
+        }
     }
-    pub fn admit(&self,inode:u32,offset:u64,length:usize,size:u64,max:usize)->Option<Window>{
-        if length==0||offset>=size{return None}
-        let (_,old)=self.windows[self.trigger(inode,offset,length)?];
-        let start=old.end();
-        let total=next(old.total,max).min(max);
-        let demand_end=offset.saturating_add(length as u64).min(size).div_ceil(PAGE)*PAGE;
-        let window=Window{start,total,marker:0}.after_demand(demand_end,max);
-        window.tail(offset,length,size).map(|_|window)
+
+    pub fn is_disabled(&self, inode: u32) -> bool {
+        self.efficiency
+            .iter()
+            .find(|e| e.inode == inode)
+            .is_some_and(|e| e.disabled)
+    }
+
+    pub fn scale_shift(&self, inode: u32) -> u8 {
+        self.efficiency
+            .iter()
+            .find(|e| e.inode == inode)
+            .map_or(0, |e| e.scale_shift)
+    }
+
+    fn eff_entry(&mut self, inode: u32) -> Option<&mut InodeEfficiency> {
+        if let Some(pos) = self.efficiency.iter().position(|e| e.inode == inode) {
+            return Some(&mut self.efficiency[pos]);
+        }
+        if self.efficiency.len() == 64 {
+            self.efficiency.remove(0);
+        }
+        self.efficiency.try_reserve(1).ok()?;
+        self.efficiency.push(InodeEfficiency {
+            inode,
+            issued_pages: 0,
+            consumed_pages: 0,
+            windows: 0,
+            scale_shift: 0,
+            disabled: false,
+            tail_start: 0,
+            tail_end: 0,
+        });
+        self.efficiency.last_mut()
+    }
+
+    /// Account demand-read pages that overlapped previously issued readahead.
+    pub fn record_demand(&mut self, inode: u32, offset: u64, length: usize) {
+        if length == 0 {
+            return;
+        }
+        let d_start = (offset / PAGE).saturating_mul(PAGE);
+        let d_end = offset
+            .saturating_add(length as u64)
+            .div_ceil(PAGE)
+            .saturating_mul(PAGE);
+        let Some(eff) = self.efficiency.iter_mut().find(|e| e.inode == inode) else {
+            return;
+        };
+        if eff.tail_start < eff.tail_end {
+            let ov_start = d_start.max(eff.tail_start);
+            let ov_end = d_end.min(eff.tail_end);
+            if ov_start < ov_end {
+                let pages = (ov_end - ov_start) / PAGE;
+                eff.consumed_pages = eff.consumed_pages.saturating_add(pages);
+                self.total_consumed_pages = self.total_consumed_pages.saturating_add(pages);
+                // Advance unconsumed cursor so overlapping retries never double-count.
+                if ov_start == eff.tail_start {
+                    eff.tail_start = ov_end;
+                } else if ov_end == eff.tail_end {
+                    eff.tail_end = ov_start;
+                } else {
+                    eff.tail_start = ov_end;
+                }
+            }
+        }
+    }
+
+    /// Record a speculative readahead issue and update per-inode throttling.
+    pub fn record_issued(&mut self, inode: u32, start: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let pages = (len as u64).div_ceil(PAGE);
+        self.total_issued_pages = self.total_issued_pages.saturating_add(pages);
+        let Some(eff) = self.eff_entry(inode) else {
+            return;
+        };
+        // Evaluate efficiency over the completed previous windows before adding the new one.
+        if eff.windows >= 4 && eff.issued_pages > 0 {
+            if eff.consumed_pages.saturating_mul(4) < eff.issued_pages {
+                eff.disabled = true;
+            } else if eff.consumed_pages.saturating_mul(2) < eff.issued_pages {
+                eff.scale_shift = eff.scale_shift.saturating_add(1).min(4);
+            } else if eff.consumed_pages.saturating_mul(4) >= eff.issued_pages.saturating_mul(3) {
+                eff.scale_shift = eff.scale_shift.saturating_sub(1);
+            }
+        }
+        eff.issued_pages = eff.issued_pages.saturating_add(pages);
+        eff.windows = eff.windows.saturating_add(1);
+        eff.tail_start = (start / PAGE).saturating_mul(PAGE);
+        eff.tail_end = start
+            .saturating_add(len as u64)
+            .div_ceil(PAGE)
+            .saturating_mul(PAGE);
+    }
+
+    pub fn remember(&mut self, inode: u32, window: Window) {
+        if self.windows.contains(&(inode, window)) {
+            return;
+        }
+        if self.windows.len() == 64 {
+            self.windows.remove(0);
+        }
+        if self.windows.try_reserve(1).is_ok() {
+            self.windows.push((inode, window));
+        }
+    }
+
+    fn trigger(&self, inode: u32, offset: u64, length: usize) -> Option<usize> {
+        self.windows.iter().position(|&(number, w)| {
+            number == inode
+                && offset / PAGE <= w.marker / PAGE
+                && offset.saturating_add(length as u64) > w.marker
+        })
+    }
+
+    pub fn consume(&mut self, inode: u32, offset: u64, length: usize) {
+        if let Some(i) = self.trigger(inode, offset, length) {
+            self.windows.remove(i);
+        }
+    }
+
+    pub fn admit(&self, inode: u32, offset: u64, length: usize, size: u64, max: usize) -> Option<Window> {
+        if length == 0 || offset >= size || self.is_disabled(inode) {
+            return None;
+        }
+        let (_, old) = self.windows[self.trigger(inode, offset, length)?];
+        let start = old.end();
+        let total = next(old.total, max).min(max);
+        let demand_end = offset
+            .saturating_add(length as u64)
+            .min(size)
+            .div_ceil(PAGE)
+            .saturating_mul(PAGE);
+        let shift = self.scale_shift(inode);
+        let window = Window { start, total, marker: 0 }
+            .scale(shift, demand_end)
+            .after_demand(demand_end, max);
+        window.tail(offset, length, size).map(|_| window)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn sequential_and_reopened_marker(){
-        let max=maximum(0);let mut s=Sequential::default();let mut h=History::default();
-        let w=s.admit(0,4096,1<<20,max).unwrap();
-        assert_eq!(w.total,16384);assert_eq!(w.tail(0,4096,1<<20),Some((4096,12288)));
-        h.remember(1,w);
-        let successor=h.admit(1,4096,16384,1<<20,max).unwrap();
-        assert_eq!(successor.start,16384);assert_eq!(successor.total,32768);
-        assert_eq!(successor.tail(4096,16384,1<<20),Some((20480,28672)));
+    fn sequential_and_reopened_marker() {
+        let max = maximum(0, 4, 0);
+        let mut s = Sequential::default();
+        let mut h = History::default();
+        let (w, miss) = s.admit(0, 4096, 1 << 20, max);
+        assert!(!miss);
+        let w = w.unwrap();
+        assert_eq!(w.total, 64 * 1024);
+        assert_eq!(w.tail(0, 4096, 1 << 20), Some((4096, 60 * 1024)));
+        h.remember(1, w);
+        let successor = h.admit(1, 4096, 16384, 1 << 20, max).unwrap();
+        assert_eq!(successor.start, 64 * 1024);
+        assert_eq!(successor.total, 128 * 1024);
+        assert_eq!(successor.tail(4096, 16384, 1 << 20), Some((64 * 1024, 128 * 1024)));
         // Failed admission leaves the one-shot marker available to another open.
-        assert_eq!(h.admit(1,4096,16384,1<<20,max),Some(successor));
-        h.consume(1,4096,16384);h.remember(1,successor);
-        assert!(h.admit(1,4096,4096,1<<20,max).is_none());
-        assert!(h.admit(1,20480,4096,1<<20,max).is_some());
-        assert!(s.admit(0,4096,1<<20,max).is_some());
-        assert!(s.admit(0,4096,1<<20,max).is_some());
+        assert_eq!(h.admit(1, 4096, 16384, 1 << 20, max), Some(successor));
+        h.consume(1, 4096, 16384);
+        h.remember(1, successor);
+        assert!(h.admit(1, 4096, 4096, 1 << 20, max).is_none());
+        assert!(h.admit(1, 64 * 1024, 4096, 1 << 20, max).is_some());
+        assert!(s.admit(0, 4096, 1 << 20, max).0.is_some());
     }
+
     #[test]
-    fn eof_and_bounds(){
-        let max=maximum(u32::MAX);assert_eq!(max,2*crate::MAX_READ_BYTES);
-        assert_eq!(maximum(0),256*1024);
-        let mut s=Sequential::default();let w=s.admit(0,4096,5000,max).unwrap();
-        assert_eq!(w.tail(0,4096,5000),Some((4096,904)));
-        assert!(w.tail(4096,904,5000).is_none());
-        for pages in 1..=256{assert!(initial(pages*4096,max)<=max);assert!(next(pages*4096,max)<=max);}
-        assert!(s.admit(5000,4096,5000,max).is_none());
-    }
-    #[test]
-    fn large_demand_crosses_markers_without_duplicate_io(){
-        let max=maximum(2048);let size=4*max as u64;let demand=crate::MAX_READ_BYTES;
-        let mut s=Sequential::default();let mut h=History::default();
-        let first=s.admit(0,4096,size,max).unwrap();h.remember(7,first);
-        let w=h.admit(7,4096,demand,size,max).unwrap();
-        let (start,len)=w.tail(4096,demand,size).unwrap();
-        assert!(start>=4096+demand as u64);assert!(len<=demand);
-        assert!(h.admit(8,4096,demand,size,max).is_none());
-        h.consume(7,4096,demand);h.remember(7,w);
-        assert!(h.admit(7,4096,demand,size,max).is_none());
-        let w=s.admit(0,demand,size,max).unwrap();
-        assert_eq!(w.tail(0,demand,size),Some((demand as u64,demand)));
-    }
-    #[test]
-    fn history_is_bounded_and_only_marker_page_triggers(){
-        let mut s=Sequential::default();let mut h=History::default();let max=maximum(0);
-        let w=s.admit(0,4096,1<<20,max).unwrap();
-        for i in 0..100 {h.remember(i,w);}
-        assert_eq!(h.windows.len(),64);
-        assert!(h.admit(0,4096,1,1<<20,max).is_none());
-        assert!(h.admit(99,8192,4096,1<<20,max).is_none());
-        assert!(h.admit(99,4100,1,1<<20,max).is_some());
-        h.clear();assert!(h.admit(99,4096,4096,1<<20,max).is_none());
-    }
-    #[test]
-    fn device_horizon_grows_total_windows_without_growing_lane_budget(){
-        let max=maximum(2048);let size=8<<20;let mut s=Sequential::default();
-        assert!(s.admit(16*PAGE,4096,size,max).is_none());
-        let w=s.admit(17*PAGE,4*4096,size,max).unwrap();
-        assert_eq!(w.total,16*4096);
-        assert_eq!(w.tail(17*PAGE,4*4096,size),Some((21*PAGE,12*4096)));
-        let mut h=History::default();h.remember(1,w);
-        let w=h.admit(1,21*PAGE,4096,size,max).unwrap();
-        assert_eq!(w.tail(21*PAGE,4096,size),Some((33*PAGE,64*4096)));
-        for pages in 1..=512 {
-            assert!(initial(pages*4096,max)<=crate::MAX_READ_BYTES);
-            assert!(next(pages*4096,max)<=crate::MAX_READ_BYTES);
+    fn eof_and_bounds() {
+        assert_eq!(maximum(2048, 64, 0), crate::MAX_READ_BYTES);
+        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 2 * crate::MAX_READ_BYTES);
+        assert_eq!(maximum(128, 4, 16 * 1024 * 1024), 256 * 1024);
+        assert_eq!(maximum(512, 8, 16 * 1024 * 1024), 512 * 1024);
+        let max = maximum(2048, 64, 0);
+        let mut s = Sequential::default();
+        let (w, _) = s.admit(0, 4096, 5000, max);
+        let w = w.unwrap();
+        assert_eq!(w.tail(0, 4096, 5000), Some((4096, 904)));
+        assert!(w.tail(4096, 904, 5000).is_none());
+        for pages in 1..=256 {
+            assert!(initial(pages * 4096, max) <= max);
+            assert!(next(pages * 4096, max) <= max);
         }
+        assert!(s.admit(5000, 4096, 5000, max).0.is_none());
+    }
+
+    #[test]
+    fn large_demand_crosses_markers_without_duplicate_io() {
+        let max = maximum(2048, 64, 8 * 1024 * 1024);
+        let size = 4 * max as u64;
+        let demand = crate::MAX_READ_BYTES;
+        let mut s = Sequential::default();
+        let mut h = History::default();
+        let first = s.admit(0, 4096, size, max).0.unwrap();
+        h.remember(7, first);
+        let w = h.admit(7, 4096, demand, size, max).unwrap();
+        let (start, len) = w.tail(4096, demand, size).unwrap();
+        assert!(start >= 4096 + demand as u64);
+        assert!(len <= max);
+        assert!(h.admit(8, 4096, demand, size, max).is_none());
+        h.consume(7, 4096, demand);
+        h.remember(7, w);
+        assert!(h.admit(7, 4096, demand, size, max).is_none());
+        let w = s.admit(0, demand, size, max).0.unwrap();
+        assert_eq!(w.tail(0, demand, size), Some((demand as u64, demand)));
+    }
+
+    #[test]
+    fn history_is_bounded_and_only_marker_page_triggers() {
+        let mut s = Sequential::default();
+        let mut h = History::default();
+        let max = maximum(0, 4, 0);
+        let w = s.admit(0, 4096, 1 << 20, max).0.unwrap();
+        for i in 0..100 {
+            h.remember(i, w);
+        }
+        assert_eq!(h.windows.len(), 64);
+        assert!(h.admit(0, 4096, 1, 1 << 20, max).is_none());
+        assert!(h.admit(99, 8192, 4096, 1 << 20, max).is_none());
+        assert!(h.admit(99, 4100, 1, 1 << 20, max).is_some());
+        h.clear();
+        assert!(h.admit(99, 4096, 4096, 1 << 20, max).is_none());
+    }
+
+    #[test]
+    fn random_miss_and_efficiency_throttling() {
+        let max = maximum(2048, 64, 0);
+        let size = 16 << 20;
+        let mut s = Sequential::default();
+        assert!(s.admit(0, 4096, size, max).0.is_some());
+        // Jump randomly -> signals random_miss and resets stream!
+        let (w, miss) = s.admit(1024 * 1024, 4096, size, max);
+        assert!(w.is_none());
+        assert!(miss);
+        assert_eq!(s.consumed_bytes(), 0);
+
+        // Efficiency throttling: 4 wasted windows (< 25% consumed) disables readahead until reopen.
+        let mut h = History::default();
+        for i in 0..5u64 {
+            h.record_issued(42, i * 65536, 65536);
+        }
+        assert!(h.is_disabled(42));
+        h.reset_inode_on_open(42);
+        assert!(!h.is_disabled(42));
+
+        // 35% consumption (< 50%, >= 25%) halves window without disabling.
+        for i in 0..5u64 {
+            let base = i * 65536;
+            h.record_issued(77, base, 65536); // 16 pages
+            h.record_demand(77, base, 6 * 4096); // 6/16 = 37.5%
+        }
+        assert!(!h.is_disabled(77));
+        assert!(h.scale_shift(77) >= 1);
+    }
+
+    #[test]
+    fn device_horizon_grows_total_windows_up_to_2mib_on_nvme() {
+        let mut s = Sequential::default();
+        let size = 16 << 20;
+        // First read at non-zero offset is not sequential yet.
+        assert!(s.admit(16 * PAGE, 4096, size, maximum(2048, 64, 0)).0.is_none());
+        // Second contiguous read triggers initial 64 KiB window.
+        let w = s.admit(17 * PAGE, 4 * 4096, size, maximum(2048, 64, 0)).0.unwrap();
+        assert_eq!(w.total, 64 * 1024);
+        assert_eq!(w.tail(17 * PAGE, 4 * 4096, size), Some((21 * PAGE, 48 * 1024)));
+        let mut h = History::default();
+        h.remember(1, w);
+        let w2 = h.admit(1, 21 * PAGE, 4096, size, maximum(2048, 64, 0)).unwrap();
+        assert_eq!(w2.total, 128 * 1024);
+        // After >= 8 MiB consumed on NVMe, horizon expands to 2 MiB.
+        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 2 * crate::MAX_READ_BYTES);
     }
 }
