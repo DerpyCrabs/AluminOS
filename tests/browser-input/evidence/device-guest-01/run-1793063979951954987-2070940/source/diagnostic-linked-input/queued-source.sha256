@@ -1,4 +1,0 @@
-f8fe8919b670294d891baab35f57525e62b40c5793b8f37e89c3817f9d3b10fa  kernel/src/browser_input.rs
-aa7968cbdef74f02829d839756e8354510488b6446f120f9a1e999084fe1fb1d  kernel/src/browser_owner.rs
-2eef708f4703a55150af51324baf38ddfe0b26323a1849e7b6f4de75f3d4826c  kernel/src/browser_guest.rs
-082406a7fb5782d1d11c20c77f25f250205b72e86a49de04e0f722514d6374f9  tests/browser-input/src/lib.rs

@@ -1,14 +1,15 @@
 # AluminOS roadmap
 
-The current system runs DerpBird with native WebUI, Mesa 27 Vulkan and Vulkan
-Video, vkQuake, HDA and USB audio, NVMe and four-CPU SMP. Hardware baselines
-include Intel ANV/GuC with HDMI scanout and VCS0, and A2000 NVK H.264 decode.
-The separate A2000 720p120 rendering measurement reached 119.42 page-image
-changes/s. [Measured workloads and development constraints](GOAL.md)
+AluminOS runs as a single-address-space Rust desktop OS on bare-metal Khadas
+Mind (`x86_64`, Intel Core Ultra 7 255H + optional NVIDIA RTX A2000 VFIO) and
+`spark-3` (`aarch64` KVM/QEMU), with DerpBird, Mesa 27 Vulkan (ANV/NVK), native
+ext4+JBD2, and the Flat-Space Win64 personality. See [GOAL.md](GOAL.md) for
+completed baselines and development constraints.
 
-| Phase | Remaining milestones |
-| --- | --- |
-| 1. Agent experience | Shorten source-policy and filtered host-test cycles. Capture hardware fault diagnostics on Mind (x86_64) and the Sparks (aarch64). |
-| 2. Kernel foundation | Deliver VM v2, automatic heap growth, x86 XSAVE/AVX2 and TEB separation, per-object waitqueues and a work-stealing scheduler. |
-| 3. Native game path | Qualify Vulkan 1.3 with asynchronous submission and timeline semaphores. Measure multi-queue NVMe/ext4 throughput and game input through scanout. |
-| 4. Flat-Space NT Host | Load PE64, connect `ntdll` to native NTSYNC and the object manager without `wineserver` IPC, then exercise Proton, DXVK and VKD3D-Proton. Compare Cyberpunk 2077 against Linux on matching hardware and settings. |
+| Phase | Status | Summary |
+| --- | --- | --- |
+| 1. Agent experience & diagnostics | Done | Fast `scripts/arch-check.py`, filtered `host-test`, structured `target/remote-evidence/` reports, bare-metal `scripts/mind_verify.py` and crash/fault capture. |
+| 2. Kernel foundation (VM v2 & SMP) | Done | 2 MiB huge pages + atomic demotion, scoped `INVLPG` shootdowns, dynamic `TableStore`, per-CPU heaps, XSAVE/AVX2, `swapgs`/TEB separation, LRU/L3 worker placement. |
+| 3. Graphics, storage & audio | Done | Mesa 27 ANV/GuC + Display 14 scaling + VCS0, NVK/GSP, 2D damage/occlusion compositor, HDA/USB audio mixer, native ext4+JBD2 (`data=journal`/`data=ordered`, 218+ recovery tests, 98k Linux interop checks). |
+| 4. Flat-Space Win64 host | Done (core) | In-process PE64/DLL loader, SASOS multi-process core, vkd3d-proton/DXVK, WASAPI/waveOut, GDI32, Winsock2, Registry, 64-shard cache; runs Cyberpunk 2077, Geekbench 7.1.0, ripgrep, SQLite, PostgreSQL 17.4. |
+| 5. Breadth, stability & polish | Active | Expand Win64/desktop application coverage, sustain multi-launch teardown reliability, refine multi-queue NVMe/ext4 performance, and keep `x86_64` + `aarch64` parity green. |

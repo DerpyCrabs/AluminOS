@@ -1,9 +1,11 @@
 # Test platforms and hardware portability
 
 The shared runner builds and executes the same system on two CPU architectures:
-Mind uses x86_64 with NVIDIA passthrough; Sparks use aarch64 with virtual graphics.
+Mind runs `x86_64` (bare-metal Intel Core Ultra 7 255H, Intel VFIO, or optional
+NVIDIA RTX A2000 VFIO); `spark-3` runs `aarch64` with virtual graphics (do not
+use `spark-1` or `spark-2`).
 The inventory and commands are in [the runner guide](07-spark-runners.md).
-Both use native KVM execution. A guest's ABI follows the selected machine;
+VM runs use native KVM execution. A guest's ABI follows the selected machine;
 application selection does not replace its kernel or runtime.
 
 ## Platform boundaries

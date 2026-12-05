@@ -1,6 +1,0 @@
-Observed repository wrapper process exit statuses:
-run.csgV1Uip: 1 (tool session 85903)
-run.wOQ8Egn4: 1 (tool session 27423)
-run.HPulROlc: 1 (tool session 81392)
-All three retained their original timeout failures; no post-hoc PASS assigned.
-run.jRE2aija: 1 (tool session 98518); real TLS/C++ failure, not accepted.

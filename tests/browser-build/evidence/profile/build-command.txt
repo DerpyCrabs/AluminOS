@@ -1,1 +1,0 @@
-DIAGNOSTIC: reused frozen linked ELF; no build. Original kernel source manifest in diagnostic-linked-input; invocation source manifest describes host harness.

@@ -1,9 +1,0 @@
-case=Browser
-expected=Pass
-exit=None
-timeout=true
-lifecycle=Lifecycle { shutdowns: [], rejected_event: false }
-display=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }
-input=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }
-text=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false }
-result=Err("browser-specific verifier unavailable: genuine rendered browser and input evidence required")

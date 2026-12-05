@@ -1,9 +1,0 @@
-[
-  "demo",
-  "--target",
-  "x86_64",
-  "--timeout",
-  "290",
-  "--case",
-  "browser"
-]

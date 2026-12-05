@@ -1,7 +1,0 @@
-Spark2 isolated source copied from /tmp/aluminos-browser-wiring excluding target, .git and *.log.
-Initial source delta: arch/x86_64/linker.ld. Final build additionally overlays parent stack-observation changes in arch/x86_64/context.rs, kernel/src/browser_guest.rs, kernel/src/personality_threads.rs.
-Fresh private cargo output (no reused build output). Original source/outputs/failure logs unchanged.
-Inputs: /tmp/aluminos-browser-inputs/frozen, 76 archives plus allocator bridge and resources.
-Command: CARGO_BUILD_JOBS=8 ALUMINOS_BROWSER_INPUTS=/tmp/aluminos-browser-inputs/frozen rustup run nightly-2026-10-26 cargo rustc -j8 -Zbuild-std=core,alloc -Zbuild-std-features= --locked -p aluminos-kernel --bin aluminos-kernel --release --target x86_64-unknown-none --target-dir /tmp/aluminos-browser-link-layout.zyDEHoJh/cargo --features test-browser
-source-manifest.json SHA256: 69a9f2bb8919232e81ebdaedfcc785f9a98fe2c98c5d5bfdaabca163f0ba6689
-No guest execution. Existing layout checker unchanged.

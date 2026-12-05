@@ -1,5 +1,0 @@
-{
-  "accepted": false,
-  "reason": "Final idle symbol called shared Host::with clock specialization; caller attribution remains ambiguous. Stopped before completion. No benchmark score claimed.",
-  "remote_guest": "/home/crab/Projects/AluminOS-runs/run.uMrwHyyt/target/xtask/logs/run-1793166633460077046-148853/aarch64-browser-speedometer-1793166663676573250-148853"
-}

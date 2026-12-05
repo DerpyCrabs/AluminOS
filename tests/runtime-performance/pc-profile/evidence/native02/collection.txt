@@ -1,1 +1,0 @@
-Initial scp of root-owned perf.data failed permission denied; corrected by sudo -n cat over SSH. Original artifact permissions unchanged.

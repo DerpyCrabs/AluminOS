@@ -1,7 +1,9 @@
 # A2000 on Mind: operation and verification
 
-Mind owns the physical RTX A2000 and runs the x86 system. The Sparks run ARM
-with a virtual GPU through the same runner.
+Mind owns the physical RTX A2000 and runs the `x86_64` system (alongside
+bare-metal and VFIO Intel Core Ultra 7 255H configurations). `spark-3` runs
+`aarch64` with a virtual GPU through the same runner (do not use `spark-1` or
+`spark-2`).
 Git changes and commits are made on the desktop. Do not run desktop test binaries
 or VMs as part of this workflow.
 
@@ -11,7 +13,7 @@ is reachable over Wi-Fi; do not change its network configuration for GPU tests.
 
 ## Current scope
 
-The current Ladybird port runs with Mesa/NVK rendering, Skia page rendering and
+DerpBird (`032f4b1c8cc`) runs with Mesa 27 NVK rendering, Skia page rendering and
 retained GPU composition. Earlier physical checks confirmed readable content,
 window movement and multiple outputs, including HDMI 1280×720 at 120 Hz. Those
 checks establish the display setup, not physical correctness of every later

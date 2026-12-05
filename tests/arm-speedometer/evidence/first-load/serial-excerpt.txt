@@ -1,9 +1,0 @@
-AluminOS: browser-native presentation ok=true ns=508621016577168 elapsed-ns=70995936
-AluminOS: browser-native https start error=Capacity
-ResourceLoader: Failed load of: "https://aluminos.test/speedometer/resources/statistics.mjs", [31;1mError: Request finished with error: An unexpected network error occurred[0m, Duration: 0ms
-AluminOS: browser-native https start error=Capacity
-ResourceLoader: Failed load of: "https://aluminos.test/speedometer/resources/tests.mjs", [31;1mError: Request finished with error: An unexpected network error occurred[0m, Duration: 0ms
-AluminOS: browser-native https start error=Capacity
-ResourceLoader: Failed load of: "https://aluminos.test/speedometer/resources/metric-ui.mjs", [31;1mError: Request finished with error: An unexpected network error occurred[0m, Duration: 0ms
-HTMLScriptElement: Refusing to run script because the element's result is null.
-AluminOS: browser-native presentation ok=true ns=508622836297856 elapsed-ns=45870976

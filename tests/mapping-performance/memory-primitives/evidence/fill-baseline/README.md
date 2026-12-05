@@ -1,1 +1,0 @@
-Original linked memset baseline run.UwxVYlgl. All mapping/copy/fill matrices pass; fill864records including warmups, actual-symbol timing, guarded correctness. No fill candidate linked in this snapshot. Same1vCPU/8GiB ARM/KVM as reference. Summary per-call values divide raw nanoseconds by actual iterations, no overhead subtraction.

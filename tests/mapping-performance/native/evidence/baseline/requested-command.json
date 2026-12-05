@@ -1,9 +1,0 @@
-[
-  "run",
-  "--target",
-  "aarch64",
-  "--timeout",
-  "600",
-  "--case",
-  "mapping-benchmark"
-]

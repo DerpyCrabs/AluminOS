@@ -1,6 +1,0 @@
-8ad17dea473fadc87ee00bfb27bf8d7e131ff872f0e1188fac07db2210eea662  ui/font/src/lib.rs
-1a64e8351c1c5d7c8cdcb960fa71a89f700dc40ccd3918ade7b7e71b93aef007  ui/font/tests/raster.rs
-eae591131363a1e54934fc07c2d43c292b4fc5afd499c441e4bc36beddb2a70a  ui/font/examples/preview.rs
-5fb850b1eb86e80a13d87e07050101469aa32d3b11f1eec0b0fac3c77ab27977  ui/font/examples/allocation.rs
-c34c11375b4cf55583dd38580ceee3197d51500d3ae1fa400a0f89dc9cdcbda8  toolchains/fonts/cjk-bitmap.py
-f1f312819681eea8d9913334372097b34169296fc34944973016eaac5693d659  resources/fonts/cjk/aluminos-cjk-bitmap.bin

@@ -1,3 +1,0 @@
-case=BrowserGoogle
-expected=Pass
-QMP/process error: Broken pipe (os error 32)

@@ -1,8 +1,0 @@
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=1 quarantined=0 live-handles=0 prepared=1 limit=256 id=4 tcb=0xffff000043f89000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=2 quarantined=0 live-handles=1 prepared=1 limit=256 id=11 tcb=0xffff0000446fd000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=4 quarantined=1 live-handles=2 prepared=1 limit=256 id=44 tcb=0xffff000044334000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=8 quarantined=5 live-handles=2 prepared=1 limit=256 id=99 tcb=0xffff00004431b000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=16 quarantined=13 live-handles=2 prepared=1 limit=256 id=223 tcb=0xffff00004522a000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=32 quarantined=29 live-handles=2 prepared=1 limit=256 id=468 tcb=0xffff0000469e9000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=64 quarantined=61 live-handles=2 prepared=1 limit=256 id=952 tcb=0xffff000045355000
-AluminOS: browser-native thread-tcb stage=new-tcb success=true records-used=65 quarantined=62 live-handles=2 prepared=1 limit=256 id=965 tcb=0xffff000046c0e000

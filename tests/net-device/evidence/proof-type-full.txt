@@ -1,2 +1,0 @@
-for<'h, 'a, 'b, 'c, 'd> fn(&'h BootstrapHost, &'a aluminos_acpi::pci::PciRoot, &'b Inventory<'h>, usize, &'c VerifiedInputHandoff, &'d mut pci_device::ClaimStage) -> core::result::Result<pci_device::native::Device<'h>, aluminos_acpi::host::HostError>
-for<'h, 'a, 'b, 'c, 'd> fn(&'h BootstrapHost, &'a aluminos_acpi::pci::PciRoot, &'b Inventory<'h>, usize, &'c VerifiedNetworkHandoff, &'d mut pci_device::ClaimStage) -> core::result::Result<pci_device::native::Device<'h>, aluminos_acpi::host::HostError> {claim_network}

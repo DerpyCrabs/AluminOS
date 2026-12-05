@@ -1,4 +1,0 @@
-AluminOS: OWNED-VIEWS guarded/ro/rw/unmap/reuse=ok
-AluminOS: OWNED-VIEWS aligned=262144 bytes=12288 read/write/unmap/reuse=ok
-AluminOS: browser-native aligned-anonymous bytes=262144 alignment=262144 base=0x40000840000
-AluminOS: browser-native owned-mapping action=map requested-pages=473 live=1955 pages=111545 maps=6400

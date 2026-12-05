@@ -1,5 +1,0 @@
-{
-  "input_sha256": "2e62b88d785f8ad98643edb295c4509d1e08845da5e5ac1faca74a423814684c",
-  "output_sha256": "773797d440548f6f2a4c6dd06080b1eb833c93c80fac1f6ad1562584e61bc1f4",
-  "purpose": "one real TCP/TLS close before response; no benchmark-score acceptance"
-}

@@ -1,3 +1,0 @@
-case=Browser
-expected=Pass
-QMP/process error: diagnostic confirmed fatal halt; actual fault stack retained

@@ -1,1 +1,0 @@
-correctness checks passed for all 24 cases; 3 warmups and 21 measured trials each

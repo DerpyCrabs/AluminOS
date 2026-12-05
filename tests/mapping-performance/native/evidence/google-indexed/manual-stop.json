@@ -1,6 +1,0 @@
-{
-  "pid": 1050918,
-  "cmdline_sha256": "e2d56e70c01bd245e995a0caf941dbf5dce3c75fb735c14d6474ae763d733ba9",
-  "signal": "SIGTERM",
-  "reason": "Manual guest review complete: real Google homepage, consent rejection, keyboard search for aluminos, rendered search results and physical scrolling verified."
-}

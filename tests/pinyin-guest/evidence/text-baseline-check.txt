@@ -1,1 +1,0 @@
-text scanout: exact scene geometry/cursor and bounded text ink/decorations verified; not glyph-exact

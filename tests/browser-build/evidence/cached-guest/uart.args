@@ -1,8 +1,0 @@
--serial
-none
--chardev
-stdio,id=uart
--device
-isa-serial,chardev=uart,iobase=0x3f8,irq=4
--acpitable
-file=/tmp/aluminos-browser-cached.cmk4caJ2/target/xtask/logs/run-1793056784232782964-741815/x86_64-browser-1793056786374198042-741815/spcr.bin

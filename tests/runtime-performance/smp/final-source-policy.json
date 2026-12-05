@@ -1,9 +1,0 @@
-{
-  "runner": "spark-3",
-  "source": "/home/crab/Projects/AluminOS-runs/topology-red.wRDJvtaN/target/xtask/logs/run-1793271980792874809-2468026/source",
-  "command": "python3 scripts/arch-check.py",
-  "exit": 0,
-  "output": "arch-check: bootstrap source policy passed (not a runtime architecture audit)\n",
-  "sha256": "a94c70bfa0f03bbed4f76c23eb36151fe1d395ca9a57f0734ff704ddce5c2684",
-  "limit": "Conservative source/unsafe-budget policy, not runtime architecture proof"
-}

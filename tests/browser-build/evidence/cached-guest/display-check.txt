@@ -1,1 +1,0 @@
-final QEMU scanout: 1024x768, seven exact RGB samples verified

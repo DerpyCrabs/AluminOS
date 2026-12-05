@@ -1,9 +1,0 @@
-case=Browser
-expected=Pass
-exit=Some(0)
-timeout=false
-lifecycle=Lifecycle { shutdowns: ["host-qmp-quit"], rejected_event: false }
-display=DisplayEvidence { screenshot_checked: true, quit_requested: true, quit_acknowledged: true }
-input=InputEvidence { baseline_checked: true, commands_acknowledged: 66, final_checked: true }
-text=TextEvidence { input: InputEvidence { baseline_checked: true, commands_acknowledged: 66, final_checked: true }, preedit_checked: true, pinyin_checked: true }
-result=Ok(Pass)
