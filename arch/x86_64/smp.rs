@@ -707,7 +707,7 @@ unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
             NMI_MASKED[cpu].store(true, Ordering::Release);
             while NMI_PROBE.load(Ordering::Acquire) {
                 if NMI_TURN.load(Ordering::Acquire) == cpu {
-                    flush_cpu(cpu, boot);
+                    flush_cpu(cpu, boot, 0, 0, u64::MAX);
                     NMI_TURN.store(cpu + 1, Ordering::Release);
                 }
                 core::hint::spin_loop();
@@ -896,7 +896,7 @@ pub unsafe fn exercise(
         }
         core::hint::spin_loop();
     }
-    flush_cpu(0, boot);
+    flush_cpu(0, boot, 0, 0, u64::MAX);
     NMI_TURN.store(1, Ordering::Release);
     let start = ticks();
     while NMI_TURN.load(Ordering::Acquire) != boot.count {
@@ -1037,22 +1037,41 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
     let index = (offset / stride) as usize;
     (index < CAPACITY && CPUS[index].ready.load(Ordering::Acquire) != 0).then_some(index)
 }
-fn flush_cpu(cpu: usize, boot: &Boot) {
+fn flush_cpu(cpu: usize, boot: &Boot, range_start: u64, range_pages: u64, target_mask: u64) {
     struct Backend<'a> {
         cpu: usize,
         boot: &'a Boot,
         start: u64,
+        range_start: u64,
+        range_pages: u64,
     }
-    impl super::shootdown::Backend for Backend<'_> {
-        fn invalidate_local(&self, cpu: usize) {
+    impl Backend<'_> {
+        fn flush_local(&self, cpu: usize, allow_range: bool) {
             if cpu != self.cpu || current_cpu_index() != Some(cpu) {
                 park_after_failure();
             }
             // SAFETY: same admitted root, PGE/PCIDE excluded at admission and
-            // retained unchanged. No global or tagged translation can survive.
+            // retained unchanged. For small 4 KiB ranges on an already caught-up
+            // CPU, INVLPG invalidates every modified canonical page without
+            // discarding unrelated TLB entries.
             unsafe {
-                asm!("mov cr3, {}",in(reg)self.boot.root,options(nostack,preserves_flags));
+                if allow_range && self.range_pages > 0 && self.range_pages <= 32 {
+                    for i in 0..self.range_pages {
+                        let addr = self.range_start.wrapping_add(i.wrapping_mul(4096));
+                        asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+                    }
+                } else {
+                    asm!("mov cr3, {}", in(reg) self.boot.root, options(nostack, preserves_flags));
+                }
             }
+        }
+    }
+    impl super::shootdown::Backend for Backend<'_> {
+        fn invalidate_local(&self, cpu: usize) {
+            self.flush_local(cpu, false);
+        }
+        fn invalidate_local_range(&self, cpu: usize) {
+            self.flush_local(cpu, true);
         }
         fn notify(&self, cpu: usize) {
             // SAFETY: source owns ICR, target belongs to the immutable ready set.
@@ -1075,15 +1094,30 @@ fn flush_cpu(cpu: usize, boot: &Boot) {
             park_after_failure()
         }
     }
-    boot.tlb.flush(
+    boot.tlb.flush_masked(
         cpu,
+        target_mask,
         100_000_000,
         &Backend {
             cpu,
             boot,
             start: ticks(),
+            range_start,
+            range_pages,
         },
     );
+}
+
+pub(crate) fn flush_local_tlb() {
+    if let Some(cpu) = current_cpu_index() {
+        let root = CPUS[cpu].root.load(Ordering::Acquire);
+        if root != 0 {
+            // SAFETY: authenticated current CPU reloading its own immutable admitted CR3 root.
+            unsafe {
+                asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+            }
+        }
+    }
 }
 
 pub(crate) fn before_host_release()->bool { !PUBLISHED.load(Ordering::Acquire) }
@@ -1151,7 +1185,12 @@ impl Drop for MappingGuard {
 }
 /// Safety: caller owns the serialized verified publication boundary; root is
 /// the permanently shared admitted root, non-global and PCIDE disabled.
-pub(crate) unsafe fn invalidate(root: u64) {
+pub(crate) unsafe fn invalidate_range_masked(
+    root: u64,
+    start: u64,
+    page_count: u64,
+    target_mask: u64,
+) {
     if !mappings_active() {
         park_after_failure();
     }
@@ -1161,7 +1200,7 @@ pub(crate) unsafe fn invalidate(root: u64) {
         park_after_failure();
     }
     let cpu = current_cpu_index().unwrap_or_else(|| park_after_failure());
-    flush_cpu(cpu, boot);
+    flush_cpu(cpu, boot, start, page_count, target_mask);
 }
 
 pub(crate) fn mapping_event(acquired: bool) {

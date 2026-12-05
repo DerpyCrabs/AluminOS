@@ -217,6 +217,115 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         if mapping.kind() != MemoryKind::Normal { return Err(TableError::Mismatch); }
         self.prepare(None, Some(mapping), mapping, true, Some(hhdm))
     }
+    /// Atomically demote an exact 2 MiB (512-page) normal block leaf into a new
+    /// level-3 page table containing 512 identical 4 KiB leaves. Preserves VA->PA
+    /// translations and permissions across every page so concurrent readers never
+    /// observe a non-present window.
+    pub fn prepare_owned_demote_block<const W: usize>(
+        &mut self,
+        mapping: Mapping,
+    ) -> Result<OwnedPlan<'_, S, E, P, N, W>, TableError> {
+        self.ready()?;
+        if W < 513 {
+            return Err(TableError::Capacity);
+        }
+        if mapping.kind() != MemoryKind::Normal
+            || mapping.virtual_range().page_count() != 512
+            || mapping.virtual_range().start().get() % (512 * PAGE_SIZE) != 0
+            || mapping.physical_range().start().get() % (512 * PAGE_SIZE) != 0
+            || !self.verified.tables.manifest.contains_exact(mapping)
+        {
+            return Err(TableError::Mismatch);
+        }
+        self.verified
+            .tables
+            .manifest
+            .reserve_update(Some(mapping), Some(mapping))
+            .map_err(TableError::Manifest)?;
+        let t = &self.verified.tables;
+        if t.encoder.leaf_pages(2) != Some(512) {
+            return Err(TableError::Descriptor);
+        }
+        t.encoder
+            .validate_span(mapping.virtual_range(), mapping.physical_range())?;
+        let va0 = mapping.virtual_range().start();
+        let pa0 = mapping.physical_range().start();
+        let loc = location(&t.encoder, va0, t.root_count)?;
+        if loc.indices[3] != 0 {
+            return Err(TableError::Geometry);
+        }
+        let end_loc = location(
+            &t.encoder,
+            mapping.virtual_range().page(511).ok_or(TableError::Geometry)?,
+            t.root_count,
+        )?;
+        if end_loc.root != loc.root || end_loc.indices[..3] != loc.indices[..3] {
+            return Err(TableError::Geometry);
+        }
+        let mut table = t.roots[loc.root];
+        let mut context = t.encoder.root_context(loc.root);
+        for level in 0..2 {
+            let raw = t.store.read(table, loc.indices[level])?;
+            match t.encoder.decode(level, raw, context)? {
+                Decoded::Table { address, context: next } => {
+                    table = self.resolve(address, t.allocated)?;
+                    context = next;
+                }
+                _ => return Err(TableError::Descriptor),
+            }
+        }
+        let pd_table = table;
+        let pd_slot = loc.indices[2];
+        let pd_raw = t.store.read(pd_table, pd_slot)?;
+        let pd_decoded = t.encoder.decode(2, pd_raw, context)?;
+        OwnedPlan::<S, E, P, N, W>::check_leaf(pd_decoded, pa0, mapping)?;
+        if t.allocated >= self.capacity {
+            return Err(TableError::Capacity);
+        }
+        let child = TableId(t.allocated);
+        let child_pa = self.address(child)?;
+        let pd_value = t.encoder.encode_table(2, child_pa)?;
+        let child_context = match t.encoder.decode(2, pd_value, context)? {
+            Decoded::Table { address, context } if address == child_pa => context,
+            _ => return Err(TableError::Descriptor),
+        };
+        let needed = t.allocated + 1;
+        let mut old_blocks = [0u64; 3];
+        old_blocks[OwnedPlan::<S, E, P, N, W>::block_class(mapping)] = 1;
+        let mut plan = OwnedPlan {
+            owner: self,
+            writes: [EMPTY_WRITE; W],
+            count: 0,
+            needed,
+            spans: [0; W],
+            span_count: 0,
+            old_blocks,
+            new_blocks: [0; 3],
+            original: Some(mapping),
+            replacement: Some(mapping),
+        };
+        plan.write(pd_table, pd_slot, pd_value)?;
+        for page in 0..512u64 {
+            let pa = mapping.physical_range().page(page).ok_or(TableError::Geometry)?;
+            let value = plan
+                .owner
+                .verified
+                .tables
+                .encoder
+                .encode_leaf(pa, mapping.permissions(), mapping.kind())?;
+            let next = plan
+                .owner
+                .verified
+                .tables
+                .encoder
+                .decode(3, value, child_context)?;
+            OwnedPlan::<S, E, P, N, W>::check_leaf(next, pa, mapping)?;
+            plan.write(child, page as usize, value)?;
+            plan.spans[page as usize] = 1;
+        }
+        plan.span_count = 512;
+        Ok(plan)
+    }
     fn prepare<const W:usize>(&mut self, original:Option<Mapping>, replacement:Option<Mapping>, request:Mapping, executable_owner:bool, hhdm:Option<u64>) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
         self.ready()?;
         self.verified.tables.manifest.reserve_update(original,replacement).map_err(TableError::Manifest)?;

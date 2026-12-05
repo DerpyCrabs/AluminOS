@@ -124,7 +124,7 @@ fn autonomous_request(
         },
         ProfileMode::SingleCoreBurst => {
             if tier >= 3 {
-                0x40u64
+                0x20u64
             } else {
                 0x80u64
             }
@@ -527,7 +527,7 @@ mod tests {
         let p_sc = autonomous_request(caps, prev, true, 3, ProfileMode::SingleCoreBurst).unwrap();
         let e_sc = autonomous_request(caps, prev, true, 2, ProfileMode::SingleCoreBurst).unwrap();
         let lpe_sc = autonomous_request(caps, prev, true, 1, ProfileMode::SingleCoreBurst).unwrap();
-        assert_eq!((p_sc >> 24) & 0xff, 0x40);
+        assert_eq!((p_sc >> 24) & 0xff, 0x20);
         assert_eq!((e_sc >> 24) & 0xff, 0x80);
         assert_eq!((lpe_sc >> 24) & 0xff, 0x80);
         assert_eq!((p_sc >> 8) & 0xff, 82);

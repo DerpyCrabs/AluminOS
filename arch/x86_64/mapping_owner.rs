@@ -96,6 +96,16 @@ impl OwnedMapping {
         Ok(())
     }
 }
+pub(super) enum ChangeMode {
+    Update {
+        access: Option<Permissions>,
+        hhdm: Option<u64>,
+        flush_tlb: bool,
+        target_mask: u64,
+    },
+    DemoteBlock,
+}
+
 impl Active {
     /// Called only inside Runtime's same-owner vector/mask guard.
     pub(crate) unsafe fn map_owned_inner(
@@ -160,9 +170,14 @@ impl Active {
         for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: exact privately recorded chunks of this authentic owner.
             unsafe {
-                self.change_owned(
+                self.change_owned_inner(
                     owner.mapping(offset, owner.access)?,
-                    Some(access.permissions()),
+                    ChangeMode::Update {
+                        access: Some(access.permissions()),
+                        hhdm: None,
+                        flush_tlb: true,
+                        target_mask: u64::MAX,
+                    },
                 )
             }?;
         }
@@ -186,7 +201,17 @@ impl Active {
             for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
                 let res = owner
                     .mapping(offset, owner.access)
-                    .and_then(|m| self.change_owned_inner(m, None, None, false));
+                    .and_then(|m| {
+                        self.change_owned_inner(
+                            m,
+                            ChangeMode::Update {
+                                access: None,
+                                hhdm: None,
+                                flush_tlb: false,
+                                target_mask: u64::MAX,
+                            },
+                        )
+                    });
                 if let Err(err) = res {
                     unmap_err = Some(err);
                     break;
@@ -213,57 +238,68 @@ impl Active {
         let _remembered = self.owned_ranges.release(owner.reservation)?;
         Ok(ManuallyDrop::into_inner(owner.pages))
     }
-    #[inline(never)]
-    unsafe fn change_owned(
-        &mut self,
-        original: Mapping,
-        access: Option<Permissions>,
-    ) -> Result<(), Error> {
-        unsafe { self.change_owned_inner(original, access, None, true) }
+    unsafe fn change_owned_inner(&mut self, original: Mapping, mode: ChangeMode) -> Result<(), Error> {
+        let pages = original.virtual_range().page_count();
+        // Dispatch small leaf changes to tight stack-allocated plans so single-page
+        // VirtualProtect (RW <-> RX JIT W^X) avoids zeroing/copying a 22 KiB plan.
+        unsafe {
+            if matches!(mode, ChangeMode::DemoteBlock) || pages > 32 {
+                self.change_owned_bounded::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, mode)
+            } else if pages <= 4 {
+                self.change_owned_bounded::<4>(original, mode)
+            } else {
+                self.change_owned_bounded::<32>(original, mode)
+            }
+        }
     }
-    unsafe fn change_owned_inner(&mut self, original: Mapping, access: Option<Permissions>, hhdm: Option<u64>, flush_tlb: bool) -> Result<(), Error> {
-        // This entry is private to authentic OwnedMapping methods: no safe
-        // numeric caller can request removal/protection of kernel mappings.
+    #[inline(never)]
+    unsafe fn change_owned_bounded<const W: usize>(&mut self, original: Mapping, mode: ChangeMode) -> Result<(), Error> {
+        // This entry is private to authentic OwnedMapping/OwnedReservation methods:
+        // no safe numeric caller can request removal/protection of kernel mappings.
         self.verify_mapping_faults()?;
-        let before = mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs);
+        let before = mapping_capture_cached_mtrrs(self.mapping_snapshot);
         self.check_mapping_state(&before)?;
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
         let allocated = tables.report().table_pages;
-        let plan = match hhdm {
-            Some(offset) => tables.prepare_owned_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access, Some(offset)),
-            None => tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access),
+        let (flush_tlb, target_mask, fence_before) = match mode {
+            ChangeMode::Update { access, flush_tlb, target_mask, .. } => {
+                let mask = if access.is_some() { target_mask } else { u64::MAX };
+                (flush_tlb || access.is_some(), mask, false)
+            }
+            ChangeMode::DemoteBlock => (true, u64::MAX, true),
+        };
+        let plan = match mode {
+            ChangeMode::Update { access, hhdm: Some(offset), .. } => {
+                tables.prepare_owned_change::<W>(original, access, Some(offset))
+            }
+            ChangeMode::Update { access, hhdm: None, .. } => {
+                tables.prepare_change::<W>(original, access)
+            }
+            ChangeMode::DemoteBlock => {
+                tables.prepare_owned_demote_block::<W>(original)
+            }
         }
             .map_err(|_|"x86 incremental owned change preflight rejected")?;
-        // SAFETY: permanent exclusive stable-A/D tree; the exact checked leaf
-        // journal is broken and globally invalidated before replacements.
+        // SAFETY: permanent exclusive stable-A/D tree; for same-PA normal-memory
+        // permission updates and 2 MiB -> 4 KiB demotion, atomic in-place PTE/PDE
+        // replacement avoids transient non-present windows for concurrent readers,
+        // followed immediately by TLB invalidation (masked INVLPG for scoped live
+        // updates, full all-CPU shootdown for unmap/demote/error).
         let published=unsafe { plan.publish(|writes| {
             // SAFETY: verified same-owner leaves and checked controls, PGE and
             // PCIDE disabled. Invalidate even on failed publication. No nomem escape.
             {
-                use aluminos_memory::tables::{ExtensionWrite,TableId,TableError};
-                const W:usize=boot_store::OWNED_EXTENSION_WRITES;
-                if writes.len()>W {return Err(TableError::Capacity);}
-                let mut phase=[ExtensionWrite{table:TableId(0),table_address:PhysAddr::new(0),slot:0,expected:0,value:0};W];
-                for (dst,src)in phase.iter_mut().zip(writes){*dst=ExtensionWrite{value:0,..*src};}
-                // Preserve strict expected-word validation, break before make, and
-                // complete remote invalidation even when publication fails.
-                let broken=self.publication.replace_bounded::<W>(&phase[..writes.len()],allocated,0);
-                if flush_tlb || access.is_some() {
+                if fence_before {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                }
+                let result = self.publication.replace_bounded::<W>(writes, allocated, 0);
+                if flush_tlb || result.is_err() {
                     let range = original.virtual_range();
-                    invalidate_range(self.root, range.start().get(), range.page_count());
+                    let mask = if result.is_ok() { target_mask } else { u64::MAX };
+                    invalidate_range_masked(self.root, range.start().get(), range.page_count(), mask);
                 }
-                broken?;
-                let mut count=0;
-                for src in writes {if src.value!=0 {phase[count]=ExtensionWrite{expected:0,..*src};count+=1;}}
-                if count > 0 {
-                    // Intel SDM 4.10.4.3: non-present (P=0) PTEs written in the
-                    // break phase are never cached by x86 TLBs, so the break
-                    // shootdown above already invalidated all stale translations.
-                    self.publication.publish_bounded::<W>(&phase[..count], allocated)
-                } else {
-                    Ok(())
-                }
+                result
             }
         }) };
         let report=match published {
@@ -271,7 +307,7 @@ impl Active {
             Err(_)=>{self._tables=None;return Err("owned change publication failed; quarantined".into());}
         };
         let completed=(||->Result<(),Error>{
-            let after = mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs);
+            let after = mapping_capture_cached_mtrrs(self.mapping_snapshot);
             self.check_mapping_state(&after)?;
             if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
                 return Err("owned change controls changed".into());

@@ -1427,6 +1427,24 @@ struct Win64Process {
 }
 
 impl Win64Process {
+    /// Maintain `regions` strictly sorted by `base()` for O(log N) lookup on
+    /// `VirtualProtect`, `VirtualAlloc`, `VirtualFree`, `VirtualQuery`, and faults.
+    fn insert_region(&mut self, region: VirtualRegion) {
+        let base = region.base();
+        let pos = self.regions.partition_point(|r| r.base() < base);
+        self.regions.insert(pos, region);
+    }
+    fn find_region_idx(&self, addr: u64) -> Option<usize> {
+        let pos = self.regions.partition_point(|r| r.base() <= addr);
+        let idx = pos.checked_sub(1)?;
+        self.regions[idx].contains(addr).then_some(idx)
+    }
+    fn find_region(&self, addr: u64) -> Option<&VirtualRegion> {
+        self.find_region_idx(addr).map(|i| &self.regions[i])
+    }
+    fn find_region_mut(&mut self, addr: u64) -> Option<&mut VirtualRegion> {
+        self.find_region_idx(addr).map(|i| &mut self.regions[i])
+    }
     fn drain_stdout_lines(&mut self, force: bool) -> Vec<String> {
         let mut lines = Vec::new();
         while let Some(pos) = self.stdout_buf.iter().position(|&b| b == b'\n') {
@@ -1870,9 +1888,29 @@ struct PthreadWorkerJob {
     peb_va: u64,
 }
 
+static WIN64_CPU_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Record the current CPU as a participant in the active Win64 process's
+/// translation set. On first join, reloads local CR3 after SeqCst publication
+/// so no stale TLB entry from a prior scoped `VirtualProtect` can survive.
+fn record_win64_cpu() -> u64 {
+    if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
+        if cpu < 64 {
+            let bit = 1u64 << cpu;
+            let prev = WIN64_CPU_MASK.fetch_or(bit, Ordering::SeqCst);
+            if (prev & bit) == 0 {
+                crate::arch::smp::flush_local_tlb();
+            }
+            return prev | bit;
+        }
+    }
+    u64::MAX
+}
+
 unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
     // SAFETY: pointer came from Box::into_raw in spawn_win64_thread_ex and is consumed once here.
     let job = unsafe { Box::from_raw(arg.cast::<PthreadWorkerJob>()) };
+    let _ = record_win64_cpu();
     if let Some(gate) = &job.suspended {
         let entry = tid_wait_entry(job.tid);
         while gate.load(Ordering::Acquire) && !worker_exiting(job.tid) {
@@ -2266,6 +2304,7 @@ pub(crate) fn get_env_var_cstr(key: &str) -> *const u8 {
 }
 
 fn run_win64_worker(job: PendingWorker) {
+    let _ = record_win64_cpu();
     let stack_marker = 0u64;
     let sp = (&stack_marker as *const u64) as u64;
     let stack_base = (sp + 0x10000) & !0xfff;
@@ -2342,10 +2381,13 @@ unsafe extern "C" fn run_win64_process_thread(arg: *mut c_void) -> *mut c_void {
     let job = unsafe { Box::from_raw(arg.cast::<LaunchJob>()) };
     if let Some(env) = HOST_ENV.get() {
         prof_reset();
+        WIN64_CPU_MASK.store(0, Ordering::SeqCst);
+        let _ = record_win64_cpu();
         crate::win64_dwrite::reset();
         crate::win64_user_gdi_ext::reset();
         let start_ns = Host::now_ns(env.host);
         let run_result = run_pe_file(env, &job.path, &job.args, job.source);
+        WIN64_CPU_MASK.store(0, Ordering::SeqCst);
         crate::win64_dwrite::reset();
         crate::win64_user_gdi_ext::reset();
         match run_result {
@@ -2590,11 +2632,10 @@ fn commit_pe_backing(env: &HostEnv, res: &mut OwnedReservation, pages: usize) ->
     Ok(())
 }
 
-/// Commit backing for a PE image, mapping uniform 2 MiB-aligned `.text`
-/// (`ReadExecute`) spans as native 2 MiB huge pages so large binaries get
-/// 512x iTLB reach, while keeping section boundaries, `.rdata`, `.data`, and
-/// the IAT window 4 KiB-splittable for runtime `VirtualProtect` (e.g., Firefox
-/// `xpc::ReadOnlyPage::Write`, IAT/delay-load patching, read-only-after-init).
+/// Commit backing for a PE image, mapping uniform 2 MiB-aligned spans (`.text`,
+/// `.rdata`, `.data`) as native 2 MiB huge pages for 512x iTLB/dTLB reach.
+/// Any later 4 KiB `VirtualProtect` or `VirtualFree(MEM_DECOMMIT)` inside a
+/// huge page atomically demotes only that single 2 MiB block to 512 x 4 KiB PTEs.
 /// Returns the number of 2 MiB huge pages committed.
 fn commit_pe_backing_huge(
     env: &HostEnv,
@@ -2618,29 +2659,15 @@ fn commit_pe_backing_huge(
             preview.set_range(first, last - first, true, access_from_section(s.access()), false);
         }
     }
-    // Keep the IAT window 4 KiB-splittable in case a DLL patches IAT via VirtualProtect.
-    let iat_dir = pe.directories[12];
-    let iat_start_win = if iat_dir.size != 0 {
-        Some((iat_dir.rva as usize) / (HUGEPAGE_BYTES as usize))
-    } else {
-        None
-    };
-    let iat_end_win = if iat_dir.size != 0 {
-        Some((iat_dir.rva as usize + iat_dir.size as usize - 1) / (HUGEPAGE_BYTES as usize))
-    } else {
-        None
-    };
 
     let hp = HUGEPAGE_PAGES as usize;
     let mut page = 0usize;
     let mut huge_count = 0usize;
     while page < image_pages {
         let remain = image_pages - page;
-        let win = page / hp;
-        let overlaps_iat = matches!((iat_start_win, iat_end_win), (Some(s), Some(e)) if win >= s && win <= e);
-        if page % hp == 0 && remain >= hp && !overlaps_iat {
+        if page % hp == 0 && remain >= hp {
             let st = preview.get(page);
-            if st.end() >= page + hp && st.access == ReservationAccess::ReadExecute {
+            if st.end() >= page + hp && st.access != ReservationAccess::NoAccess {
                 if let Ok(backing) = env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES) {
                     if env.host.commit_owned_huge(res, (page as u64) * PAGE_BYTES, backing).is_ok() {
                         page += hp;
@@ -3068,7 +3095,7 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-dll-ready name={lower} base={load_base:#x} image_bytes={image_bytes}"
         ));
-        p.regions.push(VirtualRegion {
+        p.insert_region(VirtualRegion {
             backing: VirtualBacking::Reservation(image_res),
             allocation_protect: PAGE_READONLY,
             pages,
@@ -3554,7 +3581,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
             }
         };
         if let Some(p) = guard.as_mut() {
-            p.regions.push(VirtualRegion {
+            p.insert_region(VirtualRegion {
                 backing: VirtualBacking::Reservation(image_res),
                 allocation_protect: PAGE_READONLY,
                 pages,
@@ -3888,52 +3915,49 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
             STATUS_ACCESS_VIOLATION
         };
         if !is_single_step {
-            for region in &mut proc_state.regions {
-                if region.contains(fault_addr) {
-                    let page_idx = ((fault_addr - region.base()) / PAGE_BYTES) as usize;
-                    let state = region.pages.get(page_idx);
-                    if state.committed && !state.guard && region.lazy_chunks.is_some() {
-                        let chunk_idx = ((fault_addr - region.base()) / LAZY_CHUNK_BYTES) as usize;
-                        match commit_lazy_chunk(env, region, chunk_idx, true) {
-                            LazyCommit::NewlyCommitted => {
-                                PROF_LAZY_FAULTS.fetch_add(1, Ordering::Relaxed);
+            if let Some(region) = proc_state.find_region_mut(fault_addr) {
+                let page_idx = ((fault_addr - region.base()) / PAGE_BYTES) as usize;
+                let state = region.pages.get(page_idx);
+                if state.committed && !state.guard && region.lazy_chunks.is_some() {
+                    let chunk_idx = ((fault_addr - region.base()) / LAZY_CHUNK_BYTES) as usize;
+                    match commit_lazy_chunk(env, region, chunk_idx, true) {
+                        LazyCommit::NewlyCommitted => {
+                            PROF_LAZY_FAULTS.fetch_add(1, Ordering::Relaxed);
+                            return 1;
+                        }
+                        LazyCommit::AlreadyCommitted => {
+                            let access_ok = match state.access {
+                                ReservationAccess::ReadWrite => !exec_flag,
+                                ReservationAccess::ReadOnly => write_flag == 0 && !exec_flag,
+                                ReservationAccess::ReadExecute => write_flag == 0,
+                                ReservationAccess::NoAccess => false,
+                            };
+                            if access_ok {
                                 return 1;
                             }
-                            LazyCommit::AlreadyCommitted => {
-                                let access_ok = match state.access {
-                                    ReservationAccess::ReadWrite => !exec_flag,
-                                    ReservationAccess::ReadOnly => write_flag == 0 && !exec_flag,
-                                    ReservationAccess::ReadExecute => write_flag == 0,
-                                    ReservationAccess::NoAccess => false,
-                                };
-                                if access_ok {
-                                    return 1;
-                                }
-                            }
-                            LazyCommit::Failed => {}
+                        }
+                        LazyCommit::Failed => {}
+                    }
+                }
+                if state.guard && state.committed {
+                    if region.pages.prepare_update().is_err() { return 0; }
+                    let base_access = state.access;
+                    if let VirtualBacking::Reservation(ref mut res) = region.backing {
+                        if env
+                            .host
+                            .protect_reserved(
+                                res,
+                                (page_idx as u64) * PAGE_BYTES,
+                                PAGE_BYTES,
+                                base_access,
+                            )
+                            .is_err()
+                        {
+                            return 0;
                         }
                     }
-                    if state.guard && state.committed {
-                        if region.pages.prepare_update().is_err() { return 0; }
-                        let base_access = state.access;
-                        if let VirtualBacking::Reservation(ref mut res) = region.backing {
-                            if env
-                                .host
-                                .protect_reserved(
-                                    res,
-                                    (page_idx as u64) * PAGE_BYTES,
-                                    PAGE_BYTES,
-                                    base_access,
-                                )
-                                .is_err()
-                            {
-                                return 0;
-                            }
-                        }
-                        region.pages.set_range(page_idx, 1, true, base_access, false);
-                        code = STATUS_GUARD_PAGE_VIOLATION;
-                    }
-                    break;
+                    region.pages.set_range(page_idx, 1, true, base_access, false);
+                    code = STATUS_GUARD_PAGE_VIOLATION;
                 }
             }
         }
@@ -6331,7 +6355,7 @@ fn win32_virtual_alloc(
                             if let Some(proc_state) = ACTIVE.lock().as_mut() {
                                 if proc_state.regions.try_reserve(1).is_ok() {
                                     LAZY_REGIONS_COUNT.fetch_add(1, Ordering::Release);
-                                    proc_state.regions.push(VirtualRegion {
+                                    proc_state.insert_region(VirtualRegion {
                                         backing: VirtualBacking::Reservation(res),
                                         allocation_protect: protect,
                                         pages,
@@ -6381,7 +6405,7 @@ fn win32_virtual_alloc(
                             region.allocation_protect = protect;
                             region.pages.reset_committed_rw(page_count);
                             let base = region.base();
-                            proc_state.regions.push(region);
+                            proc_state.insert_region(region);
                             Some((base, zero_len))
                         } else {
                             None
@@ -6429,7 +6453,7 @@ fn win32_virtual_alloc(
                             if let Some(proc_state) = ACTIVE.lock().as_mut() {
                                 if proc_state.regions.try_reserve(1).is_ok() {
                                     PROF_VA_HUGE.fetch_add(1, Ordering::Relaxed);
-                                    proc_state.regions.push(VirtualRegion {
+                                    proc_state.insert_region(VirtualRegion {
                                         backing,
                                         allocation_protect: protect,
                                         pages: pages_map,
@@ -6530,7 +6554,7 @@ fn win32_virtual_alloc(
                         if let Ok(r) = env.host.retire_reserved(res) { r.release(); }
                         return 0;
                     }
-                    proc_state.regions.push(VirtualRegion {
+                    proc_state.insert_region(VirtualRegion {
                         backing: VirtualBacking::Reservation(res),
                         allocation_protect: protect,
                         pages,
@@ -6561,7 +6585,7 @@ fn win32_virtual_alloc(
                 let Some(proc_state) = lock.as_mut() else {
                     return 0;
                 };
-                let Some(region) = proc_state.regions.iter_mut().find(|r| r.contains(page_start))
+                let Some(region) = proc_state.find_region_mut(page_start)
                 else {
                     return 0;
                 };
@@ -6671,9 +6695,8 @@ fn win32_virtual_free(address: u64, size: usize, free_type: u32) -> i32 {
             if (free_type & MEM_RELEASE) != 0 {
                 PROF_VFREE.fetch_add(1, Ordering::Relaxed);
                 let Some(pos) = proc_state
-                    .regions
-                    .iter()
-                    .position(|r| r.base() == address && r.base() != proc_state.image_base)
+                    .find_region_idx(address)
+                    .filter(|&i| proc_state.regions[i].base() == address && address != proc_state.image_base)
                 else {
                     return 0;
                 };
@@ -6722,7 +6745,7 @@ fn win32_virtual_free(address: u64, size: usize, free_type: u32) -> i32 {
             } else if (free_type & MEM_DECOMMIT) != 0 && size > 0 {
                 let page_start = address & !(PAGE_BYTES - 1);
                 let Some(end_address) = address.checked_add(size as u64) else { return 0 };
-                let Some(region) = proc_state.regions.iter_mut().find(|r| r.contains(page_start))
+                let Some(region) = proc_state.find_region_mut(page_start)
                 else {
                     return 0;
                 };
@@ -6793,7 +6816,7 @@ fn win32_virtual_protect(
             let Some(proc_state) = lock.as_mut() else {
                 return 0;
             };
-            let Some(region) = proc_state.regions.iter_mut().find(|r| r.contains(page_start))
+            let Some(region) = proc_state.find_region_mut(page_start)
             else {
                 return 0;
             };
@@ -6823,25 +6846,29 @@ fn win32_virtual_protect(
                 }
             }
             let mut idx = first;
+            let cpu_mask = record_win64_cpu();
             while idx < last {
                 let old = region.pages.get(idx);
+                let old_eff = if old.guard { ReservationAccess::NoAccess } else { old.access };
                 let access = effective(old.access);
                 let end = old.end().min(last);
                 if region.pages.prepare_update().is_err() { return 0; }
-                match &mut region.backing {
-                    VirtualBacking::Reservation(res) => {
-                        if env.host.protect_reserved(res, idx as u64 * PAGE_BYTES,
-                            (end - idx) as u64 * PAGE_BYTES, access).is_err()
-                        {
-                            return 0;
+                if old_eff != access {
+                    match &mut region.backing {
+                        VirtualBacking::Reservation(res) => {
+                            if env.host.protect_reserved_masked(res, idx as u64 * PAGE_BYTES,
+                                (end - idx) as u64 * PAGE_BYTES, access, cpu_mask).is_err()
+                            {
+                                return 0;
+                            }
+                            if access != ReservationAccess::ReadWrite {
+                                region.rw_only = false;
+                            }
                         }
-                        if access != ReservationAccess::ReadWrite {
-                            region.rw_only = false;
-                        }
-                    }
-                    VirtualBacking::Huge(_) => {
-                        if access != ReservationAccess::ReadWrite {
-                            return 0;
+                        VirtualBacking::Huge(_) => {
+                            if access != ReservationAccess::ReadWrite {
+                                return 0;
+                            }
                         }
                     }
                 }
@@ -12028,7 +12055,7 @@ fn seh_addr_readable(p: &Win64Process, teb: u64, addr: u64, len: usize) -> bool 
     {
         return true;
     }
-    if let Some(r) = p.regions.iter().find(|r| r.contains(addr)) {
+    if let Some(r) = p.find_region(addr) {
         if !r.contains(end - 1) {
             return false;
         }

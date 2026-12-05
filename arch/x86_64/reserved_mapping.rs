@@ -40,16 +40,65 @@ pub struct OwnedReservation {
 impl OwnedReservation {
     pub fn address(&self) -> u64 { self.span.start() }
     pub fn bytes(&self) -> u64 { self.span.end() - self.span.start() }
+    fn split_chunk_at(&mut self, index: usize, boundary: u64) -> Result<(), &'static str> {
+        let chunk = &mut self.committed[index];
+        let pages = chunk.pages.split_off((boundary - chunk.offset) / PAGE_SIZE).map_err(|_| "decommit backing metadata")?;
+        let access = chunk.access;
+        let huge = chunk.huge;
+        self.committed.insert(index + 1, Commitment { access, offset: boundary, pages: ManuallyDrop::new(pages), huge });
+        Ok(())
+    }
     /// Pins may span adjacent committed extents, never a vacant gap.
     pub fn contains_committed(&self, offset: u64, bytes: u64) -> bool {
         let Some(end) = offset.checked_add(bytes) else { return false; };
         if !self.healthy || bytes == 0 || end > self.bytes() { return false; }
+        let mut idx = self.committed.partition_point(|c| c.offset + c.bytes() <= offset);
         let mut cursor = offset;
         while cursor < end {
-            let Some(chunk) = self.committed.iter().find(|c| c.offset <= cursor && cursor < c.offset + c.bytes()) else { return false; };
+            let Some(chunk) = self.committed.get(idx) else { return false; };
+            if chunk.offset > cursor { return false; }
             cursor = chunk.offset + chunk.bytes();
+            idx += 1;
         }
         true
+    }
+    /// Isolate any single 2 MiB huge commitments whose interior is cut by
+    /// `offset` or `offset + bytes` at a non-2 MiB boundary, returning their
+    /// offsets so the caller can demote them to 4 KiB PTEs before `prepare_protect`.
+    /// Runs outside `MappingGuard` so `Pages::split_off` never nests locks.
+    pub(crate) fn isolate_huge_blocks(&mut self, offset: u64, bytes: u64) -> Result<([Option<u64>; 2], usize), &'static str> {
+        if (offset | bytes) % PAGE_SIZE != 0 || !self.contains_committed(offset, bytes) {
+            return Err("decommit range not fully committed");
+        }
+        let mut blocks = [None; 2];
+        let mut count = 0usize;
+        self.committed.try_reserve(4).map_err(|_| "huge split metadata allocation")?;
+        for boundary in [offset, offset + bytes] {
+            let idx = self.committed.partition_point(|c| c.offset + c.bytes() <= boundary);
+            if let Some(chunk) = self.committed.get(idx) {
+                if chunk.offset < boundary
+                    && boundary < chunk.offset + chunk.bytes()
+                    && chunk.huge
+                    && (boundary - chunk.offset) % HUGEPAGE_BYTES != 0
+                {
+                    let h_start = chunk.offset + ((boundary - chunk.offset) / HUGEPAGE_BYTES) * HUGEPAGE_BYTES;
+                    let h_end = h_start + HUGEPAGE_BYTES;
+                    let mut cur_idx = idx;
+                    if chunk.offset < h_start {
+                        self.split_chunk_at(cur_idx, h_start)?;
+                        cur_idx += 1;
+                    }
+                    if h_end < self.committed[cur_idx].offset + self.committed[cur_idx].bytes() {
+                        self.split_chunk_at(cur_idx, h_end)?;
+                    }
+                    if !blocks[..count].contains(&Some(h_start)) {
+                        blocks[count] = Some(h_start);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok((blocks, count))
     }
     /// Partition backing before the table lock. Failure may leave finer extents,
     /// but never changes coverage or releases pages. All new metadata is prepared
@@ -60,15 +109,14 @@ impl OwnedReservation {
         }
         self.committed.try_reserve(2).map_err(|_| "decommit metadata allocation")?;
         for boundary in [offset, offset + bytes] {
-            if let Some(index) = self.committed.iter().position(|c| c.offset < boundary && boundary < c.offset + c.bytes()) {
-                let chunk = &mut self.committed[index];
-                if chunk.huge && (boundary - chunk.offset) % HUGEPAGE_BYTES != 0 {
-                    return Err("cannot split huge reservation commitment");
+            let idx = self.committed.partition_point(|c| c.offset + c.bytes() <= boundary);
+            if let Some(chunk) = self.committed.get(idx) {
+                if chunk.offset < boundary && boundary < chunk.offset + chunk.bytes() {
+                    if chunk.huge && (boundary - chunk.offset) % HUGEPAGE_BYTES != 0 {
+                        return Err("cannot split huge reservation commitment");
+                    }
+                    self.split_chunk_at(idx, boundary)?;
                 }
-                let pages = chunk.pages.split_off((boundary - chunk.offset) / PAGE_SIZE).map_err(|_| "decommit backing metadata")?;
-                let access = chunk.access;
-                let huge = chunk.huge;
-                self.committed.push(Commitment { access, offset: boundary, pages: ManuallyDrop::new(pages), huge });
             }
         }
         Ok(())
@@ -76,8 +124,13 @@ impl OwnedReservation {
     pub(crate) fn prepare_decommit(&mut self, offset: u64, bytes: u64) -> Result<RetiredReservation, &'static str> {
         self.prepare_protect(offset, bytes)?;
         let mut retired = RetiredReservation { committed: Vec::new() };
-        retired.committed.try_reserve(self.committed.iter().filter(|c| c.offset >= offset && c.offset < offset + bytes).count())
-            .map_err(|_| "decommit retirement metadata")?;
+        let start_idx = self.committed.partition_point(|c| c.offset < offset);
+        let end = offset + bytes;
+        let mut count = 0usize;
+        while start_idx + count < self.committed.len() && self.committed[start_idx + count].offset < end {
+            count += 1;
+        }
+        retired.committed.try_reserve(count).map_err(|_| "decommit retirement metadata")?;
         Ok(retired)
     }
     pub fn can_commit(&self, offset: u64, bytes: u64) -> bool {
@@ -85,8 +138,11 @@ impl OwnedReservation {
         if !self.healthy || bytes == 0 || (offset | bytes) % PAGE_SIZE != 0 || end > self.bytes() {
             return false;
         }
-        if self.committed.iter().any(|c| offset < c.offset + c.bytes() && c.offset < end) {
-            return false;
+        let idx = self.committed.partition_point(|c| c.offset + c.bytes() <= offset);
+        if let Some(chunk) = self.committed.get(idx) {
+            if chunk.offset < end {
+                return false;
+            }
         }
         true
     }
@@ -169,13 +225,42 @@ impl Active {
         // quarantines both the capability and its physical pages, even on Drop.
         if owner.committed.len() == owner.committed.capacity() { return Err("commit slot not prepared"); }
         owner.healthy = false;
-        owner.committed.push(Commitment { access: ReservationAccess::ReadWrite, offset, pages: ManuallyDrop::new(pages), huge });
-        let chunk = owner.committed.last().ok_or("commit slot absent")?;
+        let pos = owner.committed.partition_point(|c| c.offset < offset);
+        owner.committed.insert(pos, Commitment { access: ReservationAccess::ReadWrite, offset, pages: ManuallyDrop::new(pages), huge });
+        let chunk = &owner.committed[pos];
         for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
+            let m = chunk.mapping(owner.address(), at, Permissions::ReadWrite)?;
             // SAFETY: prepared disjoint subrange of this authentic reservation;
             // retained initialized Pages and exclusive table publication guard.
-            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(
-                chunk.mapping(owner.address(), at, Permissions::ReadWrite)?, true, None) }.map_err(|_| "reservation commit publication failed")?;
+            unsafe {
+                self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(m, true, None)
+            }.map_err(|_| "reservation commit publication failed")?;
+        }
+        owner.healthy = true;
+        Ok(())
+    }
+    /// Atomically demote isolated single-2MiB huge commitments to 512 x 4 KiB
+    /// PTEs inside the shared table transaction so subsequent 4 KiB splits can
+    /// proceed without unmapping live pages.
+    pub(crate) fn demote_huge_blocks_inner(&mut self, owner: &mut OwnedReservation,
+        blocks: &[Option<u64>; 2], count: usize) -> Result<(), &'static str> {
+        owner.check(self)?;
+        let base = owner.address();
+        owner.healthy = false;
+        for &blk_opt in &blocks[..count] {
+            let Some(blk_off) = blk_opt else { continue; };
+            let idx = owner.committed.partition_point(|c| c.offset < blk_off);
+            let Some(chunk) = owner.committed.get_mut(idx) else { return Err("huge demote slot absent"); };
+            if chunk.offset != blk_off || !chunk.huge || chunk.bytes() != HUGEPAGE_BYTES {
+                return Err("huge demote geometry mismatch");
+            }
+            if let Some(old) = chunk.access.permissions() {
+                // SAFETY: exclusive table transaction; replaces 2 MiB leaf PDE with
+                // pre-populated 4 KiB PT of identical translations + global shootdown.
+                unsafe { self.change_owned_inner(chunk.mapping(base, 0, old)?, ChangeMode::DemoteBlock) }
+                    .map_err(|_| "huge reservation demotion failed")?;
+            }
+            chunk.huge = false;
         }
         owner.healthy = true;
         Ok(())
@@ -183,23 +268,36 @@ impl Active {
     /// # Safety
     /// The caller holds the shared publication transaction and excludes accesses.
     pub(crate) unsafe fn protect_committed_inner(&mut self, owner: &mut OwnedReservation,
-        offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), &'static str> {
+        offset: u64, bytes: u64, access: ReservationAccess, target_mask: u64) -> Result<(), &'static str> {
         owner.check(self)?;
         if !owner.contains_committed(offset, bytes) { return Err("uncommitted protection range"); }
         let base = owner.address();
         let end = offset + bytes;
         owner.healthy = false;
-        for chunk in owner.committed.iter_mut().filter(|c| c.offset < end && offset < c.offset + c.bytes()) {
+        let start_idx = owner.committed.partition_point(|c| c.offset + c.bytes() <= offset);
+        for chunk in &mut owner.committed[start_idx..] {
+            if chunk.offset >= end { break; }
             if chunk.offset < offset || chunk.offset + chunk.bytes() > end { return Err("protection range not partitioned"); }
             if chunk.access == access { continue; }
             let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
             for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
-                if let Some(old) = chunk.access.permissions() {
-                    unsafe { self.change_owned_inner(chunk.mapping(base, at, old)?, access.permissions(), Some(hhdm), true) }
-                        .map_err(|_| "reservation protection publication failed")?;
-                } else if let Some(new) = access.permissions() {
-                    unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(
-                        chunk.mapping(base, at, new)?, true, Some(hhdm)) }.map_err(|_| "reservation remap failed")?;
+                unsafe {
+                    if let Some(old) = chunk.access.permissions() {
+                        let mask = if access.permissions().is_some() { target_mask } else { u64::MAX };
+                        self.change_owned_inner(
+                            chunk.mapping(base, at, old)?,
+                            ChangeMode::Update {
+                                access: access.permissions(),
+                                hhdm: Some(hhdm),
+                                flush_tlb: true,
+                                target_mask: mask,
+                            },
+                        ).map_err(|_| "reservation protection publication failed")?;
+                    } else if let Some(new) = access.permissions() {
+                        let m = chunk.mapping(base, at, new)?;
+                        self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(m, true, Some(hhdm))
+                            .map_err(|_| "reservation remap failed")?;
+                    }
                 }
             }
             chunk.access = access;
@@ -215,29 +313,40 @@ impl Active {
         owner.check(self)?;
         if !owner.contains_committed(offset, bytes) { return Err("decommit coverage changed"); }
         let end = offset.checked_add(bytes).ok_or("decommit overflow")?;
-        let count = owner.committed.iter().filter(|c| c.offset >= offset && c.offset < end).count();
+        let start_idx = owner.committed.partition_point(|c| c.offset < offset);
+        let mut end_idx = start_idx;
+        while end_idx < owner.committed.len() && owner.committed[end_idx].offset < end {
+            end_idx += 1;
+        }
+        let count = end_idx - start_idx;
         if count == 0 || retired.committed.capacity() < count { return Err("decommit not prepared"); }
         owner.healthy = false;
-        for chunk in owner.committed.iter().filter(|c| c.offset >= offset && c.offset < end) {
+        for chunk in &owner.committed[start_idx..end_idx] {
             if chunk.offset + chunk.bytes() > end { return Err("decommit partition mismatch"); }
             for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
                 // SAFETY: retained backing and exact owned extent; this completes
                 // all-CPU invalidation before any backing may become reusable.
                 let Some(old) = chunk.access.permissions() else { break; };
                 let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
-                unsafe { self.change_owned_inner(chunk.mapping(owner.address(), at, old)?, None, Some(hhdm), true) }
-                    .map_err(|_| "decommit publication failed")?;
+                unsafe {
+                    self.change_owned_inner(
+                        chunk.mapping(owner.address(), at, old)?,
+                        ChangeMode::Update {
+                            access: None,
+                            hhdm: Some(hhdm),
+                            flush_tlb: true,
+                            target_mask: u64::MAX,
+                        },
+                    )
+                }.map_err(|_| "decommit publication failed")?;
             }
         }
         let range = VirtRange::new(VirtAddr::new(owner.address() + offset), bytes).map_err(|_| "decommit range")?;
         if !self._tables.as_ref().ok_or("decommit tables absent")?.intentions_vacant(range).map_err(|_| "decommit inspection")? {
             return Err("decommitted range not vacant");
         }
-        let mut i = 0;
-        while i < owner.committed.len() {
-            if owner.committed[i].offset >= offset && owner.committed[i].offset < end {
-                retired.committed.push(owner.committed.swap_remove(i));
-            } else { i += 1; }
+        for chunk in owner.committed.drain(start_idx..end_idx) {
+            retired.committed.push(chunk);
         }
         owner.healthy = true;
         Ok(retired)
@@ -251,11 +360,21 @@ impl Active {
         owner.healthy = false;
         for chunk in &owner.committed {
             for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
-                // SAFETY: exact retained owned mapping; change_owned completes
-                // broadcast BBM invalidation and root verification before return.
+                // SAFETY: exact retained owned mapping; change_owned_inner completes
+                // broadcast invalidation and root verification before return.
                 let Some(old) = chunk.access.permissions() else { break; };
                 let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
-                unsafe { self.change_owned_inner(chunk.mapping(owner.address(), at, old)?, None, Some(hhdm), true) }.map_err(|_| "reservation retirement publication failed")?;
+                unsafe {
+                    self.change_owned_inner(
+                        chunk.mapping(owner.address(), at, old)?,
+                        ChangeMode::Update {
+                            access: None,
+                            hhdm: Some(hhdm),
+                            flush_tlb: true,
+                            target_mask: u64::MAX,
+                        },
+                    )
+                }.map_err(|_| "reservation retirement publication failed")?;
             }
         }
         let range = VirtRange::new(VirtAddr::new(owner.address()), owner.bytes()).map_err(|_| "reservation retirement range")?;

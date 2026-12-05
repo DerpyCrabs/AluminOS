@@ -294,3 +294,34 @@ fn executable_reservation_exempts_only_its_direct_ram_alias() {
     }
     owner.audit().unwrap();
 }
+
+#[test]
+fn demote_2mib_block_to_512_4kib_pages_preserves_translations_and_allows_subpage_protect() {
+    use Permissions::{ReadOnly, ReadWrite};
+    let huge = mapping(0x4000_0000, 0x2000_0000, 512, ReadOnly);
+    let (mut owner, mut store) = fixture(x86().with_owned_blocks(), 64, mapping(0x0020_0000, 0x0020_0000, 1, ReadOnly));
+    let before_report = publish(owner.prepare_extension::<8>(huge).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert_eq!(before_report.block_read_only, 1);
+    assert_eq!(before_report.block_leaves, 1);
+    let tables_before = before_report.table_pages;
+
+    let plan = owner.prepare_owned_demote_block::<520>(huge).unwrap();
+    // Only the single L2 PDE is a reachable publication write; the 512 4 KiB
+    // PTEs are populated into the fresh L3 PT before the PDE swap.
+    assert_eq!(plan.publication_writes().count(), 1);
+    let after_report = publish(plan, |w| apply(&mut store, w)).unwrap();
+    assert_eq!(after_report.block_read_only, 0);
+    assert_eq!(after_report.block_leaves, 0);
+    assert_eq!(after_report.table_pages, tables_before + 1);
+    assert!(owner.covers(huge));
+    owner.audit().unwrap();
+
+    // Now isolate and protect a single 4 KiB page inside the demoted 2 MiB span.
+    let sub = mapping(0x4000_0000 + 7 * 4096, 0x2000_0000 + 7 * 4096, 1, ReadOnly);
+    owner.isolate_owned_intention(sub).unwrap();
+    publish(owner.prepare_change::<1>(sub, Some(ReadWrite)).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert!(owner.covers(mapping(0x4000_0000 + 7 * 4096, 0x2000_0000 + 7 * 4096, 1, ReadWrite)));
+    assert!(owner.covers(mapping(0x4000_0000, 0x2000_0000, 7, ReadOnly)));
+    assert!(owner.covers(mapping(0x4000_0000 + 8 * 4096, 0x2000_0000 + 8 * 4096, 504, ReadOnly)));
+    owner.audit().unwrap();
+}

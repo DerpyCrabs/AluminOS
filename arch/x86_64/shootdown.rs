@@ -23,6 +23,12 @@ pub(crate) fn diag_state() -> (bool, u64, u64) {
 /// by the root policy. IRQ service must not take the mapping owner's lock.
 pub(crate) trait Backend {
     fn invalidate_local(&self, cpu: usize);
+    /// Range-scoped local invalidation (e.g. `invlpg` for small 4 KiB ranges)
+    /// used only when `cpu` is already caught up to the previous global epoch.
+    /// Defaults to full local invalidation.
+    fn invalidate_local_range(&self, cpu: usize) {
+        self.invalidate_local(cpu);
+    }
     fn notify(&self, cpu: usize);
     /// Return true when `cpu` is parked in idle with lazy TLB invalidation
     /// armed (it will reload CR3 on wakeup if `epoch != acknowledged[cpu]`).
@@ -61,6 +67,7 @@ impl Shootdown {
     /// Called by the authenticated destination's bounded IPI handler. No locks,
     /// allocation, scheduler access or foreign callbacks. Local IRQ serialization
     /// must exclude two handlers servicing this same CPU simultaneously.
+    #[cfg(test)]
     pub(crate) fn service(&self, cpu: usize, backend: &impl Backend) {
         assert!(cpu < self.count);
         let epoch = self.epoch.load(Ordering::Acquire);
@@ -76,7 +83,23 @@ impl Shootdown {
     /// possible translation holders participate, including the initiating CPU.
     /// The adapter must keep remote IPI service possible even when a remote CPU
     /// waits for the mapping lock with ordinary device IRQs masked.
+    #[cfg(test)]
     pub(crate) fn flush(&self, current: usize, budget: usize, backend: &impl Backend) {
+        self.flush_masked(current, u64::MAX, budget, backend);
+    }
+    /// Like `flush`, but restricts remote invalidation to CPUs present in
+    /// `target_mask`. Callers may pass a narrow `target_mask` ONLY for live
+    /// present->present permission updates where CPUs outside `target_mask` are
+    /// proven never to hold translations for the affected VA range (and flush
+    /// locally before joining the mask). Unmaps/decommits/retires MUST pass
+    /// `u64::MAX`.
+    pub(crate) fn flush_masked(
+        &self,
+        current: usize,
+        target_mask: u64,
+        budget: usize,
+        backend: &impl Backend,
+    ) {
         if current >= self.count || budget == 0 {
             backend.fatal("invalid shootdown admission");
         }
@@ -87,21 +110,42 @@ impl Shootdown {
         {
             backend.fatal("overlapping shootdown transaction");
         }
-        let Some(epoch) = self.epoch.load(Ordering::Acquire).checked_add(1) else {
+        let valid_mask = if self.count >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.count) - 1
+        };
+        let peer_mask = (target_mask & valid_mask) & !(1u64 << current);
+        if target_mask != u64::MAX && peer_mask == 0 {
+            // Sole participating CPU in a scoped mask: invalidate locally
+            // without bumping the global epoch or sending any remote NMI.
+            backend.invalidate_local_range(current);
+            self.busy.store(false, Ordering::Release);
+            return;
+        }
+        let prev_epoch = self.epoch.load(Ordering::Acquire);
+        let Some(epoch) = prev_epoch.checked_add(1) else {
             backend.fatal("shootdown epoch exhausted");
         };
+        let caught_up = self.acknowledged[current].load(Ordering::Acquire) == prev_epoch;
         // Publishes the owner's descriptor writes to every destination handler.
         // SeqCst pairs with idle CPUs' SeqCst lazy-flag transition (Dekker).
         DIAG_BUSY.store(true, Ordering::Relaxed);
         DIAG_EPOCH.store(epoch, Ordering::Relaxed);
         self.epoch.store(epoch, Ordering::SeqCst);
-        self.service(current, backend);
+        if caught_up {
+            backend.invalidate_local_range(current);
+        } else {
+            backend.invalidate_local(current);
+        }
+        self.acknowledged[current].store(epoch, Ordering::Release);
         let mut awaited = [false; CAPACITY];
         let mut awaited_mask = 0u64;
         for cpu in 0..self.count {
-            if cpu != current && !backend.is_lazy(cpu) {
+            let bit = 1u64 << cpu;
+            if (peer_mask & bit) != 0 && !backend.is_lazy(cpu) {
                 awaited[cpu] = true;
-                awaited_mask |= 1u64 << cpu;
+                awaited_mask |= bit;
                 backend.notify(cpu);
             }
         }
@@ -370,5 +414,75 @@ mod tests {
         protocol.service(1, &model);
         assert_eq!(ack.load(Ordering::Acquire), ep.load(Ordering::SeqCst));
         assert_eq!(model.flushed[1].load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn masked_flush_skips_unmasked_cpus_and_uses_range_invalidation() {
+        use core::sync::atomic::AtomicUsize;
+        struct MaskModel<'a> {
+            protocol: &'a Shootdown,
+            lazy: [AtomicBool; 4],
+            notified: [AtomicUsize; 4],
+            full_flushed: [AtomicUsize; 4],
+            range_flushed: [AtomicUsize; 4],
+        }
+        impl Backend for MaskModel<'_> {
+            fn invalidate_local(&self, cpu: usize) {
+                self.full_flushed[cpu].fetch_add(1, Ordering::Relaxed);
+            }
+            fn invalidate_local_range(&self, cpu: usize) {
+                self.range_flushed[cpu].fetch_add(1, Ordering::Relaxed);
+            }
+            fn notify(&self, cpu: usize) {
+                self.notified[cpu].fetch_add(1, Ordering::Relaxed);
+                self.protocol.service(cpu, self);
+            }
+            fn is_lazy(&self, cpu: usize) -> bool {
+                self.lazy[cpu].load(Ordering::SeqCst)
+            }
+            fn poll(&self) {}
+            fn fatal(&self, reason: &'static str) -> ! {
+                panic!("{reason}")
+            }
+        }
+        let protocol = Shootdown::new(4);
+        let model = MaskModel {
+            protocol: &protocol,
+            lazy: [
+                AtomicBool::new(false), // CPU 0 awake (host)
+                AtomicBool::new(false), // CPU 1 awake (non-participant)
+                AtomicBool::new(false), // CPU 2 awake (Win64 main)
+                AtomicBool::new(true),  // CPU 3 lazy (Win64 worker)
+            ],
+            notified: [const { AtomicUsize::new(0) }; 4],
+            full_flushed: [const { AtomicUsize::new(0) }; 4],
+            range_flushed: [const { AtomicUsize::new(0) }; 4],
+        };
+        // Sole CPU 2 in mask: zero epoch bump, zero NMI, range invalidation only.
+        protocol.flush_masked(2, 1u64 << 2, 10, &model);
+        assert_eq!(protocol.epoch.load(Ordering::Acquire), 0);
+        assert_eq!(model.range_flushed[2].load(Ordering::Relaxed), 1);
+        assert_eq!(model.full_flushed[2].load(Ordering::Relaxed), 0);
+        for cpu in 0..4 {
+            assert_eq!(model.notified[cpu].load(Ordering::Relaxed), 0);
+        }
+        // Mask {2, 3} where 3 is lazy and 0, 1 are awake: bumps epoch for lazy CPU 3,
+        // sends ZERO NMIs to CPU 0/1/3, and uses range invalidation on caught-up CPU 2.
+        protocol.flush_masked(2, (1u64 << 2) | (1u64 << 3), 10, &model);
+        assert_eq!(protocol.epoch.load(Ordering::Acquire), 1);
+        assert_eq!(model.range_flushed[2].load(Ordering::Relaxed), 2);
+        assert_eq!(model.full_flushed[2].load(Ordering::Relaxed), 0);
+        for cpu in 0..4 {
+            assert_eq!(model.notified[cpu].load(Ordering::Relaxed), 0);
+        }
+        // Now CPU 0 (which lagged epoch 1) runs a full flush: must fall back to full
+        // invalidate_local on CPU 0 and notify awake peers 1 and 2 (not lazy 3).
+        protocol.flush(0, 10, &model);
+        assert_eq!(protocol.epoch.load(Ordering::Acquire), 2);
+        assert_eq!(model.full_flushed[0].load(Ordering::Relaxed), 1);
+        assert_eq!(model.range_flushed[0].load(Ordering::Relaxed), 0);
+        assert_eq!(model.notified[1].load(Ordering::Relaxed), 1);
+        assert_eq!(model.notified[2].load(Ordering::Relaxed), 1);
+        assert_eq!(model.notified[3].load(Ordering::Relaxed), 0);
     }
 }

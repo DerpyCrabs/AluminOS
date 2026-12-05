@@ -65,7 +65,34 @@ impl HostMappings {
         }
         Err(Error::OwnedMemory("table capacity retries exhausted".into()))
     }
-    pub(crate) fn protect_reservation(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), Error> {
+    fn demote_huge_boundaries(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<(), Error> {
+        let (blocks, count) = owner.isolate_huge_blocks(offset, bytes)
+            .map_err(|error| Error::OwnedMemory(error.into()))?;
+        if count == 0 {
+            return Ok(());
+        }
+        for _ in 0..8 {
+            self.ensure_table_capacity(count)?;
+            let result = self.transaction_checked(|err: &(Error, bool)| err.1, |active| {
+                if active.table_headroom() < count {
+                    return Err((Error::OwnedMemory("table capacity retry".into()), false));
+                }
+                let res = active.demote_huge_blocks_inner(owner, &blocks, count)
+                    .map_err(|error| (Error::OwnedMemory(error.into()), true));
+                self.active.set_table_pages(active.report().table_pages);
+                res
+            })?;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(owner::Error::Poisoned) => return Err(Error::Poisoned),
+                Err(owner::Error::Operation((_, false))) => continue,
+                Err(owner::Error::Operation((error, true))) => return Err(error),
+            }
+        }
+        Err(Error::OwnedMemory("table capacity retries exhausted".into()))
+    }
+    pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: u64) -> Result<(), Error> {
+        self.demote_huge_boundaries(owner, offset, bytes)?;
         owner.prepare_protect(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
         let needed = if access == ReservationAccess::NoAccess {
             0
@@ -81,7 +108,7 @@ impl HostMappings {
                     return Err((Error::OwnedMemory("table capacity retry".into()), false));
                 }
                 // SAFETY: authenticated shared table transaction and exclusive reservation.
-                let res = unsafe { active.protect_committed_inner(owner, offset, bytes, access) }
+                let res = unsafe { active.protect_committed_inner(owner, offset, bytes, access, cpu_mask) }
                     .map_err(|error| (Error::OwnedMemory(error.into()), true));
                 self.active.set_table_pages(active.report().table_pages);
                 res
@@ -96,6 +123,7 @@ impl HostMappings {
         Err(Error::OwnedMemory("table capacity retries exhausted".into()))
     }
     pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {
+        self.demote_huge_boundaries(owner, offset, bytes)?;
         let retired = owner.prepare_decommit(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
         self.transaction(|active| {
             // SAFETY: authenticated boundary; caller ended all range accesses.

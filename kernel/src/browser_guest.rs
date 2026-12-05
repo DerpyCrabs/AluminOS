@@ -351,121 +351,102 @@ pub(crate) fn with_win64_launch_home<R>(f: impl FnOnce() -> R) -> R {
 }
 static WIN64_MAIN_HOME: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(usize::MAX);
-static WIN64_RING_CURSOR: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static WIN64_BURST_COUNT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static WIN64_BURST_LAST_NS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+static WIN64_POOL_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+static WIN64_ASSIGN_SEQ: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+static WIN64_HOME_LOADS: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+static WIN64_HOME_SEQ: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 static WIN64_LOAD_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 pub(crate) struct Win64HomeLease {
     home: usize,
+    pool_gen: u64,
+    counted: bool,
 }
 impl Win64HomeLease {
     pub(crate) fn home(&self) -> usize {
         self.home
     }
 }
+impl Drop for Win64HomeLease {
+    fn drop(&mut self) {
+        if !self.counted || self.home >= WIN64_HOME_LOADS.len() {
+            return;
+        }
+        crate::arch::runtime::with_local_interrupts_masked(|| {
+            let _guard = WIN64_LOAD_LOCK.lock();
+            if self.pool_gen == WIN64_POOL_GEN.load(Ordering::Acquire) {
+                let cur = WIN64_HOME_LOADS[self.home].load(Ordering::Relaxed);
+                WIN64_HOME_LOADS[self.home].store(cur.saturating_sub(1), Ordering::Release);
+            }
+        });
+    }
+}
 
 pub(crate) fn reset_win64_worker_loads() {
     crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
+        WIN64_POOL_GEN.fetch_add(1, Ordering::AcqRel);
         WIN64_MAIN_HOME.store(usize::MAX, Ordering::Release);
-        WIN64_RING_CURSOR.store(0, Ordering::Release);
-        WIN64_BURST_COUNT.store(0, Ordering::Release);
-        WIN64_BURST_LAST_NS.store(0, Ordering::Release);
+        WIN64_ASSIGN_SEQ.store(1, Ordering::Release);
+        for slot in &WIN64_HOME_LOADS {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &WIN64_HOME_SEQ {
+            slot.store(0, Ordering::Release);
+        }
     });
 }
 
 pub(crate) fn register_win64_main_home(_tid: u64, home: usize) -> Win64HomeLease {
-    WIN64_MAIN_HOME.store(home, Ordering::Release);
-    Win64HomeLease { home }
+    let pool_gen = crate::arch::runtime::with_local_interrupts_masked(|| {
+        let _guard = WIN64_LOAD_LOCK.lock();
+        let next_gen = WIN64_POOL_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        WIN64_MAIN_HOME.store(home, Ordering::Release);
+        WIN64_ASSIGN_SEQ.store(2, Ordering::Release);
+        for slot in &WIN64_HOME_LOADS {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &WIN64_HOME_SEQ {
+            slot.store(0, Ordering::Release);
+        }
+        if home < WIN64_HOME_SEQ.len() {
+            WIN64_HOME_SEQ[home].store(1, Ordering::Release);
+        }
+        next_gen
+    });
+    // `main_home` gets its +1 base load directly in `pick_least_loaded_worker_lru`.
+    Win64HomeLease { home, pool_gen, counted: false }
 }
 
 pub(crate) fn reserve_win64_worker_home(_tid: u64) -> Option<Win64HomeLease> {
     let _backend = children()?;
     let cpus = crate::browser_smp::homes().cpu_count();
-    // Keep Win64 workers on L3-backed P/E cores so pinned-home multi-core
-    // barriers never stall on slower no-L3 LP-E cores and the LP-E SoC island
-    // stays asleep in 28W power budgets. Allow CPU 0 (an additional P-core) in
-    // normal desktop/compute mode, while keeping CPU 0 free for display/GPU/input
-    // interrupts during fullscreen exclusive 3D scanout.
-    // Deterministic ranked ring across all eligible non-main L3 cores:
-    //  - Excludes `main_home` for workers 1..N-1 so an (N-1)-worker threadpool
-    //    (plus active main thread on `main_home`) ALWAYS spans all N L3 cores
-    //    1-to-1 regardless of how many prior background threads ran.
-    //  - If an N-worker burst (all N spawned within 20 ms of each other, e.g.
-    //    a pool whose main thread parks) reaches worker #N after filling all
-    //    N-1 non-main cores, place worker #N on `main_home` so N-worker pools
-    //    also span all N L3 cores 1-to-1 without colliding on a P-core.
     let allow_owner = !crate::desktop_window::scanout_exclusive();
     let main_home = WIN64_MAIN_HOME.load(Ordering::Acquire);
-    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
-    const BURST_GAP_NS: u64 = 20_000_000;
-    let home = crate::arch::runtime::with_local_interrupts_masked(|| {
+    let (home, pool_gen) = crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
-        let has_l3 = (0..cpus).any(|c| {
-            (cpus == 1 || allow_owner || c != 0)
-                && (crate::arch::runtime::cpu_performance_rank(c) >> 8) as u8 >= 2
-        });
-        let mut ring = [0usize; 64];
-        let mut len = 0usize;
-        for c in 0..cpus.min(ring.len()) {
-            if cpus > 1 && !allow_owner && c == 0 {
-                continue;
-            }
-            if c == main_home {
-                continue;
-            }
-            let tier = (crate::arch::runtime::cpu_performance_rank(c) >> 8) as u8;
-            if has_l3 && tier < 2 {
-                continue;
-            }
-            ring[len] = c;
-            len += 1;
-        }
-        if len == 0 {
-            if main_home < cpus {
-                return Some(main_home);
-            }
-            return None;
-        }
-        // Sort ring: highest performance tier/rank first (all P-cores before
-        // E-cores), non-owner before owner within the same rank, lower cpu id first.
-        ring[..len].sort_unstable_by(|&a, &b| {
-            let ka = (
-                core::cmp::Reverse(crate::arch::runtime::cpu_performance_rank(a)),
-                a == 0,
-                a,
-            );
-            let kb = (
-                core::cmp::Reverse(crate::arch::runtime::cpu_performance_rank(b)),
-                b == 0,
-                b,
-            );
-            ka.cmp(&kb)
-        });
-        let prev_ns = WIN64_BURST_LAST_NS.load(Ordering::Acquire);
-        let burst = if prev_ns != 0 && now_ns != 0 && now_ns.saturating_sub(prev_ns) < BURST_GAP_NS {
-            WIN64_BURST_COUNT.load(Ordering::Acquire).saturating_add(1)
-        } else {
-            1
-        };
-        if now_ns != 0 {
-            WIN64_BURST_LAST_NS.store(now_ns, Ordering::Release);
-        }
-        if burst == len + 1 && main_home < cpus {
-            WIN64_BURST_COUNT.store(0, Ordering::Release);
-            return Some(main_home);
-        }
-        WIN64_BURST_COUNT.store(burst, Ordering::Release);
-        let cur = WIN64_RING_CURSOR.load(Ordering::Acquire);
-        let picked = ring[cur % len];
-        WIN64_RING_CURSOR.store((cur + 1) % len, Ordering::Release);
-        Some(picked)
+        let picked = crate::thread_affinity::pick_least_loaded_worker_lru(
+            cpus,
+            0,
+            main_home,
+            allow_owner,
+            false,
+            crate::arch::runtime::cpu_performance_rank,
+            |c| WIN64_HOME_LOADS[c].load(Ordering::Relaxed),
+            |c| WIN64_HOME_SEQ[c].load(Ordering::Relaxed),
+        )?;
+        let cur = WIN64_HOME_LOADS[picked].load(Ordering::Relaxed);
+        WIN64_HOME_LOADS[picked].store(cur.saturating_add(1), Ordering::Release);
+        let seq = WIN64_ASSIGN_SEQ.fetch_add(1, Ordering::Relaxed);
+        WIN64_HOME_SEQ[picked].store(seq, Ordering::Release);
+        let pool_gen = WIN64_POOL_GEN.load(Ordering::Acquire);
+        Some((picked, pool_gen))
     })?;
-    Some(Win64HomeLease { home })
+    Some(Win64HomeLease { home, pool_gen, counted: true })
 }
 
 pub(crate) fn with_win64_creation_home<R>(home: Option<usize>, f: impl FnOnce() -> R) -> R {

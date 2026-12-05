@@ -16,7 +16,7 @@ impl HostMappings {
     pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.commit(owner, offset, pages)
     }
-    pub(crate) fn protect_reservation(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), Error> {
+    pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: u64) -> Result<(), Error> {
         let _ = (owner, offset, bytes, access);
         Err(Error::OwnedMemory("unsupported".into()))
     }

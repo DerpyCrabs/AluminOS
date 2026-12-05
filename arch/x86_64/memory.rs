@@ -317,7 +317,7 @@ impl Active {
         }
         self.verify_mapping_faults()?;
         let before = if mapping.kind() == MemoryKind::Normal {
-            mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs)
+            mapping_capture_cached_mtrrs(self.mapping_snapshot)
         } else {
             mapping_capture(self.mapping_snapshot)?
         };
@@ -326,19 +326,19 @@ impl Active {
             start: mapping.physical_range().start().get(),
             end: mapping.physical_range().end().get(),
         };
+        let mtrrs = before.mtrrs.as_ref().unwrap_or(&self.mapping_mtrrs);
         if mapping.kind() == MemoryKind::Normal {
-            before
-                .mtrrs
+            mtrrs
                 .verify(&[range])
                 .map_err(|e| Error::State(e.into()))?;
         } else if mapping.kind() == MemoryKind::DeviceWriteCombining {
             if (before.snapshot.pat >> 40) & 255 != 1 {
                 return Err("x86 WC device requires PAT5 WC".into());
             }
-            before.mtrrs.verify_framebuffer(&[range])
+            mtrrs.verify_framebuffer(&[range])
                 .map_err(|e| Error::State(e.into()))?;
         } else {
-            device_cache(&before.mtrrs, before.snapshot.pat, range)?;
+            device_cache(mtrrs, before.snapshot.pat, range)?;
         }
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         let previous = tables.report();
@@ -373,7 +373,7 @@ impl Active {
         };
         let completed=(||->Result<(),Error>{
             let after = if mapping.kind() == MemoryKind::Normal {
-                mapping_capture_cached_mtrrs(self.mapping_snapshot, &self.mapping_mtrrs)
+                mapping_capture_cached_mtrrs(self.mapping_snapshot)
             } else {
                 mapping_capture(self.mapping_snapshot)?
             };
@@ -406,7 +406,7 @@ impl Active {
             || !cr4_preserved
             || now.efer != base.efer
             || now.pat != base.pat
-            || state.mtrrs != self.mapping_mtrrs
+            || state.mtrrs.as_ref().is_some_and(|m| m != &self.mapping_mtrrs)
         {
             return Err("x86 mapping controls/cache/root changed".into());
         }
@@ -425,37 +425,53 @@ impl Active {
 /// # Safety
 /// The caller owns checked table publication with local IRQs masked and retains
 /// its root. PGE/PCIDE are rejected by the admitted Format on every CPU.
-unsafe fn invalidate(root:u64) {
+unsafe fn invalidate(root: u64) {
+    // SAFETY: full context invalidation across all admitted CPUs.
+    unsafe { invalidate_range_masked(root, 0, 0, u64::MAX); }
+}
+
+/// Invalidate small ranges page by page on the initiating CPU and restrict
+/// remote shootdowns to `target_mask` when permitted by the caller's contract.
+/// # Safety
+/// Caller holds the same active root and IRQ boundary as invalidate, and the
+/// range covers all changed translations at canonical addresses.
+pub(super) unsafe fn invalidate_range_masked(
+    root: u64,
+    start: u64,
+    page_count: u64,
+    target_mask: u64,
+) {
     if super::smp::mappings_active() {
         // SAFETY: same verified owner/root; peers joined before work admission.
-        unsafe{super::smp::invalidate(root)};return;
+        unsafe { super::smp::invalidate_range_masked(root, start, page_count, target_mask) };
+        return;
     }
-    // SAFETY: original sole-CPU root/mask contract; full admitted local context.
-    unsafe{core::arch::asm!("mov cr3, {}",in(reg)root,options(nostack,preserves_flags));}
+    // SAFETY: original sole-CPU root/mask contract; invlpg for small canonical ranges.
+    unsafe {
+        if page_count > 0 && page_count <= 32 {
+            for i in 0..page_count {
+                let addr = start.wrapping_add(i.wrapping_mul(aluminos_memory::PAGE_SIZE));
+                core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+            }
+        } else {
+            core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        }
+    }
 }
 
 /// Invalidate small local ranges page by page, otherwise flush the whole context.
 /// # Safety
-/// Caller holds the same active root and IRQ boundary as invalidate, and the
-/// range covers all changed translations at canonical addresses.
+/// Caller holds the same active root and IRQ boundary as invalidate.
 pub(super) unsafe fn invalidate_range(root: u64, start: u64, page_count: u64) {
-    if !super::smp::mappings_active() && page_count > 0 && page_count <= 16 {
-        for i in 0..page_count {
-            let addr = start.wrapping_add(i.wrapping_mul(aluminos_memory::PAGE_SIZE));
-            // SAFETY: ring 0, local IRQs masked, single CPU, valid canonical VA.
-            unsafe { core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)); }
-        }
-        return;
-    }
-    // SAFETY: caller satisfies the full context invalidation contract.
-    unsafe { invalidate(root); }
+    // SAFETY: full all-CPU mask for unmaps/decommits/retires.
+    unsafe { invalidate_range_masked(root, start, page_count, u64::MAX); }
 }
 
 struct MappingState {
     snapshot: Snapshot,
     root: u64,
     flags: u64,
-    mtrrs: transition::cache::Mtrrs,
+    mtrrs: Option<transition::cache::Mtrrs>,
 }
 fn mapping_msr(index: u32) -> u64 {
     let (lo, hi): (u32, u32);
@@ -489,10 +505,7 @@ fn mapping_mtrrs(bits: u8) -> Result<transition::cache::Mtrrs, Error> {
         .map(mapping_msr),
     })
 }
-fn mapping_capture_cached_mtrrs(
-    base: Snapshot,
-    mtrrs: &transition::cache::Mtrrs,
-) -> MappingState {
+fn mapping_capture_cached_mtrrs(base: Snapshot) -> MappingState {
     let (cr0, root, cr4, flags);
     // SAFETY: private readback under the unsafe entry's CPL0/retained-stack contract.
     unsafe {
@@ -509,12 +522,14 @@ fn mapping_capture_cached_mtrrs(
         },
         root,
         flags,
-        mtrrs: mtrrs.clone(),
+        mtrrs: None,
     }
 }
 fn mapping_capture(base: Snapshot) -> Result<MappingState, Error> {
     let mtrrs = mapping_mtrrs(base.physical_bits)?;
-    Ok(mapping_capture_cached_mtrrs(base, &mtrrs))
+    let mut state = mapping_capture_cached_mtrrs(base);
+    state.mtrrs = Some(mtrrs);
+    Ok(state)
 }
 fn device_cache(mtrrs: &transition::cache::Mtrrs, pat: u64, range: Range) -> Result<(), Error> {
     if (pat >> 24) & 255 != 0 {

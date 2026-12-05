@@ -147,14 +147,14 @@ pub(crate) fn background_service_home(
 }
 
 /// Pick the least-loaded eligible CPU for a Win64 worker thread.
-/// Prefers lower live worker load first, then non-owner L3 cores before owner
-/// CPU 0 (so OS/browser/ext4/Wi-Fi activity on CPU 0 does not create a
-/// straggler when fewer than all L3 cores are active), then higher composite
-/// rank `(tier << 8) | highest_perf` (Favored P-core > P-core > E-core > LP-E),
-/// then lower CPU index. The main thread's home carries a +1 base load so it
-/// stays dedicated until all other eligible CPUs have a worker.
-#[allow(dead_code)]
-pub(crate) fn pick_least_loaded_worker(
+/// Pick the least-loaded eligible worker CPU for a Win64 thread pool.
+/// Prefers lower effective live load first (with `main_home` carrying +1 base
+/// load so an (N-1)-worker pool + active main thread spans all N L3 cores 1:1),
+/// then least-recently-assigned (`seq_of`) among tied loaded cores so an
+/// N-worker pool whose main thread parks places worker #N on `main_home`
+/// instead of colliding on another core. At zero load, prefers non-owner cores
+/// before owner CPU 0, then higher composite rank `(tier << 8) | highest_perf`.
+pub(crate) fn pick_least_loaded_worker_lru(
     cpus: usize,
     owner: usize,
     main_home: usize,
@@ -162,12 +162,14 @@ pub(crate) fn pick_least_loaded_worker(
     allow_lpe: bool,
     rank_of: impl Fn(usize) -> u16,
     load_of: impl Fn(usize) -> u32,
+    seq_of: impl Fn(usize) -> u64,
 ) -> Option<usize> {
     if cpus == 0 || cpus > 64 {
         return None;
     }
-    let has_l3 = (0..cpus).any(|c| (cpus == 1 || allow_owner || c != owner) && (rank_of(c) >> 8) as u8 >= 2);
-    let mut best: Option<(u32, bool, u16, usize)> = None;
+    let has_l3 = (0..cpus)
+        .any(|c| (cpus == 1 || allow_owner || c != owner) && (rank_of(c) >> 8) as u8 >= 2);
+    let mut best: Option<(u32, bool, u64, u16, usize)> = None;
     for cpu in 0..cpus {
         if cpus > 1 && !allow_owner && cpu == owner {
             continue;
@@ -179,22 +181,24 @@ pub(crate) fn pick_least_loaded_worker(
         }
         let is_owner = cpu == owner;
         let eff_load = load_of(cpu).saturating_add(u32::from(cpu == main_home));
+        // Keep owner CPU 0 last among empty cores so small pools don't contend
+        // with OS/browser/network work; once all cores are occupied (eff_load > 0),
+        // pick the least-recently-assigned core first so new N-worker bursts
+        // span all N distinct cores 1:1 regardless of earlier idle helper threads.
+        let owner_penalty = eff_load == 0 && is_owner;
+        let seq = if eff_load == 0 { 0 } else { seq_of(cpu) };
         let better = match best {
             None => true,
-            Some((best_load, best_owner, best_rank, best_cpu)) => {
-                eff_load < best_load
-                    || (eff_load == best_load
-                        && ((!is_owner && best_owner)
-                            || (is_owner == best_owner
-                                && (rank > best_rank
-                                    || (rank == best_rank && cpu < best_cpu)))))
+            Some((b_load, b_owner, b_seq, b_rank, b_cpu)) => {
+                (eff_load, owner_penalty, seq, core::cmp::Reverse(rank), cpu)
+                    < (b_load, b_owner, b_seq, core::cmp::Reverse(b_rank), b_cpu)
             }
         };
         if better {
-            best = Some((eff_load, is_owner, rank, cpu));
+            best = Some((eff_load, owner_penalty, seq, rank, cpu));
         }
     }
-    best.map(|(_, _, _, cpu)| cpu)
+    best.map(|(_, _, _, _, cpu)| cpu)
 }
 
 /// Per-parent creation policy. Changing it never migrates a running task and
@@ -295,62 +299,74 @@ mod tests {
             _ => (1u16 << 8) | 32,
         };
         let mut loads = [0u32; 16];
+        let mut seqs = [0u64; 16];
+        seqs[2] = 1;
+        let mut next_seq = 2u64;
         let mut assigned = Vec::new();
         // Main thread runs on favored P-core 2; 13 workers fill favored P-core 3,
         // sibling P-cores 1, 4, 5, E-cores 6..13, and owner CPU 0 LAST.
         for _ in 0..13 {
-            let cpu = super::pick_least_loaded_worker(16, 0, 2, true, false, rank, |c| loads[c]).unwrap();
+            let cpu = super::pick_least_loaded_worker_lru(16, 0, 2, true, false, rank, |c| loads[c], |c| seqs[c]).unwrap();
             loads[cpu] += 1;
+            seqs[cpu] = next_seq;
+            next_seq += 1;
             assigned.push(cpu);
         }
         assert_eq!(assigned, [3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]);
         // When a favored P-core worker exits (cpu 3), the next spawned worker reclaims cpu 3 immediately.
         loads[3] -= 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, false, rank, |c| loads[c]), Some(3));
+        assert_eq!(super::pick_least_loaded_worker_lru(16, 0, 2, true, false, rank, |c| loads[c], |c| seqs[c]), Some(3));
         loads[3] += 1;
-        // 14th worker picks main_home favored P-core 2, never LP-E when allow_lpe=false.
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, false, rank, |c| loads[c]), Some(2));
+        // 14th worker picks main_home favored P-core 2 (oldest seq=1), never LP-E when allow_lpe=false.
+        assert_eq!(super::pick_least_loaded_worker_lru(16, 0, 2, true, false, rank, |c| loads[c], |c| seqs[c]), Some(2));
+        // Even after 16 background helpers are already resident, a new 14-worker compute
+        // pool spans ALL 14 L3 cores 1-to-1 (never leaving CPU 0 or main_home idle).
+        for _ in 0..3 {
+            let cpu = super::pick_least_loaded_worker_lru(16, 0, 2, true, false, rank, |c| loads[c], |c| seqs[c]).unwrap();
+            loads[cpu] += 1;
+            seqs[cpu] = next_seq;
+            next_seq += 1;
+        }
+        let mut pool14 = Vec::new();
+        for _ in 0..14 {
+            let cpu = super::pick_least_loaded_worker_lru(16, 0, 2, true, false, rank, |c| loads[c], |c| seqs[c]).unwrap();
+            loads[cpu] += 1;
+            seqs[cpu] = next_seq;
+            next_seq += 1;
+            pool14.push(cpu);
+        }
+        pool14.sort_unstable();
+        assert_eq!(pool14, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         // Exclusive fullscreen GPU mode (allow_owner=false, allow_lpe=false) keeps CPU 0 free.
         let mut gpu_loads = [0u32; 16];
+        let mut gpu_seqs = [0u64; 16];
+        gpu_seqs[2] = 1;
+        let mut gpu_next = 2u64;
         let mut gpu_assigned = Vec::new();
         for _ in 0..12 {
-            let cpu = super::pick_least_loaded_worker(16, 0, 2, false, false, rank, |c| gpu_loads[c]).unwrap();
+            let cpu = super::pick_least_loaded_worker_lru(16, 0, 2, false, false, rank, |c| gpu_loads[c], |c| gpu_seqs[c]).unwrap();
             gpu_loads[cpu] += 1;
+            gpu_seqs[cpu] = gpu_next;
+            gpu_next += 1;
             gpu_assigned.push(cpu);
         }
         assert_eq!(gpu_assigned, [3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, false, false, rank, |c| gpu_loads[c]), Some(2));
+        assert_eq!(super::pick_least_loaded_worker_lru(16, 0, 2, false, false, rank, |c| gpu_loads[c], |c| gpu_seqs[c]), Some(2));
         // With allow_lpe=true, LP-E cores 14..15 are used before oversubscribing.
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, true, rank, |c| loads[c]), Some(14));
-        loads[14] += 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, true, rank, |c| loads[c]), Some(15));
-        loads[15] += 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, true, rank, |c| loads[c]), Some(2));
-        assert_eq!(super::pick_least_loaded_worker(1, 0, 0, false, true, |_| 2u16 << 8, |_| 0), Some(0));
-
-        // Parked background threads (weight 1) must not starve P-cores of active workers (weight 16).
-        let mut total = [0u32; 16];
-        let mut parked = [0u32; 16];
-        // Main thread active on favored P-core 2; 4 parked background threads sitting on P-cores 3, 1, 4, 5.
-        total[2] = 1;
-        for c in [3, 1, 4, 5] {
-            total[c] = 1;
-            parked[c] = 1;
+        let mut lpe_loads = [0u32; 16];
+        let mut lpe_seqs = [0u64; 16];
+        lpe_seqs[2] = 1;
+        for c in 0..14 {
+            if c != 2 { lpe_loads[c] = 1; lpe_seqs[c] = 2 + c as u64; }
         }
-        let mut active_assigned = Vec::new();
-        for _ in 0..13 {
-            let cpu = super::pick_least_loaded_worker(16, 0, usize::MAX, true, false, rank, |c| {
-                let p = parked[c].min(total[c]);
-                (total[c] - p) * 16 + p
-            })
-            .unwrap();
-            total[cpu] += 1;
-            active_assigned.push(cpu);
-        }
-        // All 13 remaining L3 cores (including P-cores 3, 1, 4, 5 despite parked threads) get 1 active worker each!
-        let mut sorted = active_assigned.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(super::pick_least_loaded_worker_lru(16, 0, 2, true, true, rank, |c| lpe_loads[c], |c| lpe_seqs[c]), Some(14));
+        lpe_loads[14] += 1;
+        lpe_seqs[14] = 20;
+        assert_eq!(super::pick_least_loaded_worker_lru(16, 0, 2, true, true, rank, |c| lpe_loads[c], |c| lpe_seqs[c]), Some(15));
+        lpe_loads[15] += 1;
+        lpe_seqs[15] = 21;
+        assert_eq!(super::pick_least_loaded_worker_lru(16, 0, 2, true, true, rank, |c| lpe_loads[c], |c| lpe_seqs[c]), Some(2));
+        assert_eq!(super::pick_least_loaded_worker_lru(1, 0, 0, false, true, |_| 2u16 << 8, |_| 0, |_| 0), Some(0));
     }
 }
 
