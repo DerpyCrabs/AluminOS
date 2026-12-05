@@ -444,14 +444,14 @@ impl<B: Bus> Controller<B> {
             || dst.page_count() != needed_pages
             || needed_pages > (PAGE / 8) + 1
         {
-            return Err(Error::Bounds);
+            return Err(Error::Unsupported);
         }
         let mut bus_pages = [0u64; (PAGE / 8) + 1];
         for (k, slot) in bus_pages.iter_mut().take(needed_pages).enumerate() {
-            let phys = dst.page_phys_addr(k).ok_or(Error::Bounds)?;
-            let bus = self.bus().translate_direct_page(phys)?;
+            let phys = dst.page_phys_addr(k).ok_or(Error::Unsupported)?;
+            let bus = self.bus().translate_direct_page(phys).map_err(|_| Error::Unsupported)?;
             if bus == 0 || bus & (PAGE as u64 - 1) != 0 || bus.checked_add(PAGE as u64).is_none() {
-                return Err(Error::Bounds);
+                return Err(Error::Unsupported);
             }
             *slot = bus;
         }

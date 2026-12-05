@@ -926,7 +926,13 @@ impl<'c, 'h> File<'c, 'h> {
             aluminos_ext4::Error::Io(aluminos_block::Error::ReadOnly) => {
                 aluminos_filesystem::Error::ReadOnly
             }
-            _ => aluminos_filesystem::Error::Io,
+            other => {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: ext4-io-err op=flush_plan ino={} source={other:?}",
+                    key.inode
+                ));
+                aluminos_filesystem::Error::Io
+            }
         };
         let mut res: Result<(), aluminos_filesystem::Error> = Ok(());
         let mut committed_durable = false;
@@ -1210,7 +1216,10 @@ fn error(source: aluminos_ext4::Error) -> Error {
         Ext4::Io(aluminos_block::Error::ReadOnly) => Error::ReadOnly,
         Ext4::Io(aluminos_block::Error::Busy) => Error::Busy,
         // A failed durability operation is not a safely retryable timeout.
-        Ext4::Io(_) | Ext4::Corrupt | Ext4::State | Ext4::RecoveryRequired => Error::Io,
+        Ext4::Io(_) | Ext4::Corrupt | Ext4::State | Ext4::RecoveryRequired => {
+            crate::application_runtime::log_line(format_args!("AluminOS: ext4-io-err source={source:?}"));
+            Error::Io
+        }
     }
 }
 

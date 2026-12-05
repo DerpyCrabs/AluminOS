@@ -324,7 +324,18 @@ impl WritebackJob {
                         item.finished = true;
                         crate::file_cache::finish_writeback(item.plan.key, Ok(()));
                     }
-                    _ => {
+                    Err(e) => {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: ext4-wb-err action=open ino={} err={e:?}",
+                            item.plan.key.inode
+                        ));
+                        item.finished = true;
+                        crate::file_cache::finish_writeback(
+                            item.plan.key,
+                            Err(aluminos_filesystem::Error::Io),
+                        );
+                    }
+                    Ok(_) => {
                         item.finished = true;
                         crate::file_cache::finish_writeback(
                             item.plan.key,
@@ -364,7 +375,20 @@ impl WritebackJob {
                     // Retry per-inode / per-run so one constrained inode cannot fail neighbors.
                     self.group_fallback = true;
                 }
-                _ => {
+                Err(e) => {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: ext4-wb-err action=batch count={} err={e:?}",
+                        indices.len()
+                    ));
+                    for idx in indices {
+                        let item = &mut self.items[idx];
+                        if item.error.is_none() {
+                            item.error = Some(aluminos_filesystem::Error::Io);
+                        }
+                        item.runs_written = true;
+                    }
+                }
+                Ok(_) => {
                     for idx in indices {
                         let item = &mut self.items[idx];
                         if item.error.is_none() {
