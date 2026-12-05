@@ -4,7 +4,7 @@
 //! Single-owner native sector I/O. No filesystem, descriptors or raw DMA API.
 extern crate alloc;
 mod read_buffer;
-pub use read_buffer::ReadBuffer;
+pub use read_buffer::{DMA_PAGE_BYTES, DmaPageSpan, DmaTarget, ReadBuffer, SharedPages};
 pub const SECTOR_BYTES: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
@@ -71,6 +71,18 @@ pub trait BlockDevice {
     fn max_transfer_sectors(&self) -> u32;
     /// Nonempty range, validated without overflow before device publication.
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error>;
+    /// Whether the transport supports direct DMA reads into caller-supplied
+    /// 4 KiB page-aligned physical spans via `try_read_into`.
+    fn supports_direct_read(&self) -> bool { false }
+    /// Submit an asynchronous read directly into caller-supplied physical
+    /// page-aligned backing (`dst`), bypassing transport bounce buffers.
+    /// On completion, `poll()` yields `Completion::Read { sector, data }`
+    /// backed by the exact same pages (zero copy).
+    /// Unsupported transports reject with `Error::Unsupported`.
+    fn try_read_into(&mut self, sector: u64, dst: DmaPageSpan) -> Result<(), Error> {
+        let _ = (sector, dst);
+        Err(Error::Unsupported)
+    }
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error>;
     /// Whether the transport supports Force Unit Access writes that reach
     /// non-volatile media before completion without an extra trailing FLUSH.
@@ -97,7 +109,9 @@ macro_rules! forward_block_device {
     fn max_transfer_sectors(&self) -> u32 { (**self).max_transfer_sectors() }
     fn supports_flush(&self) -> bool { (**self).supports_flush() }
     fn supports_fua(&self) -> bool { (**self).supports_fua() }
+    fn supports_direct_read(&self) -> bool { (**self).supports_direct_read() }
     fn try_read(&mut self, sector:u64,sectors:u32) -> Result<(), Error> { (**self).try_read(sector, sectors) }
+    fn try_read_into(&mut self, sector: u64, dst: DmaPageSpan) -> Result<(), Error> { (**self).try_read_into(sector, dst) }
     fn try_write(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write(sector, data) }
     fn try_write_fua(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write_fua(sector, data) }
     fn try_flush(&mut self) -> Result<(), Error> { (**self).try_flush() }

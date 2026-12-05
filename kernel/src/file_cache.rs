@@ -16,9 +16,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use aluminos_filesystem::Error as FsError;
 pub use aluminos_filesystem::page_cache::{
-    DEFAULT_BG_THRESHOLD, DEFAULT_CLEAN_LIMIT, DEFAULT_DIRTY_EXPIRE_NS, DEFAULT_HARD_LIMIT,
-    DEFAULT_PER_INODE_PASS_BYTES, DEFAULT_WRITEBACK_INTERVAL_NS, FOLIO_BYTES, FileCacheShard,
-    InodeKey, NUM_SHARDS, Policy, ReadResult, WritebackPlan,
+    CleanPageBacking, DEFAULT_BG_THRESHOLD, DEFAULT_CLEAN_LIMIT, DEFAULT_DIRTY_EXPIRE_NS,
+    DEFAULT_HARD_LIMIT, DEFAULT_PER_INODE_PASS_BYTES, DEFAULT_WRITEBACK_INTERVAL_NS, FOLIO_BYTES,
+    FileCacheShard, FolioBytes, InodeKey, NUM_SHARDS, Policy, ReadResult, WritebackPlan,
 };
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
@@ -222,6 +222,20 @@ pub fn try_get_whole_clean(key: InodeKey) -> Option<(Arc<Vec<u8>>, u64)> {
     found
 }
 
+/// Zero-copy borrow of a single cached clean 64 KiB folio (`Arc` clone, no
+/// `memcpy`). Callers (`ext4_native`, `win64_runtime`, browser loader) can
+/// read directly from the shared `FolioBytes` (heap or page-backed `FolioBuf`).
+#[allow(dead_code)]
+pub fn try_get_clean_folio(key: InodeKey, folio_idx: u64) -> Option<(FolioBytes, u64)> {
+    let found = SHARDS[key.shard_index()]
+        .lock()
+        .try_get_clean_folio(key, folio_idx);
+    if found.is_some() {
+        STAT_CLEAN_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    found
+}
+
 pub fn put_whole_clean_if_gen(key: InodeKey, bytes: Arc<Vec<u8>>, expected_gen: u64) {
     let cd = SHARDS[key.shard_index()]
         .lock()
@@ -238,9 +252,21 @@ pub fn put_clean_folio_if_gen(
     bytes: Arc<Vec<u8>>,
     expected_gen: u64,
 ) {
+    put_clean_folio_bytes_if_gen(key, folio_idx, FolioBytes::Heap(bytes), expected_gen);
+}
+
+/// Insert a clean folio backed by either `FolioBytes::Heap` or zero-copy
+/// page-aligned `FolioBytes::Pages` (from `crate::folio_pool`) if the inode
+/// generation still matches `expected_gen`.
+pub fn put_clean_folio_bytes_if_gen(
+    key: InodeKey,
+    folio_idx: u64,
+    bytes: FolioBytes,
+    expected_gen: u64,
+) {
     let cd = SHARDS[key.shard_index()]
         .lock()
-        .put_clean_folio_if_gen(key, folio_idx, bytes, expected_gen);
+        .put_clean_folio_bytes_if_gen(key, folio_idx, bytes, expected_gen);
     apply_delta(&CLEAN_BYTES, cd);
     if cd > 0 {
         evict_clean_if_needed();

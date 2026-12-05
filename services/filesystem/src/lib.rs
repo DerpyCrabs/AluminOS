@@ -4,6 +4,7 @@
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
 pub mod archive;
+pub mod folio_pool;
 pub mod locks;
 pub mod page_cache;
 pub mod resource;

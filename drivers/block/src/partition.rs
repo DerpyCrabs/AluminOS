@@ -70,9 +70,18 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
     fn max_transfer_sectors(&self)->u32 {self.device.max_transfer_sectors()}
     fn supports_flush(&self)->bool {self.device.supports_flush()}
     fn supports_fua(&self)->bool {self.device.supports_fua()}
+    fn supports_direct_read(&self)->bool {self.device.supports_direct_read()}
     fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error> {
         let physical=self.range(sector,sectors)?;
         self.device.try_read(physical,sectors)?;
+        self.pending.push(Pending::Read(physical,sectors));Ok(())
+    }
+    fn try_read_into(&mut self,sector:u64,dst:crate::DmaPageSpan)->Result<(),Error> {
+        if let Some(error)=self.failed{return Err(error)}
+        if !self.device.supports_direct_read(){return Err(Error::Unsupported)}
+        let sectors=dst.sectors();
+        let physical=self.range(sector,sectors)?;
+        self.device.try_read_into(physical,dst)?;
         self.pending.push(Pending::Read(physical,sectors));Ok(())
     }
     fn try_write(&mut self,sector:u64,data:&[u8])->Result<(),Error> {

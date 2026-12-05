@@ -129,6 +129,7 @@ mod remote_control;
 mod win64_crt;
 mod win64_heap;
 mod file_cache;
+pub mod folio_pool;
 mod win64_page_cache;
 mod win64_va_slab;
 mod win64_runtime;
@@ -541,6 +542,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             frame_owner::FrameOwner::acquire(active, hhdm, owned_image, memory.entries(),dma_wc)
         }.expect("physical frame ownership")));
         let (frames, active) = resources.split();
+        folio_pool::init(frames);
         // HEAP.init above authenticated and initialized the retained image arena.
         // Runtime intentions/free-VA metadata can now grow with actual memory;
         // bootstrap arrays and descriptor publication journals remain intact.

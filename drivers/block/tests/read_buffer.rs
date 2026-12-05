@@ -1,4 +1,93 @@
-use aluminos_block::{ReadBuffer,Error};
+use aluminos_block::{DMA_PAGE_BYTES, DmaPageSpan, DmaTarget, Error, ReadBuffer, SharedPages};
+use std::sync::Arc;
+
+struct MockFolio {
+    phys: u64,
+    bytes: Vec<u8>,
+}
+
+impl SharedPages for MockFolio {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn capacity_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+    fn phys_addr(&self) -> Option<u64> {
+        Some(self.phys)
+    }
+}
+
+impl DmaTarget for MockFolio {
+    fn dma_phys_addr(&self) -> u64 {
+        self.phys
+    }
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+    fn into_shared(self: Box<Self>) -> Arc<dyn SharedPages> {
+        let arc: Arc<Self> = Arc::from(self);
+        arc
+    }
+}
+
+#[test]
+fn shared_pages_and_dma_span_preserve_pointer_and_phys_identity() {
+    let mut folio = Box::new(MockFolio {
+        phys: 0x2000_0000,
+        bytes: vec![0u8; 2 * DMA_PAGE_BYTES],
+    });
+    let orig_ptr = folio.bytes.as_ptr();
+    folio.bytes[..4096].fill(0xA5);
+    folio.bytes[4096..].fill(0x5A);
+
+    let mut span = DmaPageSpan::new(folio, 2 * DMA_PAGE_BYTES).unwrap();
+    assert_eq!(span.phys_addr(), 0x2000_0000);
+    assert_eq!(span.sectors(), 16);
+    assert_eq!(span.page_count(), 2);
+    assert_eq!(span.page_phys_addr(0), Some(0x2000_0000));
+    assert_eq!(span.page_phys_addr(1), Some(0x2000_1000));
+    assert_eq!(span.page_phys_addr(2), None);
+    span.as_bytes_mut()[0] = 0xFF;
+
+    let mut rb = span.into_read_buffer().unwrap();
+    assert!(rb.is_page_backed());
+    assert_eq!(rb.as_ptr(), orig_ptr);
+    assert_eq!(rb.phys_addr(), Some(0x2000_0000));
+    assert_eq!(rb.strong_count(), 1);
+    assert_eq!(rb[0], 0xFF);
+    assert_eq!(rb[4096], 0x5A);
+
+    let sub = rb.slice(512..4608).unwrap();
+    assert_eq!(sub.as_ptr(), orig_ptr.wrapping_add(512));
+    assert_eq!(sub.phys_addr(), Some(0x2000_0200));
+    assert_eq!(sub.backing_range(), 512..4608);
+    assert_eq!(rb.strong_count(), 2);
+    assert_eq!(sub.strong_count(), 2);
+
+    // Converting a shared page-backed buffer to Vec copies without mutating pages.
+    let mut owned = sub.into_vec().unwrap();
+    assert_eq!(rb.strong_count(), 1);
+    owned[0] = 0x11;
+    assert_eq!(rb[512], 0xA5);
+}
+
+#[test]
+fn dma_page_span_rejects_unaligned_or_invalid_bounds() {
+    let mk = |phys, len| Box::new(MockFolio { phys, bytes: vec![0u8; len] });
+    assert_eq!(DmaPageSpan::new(mk(0, 4096), 4096).unwrap_err(), Error::Bounds);
+    assert_eq!(DmaPageSpan::new(mk(0x1001, 4096), 4096).unwrap_err(), Error::Bounds);
+    assert_eq!(DmaPageSpan::new(mk(0x1000, 4096), 0).unwrap_err(), Error::Bounds);
+    assert_eq!(DmaPageSpan::new(mk(0x1000, 4096), 513).unwrap_err(), Error::Bounds);
+    assert_eq!(DmaPageSpan::new(mk(0x1000, 4096), 8192).unwrap_err(), Error::Bounds);
+    assert_eq!(
+        DmaPageSpan::with_offset(mk(0x1000, 8192), 512, 4096).unwrap_err(),
+        Error::Bounds
+    );
+    let ok = DmaPageSpan::with_offset(mk(0x1000, 8192), 4096, 4096).unwrap();
+    assert_eq!(ok.phys_addr(), 0x2000);
+    assert_eq!(ok.offset(), 4096);
+}
 
 #[test]
 fn shared_subviews_retain_capacity_and_private_mutation_is_isolated(){

@@ -12,7 +12,7 @@
 //!   strict flush ordering (C1: a FLUSH waits for every earlier accepted write
 //!   across all classes before reaching the underlying device).
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use crate::{BlockDevice, Completion, Error, Geometry, IoClass, SECTOR_BYTES};
+use crate::{BlockDevice, Completion, DmaPageSpan, Error, Geometry, IoClass, SECTOR_BYTES};
 
 const CLASS_COUNT: usize = 4;
 const MAX_QUEUED: usize = 256;
@@ -91,7 +91,7 @@ impl Policy {
 }
 
 enum Op {
-    Read { sector: u64, sectors: u32 },
+    Read { sector: u64, sectors: u32, dst: Option<DmaPageSpan> },
     Write { sector: u64, data: Vec<u8>, fua: bool },
     Flush,
 }
@@ -280,7 +280,7 @@ impl<D: BlockDevice> Scheduler<D> {
     fn dependency_clear(&self, candidate: &Queued) -> bool {
         let seq = candidate.seq;
         match &candidate.op {
-            Op::Read { sector, sectors } => {
+            Op::Read { sector, sectors, .. } => {
                 // Allowed concurrently with in-flight or queued FLUSH.
                 // Blocked by overlapping in-flight Write (RAW) or in-flight Read
                 // (transport non-overlap & unambiguous completion matching).
@@ -334,7 +334,7 @@ impl<D: BlockDevice> Scheduler<D> {
                         }
                         match &earlier.op {
                             Op::Flush => return false,
-                            Op::Read { sector: s, sectors: n } => {
+                            Op::Read { sector: s, sectors: n, .. } => {
                                 if ranges_overlap(*sector, sectors, *s, *n) {
                                     return false;
                                 }
@@ -413,10 +413,19 @@ impl<D: BlockDevice> Scheduler<D> {
         let mut dispatched = 0usize;
         let now = self.now_ns();
         while let Some((q_idx, pos, effective, aged)) = self.pick_next(now) {
-            let entry = &self.queues[q_idx][pos];
+            let entry = &mut self.queues[q_idx][pos];
             self.device.set_io_class(effective);
-            let submit = match &entry.op {
-                Op::Read { sector, sectors } => self.device.try_read(*sector, *sectors),
+            let submit = match &mut entry.op {
+                Op::Read { sector, sectors, dst } => {
+                    if let Some(span) = dst.take() {
+                        match self.device.try_read_into(*sector, span) {
+                            Err(Error::Unsupported) => self.device.try_read(*sector, *sectors),
+                            other => other,
+                        }
+                    } else {
+                        self.device.try_read(*sector, *sectors)
+                    }
+                }
                 Op::Write { sector, data, fua } => {
                     if *fua {
                         self.device.try_write_fua(*sector, data)
@@ -430,7 +439,7 @@ impl<D: BlockDevice> Scheduler<D> {
                 Ok(()) => {
                     let entry = self.queues[q_idx].remove(pos).unwrap();
                     let flight_op = match entry.op {
-                        Op::Read { sector, sectors } => FlightOp::Read { sector, sectors },
+                        Op::Read { sector, sectors, .. } => FlightOp::Read { sector, sectors },
                         Op::Write { sector, data, .. } => FlightOp::Write {
                             sector,
                             sectors: (data.len() / SECTOR_BYTES) as u32,
@@ -601,13 +610,29 @@ impl<D: BlockDevice> BlockDevice for Scheduler<D> {
         self.device.supports_fua()
     }
 
+    fn supports_direct_read(&self) -> bool {
+        self.device.supports_direct_read()
+    }
+
     fn set_io_class(&mut self, class: IoClass) {
         self.current_class = class;
     }
 
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
         self.check_range(sector, sectors)?;
-        self.enqueue(self.current_class, Op::Read { sector, sectors })
+        self.enqueue(self.current_class, Op::Read { sector, sectors, dst: None })
+    }
+
+    fn try_read_into(&mut self, sector: u64, dst: DmaPageSpan) -> Result<(), Error> {
+        if let Some(err) = self.failure {
+            return Err(err);
+        }
+        if !self.device.supports_direct_read() {
+            return Err(Error::Unsupported);
+        }
+        let sectors = dst.sectors();
+        self.check_range(sector, sectors)?;
+        self.enqueue(self.current_class, Op::Read { sector, sectors, dst: Some(dst) })
     }
 
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {

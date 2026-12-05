@@ -105,15 +105,126 @@ pub struct ReadResult {
     pub has_dirty: bool,
 }
 
-struct CleanFolio {
+/// Immutable page-backed clean folio storage (implemented by `kernel::folio_pool::FolioBuf`
+/// and shared DMA `ReadBuffer` adapters so clean folios bypass the global heap lock).
+pub trait CleanPageBacking: Send + Sync {
+    /// Logical byte slice of this folio (`<= FOLIO_BYTES`).
+    fn as_bytes(&self) -> &[u8];
+    /// Base physical address if backed by physically contiguous pages.
+    fn phys_addr(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Zero-copy shared backing for a cached clean folio: either a heap `Arc<Vec<u8>>`
+/// or page-aligned physical frames (`Arc<dyn CleanPageBacking>`).
+#[derive(Clone)]
+pub enum FolioBytes {
+    Heap(Arc<Vec<u8>>),
+    Pages(Arc<dyn CleanPageBacking>),
+}
+
+impl core::ops::Deref for FolioBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for FolioBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Arc<Vec<u8>>> for FolioBytes {
+    #[inline]
+    fn from(bytes: Arc<Vec<u8>>) -> Self {
+        Self::Heap(bytes)
+    }
+}
+
+impl From<Arc<dyn CleanPageBacking>> for FolioBytes {
+    #[inline]
+    fn from(pages: Arc<dyn CleanPageBacking>) -> Self {
+        Self::Pages(pages)
+    }
+}
+
+impl FolioBytes {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::Pages(p) => p.as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn is_page_backed(&self) -> bool {
+        matches!(self, Self::Pages(_))
+    }
+
+    #[inline]
+    pub fn phys_addr(&self) -> Option<u64> {
+        match self {
+            Self::Heap(_) => None,
+            Self::Pages(p) => p.phys_addr(),
+        }
+    }
+
+    #[inline]
+    pub fn as_heap_arc(&self) -> Option<&Arc<Vec<u8>>> {
+        match self {
+            Self::Heap(v) => Some(v),
+            Self::Pages(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn into_heap_arc(self) -> Option<Arc<Vec<u8>>> {
+        match self {
+            Self::Heap(v) => Some(v),
+            Self::Pages(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        match self {
+            Self::Heap(v) => Arc::strong_count(v),
+            Self::Pages(p) => Arc::strong_count(p),
+        }
+    }
+}
+
+struct WholeClean {
     bytes: Arc<Vec<u8>>,
+    lru_tick: u64,
+}
+
+struct CleanFolio {
+    bytes: FolioBytes,
     lru_tick: u64,
 }
 
 #[derive(Default)]
 struct InodeEntry {
     clean_folios: XArray<CleanFolio>,
-    whole_clean: Option<CleanFolio>,
+    whole_clean: Option<WholeClean>,
     clean_bytes: usize,
     dirty_extents: BTreeMap<u64, Vec<u8>>,
     dirty_bytes: usize,
@@ -542,6 +653,21 @@ impl FileCacheShard {
         Some((Arc::clone(&whole.bytes), e.generation))
     }
 
+    /// Zero-copy borrow of a single clean 64 KiB folio (`Arc` clone, no memcpy).
+    /// Returns `None` if the inode has staged dirty data, active writeback,
+    /// is unlinked, or the folio is absent.
+    pub fn try_get_clean_folio(&mut self, key: InodeKey, folio_idx: u64) -> Option<(FolioBytes, u64)> {
+        let tick = self.next_tick();
+        let e = self.entries.get_mut(&key)?;
+        if e.is_dirty() || e.writeback_in_flight || e.unlinked {
+            return None;
+        }
+        let folio = e.clean_folios.get_mut(folio_idx)?;
+        folio.lru_tick = tick;
+        e.lru_tick = tick;
+        Some((folio.bytes.clone(), e.generation))
+    }
+
     pub fn put_whole_clean_if_gen(
         &mut self,
         key: InodeKey,
@@ -559,7 +685,7 @@ impl FileCacheShard {
         let old_len = e.whole_clean.as_ref().map_or(0, |c| c.bytes.len());
         let new_len = bytes.len();
         e.clean_bytes = e.clean_bytes.saturating_sub(old_len).saturating_add(new_len);
-        e.whole_clean = Some(CleanFolio {
+        e.whole_clean = Some(WholeClean {
             bytes,
             lru_tick: tick,
         });
@@ -572,6 +698,16 @@ impl FileCacheShard {
         key: InodeKey,
         folio_idx: u64,
         bytes: Arc<Vec<u8>>,
+        expected_gen: u64,
+    ) -> isize {
+        self.put_clean_folio_bytes_if_gen(key, folio_idx, FolioBytes::Heap(bytes), expected_gen)
+    }
+
+    pub fn put_clean_folio_bytes_if_gen(
+        &mut self,
+        key: InodeKey,
+        folio_idx: u64,
+        bytes: FolioBytes,
         expected_gen: u64,
     ) -> isize {
         if bytes.len() > FOLIO_BYTES {
@@ -1022,6 +1158,10 @@ impl FileCache {
         self.shards[key.shard_index()].try_read(key, offset, dst)
     }
 
+    pub fn try_get_clean_folio(&mut self, key: InodeKey, folio_idx: u64) -> Option<(FolioBytes, u64)> {
+        self.shards[key.shard_index()].try_get_clean_folio(key, folio_idx)
+    }
+
     pub fn put_clean_folio_if_gen(
         &mut self,
         key: InodeKey,
@@ -1030,6 +1170,23 @@ impl FileCache {
         expected_gen: u64,
     ) {
         let cd = self.shards[key.shard_index()].put_clean_folio_if_gen(key, folio_idx, bytes, expected_gen);
+        self.apply_deltas(0, cd);
+        self.evict_clean_if_needed();
+    }
+
+    pub fn put_clean_folio_bytes_if_gen(
+        &mut self,
+        key: InodeKey,
+        folio_idx: u64,
+        bytes: FolioBytes,
+        expected_gen: u64,
+    ) {
+        let cd = self.shards[key.shard_index()].put_clean_folio_bytes_if_gen(
+            key,
+            folio_idx,
+            bytes,
+            expected_gen,
+        );
         self.apply_deltas(0, cd);
         self.evict_clean_if_needed();
     }
@@ -1345,5 +1502,61 @@ mod tests {
         // Writing inside folio 1 invalidates that clean folio via XArray range removal.
         cache.stage_write(key, FOLIO_BYTES as u64 + 128, &[0x99; 64], None, 2_000);
         assert_eq!(cache.clean_bytes(), 0);
+    }
+
+    #[test]
+    fn w8_zero_copy_clean_folio_borrows_heap_and_page_backed_arcs_without_copy() {
+        struct FakePages {
+            phys: u64,
+            bytes: Vec<u8>,
+        }
+        impl CleanPageBacking for FakePages {
+            fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+            fn phys_addr(&self) -> Option<u64> {
+                Some(self.phys)
+            }
+        }
+
+        let mut cache = FileCache::new(test_policy());
+        let key = InodeKey::new(1, 800);
+        let generation = cache.inode_generation(key);
+
+        // 1. Page-backed folio inserted and borrowed zero-copy.
+        let pages: Arc<dyn CleanPageBacking> = Arc::new(FakePages {
+            phys: 0x3000_0000,
+            bytes: alloc::vec![0xAB; FOLIO_BYTES],
+        });
+        let expected_ptr = pages.as_bytes().as_ptr();
+        cache.put_clean_folio_bytes_if_gen(key, 0, FolioBytes::Pages(Arc::clone(&pages)), generation);
+        assert_eq!(cache.clean_bytes(), FOLIO_BYTES);
+
+        let (borrowed, got_gen) = cache.try_get_clean_folio(key, 0).unwrap();
+        assert_eq!(got_gen, generation);
+        assert!(borrowed.is_page_backed());
+        assert_eq!(borrowed.phys_addr(), Some(0x3000_0000));
+        assert_eq!(borrowed.as_slice().as_ptr(), expected_ptr);
+        assert_eq!(borrowed.strong_count(), 3); // local `pages` + cache + `borrowed`
+
+        // Regular positional `try_read` also reads seamlessly from page-backed folios.
+        let mut scratch = [0u8; 64];
+        let res = cache.try_read(key, 128, &mut scratch);
+        assert!(res.hit && res.bytes == 64 && scratch.iter().all(|&b| b == 0xAB));
+
+        // 2. Heap-backed folio borrowed zero-copy.
+        let heap = Arc::new(alloc::vec![0xCD; 4096]);
+        let heap_ptr = heap.as_ptr();
+        cache.put_clean_folio_if_gen(key, 1, Arc::clone(&heap), generation);
+        let (borrowed_heap, _) = cache.try_get_clean_folio(key, 1).unwrap();
+        assert!(!borrowed_heap.is_page_backed());
+        assert_eq!(borrowed_heap.as_slice().as_ptr(), heap_ptr);
+        assert_eq!(borrowed_heap.strong_count(), 3);
+
+        // 3. Staging a dirty write invalidates overlapping clean folio and prevents
+        // stale clean zero-copy borrows while dirty.
+        cache.stage_write(key, 0, b"dirty", Some(FOLIO_BYTES as u64), 100);
+        assert!(cache.try_get_clean_folio(key, 0).is_none());
+        assert!(cache.try_get_clean_folio(key, 1).is_none());
     }
 }

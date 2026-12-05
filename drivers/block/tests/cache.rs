@@ -415,3 +415,208 @@ fn partial_demand_reads_only_missing_boundary_span(){
     write(&mut c,0,1,99);
     assert_eq!(read(&mut c,0,4)[..512],vec![99;512]);
 }
+
+#[test]
+fn dirty_raw_single_buffer_hits_are_zero_copy_shared() {
+    let (mut c, s) = setup();
+    write(&mut c, 4, 2, 0x77);
+    let hit1 = retained_read(&mut c, 4, 2);
+    let hit2 = retained_read(&mut c, 5, 1);
+    // Both RAW hits share the exact same underlying dirty ReadBuffer allocation.
+    assert_eq!(hit2.as_ptr(), hit1.as_ptr().wrapping_add(512));
+    assert_eq!(hit1.strong_count(), 3); // dirty buffer + hit1 + hit2
+    assert_eq!(hit2.strong_count(), 3);
+    assert_eq!(hit1.as_ref(), &[0x77; 1024]);
+    assert_eq!(hit2.as_ref(), &[0x77; 512]);
+    assert_eq!(s.borrow().reads, 0);
+    assert_eq!(s.borrow().writes, 0);
+    assert_eq!(c.stats().cache_assembly_bytes, 0);
+    assert!(c.stats().cache_shared_bytes >= 1536);
+
+    // Partial newer overwrite forces multi-buffer overlay and returns exact latest bytes.
+    write(&mut c, 5, 1, 0x88);
+    let mixed = retained_read(&mut c, 4, 2);
+    assert_eq!(&mixed[..512], &[0x77; 512]);
+    assert_eq!(&mixed[512..], &[0x88; 512]);
+    // Existing immutable views remain unaffected.
+    assert_eq!(hit2.as_ref(), &[0x77; 512]);
+}
+
+struct MockDmaFolio {
+    phys: u64,
+    bytes: Vec<u8>,
+}
+
+impl aluminos_block::SharedPages for MockDmaFolio {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn capacity_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+    fn phys_addr(&self) -> Option<u64> {
+        Some(self.phys)
+    }
+}
+
+impl aluminos_block::DmaTarget for MockDmaFolio {
+    fn dma_phys_addr(&self) -> u64 {
+        self.phys
+    }
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+    fn into_shared(self: Box<Self>) -> std::sync::Arc<dyn aluminos_block::SharedPages> {
+        let arc: std::sync::Arc<Self> = std::sync::Arc::from(self);
+        arc
+    }
+}
+
+struct DirectDmaDevice {
+    disk: Vec<u8>,
+    pending: VecDeque<Completion>,
+    direct_reads: usize,
+    bounce_reads: usize,
+}
+
+impl DirectDmaDevice {
+    fn new(sectors: usize) -> Self {
+        let mut disk = vec![0u8; sectors * 512];
+        for (i, chunk) in disk.chunks_exact_mut(512).enumerate() {
+            chunk.fill((i as u8).wrapping_add(1));
+        }
+        Self {
+            disk,
+            pending: VecDeque::new(),
+            direct_reads: 0,
+            bounce_reads: 0,
+        }
+    }
+}
+
+impl BlockDevice for DirectDmaDevice {
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            sectors: (self.disk.len() / 512) as u64,
+            read_only: false,
+        }
+    }
+    fn queue_depth(&self) -> usize {
+        8
+    }
+    fn max_transfer_sectors(&self) -> u32 {
+        16
+    }
+    fn supports_flush(&self) -> bool {
+        true
+    }
+    fn supports_direct_read(&self) -> bool {
+        true
+    }
+    fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
+        self.bounce_reads += 1;
+        let off = sector as usize * 512;
+        let len = sectors as usize * 512;
+        let data = self.disk[off..off + len].to_vec();
+        self.pending.push_back(Completion::Read {
+            sector,
+            data: data.into(),
+        });
+        Ok(())
+    }
+    fn try_read_into(
+        &mut self,
+        sector: u64,
+        mut dst: aluminos_block::DmaPageSpan,
+    ) -> Result<(), Error> {
+        self.direct_reads += 1;
+        let off = sector as usize * 512;
+        let len = dst.len();
+        dst.as_bytes_mut().copy_from_slice(&self.disk[off..off + len]);
+        let buf = dst.into_read_buffer()?;
+        self.pending.push_back(Completion::Read { sector, data: buf });
+        Ok(())
+    }
+    fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        let off = sector as usize * 512;
+        self.disk[off..off + data.len()].copy_from_slice(data);
+        self.pending.push_back(Completion::Write {
+            sector,
+            sectors: (data.len() / 512) as u32,
+        });
+        Ok(())
+    }
+    fn try_flush(&mut self) -> Result<(), Error> {
+        self.pending.push_back(Completion::Flush);
+        Ok(())
+    }
+    fn poll(&mut self) -> Result<Option<Completion>, Error> {
+        Ok(self.pending.pop_front())
+    }
+}
+
+#[test]
+fn direct_dma_read_through_cache_partition_scheduler_is_zero_copy() {
+    use aluminos_block::{DmaPageSpan, partition::Partition, sched::Scheduler};
+
+    // Non-DMA transport rejects try_read_into cleanly without mutating cache state.
+    let (mut plain, _) = setup();
+    assert!(!plain.supports_direct_read());
+    let folio = Box::new(MockDmaFolio {
+        phys: 0x4000_0000,
+        bytes: vec![0u8; 4096],
+    });
+    let span = DmaPageSpan::new(folio, 4096).unwrap();
+    assert_eq!(plain.try_read_into(0, span), Err(Error::Unsupported));
+
+    // Full stack: Cache -> Partition (offset 8) -> Scheduler -> DirectDmaDevice.
+    let dev = DirectDmaDevice::new(64);
+    let sched = Scheduler::new(dev);
+    let part = Partition::new(sched, 8, 32).ok().unwrap();
+    let mut cache = Cache::with_limits(part, 16384, 65536).ok().unwrap();
+    assert!(cache.supports_direct_read());
+
+    let folio = Box::new(MockDmaFolio {
+        phys: 0x8000_0000,
+        bytes: vec![0u8; 4096],
+    });
+    let folio_ptr = folio.bytes.as_ptr();
+    let span = DmaPageSpan::new(folio, 4096).unwrap();
+    cache.try_read_into(0, span).unwrap();
+
+    let Completion::Read { sector, data } = cache.poll().unwrap().unwrap() else {
+        panic!("expected direct DMA completion");
+    };
+    assert_eq!(sector, 0);
+    assert!(data.is_page_backed());
+    // Exact same virtual pointer and physical address as caller's folio!
+    assert_eq!(data.as_ptr(), folio_ptr);
+    assert_eq!(data.phys_addr(), Some(0x8000_0000));
+    // Cache adopted the Arc<dyn SharedPages> with zero copy -> refcount == 2!
+    assert_eq!(data.strong_count(), 2);
+    // Partition starts at physical sector 8 -> sector 0 has fill byte 9.
+    assert_eq!(&data[..512], &[9u8; 512]);
+    assert_eq!(&data[3584..4096], &[16u8; 512]);
+    assert_eq!(cache.stats().direct_dma_reads, 1);
+    assert_eq!(cache.stats().direct_dma_read_bytes, 4096);
+    assert_eq!(cache.stats().cache_adopted_bytes, 4096);
+
+    // Subsequent subrange cache hit shares the exact same physical pages!
+    cache.try_read(2, 2).unwrap();
+    let Completion::Read {
+        sector: hit_sector,
+        data: hit,
+    } = cache.poll().unwrap().unwrap()
+    else {
+        panic!("expected cached hit");
+    };
+    assert_eq!(hit_sector, 2);
+    assert_eq!(hit.as_ptr(), folio_ptr.wrapping_add(1024));
+    assert_eq!(hit.phys_addr(), Some(0x8000_0400));
+    assert_eq!(data.strong_count(), 3); // cache + data + hit
+    assert_eq!(hit.strong_count(), 3);
+    assert_eq!(&hit[..512], &[11u8; 512]);
+    assert_eq!(cache.stats().direct_dma_reads, 1);
+    assert_eq!(cache.stats().device_reads, 1);
+    assert_eq!(cache.stats().cache_assembly_bytes, 0);
+}
