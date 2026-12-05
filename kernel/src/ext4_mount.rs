@@ -113,7 +113,7 @@ impl<T:BlockDevice+'static> Running<T>{
     }
     fn release(self,host:&BootstrapHost)->Result<aluminos_block::cache::Stats,&'static str>{
         let _mask=crate::ext4_channel::Mask::new(host);
-        crate::application_runtime::diagnostic(format_args!("ext4-owner io-waits={}",self.service.io_waits()));
+        let m = self.service.metrics();
         {
             let (steps,replies)=self.service.channel().local_counts();
             crate::application_runtime::diagnostic(format_args!("ext4-inline steps={steps} replies={replies}"));
@@ -125,6 +125,10 @@ impl<T:BlockDevice+'static> Running<T>{
         let stats=device.stats();
         let device=device.into_inner().map_err(|_|"ext4 dirty block cache")?;
         drop(device);
+        crate::application_runtime::diagnostic(format_args!(
+            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={}",
+            m.io_waits, m.irq_wakes, m.spin_ns / 1000, m.spin_hits, m.yields, m.busy_ns / 1000,
+            reads.barrier_waits, stats.flushes, stats.device_writes));
         crate::application_runtime::diagnostic(format_args!(
             "ext4-read-progress started={} peak-active={} cache-shared-bytes={} cache-assembly-bytes={} cache-adopted-bytes={} device-read-bytes={} peak-device-reads={}",
             reads.started,reads.peak_active,stats.cache_shared_bytes,stats.cache_assembly_bytes,
@@ -151,7 +155,7 @@ impl<T:BlockDevice+'static> Running<T>{
 /// The opaque owner can be transferred once into the admitted native scheduler.
 type RootDevice = Box<dyn BlockDevice>;
 enum RootWake {
-    NvmePolled,
+    Nvme(crate::nvme_block::Wake),
     Virtio(crate::block_device::Wake),
     Usb(alloc::sync::Arc<crate::completion_event::Event>),
 }
@@ -203,19 +207,26 @@ impl MountedRoot {
             }).map_err(|_|"NVMe root PRP-list read mismatch or I/O error")?;
             writeln!(console,"AluminOS: NVMe root PRP-list verified namespace={namespace} bytes={}",data.len()).ok();
         }
-        let device = Device::new(devices.remove(index).controller, namespace).map_err(|_| "NVMe root device")?;
+        let (device, wake) = crate::nvme_block::NativeNvmeBlock::new(devices.remove(index), namespace)?;
         let owner = mount(Box::new(device) as RootDevice, host, aluminos_block::cache::MAX_DIRTY_BYTES, clean_bytes)?;
         writeln!(console, "AluminOS: mounted NVMe root namespace={namespace}").ok();
-        Ok(Some(Self(owner, RootWake::NvmePolled)))
+        Ok(Some(Self(owner, RootWake::Nvme(wake))))
     }
     /// Called under the bootstrap mask, after the application's scheduler homes
     /// have been admitted. Keep those homes alive until this root has stopped.
-    pub fn start(self,host:&'static BootstrapHost,frames:&'static Frames,
+    pub fn start(mut self,host:&'static BootstrapHost,frames:&'static Frames,
         scheduler:&'static NativeScheduler,clients:crate::personality_backend::NativeSchedulerAccess,target:crate::arch::smp::ServiceDestination)
         ->Result<NativeRoot,&'static str> {
         let clients=&*Box::leak(Box::new(clients));
         let event=match self.1 {
-            RootWake::NvmePolled=>None,
+            RootWake::Nvme(wake)=>{
+                let event=crate::completion_event::Event::new().ok_or("ext4 owner event")?;
+                crate::nvme_block::configure(&wake,event.clone(),target,frames);
+                // Enable NVMe MSI-X on CPU 0 while the controller is idle
+                // (pending_io == 0), before spawning the async ext4 owner task.
+                self.0.activate_interrupts().map_err(|_|"NVMe root IRQ activation")?;
+                Some(event)
+            }
             RootWake::Virtio(wake)=>{
                 let event=crate::completion_event::Event::new().ok_or("ext4 owner event")?;
                 crate::block_device::configure(&wake,event.clone(),target,frames);

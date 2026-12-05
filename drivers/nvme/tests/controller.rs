@@ -715,3 +715,28 @@ fn apst_is_programmed_when_supported_and_rejection_is_non_fatal() {
     assert_eq!(c2.apst_deepest_ps(), None);
     assert_eq!(c2.io_queue_depth(), 15);
 }
+
+#[test]
+fn block_device_enable_interrupts_requires_idle_and_arms_prepare_wait() {
+    use aluminos_block::{BlockDevice, Error as BlockError};
+    let (c, state, _) = io_model();
+    let mut disk = aluminos_nvme::block::Device::new(c, 1).unwrap();
+    // Before enabling interrupts, prepare_wait reports Unsupported.
+    assert_eq!(disk.prepare_wait(), Err(BlockError::Unsupported));
+
+    // Busy device rejects enable_interrupts without disturbing the in-flight read.
+    state.borrow_mut().io_delay = true;
+    disk.try_read(0, 1).unwrap();
+    assert_eq!(disk.enable_interrupts(false), Err(BlockError::Busy));
+    assert_eq!(disk.poll().unwrap(), None);
+    state.borrow_mut().complete_io(0);
+    assert!(disk.poll().unwrap().is_some());
+
+    // Idle device activates interrupts, restarts I/O queues with IEN=1, and arms prepare_wait.
+    disk.enable_interrupts(false).unwrap();
+    disk.try_read(0, 1).unwrap();
+    assert_eq!(disk.prepare_wait(), Ok(false));
+    state.borrow_mut().complete_io(0);
+    assert_eq!(disk.prepare_wait(), Ok(true));
+    assert!(disk.poll().unwrap().is_some());
+}

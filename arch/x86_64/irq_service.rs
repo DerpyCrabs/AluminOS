@@ -62,9 +62,9 @@ pub(crate) fn prepare_service_irq(
     _: &'static Frames,
 ) -> Result<super::ServiceRoute, Error> {
     let home = target.home();
-    match HOME.compare_exchange(usize::MAX,home,Ordering::AcqRel,Ordering::Acquire){
-        Ok(_)=>(),Err(existing) if existing==home=>(),Err(_)=>return Err(Error::ChangedState),
-    }
+    // Record the first admitted home for `add_service_irq` callers; x86_64
+    // direct LAPIC MSI-X routes independently to any admitted AP home.
+    let _ = HOME.compare_exchange(usize::MAX, home, Ordering::AcqRel, Ordering::Acquire);
     route(host, source, target)
 }
 pub(crate) fn add_service_irq(

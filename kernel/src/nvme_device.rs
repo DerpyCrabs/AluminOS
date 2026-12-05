@@ -48,6 +48,10 @@ pub(crate) fn apst_deepest_ps() -> Option<u8> {
     (v >= 0).then_some(v as u8)
 }
 
+pub(crate) fn record_apst_deepest_ps(ps: Option<u8>) {
+    APST_DEEPEST_PS.store(ps.map_or(-1, |ps| ps as i8), Ordering::Release);
+}
+
 pub(crate) fn io_bytes() -> aluminos_native_services::IoBytes {
     aluminos_native_services::IoBytes {
         read: READ_BYTES.load(Ordering::Relaxed),
@@ -110,6 +114,15 @@ pub(crate) struct NativeNvme {
     source: Option<crate::arch::irq_boot::ServiceSource>,
 }
 impl NativeNvme {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Controller<NativeBus>,
+        &'static BootstrapHost,
+        Option<crate::arch::irq_boot::ServiceSource>,
+    ) {
+        (self.controller, self.host, self.source)
+    }
     pub(crate) fn prepare_irq(&mut self) -> Result<crate::arch::smp::ServiceIrq> {
         let _mask=Mask::new(self.host);
         let source=self.source.take().ok_or(Error::Controller)?;

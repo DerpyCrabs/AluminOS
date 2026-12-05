@@ -583,7 +583,13 @@ pub(crate) mod wait_tracing {
         }
         let (running, workers) = crate::win64_runtime::status_summary();
         let apst = crate::nvme_device::apst_deepest_ps();
+        let em = crate::ext4_service::diag_metrics();
         let _ = writeln!(out, "win64-state=running:{running} live_workers:{workers} nvme-apst:{apst:?}");
+        let _ = writeln!(
+            out,
+            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={}",
+            em.io_waits, em.irq_wakes, em.spin_ns / 1000, em.spin_hits, em.yields, em.busy_ns / 1000
+        );
         for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
             let snapshot = slot.try_lock().and_then(|guard| *guard);
             if let Some((tid, loc)) = snapshot {

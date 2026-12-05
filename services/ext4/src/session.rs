@@ -68,6 +68,11 @@ impl<D:BlockDevice> core::ops::DerefMut for WriteSession<D> {
 }
 impl<D:BlockDevice> WriteSession<D> {
     pub fn release(self)->Result<D,Self> {self.session.release().map_err(|session|Self{session})}
+    /// Activate hardware interrupts on the underlying block device while idle.
+    pub fn activate_interrupts(&mut self)->Result<(),Error> {
+        let State::Idle(device,_) = &mut self.session.state else { return Err(Error::State) };
+        device.activate_interrupts().map_err(Error::Io)
+    }
     pub fn append(&mut self,id:FileId,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,None,input,seconds,ns)
     }

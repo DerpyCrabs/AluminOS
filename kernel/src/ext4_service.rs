@@ -11,8 +11,41 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static DIAG_EXT4_STAGE: AtomicU64 = AtomicU64::new(0);
 static DIAG_EXT4_OPS: AtomicU64 = AtomicU64::new(0);
+static DIAG_IO_WAITS: AtomicU64 = AtomicU64::new(0);
+static DIAG_IRQ_WAKES: AtomicU64 = AtomicU64::new(0);
+static DIAG_SPIN_NS: AtomicU64 = AtomicU64::new(0);
+static DIAG_SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static DIAG_YIELDS: AtomicU64 = AtomicU64::new(0);
+static DIAG_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded hybrid poll before parking on the hardware completion IRQ event.
+/// Catches ultra-fast NVMe completions (<10 us) without IRQ/IPI round-trip
+/// while avoiding long CPU spins behind slower media I/O.
+const HYBRID_SPIN_NS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnerMetrics {
+    pub io_waits: u64,
+    pub irq_wakes: u64,
+    pub spin_ns: u64,
+    pub spin_hits: u64,
+    pub yields: u64,
+    pub busy_ns: u64,
+}
+
 pub(crate) fn diag_ext4() -> (u64, u64) {
     (DIAG_EXT4_STAGE.load(Ordering::Relaxed), DIAG_EXT4_OPS.load(Ordering::Relaxed))
+}
+
+pub(crate) fn diag_metrics() -> OwnerMetrics {
+    OwnerMetrics {
+        io_waits: DIAG_IO_WAITS.load(Ordering::Relaxed),
+        irq_wakes: DIAG_IRQ_WAKES.load(Ordering::Relaxed),
+        spin_ns: DIAG_SPIN_NS.load(Ordering::Relaxed),
+        spin_hits: DIAG_SPIN_HITS.load(Ordering::Relaxed),
+        yields: DIAG_YIELDS.load(Ordering::Relaxed),
+        busy_ns: DIAG_BUSY_NS.load(Ordering::Relaxed),
+    }
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -28,6 +61,11 @@ pub struct Service<'h,D:BlockDevice> {
     worker:RefCell<Option<Worker<D>>>,
     phase:Cell<Phase>,
     io_waits:Cell<u64>,
+    irq_wakes:Cell<u64>,
+    spin_ns:Cell<u64>,
+    spin_hits:Cell<u64>,
+    yields:Cell<u64>,
+    busy_ns:Cell<u64>,
 }
 impl<'h,D:BlockDevice> Service<'h,D> {
     /// Construction is performed under the caller's allocator mask. A failed
@@ -35,10 +73,21 @@ impl<'h,D:BlockDevice> Service<'h,D> {
     pub fn new(host:&'h BootstrapHost,home:ThreadId,owner:Owner<D>)->Result<Self,(Error,Owner<D>)>{
         let channel=match Channel::new(host,home){Ok(channel)=>channel,Err(error)=>return Err((error,owner))};
         let worker=Worker::new(owner).map_err(|owner|(Error::State,owner))?;
-        Ok(Self{channel,home,host,worker:RefCell::new(Some(worker)),phase:Cell::new(Phase::Ready),io_waits:Cell::new(0)})
+        Ok(Self{channel,home,host,worker:RefCell::new(Some(worker)),phase:Cell::new(Phase::Ready),
+            io_waits:Cell::new(0),irq_wakes:Cell::new(0),spin_ns:Cell::new(0),
+            spin_hits:Cell::new(0),yields:Cell::new(0),busy_ns:Cell::new(0)})
     }
     pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.channel.set_completion_event(event);}
-    pub fn io_waits(&self)->u64{self.io_waits.get()}
+    pub(crate) fn metrics(&self)->OwnerMetrics{
+        OwnerMetrics {
+            io_waits: self.io_waits.get(),
+            irq_wakes: self.irq_wakes.get(),
+            spin_ns: self.spin_ns.get(),
+            spin_hits: self.spin_hits.get(),
+            yields: self.yields.get(),
+            busy_ns: self.busy_ns.get(),
+        }
+    }
     pub fn channel(&self)->&Channel<'h>{&self.channel}
     /// Installed only after retained publication. Moving/dropping this owner
     /// while its channel can invoke it is prevented by the borrow lifetime.
@@ -60,12 +109,19 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
             // step never switches tasks; no RefCell borrow survives a wait.
             DIAG_EXT4_STAGE.store(1, Ordering::Relaxed);
+            let step_start = self.host.now_ns();
             let published=self.channel.step(thread,self.worker.borrow_mut().as_mut().ok_or(Error::State)?);
+            let step_elapsed = self.host.now_ns().saturating_sub(step_start);
+            self.busy_ns.set(self.busy_ns.get().saturating_add(step_elapsed));
+            DIAG_BUSY_NS.fetch_add(step_elapsed, Ordering::Relaxed);
             if published {
                 DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
                 // A woken client must get a turn even if more work is ready.
                 if burst.after_step(ProgressState::Ready,true)==Action::Yield {
-                    blocked_since=None;thread.yield_now();continue
+                    blocked_since=None;
+                    self.yields.set(self.yields.get().saturating_add(1));
+                    DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
+                    thread.yield_now();continue
                 }
             }
             let background={
@@ -87,9 +143,8 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 // Preserve cooperative polling rather than poisoning a native
                 // transport whose notification route was never configured.
                 let (Some(event),Some(observed))=(self.channel.completion_event(),observed) else {
-                    // Polled NVMe completions typically land in 30-150 us; spin
-                    // briefly before yielding CPU 0 behind multi-ms GPU turns.
-                    let spin_until = self.host.now_ns().saturating_add(250_000);
+                    let spin_start = self.host.now_ns();
+                    let spin_until = spin_start.saturating_add(250_000);
                     let mut made_progress = false;
                     while self.host.now_ns() < spin_until {
                         core::hint::spin_loop();
@@ -109,14 +164,23 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             break;
                         }
                     }
+                    let spun = self.host.now_ns().saturating_sub(spin_start);
+                    self.spin_ns.set(self.spin_ns.get().saturating_add(spun));
+                    DIAG_SPIN_NS.fetch_add(spun, Ordering::Relaxed);
                     if made_progress {
+                        self.spin_hits.set(self.spin_hits.get().saturating_add(1));
+                        DIAG_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
                         if burst.after_step(ProgressState::Ready, true) == Action::Yield {
                             blocked_since = None;
+                            self.yields.set(self.yields.get().saturating_add(1));
+                            DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
                             thread.yield_now();
                         }
                     } else {
                         burst.reset();
                         blocked_since = None;
+                        self.yields.set(self.yields.get().saturating_add(1));
+                        DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
                         thread.yield_now();
                     }
                     continue
@@ -128,10 +192,20 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 // A native arming error poisons the transport. Let the next
                 // owner poll publish its normal errors to admitted callers;
                 // returning here would strand clients on the reply token.
-                let progress=match ready{Ok(progress)=>progress,Err(_)=>{burst.reset();blocked_since=None;thread.yield_now();continue}};
+                let progress=match ready{Ok(progress)=>progress,Err(_)=>{
+                    burst.reset();blocked_since=None;
+                    self.yields.set(self.yields.get().saturating_add(1));
+                    DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
+                    thread.yield_now();continue
+                }};
                 match burst.after_step(progress,false) {
                     Action::Continue=>{blocked_since=None;continue},
-                    Action::Yield=>{blocked_since=None;thread.yield_now();continue},
+                    Action::Yield=>{
+                        blocked_since=None;
+                        self.yields.set(self.yields.get().saturating_add(1));
+                        DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
+                        thread.yield_now();continue
+                    },
                     Action::Wait=>{},
                 }
                 // The producer arms/rechecks before parking. Software requests
@@ -139,10 +213,73 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 let deadline=*blocked_since.get_or_insert_with(||self.host.now_ns().saturating_add(5_000_000_000));
                 if self.host.now_ns()>=deadline{crate::component_runtime::fatal("ext4 device completion timeout")}
                 if !self.channel.queued_work()&&!stopping(){
+                    // Bounded <=10 us hybrid poll: catch SLC/RAM-cache hits
+                    // before paying a context switch + IRQ/IPI wake cycle.
+                    let spin_start = self.host.now_ns();
+                    let spin_until = spin_start.saturating_add(HYBRID_SPIN_NS).min(deadline);
+                    let mut spin_hit = false;
+                    while self.host.now_ns() < spin_until {
+                        if event.snapshot() != observed || self.channel.queued_work() || stopping() {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                        if self.channel.step(thread, self.worker.borrow_mut().as_mut().ok_or(Error::State)?) {
+                            DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
+                            spin_hit = true;
+                            break;
+                        }
+                        let bg = {
+                            let worker = self.worker.borrow();
+                            let worker = worker.as_ref().ok_or(Error::State)?;
+                            if worker.failed() { return Err(Error::State) }
+                            worker.has_background_reads()
+                        };
+                        if self.channel.idle() && !bg {
+                            spin_hit = true;
+                            break;
+                        }
+                    }
+                    let spun = self.host.now_ns().saturating_sub(spin_start);
+                    self.spin_ns.set(self.spin_ns.get().saturating_add(spun));
+                    DIAG_SPIN_NS.fetch_add(spun, Ordering::Relaxed);
+                    if spin_hit {
+                        self.spin_hits.set(self.spin_hits.get().saturating_add(1));
+                        DIAG_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+                        blocked_since = None;
+                        if burst.after_step(ProgressState::Ready, true) == Action::Yield {
+                            self.yields.set(self.yields.get().saturating_add(1));
+                            DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
+                            thread.yield_now();
+                        }
+                        continue;
+                    }
+                    if self.channel.queued_work() || stopping() {
+                        continue;
+                    }
+                    // Re-snapshot BEFORE re-arming: `channel.step` during the
+                    // spin may have consumed an intermediate completion and
+                    // issued a follow-up I/O whose IRQ edge we must not miss.
+                    let observed = event.snapshot();
+                    let ready = {
+                        let _mask = crate::ext4_channel::Mask::new(self.host);
+                        self.worker.borrow_mut().as_mut().ok_or(Error::State)?.prepare_progress()
+                    };
+                    if !matches!(ready, Ok(ProgressState::Pending)) || self.channel.queued_work() || stopping() {
+                        continue;
+                    }
                     DIAG_EXT4_STAGE.store(2, Ordering::Relaxed);
                     self.io_waits.set(self.io_waits.get().saturating_add(1));
+                    DIAG_IO_WAITS.fetch_add(1, Ordering::Relaxed);
                     event.wait(observed,deadline);
-                }else{thread.yield_now();}
+                    if event.snapshot() != observed {
+                        self.irq_wakes.set(self.irq_wakes.get().saturating_add(1));
+                        DIAG_IRQ_WAKES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }else{
+                    self.yields.set(self.yields.get().saturating_add(1));
+                    DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
+                    thread.yield_now();
+                }
             }
         }
     }

@@ -44,6 +44,9 @@ pub trait BlockDevice {
     /// Nonconsuming arm/recheck. False guarantees notification is armed and no
     /// completion or software work is runnable. Unsupported must never park.
     fn prepare_wait(&mut self) -> Result<bool, Error> { Err(Error::Unsupported) }
+    /// Activate hardware completion interrupts on an idle device before
+    /// entering the async owner loop. Default no-op for polled/lazy transports.
+    fn activate_interrupts(&mut self) -> Result<(), Error> { Ok(()) }
 
     fn geometry(&self) -> Geometry;
     fn queue_depth(&self) -> usize;
@@ -76,6 +79,7 @@ macro_rules! forward_block_device {
     fn try_flush(&mut self) -> Result<(), Error> { (**self).try_flush() }
     fn poll(&mut self) -> Result<Option<Completion>, Error> { (**self).poll() }
     fn prepare_wait(&mut self) -> Result<bool, Error> { (**self).prepare_wait() }
+    fn activate_interrupts(&mut self) -> Result<(), Error> { (**self).activate_interrupts() }
         }
     };
 }

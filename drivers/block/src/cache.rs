@@ -318,6 +318,12 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
             || self.reads.iter().any(|r|r.ready.is_some() || !r.submitted) {return Ok(true)}
         self.device.prepare_wait()
     }
+    fn activate_interrupts(&mut self)->Result<(),Error>{
+        if let Some(e)=self.failure{return Err(e)}
+        if self.active.is_some() || self.flight.is_some() || !self.dirty.is_empty()
+            || self.writes_in_flight!=0 || !self.reads.is_empty() {return Err(Error::Busy)}
+        self.device.activate_interrupts()
+    }
     fn poll(&mut self)->Result<Option<Completion>,Error>{
         if let Some(e)=self.failure{return Err(e)}
         if !self.reads.is_empty(){

@@ -86,6 +86,24 @@ impl<'a,B: Bus> Device<'a,B> {
         self.failed = false;
         Ok(())
     }
+    /// Stop an idle controller, install an MSI-X route, and restart its I/O
+    /// queue pair with completion interrupts enabled. Rejects busy devices
+    /// without disturbing in-flight operations.
+    pub fn enable_interrupts(&mut self, route: B::Route) -> Result<(), Error>
+    where
+        B: crate::controller::InterruptBus,
+    {
+        self.ready()?;
+        if self.stage.is_some() || self.controller.pending_io() != 0 {
+            return Err(Error::Busy);
+        }
+        self.cancel_all()?;
+        self.controller.enable_interrupts(route).map_err(map)?;
+        self.restart()
+    }
+    pub fn apst_deepest_ps(&self) -> Option<u8> {
+        self.controller.apst_deepest_ps()
+    }
     fn ready(&self) -> Result<(), Error> {
         if self.failed { Err(Error::Device) } else { Ok(()) }
     }

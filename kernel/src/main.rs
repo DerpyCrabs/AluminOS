@@ -154,6 +154,7 @@ mod worker_panic;
 mod device_smoke;
 mod input_device;
 mod usb_device;
+mod nvme_block;
 mod nvme_device;
 mod nvme_service;
 mod nvme_storage;

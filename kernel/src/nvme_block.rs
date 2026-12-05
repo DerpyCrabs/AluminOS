@@ -1,0 +1,160 @@
+//! Sole native NVMe root block owner with MSI-X completion routing.
+//! IRQ notifications prompt rechecking the CQ; they never transfer DMA
+//! ownership or manufacture a completion.
+#![forbid(unsafe_code)]
+use alloc::sync::Arc;
+use aluminos_block::{BlockDevice, Completion, Error, Geometry};
+use crate::{
+    acpi_host::BootstrapHost,
+    completion_event::{Event, Registration},
+    nvme_device::{NativeBus, NativeNvme},
+};
+
+pub(crate) struct Setup {
+    event: Option<Arc<Event>>,
+    target: Option<crate::arch::smp::ServiceDestination>,
+    frames: Option<&'static crate::frame_owner::Frames>,
+}
+
+pub(crate) type Wake = Arc<crate::local_lock::LocalLock<Setup>>;
+
+pub(crate) fn configure(
+    wake: &Wake,
+    event: Arc<Event>,
+    target: crate::arch::smp::ServiceDestination,
+    frames: &'static crate::frame_owner::Frames,
+) {
+    wake.with(|setup| {
+        assert!(setup.event.is_none());
+        setup.event = Some(event);
+        setup.target = Some(target);
+        setup.frames = Some(frames);
+    });
+}
+
+pub(crate) struct NativeNvmeBlock {
+    device: aluminos_nvme::block::Device<'static, NativeBus>,
+    host: &'static BootstrapHost,
+    source: Option<crate::arch::irq_boot::ServiceSource>,
+    registration: Option<Registration>,
+    wake: Wake,
+    interrupts_armed: bool,
+    failed: bool,
+}
+
+impl NativeNvmeBlock {
+    pub(crate) fn new(nvme: NativeNvme, namespace: u32) -> Result<(Self, Wake), &'static str> {
+        let (controller, host, source) = nvme.into_parts();
+        let device = aluminos_nvme::block::Device::new(controller, namespace)
+            .map_err(|_| "NVMe root device")?;
+        let wake = Arc::new(crate::local_lock::LocalLock::new(Setup {
+            event: None,
+            target: None,
+            frames: None,
+        }));
+        Ok((
+            Self {
+                device,
+                host,
+                source,
+                registration: None,
+                wake: wake.clone(),
+                interrupts_armed: false,
+                failed: false,
+            },
+            wake,
+        ))
+    }
+
+    fn arm_interrupts(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        if self.interrupts_armed {
+            return Ok(());
+        }
+        let _mask = crate::virtio_device::Mask::new(self.host);
+        let (event, target, frames) = self.wake.with(|setup| {
+            let event = setup.event.clone().ok_or(Error::Unsupported)?;
+            let frames = setup.frames.ok_or(Error::Device)?;
+            let target = setup.target.take().ok_or(Error::Device)?;
+            Ok::<_, Error>((event, target, frames))
+        })?;
+        let source = self.source.take().ok_or(Error::Device)?;
+        let route = crate::arch::irq_boot::prepare_service_irq(self.host, source, target, frames)
+            .map_err(|_| Error::Device)?;
+        let irq = route.notification;
+        // Register completion event BEFORE enabling MSI-X so no completion edge can be missed.
+        self.registration = Some(
+            Registration::with_event(irq.home(), irq.source(), event).ok_or(Error::Resources)?,
+        );
+        self.device.enable_interrupts(route)?;
+        crate::nvme_device::record_apst_deepest_ps(self.device.apst_deepest_ps());
+        self.interrupts_armed = true;
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: NVME-IRQ ROUTE-READY home={} intid={} source=enabled",
+            irq.home(),
+            irq.id()
+        ));
+        Ok(())
+    }
+}
+
+impl BlockDevice for NativeNvmeBlock {
+    fn geometry(&self) -> Geometry {
+        self.device.geometry()
+    }
+    fn queue_depth(&self) -> usize {
+        self.device.queue_depth()
+    }
+    fn read_queue_depth(&self) -> usize {
+        self.device.read_queue_depth()
+    }
+    fn max_transfer_sectors(&self) -> u32 {
+        self.device.max_transfer_sectors()
+    }
+    fn supports_flush(&self) -> bool {
+        self.device.supports_flush()
+    }
+    fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_read(sector, sectors)
+    }
+    fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_write(sector, data)
+    }
+    fn try_flush(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_flush()
+    }
+    fn poll(&mut self) -> Result<Option<Completion>, Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.poll()
+    }
+    fn activate_interrupts(&mut self) -> Result<(), Error> {
+        let result = self.arm_interrupts();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+    fn prepare_wait(&mut self) -> Result<bool, Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        let result = self.device.prepare_wait();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}

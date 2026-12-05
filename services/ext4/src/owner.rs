@@ -11,7 +11,7 @@ use crate::{CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSe
 pub const MAX_REQUESTS: usize = 32;
 pub const MAX_PAYLOAD_BYTES: usize = 8 * crate::MAX_READ_BYTES;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
-pub struct ReadStats {pub started:u64,pub peak_active:usize}
+pub struct ReadStats {pub started:u64,pub peak_active:usize,pub barrier_waits:u64}
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId { owner: u64, sequence: u64 }
@@ -155,6 +155,13 @@ impl<D:BlockDevice> Owner<D> {
         }
         self.session.prepare_progress()
     }
+    /// Activate hardware interrupts on the underlying block device while idle.
+    pub fn activate_interrupts(&mut self)->Result<(),Error>{
+        if self.failed || self.active.is_some() || !self.reads.is_empty() || !self.queued.is_empty() {
+            return Err(Error::State);
+        }
+        self.session.activate_interrupts()
+    }
     /// Arm pending reads without consuming their completion. True keeps the
     /// owner runnable while software work or a completed result remains.
     pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
@@ -267,7 +274,12 @@ impl<D:BlockDevice> Owner<D> {
         // Only the consecutive read prefix may overlap. Every other request is
         // an ordering barrier for demand reads, including close and mutations.
         while self.reads.len()<crate::MAX_PARALLEL_READS {
-            let Some(Queued{id,charge,request:Request::Read{file,offset,length}})=self.queued.front()else{break};
+            let Some(Queued{id,charge,request:Request::Read{file,offset,length}})=self.queued.front()else{
+                if self.queued.iter().skip(1).any(|q| matches!(q.request, Request::Read{..})) {
+                    self.read_stats.barrier_waits = self.read_stats.barrier_waits.saturating_add(1);
+                }
+                break
+            };
             let (id,charge,file,offset,length)=(*id,*charge,*file,*offset,*length);
             if self.reads.try_reserve(1).is_err(){
                 self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(Error::Io(aluminos_block::Error::Resources))});return true
