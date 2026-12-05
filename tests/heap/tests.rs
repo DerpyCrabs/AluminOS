@@ -3,6 +3,27 @@ mod heap;
 use core::alloc::{GlobalAlloc, Layout};
 use heap::{ARENA_BYTES, BootstrapHeap, InitError};
 
+fn alloc_from(heap: &BootstrapHeap, layout: Layout) -> *mut u8 {
+    // SAFETY: test passes valid layout to an initialized or intentionally uninitialized BootstrapHeap.
+    unsafe { heap.alloc(layout) }
+}
+
+fn dealloc_from(heap: &BootstrapHeap, ptr: *mut u8, layout: Layout) {
+    // SAFETY: test passes a live pointer allocated from `heap` with its original `layout`.
+    unsafe { heap.dealloc(ptr, layout) }
+}
+
+fn touch_bytes(ptr: *mut u8, len: usize, write: Option<u8>, expect: Option<u8>) {
+    // SAFETY: caller passes a live exclusive allocation of at least `len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    if let Some(expected) = expect {
+        assert!(slice.iter().all(|&b| b == expected));
+    }
+    if let Some(fill) = write {
+        slice.fill(fill);
+    }
+}
+
 fn ready(heap: &'static BootstrapHeap) {
     let start = heap as *const BootstrapHeap as u64;
     let end = start + core::mem::size_of::<BootstrapHeap>() as u64;
@@ -74,47 +95,43 @@ fn exhaustion_reuse_and_bidirectional_coalescing() {
     let quarter = Layout::from_size_align(ARENA_BYTES / 4, 4096).unwrap();
     let half = Layout::from_size_align(ARENA_BYTES / 2, 4096).unwrap();
     let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
-    unsafe {
-        let blocks = [
-            HEAP.alloc(quarter),
-            HEAP.alloc(quarter),
-            HEAP.alloc(quarter),
-            HEAP.alloc(quarter),
-        ];
-        assert!(blocks.iter().all(|p| !p.is_null()));
-        assert!(HEAP.alloc(Layout::new::<u8>()).is_null());
-        HEAP.dealloc(blocks[1], quarter);
-        HEAP.dealloc(blocks[2], quarter);
-        let joined = HEAP.alloc(half);
-        assert_eq!(joined, blocks[1]);
-        HEAP.dealloc(blocks[3], quarter);
-        HEAP.dealloc(blocks[0], quarter);
-        HEAP.dealloc(joined, half);
-        let all = HEAP.alloc(full);
-        assert_eq!(all, blocks[0]);
-        HEAP.dealloc(all, full);
-        assert_eq!(HEAP.alloc(full), all);
-    }
+    let blocks = [
+        alloc_from(&HEAP, quarter),
+        alloc_from(&HEAP, quarter),
+        alloc_from(&HEAP, quarter),
+        alloc_from(&HEAP, quarter),
+    ];
+    assert!(blocks.iter().all(|p| !p.is_null()));
+    assert!(alloc_from(&HEAP, Layout::new::<u8>()).is_null());
+    dealloc_from(&HEAP, blocks[1], quarter);
+    dealloc_from(&HEAP, blocks[2], quarter);
+    let joined = alloc_from(&HEAP, half);
+    assert_eq!(joined, blocks[1]);
+    dealloc_from(&HEAP, blocks[3], quarter);
+    dealloc_from(&HEAP, blocks[0], quarter);
+    dealloc_from(&HEAP, joined, half);
+    let all = alloc_from(&HEAP, full);
+    assert_eq!(all, blocks[0]);
+    dealloc_from(&HEAP, all, full);
+    assert_eq!(alloc_from(&HEAP, full), all);
 }
 
 #[test]
 fn oversized_requests_do_not_consume_space() {
     static HEAP: BootstrapHeap = BootstrapHeap::new();
     ready(&HEAP);
-    unsafe {
-        assert!(
-            HEAP.alloc(Layout::from_size_align(ARENA_BYTES + 1, 1).unwrap())
-                .is_null()
-        );
-        assert!(
-            HEAP.alloc(Layout::from_size_align(isize::MAX as usize, 1).unwrap())
-                .is_null()
-        );
-        let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
-        let p = HEAP.alloc(full);
-        assert!(!p.is_null());
-        HEAP.dealloc(p, full);
-    }
+    assert!(
+        alloc_from(&HEAP, Layout::from_size_align(ARENA_BYTES + 1, 1).unwrap())
+            .is_null()
+    );
+    assert!(
+        alloc_from(&HEAP, Layout::from_size_align(isize::MAX as usize, 1).unwrap())
+            .is_null()
+    );
+    let full = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+    let p = alloc_from(&HEAP, full);
+    assert!(!p.is_null());
+    dealloc_from(&HEAP, p, full);
 }
 
 #[test]
@@ -410,37 +427,35 @@ fn cpu_slab_is_aligned_reusable_across_homes_and_falls_back_when_full() {
     assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES + 2 * 9 * 4 * 4096);
     let whole = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
     let page = Layout::from_size_align(3000, 4096).unwrap();
-    unsafe {
-        let (start, end) = HEAP.arena_virtual_extent();
-        let mut cpu0_slots = [core::ptr::null_mut(); 4];
-        for slot in &mut cpu0_slots {
-            *slot = HEAP.alloc(page);
-            assert!(!slot.is_null() && !(start..end).contains(&(*slot as u64)));
-        }
-        let a = cpu0_slots[0];
-        let fallback = HEAP.alloc(page);
-        assert!((start..end).contains(&(fallback as u64)));
-        HEAP.dealloc(fallback, page);
-        let main = HEAP.alloc(whole);
-        assert!(!main.is_null());
-        CPU.set(1);
-        let mut cpu1_slots = [core::ptr::null_mut(); 4];
-        for slot in &mut cpu1_slots {
-            *slot = HEAP.alloc(page);
-            assert!(!slot.is_null() && *slot != a && (*slot as usize % 4096) == 0);
-        }
-        let b = cpu1_slots[0];
-        assert_eq!((a as usize % 4096, b as usize % 4096), (0, 0));
-        HEAP.dealloc(a, page);
-        assert!(!HEAP.can_allocate(page));
-        CPU.set(0);
-        assert!(HEAP.can_allocate(page));
-        assert_eq!(HEAP.alloc(page), a);
-        for slot in cpu0_slots { HEAP.dealloc(slot, page); }
-        for slot in cpu1_slots { HEAP.dealloc(slot, page); }
-        HEAP.dealloc(main, whole);
-        assert_eq!(HEAP.used_bytes(), 0);
+    let (start, end) = HEAP.arena_virtual_extent();
+    let mut cpu0_slots = [core::ptr::null_mut(); 4];
+    for slot in &mut cpu0_slots {
+        *slot = alloc_from(&HEAP, page);
+        assert!(!slot.is_null() && !(start..end).contains(&(*slot as u64)));
     }
+    let a = cpu0_slots[0];
+    let fallback = alloc_from(&HEAP, page);
+    assert!((start..end).contains(&(fallback as u64)));
+    dealloc_from(&HEAP, fallback, page);
+    let main = alloc_from(&HEAP, whole);
+    assert!(!main.is_null());
+    CPU.set(1);
+    let mut cpu1_slots = [core::ptr::null_mut(); 4];
+    for slot in &mut cpu1_slots {
+        *slot = alloc_from(&HEAP, page);
+        assert!(!slot.is_null() && *slot != a && (*slot as usize % 4096) == 0);
+    }
+    let b = cpu1_slots[0];
+    assert_eq!((a as usize % 4096, b as usize % 4096), (0, 0));
+    dealloc_from(&HEAP, a, page);
+    assert!(!HEAP.can_allocate(page));
+    CPU.set(0);
+    assert!(HEAP.can_allocate(page));
+    assert_eq!(alloc_from(&HEAP, page), a);
+    for slot in cpu0_slots { dealloc_from(&HEAP, slot, page); }
+    for slot in cpu1_slots { dealloc_from(&HEAP, slot, page); }
+    dealloc_from(&HEAP, main, whole);
+    assert_eq!(HEAP.used_bytes(), 0);
 }
 
 #[test]
@@ -450,4 +465,176 @@ fn cpu_slabs_support_64_homes_and_exact_capacity_accounting() {
     HEAP.enable_cpu_slabs(64);
     assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES + 64 * 9 * 4 * 4096);
     assert!(HEAP.can_allocate(Layout::from_size_align(64, 16).unwrap()));
+}
+
+#[test]
+fn medium_cache_reuses_8k_to_64k_locally_spills_and_drains_for_coalescing() {
+    use std::cell::Cell;
+    thread_local! { static CPU: Cell<usize> = const { Cell::new(0) }; }
+    static HEAP: BootstrapHeap = BootstrapHeap::with_cpu_identity(|| Some(CPU.get()));
+    ready(&HEAP);
+    HEAP.enable_cpu_slabs(4);
+    assert_eq!(HEAP.capacity_bytes(), ARENA_BYTES + 4 * 9 * 4 * 4096);
+
+    for size in [8192usize, 16384, 32768, 65536] {
+        for align in [16usize, 4096] {
+            let layout = Layout::from_size_align(size, align).unwrap();
+            let p = alloc_from(&HEAP, layout);
+            assert!(!p.is_null());
+            assert_eq!(p as usize % 4096, 0);
+            touch_bytes(p, size, Some(0x3C), None);
+            assert_eq!(HEAP.used_bytes(), size);
+            dealloc_from(&HEAP, p, layout);
+            assert_eq!(HEAP.used_bytes(), 0);
+            assert!(HEAP.can_allocate(layout));
+
+            // Next allocation on the same CPU hits the magazine LIFO slot directly.
+            let q = alloc_from(&HEAP, layout);
+            assert_eq!(q, p);
+            touch_bytes(q, size, Some(0xC3), None);
+            dealloc_from(&HEAP, q, layout);
+            assert_eq!(HEAP.used_bytes(), 0);
+        }
+    }
+
+    // Overflow a single CPU magazine (> 8 slots) to exercise batch spilling to global heap.
+    let folio = Layout::from_size_align(65536, 4096).unwrap();
+    let mut batch = Vec::new();
+    for i in 0..16u8 {
+        let p = alloc_from(&HEAP, folio);
+        assert!(!p.is_null() && p as usize % 4096 == 0);
+        touch_bytes(p, folio.size(), Some(i.wrapping_add(1)), None);
+        batch.push((p, i.wrapping_add(1)));
+    }
+    assert_eq!(HEAP.used_bytes(), 16 * 65536);
+    for (p, tag) in batch {
+        touch_bytes(p, folio.size(), None, Some(tag));
+        dealloc_from(&HEAP, p, folio);
+    }
+    assert_eq!(HEAP.used_bytes(), 0);
+
+    // Populate a second CPU's magazine, then request the entire 8 MiB arena to prove
+    // magazines drain back to the global heap with zero trapped capacity.
+    CPU.set(1);
+    let b = alloc_from(&HEAP, folio);
+    assert!(!b.is_null());
+    dealloc_from(&HEAP, b, folio);
+    assert_eq!(HEAP.used_bytes(), 0);
+
+    let whole = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+    let all = alloc_from(&HEAP, whole);
+    assert!(!all.is_null());
+    assert_eq!(HEAP.used_bytes(), ARENA_BYTES);
+    dealloc_from(&HEAP, all, whole);
+    assert_eq!(HEAP.used_bytes(), 0);
+}
+
+#[test]
+fn medium_cache_handles_pre_slab_unaligned_allocations_safely() {
+    static HEAP: BootstrapHeap = BootstrapHeap::with_cpu_identity(|| Some(0));
+    ready(&HEAP);
+    // Before CPU slabs are enabled, allocate a 16-byte spacer + 8 KiB align-16 block
+    // so the 8 KiB block is not 4096-byte aligned.
+    let spacer_layout = Layout::from_size_align(16, 16).unwrap();
+    let unaligned_layout = Layout::from_size_align(8192, 16).unwrap();
+    let spacer = alloc_from(&HEAP, spacer_layout);
+    let early = alloc_from(&HEAP, unaligned_layout);
+    assert!(!spacer.is_null() && !early.is_null());
+    assert_ne!(early as usize % 4096, 0);
+    touch_bytes(spacer, 16, Some(0xAB), None);
+    touch_bytes(early, 8192, Some(0xCD), None);
+
+    HEAP.enable_cpu_slabs(2);
+    // Freeing the unaligned pre-slab block must bypass the page-aligned magazine.
+    dealloc_from(&HEAP, early, unaligned_layout);
+    assert_eq!(HEAP.used_bytes(), 16);
+
+    let page_8k = Layout::from_size_align(8192, 4096).unwrap();
+    let fresh = alloc_from(&HEAP, page_8k);
+    assert!(!fresh.is_null());
+    assert_eq!(fresh as usize % 4096, 0);
+    assert_ne!(fresh, early);
+    touch_bytes(fresh, 8192, Some(0x55), None);
+    touch_bytes(spacer, 16, None, Some(0xAB));
+
+    dealloc_from(&HEAP, fresh, page_8k);
+    dealloc_from(&HEAP, spacer, spacer_layout);
+    assert_eq!(HEAP.used_bytes(), 0);
+}
+
+#[test]
+fn medium_cache_multithreaded_cross_cpu_stress_alignment_and_no_leak() {
+    use std::cell::Cell;
+    use std::sync::{Barrier, Mutex};
+    thread_local! { static CPU: Cell<usize> = const { Cell::new(0) }; }
+    static HEAP: BootstrapHeap = BootstrapHeap::with_cpu_identity(|| Some(CPU.get()));
+    ready(&HEAP);
+    HEAP.enable_cpu_slabs(8);
+
+    // Cross-CPU handoff queue: (pointer as usize, layout, expected byte tag).
+    let handoff: Mutex<Vec<(usize, Layout, u8)>> = Mutex::new(Vec::new());
+    let barrier = Barrier::new(8);
+    let sizes = [8192usize, 16384, 32768, 65536];
+    let aligns = [16usize, 64, 4096];
+
+    std::thread::scope(|scope| {
+        for worker in 0..8usize {
+            let handoff = &handoff;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                CPU.set(worker);
+                barrier.wait();
+                let mut local: Vec<(*mut u8, Layout, u8)> = Vec::new();
+                for iter in 0..160usize {
+                    let size = sizes[(worker + iter) % sizes.len()];
+                    let align = aligns[(worker * 3 + iter) % aligns.len()];
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    let p = alloc_from(&HEAP, layout);
+                    assert!(!p.is_null(), "worker {worker} iter {iter} size {size} OOM");
+                    assert_eq!(p as usize % align, 0);
+                    let tag = ((worker as u8) << 4) ^ (iter as u8);
+                    touch_bytes(p, size, Some(tag), None);
+
+                    if iter % 2 == 0 {
+                        local.push((p, layout, tag));
+                        if local.len() >= 4 {
+                            let (old_p, old_l, old_t) = local.remove(0);
+                            touch_bytes(old_p, old_l.size(), None, Some(old_t));
+                            dealloc_from(&HEAP, old_p, old_l);
+                        }
+                    } else {
+                        // Send to another CPU to verify and deallocate cross-CPU.
+                        let mut q = handoff.lock().unwrap();
+                        q.push((p.expose_provenance(), layout, tag));
+                        let taken = if q.len() >= 4 { Some(q.remove(0)) } else { None };
+                        drop(q);
+                        if let Some((addr, old_l, old_t)) = taken {
+                            let old_p = core::ptr::with_exposed_provenance_mut(addr);
+                            touch_bytes(old_p, old_l.size(), None, Some(old_t));
+                            dealloc_from(&HEAP, old_p, old_l);
+                        }
+                    }
+                }
+                for (p, l, t) in local {
+                    touch_bytes(p, l.size(), None, Some(t));
+                    dealloc_from(&HEAP, p, l);
+                }
+            });
+        }
+    });
+
+    CPU.set(0);
+    for (addr, l, t) in handoff.into_inner().unwrap() {
+        let p = core::ptr::with_exposed_provenance_mut(addr);
+        touch_bytes(p, l.size(), None, Some(t));
+        dealloc_from(&HEAP, p, l);
+    }
+    assert_eq!(HEAP.used_bytes(), 0);
+
+    // Full arena must coalesce cleanly after draining all 8 CPU magazines.
+    let whole = Layout::from_size_align(ARENA_BYTES, 4096).unwrap();
+    let all = alloc_from(&HEAP, whole);
+    assert!(!all.is_null());
+    dealloc_from(&HEAP, all, whole);
+    assert_eq!(HEAP.used_bytes(), 0);
 }

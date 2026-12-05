@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use crate::Error;
+use crate::{Error, xarray::XArray};
 
 /// Folio granularity for positional clean reads (64 KiB).
 pub const FOLIO_BYTES: usize = 64 * 1024;
@@ -112,7 +112,7 @@ struct CleanFolio {
 
 #[derive(Default)]
 struct InodeEntry {
-    clean_folios: BTreeMap<u64, CleanFolio>,
+    clean_folios: XArray<CleanFolio>,
     whole_clean: Option<CleanFolio>,
     clean_bytes: usize,
     dirty_extents: BTreeMap<u64, Vec<u8>>,
@@ -169,16 +169,11 @@ impl InodeEntry {
         if start < end && !self.clean_folios.is_empty() {
             let first_folio = start / FOLIO_BYTES as u64;
             let last_folio = (end - 1) / FOLIO_BYTES as u64;
-            let mut drop_keys = Vec::new();
-            for (&idx, _) in self.clean_folios.range(first_folio..=last_folio) {
-                drop_keys.push(idx);
-            }
-            for idx in drop_keys {
-                if let Some(old) = self.clean_folios.remove(&idx) {
+            self.clean_folios
+                .remove_range_with(first_folio, last_folio, |_idx, old| {
                     removed = removed.saturating_add(old.bytes.len());
                     self.clean_bytes = self.clean_bytes.saturating_sub(old.bytes.len());
-                }
-            }
+                });
         }
         removed
     }
@@ -288,16 +283,10 @@ impl InodeEntry {
         }
         if !self.clean_folios.is_empty() {
             let first_drop = new_size / FOLIO_BYTES as u64;
-            let mut keys = Vec::new();
-            for (&idx, _) in self.clean_folios.range(first_drop..) {
-                keys.push(idx);
-            }
-            for idx in keys {
-                if let Some(old) = self.clean_folios.remove(&idx) {
-                    clean_removed = clean_removed.saturating_add(old.bytes.len());
-                    self.clean_bytes = self.clean_bytes.saturating_sub(old.bytes.len());
-                }
-            }
+            self.clean_folios.remove_from_with(first_drop, |_idx, old| {
+                clean_removed = clean_removed.saturating_add(old.bytes.len());
+                self.clean_bytes = self.clean_bytes.saturating_sub(old.bytes.len());
+            });
         }
 
         // Drop or trim dirty extents beyond `new_size` (W4).
@@ -593,16 +582,18 @@ impl FileCacheShard {
         if e.generation != expected_gen || e.unlinked {
             return 0;
         }
-        let old_len = e.clean_folios.get(&folio_idx).map_or(0, |c| c.bytes.len());
         let new_len = bytes.len();
+        let old_len = e
+            .clean_folios
+            .insert(
+                folio_idx,
+                CleanFolio {
+                    bytes,
+                    lru_tick: tick,
+                },
+            )
+            .map_or(0, |c| c.bytes.len());
         e.clean_bytes = e.clean_bytes.saturating_sub(old_len).saturating_add(new_len);
-        e.clean_folios.insert(
-            folio_idx,
-            CleanFolio {
-                bytes,
-                lru_tick: tick,
-            },
-        );
         e.lru_tick = tick;
         new_len as isize - old_len as isize
     }
@@ -701,7 +692,7 @@ impl FileCacheShard {
             let mut all_present = true;
             let mut total_copied = 0usize;
             for fidx in first_folio..=last_folio {
-                let Some(folio) = e.clean_folios.get(&fidx) else {
+                let Some(folio) = e.clean_folios.get(fidx) else {
                     all_present = false;
                     break;
                 };
@@ -726,7 +717,7 @@ impl FileCacheShard {
             if all_present {
                 let mut copied = 0usize;
                 for fidx in first_folio..=last_folio {
-                    let Some(folio) = e.clean_folios.get_mut(&fidx) else {
+                    let Some(folio) = e.clean_folios.get_mut(fidx) else {
                         break;
                     };
                     folio.lru_tick = tick;
@@ -926,11 +917,11 @@ impl FileCacheShard {
                     best = Some((w.lru_tick, key, None));
                 }
             }
-            for (&fidx, f) in &e.clean_folios {
+            e.clean_folios.for_each(|fidx, f| {
                 if best.is_none_or(|(t, _, _)| f.lru_tick < t) {
                     best = Some((f.lru_tick, key, Some(fidx)));
                 }
-            }
+            });
         }
         let Some((_, key, folio_opt)) = best else {
             return 0;
@@ -940,7 +931,7 @@ impl FileCacheShard {
         };
         let removed = match folio_opt {
             None => e.whole_clean.take().map_or(0, |w| w.bytes.len()),
-            Some(fidx) => e.clean_folios.remove(&fidx).map_or(0, |f| f.bytes.len()),
+            Some(fidx) => e.clean_folios.remove(fidx).map_or(0, |f| f.bytes.len()),
         };
         e.clean_bytes = e.clean_bytes.saturating_sub(removed);
         if e.is_empty() {
@@ -1317,5 +1308,42 @@ mod tests {
         assert_eq!(plan2.runs[0].1.as_slice(), b"after--rename");
         cache.finish_writeback(plan2.key, Ok(()));
         assert_eq!(cache.dirty_bytes(), 0);
+    }
+
+    #[test]
+    fn w8_clean_folio_xarray_lookup_invalidation_truncate_and_lru_eviction() {
+        let mut cache = FileCache::new(test_policy());
+        let key = InodeKey::new(1, 800);
+        let gen0 = cache.inode_generation(key);
+        // Populate 4 clean folios (4 * 64 KiB = 256 KiB == clean_limit).
+        for idx in 0..4u64 {
+            let fill = (idx as u8) + 0x10;
+            cache.put_clean_folio_if_gen(key, idx, Arc::new(alloc::vec![fill; FOLIO_BYTES]), gen0);
+        }
+        assert_eq!(cache.clean_bytes(), 4 * FOLIO_BYTES);
+
+        // Cross-folio read spanning folios 1 and 2 must hit cleanly.
+        let mut out = alloc::vec![0u8; 8192];
+        let hit = cache.try_read(key, FOLIO_BYTES as u64 * 2 - 4096, &mut out);
+        assert!(hit.hit && hit.bytes == 8192);
+        assert!(out[..4096].iter().all(|&b| b == 0x11));
+        assert!(out[4096..].iter().all(|&b| b == 0x12));
+
+        // Adding a 5th folio exceeds clean_limit (256 KiB) and evicts oldest (0, 3) down to clean_target (192 KiB: folios 1, 2, 4).
+        cache.put_clean_folio_if_gen(key, 4, Arc::new(alloc::vec![0x14; FOLIO_BYTES]), gen0);
+        assert_eq!(cache.clean_bytes(), cache.policy().clean_target);
+
+        // Truncate drops clean folios >= 2 (folios 2 and 4), leaving only folio 1 (64 KiB).
+        cache.truncate(key, FOLIO_BYTES as u64 * 2, 1_000);
+        assert_eq!(cache.clean_bytes(), FOLIO_BYTES);
+        let mut probe = [0u8; 64];
+        let eof = cache.try_read(key, FOLIO_BYTES as u64 * 2, &mut probe);
+        assert!(eof.hit && eof.bytes == 0);
+        let kept = cache.try_read(key, FOLIO_BYTES as u64, &mut probe);
+        assert!(kept.hit && kept.bytes == 64 && probe.iter().all(|&b| b == 0x11));
+
+        // Writing inside folio 1 invalidates that clean folio via XArray range removal.
+        cache.stage_write(key, FOLIO_BYTES as u64 + 128, &[0x99; 64], None, 2_000);
+        assert_eq!(cache.clean_bytes(), 0);
     }
 }
