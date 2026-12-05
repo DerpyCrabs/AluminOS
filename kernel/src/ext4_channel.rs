@@ -318,6 +318,7 @@ impl<'a> Channel<'a> {
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
     pub fn call(&self, thread: &dyn Thread, mut request: Request) -> Result<SessionEvent, Error> {
+        let _pin = aluminos_scheduler::MigrationGuard::new(thread);
         let mut observation=MetadataObservation::new(self.host,&request,thread.scheduler_id()==self.home);
         let ticket = loop {
             let outcome = {

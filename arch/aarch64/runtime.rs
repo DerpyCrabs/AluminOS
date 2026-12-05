@@ -510,7 +510,7 @@ mod hardware {
     // Host mask operations deliberately borrow no Runtime or device-controller
     // state. The local owner authenticates this CPU independently (ADR0116).
     pub(crate) fn disable_host_interrupts() -> Result<usize, Error> {
-        super::super::irq_local::current().and_then(|local| local.disable())
+        super::super::irq_local::disable_current()
             .map(|token| token.into_raw()).map_err(|_| Error::ChangedState)
     }
     /// # Safety
@@ -522,8 +522,10 @@ mod hardware {
         unsafe { local.restore_raw(token) }.map_err(|_| Error::ChangedState)
     }
     pub(crate) fn host_mask_depth() -> usize {
-        super::super::irq_local::current().and_then(|local| local.depth())
-            .expect("admitted Host mask CPU")
+        with_local_interrupts_masked(|| {
+            super::super::irq_local::current().and_then(|local| local.depth())
+                .expect("admitted Host mask CPU")
+        })
     }
     /// Short allocation-free critical section, valid before Runtime admission.
     /// Prevents a local preempted lock holder from blocking its own successor.

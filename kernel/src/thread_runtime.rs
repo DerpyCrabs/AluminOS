@@ -8,6 +8,10 @@ use aluminos_scheduler::{Host, Stack};
 #[path="thread_preemption.rs"]
 pub(crate) mod preemption;
 
+/// Task migration tag identifying Win64 threads that must join `WIN64_CPU_MASK`
+/// before executing their first instruction on a new CPU.
+pub(crate) const WIN64_TASK_TAG: u32 = 1;
+
 pub struct ClockIrq<'a> {
     host: &'a BootstrapHost,
     cpu: usize,
@@ -26,11 +30,29 @@ impl<'a> ClockIrq<'a> {
 unsafe impl Host for ClockIrq<'_> {
     type Mask = InterruptState;
     fn disable(&self) -> Self::Mask {
-        self.check_home();
         if !crate::component_runtime::native_threads_allowed() {
             crate::component_runtime::fatal("thread-panic-boundary");
         }
-        self.host.disable_interrupts()
+        // Mask local IRQs FIRST so migration cannot move us between check_home
+        // and disabling interrupts; verify home CPU while already masked.
+        let mask = self.host.disable_interrupts();
+        if crate::arch::runtime::current_cpu_index() != Some(self.cpu) {
+            self.host.restore_interrupts(mask);
+            self.check_home();
+        }
+        mask
+    }
+    fn try_disable(&self) -> Option<Self::Mask> {
+        if !crate::component_runtime::native_threads_allowed() {
+            crate::component_runtime::fatal("thread-panic-boundary");
+        }
+        let mask = self.host.disable_interrupts();
+        if crate::arch::runtime::current_cpu_index() == Some(self.cpu) {
+            Some(mask)
+        } else {
+            self.host.restore_interrupts(mask);
+            None
+        }
     }
     fn restore(&self, mask: Self::Mask) {
         self.check_home();
@@ -46,6 +68,9 @@ unsafe impl Host for ClockIrq<'_> {
     }
     fn task_running(&self,running:bool) {
         if crate::mesa_runtime::panicking() { crate::component_runtime::fatal("mesa-unwind-schedule"); }
+        if !running {
+            debug_assert_eq!(crate::arch::win64::current_teb_raw(), 0, "switch out with Win64 TEB in GS");
+        }
         self.check_home();
         preemption::task_running(self.host,running);
     }
@@ -56,6 +81,12 @@ unsafe impl Host for ClockIrq<'_> {
     fn rearm_timer(&self) {
         self.check_home();
         preemption::rearm_timer(self.host);
+    }
+    fn migrated_in(&self, tag: u32) {
+        self.check_home();
+        if tag == WIN64_TASK_TAG {
+            crate::win64_runtime::on_thread_migrated_in();
+        }
     }
 }
 /// Authentic RAM lease; no numeric-to-stack constructor and no fabricated guard.

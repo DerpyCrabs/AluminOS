@@ -127,6 +127,37 @@ pub(crate) fn current() -> Result<&'static Local, Error> {
     local.check()?;
     Ok(local)
 }
+/// Mask local IRQs first so preemptive migration cannot move the caller away
+/// between resolving the executing CPU's `Local` and pushing its LIFO token.
+pub(crate) fn disable_current() -> Result<Token, Error> {
+    let saved = mask();
+    let Some(cpu) = super::smp::current_cpu_index() else {
+        restore(saved);
+        return Err(Error::Unadmitted);
+    };
+    let Some(local) = LOCALS.get(cpu) else {
+        restore(saved);
+        return Err(Error::Unadmitted);
+    };
+    if let Err(e) = local.check() {
+        restore(saved);
+        return Err(e);
+    }
+    if !super::smp::irq_vector_current(cpu) {
+        restore(saved);
+        return Err(Error::ChangedVector);
+    }
+    match local.stack.lock().push(saved) {
+        Ok(id) => Ok(Token {
+            id,
+            _local: PhantomData,
+        }),
+        Err(e) => {
+            restore(saved);
+            Err(Error::Token(e))
+        }
+    }
+}
 fn mask() -> u64 {
     let saved;
     // SAFETY: CPL0, save the actual IF before masking; IRQ entries never enter Rust.

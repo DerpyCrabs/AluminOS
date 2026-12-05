@@ -57,8 +57,11 @@ pub(crate) fn has_pending_external(cpu: usize) -> bool {
     if crate::completion_event::has_pending(cpu) {
         return true;
     }
-    if !STATE.load(Ordering::Acquire).is_null() && state().homes.has_pending(cpu) {
-        return true;
+    if !STATE.load(Ordering::Acquire).is_null() {
+        let homes = &state().homes;
+        if homes.has_pending(cpu) || homes.has_zombies(cpu) {
+            return true;
+        }
     }
     if crate::win64_runtime::has_pending_workers() {
         return true;
@@ -142,6 +145,11 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
         clear_irq_observations(cpu);
         service.after_run();
         if let RunResult::Idle{next_deadline}=result && observed_all && !STOP.load(Ordering::Acquire) {
+            // Newidle work-stealing: pull one Ready migratable task from a busy peer
+            // before paying the cost of sleeping or scrubbing.
+            if scheduler.try_steal_idle() {
+                continue;
+            }
             let cpus = s.homes.cpu_count();
             if cpus >= 4 && cpu < cpus - 1 && crate::arch::smp::active_compute_cpu_count() <= 1 {
                 if frames.take_scrub_wake() || crate::win64_runtime::take_va_cache_scrub_wake() {
@@ -171,21 +179,25 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
     let homes=require(unsafe{Homes::new(domain.clone(),256,arch::runtime::current_cpu_index)});
     let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Once::new()}));
     assert!(STATE.compare_exchange(ptr::null_mut(),s,Ordering::Release,Ordering::Relaxed).is_ok());
-    if !crate::smp_host_probe::enabled() { install(0); }
     (hooks.log)(format_args!("AluminOS: SMP BEGIN cpus={cpus}"));
     // SAFETY: same permanent Host/roots; CPU0 retains Runtime, APs use shared
     // services and own scheduler. All roots acknowledge before application work.
     let running=require(unsafe{prepared.start_host(host,home)});
     if crate::smp_host_probe::enabled() {
         require(crate::smp_host_probe::primary(host, &running));
-        install(0);
     }
+    // Install CPU0's scheduler AFTER start_host has admitted CPU0's XSAVE/FP
+    // configuration, so preemption::install compares uniform XSAVE state across all CPUs.
+    install(0);
     state().primary.call_once(|| running.primary_counter());
     let start=host.now_ns();
     while READY.load(Ordering::Acquire)!=online_mask() {
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
         core::hint::spin_loop();
     }
+    // Enable cross-CPU migration only once ALL online CPUs have completed
+    // preemption::install() and passed XSAVE/FP/CNTFRQ uniformity checks.
+    state().homes.set_migration_enabled(arch::preemption::migration_admitted());
     (hooks.log)(format_args!("AluminOS: SMP ONLINE cpus={cpus} mask={:#x}", ready_mask()));
     running
 }

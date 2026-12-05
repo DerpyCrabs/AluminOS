@@ -30,10 +30,18 @@ static ALUMINOS_PREEMPT_HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null
 static XSAVE_SIZE: AtomicU32 = AtomicU32::new(0);
 static XSAVE_MASK_LO: AtomicU32 = AtomicU32::new(0);
 static XSAVE_MASK_HI: AtomicU32 = AtomicU32::new(0);
+static XSAVE_CHECK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static XSAVE_RECORDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static MIGRATION_ADMITTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static LAST_WIN64_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn last_win64_rip() -> u64 {
     LAST_WIN64_RIP.load(Ordering::Relaxed)
+}
+
+/// Whether all online CPUs verified identical XSAVE/FP save layout and monotonic clock.
+pub fn migration_admitted() -> bool {
+    MIGRATION_ADMITTED.load(Ordering::Acquire)
 }
 
 /// # Safety
@@ -47,7 +55,10 @@ pub unsafe fn install(hooks: &'static Hooks) {
     unsafe {
         core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
     }
-    if control & (1 << 18) != 0 {
+    while XSAVE_CHECK_LOCK.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let (cur_size, cur_lo, cur_hi) = if control & (1 << 18) != 0 {
         let (lo, hi): (u32, u32);
         let size = unsafe {
             core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi,
@@ -55,11 +66,21 @@ pub unsafe fn install(hooks: &'static Hooks) {
             core::arch::x86_64::__cpuid_count(0xD, 0).ebx
         };
         assert!((512..=4096).contains(&size));
-        let aligned = (size + 63) & !63;
-        XSAVE_MASK_LO.store(lo, Ordering::Relaxed);
-        XSAVE_MASK_HI.store(hi, Ordering::Relaxed);
-        XSAVE_SIZE.store(aligned, Ordering::Release);
+        ((size + 63) & !63, lo, hi)
+    } else {
+        (0, 0, 0)
+    };
+    if !XSAVE_RECORDED.swap(true, Ordering::AcqRel) {
+        XSAVE_MASK_LO.store(cur_lo, Ordering::Relaxed);
+        XSAVE_MASK_HI.store(cur_hi, Ordering::Relaxed);
+        XSAVE_SIZE.store(cur_size, Ordering::Release);
+    } else if XSAVE_SIZE.load(Ordering::Acquire) != cur_size
+        || XSAVE_MASK_LO.load(Ordering::Acquire) != cur_lo
+        || XSAVE_MASK_HI.load(Ordering::Acquire) != cur_hi
+    {
+        MIGRATION_ADMITTED.store(false, Ordering::Release);
     }
+    XSAVE_CHECK_LOCK.store(false, Ordering::Release);
     let pointer=core::ptr::from_ref(hooks).cast_mut();
     if let Err(previous)=ALUMINOS_PREEMPT_HOOKS.compare_exchange(
         core::ptr::null_mut(),pointer,Ordering::Release,Ordering::Acquire) {

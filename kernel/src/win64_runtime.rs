@@ -2397,6 +2397,12 @@ struct PthreadWorkerJob {
 
 static WIN64_CPU_MASK: AtomicU64 = AtomicU64::new(0);
 
+/// Called by `Host::migrated_in(WIN64_TASK_TAG)` on the destination CPU before
+/// a migrated Win64 thread executes its first instruction there.
+pub(crate) fn on_thread_migrated_in() {
+    let _ = record_win64_cpu();
+}
+
 /// Record the current CPU as a participant in the active Win64 process's
 /// translation set. On first join, reloads local CR3 after SeqCst publication
 /// so no stale TLB entry from a prior scoped `VirtualProtect` can survive.
@@ -4786,7 +4792,6 @@ fn wait_single_fast(handle: u64, timeout_ms: u32, tid: u64) -> u32 {
     let deadline = (timeout_ms != INFINITE)
         .then(|| env.map_or(0, |e| Host::now_ns(e.host)).saturating_add(u64::from(timeout_ms) * 1_000_000));
     let entry = tid_wait_entry(tid);
-    let home = crate::browser_smp::homes().current().ok();
     let mut registered = false;
     loop {
         if worker_exiting(tid) {
@@ -4829,11 +4834,11 @@ fn wait_single_fast(handle: u64, timeout_ms: u32, tid: u64) -> u32 {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if let (Some(entry), Some(home)) = (&entry, &home) {
-            let _ = win64_home_wait(*home, tid, entry.token(), wait_deadline, &mut || {
+        if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
+            let _ = win64_home_wait(home, tid, entry.token(), wait_deadline, &mut || {
                 !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
             });
-        } else if let Some(home) = &home {
+        } else if let Ok(home) = crate::browser_smp::homes().current() {
             home.yield_now();
         } else {
             core::hint::spin_loop();
@@ -4884,11 +4889,6 @@ fn wait_multiple_with_fast(handles: &[u64], wait_all: bool, timeout_ms: u32, tid
     let deadline = (timeout_ms != INFINITE && timeout_ms != 0)
         .then(|| env.map_or(0, |e| Host::now_ns(e.host)).saturating_add(u64::from(timeout_ms) * 1_000_000));
     let entry = if timeout_ms == 0 { None } else { tid_wait_entry(tid) };
-    let home = if timeout_ms == 0 {
-        None
-    } else {
-        crate::browser_smp::homes().current().ok()
-    };
     let mut registered_slow = false;
 
     let unregister_all = |registered_slow: bool| {
@@ -5004,11 +5004,11 @@ fn wait_multiple_with_fast(handles: &[u64], wait_all: bool, timeout_ms: u32, tid
                     }
                 }
             }
-            if let (Some(entry), Some(home)) = (&entry, &home) {
-                let _ = win64_home_wait(*home, tid, entry.token(), wait_deadline, &mut || {
+            if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
+                let _ = win64_home_wait(home, tid, entry.token(), wait_deadline, &mut || {
                     !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
                 });
-            } else if let Some(home) = &home {
+            } else if let Ok(home) = crate::browser_smp::homes().current() {
                 home.yield_now();
             } else {
                 core::hint::spin_loop();
@@ -5126,11 +5126,11 @@ fn wait_multiple_with_fast(handles: &[u64], wait_all: bool, timeout_ms: u32, tid
                     registered_slow = true;
                 }
             }
-            if let (Some(entry), Some(home)) = (&entry, &home) {
-                let _ = win64_home_wait(*home, tid, entry.token(), wait_deadline, &mut || {
+            if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
+                let _ = win64_home_wait(home, tid, entry.token(), wait_deadline, &mut || {
                     !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
                 });
-            } else if let Some(home) = &home {
+            } else if let Ok(home) = crate::browser_smp::homes().current() {
                 home.yield_now();
             } else {
                 core::hint::spin_loop();
@@ -5164,7 +5164,6 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
     let deadline = (timeout_ms != INFINITE)
         .then(|| env.map_or(0, |e| Host::now_ns(e.host)).saturating_add(u64::from(timeout_ms) * 1_000_000));
     let entry = tid_wait_entry(tid);
-    let home = crate::browser_smp::homes().current().ok();
     let mut registered = false;
     loop {
         let next_timer_ns = crate::win64_sync_once::poll_due_timers();
@@ -5182,7 +5181,8 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
             let Some(sync) = lock.as_mut() else { return WAIT_FAILED };
             let exiting = worker_exiting(tid);
             let expired = deadline.is_some_and(|d| env.is_some_and(|e| Host::now_ns(e.host) >= d));
-            let can_register = !registered && !expired && !exiting && entry.is_some() && home.is_some();
+            let can_register = !registered && !expired && !exiting && entry.is_some()
+                && crate::browser_smp::homes().current().is_ok();
             let poll = if exiting {
                 WaitPoll::Invalid
             } else if can_register {
@@ -5207,11 +5207,11 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
                 registered = true;
             }
         }
-        if let (Some(entry), Some(home)) = (&entry, &home) {
-            let _ = win64_home_wait(*home, tid, entry.token(), sleep_deadline, &mut || {
+        if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
+            let _ = win64_home_wait(home, tid, entry.token(), sleep_deadline, &mut || {
                 !worker_exiting(tid) && entry.epoch().load(Ordering::Acquire) == observed_tid
             });
-        } else if let Some(home) = &home {
+        } else if let Ok(home) = crate::browser_smp::homes().current() {
             home.yield_now();
         } else {
             core::hint::spin_loop();
@@ -8832,6 +8832,7 @@ fn win32_read_file(
                 }
             }
             let Ok(backend) = get_backend() else { return 0 };
+            let _read_pin = crate::browser_smp::homes().pin_current();
             let pre_clean_gen = crate::win64_page_cache::clean_generation();
             let cached = get_open_read_file(handle, &path);
             let mut fallback: Option<crate::personality_backend::OwnedFile> = None;
@@ -9227,15 +9228,14 @@ fn sleep_until(env: &HostEnv, tid: u64, deadline: u64) {
         return;
     }
     let entry = tid_wait_entry(tid);
-    let home = crate::browser_smp::homes().current().ok();
     while !PROCESS_EXITING.load(Ordering::Acquire) && Host::now_ns(env.host) < deadline {
-        if let (Some(entry), Some(home)) = (&entry, &home) {
-            if win64_home_wait(*home, tid, entry.token(), Some(deadline), &mut || !PROCESS_EXITING.load(Ordering::Acquire))
+        if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
+            if win64_home_wait(home, tid, entry.token(), Some(deadline), &mut || !PROCESS_EXITING.load(Ordering::Acquire))
                 == aluminos_scheduler::WaitResult::TimedOut
             {
                 break;
             }
-        } else if let Some(home) = &home {
+        } else if let Ok(home) = crate::browser_smp::homes().current() {
             home.yield_now();
         } else {
             core::hint::spin_loop();
@@ -12455,6 +12455,7 @@ fn create_file_mapping_impl(
                         }
                     } else {
                         let Ok(backend) = get_backend() else { return 0 };
+                        let _read_pin = crate::browser_smp::homes().pin_current();
                         let pre_clean_gen = crate::win64_page_cache::clean_generation();
                         let cached = get_open_read_file(file, &path);
                         let fallback;

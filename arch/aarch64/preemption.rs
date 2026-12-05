@@ -24,17 +24,29 @@ pub struct Hooks {
 }
 #[unsafe(no_mangle)]
 static ALUMINOS_PREEMPT_HOOKS:AtomicPtr<Hooks>=AtomicPtr::new(core::ptr::null_mut());
+static CNTFRQ_BOOT:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+static MIGRATION_ADMITTED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(true);
 pub fn last_win64_rip() -> u64 { 0 }
+/// Whether all online CPUs verified identical FP/SIMD admission and counter frequency.
+pub fn migration_admitted() -> bool { MIGRATION_ADMITTED.load(Ordering::Acquire) }
 /// # Safety
 /// Permanent non-unwinding fixed-home callbacks; prepare/finish use raw I=1,
 /// suspend uses I=0. Tasks own their stacks; no callback runs on an IRQ stack.
 /// The admitted ABI includes FP/SIMD, not SVE/SME.
 pub unsafe fn install(hooks:&'static Hooks) {
-    let control:u64;
+    let (control, freq): (u64, u64);
     // SAFETY: authentic EL1 architectural admission, no state change.
-    unsafe {core::arch::asm!("mrs {}, cpacr_el1",out(reg)control,options(nomem,nostack,preserves_flags));}
+    unsafe {
+        core::arch::asm!("mrs {}, cpacr_el1", out(reg) control, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+    }
     assert_eq!(control & ((3<<16)|(3<<24)),0,"extended vector context is not admitted");
     assert_eq!((control>>20)&3,3,"FP/SIMD required");
+    if let Err(prev) = CNTFRQ_BOOT.compare_exchange(0, freq, Ordering::AcqRel, Ordering::Acquire) {
+        if prev != freq {
+            MIGRATION_ADMITTED.store(false, Ordering::Release);
+        }
+    }
     let pointer=core::ptr::from_ref(hooks).cast_mut();
     if let Err(previous)=ALUMINOS_PREEMPT_HOOKS.compare_exchange(core::ptr::null_mut(),pointer,Ordering::Release,Ordering::Acquire) {
         assert_eq!(previous,pointer,"preemption callbacks changed");
@@ -139,6 +151,12 @@ aluminos_preempt_tail_arm:
     add x2,sp,#784
     ldp x0,x1,[x2]
     msr elr_el1,x0
+    // Align SPSR_EL1.M[0] (EL1t vs EL1h) to the executing CPU's current SPSel:
+    // CPU0 runs foreground in EL1h (SP_EL1) while APs run in EL1t (SP_EL0), so
+    // a preempted task migrated between CPU0 and an AP must return into the
+    // destination CPU's stack mode rather than the source CPU's.
+    mrs x3,spsel
+    bfi x1,x3,#0,#1
     msr spsr_el1,x1
     ldp q30,q31,[sp,#736]
     ldp q28,q29,[sp,#704]

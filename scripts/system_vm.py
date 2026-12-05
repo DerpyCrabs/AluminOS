@@ -10,6 +10,7 @@ import json
 import os
 import random
 from pathlib import Path
+import re
 import shutil
 import socket
 from runtime_diagnostics import SMP_ROOT_DIAGNOSTICS, SMP_HTTP_DIAGNOSTICS, BENCHMARK_DIAGNOSTICS, PROGRAM_STEPS, ProgramQualification, BROWSER_AUDIO_DIAGNOSTICS, block_arguments, verify_block, MESA_DIAGNOSTICS, TERMINAL_DIAGNOSTICS, verify_terminal
@@ -19,6 +20,109 @@ import sys
 import time
 import usb_input
 import nvme_fixture
+
+
+def _capture_timeout_crash_evidence(root, config, directory, qmp, qmp_path):
+    """Best-effort live QMP register + FIRST_FATAL + addr2line capture before terminating QEMU."""
+    summary = {}
+    own_sock = None
+    try:
+        def qmp_exec(command, arguments=None):
+            if qmp is not None:
+                if getattr(qmp, 'socket', None) is not None:
+                    qmp.socket.settimeout(3.0)
+                return qmp.call(command, arguments)
+            nonlocal own_sock
+            if own_sock is None:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(3.0)
+                s.connect(str(qmp_path))
+                f = s.makefile('rwb', buffering=0)
+                f.readline()
+                f.write(b'{"execute":"qmp_capabilities"}\n')
+                f.readline()
+                own_sock = (s, f)
+            _, f = own_sock
+            payload = {'execute': command}
+            if arguments is not None:
+                payload['arguments'] = arguments
+            f.write((json.dumps(payload) + '\n').encode('utf-8'))
+            while True:
+                line = f.readline()
+                if not line:
+                    raise EOFError('QMP closed')
+                msg = json.loads(line)
+                if 'return' in msg:
+                    return msg['return']
+                if 'error' in msg:
+                    raise RuntimeError(str(msg['error']))
+
+        if qmp is None and not qmp_path.exists():
+            return summary
+
+        regs = qmp_exec('human-monitor-command', {'command-line': 'info registers -a'})
+        if isinstance(regs, str) and regs:
+            (directory / 'qmp-registers.txt').write_text(regs)
+            vcpu_pcs = []
+            cur_cpu = None
+            for line in regs.splitlines():
+                m_cpu = re.match(r'^CPU#(\d+)', line)
+                if m_cpu:
+                    cur_cpu = int(m_cpu.group(1))
+                for key in ('PC=', 'RIP=', 'X30='):
+                    for tok in line.split():
+                        if tok.startswith(key):
+                            vcpu_pcs.append({'cpu': cur_cpu, 'reg': key[:-1], 'addr': '0x' + tok[len(key):]})
+            summary['vcpu_pcs'] = vcpu_pcs
+
+        elf = root / 'target' / f"{config['arch']}-unknown-none" / 'release' / 'aluminos-kernel'
+        if elf.exists():
+            nm_out = subprocess.run(['nm', '-C', str(elf)], capture_output=True, text=True, timeout=5)
+            fatal_addr = None
+            for line in nm_out.stdout.splitlines():
+                if 'aluminos_kernel::boot_journal::FIRST_FATAL' in line:
+                    fatal_addr = int(line.split()[0], 16)
+                    break
+            if fatal_addr is not None:
+                signed_val = fatal_addr - (1 << 64) if fatal_addr >= (1 << 63) else fatal_addr
+                raw_path = directory / 'first-fatal.bin'
+                try:
+                    qmp_exec('memsave', {'val': signed_val, 'size': 4096, 'filename': str(raw_path)})
+                    if raw_path.exists():
+                        raw = raw_path.read_bytes()
+                        runs = [m.group(0).decode('ascii', 'replace').strip()
+                                for m in re.finditer(rb'[\x20-\x7e\n]{6,}', raw)]
+                        runs = [r for r in runs if r]
+                        if runs:
+                            fatal_text = '\n'.join(runs)
+                            (directory / 'first-fatal.txt').write_text(fatal_text + '\n')
+                            summary['first_fatal'] = fatal_text
+                except Exception as exc:
+                    summary['first_fatal_error'] = str(exc)
+
+            sym_addrs = []
+            for entry in summary.get('vcpu_pcs', []):
+                if entry['addr'].startswith('0xffff'):
+                    sym_addrs.append(entry['addr'])
+            if 'first_fatal' in summary:
+                sym_addrs.extend(re.findall(r'0xffff[0-9a-fA-F]{12}', summary['first_fatal']))
+            if sym_addrs:
+                tool = shutil.which('llvm-addr2line') or shutil.which('addr2line')
+                if tool:
+                    sym = subprocess.run([tool, '-e', str(elf), '-f', '-C', '-i', *sym_addrs],
+                                         capture_output=True, text=True, timeout=5)
+                    if sym.stdout.strip():
+                        (directory / 'crash-backtrace.txt').write_text(sym.stdout)
+                        summary['symbolized_lines'] = sym.stdout.strip().splitlines()[:32]
+    except Exception as exc:
+        summary['capture_error'] = str(exc)
+    finally:
+        if own_sock is not None:
+            try:
+                own_sock[0].close()
+            except Exception:
+                pass
+    return summary
 
 
 def vfio_helpers(root):
@@ -734,6 +838,13 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         if not boot_media and read_diagnostic: outcome['ext4_smp_clients_verified'] = True
     except Exception as error:
         outcome['error'] = str(error)
+        crash_summary = {}
+        if proc is not None and proc.poll() is None:
+            crash_summary = _capture_timeout_crash_evidence(root, config, directory, qmp, qmp_path)
+            if crash_summary.get('first_fatal'):
+                print(f"QMP FIRST_FATAL:\n{crash_summary['first_fatal']}", file=sys.stderr, flush=True)
+            if crash_summary.get('symbolized_lines'):
+                print("QMP CRASH BACKTRACE:\n" + '\n'.join(crash_summary['symbolized_lines'][:16]), file=sys.stderr, flush=True)
         if qmp is not None:
             try:
                 with (directory/'qmp.jsonl').open('a') as diagnostic_log:
@@ -748,7 +859,10 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     (directory/'virtio-state.json').write_text(json.dumps(state, indent=2)+'\n')
             except Exception as diagnostic_error:
                 (directory/'virtio-state-error.txt').write_text(str(diagnostic_error)+'\n')
-        (directory/'failure-state.json').write_text(json.dumps({'error':str(error),'qemu_returncode':None if proc is None else proc.poll()}, indent=2)+'\n')
+        failure_payload = {'error':str(error),'qemu_returncode':None if proc is None else proc.poll()}
+        if crash_summary:
+            failure_payload['crash_evidence'] = crash_summary
+        (directory/'failure-state.json').write_text(json.dumps(failure_payload, indent=2)+'\n')
         raise
     finally:
         if qmp is not None: qmp.close()

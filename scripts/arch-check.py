@@ -171,6 +171,30 @@ def check(root):
                     raise ValueError(f'{rel}: invalid unsafe budget')
                 if count > limit:
                     errors.append(f'{rel}: unsafe budget exceeded: {count} > {limit}')
+            if rel in {'kernel/src/win64_runtime.rs', 'kernel/src/personality_threads.rs'}:
+                # Reject cached `let <id> = ...homes().current()` bindings that
+                # outlive a loop containing wait/yield_now/join (migratable safety).
+                lines = code.splitlines()
+                for idx, line in enumerate(lines):
+                    m = re.search(r'\blet\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=.*homes\(\)\.current\(\)', line)
+                    if not m:
+                        continue
+                    var = m.group(1)
+                    body = []
+                    for follow in lines[idx + 1:idx + 80]:
+                        if re.match(r'^(pub(\([^)]*\))?\s+)?(unsafe\s+)?(extern\s+"[^"]+"\s+)?fn\b', follow):
+                            break
+                        body.append(follow)
+                    window = '\n'.join(body)
+                    if re.search(r'\b(loop|while)\b', window) and re.search(
+                        rf'\b(win64_home_wait|{var}\.(wait|yield_now|join))\b', window
+                    ):
+                        loop_pos = re.search(r'\b(loop|while)\b', window).start()
+                        after_loop = window[loop_pos:]
+                        if re.search(rf'(?<!\w)\*?{var}(?!\w)', after_loop):
+                            errors.append(
+                                f'{rel}:{idx + 1}: cached homes().current() binding `{var}` reused across wait/yield loop'
+                            )
         if file.name == 'Cargo.toml':
             manifest = tomllib.loads(file.read_text())
             if 'package' not in manifest:

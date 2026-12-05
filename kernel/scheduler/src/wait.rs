@@ -43,6 +43,7 @@ impl WaitDomain {
         Ok(Arc::new(Self { state: spin::Mutex::new(state), cpus, epochs: [const { AtomicU64::new(0) }; 64], notify }))
     }
     pub fn cpu_count(&self) -> usize { self.cpus }
+    pub fn capacity(&self) -> usize { self.state.lock().capacity }
     /// Snapshot before dispatch; recheck after masking IRQs before WFI. A changed
     /// epoch forces another dispatch even if an early IPI was already serviced.
     pub fn epoch(&self, cpu: usize) -> u64 {
@@ -65,18 +66,23 @@ impl WaitDomain {
         assert!(entry.waiting_tokens.is_empty() && entry.outcome.is_none(), "join of waiting thread");
         state.entries.remove(&id.get());
     }
-    pub(crate) fn park(&self, id: ThreadId, token: &WaitToken, deadline: Option<u64>, now: u64,
+    pub(crate) fn park(&self, id: ThreadId, cpu: usize, token: &WaitToken, deadline: Option<u64>, now: u64,
         unchanged: &mut dyn FnMut() -> bool) -> Result<(), WaitResult> {
-        self.park_any(id, &[token], deadline, now, unchanged)
+        self.park_any(id, cpu, &[token], deadline, now, unchanged)
     }
-    pub(crate) fn park_any(&self, id: ThreadId, tokens: &[&WaitToken], deadline: Option<u64>, now: u64,
+    pub(crate) fn park_any(&self, id: ThreadId, cpu: usize, tokens: &[&WaitToken], deadline: Option<u64>, now: u64,
         unchanged: &mut dyn FnMut() -> bool) -> Result<(), WaitResult> {
+        assert!(cpu < self.cpus, "unknown parking CPU");
         if tokens.is_empty() { return Err(WaitResult::Changed); }
+        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
         let State { entries, waiters, .. } = &mut *self.state.lock();
         let entry = entries.get_mut(&id.get()).expect("registered thread");
         assert!(entry.waiting_tokens.is_empty() && entry.outcome.is_none(), "duplicate wait registration");
         if !unchanged() { return Err(WaitResult::Changed); }
         if deadline.is_some_and(|d| d <= now) { return Err(WaitResult::TimedOut); }
+        // Record the actual parking CPU atomically under the domain lock so a
+        // migrated task's wakeup always targets the CPU holding its waiting slot.
+        entry.cpu = cpu;
         entry.generation = entry.generation.checked_add(1).expect("wait generation exhausted");
         entry.deadline = deadline;
         for token in tokens {
@@ -124,11 +130,22 @@ impl WaitDomain {
         self.epochs[cpu].try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1)).expect("wake epoch exhausted");
         self.notify.notify(cpu);
     }
-    /// Called only by the home scheduler while its local slot is Waiting.
+    /// Allocation/deallocation-free wake check for asynchronous preemption tails:
+    /// consumes an already-published `WaitResult` without detaching timed waiters.
+    pub(crate) fn take_woken(&self, id: ThreadId, cpu: usize) -> Option<WaitResult> {
+        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
+        let State { entries, .. } = &mut *self.state.lock();
+        let entry = entries.get_mut(&id.get()).expect("registered thread");
+        assert_eq!(entry.cpu, cpu, "wait result polled on non-parking CPU");
+        entry.outcome.take()
+    }
+    /// Called only by the CPU holding the parked task while its slot is Waiting.
     /// Wake and timeout arbitrate against the same current registration.
-    pub(crate) fn result(&self, id: ThreadId, now: u64) -> Option<WaitResult> {
+    pub(crate) fn result(&self, id: ThreadId, cpu: usize, now: u64) -> Option<WaitResult> {
+        let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
         let State { entries, waiters, .. } = &mut *self.state.lock();
         let entry = entries.get_mut(&id.get()).expect("registered thread");
+        assert_eq!(entry.cpu, cpu, "wait result polled on non-parking CPU");
         if !entry.waiting_tokens.is_empty() && entry.deadline.is_some_and(|d| d <= now) {
             detach_waiter(waiters, id.get(), &mut entry.waiting_tokens);
             entry.deadline = None;
@@ -152,15 +169,15 @@ mod tests {
         let (a, b, c) = (id(), id(), id());
         let token = WaitToken::new().unwrap();
         for thread in [a, b, c] { domain.register(thread, 0).unwrap(); }
-        for thread in [c, a, b] { domain.park(thread, &token, None, 0, &mut || true).unwrap(); }
+        for thread in [c, a, b] { domain.park(thread, 0, &token, None, 0, &mut || true).unwrap(); }
         assert_eq!(domain.wake_n(&token, 0), 0);
         assert_eq!(domain.wake_n(&token, 2), 2);
-        assert_eq!(domain.result(c, 0), Some(WaitResult::Woken));
-        assert_eq!(domain.result(a, 0), Some(WaitResult::Woken));
-        assert_eq!(domain.result(b, 0), None);
+        assert_eq!(domain.result(c, 0, 0), Some(WaitResult::Woken));
+        assert_eq!(domain.result(a, 0, 0), Some(WaitResult::Woken));
+        assert_eq!(domain.result(b, 0, 0), None);
         assert_eq!(domain.epoch(0), 1);
         assert_eq!(domain.wake_n(&token, 2), 1);
-        assert_eq!(domain.result(b, 0), Some(WaitResult::Woken));
+        assert_eq!(domain.result(b, 0, 0), Some(WaitResult::Woken));
     }
     #[test]
     fn park_any_wakes_on_first_signaled_token_and_cleans_up_others() {
@@ -170,13 +187,13 @@ mod tests {
         let a = WaitToken::new().unwrap();
         let b = WaitToken::new().unwrap();
         let tokens = [&a, &b, &b];
-        assert_eq!(domain.park_any(thread, &[], None, 0, &mut || true), Err(WaitResult::Changed));
-        domain.park_any(thread, &tokens, Some(1), 0, &mut || true).unwrap();
+        assert_eq!(domain.park_any(thread, 0, &[], None, 0, &mut || true), Err(WaitResult::Changed));
+        domain.park_any(thread, 0, &tokens, Some(1), 0, &mut || true).unwrap();
         assert_eq!(domain.wake(&b, true), 1);
         assert_eq!(domain.wake(&a, true), 0);
-        assert_eq!(domain.result(thread, 1), Some(WaitResult::Woken));
-        domain.park_any(thread, &tokens, Some(2), 1, &mut || true).unwrap();
-        assert_eq!(domain.result(thread, 2), Some(WaitResult::TimedOut));
+        assert_eq!(domain.result(thread, 0, 1), Some(WaitResult::Woken));
+        domain.park_any(thread, 0, &tokens, Some(2), 1, &mut || true).unwrap();
+        assert_eq!(domain.result(thread, 0, 2), Some(WaitResult::TimedOut));
         assert_eq!(domain.wake(&a, true), 0);
         assert_eq!(domain.wake(&b, true), 0);
         domain.unregister(thread);
@@ -187,22 +204,46 @@ mod tests {
         let domain = WaitDomain::new(2, 4, signals.clone()).unwrap();
         let a = id(); let b = id(); let token = WaitToken::new().unwrap();
         domain.register(a, 1).unwrap(); domain.register(b, 3).unwrap();
-        assert_eq!(domain.park(a, &token, None, 0, &mut || false), Err(WaitResult::Changed));
-        domain.park(a, &token, Some(10), 0, &mut || true).unwrap();
-        domain.park(b, &token, Some(10), 0, &mut || true).unwrap();
+        assert_eq!(domain.park(a, 1, &token, None, 0, &mut || false), Err(WaitResult::Changed));
+        domain.park(a, 1, &token, Some(10), 0, &mut || true).unwrap();
+        domain.park(b, 3, &token, Some(10), 0, &mut || true).unwrap();
         assert_eq!(domain.wake(&token, false), 1);
-        assert_eq!(domain.result(a, 10), Some(WaitResult::Woken));
-        assert_eq!(domain.result(b, 10), Some(WaitResult::TimedOut));
+        assert_eq!(domain.result(a, 1, 10), Some(WaitResult::Woken));
+        assert_eq!(domain.result(b, 3, 10), Some(WaitResult::TimedOut));
         assert_eq!(domain.wake(&token, true), 0);
         assert_eq!(signals.0.load(Ordering::Acquire), 2);
         assert_eq!(domain.epoch(1), 1);
         assert_eq!(domain.epoch(3), 0);
-        domain.park(a, &token, None, 11, &mut || true).unwrap();
-        assert_eq!(domain.result(a, 100), None);
+        domain.park(a, 1, &token, None, 11, &mut || true).unwrap();
+        assert_eq!(domain.result(a, 1, 100), None);
         assert_eq!(domain.wake(&token, true), 1);
-        assert_eq!(domain.result(a, 101), Some(WaitResult::Woken));
+        assert_eq!(domain.result(a, 1, 101), Some(WaitResult::Woken));
         domain.unregister(a); domain.unregister(b);
         domain.register(id(), 2).unwrap();
+    }
+    #[test]
+    fn park_registers_current_cpu_and_wake_notifies_it() {
+        let signals = Arc::new(Signals(AtomicU64::new(0)));
+        let domain = WaitDomain::new(2, 4, signals.clone()).unwrap();
+        let task = id();
+        let token = WaitToken::new().unwrap();
+        // Registered on CPU 0, then migrated and parked on CPU 2.
+        domain.register(task, 0).unwrap();
+        domain.park(task, 2, &token, None, 100, &mut || true).unwrap();
+        assert_eq!(domain.wake(&token, false), 1);
+        assert_eq!(domain.epoch(0), 0, "old home CPU must not be notified");
+        assert_eq!(domain.epoch(2), 1, "parking CPU must be notified");
+        assert_eq!(signals.0.load(Ordering::Acquire), 1 << 2);
+        assert_eq!(domain.result(task, 2, 100), Some(WaitResult::Woken));
+        // Migrate again to CPU 3 and park there.
+        signals.0.store(0, Ordering::Release);
+        domain.park(task, 3, &token, None, 200, &mut || true).unwrap();
+        assert_eq!(domain.wake(&token, true), 1);
+        assert_eq!(domain.epoch(2), 1);
+        assert_eq!(domain.epoch(3), 1);
+        assert_eq!(signals.0.load(Ordering::Acquire), 1 << 3);
+        assert_eq!(domain.result(task, 3, 200), Some(WaitResult::Woken));
+        domain.unregister(task);
     }
     #[test]
     fn publication_and_registration_race_without_lost_waiter() {
@@ -222,10 +263,10 @@ mod tests {
         };
         for round in 1..=10000 {
             barrier.wait();
-            let outcome = domain.park(owner, &token, None, 0, &mut || epoch.load(Ordering::Acquire) < round);
+            let outcome = domain.park(owner, 0, &token, None, 0, &mut || epoch.load(Ordering::Acquire) < round);
             barrier.wait();
             match outcome {
-                Ok(()) => assert_eq!(domain.result(owner, 0), Some(WaitResult::Woken)),
+                Ok(()) => assert_eq!(domain.result(owner, 0, 0), Some(WaitResult::Woken)),
                 Err(result) => assert_eq!(result, WaitResult::Changed),
             }
         }
@@ -246,7 +287,7 @@ mod tests {
         let worker_observed = irq.load(Ordering::Acquire);
         let deliver = || { irq.store(1, Ordering::Release); };
         if arrival == 0 { deliver(); }
-        let parked = domain.park(owner, &token, None, 0, &mut || {
+        let parked = domain.park(owner, 2, &token, None, 0, &mut || {
             let unchanged = irq.load(Ordering::Acquire) == worker_observed;
             // Arrival after predicate read, before registration is committed.
             if arrival == 1 { deliver(); }
@@ -264,7 +305,7 @@ mod tests {
         if arrival == 3 { deliver(); }
         if dispatch_irq != 0 { domain.wake(&token, true); }
         if arrival == 4 { deliver(); }
-        if domain.result(owner, 0) == Some(WaitResult::Woken) {
+        if domain.result(owner, 2, 0) == Some(WaitResult::Woken) {
             domain.unregister(owner);
             return true;
         }
@@ -278,11 +319,11 @@ mod tests {
         if woke_from_pending_irq { deliver(); } // delivery after mask restores
         let progress = if retry || woke_from_pending_irq {
             if irq.load(Ordering::Acquire) != 0 { domain.wake(&token, true); }
-            domain.result(owner, 0) == Some(WaitResult::Woken)
+            domain.result(owner, 2, 0) == Some(WaitResult::Woken)
         } else { false };
         if !progress { // model cleanup only, not part of the observed protocol
             domain.wake(&token, true);
-            assert_eq!(domain.result(owner, 0), Some(WaitResult::Woken));
+            assert_eq!(domain.result(owner, 2, 0), Some(WaitResult::Woken));
         }
         domain.unregister(owner);
         progress
@@ -383,12 +424,12 @@ mod tests {
                             let deadline = if r % 3 == 0 { Some(now.saturating_add(10)) } else { None };
                             let pair = [&tokens[t0], &tokens[t1]];
                             let park_res = if r % 2 == 0 {
-                                domain.park_any(tid, &pair, deadline, now, &mut || {
+                                domain.park_any(tid, cpu, &pair, deadline, now, &mut || {
                                     epochs[t0].load(Ordering::Acquire) == seen0
                                         && epochs[t1].load(Ordering::Acquire) == seen1
                                 })
                             } else {
-                                domain.park(tid, &tokens[t0], deadline, now, &mut || {
+                                domain.park(tid, cpu, &tokens[t0], deadline, now, &mut || {
                                     epochs[t0].load(Ordering::Acquire) == seen0
                                 })
                             };
@@ -400,7 +441,7 @@ mod tests {
                                     let mut spins = 0u64;
                                     loop {
                                         let cur = clock.load(Ordering::Acquire);
-                                        if let Some(outcome) = domain.result(tid, cur) {
+                                        if let Some(outcome) = domain.result(tid, cpu, cur) {
                                             match outcome {
                                                 WaitResult::Woken => woke += 1,
                                                 WaitResult::TimedOut => {
@@ -410,7 +451,7 @@ mod tests {
                                                 WaitResult::Changed => panic!("result returned Changed"),
                                             }
                                             // Result must be consumed exactly once.
-                                            assert_eq!(domain.result(tid, cur.saturating_add(100)), None);
+                                            assert_eq!(domain.result(tid, cpu, cur.saturating_add(100)), None);
                                             break;
                                         }
                                         spins += 1;
@@ -474,10 +515,10 @@ mod tests {
                                     Err(other) => panic!("unexpected register error: {other:?}"),
                                 }
                             }
-                            if domain.park(tid, &token, Some(round + 5), round, &mut || true).is_ok() {
+                            if domain.park(tid, cpu, &token, Some(round + 5), round, &mut || true).is_ok() {
                                 let mut now = round;
                                 loop {
-                                    if let Some(outcome) = domain.result(tid, now) {
+                                    if let Some(outcome) = domain.result(tid, cpu, now) {
                                         assert!(matches!(outcome, WaitResult::Woken | WaitResult::TimedOut));
                                         break;
                                     }

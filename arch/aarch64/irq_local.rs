@@ -45,10 +45,7 @@ impl Local {
     }
     pub(crate) fn disable(&self) -> Result<Token, Error> {
         self.check()?;
-        let saved;
-        // SAFETY: admission authenticates this EL1 CPU. Mask before the stack
-        // lock; IRQ handlers never touch the stack, allocate or call services.
-        unsafe { asm!("mrs {},daif", "msr daifset,#15", "isb", out(reg) saved, options(nostack)); }
+        let saved = mask();
         let result = self.stack.lock().push(saved);
         match result {
             Ok(id) => Ok(Token { id, _local: PhantomData }),
@@ -115,6 +112,36 @@ pub(crate) fn current() -> Result<&'static Local, Error> {
     let cpu = affinity();
     LOCALS.iter().find(|local| local.admitted.load(Ordering::Acquire)
         && local.affinity.load(Ordering::Acquire) == cpu).ok_or(Error::Unadmitted)
+}
+/// Mask local IRQs first so preemptive migration cannot move the caller away
+/// between resolving the executing CPU's `Local` and pushing its LIFO token.
+pub(crate) fn disable_current() -> Result<Token, Error> {
+    let saved = mask();
+    let cpu = affinity();
+    let Some(local) = LOCALS.iter().find(|local| {
+        local.admitted.load(Ordering::Acquire) && local.affinity.load(Ordering::Acquire) == cpu
+    }) else {
+        restore(saved);
+        return Err(Error::Unadmitted);
+    };
+    if let Err(error) = local.check() {
+        restore(saved);
+        return Err(error);
+    }
+    match local.stack.lock().push(saved) {
+        Ok(id) => Ok(Token { id, _local: PhantomData }),
+        Err(error) => {
+            restore(saved);
+            Err(Error::Token(error))
+        }
+    }
+}
+fn mask() -> u64 {
+    let saved;
+    // SAFETY: admission authenticates this EL1 CPU. Mask before the stack
+    // lock; IRQ handlers never touch the stack, allocate or call services.
+    unsafe { asm!("mrs {},daif", "msr daifset,#15", "isb", out(reg) saved, options(nostack)); }
+    saved
 }
 fn affinity() -> u64 {
     let value;

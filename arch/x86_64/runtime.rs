@@ -463,8 +463,8 @@ mod hardware {
         spin::Mutex::new(crate::irq_tokens::Stack::new(0));
     pub(crate) fn disable_host_interrupts() -> Result<usize, Error> {
         if super::super::smp::mappings_active() {
-            return super::super::irq_local::current().map_err(|_|Error::ChangedState)?
-                .disable().map(|token|token.into_raw()).map_err(|_|Error::ChangedState);
+            return super::super::irq_local::disable_current()
+                .map(|token|token.into_raw()).map_err(|_|Error::ChangedState);
         }
         let saved = mask_local();
         let token = HOST_MASKS.lock().push(saved);
@@ -488,7 +488,9 @@ mod hardware {
     }
     pub(crate) fn host_mask_depth() -> usize {
         if super::super::smp::mappings_active() {
-            return super::super::irq_local::current().and_then(|local|local.depth()).unwrap_or(usize::MAX);
+            return with_local_interrupts_masked(|| {
+                super::super::irq_local::current().and_then(|local| local.depth()).unwrap_or(usize::MAX)
+            });
         }
         // This observation can run with IF set. A preemption while holding the
         // token lock would deadlock the successor trying to mask interrupts.

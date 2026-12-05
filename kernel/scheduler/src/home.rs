@@ -13,6 +13,7 @@ pub struct Homes<H: Host + 'static> {
     cpus: usize,
     capacity: usize,
     domain: Arc<WaitDomain>,
+    queues: Arc<crate::queues::SharedQueues>,
     current_cpu: fn() -> Option<usize>,
 }
 // SAFETY: no shared access to Scheduler is granted across CPUs. current() only
@@ -23,8 +24,7 @@ impl<H: Host> Homes<H> {
     /// # Safety
     /// current_cpu authenticates a fixed CPU; unsupported entry returns None.
     /// IRQ handlers must never enter this service (or must return None there).
-    /// All execution is cooperative without CPU
-    /// migration. A returned scheduler reference must stay on that CPU for its
+    /// A returned scheduler reference must stay on that CPU for its
     /// entire lifetime of use; the Scheduler remains !Send and !Sync. The CPU
     /// identities and this authentication function never change or get reused.
     pub unsafe fn new(domain:Arc<WaitDomain>, capacity:usize, current_cpu: fn() -> Option<usize>) -> Result<Self, Error> {
@@ -32,9 +32,18 @@ impl<H: Host> Homes<H> {
         if capacity==0 { return Err(Error::Capacity); }
         let mut slots:[Slot<H>;64]=core::array::from_fn(|_| Slot { scheduler: AtomicPtr::new(ptr::null_mut()), target: spin::Mutex::new(None), pending:spin::Mutex::new(VecDeque::new()), pending_count: AtomicUsize::new(0) });
         for slot in &mut slots[..cpus] {slot.pending.get_mut().try_reserve_exact(capacity).map_err(|_|Error::Capacity)?;}
-        Ok(Self {slots,cpus,capacity,domain,current_cpu})
+        let queues = Arc::new(crate::queues::SharedQueues::new(cpus, capacity, Arc::clone(&domain), current_cpu));
+        Ok(Self {slots,cpus,capacity,domain,queues,current_cpu})
     }
     pub fn cpu_count(&self)->usize{self.cpus}
+    pub fn migration_stats(&self) -> crate::queues::MigrationStats { self.queues.stats() }
+    pub fn set_migration_enabled(&self, enabled: bool) { self.queues.set_migration_enabled(enabled); }
+    pub fn migration_enabled(&self) -> bool { self.queues.migration_enabled() }
+    pub fn set_cpu_capacity(&self, cpu: usize, cap: u16) { self.queues.set_cpu_capacity(cpu, cap); }
+    pub fn has_zombies(&self, cpu: usize) -> bool { self.queues.has_zombies(cpu) }
+    pub fn load_snapshot(&self, cpu: usize) -> crate::topology::CpuSnapshot { self.queues.load_snapshot(cpu) }
+    pub fn kick_cpu(&self, cpu: usize) { self.queues.kick_cpu(cpu); }
+    pub fn pin_current(&self) -> crate::MigrationGuard<'_> { crate::MigrationGuard::new(self) }
     /// Wake the home dispatcher after publishing work outside the transfer queue.
     pub fn notify_home(&self, cpu:usize)->Result<(),Error>{
         if cpu>=self.cpus {return Err(Error::UnknownThread);}
@@ -54,7 +63,10 @@ impl<H: Host> Homes<H> {
         let slot = &self.slots[cpu];
         let mut published = slot.target.lock();
         if published.is_some() { return Err(Error::Busy); }
-        slot.scheduler.compare_exchange(ptr::null_mut(), scheduler as *const _ as *mut _, Ordering::Release, Ordering::Relaxed).map_err(|_| Error::Busy)?;
+        let ptr = scheduler as *const _ as *mut Scheduler<'static, H>;
+        slot.scheduler.compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).map_err(|_| Error::Busy)?;
+        self.queues.install_scheduler(cpu, ptr.cast());
+        scheduler.attach_queues(Arc::clone(&self.queues), cpu);
         *published = Some(target);
         Ok(())
     }
@@ -332,6 +344,38 @@ impl<H:Host> Access<H> {
     }
 }
 
+impl<H:Host> crate::Thread for Homes<H> {
+    fn scheduler_id(&self)->crate::ThreadId {
+        crate::Thread::scheduler_id(self.current().expect("authenticated scheduler access"))
+    }
+    fn id(&self)->crate::ThreadId {
+        crate::Thread::id(self.current().expect("authenticated scheduler access"))
+    }
+    fn yield_now(&self) {
+        crate::Thread::yield_now(self.current().expect("authenticated scheduler access"))
+    }
+    fn join(&self,handle:&mut crate::JoinHandle)->Result<crate::Exit,Error> {
+        crate::Thread::join(self.current()?,handle)
+    }
+    fn wait(&self,token:&crate::WaitToken,deadline:Option<u64>,unchanged:&mut dyn FnMut()->bool)->crate::WaitResult {
+        crate::Thread::wait(self.current().expect("authenticated scheduler access"),token,deadline,unchanged)
+    }
+    fn wake(&self,token:&crate::WaitToken,all:bool)->usize {
+        crate::Thread::wake(self.current().expect("authenticated scheduler access"),token,all)
+    }
+    fn migrate_disable_raw(&self) {
+        crate::Thread::migrate_disable_raw(self.current().expect("authenticated scheduler access"))
+    }
+    fn migrate_enable_raw(&self) {
+        crate::Thread::migrate_enable_raw(self.current().expect("authenticated scheduler access"))
+    }
+    unsafe fn exit(&self,result:crate::Exit)->! {
+        // SAFETY: caller supplies Thread::exit's foreign-stack retirement proof;
+        // current() authenticates the executing CPU before forwarding it.
+        unsafe {crate::Thread::exit(self.current().expect("authenticated scheduler access"),result)}
+    }
+}
+
 /// Resolve the executing CPU for each operation. A shared filesystem client
 /// can retain this access instead of retaining the scheduler that opened a
 /// descriptor. This never accesses a remote scheduler's execution context.
@@ -353,6 +397,12 @@ impl<H:Host> crate::Thread for Access<H> {
     }
     fn wake(&self,token:&crate::WaitToken,all:bool)->usize {
         crate::Thread::wake(self.current().expect("authenticated scheduler access"),token,all)
+    }
+    fn migrate_disable_raw(&self) {
+        crate::Thread::migrate_disable_raw(self.current().expect("authenticated scheduler access"))
+    }
+    fn migrate_enable_raw(&self) {
+        crate::Thread::migrate_enable_raw(self.current().expect("authenticated scheduler access"))
     }
     unsafe fn exit(&self,result:crate::Exit)->! {
         // SAFETY: caller supplies Thread::exit's foreign-stack retirement proof;
