@@ -284,10 +284,12 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         Ok(())
     }
     pub(crate) fn check(&self) {
+        // Mask local interrupts so a migratable task cannot switch CPUs
+        // between reading `self.cpu()` and testing `self.admission.is_idle(cpu)`.
+        let _mask = self.backend.mask();
         if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
     }
     pub(crate) fn state<R>(&self, f: impl FnOnce(&mut State<B, F>) -> R) -> R {
-        self.check();
         let _mask = self.backend.mask();
         let _entry = self.admission.enter(self.cpu()).unwrap_or_else(|_| self.backend.fatal());
         let mut state = self.state.lock();
@@ -296,9 +298,10 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     /// One bounded transaction over both memory owner tables. No scheduler,
     /// foreign callback or retained guard may cross this scope (ADR0116).
     pub(crate) fn memory<R>(&self, f: impl FnOnce(&mut MemoryState<B, M>) -> R) -> R {
-        self.check();
         let _mask = self.backend.mask();
-        let _entry = self.memory_admission.enter(self.cpu()).unwrap_or_else(|_| self.backend.fatal());
+        let cpu = self.cpu();
+        if !self.admission.is_idle(cpu) { self.backend.fatal(); }
+        let _entry = self.memory_admission.enter(cpu).unwrap_or_else(|_| self.backend.fatal());
         let mut memory = self.memory.lock();
         f(&mut memory)
     }
@@ -393,21 +396,21 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         if pointer as usize % 8 != 0 {
             return Err(Error::Invalid);
         }
-        self.check();
         let _mask = self.backend.mask();
+        if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
         self.threads.insert(pointer as usize, task)
     }
     /// # Safety
     /// Task is stopped, all references and TLS accesses finished, and no name query
     /// can refer to this TCB. This does not reclaim any native/TCB memory.
     pub unsafe fn unregister_tcb(&self, pointer: *mut c_void) -> Result<()> {
-        self.check();
         let _mask = self.backend.mask();
+        if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
         self.threads.remove(pointer as usize)
     }
     pub(crate) fn task(&self, pointer: *mut c_void) -> Result<TaskId> {
-        self.check();
         let _mask = self.backend.mask();
+        if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
         self.threads.task(pointer as usize)
     }
 }

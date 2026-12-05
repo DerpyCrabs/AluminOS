@@ -70,49 +70,8 @@ impl Placement {
         usize::from(self.homes[sequence % self.count])
     }
 }
-/// Keep the renderer away from the desktop owner. Prefer the last eligible
-/// home so the first worker homes remain available for IO.
-#[cfg(test)]
-pub(crate) fn web_content_home(cpus: usize, owner: usize) -> Option<usize> {
-    web_content_home_ranked(cpus, owner, |_| 2u16 << 8)
-}
-/// Rank-aware renderer home: on hybrid SoCs with L3-backed efficiency cores
-/// (tier 2) alongside P-cores (tier 3), place background browser rendering on
-/// the last L3-backed E-core so page JS/layout stays fast (avoiding no-L3 LP-E
-/// timeouts) while leaving all non-owner P-cores 100% free for foreground tasks.
-/// On homogeneous topologies, pick the last eligible CPU in the highest tier.
-pub(crate) fn web_content_home_ranked(
-    cpus: usize,
-    owner: usize,
-    rank_of: impl Fn(usize) -> u16,
-) -> Option<usize> {
-    let placement = Placement::excluding_ranked(cpus, &[owner], owner, &rank_of)?;
-    let max_tier = (rank_of(placement.worker(0)) >> 8) as u8;
-    // Prefer the last tier-2 L3 E-core when tier-3 P-cores also exist.
-    if max_tier >= 3 {
-        let mut e_choice = None;
-        for i in 0..placement.count {
-            let cpu = placement.worker(i);
-            if (rank_of(cpu) >> 8) as u8 == 2 {
-                e_choice = Some(cpu);
-            }
-        }
-        if let Some(cpu) = e_choice {
-            return Some(cpu);
-        }
-    }
-    let mut chosen = placement.worker(0);
-    for i in 0..placement.count {
-        let cpu = placement.worker(i);
-        if (rank_of(cpu) >> 8) as u8 == max_tier {
-            chosen = cpu;
-        }
-    }
-    Some(chosen)
-}
 /// Count L3-backed performance/efficiency CPUs (tier >= 2), falling back to
 /// the total discovered CPU count when no tier differentiation exists.
-#[cfg_attr(not(test), allow(dead_code))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn performance_cpu_count(cpus: usize, tier_of: impl Fn(usize) -> u8) -> usize {
     let count = (0..cpus).filter(|&cpu| tier_of(cpu) >= 2).count();
@@ -140,10 +99,14 @@ pub(crate) fn background_service_home(
     }
     if count > 0 {
         usize::from(lpe[slot % count])
-    } else if cpus > 2 {
+    } else if cpus <= 1 {
+        owner
+    } else if cpus == 2 {
+        usize::from(owner == 0)
+    } else if owner != 2 {
         2
     } else {
-        cpus.saturating_sub(1)
+        1
     }
 }
 
@@ -153,16 +116,32 @@ pub(crate) fn background_service_home(
 pub(crate) struct Creation {
     home: Option<usize>,
     migratable: Option<(u64, u32)>,
+    promote: Option<(usize, u64)>,
 }
 impl Creation {
     pub(crate) fn home(self)->Option<usize>{self.home}
     pub(crate) fn migratable(self)->Option<(u64, u32)>{self.migratable}
     pub(crate) fn exchange(&mut self,home:Option<usize>,cpus:usize)->Result<Option<usize>,()> {
         if cpus==0 || home.is_some_and(|h|h>=cpus){return Err(())}
+        if self.promote.is_some_and(|(armed, _)| home != Some(armed)) {
+            self.promote = None;
+        }
         Ok(core::mem::replace(&mut self.home,home))
     }
     pub(crate) fn exchange_migratable(&mut self, cfg: Option<(u64, u32)>) -> Option<(u64, u32)> {
         core::mem::replace(&mut self.migratable, cfg)
+    }
+    pub(crate) fn arm_promote(&mut self, home: usize, wide_allowed: u64) {
+        self.promote = (wide_allowed != 0).then_some((home, wide_allowed));
+    }
+    pub(crate) fn take_promote_for(&mut self, home: usize) -> Option<u64> {
+        match self.promote {
+            Some((armed, wide)) if armed == home => {
+                self.promote = None;
+                Some(wide)
+            }
+            _ => None,
+        }
     }
 }
 #[cfg(test)]
@@ -199,14 +178,6 @@ mod tests {
         assert!(Placement::excluding(2, &[2], 0).is_none());
     }
     #[test]
-    fn web_content_uses_a_secondary_home_when_available() {
-        assert_eq!(super::web_content_home(1, 0), Some(0));
-        assert_eq!(super::web_content_home(2, 0), Some(1));
-        assert_eq!(super::web_content_home(4, 0), Some(3));
-        assert_eq!(super::web_content_home(4, 3), Some(2));
-        assert_eq!(super::web_content_home(0, 0), None);
-    }
-    #[test]
     fn invalid_topology_is_rejected() {
         for (cpus, owner) in [(0,0),(1,1),(2,2),(65,0)] {
             assert_eq!(Placement::new(cpus, owner), None);
@@ -222,15 +193,11 @@ mod tests {
             6..=13 => (2u16 << 8) | 56,
             _ => (1u16 << 8) | 32,
         };
-        // On hybrid SoCs with P+E cores, WebContent lands on the last L3 E-core
-        // (cpu 13), keeping all 5 non-owner P-cores free while avoiding slow no-L3 LP-E.
-        let web = super::web_content_home_ranked(16, 0, rank).unwrap();
-        assert_eq!(web, 13);
-        // General worker pool excludes owner (0), web (13), and no-L3 LP-E (14, 15).
-        let p = Placement::excluding_ranked(16, &[0, web], 0, rank).unwrap();
-        let cycle: Vec<_> = (0..12).map(|n| p.worker(n)).collect();
-        // Favored P-cores 2, 3 come first, then P-cores 1, 4, 5, then E-cores 6..12.
-        assert_eq!(cycle, [2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        // General worker pool excludes owner (0) and no-L3 LP-E (14, 15).
+        let p = Placement::excluding_ranked(16, &[0], 0, rank).unwrap();
+        let cycle: Vec<_> = (0..13).map(|n| p.worker(n)).collect();
+        // Favored P-cores 2, 3 come first, then P-cores 1, 4, 5, then E-cores 6..13.
+        assert_eq!(cycle, [2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         for n in 0..32 {
             assert!(p.worker(n) < 14);
         }
@@ -239,8 +206,6 @@ mod tests {
         assert_eq!(super::background_service_home(16, 0, 0, rank), 14);
         assert_eq!(super::background_service_home(16, 0, 1, rank), 15);
         assert_eq!(super::background_service_home(4, 0, 0, |_| 2u16 << 8), 2);
-        // Homogeneous systems preserve exact existing behavior.
-        assert_eq!(super::web_content_home_ranked(4, 0, |_| 2u16 << 8), Some(3));
         assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
     }
 }
@@ -258,5 +223,24 @@ mod creation_tests {
         parent.exchange(nested,4).unwrap();assert_eq!(parent.home(),Some(0));
         let child=Creation::default();assert_eq!(child.home(),None);
         parent.exchange(old,4).unwrap();assert_eq!(parent.home(),None);
+    }
+    #[test]
+    fn migratable_and_one_shot_promote_stay_scoped_to_parent() {
+        let mut parent = Creation::default();
+        assert_eq!(parent.exchange_migratable(Some((0b1110, 1))), None);
+        assert_eq!(parent.migratable(), Some((0b1110, 1)));
+        assert_eq!(parent.exchange_migratable(None), Some((0b1110, 1)));
+        assert_eq!(parent.migratable(), None);
+
+        parent.arm_promote(3, 0b1110);
+        assert_eq!(parent.take_promote_for(2), None);
+        parent.exchange(Some(3), 4).unwrap();
+        assert_eq!(parent.take_promote_for(3), Some(0b1110));
+        assert_eq!(parent.take_promote_for(3), None);
+
+        // Restoring creation_home away from the armed home clears a stale promotion.
+        parent.arm_promote(3, 0b1110);
+        parent.exchange(None, 4).unwrap();
+        assert_eq!(parent.take_promote_for(3), None);
     }
 }

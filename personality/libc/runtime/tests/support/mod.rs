@@ -161,6 +161,10 @@ unsafe impl NativeServices for Backend {
     fn is_current_context(&self) -> bool {
         self.context.get()
     }
+    fn current_cpu(&self) -> Option<usize> {
+        assert!(self.depth.get() > 0, "current_cpu called without backend.mask()");
+        Some(0)
+    }
     type Pages = Pages;
     type Reservation = NoReservation;
     type Mapping = UnavailableMapping;

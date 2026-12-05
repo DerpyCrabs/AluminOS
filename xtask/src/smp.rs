@@ -19,7 +19,16 @@ fn validate_topology_with_admission(serial: &str, cpus: usize, online: bool) -> 
     let observed: Vec<_> = serial.lines().filter(|line| {
         line.starts_with("AluminOS: SMP ") && !line.starts_with("AluminOS: SMP TIERS ")
     }).collect();
-    if !serial.ends_with('\n') || serial.contains("FAIL") || observed != expected {
+    let matches_expected = observed.len() == expected.len()
+        && observed.iter().zip(expected.iter()).all(|(obs, exp)| {
+            if online && exp.starts_with("AluminOS: SMP ONLINE ") {
+                *obs == exp.as_str()
+                    || obs.strip_prefix(exp.as_str()).is_some_and(|rest| rest.starts_with(" hybrid="))
+            } else {
+                *obs == exp.as_str()
+            }
+        });
+    if !serial.ends_with('\n') || serial.contains("FAIL") || !matches_expected {
         return Err("missing, failed, duplicate or reordered per-CPU SMP evidence".into());
     }
     Ok(())

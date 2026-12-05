@@ -433,24 +433,18 @@ impl BrowserOwner {
         // Admit page work after retiring the previous composition and before
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
-        // When a native fullscreen window occludes every browser/shell view, or
-        // when a foreground Win64 application is executing with no browser user
-        // input for >= 2 s, throttle background Skia tab repaints so idle caret
-        // blinks do not wake CPU 0, WebContent, and the Intel GPU out of C10/RC6
-        // while still draining IPC/release/shutdown messages without deadlocking.
+        // Only throttle when a fullscreen native window occludes every browser
+        // view (`scanout_exclusive`); visible browser views always render at
+        // native cadence while idle WebContent packs automatically onto LP-E.
         if self.gpu.is_some() {
             let now = self.host.now_ns();
-            let bg_throttled = background_browser_throttled(now);
             let should_pump = crate::browser_guest::shutdown_requested()
                 || (!crate::desktop_window::scanout_exclusive()
-                    && !bg_throttled
                     && self.state(|s| s.has_visible_gpu_view()))
                 || {
                     let last = self.last_occluded_gpu_pump.load(Ordering::Relaxed);
                     let interval = if crate::desktop_window::scanout_exclusive() {
                         500_000_000
-                    } else if bg_throttled {
-                        4_000_000_000
                     } else {
                         2_000_000_000
                     };
@@ -505,9 +499,11 @@ impl BrowserOwner {
                         batches.0.push(alloc::vec![Event::Button{button:Button::Primary,pressed:action==1}]);
                     }
                 }
+                if !batches.0.is_empty() {
+                    crate::browser_smp::homes().boost_foreground(900, self.host.now_ns().saturating_add(100_000_000));
+                }
                 crate::desktop_window::route_input(&mut batches.0);
                 if !batches.0.is_empty() {
-                    LAST_BROWSER_INPUT_NS.store(self.host.now_ns(), Ordering::Relaxed);
                     let input_start=batches.oldest_observation().unwrap_or_else(||self.host.now_ns());
                     if input.deferred_start.is_none() {
                         crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len()).sum::<usize>() as u64);
@@ -1294,15 +1290,6 @@ pub extern "C" fn aluminos_compositor_v1_request_stop() {
     SERVICES.get().request_compositor_stop();
 }
 
-static LAST_BROWSER_INPUT_NS: AtomicU64 = AtomicU64::new(0);
-
-fn background_browser_throttled(now: u64) -> bool {
-    !crate::browser_guest::shutdown_requested()
-        && crate::win64_runtime::status_summary().0
-        && !crate::desktop_window::scanout_exclusive()
-        && now.saturating_sub(LAST_BROWSER_INPUT_NS.load(Ordering::Relaxed)) >= 2_000_000_000
-}
-
 /// Dedicated compositor entry; called once by the native pthread bootstrap.
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_compositor_v1_enter() {
@@ -1373,7 +1360,6 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
             let visible = owner.state(|s| s.has_visible_gpu_view());
             let gpu_active = owner.gpu.is_some()
                 && owner.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
-            let bg_throttled = background_browser_throttled(now);
             let last_active = LAST_COMPOSITOR_ACTIVITY_NS.load(Ordering::Relaxed);
             let quiescent = last_active != 0 && now.saturating_sub(last_active) >= 2_000_000_000;
             let input_idle = !has_pending_input
@@ -1383,14 +1369,12 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
                     let _mask = owner.irq_mask();
                     owner.inputs.lock().devices.is_empty()
                 });
-            let poll_ns = if bg_throttled && input_idle {
-                100_000_000
-            } else if !visible || (quiescent && input_idle) {
+            let poll_ns = if !visible || (input_idle && (all_irq || quiescent)) {
                 50_000_000
             } else {
                 4_000_000
             };
-            let renderer_deadline = if visible && !bg_throttled {
+            let renderer_deadline = if visible {
                 owner.compositor_deadline.load(Ordering::Relaxed)
             } else {
                 0

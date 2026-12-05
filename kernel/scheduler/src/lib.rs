@@ -1055,6 +1055,17 @@ impl<'a, H: Host> Scheduler<'a, H> {
     pub fn has_pending_zombies(&self) -> bool {
         self.queues.get().is_some_and(|q| q.has_zombies(self.home_cpu()))
     }
+    /// Non-mutating check whether thread `id` hosted on this lifecycle home has exited.
+    pub fn is_exited(&self, id: ThreadId) -> bool {
+        self.drain_zombies();
+        self.locked(|c| {
+            c.slots
+                .iter()
+                .flatten()
+                .find(|s| s.id() == id)
+                .is_some_and(SlotEntry::is_exited)
+        })
+    }
     /// Join is nonblocking; None means still live. Personality can park on its
     /// own completion token. Removes the zombie before dropping TLS/stack owners.
     pub fn try_join(&self, handle: &mut JoinHandle) -> Result<Option<Exit>, Error> {

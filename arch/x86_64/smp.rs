@@ -460,7 +460,6 @@ fn ticks() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 #[track_caller]
-#[track_caller]
 fn park_after_failure() -> ! {
     let loc = core::panic::Location::caller();
     crate::boot_journal::record_reason(format_args!("SMP failure at {loc}"));

@@ -44,19 +44,28 @@ pub extern "C" fn aluminos_script_clock_acquire() -> u64 {
     let scheduler = current_scheduler();
     let id = scheduler.current_id().get();
     let clock = scheduler.current_cpu_clock().expect("WebContent owner task");
-    assert!(SCRIPT_CLOCKS.lock().insert(id, clock).is_none());
+    let inserted = arch::runtime::with_local_interrupts_masked(|| {
+        SCRIPT_CLOCKS.lock().insert(id, clock).is_none()
+    });
+    assert!(inserted);
     id
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_script_clock_read(id: u64) -> u64 {
-    let clock = SCRIPT_CLOCKS.lock().get(&id).cloned().expect("registered script clock");
+    let clock = arch::runtime::with_local_interrupts_masked(|| {
+        SCRIPT_CLOCKS.lock().get(&id).cloned()
+    })
+    .expect("registered script clock");
     clock.read(|| services().expect("browser services").host.now_ns())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_script_clock_release(id: u64) {
-    SCRIPT_CLOCKS.lock().remove(&id).expect("registered script clock");
+    let removed = arch::runtime::with_local_interrupts_masked(|| {
+        SCRIPT_CLOCKS.lock().remove(&id)
+    });
+    removed.expect("registered script clock");
 }
 
 pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
@@ -332,14 +341,31 @@ fn scheduler_access()->crate::personality_backend::NativeSchedulerAccess {
 }
 pub(crate) static FOREGROUND_TASK: aluminos_scheduler::TaskObservation = aluminos_scheduler::TaskObservation::new();
 fn current_scheduler()->&'static NativeScheduler {require(scheduler_access().current())}
+fn browser_allowed_mask() -> u64 {
+    let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
+    if cpus <= 1 {
+        return 0;
+    }
+    let all = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+    all & !1u64
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_browser_v1_web_content_home() -> usize {
+    let cpus = crate::browser_smp::homes().cpu_count();
     let owner = current_scheduler().target().cpu().unwrap_or(0);
-    require(crate::thread_affinity::web_content_home_ranked(
-        crate::browser_smp::homes().cpu_count(),
+    let home = crate::thread_affinity::background_service_home(
+        cpus,
         owner,
+        0,
         crate::arch::runtime::cpu_performance_rank,
-    ).ok_or("WebContent placement"))
+    );
+    let allowed = browser_allowed_mask();
+    if allowed != 0 {
+        if let Some(backend) = children() {
+            let _ = backend.arm_web_content_migratable(home, allowed);
+        }
+    }
+    home
 }
 pub(crate) fn with_win64_launch_migratable<R>(allowed: u64, tag: u32, f: impl FnOnce() -> R) -> R {
     let Some(backend) = children() else {
@@ -359,16 +385,14 @@ pub(crate) fn with_win64_creation_migratable<R>(
     let Some(backend) = children() else {
         return f();
     };
-    let prev_home = home.and_then(|h| {
-        aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(h)).ok()
+    let prev_home = home.map(|h| {
+        require(aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(h)))
     });
-    let prev_mig = backend.exchange_creation_migratable(Some((allowed, tag))).ok();
+    let prev_mig = require(backend.exchange_creation_migratable(Some((allowed, tag))));
     let result = f();
-    if let Some(old_mig) = prev_mig {
-        let _ = backend.exchange_creation_migratable(old_mig);
-    }
+    require(backend.exchange_creation_migratable(prev_mig));
     if let Some(old_home) = prev_home {
-        let _ = aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, old_home);
+        require(aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, old_home));
     }
     result
 }
@@ -377,12 +401,12 @@ pub(crate) fn with_win64_creation_home<R>(home: Option<usize>, f: impl FnOnce() 
     let Some(backend) = children() else {
         return f();
     };
-    let previous = home.and_then(|h| {
-        aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(h)).ok()
+    let previous = home.map(|h| {
+        require(aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, Some(h)))
     });
     let result = f();
     if let Some(old) = previous {
-        let _ = aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, old);
+        require(aluminos_libc_thread_runtime::NativeServices::exchange_creation_home(backend, old));
     }
     result
 }
@@ -701,18 +725,7 @@ fn setup(boot: Boot) -> Started {
     // publish work to their explicit owner, never pin the whole browser here.
     let owner = current_scheduler().target().cpu().unwrap_or(0);
     let cpus = crate::browser_smp::homes().cpu_count();
-    let mut reserved_workers = alloc::vec![owner];
-    let web_home = if cpus > 2 {
-        let h = require(crate::thread_affinity::web_content_home_ranked(
-            cpus,
-            owner,
-            crate::arch::runtime::cpu_performance_rank,
-        ).ok_or("WebContent placement"));
-        reserved_workers.push(h);
-        Some(h)
-    } else {
-        None
-    };
+    let reserved_workers = alloc::vec![owner];
     let (mut p_cores, mut e_cores, mut lpe_cores) = (0usize, 0usize, 0usize);
     for c in 0..cpus {
         match crate::arch::runtime::cpu_performance_tier(c) {
@@ -722,8 +735,7 @@ fn setup(boot: Boot) -> Started {
         }
     }
     crate::application_runtime::log_line(format_args!(
-        "AluminOS: SMP TIERS cpus={cpus} p={p_cores} e={e_cores} lpe={lpe_cores} web_home={:?}",
-        web_home
+        "AluminOS: SMP TIERS cpus={cpus} p={p_cores} e={e_cores} lpe={lpe_cores} web_home=migratable"
     ));
     let children: &'static personality_threads::Backend = Box::leak(Box::new(require(unsafe {
         personality_threads::Backend::new(host,frames,scheduler_access(),backend,prepared.tls,
@@ -898,6 +910,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         crate::worker_panic::report_pthreads(report,expected_homes);
     }
     stage("entry");
+    THREADS.get().enable_default_migratable(browser_allowed_mask());
     crate::copy_profile::enable();
     let url = initial_url().as_bytes();
     let (width,height)=require(started.owner.state(|state|state.initial_viewport()));

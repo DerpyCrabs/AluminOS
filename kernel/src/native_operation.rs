@@ -35,6 +35,7 @@ pub(crate) fn run_owned<F, T>(scheduler: &Scheduler<'_, crate::thread_runtime::C
 where F: FnOnce() -> T + Send + 'static, T: Send + 'static {
     assert!(crate::component_runtime::native_threads_allowed(), "nested native operation");
     assert_eq!(arch::runtime::host_mask_depth(), 0, "masked native operation");
+    let _pin = aluminos_scheduler::MigrationGuard::new(scheduler);
     let (id, bottom, top) = scheduler.current_task_stack().expect("native task stack");
     let sp = aluminos_scheduler::context::stack_pointer();
     assert!(bottom <= sp && sp < top, "native operation stack identity");
@@ -61,6 +62,7 @@ where F: FnOnce() -> T + Send + 'static, T: Send + 'static {
     } else {
         release();
     }
+    drop(_pin);
     if scheduler.take_deferred_preemption(){scheduler.yield_now();}
     result
 }

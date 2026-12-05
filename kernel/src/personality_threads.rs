@@ -113,18 +113,19 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {
-    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, migratable:Option<(u64,u32)>, published:bool, released:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
+    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, migratable:Option<(u64,u32)>, promote_allowed:Option<u64>, published:bool, released:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
     prepared:Option<PreparedThread>, entry:Option<Entry>, handle:Option<JoinHandle>,
 }
 #[derive(Clone,Copy)]
-struct View { id:ThreadId, home:usize, entry:Option<usize>, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, released:bool, creation:crate::thread_affinity::Creation }
-impl Record { fn view(&self)->View { View { id:self.id, home:self.home, entry:self.entry.map(|e|e.entry), tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, released:self.released, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), creation:self.creation } } }
+struct View { id:ThreadId, home:usize, entry:Option<usize>, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, released:bool, promote_pending:bool }
+impl Record { fn view(&self)->View { View { id:self.id, home:self.home, entry:self.entry.map(|e|e.entry), tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, released:self.released, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), promote_pending:self.promote_allowed.is_some() } } }
 #[derive(Clone,Copy)]
 struct Initial { id:ThreadId, creation:crate::thread_affinity::Creation, stack:&'static OwnedMapping, tls:&'static Owner<'static> }
 pub struct Backend {
     host:&'static BootstrapHost, frames:&'static Frames, scheduler:NativeSchedulerAccess,
     services:&'static Services, image:TlsMetadata, initialized:&'static [u8], descriptor:&'static TcbLayoutV1,
     reclaimed:aluminos_scheduler::WaitToken, next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,0>, initial:spin::Mutex<Option<Initial>>,
+    default_migratable:core::sync::atomic::AtomicU64,
     pending_spawn:[core::sync::atomic::AtomicU64;64],
     drained_spawn:[core::sync::atomic::AtomicU64;64],
     pending_release:[core::sync::atomic::AtomicU64;64],
@@ -157,6 +158,7 @@ impl Backend {
         arch::personality_tls::Layout::calculate(image,descriptor).map_err(|_|Error::Invalid)?;
         if image.file_size as usize != initialized.len(){return Err(Error::Invalid);}
         Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,reclaimed:aluminos_scheduler::WaitToken::new().map_err(|_|Error::Exhausted)?,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None),
+            default_migratable:core::sync::atomic::AtomicU64::new(0),
             pending_spawn:[const{core::sync::atomic::AtomicU64::new(0)};64],
             drained_spawn:[const{core::sync::atomic::AtomicU64::new(0)};64],
             pending_release:[const{core::sync::atomic::AtomicU64::new(0)};64],
@@ -172,14 +174,47 @@ impl Backend {
     pub(crate) fn reset_worker_sequence(&self, start: usize) {
         self.next_worker.store(start, Ordering::Relaxed);
     }
+    /// Enable default migratability (`allowed` mask, tag 0) for general pthreads
+    /// created without an explicit `creation_home` (after SMP probes complete).
+    pub(crate) fn enable_default_migratable(&self, allowed: u64) {
+        self.default_migratable.store(allowed, Ordering::Release);
+    }
+    /// Arm one-shot migratable startup on the calling parent's private `Creation`
+    /// for the next thread created with explicit `creation_home == Some(home)`
+    /// (e.g. WebContent): it starts on `home` so startup verification observes
+    /// `actual_home == home`, then widens its allowed mask on `current_home()`.
+    pub(crate) fn arm_web_content_migratable(&self, home: usize, wide_allowed: u64) -> Result<()> {
+        self.current_stack()?;
+        self.with_current_creation(|c| {
+            c.arm_promote(home, wide_allowed);
+            Ok(())
+        })
+    }
     pub(crate) fn exchange_creation_migratable(&self, cfg: Option<(u64, u32)>) -> Result<Option<(u64, u32)>> {
         self.current_stack()?;
-        let _mask = Mask::new(self.host);
+        self.with_current_creation(|c| Ok(c.exchange_migratable(cfg)))
+    }
+    fn with_current_creation<T>(
+        &self,
+        mut f: impl FnMut(&mut crate::thread_affinity::Creation) -> Result<T>,
+    ) -> Result<T> {
         let id = self.scheduler().current_id();
-        if let Some(record) = self.records.find(|v| v.id == id && v.live) {
-            self.with_record(record.tcb, |r| Ok(r.creation.exchange_migratable(cfg)))
-        } else {
-            Ok(self.initial.lock().as_mut().filter(|r| r.id == id).ok_or(Error::Denied)?.creation.exchange_migratable(cfg))
+        loop {
+            let outcome = {
+                let _mask = Mask::new(self.host);
+                if let Some(record) = self.records.find(|v| v.id == id && v.live) {
+                    self.with_record(record.tcb, |r| f(&mut r.creation))
+                } else {
+                    match self.initial.lock().as_mut().filter(|r| r.id == id) {
+                        Some(init) => f(&mut init.creation),
+                        None => Err(Error::Denied),
+                    }
+                }
+            };
+            match outcome {
+                Err(Error::Busy) => core::hint::spin_loop(),
+                other => return other,
+            }
         }
     }
     fn scheduler(&self)->&'static NativeScheduler {
@@ -239,6 +274,14 @@ impl Backend {
         let mut count=0;
         while let Some(package)=homes.take().map_err(|_|Error::Denied)?{
             let id=package.id();
+            let view = self.records.find(|v| v.id == id)
+                .unwrap_or_else(|| (self.hooks.fatal_reason)("native-threads/drain_ready/record"));
+            if view.home != home || !view.live || view.has_handle {
+                (self.hooks.fatal_reason)("native-threads/drain_ready");
+            }
+            // Spawn BEFORE taking the exclusive record lease: a migratable child
+            // can start immediately on a remote idle CPU and touch its own record.
+            let handle=scheduler.spawn_package(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));
             let mut lease = loop {
                 if let Some(lease) = self.records.edit(|v| v.id == id) {
                     break lease;
@@ -250,7 +293,6 @@ impl Backend {
             };
             let r=lease.value();
             if r.home!=home || !r.published || r.handle.is_some(){(self.hooks.fatal_reason)("native-threads/drain_ready");}
-            let handle=scheduler.spawn_package(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));
             r.handle=Some(handle);let view=r.view();lease.update(view);drop(lease);count+=1;
         }
         self.drained_spawn[home].store(sp, Ordering::Release);
@@ -339,12 +381,12 @@ impl Backend {
         let mut count=0;
         let mut skipped=false;
         for index in 0..self.records.len() {
-            // Before home-side spawn installs a handle, the parent may hold
-            // this record's construction/publication lease on another CPU.
-            // Only the home owns handle mutation after installation.
-            let tcb=self.records.view(index).filter(|v|v.home==home && v.has_handle).map(|r|r.tcb);
-            let Some(tcb)=tcb else{continue;};
-            let Some(mut lease)=self.records.edit(|v|v.tcb==tcb) else{skipped=true;continue;};
+            // Only take an exclusive lease on threads that have actually exited:
+            // live migratable threads running on peer CPUs must never observe
+            // `Error::Busy` on their own record during a home-side reap pass.
+            let Some(v) = self.records.view(index).filter(|v| v.home == home && v.has_handle) else { continue; };
+            if !scheduler.is_exited(v.id) { continue; }
+            let Some(mut lease)=self.records.edit(|cur|cur.tcb==v.tcb) else{skipped=true;continue;};
             let mut reaped_one = false;
             { let r=lease.value();
                 if let Some(handle)=r.handle.as_mut() {
@@ -414,21 +456,43 @@ impl Backend {
 unsafe impl NativeServices for Backend {
     fn current_home(&self)->Result<usize>{
         self.current_stack()?;
-        Ok(self.scheduler().target().cpu().unwrap_or(0))
+        let (home, promote_tcb) = {
+            let _mask = Mask::new(self.host);
+            let scheduler = self.scheduler();
+            let home = scheduler.target().cpu().unwrap_or(0);
+            let id = scheduler.current_id();
+            // Fast path: only take a write lease when a one-shot startup promotion is pending.
+            let promote_tcb = self
+                .records
+                .find(|v| v.id == id && v.live && v.promote_pending)
+                .map(|r| r.tcb);
+            (home, promote_tcb)
+        };
+        if let Some(tcb) = promote_tcb {
+            let wide = loop {
+                let outcome = {
+                    let _mask = Mask::new(self.host);
+                    self.with_record(tcb, |r| Ok(r.promote_allowed.take()))
+                };
+                match outcome {
+                    Ok(v) => break v,
+                    Err(Error::Busy) => core::hint::spin_loop(),
+                    Err(_) => break None,
+                }
+            };
+            if let Some(wide_allowed) = wide {
+                self.scheduler().set_current_allowed(wide_allowed);
+            }
+        }
+        Ok(home)
     }
     fn exchange_creation_home(&self,home:Option<usize>)->Result<Option<usize>> {
         self.current_stack()?;
-        let _mask=Mask::new(self.host);
         let cpus=match self.scheduler {aluminos_scheduler::home::Access::Local(_)=>1,aluminos_scheduler::home::Access::Homes(homes)=>{
             if let Some(home)=home{homes.target(home).map_err(|_|Error::Denied)?;}
             homes.cpu_count()
         }};
-        let id=self.scheduler().current_id();
-        if let Some(record)=self.records.find(|v|v.id==id && v.live){
-            self.with_record(record.tcb,|r|r.creation.exchange(home,cpus).map_err(|_|Error::Invalid))
-        }else{
-            self.initial.lock().as_mut().filter(|r|r.id==id).ok_or(Error::Denied)?.creation.exchange(home,cpus).map_err(|_|Error::Invalid)
-        }
+        self.with_current_creation(|c| c.exchange(home, cpus).map_err(|_| Error::Invalid))
     }
     fn is_current_context(&self)->bool {(self.hooks.context)().is_ok()}
     fn fatal(&self)->! {(self.hooks.fatal_reason)("native-threads/fatal")}
@@ -441,17 +505,39 @@ unsafe impl NativeServices for Backend {
         // TCB; pthread_join alone does not remove the scheduler registration.
         // No registry lease or allocation mask is held across this reap.
         self.reap()?;
+        let creation_snap = match self.scheduler {
+            aluminos_scheduler::home::Access::Local(_) => None,
+            aluminos_scheduler::home::Access::Homes(_) => {
+                Some(self.with_current_creation(|c| {
+                    let promote = c.home().and_then(|h| c.take_promote_for(h));
+                    Ok((*c, promote))
+                })?)
+            }
+        };
         let _mask=Mask::new(self.host);
         let mut reservation=self.records.reserve().ok_or_else(||{
             self.tcb_diagnostic("record-capacity",false,format_args!("error=Exhausted"));Error::Exhausted
         })?;
-        let (target, migratable)=match self.scheduler {
-            aluminos_scheduler::home::Access::Local(s)=>(s.target(), None),
+        let (target, migratable, promote_allowed)=match self.scheduler {
+            aluminos_scheduler::home::Access::Local(s)=>(s.target(), None, None),
             aluminos_scheduler::home::Access::Homes(homes)=>{
-                let id=self.scheduler().current_id();
-                let creation=if let Some(record)=self.records.find(|v|v.id==id && v.live){record.creation}
-                    else{self.initial.lock().as_ref().filter(|r|r.id==id).ok_or(Error::Denied)?.creation};
-                let migratable = creation.migratable();
+                let (creation, armed_promote) = creation_snap.ok_or(Error::Denied)?;
+                let (migratable, promote_allowed) = if let Some(explicit) = creation.migratable() {
+                    (Some(explicit), None)
+                } else if let Some(h) = creation.home() {
+                    if let Some(wide_allowed) = armed_promote.filter(|&w| w != 0 && h < 64) {
+                        (Some((1u64 << h, 0)), Some(wide_allowed))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    let default_allowed = self.default_migratable.load(Ordering::Acquire);
+                    if default_allowed != 0 {
+                        (Some((default_allowed, 0)), None)
+                    } else {
+                        (None, None)
+                    }
+                };
                 let home = creation.home().unwrap_or_else(|| {
                     let seq = self.next_worker.fetch_add(1, Ordering::Relaxed);
                     let cpus = homes.cpu_count();
@@ -462,7 +548,7 @@ unsafe impl NativeServices for Backend {
                         self.placement.worker(seq)
                     }
                 });
-                (homes.target(home).map_err(|_|Error::Busy)?, migratable)
+                (homes.target(home).map_err(|_|Error::Busy)?, migratable, promote_allowed)
             }
         };
         let home=target.cpu().unwrap_or(0);
@@ -484,7 +570,7 @@ unsafe impl NativeServices for Backend {
             self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
         })?;
         let pointer=tls.tcb_pointer();
-        let record=Record{id,home,creation:Default::default(),migratable,published:false,released:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
+        let record=Record{id,home,creation:Default::default(),migratable,promote_allowed,published:false,released:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
         let view=record.view();
         reservation.set(record,view);
         drop(reservation);
@@ -552,6 +638,7 @@ unsafe impl NativeServices for Backend {
         };
         self.pending_release[home].fetch_add(1, Ordering::Release);
         if retired {
+            let _pin = aluminos_scheduler::MigrationGuard::new(self.scheduler());
             let current_home = self.scheduler().target().cpu().unwrap_or(0);
             if home == current_home {
                 let _ = self.reap();
