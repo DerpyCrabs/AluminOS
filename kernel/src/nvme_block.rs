@@ -105,12 +105,7 @@ impl NativeNvmeBlock {
             if NVME_IRQ_STAGE.load(Ordering::Acquire) == 0 {
                 NVME_IRQ_STAGE.store(14, Ordering::Release);
             }
-            // Release registration before returning error; attempt polled restart
-            // only so boot diagnostics can report the exact failing stage.
             self.registration = None;
-            if self.device.restart().is_ok() {
-                return Err(Error::Unsupported);
-            }
             return Err(err);
         }
         crate::nvme_device::record_apst_deepest_ps(self.device.apst_deepest_ps());

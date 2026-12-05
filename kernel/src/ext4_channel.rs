@@ -78,6 +78,9 @@ impl<'c, 'h> File<'c, 'h> {
     /// Snapshot from the authorized open, never a replacement for fresh stat.
     pub(crate) fn opened_metadata(&self)->Metadata { self.opened_metadata }
     pub fn scheduler_id(&self)->ThreadId { self.thread.scheduler_id() }
+    pub(crate) fn host(&self) -> &'h BootstrapHost { self.channel.host }
+    pub(crate) fn thread(&self) -> &'c dyn Thread { self.thread }
+    pub(crate) fn mount_id(&self) -> u64 { self.channel.mount_id() }
     pub(super) fn with_locks<T>(&self,operation:impl FnOnce(&mut aluminos_filesystem::locks::Table<128>)->aluminos_native_services::Result<T>)->aluminos_native_services::Result<T>{
         let _mask=Mask::new(self.channel.host);
         let mut locks=self.channel.locks.lock();
@@ -267,7 +270,10 @@ pub(super) trait LocalProgress {
     fn quiescent(&self,thread:&dyn Thread)->bool;
 }
 
+static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Channel<'a> {
+    mount_id: u64,
     local_progress:spin::Once<crate::ext4_local::HomeProgress<'a>>,
     local_steps:AtomicUsize,
     local_replies:AtomicUsize,
@@ -288,7 +294,8 @@ pub struct Channel<'a> {
 }
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
-        Ok(Self { local_progress:spin::Once::new(),local_steps:AtomicUsize::new(0),local_replies:AtomicUsize::new(0),host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
+        let mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { mount_id, local_progress:spin::Once::new(),local_steps:AtomicUsize::new(0),local_replies:AtomicUsize::new(0),host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: alloc::vec::Vec::new(), error: None }),
             locks: spin::Mutex::new(Default::default()),
             completion:None,
@@ -296,6 +303,7 @@ impl<'a> Channel<'a> {
             capacity: WaitToken::new().map_err(|_| Error::State)?, capacity_waiters: AtomicUsize::new(0),
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
+    pub(crate) fn mount_id(&self) -> u64 { self.mount_id }
     fn wake_capacity(&self, thread: &dyn Thread) {
         if self.capacity_waiters.load(Ordering::Acquire) != 0 {
             self.wakes.fetch_add(thread.wake(&self.capacity, true), Ordering::Relaxed);
@@ -520,9 +528,6 @@ impl<'a> Channel<'a> {
             Ok((id,opened_metadata)) => { retirement.slots[slot] = Lease::Live(id); Ok(File { channel: self, thread, slot, id, opened_metadata }) },
             Err(error) => { retirement.slots[slot] = Lease::Vacant; Err(error) },
         }
-    }
-    pub fn wait_for_work(&self, thread: &dyn Thread, stopping: &mut dyn FnMut() -> bool) {
-        self.wait_for_work_until(thread, None, stopping);
     }
     pub fn wait_for_work_until(&self, thread: &dyn Thread, deadline: Option<u64>, stopping: &mut dyn FnMut() -> bool) {
         assert_eq!(thread.scheduler_id(),self.home);

@@ -370,7 +370,13 @@ mod native {
         }
         fn allocate(&mut self, layout: Layout) -> Result<Memory, Error> {
             if self.runtime().is_some() { return Err(Error::Backend); }
-            if Layout::new(layout.size, layout.stride)? != layout {
+            if Layout::with_size_classes(
+                layout.size,
+                layout.large_count,
+                layout.stride,
+                layout.small_stride,
+            )? != layout
+            {
                 return Err(Error::Bounds);
             }
             let buffer = Memory {buffer:ManuallyDrop::new(self.allocate_dma(layout.bytes)?),

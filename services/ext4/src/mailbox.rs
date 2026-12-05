@@ -85,13 +85,34 @@ impl Mailbox {
 }
 
 enum Work { Running(RequestId, Ticket), Ready(Reply) }
+enum InternalWork { Running(RequestId), Ready(Result<SessionEvent, Error>) }
 /// Private device/session owner. This type deliberately contains no reference
 /// to Mailbox, making disk I/O independent of its runtime lock's lifetime.
-pub struct Worker<D: BlockDevice> { owner: Owner<D>, work: [Option<Work>; MAX_REQUESTS] }
+pub struct Worker<D: BlockDevice> {
+    owner: Owner<D>,
+    work: [Option<Work>; MAX_REQUESTS],
+    internal: Option<InternalWork>,
+}
 impl<D: BlockDevice> Worker<D> {
     pub fn new(owner: Owner<D>) -> Result<Self, Owner<D>> {
         if owner.outstanding() != 0 { return Err(owner) }
-        Ok(Self { owner, work: core::array::from_fn(|_| None) })
+        Ok(Self { owner, work: core::array::from_fn(|_| None), internal: None })
+    }
+    /// Submit one internal owner-driven request (e.g. background writeback).
+    pub fn submit_internal(&mut self, request: Request) -> Result<(), (Error, Request)> {
+        if self.internal.is_some() { return Err((Error::State, request)) }
+        match self.owner.submit(request) {
+            Ok(id) => { self.internal = Some(InternalWork::Running(id)); Ok(()) }
+            Err(e) => Err(e),
+        }
+    }
+    pub fn internal_active(&self) -> bool { self.internal.is_some() }
+    pub fn take_internal(&mut self) -> Option<Result<SessionEvent, Error>> {
+        if matches!(self.internal, Some(InternalWork::Ready(_))) {
+            let Some(InternalWork::Ready(res)) = self.internal.take() else { unreachable!() };
+            return Some(res);
+        }
+        None
     }
     /// Outside the mailbox lock. A full worker returns ownership for retry;
     /// filesystem admission errors become ordinary replies to the client.
@@ -105,23 +126,31 @@ impl<D: BlockDevice> Worker<D> {
         Ok(())
     }
     pub fn has_background_reads(&self)->bool{self.owner.has_background_reads()}
-    pub fn has_background_work(&self)->bool{self.owner.has_background_work()}
+    pub fn has_background_work(&self)->bool{self.owner.has_background_work() || self.internal.is_some()}
     pub fn has_uncheckpointed_journal(&self)->bool{self.owner.has_uncheckpointed_journal()}
     pub fn begin_checkpoint(&mut self,clean:bool)->Result<bool,Error>{self.owner.begin_checkpoint(clean)}
     /// No accepted request, speculative DMA, or background checkpoint remains.
     pub fn quiescent(&self)->bool{
-        !self.owner.failed()&&self.work.iter().all(Option::is_none)&&self.owner.outstanding()==0&&!self.has_background_work()
+        !self.owner.failed()&&self.work.iter().all(Option::is_none)&&self.internal.is_none()&&self.owner.outstanding()==0&&!self.has_background_work()
     }
     pub fn failed(&self)->bool{self.owner.failed()&&self.work.iter().all(Option::is_none)}
     pub fn prepare_progress(&mut self) -> Result<crate::ProgressState, Error> {
-        if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_)))) { return Ok(crate::ProgressState::Ready) }
+        if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_))))
+            || matches!(self.internal, Some(InternalWork::Ready(_)))
+        {
+            return Ok(crate::ProgressState::Ready);
+        }
         // Published replies belong to clients. Without live owner work, give
         // them a scheduler turn instead of bursting on an idle session.
         if self.work.iter().all(Option::is_none)&&!self.has_background_work() { return Ok(crate::ProgressState::Cooperative) }
         self.owner.prepare_progress()
     }
     pub fn prepare_read_wait(&mut self) -> Result<bool, Error> {
-        if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_)))) { return Ok(true) }
+        if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_))))
+            || matches!(self.internal, Some(InternalWork::Ready(_)))
+        {
+            return Ok(true);
+        }
         self.owner.prepare_read_wait()
     }
     pub fn poll(&mut self) -> Option<Reply> {
@@ -131,12 +160,16 @@ impl<D: BlockDevice> Worker<D> {
         }
         self.owner.poll();
         let (id, result) = self.owner.take()?;
+        if matches!(self.internal, Some(InternalWork::Running(expected)) if expected == id) {
+            self.internal = Some(InternalWork::Ready(result));
+            return None;
+        }
         let slot = self.work.iter_mut().find(|s| matches!(s, Some(Work::Running(found, _)) if *found == id)).expect("worker owns all accepted requests");
         let Some(Work::Running(_, ticket)) = slot.take() else { unreachable!() };
         Some(Reply { ticket, result })
     }
     pub fn into_owner(self) -> Result<Owner<D>, Self> {
-        if self.work.iter().any(Option::is_some) { return Err(self) }
+        if self.work.iter().any(Option::is_some) || self.internal.is_some() { return Err(self) }
         Ok(self.owner)
     }
 }

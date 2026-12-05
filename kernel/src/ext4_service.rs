@@ -51,6 +51,148 @@ pub(crate) fn diag_metrics() -> OwnerMetrics {
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Phase { Ready, Running, Stopped }
 
+/// Owner-driven asynchronous writeback state machine (no extra kernel threads).
+struct WritebackJob {
+    plan: crate::file_cache::WritebackPlan,
+    file: Option<aluminos_ext4::FileId>,
+    disk_size: u64,
+    pre_trunc_done: bool,
+    run_idx: usize,
+    run_off: usize,
+    max_end: u64,
+    final_trunc_done: bool,
+    closing: bool,
+    error: Option<aluminos_filesystem::Error>,
+    pending: Option<aluminos_ext4::owner::Request>,
+}
+
+impl WritebackJob {
+    fn new(plan: crate::file_cache::WritebackPlan) -> Self {
+        let inode = plan.key.inode;
+        Self {
+            plan,
+            file: None,
+            disk_size: 0,
+            pre_trunc_done: false,
+            run_idx: 0,
+            run_off: 0,
+            max_end: 0,
+            final_trunc_done: false,
+            closing: false,
+            error: None,
+            pending: Some(aluminos_ext4::owner::Request::OpenInode(inode)),
+        }
+    }
+
+    fn next_request(&mut self, now_ns: u64) -> Option<aluminos_ext4::owner::Request> {
+        use aluminos_ext4::owner::Request;
+        let file = self.file?;
+        let seconds = now_ns / 1_000_000_000;
+        let nanos = (now_ns % 1_000_000_000) as u32;
+        if self.error.is_none() && !self.pre_trunc_done {
+            self.pre_trunc_done = true;
+            if let Some(sz) = self.plan.pre_truncate {
+                if sz != self.disk_size {
+                    self.disk_size = sz;
+                    self.max_end = sz;
+                    return Some(Request::Truncate { file, size: sz, seconds, nanos });
+                }
+            }
+        }
+        if self.error.is_none() && self.run_idx < self.plan.runs.len() {
+            let (base, ref buf) = self.plan.runs[self.run_idx];
+            let rem = buf.len() - self.run_off;
+            let take = rem.min(aluminos_ext4::MAX_WRITE_BYTES);
+            let mut chunk = alloc::vec::Vec::new();
+            if chunk.try_reserve_exact(take).is_err() {
+                self.error = Some(aluminos_filesystem::Error::Io);
+            } else {
+                chunk.extend_from_slice(&buf[self.run_off..self.run_off + take]);
+                let offset = base.saturating_add(self.run_off as u64);
+                self.run_off += take;
+                if self.run_off >= buf.len() {
+                    self.run_idx += 1;
+                    self.run_off = 0;
+                }
+                self.max_end = self.max_end.max(offset.saturating_add(take as u64));
+                return Some(Request::Write {
+                    file,
+                    offset: Some(offset),
+                    bytes: chunk,
+                    seconds,
+                    nanos,
+                });
+            }
+        }
+        if self.error.is_none() && !self.final_trunc_done {
+            self.final_trunc_done = true;
+            if let Some(final_sz) = self.plan.final_size {
+                if final_sz > self.max_end {
+                    return Some(Request::Truncate { file, size: final_sz, seconds, nanos });
+                }
+            }
+        }
+        if !self.closing {
+            self.closing = true;
+            return Some(Request::Close(file));
+        }
+        None
+    }
+
+    /// Drive submission/reply for this writeback job. Returns `true` when finished.
+    fn step<D: BlockDevice>(&mut self, worker: &mut Worker<D>, now_ns: u64) -> bool {
+        if let Some(req) = self.pending.take() {
+            if let Err((_, returned)) = worker.submit_internal(req) {
+                self.pending = Some(returned);
+                return false;
+            }
+        }
+        let Some(reply) = worker.take_internal() else {
+            return false;
+        };
+        if self.file.is_none() {
+            match reply {
+                Ok(aluminos_ext4::SessionEvent::Opened(file, meta)) => {
+                    self.file = Some(file);
+                    self.disk_size = meta.size;
+                    self.max_end = meta.size;
+                }
+                Err(Error::NotFound) => {
+                    // Inode was unlinked before writeback opened it; drop cleanly (W4).
+                    crate::file_cache::finish_writeback(self.plan.key, Ok(()));
+                    return true;
+                }
+                _ => {
+                    crate::file_cache::finish_writeback(self.plan.key, Err(aluminos_filesystem::Error::Io));
+                    return true;
+                }
+            }
+        } else if self.closing {
+            let res = match self.error {
+                None => Ok(()),
+                Some(e) => Err(e),
+            };
+            crate::file_cache::finish_writeback(self.plan.key, res);
+            return true;
+        } else if reply.is_err() && self.error.is_none() {
+            self.error = Some(aluminos_filesystem::Error::Io);
+        }
+        if let Some(req) = self.next_request(now_ns) {
+            if let Err((_, returned)) = worker.submit_internal(req) {
+                self.pending = Some(returned);
+            }
+            false
+        } else {
+            let res = match self.error {
+                None => Ok(()),
+                Some(e) => Err(e),
+            };
+            crate::file_cache::finish_writeback(self.plan.key, res);
+            true
+        }
+    }
+}
+
 /// Retain this owner for the full mount lifetime. It can be stack-owned for a
 /// bounded invocation or permanently allocated by the runtime before dispatch.
 /// Its borrowing API does not extend lifetimes or permit cross-CPU access.
@@ -105,9 +247,43 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         self.phase.set(Phase::Running);
         let mut blocked_since=None;
         let mut idle_since: Option<u64> = None;
+        let mut next_wb_tick: u64 = self.host.now_ns().saturating_add(crate::file_cache::DEFAULT_WRITEBACK_INTERVAL_NS);
+        let mut wb_job: Option<WritebackJob> = None;
+        let mount_id = self.channel.mount_id();
         let mut burst=ReadyBurst::default();
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
+            // Drive periodic/shutdown file_cache writeback inside the owner task.
+            {
+                let now = self.host.now_ns();
+                let _mask = crate::ext4_channel::Mask::new(self.host);
+                let mut wb_borrowed = self.worker.borrow_mut();
+                if let Some(worker) = wb_borrowed.as_mut() {
+                    if let Some(job) = wb_job.as_mut() {
+                        if job.step(worker, now) {
+                            wb_job = None;
+                        }
+                    }
+                    if wb_job.is_none() && !worker.failed() && !worker.internal_active() {
+                        let force_shutdown = stopping() && self.channel.retirement_status().0 == 0 && self.channel.idle();
+                        let tick_due = now >= next_wb_tick;
+                        if tick_due {
+                            next_wb_tick = now.saturating_add(crate::file_cache::DEFAULT_WRITEBACK_INTERVAL_NS);
+                        }
+                        if force_shutdown
+                            || crate::file_cache::needs_throttle()
+                            || (tick_due && crate::file_cache::should_background_writeback(now))
+                        {
+                            if let Some(plan) = crate::file_cache::take_next_writeback_plan(mount_id, now, force_shutdown) {
+                                let mut job = WritebackJob::new(plan);
+                                if !job.step(worker, now) {
+                                    wb_job = Some(job);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // step never switches tasks; no RefCell borrow survives a wait.
             DIAG_EXT4_STAGE.store(1, Ordering::Relaxed);
             let step_start = self.host.now_ns();
@@ -130,11 +306,30 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 let worker=self.worker.borrow();
                 let worker=worker.as_ref().ok_or(Error::State)?;
                 if worker.failed(){return Err(Error::State)}
-                (worker.has_background_work(), worker.has_uncheckpointed_journal())
+                (worker.has_background_work() || wb_job.is_some(), worker.has_uncheckpointed_journal())
             };
             if self.channel.idle()&&!background{
                 burst.reset();blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
+                    // W6: Drain all remaining file_cache dirty inodes before final journal checkpoint.
+                    let started_wb = {
+                        let _mask = crate::ext4_channel::Mask::new(self.host);
+                        if let Some(plan) = crate::file_cache::take_next_writeback_plan(mount_id, self.host.now_ns(), true) {
+                            let mut job = WritebackJob::new(plan);
+                            let mut wb_borrowed = self.worker.borrow_mut();
+                            let worker = wb_borrowed.as_mut().ok_or(Error::State)?;
+                            if !job.step(worker, self.host.now_ns()) {
+                                wb_job = Some(job);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if started_wb {
+                        idle_since = None;
+                        continue;
+                    }
                     if uncheckpointed {
                         let started = {
                             let _mask = crate::ext4_channel::Mask::new(self.host);
@@ -148,8 +343,15 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     self.channel.seal(thread)?;
                     self.phase.set(Phase::Stopped);return Ok(())
                 }
+                let now = self.host.now_ns();
+                let mut wake_at: Option<u64> = None;
+                if crate::file_cache::has_any_dirty() {
+                    if now >= next_wb_tick {
+                        continue;
+                    }
+                    wake_at = Some(next_wb_tick);
+                }
                 if uncheckpointed {
-                    let now = self.host.now_ns();
                     let since = *idle_since.get_or_insert(now);
                     let checkpoint_at = since.saturating_add(5_000_000_000);
                     if now >= checkpoint_at {
@@ -162,15 +364,13 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             continue;
                         }
                     } else {
-                        DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
-                        self.channel.wait_for_work_until(thread, Some(checkpoint_at), &mut ||stopping()&&self.channel.retirement_status().0==0);
-                        continue;
+                        wake_at = Some(wake_at.map_or(checkpoint_at, |w| w.min(checkpoint_at)));
                     }
                 } else {
                     idle_since = None;
                 }
                 DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
-                self.channel.wait_for_work(thread,&mut ||stopping()&&self.channel.retirement_status().0==0);
+                self.channel.wait_for_work_until(thread, wake_at, &mut ||stopping()&&self.channel.retirement_status().0==0);
             }else{
                 idle_since = None;
                 // Without a completion event there is no arming contract.

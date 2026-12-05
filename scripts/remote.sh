@@ -252,6 +252,9 @@ if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/
 vfio_pinning=()
 if [[ -n "${6:-}" ]]; then vfio_pinning=(--pinning "$6"); fi
 if [[ "$2" == deploy-physical ]]; then
+    if [[ "$ALUMINOS_DEPLOY_VERIFY_ONLY" != 1 ]]; then
+        python3 -B scripts/machine.py check-fresh --machine "$machine"
+    fi
     deploy_args=("target/system/${machine}" --esp "$ALUMINOS_DEPLOY_ESP")
     journal_peer=${11:-}
     if [[ -n "$ALUMINOS_DEPLOY_EXT4" ]]; then deploy_args+=(--ext4 "$ALUMINOS_DEPLOY_EXT4"); fi

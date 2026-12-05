@@ -14,12 +14,12 @@ type Device<T=Transport>=aluminos_block::cache::Cache<Scheduled<T>>;
 type Owner<T=Transport>=aluminos_ext4::owner::Owner<Device<T>>;
 pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnostic)->usize {
     // Program qualification exercises eviction against its historical 64 KiB
-    // clean-cache budget while ordinary applications keep the clean block cache
-    // bounded to a third of the kernel heap (64 MiB on 2 GiB VMs up to ~173 MiB
-    // on a 520 MiB heap), leaving generous headroom to avoid heap fragmentation.
+    // clean-cache budget. Ordinary applications cache file data once in the
+    // unified inode-keyed `file_cache`, so the block clean cache is sized for
+    // ext4 metadata (inode tables, directories, extent trees, bitmaps).
     if matches!(diagnostic,crate::browser_diagnostics::Diagnostic::Program(_)) {return 65536;}
-    let third_heap = crate::HEAP.capacity_bytes() / 3;
-    third_heap.clamp(aluminos_block::cache::DEFAULT_CLEAN_BYTES, aluminos_block::cache::MAX_CLEAN_BYTES)
+    let sixteenth_heap = crate::HEAP.capacity_bytes() / 16;
+    sixteenth_heap.clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
 }
 pub fn mount<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache_bytes:usize,clean_bytes:usize)->Result<Owner<T>,&'static str>{
     mount_with_progress(device,host,cache_bytes,clean_bytes,||Ok(()))
@@ -135,11 +135,13 @@ impl<T:BlockDevice+'static> Running<T>{
         } else {
             0
         };
+        let fc = crate::file_cache::stats();
         crate::application_runtime::diagnostic(format_args!(
-            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={} ra-issued={} ra-consumed={} ra-hit-pct={}",
+            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={} ra-issued={} ra-consumed={} ra-hit-pct={} fc-hits={} fc-dirty-hits={} fc-misses={} fc-wb={}",
             m.io_waits, m.irq_wakes, m.spin_ns / 1000, m.spin_hits, m.yields, m.busy_ns / 1000,
             reads.barrier_waits, stats.flushes, stats.device_writes,
-            reads.ra_issued_pages, reads.ra_consumed_pages, ra_pct));
+            reads.ra_issued_pages, reads.ra_consumed_pages, ra_pct,
+            fc.clean_hits, fc.dirty_hits, fc.misses, fc.writeback_plans));
         crate::application_runtime::diagnostic(format_args!(
             "ext4-read-progress started={} peak-active={} cache-shared-bytes={} cache-assembly-bytes={} cache-adopted-bytes={} device-read-bytes={} peak-device-reads={}",
             reads.started,reads.peak_active,stats.cache_shared_bytes,stats.cache_assembly_bytes,

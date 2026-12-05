@@ -40,6 +40,69 @@ def digest_tree(directory):
     if len(cache)!=before:write_json(cache_path,cache)
     return result
 
+KERNEL_SOURCE_ROOTS = (
+    'kernel',
+    'drivers',
+    'services',
+    'arch',
+    'personality',
+    'Cargo.toml',
+    'Cargo.lock',
+)
+SOURCE_IGNORE_PARTS = {'.git', 'target', '__pycache__'}
+
+
+def kernel_source_digest(root=None, cache_path=None):
+    root = Path(root or ROOT)
+    cache_file = Path(cache_path) if cache_path is not None else None
+    cache = json.loads(cache_file.read_text()) if cache_file and cache_file.exists() else {}
+    before = len(cache)
+    hasher = hashlib.sha256()
+    for rel_root in KERNEL_SOURCE_ROOTS:
+        entry = root / rel_root
+        if entry.is_file():
+            digest = content_digest(entry, cache)
+            hasher.update(f'{rel_root}\0{digest}\n'.encode())
+        elif entry.is_dir():
+            for path in sorted(entry.rglob('*')):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if any(part in SOURCE_IGNORE_PARTS for part in rel.parts) or path.suffix == '.pyc':
+                    continue
+                digest = content_digest(path, cache)
+                hasher.update(f'{rel}\0{digest}\n'.encode())
+    if cache_file is not None and len(cache) != before:
+        write_json(cache_file, cache)
+    return hasher.hexdigest()
+
+
+def verify_fresh_published_image(root, machine):
+    if os.environ.get('ALUMINOS_ALLOW_STALE_IMAGE') == '1':
+        return
+    system_dir = Path(root) / 'target/system' / machine
+    receipt_path = system_dir / 'build.json'
+    if not receipt_path.exists():
+        raise ValueError(
+            f"missing published build receipt for {machine} ({receipt_path}); "
+            f"run 'scripts/remote.sh build --machine {machine}' first"
+        )
+    receipt = json.loads(receipt_path.read_text())
+    recorded = receipt.get('source_digest')
+    if not isinstance(recorded, str) or not recorded:
+        raise ValueError(
+            f"published system image for {machine} lacks source_digest; "
+            f"run 'scripts/remote.sh build --machine {machine}' first"
+        )
+    current = kernel_source_digest(root, system_dir / 'source-digests.json')
+    if current != recorded:
+        raise ValueError(
+            f"published system image for {machine} is stale relative to current source tree "
+            f"(built={recorded[:12]}, current={current[:12]}); "
+            f"run 'scripts/remote.sh build --machine {machine}' first"
+        )
+
+
 def write_json(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
     pending=path.with_suffix('.pending')
@@ -97,9 +160,10 @@ def build():
     environment=dict(os.environ)
     # Private component interfaces; users select the machine, not its parts.
     environment.update(ALUMINOS_CURRENT_ENGINE=selector)
+    source_digest = kernel_source_digest(ROOT, system_path()/'source-digests.json')
     output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine',MACHINE],environment)
     fat=Path(next(line.removeprefix('FAT directory: ') for line in reversed(output.splitlines()) if line.startswith('FAT directory: ')))
-    receipt=dict(fat=str(fat),files=digest_tree(fat),engine=selector,hardware=config)
+    receipt=dict(fat=str(fat),files=digest_tree(fat),engine=selector,hardware=config,source_digest=source_digest)
     write_json(system_path()/'build.json',receipt)
     publish_build(fat,receipt)
 
@@ -130,6 +194,7 @@ def publish(stage):
         current.rename(destination/'generations'/('previous-'+str(time.time_ns())))
     link=destination/'fat.pending';link.unlink(missing_ok=True)
     link.symlink_to(generation/'fat',target_is_directory=True);link.replace(current)
+    write_json(destination/'build.json',receipt)
     print('Published system image: '+str(current),flush=True)
 
 def nvidia_attached(pci=Path('/sys/bus/pci/devices')):
@@ -206,8 +271,10 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
         raise ValueError('Intel offscreen requires an admitted Intel GPU')
     if (gpu or config['graphics']) == 'virtio':
         if usb_ethernet: raise ValueError('USB Ethernet passthrough requires the physical-device runner')
+        verify_fresh_published_image(ROOT, config['name'])
         from system_vm import run as run_virtual
         return run_virtual(ROOT, config, application, timeout, journal_peer, usb_image=usb_image, stress_seed=stress_seed)
+    verify_fresh_published_image(ROOT, config['name'])
     command = ['sudo', '-n', 'systemd-inhibit', '--what=sleep', '--mode=block',
                '--why=AluminOS system verification', sys.executable, str(ROOT/'scripts/vfio-gpu.py'),
                '--seconds', str(timeout), '--esp', str(system_path()/'fat')]
@@ -259,7 +326,7 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
 
 if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('build', 'publish', 'run'))
+    parser.add_argument('action', choices=('build', 'publish', 'run', 'check-fresh'))
     parser.add_argument('directory', nargs='?', type=Path)
     parser.add_argument('--machine', required=True)
     parser.add_argument('--application', default='browser', choices=('browser', 'vkquake','intel-offscreen','boot-console','boot-network','boot-reboot','boot-recovery','boot-watchdog'))
@@ -279,5 +346,7 @@ if __name__=='__main__':
     elif args.action == 'publish':
         if args.directory is None: parser.error('publish requires a staged directory')
         publish(args.directory)
+    elif args.action == 'check-fresh':
+        verify_fresh_published_image(ROOT, config['name'])
     else:
         run_system(config, args.application, args.timeout, args.usb_ethernet, args.gpu, args.journal_peer, args.boot_media, args.stress_seed)

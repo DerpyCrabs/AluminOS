@@ -31,6 +31,7 @@ pub struct RequestId { owner: u64, sequence: u64 }
 pub enum Request {
     OpenChecked { path: String, kind: crate::OpenKind, follow: bool, access: crate::OpenAccess },
     Open { path: String, kind: crate::OpenKind, follow: bool },
+    OpenInode(u32),
     OpenRelativeChecked { parent: FileId, path: String, kind: crate::OpenKind, follow: bool, access: crate::OpenAccess },
     OpenRelative { parent: FileId, path: String, kind: crate::OpenKind, follow: bool },
     Metadata(FileId),
@@ -70,6 +71,7 @@ impl Request {
             self,
             Self::OpenChecked { .. }
                 | Self::Open { .. }
+                | Self::OpenInode(_)
                 | Self::OpenRelativeChecked { .. }
                 | Self::OpenRelative { .. }
                 | Self::Metadata(_)
@@ -791,6 +793,7 @@ impl<D:BlockDevice> Owner<D> {
         match request {
             Request::OpenChecked{path,kind,follow,access}=>s.open_path_checked(&path,kind,follow,access)?,
             Request::Open{path,kind,follow}=>s.open_path_options(&path,kind,follow)?,
+            Request::OpenInode(number)=>s.open_inode(number)?,
             Request::OpenRelativeChecked{parent,path,kind,follow,access}=>s.open_relative_checked(parent,&path,kind,follow,access)?,
             Request::OpenRelative{parent,path,kind,follow}=>s.open_relative_options(parent,&path,kind,follow)?,
             Request::DirectoryPath(file)=>{

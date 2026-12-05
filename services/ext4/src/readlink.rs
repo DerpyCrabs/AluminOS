@@ -30,6 +30,7 @@ impl<D:BlockDevice> ReadLink<D>{
         self.length=inode.size as usize;
         if self.physical==0{self.inline=Some(target(&inode.root[..self.length])?);}else{self.device.as_mut().ok_or(Error::State)?.try_read(self.physical*8,8).map_err(Error::Io)?;}Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         if self.done{return Err(Error::State)}
         if self.inline.is_some(){return Ok(crate::ProgressState::Ready)}

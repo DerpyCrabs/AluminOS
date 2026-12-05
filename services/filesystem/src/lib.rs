@@ -5,6 +5,7 @@
 extern crate alloc;
 pub mod archive;
 pub mod locks;
+pub mod page_cache;
 pub mod resource;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};

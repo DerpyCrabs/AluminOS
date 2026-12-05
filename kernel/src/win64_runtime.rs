@@ -3157,7 +3157,13 @@ fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
         let mut copy_buf = Vec::new();
         if copy_buf.try_reserve_exact(bytes.len()).is_ok() {
             copy_buf.extend_from_slice(&bytes);
-            crate::win64_page_cache::put_clean_if_gen(path, Arc::new(copy_buf), pre_clean_gen);
+            let arc = Arc::new(copy_buf);
+            if let Some(metadata) = meta {
+                let key = crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, metadata.object as u32);
+                let fc_gen = crate::file_cache::inode_generation(key);
+                crate::file_cache::put_whole_clean_if_gen(key, Arc::clone(&arc), fc_gen);
+            }
+            crate::win64_page_cache::put_clean_if_gen(path, arc, pre_clean_gen);
         }
     }
     Ok(bytes)
@@ -3199,6 +3205,14 @@ fn read_ext4_file_mapped(path: &str) -> Result<ReadFileBytes, &'static str> {
         pre_meta_gen,
     );
     let len = usize::try_from(metadata.length).map_err(|_| "pe-too-large")?;
+    let fc_key = crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, metadata.object as u32);
+    if let Some((cached, _)) = crate::file_cache::try_get_whole_clean(fc_key) {
+        if cached.len() == len {
+            crate::win64_page_cache::put_clean_if_gen(path, Arc::clone(&cached), pre_clean_gen);
+            return Ok(ReadFileBytes::Cached(cached));
+        }
+    }
+    let fc_gen = crate::file_cache::inode_generation(fc_key);
     if len <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES {
         let mut heap_bytes = Vec::new();
         if heap_bytes.try_reserve_exact(len).is_ok() {
@@ -3209,6 +3223,7 @@ fn read_ext4_file_mapped(path: &str) -> Result<ReadFileBytes, &'static str> {
                     .map_err(|_| "ext4-read-failed")
             })?;
             let arc = Arc::new(heap_bytes);
+            crate::file_cache::put_whole_clean_if_gen(fc_key, Arc::clone(&arc), fc_gen);
             crate::win64_page_cache::put_clean_if_gen(path, Arc::clone(&arc), pre_clean_gen);
             return Ok(ReadFileBytes::Cached(arc));
         }
@@ -6682,6 +6697,9 @@ fn apply_page_cache_plan(
             }
             final_disk_size = final_sz;
         }
+    }
+    if crate::file_cache::has_any_dirty() {
+        let _ = backend.sync_file(&owned, false);
     }
     crate::win64_page_cache::on_file_flushed_with_plan(path, plan, final_disk_size);
     true

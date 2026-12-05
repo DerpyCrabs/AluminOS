@@ -13,6 +13,26 @@ class MachineConfiguration(unittest.TestCase):
     def setUp(self):
         self.original_probe = m.nvidia_attached
         self.attached = self.enterContext(patch.object(m, 'nvidia_attached', return_value=True))
+        self.original_fresh = m.verify_fresh_published_image
+        self.fresh = self.enterContext(patch.object(m, 'verify_fresh_published_image', return_value=None))
+
+    def test_run_rejects_stale_published_image(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            src = root / 'kernel/src/main.rs'
+            src.parent.mkdir(parents=True)
+            src.write_text('fn main() {}\n')
+            build_dir = root / 'target/system/spark-3'
+            build_dir.mkdir(parents=True)
+            digest = m.kernel_source_digest(root, build_dir / 'source-digests.json')
+            m.write_json(build_dir / 'build.json', dict(files={}, source_digest=digest))
+            self.original_fresh(root, 'spark-3')
+            src.write_text('fn main() { /* edited */ }\n')
+            with self.assertRaisesRegex(ValueError, 'stale'):
+                self.original_fresh(root, 'spark-3')
+            m.write_json(build_dir / 'build.json', dict(files={}))
+            with self.assertRaisesRegex(ValueError, 'source_digest'):
+                self.original_fresh(root, 'spark-3')
 
     def test_inventory_probe_distinguishes_absence_from_mismatched_pin(self):
         with tempfile.TemporaryDirectory() as work:
