@@ -3,12 +3,14 @@
 //! cache for Win64 ext4 file I/O.
 //!
 //! Architecture:
-//! - **Write-back layer (`PAGE_CACHE`)**: Coalesces small sequential and random
-//!   writes across handles by normalized ext4 path, serves coherent reads
-//!   without forcing disk flushes, discards dirty data on unlink/truncate, and
-//!   flushes durably on explicit `FlushFileBuffers`, cache pressure, or clean
-//!   OS shutdown (`join_shutdown`). Tracked by `DIRTY_FILE_COUNT` so pure-read
-//!   workloads skip the dirty-cache lock completely.
+//! - **Write-back layer (`DIRTY_SHARDS`)**: 64-way cache-line-aligned sharded
+//!   dirty page cache and in-flight flush tracker. Coalesces small sequential
+//!   and random writes across handles by normalized ext4 path, serves coherent
+//!   reads without forcing disk flushes, discards dirty data on unlink/truncate,
+//!   and flushes durably on explicit `FlushFileBuffers`, cache pressure, or
+//!   clean OS shutdown (`join_shutdown`). Tracked by `DIRTY_FILE_COUNT` and
+//!   `FLUSHING_COUNT` so pure-read workloads skip dirty-cache locks completely,
+//!   while concurrent writers on different files never contend on one global lock.
 //! - **Clean file content cache (`CLEAN_SHARDS`)**: 64-way cache-line-aligned
 //!   sharded cache storing immutable `Arc<Vec<u8>>` buffers for unmodified
 //!   files up to `CLEAN_FILE_MAX_BYTES` (32 MiB), bounded to `CLEAN_CACHE_LIMIT`
@@ -96,6 +98,44 @@ pub fn join_child_path(dir: &str, name: &str) -> String {
         s.push_str(name);
         s
     }
+}
+
+/// Runs `f` with the joined child path using a 512-byte stack buffer for
+/// typical paths, falling back to a heap `String` only when the result exceeds
+/// 512 bytes.
+fn with_child_path<R>(dir: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
+    const STACK_CAP: usize = 512;
+    let dir_bytes = dir.as_bytes();
+    let name_bytes = name.as_bytes();
+    let root_only = dir == "/" || dir.is_empty();
+    let total = if root_only {
+        1usize.saturating_add(name_bytes.len())
+    } else {
+        dir_bytes
+            .len()
+            .saturating_add(1)
+            .saturating_add(name_bytes.len())
+    };
+    if total <= STACK_CAP {
+        let mut buf = [0u8; STACK_CAP];
+        if root_only {
+            buf[0] = b'/';
+            buf[1..1 + name_bytes.len()].copy_from_slice(name_bytes);
+        } else {
+            buf[..dir_bytes.len()].copy_from_slice(dir_bytes);
+            buf[dir_bytes.len()] = b'/';
+            buf[dir_bytes.len() + 1..total].copy_from_slice(name_bytes);
+        }
+        if let Ok(s) = core::str::from_utf8(&buf[..total]) {
+            return f(s);
+        }
+    }
+    let owned = join_child_path(dir, name);
+    f(&owned)
+}
+
+fn join_child_path_arc(dir: &str, name: &str) -> Arc<str> {
+    with_child_path(dir, name, Arc::<str>::from)
 }
 
 // ============================================================================
@@ -459,23 +499,15 @@ fn coalesce_dirty_runs(extents: BTreeMap<u64, Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
         })
     }
 
-    fn take_lru_victims(&mut self) -> Vec<(String, FlushPlan)> {
-        let mut out = Vec::new();
-        while self.total_dirty_bytes > PAGE_CACHE_DIRTY_TARGET {
-            let victim = self
-                .files
-                .iter()
-                .filter(|(_, e)| e.is_dirty())
-                .min_by_key(|(_, e)| e.lru_tick)
-                .map(|(k, _)| k.clone());
-            let Some(path) = victim else {
-                break;
-            };
-            if let Some(plan) = self.take_flush(&path) {
-                out.push((path, plan));
-            }
-        }
-        out
+    fn take_oldest_dirty(&mut self) -> Option<(String, FlushPlan)> {
+        let victim = self
+            .files
+            .iter()
+            .filter(|(_, e)| e.is_dirty())
+            .min_by_key(|(_, e)| e.lru_tick)
+            .map(|(k, _)| k.clone())?;
+        let plan = self.take_flush(&victim)?;
+        Some((victim, plan))
     }
 
     fn take_all_dirty(&mut self) -> Vec<(String, FlushPlan)> {
@@ -499,36 +531,64 @@ fn coalesce_dirty_runs(extents: BTreeMap<u64, Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
     }
 }
 
-static PAGE_CACHE: Mutex<PageCacheInner> = Mutex::new(PageCacheInner {
-    files: BTreeMap::new(),
-    total_dirty_bytes: 0,
-    tick: 0,
-});
-static DIRTY_FILE_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Paths currently being flushed from `PAGE_CACHE` to ext4 (refcounted per path).
-/// Lock ordering: ALWAYS acquire `PAGE_CACHE` before `FLUSHING_PATHS`.
-static FLUSHING_PATHS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
-static FLUSHING_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-fn begin_flushing_path(path: &str) {
-    let mut flushing = FLUSHING_PATHS.lock();
-    *flushing.entry(String::from(path)).or_insert(0) += 1;
-    FLUSHING_COUNT.store(flushing.len(), Ordering::Release);
+struct DirtyShard {
+    inner: PageCacheInner,
+    /// Paths currently being flushed from this shard to ext4 (refcounted per path).
+    flushing: BTreeMap<String, usize>,
 }
+
+impl DirtyShard {
+    const fn new() -> Self {
+        Self {
+            inner: PageCacheInner {
+                files: BTreeMap::new(),
+                total_dirty_bytes: 0,
+                tick: 0,
+            },
+            flushing: BTreeMap::new(),
+        }
+    }
+
+    fn begin_flushing(&mut self, path: &str) {
+        let before = self.flushing.len();
+        *self.flushing.entry(String::from(path)).or_insert(0) += 1;
+        apply_count_delta(&FLUSHING_COUNT, before, self.flushing.len());
+    }
+
+    fn end_flushing(&mut self, path: &str) {
+        let before = self.flushing.len();
+        if let Some(count) = self.flushing.get_mut(path) {
+            if *count <= 1 {
+                self.flushing.remove(path);
+            } else {
+                *count -= 1;
+            }
+        }
+        apply_count_delta(&FLUSHING_COUNT, before, self.flushing.len());
+    }
+}
+
+#[inline]
+fn apply_count_delta(counter: &AtomicUsize, before: usize, after: usize) {
+    if after > before {
+        counter.fetch_add(after - before, Ordering::AcqRel);
+    } else if before > after {
+        counter.fetch_sub(before - after, Ordering::AcqRel);
+    }
+}
+
+static DIRTY_SHARDS: [AlignedMutex<DirtyShard>; NUM_SHARDS] =
+    [const { AlignedMutex::new(DirtyShard::new()) }; NUM_SHARDS];
+static DIRTY_FILE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static FLUSHING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn end_flushing_path(path: &str) {
     if FLUSHING_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut flushing = FLUSHING_PATHS.lock();
-    if let Some(count) = flushing.get_mut(path) {
-        if *count <= 1 {
-            flushing.remove(path);
-        } else {
-            *count -= 1;
-        }
-        FLUSHING_COUNT.store(flushing.len(), Ordering::Release);
-    }
+    DIRTY_SHARDS[shard_index(path)].lock().end_flushing(path);
 }
 
 #[inline]
@@ -536,7 +596,10 @@ pub fn is_flushing_path(path: &str) -> bool {
     if FLUSHING_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    FLUSHING_PATHS.lock().contains_key(path)
+    DIRTY_SHARDS[shard_index(path)]
+        .lock()
+        .flushing
+        .contains_key(path)
 }
 
 #[inline]
@@ -549,12 +612,21 @@ pub fn has_dirty_path(path: &str) -> bool {
     if !has_dirty_files() {
         return false;
     }
-    PAGE_CACHE.lock().files.contains_key(path)
+    DIRTY_SHARDS[shard_index(path)]
+        .lock()
+        .inner
+        .files
+        .contains_key(path)
 }
 
 #[inline]
 pub fn has_pending_write(path: &str) -> bool {
-    has_dirty_path(path) || is_flushing_path(path)
+    if DIRTY_FILE_COUNT.load(Ordering::Acquire) == 0 && FLUSHING_COUNT.load(Ordering::Acquire) == 0
+    {
+        return false;
+    }
+    let shard = DIRTY_SHARDS[shard_index(path)].lock();
+    shard.inner.files.contains_key(path) || shard.flushing.contains_key(path)
 }
 
 // ============================================================================
@@ -718,13 +790,22 @@ pub enum CachedFileKind {
 pub struct CachedStat {
     pub kind: CachedFileKind,
     pub size: u64,
+    /// Ext4 inode number (`0` if unknown / not yet fetched via metadata).
+    pub inode: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatLookup {
     /// Positive hit: resolved exact-case ext4 path and on-disk metadata.
-    Present { resolved: String, stat: CachedStat },
+    Present { resolved: Arc<str>, stat: CachedStat },
     /// Authoritative negative hit: path does not exist (even case-insensitively).
+    NotFound,
+}
+
+/// Allocation-free metadata lookup result for `GetFileAttributes*` / `PathFileExists*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatMetaLookup {
+    Present(CachedStat),
     NotFound,
 }
 
@@ -733,10 +814,21 @@ pub struct CachedDirEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Ext4 inode number (`0` if unknown).
+    pub inode: u32,
+}
+
+enum StatValue {
+    /// Exact-case match: the resolved path equals the map key (`Arc<str>`).
+    Exact(CachedStat),
+    /// Mixed-case alias pointing to a differently cased resolved ext4 path.
+    Alias { resolved: Arc<str>, stat: CachedStat },
+    /// Authoritative negative cache entry.
+    NotFound,
 }
 
 struct StatEntry {
-    lookup: StatLookup,
+    value: StatValue,
     tick: u64,
     all_gen: u64,
     neg_gen: u64,
@@ -745,7 +837,7 @@ struct StatEntry {
 }
 
 struct StatShard {
-    entries: BTreeMap<String, StatEntry>,
+    entries: BTreeMap<Arc<str>, StatEntry>,
     tick: u64,
 }
 
@@ -762,13 +854,13 @@ impl StatShard {
         self.tick
     }
 
-    fn insert_bounded(&mut self, key: String, entry: StatEntry) {
+    fn insert_bounded(&mut self, key: Arc<str>, entry: StatEntry) {
         if !self.entries.contains_key(&key) && self.entries.len() >= STAT_PER_SHARD_LIMIT {
             if let Some(victim) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, e)| e.tick)
-                .map(|(k, _)| k.clone())
+                .map(|(k, _)| Arc::clone(k))
             {
                 self.entries.remove(&victim);
             }
@@ -900,7 +992,7 @@ pub fn put_dir_and_child_stats(
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
             return;
         }
-        let full = join_child_path(dir, &item.name);
+        let full = join_child_path_arc(dir, &item.name);
         let stat = CachedStat {
             kind: if item.is_dir {
                 CachedFileKind::Directory
@@ -908,6 +1000,7 @@ pub fn put_dir_and_child_stats(
                 CachedFileKind::Regular
             },
             size: item.size,
+            inode: item.inode,
         };
         let mut shard = STAT_SHARDS[shard_index(&full)].lock();
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
@@ -915,12 +1008,9 @@ pub fn put_dir_and_child_stats(
         }
         let tick = shard.next_tick();
         shard.insert_bounded(
-            full.clone(),
+            full,
             StatEntry {
-                lookup: StatLookup::Present {
-                    resolved: full,
-                    stat,
-                },
+                value: StatValue::Exact(stat),
                 tick,
                 all_gen: stat_all_gen,
                 neg_gen: stat_neg_gen,
@@ -945,9 +1035,20 @@ pub fn lookup_stat(path: &str) -> Option<StatLookup> {
         };
         if valid {
             let tick = shard.next_tick();
+            let resolved_arc = shard.entries.get_key_value(path).map(|(k, _)| Arc::clone(k));
             if let Some(entry) = shard.entries.get_mut(path) {
                 entry.tick = tick;
-                return Some(entry.lookup.clone());
+                return Some(match &entry.value {
+                    StatValue::Exact(stat) => StatLookup::Present {
+                        resolved: resolved_arc.unwrap_or_else(|| Arc::<str>::from(path)),
+                        stat: *stat,
+                    },
+                    StatValue::Alias { resolved, stat } => StatLookup::Present {
+                        resolved: Arc::clone(resolved),
+                        stat: *stat,
+                    },
+                    StatValue::NotFound => StatLookup::NotFound,
+                });
             }
         } else if shard.entries.contains_key(path) {
             shard.entries.remove(path);
@@ -967,7 +1068,7 @@ pub fn lookup_stat(path: &str) -> Option<StatLookup> {
                         .or_else(|| dir_entries.iter().find(|e| e.name.eq_ignore_ascii_case(leaf)));
                     return Some(match matched {
                         Some(item) => StatLookup::Present {
-                            resolved: join_child_path(parent, &item.name),
+                            resolved: join_child_path_arc(parent, &item.name),
                             stat: CachedStat {
                                 kind: if item.is_dir {
                                     CachedFileKind::Directory
@@ -975,6 +1076,7 @@ pub fn lookup_stat(path: &str) -> Option<StatLookup> {
                                     CachedFileKind::Regular
                                 },
                                 size: item.size,
+                                inode: item.inode,
                             },
                         },
                         None => StatLookup::NotFound,
@@ -985,6 +1087,102 @@ pub fn lookup_stat(path: &str) -> Option<StatLookup> {
     }
 
     None
+}
+
+fn lookup_stat_meta_inner(path: &str, apply_effective: bool) -> Option<StatMetaLookup> {
+    let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
+    let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    let dirty_active = apply_effective && has_dirty_files();
+    let hit = {
+        let mut shard = STAT_SHARDS[shard_index(path)].lock();
+        let valid = match shard.entries.get(path) {
+            Some(e) => e.all_gen == all_gen && (!e.volatile_on_create || e.neg_gen == neg_gen),
+            None => false,
+        };
+        if valid {
+            let tick = shard.next_tick();
+            shard.entries.get_mut(path).map(|entry| {
+                entry.tick = tick;
+                match &entry.value {
+                    StatValue::Exact(stat) => (Some((*stat, None)), false),
+                    StatValue::Alias { resolved, stat } => {
+                        let alias = if dirty_active && stat.kind != CachedFileKind::Directory {
+                            Some(Arc::clone(resolved))
+                        } else {
+                            None
+                        };
+                        (Some((*stat, alias)), false)
+                    }
+                    StatValue::NotFound => (None, true),
+                }
+            })
+        } else {
+            if shard.entries.contains_key(path) {
+                shard.entries.remove(path);
+            }
+            None
+        }
+    };
+    if let Some((present, is_not_found)) = hit {
+        if is_not_found {
+            return Some(StatMetaLookup::NotFound);
+        }
+        if let Some((mut stat, alias)) = present {
+            if dirty_active && stat.kind != CachedFileKind::Directory {
+                let target = alias.as_deref().unwrap_or(path);
+                stat.size = effective_size(target, stat.size);
+            }
+            return Some(StatMetaLookup::Present(stat));
+        }
+    }
+
+    if path != "/" {
+        if let Some((parent_raw, leaf)) = path.rsplit_once('/') {
+            if !leaf.is_empty() && leaf != "." && leaf != ".." {
+                let parent = if parent_raw.is_empty() { "/" } else { parent_raw };
+                if let Some(dir_entries) = get_dir(parent) {
+                    let matched = dir_entries
+                        .iter()
+                        .find(|e| e.name == leaf)
+                        .or_else(|| dir_entries.iter().find(|e| e.name.eq_ignore_ascii_case(leaf)));
+                    return Some(match matched {
+                        Some(item) => {
+                            let size = if !dirty_active || item.is_dir {
+                                item.size
+                            } else {
+                                effective_size_child(parent, &item.name, item.size)
+                            };
+                            StatMetaLookup::Present(CachedStat {
+                                kind: if item.is_dir {
+                                    CachedFileKind::Directory
+                                } else {
+                                    CachedFileKind::Regular
+                                },
+                                size,
+                                inode: item.inode,
+                            })
+                        }
+                        None => StatMetaLookup::NotFound,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Zero-allocation metadata-only stat lookup (for `GetFileAttributes*`).
+#[inline]
+pub fn lookup_stat_meta(path: &str) -> Option<StatMetaLookup> {
+    lookup_stat_meta_inner(path, false)
+}
+
+/// Zero-allocation metadata stat lookup with dirty write-back effective size
+/// applied (for `GetFileAttributesEx*` / `PathFileExists*` / `file_metadata`).
+#[inline]
+pub fn lookup_stat_meta_effective(path: &str) -> Option<StatMetaLookup> {
+    lookup_stat_meta_inner(path, true)
 }
 
 /// Inserts a positive stat result for `resolved` (and optional case-alias `query`),
@@ -1000,6 +1198,7 @@ pub fn put_stat_present(
     }
     let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
     let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    let resolved_arc = Arc::<str>::from(resolved);
     {
         let mut shard = STAT_SHARDS[shard_index(resolved)].lock();
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
@@ -1007,12 +1206,9 @@ pub fn put_stat_present(
         }
         let tick = shard.next_tick();
         shard.insert_bounded(
-            String::from(resolved),
+            Arc::clone(&resolved_arc),
             StatEntry {
-                lookup: StatLookup::Present {
-                    resolved: String::from(resolved),
-                    stat,
-                },
+                value: StatValue::Exact(stat),
                 tick,
                 all_gen,
                 neg_gen,
@@ -1027,10 +1223,10 @@ pub fn put_stat_present(
         }
         let tick = shard.next_tick();
         shard.insert_bounded(
-            String::from(query),
+            Arc::<str>::from(query),
             StatEntry {
-                lookup: StatLookup::Present {
-                    resolved: String::from(resolved),
+                value: StatValue::Alias {
+                    resolved: resolved_arc,
                     stat,
                 },
                 tick,
@@ -1055,9 +1251,9 @@ pub fn put_stat_not_found(query: &str, expected_meta_gen: u64) {
     }
     let tick = shard.next_tick();
     shard.insert_bounded(
-        String::from(query),
+        Arc::<str>::from(query),
         StatEntry {
-            lookup: StatLookup::NotFound,
+            value: StatValue::NotFound,
             tick,
             all_gen,
             neg_gen,
@@ -1072,17 +1268,20 @@ pub fn put_stat_not_found(query: &str, expected_meta_gen: u64) {
 
 pub fn stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> bool {
     let over_limit = {
-        let mut inner = PAGE_CACHE.lock();
-        let over = inner.stage_write(path, offset, data, base_size);
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
-        over
+        let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        let _ = shard.inner.stage_write(path, offset, data, base_size);
+        apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+        apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+        DIRTY_TOTAL_BYTES.load(Ordering::Relaxed) >= PAGE_CACHE_DIRTY_LIMIT
     };
     CLEAN_GEN.fetch_add(1, Ordering::Release);
     STAT_NEG_GEN.fetch_add(1, Ordering::Release);
     FS_META_GEN.fetch_add(1, Ordering::Release);
     // Keep any clean base in CLEAN_SHARDS for coherent dirty-overlay reads and
     // in-RAM patching on flush; `try_get_clean` refuses paths present in
-    // `PAGE_CACHE` or `FLUSHING_PATHS`, so clean readers can never see stale data.
+    // `DIRTY_SHARDS`, so clean readers can never see stale data.
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
     over_limit
@@ -1105,10 +1304,11 @@ pub fn try_read_dirty_from_clean_base(path: &str, offset: u64, dst: &mut [u8]) -
         entry.tick = tick;
         Arc::clone(&entry.bytes)
     };
-    if is_flushing_path(path) {
+    let dirty_shard = DIRTY_SHARDS[shard_index(path)].lock();
+    if dirty_shard.flushing.contains_key(path) {
         return None;
     }
-    let meta = read_meta(path);
+    let meta = dirty_shard.inner.read_meta(path);
     let disk_size = base.len() as u64;
     let effective_size = meta.logical_size.unwrap_or(disk_size);
     if offset >= effective_size {
@@ -1128,7 +1328,7 @@ pub fn try_read_dirty_from_clean_base(path: &str, offset: u64, dst: &mut [u8]) -
     if copy_len < want {
         dst[copy_len..want].fill(0);
     }
-    overlay_read(path, offset, &mut dst[..want]);
+    dirty_shard.inner.overlay_read(path, offset, &mut dst[..want]);
     Some(want)
 }
 
@@ -1201,6 +1401,7 @@ pub fn on_file_flushed_with_plan(path: &str, mut plan: FlushPlan, final_disk_siz
             CachedStat {
                 kind: CachedFileKind::Regular,
                 size: final_disk_size,
+                inode: 0,
             },
             meta_gen,
         );
@@ -1211,7 +1412,10 @@ pub fn try_read_exact(path: &str, offset: u64, dst: &mut [u8]) -> bool {
     if !has_dirty_files() {
         return false;
     }
-    PAGE_CACHE.lock().try_read_exact(path, offset, dst)
+    DIRTY_SHARDS[shard_index(path)]
+        .lock()
+        .inner
+        .try_read_exact(path, offset, dst)
 }
 
 pub fn read_meta(path: &str) -> ReadMeta {
@@ -1221,21 +1425,27 @@ pub fn read_meta(path: &str) -> ReadMeta {
             disk_valid_limit: None,
         };
     }
-    PAGE_CACHE.lock().read_meta(path)
+    DIRTY_SHARDS[shard_index(path)].lock().inner.read_meta(path)
 }
 
 pub fn overlay_read(path: &str, offset: u64, dst: &mut [u8]) {
     if !has_dirty_files() {
         return;
     }
-    PAGE_CACHE.lock().overlay_read(path, offset, dst);
+    DIRTY_SHARDS[shard_index(path)]
+        .lock()
+        .inner
+        .overlay_read(path, offset, dst);
 }
 
 pub fn truncate(path: &str, new_size: u64) {
     {
-        let mut inner = PAGE_CACHE.lock();
-        inner.truncate(path, new_size);
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+        let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        shard.inner.truncate(path, new_size);
+        apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+        apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
     }
     CLEAN_GEN.fetch_add(1, Ordering::Release);
     STAT_NEG_GEN.fetch_add(1, Ordering::Release);
@@ -1249,16 +1459,30 @@ pub fn effective_size(path: &str, fallback: u64) -> u64 {
     if !has_dirty_files() {
         return fallback;
     }
-    PAGE_CACHE.lock().effective_size(path, fallback)
+    DIRTY_SHARDS[shard_index(path)]
+        .lock()
+        .inner
+        .effective_size(path, fallback)
+}
+
+/// Allocation-free `effective_size` for a directory child `(dir, name)`.
+pub fn effective_size_child(dir: &str, name: &str, fallback: u64) -> u64 {
+    if !has_dirty_files() {
+        return fallback;
+    }
+    with_child_path(dir, name, |full| effective_size(full, fallback))
 }
 
 /// Invalidates dirty, clean, stat, and parent directory state for an unlinked or
 /// directly overwritten file.
 pub fn discard(path: &str) {
-    {
-        let mut inner = PAGE_CACHE.lock();
-        inner.discard(path);
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+    if has_dirty_files() {
+        let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        shard.inner.discard(path);
+        apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+        apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
     }
     CLEAN_GEN.fetch_add(1, Ordering::Release);
     STAT_NEG_GEN.fetch_add(1, Ordering::Release);
@@ -1311,10 +1535,62 @@ pub fn on_rmdir(path: &str) {
 /// If `is_dir` is true (or unknown), bumps global subtree generations in O(1) so
 /// no descendant path under the renamed directory can serve stale cache entries.
 pub fn rename_entry(src: &str, dst: &str, is_dir: bool) {
-    {
-        let mut inner = PAGE_CACHE.lock();
-        inner.rename(src, dst);
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+    if src != dst && has_dirty_files() {
+        let s_idx = shard_index(src);
+        let d_idx = shard_index(dst);
+        if s_idx == d_idx {
+            let mut shard = DIRTY_SHARDS[s_idx].lock();
+            let bf = shard.inner.files.len();
+            let bb = shard.inner.total_dirty_bytes;
+            shard.inner.rename(src, dst);
+            apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+            apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+        } else {
+            let (first_idx, second_idx) = if s_idx < d_idx {
+                (s_idx, d_idx)
+            } else {
+                (d_idx, s_idx)
+            };
+            let mut first = DIRTY_SHARDS[first_idx].lock();
+            let mut second = DIRTY_SHARDS[second_idx].lock();
+            let (src_shard, dst_shard) = if s_idx < d_idx {
+                (&mut *first, &mut *second)
+            } else {
+                (&mut *second, &mut *first)
+            };
+            let s_bf = src_shard.inner.files.len();
+            let s_bb = src_shard.inner.total_dirty_bytes;
+            let d_bf = dst_shard.inner.files.len();
+            let d_bb = dst_shard.inner.total_dirty_bytes;
+            if let Some(old_dst) = dst_shard.inner.files.remove(dst) {
+                dst_shard.inner.total_dirty_bytes = dst_shard
+                    .inner
+                    .total_dirty_bytes
+                    .saturating_sub(old_dst.dirty_bytes);
+            }
+            if let Some(mut entry) = src_shard.inner.files.remove(src) {
+                src_shard.inner.total_dirty_bytes = src_shard
+                    .inner
+                    .total_dirty_bytes
+                    .saturating_sub(entry.dirty_bytes);
+                entry.lru_tick = dst_shard.inner.next_tick();
+                dst_shard.inner.total_dirty_bytes = dst_shard
+                    .inner
+                    .total_dirty_bytes
+                    .saturating_add(entry.dirty_bytes);
+                dst_shard.inner.files.insert(String::from(dst), entry);
+            }
+            apply_count_delta(
+                &DIRTY_FILE_COUNT,
+                s_bf + d_bf,
+                src_shard.inner.files.len() + dst_shard.inner.files.len(),
+            );
+            apply_count_delta(
+                &DIRTY_TOTAL_BYTES,
+                s_bb + d_bb,
+                src_shard.inner.total_dirty_bytes + dst_shard.inner.total_dirty_bytes,
+            );
+        }
     }
     CLEAN_GEN.fetch_add(1, Ordering::Release);
     STAT_NEG_GEN.fetch_add(1, Ordering::Release);
@@ -1338,11 +1614,14 @@ pub fn take_flush(path: &str) -> Option<FlushPlan> {
         return None;
     }
     let mut plan = {
-        let mut inner = PAGE_CACHE.lock();
-        let plan = inner.take_flush(path);
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+        let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        let plan = shard.inner.take_flush(path);
+        apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+        apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
         if plan.is_some() {
-            begin_flushing_path(path);
+            shard.begin_flushing(path);
         }
         plan
     };
@@ -1353,18 +1632,32 @@ pub fn take_flush(path: &str) -> Option<FlushPlan> {
 }
 
 pub fn take_lru_victims() -> Vec<(String, FlushPlan)> {
-    if !has_dirty_files() {
+    if !has_dirty_files() || DIRTY_TOTAL_BYTES.load(Ordering::Acquire) <= PAGE_CACHE_DIRTY_TARGET {
         return Vec::new();
     }
-    let mut victims = {
-        let mut inner = PAGE_CACHE.lock();
-        let victims = inner.take_lru_victims();
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
-        for (path, _) in &victims {
-            begin_flushing_path(path);
+    let mut victims = Vec::new();
+    let mut empty_streak = 0usize;
+    while DIRTY_TOTAL_BYTES.load(Ordering::Acquire) > PAGE_CACHE_DIRTY_TARGET
+        && empty_streak < NUM_SHARDS
+    {
+        let idx = DIRTY_EVICT_CURSOR.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
+        let mut shard = DIRTY_SHARDS[idx].lock();
+        if shard.inner.files.is_empty() {
+            empty_streak += 1;
+            continue;
         }
-        victims
-    };
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        if let Some((path, plan)) = shard.inner.take_oldest_dirty() {
+            empty_streak = 0;
+            apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+            apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+            shard.begin_flushing(&path);
+            victims.push((path, plan));
+        } else {
+            empty_streak += 1;
+        }
+    }
     if !victims.is_empty() {
         let flush_gen = CLEAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         for (_, plan) in &mut victims {
@@ -1378,15 +1671,22 @@ pub fn take_all_dirty() -> Vec<(String, FlushPlan)> {
     if !has_dirty_files() {
         return Vec::new();
     }
-    let mut entries = {
-        let mut inner = PAGE_CACHE.lock();
-        let entries = inner.take_all_dirty();
-        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
-        for (path, _) in &entries {
-            begin_flushing_path(path);
+    let mut entries = Vec::new();
+    for shard_mutex in &DIRTY_SHARDS {
+        let mut shard = shard_mutex.lock();
+        if shard.inner.files.is_empty() {
+            continue;
         }
-        entries
-    };
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        let drained = shard.inner.take_all_dirty();
+        apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+        apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+        for (path, _) in &drained {
+            shard.begin_flushing(path);
+        }
+        entries.extend(drained);
+    }
     if !entries.is_empty() {
         let flush_gen = CLEAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         for (_, plan) in &mut entries {
@@ -1510,52 +1810,78 @@ mod tests {
                 name: String::from("."),
                 is_dir: true,
                 size: 4096,
+                inode: 10,
             },
             CachedDirEntry {
                 name: String::from("lib.rs"),
                 is_dir: false,
                 size: 420,
+                inode: 11,
             },
             CachedDirEntry {
                 name: String::from("SubDir"),
                 is_dir: true,
                 size: 4096,
+                inode: 12,
             },
         ]);
         put_dir_and_child_stats(dir, entries, meta_gen);
 
-        // Exact child stat hit.
+        // Exact child stat hit (with propagated inode).
         assert_eq!(
             lookup_stat("/test_dir_cache/proj/lib.rs"),
             Some(StatLookup::Present {
-                resolved: String::from("/test_dir_cache/proj/lib.rs"),
+                resolved: Arc::<str>::from("/test_dir_cache/proj/lib.rs"),
                 stat: CachedStat {
                     kind: CachedFileKind::Regular,
                     size: 420,
+                    inode: 11,
                 },
             })
+        );
+        assert_eq!(
+            lookup_stat_meta("/test_dir_cache/proj/lib.rs"),
+            Some(StatMetaLookup::Present(CachedStat {
+                kind: CachedFileKind::Regular,
+                size: 420,
+                inode: 11,
+            }))
         );
         // Case-insensitive lookup resolves through cached parent directory.
         assert_eq!(
             lookup_stat("/test_dir_cache/proj/SUBDIR"),
             Some(StatLookup::Present {
-                resolved: String::from("/test_dir_cache/proj/SubDir"),
+                resolved: Arc::<str>::from("/test_dir_cache/proj/SubDir"),
                 stat: CachedStat {
                     kind: CachedFileKind::Directory,
                     size: 4096,
+                    inode: 12,
                 },
             })
+        );
+        assert_eq!(
+            lookup_stat_meta("/test_dir_cache/proj/SUBDIR"),
+            Some(StatMetaLookup::Present(CachedStat {
+                kind: CachedFileKind::Directory,
+                size: 4096,
+                inode: 12,
+            }))
         );
         // Missing ignore file in cached directory is an authoritative NotFound.
         assert_eq!(
             lookup_stat("/test_dir_cache/proj/.gitignore"),
             Some(StatLookup::NotFound)
         );
+        assert_eq!(
+            lookup_stat_meta("/test_dir_cache/proj/.gitignore"),
+            Some(StatMetaLookup::NotFound)
+        );
 
         // Creating a new file invalidates parent dir cache & negative lookups.
         on_file_created("/test_dir_cache/proj/.gitignore");
         assert!(get_dir(dir).is_none());
         assert_eq!(lookup_stat("/test_dir_cache/proj/.gitignore"), None);
+        assert_eq!(lookup_stat_meta("/test_dir_cache/proj/.gitignore"), None);
     }
 
     #[test]
@@ -1571,6 +1897,7 @@ mod tests {
             CachedStat {
                 kind: CachedFileKind::Regular,
                 size: 3,
+                inode: 42,
             },
             meta_gen,
         );
@@ -1580,6 +1907,7 @@ mod tests {
                 name: String::from("a.txt"),
                 is_dir: false,
                 size: 3,
+                inode: 42,
             }]),
             meta_gen,
         );
@@ -1600,6 +1928,26 @@ mod tests {
         assert_eq!(parent_dir("/foo/bar/"), "/foo");
         assert_eq!(join_child_path("/", "a"), "/a");
         assert_eq!(join_child_path("/foo", "bar"), "/foo/bar");
+    }
+
+    #[test]
+    fn sharded_dirty_rename_and_effective_size_child_preserve_coherency() {
+        let src = "/test_sharded_dirty/src_a.db";
+        let dst = "/test_sharded_dirty/dst_b.db";
+        discard(src);
+        discard(dst);
+        assert_ne!(shard_index(src), shard_index(dst));
+        let _ = stage_write(src, 0, b"sqlite-page", 0);
+        assert_eq!(effective_size_child("/test_sharded_dirty", "src_a.db", 0), 11);
+        rename_entry(src, dst, false);
+        assert!(!has_dirty_path(src));
+        assert!(has_dirty_path(dst));
+        assert_eq!(effective_size_child("/test_sharded_dirty", "dst_b.db", 0), 11);
+        let mut buf = [0u8; 11];
+        assert!(try_read_exact(dst, 0, &mut buf));
+        assert_eq!(&buf, b"sqlite-page");
+        discard(dst);
+        assert!(!has_dirty_path(dst));
     }
 
     #[test]
@@ -1639,6 +1987,7 @@ mod tests {
             CachedStat {
                 kind: CachedFileKind::Regular,
                 size: 4,
+                inode: 77,
             },
             meta_gen,
         );
@@ -1655,6 +2004,7 @@ mod tests {
             CachedStat {
                 kind: CachedFileKind::Regular,
                 size: 8,
+                inode: 77,
             },
             meta_gen2,
         );

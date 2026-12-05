@@ -1500,7 +1500,8 @@ const FAST_FILE_LIMIT: u64 = 0x2000_0000;
 const FAST_FILE_SHARDS_LEN: usize = 64;
 
 struct WinFileState {
-    path: String,
+    path: Arc<str>,
+    inode: u32,
     offset: u64,
     readable: bool,
     writable: bool,
@@ -1778,7 +1779,7 @@ const SEARCH_HANDLE_BASE: u64 = 0x7ffe_0000_0000;
 const SEARCH_SHARDS_LEN: usize = 32;
 
 struct SearchState {
-    dir: String,
+    dir: Arc<str>,
     entries: Arc<Vec<crate::win64_page_cache::CachedDirEntry>>,
     index: usize,
     pattern: Option<String>,
@@ -1809,11 +1810,10 @@ fn search_next(handle: u64) -> Option<(String, u32, u64)> {
             }
         }
         let attr = if item.is_dir { 0x10 } else { 0x80 };
-        let len = if item.is_dir || !crate::win64_page_cache::has_dirty_files() {
+        let len = if item.is_dir {
             item.size
         } else {
-            let full = crate::win64_page_cache::join_child_path(&state.dir, &item.name);
-            crate::win64_page_cache::effective_size(&full, item.size)
+            crate::win64_page_cache::effective_size_child(&state.dir, &item.name, item.size)
         };
         return Some((item.name.clone(), attr, len));
     }
@@ -1835,8 +1835,20 @@ fn search_reset_all() {
 }
 
 static CURRENT_DIR: spin::Mutex<Option<Arc<String>>> = spin::Mutex::new(None);
+static CURRENT_DIR_SET: AtomicBool = AtomicBool::new(false);
+
+fn with_current_dir<R>(f: impl FnOnce(&str) -> R) -> R {
+    if !CURRENT_DIR_SET.load(Ordering::Acquire) {
+        return f(r"C:\");
+    }
+    let guard = CURRENT_DIR.lock();
+    f(guard.as_deref().map_or(r"C:\", String::as_str))
+}
 
 fn get_current_dir() -> Arc<String> {
+    if !CURRENT_DIR_SET.load(Ordering::Acquire) {
+        return Arc::new(String::from(r"C:\"));
+    }
     CURRENT_DIR
         .lock()
         .as_ref()
@@ -1846,6 +1858,7 @@ fn get_current_dir() -> Arc<String> {
 
 fn set_current_dir_shared(dir: String) {
     *CURRENT_DIR.lock() = Some(Arc::new(dir));
+    CURRENT_DIR_SET.store(true, Ordering::Release);
 }
 
 struct WorkerTlsState {
@@ -1926,7 +1939,6 @@ struct Win64Process {
     va_cache_huge: Vec<VirtualRegion>,
     va_cache_huge_bytes: usize,
     heap_blocks: BTreeMap<u64, HeapBlock>,
-    stdout_buf: Vec<u8>,
     cmd_line_a: Vec<u8>,
     cmd_line_w: Vec<u16>,
     _peb: Box<Peb>,
@@ -1956,30 +1968,6 @@ impl Win64Process {
     fn find_region_mut(&mut self, addr: u64) -> Option<&mut VirtualRegion> {
         self.find_region_idx(addr).map(|i| &mut self.regions[i])
     }
-    fn drain_stdout_lines(&mut self, force: bool) -> Vec<String> {
-        let mut lines = Vec::new();
-        while let Some(pos) = self.stdout_buf.iter().position(|&b| b == b'\n') {
-            let line = core::str::from_utf8(&self.stdout_buf[..pos])
-                .unwrap_or("<non-utf8>")
-                .trim_end_matches('\r');
-            lines.push(String::from(line));
-            self.stdout_buf.drain(..=pos);
-        }
-        if force && !self.stdout_buf.is_empty() {
-            let line = core::str::from_utf8(&self.stdout_buf)
-                .unwrap_or("<non-utf8>")
-                .trim_end_matches('\r');
-            lines.push(String::from(line));
-            self.stdout_buf.clear();
-        }
-        lines
-    }
-
-    fn flush_stdout_lines(&mut self, force: bool) {
-        for line in self.drain_stdout_lines(force) {
-            crate::application_runtime::log_line(format_args!("AluminOS: win64-stdout {line}"));
-        }
-    }
 
     fn retire_local_only(mut self, host: &BootstrapHost) {
         for region in self.regions.drain(..) {
@@ -1998,8 +1986,8 @@ impl Win64Process {
         }
     }
 
-    fn retire_all(mut self, host: &BootstrapHost) {
-        self.flush_stdout_lines(true);
+    fn retire_all(self, host: &BootstrapHost) {
+        flush_stdout_batch(true);
         self.retire_local_only(host);
         LAZY_REGIONS_COUNT.store(0, Ordering::Release);
         crate::win64_va_slab::reset_process(host);
@@ -2661,25 +2649,80 @@ pub(crate) unsafe fn read_wide_string_pub(ptr: *const u16, max_len: usize) -> Op
     unsafe { read_wide_string(ptr, max_len) }
 }
 
+fn read_ext4_file_coherent(resolved: &str) -> Option<Vec<u8>> {
+    if !crate::win64_page_cache::has_pending_write(resolved) {
+        return read_ext4_file(resolved).ok();
+    }
+    let meta = crate::win64_page_cache::read_meta(resolved);
+    if let Some(logical_sz) = meta.logical_size {
+        let len = usize::try_from(logical_sz).ok()?;
+        if len <= MAX_FILE_BYTES {
+            let mut out = Vec::new();
+            if out.try_reserve_exact(len).is_ok() {
+                out.resize(len, 0);
+                if crate::win64_page_cache::try_read_exact(resolved, 0, &mut out) {
+                    return Some(out);
+                }
+                if let Some(got) =
+                    crate::win64_page_cache::try_read_dirty_from_clean_base(resolved, 0, &mut out)
+                {
+                    out.truncate(got);
+                    return Some(out);
+                }
+            }
+        }
+    }
+    let backend = get_backend().ok()?;
+    let handle = backend.open(resolved.as_bytes(), read_options()).ok()?;
+    let disk_size = handle
+        .opened_size()
+        .unwrap_or_else(|| backend.metadata(&handle).map_or(0, |m| m.length));
+    let effective_size = meta.logical_size.unwrap_or(disk_size);
+    let len = usize::try_from(effective_size).ok()?;
+    if len > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, 0);
+    let disk_valid_end = meta
+        .disk_valid_limit
+        .map_or(disk_size, |l| l.min(disk_size))
+        .min(effective_size) as usize;
+    let mut off = 0usize;
+    while off < disk_valid_end {
+        let chunk = (disk_valid_end - off).min(EXT4_READ_CHUNK);
+        match backend.read_at(&handle, off as u64, &mut out[off..off + chunk]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(_) => return None,
+        }
+    }
+    crate::win64_page_cache::overlay_read(resolved, 0, &mut out);
+    Some(out)
+}
+
 pub(crate) fn read_ext4_file_opt(path: &str) -> Option<Vec<u8>> {
-    let norm = normalize_win_path(path);
+    let norm = normalize_win_path_fast(path);
     let resolved = get_backend()
         .ok()
-        .and_then(|b| resolve_ext4_path(b, &norm))
-        .unwrap_or(norm);
-    if crate::win64_page_cache::has_dirty_path(&resolved) {
-        let _ = flush_page_cache_path(&resolved);
-    }
-    read_ext4_file(&resolved).ok()
+        .and_then(|b| resolve_ext4_path(b, norm.as_str()));
+    let target = resolved.as_deref().unwrap_or(norm.as_str());
+    read_ext4_file_coherent(target)
 }
 
 pub(crate) fn write_ext4_file_opt(path: &str, data: &[u8]) -> bool {
     let Ok(backend) = get_backend() else {
         return false;
     };
-    let norm = resolve_ext4_for_open(backend, &normalize_win_path(path), true);
-    crate::win64_page_cache::discard(&norm);
-    evict_open_read_files_for_path(&norm);
+    let norm_in = normalize_win_path_fast(path);
+    let norm = resolve_ext4_for_open(backend, norm_in.as_str(), true);
+    write_ext4_resolved_path(backend, &norm, data)
+}
+
+fn write_ext4_resolved_path(backend: &Backend, norm: &str, data: &[u8]) -> bool {
+    crate::win64_page_cache::discard(norm);
+    evict_open_read_files_for_path(norm);
     let options = OpenOptions {
         access: FileAccess::ReadWrite,
         create: true,
@@ -2696,7 +2739,7 @@ pub(crate) fn write_ext4_file_opt(path: &str, data: &[u8]) -> bool {
     let owned = match backend.open(norm.as_bytes(), options) {
         Ok(f) => f,
         Err(_) => {
-            ensure_parent_dirs(backend, &norm);
+            ensure_parent_dirs(backend, norm);
             let Ok(f) = backend.open(norm.as_bytes(), options) else {
                 return false;
             };
@@ -2715,7 +2758,7 @@ pub(crate) fn write_ext4_file_opt(path: &str, data: &[u8]) -> bool {
         }
         off += res.bytes;
     }
-    crate::win64_page_cache::on_file_flushed(&norm);
+    crate::win64_page_cache::on_file_flushed(norm);
     true
 }
 
@@ -2810,25 +2853,49 @@ pub(crate) fn log_abort_backtrace(caller_rip: u64, caller_rsp: u64) {
     }
 }
 
-pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
-    let lines = {
-        let mut guard = ACTIVE.lock();
-        if let Some(proc_state) = guard.as_mut() {
-            proc_state.stdout_buf.extend_from_slice(bytes);
-            proc_state.drain_stdout_lines(false)
-        } else {
-            Vec::new()
+/// Flush batched `win64-stdout` lines once the formatted buffer reaches 1 KiB.
+const STDOUT_BATCH_FLUSH_BYTES: usize = 1024;
+/// Flush non-empty `win64-stdout` batches if lines have waited >= 20 ms.
+const STDOUT_BATCH_MAX_AGE_NS: u64 = 20_000_000;
+
+struct StdoutBatcher {
+    pending_line: Vec<u8>,
+    batch_buf: String,
+    batch_start_ns: u64,
+}
+
+impl StdoutBatcher {
+    const fn new() -> Self {
+        Self {
+            pending_line: Vec::new(),
+            batch_buf: String::new(),
+            batch_start_ns: 0,
         }
-    };
-    for line in lines {
-        if crate::browser_diagnostics::verbose_diagnostics()
-            && (line.contains("Running ") || line.contains("Single-Core") || line.contains("Multi-Core"))
+    }
+
+    fn append_formatted_line(&mut self, raw_line: &[u8], now_ns: u64, verbose_prof: bool) -> bool {
+        let line = core::str::from_utf8(raw_line)
+            .unwrap_or("<non-utf8>")
+            .trim_end_matches('\r');
+        let mut immediate = false;
+        if verbose_prof
+            && (line.contains("Running ")
+                || line.contains("Single-Core")
+                || line.contains("Multi-Core"))
         {
-            let t_ms = crate::arch::fast_now_ns().unwrap_or(0) / 1_000_000;
+            use core::fmt::Write as _;
+            let t_ms = now_ns / 1_000_000;
             let (tu, tc) = HOST_ENV.get().map_or((0, 0), |e| e.host.table_pages());
-            let (pkg_c, _, _, perf_lim, hwp_tag, max_mhz, avg_mhz) = crate::arch::diag_power_telemetry();
+            let (pkg_c, _, _, perf_lim, hwp_tag, max_mhz, avg_mhz) =
+                crate::arch::diag_power_telemetry();
             let wmask = WIN64_CPU_MASK.load(Ordering::Relaxed);
-            crate::application_runtime::log_line(format_args!(
+            if !self.batch_buf.is_empty() {
+                self.batch_buf.push('\n');
+            } else {
+                self.batch_start_ns = now_ns;
+            }
+            let _ = write!(
+                self.batch_buf,
                 "AluminOS: win64-prof t_ms={t_ms} tables={tu}/{tc} hl={} va={} vf={} vh={} vhg={} mp={} mb={} ev={} lf={} th={} pkg={pkg_c}C mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} wmask={wmask:#x} {line}",
                 PROF_HEAP_LARGE.load(Ordering::Relaxed),
                 PROF_VALLOC.load(Ordering::Relaxed),
@@ -2840,9 +2907,97 @@ pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
                 PROF_VA_EVICT.load(Ordering::Relaxed),
                 PROF_LAZY_FAULTS.load(Ordering::Relaxed),
                 PROF_THREADS.load(Ordering::Relaxed),
-            ));
+            );
+            immediate = true;
         }
-        crate::application_runtime::log_line(format_args!("AluminOS: win64-stdout {line}"));
+        if !self.batch_buf.is_empty() {
+            self.batch_buf.push('\n');
+        } else {
+            self.batch_start_ns = now_ns;
+        }
+        self.batch_buf.push_str("AluminOS: win64-stdout ");
+        self.batch_buf.push_str(line);
+        immediate
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8], now_ns: u64, verbose_prof: bool) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut immediate = false;
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                if !self.pending_line.is_empty() {
+                    self.pending_line.extend_from_slice(&bytes[start..i]);
+                    let line_bytes = core::mem::take(&mut self.pending_line);
+                    immediate |= self.append_formatted_line(&line_bytes, now_ns, verbose_prof);
+                    self.pending_line = line_bytes;
+                    self.pending_line.clear();
+                } else {
+                    immediate |=
+                        self.append_formatted_line(&bytes[start..i], now_ns, verbose_prof);
+                }
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.pending_line.extend_from_slice(&bytes[start..]);
+        }
+        let has_batch = !self.batch_buf.is_empty();
+        STDOUT_BATCH_PENDING.store(has_batch, Ordering::Release);
+        immediate
+            || self.batch_buf.len() >= STDOUT_BATCH_FLUSH_BYTES
+            || (has_batch
+                && now_ns != 0
+                && self.batch_start_ns != 0
+                && now_ns.saturating_sub(self.batch_start_ns) >= STDOUT_BATCH_MAX_AGE_NS)
+    }
+
+    fn take_batch(&mut self, force_partial: bool, now_ns: u64) -> Option<String> {
+        if force_partial && !self.pending_line.is_empty() {
+            let line_bytes = core::mem::take(&mut self.pending_line);
+            let _ = self.append_formatted_line(&line_bytes, now_ns, false);
+            self.pending_line = line_bytes;
+            self.pending_line.clear();
+        }
+        if self.batch_buf.is_empty() {
+            STDOUT_BATCH_PENDING.store(false, Ordering::Release);
+            return None;
+        }
+        self.batch_start_ns = 0;
+        STDOUT_BATCH_PENDING.store(false, Ordering::Release);
+        Some(core::mem::take(&mut self.batch_buf))
+    }
+}
+
+/// Lock ordering: ALWAYS acquire `STDOUT_EMIT_LOCK` before `STDOUT_STATE`, and
+/// drop `STDOUT_STATE` before invoking `application_runtime::log_line`.
+static STDOUT_EMIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static STDOUT_STATE: spin::Mutex<StdoutBatcher> = spin::Mutex::new(StdoutBatcher::new());
+static STDOUT_BATCH_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn flush_stdout_batch(force_partial: bool) {
+    if !force_partial && !STDOUT_BATCH_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
+    let _emit = STDOUT_EMIT_LOCK.lock();
+    let batch = STDOUT_STATE.lock().take_batch(force_partial, now_ns);
+    if let Some(text) = batch {
+        crate::application_runtime::log_line(format_args!("{text}"));
+    }
+}
+
+pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
+    let verbose_prof = crate::browser_diagnostics::verbose_diagnostics();
+    let should_flush = STDOUT_STATE.lock().push_bytes(bytes, now_ns, verbose_prof);
+    if should_flush {
+        flush_stdout_batch(false);
     }
 }
 
@@ -3123,19 +3278,37 @@ fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
         .map_err(|_| "ext4-open-failed")?;
     let mut bytes = Vec::new();
     let meta = backend.metadata(&handle).ok();
+    let mut fc_key_gen = None;
     if let Some(metadata) = meta {
         if metadata.length > MAX_FILE_BYTES as u64 {
             return Err("pe-too-large");
         }
-        bytes
-            .try_reserve_exact(metadata.length as usize)
-            .map_err(|_| "pe-buffer-alloc-failed")?;
         crate::win64_page_cache::put_stat_present(
             path,
             path,
             cached_stat_from_meta(&metadata),
             pre_meta_gen,
         );
+        let key = crate::file_cache::InodeKey::new(
+            crate::file_cache::ROOT_MOUNT,
+            metadata.object as u32,
+        );
+        if !crate::win64_page_cache::has_pending_write(path) {
+            if let Some((cached, _)) = crate::file_cache::try_get_whole_clean(key) {
+                if cached.len() as u64 == metadata.length {
+                    crate::win64_page_cache::put_clean_if_gen(
+                        path,
+                        Arc::clone(&cached),
+                        pre_clean_gen,
+                    );
+                    return Ok(cached.as_ref().clone());
+                }
+            }
+        }
+        fc_key_gen = Some((key, crate::file_cache::inode_generation(key)));
+        bytes
+            .try_reserve_exact(metadata.length as usize)
+            .map_err(|_| "pe-buffer-alloc-failed")?;
     }
     let mut offset = 0u64;
     let mut chunk = vec![0u8; 1024 * 1024];
@@ -3158,9 +3331,7 @@ fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
         if copy_buf.try_reserve_exact(bytes.len()).is_ok() {
             copy_buf.extend_from_slice(&bytes);
             let arc = Arc::new(copy_buf);
-            if let Some(metadata) = meta {
-                let key = crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, metadata.object as u32);
-                let fc_gen = crate::file_cache::inode_generation(key);
+            if let Some((key, fc_gen)) = fc_key_gen {
                 crate::file_cache::put_whole_clean_if_gen(key, Arc::clone(&arc), fc_gen);
             }
             crate::win64_page_cache::put_clean_if_gen(path, arc, pre_clean_gen);
@@ -3467,7 +3638,7 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileB
             continue;
         }
         if let Ok(bytes) = read_ext4_file_mapped(&resolved) {
-            return Some((resolved, bytes));
+            return Some((String::from(&*resolved), bytes));
         }
     }
     None
@@ -4099,7 +4270,6 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         va_cache_huge: Vec::new(),
         va_cache_huge_bytes: 0,
         heap_blocks: BTreeMap::new(),
-        stdout_buf: Vec::new(),
         cmd_line_a,
         cmd_line_w,
         _peb: peb,
@@ -4129,6 +4299,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     fast_file_reset_all();
     mapping_reset_all();
     search_reset_all();
+    flush_stdout_batch(true);
     set_current_dir_shared(alloc::format!("C:{}", exe_dir.replace('/', "\\")));
     *SYNC_ENGINE.lock() = Some(NtSyncEngine::new());
     if let Some(ref stdin_path) = stdin_redirect {
@@ -4267,6 +4438,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     let exit_code = unsafe { call_win64_with_exit(plan.entry_va, 0, 0, 0, 0, teb_va) };
 
     PROCESS_EXITING.store(true, Ordering::Release);
+    flush_stdout_batch(true);
     crate::application_runtime::log_line(format_args!(
         "AluminOS: win64-exit-code path={path} exit={exit_code} live_workers={}",
         LIVE_WORKERS.load(Ordering::Acquire)
@@ -4289,9 +4461,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-drain-timeout live_workers={workers}"
         ));
-        if let Some(p) = ACTIVE.lock().as_mut() {
-            p.flush_stdout_lines(true);
-        }
+        flush_stdout_batch(true);
         return Err("win64-drain-timeout");
     }
     retire_process(env);
@@ -4429,6 +4599,7 @@ fn retire_process(env: &HostEnv) {
     fast_file_reset_all();
     mapping_reset_all();
     search_reset_all();
+    flush_stdout_batch(true);
     set_current_dir_shared(String::from(r"C:\"));
     *SYNC_ENGINE.lock() = None;
     TID_TOKENS.lock().clear();
@@ -5269,18 +5440,157 @@ fn to_win_path(unix_path: &str) -> String {
     out
 }
 
-fn normalize_win_path_with_cwd(raw: &str, cwd: &str) -> String {
+const STACK_PATH_CAP: usize = 512;
+
+/// Zero-allocation stack buffer for UTF-8 / normalized ext4 paths up to 512 bytes.
+struct StackPath {
+    buf: [u8; STACK_PATH_CAP],
+    len: usize,
+}
+
+impl StackPath {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; STACK_PATH_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) -> bool {
+        if self.len >= STACK_PATH_CAP {
+            return false;
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> bool {
+        let bytes = s.as_bytes();
+        if self.len.saturating_add(bytes.len()) > STACK_PATH_CAP {
+            return false;
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        true
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+/// Stack-backed path fast path with automatic heap fallback for paths > 512 bytes
+/// or non-ASCII UTF-16 sequences.
+enum NormPath {
+    Stack(StackPath),
+    Heap(String),
+}
+
+impl NormPath {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Stack(s) => s.as_str(),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        match self {
+            Self::Stack(s) => String::from(s.as_str()),
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    fn into_arc_str(self) -> Arc<str> {
+        match self {
+            Self::Stack(s) => Arc::<str>::from(s.as_str()),
+            Self::Heap(s) => Arc::<str>::from(s),
+        }
+    }
+}
+
+impl core::ops::Deref for NormPath {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Decodes a UTF-16LE slice strictly (rejecting unpaired surrogates).
+/// Uses zero heap allocations for ASCII inputs <= 512 code units.
+fn decode_wide_strict_fast(units: &[u16]) -> Option<NormPath> {
+    if units.len() <= STACK_PATH_CAP {
+        let mut stack = StackPath::new();
+        let mut all_ascii = true;
+        for &u in units {
+            if u < 0x80 {
+                stack.buf[stack.len] = u as u8;
+                stack.len += 1;
+            } else {
+                all_ascii = false;
+                break;
+            }
+        }
+        if all_ascii {
+            return Some(NormPath::Stack(stack));
+        }
+    }
+    let mut out = String::with_capacity(units.len());
+    for ch in char::decode_utf16(units.iter().copied()) {
+        match ch {
+            Ok(c) => out.push(c),
+            Err(_) => return None,
+        }
+    }
+    Some(NormPath::Heap(out))
+}
+
+/// Decodes a UTF-16LE slice lossily with zero heap allocations for ASCII inputs
+/// <= 512 code units.
+fn decode_wide_lossy_fast(units: &[u16]) -> NormPath {
+    if units.len() <= STACK_PATH_CAP {
+        let mut stack = StackPath::new();
+        let mut all_ascii = true;
+        for &u in units {
+            if u < 0x80 {
+                stack.buf[stack.len] = u as u8;
+                stack.len += 1;
+            } else {
+                all_ascii = false;
+                break;
+            }
+        }
+        if all_ascii {
+            return NormPath::Stack(stack);
+        }
+    }
+    NormPath::Heap(String::from_utf16_lossy(units))
+}
+
+fn normalize_win_path_with_cwd_fast(raw: &str, cwd: &str) -> NormPath {
     let mut trimmed = raw.trim_matches('\0');
     if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         trimmed = rest;
     } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
         trimmed = rest;
     }
-    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
         trimmed = &trimmed[2..];
     }
     let is_abs = trimmed.starts_with('/') || trimmed.starts_with('\\');
-    let mut parts: Vec<&str> = Vec::new();
     let cwd_clean = if is_abs {
         ""
     } else {
@@ -5293,27 +5603,71 @@ fn normalize_win_path_with_cwd(raw: &str, cwd: &str) -> String {
         }
         if c.is_empty() { "/native/win64" } else { c }
     };
+    const MAX_STACK_PARTS: usize = 64;
+    let mut stack_parts: [&str; MAX_STACK_PARTS] = [""; MAX_STACK_PARTS];
+    let mut depth = 0usize;
+    let mut heap_parts: Option<Vec<&str>> = None;
     for source in [cwd_clean, trimmed] {
         for seg in source.split(|c| c == '/' || c == '\\') {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    parts.pop();
+                    if let Some(ref mut v) = heap_parts {
+                        v.pop();
+                    } else if depth > 0 {
+                        depth -= 1;
+                    }
                 }
-                other => parts.push(other),
+                other => {
+                    if let Some(ref mut v) = heap_parts {
+                        v.push(other);
+                    } else if depth < MAX_STACK_PARTS {
+                        stack_parts[depth] = other;
+                        depth += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(MAX_STACK_PARTS + 8);
+                        v.extend_from_slice(&stack_parts);
+                        v.push(other);
+                        heap_parts = Some(v);
+                    }
+                }
             }
         }
     }
-    if parts.is_empty() {
-        String::from("/")
-    } else {
-        let mut out = String::new();
-        for seg in parts {
-            out.push('/');
-            out.push_str(seg);
-        }
-        out
+    let slice: &[&str] = match heap_parts {
+        Some(ref v) => v.as_slice(),
+        None => &stack_parts[..depth],
+    };
+    if slice.is_empty() {
+        let mut stack = StackPath::new();
+        let _ = stack.push_byte(b'/');
+        return NormPath::Stack(stack);
     }
+    let total_len: usize = slice.iter().map(|s| 1 + s.len()).sum();
+    if total_len <= STACK_PATH_CAP {
+        let mut stack = StackPath::new();
+        let mut ok = true;
+        for &seg in slice {
+            if !stack.push_byte(b'/') || !stack.push_str(seg) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return NormPath::Stack(stack);
+        }
+    }
+    let mut out = String::with_capacity(total_len);
+    for &seg in slice {
+        out.push('/');
+        out.push_str(seg);
+    }
+    NormPath::Heap(out)
+}
+
+#[cfg(test)]
+fn normalize_win_path_with_cwd(raw: &str, cwd: &str) -> String {
+    normalize_win_path_with_cwd_fast(raw, cwd).into_string()
 }
 
 fn canonicalize_win_path(raw: &str) -> String {
@@ -5463,12 +5817,15 @@ fn is_abs_win_path(raw: &str) -> bool {
     trimmed.starts_with('/') || trimmed.starts_with('\\')
 }
 
-fn normalize_win_path(raw: &str) -> String {
+fn normalize_win_path_fast(raw: &str) -> NormPath {
     if is_abs_win_path(raw) {
-        return normalize_win_path_with_cwd(raw, "");
+        return normalize_win_path_with_cwd_fast(raw, "");
     }
-    let cwd = get_current_dir();
-    normalize_win_path_with_cwd(raw, &cwd)
+    with_current_dir(|cwd| normalize_win_path_with_cwd_fast(raw, cwd))
+}
+
+fn normalize_win_path(raw: &str) -> String {
+    normalize_win_path_fast(raw).into_string()
 }
 
 fn cached_stat_from_meta(meta: &aluminos_native_services::Metadata) -> crate::win64_page_cache::CachedStat {
@@ -5479,13 +5836,14 @@ fn cached_stat_from_meta(meta: &aluminos_native_services::Metadata) -> crate::wi
             crate::win64_page_cache::CachedFileKind::Regular
         },
         size: meta.length,
+        inode: meta.object as u32,
     }
 }
 
 fn resolve_ext4_path_with_stat(
     backend: &Backend,
     normalized: &str,
-) -> Option<(String, crate::win64_page_cache::CachedStat)> {
+) -> Option<(Arc<str>, crate::win64_page_cache::CachedStat)> {
     use aluminos_native_services::DirectorySnapshot;
     use crate::win64_page_cache::{StatLookup, fs_meta_generation, lookup_stat, put_stat_not_found, put_stat_present};
 
@@ -5499,7 +5857,7 @@ fn resolve_ext4_path_with_stat(
     if let Ok(meta) = backend.path_metadata(normalized.as_bytes(), true) {
         let stat = cached_stat_from_meta(&meta);
         put_stat_present(normalized, normalized, stat, meta_gen);
-        return Some((String::from(normalized), stat));
+        return Some((Arc::<str>::from(normalized), stat));
     }
 
     let mut cur = String::new();
@@ -5512,7 +5870,8 @@ fn resolve_ext4_path_with_stat(
         };
         match lookup_stat(&exact) {
             Some(StatLookup::Present { resolved, stat }) => {
-                cur = resolved;
+                cur.clear();
+                cur.push_str(&resolved);
                 last_stat = Some(stat);
                 continue;
             }
@@ -5565,10 +5924,10 @@ fn resolve_ext4_path_with_stat(
         last_stat = None;
     }
 
-    let final_path = if cur.is_empty() {
-        String::from("/")
+    let final_path: Arc<str> = if cur.is_empty() {
+        Arc::<str>::from("/")
     } else {
-        cur
+        Arc::<str>::from(cur)
     };
     let stat = match last_stat {
         Some(s) => s,
@@ -5585,11 +5944,11 @@ fn resolve_ext4_path_with_stat(
     Some((final_path, stat))
 }
 
-fn resolve_ext4_path(backend: &Backend, normalized: &str) -> Option<String> {
+fn resolve_ext4_path(backend: &Backend, normalized: &str) -> Option<Arc<str>> {
     resolve_ext4_path_with_stat(backend, normalized).map(|(p, _)| p)
 }
 
-fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> String {
+fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> Arc<str> {
     if let Some(existing) = resolve_ext4_path(backend, normalized) {
         return existing;
     }
@@ -5597,15 +5956,15 @@ fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> S
         if let Some((parent, name)) = normalized.rsplit_once('/') {
             let parent_path = if parent.is_empty() { "/" } else { parent };
             if let Some(resolved_parent) = resolve_ext4_path(backend, parent_path) {
-                return if resolved_parent == "/" {
-                    alloc::format!("/{name}")
+                return if &*resolved_parent == "/" {
+                    Arc::<str>::from(alloc::format!("/{name}"))
                 } else {
-                    alloc::format!("{resolved_parent}/{name}")
+                    Arc::<str>::from(alloc::format!("{resolved_parent}/{name}"))
                 };
             }
         }
     }
-    String::from(normalized)
+    Arc::<str>::from(normalized)
 }
 
 fn ensure_dir_tree(backend: &Backend, dir: &str) -> bool {
@@ -5682,14 +6041,15 @@ fn open_win32_file_with_flags(
     let exclusive = disp == 1;
     let truncate = matches!(disp, 2 | 5);
     let write_mode = writable || create || truncate;
-    let initial_norm = normalize_win_path(path_str);
+    let initial_norm = normalize_win_path_fast(path_str);
     // Win32 delete-on-close temporary files (e.g. SQLite sorter/temp stores using
     // OPEN_ALWAYS|FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE, PostgreSQL
     // temp files, compiler scratch files) live in RAM and vanish on CloseHandle
     // without round-tripping through synchronous disk I/O.
     if delete_on_close && (matches!(disp, 1 | 2) || (disp == 4 && temporary)) {
         let handle = fast_file_insert(WinFileState {
-            path: initial_norm,
+            path: initial_norm.into_arc_str(),
+            inode: 0,
             offset: 0,
             readable: readable || write_mode,
             writable: true,
@@ -5712,7 +6072,7 @@ fn open_win32_file_with_flags(
     };
     if !write_mode {
         use crate::win64_page_cache::{CachedFileKind, CachedStat, StatLookup};
-        match crate::win64_page_cache::lookup_stat(&initial_norm) {
+        match crate::win64_page_cache::lookup_stat(initial_norm.as_str()) {
             Some(StatLookup::NotFound) => {
                 win32_set_last_error_teb(teb, 2);
                 return INVALID_HANDLE_VALUE;
@@ -5726,6 +6086,7 @@ fn open_win32_file_with_flags(
                 };
                 let handle = fast_file_insert(WinFileState {
                     path: resolved,
+                    inode: stat.inode,
                     offset: 0,
                     readable,
                     writable: false,
@@ -5755,8 +6116,8 @@ fn open_win32_file_with_flags(
                 .opened_size()
                 .unwrap_or_else(|| backend.metadata(&f).map_or(0, |m| m.length));
             crate::win64_page_cache::put_stat_present(
-                &initial_norm,
-                &initial_norm,
+                initial_norm.as_str(),
+                initial_norm.as_str(),
                 CachedStat {
                     kind: if is_dir {
                         CachedFileKind::Directory
@@ -5764,16 +6125,19 @@ fn open_win32_file_with_flags(
                         CachedFileKind::Regular
                     },
                     size: disk_size,
+                    inode: 0,
                 },
                 meta_gen,
             );
             let size = if is_dir {
                 disk_size
             } else {
-                crate::win64_page_cache::effective_size(&initial_norm, disk_size)
+                crate::win64_page_cache::effective_size(initial_norm.as_str(), disk_size)
             };
+            let path_arc = initial_norm.into_arc_str();
             let handle = fast_file_insert(WinFileState {
-                path: initial_norm.clone(),
+                path: Arc::clone(&path_arc),
+                inode: 0,
                 offset: 0,
                 readable,
                 writable: false,
@@ -5788,14 +6152,14 @@ fn open_win32_file_with_flags(
             })
             .unwrap_or(INVALID_HANDLE_VALUE);
             if handle != INVALID_HANDLE_VALUE && !is_dir {
-                cache_open_read_file(handle, initial_norm, f);
+                cache_open_read_file(handle, path_arc, f);
             } else {
                 drop(f);
             }
             win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
             return handle;
         }
-        let Some((norm, stat)) = resolve_ext4_path_with_stat(backend, &initial_norm) else {
+        let Some((norm, stat)) = resolve_ext4_path_with_stat(backend, initial_norm.as_str()) else {
             win32_set_last_error_teb(teb, 2);
             return INVALID_HANDLE_VALUE;
         };
@@ -5807,6 +6171,7 @@ fn open_win32_file_with_flags(
         };
         let handle = fast_file_insert(WinFileState {
             path: norm,
+            inode: stat.inode,
             offset: 0,
             readable,
             writable: false,
@@ -5829,7 +6194,7 @@ fn open_win32_file_with_flags(
     } else {
         FileAccess::Write
     };
-    let norm = resolve_ext4_for_open(backend, &initial_norm, create);
+    let norm = resolve_ext4_for_open(backend, initial_norm.as_str(), create);
     // Defer truncation into the OS write-back page cache so overwriting or
     // recreating temp/journal files avoids synchronous JBD2 barriers.
     let options = OpenOptions {
@@ -5896,6 +6261,7 @@ fn open_win32_file_with_flags(
     drop(file);
     let handle = fast_file_insert(WinFileState {
         path: norm,
+        inode: 0,
         offset: if append_only { size } else { 0 },
         readable,
         writable: true,
@@ -6525,7 +6891,7 @@ unsafe impl Sync for SharedReadFile {}
 
 struct CachedReadFile {
     handle: u64,
-    path: String,
+    path: Arc<str>,
     file: Arc<SharedReadFile>,
 }
 
@@ -6549,7 +6915,7 @@ fn update_open_read_shard_len(shard: usize, new_len: usize) {
     }
 }
 
-fn cache_open_read_file(handle: u64, path: String, file: crate::personality_backend::OwnedFile) {
+fn cache_open_read_file(handle: u64, path: Arc<str>, file: crate::personality_backend::OwnedFile) {
     let shard = read_cache_shard(handle);
     let entry = CachedReadFile {
         handle,
@@ -6578,7 +6944,7 @@ fn get_open_read_file(handle: u64, path: &str) -> Option<Arc<SharedReadFile>> {
     let cache = OPEN_READ_FILES[shard].lock();
     cache
         .iter()
-        .find(|e| e.handle == handle && e.path == path)
+        .find(|e| e.handle == handle && &*e.path == path)
         .map(|e| Arc::clone(&e.file))
 }
 
@@ -6614,7 +6980,7 @@ fn evict_open_read_files_for_path(path: &str) {
         let mut cache = OPEN_READ_FILES[shard].lock();
         let mut i = 0;
         while i < cache.len() {
-            if cache[i].path == path {
+            if &*cache[i].path == path {
                 evicted.push(cache.swap_remove(i));
             } else {
                 i += 1;
@@ -6757,6 +7123,9 @@ fn flush_all_page_cache() {
 }
 
 fn flush_win32_file_handle(handle: u64) -> bool {
+    if !crate::win64_page_cache::has_dirty_files() {
+        return true;
+    }
     let Some(file_arc) = fast_file_get(handle) else {
         return true;
     };
@@ -6765,13 +7134,9 @@ fn flush_win32_file_handle(handle: u64) -> bool {
         if f.is_ram_backed() {
             return true;
         }
-        f.path.clone()
+        Arc::clone(&f.path)
     };
     flush_page_cache_path(&path)
-}
-
-fn flush_win32_files_for_path(path: &str) {
-    let _ = flush_page_cache_path(path);
 }
 
 fn flush_all_win32_files() {
@@ -6794,6 +7159,9 @@ fn win32_flush_file_buffers(handle: u64) -> i32 {
             handle,
             CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE | CONSOLE_NULL_HANDLE
         ) {
+            if matches!(handle, CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE) {
+                flush_stdout_batch(false);
+            }
             return 1;
         }
         i32::from(flush_win32_file_handle(handle))
@@ -6888,7 +7256,7 @@ fn win32_write_file(
                     if end_pos > f.size {
                         f.size = end_pos;
                     }
-                    Some((f.path.clone(), target_offset, base_size))
+                    Some((Arc::clone(&f.path), target_offset, base_size))
                 }
             };
             if let Some((path, target_offset, base_size)) = write_target {
@@ -6929,7 +7297,7 @@ fn win32_set_end_of_file(handle: u64) -> i32 {
                 return i32::from(f.ram_truncate(cur));
             }
             f.size = cur;
-            (f.path.clone(), cur)
+            (Arc::clone(&f.path), cur)
         };
         crate::win64_page_cache::truncate(&target.0, target.1);
         1
@@ -8170,11 +8538,11 @@ fn win32_close_handle(handle: u64) -> i32 {
                     ));
                 }
                 let unlink = if is_last_handle && f.delete_on_close && !f.is_ram_backed() {
-                    Some(f.path.clone())
+                    Some(Arc::clone(&f.path))
                 } else {
                     None
                 };
-                (f.path.clone(), unlink, f.has_open_read_file)
+                (Arc::clone(&f.path), unlink, f.has_open_read_file)
             };
             if had_open_read_file {
                 evict_open_read_file(handle);
@@ -8606,17 +8974,11 @@ fn win32_create_file_w(
                 len += 1;
             }
             let units = core::slice::from_raw_parts(name, len);
-            let mut path_str = String::with_capacity(len);
-            for ch in char::decode_utf16(units.iter().copied()) {
-                match ch {
-                    Ok(c) => path_str.push(c),
-                    Err(_) => {
-                        win32_set_last_error_teb(teb, 87);
-                        return INVALID_HANDLE_VALUE;
-                    }
-                }
-            }
-            open_win32_file_with_flags(teb, &path_str, access, disp, flags)
+            let Some(path_str) = decode_wide_strict_fast(units) else {
+                win32_set_last_error_teb(teb, 87);
+                return INVALID_HANDLE_VALUE;
+            };
+            open_win32_file_with_flags(teb, path_str.as_str(), access, disp, flags)
         })
     }
 }
@@ -8647,6 +9009,9 @@ fn win32_read_file(
                 core::slice::from_raw_parts_mut(buffer, bytes as usize)
             };
             if handle == CONSOLE_NULL_HANDLE || handle == CONSOLE_STDIN_HANDLE {
+                if handle == CONSOLE_STDIN_HANDLE && STDOUT_BATCH_PENDING.load(Ordering::Acquire) {
+                    flush_stdout_batch(false);
+                }
                 if !read_out.is_null() {
                     read_out.write(0);
                 }
@@ -8679,7 +9044,7 @@ fn win32_read_file(
             enum ReadFastPath {
                 Done(usize),
                 CleanCopy(Arc<Vec<u8>>, usize, usize),
-                Lookup(String, u64, u32),
+                Lookup(Arc<str>, u64, u32, u32),
             }
             let fast_path = {
                 let mut f = file_arc.lock();
@@ -8723,10 +9088,10 @@ fn win32_read_file(
                 } else {
                     let prev_reads = f.disk_reads;
                     f.disk_reads = f.disk_reads.saturating_add(1);
-                    ReadFastPath::Lookup(f.path.clone(), req_off, prev_reads)
+                    ReadFastPath::Lookup(Arc::clone(&f.path), req_off, prev_reads, f.inode)
                 }
             };
-            let (path, offset, prev_disk_reads) = match fast_path {
+            let (path, offset, prev_disk_reads, file_inode) = match fast_path {
                 ReadFastPath::Done(got) => {
                     if !overlapped.is_null() {
                         (*overlapped).internal = 0;
@@ -8756,7 +9121,9 @@ fn win32_read_file(
                     }
                     return 1;
                 }
-                ReadFastPath::Lookup(path, req_off, prev_reads) => (path, req_off, prev_reads),
+                ReadFastPath::Lookup(path, req_off, prev_reads, inode) => {
+                    (path, req_off, prev_reads, inode)
+                }
             };
             if let Some((arc, hit_gen)) = crate::win64_page_cache::try_get_clean(&path) {
                 let len = arc.len();
@@ -8809,9 +9176,51 @@ fn win32_read_file(
                     return 1;
                 }
             }
+            let pre_clean_gen = crate::win64_page_cache::clean_generation();
+            let fc_key = (file_inode != 0)
+                .then(|| crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, file_inode));
+            if let Some(key) = fc_key
+                && cache_meta.logical_size.is_none()
+                && cache_meta.disk_valid_limit.is_none()
+                && !crate::win64_page_cache::has_pending_write(&path)
+                && let Some((arc, _)) = crate::file_cache::try_get_whole_clean(key)
+                && !crate::win64_page_cache::has_pending_write(&path)
+                && crate::win64_page_cache::clean_generation() == pre_clean_gen
+            {
+                let len = arc.len();
+                let avail = if offset >= len as u64 {
+                    0
+                } else {
+                    let s = offset as usize;
+                    let n = (len - s).min(dst.len());
+                    if n > 0 {
+                        dst[..n].copy_from_slice(&arc[s..s + n]);
+                    }
+                    n
+                };
+                crate::win64_page_cache::put_clean_if_gen(&path, Arc::clone(&arc), pre_clean_gen);
+                {
+                    let mut f = file_arc.lock();
+                    if overlapped.is_null() {
+                        f.offset = offset.saturating_add(avail as u64);
+                    }
+                    f.cached_clean = Some((arc, pre_clean_gen));
+                }
+                if !overlapped.is_null() {
+                    (*overlapped).internal = 0;
+                    (*overlapped).internal_high = avail as u64;
+                }
+                if !read_out.is_null() {
+                    read_out.write(avail as u32);
+                }
+                if !overlapped.is_null() && (*overlapped).event != 0 {
+                    win32_set_event((*overlapped).event);
+                }
+                return 1;
+            }
             let Ok(backend) = get_backend() else { return 0 };
             let _read_pin = crate::browser_smp::homes().pin_current();
-            let pre_clean_gen = crate::win64_page_cache::clean_generation();
+            let fc_key_gen = fc_key.map(|k| (k, crate::file_cache::inode_generation(k)));
             let cached = get_open_read_file(handle, &path);
             let mut fallback: Option<crate::personality_backend::OwnedFile> = None;
             let owned: &crate::personality_backend::OwnedFile = if let Some(ref entry) = cached {
@@ -8871,6 +9280,13 @@ fn win32_read_file(
                         };
                         if total == full_len {
                             let arc = Arc::new(full_buf);
+                            if let Some((key, fc_gen)) = fc_key_gen {
+                                crate::file_cache::put_whole_clean_if_gen(
+                                    key,
+                                    Arc::clone(&arc),
+                                    fc_gen,
+                                );
+                            }
                             crate::win64_page_cache::put_clean_if_gen(
                                 &path,
                                 Arc::clone(&arc),
@@ -8898,7 +9314,7 @@ fn win32_read_file(
                         }
                     }
                     if let Some(opened) = fallback.take() {
-                        cache_open_read_file(handle, path.clone(), opened);
+                        cache_open_read_file(handle, Arc::clone(&path), opened);
                         file_arc.lock().has_open_read_file = true;
                     }
                     got
@@ -8938,7 +9354,7 @@ fn win32_read_file(
                     }
                     crate::win64_page_cache::overlay_read(&path, offset, &mut dst[..want]);
                     if let Some(opened) = fallback.take() {
-                        cache_open_read_file(handle, path.clone(), opened);
+                        cache_open_read_file(handle, Arc::clone(&path), opened);
                         file_arc.lock().has_open_read_file = true;
                     }
                     want
@@ -9223,6 +9639,9 @@ fn sleep_until(env: &HostEnv, tid: u64, deadline: u64) {
 
 fn win32_sleep(ms: u32) {
     worker_wait(|tid| {
+        if ms > 0 && STDOUT_BATCH_PENDING.load(Ordering::Acquire) {
+            flush_stdout_batch(false);
+        }
         let traced = ms >= 100 && crate::browser_guest::wait_tracing::enabled();
         if traced {
             crate::application_runtime::log_line(format_args!("AluminOS: win64-sleep-enter tid={tid} ms={ms}"));
@@ -10069,11 +10488,21 @@ fn win32_set_current_dir_a(path: *const u8) -> i32 {
 fn win32_get_file_attributes_a(path: *const u8) -> u32 {
     unsafe {
         with_kernel_gs(|teb| {
-            let Some(s) = read_ansi_string(path, 512) else {
+            if path.is_null() {
                 win32_set_last_error_teb(teb, 87);
                 return u32::MAX;
-            };
-            file_attributes_common(teb, &s)
+            }
+            let mut len = 0usize;
+            while len < STACK_PATH_CAP && *path.add(len) != 0 {
+                len += 1;
+            }
+            let bytes = core::slice::from_raw_parts(path, len);
+            if let Ok(s) = core::str::from_utf8(bytes) {
+                file_attributes_common(teb, s)
+            } else {
+                let owned = String::from_utf8_lossy(bytes);
+                file_attributes_common(teb, &owned)
+            }
         })
     }
 }
@@ -10081,11 +10510,24 @@ fn win32_get_file_attributes_a(path: *const u8) -> u32 {
 fn win32_get_file_attributes_w(path: *const u16) -> u32 {
     unsafe {
         with_kernel_gs(|teb| {
-            let Some(s) = read_wide_string(path, 512) else {
+            if path.is_null() {
                 win32_set_last_error_teb(teb, 87);
                 return u32::MAX;
+            }
+            let mut len = 0usize;
+            while len < STACK_PATH_CAP && path.add(len).read_unaligned() != 0 {
+                len += 1;
+            }
+            let decoded = if path.is_aligned() {
+                decode_wide_lossy_fast(core::slice::from_raw_parts(path, len))
+            } else {
+                let mut stack_units = [0u16; STACK_PATH_CAP];
+                for (i, slot) in stack_units[..len].iter_mut().enumerate() {
+                    *slot = path.add(i).read_unaligned();
+                }
+                decode_wide_lossy_fast(&stack_units[..len])
             };
-            file_attributes_common(teb, &s)
+            file_attributes_common(teb, decoded.as_str())
         })
     }
 }
@@ -12357,7 +12799,8 @@ fn create_file_mapping_impl(
             let is_readonly_prot = matches!(protect & 0xFF, PAGE_READONLY | PAGE_EXECUTE_READ);
             enum MapBacking {
                 Disk {
-                    path: String,
+                    path: Arc<str>,
+                    inode: u32,
                     file_size: u64,
                     cached_clean: Option<(Arc<Vec<u8>>, u64)>,
                 },
@@ -12379,17 +12822,13 @@ fn create_file_mapping_impl(
                     let eff_sz = crate::win64_page_cache::effective_size(&f.path, f.size);
                     let cached = f.cached_clean.as_ref().map(|(a, g)| (Arc::clone(a), *g));
                     Some(MapBacking::Disk {
-                        path: f.path.clone(),
+                        path: Arc::clone(&f.path),
+                        inode: f.inode,
                         file_size: eff_sz,
                         cached_clean: cached,
                     })
                 }
             };
-            if let Some(MapBacking::Disk { ref path, .. }) = backing {
-                if crate::win64_page_cache::has_dirty_path(path) {
-                    let _ = flush_page_cache_path(path);
-                }
-            }
             let size = if maximum == 0 {
                 match backing.as_ref() {
                     Some(MapBacking::Disk { file_size, .. }) => *file_size,
@@ -12406,16 +12845,40 @@ fn create_file_mapping_impl(
             let mapping_data = match backing {
                 Some(MapBacking::Disk {
                     path,
+                    inode,
                     file_size,
                     cached_clean,
                 }) => {
-                    let clean_arc = if !crate::win64_page_cache::has_dirty_files()
+                    let pre_clean_gen = crate::win64_page_cache::clean_generation();
+                    let fc_key = (inode != 0).then(|| {
+                        crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, inode)
+                    });
+                    let dirty_meta = crate::win64_page_cache::read_meta(&path);
+                    let is_dirty = dirty_meta.logical_size.is_some()
+                        || dirty_meta.disk_valid_limit.is_some()
+                        || crate::win64_page_cache::has_pending_write(&path);
+                    let clean_arc = if is_dirty {
+                        None
+                    } else if !crate::win64_page_cache::has_dirty_files()
                         && let Some((arc, clean_epoch)) = cached_clean
-                        && clean_epoch == crate::win64_page_cache::clean_generation()
+                        && clean_epoch == pre_clean_gen
                     {
                         Some(arc)
+                    } else if let Some((arc, _)) = crate::win64_page_cache::try_get_clean(&path) {
+                        Some(arc)
+                    } else if let Some(key) = fc_key
+                        && let Some((arc, _)) = crate::file_cache::try_get_whole_clean(key)
+                        && !crate::win64_page_cache::has_pending_write(&path)
+                        && crate::win64_page_cache::clean_generation() == pre_clean_gen
+                    {
+                        crate::win64_page_cache::put_clean_if_gen(
+                            &path,
+                            Arc::clone(&arc),
+                            pre_clean_gen,
+                        );
+                        Some(arc)
                     } else {
-                        crate::win64_page_cache::try_get_clean(&path).map(|(arc, _)| arc)
+                        None
                     };
                     if let Some(arc) = clean_arc {
                         if is_readonly_prot && size <= arc.len() {
@@ -12431,10 +12894,61 @@ fn create_file_mapping_impl(
                             data[..end].copy_from_slice(&arc[..end]);
                             MappingData::Writable(Arc::new(spin::Mutex::new(data)))
                         }
+                    } else if is_dirty {
+                        // Serve coherent mapping of a dirty file from RAM/overlay
+                        // without forcing a synchronous NVMe flush.
+                        let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
+                            return 0;
+                        };
+                        let end = file_size.min(size as u64) as usize;
+                        if end > 0
+                            && !crate::win64_page_cache::try_read_exact(&path, 0, &mut data[..end])
+                            && crate::win64_page_cache::try_read_dirty_from_clean_base(
+                                &path,
+                                0,
+                                &mut data[..end],
+                            )
+                            .is_none()
+                        {
+                            let Ok(backend) = get_backend() else { return 0 };
+                            let _read_pin = crate::browser_smp::homes().pin_current();
+                            let cached = get_open_read_file(file, &path);
+                            let fallback;
+                            let owned: &crate::personality_backend::OwnedFile =
+                                if let Some(ref entry) = cached {
+                                    &entry.0
+                                } else {
+                                    let Ok(opened) = backend.open(path.as_bytes(), read_options())
+                                    else {
+                                        return 0;
+                                    };
+                                    fallback = opened;
+                                    &fallback
+                                };
+                            let disk_size = owned.opened_size().unwrap_or_else(|| {
+                                backend.metadata(owned).map_or(0, |m| m.length)
+                            });
+                            let disk_valid_end = dirty_meta
+                                .disk_valid_limit
+                                .map_or(disk_size, |l| l.min(disk_size))
+                                .min(end as u64) as usize;
+                            if disk_valid_end > 0
+                                && read_ext4_exact(&mut data[..disk_valid_end], |offset, dst| {
+                                    backend
+                                        .read_at(owned, offset, dst)
+                                        .map_err(|_| "ext4-read-failed")
+                                })
+                                .is_err()
+                            {
+                                return 0;
+                            }
+                            crate::win64_page_cache::overlay_read(&path, 0, &mut data[..end]);
+                        }
+                        MappingData::Writable(Arc::new(spin::Mutex::new(data)))
                     } else {
                         let Ok(backend) = get_backend() else { return 0 };
                         let _read_pin = crate::browser_smp::homes().pin_current();
-                        let pre_clean_gen = crate::win64_page_cache::clean_generation();
+                        let fc_key_gen = fc_key.map(|k| (k, crate::file_cache::inode_generation(k)));
                         let cached = get_open_read_file(file, &path);
                         let fallback;
                         let owned: &crate::personality_backend::OwnedFile =
@@ -12466,6 +12980,13 @@ fn create_file_mapping_impl(
                                     return 0;
                                 }
                                 let arc = Arc::new(buf);
+                                if let Some((key, fc_gen)) = fc_key_gen {
+                                    crate::file_cache::put_whole_clean_if_gen(
+                                        key,
+                                        Arc::clone(&arc),
+                                        fc_gen,
+                                    );
+                                }
                                 crate::win64_page_cache::put_clean_if_gen(
                                     &path,
                                     Arc::clone(&arc),
@@ -12511,9 +13032,17 @@ fn create_file_mapping_impl(
                                 let mut cache_copy = Vec::new();
                                 if cache_copy.try_reserve_exact(disk_len).is_ok() {
                                     cache_copy.extend_from_slice(&data[..disk_len]);
+                                    let arc = Arc::new(cache_copy);
+                                    if let Some((key, fc_gen)) = fc_key_gen {
+                                        crate::file_cache::put_whole_clean_if_gen(
+                                            key,
+                                            Arc::clone(&arc),
+                                            fc_gen,
+                                        );
+                                    }
                                     crate::win64_page_cache::put_clean_if_gen(
                                         &path,
-                                        Arc::new(cache_copy),
+                                        arc,
                                         pre_clean_gen,
                                     );
                                 }
@@ -12892,16 +13421,31 @@ unsafe fn read_wide_counted(ptr: *const u16, count: i32) -> String {
 }
 
 fn file_attributes_common(teb: u64, raw: &str) -> u32 {
+    use crate::win64_page_cache::{CachedFileKind, StatMetaLookup};
+    let norm = normalize_win_path_fast(raw);
+    match crate::win64_page_cache::lookup_stat_meta(norm.as_str()) {
+        Some(StatMetaLookup::Present(stat)) => {
+            return if stat.kind == CachedFileKind::Directory {
+                0x10 // FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                0x80 // FILE_ATTRIBUTE_NORMAL
+            };
+        }
+        Some(StatMetaLookup::NotFound) => {
+            win32_set_last_error_teb(teb, 2);
+            return u32::MAX;
+        }
+        None => {}
+    }
     let Ok(backend) = get_backend() else {
         win32_set_last_error_teb(teb, 2);
         return u32::MAX;
     };
-    let norm = normalize_win_path(raw);
-    let Some((_, stat)) = resolve_ext4_path_with_stat(backend, &norm) else {
+    let Some((_, stat)) = resolve_ext4_path_with_stat(backend, norm.as_str()) else {
         win32_set_last_error_teb(teb, 2);
         return u32::MAX;
     };
-    if stat.kind == crate::win64_page_cache::CachedFileKind::Directory {
+    if stat.kind == CachedFileKind::Directory {
         0x10 // FILE_ATTRIBUTE_DIRECTORY
     } else {
         0x80 // FILE_ATTRIBUTE_NORMAL
@@ -14540,32 +15084,34 @@ pub(crate) mod cp2077 {
         let Ok(backend) = get_backend() else {
             return false;
         };
-        let norm = normalize_win_path(win_path);
-        ensure_dir_tree(backend, &norm)
+        let norm = normalize_win_path_fast(win_path);
+        ensure_dir_tree(backend, norm.as_str())
     }
     pub fn create_directory(teb: u64, win_path: &str) -> u32 {
         let Ok(backend) = get_backend() else {
             win32_set_last_error_teb(teb, 3);
             return 0;
         };
-        let norm = normalize_win_path(win_path);
-        if resolve_ext4_path_with_stat(backend, &norm).is_some() {
+        let norm = normalize_win_path_fast(win_path);
+        if resolve_ext4_path_with_stat(backend, norm.as_str()).is_some() {
             win32_set_last_error_teb(teb, 183); // ERROR_ALREADY_EXISTS
             return 0;
         }
-        if ensure_dir_tree(backend, &norm) {
-            if norm.contains("benchmark") || norm.contains("Benchmark") || norm.contains("Cyberpunk") {
+        if ensure_dir_tree(backend, norm.as_str()) {
+            let norm_str = norm.as_str();
+            if norm_str.contains("benchmark") || norm_str.contains("Benchmark") || norm_str.contains("Cyberpunk") {
                 crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-mkdir path={norm}"
+                    "AluminOS: win64-mkdir path={norm_str}"
                 ));
             }
             win32_set_last_error_teb(teb, 0);
             1
         } else {
-            if norm.contains("benchmark") || norm.contains("Benchmark") || norm.contains("Cyberpunk") {
-                let meta_err = backend.path_metadata(norm.as_bytes(), true).err();
+            let norm_str = norm.as_str();
+            if norm_str.contains("benchmark") || norm_str.contains("Benchmark") || norm_str.contains("Cyberpunk") {
+                let meta_err = backend.path_metadata(norm_str.as_bytes(), true).err();
                 crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-mkdir-fail path={norm} err={meta_err:?}"
+                    "AluminOS: win64-mkdir-fail path={norm_str} err={meta_err:?}"
                 ));
             }
             win32_set_last_error_teb(teb, 3); // ERROR_PATH_NOT_FOUND
@@ -14590,7 +15136,8 @@ pub(crate) mod cp2077 {
             win32_set_last_error_teb(teb, 2);
             return 0;
         };
-        let norm = resolve_ext4_for_open(backend, &normalize_win_path(win_path), false);
+        let norm_in = normalize_win_path_fast(win_path);
+        let norm = resolve_ext4_for_open(backend, norm_in.as_str(), false);
         crate::win64_page_cache::discard(&norm);
         evict_open_read_files_for_path(&norm);
         match backend.remove(norm.as_bytes(), false) {
@@ -14610,15 +15157,16 @@ pub(crate) mod cp2077 {
             win32_set_last_error_teb(teb, 2);
             return 0;
         };
-        let src_norm = normalize_win_path(src_win);
-        let (src, is_dir) = match resolve_ext4_path_with_stat(backend, &src_norm) {
+        let src_norm = normalize_win_path_fast(src_win);
+        let (src, is_dir) = match resolve_ext4_path_with_stat(backend, src_norm.as_str()) {
             Some((p, stat)) => (
                 p,
                 stat.kind == crate::win64_page_cache::CachedFileKind::Directory,
             ),
-            None => (src_norm, true),
+            None => (src_norm.into_arc_str(), true),
         };
-        let dst = resolve_ext4_for_open(backend, &normalize_win_path(dst_win), true);
+        let dst_norm = normalize_win_path_fast(dst_win);
+        let dst = resolve_ext4_for_open(backend, dst_norm.as_str(), true);
         evict_open_read_files_for_path(&src);
         evict_open_read_files_for_path(&dst);
         if !replace_existing && resolve_ext4_path_with_stat(backend, &dst).is_some() {
@@ -14681,10 +15229,19 @@ pub(crate) mod cp2077 {
         (free, reserved)
     }
     pub fn file_metadata(path: &str) -> Option<(u32, u64)> {
+        use crate::win64_page_cache::{CachedFileKind, StatMetaLookup};
+        let norm = normalize_win_path_fast(path);
+        match crate::win64_page_cache::lookup_stat_meta_effective(norm.as_str()) {
+            Some(StatMetaLookup::Present(stat)) => {
+                let is_dir = stat.kind == CachedFileKind::Directory;
+                return Some((if is_dir { 16 } else { 128 }, stat.size));
+            }
+            Some(StatMetaLookup::NotFound) => return None,
+            None => {}
+        }
         let backend = get_backend().ok()?;
-        let norm = normalize_win_path(path);
-        let (resolved, stat) = resolve_ext4_path_with_stat(backend, &norm)?;
-        let is_dir = stat.kind == crate::win64_page_cache::CachedFileKind::Directory;
+        let (resolved, stat) = resolve_ext4_path_with_stat(backend, norm.as_str())?;
+        let is_dir = stat.kind == CachedFileKind::Directory;
         let len = if is_dir {
             stat.size
         } else {
@@ -14701,7 +15258,7 @@ pub(crate) mod cp2077 {
         } else {
             crate::win64_page_cache::effective_size(&f.path, f.size)
         };
-        Some((f.path.clone(), attrs, len))
+        Some((String::from(&*f.path), attrs, len))
     }
     pub fn set_std_handle(kind: u32, handle: u64) -> bool {
         let index = STD_INPUT_HANDLE.wrapping_sub(kind) as usize;
@@ -14717,8 +15274,8 @@ pub(crate) mod cp2077 {
         use crate::win64_page_cache::{
             CachedDirEntry, fs_meta_generation, get_dir, put_dir_and_child_stats,
         };
-        let path = normalize_win_path(pattern);
-        let (dir, leaf_pat) = path.rsplit_once('/')?;
+        let path = normalize_win_path_fast(pattern);
+        let (dir, leaf_pat) = path.as_str().rsplit_once('/')?;
         let dir_raw = if dir.is_empty() { "/" } else { dir };
         let backend = get_backend().ok()?;
         let (dir, _) = resolve_ext4_path_with_stat(backend, dir_raw)?;
@@ -14734,14 +15291,16 @@ pub(crate) mod cp2077 {
             for index in 0..listing.len() {
                 let item = listing.entry(index)?;
                 let name = core::str::from_utf8(item.name).ok()?;
-                let (is_dir, length) =
+                let (is_dir, length, inode) =
                     match backend.relative_metadata(&directory, item.name, true) {
                         Ok(meta) => (
                             meta.kind == aluminos_native_services::FileKind::Directory,
                             meta.length,
+                            meta.object as u32,
                         ),
                         Err(_) => (
                             item.kind == aluminos_native_services::FileKind::Directory,
+                            0,
                             0,
                         ),
                     };
@@ -14749,6 +15308,7 @@ pub(crate) mod cp2077 {
                     name: String::from(name),
                     is_dir,
                     size: length,
+                    inode,
                 });
             }
             let arc = Arc::new(built);
@@ -14787,7 +15347,8 @@ pub(crate) mod cp2077 {
         let Ok(backend) = get_backend() else {
             return false;
         };
-        let norm = resolve_ext4_for_open(backend, &normalize_win_path(path), false);
+        let norm_in = normalize_win_path_fast(path);
+        let norm = resolve_ext4_for_open(backend, norm_in.as_str(), false);
         if backend.remove(norm.as_bytes(), true).is_ok() {
             crate::win64_page_cache::on_rmdir(&norm);
             true
@@ -14858,7 +15419,7 @@ pub(crate) mod cp2077 {
         None
     }
     pub fn file_path(handle: u64) -> Option<String> {
-        Some(fast_file_get(handle)?.lock().path.clone())
+        Some(String::from(&*fast_file_get(handle)?.lock().path))
     }
     pub fn environment() -> Option<Vec<u16>> {
         let guard = ACTIVE.lock();
@@ -15003,20 +15564,19 @@ pub(crate) mod cp2077 {
             win32_set_last_error_teb(teb, 2);
             return 0;
         };
-        let src = resolve_ext4_for_open(backend, &normalize_win_path(src_win), false);
-        let dst = resolve_ext4_for_open(backend, &normalize_win_path(dst_win), true);
-        flush_win32_files_for_path(&src);
-        flush_win32_files_for_path(&dst);
+        let src_norm = normalize_win_path_fast(src_win);
+        let dst_norm = normalize_win_path_fast(dst_win);
+        let src = resolve_ext4_for_open(backend, src_norm.as_str(), false);
+        let dst = resolve_ext4_for_open(backend, dst_norm.as_str(), true);
         if fail_if_exists && backend.path_metadata(dst.as_bytes(), true).is_ok() {
             win32_set_last_error_teb(teb, 80); // ERROR_FILE_EXISTS
             return 0;
         }
-        let Some(bytes) = read_ext4_file_opt(src_win) else {
+        let Some(bytes) = read_ext4_file_coherent(&src) else {
             win32_set_last_error_teb(teb, 2);
             return 0;
         };
-        evict_open_read_files_for_path(&dst);
-        if write_ext4_file_opt(dst_win, &bytes) {
+        if write_ext4_resolved_path(backend, &dst, &bytes) {
             win32_set_last_error_teb(teb, 0);
             1
         } else {
@@ -15366,7 +15926,8 @@ mod cp2077_resolution_tests {
         // Verify file handles with bit 13 clear allocate, duplicate, track open_handles,
         // close cleanly, and stay monotonic across fast_file_reset_all().
         let h1 = fast_file_insert(WinFileState {
-            path: String::from("/test/tz"),
+            path: Arc::<str>::from("/test/tz"),
+            inode: 123,
             offset: 0,
             readable: true,
             writable: false,
@@ -15393,5 +15954,71 @@ mod cp2077_resolution_tests {
         fast_file_reset_all();
         let h3 = alloc_fast_file_handle().expect("post-reset handle");
         assert!(h3 > h2, "file handle numbers must remain monotonic across reset");
+    }
+
+    #[test]
+    fn stack_path_fast_path_decodes_utf16_and_normalizes_without_heap_for_ascii() {
+        let ascii_wide: Vec<u16> = r"\\?\C:\kernel\src\.\win64_runtime.rs".encode_utf16().collect();
+        let decoded = decode_wide_strict_fast(&ascii_wide).expect("valid ascii utf16");
+        assert!(matches!(decoded, NormPath::Stack(_)));
+        assert_eq!(decoded.as_str(), r"\\?\C:\kernel\src\.\win64_runtime.rs");
+
+        let norm = normalize_win_path_with_cwd_fast(decoded.as_str(), r"C:\native");
+        assert!(matches!(norm, NormPath::Stack(_)));
+        assert_eq!(norm.as_str(), "/kernel/src/win64_runtime.rs");
+
+        // Non-ASCII UTF-16 falls back cleanly to heap.
+        let unicode_wide: Vec<u16> = "C:\\café\\data.txt".encode_utf16().collect();
+        let udec = decode_wide_strict_fast(&unicode_wide).expect("valid utf16");
+        assert!(matches!(udec, NormPath::Heap(_)));
+        assert_eq!(
+            normalize_win_path_with_cwd_fast(udec.as_str(), r"C:\").as_str(),
+            "/café/data.txt"
+        );
+
+        // Unpaired surrogate must be rejected by strict decoder, replaced by lossy decoder.
+        let bad = [b'C' as u16, b':' as u16, 0xD800u16];
+        assert!(decode_wide_strict_fast(&bad).is_none());
+        assert!(matches!(decode_wide_lossy_fast(&bad), NormPath::Heap(_)));
+
+        // Paths > 512 bytes fall back to heap cleanly without truncation.
+        let mut long_path = String::from(r"C:\");
+        for _ in 0..70 {
+            long_path.push_str("abcdefgh/");
+        }
+        long_path.push_str("leaf.rs");
+        let long_norm = normalize_win_path_with_cwd_fast(&long_path, r"C:\");
+        assert!(matches!(long_norm, NormPath::Heap(_)));
+        assert!(long_norm.as_str().ends_with("/leaf.rs"));
+    }
+
+    #[test]
+    fn stdout_batcher_coalesces_lines_preserves_prefix_and_flushes_on_threshold() {
+        let mut b = StdoutBatcher::new();
+        assert!(!b.push_bytes(b"first ", 1_000_000, false));
+        assert!(!b.push_bytes(b"line\r\nsecond line\npart", 2_000_000, false));
+        let batch = b.take_batch(false, 3_000_000).expect("two complete lines");
+        assert_eq!(
+            batch,
+            "AluminOS: win64-stdout first line\nAluminOS: win64-stdout second line"
+        );
+        // Partial tail stays pending until newline or force_partial=true.
+        assert!(b.take_batch(false, 4_000_000).is_none());
+        let tail = b.take_batch(true, 5_000_000).expect("forced tail");
+        assert_eq!(tail, "AluminOS: win64-stdout part");
+
+        // Reaching >= 1024 bytes triggers automatic flush.
+        let mut triggered = false;
+        for _ in 0..30 {
+            if b.push_bytes(b"kernel/src/win64_runtime.rs:42\n", 10_000_000, false) {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered);
+        let big = b.take_batch(false, 10_000_000).expect("batched lines");
+        for line in big.lines() {
+            assert!(line.starts_with("AluminOS: win64-stdout "));
+        }
     }
 }
