@@ -4,7 +4,7 @@
 //! buffers, contiguous same-class write merging, FUA passthrough, and IRQ waits
 //! across reads, writes, and flushes. No locks, background threads, or unsafe.
 use alloc::{collections::{BTreeMap,BTreeSet,VecDeque},vec::Vec};
-use crate::{BlockDevice,Completion,Error,Geometry,IoClass,ReadBuffer,SECTOR_BYTES};
+use crate::{BlockDevice,Completion,DmaPageSpan,Error,Geometry,IoClass,ReadBuffer,SECTOR_BYTES};
 pub const MAX_DIRTY_BYTES:usize=1024*1024;
 pub const MAX_CLEAN_BYTES:usize=2*1024*1024*1024;
 pub const DEFAULT_CLEAN_BYTES:usize=64*1024*1024;
@@ -33,18 +33,20 @@ pub struct Stats {
     pub flushes:u64,
     pub peak_dirty_bytes:usize,
     pub peak_device_writes:usize,
+    pub direct_dma_reads:u64,
+    pub direct_dma_read_bytes:u64,
 }
 
-struct Write {sector:u64,bytes:Vec<u8>,class:IoClass}
+struct Write {sector:u64,bytes:ReadBuffer,class:IoClass}
 impl Write {
     fn sectors(&self)->u64 {(self.bytes.len()/SECTOR_BYTES) as u64}
     fn end(&self)->u64 {self.sector+self.sectors()}
 }
-struct InFlightWrite {sector:u64,sectors:u32,bytes:Vec<u8>}
+struct InFlightWrite {sector:u64,sectors:u32,bytes:ReadBuffer}
 impl InFlightWrite {
     fn end(&self)->u64 {self.sector+u64::from(self.sectors)}
 }
-struct FuaWrite {sector:u64,bytes:Vec<u8>,class:IoClass,submitted:bool}
+struct FuaWrite {sector:u64,bytes:ReadBuffer,class:IoClass,submitted:bool}
 impl FuaWrite {
     fn sectors(&self)->u32 {(self.bytes.len()/SECTOR_BYTES) as u32}
     fn end(&self)->u64 {self.sector+u64::from(self.sectors())}
@@ -59,6 +61,7 @@ struct Read {
     io_sector:u64,
     io_sectors:u32,
     assembly:Option<Vec<u8>>,
+    dma_target:Option<DmaPageSpan>,
 }
 impl Read {
     fn end(&self)->u64 {self.sector+u64::from(self.sectors)}
@@ -273,14 +276,76 @@ impl<D:BlockDevice> Cache<D> {
     }
 
     /// If `[sector..sector+sectors)` is completely covered by buffered or
-    /// in-flight writes, assemble the newest bytes directly without touching
-    /// the device (RAW hit).
-    fn try_read_from_dirty(&self,sector:u64,sectors:u32)->Result<Option<ReadBuffer>,Error> {
+    /// in-flight writes, serve the newest bytes directly without touching the
+    /// device (RAW hit). When a single newest write buffer covers the entire
+    /// range, slice its `ReadBuffer` zero-copy without allocating or copying.
+    fn try_read_from_dirty(&mut self,sector:u64,sectors:u32)->Result<Option<ReadBuffer>,Error> {
         let count = sectors as usize;
-        if count == 0 || count > MAX_COVERAGE_SECTORS {
+        if count == 0 {
             return Ok(None);
         }
         let end = sector + u64::from(sectors);
+        let req_len = count * SECTOR_BYTES;
+
+        // Fast path: scan newest -> oldest for a single covering write buffer
+        // with no newer overlapping write shadowing any part of [sector..end).
+        let mut partial_newer = false;
+        if let Some(w) = &mut self.fua_write {
+            if ranges_overlap(sector, end, w.sector, w.end()) {
+                if w.sector <= sector && w.end() >= end {
+                    let off = (sector - w.sector) as usize * SECTOR_BYTES;
+                    let data = w.bytes.slice(off..off + req_len)?;
+                    self.read.shared = self.read.shared.saturating_add(data.len() as u64);
+                    return Ok(Some(data));
+                }
+                partial_newer = true;
+            }
+        }
+        if !partial_newer {
+            if let Some(w) = &mut self.pending_write {
+                if ranges_overlap(sector, end, w.sector, w.end()) {
+                    if w.sector <= sector && w.end() >= end {
+                        let off = (sector - w.sector) as usize * SECTOR_BYTES;
+                        let data = w.bytes.slice(off..off + req_len)?;
+                        self.read.shared = self.read.shared.saturating_add(data.len() as u64);
+                        return Ok(Some(data));
+                    }
+                    partial_newer = true;
+                }
+            }
+        }
+        if !partial_newer {
+            for w in self.dirty.iter_mut().rev() {
+                if ranges_overlap(sector, end, w.sector, w.end()) {
+                    if w.sector <= sector && w.end() >= end {
+                        let off = (sector - w.sector) as usize * SECTOR_BYTES;
+                        let data = w.bytes.slice(off..off + req_len)?;
+                        self.read.shared = self.read.shared.saturating_add(data.len() as u64);
+                        return Ok(Some(data));
+                    }
+                    partial_newer = true;
+                    break;
+                }
+            }
+        }
+        if !partial_newer {
+            // In-flight writes are pairwise non-overlapping.
+            for w in &mut self.in_flight_writes {
+                if ranges_overlap(sector, end, w.sector, w.end()) {
+                    if w.sector <= sector && w.end() >= end {
+                        let off = (sector - w.sector) as usize * SECTOR_BYTES;
+                        let data = w.bytes.slice(off..off + req_len)?;
+                        self.read.shared = self.read.shared.saturating_add(data.len() as u64);
+                        return Ok(Some(data));
+                    }
+                    break;
+                }
+            }
+        }
+
+        if count > MAX_COVERAGE_SECTORS {
+            return Ok(None);
+        }
         let mut covered = [0u64; MAX_COVERAGE_SECTORS / 64];
         let mut mark = |w_start: u64, w_end: u64| {
             let a = w_start.max(sector);
@@ -304,11 +369,10 @@ impl<D:BlockDevice> Cache<D> {
             return Ok(None);
         }
 
-        let len = count * SECTOR_BYTES;
         let mut out = Vec::new();
-        out.try_reserve_exact(len).map_err(|_| Error::Resources)?;
-        if out.capacity() > len { return Err(Error::Resources); }
-        out.resize(len, 0);
+        out.try_reserve_exact(req_len).map_err(|_| Error::Resources)?;
+        if out.capacity() > req_len { return Err(Error::Resources); }
+        out.resize(req_len, 0);
 
         let overlay = |out: &mut [u8], w_start: u64, w_bytes: &[u8]| {
             let w_end = w_start + (w_bytes.len() / SECTOR_BYTES) as u64;
@@ -419,7 +483,7 @@ impl<D:BlockDevice> Cache<D> {
 
             let slice: &[u8] = match &merged_buf {
                 Some(buf) => buf.as_slice(),
-                None => self.dirty[0].bytes.as_slice(),
+                None => self.dirty[0].bytes.as_ref(),
             };
             self.device.set_io_class(class);
             match self.device.try_write(base_sector, slice) {
@@ -427,11 +491,11 @@ impl<D:BlockDevice> Cache<D> {
                 Err(Error::Busy) => break,
                 Err(err) => return Err(err),
             }
-            let flight_bytes = if let Some(buf) = merged_buf {
+            let flight_bytes: ReadBuffer = if let Some(buf) = merged_buf {
                 for _ in 0..run_len {
                     let _ = self.dirty.pop_front();
                 }
-                buf
+                buf.into()
             } else {
                 self.dirty.pop_front().unwrap().bytes
             };
@@ -497,6 +561,8 @@ impl<D:BlockDevice> Cache<D> {
 
     fn submit_reads(&mut self)->Result<usize,Error> {
         let mut submitted = 0usize;
+        let mut in_flight = self.reads.iter().filter(|r| r.submitted && r.ready.is_none()).count();
+        let dev_depth = self.device.read_queue_depth().max(1);
         for i in 0..self.reads.len() {
             if self.reads[i].submitted || self.reads[i].ready.is_some() {
                 continue;
@@ -511,24 +577,51 @@ impl<D:BlockDevice> Cache<D> {
                 let r = &mut self.reads[i];
                 r.io_sector = io_sector;
                 r.io_sectors = io_sectors;
+                if assembly.is_some() {
+                    r.dma_target = None;
+                }
                 r.assembly = assembly;
                 r.wait_dirty = false;
             }
-            let r = &self.reads[i];
-            self.device.set_io_class(r.class);
-            match self.device.try_read(r.io_sector, r.io_sectors) {
+            if in_flight >= dev_depth {
+                break;
+            }
+            let class = self.reads[i].class;
+            let io_sector = self.reads[i].io_sector;
+            let io_sectors = self.reads[i].io_sectors;
+            self.device.set_io_class(class);
+            if let Some(dst) = self.reads[i].dma_target.take() {
+                match self.device.try_read_into(io_sector, dst) {
+                    Ok(()) => {
+                        let bytes = u64::from(io_sectors) * SECTOR_BYTES as u64;
+                        self.reads[i].submitted = true;
+                        self.stats.device_reads = self.stats.device_reads.saturating_add(1);
+                        self.stats.device_read_bytes = self.stats.device_read_bytes.saturating_add(bytes);
+                        self.stats.direct_dma_reads = self.stats.direct_dma_reads.saturating_add(1);
+                        self.stats.direct_dma_read_bytes = self.stats.direct_dma_read_bytes.saturating_add(bytes);
+                        submitted += 1;
+                        in_flight += 1;
+                        continue;
+                    }
+                    Err(Error::Busy) => break,
+                    Err(Error::Unsupported) => {
+                        // Fall through to standard transport read below.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match self.device.try_read(io_sector, io_sectors) {
                 Ok(()) => {
-                    let io_sectors = r.io_sectors;
                     self.reads[i].submitted = true;
                     self.stats.device_reads = self.stats.device_reads.saturating_add(1);
                     self.stats.device_read_bytes = self.stats.device_read_bytes.saturating_add(u64::from(io_sectors) * SECTOR_BYTES as u64);
                     submitted += 1;
+                    in_flight += 1;
                 }
                 Err(Error::Busy) => break,
                 Err(e) => return Err(e),
             }
         }
-        let in_flight = self.reads.iter().filter(|r| r.submitted && r.ready.is_none()).count();
         self.stats.peak_device_reads = self.stats.peak_device_reads.max(in_flight);
         Ok(submitted)
     }
@@ -674,21 +767,7 @@ impl<D:BlockDevice> Cache<D> {
             }
         }
     }
-}
-
-impl<D:BlockDevice> BlockDevice for Cache<D> {
-    fn geometry(&self)->Geometry{self.device.geometry()}
-    fn queue_depth(&self)->usize{1}
-    fn read_queue_depth(&self)->usize{self.device.read_queue_depth().clamp(1,MAX_READ_REQUESTS)}
-    fn max_transfer_sectors(&self)->u32{self.device.max_transfer_sectors()}
-    fn supports_flush(&self)->bool{self.device.supports_flush()}
-    fn supports_fua(&self)->bool{self.device.supports_fua()}
-    fn set_io_class(&mut self,class:IoClass){
-        self.current_class=class;
-        self.device.set_io_class(class);
-    }
-
-    fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error>{
+    fn enqueue_read(&mut self,sector:u64,sectors:u32,dma_target:Option<DmaPageSpan>)->Result<(),Error>{
         self.check_bounds(sector,sectors)?;
         if self.reads.len()>=self.read_queue_depth(){return Err(Error::Busy)}
         let end=sector+u64::from(sectors);
@@ -709,6 +788,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
                 self.reads.push_back(Read {
                     sector, sectors, class, wait_dirty: false, submitted: false,
                     ready: Some(dirty_hit), io_sector: sector, io_sectors: sectors, assembly: None,
+                    dma_target: None,
                 });
                 return Ok(());
             }
@@ -717,6 +797,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
             self.reads.push_back(Read {
                 sector, sectors, class, wait_dirty: true, submitted: false,
                 ready: None, io_sector: sector, io_sectors: sectors, assembly: None,
+                dma_target,
             });
             return Ok(());
         }
@@ -726,10 +807,37 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
             self.stats.cache_hit_bytes=self.stats.cache_hit_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);
         }
         let (io_sector,io_sectors,assembly)=if ready.is_none(){self.read.partial(sector,sectors)?}else{(sector,sectors,None)};
+        let dma_target = if ready.is_none() && assembly.is_none() { dma_target } else { None };
         self.reads.push_back(Read{
             sector,sectors,class,wait_dirty:false,submitted:false,ready,io_sector,io_sectors,assembly,
+            dma_target,
         });
         Ok(())
+    }
+}
+
+impl<D:BlockDevice> BlockDevice for Cache<D> {
+    fn geometry(&self)->Geometry{self.device.geometry()}
+    fn queue_depth(&self)->usize{1}
+    fn read_queue_depth(&self)->usize{self.device.read_queue_depth().clamp(1,MAX_READ_REQUESTS)}
+    fn max_transfer_sectors(&self)->u32{self.device.max_transfer_sectors()}
+    fn supports_flush(&self)->bool{self.device.supports_flush()}
+    fn supports_fua(&self)->bool{self.device.supports_fua()}
+    fn supports_direct_read(&self)->bool{self.device.supports_direct_read()}
+    fn set_io_class(&mut self,class:IoClass){
+        self.current_class=class;
+        self.device.set_io_class(class);
+    }
+
+    fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error>{
+        self.enqueue_read(sector,sectors,None)
+    }
+
+    fn try_read_into(&mut self,sector:u64,dst:DmaPageSpan)->Result<(),Error>{
+        if let Some(e)=self.failure{return Err(e)}
+        if !self.device.supports_direct_read(){return Err(Error::Unsupported)}
+        let sectors=dst.sectors();
+        self.enqueue_read(sector,sectors,Some(dst))
     }
 
     fn try_write(&mut self,sector:u64,data:&[u8])->Result<(),Error>{
@@ -741,7 +849,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         let end=sector+u64::from(sectors);
         // WAR: hold off a write that overlaps a currently active read.
         if self.active_read_overlap(sector,end){return Err(Error::Busy)}
-        let bytes=copy(data)?;
+        let bytes=copy(data)?.into();
         self.read.invalidate(sector,end);
         self.pending_write=Some(Write{sector,bytes,class:self.current_class});
         Ok(())
@@ -757,7 +865,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         if self.has_write_op_active(){return Err(Error::Busy)}
         let end=sector+u64::from(sectors);
         if self.active_read_overlap(sector,end){return Err(Error::Busy)}
-        let bytes=copy(data)?;
+        let bytes=copy(data)?.into();
         self.read.invalidate(sector,end);
         self.fua_write=Some(FuaWrite{sector,bytes,class:self.current_class,submitted:false});
         Ok(())
