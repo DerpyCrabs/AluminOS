@@ -54,10 +54,13 @@ impl<'c,'h> Mount<'c,'h>{
         Ok((if parent.is_empty(){"/"}else{parent},name))
     }
     fn create_in(&self,parent:crate::ext4_channel::File<'c,'h>,name:&str,options:native::OpenOptions,create:aluminos_ext4::CreateOptions)->native::Result<File<'c,'h>>{
+        let parent_inode = parent.opened_metadata().inode;
         let inner=parent.create_open_checked(name,create,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3}).map_err(error)?;
         {
             let _mask = crate::ext4_channel::Mask::new(inner.host());
-            crate::file_cache::discard(crate::file_cache::InodeKey::new(inner.mount_id(), inner.opened_metadata().inode));
+            let new_inode = inner.opened_metadata().inode;
+            crate::file_cache::discard(crate::file_cache::InodeKey::new(inner.mount_id(), new_inode));
+            crate::vfs_cache::on_create(inner.mount_id(), parent_inode, name.as_bytes(), Some(new_inode));
         }
         // Creation authorizes this initial handle independently of the new
         // inode's mode. Future opens still undergo the owner's DAC checks.
@@ -66,17 +69,30 @@ impl<'c,'h> Mount<'c,'h>{
     fn open_or_create_in(&self,parent:crate::ext4_channel::File<'c,'h>,name:&str,options:native::OpenOptions,now:Timestamp,allow_create:bool)->native::Result<File<'c,'h>>{
         // Creation-only policy errors do not deny an existing file. The owner
         // evaluates them only after a serialized lookup proves absence.
+        let parent_inode = parent.opened_metadata().inode;
+        let mount_id = parent.mount_id();
+        let host = parent.host();
         let create=if allow_create{self.creation(options,now)}else{Err(Error::Denied)}.map_err(|e|match e{
             Error::Denied=>aluminos_ext4::Error::Denied,Error::NotDirectory=>aluminos_ext4::Error::NotDirectory,
             Error::Exhausted=>aluminos_ext4::Error::Io(aluminos_block::Error::Resources),_=>aluminos_ext4::Error::Unsupported});
-        self.finish(parent.open_or_create_checked(name,create,self.access(options)?,options.follow_links),options,now)
+        let result = parent.open_or_create_checked(name,create,self.access(options)?,options.follow_links);
+        if allow_create {
+            if let Ok(ref inner) = result {
+                let _mask = crate::ext4_channel::Mask::new(host);
+                crate::vfs_cache::on_create(mount_id, parent_inode, name.as_bytes(), Some(inner.opened_metadata().inode));
+            }
+        }
+        self.finish(result,options,now)
     }
     pub fn create_directory(&self,path:&str,permissions:CreationPermissions,now:Timestamp)->native::Result<()>{
         let options=self.creation_inode(permissions,0x4000,now)?;
         let (prefix,name)=Self::parent_name(path,true)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
         let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
-        parent.create_checked(name,options,access).map(|_|()).map_err(error)
+        let inode = parent.create_checked(name,options,access).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+        crate::vfs_cache::on_create(self.channel.mount_id(), parent.opened_metadata().inode, name.as_bytes(), Some(inode));
+        Ok(())
     }
     pub fn relative_create_directory(&self,parent:&File<'c,'h>,path:&str,permissions:CreationPermissions,now:Timestamp)->native::Result<()>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
@@ -84,7 +100,10 @@ impl<'c,'h> Mount<'c,'h>{
         let options=self.creation_inode(permissions,0x4000,now)?;let (prefix,name)=Self::parent_name(path,false)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
-        parent.create_checked(name,options,access).map(|_|()).map_err(error)
+        let inode = parent.create_checked(name,options,access).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+        crate::vfs_cache::on_create(self.channel.mount_id(), parent.opened_metadata().inode, name.as_bytes(), Some(inode));
+        Ok(())
     }
     pub fn readlink(&self,path:&str,output:&mut[u8])->native::Result<usize>{
         let (prefix,name)=Self::parent_name(path,true)?;
@@ -107,7 +126,10 @@ impl<'c,'h> Mount<'c,'h>{
     pub fn chmod_file(&self,file:&File<'c,'h>,p:CreationPermissions,now:Timestamp)->native::Result<()>{
         if file.storage!=self.storage||!file.inner.belongs_to(self.channel){return Err(Error::Denied)}
         let mode=self.chmod_mode(p)?;let (seconds,nanos)=mutation_time(now)?;
-        file.inner.chmod(self.uid,mode,seconds,nanos).map_err(|e|if e==aluminos_ext4::Error::Denied{Error::NotOwner}else{error(e)})
+        file.inner.chmod(self.uid,mode,seconds,nanos).map_err(|e|if e==aluminos_ext4::Error::Denied{Error::NotOwner}else{error(e)})?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+        crate::vfs_cache::on_chmod(file.mount_id, file.inode);
+        Ok(())
     }
     pub fn chmod_path(&self,parent:Option<&File<'c,'h>>,path:&str,p:CreationPermissions,now:Timestamp)->native::Result<()>{
         let mode=self.chmod_mode(p)?;let (seconds,nanos)=mutation_time(now)?;
@@ -117,23 +139,33 @@ impl<'c,'h> Mount<'c,'h>{
             parent.directory_authority(false)?;
             parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,true,access)
         }else{self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,true,access)}.map_err(error)?;
-        file.chmod(self.uid,mode,seconds,nanos).map_err(|e|if e==aluminos_ext4::Error::Denied{Error::NotOwner}else{error(e)})
+        file.chmod(self.uid,mode,seconds,nanos).map_err(|e|if e==aluminos_ext4::Error::Denied{Error::NotOwner}else{error(e)})?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+        crate::vfs_cache::on_chmod(file.mount_id(), file.opened_metadata().inode);
+        Ok(())
     }
     pub fn remove(&self,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
         if !self.maximum.write{return Err(Error::Denied)}
         let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,true)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
         let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        let parent_inode = parent.opened_metadata().inode;
+        let mount_id = self.channel.mount_id();
         let target=if !directory&&crate::file_cache::has_any_pending(){
             parent.relative_metadata_checked(name,false,aluminos_ext4::OpenAccess{requested:0,..access}).ok()
         }else{None};
+        let prep = {
+            let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+            crate::vfs_cache::on_remove_prepare(mount_id, parent_inode, name.as_bytes())
+        };
         parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
         if let Some(stat)=target {
             if stat.mode&0xf000==0x8000&&stat.links<=1 {
-                let _mask=crate::ext4_channel::Mask::new(self.channel.host());
-                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode));
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(mount_id,stat.inode));
             }
         }
+        crate::vfs_cache::on_remove_commit(mount_id, parent_inode, name.as_bytes(), prep);
         Ok(())
     }
     pub fn relative_remove(&self,parent:&File<'c,'h>,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
@@ -142,16 +174,23 @@ impl<'c,'h> Mount<'c,'h>{
         let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,false)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        let parent_inode = parent.opened_metadata().inode;
+        let mount_id = self.channel.mount_id();
         let target=if !directory&&crate::file_cache::has_any_pending(){
             parent.relative_metadata_checked(name,false,aluminos_ext4::OpenAccess{requested:0,..access}).ok()
         }else{None};
+        let prep = {
+            let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+            crate::vfs_cache::on_remove_prepare(mount_id, parent_inode, name.as_bytes())
+        };
         parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
         if let Some(stat)=target {
             if stat.mode&0xf000==0x8000&&stat.links<=1 {
-                let _mask=crate::ext4_channel::Mask::new(self.channel.host());
-                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode));
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(mount_id,stat.inode));
             }
         }
+        crate::vfs_cache::on_remove_commit(mount_id, parent_inode, name.as_bytes(), prep);
         Ok(())
     }
     /// None selects an absolute path; Some anchors a relative path at an owned
@@ -171,44 +210,184 @@ impl<'c,'h> Mount<'c,'h>{
             None=>self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access),
         };
         let source=open(source,old_prefix).map_err(error)?;let destination=open(destination,new_prefix).map_err(error)?;
+        let src_inode = source.opened_metadata().inode;
+        let dst_inode = destination.opened_metadata().inode;
+        let mount_id = self.channel.mount_id();
         let (src_stat,victim_stat)=if crate::file_cache::has_any_pending(){
             let stat_access=aluminos_ext4::OpenAccess{requested:0,..access};
             (source.relative_metadata_checked(old_name,false,stat_access).ok(),
              destination.relative_metadata_checked(new_name,false,stat_access).ok())
         }else{(None,None)};
+        let prep = {
+            let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+            crate::vfs_cache::on_rename_prepare(mount_id, src_inode, old_name.as_bytes(), dst_inode, new_name.as_bytes())
+        };
         source.rename_checked(old_name,&destination,new_name,seconds,nanos,access).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
         if let Some(victim)=victim_stat {
             let same=src_stat.is_some_and(|s|s.inode==victim.inode);
             if !same&&victim.mode&0xf000==0x8000&&victim.links<=1 {
-                let _mask=crate::ext4_channel::Mask::new(self.channel.host());
-                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.channel.mount_id(),victim.inode));
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(mount_id,victim.inode));
             }
         }
+        crate::vfs_cache::on_rename_commit(mount_id, src_inode, old_name.as_bytes(), dst_inode, new_name.as_bytes(), prep);
         Ok(())
     }
     fn grants(&self,stat:aluminos_ext4::Metadata)->Permissions{
         let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
         Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0}
     }
-    pub fn path_metadata(&self,path:&str,follow:bool)->native::Result<Metadata>{
-        let stat=self.channel.path_metadata_checked(self.thread,None,path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0}).map_err(error)?;
-        let mut meta=metadata(stat,self.storage,self.grants(stat))?;
-        if meta.kind==FileKind::Regular&&crate::file_cache::has_any_pending() {
-            let _mask=crate::ext4_channel::Mask::new(self.channel.host());
-            meta.length=crate::file_cache::effective_size(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode),meta.length);
+    fn metadata_cached(
+        &self,
+        start_inode: u32,
+        path: &str,
+        absolute: bool,
+        follow: bool,
+        fetch: impl FnOnce() -> Result<aluminos_ext4::Metadata, aluminos_ext4::Error>,
+    ) -> native::Result<Metadata> {
+        let mount_id = self.channel.mount_id();
+        if self.channel.is_open_for(self.thread) {
+            let fast = {
+                let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                match crate::vfs_cache::resolve_path_metadata(
+                    mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
+                ) {
+                    crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
+                        let stat = crate::vfs_cache::from_cached_metadata(hit.meta);
+                        let is_reg = (stat.mode & 0xf000) == 0x8000;
+                        let valid = if is_reg {
+                            let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                            !crate::file_cache::is_dirty(fc_key)
+                                && !crate::file_cache::is_writeback_in_flight(fc_key)
+                                && crate::file_cache::inode_generation(fc_key) == hit.file_cache_gen
+                        } else {
+                            true
+                        };
+                        valid.then_some(Ok(stat))
+                    }
+                    crate::vfs_cache::ResolveOutcome::NotFound => Some(Err(Error::Missing)),
+                    crate::vfs_cache::ResolveOutcome::NotDirectory => Some(Err(Error::NotDirectory)),
+                    crate::vfs_cache::ResolveOutcome::Denied => Some(Err(Error::Denied)),
+                    crate::vfs_cache::ResolveOutcome::Hit(_) | crate::vfs_cache::ResolveOutcome::Miss => None,
+                }
+            };
+            if let Some(outcome) = fast {
+                let stat = outcome?;
+                return metadata(stat, self.storage, self.grants(stat));
+            }
         }
-        Ok(meta)
+
+        let ns_gen = crate::vfs_cache::namespace_gen();
+        let ic_epoch = crate::vfs_cache::icache_epoch();
+        let written_before = crate::ext4_channel::io_bytes().written;
+
+        match fetch() {
+            Ok(mut stat) => {
+                {
+                    let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                    let is_reg = (stat.mode & 0xf000) == 0x8000;
+                    let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                    let is_dirty = is_reg
+                        && (crate::file_cache::is_dirty(fc_key)
+                            || crate::file_cache::is_writeback_in_flight(fc_key));
+                    let write_raced = is_reg && crate::ext4_channel::io_bytes().written != written_before;
+                    if !is_dirty && !write_raced {
+                        let fc_gen = if is_reg { crate::file_cache::inode_generation(fc_key) } else { 0 };
+                        crate::vfs_cache::put_inode_if_gen(mount_id, stat, fc_gen, ns_gen, ic_epoch);
+                    }
+                    if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
+                        mount_id, start_inode, path, absolute, true, self.uid, self.gid,
+                    ) {
+                        if let Some(kind) = crate::vfs_cache::EntryKind::from_mode(stat.mode) {
+                            let val = if follow {
+                                crate::vfs_cache::DcacheValue::FollowedPositive {
+                                    inode: stat.inode,
+                                    kind,
+                                    ns_gen,
+                                    uid: self.uid,
+                                    gid: self.gid,
+                                }
+                            } else {
+                                crate::vfs_cache::DcacheValue::Positive { inode: stat.inode, kind }
+                            };
+                            crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+                        }
+                    }
+                    if is_dirty {
+                        stat.size = crate::file_cache::effective_size(fc_key, stat.size);
+                    }
+                }
+                metadata(stat, self.storage, self.grants(stat))
+            }
+            Err(aluminos_ext4::Error::NotFound) => {
+                {
+                    let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                    if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
+                        mount_id, start_inode, path, absolute, true, self.uid, self.gid,
+                    ) {
+                        let val = if follow {
+                            crate::vfs_cache::DcacheValue::FollowedNegative {
+                                ns_gen,
+                                uid: self.uid,
+                                gid: self.gid,
+                            }
+                        } else {
+                            crate::vfs_cache::DcacheValue::Negative
+                        };
+                        crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+                    }
+                }
+                Err(Error::Missing)
+            }
+            Err(e) => Err(error(e)),
+        }
+    }
+    pub fn path_metadata(&self,path:&str,follow:bool)->native::Result<Metadata>{
+        self.metadata_cached(crate::vfs_cache::EXT4_ROOT_INODE, path, true, follow, || {
+            self.channel.path_metadata_checked(self.thread,None,path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0})
+        })
     }
     pub fn relative_metadata(&self,parent:&File<'c,'h>,path:&str,follow:bool)->native::Result<Metadata>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
         parent.directory_authority(false)?;
-        let stat=parent.inner.relative_metadata_checked(path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0}).map_err(error)?;
-        let mut meta=metadata(stat,self.storage,self.grants(stat))?;
-        if meta.kind==FileKind::Regular&&crate::file_cache::has_any_pending() {
-            let _mask=crate::ext4_channel::Mask::new(self.channel.host());
-            meta.length=crate::file_cache::effective_size(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode),meta.length);
+        self.metadata_cached(parent.inode, path, false, follow, || {
+            parent.inner.relative_metadata_checked(path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0})
+        })
+    }
+    fn cache_opened_path(&self, start_inode: u32, path: &str, absolute: bool, options: native::OpenOptions, stat: aluminos_ext4::Metadata, ns_gen: u64, ic_epoch: u64, written_before: u64) {
+        if options.truncate {
+            return;
         }
-        Ok(meta)
+        let mount_id = self.channel.mount_id();
+        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+        let is_reg = (stat.mode & 0xf000) == 0x8000;
+        let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+        let is_dirty = is_reg
+            && (crate::file_cache::is_dirty(fc_key)
+                || crate::file_cache::is_writeback_in_flight(fc_key));
+        let write_raced = is_reg && crate::ext4_channel::io_bytes().written != written_before;
+        if !is_dirty && !write_raced {
+            let fc_gen = if is_reg { crate::file_cache::inode_generation(fc_key) } else { 0 };
+            crate::vfs_cache::put_inode_if_gen(mount_id, stat, fc_gen, ns_gen, ic_epoch);
+        }
+        if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
+            mount_id, start_inode, path, absolute, true, self.uid, self.gid,
+        ) {
+            if let Some(kind) = crate::vfs_cache::EntryKind::from_mode(stat.mode) {
+                let val = if options.follow_links {
+                    crate::vfs_cache::DcacheValue::FollowedPositive {
+                        inode: stat.inode,
+                        kind,
+                        ns_gen,
+                        uid: self.uid,
+                        gid: self.gid,
+                    }
+                } else {
+                    crate::vfs_cache::DcacheValue::Positive { inode: stat.inode, kind }
+                };
+                crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+            }
+        }
     }
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let inner=result.map_err(error)?;
@@ -234,7 +413,12 @@ impl<'c,'h> Mount<'c,'h>{
             let directory=self.channel.open_owned_checked(self.thread,parent,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:1,..access}).map_err(error)?;
             return self.open_or_create_in(directory,name,options,now,true)
         }
-        self.finish(self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
+        let ns_gen = crate::vfs_cache::namespace_gen();
+        let ic_epoch = crate::vfs_cache::icache_epoch();
+        let written_before = crate::ext4_channel::io_bytes().written;
+        let file = self.finish(self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)?;
+        self.cache_opened_path(crate::vfs_cache::EXT4_ROOT_INODE, path, true, options, file.inner.opened_metadata(), ns_gen, ic_epoch, written_before);
+        Ok(file)
     }
     pub fn open_relative(&self,parent:&File<'c,'h>,path:&str,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
@@ -250,7 +434,12 @@ impl<'c,'h> Mount<'c,'h>{
             let directory=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:1,..access}).map_err(error)?;
             return self.open_or_create_in(directory,name,options,now,parent.permissions.write)
         }
-        self.finish(parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
+        let ns_gen = crate::vfs_cache::namespace_gen();
+        let ic_epoch = crate::vfs_cache::icache_epoch();
+        let written_before = crate::ext4_channel::io_bytes().written;
+        let file = self.finish(parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)?;
+        self.cache_opened_path(parent.inode, path, false, options, file.inner.opened_metadata(), ns_gen, ic_epoch, written_before);
+        Ok(file)
     }
 }
 
@@ -277,6 +466,9 @@ impl Drop for File<'_, '_> {
     fn drop(&mut self) {
         if self.kind == FileKind::Regular {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            if self.access.writable() {
+                crate::vfs_cache::invalidate_inode(self.mount_id, self.inode);
+            }
             crate::file_cache::on_close(crate::file_cache::InodeKey::new(self.mount_id, self.inode));
         }
     }
@@ -324,7 +516,11 @@ impl<'c, 'h> File<'c, 'h> {
         let kind=file.kind;
         if options.directory && kind!=FileKind::Directory { return Err(Error::NotDirectory) }
         if kind==FileKind::Directory && (options.access.writable() || options.truncate) { return Err(Error::IsDirectory) }
-        if options.truncate { file.truncate(0,now)?; }
+        if options.truncate {
+            file.truncate(0,now)?;
+            let _mask = crate::ext4_channel::Mask::new(file.inner.host());
+            crate::vfs_cache::invalidate_inode(file.mount_id, file.inode);
+        }
         Ok(file)
     }
     fn lock_identity(&self)->native::Result<aluminos_filesystem::locks::File>{
@@ -368,7 +564,9 @@ impl<'c, 'h> File<'c, 'h> {
         let inner=self.inner.create_open(name,options).map_err(error)?;
         {
             let _mask = crate::ext4_channel::Mask::new(inner.host());
-            crate::file_cache::discard(crate::file_cache::InodeKey::new(inner.mount_id(), inner.opened_metadata().inode));
+            let new_inode = inner.opened_metadata().inode;
+            crate::file_cache::discard(crate::file_cache::InodeKey::new(inner.mount_id(), new_inode));
+            crate::vfs_cache::on_create(self.mount_id, self.inode, name.as_bytes(), Some(new_inode));
         }
         Self::adopt(inner,self.storage,access,permissions)
     }
@@ -378,10 +576,15 @@ impl<'c, 'h> File<'c, 'h> {
         let inode = self.inner.create(name,options).map_err(error)?;
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
         crate::file_cache::discard(crate::file_cache::InodeKey::new(self.mount_id, inode));
+        crate::vfs_cache::on_create(self.mount_id, self.inode, name.as_bytes(), Some(inode));
         Ok(inode)
     }
     pub fn symlink(&self, name: &str, target: &[u8], options: aluminos_ext4::CreateOptions) -> native::Result<u32> {
-        self.directory_authority(true)?; self.inner.symlink(name,target,options).map_err(error)
+        self.directory_authority(true)?;
+        let inode = self.inner.symlink(name,target,options).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+        crate::vfs_cache::on_create(self.mount_id, self.inode, name.as_bytes(), Some(inode));
+        Ok(inode)
     }
     pub fn readlink(&self, name: &str, output: &mut [u8]) -> native::Result<usize> {
         self.directory_authority(false)?; self.inner.readlink(name,output).map_err(error)
@@ -391,32 +594,88 @@ impl<'c, 'h> File<'c, 'h> {
         let target=if !directory&&crate::file_cache::has_any_pending(){
             self.inner.relative_metadata(name,false).ok()
         }else{None};
+        let prep = {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            crate::vfs_cache::on_remove_prepare(self.mount_id, self.inode, name.as_bytes())
+        };
         self.inner.remove(name,directory,seconds,nanos).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.inner.host());
         if let Some(stat)=target {
             if stat.mode&0xf000==0x8000&&stat.links<=1 {
-                let _mask=crate::ext4_channel::Mask::new(self.inner.host());
                 crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.mount_id,stat.inode));
             }
         }
+        crate::vfs_cache::on_remove_commit(self.mount_id, self.inode, name.as_bytes(), prep);
         Ok(())
     }
     pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, now: Timestamp) -> native::Result<()> {
         self.directory_authority(true)?; destination.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
-        self.inner.rename_noreplace(old,&destination.inner,new,seconds,nanos).map_err(error)
+        let prep = {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            crate::vfs_cache::on_rename_prepare(self.mount_id, self.inode, old.as_bytes(), destination.inode, new.as_bytes())
+        };
+        self.inner.rename_noreplace(old,&destination.inner,new,seconds,nanos).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+        crate::vfs_cache::on_rename_commit(self.mount_id, self.inode, old.as_bytes(), destination.inode, new.as_bytes(), prep);
+        Ok(())
     }
     pub fn link(&self, old: &str, destination: &Self, new: &str, now: Timestamp) -> native::Result<()> {
         self.directory_authority(false)?; destination.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
-        self.inner.link(old,&destination.inner,new,seconds,nanos).map_err(error)
+        let prep = {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            crate::vfs_cache::on_link_prepare(self.mount_id, self.inode, old.as_bytes())
+        };
+        self.inner.link(old,&destination.inner,new,seconds,nanos).map_err(error)?;
+        let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+        crate::vfs_cache::on_link_commit(self.mount_id, destination.inode, new.as_bytes(), prep);
+        Ok(())
     }
     pub fn directory_path(&self,output:&mut[u8])->native::Result<usize>{
         let n=self.inner.directory_path(output).map_err(error)?;
         if n>output.len(){return Err(Error::NameTooLong)}Ok(n)
     }
     pub fn metadata(&self) -> native::Result<Metadata> {
-        let mut meta = metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions)?;
-        if self.kind == FileKind::Regular && crate::file_cache::has_any_pending() {
+        let cached = {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-            meta.length = crate::file_cache::effective_size(self.cache_key(), meta.length);
+            crate::vfs_cache::get_inode(self.mount_id, self.inode).and_then(|hit| {
+                if !hit.stat_valid {
+                    return None;
+                }
+                if self.kind == FileKind::Regular {
+                    let key = self.cache_key();
+                    if crate::file_cache::is_dirty(key)
+                        || crate::file_cache::is_writeback_in_flight(key)
+                        || crate::file_cache::inode_generation(key) != hit.file_cache_gen
+                    {
+                        return None;
+                    }
+                }
+                Some(crate::vfs_cache::from_cached_metadata(hit.meta))
+            })
+        };
+        if let Some(stat) = cached {
+            return metadata(stat, self.storage, self.permissions);
+        }
+        let ns_gen = crate::vfs_cache::namespace_gen();
+        let ic_epoch = crate::vfs_cache::icache_epoch();
+        let written_before = crate::ext4_channel::io_bytes().written;
+        let stat = self.inner.metadata().map_err(error)?;
+        let mut meta = metadata(stat, self.storage, self.permissions)?;
+        {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            let is_reg = self.kind == FileKind::Regular;
+            let key = self.cache_key();
+            let is_dirty = is_reg
+                && (crate::file_cache::is_dirty(key)
+                    || crate::file_cache::is_writeback_in_flight(key));
+            let write_raced = is_reg && crate::ext4_channel::io_bytes().written != written_before;
+            if !is_dirty && !write_raced {
+                let fc_gen = if is_reg { crate::file_cache::inode_generation(key) } else { 0 };
+                crate::vfs_cache::put_inode_if_gen(self.mount_id, stat, fc_gen, ns_gen, ic_epoch);
+            }
+            if is_dirty {
+                meta.length = crate::file_cache::effective_size(key, meta.length);
+            }
         }
         Ok(meta)
     }
@@ -432,11 +691,55 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
         if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            if let Some(entries) = crate::vfs_cache::get_dir(self.mount_id, self.inode) {
+                return Ok(Directory(DirectoryInner::Cached { host: self.inner.host(), entries: Some(entries) }));
+            }
+        }
+        let ns_gen = crate::vfs_cache::namespace_gen();
         let snapshot = self.inner.snapshot_directory().map_err(error)?;
-        for index in 0..snapshot.len() {
+        let len = snapshot.len();
+        for index in 0..len {
             directory_kind(snapshot.entry(index).ok_or(Error::Io)?.file_type)?;
         }
-        Ok(Directory(snapshot))
+        let cached = {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            let mut entries = alloc::vec::Vec::new();
+            let mut ok = entries.try_reserve_exact(len).is_ok();
+            for index in 0..len {
+                let Some(entry) = snapshot.entry(index) else { ok = false; break; };
+                let Some(kind) = crate::vfs_cache::EntryKind::from_ext4_file_type(entry.file_type) else { ok = false; break; };
+                if entry.name.as_slice() != b"." && entry.name.as_slice() != b".." {
+                    crate::vfs_cache::put_dentry_if_gen(
+                        self.mount_id,
+                        self.inode,
+                        &entry.name,
+                        crate::vfs_cache::DcacheValue::Positive { inode: entry.inode, kind },
+                        ns_gen,
+                    );
+                }
+                if ok {
+                    if let Some(name) = crate::vfs_cache::CompactName::try_from_bytes(&entry.name) {
+                        entries.push(crate::vfs_cache::CachedDirEntry { inode: entry.inode, kind, name });
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                let arc: alloc::sync::Arc<[crate::vfs_cache::CachedDirEntry]> = alloc::sync::Arc::from(entries);
+                crate::vfs_cache::put_dir_if_gen(self.mount_id, self.inode, alloc::sync::Arc::clone(&arc), ns_gen);
+                Some(arc)
+            } else {
+                None
+            }
+        };
+        if let Some(entries) = cached {
+            Ok(Directory(DirectoryInner::Cached { host: self.inner.host(), entries: Some(entries) }))
+        } else {
+            Ok(Directory(DirectoryInner::Live(snapshot)))
+        }
     }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> native::Result<usize> {
         if !self.access.readable() { return Err(Error::Denied) }
@@ -767,6 +1070,7 @@ impl<'c, 'h> File<'c, 'h> {
             {
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                 crate::file_cache::discard(key);
+                crate::vfs_cache::invalidate_inode(self.mount_id, self.inode);
             }
             return Ok(());
         }
@@ -826,15 +1130,51 @@ fn error(source: aluminos_ext4::Error) -> Error {
     }
 }
 
+enum DirectoryInner<'h> {
+    Live(crate::ext4_channel::DirectorySnapshot<'h>),
+    Cached {
+        host: &'h crate::acpi_host::BootstrapHost,
+        entries: Option<alloc::sync::Arc<[crate::vfs_cache::CachedDirEntry]>>,
+    },
+}
+
 /// Names and inode identities remain owned after closing the source directory.
-pub struct Directory<'h>(crate::ext4_channel::DirectorySnapshot<'h>);
+pub struct Directory<'h>(DirectoryInner<'h>);
+impl Drop for Directory<'_> {
+    fn drop(&mut self) {
+        if let DirectoryInner::Cached { host, entries } = &mut self.0 {
+            let _mask = crate::ext4_channel::Mask::new(host);
+            drop(entries.take());
+        }
+    }
+}
 fn directory_kind(kind: u8) -> native::Result<FileKind> {
     match kind { 1 => Ok(FileKind::Regular), 2 => Ok(FileKind::Directory), 7 => Ok(FileKind::Symlink), _ => Err(Error::Unsupported) }
 }
+fn cached_entry_kind(kind: crate::vfs_cache::EntryKind) -> FileKind {
+    match kind {
+        crate::vfs_cache::EntryKind::Regular => FileKind::Regular,
+        crate::vfs_cache::EntryKind::Directory => FileKind::Directory,
+        crate::vfs_cache::EntryKind::Symlink => FileKind::Symlink,
+    }
+}
 impl native::DirectorySnapshot for Directory<'_> {
-    fn len(&self) -> usize { self.0.len() }
+    fn len(&self) -> usize {
+        match &self.0 {
+            DirectoryInner::Live(snapshot) => snapshot.len(),
+            DirectoryInner::Cached { entries, .. } => entries.as_deref().map_or(0, |e| e.len()),
+        }
+    }
     fn entry(&self, index: usize) -> Option<native::DirectoryEntry<'_>> {
-        let entry = self.0.entry(index)?;
-        Some(native::DirectoryEntry { object: u64::from(entry.inode), kind: directory_kind(entry.file_type).ok()?, name: &entry.name })
+        match &self.0 {
+            DirectoryInner::Live(snapshot) => {
+                let entry = snapshot.entry(index)?;
+                Some(native::DirectoryEntry { object: u64::from(entry.inode), kind: directory_kind(entry.file_type).ok()?, name: &entry.name })
+            }
+            DirectoryInner::Cached { entries, .. } => {
+                let entry = entries.as_deref()?.get(index)?;
+                Some(native::DirectoryEntry { object: u64::from(entry.inode), kind: cached_entry_kind(entry.kind), name: entry.name.as_bytes() })
+            }
+        }
     }
 }

@@ -26,7 +26,7 @@ aluminos-block = { path = "../drivers/block" }
 aluminos-iwlwifi = { path = "../drivers/iwlwifi" }
 aluminos-nvme = { path = "../drivers/nvme" }
 # ADR0116: shared native ownership registries.
-spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once"] }
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once"] }
 aluminos-native-services = { path = "../services/native" }
 aluminos-scheduler = { path = "scheduler" }
 aluminos-libc-native-runtime = { path = "../personality/libc/runtime" }

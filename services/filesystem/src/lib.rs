@@ -8,6 +8,7 @@ pub mod folio_pool;
 pub mod locks;
 pub mod page_cache;
 pub mod resource;
+pub mod vfs_cache;
 pub mod xarray;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};

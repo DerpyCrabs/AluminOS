@@ -313,6 +313,9 @@ impl<'a> Channel<'a> {
     }
     pub(crate) fn mount_id(&self) -> u64 { self.mount_id }
     pub(crate) fn host(&self) -> &'a BootstrapHost { self.host }
+    pub(crate) fn is_open_for(&self, thread: &dyn Thread) -> bool {
+        !self.sealed.load(Ordering::Acquire) && self.admits(thread)
+    }
     fn wake_capacity(&self, thread: &dyn Thread) {
         if self.capacity_waiters.load(Ordering::Acquire) != 0 {
             self.wakes.fetch_add(thread.wake(&self.capacity, true), Ordering::Relaxed);

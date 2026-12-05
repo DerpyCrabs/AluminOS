@@ -7064,8 +7064,10 @@ fn apply_page_cache_plan(
             final_disk_size = final_sz;
         }
     }
-    if crate::file_cache::has_any_dirty() {
-        let _ = backend.sync_file(&owned, false);
+    if crate::file_cache::has_any_pending() {
+        if backend.sync_file(&owned, false).is_err() {
+            return false;
+        }
     }
     crate::win64_page_cache::on_file_flushed_with_plan(path, plan, final_disk_size);
     true
