@@ -3,7 +3,7 @@
 //! come from the provider's authorization check, not from these stat attributes.
 use aluminos_acpi::host::Host;
 use aluminos_native_services::{self as native, Error, FileKind, Metadata, Permissions, CreationPermissions, StoredMetadata, Timestamp};
-const MAX_EXT4_FILE_SIZE: u64 = u64::from(u32::MAX) * 4096;
+const MAX_EXT4_FILE_SIZE: u64 = (u32::MAX as u64) * 4096;
 pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Permissions) -> native::Result<Metadata> {
     let kind = match source.mode & 0xf000 { 0x8000 => FileKind::Regular, 0x4000 => FileKind::Directory, 0xa000 => FileKind::Symlink, _ => return Err(Error::Unsupported) };
     let time = |value: aluminos_ext4::Timestamp| {

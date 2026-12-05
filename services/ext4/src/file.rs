@@ -305,28 +305,28 @@ pub(crate) struct ActiveRing {
 /// Owns the original dirty metadata and device. This is not a clean volume or
 /// permission to write replay output; recovery must retain this ownership.
 pub struct JournalImage<D:BlockDevice> {
-    pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,
+    pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
 }
 // A session temporarily lends its sole device to a read operation while
 // retaining authenticated journal state. Neither half is publicly constructible.
 pub(crate) struct JournalLease {
-    pub(crate) superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,
+    pub(crate) superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
 }
 impl JournalLease {
     pub(crate) fn bind<D:BlockDevice>(self,device:D)->crate::DirtyCheckpoint<D>{
-        crate::DirtyCheckpoint{image:JournalImage{device,superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring}}
+        crate::DirtyCheckpoint{image:JournalImage{device,superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks}}
     }
 }
 impl<D:BlockDevice> JournalImage<D> {
     pub(crate) fn lease(self)->(D,JournalLease){
-        (self.device,JournalLease{superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring})
+        (self.device,JournalLease{superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks})
     }
     /// True when the active journal ring exceeds 75% occupancy (leaving headroom
     /// for a maximum 66-block transaction) and should flush home writes + advance tail.
     pub(crate) fn ring_needs_checkpoint(&self)->bool {
         let Some(ring)=self.active_ring else {return false;};
         let span=self.parameters[1].saturating_sub(self.parameters[2]);
-        ring.used_blocks.saturating_add(66)>span.saturating_mul(3)/4
+        ring.used_blocks.saturating_add(66)>span.saturating_mul(3)/4 || self.journaled_blocks.len()>256
     }
     pub fn bytes(&self)->&[u8] {&self.bytes}
     /// filesystem blocks, journal blocks, first, start, sequence, features, seed.
@@ -382,7 +382,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                 let physical=reader.journal_start.ok_or(Error::Corrupt)?;
                 let ranges=reader.ranges.include_journal(&reader.reserved)?;
                 reader.device.try_read(physical*8,8).map_err(Error::Io)?;
-                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved,active_ring:None};
+                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved,active_ring:None,journaled_blocks:Vec::new()};
                 self.state=JournalState::Read(image,0,physical,8);Ok(None)
             },
             JournalState::Read(mut image,logical,physical,sectors)=>{

@@ -299,10 +299,6 @@ impl InodeEntry {
         removed
     }
 
-    fn stage_write(&mut self, offset: u64, data: &[u8], disk_size: Option<u64>, now_ns: u64) -> (isize, isize) {
-        self.stage_write_timed(offset, data, disk_size, now_ns, 0, 0)
-    }
-
     fn stage_write_timed(
         &mut self,
         offset: u64,

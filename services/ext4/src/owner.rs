@@ -852,8 +852,8 @@ impl<D:BlockDevice> Owner<D> {
             return None;
         }
         let count = plans.len();
-        let mut entries = Vec::new();
-        let mut meta = Vec::new();
+        let mut entries: Vec<WriteBatchEntry> = Vec::new();
+        let mut meta: Vec<CoalescedWrite> = Vec::new();
         if entries.try_reserve_exact(count).is_err() || meta.try_reserve_exact(count).is_err() {
             return None;
         }

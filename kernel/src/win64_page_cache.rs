@@ -135,7 +135,7 @@ fn with_child_path<R>(dir: &str, name: &str, f: impl FnOnce(&str) -> R) -> R {
 }
 
 fn join_child_path_arc(dir: &str, name: &str) -> Arc<str> {
-    with_child_path(dir, name, Arc::<str>::from)
+    with_child_path(dir, name, |p| Arc::<str>::from(p))
 }
 
 // ============================================================================
@@ -608,6 +608,7 @@ pub fn has_dirty_files() -> bool {
 }
 
 #[inline]
+#[cfg(test)]
 pub fn has_dirty_path(path: &str) -> bool {
     if !has_dirty_files() {
         return false;

@@ -2904,7 +2904,7 @@ fn mailbox_concurrent_clients_receive_only_their_results(){
             std::thread::yield_now();
         }
     });
-    assert_eq!(mailbox.lock().unwrap().outstanding(),0);let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+    assert_eq!(mailbox.lock().unwrap().outstanding(),0);while worker.has_background_work(){assert!(worker.poll().is_none());}let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 #[test]
 fn mailbox_delivers_io_failure_to_each_waiting_client(){
@@ -2926,9 +2926,11 @@ fn queued_appends_retain_their_own_offsets_before_results_are_collected(){
     let base=session.len(file).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
     let a=owner.submit(Request::Write{file,offset:None,bytes:b"one".to_vec(),seconds:123456789,nanos:0}).ok().unwrap();
     let b=owner.submit(Request::Write{file,offset:None,bytes:b"two!".to_vec(),seconds:123456790,nanos:0}).ok().unwrap();
-    let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1;}if completed==2{break}}assert_eq!(completed,2);
-    for (id,bytes,end) in [(a,3,base+3),(b,4,base+7)] {
-        let (actual,event)=owner.take().unwrap();assert_eq!(actual,id);
+    let mut results=Vec::new();
+    for _ in 0..10000{owner.poll();while let Some(r)=owner.take(){results.push(r);}if results.len()==2{break}}
+    assert_eq!(results.len(),2);
+    for ((actual,event),(id,bytes,end)) in results.into_iter().zip([(a,3,base+3),(b,4,base+7)]) {
+        assert_eq!(actual,id);
         assert!(matches!(event,Ok(SessionEvent::Written{file:f,bytes:n,next}) if f==file&&n==bytes&&next==end));
     }
     let mut session=owner.into_session().ok().unwrap();session.read_at(file,base,7).unwrap();

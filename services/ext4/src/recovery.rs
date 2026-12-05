@@ -243,6 +243,7 @@ impl<D:BlockDevice> Finalize<D> {
                     status(unsafe{aluminos_ext4_journal_recovery(image.superblock.as_ptr().cast(),1024,image.device.geometry().sectors*512,self.header.as_ptr().cast(),4096,image.parameters[1] as u32,image.parameters.as_mut_ptr())})?;
                     image.bytes=core::mem::take(&mut self.header);
                     image.active_ring=None;
+                    image.journaled_blocks.clear();
                     return Ok(Some(self.image.take().ok_or(Error::State)?));
                 }
                 image.device.set_io_class(aluminos_block::IoClass::Sync);

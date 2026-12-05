@@ -298,8 +298,8 @@ impl<D:BlockDevice> Append<D> {
     pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.current_orphan=orphan;self.journal=Some((journal,orphan));self}
     pub(crate) fn with_group_journal(mut self,journal:super::JournalLease)->Self{self.journal=Some((journal,self.current_orphan));self}
     pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
-    fn staged_block_mut(&mut self,block:u64)->Option<&mut [u8]> {
-        for run in &mut self.data_runs {
+    fn staged_block_mut(data_runs:&mut [DataRun],block:u64)->Option<&mut [u8]> {
+        for run in data_runs {
             let blocks=(run.bytes.len()/4096) as u64;
             if block>=run.start_block&&block<run.start_block+blocks {
                 let idx=(block-run.start_block) as usize;
@@ -411,7 +411,7 @@ impl<D:BlockDevice> Append<D> {
                     if count==0{return Err(Error::Corrupt);}
                     if !overlaps_data(&self.data_runs,output[0],count) {
                         self.push_data_run(output[0],count,0,count as usize*4096)?;
-                    } else if let Some(dst)=self.staged_block_mut(output[0]) {
+                    } else if let Some(dst)=Self::staged_block_mut(&mut self.data_runs,output[0]) {
                         dst.copy_from_slice(&self.input[self.consumed..self.consumed+4096]);
                         self.consumed+=4096;
                     } else {
@@ -419,7 +419,7 @@ impl<D:BlockDevice> Append<D> {
                     }
                     self.stage=14;
                     Ok(())
-                }else if let Some(dst)=self.staged_block_mut(output[0]) {
+                }else if let Some(dst)=Self::staged_block_mut(&mut self.data_runs,output[0]) {
                     let count=(4096-byte_off).min(rem);
                     dst[byte_off..byte_off+count].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
                     self.consumed+=count;
@@ -693,6 +693,40 @@ impl<D:BlockDevice> Append<D> {
                     self.coalesce_data_runs()?;
                     self.data_pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
                     self.blocks=core::mem::take(&mut self.metadata);
+                    // Any block previously journaled in the still-active ring MUST
+                    // also be journaled here rather than written unjournaled via
+                    // data=ordered, so JBD2 replay cannot clobber newer data with
+                    // an older journaled copy from the same active ring.
+                    if let Some((journal,_))=&self.journal {
+                        if !journal.journaled_blocks.is_empty() {
+                            let mut remaining=Vec::new();
+                            for run in core::mem::take(&mut self.data_runs) {
+                                let mut cur_start:Option<u64>=None;
+                                let mut cur_bytes=Vec::new();
+                                for (i,chunk) in run.bytes.chunks_exact(4096).enumerate() {
+                                    let blk=run.start_block+i as u64;
+                                    if journal.journaled_blocks.contains(&blk) {
+                                        if let Some(s)=cur_start.take() {
+                                            remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                            remaining.push(DataRun{start_block:s,bytes:core::mem::take(&mut cur_bytes)});
+                                        }
+                                        if self.blocks.len()>=64 {return Err(Error::Unsupported);}
+                                        self.blocks.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                        self.blocks.push(JournalBlock{block:blk,bytes:chunk.try_into().unwrap()});
+                                    } else {
+                                        if cur_start.is_none(){cur_start=Some(blk);}
+                                        cur_bytes.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                        cur_bytes.extend_from_slice(chunk);
+                                    }
+                                }
+                                if let Some(s)=cur_start {
+                                    remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                    remaining.push(DataRun{start_block:s,bytes:cur_bytes});
+                                }
+                            }
+                            self.data_runs=remaining;
+                        }
+                    }
                     self.input=Vec::new();
                     self.data_depth=depth;self.data_max_blocks=max_blocks;
                     self.data_run_index=0;self.data_run_offset=0;

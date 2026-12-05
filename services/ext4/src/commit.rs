@@ -201,6 +201,11 @@ impl<D:BlockDevice> Commit<D> {
         let mut image=self.image.take().ok_or(Error::State)?;
         if let Some(after)=self.primary_after.take(){image.superblock=after;}
         image.active_ring=Some(self.next_ring);
+        for b in &self.blocks {
+            if !image.journaled_blocks.contains(&b.block) && image.journaled_blocks.try_reserve(1).is_ok() {
+                image.journaled_blocks.push(b.block);
+            }
+        }
         Ok(Some(Committed{image,blocks:core::mem::take(&mut self.blocks),resume:self.resume}))
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {

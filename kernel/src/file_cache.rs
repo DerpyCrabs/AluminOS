@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use aluminos_filesystem::Error as FsError;
 pub use aluminos_filesystem::page_cache::{
-    CleanPageBacking, DEFAULT_BG_THRESHOLD, DEFAULT_CLEAN_LIMIT, DEFAULT_DIRTY_EXPIRE_NS,
+    DEFAULT_BG_THRESHOLD, DEFAULT_CLEAN_LIMIT, DEFAULT_DIRTY_EXPIRE_NS,
     DEFAULT_HARD_LIMIT, DEFAULT_PER_INODE_PASS_BYTES, DEFAULT_WRITEBACK_INTERVAL_NS, FOLIO_BYTES,
     FileCacheShard, FolioBytes, InodeKey, NUM_SHARDS, Policy, ReadResult, WritebackPlan,
 };
@@ -249,13 +249,6 @@ pub fn try_read(key: InodeKey, offset: u64, dst: &mut [u8]) -> ReadResult {
         STAT_MISSES.fetch_add(1, Ordering::Relaxed);
     }
     res
-}
-
-pub fn overlay_dirty(key: InodeKey, offset: u64, dst: &mut [u8]) {
-    if !has_any_pending() {
-        return;
-    }
-    SHARDS[key.shard_index()].lock().overlay_dirty(key, offset, dst);
 }
 
 pub fn finish_read_miss(
