@@ -85,9 +85,11 @@ impl Default for Policy {
 pub struct WritebackPlan {
     pub key: InodeKey,
     pub pre_truncate: Option<u64>,
-    pub runs: Vec<(u64, Vec<u8>)>,
+    pub runs: Vec<(u64, Arc<Vec<u8>>)>,
     pub final_size: Option<u64>,
     pub taken_bytes: usize,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
 }
 
 impl WritebackPlan {
@@ -227,10 +229,13 @@ struct InodeEntry {
     whole_clean: Option<WholeClean>,
     clean_bytes: usize,
     dirty_extents: BTreeMap<u64, Vec<u8>>,
+    in_flight_extents: BTreeMap<u64, Arc<Vec<u8>>>,
     dirty_bytes: usize,
     logical_size: Option<u64>,
     pending_truncate: Option<u64>,
     first_dirty_ns: Option<u64>,
+    mtime_secs: u64,
+    mtime_nanos: u32,
     lru_tick: u64,
     generation: u64,
     writeback_in_flight: bool,
@@ -245,11 +250,16 @@ impl InodeEntry {
         !self.dirty_extents.is_empty() || self.pending_truncate.is_some()
     }
 
+    fn has_pending_writes(&self) -> bool {
+        self.is_dirty() || self.writeback_in_flight || !self.in_flight_extents.is_empty()
+    }
+
     fn is_empty(&self) -> bool {
         self.clean_folios.is_empty()
             && self.whole_clean.is_none()
             && !self.is_dirty()
             && !self.writeback_in_flight
+            && self.in_flight_extents.is_empty()
             && self.open_handles == 0
             && self.errseq == 0
     }
@@ -290,8 +300,24 @@ impl InodeEntry {
     }
 
     fn stage_write(&mut self, offset: u64, data: &[u8], disk_size: Option<u64>, now_ns: u64) -> (isize, isize) {
+        self.stage_write_timed(offset, data, disk_size, now_ns, 0, 0)
+    }
+
+    fn stage_write_timed(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        disk_size: Option<u64>,
+        now_ns: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+    ) -> (isize, isize) {
         if data.is_empty() {
             return (0, 0);
+        }
+        if mtime_secs != 0 || mtime_nanos != 0 {
+            self.mtime_secs = mtime_secs;
+            self.mtime_nanos = mtime_nanos;
         }
         let end = offset.saturating_add(data.len() as u64);
         self.generation = self.generation.wrapping_add(1);
@@ -433,6 +459,43 @@ impl InodeEntry {
         )
     }
 
+    /// Trim dirty extents beyond `new_size` and invalidate clean cache without
+    /// setting `pending_truncate` (caller immediately executes disk truncate).
+    fn trim_dirty_tail(&mut self, new_size: u64) -> (isize, isize) {
+        self.generation = self.generation.wrapping_add(1);
+        let prev_dirty = self.dirty_bytes;
+        let clean_removed = self.clear_clean();
+        let mut drop_keys = Vec::new();
+        for (&k, _) in self.dirty_extents.range(new_size..) {
+            drop_keys.push(k);
+        }
+        for k in drop_keys {
+            if let Some(buf) = self.dirty_extents.remove(&k) {
+                self.dirty_bytes = self.dirty_bytes.saturating_sub(buf.len());
+            }
+        }
+        if let Some((&prev_start, prev_buf)) = self.dirty_extents.range_mut(..new_size).next_back() {
+            let prev_end = prev_start.saturating_add(prev_buf.len() as u64);
+            if prev_end > new_size {
+                let keep = (new_size - prev_start) as usize;
+                let cut = prev_buf.len() - keep;
+                prev_buf.truncate(keep);
+                self.dirty_bytes = self.dirty_bytes.saturating_sub(cut);
+            }
+        }
+        self.pending_truncate = None;
+        if self.dirty_extents.is_empty() {
+            self.first_dirty_ns = None;
+            self.logical_size = None;
+        } else {
+            self.logical_size = Some(new_size);
+        }
+        (
+            self.dirty_bytes as isize - prev_dirty as isize,
+            -(clean_removed as isize),
+        )
+    }
+
     fn try_read_dirty_exact(&self, offset: u64, dst: &mut [u8]) -> bool {
         if dst.is_empty() {
             return true;
@@ -440,56 +503,96 @@ impl InodeEntry {
         let Some(end) = offset.checked_add(dst.len() as u64) else {
             return false;
         };
-        let Some((&first_start, first_buf)) = self.dirty_extents.range(..=offset).next_back() else {
-            return false;
-        };
-        let first_end = first_start.saturating_add(first_buf.len() as u64);
-        if first_end >= end {
-            let rel = (offset - first_start) as usize;
-            dst.copy_from_slice(&first_buf[rel..rel + dst.len()]);
-            return true;
-        }
-        if first_end <= offset {
-            return false;
-        }
-        let mut covered = first_end;
-        for (&k, buf) in self.dirty_extents.range((first_start.saturating_add(1))..end) {
-            if k != covered {
+        // Fast path: covered completely by `dirty_extents` alone.
+        if let Some((&first_start, first_buf)) = self.dirty_extents.range(..=offset).next_back() {
+            let first_end = first_start.saturating_add(first_buf.len() as u64);
+            if first_end >= end {
+                let rel = (offset - first_start) as usize;
+                dst.copy_from_slice(&first_buf[rel..rel + dst.len()]);
+                return true;
+            }
+            if first_end > offset && self.in_flight_extents.is_empty() {
+                let mut covered = first_end;
+                for (&k, buf) in self.dirty_extents.range((first_start.saturating_add(1))..end) {
+                    if k != covered {
+                        return false;
+                    }
+                    covered = covered.saturating_add(buf.len() as u64);
+                    if covered >= end {
+                        break;
+                    }
+                }
+                if covered >= end {
+                    self.overlay_dirty(offset, dst);
+                    return true;
+                }
                 return false;
             }
-            covered = covered.saturating_add(buf.len() as u64);
-            if covered >= end {
-                break;
-            }
         }
-        if covered < end {
+        if self.in_flight_extents.is_empty() {
             return false;
+        }
+        // Check coverage by the union of `in_flight_extents` and `dirty_extents`.
+        let mut cursor = offset;
+        while cursor < end {
+            let mut next_cursor = cursor;
+            if let Some((&s, buf)) = self.dirty_extents.range(..=cursor).next_back() {
+                let e = s.saturating_add(buf.len() as u64);
+                if e > next_cursor {
+                    next_cursor = e;
+                }
+            }
+            if let Some((&s, buf)) = self.in_flight_extents.range(..=cursor).next_back() {
+                let e = s.saturating_add(buf.len() as u64);
+                if e > next_cursor {
+                    next_cursor = e;
+                }
+            }
+            if next_cursor == cursor {
+                return false;
+            }
+            cursor = next_cursor;
         }
         self.overlay_dirty(offset, dst);
         true
     }
 
-    fn overlay_dirty(&self, offset: u64, dst: &mut [u8]) {
-        if dst.is_empty() || self.dirty_extents.is_empty() {
+    fn overlay_map<T>(
+        map: &BTreeMap<u64, T>,
+        offset: u64,
+        dst: &mut [u8],
+        as_slice: impl Fn(&T) -> &[u8],
+    ) {
+        if dst.is_empty() || map.is_empty() {
             return;
         }
         let req_end = offset.saturating_add(dst.len() as u64);
-        let start_key = self
-            .dirty_extents
+        let start_key = map
             .range(..=offset)
             .next_back()
             .map(|(&k, _)| k)
             .unwrap_or(offset);
-        for (&ext_start, buf) in self.dirty_extents.range(start_key..req_end) {
-            let ext_end = ext_start.saturating_add(buf.len() as u64);
+        for (&ext_start, buf) in map.range(start_key..req_end) {
+            let slice = as_slice(buf);
+            let ext_end = ext_start.saturating_add(slice.len() as u64);
             let ov_start = offset.max(ext_start);
             let ov_end = req_end.min(ext_end);
             if ov_start < ov_end {
                 let len = (ov_end - ov_start) as usize;
                 let dst_off = (ov_start - offset) as usize;
                 let src_off = (ov_start - ext_start) as usize;
-                dst[dst_off..dst_off + len].copy_from_slice(&buf[src_off..src_off + len]);
+                dst[dst_off..dst_off + len].copy_from_slice(&slice[src_off..src_off + len]);
             }
+        }
+    }
+
+    fn overlay_dirty(&self, offset: u64, dst: &mut [u8]) {
+        // W3: overlay in-flight writeback snapshot FIRST, then newer dirty writes ON TOP.
+        if !self.in_flight_extents.is_empty() {
+            Self::overlay_map(&self.in_flight_extents, offset, dst, |b| b.as_slice());
+        }
+        if !self.dirty_extents.is_empty() {
+            Self::overlay_map(&self.dirty_extents, offset, dst, |b| b.as_slice());
         }
     }
 
@@ -498,8 +601,9 @@ impl InodeEntry {
             return None;
         }
         self.writeback_in_flight = true;
+        self.in_flight_extents.clear();
         let pre_truncate = self.pending_truncate.take();
-        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut runs: Vec<(u64, Arc<Vec<u8>>)> = Vec::new();
         let mut taken_bytes = 0usize;
         let cap = max_bytes.max(4096);
 
@@ -521,7 +625,9 @@ impl InodeEntry {
                 self.dirty_extents.insert(first_start.saturating_add(cap as u64), tail);
                 self.dirty_bytes = self.dirty_bytes.saturating_sub(head.len());
                 taken_bytes = taken_bytes.saturating_add(head.len());
-                runs.push((first_start, head));
+                let arc = Arc::new(head);
+                self.in_flight_extents.insert(first_start, Arc::clone(&arc));
+                runs.push((first_start, arc));
                 break;
             }
 
@@ -554,7 +660,9 @@ impl InodeEntry {
             };
             self.dirty_bytes = self.dirty_bytes.saturating_sub(merged.len());
             taken_bytes = taken_bytes.saturating_add(merged.len());
-            runs.push((first_start, merged));
+            let arc = Arc::new(merged);
+            self.in_flight_extents.insert(first_start, Arc::clone(&arc));
+            runs.push((first_start, arc));
         }
 
         // Only apply final_size extension on the last pass (when no dirty extents remain).
@@ -573,6 +681,8 @@ impl InodeEntry {
                 runs,
                 final_size,
                 taken_bytes,
+                mtime_secs: self.mtime_secs,
+                mtime_nanos: self.mtime_nanos,
             },
             taken_bytes,
         ))
@@ -602,6 +712,10 @@ impl FileCacheShard {
         self.entries.get(&key).map_or(0, |e| e.generation)
     }
 
+    pub fn known_logical_size(&self, key: InodeKey) -> Option<u64> {
+        self.entries.get(&key).and_then(|e| e.logical_size)
+    }
+
     pub fn effective_size(&self, key: InodeKey, disk_size: u64) -> u64 {
         self.entries
             .get(&key)
@@ -611,6 +725,10 @@ impl FileCacheShard {
 
     pub fn is_dirty(&self, key: InodeKey) -> bool {
         self.entries.get(&key).is_some_and(InodeEntry::is_dirty)
+    }
+
+    pub fn is_unlinked(&self, key: InodeKey) -> bool {
+        self.entries.get(&key).is_some_and(|e| e.unlinked)
     }
 
     pub fn is_writeback_in_flight(&self, key: InodeKey) -> bool {
@@ -715,7 +833,7 @@ impl FileCacheShard {
         }
         let tick = self.next_tick();
         let e = self.entries.entry(key).or_default();
-        if e.generation != expected_gen || e.unlinked {
+        if e.generation != expected_gen || e.unlinked || e.has_pending_writes() {
             return 0;
         }
         let new_len = bytes.len();
@@ -749,7 +867,7 @@ impl FileCacheShard {
         };
         let generation = e.generation;
         let logical_size = e.logical_size;
-        let has_dirty = e.is_dirty();
+        let has_dirty = e.has_pending_writes();
         if dst.is_empty() {
             return ReadResult {
                 bytes: 0,
@@ -901,6 +1019,38 @@ impl FileCacheShard {
         }
     }
 
+    /// Reconcile a disk read miss with any concurrent/pending dirty or in-flight
+    /// writes under the shard lock (W3). Returns `(final_len, can_cache_clean)`.
+    pub fn finish_read_miss(
+        &self,
+        key: InodeKey,
+        offset: u64,
+        dst: &mut [u8],
+        disk_got: usize,
+        expected_gen: u64,
+    ) -> (usize, bool) {
+        let Some(e) = self.entries.get(&key) else {
+            return (disk_got, expected_gen == 0);
+        };
+        let final_len = match e.logical_size {
+            Some(sz) if sz > offset => {
+                let want = dst.len().min((sz - offset) as usize);
+                if want > disk_got {
+                    dst[disk_got..want].fill(0);
+                }
+                want
+            }
+            Some(_) => 0,
+            None => disk_got,
+        };
+        let pending = e.has_pending_writes();
+        if pending && final_len > 0 {
+            e.overlay_dirty(offset, &mut dst[..final_len]);
+        }
+        let can_cache_clean = !pending && !e.unlinked && e.generation == expected_gen;
+        (final_len, can_cache_clean)
+    }
+
     pub fn stage_write(
         &mut self,
         key: InodeKey,
@@ -909,10 +1059,59 @@ impl FileCacheShard {
         disk_size: Option<u64>,
         now_ns: u64,
     ) -> (isize, isize) {
+        self.stage_write_timed(key, offset, data, disk_size, now_ns, 0, 0)
+    }
+
+    pub fn stage_write_timed(
+        &mut self,
+        key: InodeKey,
+        offset: u64,
+        data: &[u8],
+        disk_size: Option<u64>,
+        now_ns: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+    ) -> (isize, isize) {
         let tick = self.next_tick();
         let e = self.entries.entry(key).or_default();
         e.lru_tick = tick;
-        e.stage_write(offset, data, disk_size, now_ns)
+        e.stage_write_timed(offset, data, disk_size, now_ns, mtime_secs, mtime_nanos)
+    }
+
+    /// Atomically position an `O_APPEND` write at the inode's current effective EOF
+    /// and stage it into the dirty cache. Returns `None` if the resulting end
+    /// exceeds `max_file_size` or overflows `u64`.
+    pub fn stage_append(
+        &mut self,
+        key: InodeKey,
+        data: &[u8],
+        disk_size: u64,
+        now_ns: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+        max_file_size: u64,
+    ) -> Option<(u64, isize, isize)> {
+        let tick = self.next_tick();
+        let e = self.entries.entry(key).or_default();
+        let offset = e.logical_size.unwrap_or(disk_size);
+        let end = offset.checked_add(data.len() as u64)?;
+        if end > max_file_size {
+            return None;
+        }
+        e.lru_tick = tick;
+        let (dd, cd) = e.stage_write_timed(offset, data, Some(disk_size), now_ns, mtime_secs, mtime_nanos);
+        Some((end, dd, cd))
+    }
+
+    pub fn trim_dirty_tail(&mut self, key: InodeKey, new_size: u64) -> (isize, isize) {
+        let Some(e) = self.entries.get_mut(&key) else {
+            return (0, 0);
+        };
+        let res = e.trim_dirty_tail(new_size);
+        if e.is_empty() {
+            self.entries.remove(&key);
+        }
+        res
     }
 
     pub fn truncate(&mut self, key: InodeKey, new_size: u64, now_ns: u64) -> (isize, isize) {
@@ -985,6 +1184,18 @@ impl FileCacheShard {
         bg_active: bool,
         policy: &Policy,
     ) -> Option<(WritebackPlan, usize)> {
+        self.take_eligible_plan_capped(mount, now_ns, force_all, bg_active, policy, policy.per_inode_pass_bytes)
+    }
+
+    pub fn take_eligible_plan_capped(
+        &mut self,
+        mount: Option<u64>,
+        now_ns: u64,
+        force_all: bool,
+        bg_active: bool,
+        policy: &Policy,
+        max_bytes: usize,
+    ) -> Option<(WritebackPlan, usize)> {
         let candidate = self
             .entries
             .iter()
@@ -1000,7 +1211,7 @@ impl FileCacheShard {
             })
             .min_by_key(|(_, e)| (e.first_dirty_ns.unwrap_or(u64::MAX), e.lru_tick))
             .map(|(&k, _)| k)?;
-        self.take_writeback_plan(candidate, policy.per_inode_pass_bytes)
+        self.take_writeback_plan(candidate, max_bytes.min(policy.per_inode_pass_bytes))
     }
 
     pub fn finish_writeback(&mut self, key: InodeKey, result: Result<(), Error>) {
@@ -1008,12 +1219,16 @@ impl FileCacheShard {
             return;
         };
         e.writeback_in_flight = false;
+        e.in_flight_extents.clear();
         if let Err(err) = result {
             e.errseq = e.errseq.wrapping_add(1);
             e.last_error = Some(err);
         }
         if !e.is_dirty() {
             e.first_dirty_ns = None;
+            if !e.unlinked {
+                e.logical_size = None;
+            }
         }
         if e.is_empty() {
             self.entries.remove(&key);
@@ -1558,5 +1773,42 @@ mod tests {
         cache.stage_write(key, 0, b"dirty", Some(FOLIO_BYTES as u64), 100);
         assert!(cache.try_get_clean_folio(key, 0).is_none());
         assert!(cache.try_get_clean_folio(key, 1).is_none());
+    }
+
+    #[test]
+    fn w8_in_flight_writeback_preserves_read_coherence_and_atomic_append() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 800);
+        shard.on_open(key);
+        let (end1, _, _) = shard.stage_append(key, b"HELLO-", 0, 100, 1700000001, 42, 1 << 30).unwrap();
+        assert_eq!(end1, 6);
+        let (end2, _, _) = shard.stage_append(key, b"WORLD", 0, 200, 1700000002, 99, 1 << 30).unwrap();
+        assert_eq!(end2, 11);
+
+        // Start writeback -> extents move to in_flight_extents while still readable!
+        let (plan, taken) = shard.take_writeback_plan(key, 65536).unwrap();
+        assert_eq!(taken, 11);
+        assert_eq!((plan.mtime_secs, plan.mtime_nanos), (1700000002, 99));
+        assert!(shard.is_writeback_in_flight(key));
+
+        // Reader during in-flight writeback MUST still observe "HELLO-WORLD"!
+        let mut out = [0u8; 11];
+        let r = shard.try_read(key, 0, &mut out);
+        assert!(r.hit && r.bytes == 11 && &out == b"HELLO-WORLD");
+
+        // Newer write overlapping part of in-flight range MUST win on top of in-flight snapshot!
+        shard.stage_write_timed(key, 6, b"EARTH", Some(11), 300, 1700000003, 7);
+        let r2 = shard.try_read(key, 0, &mut out);
+        assert!(r2.hit && r2.bytes == 11 && &out == b"HELLO-EARTH");
+
+        // Finish pass 1: logical_size stays 11 while pass 2 is still dirty!
+        shard.finish_writeback(key, Ok(()));
+        assert_eq!(shard.effective_size(key, 0), 11);
+        let (plan2, _) = shard.take_writeback_plan(key, 65536).unwrap();
+        assert_eq!(plan2.runs[0].0, 6);
+        assert_eq!(plan2.runs[0].1.as_slice(), b"EARTH");
+        shard.finish_writeback(key, Ok(()));
+        // Once completely clean, disk size is authoritative again.
+        assert_eq!(shard.known_logical_size(key), None);
     }
 }

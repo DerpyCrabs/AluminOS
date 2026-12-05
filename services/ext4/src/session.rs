@@ -16,6 +16,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64,Ordering};
 use mux::{Mux,MuxPort,PumpResult};
 pub const MAX_OPEN_FILES: usize = 1024;
+/// Maximum distinct inodes coalesced into a single JBD2 group-commit transaction.
+pub const MAX_GROUP_INODES: usize = 16;
 static NEXT_SESSION:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct FileId {session:u64,id:u64}
@@ -30,16 +32,44 @@ impl Parked {
     }
 }
 struct Entry {id:u64,file:Option<Parked>,sequential:readahead::Sequential}
-struct RefreshSet {numbers:[u32;4],next:usize,event:SessionEvent}
+struct RefreshSet {numbers:[u32;MAX_GROUP_INODES],next:usize,event:SessionEvent}
 impl RefreshSet {
-    fn write(number:u32,bytes:usize,file:FileId,next:u64)->Self {Self{numbers:[number,0,0,0],next:0,event:SessionEvent::Written{file,bytes,next}}}
+    fn one(number:u32,event:SessionEvent)->Self {
+        let mut numbers=[0;MAX_GROUP_INODES];numbers[0]=number;
+        Self{numbers,next:0,event}
+    }
+    fn pair(a:u32,b:u32,event:SessionEvent)->Self {
+        let mut numbers=[0;MAX_GROUP_INODES];numbers[0]=a;numbers[1]=b;
+        Self{numbers,next:0,event}
+    }
+    fn quad(a:u32,b:u32,c:u32,d:u32,event:SessionEvent)->Self {
+        let mut numbers=[0;MAX_GROUP_INODES];numbers[0]=a;numbers[1]=b;numbers[2]=c;numbers[3]=d;
+        Self{numbers,next:0,event}
+    }
+    fn write(number:u32,bytes:usize,file:FileId,next:u64)->Self {
+        Self::one(number,SessionEvent::Written{file,bytes,next})
+    }
+    fn batch(numbers:[u32;MAX_GROUP_INODES],bytes:usize)->Self {
+        Self{numbers,next:0,event:SessionEvent::WrittenBatch{bytes}}
+    }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum ActiveConflict {
     None,
     Inode(u32),
+    Inodes([u32;MAX_GROUP_INODES],usize),
     Namespace,
     All,
+}
+impl ActiveConflict {
+    pub(crate) fn blocks_inode(&self,inode:u32)->bool {
+        match self {
+            Self::None=>false,
+            Self::Inode(n)=>*n==inode,
+            Self::Inodes(list,count)=>list[..*count].contains(&inode),
+            Self::Namespace|Self::All=>true,
+        }
+    }
 }
 enum State {
     Sync(MuxPort,FileId,u32,bool),
@@ -53,6 +83,7 @@ enum State {
     Truncating(crate::Truncate<MuxPort>,u32,u64,FileId),
     ChangingMode(super::chmod::Chmod<MuxPort>,u32,FileId),
     Appending(crate::Append<MuxPort>,u32,usize,FileId,u64),
+    WritingBatch(crate::Append<MuxPort>,[u32;MAX_GROUP_INODES],usize),
     Renaming(crate::Rename<MuxPort>,[u32;2],FileId),
     Linking(crate::Link<MuxPort>,[u32;2],FileId),
     Unlinking(crate::Unlink<MuxPort>,u32,FileId),
@@ -68,7 +99,7 @@ enum State {
     Resolving(super::resolve::Resolve<MuxPort>),
     Failed,
 }
-pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},WrittenBatch{bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {
     mux:Mux<D>,
     read_ahead:readahead::History,
@@ -331,6 +362,124 @@ impl<D:BlockDevice> WriteSession<D> {
         s.active_conflict=ActiveConflict::Inode(number);
         Ok(())
     }
+    /// Stage and commit multi-run writes across one or more open regular files
+    /// in a single JBD2 transaction (`1 FLUSH + 1 FUA` on NVMe, `2 FLUSH` non-FUA).
+    pub fn write_batch(
+        &mut self,
+        entries: Vec<crate::owner::WriteBatchEntry>,
+        seconds: u64,
+        ns: u32,
+    ) -> Result<(), Error> {
+        let s = &mut self.session;
+        if !matches!(s.state, State::Idle) {
+            return Err(Error::State);
+        }
+        if entries.is_empty() || seconds > 0x7fffffff || ns >= 1_000_000_000 {
+            return Err(Error::Unsupported);
+        }
+        let max_file_size = u64::from(u32::MAX) * 4096;
+        let mut total_bytes = 0usize;
+        let mut distinct: Vec<(u32, usize, Vec<(u64, Vec<u8>)>, Option<u64>)> = Vec::new();
+        for entry in entries {
+            let index = s.index(entry.file)?;
+            if s.kind(entry.file)? != FileKind::Regular || entry.runs.is_empty() {
+                return Err(Error::Unsupported);
+            }
+            if entry.min_size.is_some_and(|sz| sz > max_file_size) {
+                return Err(Error::Unsupported);
+            }
+            let ino = s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
+            if s.mux.demand_read_on_inode(ino) {
+                return Err(Error::State);
+            }
+            let pos = if let Some(p) = distinct.iter().position(|(n, _, _, _)| *n == ino) {
+                p
+            } else {
+                if distinct.len() >= MAX_GROUP_INODES {
+                    return Err(Error::Unsupported);
+                }
+                distinct
+                    .try_reserve(1)
+                    .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                distinct.push((ino, index, Vec::new(), None));
+                distinct.len() - 1
+            };
+            if let Some(min_sz) = entry.min_size {
+                distinct[pos].3 = Some(distinct[pos].3.map_or(min_sz, |cur| cur.max(min_sz)));
+            }
+            distinct[pos]
+                .2
+                .try_reserve(entry.runs.len())
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            for run in entry.runs {
+                if run.bytes.is_empty() {
+                    return Err(Error::Unsupported);
+                }
+                let end = run
+                    .offset
+                    .checked_add(run.bytes.len() as u64)
+                    .ok_or(Error::Unsupported)?;
+                if end > max_file_size {
+                    return Err(Error::Unsupported);
+                }
+                total_bytes = total_bytes
+                    .checked_add(run.bytes.len())
+                    .ok_or(Error::Unsupported)?;
+                if total_bytes > crate::MAX_WRITE_BYTES {
+                    return Err(Error::Unsupported);
+                }
+                distinct[pos].2.push((run.offset, run.bytes));
+            }
+        }
+        if total_bytes == 0 || distinct.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(distinct.len())
+            .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        let mut refresh_numbers = [0u32; MAX_GROUP_INODES];
+        let distinct_count = distinct.len();
+        for (slot, (ino, index, runs, min_size)) in distinct.into_iter().enumerate() {
+            let parked = s.files[index].file.as_ref().ok_or(Error::State)?;
+            let mut target_size = parked.inode.size.max(min_size.unwrap_or(0));
+            for (off, bytes) in &runs {
+                target_size = target_size.max(off.saturating_add(bytes.len() as u64));
+            }
+            let orphan = s.orphans.iter().any(|&(n, _, _)| n == ino);
+            refresh_numbers[slot] = ino;
+            items.push(super::append::BatchItem {
+                inode: parked.inode.clone(),
+                root_depth: parked.depth,
+                orphan,
+                runs,
+                target_size,
+            });
+        }
+        let (port, ranges) = s.mux.open_foreground()?;
+        let op = match crate::Append::write_group(port, ranges, items, seconds, ns) {
+            Ok(op) => op.with_group_hint(s.alloc_group_hint),
+            Err(e) => {
+                s.mux.close_foreground();
+                return Err(e);
+            }
+        };
+        for &ino in &refresh_numbers[..distinct_count] {
+            s.invalidate_data_write(ino);
+        }
+        let op = if let Some(journal) = s.journal.take() {
+            op.with_group_journal(journal)
+        } else {
+            op
+        };
+        s.state = State::WritingBatch(op, refresh_numbers, total_bytes);
+        s.active_conflict = if distinct_count == 1 {
+            ActiveConflict::Inode(refresh_numbers[0])
+        } else {
+            ActiveConflict::Inodes(refresh_numbers, distinct_count)
+        };
+        Ok(())
+    }
 }
 /// Admit a clean internal-journal volume and its root inode. No recovery writes
 /// are implicit in a read-only mount; dirty images must pass explicit recovery.
@@ -409,12 +558,8 @@ impl<D:BlockDevice> ReadSession<D> {
         // Validate the offset before transferring any ownership.
         if offset<file.inode.size&&length!=0&&offset/4096>u64::from(u32::MAX){return Err(Error::Unsupported)}
         // Enforce C5: do not start a read lane on an inode being mutated.
-        match self.active_conflict {
-            ActiveConflict::All | ActiveConflict::Namespace => return Err(Error::Io(aluminos_block::Error::Busy)),
-            ActiveConflict::Inode(mutated) if mutated == file.inode.number => {
-                return Err(Error::Io(aluminos_block::Error::Busy));
-            }
-            ActiveConflict::None | ActiveConflict::Inode(_) => {}
+        if self.active_conflict.blocks_inode(file.inode.number) {
+            return Err(Error::Io(aluminos_block::Error::Busy));
         }
         let ranges=self.mux.prepare_read_lane()?;
         let file=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
@@ -504,7 +649,7 @@ impl<D:BlockDevice> ReadSession<D> {
             if let Ok(index)=self.index(file_id) {
                 // Only refresh the parked extent cache if no mutation is currently
                 // targeting this inode.
-                let mutated = matches!(self.active_conflict, ActiveConflict::Inode(n) if n == file.inode.number);
+                let mutated = self.active_conflict.blocks_inode(file.inode.number);
                 if !mutated {
                     self.files[index].file=Some(file);
                 }
@@ -574,7 +719,7 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn metadata(&self,id:FileId)->Result<crate::Metadata,Error>{
         if matches!(self.state,State::Failed){return Err(Error::State)}
         let file=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?;
-        if matches!(self.active_conflict,ActiveConflict::Inode(n) if n==file.inode.number) {
+        if self.active_conflict.blocks_inode(file.inode.number) {
             return Err(Error::State);
         }
         Ok(file.inode.metadata())
@@ -809,7 +954,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Some(done)=>{
                     let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
                     self.orphans.retain(|&(n,_,_)|n!=number);
-                    self.after_commit(done,RefreshSet{numbers:[op.predecessor(),0,0,0],next:0,event:SessionEvent::Closed(id)})?;Ok(None)
+                    self.after_commit(done,RefreshSet::one(op.predecessor(),SessionEvent::Closed(id)))?;Ok(None)
                 },
             },
             State::DirtyFinishing(mut op,refresh)=>match op.poll()?{
@@ -904,17 +1049,17 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Creating(mut op,parent,directory)=>match op.poll(){
                 Ok(None)=>{self.state=State::Creating(op,parent,directory);Ok(None)},
-                Ok(Some(done))=>{self.after_commit(done,RefreshSet{numbers:[parent,0,0,0],next:0,event:SessionEvent::Created{directory,inode:op.inode()}})?;Ok(None)},
+                Ok(Some(done))=>{self.after_commit(done,RefreshSet::one(parent,SessionEvent::Created{directory,inode:op.inode()}))?;Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)}
             },
             State::ChangingMode(mut op,number,id)=>match op.poll(){
                 Ok(None)=>{self.state=State::ChangingMode(op,number,id);Ok(None)},
-                Ok(Some(done))=>{self.after_commit(done,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::ModeChanged(id)})?;Ok(None)},
+                Ok(Some(done))=>{self.after_commit(done,RefreshSet::one(number,SessionEvent::ModeChanged(id)))?;Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Truncating(mut op,number,size,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},
-                Ok(Some(done))=>{self.after_commit(done,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::Truncated{file:id,size}})?;Ok(None)},
+                Ok(Some(done))=>{self.after_commit(done,RefreshSet::one(number,SessionEvent::Truncated{file:id,size}))?;Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
@@ -928,11 +1073,22 @@ impl<D:BlockDevice> ReadSession<D> {
                     Err(error)
                 },
             },
+            State::WritingBatch(mut op,numbers,bytes)=>match op.poll() {
+                Ok(None)=>{self.state=State::WritingBatch(op,numbers,bytes);Ok(None)},
+                Ok(Some(done))=>{
+                    if let Some(group)=op.allocated_group(){self.alloc_group_hint=group;}
+                    self.after_commit(done,RefreshSet::batch(numbers,bytes))?;Ok(None)
+                },
+                Err(error)=>{
+                    let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}
+                    Err(error)
+                },
+            },
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
-                    let refresh=RefreshSet{numbers:[parent,op.target()?,0,0],next:0,event:SessionEvent::Unlinked{directory}};
+                    let refresh=RefreshSet::pair(parent,op.target()?,SessionEvent::Unlinked{directory});
                     self.after_commit(done,refresh)?;Ok(None)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
@@ -940,7 +1096,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Linking(mut op,parents,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Linking(op,parents,directory);Ok(None)},
                 Ok(Some(done))=>{
-                    let refresh=RefreshSet{numbers:[parents[1],op.target()?,0,0],next:0,event:SessionEvent::Linked{directory}};
+                    let refresh=RefreshSet::pair(parents[1],op.target()?,SessionEvent::Linked{directory});
                     self.after_commit(done,refresh)?;Ok(None)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
@@ -954,7 +1110,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 },
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
-                    let refresh=RefreshSet{numbers:[parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0},op.victim()],next:0,event:SessionEvent::Renamed{directory}};
+                    let refresh=RefreshSet::quad(parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0},op.victim(),SessionEvent::Renamed{directory});
                     self.after_commit(done,refresh)?;Ok(None)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},

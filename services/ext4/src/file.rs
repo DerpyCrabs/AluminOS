@@ -500,14 +500,14 @@ impl<D:BlockDevice> ReadHandle<D> {
 
 #[path="session.rs"]
 pub(crate) mod session;
-pub use session::{ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent};
+pub use session::{MAX_GROUP_INODES,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent};
 
 #[path="overwrite.rs"]
 mod overwrite;
 pub use overwrite::Overwrite;
 
 #[path="append.rs"]
-mod append;
+pub(crate) mod append;
 pub use append::Append;
 
 #[path="namespace.rs"]

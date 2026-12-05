@@ -6,7 +6,7 @@
 //! multiple extents, while single-block fragmentation and splitting already-deep
 //! trees remain explicit unsupported operations.
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limit};
@@ -39,11 +39,87 @@ extern "C" fn alloc_valid(owner:*mut c_void,block:u64,count:u32)->c_int {
     let view=unsafe{&*owner.cast::<AllocationView<'_>>()};
     i32::from(view.ranges.permits_data(block,count)&&view.tail.is_none_or(|n|n<block||n>=block+u64::from(count))&&view.nodes.iter().all(|&n|n<block||n>=block+u64::from(count))&&!overlaps_data(view.data_runs,block,count)&&view.metadata.iter().all(|b|b.block<block||b.block>=block+u64::from(count)))
 }
+pub(crate) struct BatchItem {
+    pub(crate) inode: Inode,
+    pub(crate) root_depth: u32,
+    pub(crate) orphan: bool,
+    pub(crate) runs: Vec<(u64, Vec<u8>)>,
+    pub(crate) target_size: u64,
+}
+fn normalize_runs(runs: Vec<(u64, Vec<u8>)>) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+    if runs.len() <= 1 {
+        return Ok(runs);
+    }
+    let strictly_sorted_disjoint = runs.windows(2).all(|w| {
+        w[0].0
+            .checked_add(w[0].1.len() as u64)
+            .is_some_and(|end| end < w[1].0)
+    });
+    if strictly_sorted_disjoint {
+        return Ok(runs);
+    }
+    let mut map: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for (offset, data) in runs {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(Error::Unsupported)?;
+        let mut keys = Vec::new();
+        if let Some((&prev_start, prev_buf)) = map.range(..=offset).next_back() {
+            if prev_start.saturating_add(prev_buf.len() as u64) >= offset {
+                keys.push(prev_start);
+            }
+        }
+        for (&k, _) in map.range((offset.saturating_add(1))..=end) {
+            keys.push(k);
+        }
+        if keys.is_empty() {
+            map.insert(offset, data);
+            continue;
+        }
+        let mut merged_start = offset;
+        let mut merged_end = end;
+        let mut removed = Vec::new();
+        removed
+            .try_reserve_exact(keys.len())
+            .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        for k in keys {
+            if let Some(buf) = map.remove(&k) {
+                merged_start = merged_start.min(k);
+                merged_end = merged_end.max(k.saturating_add(buf.len() as u64));
+                removed.push((k, buf));
+            }
+        }
+        let merged_len = usize::try_from(merged_end - merged_start).map_err(|_| Error::Unsupported)?;
+        if merged_len > crate::MAX_WRITE_BYTES {
+            return Err(Error::Unsupported);
+        }
+        let mut merged = Vec::new();
+        merged
+            .try_reserve_exact(merged_len)
+            .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        merged.resize(merged_len, 0);
+        for (k, buf) in removed {
+            let rel = (k - merged_start) as usize;
+            merged[rel..rel + buf.len()].copy_from_slice(&buf);
+        }
+        let rel = (offset - merged_start) as usize;
+        merged[rel..rel + data.len()].copy_from_slice(&data);
+        map.insert(merged_start, merged);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(map.len())
+        .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+    for pair in map {
+        out.push(pair);
+    }
+    Ok(out)
+}
 pub struct Append<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,input:Vec<u8>,seconds:u64,ns:u32,
-    stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
+    stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,effective_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
-    group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
+    group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,total_allocated:u32,fragmented:bool,
+    current_orphan:bool,extra_runs:Vec<(u64,Vec<u8>)>,extra_run_idx:usize,remaining_items:Vec<BatchItem>,item_idx:usize,max_data_blocks:usize,
     journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
     data_runs:Vec<DataRun>,data_block_count:usize,data_pending:Vec<(u64,u32)>,data_run_index:usize,data_run_offset:usize,data_depth:usize,data_max_blocks:usize,
 }
@@ -76,18 +152,199 @@ impl<D:BlockDevice> ReadHandle<D> {
         if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
         let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,consumed:0,tail:None,
+        let effective_size=r.inode.size;
+        Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,effective_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
-            superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
-            fragmented:false,journal:None,blocks:Vec::new(),open:None,commit:None,
+            superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,total_allocated:0,
+            fragmented:false,current_orphan:false,extra_runs:Vec::new(),extra_run_idx:0,remaining_items:Vec::new(),item_idx:0,max_data_blocks:crate::MAX_WRITE_BYTES/4096+2,
+            journal:None,blocks:Vec::new(),open:None,commit:None,
             data_runs:Vec::new(),data_block_count:0,data_pending:Vec::new(),data_run_index:0,data_run_offset:0,data_depth:0,data_max_blocks:0})
     }
 }
 impl<D:BlockDevice> Append<D> {
+    fn needs_gap(inode:&Inode,first_start:u64,first_len:usize,has_more_runs:bool,target_size:u64)->bool {
+        first_start>inode.size
+            ||(target_size>inode.size
+                &&(has_more_runs||target_size>first_start.saturating_add(first_len as u64)))
+    }
+    /// Stage multi-run writes across one or more distinct regular inodes into
+    /// a single JBD2 transaction (`1 FLUSH + 1 FUA` on NVMe, `2 FLUSH` non-FUA).
+    pub(crate) fn write_group(
+        device: D,
+        ranges: ReservedRanges,
+        mut items: Vec<BatchItem>,
+        seconds: u64,
+        ns: u32,
+    ) -> Result<Self, Error> {
+        if device.geometry().read_only || !device.supports_flush() {
+            return Err(Error::Unsupported);
+        }
+        if items.is_empty() || items.len() > crate::MAX_GROUP_INODES || seconds > 0x7fffffff || ns >= 1_000_000_000 {
+            return Err(Error::Unsupported);
+        }
+        let max_file_size = u64::from(u32::MAX) * 4096;
+        let mut total_bytes = 0usize;
+        let mut total_runs = 0usize;
+        for i in 0..items.len() {
+            for j in 0..i {
+                if items[i].inode.number == items[j].inode.number {
+                    return Err(Error::State);
+                }
+            }
+            let item = &mut items[i];
+            if item.runs.is_empty()
+                || item.target_size > max_file_size
+                || item.target_size < item.inode.size
+                || item.inode.mode & 0xf000 != 0x8000
+            {
+                return Err(Error::Unsupported);
+            }
+            let mut max_end = item.inode.size;
+            for (off, bytes) in &item.runs {
+                if bytes.is_empty() {
+                    return Err(Error::Unsupported);
+                }
+                let end = off.checked_add(bytes.len() as u64).ok_or(Error::Unsupported)?;
+                if end > max_file_size {
+                    return Err(Error::Unsupported);
+                }
+                max_end = max_end.max(end);
+                total_bytes = total_bytes.checked_add(bytes.len()).ok_or(Error::Unsupported)?;
+                if total_bytes > crate::MAX_WRITE_BYTES {
+                    return Err(Error::Unsupported);
+                }
+            }
+            item.target_size = item.target_size.max(max_end);
+            let raw_runs = core::mem::take(&mut item.runs);
+            item.runs = normalize_runs(raw_runs)?;
+            total_runs = total_runs.saturating_add(item.runs.len());
+        }
+        if total_bytes == 0 {
+            return Err(Error::Unsupported);
+        }
+        let capacity = device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(5).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        let mut first = items.remove(0);
+        let (start, input) = first.runs.remove(0);
+        let extra_runs = first.runs;
+        let gap = Self::needs_gap(&first.inode, start, input.len(), !extra_runs.is_empty(), first.target_size);
+        let logical = u32::try_from(if gap { first.inode.size / 4096 } else { start / 4096 })
+            .map_err(|_| Error::Unsupported)?;
+        let effective_size = first.inode.size;
+        let max_data_blocks = (crate::MAX_WRITE_BYTES / 4096)
+            .saturating_add((total_runs.saturating_mul(2).saturating_add(items.len()).saturating_add(2)).min(128));
+        Ok(Append {
+            device: Some(device),
+            inode: first.inode,
+            ranges,
+            input,
+            seconds,
+            ns,
+            stage: 0,
+            expected: 0,
+            capacity,
+            logical,
+            start,
+            gap,
+            target_size: first.target_size,
+            effective_size,
+            consumed: 0,
+            tail: None,
+            root_depth: first.root_depth,
+            depth: first.root_depth,
+            parent: 0,
+            limit: 1u64 << 32,
+            nodes,
+            leaf: Vec::new(),
+            leaf_block: None,
+            superpage: Vec::new(),
+            descriptor: Vec::new(),
+            prepared: None,
+            metadata: Vec::new(),
+            allocation_count: 0,
+            group: 0,
+            group_hint: 0,
+            groups_scanned: 0,
+            last_allocated_group: None,
+            groups: 0,
+            descriptor_block: None,
+            bitmap_block: 0,
+            physical: 0,
+            allocated: 0,
+            total_allocated: 0,
+            fragmented: false,
+            current_orphan: first.orphan,
+            extra_runs,
+            extra_run_idx: 0,
+            remaining_items: items,
+            item_idx: 0,
+            max_data_blocks,
+            journal: None,
+            blocks: Vec::new(),
+            open: None,
+            commit: None,
+            data_runs: Vec::new(),
+            data_block_count: 0,
+            data_pending: Vec::new(),
+            data_run_index: 0,
+            data_run_offset: 0,
+            data_depth: 0,
+            data_max_blocks: 0,
+        })
+    }
     pub(crate) fn with_group_hint(mut self,hint:u32)->Self{self.group_hint=hint;self}
     pub(crate) fn allocated_group(&self)->Option<u32>{self.last_allocated_group}
-    pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.journal=Some((journal,orphan));self}
+    pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.current_orphan=orphan;self.journal=Some((journal,orphan));self}
+    pub(crate) fn with_group_journal(mut self,journal:super::JournalLease)->Self{self.journal=Some((journal,self.current_orphan));self}
     pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
+    fn staged_block_mut(&mut self,block:u64)->Option<&mut [u8]> {
+        for run in &mut self.data_runs {
+            let blocks=(run.bytes.len()/4096) as u64;
+            if block>=run.start_block&&block<run.start_block+blocks {
+                let idx=(block-run.start_block) as usize;
+                return Some(&mut run.bytes[idx*4096..(idx+1)*4096]);
+            }
+        }
+        None
+    }
+    fn load_next_item(&mut self)->Result<(),Error> {
+        let mut item=core::mem::replace(
+            &mut self.remaining_items[self.item_idx],
+            BatchItem{inode:self.inode.clone(),root_depth:0,orphan:false,runs:Vec::new(),target_size:0},
+        );
+        self.item_idx+=1;
+        let (start,input)=item.runs.remove(0);
+        let extra_runs=item.runs;
+        let gap=Self::needs_gap(&item.inode,start,input.len(),!extra_runs.is_empty(),item.target_size);
+        let logical=u32::try_from(if gap{item.inode.size/4096}else{start/4096}).map_err(|_|Error::Unsupported)?;
+        self.inode=item.inode;
+        self.current_orphan=item.orphan;
+        self.effective_size=self.inode.size;
+        self.target_size=item.target_size;
+        self.start=start;
+        self.input=input;
+        self.extra_runs=extra_runs;
+        self.extra_run_idx=0;
+        self.consumed=0;
+        self.gap=gap;
+        self.logical=logical;
+        self.tail=None;
+        self.root_depth=item.root_depth;
+        self.depth=item.root_depth;
+        self.parent=0;
+        self.limit=1u64<<32;
+        self.nodes.clear();
+        self.leaf.clear();
+        self.leaf_block=None;
+        self.descriptor.clear();
+        self.descriptor_block=None;
+        self.allocated=0;
+        self.allocation_count=0;
+        self.groups_scanned=0;
+        self.fragmented=false;
+        self.map(owned(&self.inode.root)?)
+    }
     fn submit(&mut self,block:u64,stage:u8)->Result<(),Error> {
         if let Some(staged)=self.metadata.iter().find(|b|b.block==block){
             self.prepared=Some(owned(&staged.bytes)?);
@@ -138,7 +395,7 @@ impl<D:BlockDevice> Append<D> {
             },
             1=>{
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();
-                let file_blocks=self.inode.size.div_ceil(4096);
+                let file_blocks=self.effective_size.div_ceil(4096);
                 if u64::from(self.logical)>=file_blocks{return Err(Error::Unsupported)}
                 let byte_off=((self.start+self.consumed as u64)%4096) as usize;
                 let rem=self.input.len()-self.consumed;
@@ -152,7 +409,20 @@ impl<D:BlockDevice> Append<D> {
                     let take=extent_rem.min(remaining_file_blocks).min(full_blocks);
                     let count=u32::try_from(take).map_err(|_|Error::Unsupported)?;
                     if count==0{return Err(Error::Corrupt);}
-                    self.push_data_run(output[0],count,0,count as usize*4096)?;
+                    if !overlaps_data(&self.data_runs,output[0],count) {
+                        self.push_data_run(output[0],count,0,count as usize*4096)?;
+                    } else if let Some(dst)=self.staged_block_mut(output[0]) {
+                        dst.copy_from_slice(&self.input[self.consumed..self.consumed+4096]);
+                        self.consumed+=4096;
+                    } else {
+                        self.push_data_run(output[0],1,0,4096)?;
+                    }
+                    self.stage=14;
+                    Ok(())
+                }else if let Some(dst)=self.staged_block_mut(output[0]) {
+                    let count=(4096-byte_off).min(rem);
+                    dst[byte_off..byte_off+count].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
+                    self.consumed+=count;
                     self.stage=14;
                     Ok(())
                 }else{
@@ -170,7 +440,7 @@ impl<D:BlockDevice> Append<D> {
     }
     fn push_data_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error> {
         if bytes.len()!=4096||overlaps_data(&self.data_runs,block,1)||self.metadata.iter().any(|b|b.block==block){return Err(Error::Corrupt);}
-        if self.data_block_count>=crate::MAX_WRITE_BYTES/4096+2{return Err(Error::Unsupported);}
+        if self.data_block_count>=self.max_data_blocks{return Err(Error::Unsupported);}
         if let Some(last)=self.data_runs.last_mut().filter(|r|r.start_block+(r.bytes.len()/4096) as u64==block) {
             last.bytes.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             last.bytes.extend_from_slice(bytes);
@@ -189,7 +459,7 @@ impl<D:BlockDevice> Append<D> {
         if byte_offset>total_bytes||input_len>total_bytes-byte_offset||input_len>self.input.len()-self.consumed{return Err(Error::Corrupt);}
         let end_block=start_block.checked_add(u64::from(count)).ok_or(Error::Corrupt)?;
         if overlaps_data(&self.data_runs,start_block,count)||self.metadata.iter().any(|b|b.block>=start_block&&b.block<end_block){return Err(Error::Corrupt);}
-        if self.data_block_count.saturating_add(blocks)>crate::MAX_WRITE_BYTES/4096+2{return Err(Error::Unsupported);}
+        if self.data_block_count.saturating_add(blocks)>self.max_data_blocks{return Err(Error::Unsupported);}
         let src=&self.input[self.consumed..self.consumed+input_len];
         if let Some(last)=self.data_runs.last_mut().filter(|r|r.start_block+(r.bytes.len()/4096) as u64==start_block) {
             let base=last.bytes.len();
@@ -255,7 +525,20 @@ impl<D:BlockDevice> Append<D> {
         Ok(())
     }
     fn advance(&mut self)->Result<(),Error>{
-        if self.consumed==self.input.len(){return self.submit(self.inode.disk_block,6)}
+        if self.consumed>0 {
+            self.effective_size=self.effective_size.max(self.start.saturating_add(self.consumed as u64));
+        }
+        if self.consumed==self.input.len(){
+            if self.extra_run_idx<self.extra_runs.len() {
+                let (next_start,next_bytes)=core::mem::take(&mut self.extra_runs[self.extra_run_idx]);
+                self.extra_run_idx+=1;
+                self.start=next_start;
+                self.input=next_bytes;
+                self.consumed=0;
+            }else{
+                return self.submit(self.inode.disk_block,6);
+            }
+        }
         self.logical=u32::try_from((self.start+self.consumed as u64)/4096).map_err(|_|Error::Unsupported)?;
         self.root_depth=u32::from(u16::from_le_bytes(self.inode.root[6..8].try_into().unwrap()));
         self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
@@ -371,8 +654,13 @@ impl<D:BlockDevice> Append<D> {
                 let offset=self.inode.disk_offset;if data[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt);}
                 let root=&self.inode.root[..];
                 let mut dirty=[0u8;1024];
-                if let Some((journal,_))=&self.journal{status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.superpage[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;}
-                let orphan=self.journal.as_ref().is_some_and(|(_,orphan)|*orphan);
+                let has_more_items=self.item_idx<self.remaining_items.len();
+                if let Some((journal,_))=&self.journal{
+                    if self.current_orphan||!has_more_items {
+                        status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.superpage[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
+                    }
+                }
+                let orphan=self.journal.is_some()&&self.current_orphan;
                 let resize=if orphan{aluminos_ext4_orphan_grow}else{aluminos_ext4_inode_grow};
                 let superblock=if orphan{&dirty[..]}else{&self.superpage[1024..2048]};
                 let mut remaining_allocated=self.allocated;
@@ -382,18 +670,25 @@ impl<D:BlockDevice> Append<D> {
                     remaining_allocated-=step;
                     if remaining_allocated==0{break;}
                 }
+                self.total_allocated=self.total_allocated.checked_add(self.allocated).ok_or(Error::Unsupported)?;
+                self.metadata_block(self.inode.disk_block,&data)?;
+                if has_more_items {
+                    self.load_next_item()?;
+                    return Ok(None);
+                }
                 if self.journal.is_some(){self.superpage[1024..2048].copy_from_slice(&dirty);}
 
-                if self.allocated!=0 {
+                if self.total_allocated!=0 {
                     let superpage=core::mem::take(&mut self.superpage);self.final_metadata_block(0,&superpage)?;
                 }
-                self.final_metadata_block(self.inode.disk_block,&data)?;
                 let device=self.device.as_ref().ok_or(Error::State)?;
                 let depth=device.queue_depth().min(32);
                 let max_blocks=(device.max_transfer_sectors()/8) as usize;
                 if depth==0||max_blocks==0{return Err(Error::Unsupported);}
                 let use_ordered=self.data_block_count>SMALL_JOURNAL_DATA_BLOCKS
                     ||self.data_block_count+self.metadata.len()>64;
+                self.extra_runs=Vec::new();
+                self.remaining_items=Vec::new();
                 if use_ordered {
                     self.coalesce_data_runs()?;
                     self.data_pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;

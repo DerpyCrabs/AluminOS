@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Lossless reporting across the filesystem/native boundary. Effective grants
 //! come from the provider's authorization check, not from these stat attributes.
+use aluminos_acpi::host::Host;
 use aluminos_native_services::{self as native, Error, FileKind, Metadata, Permissions, CreationPermissions, StoredMetadata, Timestamp};
+const MAX_EXT4_FILE_SIZE: u64 = u64::from(u32::MAX) * 4096;
 pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Permissions) -> native::Result<Metadata> {
     let kind = match source.mode & 0xf000 { 0x8000 => FileKind::Regular, 0x4000 => FileKind::Directory, 0xa000 => FileKind::Symlink, _ => return Err(Error::Unsupported) };
     let time = |value: aluminos_ext4::Timestamp| {
@@ -122,7 +124,17 @@ impl<'c,'h> Mount<'c,'h>{
         let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,true)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
         let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
-        parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)
+        let target=if !directory&&crate::file_cache::has_any_pending(){
+            parent.relative_metadata_checked(name,false,aluminos_ext4::OpenAccess{requested:0,..access}).ok()
+        }else{None};
+        parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)?;
+        if let Some(stat)=target {
+            if stat.mode&0xf000==0x8000&&stat.links<=1 {
+                let _mask=crate::ext4_channel::Mask::new(self.channel.host());
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode));
+            }
+        }
+        Ok(())
     }
     pub fn relative_remove(&self,parent:&File<'c,'h>,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
         if !self.maximum.write||parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
@@ -130,7 +142,17 @@ impl<'c,'h> Mount<'c,'h>{
         let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,false)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
-        parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)
+        let target=if !directory&&crate::file_cache::has_any_pending(){
+            parent.relative_metadata_checked(name,false,aluminos_ext4::OpenAccess{requested:0,..access}).ok()
+        }else{None};
+        parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)?;
+        if let Some(stat)=target {
+            if stat.mode&0xf000==0x8000&&stat.links<=1 {
+                let _mask=crate::ext4_channel::Mask::new(self.channel.host());
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode));
+            }
+        }
+        Ok(())
     }
     /// None selects an absolute path; Some anchors a relative path at an owned
     /// directory. Both parents are pinned before one checked owner transaction.
@@ -149,7 +171,20 @@ impl<'c,'h> Mount<'c,'h>{
             None=>self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access),
         };
         let source=open(source,old_prefix).map_err(error)?;let destination=open(destination,new_prefix).map_err(error)?;
-        source.rename_checked(old_name,&destination,new_name,seconds,nanos,access).map_err(error)
+        let (src_stat,victim_stat)=if crate::file_cache::has_any_pending(){
+            let stat_access=aluminos_ext4::OpenAccess{requested:0,..access};
+            (source.relative_metadata_checked(old_name,false,stat_access).ok(),
+             destination.relative_metadata_checked(new_name,false,stat_access).ok())
+        }else{(None,None)};
+        source.rename_checked(old_name,&destination,new_name,seconds,nanos,access).map_err(error)?;
+        if let Some(victim)=victim_stat {
+            let same=src_stat.is_some_and(|s|s.inode==victim.inode);
+            if !same&&victim.mode&0xf000==0x8000&&victim.links<=1 {
+                let _mask=crate::ext4_channel::Mask::new(self.channel.host());
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.channel.mount_id(),victim.inode));
+            }
+        }
+        Ok(())
     }
     fn grants(&self,stat:aluminos_ext4::Metadata)->Permissions{
         let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
@@ -157,13 +192,23 @@ impl<'c,'h> Mount<'c,'h>{
     }
     pub fn path_metadata(&self,path:&str,follow:bool)->native::Result<Metadata>{
         let stat=self.channel.path_metadata_checked(self.thread,None,path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0}).map_err(error)?;
-        metadata(stat,self.storage,self.grants(stat))
+        let mut meta=metadata(stat,self.storage,self.grants(stat))?;
+        if meta.kind==FileKind::Regular&&crate::file_cache::has_any_pending() {
+            let _mask=crate::ext4_channel::Mask::new(self.channel.host());
+            meta.length=crate::file_cache::effective_size(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode),meta.length);
+        }
+        Ok(meta)
     }
     pub fn relative_metadata(&self,parent:&File<'c,'h>,path:&str,follow:bool)->native::Result<Metadata>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
         parent.directory_authority(false)?;
         let stat=parent.inner.relative_metadata_checked(path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0}).map_err(error)?;
-        metadata(stat,self.storage,self.grants(stat))
+        let mut meta=metadata(stat,self.storage,self.grants(stat))?;
+        if meta.kind==FileKind::Regular&&crate::file_cache::has_any_pending() {
+            let _mask=crate::ext4_channel::Mask::new(self.channel.host());
+            meta.length=crate::file_cache::effective_size(crate::file_cache::InodeKey::new(self.channel.mount_id(),stat.inode),meta.length);
+        }
+        Ok(meta)
     }
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let inner=result.map_err(error)?;
@@ -254,7 +299,10 @@ impl<'c, 'h> File<'c, 'h> {
         let errseq_seen = if kind == FileKind::Regular {
             let _mask = crate::ext4_channel::Mask::new(inner.host());
             let key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-            if stat.size == 0 && !crate::file_cache::is_dirty(key) {
+            if stat.size == 0
+                && !crate::file_cache::is_dirty(key)
+                && !crate::file_cache::is_writeback_in_flight(key)
+            {
                 crate::file_cache::discard(key);
             }
             crate::file_cache::on_open(key);
@@ -340,7 +388,17 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn remove(&self, name: &str, directory: bool, now: Timestamp) -> native::Result<()> {
         self.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
-        self.inner.remove(name,directory,seconds,nanos).map_err(error)
+        let target=if !directory&&crate::file_cache::has_any_pending(){
+            self.inner.relative_metadata(name,false).ok()
+        }else{None};
+        self.inner.remove(name,directory,seconds,nanos).map_err(error)?;
+        if let Some(stat)=target {
+            if stat.mode&0xf000==0x8000&&stat.links<=1 {
+                let _mask=crate::ext4_channel::Mask::new(self.inner.host());
+                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.mount_id,stat.inode));
+            }
+        }
+        Ok(())
     }
     pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, now: Timestamp) -> native::Result<()> {
         self.directory_authority(true)?; destination.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
@@ -356,13 +414,20 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn metadata(&self) -> native::Result<Metadata> {
         let mut meta = metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions)?;
-        if self.kind == FileKind::Regular && crate::file_cache::has_any_dirty() {
+        if self.kind == FileKind::Regular && crate::file_cache::has_any_pending() {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
             meta.length = crate::file_cache::effective_size(self.cache_key(), meta.length);
         }
         Ok(meta)
     }
-    pub fn opened_size(&self) -> u64 { self.inner.opened_metadata().size }
+    pub fn opened_size(&self) -> u64 {
+        let disk = self.inner.opened_metadata().size;
+        if self.kind == FileKind::Regular && crate::file_cache::has_any_pending() {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            return crate::file_cache::effective_size(self.cache_key(), disk);
+        }
+        disk
+    }
     pub fn opened_kind(&self) -> FileKind { self.kind }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
@@ -386,10 +451,9 @@ impl<'c, 'h> File<'c, 'h> {
         if cached.hit {
             return Ok(cached.bytes);
         }
-        // On a small positional miss inside a single 64 KiB folio of a larger
-        // file, read-around up to the remaining file bytes (capped at 64 KiB)
-        // so subsequent sequential reads hit on the client CPU with zero ext4
-        // IPC, without ever over-allocating 64 KiB for tiny files.
+        // On a clean positional miss inside a single 64 KiB folio, read-around
+        // up to the remaining file bytes (capped at 64 KiB) so subsequent
+        // sequential reads hit on the client CPU with zero ext4 IPC.
         let folio_bytes = crate::file_cache::FOLIO_BYTES as u64;
         let folio_idx = offset / folio_bytes;
         let folio_base = folio_idx * folio_bytes;
@@ -398,17 +462,19 @@ impl<'c, 'h> File<'c, 'h> {
         let folio_want = known_size
             .saturating_sub(folio_base)
             .min(folio_bytes) as usize;
-        if rel == 0 && output.len() >= folio_want && output.len() <= crate::file_cache::FOLIO_BYTES {
+        if !cached.has_dirty
+            && rel == 0
+            && output.len() >= folio_want
+            && output.len() <= crate::file_cache::FOLIO_BYTES
+        {
             let got = self.inner.read_at(offset, output).map_err(error)?;
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-            if cached.has_dirty {
-                if got > 0 {
-                    crate::file_cache::overlay_dirty(key, offset, &mut output[..got]);
-                }
-            } else if got > 0 && got <= crate::file_cache::FOLIO_BYTES {
+            let (final_len, can_cache_clean) =
+                crate::file_cache::finish_read_miss(key, offset, output, got, cached.generation);
+            if can_cache_clean && final_len > 0 && final_len <= crate::file_cache::FOLIO_BYTES {
                 let mut exact = alloc::vec::Vec::new();
-                if exact.try_reserve_exact(got).is_ok() {
-                    exact.extend_from_slice(&output[..got]);
+                if exact.try_reserve_exact(final_len).is_ok() {
+                    exact.extend_from_slice(&output[..final_len]);
                     crate::file_cache::put_clean_folio_if_gen(
                         key,
                         folio_idx,
@@ -417,10 +483,15 @@ impl<'c, 'h> File<'c, 'h> {
                     );
                 }
             }
-            return Ok(got);
+            return Ok(final_len);
         }
-        if folio_want > output.len() && rel.saturating_add(output.len()) <= crate::file_cache::FOLIO_BYTES {
-            let alloc_len = folio_want.max(rel.saturating_add(output.len())).min(crate::file_cache::FOLIO_BYTES);
+        if !cached.has_dirty
+            && folio_want > output.len()
+            && rel.saturating_add(output.len()) <= crate::file_cache::FOLIO_BYTES
+        {
+            let alloc_len = folio_want
+                .max(rel.saturating_add(output.len()))
+                .min(crate::file_cache::FOLIO_BYTES);
             let mut buf = {
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                 let mut v = alloc::vec::Vec::new();
@@ -434,89 +505,270 @@ impl<'c, 'h> File<'c, 'h> {
             if let Some(mut folio) = buf.take() {
                 let got = self.inner.read_at(folio_base, &mut folio).map_err(error)?;
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                folio.truncate(got);
-                let effective_len = match cached.logical_size {
-                    Some(sz) if sz > folio_base => {
-                        let need = (sz - folio_base).min(folio_bytes) as usize;
-                        if need > folio.len() {
-                            folio.resize(need, 0);
-                        } else {
-                            folio.truncate(need);
-                        }
-                        folio.len()
-                    }
-                    Some(_) => 0,
-                    None => got,
-                };
-                if !cached.has_dirty {
+                let (effective_len, can_cache_clean) = crate::file_cache::finish_read_miss(
+                    key,
+                    folio_base,
+                    &mut folio,
+                    got,
+                    cached.generation,
+                );
+                folio.truncate(effective_len);
+                let avail = folio.len().saturating_sub(rel);
+                let copy = output.len().min(avail);
+                if copy > 0 {
+                    output[..copy].copy_from_slice(&folio[rel..rel + copy]);
+                }
+                if can_cache_clean {
                     if folio.capacity() > folio.len().saturating_add(4096) {
                         folio.shrink_to_fit();
                     }
                     let arc = alloc::sync::Arc::new(folio);
-                    let avail = arc.len().saturating_sub(rel);
-                    let copy = output.len().min(avail);
-                    if copy > 0 {
-                        output[..copy].copy_from_slice(&arc[rel..rel + copy]);
-                    }
                     crate::file_cache::put_clean_folio_if_gen(key, folio_idx, arc, cached.generation);
-                    return Ok(copy);
-                } else {
-                    let avail = effective_len.saturating_sub(rel);
-                    let copy = output.len().min(avail);
-                    if copy > 0 {
-                        output[..copy].copy_from_slice(&folio[rel..rel + copy]);
-                        crate::file_cache::overlay_dirty(key, offset, &mut output[..copy]);
-                    }
-                    return Ok(copy);
                 }
+                return Ok(copy);
             }
         }
         let got = self.inner.read_at(offset, output).map_err(error)?;
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-        let final_len = match cached.logical_size {
-            Some(sz) if sz > offset => {
-                let want = output.len().min((sz - offset) as usize);
-                if want > got {
-                    output[got..want].fill(0);
-                }
-                want
-            }
-            Some(_) => 0,
-            None => got,
-        };
-        if cached.has_dirty && final_len > 0 {
-            crate::file_cache::overlay_dirty(key, offset, &mut output[..final_len]);
-        }
+        let (final_len, _) =
+            crate::file_cache::finish_read_miss(key, offset, output, got, cached.generation);
         Ok(final_len)
     }
+
+    fn wait_for_writeback(&self) {
+        let key = self.cache_key();
+        while {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            crate::file_cache::is_writeback_in_flight(key)
+        } {
+            self.inner.notify_owner();
+            self.inner.thread().yield_now();
+        }
+    }
+
+    fn flush_plan(&self, plan: crate::file_cache::WritebackPlan) -> native::Result<()> {
+        let key = plan.key;
+        let seconds = plan.mtime_secs;
+        let nanos = plan.mtime_nanos;
+        let map_fs_err = |e: aluminos_ext4::Error| match e {
+            aluminos_ext4::Error::NoSpace => aluminos_filesystem::Error::NoSpace,
+            aluminos_ext4::Error::Io(aluminos_block::Error::ReadOnly) => {
+                aluminos_filesystem::Error::ReadOnly
+            }
+            _ => aluminos_filesystem::Error::Io,
+        };
+        let mut res: Result<(), aluminos_filesystem::Error> = Ok(());
+        let mut disk_size = self.inner.metadata().map_or(0, |m| m.size);
+        if let Some(sz) = plan.pre_truncate {
+            if sz != disk_size {
+                if let Err(e) = self.inner.truncate(sz, seconds, nanos) {
+                    res = Err(map_fs_err(e));
+                } else {
+                    disk_size = sz;
+                }
+            }
+        }
+        if res.is_ok() {
+            if !plan.runs.is_empty() {
+                // Commit all runs + optional sparse final_size in ONE JBD2 transaction.
+                let min_size = plan.final_size.filter(|&sz| sz > disk_size);
+                match self.inner.write_batch(&plan.runs, min_size, seconds, nanos) {
+                    Ok(_) => {}
+                    Err(aluminos_ext4::Error::Unsupported) => {
+                        // Fallback for layouts where a combined multi-run batch hits
+                        // per-transaction extent limits: flush runs individually.
+                        let mut max_end = disk_size;
+                        for (base, bytes) in &plan.runs {
+                            let mut done = 0usize;
+                            while done < bytes.len() {
+                                let take = (bytes.len() - done).min(aluminos_ext4::MAX_WRITE_BYTES);
+                                match self.inner.write(
+                                    Some(base.saturating_add(done as u64)),
+                                    &bytes[done..done + take],
+                                    seconds,
+                                    nanos,
+                                ) {
+                                    Ok((n, _)) if n > 0 => done += n,
+                                    Err(e) => {
+                                        res = Err(map_fs_err(e));
+                                        break;
+                                    }
+                                    _ => {
+                                        res = Err(aluminos_filesystem::Error::Io);
+                                        break;
+                                    }
+                                }
+                            }
+                            if res.is_err() {
+                                break;
+                            }
+                            max_end = max_end.max(base.saturating_add(bytes.len() as u64));
+                        }
+                        if res.is_ok() {
+                            if let Some(final_sz) = plan.final_size {
+                                if final_sz > max_end {
+                                    if let Err(e) = self.inner.truncate(final_sz, seconds, nanos) {
+                                        res = Err(map_fs_err(e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        res = Err(map_fs_err(e));
+                    }
+                }
+            } else if let Some(final_sz) = plan.final_size {
+                if final_sz > disk_size {
+                    if let Err(e) = self.inner.truncate(final_sz, seconds, nanos) {
+                        res = Err(map_fs_err(e));
+                    }
+                }
+            }
+        }
+        {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            crate::file_cache::finish_writeback(key, res);
+            drop(plan);
+        }
+        res.map_err(|e| match e {
+            aluminos_filesystem::Error::NoSpace => Error::NoSpace,
+            aluminos_filesystem::Error::ReadOnly => Error::ReadOnly,
+            _ => Error::Io,
+        })
+    }
+
     pub fn write(&self, position: native::WritePosition, input: &[u8], now: Timestamp) -> native::Result<native::WriteResult> {
         if !self.access.writable() { return Err(Error::Denied) }
         let offset = match position { native::WritePosition::At(offset) => Some(offset), native::WritePosition::Append => None };
         if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
+        if now.seconds as u64 > 0x7fffffff { return Err(Error::Unsupported) }
         let count = input.len().min(aluminos_ext4::MAX_WRITE_BYTES);
         if let Some(offset) = offset {
-            offset.checked_add(count as u64).filter(|&n| n <= i64::MAX as u64).ok_or(Error::Overflow)?;
+            let end = offset.checked_add(count as u64).filter(|&n| n <= i64::MAX as u64).ok_or(Error::Overflow)?;
+            if end > MAX_EXT4_FILE_SIZE { return Err(Error::Unsupported) }
         }
         if count == 0 {
             let next = match offset { Some(offset) => offset, None => self.metadata()?.length };
             if next > i64::MAX as u64 { return Err(Error::Overflow) }
             return Ok(native::WriteResult { bytes: 0, next })
         }
-        let (bytes, next) = self.inner.write(offset, &input[..count], now.seconds as u64, now.nanos).map_err(error)?;
-        if bytes != count || next > i64::MAX as u64 { return Err(Error::Io) }
-        if self.kind == FileKind::Regular {
-            let start = next.saturating_sub(bytes as u64);
-            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-            crate::file_cache::on_write_through(self.cache_key(), start, bytes);
+        if self.kind != FileKind::Regular {
+            let (bytes, next) = self.inner.write(offset, &input[..count], now.seconds as u64, now.nanos).map_err(error)?;
+            if bytes != count || next > i64::MAX as u64 { return Err(Error::Io) }
+            return Ok(native::WriteResult { bytes, next })
         }
-        Ok(native::WriteResult { bytes, next })
+
+        let key = self.cache_key();
+        // Backpressure: if global dirty bytes reached hard_limit, wake the ext4
+        // owner and drain this inode or yield before staging more dirty memory.
+        if crate::file_cache::needs_throttle() {
+            self.inner.notify_owner();
+            let own_plan = {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::file_cache::take_inode_plan(key)
+            };
+            if let Some(plan) = own_plan {
+                self.flush_plan(plan)?;
+            } else {
+                for _ in 0..64 {
+                    if !crate::file_cache::needs_throttle() {
+                        break;
+                    }
+                    self.inner.notify_owner();
+                    self.inner.thread().yield_now();
+                }
+            }
+        }
+
+        let known = {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            crate::file_cache::known_logical_size(key)
+        };
+        let disk_size = match known {
+            Some(sz) => sz,
+            None => self.inner.metadata().map_err(error)?.size,
+        };
+        let now_ns = self.inner.host().now_ns();
+        let mtime_secs = now.seconds as u64;
+        let mtime_nanos = now.nanos;
+        let (next, should_wake) = match offset {
+            Some(off) => {
+                let wake = {
+                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                    crate::file_cache::stage_write_timed(
+                        key,
+                        off,
+                        &input[..count],
+                        Some(disk_size),
+                        now_ns,
+                        mtime_secs,
+                        mtime_nanos,
+                    )
+                };
+                (off + count as u64, wake)
+            }
+            None => {
+                let max_end = MAX_EXT4_FILE_SIZE.min(i64::MAX as u64);
+                let staged = {
+                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                    crate::file_cache::stage_append(
+                        key,
+                        &input[..count],
+                        disk_size,
+                        now_ns,
+                        mtime_secs,
+                        mtime_nanos,
+                        max_end,
+                    )
+                };
+                staged.ok_or(Error::Overflow)?
+            }
+        };
+        crate::ext4_channel::record_written_bytes(count);
+        if should_wake {
+            self.inner.notify_owner();
+        }
+        Ok(native::WriteResult { bytes: count, next })
     }
     pub fn truncate(&self, size: u64, now: Timestamp) -> native::Result<()> {
         if !self.access.writable() { return Err(Error::Denied) }
         if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
+        if size > MAX_EXT4_FILE_SIZE || now.seconds as u64 > 0x7fffffff { return Err(Error::Unsupported) }
         if self.kind == FileKind::Regular {
-            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-            crate::file_cache::discard(self.cache_key());
+            let key = self.cache_key();
+            // W4: serialize against in-flight writeback and never invert write+truncate order.
+            self.wait_for_writeback();
+            let unlinked = {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::file_cache::is_unlinked(key)
+            };
+            if unlinked {
+                let now_ns = self.inner.host().now_ns();
+                {
+                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                    crate::file_cache::truncate(key, size, now_ns);
+                }
+                return self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error);
+            }
+            {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::file_cache::trim_dirty_tail(key, size);
+            }
+            loop {
+                let plan = {
+                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                    crate::file_cache::take_inode_plan(key)
+                };
+                let Some(plan) = plan else { break };
+                self.flush_plan(plan)?;
+            }
+            self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)?;
+            {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::file_cache::discard(key);
+            }
+            return Ok(());
         }
         self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)
     }
@@ -524,60 +776,15 @@ impl<'c, 'h> File<'c, 'h> {
         if self.kind == FileKind::Regular {
             let key = self.cache_key();
             // W2(b): Wait for any in-flight background writeback without duplicating.
-            while {
-                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                crate::file_cache::is_writeback_in_flight(key)
-            } {
-                self.inner.thread().yield_now();
-            }
-            // W2(a): Flush any remaining dirty runs synchronously before device barrier.
+            self.wait_for_writeback();
+            // W2(a): Flush any remaining dirty runs synchronously in batched JBD2 commits.
             loop {
                 let plan = {
                     let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                     crate::file_cache::take_inode_plan(key)
                 };
                 let Some(plan) = plan else { break };
-                let mut res: Result<(), aluminos_filesystem::Error> = Ok(());
-                let mut disk_size = self.inner.metadata().map_or(0, |m| m.size);
-                if let Some(sz) = plan.pre_truncate {
-                    if sz != disk_size {
-                        if self.inner.truncate(sz, 0, 0).is_err() {
-                            res = Err(aluminos_filesystem::Error::Io);
-                        } else {
-                            disk_size = sz;
-                        }
-                    }
-                }
-                let mut max_end = disk_size;
-                if res.is_ok() {
-                    for (base, bytes) in &plan.runs {
-                        let mut done = 0usize;
-                        while done < bytes.len() {
-                            let take = (bytes.len() - done).min(aluminos_ext4::MAX_WRITE_BYTES);
-                            match self.inner.write(Some(base.saturating_add(done as u64)), &bytes[done..done + take], 0, 0) {
-                                Ok((n, _)) if n > 0 => done += n,
-                                _ => { res = Err(aluminos_filesystem::Error::Io); break; }
-                            }
-                        }
-                        if res.is_err() { break; }
-                        max_end = max_end.max(base.saturating_add(bytes.len() as u64));
-                    }
-                }
-                if res.is_ok() {
-                    if let Some(final_sz) = plan.final_size {
-                        if final_sz > max_end && self.inner.truncate(final_sz, 0, 0).is_err() {
-                            res = Err(aluminos_filesystem::Error::Io);
-                        }
-                    }
-                }
-                {
-                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                    crate::file_cache::finish_writeback(key, res);
-                    drop(plan);
-                }
-                if res.is_err() {
-                    return Err(Error::Io);
-                }
+                self.flush_plan(plan)?;
             }
             // W2(c): Explicit device sync barrier.
             self.inner.sync(data_only).map_err(error)?;
@@ -586,9 +793,13 @@ impl<'c, 'h> File<'c, 'h> {
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                 crate::file_cache::check_errseq(key, self.errseq_seen.get())
             };
-            if let Some((new_seq, _)) = err {
+            if let Some((new_seq, fs_err)) = err {
                 self.errseq_seen.set(new_seq);
-                return Err(Error::Io);
+                return Err(match fs_err {
+                    aluminos_filesystem::Error::NoSpace => Error::NoSpace,
+                    aluminos_filesystem::Error::ReadOnly => Error::ReadOnly,
+                    _ => Error::Io,
+                });
             }
             return Ok(());
         }
