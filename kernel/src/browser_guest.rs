@@ -587,8 +587,8 @@ pub(crate) mod wait_tracing {
         let _ = writeln!(out, "win64-state=running:{running} live_workers:{workers} nvme-apst:{apst:?}");
         let _ = writeln!(
             out,
-            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={}",
-            em.io_waits, em.irq_wakes, em.spin_ns / 1000, em.spin_hits, em.yields, em.busy_ns / 1000
+            "ext4-owner nvme-irq-stage={} io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={}",
+            crate::nvme_block::diag_stage(), em.io_waits, em.irq_wakes, em.spin_ns / 1000, em.spin_hits, em.yields, em.busy_ns / 1000
         );
         for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
             let snapshot = slot.try_lock().and_then(|guard| *guard);

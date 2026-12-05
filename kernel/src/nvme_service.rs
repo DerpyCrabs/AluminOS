@@ -276,7 +276,8 @@ fn serve_request(device:&mut NativeNvme,shared:&Shared,interrupt:&Event,publishe
     use aluminos_block::BlockDevice;
     use aluminos_nvme::channel::Request;
     let cancellation=namespace==1 && matches!(&request,Request::Read{sector:1024,sectors:1}) && cancel_gate.is_some();
-    let mut disk=masked(||aluminos_nvme::block::Device::borrow(&mut device.controller,namespace))?;
+    let ns = device.namespaces.iter().copied().find(|n| n.id() == namespace).ok_or(aluminos_block::Error::Unsupported)?;
+    let mut disk=masked(||aluminos_nvme::block::Device::borrow_admitted(&mut device.controller, ns))?;
     let admitted=masked(||match request {
         Request::Read{sector,sectors}=>disk.try_read(sector,sectors),
         Request::Write{sector,data}=>disk.try_write(sector,&data),Request::Flush=>disk.try_flush(),

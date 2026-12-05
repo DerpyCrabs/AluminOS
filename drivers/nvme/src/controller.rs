@@ -4,12 +4,21 @@ mod io;
 pub use io::{Cancelled, IoCompletion, Operation};
 use crate::{queue::Pair, wire::{Capabilities, Command, Completion}, Error, Result};
 pub const PAGE: usize = 4096;
-pub const IO_SLOTS: usize = 16;
+pub const IO_LARGE_SLOTS: usize = 16;
+pub const IO_SMALL_SLOTS: usize = 48;
+pub const IO_SLOTS: usize = IO_LARGE_SLOTS + IO_SMALL_SLOTS;
 pub const IO_PAYLOAD_BYTES: usize = 256 * PAGE;
-const PRP_LISTS: usize = 5 * PAGE + IO_SLOTS * IO_PAYLOAD_BYTES;
+pub const IO_SMALL_PAYLOAD_BYTES: usize = 16 * PAGE;
+pub const DEMAND_RESERVED_LARGE: usize = 2;
+pub const DEMAND_RESERVED_TAGS: usize = 4;
+pub const IO_SQ: usize = 3 * PAGE; // 2 pages = 128 SQ entries (64 B each)
+pub const IO_CQ: usize = 5 * PAGE; // 1 page  = 128 CQ entries (16 B each)
+pub const PAYLOAD_LARGE: usize = 6 * PAGE;
+pub const PAYLOAD_SMALL: usize = PAYLOAD_LARGE + IO_LARGE_SLOTS * IO_PAYLOAD_BYTES;
+pub const PRP_LISTS: usize = PAYLOAD_SMALL + IO_SMALL_SLOTS * IO_SMALL_PAYLOAD_BYTES;
 pub const DMA_BYTES: usize = PRP_LISTS + IO_SLOTS * PAGE;
-const IO_SQ: usize = 3 * PAGE;
-const IO_CQ: usize = 4 * PAGE;
+const LARGE_FREE_ALL: u16 = u16::MAX;
+const SMALL_FREE_ALL: u64 = (1u64 << IO_SMALL_SLOTS) - 1;
 const ASQ: usize = 0;
 const ACQ: usize = PAGE;
 const SCRATCH: usize = 2 * PAGE;
@@ -52,6 +61,9 @@ pub struct Controller<B: Bus> {
     admin: Pair<1>,
     io: Option<Pair<IO_SLOTS>>,
     requests: [Option<io::Request>; IO_SLOTS],
+    large_free: u16,
+    small_free: u64,
+    io_class: aluminos_block::IoClass,
     info: Option<crate::identify::ControllerInfo>,
     apst_deepest_ps: Option<u8>,
     armed: bool,
@@ -66,7 +78,10 @@ impl<B: Bus> Controller<B> {
         // cleanup attempt if CAP cannot be read; failed cleanup retains owners.
         let mut controller = Self { bus: Some(bus),
             caps: Capabilities { queue_entries: 2, doorbell_stride: 4, ready_timeout_ns: 500_000_000 },
-            admin: Pair::new(0, 2)?, io: None, requests: core::array::from_fn(|_| None), info: None, apst_deepest_ps: None, armed: true, failed: false, interrupts: false };
+            admin: Pair::new(0, 2)?, io: None, requests: core::array::from_fn(|_| None),
+            large_free: LARGE_FREE_ALL, small_free: SMALL_FREE_ALL,
+            io_class: aluminos_block::IoClass::Demand,
+            info: None, apst_deepest_ps: None, armed: true, failed: false, interrupts: false };
         controller.admit()?;
         Ok(controller)
     }
@@ -88,6 +103,7 @@ impl<B: Bus> Controller<B> {
     pub fn capabilities(&self) -> Capabilities { self.caps }
     pub fn io_queue_depth(&self) -> usize { self.io.as_ref().map_or(0, Pair::capacity) }
     pub fn apst_deepest_ps(&self) -> Option<u8> { self.apst_deepest_ps }
+    pub fn set_io_class(&mut self, class: aluminos_block::IoClass) { self.io_class = class; }
     fn wait_status(&mut self, mask: u32, value: u32, fatal: bool) -> Result<()> {
         let start = self.bus().now_ns();
         for _ in 0..POLL_LIMIT {
@@ -110,7 +126,10 @@ impl<B: Bus> Controller<B> {
         Ok(())
     }
     fn setup(&mut self, entries: u32) -> Result<()> {
-        self.bus().write_reg(0x0c, u32::MAX)?;
+        // NVMe 1.4 §3.1.4: INTMS shall not be accessed when configured for MSI-X.
+        if !self.interrupts {
+            self.bus().write_reg(0x0c, u32::MAX)?;
+        }
         self.disable()?;
         let zeros = [0u8; PAGE];
         for offset in (0..DMA_BYTES).step_by(PAGE) { self.bus().write_bytes(offset, &zeros)?; }
@@ -195,7 +214,7 @@ impl<B: Bus> Controller<B> {
     pub fn configure_io(&mut self) -> Result<crate::identify::ControllerInfo> {
         if self.failed || !self.armed { return Err(Error::Controller); }
         if self.io.is_some() { return Err(Error::Busy); }
-        let entries = self.caps.queue_entries.min(32);
+        let entries = self.caps.queue_entries.min(128);
         let pair = Pair::<IO_SLOTS>::new(1, entries)?;
         let bar_bytes = self.bus().bar_bytes();
         self.caps.doorbell(1, true, bar_bytes)?;
@@ -246,6 +265,8 @@ impl<B: Bus> Controller<B> {
         self.io = None;
         self.info = None;
         self.apst_deepest_ps = None;
+        self.large_free = LARGE_FREE_ALL;
+        self.small_free = SMALL_FREE_ALL;
         let entries = self.caps.queue_entries.min(16);
         self.admin = Pair::new(0, entries)?;
         self.setup(entries)?;

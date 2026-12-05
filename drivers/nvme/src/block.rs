@@ -8,7 +8,7 @@ use crate::{controller::{Bus, Controller, Operation}, identify::Namespace};
 
 enum Stage {
     Read { sector: u64, offset: usize, bytes: usize },
-    Merge { sector: u64, base: u64, offset: usize, data: Vec<u8> },
+    Merge { sector: u64, base: u64, offset: usize, data: Vec<u8>, fua: bool },
     Write { sector: u64, sectors: u32 },
 }
 enum Owner<'a,B:Bus> { Owned(Controller<B>), Borrowed(&'a mut Controller<B>) }
@@ -50,6 +50,16 @@ impl<'a,B: Bus> Device<'a,B> {
     /// does not promise rollback. An idle successful view leaves queues intact.
     pub fn borrow(controller:&'a mut Controller<B>,namespace:u32)->Result<Self,Error> {
         Self::from_owner(Owner::Borrowed(controller),namespace)
+    }
+    /// Exclusive temporary view using an already-admitted `Namespace` descriptor
+    /// from the same controller, avoiding a polled admin Identify per I/O.
+    pub fn borrow_admitted(controller: &'a mut Controller<B>, namespace: Namespace) -> Result<Self, Error> {
+        let controller = Owner::Borrowed(controller);
+        if controller.pending_io() != 0 { return Err(Error::Busy); }
+        let max = controller.max_transfer_bytes().map_err(map)? / 512;
+        let factor = namespace.block_bytes() as usize / 512;
+        let max_sectors = if factor == 1 { max } else { max / factor * factor - (factor - 1) };
+        Ok(Self { controller, namespace, max_sectors: max_sectors as u32, stage: None, failed: false })
     }
     fn from_owner(mut controller:Owner<'a,B>,namespace:u32)->Result<Self,Error> {
         if controller.pending_io() != 0 { return Err(Error::Busy); }
@@ -130,11 +140,15 @@ impl<'a,B: Bus> Device<'a,B> {
             Some(Stage::Read { sector, offset, bytes }) => {
                 Ok(Some(Completion::Read { sector, data: aluminos_block::ReadBuffer::from(completion.data).view(offset..offset+bytes)? }))
             }
-            Some(Stage::Merge { sector, base, offset, data }) => {
+            Some(Stage::Merge { sector, base, offset, data, fua }) => {
                 let mut merged = completion.data;
                 let target = merged.get_mut(offset..offset+data.len()).ok_or(Error::Device)?;
                 target.copy_from_slice(&data);
-                self.controller.submit_write(&self.namespace, base, &merged).map_err(map)?;
+                if fua {
+                    self.controller.submit_write_fua(&self.namespace, base, &merged).map_err(map)?;
+                } else {
+                    self.controller.submit_write(&self.namespace, base, &merged).map_err(map)?;
+                }
                 self.stage = Some(Stage::Write { sector, sectors: (data.len()/512) as u32 });
                 Ok(None)
             }
@@ -147,15 +161,42 @@ impl<'a,B: Bus> Device<'a,B> {
         }
     }
 }
+impl<B: Bus> Device<'_, B> {
+    fn write_with_fua(&mut self, sector: u64, data: &[u8], fua: bool) -> Result<(), Error> {
+        self.ready()?;
+        if self.namespace.read_only() { return Err(Error::ReadOnly); }
+        if data.len() % 512 != 0 { return Err(Error::Bounds); }
+        let sectors = u32::try_from(data.len() / 512).map_err(|_| Error::Bounds)?;
+        let (base, length, offset) = self.range(sector, sectors)?;
+        if base == sector && length == sectors {
+            if fua {
+                self.controller.submit_write_fua(&self.namespace, sector, data).map_err(map)?;
+            } else {
+                self.controller.submit_write(&self.namespace, sector, data).map_err(map)?;
+            }
+        } else {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(data.len()).map_err(|_| Error::Resources)?;
+            owned.extend_from_slice(data);
+            self.controller.submit_read(&self.namespace, base, length).map_err(map)?;
+            self.stage = Some(Stage::Merge { sector, base, offset, data: owned, fua });
+        }
+        Ok(())
+    }
+}
 impl<B: Bus> BlockDevice for Device<'_,B> {
     fn prepare_wait(&mut self) -> Result<bool, Error> {
         self.ready()?;
         self.controller.prepare_wait().map_err(map)
     }
+    fn set_io_class(&mut self, class: aluminos_block::IoClass) {
+        self.controller.set_io_class(class);
+    }
     fn geometry(&self) -> Geometry { Geometry { sectors: self.namespace.sectors(), read_only: self.namespace.read_only() } }
     fn queue_depth(&self) -> usize { self.controller.io_queue_depth().max(1) }
     fn max_transfer_sectors(&self) -> u32 { self.max_sectors }
     fn supports_flush(&self) -> bool { true }
+    fn supports_fua(&self) -> bool { true }
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
         let (base,length,offset) = self.range(sector,sectors)?;
         self.controller.submit_read(&self.namespace,base,length).map_err(map)?;
@@ -165,21 +206,10 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
         Ok(())
     }
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
-        self.ready()?;
-        if self.namespace.read_only() { return Err(Error::ReadOnly); }
-        if data.len()%512 != 0 { return Err(Error::Bounds); }
-        let sectors = u32::try_from(data.len()/512).map_err(|_| Error::Bounds)?;
-        let (base,length,offset) = self.range(sector,sectors)?;
-        if base == sector && length == sectors {
-            self.controller.submit_write(&self.namespace,sector,data).map_err(map)?;
-        } else {
-            let mut owned = Vec::new();
-            owned.try_reserve_exact(data.len()).map_err(|_| Error::Resources)?;
-            owned.extend_from_slice(data);
-            self.controller.submit_read(&self.namespace,base,length).map_err(map)?;
-            self.stage = Some(Stage::Merge { sector, base, offset, data: owned });
-        }
-        Ok(())
+        self.write_with_fua(sector, data, false)
+    }
+    fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        self.write_with_fua(sector, data, true)
     }
     fn try_flush(&mut self) -> Result<(), Error> {
         self.ready()?;

@@ -4,11 +4,22 @@
 #![forbid(unsafe_code)]
 use alloc::sync::Arc;
 use aluminos_block::{BlockDevice, Completion, Error, Geometry};
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::{
     acpi_host::BootstrapHost,
     completion_event::{Event, Registration},
     nvme_device::{NativeBus, NativeNvme},
 };
+
+// Diagnostic stage: 0=unused, 100+home=ok, 1=wake, 2=source, 3=route, 4=reg,
+// 11=prepare_interrupts, 12=vector!=0, 13=activate_interrupts, 14=device_enable.
+static NVME_IRQ_STAGE: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn record_bus_stage(stage: u64) {
+    NVME_IRQ_STAGE.store(stage, Ordering::Release);
+}
+pub(crate) fn diag_stage() -> u64 {
+    NVME_IRQ_STAGE.load(Ordering::Acquire)
+}
 
 pub(crate) struct Setup {
     event: Option<Arc<Event>>,
@@ -79,18 +90,32 @@ impl NativeNvmeBlock {
             let frames = setup.frames.ok_or(Error::Device)?;
             let target = setup.target.take().ok_or(Error::Device)?;
             Ok::<_, Error>((event, target, frames))
-        })?;
-        let source = self.source.take().ok_or(Error::Device)?;
+        }).inspect_err(|_| NVME_IRQ_STAGE.store(1, Ordering::Release))?;
+        let source = self.source.take().ok_or(Error::Device)
+            .inspect_err(|_| NVME_IRQ_STAGE.store(2, Ordering::Release))?;
         let route = crate::arch::irq_boot::prepare_service_irq(self.host, source, target, frames)
-            .map_err(|_| Error::Device)?;
+            .map_err(|_| { NVME_IRQ_STAGE.store(3, Ordering::Release); Error::Device })?;
         let irq = route.notification;
         // Register completion event BEFORE enabling MSI-X so no completion edge can be missed.
         self.registration = Some(
-            Registration::with_event(irq.home(), irq.source(), event).ok_or(Error::Resources)?,
+            Registration::with_event(irq.home(), irq.source(), event)
+                .ok_or_else(|| { NVME_IRQ_STAGE.store(4, Ordering::Release); Error::Resources })?,
         );
-        self.device.enable_interrupts(route)?;
+        if let Err(err) = self.device.enable_interrupts(route) {
+            if NVME_IRQ_STAGE.load(Ordering::Acquire) == 0 {
+                NVME_IRQ_STAGE.store(14, Ordering::Release);
+            }
+            // Release registration before returning error; attempt polled restart
+            // only so boot diagnostics can report the exact failing stage.
+            self.registration = None;
+            if self.device.restart().is_ok() {
+                return Err(Error::Unsupported);
+            }
+            return Err(err);
+        }
         crate::nvme_device::record_apst_deepest_ps(self.device.apst_deepest_ps());
         self.interrupts_armed = true;
+        NVME_IRQ_STAGE.store(100 + irq.home() as u64, Ordering::Release);
         crate::application_runtime::log_line(format_args!(
             "AluminOS: NVME-IRQ ROUTE-READY home={} intid={} source=enabled",
             irq.home(),
@@ -116,6 +141,12 @@ impl BlockDevice for NativeNvmeBlock {
     fn supports_flush(&self) -> bool {
         self.device.supports_flush()
     }
+    fn supports_fua(&self) -> bool {
+        self.device.supports_fua()
+    }
+    fn set_io_class(&mut self, class: aluminos_block::IoClass) {
+        self.device.set_io_class(class);
+    }
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Device);
@@ -127,6 +158,12 @@ impl BlockDevice for NativeNvmeBlock {
             return Err(Error::Device);
         }
         self.device.try_write(sector, data)
+    }
+    fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_write_fua(sector, data)
     }
     fn try_flush(&mut self) -> Result<(), Error> {
         if self.failed {
@@ -142,8 +179,10 @@ impl BlockDevice for NativeNvmeBlock {
     }
     fn activate_interrupts(&mut self) -> Result<(), Error> {
         let result = self.arm_interrupts();
-        if result.is_err() {
-            self.failed = true;
+        if let Err(err) = result {
+            if err != Error::Unsupported {
+                self.failed = true;
+            }
         }
         result
     }

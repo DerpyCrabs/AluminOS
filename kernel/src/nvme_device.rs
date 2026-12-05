@@ -33,9 +33,18 @@ impl aluminos_nvme::controller::InterruptBus for NativeBus {
         if self.route.is_some() {return Err(Error::Busy);}
         // Retain authority before the first fallible table/config mutation.
         self.route=Some(route);
-        let vector=self.backend.prepare_interrupts(self.route.as_ref().unwrap()).map_err(|_|Error::Controller)?;
-        if vector!=0 {return Err(Error::Unsupported);}
-        self.backend.activate_interrupts().map_err(|_|Error::Controller)
+        let vector=self.backend.prepare_interrupts(self.route.as_ref().unwrap()).map_err(|_|{
+            crate::nvme_block::record_bus_stage(11);
+            Error::Controller
+        })?;
+        if vector!=0 {
+            crate::nvme_block::record_bus_stage(12);
+            return Err(Error::Unsupported);
+        }
+        self.backend.activate_interrupts().map_err(|_|{
+            crate::nvme_block::record_bus_stage(13);
+            Error::Controller
+        })
     }
 }
 use core::sync::atomic::{AtomicI8, AtomicU64, Ordering};

@@ -324,6 +324,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
             || self.writes_in_flight!=0 || !self.reads.is_empty() {return Err(Error::Busy)}
         self.device.activate_interrupts()
     }
+    fn set_io_class(&mut self,class:crate::IoClass){self.device.set_io_class(class)}
     fn poll(&mut self)->Result<Option<Completion>,Error>{
         if let Some(e)=self.failure{return Err(e)}
         if !self.reads.is_empty(){

@@ -201,7 +201,7 @@ def verify(directory, serial):
     if len(irq) != 1 or not valid_irq_counts((irq[0][0],irq[0][1],irq[0][3])) or int(irq[0][2]) != 0 or irq[0][0] != irq[0][1]:
         raise ValueError('NVMe IRQ wakeup evidence missing or timer-only')
     for marker in ('NVMe probe result=PASS namespaces=2', 'NVMe shutdown result=Ok(()) service=Ok(())',
-                   'NVMe DMA released bytes=299008', 'NVMe service joined=1 result=PASS', 'system-shutdown completed'):
+                   'NVMe DMA released bytes=20209664', 'NVMe service joined=1 result=PASS', 'system-shutdown completed'):
         positions = [i for i, line in enumerate(serial.splitlines()) if line == 'AluminOS: browser-native ' + marker]
         if len(positions) != 1 or positions[0] <= previous:
             raise ValueError('NVMe lifecycle missing or unordered: ' + marker)

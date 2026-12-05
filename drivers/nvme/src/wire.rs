@@ -42,11 +42,14 @@ impl Command {
         self.0[8] = second as u32; self.0[9] = (second >> 32) as u32;
     }
     pub fn read_write(write: bool, cid: u16, namespace: u32, lba: u64, blocks: u32) -> Result<Self> {
+        Self::read_write_fua(write, false, cid, namespace, lba, blocks)
+    }
+    pub fn read_write_fua(write: bool, fua: bool, cid: u16, namespace: u32, lba: u64, blocks: u32) -> Result<Self> {
         if namespace == 0 || namespace == u32::MAX || !(1..=65536).contains(&blocks)
             || lba.checked_add(u64::from(blocks) - 1).is_none() { return Err(Error::Bounds); }
         let mut command = Self::new(if write { 1 } else { 2 }, cid, namespace);
         command.0[10] = lba as u32; command.0[11] = (lba >> 32) as u32;
-        command.0[12] = blocks - 1;
+        command.0[12] = (blocks - 1) | if fua { 1u32 << 30 } else { 0 };
         Ok(command)
     }
     pub fn bytes(self) -> [u8; 64] {

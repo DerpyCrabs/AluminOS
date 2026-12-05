@@ -224,8 +224,11 @@ impl MountedRoot {
                 crate::nvme_block::configure(&wake,event.clone(),target,frames);
                 // Enable NVMe MSI-X on CPU 0 while the controller is idle
                 // (pending_io == 0), before spawning the async ext4 owner task.
-                self.0.activate_interrupts().map_err(|_|"NVMe root IRQ activation")?;
-                Some(event)
+                match self.0.activate_interrupts() {
+                    Ok(()) => Some(event),
+                    Err(aluminos_ext4::Error::Io(aluminos_block::Error::Unsupported)) => None,
+                    Err(_) => return Err("NVMe root IRQ activation"),
+                }
             }
             RootWake::Virtio(wake)=>{
                 let event=crate::completion_event::Event::new().ok_or("ext4 owner event")?;

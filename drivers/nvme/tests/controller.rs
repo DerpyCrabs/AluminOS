@@ -1,9 +1,9 @@
-use aluminos_nvme::{controller::{Bus, Controller, DMA_BYTES, IO_PAYLOAD_BYTES, PAGE}, Error, Result};
+use aluminos_nvme::{controller::{Bus, Controller, DMA_BYTES, IO_CQ, IO_LARGE_SLOTS, IO_PAYLOAD_BYTES, IO_SLOTS, IO_SMALL_PAYLOAD_BYTES, IO_SMALL_SLOTS, IO_SQ, PAGE, PAYLOAD_LARGE, PAYLOAD_SMALL}, Error, Result};
 use std::{cell::{Cell,RefCell}, rc::Rc, collections::BTreeMap};
 const BASE:u64=0x1234_0000_0000;
 struct State {
     transfers:Vec<(aluminos_nvme::controller::Operation,usize)>,
-    io_pending:Vec<[u8;64]>, io_commands:Vec<[u8;64]>, io_head:usize, io_cq_tail:usize, io_phase:bool,
+    io_pending:Vec<[u8;64]>, io_commands:Vec<[u8;64]>, io_head:usize, io_cq_tail:usize, io_phase:bool, io_entries:usize,
     io_delay:bool, io_status:u16, io_bad_cid:bool, io_ack_error:bool, io_doorbell_error:bool,
     disks:BTreeMap<u32,Vec<u8>>, flushes:usize, namespace_read_only:bool,
     regs:Vec<u32>, memory:Vec<u8>, commands:Vec<[u8;64]>, events:Vec<&'static str>,
@@ -14,7 +14,7 @@ struct State {
 impl State {
     fn new()->Self {
         let mut regs=vec![0;0x2000/4];regs[0]=15;regs[1]=1<<5;
-        Self {transfers:vec![],io_pending:vec![],io_commands:vec![],io_head:0,io_cq_tail:0,io_phase:true,
+        Self {transfers:vec![],io_pending:vec![],io_commands:vec![],io_head:0,io_cq_tail:0,io_phase:true,io_entries:16,
             io_delay:false,io_status:0,io_bad_cid:false,io_ack_error:false,io_doorbell_error:false,
             disks:BTreeMap::new(),flushes:0,namespace_read_only:false,regs,memory:vec![0xa5;DMA_BYTES],commands:vec![],events:vec![],
             sq_head:0,cq_tail:0,phase:true,acquired:false,published:false,
@@ -35,8 +35,15 @@ impl State {
             let bytes=(usize::from(u16::from_le_bytes(cmd[48..50].try_into().unwrap()))+1)*block;
             let lba=u64::from_le_bytes(cmd[40..48].try_into().unwrap()) as usize;
             let offset=(first-BASE) as usize;
-            assert!(offset >= 5 * PAGE && (offset - 5 * PAGE) % IO_PAYLOAD_BYTES == 0);
-            assert!(bytes <= IO_PAYLOAD_BYTES);
+            let in_large = offset >= PAYLOAD_LARGE
+                && offset < PAYLOAD_SMALL
+                && (offset - PAYLOAD_LARGE) % IO_PAYLOAD_BYTES == 0
+                && bytes <= IO_PAYLOAD_BYTES;
+            let in_small = offset >= PAYLOAD_SMALL
+                && offset < PAYLOAD_SMALL + IO_SMALL_SLOTS * IO_SMALL_PAYLOAD_BYTES
+                && (offset - PAYLOAD_SMALL) % IO_SMALL_PAYLOAD_BYTES == 0
+                && bytes <= IO_SMALL_PAYLOAD_BYTES;
+            assert!(in_large || in_small, "unexpected bounce offset={offset:#x} bytes={bytes}");
             if bytes > 2 * PAGE {
                 let list = (second - BASE) as usize;
                 assert_eq!(list % PAGE, 0);
@@ -58,8 +65,8 @@ impl State {
         let mut c=[0;16];c[8..10].copy_from_slice(&(self.io_head as u16).to_le_bytes());c[10..12].copy_from_slice(&1u16.to_le_bytes());
         c[12..14].copy_from_slice(&(if self.io_bad_cid {cid^0x80}else{cid}).to_le_bytes());
         c[14..16].copy_from_slice(&((self.io_status<<1)|u16::from(self.io_phase)).to_le_bytes());
-        let offset=4*PAGE+self.io_cq_tail*16;self.memory[offset..offset+16].copy_from_slice(&c);
-        self.io_cq_tail+=1;if self.io_cq_tail==16 {self.io_cq_tail=0;self.io_phase=!self.io_phase;}
+        let offset=IO_CQ+self.io_cq_tail*16;self.memory[offset..offset+16].copy_from_slice(&c);
+        self.io_cq_tail+=1;if self.io_cq_tail==self.io_entries {self.io_cq_tail=0;self.io_phase=!self.io_phase;}
         self.acquired=false;
     }
 }
@@ -118,8 +125,17 @@ impl Bus for Model {
                     }
                     _=>panic!("unexpected set-features fid"),
                 },
-                5=>{assert_eq!((prp,cdw10),(BASE+4*PAGE as u64,1|(15<<16)));assert_eq!(cdw11,if s.events.contains(&"irq-enable"){3}else{1});assert!(!s.cq_created);},
-                1=>{assert_eq!((prp,cdw10,cdw11),(BASE+3*PAGE as u64,1|(15<<16),1|(1<<16)));assert!(s.cq_created);assert!(!s.sq_created);},
+                5=>{
+                    let expected_entries = ((s.regs[0] & 0xffff) + 1).min(128);
+                    s.io_entries = expected_entries as usize;
+                    assert_eq!((prp,cdw10),(BASE+IO_CQ as u64,1|((expected_entries-1)<<16)));
+                    assert_eq!(cdw11,if s.events.contains(&"irq-enable"){3}else{1});assert!(!s.cq_created);
+                },
+                1=>{
+                    let expected_entries = ((s.regs[0] & 0xffff) + 1).min(128);
+                    assert_eq!((prp,cdw10,cdw11),(BASE+IO_SQ as u64,1|((expected_entries-1)<<16),1|(1<<16)));
+                    assert!(s.cq_created);assert!(!s.sq_created);
+                },
                 _=>panic!("unexpected admin opcode"),
             }
             if s.fail_opcode!=Some(cmd[0]) {
@@ -166,7 +182,7 @@ impl Bus for Model {
         }
         if offset==0x1008 {
             assert!(s.sq_created && s.cq_created && s.published);
-            let start=3*PAGE+s.io_head*64;let cmd=s.memory[start..start+64].try_into().unwrap();
+            let start=IO_SQ+s.io_head*64;let cmd=s.memory[start..start+64].try_into().unwrap();
             s.io_head=value as usize;s.io_commands.push(cmd);s.io_pending.push(cmd);
             if !s.io_delay{s.complete_io(0);}
             if s.io_doorbell_error{return Err(Error::Controller);}
@@ -375,9 +391,16 @@ fn invalid_or_overlapping_io_never_publishes_and_flush_is_a_barrier() {
     assert_eq!(c.submit_read(&other,1,8),Err(Error::Bounds));
     assert_eq!(c.submit_write(&ns,0,&[0;513]),Err(Error::Bounds));assert!(state.borrow().io_commands.is_empty());
     c.submit_read(&ns,2,8).unwrap();assert_eq!(c.submit_write(&ns,9,&[0;512]),Err(Error::Busy));
-    assert_eq!(c.submit_flush(&ns),Err(Error::Busy));c.poll_io().unwrap().unwrap();
-    c.submit_flush(&ns).unwrap();assert_eq!(c.submit_read(&ns,20,1),Err(Error::Busy));
-    c.poll_io().unwrap().unwrap();c.submit_read(&ns,20,1).unwrap();c.poll_io().unwrap().unwrap();
+    // Flush is allowed while only reads are pending, and reads are allowed while flush is pending.
+    c.submit_flush(&ns).unwrap();
+    assert_eq!(c.submit_write(&ns,20,&[0;512]),Err(Error::Busy));
+    assert_eq!(c.submit_flush(&ns),Err(Error::Busy));
+    c.submit_read(&ns,20,1).unwrap();
+    for _ in 0..3 { c.poll_io().unwrap().unwrap(); }
+    // Flush is rejected while a write is pending.
+    c.submit_write(&ns,20,&[0;512]).unwrap();
+    assert_eq!(c.submit_flush(&ns),Err(Error::Busy));
+    c.poll_io().unwrap().unwrap();
 }
 #[test]
 fn io_device_error_does_not_return_stale_read_payload_and_can_be_followed_by_new_io() {
@@ -739,4 +762,117 @@ fn block_device_enable_interrupts_requires_idle_and_arms_prepare_wait() {
     state.borrow_mut().complete_io(0);
     assert_eq!(disk.prepare_wait(), Ok(true));
     assert!(disk.poll().unwrap().is_some());
+}
+
+#[test]
+fn qd64_size_class_slots_and_demand_reservation() {
+    use aluminos_block::IoClass;
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().regs[0] = 127; // 128 queue entries -> 64 tags
+    state.borrow_mut().identify_valid = true;
+    state.borrow_mut().io_delay = true;
+    let mut c = Controller::initialize(Model { state: state.clone(), clock: Cell::new(0) }).unwrap();
+    c.configure_io().unwrap();
+    assert_eq!(c.io_queue_depth(), IO_SLOTS);
+    let ns = c.namespace_info(1).unwrap();
+
+    // Submit 64 concurrent small (4 KiB) reads: first 48 use small slots, next 16 spill to large slots.
+    c.set_io_class(IoClass::Demand);
+    for i in 0..IO_SLOTS {
+        c.submit_read(&ns, i as u64 * 8, 8).unwrap();
+    }
+    assert_eq!(c.pending_io(), IO_SLOTS);
+    assert_eq!(c.submit_read(&ns, 900, 1), Err(Error::Busy));
+    {
+        let s = state.borrow();
+        let small_count = s.io_commands.iter().filter(|cmd| {
+            let first = u64::from_le_bytes(cmd[24..32].try_into().unwrap());
+            (first - BASE) as usize >= PAYLOAD_SMALL
+        }).count();
+        let large_count = s.io_commands.len() - small_count;
+        assert_eq!(small_count, IO_SMALL_SLOTS);
+        assert_eq!(large_count, IO_LARGE_SLOTS);
+    }
+    // Complete all 64 out of order (reverse order).
+    for _ in 0..IO_SLOTS {
+        let last = state.borrow().io_pending.len() - 1;
+        state.borrow_mut().complete_io(last);
+        assert!(c.poll_io().unwrap().is_some());
+    }
+    assert_eq!(c.pending_io(), 0);
+
+    // Demand large-slot reservation: Async can use at most IO_LARGE_SLOTS - 2 large slots,
+    // while Demand can still claim the final 2 reserved large slots.
+    // Namespace 9 has 1024 x 4 KiB = 4 MiB (8192 sectors), easily holding 16 x 128 KiB reads.
+    let ns9 = c.namespace_info(9).unwrap();
+    c.set_io_class(IoClass::Async);
+    for i in 0..(IO_LARGE_SLOTS - 2) {
+        c.submit_read(&ns9, (i * 256) as u64, 256).unwrap(); // 128 KiB > 64 KiB -> large slot
+    }
+    assert_eq!(c.submit_read(&ns9, 4096, 256), Err(Error::Busy)); // Async cannot take reserved large slot
+    c.set_io_class(IoClass::Demand);
+    c.submit_read(&ns9, 4096, 256).unwrap();
+    c.submit_read(&ns9, 4352, 256).unwrap();
+    assert_eq!(c.submit_read(&ns9, 4608, 256), Err(Error::Busy)); // All 16 large slots full
+    for _ in 0..IO_LARGE_SLOTS {
+        state.borrow_mut().complete_io(0);
+        assert!(c.poll_io().unwrap().is_some());
+    }
+    assert_eq!(c.pending_io(), 0);
+
+    // Demand tag reservation: Async stops 4 tags before queue full, Demand fills the final 4.
+    c.set_io_class(IoClass::Async);
+    for i in 0..(IO_SLOTS - 4) {
+        c.submit_read(&ns, i as u64 * 8, 1).unwrap();
+    }
+    assert_eq!(c.submit_read(&ns, 900, 1), Err(Error::Busy));
+    c.set_io_class(IoClass::Demand);
+    for i in 0..4 {
+        c.submit_read(&ns, 900 + i * 8, 1).unwrap();
+    }
+    assert_eq!(c.pending_io(), IO_SLOTS);
+    for _ in 0..IO_SLOTS {
+        state.borrow_mut().complete_io(0);
+        assert!(c.poll_io().unwrap().is_some());
+    }
+}
+
+#[test]
+fn fua_bit_encoded_in_cdw12_and_borrow_admitted_skips_identify() {
+    use aluminos_block::BlockDevice;
+    let (mut c, state, ns1) = io_model();
+    let ns9 = c.namespace_info(9).unwrap();
+    let admin_before = state.borrow().commands.len();
+
+    // borrow_admitted on 512B namespace: aligned FUA write sets CDW12 bit 30, zero admin Identify!
+    {
+        let mut disk = aluminos_nvme::block::Device::borrow_admitted(&mut c, ns1).unwrap();
+        assert!(disk.supports_fua());
+        disk.try_write(0, &[0x11; 512]).unwrap();
+        assert!(disk.poll().unwrap().is_some());
+        disk.try_write_fua(2, &[0x22; 512]).unwrap();
+        assert!(disk.poll().unwrap().is_some());
+    }
+    assert_eq!(state.borrow().commands.len(), admin_before, "borrow_admitted must issue no admin command");
+    {
+        let s = state.borrow();
+        let normal_cdw12 = u32::from_le_bytes(s.io_commands[0][48..52].try_into().unwrap());
+        let fua_cdw12 = u32::from_le_bytes(s.io_commands[1][48..52].try_into().unwrap());
+        assert_eq!(normal_cdw12 & (1 << 30), 0);
+        assert_ne!(fua_cdw12 & (1 << 30), 0);
+    }
+
+    // borrow_admitted on 4 KiB namespace: unaligned RMW FUA write sets CDW12 bit 30 on write stage.
+    {
+        let mut disk = aluminos_nvme::block::Device::borrow_admitted(&mut c, ns9).unwrap();
+        disk.try_write_fua(1, &[0x33; 512]).unwrap();
+        assert!(disk.poll().unwrap().is_none()); // read stage
+        assert!(disk.poll().unwrap().is_some()); // FUA write stage
+    }
+    assert_eq!(state.borrow().commands.len(), admin_before);
+    {
+        let s = state.borrow();
+        let rmw_write_cdw12 = u32::from_le_bytes(s.io_commands.last().unwrap()[48..52].try_into().unwrap());
+        assert_ne!(rmw_write_cdw12 & (1 << 30), 0);
+    }
 }

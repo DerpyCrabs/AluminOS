@@ -35,6 +35,18 @@ pub enum Completion {
         sectors: u32,
     },
 }
+/// Priority class carried from filesystem/cache producers down to the block
+/// scheduler and transport tag allocator. Lower discriminant = higher priority.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum IoClass {
+    #[default]
+    Demand = 0,
+    Sync = 1,
+    Async = 2,
+    Speculative = 3,
+}
+
+/// Exclusive ownership of one block endpoint. Submission is nonblocking and
 /// Bounded queue of nonoverlapping ranges; completions may arrive out of order.
 /// A range remains busy until its completion is acquired. Successful writes COPY the caller's bytes;
 /// reads return owned CPU bytes only after DMA completion/status acquisition.
@@ -47,6 +59,8 @@ pub trait BlockDevice {
     /// Activate hardware completion interrupts on an idle device before
     /// entering the async owner loop. Default no-op for polled/lazy transports.
     fn activate_interrupts(&mut self) -> Result<(), Error> { Ok(()) }
+    /// Priority class applied to subsequent `try_*` calls from this submitter.
+    fn set_io_class(&mut self, _class: IoClass) {}
 
     fn geometry(&self) -> Geometry;
     fn queue_depth(&self) -> usize;
@@ -58,6 +72,14 @@ pub trait BlockDevice {
     /// Nonempty range, validated without overflow before device publication.
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error>;
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error>;
+    /// Whether the transport supports Force Unit Access writes that reach
+    /// non-volatile media before completion without an extra trailing FLUSH.
+    fn supports_fua(&self) -> bool { false }
+    /// Submit a Force Unit Access write. Unsupported devices reject with Unsupported.
+    fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        let _ = (sector, data);
+        Err(Error::Unsupported)
+    }
     /// Whether an explicit stable-storage barrier is available.
     fn supports_flush(&self) -> bool;
     /// Submit a barrier after acquiring earlier write completions. Unsupported
@@ -74,12 +96,15 @@ macro_rules! forward_block_device {
     fn read_queue_depth(&self) -> usize { (**self).read_queue_depth() }
     fn max_transfer_sectors(&self) -> u32 { (**self).max_transfer_sectors() }
     fn supports_flush(&self) -> bool { (**self).supports_flush() }
+    fn supports_fua(&self) -> bool { (**self).supports_fua() }
     fn try_read(&mut self, sector:u64,sectors:u32) -> Result<(), Error> { (**self).try_read(sector, sectors) }
     fn try_write(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write(sector, data) }
+    fn try_write_fua(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write_fua(sector, data) }
     fn try_flush(&mut self) -> Result<(), Error> { (**self).try_flush() }
     fn poll(&mut self) -> Result<Option<Completion>, Error> { (**self).poll() }
     fn prepare_wait(&mut self) -> Result<bool, Error> { (**self).prepare_wait() }
     fn activate_interrupts(&mut self) -> Result<(), Error> { (**self).activate_interrupts() }
+    fn set_io_class(&mut self, class: IoClass) { (**self).set_io_class(class) }
         }
     };
 }

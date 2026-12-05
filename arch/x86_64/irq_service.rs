@@ -62,9 +62,11 @@ pub(crate) fn prepare_service_irq(
     _: &'static Frames,
 ) -> Result<super::ServiceRoute, Error> {
     let home = target.home();
-    // Record the first admitted home for `add_service_irq` callers; x86_64
-    // direct LAPIC MSI-X routes independently to any admitted AP home.
-    let _ = HOME.compare_exchange(usize::MAX, home, Ordering::AcqRel, Ordering::Acquire);
+    // Record the latest explicitly prepared service home so subsequent
+    // `add_service_irq` callers (e.g. additional USB controllers in the same
+    // setup sequence) share that home; x86_64 direct LAPIC MSI-X routes
+    // independently to any admitted AP home.
+    HOME.store(home, Ordering::Release);
     route(host, source, target)
 }
 pub(crate) fn add_service_irq(
