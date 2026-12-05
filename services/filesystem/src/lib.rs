@@ -7,6 +7,7 @@ pub mod archive;
 pub mod locks;
 pub mod page_cache;
 pub mod resource;
+pub mod vfs_cache;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 

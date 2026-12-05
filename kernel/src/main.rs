@@ -129,6 +129,7 @@ mod remote_control;
 mod win64_crt;
 mod win64_heap;
 mod file_cache;
+mod vfs_cache;
 mod win64_page_cache;
 mod win64_va_slab;
 mod win64_runtime;
