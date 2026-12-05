@@ -3,9 +3,7 @@ use super::*;
 use std::rc::Rc;
 #[test]
 fn prepared_identity_is_scheduler_bound_and_survives_tls_setup() {
-    let make = || unsafe {
-        Scheduler::new(TestHost { depth: Rc::new(Cell::new(0)) }, 1).unwrap()
-    };
+    let make = || make_test_scheduler(1);
     let first = make();
     assert_eq!(first.exited_epoch(), 0);
     let second = make();
@@ -57,6 +55,13 @@ fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
         observation: None,
         dispatch_time: DispatchTime::default(),
         cpu_clock: None,
+        entity: entity::SchedEntity::new(
+            entity::Affinity::Pinned(0),
+            0,
+            0,
+        ),
+        last_account_ns: 0,
+        yielded: false,
         id: ThreadId(identity().unwrap()),
         state,
         context: context::Context::default(),
@@ -73,8 +78,11 @@ fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
         domain: None,
     }))
 }
-fn make_test_scheduler(capacity: usize) -> Pin<Box<Scheduler<'static, TestHost>>> {
-    unsafe { Scheduler::new(TestHost { depth: Rc::new(Cell::new(0)) }, capacity).unwrap() }
+fn make_test_scheduler<'a>(capacity: usize) -> Pin<Box<Scheduler<'a, TestHost>>> {
+    make_test_scheduler_with(TestHost::new(Rc::new(Cell::new(0))), capacity)
+}
+fn make_test_scheduler_with<'a>(host: TestHost, capacity: usize) -> Pin<Box<Scheduler<'a, TestHost>>> {
+    unsafe { Scheduler::new(host, capacity).unwrap() }
 }
 
 #[test]
@@ -87,17 +95,21 @@ fn preemption_admission_is_task_local_and_excludes_dispatcher_and_nested_tail() 
         c.current=Some(0);
     });
     // A dispatcher may still carry current until post-switch bookkeeping.
+    scheduler.request_resched();
     assert!(!scheduler.prepare_preemption());
     scheduler.task_active.set(true);
     assert!(scheduler.prepare_preemption());
+    scheduler.request_resched();
     assert!(!scheduler.prepare_preemption());
     scheduler.locked(|c| {
         c.slots[0].as_mut().unwrap().state=State::Ready;
         c.slots[1].as_mut().unwrap().state=State::Running;
         c.current=Some(1);
     });
+    scheduler.request_resched();
     assert!(scheduler.prepare_preemption(),"suspended peer must not suppress this task's slice");
     scheduler.finish_preemption();
+    scheduler.request_resched();
     assert!(scheduler.prepare_preemption());
     scheduler.finish_preemption();
     scheduler.locked(|c| {
@@ -105,18 +117,21 @@ fn preemption_admission_is_task_local_and_excludes_dispatcher_and_nested_tail() 
         c.slots[0].as_mut().unwrap().state=State::Running;
         c.current=Some(0);
     });
+    scheduler.request_resched();
     assert!(!scheduler.prepare_preemption());
     scheduler.finish_preemption();
+    scheduler.request_resched();
     assert!(scheduler.prepare_preemption());
     scheduler.finish_preemption();
     scheduler.task_active.set(false);
     scheduler.locked(|c| {c.slots[0].as_mut().unwrap().state=State::Exited(Exit(0));c.current=None;});
+    scheduler.request_resched();
     assert!(!scheduler.prepare_preemption());
 }
 #[test]
 fn deferred_preemption_coalesces_until_native_exit_and_stays_home_local() {
-    let first=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},1).unwrap()};
-    let other=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},1).unwrap()};
+    let first = make_test_scheduler(1);
+    let other = make_test_scheduler(1);
     // Native-operation exclusion cannot acquire Host masks or Core borrows.
     // Retaining the request must therefore also work inside a live Core borrow.
     first.locked(|_|{for _ in 0..8{first.defer_preemption();}});
@@ -129,12 +144,16 @@ fn deferred_preemption_coalesces_until_native_exit_and_stays_home_local() {
 
 #[test]
 fn nested_tail_request_retries_only_after_outer_tail_finishes() {
-    let scheduler=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},1).unwrap()};
+    let scheduler = make_test_scheduler(1);
     let drops=Rc::new(Cell::new(0));
     scheduler.locked(|c|{c.slots[0]=slot(State::Running,&drops);c.current=Some(0);});
     scheduler.task_active.set(true);
+    scheduler.request_resched();
     assert!(scheduler.prepare_preemption());
-    for _ in 0..8{assert!(!scheduler.prepare_preemption(),"never admit a recursive tail");}
+    for _ in 0..8{
+        scheduler.request_resched();
+        assert!(!scheduler.prepare_preemption(),"never admit a recursive tail");
+    }
     assert!(scheduler.finish_preemption(),"safe tail exit must retain a retry");
     assert!(scheduler.prepare_preemption(),"retry reuses the outer saved register frame");
     assert!(!scheduler.finish_preemption(),"one retry consumes all excluded interrupts");
@@ -146,49 +165,75 @@ fn nested_tail_request_retries_only_after_outer_tail_finishes() {
 }
 
 #[test]
-fn round_robin_skips_waiters_and_zombies() {
+fn eevdf_skips_waiters_and_zombies_and_orders_by_deadline() {
+    let scheduler = make_test_scheduler(4);
     let d = Rc::new(Cell::new(0));
     let token = identity().unwrap();
-    let slots = [
-        slot(State::Ready, &d),
-        slot(State::Waiting(token, None), &d),
-        slot(State::Exited(Exit(7)), &d),
-        slot(State::Ready, &d),
-    ];
-    assert_eq!(choose(&slots, 1), Some(3));
-    assert_eq!(choose(&slots, 0), Some(0));
+    scheduler.locked(|c| {
+        let mut s0 = slot(State::Ready, &d).unwrap();
+        s0.entity.slice_ns = 6_000_000;
+        let e0 = s0.entity;
+        c.slots[0] = Some(s0);
+        c.rq.enqueue(0, e0, true);
+
+        c.slots[1] = slot(State::Waiting(token, None), &d);
+        c.slots[2] = slot(State::Exited(Exit(7)), &d);
+
+        let mut s3 = slot(State::Ready, &d).unwrap();
+        s3.entity.slice_ns = 1_000_000;
+        let e3 = s3.entity;
+        c.slots[3] = Some(s3);
+        c.rq.enqueue(3, e3, true);
+
+        // Slot 3 has an earlier virtual deadline than slot 0; waiters/zombies are never queued.
+        assert_eq!(c.rq.pick_next(0).map(|(i, _)| i), Some(3));
+        let _ = c.rq.finish_curr(true);
+        assert_eq!(c.rq.pick_next(0).map(|(i, _)| i), Some(0));
+        let _ = c.rq.finish_curr(true);
+        assert!(c.rq.pick_next(0).is_none());
+    });
 }
 #[test]
 fn wake_one_all_and_wrong_token() {
+    let scheduler = make_test_scheduler(2);
     let d = Rc::new(Cell::new(0));
     let t = identity().unwrap();
-    let mut slots = [
-        slot(State::Waiting(t, None), &d),
-        slot(State::Waiting(t, None), &d),
-    ];
-    assert_eq!(wake_slots(&mut slots, identity().unwrap(), true), 0);
-    assert_eq!(wake_slots(&mut slots, t, false), 1);
-    assert_eq!(wake_slots(&mut slots, t, true), 1);
-    assert_eq!(wake_slots(&mut slots, t, true), 0);
+    scheduler.locked(|c| {
+        c.slots[0] = slot(State::Waiting(t, None), &d);
+        c.slots[1] = slot(State::Waiting(t, None), &d);
+        assert_eq!(wake_slots(c, identity().unwrap(), true, 0).0, 0);
+        assert_eq!(wake_slots(c, t, false, 0).0, 1);
+        assert_eq!(wake_slots(c, t, true, 0).0, 1);
+        assert_eq!(wake_slots(c, t, true, 0).0, 0);
+        assert_eq!(c.rq.len(), 2);
+    });
 }
 #[test]
 fn deadline_equality_and_wake_wins_once_published() {
+    let scheduler = make_test_scheduler(2);
     let d = Rc::new(Cell::new(0));
     let t = identity().unwrap();
-    let mut slots = [
-        slot(State::Waiting(t, Some(10)), &d),
-        slot(State::Waiting(t, Some(11)), &d),
-    ];
-    expire(&mut slots, 9);
-    assert_eq!(choose(&slots, 0), None);
-    expire(&mut slots, 10);
-    assert_eq!(slots[0].as_ref().unwrap().wake, WaitResult::TimedOut);
-    assert_eq!(wake_slots(&mut slots, t, true), 1);
-    expire(&mut slots, 11);
-    assert_eq!(slots[1].as_ref().unwrap().wake, WaitResult::Woken);
+    scheduler.locked(|c| {
+        c.slots[0] = slot(State::Waiting(t, Some(10)), &d);
+        c.slots[1] = slot(State::Waiting(t, Some(11)), &d);
+        expire(c, 9);
+        assert!(c.rq.pick_next(9).is_none());
+        expire(c, 10);
+        assert_eq!(c.slots[0].as_ref().unwrap().wake, WaitResult::TimedOut);
+        assert_eq!(wake_slots(c, t, true, 10).0, 1);
+        expire(c, 11);
+        assert_eq!(c.slots[1].as_ref().unwrap().wake, WaitResult::Woken);
+    });
 }
 struct TestHost {
     depth: Rc<Cell<usize>>,
+    now: Rc<Cell<u64>>,
+    rearms: Rc<Cell<usize>>,
+}
+impl TestHost {
+    fn new(depth: Rc<Cell<usize>>) -> Self {
+        Self { depth, now: Rc::new(Cell::new(0)), rearms: Rc::new(Cell::new(0)) }
+    }
 }
 
 #[test]
@@ -222,7 +267,7 @@ fn pending_external_completion_is_published_under_mask_before_dispatch_scan() {
     // The pending completion belongs to another retained waiter; no model
     // context switch is needed to exercise the real dispatcher boundary.
     let scheduler=unsafe {Scheduler::new(CompletionHost {
-        mask:TestHost{depth:depth.clone()},domain:domain.clone(),token,published:published.clone(),
+        mask:TestHost::new(depth.clone()),domain:domain.clone(),token,published:published.clone(),
     },1)}.unwrap();
     assert_eq!(domain.result(id,0),None);
     assert_eq!(scheduler.run(1),Ok(RunResult::Idle{next_deadline:None}));
@@ -242,21 +287,16 @@ unsafe impl Host for TestHost {
         self.depth.set(d);
     }
     fn now_ns(&self) -> u64 {
-        0
+        self.now.get()
+    }
+    fn rearm_timer(&self) {
+        self.rearms.set(self.rearms.get() + 1);
     }
 }
 #[test]
 fn join_reclaims_only_zombie_and_ids_never_recycle() {
     let d = Rc::new(Cell::new(0));
-    let scheduler = unsafe {
-        Scheduler::new(
-            TestHost {
-                depth: Rc::new(Cell::new(0)),
-            },
-            1,
-        )
-        .unwrap()
-    };
+    let scheduler = make_test_scheduler(1);
     let item = slot(State::Ready, &d);
     let id = item.as_ref().unwrap().id;
     scheduler.locked(|c| c.slots[0] = item);
@@ -273,15 +313,7 @@ fn join_reclaims_only_zombie_and_ids_never_recycle() {
 #[test]
 fn condition_recheck_is_masked_and_mismatch_precedes_timeout() {
     let d = Rc::new(Cell::new(0));
-    let scheduler = unsafe {
-        Scheduler::new(
-            TestHost {
-                depth: Rc::new(Cell::new(0)),
-            },
-            1,
-        )
-        .unwrap()
-    };
+    let scheduler = make_test_scheduler(1);
     scheduler.locked(|c| {
         c.slots[0] = slot(State::Running, &d);
         c.current = Some(0);
@@ -310,15 +342,7 @@ fn failed_spawn_drops_all_transferred_owners() {
         }
     }
     let d = Rc::new(Cell::new(0));
-    let scheduler = unsafe {
-        Scheduler::new(
-            TestHost {
-                depth: Rc::new(Cell::new(0)),
-            },
-            1,
-        )
-        .unwrap()
-    };
+    let scheduler = make_test_scheduler(1);
     scheduler.locked(|c| c.slots[0] = slot(State::Ready, &d));
     let capture = Capture(d.clone());
     let task = Task::new(move |_| {
@@ -347,15 +371,7 @@ fn retained_foreign_context_drops_on_join() {
         panic!("model must not execute foreign entry")
     }
     let d = Rc::new(Cell::new(0));
-    let scheduler = unsafe {
-        Scheduler::new(
-            TestHost {
-                depth: Rc::new(Cell::new(0)),
-            },
-            1,
-        )
-        .unwrap()
-    };
+    let scheduler = make_test_scheduler(1);
     let mut item = slot(State::Exited(Exit(0)), &d).unwrap();
     item.task = Box::new(unsafe { Task::foreign(Capture(d.clone()), unused) });
     let mut handle = JoinHandle {
@@ -382,7 +398,7 @@ fn join_destroys_retained_context_with_heap_mask() {
     }
     let depth = Rc::new(Cell::new(0));
     let drops = Rc::new(Cell::new(0));
-    let scheduler = unsafe { Scheduler::new(TestHost { depth: depth.clone() }, 1).unwrap() };
+    let scheduler = make_test_scheduler_with(TestHost::new(depth.clone()), 1);
     let mut item = slot(State::Exited(Exit(0)), &drops).unwrap();
     item.task = Box::new(unsafe { Task::foreign(RequiresMask(depth.clone(), drops.clone()), unused) });
     let mut handle = JoinHandle { id: item.id, joined: false };
@@ -416,7 +432,7 @@ fn capacity_cleanup_admission_can_read_current_id_under_caller_mask() {
     let depth = Rc::new(Cell::new(0));
     let drops = Rc::new(Cell::new(0));
     let admitted = Rc::new(Cell::new(0));
-    let pinned = unsafe { Scheduler::new(TestHost { depth: depth.clone() }, 1).unwrap() };
+    let pinned = make_test_scheduler_with(TestHost::new(depth.clone()), 1);
     // Stable test-only scheduler reference for a destructor callback. No dispatch.
     let scheduler: &'static Scheduler<'static, TestHost> = Box::leak(unsafe { Pin::into_inner_unchecked(pinned) });
     scheduler.locked(|c| c.slots[0] = slot(State::Ready, &drops));
@@ -450,7 +466,7 @@ fn dropping_unstarted_shared_scheduler_releases_domain_capacity() {
     for cpu in 0..2 {
         // Host-model only; no architecture switch is attempted. Each scheduler
         // and its unstarted owners are destroyed on the creating host thread.
-        let scheduler = unsafe { Scheduler::new_on_cpu(TestHost { depth: Rc::new(Cell::new(0)) }, 1, domain.clone(), cpu) }.unwrap();
+        let scheduler = unsafe { Scheduler::new_on_cpu(TestHost::new(Rc::new(Cell::new(0))), 1, domain.clone(), cpu) }.unwrap();
         assert_eq!(scheduler.idle_readiness(), Err(Error::Busy));
         let _handle = scheduler.spawn(Box::new(Memory { bytes: std::vec![0;512].into_boxed_slice(), drops: drops.clone() }), Box::new(Local), Task::new(|_| Exit(0))).unwrap();
         drop(scheduler);
@@ -463,7 +479,7 @@ fn idle_rescan_observes_all_waiters_and_foreground_wakes_without_consuming() {
     let depth=Rc::new(Cell::new(0));
     let drops=Rc::new(Cell::new(0));
     // SAFETY: model-only scheduler; no privileged switch or real task execution.
-    let scheduler=unsafe {Scheduler::new(TestHost {depth:depth.clone()},64)}.unwrap();
+    let scheduler = make_test_scheduler_with(TestHost::new(depth.clone()), 64);
     let token=WaitToken::new().unwrap();
     scheduler.locked(|c| {
         c.slots[0]=slot(State::Waiting(token.0,Some(10_000_000)),&drops);
@@ -499,29 +515,32 @@ fn shared_waiters_observe_wakes_and_deadlines_without_another_notification() {
     impl wait::Notify for Notify { fn notify(&self, _: usize) {} }
     let domain = wait::WaitDomain::new(2, 1, Arc::new(Notify)).unwrap();
     let scheduler = unsafe {
-        Scheduler::new_on_cpu(TestHost { depth: Rc::new(Cell::new(0)) }, 2, domain.clone(), 0)
+        Scheduler::new_on_cpu(TestHost::new(Rc::new(Cell::new(0))), 2, domain.clone(), 0)
     }.unwrap();
     let drops = Rc::new(Cell::new(0));
     let event = WaitToken::new().unwrap();
     let timeout = WaitToken::new().unwrap();
-    let mut slots = [slot(State::Waiting(event.0, None), &drops),
-                     slot(State::Waiting(timeout.0, Some(10)), &drops)];
-    for (slot, (token, deadline)) in slots.iter_mut().zip([(&event, None), (&timeout, Some(10))]) {
-        let entry = slot.as_mut().unwrap();
-        domain.register(entry.id, 0).unwrap();
-        domain.park(entry.id, token, deadline, 0, &mut || true).unwrap();
-        entry.shared_wait = true;
-    }
-    scheduler.collect_shared_wakes(&domain, 0, &mut slots, 3);
-    assert_eq!(choose(&slots, 0), None);
-    assert_eq!(domain.wake(&event, false), 1);
-    scheduler.collect_shared_wakes(&domain, 0, &mut slots, 4);
-    assert_eq!(choose(&slots, 0), Some(0));
-    assert_eq!(slots[0].as_ref().unwrap().wake, WaitResult::Woken);
-    assert!(slots[1].as_ref().unwrap().shared_wait);
-    scheduler.collect_shared_wakes(&domain, 0, &mut slots, 10);
-    assert_eq!(choose(&slots, 1), Some(1));
-    assert_eq!(slots[1].as_ref().unwrap().wake, WaitResult::TimedOut);
+    scheduler.locked(|c| {
+        c.slots[0] = slot(State::Waiting(event.0, None), &drops);
+        c.slots[1] = slot(State::Waiting(timeout.0, Some(10)), &drops);
+        for (slot, (token, deadline)) in c.slots.iter_mut().zip([(&event, None), (&timeout, Some(10))]) {
+            let entry = slot.as_mut().unwrap();
+            domain.register(entry.id, 0).unwrap();
+            domain.park(entry.id, token, deadline, 0, &mut || true).unwrap();
+            entry.shared_wait = true;
+        }
+        scheduler.collect_shared_wakes(&domain, 0, c, 3);
+        assert!(c.rq.pick_next(3).is_none());
+        assert_eq!(domain.wake(&event, false), 1);
+        scheduler.collect_shared_wakes(&domain, 0, c, 4);
+        assert_eq!(c.rq.pick_next(4).map(|(i, _)| i), Some(0));
+        let _ = c.rq.finish_curr(true);
+        assert_eq!(c.slots[0].as_ref().unwrap().wake, WaitResult::Woken);
+        assert!(c.slots[1].as_ref().unwrap().shared_wait);
+        scheduler.collect_shared_wakes(&domain, 0, c, 10);
+        assert_eq!(c.rq.pick_next(10).map(|(i, _)| i), Some(1));
+        assert_eq!(c.slots[1].as_ref().unwrap().wake, WaitResult::TimedOut);
+    });
 }
 
 #[test]
@@ -539,15 +558,18 @@ fn dispatch_time_excludes_intervening_peer_and_idle_intervals() {
 #[test]
 fn observed_wait_reports_wake_before_redispatch() {
     let observation = TaskObservation::new();
+    let scheduler = make_test_scheduler(1);
     let drops = Rc::new(Cell::new(0));
-    let mut slots = [slot(State::Running, &drops)];
-    let task = slots[0].as_mut().unwrap();
-    task.observation = Some(&observation);
     let token = WaitToken::new().unwrap();
-    task.set_state(State::Waiting(token.0, None));
-    assert_eq!(observation.state(), "waiting");
-    assert_eq!(wake_slots(&mut slots, token.0, false), 1);
-    assert_eq!(observation.state(), "ready");
+    scheduler.locked(|c| {
+        c.slots[0] = slot(State::Running, &drops);
+        let task = c.slots[0].as_mut().unwrap();
+        task.observation = Some(&observation);
+        task.set_state(State::Waiting(token.0, None));
+        assert_eq!(observation.state(), "waiting");
+        assert_eq!(wake_slots(c, token.0, false, 0).0, 1);
+        assert_eq!(observation.state(), "ready");
+    });
 }
 
 #[test]
@@ -571,22 +593,155 @@ fn preemption_deadline_extends_solo_quantum_and_respects_peers_and_waiters() {
     let token = WaitToken::new().unwrap();
     // Solo running task gets the extended solo quantum.
     scheduler.locked(|c| {
-        c.slots[0] = slot(State::Running, &drops);
+        let s0 = slot(State::Ready, &drops).unwrap();
+        let e0 = s0.entity;
+        c.slots[0] = Some(s0);
+        c.rq.enqueue(0, e0, true);
+        let (idx, ent) = c.rq.pick_next(1_000).unwrap();
+        assert_eq!(idx, 0);
+        c.slots[0].as_mut().unwrap().entity = ent;
+        c.slots[0].as_mut().unwrap().state = State::Running;
         c.current = Some(0);
     });
-    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(101_000));
+    assert_eq!(scheduler.preemption_deadline_with_solo(1_000, 100_000_000), Some(100_001_000));
     // A timed waiter sooner than solo_slice clamps the deadline to the waiter.
     scheduler.locked(|c| {
         c.slots[1] = slot(State::Waiting(token.0, Some(25_000)), &drops);
     });
-    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(25_000));
-    // An already-expired waiter or Ready peer restores the short busy slice.
+    assert_eq!(scheduler.preemption_deadline_with_solo(1_000, 100_000_000), Some(25_000));
+    // An already-expired waiter triggers immediate deadline at `now`.
     scheduler.locked(|c| {
         c.slots[1] = slot(State::Waiting(token.0, Some(900)), &drops);
     });
-    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(6_000));
+    assert_eq!(scheduler.preemption_deadline_with_solo(1_000, 100_000_000), Some(1_000));
+    // A Ready peer in the EEVDF runqueue uses curr's remaining EEVDF slice (3 ms).
     scheduler.locked(|c| {
-        c.slots[1] = slot(State::Ready, &drops);
+        let s1 = slot(State::Ready, &drops).unwrap();
+        let e1 = s1.entity;
+        c.slots[1] = Some(s1);
+        c.rq.enqueue(1, e1, true);
     });
-    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(6_000));
+    assert_eq!(
+        scheduler.preemption_deadline_with_solo(1_000, 100_000_000),
+        Some(1_000 + u64::from(entity::DEFAULT_SLICE_NS))
+    );
+}
+
+#[test]
+fn irq_without_need_resched_does_not_preempt() {
+    let now = Rc::new(Cell::new(0));
+    let rearms = Rc::new(Cell::new(0));
+    let scheduler = make_test_scheduler_with(
+        TestHost { depth: Rc::new(Cell::new(0)), now: now.clone(), rearms: rearms.clone() },
+        2,
+    );
+    let drops = Rc::new(Cell::new(0));
+    scheduler.locked(|c| {
+        let s0 = slot(State::Ready, &drops).unwrap();
+        let e0 = s0.entity;
+        c.slots[0] = Some(s0);
+        c.rq.enqueue(0, e0, true);
+        let (idx, ent) = c.rq.pick_next(0).unwrap();
+        assert_eq!(idx, 0);
+        c.slots[0].as_mut().unwrap().entity = ent;
+        c.slots[0].as_mut().unwrap().state = State::Running;
+        c.current = Some(0);
+    });
+    scheduler.task_active.set(true);
+    // Spurious IRQ mid-slice (1 ms elapsed, solo): must NOT preempt, only re-arm.
+    now.set(1_000_000);
+    assert!(!scheduler.prepare_preemption());
+    assert_eq!(rearms.get(), 1);
+    // Even after 10 ms while solo, no peer exists: must NOT preempt.
+    now.set(10_000_000);
+    assert!(!scheduler.prepare_preemption());
+    assert_eq!(rearms.get(), 2);
+    // Add a peer with a later deadline (same nice 0, fresh vslice); at +1 ms still inside curr's slice.
+    scheduler.locked(|c| {
+        let s1 = slot(State::Ready, &drops).unwrap();
+        let e1 = s1.entity;
+        c.slots[1] = Some(s1);
+        c.rq.enqueue(1, e1, true);
+    });
+    now.set(11_000_000);
+    assert!(!scheduler.prepare_preemption());
+    assert_eq!(rearms.get(), 3);
+    // Once curr runs past its 3 ms deadline with a peer queued, prepare_preemption admits!
+    now.set(15_000_000);
+    assert!(scheduler.prepare_preemption());
+    assert!(!scheduler.finish_preemption());
+    scheduler.task_active.set(false);
+    scheduler.locked(|c| { c.current = None; });
+}
+
+#[test]
+fn wake_preempts_only_with_earlier_eligible_deadline() {
+    let scheduler = make_test_scheduler(3);
+    let drops = Rc::new(Cell::new(0));
+    let tok_batch = WaitToken::new().unwrap();
+    let tok_short = WaitToken::new().unwrap();
+    scheduler.locked(|c| {
+        // Task 0 running with standard 3 ms slice (vruntime=0, deadline=3_000_000).
+        let s0 = slot(State::Ready, &drops).unwrap();
+        let e0 = s0.entity;
+        c.slots[0] = Some(s0);
+        c.rq.enqueue(0, e0, true);
+        let (idx, ent) = c.rq.pick_next(0).unwrap();
+        assert_eq!(idx, 0);
+        c.slots[0].as_mut().unwrap().entity = ent;
+        c.slots[0].as_mut().unwrap().state = State::Running;
+        c.current = Some(0);
+
+        // Task 1 waiting: batch task (nice +10 => huge vslice, later deadline).
+        let mut s1 = slot(State::Waiting(tok_batch.0, None), &drops).unwrap();
+        s1.entity.set_class(entity::SchedClass::Fair, 10);
+        c.slots[1] = Some(s1);
+
+        // Task 2 waiting: high-priority / short-slice interactive task (nice -5, 0.75 ms slice).
+        let mut s2 = slot(State::Waiting(tok_short.0, None), &drops).unwrap();
+        s2.entity.set_class(entity::SchedClass::Fair, -5);
+        s2.entity.slice_ns = entity::BOOST_SLICE_NS;
+        c.slots[2] = Some(s2);
+    });
+    scheduler.task_active.set(true);
+    // Waking low-priority batch task must NOT trigger immediate preemption.
+    assert_eq!(scheduler.wake(&tok_batch, false), 1);
+    assert!(!scheduler.prepare_preemption(), "later-deadline wake must not preempt curr");
+    // Waking short-slice high-priority task DOES have earlier eligible deadline => preempts!
+    assert_eq!(scheduler.wake(&tok_short, false), 1);
+    assert!(scheduler.prepare_preemption(), "earlier eligible deadline wake must preempt curr");
+    assert!(!scheduler.finish_preemption());
+    scheduler.task_active.set(false);
+    scheduler.locked(|c| { c.current = None; });
+}
+
+#[test]
+fn set_thread_priority_updates_class_and_triggers_preemption() {
+    let scheduler = make_test_scheduler(2);
+    let drops = Rc::new(Cell::new(0));
+    let peer_id = scheduler.locked(|c| {
+        let s0 = slot(State::Ready, &drops).unwrap();
+        let e0 = s0.entity;
+        c.slots[0] = Some(s0);
+        c.rq.enqueue(0, e0, true);
+        let (_, ent) = c.rq.pick_next(0).unwrap();
+        c.slots[0].as_mut().unwrap().entity = ent;
+        c.slots[0].as_mut().unwrap().state = State::Running;
+        c.current = Some(0);
+
+        let s1 = slot(State::Ready, &drops).unwrap();
+        let id = s1.id;
+        let e1 = s1.entity;
+        c.slots[1] = Some(s1);
+        c.rq.enqueue(1, e1, true);
+        id
+    });
+    scheduler.task_active.set(true);
+    assert!(!scheduler.prepare_preemption());
+    // Promoting peer to Critical class must request immediate preemption.
+    assert!(scheduler.set_thread_priority(peer_id, entity::SchedClass::Critical, 0));
+    assert!(scheduler.prepare_preemption());
+    assert!(!scheduler.finish_preemption());
+    scheduler.task_active.set(false);
+    scheduler.locked(|c| { c.current = None; });
 }

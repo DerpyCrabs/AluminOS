@@ -118,7 +118,7 @@ version = 1
 
 # Reviewed bounded native thread smoke: audits/2026-10-26-native-thread-source.md.
 # ADR0115: fixed-CPU constructor and typed Send foreign-task constructor.
-"kernel/scheduler/src/lib.rs" = 26
+"kernel/scheduler/src/lib.rs" = 23
 "kernel/scheduler/src/model_context.rs" = 2
 "kernel/scheduler/src/tests.rs" = 25 # Hosted fixed-home schedulers with balanced masks; retained waiters and model slots outlive calls.
 "arch/x86_64/context.rs" = 23 # Added FSGSBASE write fast-path and XSAVE admission.

@@ -5,10 +5,9 @@ use aluminos_acpi::host::Host;
 use aluminos_scheduler::{Scheduler, Thread};
 use core::{ptr, sync::atomic::{AtomicPtr, AtomicU64, Ordering}};
 type Local = Scheduler<'static, ClockIrq<'static>>;
-const SLICE_NS:u64=5_000_000;
-const SOLO_SLICE_NS:u64=100_000_000;
 static HOMES:[AtomicPtr<Local>;64]=[const {AtomicPtr::new(ptr::null_mut())};64];
 static PREEMPTIONS:[AtomicU64;64]=[const {AtomicU64::new(0)};64];
+static ARMED_DEADLINE:[AtomicU64;64]=[const {AtomicU64::new(0)};64];
 static HOOKS:arch::preemption::Hooks=arch::preemption::Hooks {prepare,suspend,finish};
 
 fn current()->Option<&'static Local> {
@@ -62,14 +61,33 @@ pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
             crate::ux_trace::record(host.now_ns(),38,0,task,u64::from(running));
         }
     }
+    let Some(cpu)=arch::runtime::current_cpu_index() else {return;};
     let deadline=if running {
         let now=host.now_ns();
-        Some(scheduler.preemption_deadline(now,SLICE_NS,SOLO_SLICE_NS)
-            .unwrap_or_else(||now.checked_add(SLICE_NS).expect("scheduler deadline")))
+        let d=scheduler.preemption_deadline(now)
+            .unwrap_or_else(||now.checked_add(u64::from(aluminos_scheduler::entity::DEFAULT_SLICE_NS)).expect("scheduler deadline"));
+        ARMED_DEADLINE[cpu].store(d, Ordering::Relaxed);
+        Some(d)
     } else {
+        ARMED_DEADLINE[cpu].store(0, Ordering::Relaxed);
         None
     };
     host.scheduler_deadline(deadline).expect("scheduler timer ownership");
+}
+
+pub(crate) fn rearm_timer(host: &BootstrapHost) {
+    let Some(cpu) = arch::runtime::current_cpu_index() else { return; };
+    let Some(scheduler) = current() else { return; };
+    if !scheduler.is_task_active() {
+        return;
+    }
+    let now = host.now_ns();
+    let armed = ARMED_DEADLINE[cpu].load(Ordering::Relaxed);
+    let desired = scheduler.preemption_deadline(now);
+    if armed == 0 || now >= armed || desired.is_some_and(|d| d < armed) {
+        ARMED_DEADLINE[cpu].store(desired.unwrap_or(0), Ordering::Relaxed);
+        host.scheduler_deadline(desired).expect("scheduler timer ownership");
+    }
 }
 
 /// Cleanup has finished and the compiler exception has been consumed. A timer

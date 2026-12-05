@@ -96,6 +96,15 @@ pub(crate) fn observations(home:usize)->IrqObservations {
         result
     })
 }
+pub(crate) fn has_pending(home:usize)->bool {
+    if home >= 64 || (EVENTS_HOME_MASK.load(Ordering::Acquire) & (1u64 << home)) == 0 {
+        return false;
+    }
+    let Some(entries) = EVENTS.try_lock() else {
+        return true;
+    };
+    entries.iter().flatten().any(|entry| entry.home == home && !entry.seen.is_current())
+}
 pub(crate) fn service(home:usize) {
     if home >= 64 || (EVENTS_HOME_MASK.load(Ordering::Acquire) & (1u64 << home)) == 0 {
         return;

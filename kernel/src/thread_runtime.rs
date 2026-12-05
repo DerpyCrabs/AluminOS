@@ -49,6 +49,14 @@ unsafe impl Host for ClockIrq<'_> {
         self.check_home();
         preemption::task_running(self.host,running);
     }
+    fn has_pending_external(&self) -> bool {
+        self.check_home();
+        crate::smp_runtime::has_pending_external(self.cpu)
+    }
+    fn rearm_timer(&self) {
+        self.check_home();
+        preemption::rearm_timer(self.host);
+    }
 }
 /// Authentic RAM lease; no numeric-to-stack constructor and no fabricated guard.
 /// Current Frames mappings have no guard-page facility. Parent must supply a

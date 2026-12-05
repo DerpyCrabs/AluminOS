@@ -1,11 +1,12 @@
 //! Authenticated home-CPU access to permanent schedulers; no remote Core access.
 use crate::{Error, Host, Scheduler, SpawnTarget, TaskTransfer, wait::WaitDomain};
 use alloc::{collections::VecDeque, sync::Arc};
-use core::{ptr, sync::atomic::{AtomicPtr, Ordering}};
+use core::{ptr, sync::atomic::{AtomicPtr, AtomicUsize, Ordering}};
 struct Slot<H: Host + 'static> {
     scheduler: AtomicPtr<Scheduler<'static, H>>,
     target: spin::Mutex<Option<SpawnTarget>>,
     pending: spin::Mutex<VecDeque<TaskTransfer<'static>>>,
+    pending_count: AtomicUsize,
 }
 pub struct Homes<H: Host + 'static> {
     slots: [Slot<H>; 64],
@@ -29,7 +30,7 @@ impl<H: Host> Homes<H> {
     pub unsafe fn new(domain:Arc<WaitDomain>, capacity:usize, current_cpu: fn() -> Option<usize>) -> Result<Self, Error> {
         let cpus=domain.cpu_count();
         if capacity==0 { return Err(Error::Capacity); }
-        let mut slots:[Slot<H>;64]=core::array::from_fn(|_| Slot { scheduler: AtomicPtr::new(ptr::null_mut()), target: spin::Mutex::new(None), pending:spin::Mutex::new(VecDeque::new()) });
+        let mut slots:[Slot<H>;64]=core::array::from_fn(|_| Slot { scheduler: AtomicPtr::new(ptr::null_mut()), target: spin::Mutex::new(None), pending:spin::Mutex::new(VecDeque::new()), pending_count: AtomicUsize::new(0) });
         for slot in &mut slots[..cpus] {slot.pending.get_mut().try_reserve_exact(capacity).map_err(|_|Error::Capacity)?;}
         Ok(Self {slots,cpus,capacity,domain,current_cpu})
     }
@@ -78,6 +79,7 @@ impl<H: Host> Homes<H> {
             let mut pending=self.slots[cpu].pending.lock();
             if pending.len()==self.capacity {return Err((Error::Capacity,package));}
             pending.push_back(package);
+            self.slots[cpu].pending_count.store(pending.len(), Ordering::Release);
         }
         self.domain.notify_cpu(cpu);
         Ok(())
@@ -85,7 +87,15 @@ impl<H: Host> Homes<H> {
     /// Only the authenticated destination removes a package. It must release
     /// this call's local queue guard before publishing to its own scheduler.
     pub fn take(&self)->Result<Option<TaskTransfer<'static>>,Error>{
-        Ok(self.slots[self.cpu()?].pending.lock().pop_front())
+        let slot = &self.slots[self.cpu()?];
+        let mut pending = slot.pending.lock();
+        let item = pending.pop_front();
+        slot.pending_count.store(pending.len(), Ordering::Release);
+        Ok(item)
+    }
+    /// Lock-free check for pending cross-CPU transfer packages on `cpu`.
+    pub fn has_pending(&self, cpu: usize) -> bool {
+        cpu < self.cpus && self.slots[cpu].pending_count.load(Ordering::Acquire) != 0
     }
     pub fn pending(&self,cpu:usize)->Result<usize,Error>{
         if cpu>=self.cpus {return Err(Error::UnknownThread);}

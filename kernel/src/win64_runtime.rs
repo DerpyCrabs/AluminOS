@@ -545,6 +545,11 @@ struct PendingWorker {
 
 static PENDING_WORKERS: spin::Mutex<Vec<PendingWorker>> = spin::Mutex::new(Vec::new());
 static PENDING_WORKERS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WIN32_THREAD_PRIORITIES: spin::Mutex<BTreeMap<u64, i32>> = spin::Mutex::new(BTreeMap::new());
+
+pub(crate) fn has_pending_workers() -> bool {
+    PENDING_WORKERS_COUNT.load(Ordering::Acquire) != 0
+}
 static WORKER_HANDLES: spin::Mutex<Vec<(usize, JoinHandle)>> = spin::Mutex::new(Vec::new());
 static WORKER_HANDLES_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TID_TOKENS: spin::Mutex<BTreeMap<u64, (Arc<WaitToken>, Arc<AtomicU64>)>> =
@@ -2313,6 +2318,7 @@ pub(crate) fn reap_finished_on_home(scheduler: &'static Scheduler<'static, Clock
 }
 
 fn finish_worker_tid(tid: u64, exit_code: u32) {
+    WIN32_THREAD_PRIORITIES.lock().remove(&tid);
     let woken = SYNC_ENGINE
         .lock()
         .as_mut()
@@ -2379,6 +2385,7 @@ fn suspended_thread_resumes_once_through_a_duplicate() {
 }
 
 struct PthreadWorkerJob {
+    handle: u64,
     suspended: Option<Arc<AtomicBool>>,
     _home_lease: Option<crate::browser_guest::Win64HomeLease>,
     pid: u64,
@@ -2425,6 +2432,13 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
         if worker_exiting(job.tid) {
             finish_worker_tid(job.tid, 0);
             return ptr::null_mut();
+        }
+    }
+    if let Some(prio) = WIN32_THREAD_PRIORITIES.lock().remove(&job.handle) {
+        WIN32_THREAD_PRIORITIES.lock().insert(job.tid, prio);
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            let (class, nice) = aluminos_scheduler::entity::win32_priority_to_class_nice(prio);
+            home.set_current_priority(class, nice);
         }
     }
     let stack = native_stack_bounds();
@@ -2562,6 +2576,7 @@ pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u
     let home_lease = crate::browser_guest::reserve_win64_worker_home(tid);
     let target_home = home_lease.as_ref().map(|l| l.home());
     let raw_job = Box::into_raw(Box::new(PthreadWorkerJob {
+        handle,
         suspended,
         _home_lease: home_lease,
         pid,
@@ -6252,8 +6267,8 @@ fn resolve_win32_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::GetTempFileNameW => crate::win64_sysinfo_fs::GetTempFileNameW as *const () as u64,
         Win32Api::GetTempPathW => win32_get_temp_path_w as *const () as u64,
         Win32Api::GetThreadContext | Win32Api::SetThreadContext => win32_zero_2 as *const () as u64,
-        Win32Api::GetThreadPriority => win32_zero_1 as *const () as u64,
-        Win32Api::SetThreadPriority => win32_one_2 as *const () as u64,
+        Win32Api::GetThreadPriority => win32_get_thread_priority as *const () as u64,
+        Win32Api::SetThreadPriority => win32_set_thread_priority as *const () as u64,
         Win32Api::InitOnceExecuteOnce => win32_init_once_execute_once as *const () as u64,
         Win32Api::LocalFree => win32_zero_1 as *const () as u64,
         Win32Api::OpenProcess => win32_open_process as *const () as u64,
@@ -7002,6 +7017,35 @@ fn win32_get_current_process() -> u64 {
 
 fn win32_get_current_thread() -> u64 {
     u64::MAX - 1
+}
+
+fn win32_set_thread_priority(handle: u64, priority: i32) -> i32 {
+    crate::win64_cp2077::kernel(|_| {
+        let (class, nice) = aluminos_scheduler::entity::win32_priority_to_class_nice(priority);
+        if handle == u64::MAX - 1 {
+            let tid = current_win64_tid(current_teb_any());
+            if tid != 0 {
+                WIN32_THREAD_PRIORITIES.lock().insert(tid, priority);
+            }
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                home.set_current_priority(class, nice);
+            }
+        } else if handle != 0 {
+            WIN32_THREAD_PRIORITIES.lock().insert(handle, priority);
+        }
+        1
+    })
+}
+
+fn win32_get_thread_priority(handle: u64) -> i32 {
+    crate::win64_cp2077::kernel(|_| {
+        let key = if handle == u64::MAX - 1 {
+            current_win64_tid(current_teb_any())
+        } else {
+            handle
+        };
+        WIN32_THREAD_PRIORITIES.lock().get(&key).copied().unwrap_or(0)
+    })
 }
 
 fn win32_tls_alloc() -> u32 {

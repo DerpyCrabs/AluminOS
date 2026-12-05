@@ -1296,7 +1296,9 @@ pub unsafe fn run(
         let observed=crate::browser_smp::epoch();
         let irq_observed=home_services.irq_observations();
         home_services.before_run();
+        crate::smp_runtime::set_irq_observations(0, irq_observed);
         let result = require(scheduler.run(1));
+        crate::smp_runtime::clear_irq_observations(0);
         if TERMINAL.load(Ordering::Acquire) {
             with_console(|c| {writeln!(c,"AluminOS: BROWSER terminal status={} owners=quarantined",STATUS.load(Ordering::Relaxed)).ok();c.drain().ok();});
             if let Some(device) = wifi.as_mut() {

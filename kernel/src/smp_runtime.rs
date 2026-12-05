@@ -28,6 +28,48 @@ static DISPATCHERS:[AtomicU64;arch::CPU_CAPACITY]=[const{AtomicU64::new(0)};arch
 struct IdleTime { completed_ns: u64, entered_ns: Option<u64> }
 static IDLE: [crate::local_lock::LocalLock<IdleTime>; arch::CPU_CAPACITY] =
     [const { crate::local_lock::LocalLock::new(IdleTime { completed_ns: 0, entered_ns: None }) }; arch::CPU_CAPACITY];
+static LAST_IRQ_OBS: [crate::local_lock::LocalLock<aluminos_platform::IrqObservations>; arch::CPU_CAPACITY] =
+    [const { crate::local_lock::LocalLock::new(aluminos_platform::IrqObservations::empty()) }; arch::CPU_CAPACITY];
+static LAST_IRQ_OBS_MASK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_irq_observations(cpu: usize, obs: aluminos_platform::IrqObservations) {
+    if cpu >= arch::CPU_CAPACITY {
+        return;
+    }
+    if obs.is_empty() {
+        LAST_IRQ_OBS_MASK.fetch_and(!(1u64 << cpu), Ordering::Release);
+        return;
+    }
+    LAST_IRQ_OBS[cpu].with(|slot| *slot = obs);
+    LAST_IRQ_OBS_MASK.fetch_or(1u64 << cpu, Ordering::Release);
+}
+
+pub(crate) fn clear_irq_observations(cpu: usize) {
+    if cpu < arch::CPU_CAPACITY {
+        LAST_IRQ_OBS_MASK.fetch_and(!(1u64 << cpu), Ordering::Release);
+    }
+}
+
+pub(crate) fn has_pending_external(cpu: usize) -> bool {
+    if STOP.load(Ordering::Acquire) {
+        return true;
+    }
+    if crate::completion_event::has_pending(cpu) {
+        return true;
+    }
+    if !STATE.load(Ordering::Acquire).is_null() && state().homes.has_pending(cpu) {
+        return true;
+    }
+    if crate::win64_runtime::has_pending_workers() {
+        return true;
+    }
+    if cpu < arch::CPU_CAPACITY && (LAST_IRQ_OBS_MASK.load(Ordering::Acquire) & (1u64 << cpu)) != 0 {
+        if !LAST_IRQ_OBS[cpu].with(|obs| obs.is_current()) {
+            return true;
+        }
+    }
+    false
+}
 
 fn idle_wait(cpu: usize, host: &BootstrapHost, wait: impl FnOnce()) {
     IDLE[cpu].with(|time| time.entered_ns = Some(host.now_ns()));
@@ -95,7 +137,9 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
         let mut irq_observed=service.irq_observations();
         let observed_all=irq_observed.merge(crate::completion_event::observations(cpu));
         service.before_run();
+        set_irq_observations(cpu, irq_observed);
         let result=require(scheduler.run(1));
+        clear_irq_observations(cpu);
         service.after_run();
         if let RunResult::Idle{next_deadline}=result && observed_all && !STOP.load(Ordering::Acquire) {
             let cpus = s.homes.cpu_count();

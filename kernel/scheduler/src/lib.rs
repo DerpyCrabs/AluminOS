@@ -4,6 +4,11 @@
 //! asynchronous register state on the interrupted task's own stack. No migration.
 pub mod wait;
 pub mod home;
+pub mod entity;
+pub mod eevdf;
+pub mod pelt;
+pub mod topology;
+pub mod placement;
 extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -117,6 +122,14 @@ pub unsafe trait Host {
     /// before a task/dispatcher transition. The host owns the timer compare;
     /// this hook must not allocate, dispatch, or enable interrupts.
     fn task_running(&self, _running: bool) {}
+    /// Fast check whether an external device IRQ, pending cross-CPU transfer,
+    /// or shutdown flag requires returning to this CPU's dispatcher.
+    /// Called with local IRQs masked; must not allocate, dispatch, or enable IRQs.
+    fn has_pending_external(&self) -> bool { false }
+    /// Called with local IRQs masked, outside Core/Slot borrows, when an IRQ
+    /// tail decides not to preempt the active task so the host can re-arm a
+    /// fired or shortened preemption timer deadline.
+    fn rearm_timer(&self) {}
 }
 /// # Safety
 /// Bounds identify exclusive, stable, mapped writable stack memory for the
@@ -327,6 +340,9 @@ struct Slot<'a> {
     observation: Option<&'a TaskObservation>,
     dispatch_time: DispatchTime,
     cpu_clock: Option<Arc<TaskCpuClock>>,
+    entity: entity::SchedEntity,
+    last_account_ns: u64,
+    yielded: bool,
     id: ThreadId,
     state: State,
     context: context::Context,
@@ -352,9 +368,9 @@ impl Drop for Slot<'_> {
 }
 struct Core<'a, M> {
     slots: Vec<Option<Box<Slot<'a>>>>,
+    rq: eevdf::RunQueue<usize>,
     dispatcher: context::Context,
     current: Option<usize>,
-    cursor: usize,
     transfer: Option<M>,
 }
 /// Address-stable inner storage; shared methods are serialized by local IRQ
@@ -367,6 +383,7 @@ pub struct Scheduler<'a, H: Host> {
     running: Cell<bool>,
     dispatched: Cell<bool>,
     task_active: Cell<bool>,
+    need_resched: AtomicBool,
     deferred_preemption: AtomicBool,
     exited_epoch: AtomicU64,
     shared: Option<(Arc<wait::WaitDomain>, usize)>,
@@ -426,15 +443,16 @@ impl<'a, H: Host> Scheduler<'a, H> {
             running: Cell::new(false),
             dispatched: Cell::new(false),
             task_active: Cell::new(false),
+            need_resched: AtomicBool::new(false),
             deferred_preemption: AtomicBool::new(false),
             exited_epoch: AtomicU64::new(0),
             shared,
             observed_wake_epoch: Cell::new(0),
             core: UnsafeCell::new(Core {
                 slots,
+                rq: eevdf::RunQueue::with_capacity(capacity),
                 dispatcher: context::Context::default(),
                 current: None,
-                cursor: 0,
                 transfer: None,
             }),
         });
@@ -507,10 +525,20 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     self as *const Self as usize,
                 )
             };
+            let now = self.host.now_ns();
+            let home_cpu = self.shared.as_ref().map_or(0, |(_, cpu)| *cpu);
+            let entity = entity::SchedEntity::new(
+                entity::Affinity::Pinned(home_cpu),
+                home_cpu,
+                now,
+            );
             c.slots[index] = Some(Box::new(Slot {
                 observation: None,
                 dispatch_time: DispatchTime::default(),
                 cpu_clock: None,
+                entity,
+                last_account_ns: now,
+                yielded: false,
                 id,
                 state: State::Ready,
                 context,
@@ -523,7 +551,60 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 preemption_tail: false,
                 domain: self.shared.as_ref().map(|(domain, _)| Arc::clone(domain)),
             }));
+            if c.rq.enqueue_and_check_preempt(index, entity, true, now) {
+                self.need_resched.store(true, Ordering::Release);
+            }
             Ok(JoinHandle { id, joined: false })
+        })
+    }
+    /// Request a reschedule at the next safe preemption boundary.
+    pub fn request_resched(&self) {
+        self.need_resched.store(true, Ordering::Release);
+    }
+    /// Whether this scheduler is currently executing inside a task context.
+    pub fn is_task_active(&self) -> bool {
+        self.task_active.get()
+    }
+    /// Update the scheduling class and nice value of the currently running task.
+    pub fn set_current_priority(&self, class: entity::SchedClass, nice: i8) {
+        self.locked(|c| {
+            let Some(i) = c.current else { return; };
+            let now = self.host.now_ns();
+            c.rq.update_curr_priority(class, nice);
+            if let Some(updated) = c.rq.curr().copied() {
+                c.slots[i].as_mut().unwrap().entity = updated;
+            }
+            if c.rq.any_queued_should_preempt(now) {
+                self.need_resched.store(true, Ordering::Release);
+            }
+        });
+    }
+    /// Update the scheduling class and nice value of a thread hosted on this scheduler.
+    pub fn set_thread_priority(&self, id: ThreadId, class: entity::SchedClass, nice: i8) -> bool {
+        self.locked(|c| {
+            let Some(i) = c.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id)) else {
+                return false;
+            };
+            let now = self.host.now_ns();
+            if c.current == Some(i) {
+                c.rq.update_curr_priority(class, nice);
+                if let Some(updated) = c.rq.curr().copied() {
+                    c.slots[i].as_mut().unwrap().entity = updated;
+                }
+                if c.rq.any_queued_should_preempt(now) {
+                    self.need_resched.store(true, Ordering::Release);
+                }
+            } else if c.slots[i].as_ref().unwrap().state == State::Ready {
+                if let Some(preempt) = c.rq.update_queued_priority(|&idx| idx == i, class, nice, now) {
+                    if preempt {
+                        self.need_resched.store(true, Ordering::Release);
+                    }
+                }
+                c.slots[i].as_mut().unwrap().entity.set_class(class, nice);
+            } else {
+                c.slots[i].as_mut().unwrap().entity.set_class(class, nice);
+            }
+            true
         })
     }
     pub fn observe_current(&self, observer: &'a TaskObservation) {
@@ -627,23 +708,49 @@ impl<'a, H: Host> Scheduler<'a, H> {
         if let Some((domain, _)) = &self.shared {
             let _mask = Mask(&self.host, Some(self.host.disable()));
             domain.wake(token, all)
-        } else { self.locked(|c| wake_slots(&mut c.slots, token.0, all)) }
+        } else {
+            self.locked(|c| {
+                let now = self.host.now_ns();
+                let (count, preempt) = wake_slots(c, token.0, all, now);
+                if preempt {
+                    self.need_resched.store(true, Ordering::Release);
+                }
+                count
+            })
+        }
     }
-    fn collect_shared_wakes(&self, domain: &wait::WaitDomain, cpu: usize,
-        slots: &mut [Option<Box<Slot<'a>>>], now: u64) {
+    fn collect_shared_wakes(
+        &self,
+        domain: &wait::WaitDomain,
+        cpu: usize,
+        core: &mut Core<'a, H::Mask>,
+        now: u64,
+    ) -> (usize, bool) {
         // A wake publishes its outcome before advancing this home's epoch.
         // Snapshot before consuming results so a racing wake is seen on
         // the next dispatch. Deadlines expire independently of notifications.
         let epoch = domain.epoch(cpu);
         let notified = self.observed_wake_epoch.replace(epoch) != epoch;
-        for slot in slots.iter_mut().flatten().filter(|s| s.shared_wait &&
-            (notified || matches!(s.state, State::Waiting(_, Some(d)) if d <= now))) {
-            if let Some(outcome) = domain.result(slot.id, now) {
-                slot.set_state(State::Ready);
-                slot.wake = outcome;
-                slot.shared_wait = false;
+        let mut woken = 0usize;
+        let mut preempt = false;
+        for (idx, slot) in core.slots.iter_mut().enumerate() {
+            let Some(s) = slot.as_mut() else { continue; };
+            if !s.shared_wait
+                || !(notified || matches!(s.state, State::Waiting(_, Some(d)) if d <= now))
+            {
+                continue;
+            }
+            if let Some(outcome) = domain.result(s.id, now) {
+                s.set_state(State::Ready);
+                s.wake = outcome;
+                s.shared_wait = false;
+                woken += 1;
+                if core.rq.enqueue_and_check_preempt(idx, s.entity, true, now) {
+                    preempt = true;
+                }
             }
         }
+        (woken, preempt)
     }
 
     /// At most budget switches. Idle returns the earliest absolute deadline;
@@ -659,15 +766,18 @@ impl<'a, H: Host> Scheduler<'a, H> {
             let choice = self.locked(|c| {
                 let now = self.host.now_ns();
                 if let Some((domain, cpu)) = &self.shared {
-                    self.collect_shared_wakes(domain, *cpu, &mut c.slots, now);
+                    let _ = self.collect_shared_wakes(domain, *cpu, c, now);
                 }
-                expire(&mut c.slots, now);
-                let choice = choose(&c.slots, c.cursor);
-                if let Some(i) = choice {
+                let _ = expire(c, now);
+                let choice = c.rq.pick_next(now);
+                if let Some((i, entity)) = choice {
+                    self.need_resched.store(false, Ordering::Release);
                     c.current = Some(i);
-                    c.cursor = (i + 1) % c.slots.len();
                     let s = c.slots[i].as_mut().unwrap();
+                    s.entity = entity;
                     s.dispatch_time.started_ns = now;
+                    s.last_account_ns = now;
+                    s.yielded = false;
                     if let Some(clock) = &s.cpu_clock { clock.start(&s.dispatch_time); }
                     s.set_state(State::Running);
                     Some((&mut c.dispatcher as *mut _, &s.context as *const _))
@@ -693,47 +803,78 @@ impl<'a, H: Host> Scheduler<'a, H> {
             self.dispatched.set(true);
             self.task_active.set(true);
             self.host.task_running(true);
-            // Transfer the sole outer mask; destination consumes it immediately.
-            unsafe {
-                (*self.core.get()).transfer = Some(mask);
-                context::switch(out, input);
-            }
+            self.switch_away(out, input, mask);
             let returned_ns = self.host.now_ns();
             self.arrived();
             self.locked(|c| {
                 let i = c.current.take().unwrap();
-                let s = c.slots[i].as_mut().unwrap();
-                s.dispatch_time.finish(returned_ns);
-                if let Some(clock) = &s.cpu_clock { clock.stop(s.dispatch_time.completed_ns); }
-                if matches!(s.state, State::Exited(_)) {
-                    self.exited_epoch.fetch_add(1, Ordering::Release);
+                let (is_exited, exited_id) = {
+                    let s = c.slots[i].as_mut().unwrap();
+                    s.dispatch_time.finish(returned_ns);
+                    if let Some(clock) = &s.cpu_clock { clock.stop(s.dispatch_time.completed_ns); }
+                    let delta = returned_ns.saturating_sub(s.last_account_ns);
+                    s.last_account_ns = returned_ns;
+                    if delta > 0 {
+                        let _ = c.rq.account_curr(delta, returned_ns, 1024, 1024);
+                    }
+                    let voluntary_sleep = matches!(s.state, State::Waiting(_, _) | State::Exited(_));
+                    let yielded = core::mem::replace(&mut s.yielded, false);
+                    let state = s.state;
                     let id = s.id.0;
-                    wake_slots(&mut c.slots, id, true);
+                    if let Some(mut entity) = c.rq.finish_curr(voluntary_sleep) {
+                        if state == State::Ready {
+                            if yielded {
+                                c.rq.yield_entity(&mut entity);
+                            }
+                            s.entity = entity;
+                            c.rq.enqueue(i, entity, false);
+                        } else {
+                            s.entity = entity;
+                        }
+                    } else if state == State::Ready {
+                        c.rq.enqueue(i, s.entity, false);
+                    }
+                    (matches!(state, State::Exited(_)), id)
+                };
+                if is_exited {
+                    self.exited_epoch.fetch_add(1, Ordering::Release);
+                    let _ = wake_slots(c, exited_id, true, returned_ns);
                 }
             });
         }
         Ok(RunResult::Budget)
+    }
+    /// Transfer the sole outer IRQ mask to the destination context and switch.
+    fn switch_away(&self, out: *mut context::Context, input: *const context::Context, mask: H::Mask) {
+        // SAFETY: caller holds the sole outer mask and validated out/input contexts
+        // with no Core/Slot borrow live across the switch.
+        unsafe {
+            (*self.core.get()).transfer = Some(mask);
+            context::switch(out, input);
+        }
     }
     fn arrived(&self) {
         let token = unsafe { (*self.core.get()).transfer.take().expect("switch mask") };
         self.host.restore(token);
     }
     fn suspend(&self, state: State) {
+        self.suspend_with_yield(state, false);
+    }
+    fn suspend_with_yield(&self, state: State, yielded: bool) {
         let mask = self.host.disable();
         let (out, input) = self.locked(|c| {
             let i = c.current.expect("thread-only operation");
             let s = c.slots[i].as_mut().unwrap();
+            s.yielded = yielded;
             s.set_state(state);
             (&mut s.context as *mut _, &c.dispatcher as *const _)
         });
         // This transition already dispatches peers; it satisfies every
         // reschedule request retained before the switch, including exclusions.
+        self.need_resched.store(false, Ordering::Release);
         self.take_deferred_preemption();
         self.leaving_task();
-        unsafe {
-            (*self.core.get()).transfer = Some(mask);
-            context::switch(out, input);
-        }
+        self.switch_away(out, input, mask);
         self.arrived();
     }
     fn leaving_task(&self) {
@@ -751,18 +892,17 @@ impl<'a, H: Host> Scheduler<'a, H> {
     pub fn take_deferred_preemption(&self) -> bool {
         self.deferred_preemption.swap(false,Ordering::AcqRel)
     }
-    /// Compute the next preemption timer deadline for the currently running task.
-    /// When another task on this home CPU is ready (or a timed waiter is already
-    /// due), arm `busy_slice_ns`. When the current task is the sole runnable task
-    /// on this CPU, extend the quantum up to `solo_slice_ns` (clamped to the
-    /// earliest pending timed waiter on this CPU), avoiding redundant periodic
-    /// timer interrupts and full register/XSAVE preemptions while preserving
-    /// immediate preemption on cross-CPU wake IPIs and device IRQs.
-    pub fn preemption_deadline(&self, now: u64, busy_slice_ns: u64, solo_slice_ns: u64) -> Option<u64> {
+    /// Compute the next preemption timer deadline for the currently running task
+    /// directly from the EEVDF runqueue's remaining slice and pending timed waiters.
+    pub fn preemption_deadline(&self, now: u64) -> Option<u64> {
+        self.preemption_deadline_with_solo(now, entity::SOLO_SLICE_NS)
+    }
+    /// Variant allowing callers/tests to specify the maximum solo-task timer bound.
+    pub fn preemption_deadline_with_solo(&self, now: u64, solo_slice_ns: u64) -> Option<u64> {
         self.locked(|c| {
             let current = c.current?;
             let mut earliest_waiter: Option<u64> = None;
-            let mut other_ready = false;
+            let mut expired_waiter = false;
             for (idx, slot) in c.slots.iter().enumerate() {
                 if idx == current {
                     continue;
@@ -770,43 +910,82 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let Some(slot) = slot.as_ref() else {
                     continue;
                 };
-                match slot.state {
-                    State::Ready | State::Running => {
-                        other_ready = true;
+                if let State::Waiting(_, Some(deadline)) = slot.state {
+                    if deadline <= now {
+                        expired_waiter = true;
                         break;
                     }
-                    State::Waiting(_, Some(deadline)) => {
-                        if deadline <= now {
-                            other_ready = true;
-                            break;
-                        }
-                        earliest_waiter = Some(earliest_waiter.map_or(deadline, |prev| prev.min(deadline)));
-                    }
-                    _ => {}
+                    earliest_waiter = Some(earliest_waiter.map_or(deadline, |prev| prev.min(deadline)));
                 }
             }
-            if other_ready {
-                return now.checked_add(busy_slice_ns);
+            if expired_waiter {
+                return Some(now);
             }
-            let solo_deadline = now.checked_add(solo_slice_ns)?;
-            Some(earliest_waiter.map_or(solo_deadline, |d| d.min(solo_deadline)))
+            let slice_ns = c.rq.remaining_slice_ns(now, solo_slice_ns);
+            let slice_deadline = now.checked_add(slice_ns)?;
+            Some(earliest_waiter.map_or(slice_deadline, |d| d.min(slice_deadline)))
         })
     }
     /// Admit a reschedule tail on the interrupted task's own stack, after IRQ
     /// acknowledgement and full architectural register preservation. The tail
     /// calls this with raw local IRQs masked and no Host mask token outstanding.
     /// Dispatcher execution and an already suspended tail are never preempted.
+    /// Gated on `need_resched`: spurious IRQs or wakes that do not outrank `curr`
+    /// avoid a full switch to the dispatcher and only re-arm the timer if needed.
     /// A successful preparation must be paired with preempt_prepared/finish.
     pub fn prepare_preemption(&self) -> bool {
-        self.locked(|c| {
-            if !self.task_active.get() { return false; }
-            let slot=c.slots[c.current.expect("active task")].as_mut().unwrap();
-            if !matches!(slot.state,State::Running) { return false; }
-            if slot.preemption_tail {self.defer_preemption();return false;}
+        let _mask = Mask(&self.host, Some(self.host.disable()));
+        let (admit, should_rearm) = self.locked(|c| {
+            if !self.task_active.get() { return (false, false); }
+            let i = c.current.expect("active task");
+            if !matches!(c.slots[i].as_ref().unwrap().state, State::Running) {
+                return (false, false);
+            }
+            let now = self.host.now_ns();
+            if let Some((domain, cpu)) = &self.shared {
+                if domain.epoch(*cpu) != self.observed_wake_epoch.get() {
+                    let (woken, wake_preempt) = self.collect_shared_wakes(domain, *cpu, c, now);
+                    if wake_preempt || woken == 0 {
+                        self.need_resched.store(true, Ordering::Release);
+                    }
+                }
+            }
+            if expire(c, now) {
+                self.need_resched.store(true, Ordering::Release);
+            }
+            let delta = {
+                let s = c.slots[i].as_mut().unwrap();
+                let d = now.saturating_sub(s.last_account_ns);
+                if d > 0 { s.last_account_ns = now; }
+                d
+            };
+            if delta > 0 && c.rq.account_curr(delta, now, 1024, 1024) {
+                self.need_resched.store(true, Ordering::Release);
+            }
+            if self.host.has_pending_external() {
+                self.need_resched.store(true, Ordering::Release);
+            }
+            if self.deferred_preemption.load(Ordering::Acquire) {
+                self.need_resched.store(true, Ordering::Release);
+            }
+            if !self.need_resched.load(Ordering::Acquire) {
+                return (false, true);
+            }
+            let s = c.slots[i].as_mut().unwrap();
+            if s.preemption_tail {
+                self.need_resched.store(false, Ordering::Release);
+                self.defer_preemption();
+                return (false, false);
+            }
+            self.need_resched.store(false, Ordering::Release);
             self.take_deferred_preemption();
-            slot.preemption_tail=true;
-            true
-        })
+            s.preemption_tail = true;
+            (true, false)
+        });
+        if should_rearm {
+            self.host.rearm_timer();
+        }
+        admit
     }
     /// The architecture tail enables IRQs after preparation, then enters the
     /// ordinary scheduler transition. Its full saved state stays on this task's
@@ -829,7 +1008,12 @@ impl<'a, H: Host> Scheduler<'a, H> {
             assert!(slot.preemption_tail,"unprepared preemption return");
             slot.preemption_tail=false;
         });
-        self.take_deferred_preemption()
+        if self.take_deferred_preemption() {
+            self.need_resched.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
     extern "C" fn entry(pointer: usize) -> ! {
         // C ABI is a hard no-unwind boundary. Foreign exceptions prohibited.
@@ -853,7 +1037,7 @@ impl<H: Host> Thread for Scheduler<'_, H> {
         self.current_id()
     }
     fn yield_now(&self) {
-        self.suspend(State::Ready);
+        self.suspend_with_yield(State::Ready, true);
     }
     fn join(&self, handle: &mut JoinHandle) -> Result<Exit, Error> {
         loop {
@@ -888,11 +1072,10 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                 }
                 Ok(None) => self.host.restore(mask),
                 Ok(Some((out, input))) => {
+                    self.need_resched.store(false, Ordering::Release);
+                    self.take_deferred_preemption();
                     self.leaving_task();
-                    unsafe {
-                        (*self.core.get()).transfer = Some(mask);
-                        context::switch(out, input);
-                    }
+                    self.switch_away(out, input, mask);
                     self.arrived();
                 }
             }
@@ -929,11 +1112,10 @@ impl<H: Host> Thread for Scheduler<'_, H> {
                 result
             }
             Ok((out, input)) => {
+                self.need_resched.store(false, Ordering::Release);
+                self.take_deferred_preemption();
                 self.leaving_task();
-                unsafe {
-                    (*self.core.get()).transfer = Some(mask);
-                    context::switch(out, input);
-                }
+                self.switch_away(out, input, mask);
                 self.arrived();
                 self.locked(|c| c.slots[c.current.unwrap()].as_ref().unwrap().wake)
             }
@@ -947,32 +1129,40 @@ impl<H: Host> Thread for Scheduler<'_, H> {
         unreachable!("exited thread resumed")
     }
 }
-fn choose(slots: &[Option<Box<Slot<'_>>>], cursor: usize) -> Option<usize> {
-    (0..slots.len())
-        .map(|n| (cursor + n) % slots.len())
-        .find(|&i| slots[i].as_ref().is_some_and(|s| s.state == State::Ready))
-}
-fn expire(slots: &mut [Option<Box<Slot<'_>>>], now: u64) {
-    for s in slots.iter_mut().flatten() {
+fn expire<M>(core: &mut Core<'_, M>, now: u64) -> bool {
+    let mut preempt = false;
+    for (idx, slot) in core.slots.iter_mut().enumerate() {
+        let Some(s) = slot.as_mut() else { continue; };
         if !s.shared_wait && matches!(s.state, State::Waiting(_, Some(d)) if d <= now) {
             s.set_state(State::Ready);
             s.wake = WaitResult::TimedOut;
+            if core.rq.enqueue_and_check_preempt(idx, s.entity, true, now) {
+                preempt = true;
+            }
         }
     }
+    preempt
 }
-fn wake_slots(slots: &mut [Option<Box<Slot<'_>>>], token: NonZeroU64, all: bool) -> usize {
+fn wake_slots<M>(core: &mut Core<'_, M>, token: NonZeroU64, all: bool, now: u64) -> (usize, bool) {
     let mut count = 0;
-    for s in slots.iter_mut().flatten() {
+    let mut preempt = false;
+    for (idx, slot) in core.slots.iter_mut().enumerate() {
+        let Some(s) = slot.as_mut() else { continue; };
         if matches!(s.state, State::Waiting(t, _) if t == token) {
             s.set_state(State::Ready);
             s.wake = WaitResult::Woken;
+            if core.rq.enqueue_and_check_preempt(idx, s.entity, true, now) {
+                preempt = true;
+            }
             count += 1;
             if !all {
                 break;
             }
         }
     }
-    count
+    (count, preempt)
 }
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_policy;

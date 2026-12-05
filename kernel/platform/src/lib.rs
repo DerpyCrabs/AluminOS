@@ -81,6 +81,12 @@ impl Default for IrqObservations {
     fn default() -> Self { Self { entries: [None; IRQ_OBSERVATION_CAPACITY] } }
 }
 impl IrqObservations {
+    pub const fn empty() -> Self {
+        Self { entries: [None; IRQ_OBSERVATION_CAPACITY] }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(Option::is_none)
+    }
     pub fn add(&mut self, observation: IrqObservation) -> bool {
         if self.entries.iter().flatten().any(|old| old.id == observation.id) { return false; }
         let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) else { return false; };
