@@ -29,7 +29,9 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
     let device=crate::boot_root::open_with_progress(device,||host.now_ns(),&mut progress)?;
     let device=aluminos_block::sched::Scheduler::with_clock(device,move ||host.now_ns());
     let transfer_bytes=device.max_transfer_sectors() as usize*aluminos_block::SECTOR_BYTES;
-    let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),clean_bytes).map_err(|_|"ext4 block cache admission")?;
+    let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),clean_bytes)
+        .map_err(|_|"ext4 block cache admission")?
+        .with_direct_allocator(crate::folio_pool::try_alloc_dma_span);
     let mut recovery_deadline = host.now_ns().saturating_add(60_000_000_000);
     let mut last_renewal = host.now_ns();
     let mut progress_error = None;
@@ -137,11 +139,12 @@ impl<T:BlockDevice+'static> Running<T>{
         };
         let fc = crate::file_cache::stats();
         crate::application_runtime::diagnostic(format_args!(
-            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={} ra-issued={} ra-consumed={} ra-hit-pct={} fc-hits={} fc-dirty-hits={} fc-misses={} fc-wb={}",
+            "ext4-owner io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={} barrier-waits={} flushes={} writes={} ra-issued={} ra-consumed={} ra-hit-pct={} fc-hits={} fc-dirty-hits={} fc-misses={} fc-wb={} direct-dma-reads={} direct-dma-kb={}",
             m.io_waits, m.irq_wakes, m.spin_ns / 1000, m.spin_hits, m.yields, m.busy_ns / 1000,
             reads.barrier_waits, stats.flushes, stats.device_writes,
             reads.ra_issued_pages, reads.ra_consumed_pages, ra_pct,
-            fc.clean_hits, fc.dirty_hits, fc.misses, fc.writeback_plans));
+            fc.clean_hits, fc.dirty_hits, fc.misses, fc.writeback_plans,
+            stats.direct_dma_reads, stats.direct_dma_read_bytes / 1024));
         crate::application_runtime::diagnostic(format_args!(
             "ext4-read-progress started={} peak-active={} cache-shared-bytes={} cache-assembly-bytes={} cache-adopted-bytes={} device-read-bytes={} peak-device-reads={}",
             reads.started,reads.peak_active,stats.cache_shared_bytes,stats.cache_assembly_bytes,

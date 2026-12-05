@@ -67,6 +67,14 @@ pub trait Bus {
     /// Maximum MSI-X table entries exposed by the PCI function (default 1).
     fn msix_table_entries(&self) -> u16 { 1 }
 
+    /// Whether caller-owned 4 KiB physical pages outside the controller bounce
+    /// buffer may be targeted directly by NVMe PRP1/PRP2/PRP-list DMA.
+    fn supports_direct_prp(&self) -> bool { true }
+
+    /// Validate and translate a host physical 4 KiB page address into a
+    /// controller bus address for direct-PRP DMA.
+    fn translate_direct_page(&self, phys_addr: u64) -> Result<u64> { Ok(phys_addr) }
+
     fn dma_base(&self) -> u64;
     fn dma_bytes(&self) -> usize;
     fn bar_bytes(&self) -> u64;
@@ -176,6 +184,7 @@ impl<B: Bus> Controller<B> {
         }
     }
     pub fn apst_deepest_ps(&self) -> Option<u8> { self.apst_deepest_ps }
+    pub fn supports_direct_prp(&self) -> bool { self.bus.as_ref().is_some_and(|b| b.supports_direct_prp()) }
     pub fn set_io_class(&mut self, class: aluminos_block::IoClass) { self.io_class = class; }
     fn wait_status(&mut self, mask: u32, value: u32, fatal: bool) -> Result<()> {
         let start = self.bus().now_ns();

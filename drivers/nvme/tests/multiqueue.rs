@@ -788,3 +788,60 @@ fn msix_vectors_assign_distinct_iv_and_gracefully_fallback_to_vector_zero() {
         c.shutdown().unwrap();
     }
 }
+
+#[test]
+fn block_device_try_read_into_completes_zero_copy_direct_prp_read_buffer() {
+    use aluminos_block::{BlockDevice, Completion, DmaPageSpan, DmaTarget, SharedPages};
+    use std::sync::Arc;
+
+    struct TestSpan {
+        phys: u64,
+        bytes: Vec<u8>,
+    }
+    impl SharedPages for TestSpan {
+        fn as_bytes(&self) -> &[u8] { &self.bytes }
+        fn capacity_bytes(&self) -> usize { self.bytes.len() }
+        fn phys_addr(&self) -> Option<u64> { Some(self.phys) }
+    }
+    impl DmaTarget for TestSpan {
+        fn dma_phys_addr(&self) -> u64 { self.phys }
+        fn as_bytes_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+        fn into_shared(self: Box<Self>) -> Arc<dyn SharedPages> {
+            let arc: Arc<Self> = Arc::from(self);
+            arc
+        }
+    }
+
+    let (mut c, state) = mq_controller(4, 16, 16, 128);
+    c.configure_io().unwrap();
+    let mut disk = vec![0u8; 64 * 512];
+    for sector in 0..64usize {
+        disk[sector * 512..(sector + 1) * 512].fill((sector as u8).wrapping_add(0x20));
+    }
+    state.borrow_mut().disks.insert(1, disk);
+
+    let mut dev = aluminos_nvme::block::Device::new(c, 1).unwrap();
+    assert!(dev.supports_direct_read());
+
+    // Submit 1-page (4 KiB) and 4-page (16 KiB, uses PRP list) direct reads via BlockDevice::try_read_into.
+    for (sector, pages, phys) in [(0u64, 1usize, DIRECT_PHYS_BASE), (8u64, 4usize, DIRECT_PHYS_BASE + 0x10_000)] {
+        let len = pages * PAGE;
+        let span = DmaPageSpan::new(Box::new(TestSpan { phys, bytes: vec![0u8; len] }), len).unwrap();
+        dev.try_read_into(sector, span).unwrap();
+        let Completion::Read { sector: done_sector, data } = dev.poll().unwrap().unwrap() else {
+            panic!("expected direct read completion");
+        };
+        assert_eq!(done_sector, sector);
+        assert!(data.is_page_backed());
+        assert_eq!(data.phys_addr(), Some(phys));
+        assert_eq!(data.len(), len);
+        // Verify mock controller DMA'd the disk payload into the direct-PRP physical pages.
+        for p in 0..pages {
+            let page_addr = phys + (p * PAGE) as u64;
+            let dma_page = state.borrow().direct_ram.get(&page_addr).copied().expect("direct DMA page written");
+            let expected_first = ((sector as usize + p * 8) as u8).wrapping_add(0x20);
+            assert_eq!(dma_page[0], expected_first);
+        }
+    }
+    dev.shutdown().unwrap();
+}

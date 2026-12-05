@@ -688,6 +688,7 @@ impl<'c, 'h> File<'c, 'h> {
         disk
     }
     pub fn opened_kind(&self) -> FileKind { self.kind }
+    pub fn opened_inode(&self) -> u32 { self.inode }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
         if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }
@@ -762,10 +763,15 @@ impl<'c, 'h> File<'c, 'h> {
         let folio_base = folio_idx * folio_bytes;
         let rel = (offset - folio_base) as usize;
         let known_size = cached.logical_size.unwrap_or_else(|| self.inner.opened_metadata().size);
+        // Large streaming files (e.g. Mesa's 101 MiB foz-cache read once into
+        // application RAM at boot) would thrash and evict hot clean folios;
+        // stream directly without duplicating into file_cache.
+        let cacheable_file = known_size <= (crate::file_cache::policy().clean_limit / 2) as u64;
         let folio_want = known_size
             .saturating_sub(folio_base)
             .min(folio_bytes) as usize;
-        if !cached.has_dirty
+        if cacheable_file
+            && !cached.has_dirty
             && rel == 0
             && output.len() >= folio_want
             && output.len() <= crate::file_cache::FOLIO_BYTES
@@ -775,26 +781,84 @@ impl<'c, 'h> File<'c, 'h> {
             let (final_len, can_cache_clean) =
                 crate::file_cache::finish_read_miss(key, offset, output, got, cached.generation);
             if can_cache_clean && final_len > 0 && final_len <= crate::file_cache::FOLIO_BYTES {
-                let mut exact = alloc::vec::Vec::new();
-                if exact.try_reserve_exact(final_len).is_ok() {
-                    exact.extend_from_slice(&output[..final_len]);
-                    crate::file_cache::put_clean_folio_if_gen(
+                let page_backed = crate::folio_pool::FolioClass::for_len(final_len)
+                    .and_then(|class| crate::folio_pool::alloc_for_dma(class))
+                    .and_then(|mut fb| {
+                        if fb.set_len(final_len) {
+                            fb.as_mut_slice().copy_from_slice(&output[..final_len]);
+                            Some(fb.into_folio_bytes())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(fb) = page_backed {
+                    crate::file_cache::put_clean_folio_bytes_if_gen(
                         key,
                         folio_idx,
-                        alloc::sync::Arc::new(exact),
+                        fb,
                         cached.generation,
                     );
+                } else {
+                    let mut exact = alloc::vec::Vec::new();
+                    if exact.try_reserve_exact(final_len).is_ok() {
+                        exact.extend_from_slice(&output[..final_len]);
+                        crate::file_cache::put_clean_folio_if_gen(
+                            key,
+                            folio_idx,
+                            alloc::sync::Arc::new(exact),
+                            cached.generation,
+                        );
+                    }
                 }
             }
             return Ok(final_len);
         }
-        if !cached.has_dirty
+        if cacheable_file
+            && !cached.has_dirty
             && folio_want > output.len()
             && rel.saturating_add(output.len()) <= crate::file_cache::FOLIO_BYTES
         {
             let alloc_len = folio_want
                 .max(rel.saturating_add(output.len()))
                 .min(crate::file_cache::FOLIO_BYTES);
+            let mut page_folio = {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::folio_pool::FolioClass::for_len(alloc_len)
+                    .and_then(crate::folio_pool::alloc_for_dma)
+                    .and_then(|mut fb| {
+                        if fb.set_len(alloc_len) {
+                            Some(fb)
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some(mut folio) = page_folio.take() {
+                let got = self.inner.read_at(folio_base, folio.as_mut_slice()).map_err(error)?;
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                let (effective_len, can_cache_clean) = crate::file_cache::finish_read_miss(
+                    key,
+                    folio_base,
+                    folio.as_mut_slice(),
+                    got,
+                    cached.generation,
+                );
+                folio.truncate(effective_len);
+                let avail = folio.len().saturating_sub(rel);
+                let copy = output.len().min(avail);
+                if copy > 0 {
+                    output[..copy].copy_from_slice(&folio.as_slice()[rel..rel + copy]);
+                }
+                if can_cache_clean {
+                    crate::file_cache::put_clean_folio_bytes_if_gen(
+                        key,
+                        folio_idx,
+                        folio.into_folio_bytes(),
+                        cached.generation,
+                    );
+                }
+                return Ok(copy);
+            }
             let mut buf = {
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                 let mut v = alloc::vec::Vec::new();
@@ -849,7 +913,11 @@ impl<'c, 'h> File<'c, 'h> {
         }
     }
 
-    fn flush_plan(&self, plan: crate::file_cache::WritebackPlan) -> native::Result<()> {
+    /// Flush a single writeback plan to durable ext4 JBD2 storage.
+    /// Returns `Ok(true)` if at least one durable JBD2 transaction (`FLUSH + FUA`
+    /// or `2 FLUSH`) committed during this plan, or `Ok(false)` if no disk
+    /// mutation was needed.
+    fn flush_plan(&self, plan: crate::file_cache::WritebackPlan) -> native::Result<bool> {
         let key = plan.key;
         let seconds = plan.mtime_secs;
         let nanos = plan.mtime_nanos;
@@ -861,6 +929,7 @@ impl<'c, 'h> File<'c, 'h> {
             _ => aluminos_filesystem::Error::Io,
         };
         let mut res: Result<(), aluminos_filesystem::Error> = Ok(());
+        let mut committed_durable = false;
         let mut disk_size = self.inner.metadata().map_or(0, |m| m.size);
         if let Some(sz) = plan.pre_truncate {
             if sz != disk_size {
@@ -868,6 +937,7 @@ impl<'c, 'h> File<'c, 'h> {
                     res = Err(map_fs_err(e));
                 } else {
                     disk_size = sz;
+                    committed_durable = true;
                 }
             }
         }
@@ -876,7 +946,9 @@ impl<'c, 'h> File<'c, 'h> {
                 // Commit all runs + optional sparse final_size in ONE JBD2 transaction.
                 let min_size = plan.final_size.filter(|&sz| sz > disk_size);
                 match self.inner.write_batch(&plan.runs, min_size, seconds, nanos) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        committed_durable = true;
+                    }
                     Err(aluminos_ext4::Error::Unsupported) => {
                         // Fallback for layouts where a combined multi-run batch hits
                         // per-transaction extent limits: flush runs individually.
@@ -891,7 +963,10 @@ impl<'c, 'h> File<'c, 'h> {
                                     seconds,
                                     nanos,
                                 ) {
-                                    Ok((n, _)) if n > 0 => done += n,
+                                    Ok((n, _)) if n > 0 => {
+                                        done += n;
+                                        committed_durable = true;
+                                    }
                                     Err(e) => {
                                         res = Err(map_fs_err(e));
                                         break;
@@ -912,6 +987,8 @@ impl<'c, 'h> File<'c, 'h> {
                                 if final_sz > max_end {
                                     if let Err(e) = self.inner.truncate(final_sz, seconds, nanos) {
                                         res = Err(map_fs_err(e));
+                                    } else {
+                                        committed_durable = true;
                                     }
                                 }
                             }
@@ -925,6 +1002,8 @@ impl<'c, 'h> File<'c, 'h> {
                 if final_sz > disk_size {
                     if let Err(e) = self.inner.truncate(final_sz, seconds, nanos) {
                         res = Err(map_fs_err(e));
+                    } else {
+                        committed_durable = true;
                     }
                 }
             }
@@ -934,7 +1013,7 @@ impl<'c, 'h> File<'c, 'h> {
             crate::file_cache::finish_writeback(key, res);
             drop(plan);
         }
-        res.map_err(|e| match e {
+        res.map(|()| committed_durable).map_err(|e| match e {
             aluminos_filesystem::Error::NoSpace => Error::NoSpace,
             aluminos_filesystem::Error::ReadOnly => Error::ReadOnly,
             _ => Error::Io,
@@ -1064,7 +1143,7 @@ impl<'c, 'h> File<'c, 'h> {
                     crate::file_cache::take_inode_plan(key)
                 };
                 let Some(plan) = plan else { break };
-                self.flush_plan(plan)?;
+                let _ = self.flush_plan(plan)?;
             }
             self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)?;
             {
@@ -1082,16 +1161,21 @@ impl<'c, 'h> File<'c, 'h> {
             // W2(b): Wait for any in-flight background writeback without duplicating.
             self.wait_for_writeback();
             // W2(a): Flush any remaining dirty runs synchronously in batched JBD2 commits.
+            let mut flushed_durable = false;
             loop {
                 let plan = {
                     let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                     crate::file_cache::take_inode_plan(key)
                 };
                 let Some(plan) = plan else { break };
-                self.flush_plan(plan)?;
+                flushed_durable |= self.flush_plan(plan)?;
             }
-            // W2(c): Explicit device sync barrier.
-            self.inner.sync(data_only).map_err(error)?;
+            // W2(c): Explicit device sync barrier when no durable JBD2 commit
+            // just executed above (JBD2 write_batch/write/truncate already
+            // complete with FLUSH + FUA on NVMe / 2 FLUSH on non-FUA media).
+            if !flushed_durable {
+                self.inner.sync(data_only).map_err(error)?;
+            }
             // W5: Report any earlier asynchronous writeback error once per handle.
             let err = {
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());

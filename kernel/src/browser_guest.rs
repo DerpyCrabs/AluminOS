@@ -1104,9 +1104,8 @@ pub unsafe fn run(
 
     let disk_clients=crate::personality_backend::NativeSchedulerAccess::from(crate::browser_smp::homes());
 
-    let disk_cpu = crate::thread_affinity::background_service_home(
+    let disk_cpu = crate::thread_affinity::io_service_home(
         crate::browser_smp::homes().cpu_count(),
-        0,
         0,
         crate::arch::runtime::cpu_performance_rank,
     );

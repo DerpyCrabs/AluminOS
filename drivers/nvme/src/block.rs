@@ -204,7 +204,13 @@ impl<'a,B: Bus> Device<'a,B> {
             }
             Some(Stage::Write { sector, sectors }) => Ok(Some(Completion::Write { sector, sectors })),
             None => Ok(Some(match completion.operation {
-                Operation::Read => Completion::Read { sector: completion.sector, data: completion.data.into() },
+                Operation::Read => {
+                    let data = match completion.direct {
+                        Some(span) => span.into_read_buffer()?,
+                        None => completion.data.into(),
+                    };
+                    Completion::Read { sector: completion.sector, data }
+                }
                 Operation::Write => Completion::Write { sector: completion.sector, sectors: (completion.bytes/512) as u32 },
                 Operation::Flush => Completion::Flush,
             })),
@@ -270,6 +276,9 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
     fn max_transfer_sectors(&self) -> u32 { self.max_sectors }
     fn supports_flush(&self) -> bool { true }
     fn supports_fua(&self) -> bool { true }
+    fn supports_direct_read(&self) -> bool {
+        !self.failed && self.controller.supports_direct_prp()
+    }
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
         let (base,length,offset) = self.range(sector,sectors)?;
         self.controller.submit_read(&self.namespace,base,length).map_err(map)?;
@@ -277,6 +286,19 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
             self.stage = Some(Stage::Read { sector, offset, bytes: sectors as usize*512 });
         }
         Ok(())
+    }
+    fn try_read_into(&mut self, sector: u64, dst: aluminos_block::DmaPageSpan) -> Result<(), Error> {
+        if !self.supports_direct_read() {
+            return Err(Error::Unsupported);
+        }
+        let sectors = dst.sectors();
+        let (base, length, _) = self.range(sector, sectors)?;
+        if base != sector || length != sectors {
+            return Err(Error::Unsupported);
+        }
+        self.controller
+            .submit_read_prp_span_auto(&self.namespace, sector, dst)
+            .map_err(map)
     }
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         self.write_with_fua(sector, data, false)

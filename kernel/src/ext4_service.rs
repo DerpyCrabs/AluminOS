@@ -19,9 +19,9 @@ static DIAG_YIELDS: AtomicU64 = AtomicU64::new(0);
 static DIAG_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded hybrid poll before parking on the hardware completion IRQ event.
-/// Catches ultra-fast NVMe completions (<10 us) without IRQ/IPI round-trip
-/// while avoiding long CPU spins behind slower media I/O.
-const HYBRID_SPIN_NS: u64 = 10_000;
+/// Catches fast NVMe SLC/RAM-cache completions (<60 us) without IRQ/IPI
+/// round-trip while avoiding long CPU spins behind slower media I/O.
+const HYBRID_SPIN_NS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OwnerMetrics {

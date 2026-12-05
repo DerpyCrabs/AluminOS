@@ -504,6 +504,12 @@ mod production {
                 _ => None,
             }
         }
+        pub(crate) fn opened_inode(&self) -> Option<u32> {
+            match &self.resource {
+                Resource::Ext4(disk) => Some(disk.file.opened_inode()),
+                _ => None,
+            }
+        }
     }
     impl Drop for OwnedFile {
         fn drop(&mut self) { let _mask = IrqMask::new(self.host); unsafe { ManuallyDrop::drop(&mut self.store); } }

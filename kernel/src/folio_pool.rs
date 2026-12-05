@@ -615,3 +615,82 @@ pub fn read_buffer_to_folio_bytes(buffer: ReadBuffer) -> FolioBytes {
     }
     FolioBytes::Pages(Arc::new(ReadBufferPages { buffer }))
 }
+
+/// Exact-sized physically contiguous page span allocated directly from `Frames`
+/// for multi-page direct-PRP NVMe reads outside the 4 KiB / 64 KiB magazine
+/// classes (e.g., 8 KiB..1 MiB sequential extents).
+struct ContigDmaPages {
+    pages: Pages<'static>,
+    len: usize,
+}
+
+impl SharedPages for ContigDmaPages {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.pages.as_bytes()[..self.len]
+    }
+
+    #[inline]
+    fn capacity_bytes(&self) -> usize {
+        self.pages.as_bytes().len()
+    }
+
+    #[inline]
+    fn phys_addr(&self) -> Option<u64> {
+        Some(self.pages.range().start().get())
+    }
+}
+
+impl DmaTarget for ContigDmaPages {
+    #[inline]
+    fn dma_phys_addr(&self) -> u64 {
+        self.pages.range().start().get()
+    }
+
+    #[inline]
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.pages.as_bytes_mut()[..self.len]
+    }
+
+    fn into_shared(self: Box<Self>) -> Arc<dyn SharedPages> {
+        let arc: Arc<Self> = Arc::from(self);
+        arc
+    }
+}
+
+/// Allocate a 4 KiB-aligned direct-DMA target span for `sectors` 512-byte
+/// sectors (`sectors % 8 == 0`, up to 1 MiB / 2048 sectors).
+///
+/// - 4 KiB (`8` sectors) and 64 KiB (`128` sectors) come from the lock-free
+///   per-CPU `folio_pool` magazines with zero re-zeroing overhead.
+/// - Other page-aligned spans (`16..=2048` sectors) allocate exact contiguous
+///   pages from `Frames`, bypassing the global kernel `HEAP` and NVMe bounce
+///   buffers completely.
+pub fn try_alloc_dma_span(sectors: u32) -> Option<DmaPageSpan> {
+    if sectors == 0 || sectors % 8 != 0 || sectors > 2048 {
+        return None;
+    }
+    let bytes = (sectors as usize).checked_mul(aluminos_block::SECTOR_BYTES)?;
+    match bytes {
+        FOLIO_SMALL_BYTES => alloc_for_dma(FolioClass::Small4K)?
+            .into_dma_span(bytes)
+            .ok(),
+        FOLIO_LARGE_BYTES => alloc_for_dma(FolioClass::Large64K)?
+            .into_dma_span(bytes)
+            .ok(),
+        _ => {
+            let frames = *FRAMES.get()?;
+            let page_count = (bytes / PAGE_BYTES) as u64;
+            let pages = frames.allocate(page_count, 1).ok()?;
+            let phys = pages.range().start().get();
+            if phys == 0
+                || phys % PAGE_BYTES as u64 != 0
+                || pages.as_bytes().len() != bytes
+                || phys.checked_add(bytes as u64).is_none()
+            {
+                return None;
+            }
+            DmaPageSpan::new(Box::new(ContigDmaPages { pages, len: bytes }), bytes).ok()
+        }
+    }
+}

@@ -23,16 +23,15 @@ impl BounceSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PayloadTarget {
     None,
     Bounce(BounceSlot),
-    DirectPrp,
+    DirectPrp(Option<aluminos_block::DmaPageSpan>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation { Read, Write, Flush }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct IoCompletion {
     pub queue: u16,
     pub namespace: u32,
@@ -42,7 +41,25 @@ pub struct IoCompletion {
     /// Raw NVMe status without phase. Nonzero status never carries read data.
     pub status: u16,
     pub data: Vec<u8>,
+    /// Owned direct-PRP DMA span returned zero-copy on a successful direct read.
+    pub direct: Option<aluminos_block::DmaPageSpan>,
 }
+
+impl PartialEq for IoCompletion {
+    fn eq(&self, other: &Self) -> bool {
+        self.queue == other.queue
+            && self.namespace == other.namespace
+            && self.sector == other.sector
+            && self.bytes == other.bytes
+            && self.operation == other.operation
+            && self.status == other.status
+            && self.data == other.data
+            && self.direct.as_ref().map(|d| (d.phys_addr(), d.len()))
+                == other.direct.as_ref().map(|d| (d.phys_addr(), d.len()))
+    }
+}
+
+impl Eq for IoCompletion {}
 /// A request retired by a proven controller reset, not by a command completion.
 /// A write may already have reached media. Cancellation never means rollback
 /// and must not cause an automatic replay.
@@ -356,7 +373,7 @@ impl<B: Bus> Controller<B> {
             sector,
             bytes: range.bytes,
             operation: Operation::Read,
-            target: PayloadTarget::DirectPrp,
+            target: PayloadTarget::DirectPrp(None),
             readback: Vec::new(),
             started,
         });
@@ -370,6 +387,115 @@ impl<B: Bus> Controller<B> {
             } else {
                 let list = prp_list_offset(qid, owner);
                 for (i, &addr) in phys_pages[1..].iter().enumerate() {
+                    self.bus().write_bytes(list + i * 8, &addr.to_le_bytes())?;
+                }
+                self.bus().dma_base() + list as u64
+            };
+            submission.command.set_prps(first, second);
+            self.bus().write_bytes(
+                io_sq_offset(qid) + usize::from(submission.sq_index) * 64,
+                &submission.command.bytes(),
+            )?;
+            self.bus().publish();
+            let bar = self.bus().bar_bytes();
+            let hw_qid = (qid + 1) as u16;
+            let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
+            self.bus().write_reg(doorbell, u32::from(submission.tail))
+        })();
+        result.map_err(|e| self.io_fault(e))
+    }
+
+    /// Submit a zero-copy NVMe Read directly into an owned `DmaPageSpan` on an
+    /// automatically selected hardware queue. Ownership of `dst` stays pinned
+    /// inside the request slot until CQ completion (or `cancel_all` after RDY=0).
+    pub fn submit_read_prp_span_auto(
+        &mut self,
+        namespace: &Namespace,
+        sector: u64,
+        dst: aluminos_block::DmaPageSpan,
+    ) -> Result<()> {
+        self.io_ready()?;
+        let qid = self.select_queue()?;
+        self.submit_read_prp_span(qid, namespace, sector, dst)
+    }
+
+    /// Submit a zero-copy NVMe Read on queue `qid` directly into an owned
+    /// `DmaPageSpan`. Translates every page via `Bus::translate_direct_page`
+    /// before touching hardware.
+    pub fn submit_read_prp_span(
+        &mut self,
+        qid: usize,
+        namespace: &Namespace,
+        sector: u64,
+        dst: aluminos_block::DmaPageSpan,
+    ) -> Result<()> {
+        self.io_ready()?;
+        if !self.bus().supports_direct_prp() {
+            return Err(Error::Unsupported);
+        }
+        if qid >= self.io_queues.len() {
+            return Err(Error::Bounds);
+        }
+        let sectors = dst.sectors();
+        let range = namespace.range(sector, sectors, self.max_transfer_bytes()? as u64)?;
+        let needed_pages = range.bytes.div_ceil(PAGE);
+        if needed_pages == 0
+            || dst.len() != range.bytes
+            || dst.page_count() != needed_pages
+            || needed_pages > (PAGE / 8) + 1
+        {
+            return Err(Error::Bounds);
+        }
+        let mut bus_pages = [0u64; (PAGE / 8) + 1];
+        for (k, slot) in bus_pages.iter_mut().take(needed_pages).enumerate() {
+            let phys = dst.page_phys_addr(k).ok_or(Error::Bounds)?;
+            let bus = self.bus().translate_direct_page(phys)?;
+            if bus == 0 || bus & (PAGE as u64 - 1) != 0 || bus.checked_add(PAGE as u64).is_none() {
+                return Err(Error::Bounds);
+            }
+            *slot = bus;
+        }
+        if self.has_conflict(namespace.id(), sector, range.bytes, Operation::Read) {
+            return Err(Error::Busy);
+        }
+        let q_cap = self.io_queues[qid].pair.capacity();
+        let q_pend = self.io_queues[qid].pair.pending();
+        if q_pend >= q_cap {
+            return Err(Error::Busy);
+        }
+        if self.io_class != aluminos_block::IoClass::Demand
+            && q_cap > DEMAND_RESERVED_TAGS
+            && q_pend + DEMAND_RESERVED_TAGS >= q_cap
+        {
+            return Err(Error::Busy);
+        }
+        let command = Command::read_write_fua(false, false, 0, namespace.id(), range.lba, range.blocks)?;
+        let status = self.bus().read_reg(CSTS).map_err(|e| self.io_fault(e))?;
+        if status & 3 != 1 {
+            return Err(self.io_fault(Error::Controller));
+        }
+        let mut submission = self.io_queues[qid].pair.submit(command)?;
+        let owner = submission.owner;
+        let started = self.bus().now_ns();
+        self.io_queues[qid].requests[owner] = Some(Request {
+            namespace: namespace.id(),
+            sector,
+            bytes: range.bytes,
+            operation: Operation::Read,
+            target: PayloadTarget::DirectPrp(Some(dst)),
+            readback: Vec::new(),
+            started,
+        });
+        self.io_queues[qid].live_mask |= 1u64 << owner;
+        let result = (|| {
+            let first = bus_pages[0];
+            let second = if needed_pages == 1 {
+                0
+            } else if needed_pages == 2 {
+                bus_pages[1]
+            } else {
+                let list = prp_list_offset(qid, owner);
+                for (i, &addr) in bus_pages[1..needed_pages].iter().enumerate() {
                     self.bus().write_bytes(list + i * 8, &addr.to_le_bytes())?;
                 }
                 self.bus().dma_base() + list as u64
@@ -561,7 +687,7 @@ impl<B: Bus> Controller<B> {
                     let offset = slot.offset();
                     self.bus.as_mut().unwrap().read_bytes(offset, &mut request.readback)?;
                 }
-                PayloadTarget::DirectPrp => {}
+                PayloadTarget::DirectPrp(_) => {}
                 PayloadTarget::None => return Err(Error::Completion),
             }
         }
@@ -574,9 +700,20 @@ impl<B: Bus> Controller<B> {
         // if its wire receipt was already consumed. Failure poisons all reuse.
         let mut request = self.io_queues[qid].requests[owner].take().unwrap();
         self.io_queues[qid].live_mask &= !(1u64 << owner);
-        if let PayloadTarget::Bounce(slot) = request.target {
-            self.release_bounce_slot(slot);
-        }
+        let direct = match request.target {
+            PayloadTarget::Bounce(slot) => {
+                self.release_bounce_slot(slot);
+                None
+            }
+            PayloadTarget::DirectPrp(span) => {
+                if receipt.completion.status == 0 {
+                    span
+                } else {
+                    None
+                }
+            }
+            PayloadTarget::None => None,
+        };
         if receipt.completion.status != 0 {
             request.readback.clear();
         } else if request.operation != Operation::Flush {
@@ -590,6 +727,7 @@ impl<B: Bus> Controller<B> {
             operation: request.operation,
             status: receipt.completion.status,
             data: request.readback,
+            direct,
         }))
     }
 }

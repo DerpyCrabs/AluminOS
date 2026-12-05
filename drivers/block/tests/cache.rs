@@ -620,3 +620,50 @@ fn direct_dma_read_through_cache_partition_scheduler_is_zero_copy() {
     assert_eq!(cache.stats().device_reads, 1);
     assert_eq!(cache.stats().cache_assembly_bytes, 0);
 }
+
+#[test]
+fn cache_with_direct_allocator_automatically_uses_zero_copy_on_page_aligned_reads() {
+    use aluminos_block::{DmaPageSpan, partition::Partition, sched::Scheduler};
+
+    fn test_alloc(sectors: u32) -> Option<DmaPageSpan> {
+        let bytes = sectors as usize * 512;
+        if bytes == 0 || bytes % 4096 != 0 {
+            return None;
+        }
+        let folio = Box::new(MockDmaFolio {
+            phys: 0x9000_0000,
+            bytes: vec![0u8; bytes],
+        });
+        DmaPageSpan::new(folio, bytes).ok()
+    }
+
+    let dev = DirectDmaDevice::new(64);
+    let sched = Scheduler::new(dev);
+    let part = Partition::new(sched, 8, 32).ok().unwrap();
+    let mut cache = Cache::with_limits(part, 16384, 65536)
+        .ok()
+        .unwrap()
+        .with_direct_allocator(test_alloc);
+
+    // Ordinary `try_read(0, 8)` (4 KiB page-aligned) automatically takes the direct DMA path!
+    cache.try_read(0, 8).unwrap();
+    let Completion::Read { sector, data } = cache.poll().unwrap().unwrap() else {
+        panic!("expected automatic direct DMA completion");
+    };
+    assert_eq!(sector, 0);
+    assert!(data.is_page_backed());
+    assert_eq!(data.phys_addr(), Some(0x9000_0000));
+    assert_eq!(&data[..512], &[9u8; 512]);
+    assert_eq!(cache.stats().direct_dma_reads, 1);
+    assert_eq!(cache.stats().direct_dma_read_bytes, 4096);
+
+    // Sub-page read (`1` sector) falls back to normal try_read without panicking.
+    cache.try_read(16, 1).unwrap();
+    let Completion::Read { sector, data } = cache.poll().unwrap().unwrap() else {
+        panic!("expected normal read completion");
+    };
+    assert_eq!(sector, 16);
+    assert!(!data.is_page_backed());
+    assert_eq!(cache.stats().direct_dma_reads, 1);
+    assert_eq!(cache.stats().device_reads, 2);
+}

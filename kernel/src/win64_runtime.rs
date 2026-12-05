@@ -6123,6 +6123,7 @@ fn open_win32_file_with_flags(
             let disk_size = f
                 .opened_size()
                 .unwrap_or_else(|| backend.metadata(&f).map_or(0, |m| m.length));
+            let opened_inode = f.opened_inode().unwrap_or(0);
             crate::win64_page_cache::put_stat_present(
                 initial_norm.as_str(),
                 initial_norm.as_str(),
@@ -6133,7 +6134,7 @@ fn open_win32_file_with_flags(
                         CachedFileKind::Regular
                     },
                     size: disk_size,
-                    inode: 0,
+                    inode: opened_inode,
                 },
                 meta_gen,
             );
@@ -6145,7 +6146,7 @@ fn open_win32_file_with_flags(
             let path_arc = initial_norm.into_arc_str();
             let handle = fast_file_insert(WinFileState {
                 path: Arc::clone(&path_arc),
-                inode: 0,
+                inode: opened_inode,
                 offset: 0,
                 readable,
                 writable: false,
@@ -15302,17 +15303,22 @@ pub(crate) mod cp2077 {
                 let item = listing.entry(index)?;
                 let name = core::str::from_utf8(item.name).ok()?;
                 let (is_dir, length, inode) =
-                    match backend.relative_metadata(&directory, item.name, true) {
-                        Ok(meta) => (
-                            meta.kind == aluminos_native_services::FileKind::Directory,
-                            meta.length,
-                            meta.object as u32,
-                        ),
-                        Err(_) => (
-                            item.kind == aluminos_native_services::FileKind::Directory,
-                            0,
-                            0,
-                        ),
+                    if item.kind == aluminos_native_services::FileKind::Directory {
+                        // Windows directory listings report size 0; skip N+1 stat IPCs for subdirs.
+                        (true, 0, 0)
+                    } else {
+                        match backend.relative_metadata(&directory, item.name, true) {
+                            Ok(meta) => (
+                                meta.kind == aluminos_native_services::FileKind::Directory,
+                                meta.length,
+                                meta.object as u32,
+                            ),
+                            Err(_) => (
+                                item.kind == aluminos_native_services::FileKind::Directory,
+                                0,
+                                0,
+                            ),
+                        }
                     };
                 built.push(CachedDirEntry {
                     name: String::from(name),

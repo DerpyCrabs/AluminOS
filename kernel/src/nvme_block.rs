@@ -196,6 +196,9 @@ impl BlockDevice for NativeNvmeBlock {
     fn supports_fua(&self) -> bool {
         self.device.supports_fua()
     }
+    fn supports_direct_read(&self) -> bool {
+        !self.failed && self.device.supports_direct_read()
+    }
     fn set_io_class(&mut self, class: aluminos_block::IoClass) {
         self.device.set_io_class(class);
     }
@@ -204,6 +207,12 @@ impl BlockDevice for NativeNvmeBlock {
             return Err(Error::Device);
         }
         self.device.try_read(sector, sectors)
+    }
+    fn try_read_into(&mut self, sector: u64, dst: aluminos_block::DmaPageSpan) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_read_into(sector, dst)
     }
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         if self.failed {

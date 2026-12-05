@@ -330,6 +330,10 @@ pub(crate) mod native {
             }
             Ok(ImageBacking { image, entries, _domain: self })
         }
+        fn supports_direct_dma(&self) -> bool {
+            self.platform.is_some()
+                || self.pending.topology == dma::Topology::IntelTranslationDisabled
+        }
         fn map_extent(&self, pa: u64, bytes: u64, mask: u64) -> Result<u64, Error> {
             let mut storage = [Window { kind: ResourceKind::Memory, bus_start: 0,
                 length: 0, translation: 0 }; 16];
@@ -447,6 +451,17 @@ pub(crate) mod native {
         }
         pub fn len(&self) -> usize {
             self.length
+        }
+        /// Whether this buffer's DMA domain permits direct physical page DMA
+        /// (no active second-level IOMMU translation restricting DMA to this
+        /// single pre-mapped buffer).
+        pub fn supports_direct_dma(&self) -> bool {
+            self.domain.supports_direct_dma()
+        }
+        /// Validate and translate a host physical page extent `[pa, pa + bytes)`
+        /// into a controller bus address for direct-PRP DMA.
+        pub fn translate_direct_dma(&self, pa: u64, bytes: u64) -> Result<u64, Error> {
+            self.domain.map_extent(pa, bytes, u64::MAX)
         }
         /// Replace output-only cyclic samples without exposing a Rust reference
         /// into DMA storage. Device reads are permitted; device writes are not.

@@ -244,6 +244,14 @@ impl Bus for NativeBus {
     fn msix_table_entries(&self) -> u16 {
         self.msix_table.map_or(0, |info| info.entries)
     }
+    fn supports_direct_prp(&self) -> bool {
+        self.memory.supports_direct_dma()
+    }
+    fn translate_direct_page(&self, phys_addr: u64) -> Result<u64> {
+        self.memory
+            .translate_direct_dma(phys_addr, aluminos_nvme::controller::PAGE as u64)
+            .map_err(|_| Error::Bounds)
+    }
     fn dma_base(&self) -> u64 { self.memory.address().get() }
     fn dma_bytes(&self) -> usize { self.memory.len() }
     fn bar_bytes(&self) -> u64 { self.bar_bytes }

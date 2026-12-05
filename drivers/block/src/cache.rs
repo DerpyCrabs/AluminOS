@@ -84,6 +84,7 @@ pub struct Cache<D:BlockDevice> {
     reads:VecDeque<Read>,
     read:Clean,
     current_class:IoClass,
+    direct_alloc:Option<fn(u32)->Option<DmaPageSpan>>,
     failure:Option<Error>,
     stats:Stats,
 }
@@ -230,9 +231,18 @@ impl<D:BlockDevice> Cache<D> {
             reads:VecDeque::new(),
             read,
             current_class:IoClass::Demand,
+            direct_alloc:None,
             failure:None,
             stats:Stats::default(),
         })
+    }
+
+    /// Attach an optional direct-DMA page-span allocator (e.g. kernel
+    /// `folio_pool::try_alloc_dma_span`) so page-aligned reads automatically
+    /// use `BlockDevice::try_read_into` when the transport supports direct DMA.
+    pub fn with_direct_allocator(mut self, alloc: fn(u32) -> Option<DmaPageSpan>) -> Self {
+        self.direct_alloc = Some(alloc);
+        self
     }
 
     pub fn stats(&self)->Stats{Stats{cache_shared_bytes:self.read.shared,cache_assembly_bytes:self.read.assembled,cache_adopted_bytes:self.read.adopted,..self.stats}}
@@ -590,6 +600,15 @@ impl<D:BlockDevice> Cache<D> {
             let io_sector = self.reads[i].io_sector;
             let io_sectors = self.reads[i].io_sectors;
             self.device.set_io_class(class);
+            if self.reads[i].dma_target.is_none()
+                && self.reads[i].assembly.is_none()
+                && io_sectors % 8 == 0
+                && self.device.supports_direct_read()
+            {
+                if let Some(alloc) = self.direct_alloc {
+                    self.reads[i].dma_target = alloc(io_sectors);
+                }
+            }
             if let Some(dst) = self.reads[i].dma_target.take() {
                 match self.device.try_read_into(io_sector, dst) {
                     Ok(()) => {
