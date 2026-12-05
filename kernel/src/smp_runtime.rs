@@ -195,10 +195,19 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
         core::hint::spin_loop();
     }
+    // Publish discovered hybrid CPU topology (P/E/LP-E capacities, ITMT favored
+    // core ranks, L2/L3 domains) before enabling migration.
+    let topo = aluminos_scheduler::topology::Topology::from_ranks(cpus, arch::runtime::cpu_performance_rank);
+    let hybrid = topo.is_hybrid();
+    let max_cap = topo.max_capacity();
+    state().homes.set_topology(topo);
     // Enable cross-CPU migration only once ALL online CPUs have completed
     // preemption::install() and passed XSAVE/FP/CNTFRQ uniformity checks.
     state().homes.set_migration_enabled(arch::preemption::migration_admitted());
-    (hooks.log)(format_args!("AluminOS: SMP ONLINE cpus={cpus} mask={:#x}", ready_mask()));
+    (hooks.log)(format_args!(
+        "AluminOS: SMP ONLINE cpus={cpus} mask={:#x} hybrid={hybrid} max_cap={max_cap}",
+        ready_mask()
+    ));
     running
 }
 pub(crate) fn ready_mask()->u64 {READY.load(Ordering::Acquire)}

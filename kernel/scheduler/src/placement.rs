@@ -96,46 +96,32 @@ pub fn select_cpu(
         }
     }
 
-    // 3. Normal hybrid placement: find the smallest-capacity tier where `u_eff` fits.
-    //    If nothing fits (very heavy task >= 80% of max capacity), use the highest tier.
-    let mut target_cap = u16::MAX;
+    // 3. Normal hybrid placement (Intel ITMT / performance-first for non-background tasks):
+    //    Exclude undersized tiers (e.g. LP-E when task doesn't fit), then prefer the
+    //    highest-capacity / highest-ITMT idle CPU (favored P > P > E), using `prev`
+    //    locality (`loc_penalty`) to keep L1/L2 cache hot among equal-rank cores.
+    let mut max_cand_cap = 0u16;
+    for c in 0..n {
+        if (cand & (1u64 << c)) != 0 {
+            max_cand_cap = max_cand_cap.max(effective_cap(topo, snaps, c));
+        }
+    }
+    let mut min_fitting_cap = u16::MAX;
     for c in 0..n {
         if (cand & (1u64 << c)) == 0 {
             continue;
         }
         let cap = effective_cap(topo, snaps, c);
-        if fits_capacity(u_eff, cap) && cap < target_cap {
-            target_cap = cap;
+        if fits_capacity(u_eff, cap) && cap < min_fitting_cap {
+            min_fitting_cap = cap;
         }
     }
-    let require_cap = if target_cap == u16::MAX {
-        // Task saturates even top-tier cores; target highest-capacity tier.
-        let mut max_c = 0u16;
-        for c in 0..n {
-            if (cand & (1u64 << c)) != 0 {
-                max_c = max_c.max(effective_cap(topo, snaps, c));
-            }
-        }
-        max_c
+    let require_cap = if min_fitting_cap == u16::MAX {
+        max_cand_cap
     } else {
-        target_cap
+        min_fitting_cap
     };
 
-    // Prefer `prev` if it is idle and fits (preserves warm L1/L2 cache).
-    if prev_ok && snaps[prev].idle && effective_cap(topo, snaps, prev) >= require_cap {
-        // Unless it's much larger than needed AND a fitting idle smaller tier exists?
-        // Actually if `prev` is already awake/warm and fits, keep cache locality unless
-        // a heavy task was on a too-small core (handled by `>= require_cap`).
-        if effective_cap(topo, snaps, prev) == require_cap || !topo.is_hybrid() {
-            return Some(prev);
-        }
-    }
-
-    // Search idle CPUs that satisfy `cap >= require_cap`, preferring:
-    //   1) smallest sufficient capacity (so mid-util doesn't steal favored P from heavy tasks,
-    //      while heavy tasks strictly land on P-cores; never lands on LP-E when cap < require_cap),
-    //   2) locality to `prev` (same L2 cluster, then same L3 domain, then waker L3),
-    //   3) highest ITMT rank among tied tier.
     let prev_info = if prev < n { Some(*topo.cpu(prev)) } else { None };
     let waker_info = if waker_cpu < n {
         Some(*topo.cpu(waker_cpu))
@@ -143,7 +129,8 @@ pub fn select_cpu(
         None
     };
 
-    let mut best_idle: Option<(usize, u16, u8, core::cmp::Reverse<u16>, usize)> = None;
+    let mut best_idle: Option<(usize, core::cmp::Reverse<u16>, core::cmp::Reverse<u16>, u8, usize)> =
+        None;
     for c in 0..n {
         if (cand & (1u64 << c)) == 0 || !snaps[c].idle {
             continue;
@@ -164,9 +151,20 @@ pub fn select_cpu(
         } else {
             4u8
         };
-        let key = (cap, loc_penalty, core::cmp::Reverse(info.itmt_rank), c);
-        if best_idle.is_none_or(|(_, bc, bl, br, bi)| key < (bc, bl, br, bi)) {
-            best_idle = Some((c, cap, loc_penalty, core::cmp::Reverse(info.itmt_rank), c));
+        let key = (
+            core::cmp::Reverse(cap),
+            core::cmp::Reverse(info.itmt_rank),
+            loc_penalty,
+            c,
+        );
+        if best_idle.is_none_or(|(_, bc, br, bl, bi)| key < (bc, br, bl, bi)) {
+            best_idle = Some((
+                c,
+                core::cmp::Reverse(cap),
+                core::cmp::Reverse(info.itmt_rank),
+                loc_penalty,
+                c,
+            ));
         }
     }
     if let Some((c, _, _, _, _)) = best_idle {

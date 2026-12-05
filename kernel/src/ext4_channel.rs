@@ -311,7 +311,9 @@ impl<'a> Channel<'a> {
     }
     fn admits(&self,thread:&dyn Thread)->bool{
         match self.clients {
-            Some(access)=>access.current().map(|s|s.scheduler_id()).ok()==Some(thread.scheduler_id()),
+            Some(access)=>crate::arch::runtime::with_local_interrupts_masked(|| {
+                access.current().map(|s|s.scheduler_id()).ok()==Some(thread.scheduler_id())
+            }),
             None=>thread.scheduler_id()==self.home,
         }
     }

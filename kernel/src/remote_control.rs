@@ -145,8 +145,13 @@ impl aluminos_network::RuntimeService for ControlServer {
                 } else {
                     0
                 };
+                let cpu_count = crate::browser_smp::homes().cpu_count().max(1);
+                let busy_cpu = (0..cpu_count.saturating_sub(1))
+                    .find(|&c| (lazy & (1u64 << c)) == 0)
+                    .unwrap_or(cpu_count - 1);
+                let krip = crate::arch::preemption::last_preempt_rip(busy_cpu);
                 crate::boot_console::try_journal_line(format_args!(
-                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C/{pkg_w}W mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} tco={tco_rem}ms wrip={wrip:#x}"
+                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C/{pkg_w}W mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} tco={tco_rem}ms wrip={wrip:#x} kcpu={busy_cpu} krip={krip:#x}"
                 ));
                 self.last_written = crate::boot_console::written_bytes();
             }

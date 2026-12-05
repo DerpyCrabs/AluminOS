@@ -96,12 +96,20 @@ impl OwnedMapping {
         Ok(())
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum ShootdownMask {
+    Static(u64),
+    /// Load atomically AFTER publishing PTEs and a SeqCst fence (Dekker
+    /// ordering against a migrating thread that sets its bit then flushes CR3).
+    Dynamic(&'static core::sync::atomic::AtomicU64),
+}
+
 pub(super) enum ChangeMode {
     Update {
         access: Option<Permissions>,
         hhdm: Option<u64>,
         flush_tlb: bool,
-        target_mask: u64,
+        target_mask: ShootdownMask,
     },
     DemoteBlock,
 }
@@ -176,7 +184,7 @@ impl Active {
                         access: Some(access.permissions()),
                         hhdm: None,
                         flush_tlb: true,
-                        target_mask: u64::MAX,
+                        target_mask: ShootdownMask::Static(u64::MAX),
                     },
                 )
             }?;
@@ -208,7 +216,7 @@ impl Active {
                                 access: None,
                                 hhdm: None,
                                 flush_tlb: false,
-                                target_mask: u64::MAX,
+                                target_mask: ShootdownMask::Static(u64::MAX),
                             },
                         )
                     });
@@ -264,10 +272,10 @@ impl Active {
         let allocated = tables.report().table_pages;
         let (flush_tlb, target_mask, fence_before) = match mode {
             ChangeMode::Update { access, flush_tlb, target_mask, .. } => {
-                let mask = if access.is_some() { target_mask } else { u64::MAX };
+                let mask = if access.is_some() { target_mask } else { ShootdownMask::Static(u64::MAX) };
                 (flush_tlb || access.is_some(), mask, false)
             }
-            ChangeMode::DemoteBlock => (true, u64::MAX, true),
+            ChangeMode::DemoteBlock => (true, ShootdownMask::Static(u64::MAX), true),
         };
         let plan = match mode {
             ChangeMode::Update { access, hhdm: Some(offset), .. } => {
@@ -296,7 +304,17 @@ impl Active {
                 let result = self.publication.replace_bounded::<W>(writes, allocated, 0);
                 if flush_tlb || result.is_err() {
                     let range = original.virtual_range();
-                    let mask = if result.is_ok() { target_mask } else { u64::MAX };
+                    let mask = if result.is_ok() {
+                        match target_mask {
+                            ShootdownMask::Static(m) => m,
+                            ShootdownMask::Dynamic(atom) => {
+                                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                                atom.load(core::sync::atomic::Ordering::SeqCst)
+                            }
+                        }
+                    } else {
+                        u64::MAX
+                    };
                     invalidate_range_masked(self.root, range.start().get(), range.page_count(), mask);
                 }
                 result

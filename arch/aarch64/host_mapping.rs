@@ -20,6 +20,10 @@ impl HostMappings {
         let _ = (owner, offset, bytes, access);
         Err(Error::OwnedMemory("unsupported".into()))
     }
+    pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: &'static core::sync::atomic::AtomicU64) -> Result<(), Error> {
+        let _ = (owner, offset, bytes, access);
+        Err(Error::OwnedMemory("unsupported".into()))
+    }
     pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.decommit(owner, offset, bytes).map_err(Error::OwnedMemory)
     }

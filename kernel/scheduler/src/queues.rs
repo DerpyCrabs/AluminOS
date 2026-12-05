@@ -9,7 +9,8 @@ use crate::{
     context,
     eevdf::RunQueue,
     entity::{flags, SchedClass, SchedEntity},
-    topology::{AtomicCpuSnapshot, CpuSnapshot},
+    placement::{self, StealAction},
+    topology::{AtomicCpuSnapshot, CpuSnapshot, Topology},
     wait::WaitDomain,
     DispatchTime, SendTask, Stack, State, TaskCpuClock, TaskObservation, ThreadId, Tls, WaitResult,
 };
@@ -194,6 +195,7 @@ pub struct MigrationStats {
 struct CpuQueues {
     rq: spin::Mutex<RunQueue<RqItem>>,
     snapshot: AtomicCpuSnapshot,
+    misfit_allowed: AtomicU64,
     zombies: spin::Mutex<Vec<Box<MSlot>>>,
     zombie_count: AtomicUsize,
     kick_pending: AtomicBool,
@@ -207,6 +209,7 @@ impl CpuQueues {
         Self {
             rq: spin::Mutex::new(RunQueue::with_capacity(0)),
             snapshot: AtomicCpuSnapshot::new(1024),
+            misfit_allowed: AtomicU64::new(0),
             zombies: spin::Mutex::new(Vec::new()),
             zombie_count: AtomicUsize::new(0),
             kick_pending: AtomicBool::new(false),
@@ -224,7 +227,11 @@ pub(crate) struct SharedQueues {
     schedulers: [AtomicPtr<()>; 64],
     slots: [CachePadded<CpuQueues>; 64],
     domain: Arc<WaitDomain>,
+    topology: spin::Once<Topology>,
+    default_topology: Topology,
     migration_enabled: AtomicBool,
+    boost_until_ns: AtomicU64,
+    boost_floor: core::sync::atomic::AtomicU16,
     migrations: AtomicU64,
     steals: AtomicU64,
     kicks: AtomicU64,
@@ -253,8 +260,12 @@ impl SharedQueues {
             schedulers: [const { AtomicPtr::new(core::ptr::null_mut()) }; 64],
             slots,
             domain,
+            topology: spin::Once::new(),
+            default_topology: Topology::uniform(cpus),
             // Disabled until every online CPU has completed boot uniformity checks.
             migration_enabled: AtomicBool::new(false),
+            boost_until_ns: AtomicU64::new(0),
+            boost_floor: core::sync::atomic::AtomicU16::new(0),
             migrations: AtomicU64::new(0),
             steals: AtomicU64::new(0),
             kicks: AtomicU64::new(0),
@@ -295,6 +306,179 @@ impl SharedQueues {
     }
 
     #[inline]
+    pub(crate) fn set_topology(&self, topo: Topology) {
+        let count = self.cpus.min(topo.cpu_count());
+        for cpu in 0..count {
+            let cap = topo.cpu(cpu).capacity;
+            self.set_cpu_capacity(cpu, cap);
+            let mut snap = self.slots[cpu].0.snapshot.load();
+            snap.cap_cur = cap;
+            self.slots[cpu].0.snapshot.store(snap);
+        }
+        self.topology.call_once(|| topo);
+    }
+
+    #[inline]
+    pub(crate) fn topology(&self) -> &Topology {
+        self.topology.get().unwrap_or(&self.default_topology)
+    }
+
+    #[inline]
+    pub(crate) fn max_capacity(&self) -> u16 {
+        self.topology().max_capacity()
+    }
+
+    /// Arm an interactive foreground boost window (e.g. on keyboard/mouse input)
+    /// so waking/running foreground tasks immediately promote to favored P-cores.
+    #[inline]
+    pub(crate) fn boost_foreground(&self, floor: u16, until_ns: u64) {
+        self.boost_floor.store(floor, Ordering::Release);
+        let mut cur = self.boost_until_ns.load(Ordering::Acquire);
+        while until_ns > cur {
+            match self.boost_until_ns.compare_exchange_weak(
+                cur,
+                until_ns,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    /// Apply any active foreground boost window to `entity` (only for non-Idle Fair tasks).
+    #[inline]
+    pub(crate) fn apply_foreground_boost(&self, entity: &mut SchedEntity, now_ns: u64) {
+        let until = self.boost_until_ns.load(Ordering::Acquire);
+        if now_ns < until && entity.sched_class() == SchedClass::Fair {
+            let floor = self.boost_floor.load(Ordering::Acquire);
+            if floor > 0 && (entity.boost_floor < floor || entity.boost_until_ns < until) {
+                entity.apply_boost(floor, until.saturating_sub(now_ns), now_ns);
+            }
+        }
+    }
+
+    /// Select the best target CPU for a migratable task using lock-free snapshots
+    /// and hybrid tier placement (`P > E > LP-E`, ITMT favored cores, LP-E packing).
+    pub(crate) fn select_target_cpu(
+        &self,
+        entity: &SchedEntity,
+        waker_cpu: usize,
+        now_ns: u64,
+    ) -> usize {
+        if !self.migration_enabled() || !entity.is_migratable() {
+            return waker_cpu;
+        }
+        let mut snaps = [CpuSnapshot::default(); 64];
+        for (c, snap) in snaps.iter_mut().take(self.cpus).enumerate() {
+            *snap = self.load_snapshot(c);
+        }
+        placement::select_cpu(entity, self.topology(), &snaps[..self.cpus], waker_cpu, now_ns)
+            .unwrap_or(waker_cpu)
+    }
+
+    /// Wake at most one idle peer CPU permitted by `allowed` when `excluded_cpu`
+    /// has queued migratable work so sleeping CPUs immediately wake and steal.
+    pub(crate) fn kick_idle_peer(&self, excluded_cpu: usize, allowed: u64) {
+        if !self.migration_enabled() || self.cpus <= 1 {
+            return;
+        }
+        let topo = self.topology();
+        let mut best: Option<(usize, u16, u16)> = None;
+        for cpu in 0..self.cpus {
+            if cpu == excluded_cpu || (allowed & (1u64 << cpu)) == 0 {
+                continue;
+            }
+            let snap = self.load_snapshot(cpu);
+            if !snap.idle {
+                continue;
+            }
+            let info = topo.cpu(cpu);
+            let key = (info.capacity, info.itmt_rank);
+            if best.is_none_or(|(_, bc, br)| key > (bc, br)) {
+                best = Some((cpu, info.capacity, info.itmt_rank));
+            }
+        }
+        if let Some((cpu, _, _)) = best {
+            self.kick_cpu(cpu);
+        }
+    }
+
+    /// Fast lock-free check for an idle CPU strictly faster than `src_cpu`
+    /// permitted by `allowed` (preferring highest capacity, then highest ITMT rank).
+    pub(crate) fn find_idle_faster_cpu(&self, src_cpu: usize, allowed: u64) -> Option<usize> {
+        if !self.migration_enabled() || src_cpu >= self.cpus {
+            return None;
+        }
+        let src_cap = self.cpu_capacity(src_cpu);
+        if src_cap >= self.max_capacity() {
+            return None;
+        }
+        let topo = self.topology();
+        let mut best: Option<(usize, u16, u16)> = None;
+        for cpu in 0..self.cpus {
+            if cpu == src_cpu || (allowed & (1u64 << cpu)) == 0 {
+                continue;
+            }
+            let cap = self.cpu_capacity(cpu);
+            if cap <= src_cap {
+                continue;
+            }
+            if !self.load_snapshot(cpu).idle {
+                continue;
+            }
+            let rank = topo.cpu(cpu).itmt_rank;
+            let key = (cap, rank);
+            if best.is_none_or(|(_, bc, br)| key > (bc, br)) {
+                best = Some((cpu, cap, rank));
+            }
+        }
+        best.map(|(cpu, _, _)| cpu)
+    }
+
+    /// Fast lock-free check whether any faster CPU requested cooperative up-migration.
+    #[inline]
+    pub(crate) fn has_pull_req(&self, cpu: usize) -> bool {
+        cpu < self.cpus && self.slots[cpu].0.pull_req.load(Ordering::Acquire) != 0
+    }
+
+    /// Choose the highest-capacity target CPU from a pending `pull_req` bitmask
+    /// that is allowed by the misfit task and strictly faster than `src_cpu`.
+    pub(crate) fn pick_pull_target(
+        &self,
+        pull_mask: u64,
+        allowed: u64,
+        src_cpu: usize,
+    ) -> Option<usize> {
+        let mut cand = pull_mask & allowed & !(1u64 << src_cpu);
+        if cand == 0 {
+            return None;
+        }
+        let src_cap = self.cpu_capacity(src_cpu);
+        let topo = self.topology();
+        let mut best: Option<(usize, bool, u16, u16)> = None;
+        while cand != 0 {
+            let cpu = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            if cpu >= self.cpus {
+                break;
+            }
+            let cap = self.cpu_capacity(cpu);
+            if cap <= src_cap {
+                continue;
+            }
+            let idle = self.load_snapshot(cpu).idle;
+            let rank = topo.cpu(cpu).itmt_rank;
+            let key = (idle, cap, rank);
+            if best.is_none_or(|(_, bi, bc, br)| key > (bi, bc, br)) {
+                best = Some((cpu, idle, cap, rank));
+            }
+        }
+        best.map(|(cpu, _, _, _)| cpu)
+    }
+
+    #[inline]
     pub(crate) fn set_cpu_capacity(&self, cpu: usize, cap: u16) {
         if cpu < self.cpus {
             self.slots[cpu].0.cap_cur.store(usize::from(cap), Ordering::Release);
@@ -322,7 +506,9 @@ impl SharedQueues {
         let slot = &self.slots[cpu].0;
         let mut rq = slot.rq.lock();
         let res = f(&mut rq);
-        let snap = build_snapshot(&rq, slot.cap_cur.load(Ordering::Relaxed) as u16, now_ns);
+        let (snap, misfit_allowed) =
+            build_snapshot(&rq, slot.cap_cur.load(Ordering::Relaxed) as u16, now_ns);
+        slot.misfit_allowed.store(misfit_allowed, Ordering::Relaxed);
         slot.snapshot.store(snap);
         res
     }
@@ -419,13 +605,19 @@ impl SharedQueues {
         caller_cpu: Option<usize>,
     ) -> bool {
         let entity = mslot.entity;
-        let (should_kick, preempt) = self.with_rq(target_cpu, now_ns, |rq| {
+        let allowed = entity.allowed;
+        let migratable = entity.is_migratable();
+        let (should_kick, preempt, overloaded) = self.with_rq(target_cpu, now_ns, |rq| {
             let was_idle = rq.curr().is_none();
             let preempt = rq.enqueue_and_check_preempt(RqItem::Mig(mslot), entity, true, now_ns);
-            (was_idle || preempt, preempt)
+            let overloaded = !was_idle && rq.nr_queued_migratable() >= 1;
+            (was_idle || preempt, preempt, overloaded)
         });
         if should_kick && caller_cpu != Some(target_cpu) {
             self.kick_cpu(target_cpu);
+        }
+        if overloaded && migratable {
+            self.kick_idle_peer(target_cpu, allowed);
         }
         preempt
     }
@@ -450,7 +642,9 @@ impl SharedQueues {
         let victim = &self.slots[victim_cpu].0;
         let mut rq = victim.rq.try_lock()?;
         let stolen = rq.steal_migratable(thief_cpu, prefer_misfit, now_ns)?;
-        let snap = build_snapshot(&rq, victim.cap_cur.load(Ordering::Relaxed) as u16, now_ns);
+        let (snap, misfit_allowed) =
+            build_snapshot(&rq, victim.cap_cur.load(Ordering::Relaxed) as u16, now_ns);
+        victim.misfit_allowed.store(misfit_allowed, Ordering::Relaxed);
         victim.snapshot.store(snap);
         drop(rq);
         drop(_lvl);
@@ -466,41 +660,44 @@ impl SharedQueues {
         }
     }
 
-    /// Idle work-stealing scan: find the best peer with queued migratable work,
-    /// steal one task via `try_lock`, and install it into `thief_cpu`'s runqueue.
+    /// Idle work-stealing & misfit up-migration scan: pick the highest-value
+    /// victim via `placement::pick_steal_action` (stealing queued work immediately,
+    /// or arming `pull_req` on a slower CPU running a misfit task).
     pub(crate) fn try_steal_idle(&self, thief_cpu: usize, now_ns: u64) -> bool {
         if !self.migration_enabled() || thief_cpu >= self.cpus || self.cpus <= 1 {
             return false;
         }
-        let thief_cap = self.cpu_capacity(thief_cpu);
-        // Prefer victims with misfit tasks (when thief has higher capacity), then
-        // highest number of queued migratable tasks.
-        let mut best: Option<(usize, bool, u8, u16)> = None;
-        for cpu in 0..self.cpus {
-            if cpu == thief_cpu {
-                continue;
+        let thief_bit = 1u64 << thief_cpu;
+        let mut snaps = [CpuSnapshot::default(); 64];
+        for (c, snap) in snaps.iter_mut().take(self.cpus).enumerate() {
+            let mut s = self.load_snapshot(c);
+            if s.misfit_util > 0
+                && (self.slots[c].0.misfit_allowed.load(Ordering::Relaxed) & thief_bit) == 0
+            {
+                s.misfit_util = 0;
             }
-            let snap = self.load_snapshot(cpu);
-            if snap.nr_queued_mig == 0 {
-                continue;
-            }
-            let prefer_misfit = snap.misfit_util > 0 && thief_cap > snap.cap_cur;
-            let score = (prefer_misfit, snap.nr_queued_mig, snap.util_sum);
-            if best.is_none_or(|(_, bm, bn, bu)| score > (bm, bn, bu)) {
-                best = Some((cpu, prefer_misfit, snap.nr_queued_mig, snap.util_sum));
-            }
+            *snap = s;
         }
-        let Some((victim_cpu, prefer_misfit, _, _)) = best else {
-            return false;
-        };
-        let Some((mslot, entity)) = self.try_steal_from(victim_cpu, thief_cpu, prefer_misfit, now_ns)
-        else {
-            return false;
-        };
-        self.with_rq(thief_cpu, now_ns, |rq| {
-            rq.enqueue(RqItem::Mig(mslot), entity, true);
-        });
-        true
+        let action = placement::pick_steal_action(thief_cpu, self.topology(), &snaps[..self.cpus]);
+        match action {
+            Some(StealAction::StealQueued { victim_cpu, prefer_misfit }) => {
+                let Some((mslot, entity)) =
+                    self.try_steal_from(victim_cpu, thief_cpu, prefer_misfit, now_ns)
+                else {
+                    return false;
+                };
+                self.with_rq(thief_cpu, now_ns, |rq| {
+                    rq.enqueue(RqItem::Mig(mslot), entity, true);
+                });
+                true
+            }
+            Some(StealAction::RequestUpMigration { victim_cpu }) => {
+                self.request_pull(victim_cpu, thief_cpu);
+                self.kick_cpu(victim_cpu);
+                false
+            }
+            None => false,
+        }
     }
 
     #[inline]
@@ -518,7 +715,7 @@ impl SharedQueues {
     }
 }
 
-fn build_snapshot(rq: &RunQueue<RqItem>, cap_cur: u16, now_ns: u64) -> CpuSnapshot {
+fn build_snapshot(rq: &RunQueue<RqItem>, cap_cur: u16, now_ns: u64) -> (CpuSnapshot, u64) {
     let curr = rq.curr();
     let idle = curr.is_none() && rq.is_empty();
     let nr_queued = rq.len();
@@ -526,18 +723,21 @@ fn build_snapshot(rq: &RunQueue<RqItem>, cap_cur: u16, now_ns: u64) -> CpuSnapsh
     let nr_queued_mig = rq.nr_queued_migratable().min(u8::MAX as usize) as u8;
     let curr_class = curr.map_or(SchedClass::Idle, SchedEntity::sched_class);
     let curr_boosted = curr.is_some_and(|c| c.is_boosted(now_ns));
-    let misfit_util = curr
-        .filter(|c| (c.flags & flags::MISFIT) != 0)
-        .map_or(0, |c| c.effective_util(now_ns));
-    CpuSnapshot {
-        nr_running,
-        nr_queued_mig,
-        idle,
-        curr_class: curr_class as u8,
-        curr_boosted,
-        util_sum: rq.util_sum(now_ns),
-        misfit_util,
-        cap_cur,
-        seq: 0,
-    }
+    let misfit_curr = curr.filter(|c| c.is_migratable() && (c.flags & flags::MISFIT) != 0);
+    let misfit_util = misfit_curr.map_or(0, |c| c.effective_util(now_ns));
+    let misfit_allowed = misfit_curr.map_or(0, |c| c.allowed);
+    (
+        CpuSnapshot {
+            nr_running,
+            nr_queued_mig,
+            idle,
+            curr_class: curr_class as u8,
+            curr_boosted,
+            util_sum: rq.util_sum(now_ns),
+            misfit_util,
+            cap_cur,
+            seq: 0,
+        },
+        misfit_allowed,
+    )
 }

@@ -377,7 +377,10 @@ impl<T> RunQueue<T> {
         c.refresh_boost(now_ns);
         c.util.update(now_ns, true, cpu_cap, freq_scale_q10);
         c.last_ran_ns = now_ns;
-        if c.util.is_misfit(cpu_cap) {
+        let u_eff = c.effective_util(now_ns);
+        if c.util.is_misfit(cpu_cap)
+            || (cpu_cap < 1024 && !crate::placement::fits_capacity(u_eff, cpu_cap))
+        {
             c.flags |= flags::MISFIT;
         } else {
             c.flags &= !flags::MISFIT;

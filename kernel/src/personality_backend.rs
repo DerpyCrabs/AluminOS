@@ -468,7 +468,10 @@ mod production {
     }
     struct DiskFile { file:crate::ext4_native::File<'static,'static>, scheduler:NativeSchedulerAccess, context:fn()->bool, fatal:fn()->! }
     impl Drop for DiskFile {fn drop(&mut self){
-        if !(self.context)()||self.scheduler.current().map(|s|s.scheduler_id()).ok()!=Some(self.file.scheduler_id()){(self.fatal)()}
+        let ok = crate::arch::runtime::with_local_interrupts_masked(|| {
+            (self.context)() && self.scheduler.current().map(|s|s.scheduler_id()).ok() == Some(self.file.scheduler_id())
+        });
+        if !ok { (self.fatal)() }
         // The inner file queues retirement on its authenticated home; no wait.
     }}
     enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata), Null(Metadata),
@@ -569,9 +572,12 @@ mod production {
             self.disk=Some(mount);Ok(())
         }
         fn disk(&self)->Result<Option<&crate::ext4_native::Mount<'static,'static>>>{
-            self.check();if let Some(mount)=&self.disk{
+            self.check();
+            if let Some(mount)=&self.disk{
+                let _mask = IrqMask::new(self.host);
                 if self.scheduler.current().map_err(|_|Error::Denied)?.scheduler_id()!=mount.scheduler_id(){return Err(Error::Denied)}
-            }Ok(self.disk.as_ref())
+            }
+            Ok(self.disk.as_ref())
         }
         fn disk_file<'f>(&self,file:&'f OwnedFile)->Result<Option<&'f crate::ext4_native::File<'static,'static>>>{
             self.check();self.validate(file)?;self.disk()?;

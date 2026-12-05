@@ -88,6 +88,9 @@ unsafe impl Host for ClockIrq<'_> {
             crate::win64_runtime::on_thread_migrated_in();
         }
     }
+    fn freq_scale_q10(&self) -> u16 {
+        crate::arch::runtime::cpu_freq_scale_q10(self.cpu)
+    }
 }
 /// Authentic RAM lease; no numeric-to-stack constructor and no fabricated guard.
 /// Current Frames mappings have no guard-page facility. Parent must supply a

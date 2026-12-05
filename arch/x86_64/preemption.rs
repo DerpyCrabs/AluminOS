@@ -34,12 +34,27 @@ static XSAVE_CHECK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::At
 static XSAVE_RECORDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static MIGRATION_ADMITTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static LAST_WIN64_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LAST_PREEMPT_RIP: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 
 pub fn last_win64_rip() -> u64 {
     LAST_WIN64_RIP.load(Ordering::Relaxed)
 }
 
-/// Whether all online CPUs verified identical XSAVE/FP save layout and monotonic clock.
+pub fn last_preempt_rip(cpu: usize) -> u64 {
+    LAST_PREEMPT_RIP.get(cpu).map_or(0, |a| a.load(Ordering::Relaxed))
+}
+
+extern "C" fn record_preempt_rip(rip: u64) {
+    if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
+        if let Some(slot) = LAST_PREEMPT_RIP.get(cpu) {
+            slot.store(rip, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether all online CPUs verified identical XSAVE/FP save layout.
+/// (Invariant TSC parity across CPUs is separately enforced by `smp.rs` / `time.rs`.)
 pub fn migration_admitted() -> bool {
     MIGRATION_ADMITTED.load(Ordering::Acquire)
 }
@@ -174,6 +189,8 @@ aluminos_preempt_tail_x86:
 5:  fninit
     ldmxcsr [rip+aluminos_preempt_mxcsr]
     cld
+    mov rdi,[r12+120]
+    call {record_preempt_rip}
     mov r13,[rip+ALUMINOS_PREEMPT_HOOKS]
 2:  call qword ptr [r13]
     test eax,eax
@@ -227,4 +244,5 @@ aluminos_preempt_mxcsr:
     xsave_lo = sym XSAVE_MASK_LO,
     xsave_hi = sym XSAVE_MASK_HI,
     last_win64_rip = sym LAST_WIN64_RIP,
+    record_preempt_rip = sym record_preempt_rip,
 );

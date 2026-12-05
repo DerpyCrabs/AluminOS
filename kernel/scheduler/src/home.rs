@@ -40,6 +40,8 @@ impl<H: Host> Homes<H> {
     pub fn set_migration_enabled(&self, enabled: bool) { self.queues.set_migration_enabled(enabled); }
     pub fn migration_enabled(&self) -> bool { self.queues.migration_enabled() }
     pub fn set_cpu_capacity(&self, cpu: usize, cap: u16) { self.queues.set_cpu_capacity(cpu, cap); }
+    pub fn set_topology(&self, topo: crate::topology::Topology) { self.queues.set_topology(topo); }
+    pub fn boost_foreground(&self, floor: u16, until_ns: u64) { self.queues.boost_foreground(floor, until_ns); }
     pub fn has_zombies(&self, cpu: usize) -> bool { self.queues.has_zombies(cpu) }
     pub fn load_snapshot(&self, cpu: usize) -> crate::topology::CpuSnapshot { self.queues.load_snapshot(cpu) }
     pub fn kick_cpu(&self, cpu: usize) { self.queues.kick_cpu(cpu); }

@@ -142,6 +142,8 @@ pub unsafe trait Host {
     /// borrows, immediately before dispatching a migratable task whose
     /// `last_cpu != current_cpu`. Used to join per-CPU TLB masks (e.g. Win64).
     fn migrated_in(&self, _tag: u32) {}
+    /// Live frequency scaling factor in Q10 (`[256, 1024]`, 1024 = full ceiling).
+    fn freq_scale_q10(&self) -> u16 { 1024 }
 }
 /// # Safety
 /// Bounds identify exclusive, stable, mapped writable stack memory for the
@@ -671,6 +673,11 @@ impl<'a, H: Host> Scheduler<'a, H> {
         let (this, mask) = self.active_disable();
         (this, Mask(&this.host, Some(mask)))
     }
+    /// Monotonic clock reading from the active scheduler's host.
+    pub fn now_ns(&self) -> u64 {
+        let (this, _mask) = self.active_masked();
+        this.host.now_ns()
+    }
     #[inline]
     fn home_cpu(&self) -> usize {
         self.shared.as_ref().map_or(0, |(_, cpu)| *cpu)
@@ -831,6 +838,42 @@ impl<'a, H: Host> Scheduler<'a, H> {
             }
         });
     }
+    /// Update the allowed CPU affinity mask of the currently running migratable task.
+    /// Returns `true` if updated; immediately yields off the current CPU when excluded.
+    pub fn set_current_allowed(&self, allowed: u64) -> bool {
+        let (updated, should_yield) = {
+            let (this, _mask) = self.active_masked();
+            this.locked(|c| {
+                let Some(q) = this.queues.get() else { return (false, false); };
+                let online = u64::MAX >> (64 - q.cpu_count());
+                let effective = allowed & online;
+                if effective == 0 {
+                    return (false, false);
+                }
+                let Some(Current::Mig(m)) = c.current.as_mut() else {
+                    return (false, false);
+                };
+                m.entity.allowed = effective;
+                let can_migrate = m.entity.is_migratable();
+                let cpu = this.home_cpu();
+                let now = this.host.now_ns();
+                q.with_rq(cpu, now, |rq| {
+                    if let Some(curr) = rq.curr_mut() {
+                        curr.allowed = effective;
+                    }
+                });
+                let excluded = (effective & (1u64 << cpu)) == 0;
+                if excluded {
+                    this.need_resched.store(true, Ordering::Release);
+                }
+                (true, excluded && can_migrate && this.task_active.get())
+            })
+        };
+        if should_yield {
+            self.suspend(State::Ready);
+        }
+        updated
+    }
     /// Update the scheduling class and nice value of the currently running task.
     pub fn set_current_priority(&self, class: entity::SchedClass, nice: i8) {
         let (this, _mask) = self.active_masked();
@@ -857,14 +900,15 @@ impl<'a, H: Host> Scheduler<'a, H> {
     }
     /// Update the scheduling class and nice value of a thread hosted on this scheduler.
     pub fn set_thread_priority(&self, id: ThreadId, class: entity::SchedClass, nice: i8) -> bool {
-        self.locked(|c| {
-            let now = self.host.now_ns();
-            let cpu = self.home_cpu();
+        let (this, _mask) = self.active_masked();
+        this.locked(|c| {
+            let now = this.host.now_ns();
+            let cpu = this.home_cpu();
             if c.current.as_ref().is_some_and(|cur| match cur {
                 Current::Pinned(i) => c.slots[*i].as_ref().is_some_and(|s| s.id() == id),
                 Current::Mig(m) => m.id == id,
             }) {
-                let (updated, preempt) = if let Some(q) = self.queues.get() {
+                let (updated, preempt) = if let Some(q) = this.queues.get() {
                     q.with_rq(cpu, now, |rq| {
                         rq.update_curr_priority(class, nice);
                         (rq.curr().copied(), rq.any_queued_should_preempt(now))
@@ -877,7 +921,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     *ent = updated;
                 }
                 if preempt {
-                    self.need_resched.store(true, Ordering::Release);
+                    this.need_resched.store(true, Ordering::Release);
                 }
                 return true;
             }
@@ -888,7 +932,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 return false;
             };
             if local.state == State::Ready {
-                let preempt = if let Some(q) = self.queues.get() {
+                let preempt = if let Some(q) = this.queues.get() {
                     q.with_rq(cpu, now, |rq| {
                         rq.update_queued_priority(
                             |item| matches!(item, queues::RqItem::Pinned(idx) if *idx == i),
@@ -901,7 +945,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     c.local_rq.update_queued_priority(|&idx| idx == i, class, nice, now)
                 };
                 if preempt == Some(true) {
-                    self.need_resched.store(true, Ordering::Release);
+                    this.need_resched.store(true, Ordering::Release);
                 }
             }
             local.entity.set_class(class, nice);
@@ -1002,10 +1046,14 @@ impl<'a, H: Host> Scheduler<'a, H> {
         })
     }
     /// Snapshot of the currently executing task's retained, validated stack.
-    /// Dispatcher contexts have no task stack. This grants no memory access or
-    /// ownership; only the authenticated home CPU may call this Scheduler.
+    /// Dispatcher contexts have no task stack. Safe for migratable tasks.
     pub fn current_task_stack(&self) -> Option<(ThreadId, usize, usize)> {
-        self.locked(|c| c.current_stack_bounds())
+        let (this, _mask) = self.active_masked();
+        this.locked(|c| c.current_stack_bounds())
+    }
+    /// True if remote CPUs have returned exited migratable zombies to this lifecycle home.
+    pub fn has_pending_zombies(&self) -> bool {
+        self.queues.get().is_some_and(|q| q.has_zombies(self.home_cpu()))
     }
     /// Join is nonblocking; None means still live. Personality can park on its
     /// own completion token. Removes the zombie before dropping TLS/stack owners.
@@ -1243,13 +1291,31 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 m.set_state(State::Ready);
                 m.wake = outcome;
                 m.shared_wait = false;
-                let ent = m.entity;
                 if let Some(q) = self.queues.get() {
-                    q.with_rq(cpu, now, |rq| {
-                        if rq.enqueue_and_check_preempt(queues::RqItem::Mig(m), ent, true, now) {
-                            preempt = true;
+                    q.apply_foreground_boost(&mut m.entity, now);
+                    let dst = if m.entity.is_migratable()
+                        && (expire_deadlines || (m.entity.allowed & (1u64 << cpu)) == 0)
+                    {
+                        q.select_target_cpu(&m.entity, cpu, now)
+                    } else {
+                        cpu
+                    };
+                    if dst != cpu {
+                        let _ = q.enqueue_mig_on(dst, m, now, Some(cpu));
+                    } else {
+                        let ent = m.entity;
+                        let allowed = ent.allowed;
+                        let migratable = ent.is_migratable();
+                        let overloaded = q.with_rq(cpu, now, |rq| {
+                            if rq.enqueue_and_check_preempt(queues::RqItem::Mig(m), ent, true, now) {
+                                preempt = true;
+                            }
+                            rq.curr().is_some() && rq.nr_queued_migratable() >= 1
+                        });
+                        if expire_deadlines && overloaded && migratable {
+                            q.kick_idle_peer(cpu, allowed);
                         }
-                    });
+                    }
                 }
                 woken += 1;
                 continue;
@@ -1374,8 +1440,14 @@ impl<'a, H: Host> Scheduler<'a, H> {
             let _ = self.switch_away(out, input, mask);
             let returned_ns = self.host.now_ns();
             self.arrived();
-            let remote_zombie: Option<(usize, Box<queues::MSlot>)> = self.locked(|c| {
+            enum PostSwitch {
+                Zombie(usize, Box<queues::MSlot>),
+                Migrate(usize, Box<queues::MSlot>),
+                KickIdle(u64),
+            }
+            let post_switch: Option<PostSwitch> = self.locked(|c| {
                 let current = c.current.take().unwrap();
+                let freq_q10 = self.host.freq_scale_q10();
                 match current {
                     Current::Pinned(i) => {
                         let (state, yielded, id, delta) = {
@@ -1391,7 +1463,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             let cap = q.cpu_capacity(cpu);
                             q.with_rq(cpu, returned_ns, |rq| {
                                 if delta > 0 {
-                                    let _ = rq.account_curr(delta, returned_ns, cap, 1024);
+                                    let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
                                 }
                                 let ent = rq.finish_curr(voluntary_sleep).map(|mut e| {
                                     if state == State::Ready && yielded {
@@ -1409,7 +1481,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             })
                         } else {
                             if delta > 0 {
-                                let _ = c.local_rq.account_curr(delta, returned_ns, 1024, 1024);
+                                let _ = c.local_rq.account_curr(delta, returned_ns, 1024, freq_q10);
                             }
                             let ent = c.local_rq.finish_curr(voluntary_sleep).map(|mut e| {
                                 if state == State::Ready && yielded {
@@ -1448,7 +1520,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             State::Ready => {
                                 q.with_rq(cpu, returned_ns, |rq| {
                                     if delta > 0 {
-                                        let _ = rq.account_curr(delta, returned_ns, cap, 1024);
+                                        let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
                                     }
                                     if let Some(mut ent) = rq.finish_curr(false) {
                                         if yielded {
@@ -1456,15 +1528,49 @@ impl<'a, H: Host> Scheduler<'a, H> {
                                         }
                                         m.entity = ent;
                                     }
-                                    let ent = m.entity;
-                                    rq.enqueue(queues::RqItem::Mig(m), ent, false);
                                 });
-                                None
+                                q.apply_foreground_boost(&mut m.entity, returned_ns);
+                                // Cooperative misfit up-migration or affinity-mask enforcement:
+                                // hand `m` directly to a higher-capacity requester or allowed CPU
+                                // outside `cpu`'s RQ lock (never holding two RQ locks at once).
+                                let migrate_dst = if m.entity.is_migratable() {
+                                    if (m.entity.allowed & (1u64 << cpu)) == 0 {
+                                        Some(q.select_target_cpu(&m.entity, cpu, returned_ns))
+                                    } else if (m.entity.flags & entity::flags::MISFIT) != 0 {
+                                        let pull_mask = q.take_pull_req(cpu);
+                                        if pull_mask != 0 {
+                                            q.pick_pull_target(pull_mask, m.entity.allowed, cpu)
+                                        } else {
+                                            None
+                                        }
+                                        .or_else(|| q.find_idle_faster_cpu(cpu, m.entity.allowed))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(dst) = migrate_dst.filter(|&d| d != cpu) {
+                                    Some(PostSwitch::Migrate(dst, m))
+                                } else {
+                                    let ent = m.entity;
+                                    let allowed = ent.allowed;
+                                    let migratable = ent.is_migratable();
+                                    let has_peers = q.with_rq(cpu, returned_ns, |rq| {
+                                        rq.enqueue(queues::RqItem::Mig(m), ent, false);
+                                        rq.len() >= 2
+                                    });
+                                    if has_peers && migratable {
+                                        Some(PostSwitch::KickIdle(allowed))
+                                    } else {
+                                        None
+                                    }
+                                }
                             }
                             State::Waiting(_, _) => {
                                 q.with_rq(cpu, returned_ns, |rq| {
                                     if delta > 0 {
-                                        let _ = rq.account_curr(delta, returned_ns, cap, 1024);
+                                        let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
                                     }
                                     if let Some(ent) = rq.finish_curr(true) {
                                         m.entity = ent;
@@ -1476,7 +1582,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             State::Exited(_) => {
                                 q.with_rq(cpu, returned_ns, |rq| {
                                     if delta > 0 {
-                                        let _ = rq.account_curr(delta, returned_ns, cap, 1024);
+                                        let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
                                     }
                                     if let Some(ent) = rq.finish_curr(voluntary_sleep) {
                                         m.entity = ent;
@@ -1494,7 +1600,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                                     let _ = self.wake_local_waiters(c, id.0, true, returned_ns);
                                     None
                                 } else {
-                                    Some((m.lifecycle_home, m))
+                                    Some(PostSwitch::Zombie(m.lifecycle_home, m))
                                 }
                             }
                             State::Running => unreachable!("running task returned to dispatcher"),
@@ -1502,10 +1608,16 @@ impl<'a, H: Host> Scheduler<'a, H> {
                     }
                 }
             });
-            if let Some((home, mslot)) = remote_zombie {
+            if let Some(action) = post_switch {
                 if let Some(q) = self.queues.get() {
                     let _mask = Mask(&self.host, Some(self.host.disable()));
-                    q.push_zombie(home, mslot);
+                    match action {
+                        PostSwitch::Zombie(home, mslot) => q.push_zombie(home, mslot),
+                        PostSwitch::Migrate(dst, mslot) => {
+                            let _ = q.enqueue_mig_on(dst, mslot, returned_ns, Some(cpu));
+                        }
+                        PostSwitch::KickIdle(allowed) => q.kick_idle_peer(cpu, allowed),
+                    }
                 }
             }
         }
@@ -1627,7 +1739,24 @@ impl<'a, H: Host> Scheduler<'a, H> {
             }
             let cpu = self.home_cpu();
             let slice_ns = if let Some(q) = self.queues.get() {
-                q.with_rq(cpu, now, |rq| rq.remaining_slice_ns(now, solo_slice_ns))
+                let cap = q.cpu_capacity(cpu);
+                let max_cap = q.max_capacity();
+                let mut s = q.with_rq(cpu, now, |rq| rq.remaining_slice_ns(now, solo_slice_ns));
+                // On lower-capacity hybrid cores (LP-E / E), cap timer at 1 ms ONLY
+                // when a faster core is actually idle or requested a pull; when all
+                // faster cores are busy (full-chip MC), run full solo quantum to
+                // avoid unnecessary 1 kHz timer storms.
+                if cap < max_cap {
+                    if let Current::Mig(m) = current {
+                        if m.entity.is_migratable()
+                            && (q.has_pull_req(cpu)
+                                || q.find_idle_faster_cpu(cpu, m.entity.allowed).is_some())
+                        {
+                            s = s.min(1_000_000);
+                        }
+                    }
+                }
+                s
             } else {
                 c.local_rq.remaining_slice_ns(now, solo_slice_ns)
             };
@@ -1673,13 +1802,26 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 d
             };
             if delta > 0 {
-                let ticked = if let Some(q) = self.queues.get() {
+                let freq_q10 = self.host.freq_scale_q10();
+                let (ticked, misfit_pull) = if let Some(q) = self.queues.get() {
                     let cap = q.cpu_capacity(cpu);
-                    q.with_rq(cpu, now, |rq| rq.account_curr(delta, now, cap, 1024))
+                    let has_pull = q.has_pull_req(cpu);
+                    let (ticked, misfit_allowed) = q.with_rq(cpu, now, |rq| {
+                        let ticked = rq.account_curr(delta, now, cap, freq_q10);
+                        let misfit_allowed = rq.curr().and_then(|e| {
+                            (e.is_migratable() && (e.flags & entity::flags::MISFIT) != 0)
+                                .then_some(e.allowed)
+                        });
+                        (ticked, misfit_allowed)
+                    });
+                    let pull = misfit_allowed.is_some_and(|allowed| {
+                        has_pull || q.find_idle_faster_cpu(cpu, allowed).is_some()
+                    });
+                    (ticked, pull)
                 } else {
-                    c.local_rq.account_curr(delta, now, 1024, 1024)
+                    (c.local_rq.account_curr(delta, now, 1024, freq_q10), false)
                 };
-                if ticked {
+                if ticked || misfit_pull {
                     self.need_resched.store(true, Ordering::Release);
                 }
             }
@@ -1862,16 +2004,21 @@ impl<H: Host> Scheduler<'static, H> {
                 }),
             ))
         })?;
-        // Pick initial CPU: home_cpu if allowed (or migration disabled), otherwise lowest set bit.
-        let target_cpu = if !queues.migration_enabled() || (allowed & (1u64 << home_cpu)) != 0 {
-            home_cpu
-        } else {
-            allowed.trailing_zeros() as usize
-        };
-        let preempt = {
+        // Pick initial CPU via hybrid tier placement (P > E > LP-E, ITMT favored cores).
+        let (target_cpu, preempt) = {
             let _mask = Mask(&self.host, Some(self.host.disable()));
             let now = self.host.now_ns();
-            queues.enqueue_mig_on(target_cpu, mslot, now, Some(home_cpu))
+            let mut mslot = mslot;
+            queues.apply_foreground_boost(&mut mslot.entity, now);
+            let target_cpu = if queues.migration_enabled() {
+                queues.select_target_cpu(&mslot.entity, home_cpu, now)
+            } else if (allowed & (1u64 << home_cpu)) != 0 {
+                home_cpu
+            } else {
+                allowed.trailing_zeros() as usize
+            };
+            let preempt = queues.enqueue_mig_on(target_cpu, mslot, now, Some(home_cpu));
+            (target_cpu, preempt)
         };
         if target_cpu == home_cpu && preempt {
             self.need_resched.store(true, Ordering::Release);

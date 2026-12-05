@@ -253,10 +253,9 @@ fn placement_arrow_lake_new_worker_never_starts_on_lpe() {
     assert_eq!(worker.util.util_avg, FORK_INITIAL_UTIL);
 
     let chosen = select_cpu(&worker, &topo, &snaps, 1, 10_000_000).unwrap();
-    assert_ne!(
-        topo.cpu(chosen).tier,
-        CpuTier::LowPower,
-        "newly forked worker (util=512) must never start on LP-E, got cpu {chosen}"
+    assert!(
+        chosen == 2 || chosen == 3,
+        "newly forked worker (util=512) must start on a favored P-core (2 or 3) when idle, got cpu {chosen}"
     );
 }
 

@@ -118,7 +118,13 @@ impl HomeService for Services {
                 }
             });
             if let Some(owner) = wake_compositor { owner.notify_compositor(); }
-            if let Some(owner) = wake_input { owner.notify_input(); }
+            if let Some(owner) = wake_input {
+                // Boost foreground interactive tasks (floor=900, 100 ms) so an
+                // LP-E idling browser or Win64 app promotes to favored P-cores.
+                let until = self.scheduler.now_ns().saturating_add(100_000_000);
+                homes().boost_foreground(900, until);
+                owner.notify_input();
+            }
             for (index,id,count,local) in delivered {
                     crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));
             }

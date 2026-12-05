@@ -460,8 +460,10 @@ fn ticks() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 #[track_caller]
+#[track_caller]
 fn park_after_failure() -> ! {
-    crate::boot_journal::record_reason(format_args!("SMP failure"));
+    let loc = core::panic::Location::caller();
+    crate::boot_journal::record_reason(format_args!("SMP failure at {loc}"));
     super::tco::reset_active_trial();
     super::halt()
 }
@@ -1126,21 +1128,23 @@ pub(crate) fn mappings_active() -> bool {
 }
 pub(crate) struct MappingGuard {
     cpu: usize,
-    saved: u64,
+    _mask: super::runtime::LocalMask,
 }
 impl MappingGuard {
     pub(crate) fn enter() -> Result<Self, &'static str> {
         if !mappings_active() {
             return Err("SMP mapping admission closed");
         }
+        // Mask local IRQs FIRST so preemptive migration cannot move this task
+        // between resolving `current_cpu_index()` and verifying IDT/CR3.
+        let mask = super::runtime::LocalMask::new();
         let cpu = current_cpu_index().ok_or("mapping CPU identity")?;
-        let saved: u64;
         let mut prior = Descriptor { base: 0, limit: 0 };
         let root: u64;
-        // SAFETY: authenticated current CPU; capture its mask/vectors/root only.
+        // SAFETY: authenticated current CPU with local IRQs masked; capture its vectors/root only.
         unsafe {
-            asm!("pushfq","pop {saved}","cli","sidt [{prior}]","mov {root},cr3",
-            saved=out(reg)saved,prior=in(reg)&mut prior,root=out(reg)root);
+            asm!("sidt [{prior}]","mov {root},cr3",
+            prior=in(reg)&mut prior,root=out(reg)root);
         }
         let expected = CPUS[cpu].irq_base.load(Ordering::Acquire);
         if prior.base != expected
@@ -1159,7 +1163,7 @@ impl MappingGuard {
         if super::faults::verify_mapping_cpu(cpu).is_err() {
             park_after_failure();
         }
-        Ok(Self { cpu, saved })
+        Ok(Self { cpu, _mask: mask })
     }
 }
 impl Drop for MappingGuard {
@@ -1174,12 +1178,10 @@ impl Drop for MappingGuard {
             base: CPUS[self.cpu].irq_base.load(Ordering::Acquire),
         };
         // SAFETY: restore only this CPU's known IRQ vectors after table lock
-        // release. Pending ordinary IRQs may run only after restoration.
+        // release. `_mask` drops after `Drop::drop` returns, restoring IF only
+        // once IRQ vectors are back in place.
         unsafe {
             asm!("lidt [{}]",in(reg)&descriptor,options(nostack,preserves_flags));
-            if self.saved & 512 != 0 {
-                asm!("sti", options(nostack));
-            }
         }
     }
 }
@@ -1241,7 +1243,6 @@ pub(crate) fn counter_ticks() -> u64 {
     ticks()
 }
 pub(crate) fn notify_cpu(target: usize) {
-    let source = current_cpu_index().expect("notification source CPU");
     // SAFETY: all destinations joined the permanent shared root/IRQ admission;
     // only the current CPU writes its ICR. No lock, allocation or callback.
     let boot = unsafe { (&*core::ptr::addr_of!(BOOT)).assume_init_ref() };
@@ -1251,9 +1252,12 @@ pub(crate) fn notify_cpu(target: usize) {
     if native::wake_mwait(target) {
         return;
     }
-    if unsafe { notify(source, target, boot) }.is_err() {
-        park_after_failure();
-    }
+    super::runtime::with_local_interrupts_masked(|| {
+        let source = current_cpu_index().expect("notification source CPU");
+        if unsafe { notify(source, target, boot) }.is_err() {
+            park_after_failure();
+        }
+    });
 }
 pub(crate) fn irq_counts(cpu: usize) -> (u64, u64) {
     (

@@ -523,11 +523,17 @@ static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static DISPLAY_MODE_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn win64_cpu_count() -> usize {
-    crate::thread_affinity::performance_cpu_count(
-        crate::browser_smp::homes().cpu_count(),
-        crate::arch::runtime::cpu_performance_tier,
-    )
-    .max(1)
+    crate::browser_smp::homes().cpu_count().max(1)
+}
+
+fn win64_allowed_mask() -> u64 {
+    let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
+    let all = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+    if cpus > 1 && crate::desktop_window::scanout_exclusive() {
+        all & !1u64
+    } else {
+        all
+    }
 }
 
 struct PendingWorker {
@@ -2387,7 +2393,6 @@ fn suspended_thread_resumes_once_through_a_duplicate() {
 struct PthreadWorkerJob {
     handle: u64,
     suspended: Option<Arc<AtomicBool>>,
-    _home_lease: Option<crate::browser_guest::Win64HomeLease>,
     pid: u64,
     tid: u64,
     entry: u64,
@@ -2407,17 +2412,19 @@ pub(crate) fn on_thread_migrated_in() {
 /// translation set. On first join, reloads local CR3 after SeqCst publication
 /// so no stale TLB entry from a prior scoped `VirtualProtect` can survive.
 fn record_win64_cpu() -> u64 {
-    if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
-        if cpu < 64 {
-            let bit = 1u64 << cpu;
-            let prev = WIN64_CPU_MASK.fetch_or(bit, Ordering::SeqCst);
-            if (prev & bit) == 0 {
-                crate::arch::smp::flush_local_tlb();
+    crate::arch::runtime::with_local_interrupts_masked(|| {
+        if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
+            if cpu < 64 {
+                let bit = 1u64 << cpu;
+                let prev = WIN64_CPU_MASK.fetch_or(bit, Ordering::SeqCst);
+                if (prev & bit) == 0 {
+                    crate::arch::smp::flush_local_tlb();
+                }
+                return prev | bit;
             }
-            return prev | bit;
         }
-    }
-    u64::MAX
+        u64::MAX
+    })
 }
 
 unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
@@ -2440,11 +2447,35 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
             return ptr::null_mut();
         }
     }
-    if let Some(prio) = WIN32_THREAD_PRIORITIES.lock().remove(&job.handle) {
-        WIN32_THREAD_PRIORITIES.lock().insert(job.tid, prio);
+    let preset_prio = {
+        let mut map = WIN32_THREAD_PRIORITIES.lock();
+        if let Some(prio) = map.remove(&job.handle) {
+            map.insert(job.tid, prio);
+            Some(prio)
+        } else {
+            map.get(&job.tid).copied()
+        }
+    };
+    if let Some(prio) = preset_prio {
         if let Ok(home) = crate::browser_smp::homes().current() {
             let (class, nice) = aluminos_scheduler::entity::win32_priority_to_class_nice(prio);
             home.set_current_priority(class, nice);
+        }
+    }
+    let preset_affinity = ACTIVE.lock().as_mut().and_then(|p| {
+        p.affinity_masks
+            .remove(&job.handle)
+            .inspect(|&m| {
+                p.affinity_masks.insert(job.tid, m);
+            })
+            .or_else(|| p.affinity_masks.get(&job.tid).copied())
+    });
+    if let Some(mask) = preset_affinity {
+        let effective = mask & win64_allowed_mask();
+        if effective != 0 {
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                home.set_current_allowed(effective);
+            }
         }
     }
     let stack = native_stack_bounds();
@@ -2484,15 +2515,11 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
         }
     }
 
-    let mut home_lease = job._home_lease;
     let exit_code = if PROCESS_EXITING.load(Ordering::Acquire) {
         0
     } else {
         unsafe {
             let code = call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va);
-            // Release CPU placement lease as soon as the worker's start routine
-            // completes so subsequent pool bursts can claim this core immediately.
-            drop(home_lease.take());
             if !PROCESS_EXITING.load(Ordering::Acquire) {
                 for _ in 0..4 {
                     let cbs = crate::win64_cp2077::take_fls_callbacks_for_thread(
@@ -2515,13 +2542,13 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
             code
         }
     };
-    drop(home_lease);
     crate::win64_heap::flush_teb(teb_va);
     crate::win64_cp2077::clear_fls_for_thread(job.pid as u32, job.tid as u32);
-    clear_open_read_files_for_current_cpu();
     if let Some(p) = ACTIVE.lock().as_mut() {
         p.worker_tls.remove(&teb_va);
         p.stacks.remove(&teb_va);
+        p.affinity_masks.remove(&job.tid);
+        p.affinity_masks.remove(&job.handle);
     }
     drop(tls_pointers);
     drop(teb);
@@ -2579,12 +2606,9 @@ pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u
     } else {
         None
     };
-    let home_lease = crate::browser_guest::reserve_win64_worker_home(tid);
-    let target_home = home_lease.as_ref().map(|l| l.home());
     let raw_job = Box::into_raw(Box::new(PthreadWorkerJob {
         handle,
         suspended,
-        _home_lease: home_lease,
         pid,
         tid,
         entry: start_routine,
@@ -2593,14 +2617,19 @@ pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u
     }));
     let mut pt = ptr::null_mut();
     let reserve = win64_worker_stack_bytes(stack_size);
-    let status = crate::browser_guest::with_win64_creation_home(target_home, || unsafe {
-        aluminos_libc_thread_create(
-            reserve,
-            run_win64_pthread_worker,
-            raw_job.cast(),
-            &mut pt,
-        )
-    });
+    let status = crate::browser_guest::with_win64_creation_migratable(
+        None,
+        win64_allowed_mask(),
+        crate::thread_runtime::WIN64_TASK_TAG,
+        || unsafe {
+            aluminos_libc_thread_create(
+                reserve,
+                run_win64_pthread_worker,
+                raw_job.cast(),
+                &mut pt,
+            )
+        },
+    );
     if status != 0 {
         unsafe { drop(Box::from_raw(raw_job)) };
         if let Some(p) = ACTIVE.lock().as_mut() {
@@ -2798,9 +2827,9 @@ pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
             let t_ms = crate::arch::fast_now_ns().unwrap_or(0) / 1_000_000;
             let (tu, tc) = HOST_ENV.get().map_or((0, 0), |e| e.host.table_pages());
             let (pkg_c, _, _, perf_lim, hwp_tag, max_mhz, avg_mhz) = crate::arch::diag_power_telemetry();
-            let (live_m, run_m) = crate::browser_guest::win64_home_live_mask();
+            let wmask = WIN64_CPU_MASK.load(Ordering::Relaxed);
             crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-prof t_ms={t_ms} tables={tu}/{tc} hl={} va={} vf={} vh={} vhg={} mp={} mb={} ev={} lf={} th={} pkg={pkg_c}C mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} hm={live_m:#x}/{run_m:#x} {line}",
+                "AluminOS: win64-prof t_ms={t_ms} tables={tu}/{tc} hl={} va={} vf={} vh={} vhg={} mp={} mb={} ev={} lf={} th={} pkg={pkg_c}C mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} wmask={wmask:#x} {line}",
                 PROF_HEAP_LARGE.load(Ordering::Relaxed),
                 PROF_VALLOC.load(Ordering::Relaxed),
                 PROF_VFREE.load(Ordering::Relaxed),
@@ -2913,13 +2942,17 @@ unsafe extern "C" fn run_win64_process_thread(arg: *mut c_void) -> *mut c_void {
     let job = unsafe { Box::from_raw(arg.cast::<LaunchJob>()) };
     if let Some(env) = HOST_ENV.get() {
         prof_reset();
-        WIN64_CPU_MASK.store(0, Ordering::SeqCst);
+        if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
+            WIN64_CPU_MASK.store(0, Ordering::SeqCst);
+        }
         let _ = record_win64_cpu();
         crate::win64_dwrite::reset();
         crate::win64_user_gdi_ext::reset();
         let start_ns = Host::now_ns(env.host);
         let run_result = run_pe_file(env, &job.path, &job.args, job.source);
-        WIN64_CPU_MASK.store(0, Ordering::SeqCst);
+        if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
+            WIN64_CPU_MASK.store(0, Ordering::SeqCst);
+        }
         crate::win64_dwrite::reset();
         crate::win64_user_gdi_ext::reset();
         match run_result {
@@ -3024,17 +3057,20 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
         source,
     }));
     let mut handle = ptr::null_mut();
-    // SAFETY: spawns one detached AP thread with a 16 MiB stack and full mlibc TLS
-    // on the highest-tier non-owner home (P-core on hybrid CPUs) so CPU 0's
-    // compositor remains responsive while Win64 Vulkan/DXVK apps render.
-    let status = crate::browser_guest::with_win64_launch_home(|| unsafe {
-        aluminos_libc_thread_create(
-            WIN64_MAIN_STACK_BYTES,
-            run_win64_process_thread,
-            raw_job.cast(),
-            &mut handle,
-        )
-    });
+    // SAFETY: spawns one detached migratable Win64 main thread with a 16 MiB
+    // stack and full mlibc TLS; initial placement selects the highest-rank P-core.
+    let status = crate::browser_guest::with_win64_launch_migratable(
+        win64_allowed_mask(),
+        crate::thread_runtime::WIN64_TASK_TAG,
+        || unsafe {
+            aluminos_libc_thread_create(
+                WIN64_MAIN_STACK_BYTES,
+                run_win64_process_thread,
+                raw_job.cast(),
+                &mut handle,
+            )
+        },
+    );
     if status != 0 {
         unsafe { drop(Box::from_raw(raw_job)) };
         LAUNCH_RUNNING.store(false, Ordering::Release);
@@ -3931,8 +3967,6 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
     MAIN_TID.store(tid, Ordering::Relaxed);
     ensure_builtin_hmod_stubs(env);
-    let main_home_cpu = crate::arch::runtime::current_cpu_index().unwrap_or(0);
-    let _main_home_lease = crate::browser_guest::register_win64_main_home(tid, main_home_cpu);
     let mut peb = Box::new(Peb::init(
         load_base,
         win64_cpu_count() as u32,
@@ -4396,13 +4430,12 @@ fn retire_process(env: &HostEnv) {
     CV_WAITERS.store(0, Ordering::Release);
     ADDR_WAITERS.store(0, Ordering::Release);
     INIT_ONCE_WAITERS.store(0, Ordering::Release);
-    clear_open_read_files_for_current_cpu();
+    clear_open_read_files();
     WIN32_HAS_MESSAGES.store(false, Ordering::Release);
     SEH_RAISE_LOGGED.store(0, Ordering::Release);
     SEH_RESUME_LOGGED.store(0, Ordering::Release);
     if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
         NEXT_TID.store(1000, Ordering::Release);
-        crate::browser_guest::reset_win64_worker_loads();
     }
     for slot in [
         &VK_CMD_LINE_WIDTH,
@@ -4761,19 +4794,6 @@ fn win64_home_wait<T: aluminos_scheduler::Thread>(
     deadline: Option<u64>,
     unchanged: &mut dyn FnMut() -> bool,
 ) -> aluminos_scheduler::WaitResult {
-    struct Win64WaitGuard(Option<usize>);
-    impl Drop for Win64WaitGuard {
-        fn drop(&mut self) {
-            if let Some(cpu) = self.0 {
-                crate::browser_guest::win64_leave_wait(cpu);
-            }
-        }
-    }
-    let cpu = crate::arch::runtime::current_cpu_index();
-    if let Some(c) = cpu {
-        crate::browser_guest::win64_enter_wait(c);
-    }
-    let _guard = Win64WaitGuard(cpu);
     home.wait(token, deadline, unchanged)
 }
 
@@ -6476,14 +6496,15 @@ fn sync_handle_exists(sync: &mut NtSyncEngine, handle: u64) -> bool {
 
 const EXT4_WRITE_CHUNK: usize = 4 * 1024 * 1024;
 
-const MAX_READ_CACHE_CPUS: usize = 64;
-const MAX_CACHED_READ_FILES_PER_CPU: usize = 32;
+const OPEN_READ_SHARDS: usize = 16;
+const MAX_CACHED_READ_FILES_PER_SHARD: usize = 16;
 
 struct SharedReadFile(crate::personality_backend::OwnedFile);
 
-// SAFETY: Every CachedReadFile lives in OPEN_READ_FILES[home_cpu] and is ONLY
-// ever accessed or dropped on that same `home_cpu`, satisfying DiskFile's
-// per-CPU scheduler_id invariant on both read_at() and Drop.
+// SAFETY: `OwnedFile` routes ext4 channel requests and retirement through
+// `NativeSchedulerAccess`, which dynamically resolves the current CPU on every
+// call and drop (with IRQ masking around `scheduler_id` checks), so cached
+// handles are safe to read and drop from any admitted CPU after migration.
 unsafe impl Send for SharedReadFile {}
 unsafe impl Sync for SharedReadFile {}
 
@@ -6491,21 +6512,21 @@ struct CachedReadFile {
     handle: u64,
     path: String,
     file: Arc<SharedReadFile>,
-    stale: bool,
 }
 
-static OPEN_READ_FILES: [spin::Mutex<Vec<CachedReadFile>>; MAX_READ_CACHE_CPUS] =
-    [const { spin::Mutex::new(Vec::new()) }; MAX_READ_CACHE_CPUS];
-static OPEN_READ_SLOT_LEN: [AtomicUsize; MAX_READ_CACHE_CPUS] =
-    [const { AtomicUsize::new(0) }; MAX_READ_CACHE_CPUS];
+static OPEN_READ_FILES: [spin::Mutex<Vec<CachedReadFile>>; OPEN_READ_SHARDS] =
+    [const { spin::Mutex::new(Vec::new()) }; OPEN_READ_SHARDS];
+static OPEN_READ_SHARD_LEN: [AtomicUsize; OPEN_READ_SHARDS] =
+    [const { AtomicUsize::new(0) }; OPEN_READ_SHARDS];
 static OPEN_READ_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
-fn read_cache_cpu_slot() -> Option<usize> {
-    crate::arch::runtime::current_cpu_index().filter(|&cpu| cpu < MAX_READ_CACHE_CPUS)
+#[inline]
+fn read_cache_shard(handle: u64) -> usize {
+    (handle as usize) & (OPEN_READ_SHARDS - 1)
 }
 
-fn update_open_read_slot_len(cpu: usize, new_len: usize) {
-    let prev = OPEN_READ_SLOT_LEN[cpu].swap(new_len, Ordering::AcqRel);
+fn update_open_read_shard_len(shard: usize, new_len: usize) {
+    let prev = OPEN_READ_SHARD_LEN[shard].swap(new_len, Ordering::AcqRel);
     if new_len > prev {
         OPEN_READ_TOTAL.fetch_add(new_len - prev, Ordering::Release);
     } else if prev > new_len {
@@ -6513,89 +6534,56 @@ fn update_open_read_slot_len(cpu: usize, new_len: usize) {
     }
 }
 
-fn sweep_stale_read_files(cache: &mut Vec<CachedReadFile>, evicted: &mut Vec<CachedReadFile>) {
-    let mut i = 0;
-    while i < cache.len() {
-        if cache[i].stale {
-            evicted.push(cache.swap_remove(i));
-        } else {
-            i += 1;
-        }
-    }
-}
-
 fn cache_open_read_file(handle: u64, path: String, file: crate::personality_backend::OwnedFile) {
-    let Some(cpu) = read_cache_cpu_slot() else {
-        drop(file);
-        return;
-    };
+    let shard = read_cache_shard(handle);
     let entry = CachedReadFile {
         handle,
         path,
         file: Arc::new(SharedReadFile(file)),
-        stale: false,
     };
-    let mut evicted = Vec::new();
+    let mut evicted = None;
     {
-        let mut cache = OPEN_READ_FILES[cpu].lock();
-        sweep_stale_read_files(&mut cache, &mut evicted);
+        let mut cache = OPEN_READ_FILES[shard].lock();
         if let Some(pos) = cache.iter().position(|e| e.handle == handle) {
-            evicted.push(cache.swap_remove(pos));
-        } else if cache.len() >= MAX_CACHED_READ_FILES_PER_CPU {
-            evicted.push(cache.remove(0));
+            evicted = Some(cache.swap_remove(pos));
+        } else if cache.len() >= MAX_CACHED_READ_FILES_PER_SHARD {
+            evicted = Some(cache.remove(0));
         }
         cache.push(entry);
-        update_open_read_slot_len(cpu, cache.len());
+        update_open_read_shard_len(shard, cache.len());
     }
     drop(evicted);
 }
 
 fn get_open_read_file(handle: u64, path: &str) -> Option<Arc<SharedReadFile>> {
-    let cpu = read_cache_cpu_slot()?;
-    if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) == 0 {
+    let shard = read_cache_shard(handle);
+    if OPEN_READ_SHARD_LEN[shard].load(Ordering::Acquire) == 0 {
         return None;
     }
-    let mut evicted = Vec::new();
-    let found = {
-        let mut cache = OPEN_READ_FILES[cpu].lock();
-        sweep_stale_read_files(&mut cache, &mut evicted);
-        update_open_read_slot_len(cpu, cache.len());
-        cache
-            .iter()
-            .find(|e| e.handle == handle && !e.stale && e.path == path)
-            .map(|e| Arc::clone(&e.file))
-    };
-    drop(evicted);
-    found
+    let cache = OPEN_READ_FILES[shard].lock();
+    cache
+        .iter()
+        .find(|e| e.handle == handle && e.path == path)
+        .map(|e| Arc::clone(&e.file))
 }
 
 fn evict_open_read_file(handle: u64) {
     if OPEN_READ_TOTAL.load(Ordering::Acquire) == 0 {
         return;
     }
-    let cur = read_cache_cpu_slot();
-    let mut evicted = Vec::new();
-    if let Some(cpu) = cur {
-        if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) != 0 {
-            let mut cache = OPEN_READ_FILES[cpu].lock();
-            sweep_stale_read_files(&mut cache, &mut evicted);
-            if let Some(pos) = cache.iter().position(|e| e.handle == handle) {
-                evicted.push(cache.swap_remove(pos));
-            }
-            update_open_read_slot_len(cpu, cache.len());
-        }
+    let shard = read_cache_shard(handle);
+    if OPEN_READ_SHARD_LEN[shard].load(Ordering::Acquire) == 0 {
+        return;
     }
-    for (idx, slot) in OPEN_READ_FILES.iter().enumerate() {
-        if cur == Some(idx) || OPEN_READ_SLOT_LEN[idx].load(Ordering::Acquire) == 0 {
-            continue;
-        }
-        let mut cache = slot.lock();
-        for e in cache.iter_mut() {
-            if e.handle == handle {
-                e.stale = true;
-            }
-        }
-    }
+    let evicted = {
+        let mut cache = OPEN_READ_FILES[shard].lock();
+        let removed = cache
+            .iter()
+            .position(|e| e.handle == handle)
+            .map(|pos| cache.swap_remove(pos));
+        update_open_read_shard_len(shard, cache.len());
+        removed
+    };
     drop(evicted);
 }
 
@@ -6603,67 +6591,39 @@ fn evict_open_read_files_for_path(path: &str) {
     if OPEN_READ_TOTAL.load(Ordering::Acquire) == 0 {
         return;
     }
-    let cur = read_cache_cpu_slot();
     let mut evicted = Vec::new();
-    if let Some(cpu) = cur {
-        if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) != 0 {
-            let mut cache = OPEN_READ_FILES[cpu].lock();
-            let mut i = 0;
-            while i < cache.len() {
-                if cache[i].stale || cache[i].path == path {
-                    evicted.push(cache.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            update_open_read_slot_len(cpu, cache.len());
-        }
-    }
-    for (idx, slot) in OPEN_READ_FILES.iter().enumerate() {
-        if cur == Some(idx) || OPEN_READ_SLOT_LEN[idx].load(Ordering::Acquire) == 0 {
+    for shard in 0..OPEN_READ_SHARDS {
+        if OPEN_READ_SHARD_LEN[shard].load(Ordering::Acquire) == 0 {
             continue;
         }
-        let mut cache = slot.lock();
-        for e in cache.iter_mut() {
-            if e.path == path {
-                e.stale = true;
+        let mut cache = OPEN_READ_FILES[shard].lock();
+        let mut i = 0;
+        while i < cache.len() {
+            if cache[i].path == path {
+                evicted.push(cache.swap_remove(i));
+            } else {
+                i += 1;
             }
         }
+        update_open_read_shard_len(shard, cache.len());
     }
-    drop(evicted);
-}
-
-fn clear_open_read_files_for_current_cpu() {
-    let Some(cpu) = read_cache_cpu_slot() else {
-        return;
-    };
-    if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let evicted = {
-        let mut cache = OPEN_READ_FILES[cpu].lock();
-        let taken = core::mem::take(&mut *cache);
-        update_open_read_slot_len(cpu, 0);
-        taken
-    };
     drop(evicted);
 }
 
 fn clear_open_read_files() {
-    clear_open_read_files_for_current_cpu();
     if OPEN_READ_TOTAL.load(Ordering::Acquire) == 0 {
         return;
     }
-    let cur = read_cache_cpu_slot();
-    for (idx, slot) in OPEN_READ_FILES.iter().enumerate() {
-        if cur == Some(idx) || OPEN_READ_SLOT_LEN[idx].load(Ordering::Acquire) == 0 {
+    let mut evicted = Vec::new();
+    for shard in 0..OPEN_READ_SHARDS {
+        if OPEN_READ_SHARD_LEN[shard].load(Ordering::Acquire) == 0 {
             continue;
         }
-        let mut cache = slot.lock();
-        for e in cache.iter_mut() {
-            e.stale = true;
-        }
+        let mut cache = OPEN_READ_FILES[shard].lock();
+        evicted.append(&mut *cache);
+        update_open_read_shard_len(shard, 0);
     }
+    drop(evicted);
 }
 
 fn apply_page_cache_plan(
@@ -7754,7 +7714,7 @@ fn win32_virtual_protect(
                 }
             }
             let mut idx = first;
-            let cpu_mask = record_win64_cpu();
+            let _ = record_win64_cpu();
             while idx < last {
                 let old = region.pages.get(idx);
                 let old_eff = if old.guard { ReservationAccess::NoAccess } else { old.access };
@@ -7764,8 +7724,8 @@ fn win32_virtual_protect(
                 if old_eff != access {
                     match &mut region.backing {
                         VirtualBacking::Reservation(res) => {
-                            if env.host.protect_reserved_masked(res, idx as u64 * PAGE_BYTES,
-                                (end - idx) as u64 * PAGE_BYTES, access, cpu_mask).is_err()
+                            if env.host.protect_reserved_dynamic(res, idx as u64 * PAGE_BYTES,
+                                (end - idx) as u64 * PAGE_BYTES, access, &WIN64_CPU_MASK).is_err()
                             {
                                 return 0;
                             }
@@ -14922,9 +14882,18 @@ pub(crate) mod cp2077 {
         if mask == 0 || mask & !active_mask != 0 {
             return 0;
         }
-        ACTIVE.lock().as_mut().map_or(0, |p| {
+        let prev = ACTIVE.lock().as_mut().map_or(0, |p| {
             p.affinity_masks.insert(thread, mask).unwrap_or(active_mask)
-        })
+        });
+        if prev != 0 && thread == u64::from(win32_get_current_thread_id()) {
+            let effective = mask & win64_allowed_mask();
+            if effective != 0 {
+                if let Ok(home) = crate::browser_smp::homes().current() {
+                    home.set_current_allowed(effective);
+                }
+            }
+        }
+        prev
     }
     pub fn module_base(pc: u64) -> u64 {
         ACTIVE.lock().as_ref().map_or(0, |p| {

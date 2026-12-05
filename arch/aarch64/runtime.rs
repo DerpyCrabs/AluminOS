@@ -697,6 +697,11 @@ pub(crate) fn cpu_performance_rank(cpu: usize) -> u16 {
     u16::from(cpu_performance_tier(cpu)) << 8
 }
 
+/// Live frequency scaling factor in Q10 (uniform on aarch64).
+pub(crate) fn cpu_freq_scale_q10(_cpu: usize) -> u16 {
+    1024
+}
+
 /// No-op on aarch64; x86_64 switches Intel HWP between normal and GPU-priority profiles.
 #[cfg(not(test))]
 pub(crate) fn set_gpu_priority(_enabled: bool) {}

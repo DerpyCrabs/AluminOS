@@ -27,6 +27,7 @@ static ALUMINOS_PREEMPT_HOOKS:AtomicPtr<Hooks>=AtomicPtr::new(core::ptr::null_mu
 static CNTFRQ_BOOT:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 static MIGRATION_ADMITTED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(true);
 pub fn last_win64_rip() -> u64 { 0 }
+pub fn last_preempt_rip(_cpu: usize) -> u64 { 0 }
 /// Whether all online CPUs verified identical FP/SIMD admission and counter frequency.
 pub fn migration_admitted() -> bool { MIGRATION_ADMITTED.load(Ordering::Acquire) }
 /// # Safety

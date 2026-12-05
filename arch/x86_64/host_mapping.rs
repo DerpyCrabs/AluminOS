@@ -92,6 +92,12 @@ impl HostMappings {
         Err(Error::OwnedMemory("table capacity retries exhausted".into()))
     }
     pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: u64) -> Result<(), Error> {
+        self.protect_reservation_with_mask(owner, offset, bytes, access, super::owned::ShootdownMask::Static(cpu_mask))
+    }
+    pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: &'static core::sync::atomic::AtomicU64) -> Result<(), Error> {
+        self.protect_reservation_with_mask(owner, offset, bytes, access, super::owned::ShootdownMask::Dynamic(cpu_mask))
+    }
+    fn protect_reservation_with_mask(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: super::owned::ShootdownMask) -> Result<(), Error> {
         self.demote_huge_boundaries(owner, offset, bytes)?;
         owner.prepare_protect(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
         let needed = if access == ReservationAccess::NoAccess {

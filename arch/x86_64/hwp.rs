@@ -376,20 +376,22 @@ pub(crate) fn set_gpu_priority(enabled: bool) {
     };
     let generation = profile_generation(next);
     let mode = if enabled { "gpu-priority" } else { "normal" };
-    if let Some(cpu) = super::smp::current_cpu_index() {
+    let local_applied = super::runtime::with_local_interrupts_masked(|| {
+        let cpu = super::smp::current_cpu_index()?;
         let applied = sync_local_inner(cpu).or_else(|| {
             let req = REQUESTS.get(cpu)?.load(Ordering::Acquire);
             (req != 0).then(|| (performance_tier(cpu), req))
-        });
-        if let Some((tier, req)) = applied {
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: HWP profile={mode} gen={generation} cpu={cpu} tier={tier} min={} max={} epp={:#x}",
-                req as u8,
-                (req >> 8) as u8,
-                (req >> 24) as u8,
-            ));
-            return;
-        }
+        })?;
+        Some((cpu, applied))
+    });
+    if let Some((cpu, (tier, req))) = local_applied {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: HWP profile={mode} gen={generation} cpu={cpu} tier={tier} min={} max={} epp={:#x}",
+            req as u8,
+            (req >> 8) as u8,
+            (req >> 24) as u8,
+        ));
+        return;
     }
     crate::application_runtime::log_line(format_args!(
         "AluminOS: HWP profile={mode} gen={generation}"
@@ -420,6 +422,22 @@ pub(crate) fn performance_rank(cpu: usize) -> u16 {
     let tier = u16::from(performance_tier(cpu));
     let highest = u16::from(HIGHEST_PERF.get(cpu).map_or(0, |v| v.load(Ordering::Acquire)));
     (tier << 8) | highest
+}
+
+/// Live frequency scaling factor in Q10 (`[256, 1024]`, 1024 = full HWP ceiling).
+#[cfg(not(test))]
+pub(crate) fn freq_scale_q10(cpu: usize) -> u16 {
+    let highest = u32::from(HIGHEST_PERF.get(cpu).map_or(0, |v| v.load(Ordering::Relaxed)));
+    if highest == 0 {
+        return 1024;
+    }
+    let req = REQUESTS.get(cpu).map_or(0, |v| v.load(Ordering::Relaxed));
+    let max_perf = ((req >> 8) & 0xff) as u32;
+    if max_perf == 0 || max_perf >= highest {
+        1024
+    } else {
+        ((max_perf * 1024) / highest).clamp(256, 1024) as u16
+    }
 }
 
 #[cfg(not(test))]
@@ -489,9 +507,11 @@ pub(crate) fn sample_if_requested(cpu: usize) {
 #[cfg(not(test))]
 pub(crate) fn request_activity() -> u64 {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    if let Some(cpu) = super::smp::current_cpu_index() {
-        sample_if_requested(cpu);
-    }
+    super::runtime::with_local_interrupts_masked(|| {
+        if let Some(cpu) = super::smp::current_cpu_index() {
+            sample_if_requested(cpu);
+        }
+    });
     generation
 }
 

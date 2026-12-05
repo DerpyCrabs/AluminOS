@@ -30,7 +30,7 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, PortRange, Runtime};
 #[cfg(not(test))]
-pub(crate) use hardware::with_local_interrupts_masked;
+pub(crate) use hardware::{with_local_interrupts_masked, LocalMask};
 #[cfg(not(test))]
 pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext,mapping_ticks,PrimaryIdleMask,PrimaryIdlePermit};
 #[cfg(not(test))]
@@ -504,11 +504,11 @@ mod hardware {
         operation()
     }
 
-    struct LocalMask {
+    pub(crate) struct LocalMask {
         saved: u64,
     }
     impl LocalMask {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 saved: mask_local(),
             }
@@ -761,6 +761,12 @@ pub(crate) fn cpu_performance_rank(cpu: usize) -> u16 {
     super::hwp::performance_rank(cpu)
 }
 
+/// Live frequency scaling factor in Q10 (`[256, 1024]`).
+#[cfg(not(test))]
+pub(crate) fn cpu_freq_scale_q10(cpu: usize) -> u16 {
+    super::hwp::freq_scale_q10(cpu)
+}
+
 #[cfg(test)]
 pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
     2
@@ -769,6 +775,16 @@ pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
 #[cfg(test)]
 pub(crate) fn cpu_performance_rank(cpu: usize) -> u16 {
     u16::from(cpu_performance_tier(cpu)) << 8
+}
+
+#[cfg(test)]
+pub(crate) fn cpu_capacity(_cpu: usize) -> u16 {
+    1024
+}
+
+#[cfg(test)]
+pub(crate) fn cpu_freq_scale_q10(_cpu: usize) -> u16 {
+    1024
 }
 
 /// Switch CPU HWP between Normal (desktop/CPU benchmarks) and Fullscreen GPU-Priority.

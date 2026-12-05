@@ -268,7 +268,7 @@ impl Active {
     /// # Safety
     /// The caller holds the shared publication transaction and excludes accesses.
     pub(crate) unsafe fn protect_committed_inner(&mut self, owner: &mut OwnedReservation,
-        offset: u64, bytes: u64, access: ReservationAccess, target_mask: u64) -> Result<(), &'static str> {
+        offset: u64, bytes: u64, access: ReservationAccess, target_mask: ShootdownMask) -> Result<(), &'static str> {
         owner.check(self)?;
         if !owner.contains_committed(offset, bytes) { return Err("uncommitted protection range"); }
         let base = owner.address();
@@ -283,7 +283,7 @@ impl Active {
             for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
                 unsafe {
                     if let Some(old) = chunk.access.permissions() {
-                        let mask = if access.permissions().is_some() { target_mask } else { u64::MAX };
+                        let mask = if access.permissions().is_some() { target_mask } else { ShootdownMask::Static(u64::MAX) };
                         self.change_owned_inner(
                             chunk.mapping(base, at, old)?,
                             ChangeMode::Update {
@@ -335,7 +335,7 @@ impl Active {
                             access: None,
                             hhdm: Some(hhdm),
                             flush_tlb: true,
-                            target_mask: u64::MAX,
+                            target_mask: ShootdownMask::Static(u64::MAX),
                         },
                     )
                 }.map_err(|_| "decommit publication failed")?;
@@ -371,7 +371,7 @@ impl Active {
                             access: None,
                             hhdm: Some(hhdm),
                             flush_tlb: true,
-                            target_mask: u64::MAX,
+                            target_mask: ShootdownMask::Static(u64::MAX),
                         },
                     )
                 }.map_err(|_| "reservation retirement publication failed")?;

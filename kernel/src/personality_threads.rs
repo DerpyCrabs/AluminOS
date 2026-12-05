@@ -113,7 +113,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {
-    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, published:bool, released:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
+    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, migratable:Option<(u64,u32)>, published:bool, released:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
     prepared:Option<PreparedThread>, entry:Option<Entry>, handle:Option<JoinHandle>,
 }
 #[derive(Clone,Copy)]
@@ -172,6 +172,16 @@ impl Backend {
     pub(crate) fn reset_worker_sequence(&self, start: usize) {
         self.next_worker.store(start, Ordering::Relaxed);
     }
+    pub(crate) fn exchange_creation_migratable(&self, cfg: Option<(u64, u32)>) -> Result<Option<(u64, u32)>> {
+        self.current_stack()?;
+        let _mask = Mask::new(self.host);
+        let id = self.scheduler().current_id();
+        if let Some(record) = self.records.find(|v| v.id == id && v.live) {
+            self.with_record(record.tcb, |r| Ok(r.creation.exchange_migratable(cfg)))
+        } else {
+            Ok(self.initial.lock().as_mut().filter(|r| r.id == id).ok_or(Error::Denied)?.creation.exchange_migratable(cfg))
+        }
+    }
     fn scheduler(&self)->&'static NativeScheduler {
         self.scheduler.current().unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/scheduler"))
     }
@@ -188,7 +198,10 @@ impl Backend {
         // its caller permits child access. Code/TCB/TLS remain retained, entry
         // uses upstream nonreturning cleanup; no Rust borrow crosses that exit.
         let task=unsafe{aluminos_scheduler::SendTask::foreign(entry,enter)};
-        let package=aluminos_scheduler::TaskTransfer::new(prepared,Box::new(stack),Box::new(RetainedTls(r.tls.thread_pointer())),task);
+        let mut package=aluminos_scheduler::TaskTransfer::new(prepared,Box::new(stack),Box::new(RetainedTls(r.tls.thread_pointer())),task);
+        if let Some((allowed, tag)) = r.migratable {
+            package = package.with_migratable(allowed, tag);
+        }
         // SAFETY: this authentic prepared identity is not runnable yet. Complete
         // both registries and stable metadata before any home can consume it.
         let assigned=unsafe{self.services.register_task(id,b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/register-task"));
@@ -237,7 +250,7 @@ impl Backend {
             };
             let r=lease.value();
             if r.home!=home || !r.published || r.handle.is_some(){(self.hooks.fatal_reason)("native-threads/drain_ready");}
-            let handle=scheduler.spawn_transfer(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));
+            let handle=scheduler.spawn_package(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));
             r.handle=Some(handle);let view=r.view();lease.update(view);drop(lease);count+=1;
         }
         self.drained_spawn[home].store(sp, Ordering::Release);
@@ -310,12 +323,14 @@ impl Backend {
     /// drops the departed scheduler stack after upstream ThreadExit switched out.
     /// TLS is reclaimed only after the independent libc joiner release.
     pub fn reap(&self)->Result<usize> {
+        let _pin = aluminos_scheduler::MigrationGuard::new(self.scheduler());
         let scheduler = self.scheduler();
         let home = scheduler.target().cpu().unwrap_or(0);
         let ex = scheduler.exited_epoch();
         let rel = self.pending_release[home].load(Ordering::Acquire);
         if ex == self.reaped_exited[home].load(Ordering::Relaxed)
             && rel == self.reaped_release[home].load(Ordering::Relaxed)
+            && !scheduler.has_pending_zombies()
         {
             return Ok(0);
         }
@@ -430,14 +445,24 @@ unsafe impl NativeServices for Backend {
         let mut reservation=self.records.reserve().ok_or_else(||{
             self.tcb_diagnostic("record-capacity",false,format_args!("error=Exhausted"));Error::Exhausted
         })?;
-        let target=match self.scheduler {
-            aluminos_scheduler::home::Access::Local(s)=>s.target(),
+        let (target, migratable)=match self.scheduler {
+            aluminos_scheduler::home::Access::Local(s)=>(s.target(), None),
             aluminos_scheduler::home::Access::Homes(homes)=>{
                 let id=self.scheduler().current_id();
                 let creation=if let Some(record)=self.records.find(|v|v.id==id && v.live){record.creation}
                     else{self.initial.lock().as_ref().filter(|r|r.id==id).ok_or(Error::Denied)?.creation};
-                let home=creation.home().unwrap_or_else(||self.placement.worker(self.next_worker.fetch_add(1,Ordering::Relaxed)));
-                homes.target(home).map_err(|_|Error::Busy)?
+                let migratable = creation.migratable();
+                let home = creation.home().unwrap_or_else(|| {
+                    let seq = self.next_worker.fetch_add(1, Ordering::Relaxed);
+                    let cpus = homes.cpu_count();
+                    if migratable.is_some() && cpus > 1 {
+                        // Spread lifecycle homes across all APs so bursts hit distinct dispatchers.
+                        1 + (seq % (cpus - 1))
+                    } else {
+                        self.placement.worker(seq)
+                    }
+                });
+                (homes.target(home).map_err(|_|Error::Busy)?, migratable)
             }
         };
         let home=target.cpu().unwrap_or(0);
@@ -459,7 +484,7 @@ unsafe impl NativeServices for Backend {
             self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
         })?;
         let pointer=tls.tcb_pointer();
-        let record=Record{id,home,creation:Default::default(),published:false,released:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
+        let record=Record{id,home,creation:Default::default(),migratable,published:false,released:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
         let view=record.view();
         reservation.set(record,view);
         drop(reservation);

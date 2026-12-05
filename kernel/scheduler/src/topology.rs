@@ -131,13 +131,18 @@ impl Topology {
                     _ => 38,
                 }
             };
-            let mut cap = ((raw * 1024) / max_raw).clamp(64, 1024);
-            if tier == CpuTier::LowPower && is_hybrid {
+            let cap = if !is_hybrid || tier == CpuTier::Performance {
+                // All P-cores have full architectural capacity (1024); favored ITMT
+                // P-cores are ordered ahead of sibling P-cores via `itmt_rank` without
+                // falsely flagging sibling P-cores as capacity-misfit.
+                1024
+            } else if tier == CpuTier::LowPower {
                 // Account for absence of shared L3 cache on SoC LP-E island.
-                cap = ((cap * 85) / 100).clamp(64, 420);
-            } else if !is_hybrid {
-                cap = 1024;
-            }
+                let scaled = ((raw * 1024) / max_raw).clamp(64, 1024);
+                ((scaled * 85) / 100).clamp(64, 420)
+            } else {
+                ((raw * 1024) / max_raw).clamp(64, 1024)
+            };
             let cap_u16 = cap as u16;
             if cap_u16 > max_cap {
                 max_cap = cap_u16;
