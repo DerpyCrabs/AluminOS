@@ -10,7 +10,7 @@ use heap_index::{Node, Shape};
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 pub const MAX_HEAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
@@ -108,6 +108,180 @@ impl SmallAllocations {
         }).sum()
     }
 }
+
+const MEDIUM_CLASSES: usize = 4; // 8 KiB, 16 KiB, 32 KiB, 64 KiB
+const MEDIUM_MIN_BYTES: usize = 2 * PAGE;
+const MEDIUM_MAX_BYTES: usize = 16 * PAGE;
+const MEDIUM_SLOTS: usize = 8; // 8 * 8B = 64B (one cache line per size class)
+const MEDIUM_REFILL_BATCH: usize = 4;
+const MEDIUM_SPILL_BATCH: usize = MEDIUM_SLOTS / 2;
+
+#[inline]
+const fn medium_class_bytes(class: usize) -> usize {
+    MEDIUM_MIN_BYTES << class
+}
+
+#[inline]
+fn medium_canonical_layout(class: usize) -> Layout {
+    match Layout::from_size_align(medium_class_bytes(class), PAGE) {
+        Ok(layout) => layout,
+        Err(_) => unreachable!(),
+    }
+}
+
+#[repr(align(64))]
+struct MediumHome {
+    slots: [[AtomicPtr<u8>; MEDIUM_SLOTS]; MEDIUM_CLASSES],
+}
+
+/// Lock-free per-CPU magazine cache for 8 KiB, 16 KiB, 32 KiB, and 64 KiB
+/// page-aligned blocks backed by the global arena/regions.
+struct MediumCache {
+    homes: [MediumHome; SLAB_HOMES],
+    online: AtomicUsize,
+    current_cpu: fn() -> Option<usize>,
+}
+
+impl MediumCache {
+    const fn new(current_cpu: fn() -> Option<usize>) -> Self {
+        Self {
+            homes: [const {
+                MediumHome {
+                    slots: [const {
+                        [const { AtomicPtr::new(core::ptr::null_mut()) }; MEDIUM_SLOTS]
+                    }; MEDIUM_CLASSES],
+                }
+            }; SLAB_HOMES],
+            online: AtomicUsize::new(0),
+            current_cpu,
+        }
+    }
+
+    #[inline]
+    fn class_for(&self, layout: Layout) -> Option<(usize, usize)> {
+        let size = layout.size();
+        if size < MEDIUM_MIN_BYTES
+            || size > MEDIUM_MAX_BYTES
+            || !size.is_power_of_two()
+            || layout.align() > PAGE
+        {
+            return None;
+        }
+        let online = self.online.load(Ordering::Acquire);
+        if online == 0 {
+            return None;
+        }
+        let cpu = (self.current_cpu)()?;
+        if cpu >= online {
+            return None;
+        }
+        Some((cpu, (size / MEDIUM_MIN_BYTES).ilog2() as usize))
+    }
+
+    #[inline]
+    fn pop(&self, cpu: usize, class: usize) -> Option<*mut u8> {
+        // Scan in reverse so the most recently freed (cache-hot) block is reused LIFO.
+        for slot in self.homes[cpu].slots[class].iter().rev() {
+            if slot.load(Ordering::Relaxed).is_null() {
+                continue;
+            }
+            let ptr = slot.swap(core::ptr::null_mut(), Ordering::Acquire);
+            if !ptr.is_null() {
+                return Some(ptr);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push(&self, cpu: usize, class: usize, ptr: *mut u8) -> bool {
+        for slot in &self.homes[cpu].slots[class] {
+            if !slot.load(Ordering::Relaxed).is_null() {
+                continue;
+            }
+            if slot
+                .compare_exchange(
+                    core::ptr::null_mut(),
+                    ptr,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn spill_batch(&self, cpu: usize, class: usize, out: &mut [*mut u8; MEDIUM_SPILL_BATCH]) -> usize {
+        let mut count = 0usize;
+        for slot in &self.homes[cpu].slots[class] {
+            if count >= out.len() {
+                break;
+            }
+            if slot.load(Ordering::Relaxed).is_null() {
+                continue;
+            }
+            let ptr = slot.swap(core::ptr::null_mut(), Ordering::Acquire);
+            if !ptr.is_null() {
+                out[count] = ptr;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn has_any_slot(&self, layout: Layout) -> bool {
+        let Some((_, class)) = self.class_for(layout) else {
+            return false;
+        };
+        let online = self.online.load(Ordering::Acquire);
+        for home in &self.homes[..online] {
+            if home.slots[class].iter().any(|s| !s.load(Ordering::Relaxed).is_null()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cached_bytes(&self) -> usize {
+        let online = self.online.load(Ordering::Acquire);
+        let mut total = 0usize;
+        for home in &self.homes[..online] {
+            for (class, slots) in home.slots.iter().enumerate() {
+                let count = slots
+                    .iter()
+                    .filter(|s| !s.load(Ordering::Relaxed).is_null())
+                    .count();
+                total += count * medium_class_bytes(class);
+            }
+        }
+        total
+    }
+
+    fn drain_all(&self, mut free: impl FnMut(*mut u8, usize)) -> usize {
+        let online = self.online.load(Ordering::Acquire);
+        let mut drained = 0usize;
+        for home in &self.homes[..online] {
+            for (class, slots) in home.slots.iter().enumerate() {
+                let bytes = medium_class_bytes(class);
+                for slot in slots {
+                    if slot.load(Ordering::Relaxed).is_null() {
+                        continue;
+                    }
+                    let ptr = slot.swap(core::ptr::null_mut(), Ordering::Acquire);
+                    if !ptr.is_null() {
+                        free(ptr, bytes);
+                        drained += 1;
+                    }
+                }
+            }
+        }
+        drained
+    }
+}
+
 struct State {
     attempted: bool,
     ready: bool,
@@ -126,6 +300,7 @@ impl State {
 /// The arena never escapes as a Rust reference and is never reclaimed on drop.
 pub struct BootstrapHeap {
     small: SmallAllocations,
+    medium: MediumCache,
     arena: Arena,
     locked: AtomicBool,
     state: UnsafeCell<State>,
@@ -144,6 +319,7 @@ impl BootstrapHeap {
     pub const fn new() -> Self {
         Self {
             small: SmallAllocations::new(|| None),
+            medium: MediumCache::new(|| None),
             arena: Arena(UnsafeCell::new([0; ARENA_BYTES])),
             locked: AtomicBool::new(false),
             state: UnsafeCell::new(State {
@@ -160,6 +336,7 @@ impl BootstrapHeap {
     pub const fn with_cpu_identity(current_cpu: fn() -> Option<usize>) -> Self {
         let mut heap = Self::new();
         heap.small.current_cpu = current_cpu;
+        heap.medium.current_cpu = current_cpu;
         heap
     }
 
@@ -168,6 +345,7 @@ impl BootstrapHeap {
         self.with_state(|state| {
             assert!(state.ready && self.small.online.load(Ordering::Relaxed) == 0);
             state.capacity += cpus * SIZE_CLASSES * CLASS_BYTES;
+            self.medium.online.store(cpus, Ordering::Release);
             self.small.online.store(cpus, Ordering::Release);
         });
     }
@@ -216,11 +394,12 @@ impl BootstrapHeap {
     /// through this heap. Compare recovery baselines after growth preparation.
     pub fn used_bytes(&self) -> usize {
         self.with_state(|state| {
-            self.small.used_bytes() + occupied_bytes(&state.used)
+            let global = occupied_bytes(&state.used)
                 + state
                     .regions()
                     .map(|r| r.allocated_units * UNIT)
-                    .sum::<usize>()
+                    .sum::<usize>();
+            self.small.used_bytes() + global.saturating_sub(self.medium.cached_bytes())
         })
     }
 
@@ -233,6 +412,7 @@ impl BootstrapHeap {
     /// The owner must prevent intervening allocations before using this result.
     pub fn can_allocate(&self, layout: Layout) -> bool {
         if self.small.slot(layout, false).is_some() { return true; }
+        if self.medium.has_any_slot(layout) { return true; }
         let base=self.arena.0.get() as usize;
         self.with_state(|state| state.ready && (
             BOOT_SHAPE.find(&state.index,&state.used,base,layout).is_some()
@@ -323,6 +503,118 @@ impl BootstrapHeap {
         let _unlock = Unlock(&self.locked);
         // SAFETY: lock grants exclusive metadata access, disjoint from arena.
         f(unsafe { &mut *self.state.get() })
+    }
+
+    fn alloc_in_state(state: &mut State, base: *mut u8, layout: Layout) -> Option<*mut u8> {
+        if let Some(offset) =
+            reserve_indexed(&mut state.used, &mut state.index, BOOT_SHAPE, base as usize, layout)
+        {
+            return Some(base.wrapping_add(offset));
+        }
+        let mut current = state.regions.as_mut().map(|r| &mut r[0]);
+        while let Some(region) = current {
+            let offset = match region.shape {
+                Some(shape) => reserve_indexed(
+                    &mut region.used,
+                    &mut region.index,
+                    shape,
+                    region.base as usize,
+                    layout,
+                ),
+                None => reserve(&mut region.used, region.bytes / UNIT, region.base as usize, layout),
+            };
+            if let Some(offset) = offset {
+                region.allocated_units += layout.size().max(1).div_ceil(UNIT);
+                return Some(region.base.wrapping_add(offset));
+            }
+            current = region.next.as_mut().map(|r| &mut r[0]);
+        }
+        None
+    }
+
+    fn dealloc_in_state(
+        state: &mut State,
+        start: usize,
+        end: usize,
+        address: usize,
+        count: usize,
+    ) -> Option<Vec<Region>> {
+        if address >= start && address < end {
+            let first = (address - start) / UNIT;
+            mark(&mut state.used, first, count, false);
+            BOOT_SHAPE.refresh(
+                &mut state.index,
+                &state.used,
+                first / WORD_BITS,
+                (first + count).div_ceil(WORD_BITS),
+            );
+            return None;
+        }
+        let mut link = &mut state.regions;
+        while link.is_some() {
+            let region = &mut link.as_mut()?[0];
+            let base = region.base as usize;
+            if address >= base && address - base < region.bytes {
+                let first = (address - base) / UNIT;
+                mark(&mut region.used, first, count, false);
+                if let Some(shape) = region.shape {
+                    shape.refresh(
+                        &mut region.index,
+                        &region.used,
+                        first / WORD_BITS,
+                        (first + count).div_ceil(WORD_BITS),
+                    );
+                }
+                region.allocated_units -= count;
+                if region.reclaimable && region.allocated_units == 0 {
+                    state.capacity -= region.bytes;
+                    let mut retired = link.take()?;
+                    *link = retired[0].next.take();
+                    return Some(retired);
+                }
+                return None;
+            }
+            link = &mut link.as_mut()?[0].next;
+        }
+        None
+    }
+
+    fn push_retired(head: &mut Option<Vec<Region>>, mut retired: Option<Vec<Region>>) {
+        if let Some(ref mut node) = retired {
+            node[0].next = head.take();
+            *head = retired;
+        }
+    }
+
+    fn drop_retired(mut head: Option<Vec<Region>>) {
+        while let Some(mut node) = head {
+            head = node[0].next.take();
+            drop(node);
+        }
+    }
+
+    fn drain_medium_in_state(
+        &self,
+        state: &mut State,
+        start: usize,
+        end: usize,
+        retired: &mut Option<Vec<Region>>,
+    ) -> usize {
+        self.medium.drain_all(|ptr, bytes| {
+            Self::push_retired(
+                retired,
+                Self::dealloc_in_state(state, start, end, ptr as usize, bytes / UNIT),
+            );
+        })
+    }
+
+    fn dealloc_global(&self, pointer: *mut u8, count: usize) {
+        let (start, end) = self.arena_virtual_extent();
+        let retired = self.with_state(|state| {
+            Self::dealloc_in_state(state, start as usize, end as usize, pointer as usize, count)
+        });
+        // Descriptor buffers can themselves reside in another heap region.
+        Self::drop_retired(retired);
     }
 }
 
@@ -494,68 +786,114 @@ unsafe impl GlobalAlloc for BootstrapHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if let Some(slot) = self.small.slot(layout, true) { return slot; }
         let base = self.arena.0.get().cast::<u8>();
-        self.with_state(|state| {
-            if !state.ready {
-                return core::ptr::null_mut();
+        let (start, end) = self.arena_virtual_extent();
+        if let Some((cpu, class)) = self.medium.class_for(layout) {
+            if let Some(slot) = self.medium.pop(cpu, class) {
+                return slot;
             }
-            if let Some(offset) = reserve_indexed(&mut state.used, &mut state.index, BOOT_SHAPE, base as usize, layout) {
-                return base.wrapping_add(offset);
-            }
-            let mut current=state.regions.as_mut().map(|r|&mut r[0]);
-            while let Some(region)=current {
-                let offset = match region.shape {
-                    Some(shape) => reserve_indexed(&mut region.used, &mut region.index, shape, region.base as usize, layout),
-                    None => reserve(&mut region.used, region.bytes / UNIT, region.base as usize, layout),
-                };
-                if let Some(offset) = offset {
-                    region.allocated_units += layout.size().max(1).div_ceil(UNIT);
-                    return region.base.wrapping_add(offset);
+            let canonical = medium_canonical_layout(class);
+            let (first, extras, extra_count, retired) = self.with_state(|state| {
+                let mut retired = None;
+                let mut extras = [core::ptr::null_mut(); MEDIUM_REFILL_BATCH - 1];
+                let mut extra_count = 0usize;
+                if !state.ready {
+                    return (core::ptr::null_mut(), extras, 0, None);
                 }
-                current=region.next.as_mut().map(|r|&mut r[0]);
+                if let Some(ptr) = Self::alloc_in_state(state, base, canonical) {
+                    while extra_count < extras.len() {
+                        let Some(extra) = Self::alloc_in_state(state, base, canonical) else {
+                            break;
+                        };
+                        extras[extra_count] = extra;
+                        extra_count += 1;
+                    }
+                    return (ptr, extras, extra_count, None);
+                }
+                if self.drain_medium_in_state(state, start as usize, end as usize, &mut retired) > 0 {
+                    if let Some(ptr) = Self::alloc_in_state(state, base, canonical) {
+                        return (ptr, extras, 0, retired);
+                    }
+                }
+                let fallback = if layout.align() < PAGE {
+                    Self::alloc_in_state(state, base, layout).unwrap_or(core::ptr::null_mut())
+                } else {
+                    core::ptr::null_mut()
+                };
+                (fallback, extras, 0, retired)
+            });
+            Self::drop_retired(retired);
+            let count = medium_class_bytes(class) / UNIT;
+            for &extra in &extras[..extra_count] {
+                if !self.medium.push(cpu, class, extra) {
+                    self.dealloc_global(extra, count);
+                }
             }
-            core::ptr::null_mut()
-        })
+            return first;
+        }
+        let (ptr, retired) = self.with_state(|state| {
+            if !state.ready {
+                return (core::ptr::null_mut(), None);
+            }
+            if let Some(ptr) = Self::alloc_in_state(state, base, layout) {
+                return (ptr, None);
+            }
+            let mut retired = None;
+            if self.drain_medium_in_state(state, start as usize, end as usize, &mut retired) > 0 {
+                if let Some(ptr) = Self::alloc_in_state(state, base, layout) {
+                    return (ptr, retired);
+                }
+            }
+            (core::ptr::null_mut(), retired)
+        });
+        Self::drop_retired(retired);
+        ptr
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         if self.small.release(pointer) { return; }
+        if (pointer as usize) % PAGE == 0 {
+            if let Some((cpu, class)) = self.medium.class_for(layout) {
+                if self.medium.push(cpu, class, pointer) {
+                    return;
+                }
+                let mut spilled = [core::ptr::null_mut(); MEDIUM_SPILL_BATCH];
+                let spilled_count = self.medium.spill_batch(cpu, class, &mut spilled);
+                let (start, end) = self.arena_virtual_extent();
+                let count = medium_class_bytes(class) / UNIT;
+                let retired = self.with_state(|state| {
+                    let mut retired = None;
+                    Self::push_retired(
+                        &mut retired,
+                        Self::dealloc_in_state(
+                            state,
+                            start as usize,
+                            end as usize,
+                            pointer as usize,
+                            count,
+                        ),
+                    );
+                    for &extra in &spilled[..spilled_count] {
+                        Self::push_retired(
+                            &mut retired,
+                            Self::dealloc_in_state(
+                                state,
+                                start as usize,
+                                end as usize,
+                                extra as usize,
+                                count,
+                            ),
+                        );
+                    }
+                    retired
+                });
+                Self::drop_retired(retired);
+                return;
+            }
+        }
         // GlobalAlloc requires a live allocation from this instance with its
         // original layout. No references to client bytes are formed here.
-        let (start, end) = self.arena_virtual_extent();
-        let address = pointer as usize;
         if let Some(count) = units(layout) {
-            let retired = self.with_state(|state| {
-                if (start..end).contains(&(address as u64)) {
-                    let first = (address - start as usize) / UNIT;
-                    mark(&mut state.used, first, count, false);
-                    BOOT_SHAPE.refresh(&mut state.index, &state.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
-                    return None;
-                }
-                let mut link = &mut state.regions;
-                while link.is_some() {
-                    let region = &mut link.as_mut()?[0];
-                    let base = region.base as usize;
-                    if address >= base && address - base < region.bytes {
-                        let first = (address - base) / UNIT;
-                        mark(&mut region.used, first, count, false);
-                        if let Some(shape) = region.shape {
-                            shape.refresh(&mut region.index, &region.used, first / WORD_BITS, (first + count).div_ceil(WORD_BITS));
-                        }
-                        region.allocated_units -= count;
-                        if region.reclaimable && region.allocated_units == 0 {
-                            state.capacity -= region.bytes;
-                            let mut retired = link.take()?;
-                            *link = retired[0].next.take();
-                            return Some(retired);
-                        }
-                        return None;
-                    }
-                    link = &mut link.as_mut()?[0].next;
-                }
-                None
-            });
-            // Descriptor buffers can themselves reside in another heap region.
-            drop(retired);
+            self.dealloc_global(pointer, count);
         }
     }
 }
