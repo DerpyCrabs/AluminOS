@@ -397,6 +397,15 @@ pub(crate) fn set_gpu_priority(enabled: bool) {
 }
 
 #[cfg(not(test))]
+pub(crate) fn active_profile_tag() -> char {
+    match profile_mode(PROFILE_STATE.load(Ordering::Relaxed)) {
+        ProfileMode::Balanced => 'B',
+        ProfileMode::GpuPriority => 'G',
+        ProfileMode::SingleCoreBurst => 'S',
+    }
+}
+
+#[cfg(not(test))]
 pub(crate) fn performance_tier(cpu: usize) -> u8 {
     PERF_TIERS
         .get(cpu)
@@ -492,6 +501,52 @@ pub(crate) fn activity() -> impl Iterator<Item = (usize, Activity)> {
         let sample = *state.sample.try_lock()?;
         Some((cpu, sample?))
     })
+}
+
+#[cfg(not(test))]
+static DIAG_PREV_ACTIVITY: spin::Mutex<[Option<(u64, u64, u64)>; super::CPU_CAPACITY]> =
+    spin::Mutex::new([None; super::CPU_CAPACITY]);
+
+/// Compute `(max_mhz, avg_mhz)` across all CPUs that executed C0 cycles since the
+/// previous diagnostic call, then trigger a fresh lazy APERF/MPERF sample for the
+/// next interval. Never wakes idle CPUs or issues IPIs.
+#[cfg(not(test))]
+pub(crate) fn diag_effective_mhz() -> (u32, u32) {
+    let tsc_mhz = super::smp::counter_frequency().unwrap_or(0) / 1_000_000;
+    let mut max_mhz = 0u32;
+    let mut sum_mhz = 0u64;
+    let mut active_cnt = 0u64;
+    if tsc_mhz > 0 {
+        if let Some(mut prev) = DIAG_PREV_ACTIVITY.try_lock() {
+            for (cpu, sample) in activity() {
+                if cpu >= super::CPU_CAPACITY {
+                    continue;
+                }
+                if let Some((p_gen, p_aperf, p_mperf)) = prev[cpu] {
+                    if sample.generation != p_gen {
+                        let da = sample.aperf.wrapping_sub(p_aperf);
+                        let dm = sample.mperf.wrapping_sub(p_mperf);
+                        if dm >= 100_000 {
+                            let mhz = (da.saturating_mul(tsc_mhz) / dm).min(10_000) as u32;
+                            if mhz > max_mhz {
+                                max_mhz = mhz;
+                            }
+                            sum_mhz += u64::from(mhz);
+                            active_cnt += 1;
+                        }
+                    }
+                }
+                prev[cpu] = Some((sample.generation, sample.aperf, sample.mperf));
+            }
+        }
+    }
+    let _ = request_activity();
+    let avg_mhz = if active_cnt > 0 {
+        (sum_mhz / active_cnt) as u32
+    } else {
+        0
+    };
+    (max_mhz, avg_mhz)
 }
 
 #[cfg(test)]

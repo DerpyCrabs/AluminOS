@@ -347,15 +347,122 @@ struct HostEnv {
     frames: &'static Frames,
 }
 
+const SYNC_WAIT_SHARDS: usize = 64;
+
+#[inline]
+fn sync_va_shard(va: u64) -> usize {
+    (((va >> 3) ^ (va >> 12)) as usize) & (SYNC_WAIT_SHARDS - 1)
+}
+
 static HOST_ENV: spin::Once<HostEnv> = spin::Once::new();
 static BACKEND_PTR: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 static LAUNCH_RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: spin::Mutex<Option<Win64Process>> = spin::Mutex::new(None);
 static SYNC_ENGINE: spin::Mutex<Option<NtSyncEngine>> = spin::Mutex::new(None);
-static CV_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
-static ADDR_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
+static SRW_WAIT_SHARDS: [AlignedSpinMutex<BTreeMap<u64, Vec<(u64, bool)>>>; SYNC_WAIT_SHARDS] =
+    [const { AlignedSpinMutex::new(BTreeMap::new()) }; SYNC_WAIT_SHARDS];
+static CV_WAIT_SHARDS: [AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS] =
+    [const { AlignedSpinMutex::new(BTreeMap::new()) }; SYNC_WAIT_SHARDS];
+static ADDR_WAIT_SHARDS: [AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS] =
+    [const { AlignedSpinMutex::new(BTreeMap::new()) }; SYNC_WAIT_SHARDS];
 static INIT_ONCE_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
 static TLS_ALLOCATED_WORDS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+
+fn sharded_register_waiter(
+    shards: &[AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS],
+    key: u64,
+    tid: u64,
+) {
+    let mut m = shards[sync_va_shard(key)].lock();
+    let list = m.entry(key).or_default();
+    if !list.contains(&tid) {
+        list.push(tid);
+    }
+}
+
+fn sharded_unregister_waiter(
+    shards: &[AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS],
+    key: u64,
+    tid: u64,
+) {
+    let mut m = shards[sync_va_shard(key)].lock();
+    if let Some(list) = m.get_mut(&key) {
+        list.retain(|&t| t != tid);
+        if list.is_empty() {
+            m.remove(&key);
+        }
+    }
+}
+
+fn sharded_wake_waiters(
+    shards: &[AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS],
+    key: u64,
+    all: bool,
+) -> Vec<u64> {
+    let mut m = shards[sync_va_shard(key)].lock();
+    if all {
+        m.remove(&key).unwrap_or_default()
+    } else if let Some(list) = m.get_mut(&key) {
+        let out = if list.is_empty() { Vec::new() } else { alloc::vec![list.remove(0)] };
+        if list.is_empty() {
+            m.remove(&key);
+        }
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+fn srw_shard_register(
+    map: &mut BTreeMap<u64, Vec<(u64, bool)>>,
+    lock_va: u64,
+    tid: u64,
+    exclusive: bool,
+) {
+    let list = map.entry(lock_va).or_default();
+    if !list.iter().any(|&(t, _)| t == tid) {
+        list.push((tid, exclusive));
+    }
+}
+
+fn srw_shard_unregister(map: &mut BTreeMap<u64, Vec<(u64, bool)>>, lock_va: u64, tid: u64) {
+    if let Some(list) = map.get_mut(&lock_va) {
+        list.retain(|&(t, _)| t != tid);
+        if list.is_empty() {
+            map.remove(&lock_va);
+        }
+    }
+}
+
+fn srw_shard_has_waiters(map: &BTreeMap<u64, Vec<(u64, bool)>>, lock_va: u64) -> bool {
+    map.get(&lock_va).is_some_and(|l| !l.is_empty())
+}
+
+fn srw_shard_wake_waiters(map: &mut BTreeMap<u64, Vec<(u64, bool)>>, lock_va: u64) -> Vec<u64> {
+    let Some(list) = map.get_mut(&lock_va) else {
+        return Vec::new();
+    };
+    if list.is_empty() {
+        map.remove(&lock_va);
+        return Vec::new();
+    }
+    let out = if list[0].1 {
+        alloc::vec![list.remove(0).0]
+    } else {
+        let mut shared = Vec::new();
+        while let Some(&(_, excl)) = list.first() {
+            if excl {
+                break;
+            }
+            shared.push(list.remove(0).0);
+        }
+        shared
+    };
+    if list.is_empty() {
+        map.remove(&lock_va);
+    }
+    out
+}
 
 fn map_register_waiter(map: &spin::Mutex<BTreeMap<u64, Vec<u64>>>, key: u64, tid: u64) {
     let mut m = map.lock();
@@ -406,11 +513,7 @@ fn srw_release_in_kernel(lock_va: u64, shared: bool) -> Vec<u64> {
             }
         }
     }
-    SYNC_ENGINE
-        .lock()
-        .as_mut()
-        .map(|s| srw_release_slow(lock_va, shared, s))
-        .unwrap_or_default()
+    srw_release_slow(lock_va, shared)
 }
 static NEXT_PID: AtomicU64 = AtomicU64::new(100);
 static NEXT_TID: AtomicU64 = AtomicU64::new(1000);
@@ -419,7 +522,7 @@ static MAIN_TID: AtomicU64 = AtomicU64::new(0);
 static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static DISPLAY_MODE_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
-fn win64_cpu_count() -> usize {
+pub(crate) fn win64_cpu_count() -> usize {
     crate::thread_affinity::performance_cpu_count(
         crate::browser_smp::homes().cpu_count(),
         crate::arch::runtime::cpu_performance_tier,
@@ -2361,11 +2464,15 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
         }
     }
 
+    let mut home_lease = job._home_lease;
     let exit_code = if PROCESS_EXITING.load(Ordering::Acquire) {
         0
     } else {
         unsafe {
             let code = call_win64_with_exit(job.entry, job.param, 0, 0, 0, teb_va);
+            // Release CPU placement lease as soon as the worker's start routine
+            // completes so subsequent pool bursts can claim this core immediately.
+            drop(home_lease.take());
             if !PROCESS_EXITING.load(Ordering::Acquire) {
                 for _ in 0..4 {
                     let cbs = crate::win64_cp2077::take_fls_callbacks_for_thread(
@@ -2388,6 +2495,7 @@ unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
             code
         }
     };
+    drop(home_lease);
     crate::win64_heap::flush_teb(teb_va);
     crate::win64_cp2077::clear_fls_for_thread(job.pid as u32, job.tid as u32);
     clear_open_read_files_for_current_cpu();
@@ -2668,8 +2776,10 @@ pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
         {
             let t_ms = crate::arch::fast_now_ns().unwrap_or(0) / 1_000_000;
             let (tu, tc) = HOST_ENV.get().map_or((0, 0), |e| e.host.table_pages());
+            let (pkg_c, _, _, perf_lim, hwp_tag, max_mhz, avg_mhz) = crate::arch::diag_power_telemetry();
+            let (live_m, run_m) = crate::browser_guest::win64_home_live_mask();
             crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-prof t_ms={t_ms} tables={tu}/{tc} hl={} va={} vf={} vh={} vhg={} mp={} mb={} ev={} lf={} th={} {line}",
+                "AluminOS: win64-prof t_ms={t_ms} tables={tu}/{tc} hl={} va={} vf={} vh={} vhg={} mp={} mb={} ev={} lf={} th={} pkg={pkg_c}C mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} hm={live_m:#x}/{run_m:#x} {line}",
                 PROF_HEAP_LARGE.load(Ordering::Relaxed),
                 PROF_VALLOC.load(Ordering::Relaxed),
                 PROF_VFREE.load(Ordering::Relaxed),
@@ -2795,6 +2905,11 @@ unsafe extern "C" fn run_win64_process_thread(arg: *mut c_void) -> *mut c_void {
             Ok(code) => {
                 let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
                 let (tu, tc) = env.host.table_pages();
+                if let Some((misc, pref, pwr, pat, pl, psys, hwp_req)) = crate::arch::diag_msr_audit() {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: MSR-AUDIT misc={misc:#x} pref={pref:#x} pwr={pwr:#x} pat={pat:#x} pl={pl:#x} psys={psys:#x} hwp_req={hwp_req:#x}"
+                    ));
+                }
                 crate::application_runtime::log_line(format_args!(
                     "AluminOS: win64-run path={} exit={code} elapsed_us={elapsed_us} tables={tu}/{tc} hl={} va={} vf={} vh={} vhg={} mp={} mb={} ev={} lf={} th={}",
                     job.path,
@@ -2813,6 +2928,11 @@ unsafe extern "C" fn run_win64_process_thread(arg: *mut c_void) -> *mut c_void {
             Err(reason) => {
                 let elapsed_us = Host::now_ns(env.host).saturating_sub(start_ns) / 1000;
                 let (tu, tc) = env.host.table_pages();
+                if let Some((misc, pref, pwr, pat, pl, psys, hwp_req)) = crate::arch::diag_msr_audit() {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: MSR-AUDIT misc={misc:#x} pref={pref:#x} pwr={pwr:#x} pat={pat:#x} pl={pl:#x} psys={psys:#x} hwp_req={hwp_req:#x}"
+                    ));
+                }
                 crate::application_runtime::log_line(format_args!(
                     "AluminOS: win64-run path={} error={reason} elapsed_us={elapsed_us} tables={tu}/{tc}",
                     job.path
@@ -4242,8 +4362,15 @@ fn retire_process(env: &HostEnv) {
     set_current_dir_shared(String::from(r"C:\"));
     *SYNC_ENGINE.lock() = None;
     TID_TOKENS.lock().clear();
-    CV_WAITERS_MAP.lock().clear();
-    ADDR_WAITERS_MAP.lock().clear();
+    for shard in &SRW_WAIT_SHARDS {
+        shard.lock().clear();
+    }
+    for shard in &CV_WAIT_SHARDS {
+        shard.lock().clear();
+    }
+    for shard in &ADDR_WAIT_SHARDS {
+        shard.lock().clear();
+    }
     INIT_ONCE_WAITERS_MAP.lock().clear();
     CV_WAITERS.store(0, Ordering::Release);
     ADDR_WAITERS.store(0, Ordering::Release);
@@ -4492,13 +4619,14 @@ fn srw_word(lock_va: u64) -> Option<&'static AtomicU64> {
     Some(unsafe { &*(lock_va as *const AtomicU64) })
 }
 
-fn srw_release_slow(lock_va: u64, shared: bool, sync: &mut NtSyncEngine) -> Vec<u64> {
+fn srw_release_slow(lock_va: u64, shared: bool) -> Vec<u64> {
     let Some(atom) = srw_word(lock_va) else {
         return Vec::new();
     };
+    let mut shard = SRW_WAIT_SHARDS[sync_va_shard(lock_va)].lock();
     if !shared {
-        let woken = sync.srw_wake_waiters(lock_va);
-        let next = if sync.srw_has_waiters(lock_va) { SRW_WAITERS } else { 0 };
+        let woken = srw_shard_wake_waiters(&mut shard, lock_va);
+        let next = if srw_shard_has_waiters(&shard, lock_va) { SRW_WAITERS } else { 0 };
         atom.store(next, Ordering::Release);
         return woken;
     }
@@ -4517,13 +4645,13 @@ fn srw_release_slow(lock_va: u64, shared: bool, sync: &mut NtSyncEngine) -> Vec<
             }
             continue;
         }
-        let next = if sync.srw_has_waiters(lock_va) { SRW_WAITERS } else { 0 };
+        let next = if srw_shard_has_waiters(&shard, lock_va) { SRW_WAITERS } else { 0 };
         if atom
             .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
             .is_ok()
         {
-            let woken = sync.srw_wake_waiters(lock_va);
-            if next != 0 && !sync.srw_has_waiters(lock_va) {
+            let woken = srw_shard_wake_waiters(&mut shard, lock_va);
+            if next != 0 && !srw_shard_has_waiters(&shard, lock_va) {
                 atom.fetch_and(!SRW_WAITERS, Ordering::Release);
             }
             return woken;
@@ -4556,8 +4684,7 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) -> bool {
             let observed_tid = entry.as_ref().map_or(0, |e| e.epoch().load(Ordering::Acquire));
             let mut acquired = false;
             {
-                let mut lock = SYNC_ENGINE.lock();
-                let Some(sync) = lock.as_mut() else { return false };
+                let mut shard = SRW_WAIT_SHARDS[sync_va_shard(lock_va)].lock();
                 loop {
                     let cur = atom.load(Ordering::Acquire);
                     let can_take = if exclusive {
@@ -4572,8 +4699,8 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) -> bool {
                             (cur & SRW_WAITERS) | SRW_LOCKED | (((cur >> 2) + 1) << 2)
                         };
                         if atom.compare_exchange(cur, next, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                            sync.srw_unregister_waiter(lock_va, tid);
-                            if !sync.srw_has_waiters(lock_va) {
+                            srw_shard_unregister(&mut shard, lock_va, tid);
+                            if !srw_shard_has_waiters(&shard, lock_va) {
                                 atom.fetch_and(!SRW_WAITERS, Ordering::Release);
                             }
                             acquired = true;
@@ -4581,7 +4708,7 @@ fn srw_acquire_slow(lock_va: u64, exclusive: bool) -> bool {
                         }
                         continue;
                     }
-                    sync.srw_register_waiter(lock_va, tid, exclusive);
+                    srw_shard_register(&mut shard, lock_va, tid, exclusive);
                     let prev = atom.fetch_or(SRW_WAITERS, Ordering::AcqRel);
                     if (prev & SRW_LOCKED) == 0 || (!exclusive && (prev >> 2) > 0) {
                         continue;
@@ -4613,6 +4740,19 @@ fn win64_home_wait<T: aluminos_scheduler::Thread>(
     deadline: Option<u64>,
     unchanged: &mut dyn FnMut() -> bool,
 ) -> aluminos_scheduler::WaitResult {
+    struct Win64WaitGuard(Option<usize>);
+    impl Drop for Win64WaitGuard {
+        fn drop(&mut self) {
+            if let Some(cpu) = self.0 {
+                crate::browser_guest::win64_leave_wait(cpu);
+            }
+        }
+    }
+    let cpu = crate::arch::runtime::current_cpu_index();
+    if let Some(c) = cpu {
+        crate::browser_guest::win64_enter_wait(c);
+    }
+    let _guard = Win64WaitGuard(cpu);
     home.wait(token, deadline, unchanged)
 }
 
@@ -8142,11 +8282,7 @@ fn win32_release_srw_exclusive(lock_va: u64) {
     }
     unsafe {
         with_kernel_gs(|_| {
-            let woken = SYNC_ENGINE
-                .lock()
-                .as_mut()
-                .map(|s| srw_release_slow(lock_va, false, s))
-                .unwrap_or_default();
+            let woken = srw_release_slow(lock_va, false);
             if !woken.is_empty() {
                 wake_tids(&woken);
             }
@@ -8173,11 +8309,7 @@ fn win32_release_srw_shared(lock_va: u64) {
     }
     unsafe {
         with_kernel_gs(|_| {
-            let woken = SYNC_ENGINE
-                .lock()
-                .as_mut()
-                .map(|s| srw_release_slow(lock_va, true, s))
-                .unwrap_or_default();
+            let woken = srw_release_slow(lock_va, true);
             if !woken.is_empty() {
                 wake_tids(&woken);
             }
@@ -8217,7 +8349,7 @@ fn win32_sleep_cv_srw(cv_va: u64, srw_va: u64, timeout_ms: u32, flags: u32) -> i
         let entry = tid_wait_entry(tid);
         let observed_tid = entry.as_ref().map_or(0, |e| e.epoch().load(Ordering::Acquire));
         CV_WAITERS.fetch_add(1, Ordering::AcqRel);
-        map_register_waiter(&CV_WAITERS_MAP, cv_va, tid);
+        sharded_register_waiter(&CV_WAIT_SHARDS, cv_va, tid);
         let woken = srw_release_in_kernel(srw_va, shared);
         if !woken.is_empty() {
             wake_tids(&woken);
@@ -8236,7 +8368,7 @@ fn win32_sleep_cv_srw(cv_va: u64, srw_va: u64, timeout_ms: u32, flags: u32) -> i
         } else {
             timeout_ms == 0
         };
-        map_unregister_waiter(&CV_WAITERS_MAP, cv_va, tid);
+        sharded_unregister_waiter(&CV_WAIT_SHARDS, cv_va, tid);
         CV_WAITERS.fetch_sub(1, Ordering::AcqRel);
         Some(timed_out)
     });
@@ -8277,7 +8409,7 @@ fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
             let count = (cs + 16) as *mut u32;
             let depth = count.read();
             CV_WAITERS.fetch_add(1, Ordering::AcqRel);
-            map_register_waiter(&CV_WAITERS_MAP, cv_va, tid);
+            sharded_register_waiter(&CV_WAIT_SHARDS, cv_va, tid);
             count.write(0);
             owner.store(0, Ordering::Release);
             depth
@@ -8293,7 +8425,7 @@ fn win32_sleep_cv_cs(cv_va: u64, cs: u64, timeout_ms: u32) -> i32 {
         } else {
             timeout_ms == 0
         };
-        map_unregister_waiter(&CV_WAITERS_MAP, cv_va, tid);
+        sharded_unregister_waiter(&CV_WAIT_SHARDS, cv_va, tid);
         CV_WAITERS.fetch_sub(1, Ordering::AcqRel);
         Some((depth, !timed_out))
     });
@@ -8314,7 +8446,7 @@ fn wake_cv(cv_va: u64, all: bool) {
         return;
     }
     crate::win64_cp2077::kernel(|_| {
-        let woken = map_wake_waiters(&CV_WAITERS_MAP, cv_va, all);
+        let woken = sharded_wake_waiters(&CV_WAIT_SHARDS, cv_va, all);
         if !woken.is_empty() {
             wake_tids(&woken);
         }
@@ -8359,7 +8491,7 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
         };
         let observed = entry.epoch().load(Ordering::Acquire);
         ADDR_WAITERS.fetch_add(1, Ordering::AcqRel);
-        map_register_waiter(&ADDR_WAITERS_MAP, va, tid);
+        sharded_register_waiter(&ADDR_WAIT_SHARDS, va, tid);
         let mut expired = false;
         if matches_now() {
             if let Ok(home) = crate::browser_smp::homes().current() {
@@ -8371,7 +8503,7 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
                 }
             }
         }
-        map_unregister_waiter(&ADDR_WAITERS_MAP, va, tid);
+        sharded_unregister_waiter(&ADDR_WAIT_SHARDS, va, tid);
         ADDR_WAITERS.fetch_sub(1, Ordering::AcqRel);
         Some(expired)
     });
@@ -8388,7 +8520,7 @@ fn win32_wake_addr_single(addr: u64) {
         return;
     }
     crate::win64_cp2077::kernel(|_| {
-        let woken = map_wake_waiters(&ADDR_WAITERS_MAP, addr, false);
+        let woken = sharded_wake_waiters(&ADDR_WAIT_SHARDS, addr, false);
         wake_tids(&woken);
     });
 }
@@ -8399,7 +8531,7 @@ fn win32_wake_addr_all(addr: u64) {
         return;
     }
     crate::win64_cp2077::kernel(|_| {
-        let woken = map_wake_waiters(&ADDR_WAITERS_MAP, addr, true);
+        let woken = sharded_wake_waiters(&ADDR_WAIT_SHARDS, addr, true);
         wake_tids(&woken);
     });
 }
@@ -9586,11 +9718,7 @@ fn win32_leave_cs(cs: u64) {
             return;
         }
         with_kernel_gs(|_| {
-            let woken = SYNC_ENGINE
-                .lock()
-                .as_mut()
-                .map(|s| srw_release_slow(cs, false, s))
-                .unwrap_or_default();
+            let woken = srw_release_slow(cs, false);
             if !woken.is_empty() {
                 wake_tids(&woken);
             }
@@ -15133,15 +15261,17 @@ mod cp2077_resolution_tests {
         assert_eq!(win32_try_acquire_srw_exclusive(va), 1);
         win32_release_srw_exclusive(va);
 
-        let mut sync = NtSyncEngine::new();
         word.store(SRW_LOCKED | SRW_WAITERS | (2 * SRW_SHARED_UNIT), Ordering::Release);
-        sync.srw_register_waiter(va, 42, true);
-        assert!(srw_release_slow(va, true, &mut sync).is_empty());
+        {
+            let mut shard = SRW_WAIT_SHARDS[sync_va_shard(va)].lock();
+            srw_shard_register(&mut shard, va, 42, true);
+        }
+        assert!(srw_release_slow(va, true).is_empty());
         assert_eq!(word.load(Ordering::Acquire), SRW_LOCKED | SRW_WAITERS | SRW_SHARED_UNIT);
-        assert!(sync.srw_has_waiters(va));
-        assert_eq!(srw_release_slow(va, true, &mut sync), vec![42]);
+        assert!(srw_shard_has_waiters(&SRW_WAIT_SHARDS[sync_va_shard(va)].lock(), va));
+        assert_eq!(srw_release_slow(va, true), vec![42]);
         assert_eq!(word.load(Ordering::Acquire), 0);
-        assert!(!sync.srw_has_waiters(va));
+        assert!(!srw_shard_has_waiters(&SRW_WAIT_SHARDS[sync_va_shard(va)].lock(), va));
     }
 
     #[test]

@@ -775,8 +775,9 @@ pub(crate) fn set_gpu_priority(enabled: bool) {
     super::hwp::set_gpu_priority(enabled);
 }
 
-/// Lazily apply any pending HWP profile switch on the current logical CPU.
+/// Lazily apply any pending HWP profile switch or APERF/MPERF sample on the current logical CPU.
 #[cfg(not(test))]
 pub(crate) fn sync_cpu_power_profile(cpu: usize) {
+    super::hwp::sample_if_requested(cpu);
     super::hwp::sync_local_if_needed(cpu);
 }

@@ -113,13 +113,7 @@ pub(crate) fn fail(code: u32) -> u32 {
     0
 }
 pub(crate) fn cpu_count() -> usize {
-    kernel(|_| {
-        crate::thread_affinity::performance_cpu_count(
-            crate::browser_smp::homes().cpu_count(),
-            crate::arch::runtime::cpu_performance_tier,
-        )
-    })
-    .max(1)
+    kernel(|_| crate::win64_runtime::win64_cpu_count()).max(1)
 }
 pub(crate) fn cpu_mask(count: usize) -> u64 {
     u64::MAX >> (64 - count.clamp(1, 64))
@@ -494,7 +488,16 @@ fn GetLogicalProcessorInformationEx(relation: u32, buf: u64, length: u64) -> u32
             emit_cache(1, 8, 32 << 10, 1, mask, group);
             emit_cache(2, 16, 2 << 20, 0, mask, group);
         }
-        emit_cache(3, 12, 24 << 20, 0, cpu_mask(n.min(64)), 0);
+        let mut l3_mask = 0u64;
+        for i in 0..n.min(64) {
+            if crate::arch::runtime::cpu_performance_tier(i) >= 2 {
+                l3_mask |= 1u64 << i;
+            }
+        }
+        if l3_mask == 0 {
+            l3_mask = cpu_mask(n.min(64));
+        }
+        emit_cache(3, 12, 24 << 20, 0, l3_mask, 0);
     }
     if packages {
         put(p, 3u32);

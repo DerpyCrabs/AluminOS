@@ -249,6 +249,8 @@ pub(crate) fn renew_trial(_now_ns: u64) -> bool { false }
 pub(crate) fn reset_active_trial() {}
 pub(crate) fn arm_early_trial_reset(_fadt: &[u8]) {}
 pub(crate) fn package_temp_c() -> Option<u32> { None }
+pub(crate) fn diag_msr_audit() -> Option<(u64, u64, u64, u64, u64, u64, u64)> { None }
+pub(crate) fn diag_power_telemetry() -> (u32, u32, u8, u32, char, u32, u32) { (0, 0, 0, 0, '-', 0, 0) }
 pub(crate) fn diag_stall_arch(_now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
     (false, 0, 0, 0, 0, 0)
 }

@@ -50,8 +50,8 @@ running AluminOS from NVMe ext4, compared on the same hardware against Linux
   demotion, scoped `INVLPG` shootdowns, GDI32 2D, WASAPI/waveOut audio,
   Winsock2 and Registry.
 - **Geekbench 7.1.0** — native PE64 execution with XSAVE/AVX2, 2 MiB huge pages,
-  and native WinHTTP HTTPS bridge (**2,701 Single-Core / 10,038 Multi-Core** on
-  bare-metal Mind, actively optimizing toward +5% over Linux).
+  and native WinHTTP HTTPS bridge (**2,707 Single-Core / 10,542 Multi-Core** on
+  bare-metal Mind vs **2,812 SC / 10,837 MC** native Linux under identical cooling).
 - **ripgrep (`rg.exe -j 14`, 41 MiB corpus)** — **~17–22 ms** warm search over native ext4.
 - **SQLite (`sqlite3.exe`, 300K rows + index + `integrity_check`)** — **~730 ms** on native ext4 disk with full JBD2 journaling.
 - **PostgreSQL 17.4 (`postgres.exe`, 200K rows + 49 MB WAL + 30 fsyncs)** — **~1.88 s** end-to-end database run on native ext4 + Winsock2 + SASOS multi-process core.

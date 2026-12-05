@@ -164,6 +164,17 @@ pub(crate) fn arm_early_trial_reset(fadt: &[u8]) {
 pub(crate) fn package_temp_c() -> Option<u32> {
     package_energy::package_temp_c()
 }
+pub(crate) fn diag_msr_audit() -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    package_energy::cached_msr_audit()
+}
+pub(crate) fn diag_power_telemetry() -> (u32, u32, u8, u32, char, u32, u32) {
+    let hwp = hwp::active_profile_tag();
+    let (max_mhz, avg_mhz) = hwp::diag_effective_mhz();
+    match package_energy::diag_sample() {
+        Some((energy, units, temp, limit)) => (temp.unwrap_or(0), energy, units, limit, hwp, max_mhz, avg_mhz),
+        None => (0, 0, 0, 0, hwp, max_mhz, avg_mhz),
+    }
+}
 pub(crate) fn diag_stall_arch(now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
     let (tlb_busy, tlb_epoch, tlb_unacked) = shootdown::diag_state();
     let (lazy_mask, timers) = smp::diag_smp();

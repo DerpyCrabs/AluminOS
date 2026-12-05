@@ -85,13 +85,14 @@ struct ControlServer {
     last_written: u64,
     last_written_ms: u64,
     last_quiet_report_ms: u64,
+    last_energy: Option<(u64, u32)>,
 }
 
 pub(crate) fn attach(net: &mut Network) {
     if let Some(config) = CONFIG.get() {
         net.install_service(alloc::boxed::Box::new(ControlServer {
             config, listeners: Vec::new(), active: Vec::new(),
-            last_written: 0, last_written_ms: 0, last_quiet_report_ms: 0,
+            last_written: 0, last_written_ms: 0, last_quiet_report_ms: 0, last_energy: None,
         }));
     }
 }
@@ -112,7 +113,23 @@ impl aluminos_network::RuntimeService for ControlServer {
             let quiet_ms = now.saturating_sub(self.last_written_ms);
             let log_locked = crate::boot_console::is_locked();
             let console_busy = crate::application_runtime::console_is_busy();
-            let pkg_c = crate::arch::package_temp_c().unwrap_or(0);
+            let (pkg_c, energy, units, perf_lim, hwp_tag, max_mhz, avg_mhz) = crate::arch::diag_power_telemetry();
+            let pkg_w = if units > 0 && units < 32 {
+                let watts = self.last_energy.and_then(|(prev_ms, prev_e)| {
+                    let dt_ms = now.saturating_sub(prev_ms);
+                    if dt_ms == 0 {
+                        return None;
+                    }
+                    let de = u64::from(energy.wrapping_sub(prev_e));
+                    // Watts = (de / 2^units) / (dt_ms / 1000) = (de * 1000) / (dt_ms << units)
+                    let denom = dt_ms.checked_shl(u32::from(units))?;
+                    (denom > 0).then(|| (de.saturating_mul(1000) / denom) as u32)
+                });
+                self.last_energy = Some((now, energy));
+                watts.unwrap_or(0)
+            } else {
+                0
+            };
             if log_locked || console_busy {
                 crate::boot_journal::record_reason(format_args!(
                     "console-stall quiet_ms={quiet_ms} log_locked={log_locked} console_busy={console_busy} pkg_c={pkg_c}"
@@ -129,7 +146,7 @@ impl aluminos_network::RuntimeService for ControlServer {
                     0
                 };
                 crate::boot_console::try_journal_line(format_args!(
-                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C tco={tco_rem}ms wrip={wrip:#x}"
+                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C/{pkg_w}W mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} tco={tco_rem}ms wrip={wrip:#x}"
                 ));
                 self.last_written = crate::boot_console::written_bytes();
             }

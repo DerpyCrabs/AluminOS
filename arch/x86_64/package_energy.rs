@@ -4,14 +4,24 @@ use core::arch::x86_64::__cpuid;
 use super::interrupt::read_msr;
 
 pub(crate) fn sample() -> Option<(u32, u8)> {
-    sample_with_temp().map(|(energy, units, _)| (energy, units))
+    sample_with_temp().map(|(energy, units, _, _)| (energy, units))
 }
 
 pub(crate) fn package_temp_c() -> Option<u32> {
-    sample_with_temp().and_then(|(_, _, temp)| temp)
+    sample_with_temp().and_then(|(_, _, temp, _)| temp)
 }
 
-fn sample_with_temp() -> Option<(u32, u8, Option<u32>)> {
+static MSR_AUDIT_CACHE: spin::Once<(u64, u64, u64, u64, u64, u64, u64)> = spin::Once::new();
+
+pub(crate) fn cached_msr_audit() -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    MSR_AUDIT_CACHE.get().copied()
+}
+
+pub(crate) fn diag_sample() -> Option<(u32, u8, Option<u32>, u32)> {
+    sample_with_temp()
+}
+
+fn sample_with_temp() -> Option<(u32, u8, Option<u32>, u32)> {
     let vendor = __cpuid(0);
     if vendor.eax < 6 || (vendor.ebx, vendor.edx, vendor.ecx) !=
         (u32::from_le_bytes(*b"Genu"), u32::from_le_bytes(*b"ineI"), u32::from_le_bytes(*b"ntel")) {
@@ -24,10 +34,13 @@ fn sample_with_temp() -> Option<(u32, u8, Option<u32>)> {
         return None;
     }
     let has_pkg_therm = __cpuid(6).eax & (1 << 6) != 0;
+    static MSR_AUDITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let do_audit = !MSR_AUDITED.swap(true, core::sync::atomic::Ordering::AcqRel);
     // SAFETY: CPL0, native Arrow Lake-H; these are read-only measurements.
-    let (units, energy, temp) = unsafe {
+    let (units, energy, temp, perf_limit, audit) = unsafe {
         let units = read_msr(0x606);
         let energy = read_msr(0x611);
+        let perf_limit = read_msr(0x64f) as u32;
         let temp = if has_pkg_therm {
             let target = ((read_msr(0x1a2) >> 16) & 0xff) as u32;
             let status = read_msr(0x1b1);
@@ -36,7 +49,25 @@ fn sample_with_temp() -> Option<(u32, u8, Option<u32>)> {
         } else {
             None
         };
-        (units, energy, temp)
+        let audit = do_audit.then(|| {
+            (
+                read_msr(0x1a0),
+                read_msr(0x1a4),
+                read_msr(0x1fc),
+                read_msr(0x277),
+                read_msr(0x610),
+                read_msr(0x65c),
+                read_msr(0x774),
+            )
+        });
+        (units, energy, temp, perf_limit, audit)
     };
-    Some((energy as u32, ((units >> 8) & 0x1f) as u8, temp))
+    if let Some(vals) = audit {
+        let (misc, pref, pwr, pat, pl, psys, hwp_req) = vals;
+        MSR_AUDIT_CACHE.call_once(|| vals);
+        crate::boot_console::try_journal_line(format_args!(
+            "AluminOS: MSR-AUDIT misc={misc:#x} pref={pref:#x} pwr={pwr:#x} pat={pat:#x} pl={pl:#x} psys={psys:#x} hwp_req={hwp_req:#x}"
+        ));
+    }
+    Some((energy as u32, ((units >> 8) & 0x1f) as u8, temp, perf_limit))
 }

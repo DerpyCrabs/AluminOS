@@ -353,18 +353,50 @@ static WIN64_MAIN_HOME: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(usize::MAX);
 static WIN64_POOL_GEN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
-static WIN64_ASSIGN_SEQ: core::sync::atomic::AtomicU64 =
+static WIN64_BURST_GEN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
+static WIN64_ASSIGN_SEQ_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+static WIN64_ASSIGN_SEQ: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+static WIN64_LAST_SPAWN_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static WIN64_BURST_LOADS: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
 static WIN64_HOME_LOADS: [core::sync::atomic::AtomicU32; 64] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 64];
-static WIN64_HOME_SEQ: [core::sync::atomic::AtomicU64; 64] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+static WIN64_RUNNABLE_LOADS: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
 static WIN64_LOAD_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Decrement runnable count when a Win64 thread enters a blocking wait on `home`.
+#[inline]
+pub(crate) fn win64_enter_wait(home: usize) {
+    if let Some(slot) = WIN64_RUNNABLE_LOADS.get(home) {
+        let mut cur = slot.load(Ordering::Relaxed);
+        while cur > 0 {
+            match slot.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+}
+
+/// Increment runnable count when a Win64 thread resumes from a blocking wait on `home`.
+#[inline]
+pub(crate) fn win64_leave_wait(home: usize) {
+    if let Some(slot) = WIN64_RUNNABLE_LOADS.get(home) {
+        slot.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 pub(crate) struct Win64HomeLease {
     home: usize,
     pool_gen: u64,
+    burst_gen: u64,
     counted: bool,
+    runnable_counted: bool,
 }
 impl Win64HomeLease {
     pub(crate) fn home(&self) -> usize {
@@ -373,14 +405,23 @@ impl Win64HomeLease {
 }
 impl Drop for Win64HomeLease {
     fn drop(&mut self) {
-        if !self.counted || self.home >= WIN64_HOME_LOADS.len() {
+        if (!self.counted && !self.runnable_counted) || self.home >= WIN64_HOME_LOADS.len() {
             return;
         }
         crate::arch::runtime::with_local_interrupts_masked(|| {
             let _guard = WIN64_LOAD_LOCK.lock();
             if self.pool_gen == WIN64_POOL_GEN.load(Ordering::Acquire) {
-                let cur = WIN64_HOME_LOADS[self.home].load(Ordering::Relaxed);
-                WIN64_HOME_LOADS[self.home].store(cur.saturating_sub(1), Ordering::Release);
+                if self.counted {
+                    let cur = WIN64_HOME_LOADS[self.home].load(Ordering::Relaxed);
+                    WIN64_HOME_LOADS[self.home].store(cur.saturating_sub(1), Ordering::Release);
+                    if self.burst_gen == WIN64_BURST_GEN.load(Ordering::Acquire) {
+                        let bcur = WIN64_BURST_LOADS[self.home].load(Ordering::Relaxed);
+                        WIN64_BURST_LOADS[self.home].store(bcur.saturating_sub(1), Ordering::Release);
+                    }
+                }
+                if self.runnable_counted {
+                    win64_enter_wait(self.home);
+                }
             }
         });
     }
@@ -390,45 +431,98 @@ pub(crate) fn reset_win64_worker_loads() {
     crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
         WIN64_POOL_GEN.fetch_add(1, Ordering::AcqRel);
+        WIN64_BURST_GEN.fetch_add(1, Ordering::AcqRel);
         WIN64_MAIN_HOME.store(usize::MAX, Ordering::Release);
-        WIN64_ASSIGN_SEQ.store(1, Ordering::Release);
+        WIN64_ASSIGN_SEQ_GEN.store(1, Ordering::Release);
+        WIN64_LAST_SPAWN_NS.store(0, Ordering::Release);
+        for slot in &WIN64_ASSIGN_SEQ {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &WIN64_BURST_LOADS {
+            slot.store(0, Ordering::Release);
+        }
         for slot in &WIN64_HOME_LOADS {
             slot.store(0, Ordering::Release);
         }
-        for slot in &WIN64_HOME_SEQ {
+        for slot in &WIN64_RUNNABLE_LOADS {
             slot.store(0, Ordering::Release);
         }
     });
 }
 
 pub(crate) fn register_win64_main_home(_tid: u64, home: usize) -> Win64HomeLease {
-    let pool_gen = crate::arch::runtime::with_local_interrupts_masked(|| {
+    let (pool_gen, burst_gen) = crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
         let next_gen = WIN64_POOL_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let next_burst = WIN64_BURST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         WIN64_MAIN_HOME.store(home, Ordering::Release);
-        WIN64_ASSIGN_SEQ.store(2, Ordering::Release);
+        WIN64_ASSIGN_SEQ_GEN.store(1, Ordering::Release);
+        WIN64_LAST_SPAWN_NS.store(0, Ordering::Release);
+        for slot in &WIN64_ASSIGN_SEQ {
+            slot.store(0, Ordering::Release);
+        }
+        for slot in &WIN64_BURST_LOADS {
+            slot.store(0, Ordering::Release);
+        }
         for slot in &WIN64_HOME_LOADS {
             slot.store(0, Ordering::Release);
         }
-        for slot in &WIN64_HOME_SEQ {
+        for slot in &WIN64_RUNNABLE_LOADS {
             slot.store(0, Ordering::Release);
         }
-        if home < WIN64_HOME_SEQ.len() {
-            WIN64_HOME_SEQ[home].store(1, Ordering::Release);
+        if home < WIN64_RUNNABLE_LOADS.len() {
+            WIN64_RUNNABLE_LOADS[home].store(1, Ordering::Release);
         }
-        next_gen
+        (next_gen, next_burst)
     });
-    // `main_home` gets its +1 base load directly in `pick_least_loaded_worker_lru`.
-    Win64HomeLease { home, pool_gen, counted: false }
+    Win64HomeLease { home, pool_gen, burst_gen, counted: false, runnable_counted: true }
+}
+
+pub(crate) fn win64_home_live_mask() -> (u64, u64) {
+    let mut live_mask = 0u64;
+    let mut run_mask = 0u64;
+    for c in 0..64 {
+        if WIN64_HOME_LOADS[c].load(Ordering::Relaxed) > 0 {
+            live_mask |= 1u64 << c;
+        }
+        if WIN64_RUNNABLE_LOADS[c].load(Ordering::Relaxed) > 0 {
+            run_mask |= 1u64 << c;
+        }
+    }
+    (live_mask, run_mask)
 }
 
 pub(crate) fn reserve_win64_worker_home(_tid: u64) -> Option<Win64HomeLease> {
     let _backend = children()?;
     let cpus = crate::browser_smp::homes().cpu_count();
     let allow_owner = !crate::desktop_window::scanout_exclusive();
-    let main_home = WIN64_MAIN_HOME.load(Ordering::Acquire);
-    let (home, pool_gen) = crate::arch::runtime::with_local_interrupts_masked(|| {
+    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
+    let (home, pool_gen, burst_gen) = crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
+        let main_home = WIN64_MAIN_HOME.load(Ordering::Acquire);
+        let prev_spawn = WIN64_LAST_SPAWN_NS.load(Ordering::Relaxed);
+        // After a sustained quiet gap (>5 s since last CreateThread) with no
+        // actively running workers, start a fresh burst epoch so dormant helper
+        // threads from earlier phases never skew a new compute pool off top P-cores,
+        // while live workers within an active phase still track exact 1:1 load
+        // and short-lived sequential threads immediately free their P-core on exit.
+        let quiet = prev_spawn == 0
+            || (now_ns != 0 && now_ns.saturating_sub(prev_spawn) > 5_000_000_000);
+        if quiet {
+            let limit = cpus.min(WIN64_RUNNABLE_LOADS.len());
+            let any_worker_runnable = (0..limit)
+                .any(|c| c != main_home && WIN64_RUNNABLE_LOADS[c].load(Ordering::Relaxed) > 0);
+            if !any_worker_runnable {
+                WIN64_BURST_GEN.fetch_add(1, Ordering::AcqRel);
+                WIN64_ASSIGN_SEQ_GEN.store(1, Ordering::Release);
+                for slot in &WIN64_ASSIGN_SEQ {
+                    slot.store(0, Ordering::Release);
+                }
+                for slot in &WIN64_BURST_LOADS {
+                    slot.store(0, Ordering::Release);
+                }
+            }
+        }
         let picked = crate::thread_affinity::pick_least_loaded_worker_lru(
             cpus,
             0,
@@ -436,17 +530,22 @@ pub(crate) fn reserve_win64_worker_home(_tid: u64) -> Option<Win64HomeLease> {
             allow_owner,
             false,
             crate::arch::runtime::cpu_performance_rank,
-            |c| WIN64_HOME_LOADS[c].load(Ordering::Relaxed),
-            |c| WIN64_HOME_SEQ[c].load(Ordering::Relaxed),
+            |cpu| WIN64_BURST_LOADS[cpu].load(Ordering::Relaxed),
+            |cpu| WIN64_ASSIGN_SEQ[cpu].load(Ordering::Relaxed),
         )?;
+        let seq = WIN64_ASSIGN_SEQ_GEN.fetch_add(1, Ordering::AcqRel);
+        WIN64_ASSIGN_SEQ[picked].store(seq, Ordering::Release);
+        WIN64_LAST_SPAWN_NS.store(now_ns, Ordering::Release);
+        let bcur = WIN64_BURST_LOADS[picked].load(Ordering::Relaxed);
+        WIN64_BURST_LOADS[picked].store(bcur.saturating_add(1), Ordering::Release);
         let cur = WIN64_HOME_LOADS[picked].load(Ordering::Relaxed);
         WIN64_HOME_LOADS[picked].store(cur.saturating_add(1), Ordering::Release);
-        let seq = WIN64_ASSIGN_SEQ.fetch_add(1, Ordering::Relaxed);
-        WIN64_HOME_SEQ[picked].store(seq, Ordering::Release);
+        WIN64_RUNNABLE_LOADS[picked].fetch_add(1, Ordering::AcqRel);
         let pool_gen = WIN64_POOL_GEN.load(Ordering::Acquire);
-        Some((picked, pool_gen))
+        let burst_gen = WIN64_BURST_GEN.load(Ordering::Acquire);
+        Some((picked, pool_gen, burst_gen))
     })?;
-    Some(Win64HomeLease { home, pool_gen, counted: true })
+    Some(Win64HomeLease { home, pool_gen, burst_gen, counted: true, runnable_counted: true })
 }
 
 pub(crate) fn with_win64_creation_home<R>(home: Option<usize>, f: impl FnOnce() -> R) -> R {
@@ -814,9 +913,13 @@ fn setup(boot: Boot) -> Started {
     crate::native_virtio_audio::probe_engine_guard();
     stage("browser-owner");
     let route = crate::browser_services::network_config(route);
-    let http = require(crate::browser_http::Channel::launch(host, device, route,
-        require(crate::thread_affinity::Placement::new(crate::browser_smp::homes().cpu_count(),
-            current_scheduler().target().cpu().unwrap_or(0)).ok_or("HTTP placement")).worker(1)));
+    let http_home = crate::thread_affinity::background_service_home(
+        crate::browser_smp::homes().cpu_count(),
+        current_scheduler().target().cpu().unwrap_or(0),
+        1,
+        crate::arch::runtime::cpu_performance_rank,
+    );
+    let http = require(crate::browser_http::Channel::launch(host, device, route, http_home));
     let (desktop_width,desktop_height)=(display.info().width(),display.info().height());
 
     let mut desktop = require(aluminos_desktop::Desktop::new(desktop_width,desktop_height));
@@ -1256,7 +1359,13 @@ pub unsafe fn run(
             let next_deadline = if wifi.as_ref().is_some_and(|device| device.association.is_some() || device.scanning()) {
                 // Keep >= 4 ms so CPU 0 can enter deep C10 (>= 3 ms threshold);
                 // relax further to 10 ms under exclusive fullscreen scanout.
-                let poll_ns = if crate::desktop_window::scanout_exclusive() { 10_000_000 } else { 4_000_000 };
+                let poll_ns = if crate::desktop_window::scanout_exclusive()
+                    || crate::win64_runtime::status_summary().0
+                {
+                    10_000_000
+                } else {
+                    4_000_000
+                };
                 let receive_poll = host.now_ns().saturating_add(poll_ns);
                 Some(next_deadline.map_or(receive_poll, |due| due.min(receive_poll)))
             } else { next_deadline };
