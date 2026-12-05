@@ -753,9 +753,20 @@ pub(crate) fn cpu_performance_tier(cpu: usize) -> u8 {
     super::hwp::performance_tier(cpu)
 }
 
+/// Composite per-core rank `(tier << 8) | highest_perf` (ITMT Favored Core aware).
+#[cfg(not(test))]
+pub(crate) fn cpu_performance_rank(cpu: usize) -> u16 {
+    super::hwp::performance_rank(cpu)
+}
+
 #[cfg(test)]
 pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
     2
+}
+
+#[cfg(test)]
+pub(crate) fn cpu_performance_rank(cpu: usize) -> u16 {
+    u16::from(cpu_performance_tier(cpu)) << 8
 }
 
 /// Switch CPU HWP between Normal (desktop/CPU benchmarks) and Fullscreen GPU-Priority.

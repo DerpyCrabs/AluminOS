@@ -33,6 +33,12 @@ impl From<&'static str> for Error {
         Self::Input(message)
     }
 }
+pub(crate) fn is_recoverable_table_growth(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Input(msg) if crate::boot_store::is_recoverable_table_growth_msg(msg)
+    )
+}
 #[path = "owned_ranges.rs"]
 mod owned_ranges;
 #[path = "mapping_owner.rs"]
@@ -96,17 +102,46 @@ impl Active {
         Ok(())
     }
 
+    fn poison_tables(&mut self) {
+        // Never drop OwnedTables (and its heap metadata) under MappingGuard.
+        if let Some(tables) = self._tables.take() {
+            core::mem::forget(tables);
+        }
+    }
+
     pub(crate) fn swap_extent_buffers(
         &mut self,
         buffers: boot_store::PreparedExtentBuffers,
-    ) -> Result<boot_store::PreparedExtentBuffers, Error> {
-        let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
+    ) -> Result<boot_store::PreparedExtentBuffers, (Error, boot_store::PreparedExtentBuffers)> {
+        if !self.tables_healthy() {
+            return Err(("x86 mapping owner poisoned".into(), buffers));
+        }
+        let Some(tables) = self._tables.as_mut() else {
+            return Err(("x86 mapping owner poisoned".into(), buffers));
+        };
+        let boot_store::PreparedExtentBuffers {
+            owned_extents,
+            owned_by_phys,
+            store,
+            publication,
+        } = buffers;
         let (owned_extents, owned_by_phys) =
-            tables.swap_extent_buffers(buffers.owned_extents, buffers.owned_by_phys);
-        let store = tables
-            .swap_store_extent_buffer(buffers.store)
-            .map_err(|_| "x86 store extent buffer swap")?;
-        let publication = self.publication.swap_extent_buffer(buffers.publication);
+            tables.swap_extent_buffers(owned_extents, owned_by_phys);
+        let store = match tables.swap_store_extent_buffer(store) {
+            Ok(old) => old,
+            Err(_) => {
+                return Err((
+                    "x86 store extent buffer swap".into(),
+                    boot_store::PreparedExtentBuffers {
+                        owned_extents,
+                        owned_by_phys,
+                        store: boot_store::empty_extents(),
+                        publication,
+                    },
+                ));
+            }
+        };
+        let publication = self.publication.swap_extent_buffer(publication);
         Ok(boot_store::PreparedExtentBuffers {
             owned_extents,
             owned_by_phys,
@@ -117,24 +152,49 @@ impl Active {
 
     pub(crate) fn attach_table_chunk(
         &mut self,
-        chunk: boot_store::PreparedTableChunk,
-    ) -> Result<usize, Error> {
-        self.verify_table_chunk(&chunk)?;
+        mut chunk: boot_store::PreparedTableChunk,
+    ) -> Result<usize, (Error, Option<boot_store::PreparedTableChunk>)> {
+        if let Err(error) = self.verify_table_chunk(&chunk) {
+            return Err((error, Some(chunk)));
+        }
+        if !self.tables_healthy() {
+            return Err(("x86 mapping owner poisoned".into(), Some(chunk)));
+        }
+        if self.extent_count() >= self.extent_capacity() {
+            return Err(("x86 table extent capacity full".into(), Some(chunk)));
+        }
         let pub_extent = chunk.publication_extent();
+        let lease = chunk.detach_lease();
         let previous = self.report;
-        let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
+        let Some(tables) = self._tables.as_mut() else {
+            chunk.reattach_lease(lease);
+            return Err(("x86 mapping owner poisoned".into(), Some(chunk)));
+        };
         let new_cap = match tables.attach_extent(chunk) {
-            Ok(cap) => cap,
+            Ok(cap) => {
+                lease.commit_permanent();
+                cap
+            }
             Err(error) => {
                 if !tables.is_healthy() {
-                    self._tables = None;
+                    lease.commit_permanent();
+                    self.poison_tables();
+                    return Err((Error::Tables("x86 table extent attach", error, previous), None));
                 }
-                return Err(Error::Tables("x86 table extent attach", error, previous));
+                let recovered =
+                    boot_store::PreparedTableChunk::from_publication_and_lease(pub_extent, lease);
+                return Err((
+                    Error::Tables("x86 table extent attach", error, previous),
+                    Some(recovered),
+                ));
             }
         };
         if self.publication.attach_extent(pub_extent).is_err() {
-            self._tables = None;
-            return Err("x86 publication extent attach failed; owner poisoned".into());
+            self.poison_tables();
+            return Err((
+                "x86 publication extent attach failed; owner poisoned".into(),
+                None,
+            ));
         }
         Ok(new_cap)
     }
@@ -309,7 +369,7 @@ impl Active {
         }) };
         let report=match published {
             Ok(report)=>report,
-            Err(_)=>{self._tables=None;return Err("x86 publication failed; owner poisoned".into());}
+            Err(_)=>{self.poison_tables();return Err("x86 publication failed; owner poisoned".into());}
         };
         let completed=(||->Result<(),Error>{
             let after = if mapping.kind() == MemoryKind::Normal {
@@ -327,7 +387,7 @@ impl Active {
                 .map_err(|_|Error::from("x86 extension root changed; owner poisoned"))
         })();
         if let Err(error)=completed {
-            self._tables=None;return Err(error);
+            self.poison_tables();return Err(error);
         }
         self.report = report;
         Ok(report)

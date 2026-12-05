@@ -1,5 +1,5 @@
 //! Additional builtin Win64 entry points used by Cyberpunk 2077.
-#![allow(non_snake_case)]
+#![allow(non_snake_case, dead_code)]
 use crate::{
     arch::win64::{call_win64_callback, win64_fn, with_kernel_gs},
     win64_crypto::*,
@@ -450,8 +450,14 @@ fn GetLogicalProcessorInformationEx(relation: u32, buf: u64, length: u64) -> u32
     let mut p = buf;
     if cores {
         for i in 0..n {
+            let eff = match crate::arch::runtime::cpu_performance_rank(i) >> 8 {
+                3.. => 2u8,
+                2 => 1u8,
+                _ => 0u8,
+            };
             put(p, 0u32);
             put(p + 4, 48u32);
+            put(p + 9, eff);
             put(p + 30, 1u16);
             put(p + 32, 1u64 << (i % 64));
             put(p + 40, (i / 64) as u16);
@@ -705,7 +711,8 @@ fn FreeEnvironmentStringsW(p: u64) -> u32 {
 fn SetEnvironmentVariableW(name: u64, value: u64) -> u32 {
     kernel(|_| {
         let Some(key) = wide(name) else { return 0 };
-        if key.is_empty() || key.contains('=') {
+        // Windows per-drive current directory variables start with '=' (e.g. "=C:").
+        if key.is_empty() || key[1..].contains('=') {
             return 0;
         }
         let val = if value == 0 {
@@ -1184,8 +1191,11 @@ fn RtlPcToFileHeader(pc: u64, out: u64) -> u64 {
 fn GetProcessId(_handle: u64) -> u32 {
     rt::pid()
 }
-fn TerminateProcess(_handle: u64, code: u32) -> u32 {
-    rt::exit(code)
+fn TerminateProcess(handle: u64, code: u32) -> u32 {
+    if handle == u64::MAX {
+        rt::exit(code)
+    }
+    1
 }
 fn RaiseFailFastException(_record: u64, _context: u64, _flags: u32) {
     rt::exit(1)
@@ -1349,6 +1359,18 @@ fn CoCreateInstance(class: u64, _outer: u64, _ctx: u32, _iid: u64, out: u64) -> 
             if obj != 0 {
                 put(out, obj);
                 return 0; // S_OK
+            }
+        }
+        if let Some(res) = crate::win64_audio::try_co_create_instance(clsid, get::<[u8; 16]>(_iid)) {
+            match res {
+                Ok(obj) => {
+                    put(out, obj);
+                    return 0;
+                }
+                Err(hr) => {
+                    put(out, 0u64);
+                    return hr;
+                }
             }
         }
     }
@@ -1889,9 +1911,116 @@ fn ReadConsoleW(handle: u64, _buf: u64, _size: u32, count: u64, _control: u64) -
     }
     fail(6)
 }
-fn OpenFileMappingW(_access: u32, _inherit: u32, _name: u64) -> u64 {
-    fail(2);
+fn OpenFileMappingW(_access: u32, _inherit: u32, name: u64) -> u64 {
+    let h = kernel(|_| wide(name).map_or(0, |n| rt::open_file_mapping(&n)));
+    if h == 0 {
+        fail(2);
+    }
+    h
+}
+fn OpenFileMappingA(_access: u32, _inherit: u32, name: u64) -> u64 {
+    let h = kernel(|_| ansi(name).map_or(0, |n| rt::open_file_mapping(&n)));
+    if h == 0 {
+        fail(2);
+    }
+    h
+}
+fn MapViewOfFileEx(handle: u64, access: u32, off_hi: u32, off_lo: u32, bytes: usize, _base: u64) -> u64 {
+    rt::map_view_of_file(handle, access, off_hi, off_lo, bytes)
+}
+fn RemoveDirectoryA(path: u64) -> u32 {
+    if kernel(|_| ansi(path).is_some_and(|p| rt::remove_directory(&p))) {
+        1
+    } else {
+        fail(5)
+    }
+}
+fn GetShortPathNameA(long_path: u64, short_path: u64, cch: u32) -> u32 {
+    let Some(text) = kernel(|_| ansi(long_path)) else {
+        return fail(87);
+    };
+    let len = text.len() as u32;
+    if short_path == 0 || cch <= len {
+        return len + 1;
+    }
+    write_ansi(&text, short_path, cch);
+    len
+}
+fn VirtualAllocEx(_proc: u64, addr: u64, size: usize, alloc_type: u32, protect: u32) -> u64 {
+    rt::virtual_alloc(addr, size, alloc_type, protect)
+}
+fn VirtualFreeEx(_proc: u64, addr: u64, size: usize, free_type: u32) -> u32 {
+    rt::virtual_free(addr, size, free_type) as u32
+}
+fn VirtualProtectEx(_proc: u64, addr: u64, size: usize, new_protect: u32, old_protect: u64) -> u32 {
+    rt::virtual_protect(addr, size, new_protect, old_protect as *mut u32) as u32
+}
+fn VirtualQueryEx(_proc: u64, addr: u64, out: u64, len: usize) -> usize {
+    rt::virtual_query(addr, out, len)
+}
+fn GetSystemTimeAdjustment(adj: u64, inc: u64, disabled: u64) -> u32 {
+    put(adj, 156_250u32);
+    put(inc, 156_250u32);
+    put(disabled, 1u32);
+    1
+}
+fn GetThreadLocale() -> u32 {
+    0x0409
+}
+fn IsDBCSLeadByteEx(_codepage: u32, _ch: u8) -> u32 {
     0
+}
+fn CheckTokenMembership(_token: u64, _sid: u64, is_member: u64) -> u32 {
+    put(is_member, 0u32);
+    1
+}
+fn GetAclInformation(_acl: u64, info: u64, len: u32, class: u32) -> u32 {
+    if info == 0 {
+        return fail(87);
+    }
+    if class == 2 && len >= 12 {
+        put(info, [0u32, 8u32, 0u32]); // AclSizeInformation: AceCount=0, BytesInUse=8, BytesFree=0
+        1
+    } else if class == 1 && len >= 4 {
+        put(info, 2u32); // AclRevisionInformation: ACL_REVISION
+        1
+    } else {
+        fail(87)
+    }
+}
+fn CreateHardLinkA(dst: u64, src: u64, _sec: u64) -> u32 {
+    let ok = kernel(|teb| {
+        let (Some(s), Some(d)) = (ansi(src), ansi(dst)) else {
+            return false;
+        };
+        rt::copy_file(teb, &s, &d, true) != 0
+    });
+    if ok { 1 } else { fail(5) }
+}
+fn LookupAccountSidA(
+    _sys: u64,
+    _sid: u64,
+    name: u64,
+    cch_name: u64,
+    domain: u64,
+    cch_domain: u64,
+    pe_use: u64,
+) -> u32 {
+    let want_name = "aluminos";
+    let want_dom = "ALUMINOS";
+    let cap_n = get::<u32>(cch_name).unwrap_or(0);
+    let cap_d = get::<u32>(cch_domain).unwrap_or(0);
+    if cap_n <= want_name.len() as u32 || cap_d <= want_dom.len() as u32 {
+        put(cch_name, (want_name.len() + 1) as u32);
+        put(cch_domain, (want_dom.len() + 1) as u32);
+        return fail(122);
+    }
+    write_ansi(want_name, name, cap_n);
+    write_ansi(want_dom, domain, cap_d);
+    put(cch_name, want_name.len() as u32);
+    put(cch_domain, want_dom.len() as u32);
+    put(pe_use, 1u32); // SidTypeUser
+    1
 }
 fn OpenThread(_access: u32, _inherit: u32, _tid: u32) -> u64 {
     fail(50);
@@ -2026,6 +2155,7 @@ static LOOPBACK: spin::Mutex<LoopbackSockets> = spin::Mutex::new(LoopbackSockets
 
 pub(crate) fn reset_process_state() {
     *LOOPBACK.lock() = LoopbackSockets::new(0);
+    *CLIPBOARD.lock() = ClipboardState::new();
 }
 
 fn with_sockets<R>(f: impl FnOnce(&mut LoopbackSockets) -> R) -> R {
@@ -2596,6 +2726,16 @@ fixed_result!(1;
     VerifyVersionInfoW(_a, _b, _c),
     IsValidLocale(_a, _b),
     SetupDiDestroyDeviceInfoList(_a),
+    VirtualLock(_a, _b),
+    VirtualUnlock(_a, _b),
+    RtlAddFunctionTable(_a, _b, _c),
+    DisconnectNamedPipe(_a),
+    SetSystemTime(_a),
+    AddAccessAllowedAceEx(_a, _b, _c, _d, _e),
+    AddAce(_a, _b, _c, _d, _e),
+    SetTokenInformation(_a, _b, _c, _d),
+    ReportEventA(_a, _b, _c, _d, _e, _f, _g, _h, _i),
+    RegisterEventSourceA(_a, _b),
 );
 fixed_result!(0;
     GlobalUnlock(_a),
@@ -2612,9 +2752,6 @@ fixed_result!(0;
     HidD_GetProductString(_a, _b, _c),
     HidD_GetSerialNumberString(_a, _b, _c),
     HidD_SetFeature(_a, _b, _c),
-    IsClipboardFormatAvailable(_a),
-    GetClipboardData(_a),
-    SetClipboardData(_a, _b),
     DwmExtendFrameIntoClientArea(_a, _b),
     DwmFlush(),
     DwmSetWindowAttribute(_a, _b, _c, _d),
@@ -2651,14 +2788,93 @@ fixed_result!(fail(50) as u64;
     WTSQuerySessionInformationW(_a, _b, _c, _d, _e),
 );
 fixed_result!(fail(50) as u64;
-    CreateProcessW(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
-    OpenClipboard(_a),
-    EmptyClipboard(),
-    CloseClipboard(),
-    RegisterClipboardFormatW(_a),
     RegisterDeviceNotificationW(_a, _b, _c),
     UnregisterDeviceNotification(_a),
+    CreateProcessW(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
 );
+
+struct ClipboardState {
+    open: bool,
+    formats: BTreeMap<u32, u64>,
+    registered: BTreeMap<String, u32>,
+    next_format: u32,
+}
+impl ClipboardState {
+    const fn new() -> Self {
+        Self {
+            open: false,
+            formats: BTreeMap::new(),
+            registered: BTreeMap::new(),
+            next_format: 0xC000,
+        }
+    }
+}
+static CLIPBOARD: spin::Mutex<ClipboardState> = spin::Mutex::new(ClipboardState::new());
+
+win64_fn! {
+fn OpenClipboard(_hwnd: u64) -> u64 {
+    kernel(|_| {
+        CLIPBOARD.lock().open = true;
+        1
+    })
+}
+fn CloseClipboard() -> u64 {
+    kernel(|_| {
+        CLIPBOARD.lock().open = false;
+        1
+    })
+}
+fn EmptyClipboard() -> u64 {
+    kernel(|_| {
+        let mut cb = CLIPBOARD.lock();
+        if !cb.open {
+            return fail(1418) as u64; // ERROR_CLIPBOARD_NOT_OPEN
+        }
+        cb.formats.clear();
+        1
+    })
+}
+fn SetClipboardData(format: u32, hmem: u64) -> u64 {
+    kernel(|_| {
+        let mut cb = CLIPBOARD.lock();
+        if !cb.open {
+            return fail(1418) as u64;
+        }
+        if hmem != 0 {
+            cb.formats.insert(format, hmem);
+        }
+        hmem
+    })
+}
+fn GetClipboardData(format: u32) -> u64 {
+    kernel(|_| {
+        let cb = CLIPBOARD.lock();
+        cb.formats.get(&format).copied().unwrap_or(0)
+    })
+}
+fn IsClipboardFormatAvailable(format: u32) -> u64 {
+    kernel(|_| u64::from(CLIPBOARD.lock().formats.contains_key(&format)))
+}
+fn RegisterClipboardFormatW(name: u64) -> u64 {
+    kernel(|_| {
+        let Some(text) = wide(name) else {
+            return fail(87) as u64;
+        };
+        if text.is_empty() {
+            return fail(87) as u64;
+        }
+        let key = text.to_ascii_lowercase();
+        let mut cb = CLIPBOARD.lock();
+        if let Some(&id) = cb.registered.get(&key) {
+            return u64::from(id);
+        }
+        let id = cb.next_format;
+        cb.next_format = cb.next_format.saturating_add(1).min(0xFFFF);
+        cb.registered.insert(key, id);
+        u64::from(id)
+    })
+}
+}
 fixed_result!({fail(50); u64::MAX};
     CreateToolhelp32Snapshot(_a, _b),
 );
@@ -2700,6 +2916,8 @@ fixed_result!({WSASetLastError(10050);u64::MAX};
 fixed_result!({WSASetLastError(10050);0};
     gethostbyaddr(_a, _b, _c),
     gethostbyname(_a),
+    getprotobyname(_a),
+    getprotobynumber(_a),
 );
 
 fixed_result!(fail(50) as u64;
@@ -2814,6 +3032,49 @@ fixed_result!(0;
     ldap_get_values_len(_a, _b, _c),
     ldap_msgfree(_a),
     ldap_value_free_len(_a),
+    ldap_unbind(_a),
+    ldap_bind(_a, _b, _c, _d),
+    ldap_result(_a, _b, _c, _d, _e),
+    ldap_search_st(_a, _b, _c, _d, _e, _f, _g, _h),
+    ldap_start_tls_sA(_a, _b, _c, _d, _e),
+    ldap_get_option(_a, _b, _c),
+    ldap_sasl_bind_sA(_a, _b, _c, _d, _e, _f, _g),
+    CreateFiberEx(_a, _b, _c, _d, _e),
+    EnumSystemLocalesA(_a, _b),
+    GetNLSVersionEx(_a, _b, _c),
+    CallNamedPipeA(_a, _b, _c, _d, _e, _f, _g),
+    EnumResourceLanguagesA(_a, _b, _c, _d, _e),
+    CreateProcessAsUserA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k),
+    GetAce(_a, _b, _c),
+    TranslateNameA(_a, _b, _c, _d, _e),
+    DeleteSecurityContext(_a),
+    FreeContextBuffer(_a),
+    FreeCredentialsHandle(_a),
+    EnterSynchronizationBarrier(_a, _b),
+);
+win64_fn! {
+fn CreateRestrictedToken(
+    existing: u64, _flags: u32, _disable_cnt: u32, _disable_sids: u64,
+    _del_priv_cnt: u32, _del_privs: u64, _restrict_cnt: u32, _restrict_sids: u64,
+    new_token: u64,
+) -> u32 {
+    if new_token == 0 { return fail(87); }
+    put(new_token, if existing != 0 { existing } else { 0x7001u64 });
+    1
+}
+}
+fixed_result!(1;
+    CreateTimerQueueTimer(_a, _b, _c, _d, _e, _f, _g),
+    InitializeSynchronizationBarrier(_a, _b, _c),
+);
+fixed_result!(0x4500_0001u64;
+    CreateTimerQueue(),
+);
+fixed_result!(0x8009_0302u64; // SEC_E_UNSUPPORTED_FUNCTION
+    AcceptSecurityContext(_a, _b, _c, _d, _e, _f, _g, _h, _i),
+    AcquireCredentialsHandleA(_a, _b, _c, _d, _e, _f, _g, _h, _i),
+    InitializeSecurityContextA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l),
+    QuerySecurityContextToken(_a, _b),
 );
 fixed_result!({fail(50); u64::MAX};
     IcmpCreateFile(),
@@ -2867,10 +3128,10 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::OpenSCManagerA => OpenSCManagerA as *const (),
         Cp2077Api::OpenServiceA => OpenServiceA as *const (),
         Cp2077Api::QueryServiceStatus => QueryServiceStatus as *const (),
-        Cp2077Api::RegEnumKeyExA => RegEnumKeyExA as *const (),
-        Cp2077Api::RegGetValueA => RegGetValueA as *const (),
-        Cp2077Api::RegGetValueW => RegGetValueW as *const (),
-        Cp2077Api::RegQueryInfoKeyA => RegQueryInfoKeyA as *const (),
+        Cp2077Api::RegEnumKeyExA => crate::win64_registry::RegEnumKeyExA as *const (),
+        Cp2077Api::RegGetValueA => crate::win64_registry::RegGetValueA as *const (),
+        Cp2077Api::RegGetValueW => crate::win64_registry::RegGetValueW as *const (),
+        Cp2077Api::RegQueryInfoKeyA => crate::win64_registry::RegQueryInfoKeyA as *const (),
         Cp2077Api::RegisterEventSourceW => RegisterEventSourceW as *const (),
         Cp2077Api::ReportEventW => ReportEventW as *const (),
         Cp2077Api::StartServiceA => StartServiceA as *const (),
@@ -2970,6 +3231,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::FreeEnvironmentStringsA => FreeEnvironmentStringsA as *const (),
         Cp2077Api::FreeLibraryWhenCallbackReturns => FreeLibraryWhenCallbackReturns as *const (),
         Cp2077Api::GetConsoleCP => GetConsoleOutputCP as *const (),
+        Cp2077Api::GetComputerNameExW => GetComputerNameExW as *const (),
         Cp2077Api::GetCurrencyFormatEx => GetCurrencyFormatEx as *const (),
         Cp2077Api::GetCurrentProcessorNumber => GetCurrentProcessorNumber as *const (),
         Cp2077Api::GetDateFormatEx => GetDateFormatEx as *const (),
@@ -3011,6 +3273,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::LCMapStringEx => LCMapStringEx as *const (),
         Cp2077Api::LocaleNameToLCID => LocaleNameToLCID as *const (),
         Cp2077Api::LockFileEx => LockFileEx as *const (),
+        Cp2077Api::lstrlenW => lstrlenW as *const (),
         Cp2077Api::OpenEventA => OpenEventA as *const (),
         Cp2077Api::PeekConsoleInputA => PeekConsoleInputA as *const (),
         Cp2077Api::PostQueuedCompletionStatus => PostQueuedCompletionStatus as *const (),
@@ -3019,6 +3282,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::ReadConsoleA => ReadConsoleA as *const (),
         Cp2077Api::ReadConsoleInputA => ReadConsoleInputA as *const (),
         Cp2077Api::ReadConsoleInputW => ReadConsoleInputW as *const (),
+        Cp2077Api::ReadFileEx => ReadFileEx as *const (),
         Cp2077Api::ResolveLocaleName => ResolveLocaleName as *const (),
         Cp2077Api::RtlCaptureStackBackTrace => RtlCaptureStackBackTrace as *const (),
         Cp2077Api::SetConsoleTextAttribute => SetConsoleTextAttribute as *const (),
@@ -3037,6 +3301,7 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::UnlockFileEx => UnlockFileEx as *const (),
         Cp2077Api::VerifyVersionInfoA => VerifyVersionInfoW as *const (),
         Cp2077Api::WaitForThreadpoolTimerCallbacks => WaitForThreadpoolTimerCallbacks as *const (),
+        Cp2077Api::WriteFileEx => WriteFileEx as *const (),
         Cp2077Api::AcceptEx => AcceptEx as *const (),
         Cp2077Api::GetAcceptExSockaddrs => GetAcceptExSockaddrs as *const (),
         Cp2077Api::IdnToAscii => IdnToAscii as *const (),
@@ -3075,17 +3340,79 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::ldap_search_s => ldap_search_s as *const (),
         Cp2077Api::ldap_simple_bind_s => ldap_simple_bind_s as *const (),
         Cp2077Api::ldap_value_free_len => ldap_value_free_len as *const (),
-        Cp2077Api::WSASetLastError => WSASetLastError as *const (),
-        Cp2077Api::gethostname => gethostname as *const (),
-        Cp2077Api::WSAAddressToStringW => WSAAddressToStringW as *const (),
-        Cp2077Api::WSAIoctl => WSAIoctl as *const (),
-        Cp2077Api::WSARecv => WSARecv as *const (),
-        Cp2077Api::WSASend => WSASend as *const (),
-        Cp2077Api::WSASendDisconnect => WSASendDisconnect as *const (),
-        Cp2077Api::WSAStringToAddressW => WSAStringToAddressW as *const (),
-        Cp2077Api::freeaddrinfo => freeaddrinfo as *const (),
-        Cp2077Api::getaddrinfo => getaddrinfo as *const (),
-        Cp2077Api::getnameinfo => getnameinfo as *const (),
+        Cp2077Api::ldap_unbind => ldap_unbind as *const (),
+        Cp2077Api::ldap_bind => ldap_bind as *const (),
+        Cp2077Api::ldap_result => ldap_result as *const (),
+        Cp2077Api::ldap_search_st => ldap_search_st as *const (),
+        Cp2077Api::ldap_start_tls_sA => ldap_start_tls_sA as *const (),
+        Cp2077Api::ldap_get_option => ldap_get_option as *const (),
+        Cp2077Api::ldap_sasl_bind_sA => ldap_sasl_bind_sA as *const (),
+        Cp2077Api::AcceptSecurityContext => AcceptSecurityContext as *const (),
+        Cp2077Api::AcquireCredentialsHandleA => AcquireCredentialsHandleA as *const (),
+        Cp2077Api::DeleteSecurityContext => DeleteSecurityContext as *const (),
+        Cp2077Api::FreeContextBuffer => FreeContextBuffer as *const (),
+        Cp2077Api::FreeCredentialsHandle => FreeCredentialsHandle as *const (),
+        Cp2077Api::InitializeSecurityContextA => InitializeSecurityContextA as *const (),
+        Cp2077Api::QuerySecurityContextToken => QuerySecurityContextToken as *const (),
+        Cp2077Api::TranslateNameA => TranslateNameA as *const (),
+        Cp2077Api::CreateTimerQueue => CreateTimerQueue as *const (),
+        Cp2077Api::CreateTimerQueueTimer => CreateTimerQueueTimer as *const (),
+        Cp2077Api::EnumSystemLocalesEx => EnumSystemLocalesEx as *const (),
+        Cp2077Api::InitializeSynchronizationBarrier => InitializeSynchronizationBarrier as *const (),
+        Cp2077Api::EnterSynchronizationBarrier => EnterSynchronizationBarrier as *const (),
+        Cp2077Api::MapViewOfFileEx => MapViewOfFileEx as *const (),
+        Cp2077Api::OpenFileMappingA => OpenFileMappingA as *const (),
+        Cp2077Api::RemoveDirectoryA => RemoveDirectoryA as *const (),
+        Cp2077Api::GetShortPathNameA => GetShortPathNameA as *const (),
+        Cp2077Api::CreateHardLinkA => CreateHardLinkA as *const (),
+        Cp2077Api::VirtualLock => VirtualLock as *const (),
+        Cp2077Api::VirtualUnlock => VirtualUnlock as *const (),
+        Cp2077Api::VirtualAllocEx => VirtualAllocEx as *const (),
+        Cp2077Api::VirtualFreeEx => VirtualFreeEx as *const (),
+        Cp2077Api::VirtualProtectEx => VirtualProtectEx as *const (),
+        Cp2077Api::VirtualQueryEx => VirtualQueryEx as *const (),
+        Cp2077Api::CreateFiberEx => CreateFiberEx as *const (),
+        Cp2077Api::RtlAddFunctionTable => RtlAddFunctionTable as *const (),
+        Cp2077Api::GetSystemTimeAdjustment => GetSystemTimeAdjustment as *const (),
+        Cp2077Api::GetThreadLocale => GetThreadLocale as *const (),
+        Cp2077Api::IsDBCSLeadByteEx => IsDBCSLeadByteEx as *const (),
+        Cp2077Api::EnumSystemLocalesA => EnumSystemLocalesA as *const (),
+        Cp2077Api::GetNLSVersionEx => GetNLSVersionEx as *const (),
+        Cp2077Api::DisconnectNamedPipe => DisconnectNamedPipe as *const (),
+        Cp2077Api::CallNamedPipeA => CallNamedPipeA as *const (),
+        Cp2077Api::EnumResourceLanguagesA => EnumResourceLanguagesA as *const (),
+        Cp2077Api::SetSystemTime => SetSystemTime as *const (),
+        Cp2077Api::AddAccessAllowedAceEx => AddAccessAllowedAceEx as *const (),
+        Cp2077Api::AddAce => AddAce as *const (),
+        Cp2077Api::CheckTokenMembership => CheckTokenMembership as *const (),
+        Cp2077Api::CreateProcessAsUserA => CreateProcessAsUserA as *const (),
+        Cp2077Api::CreateRestrictedToken => CreateRestrictedToken as *const (),
+        Cp2077Api::GetAce => GetAce as *const (),
+        Cp2077Api::GetAclInformation => GetAclInformation as *const (),
+        Cp2077Api::LookupAccountSidA => LookupAccountSidA as *const (),
+        Cp2077Api::RegisterEventSourceA => RegisterEventSourceA as *const (),
+        Cp2077Api::ReportEventA => ReportEventA as *const (),
+        Cp2077Api::SetTokenInformation => SetTokenInformation as *const (),
+        Cp2077Api::getservbyname => crate::win64_winsock::getservbyname as *const (),
+        Cp2077Api::getservbyport => crate::win64_winsock::getservbyport as *const (),
+        Cp2077Api::WSACreateEvent => crate::win64_winsock::WSACreateEvent as *const (),
+        Cp2077Api::WSACloseEvent => crate::win64_winsock::WSACloseEvent as *const (),
+        Cp2077Api::WSAEventSelect => crate::win64_winsock::WSAEventSelect as *const (),
+        Cp2077Api::WSAEnumNetworkEvents => crate::win64_winsock::WSAEnumNetworkEvents as *const (),
+        Cp2077Api::WSAConnect => crate::win64_winsock::WSAConnect as *const (),
+        Cp2077Api::WSAAccept => crate::win64_winsock::WSAAccept as *const (),
+        Cp2077Api::WSADuplicateSocketA => crate::win64_winsock::WSADuplicateSocketA as *const (),
+        Cp2077Api::WSASetLastError => crate::win64_winsock::WSASetLastError as *const (),
+        Cp2077Api::gethostname => crate::win64_winsock::gethostname as *const (),
+        Cp2077Api::WSAAddressToStringW => crate::win64_winsock::WSAAddressToStringW as *const (),
+        Cp2077Api::WSAIoctl => crate::win64_winsock::WSAIoctl as *const (),
+        Cp2077Api::WSARecv => crate::win64_winsock::WSARecv as *const (),
+        Cp2077Api::WSASend => crate::win64_winsock::WSASend as *const (),
+        Cp2077Api::WSASendDisconnect => crate::win64_winsock::WSASendDisconnect as *const (),
+        Cp2077Api::WSAStringToAddressW => crate::win64_winsock::WSAStringToAddressW as *const (),
+        Cp2077Api::freeaddrinfo => crate::win64_winsock::freeaddrinfo as *const (),
+        Cp2077Api::getaddrinfo => crate::win64_winsock::getaddrinfo as *const (),
+        Cp2077Api::getnameinfo => crate::win64_winsock::getnameinfo as *const (),
         Cp2077Api::CancelIo => CancelIo as *const (),
         Cp2077Api::CancelIoEx => CancelIoEx as *const (),
         Cp2077Api::CopyFileW => CopyFileW as *const (),
@@ -3252,43 +3579,48 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
             SetupDiGetDeviceRegistryPropertyW as *const ()
         }
         Cp2077Api::NtQuerySystemInformation => NtQuerySystemInformation as *const (),
+        Cp2077Api::NtReadFile => NtReadFile as *const (),
+        Cp2077Api::NtWriteFile => NtWriteFile as *const (),
         Cp2077Api::RtlGetNtVersionNumbers => RtlGetNtVersionNumbers as *const (),
         Cp2077Api::RtlUnwind => rt::rtl_unwind_address() as *const (),
         Cp2077Api::CallNtPowerInformation => CallNtPowerInformation as *const (),
-        Cp2077Api::accept => accept as *const (),
-        Cp2077Api::bind => bind as *const (),
-        Cp2077Api::closesocket => closesocket as *const (),
-        Cp2077Api::connect => connect as *const (),
-        Cp2077Api::getpeername => getpeername as *const (),
-        Cp2077Api::getsockname => getsockname as *const (),
-        Cp2077Api::getsockopt => getsockopt as *const (),
-        Cp2077Api::htonl => htonl as *const (),
-        Cp2077Api::htons => htons as *const (),
-        Cp2077Api::ioctlsocket => ioctlsocket as *const (),
-        Cp2077Api::inet_addr => inet_addr as *const (),
-        Cp2077Api::inet_ntoa => inet_ntoa as *const (),
-        Cp2077Api::listen => listen as *const (),
-        Cp2077Api::ntohl => htonl as *const (),
-        Cp2077Api::ntohs => htons as *const (),
-        Cp2077Api::recv => recv as *const (),
-        Cp2077Api::recvfrom => recvfrom as *const (),
-        Cp2077Api::select => select as *const (),
-        Cp2077Api::send => send as *const (),
-        Cp2077Api::sendto => sendto as *const (),
-        Cp2077Api::setsockopt => setsockopt as *const (),
-        Cp2077Api::shutdown => shutdown as *const (),
-        Cp2077Api::socket => socket as *const (),
-        Cp2077Api::gethostbyaddr => gethostbyaddr as *const (),
-        Cp2077Api::gethostbyname => gethostbyname as *const (),
-        Cp2077Api::WSAGetLastError => WSAGetLastError as *const (),
-        Cp2077Api::WSAStartup => WSAStartup as *const (),
-        Cp2077Api::WSACleanup => WSACleanup as *const (),
-        Cp2077Api::__WSAFDIsSet => __WSAFDIsSet as *const (),
-        Cp2077Api::WSARecvFrom => WSARecvFrom as *const (),
-        Cp2077Api::WSASendTo => WSASendTo as *const (),
-        Cp2077Api::WSASocketW => WSASocketW as *const (),
-        Cp2077Api::inet_ntop => inet_ntop as *const (),
-        Cp2077Api::inet_pton => inet_pton as *const (),
+        Cp2077Api::accept => crate::win64_winsock::accept as *const (),
+        Cp2077Api::bind => crate::win64_winsock::bind as *const (),
+        Cp2077Api::closesocket => crate::win64_winsock::closesocket as *const (),
+        Cp2077Api::connect => crate::win64_winsock::connect as *const (),
+        Cp2077Api::getpeername => crate::win64_winsock::getpeername as *const (),
+        Cp2077Api::getsockname => crate::win64_winsock::getsockname as *const (),
+        Cp2077Api::getsockopt => crate::win64_winsock::getsockopt as *const (),
+        Cp2077Api::htonl => crate::win64_winsock::htonl as *const (),
+        Cp2077Api::htons => crate::win64_winsock::htons as *const (),
+        Cp2077Api::ioctlsocket => crate::win64_winsock::ioctlsocket as *const (),
+        Cp2077Api::inet_addr => crate::win64_winsock::inet_addr as *const (),
+        Cp2077Api::inet_ntoa => crate::win64_winsock::inet_ntoa as *const (),
+        Cp2077Api::listen => crate::win64_winsock::listen as *const (),
+        Cp2077Api::ntohl => crate::win64_winsock::ntohl as *const (),
+        Cp2077Api::ntohs => crate::win64_winsock::ntohs as *const (),
+        Cp2077Api::recv => crate::win64_winsock::recv as *const (),
+        Cp2077Api::recvfrom => crate::win64_winsock::recvfrom as *const (),
+        Cp2077Api::select => crate::win64_winsock::select as *const (),
+        Cp2077Api::send => crate::win64_winsock::send as *const (),
+        Cp2077Api::sendto => crate::win64_winsock::sendto as *const (),
+        Cp2077Api::setsockopt => crate::win64_winsock::setsockopt as *const (),
+        Cp2077Api::shutdown => crate::win64_winsock::shutdown as *const (),
+        Cp2077Api::socket => crate::win64_winsock::socket as *const (),
+        Cp2077Api::gethostbyaddr => crate::win64_winsock::gethostbyaddr as *const (),
+        Cp2077Api::gethostbyname => crate::win64_winsock::gethostbyname as *const (),
+        Cp2077Api::getprotobyname => getprotobyname as *const (),
+        Cp2077Api::getprotobynumber => getprotobynumber as *const (),
+        Cp2077Api::WSAGetLastError => crate::win64_winsock::WSAGetLastError as *const (),
+        Cp2077Api::WSAStartup => crate::win64_winsock::WSAStartup as *const (),
+        Cp2077Api::WSACleanup => crate::win64_winsock::WSACleanup as *const (),
+        Cp2077Api::__WSAFDIsSet => crate::win64_winsock::__WSAFDIsSet as *const (),
+        Cp2077Api::WSARecvFrom => crate::win64_winsock::WSARecvFrom as *const (),
+        Cp2077Api::WSASendTo => crate::win64_winsock::WSASendTo as *const (),
+        Cp2077Api::WSASocketA => crate::win64_winsock::WSASocketA as *const (),
+        Cp2077Api::WSASocketW => crate::win64_winsock::WSASocketW as *const (),
+        Cp2077Api::inet_ntop => crate::win64_winsock::inet_ntop as *const (),
+        Cp2077Api::inet_pton => crate::win64_winsock::inet_pton as *const (),
         Cp2077Api::timeGetDevCaps => timeGetDevCaps as *const (),
         Cp2077Api::HidD_FreePreparsedData => HidD_FreePreparsedData as *const (),
         Cp2077Api::HidD_GetAttributes => HidD_GetAttributes as *const (),
@@ -3340,6 +3672,11 @@ pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
         Cp2077Api::AvSetMmThreadCharacteristicsA => AvSetMmThreadCharacteristicsA as *const (),
         Cp2077Api::AvSetMmThreadCharacteristicsW => AvSetMmThreadCharacteristicsW as *const (),
         Cp2077Api::AvSetMmThreadPriority => AvSetMmThreadPriority as *const (),
+        Cp2077Api::ProcessPrng => ProcessPrng as *const (),
+        other => match crate::win64_firefox::resolve(other) {
+            Some(ptr) => ptr,
+            None => unreachable!("unhandled Cp2077Api variant: {other:?}"),
+        },
     };
     handler as u64
 }

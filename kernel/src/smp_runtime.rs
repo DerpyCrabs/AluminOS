@@ -98,6 +98,17 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
         let result=require(scheduler.run(1));
         service.after_run();
         if let RunResult::Idle{next_deadline}=result && observed_all && !STOP.load(Ordering::Acquire) {
+            let cpus = s.homes.cpu_count();
+            if cpus >= 4 && cpu < cpus - 1 && crate::arch::smp::active_compute_cpu_count() <= 1 {
+                if frames.take_scrub_wake() || crate::win64_runtime::take_va_cache_scrub_wake() {
+                    notify_home(cpus - 1);
+                }
+            }
+            if frames.try_background_scrub_2m(cpu, cpus)
+                || crate::win64_runtime::try_background_scrub_va_cache(cpu, cpus)
+            {
+                continue;
+            }
             idle_wait(cpu, host, || { require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed)); });
         }
     }
@@ -145,6 +156,7 @@ pub(crate) fn stop_joined(){
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
         core::hint::spin_loop();
     }
+    crate::frame_owner::Frames::drain_prezero_pool();
 }
 
 pub(crate) fn epoch()->u64{state().domain.epoch(0)}

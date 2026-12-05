@@ -433,19 +433,24 @@ impl BrowserOwner {
         // Admit page work after retiring the previous composition and before
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
-        // When a native fullscreen window occludes every browser/shell view,
-        // throttle the Skia renderer pump to 0.5 Hz so occluded tabs do not
-        // contend with the fullscreen app for GPU contexts or PL1 power while
-        // still draining IPC/release/shutdown messages without deadlocking.
+        // When a native fullscreen window occludes every browser/shell view, or
+        // when a foreground Win64 application is executing with no browser user
+        // input for >= 2 s, throttle background Skia tab repaints so idle caret
+        // blinks do not wake CPU 0, WebContent, and the Intel GPU out of C10/RC6
+        // while still draining IPC/release/shutdown messages without deadlocking.
         if self.gpu.is_some() {
+            let now = self.host.now_ns();
+            let bg_throttled = background_browser_throttled(now);
             let should_pump = crate::browser_guest::shutdown_requested()
                 || (!crate::desktop_window::scanout_exclusive()
+                    && !bg_throttled
                     && self.state(|s| s.has_visible_gpu_view()))
                 || {
-                    let now = self.host.now_ns();
                     let last = self.last_occluded_gpu_pump.load(Ordering::Relaxed);
                     let interval = if crate::desktop_window::scanout_exclusive() {
                         500_000_000
+                    } else if bg_throttled {
+                        4_000_000_000
                     } else {
                         2_000_000_000
                     };
@@ -502,6 +507,7 @@ impl BrowserOwner {
                 }
                 crate::desktop_window::route_input(&mut batches.0);
                 if !batches.0.is_empty() {
+                    LAST_BROWSER_INPUT_NS.store(self.host.now_ns(), Ordering::Relaxed);
                     let input_start=batches.oldest_observation().unwrap_or_else(||self.host.now_ns());
                     if input.deferred_start.is_none() {
                         crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len()).sum::<usize>() as u64);
@@ -1288,6 +1294,15 @@ pub extern "C" fn aluminos_compositor_v1_request_stop() {
     SERVICES.get().request_compositor_stop();
 }
 
+static LAST_BROWSER_INPUT_NS: AtomicU64 = AtomicU64::new(0);
+
+fn background_browser_throttled(now: u64) -> bool {
+    !crate::browser_guest::shutdown_requested()
+        && crate::win64_runtime::status_summary().0
+        && !crate::desktop_window::scanout_exclusive()
+        && now.saturating_sub(LAST_BROWSER_INPUT_NS.load(Ordering::Relaxed)) >= 2_000_000_000
+}
+
 /// Dedicated compositor entry; called once by the native pthread bootstrap.
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_compositor_v1_enter() {
@@ -1322,7 +1337,10 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
             .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
         return 1;
     }
-    if !owner.poll_input() {
+    static LAST_COMPOSITOR_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+    if owner.poll_input() {
+        LAST_COMPOSITOR_ACTIVITY_NS.store(owner.host.now_ns(), Ordering::Relaxed);
+    } else {
         let (all_irq, input_ready, has_pending_input) = {
             let _mask = owner.irq_mask();
             let mut input = owner.inputs.lock();
@@ -1338,22 +1356,46 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
             )
         };
         if input_ready {
+            LAST_COMPOSITOR_ACTIVITY_NS.store(owner.host.now_ns(), Ordering::Relaxed);
             return 1;
         }
         // Under exclusive fullscreen scanout, use a low-frequency 250 ms safety
         // deadline (well above C10's 3 ms residency threshold) so CPU 0 stays in
         // deep C10 while IPC/release/input/Resume can never suffer a lost wakeup.
+        let now = owner.host.now_ns();
         let deadline = if crate::desktop_window::scanout_exclusive()
             && all_irq
             && !has_pending_input
             && !crate::desktop_window::has_pending_updates()
         {
-            Some(compositor_deadline::next_with_poll(owner.host.now_ns(), 0, 250_000_000).unwrap_or_else(|| owner.die()))
+            Some(compositor_deadline::next_with_poll(now, 0, 250_000_000).unwrap_or_else(|| owner.die()))
         } else {
             let visible = owner.state(|s| s.has_visible_gpu_view());
-            let poll_ns = if visible { 4_000_000 } else { 50_000_000 };
-            let renderer_deadline = if visible { owner.compositor_deadline.load(Ordering::Relaxed) } else { 0 };
-            Some(compositor_deadline::next_with_poll(owner.host.now_ns(), renderer_deadline, poll_ns).unwrap_or_else(|| owner.die()))
+            let gpu_active = owner.gpu.is_some()
+                && owner.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
+            let bg_throttled = background_browser_throttled(now);
+            let last_active = LAST_COMPOSITOR_ACTIVITY_NS.load(Ordering::Relaxed);
+            let quiescent = last_active != 0 && now.saturating_sub(last_active) >= 2_000_000_000;
+            let input_idle = !has_pending_input
+                && !gpu_active
+                && !crate::desktop_window::has_pending_updates()
+                && (all_irq || {
+                    let _mask = owner.irq_mask();
+                    owner.inputs.lock().devices.is_empty()
+                });
+            let poll_ns = if bg_throttled && input_idle {
+                100_000_000
+            } else if !visible || (quiescent && input_idle) {
+                50_000_000
+            } else {
+                4_000_000
+            };
+            let renderer_deadline = if visible && !bg_throttled {
+                owner.compositor_deadline.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            Some(compositor_deadline::next_with_poll(now, renderer_deadline, poll_ns).unwrap_or_else(|| owner.die()))
         };
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
             .wait(&owner.compositor_epoch,observed,deadline).unwrap_or_else(|_|owner.die());

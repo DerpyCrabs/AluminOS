@@ -1,0 +1,2001 @@
+#![forbid(unsafe_code)]
+#![allow(non_snake_case)]
+
+//! Additional Win32/NT/Advapi32/Shlwapi/Rpcrt4/WinRT API implementations
+//! required by desktop browsers (Firefox/Gecko/SpiderMonkey) and modern
+//! Win64 applications.
+
+use crate::arch::win64::win64_fn;
+use crate::win64_cp2077::{
+    ansi, copy, fail, get, kernel, put, read_bytes, wide, write_ansi, write_text,
+};
+use crate::win64_runtime::cp2077 as rt;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use aluminos_win64::cp2077_abi::Cp2077Api;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const STATUS_SUCCESS: i32 = 0;
+const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
+const STATUS_TIMEOUT: i32 = 0x0000_0102;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnicodeString {
+    length: u16,
+    max_length: u16,
+    _pad: u32,
+    buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AnsiString {
+    length: u16,
+    max_length: u16,
+    _pad: u32,
+    buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ObjectAttributes {
+    length: u32,
+    _pad0: u32,
+    root_directory: u64,
+    object_name: u64,
+    attributes: u32,
+    _pad1: u32,
+    security_descriptor: u64,
+    security_qos: u64,
+}
+
+fn read_unicode_string(us_ptr: u64) -> Option<String> {
+    let us = get::<UnicodeString>(us_ptr)?;
+    if us.buffer == 0 || us.length == 0 {
+        return Some(String::new());
+    }
+    let units = (us.length / 2) as usize;
+    let mut buf = Vec::with_capacity(units);
+    for i in 0..units {
+        buf.push(get::<u16>(us.buffer + (i * 2) as u64).unwrap_or(0));
+    }
+    Some(String::from_utf16_lossy(&buf))
+}
+
+fn read_ansi_string_struct(as_ptr: u64) -> Option<String> {
+    let astr = get::<AnsiString>(as_ptr)?;
+    if astr.buffer == 0 || astr.length == 0 {
+        return Some(String::new());
+    }
+    let mut bytes = alloc::vec![0u8; astr.length as usize];
+    if !read_bytes(astr.buffer, &mut bytes) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn nt_path_to_win_path(nt: &str) -> String {
+    let stripped = nt
+        .strip_prefix(r"\??\")
+        .or_else(|| nt.strip_prefix(r"\\?\"))
+        .or_else(|| nt.strip_prefix(r"\Device\HarddiskVolume1"))
+        .unwrap_or(nt);
+    String::from(stripped)
+}
+
+fn wildcard_match(pattern: &[u16], text: &[u16]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' as u16 || to_lower_u16(pattern[p]) == to_lower_u16(text[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' as u16 {
+            star_p = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(sp) = star_p {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' as u16 {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+#[inline]
+fn to_lower_u16(c: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+win64_fn! {
+// --- ntdll.dll ---
+fn NtClose(handle: u64) -> i32 {
+    if rt::close_handle(handle) { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+}
+fn NtCancelIoFileEx(_handle: u64, _iosb: u64, out_iosb: u64) -> i32 {
+    if out_iosb != 0 {
+        put(out_iosb, 0u64);
+        put(out_iosb + 8, 0u64);
+    }
+    STATUS_SUCCESS
+}
+fn NtDeviceIoControlFile(
+    _file: u64, _event: u64, _apc: u64, _apc_ctx: u64,
+    _iosb: u64, _code: u32, _in_buf: u64, _in_len: u32, _out_buf: u64, _out_len: u32,
+) -> i32 {
+    STATUS_NOT_IMPLEMENTED
+}
+fn NtDuplicateObject(
+    src_proc: u64, src_handle: u64, dst_proc: u64, dst_handle: u64,
+    access: u32, _attrs: u32, options: u32,
+) -> i32 {
+    if dst_handle == 0 { return STATUS_INVALID_PARAMETER; }
+    let mut out = 0u64;
+    if rt::duplicate_handle(src_proc, src_handle, dst_proc, &mut out as *mut u64, access, 0, options) {
+        put(dst_handle, out);
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_HANDLE
+    }
+}
+fn NtMapViewOfSection(
+    section: u64, _proc: u64, base_ptr: u64, _zero_bits: usize, _commit: usize,
+    offset_ptr: u64, view_size_ptr: u64, _inherit: u32, _alloc_type: u32, _protect: u32,
+) -> i32 {
+    let off = if offset_ptr != 0 { get::<u64>(offset_ptr).unwrap_or(0) } else { 0 };
+    let view_size = if view_size_ptr != 0 { get::<usize>(view_size_ptr).unwrap_or(0) } else { 0 };
+    let view = rt::map_view_of_file(section, 0xF001F, (off >> 32) as u32, off as u32, view_size);
+    if view == 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    if base_ptr != 0 {
+        put(base_ptr, view);
+    }
+    STATUS_SUCCESS
+}
+fn NtUnmapViewOfSection(_proc: u64, base: u64) -> i32 {
+    if rt::unmap_view_of_file(base) { STATUS_SUCCESS } else { STATUS_INVALID_PARAMETER }
+}
+fn NtOpenDirectoryObject(_out_handle: u64, _access: u32, _attrs: u64) -> i32 {
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+fn NtQueryDirectoryObject(
+    _dir: u64, _buf: u64, _len: u32, _single: u8, _restart: u8, _ctx: u64, _ret_len: u64,
+) -> i32 {
+    STATUS_NOT_IMPLEMENTED
+}
+fn NtOpenFile(
+    out_handle: u64, access: u32, obj_attrs: u64, iosb: u64, _share: u32, _options: u32,
+) -> i32 {
+    if out_handle == 0 || obj_attrs == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(oa) = get::<ObjectAttributes>(obj_attrs) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(raw_name) = read_unicode_string(oa.object_name) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    let win_path = nt_path_to_win_path(&raw_name);
+    let h = kernel(|teb| rt::open_file_win(teb, &win_path, access, 3)); // OPEN_EXISTING
+    if h == u64::MAX {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    put(out_handle, h);
+    if iosb != 0 {
+        put(iosb, 0u64);
+        put(iosb + 8, 1u64); // FILE_OPENED
+    }
+    STATUS_SUCCESS
+}
+fn NtQueryObject(_handle: u64, _info_class: u32, _buf: u64, _len: u32, ret_len: u64) -> i32 {
+    if ret_len != 0 { put(ret_len, 0u32); }
+    STATUS_NOT_IMPLEMENTED
+}
+fn NtQueryInformationThread(_handle: u64, info_class: u32, buf: u64, len: u32, ret_len: u64) -> i32 {
+    match info_class {
+        0 => {
+            // ThreadBasicInformation (48 bytes)
+            let needed = 48u32;
+            if ret_len != 0 { put(ret_len, needed); }
+            if buf == 0 || len < needed { return 0xC000_0004u32 as i32; }
+            copy(buf, &[0u8; 48]);
+            put(buf + 16, rt::pid() as u64);
+            put(buf + 24, rt::tid());
+            0
+        }
+        9 => {
+            // ThreadQuerySetWin32StartAddress (8 bytes)
+            if ret_len != 0 { put(ret_len, 8u32); }
+            if buf == 0 || len < 8 { return 0xC000_0004u32 as i32; }
+            put(buf, 0u64);
+            0
+        }
+        _ => {
+            if ret_len != 0 { put(ret_len, 0u32); }
+            STATUS_NOT_IMPLEMENTED
+        }
+    }
+}
+fn NtQueryVirtualMemory(
+    _proc: u64, base: u64, info_class: u32, buf: u64, len: usize, ret_len: u64,
+) -> i32 {
+    if info_class != 0 || buf == 0 {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    let n = rt::virtual_query(base, buf, len);
+    if n == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ret_len != 0 {
+        put(ret_len, n);
+    }
+    STATUS_SUCCESS
+}
+fn NtReadVirtualMemory(
+    _proc: u64, base: u64, dst: u64, size: usize, read_out: u64,
+) -> i32 {
+    if base == 0 || dst == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut tmp = alloc::vec![0u8; size];
+    if !read_bytes(base, &mut tmp) {
+        return STATUS_UNSUCCESSFUL;
+    }
+    copy(dst, &tmp);
+    if read_out != 0 {
+        put(read_out, size);
+    }
+    STATUS_SUCCESS
+}
+fn RtlAcquireSRWLockExclusive(lock: u64) { rt::acquire_srw_exclusive(lock); }
+fn RtlAcquireSRWLockShared(lock: u64) { rt::acquire_srw_shared(lock); }
+fn RtlReleaseSRWLockExclusive(lock: u64) { rt::release_srw_exclusive(lock); }
+fn RtlReleaseSRWLockShared(lock: u64) { rt::release_srw_shared(lock); }
+fn RtlSleepConditionVariableSRW(cv: u64, srw: u64, timeout_ptr: u64, flags: u32) -> i32 {
+    let timeout_ms = if timeout_ptr == 0 {
+        u32::MAX
+    } else {
+        let raw = get::<i64>(timeout_ptr).unwrap_or(0);
+        if raw < 0 {
+            ((-raw) as u64 / 10_000).min(u32::MAX as u64) as u32
+        } else {
+            0
+        }
+    };
+    if rt::sleep_cv_srw(cv, srw, timeout_ms, flags) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_TIMEOUT
+    }
+}
+fn RtlWakeAllConditionVariable(cv: u64) { rt::wake_cv_all(cv); }
+fn RtlAllocateHeap(_heap: u64, flags: u32, size: usize) -> u64 {
+    rt::alloc(size, (flags & 8) != 0)
+}
+fn RtlReAllocateHeap(_heap: u64, flags: u32, ptr: u64, size: usize) -> u64 {
+    rt::realloc(ptr, size, flags)
+}
+fn RtlFreeHeap(_heap: u64, _flags: u32, ptr: u64) -> u8 {
+    u8::from(rt::free(ptr))
+}
+fn RtlGetLastNtStatus() -> i32 { STATUS_SUCCESS }
+fn RtlGetLastWin32Error() -> u32 { rt::last_error() }
+fn RtlSetLastWin32Error(err: u32) { rt::error(err); }
+fn RtlQueryPerformanceCounter(out: u64) -> u8 {
+    if out == 0 { return 0; }
+    put(out, rt::now_ns() / 100);
+    1
+}
+fn RtlRunOnceInitialize(once: u64) {
+    if once != 0 { put(once, 0u64); }
+}
+fn RtlAddGrowableFunctionTable(
+    out_table: u64, _funcs: u64, _count: u32, _max: u32, _base: u64, _end: u64,
+) -> i32 {
+    if out_table != 0 { put(out_table, 0x7000_0001u64); }
+    STATUS_SUCCESS
+}
+fn RtlCompareMemory(a: u64, b: u64, len: usize) -> usize {
+    if a == 0 || b == 0 { return 0; }
+    let mut matched = 0usize;
+    while matched < len {
+        let ba = get::<u8>(a + matched as u64).unwrap_or(0);
+        let bb = get::<u8>(b + matched as u64).unwrap_or(0);
+        if ba != bb { break; }
+        matched += 1;
+    }
+    matched
+}
+fn RtlInitAnsiString(dst: u64, src: u64) {
+    if dst == 0 { return; }
+    if src == 0 {
+        put(dst, AnsiString::default());
+        return;
+    }
+    let len = ansi(src).map_or(0, |s| s.len().min(u16::MAX as usize - 1)) as u16;
+    put(dst, AnsiString { length: len, max_length: len + 1, _pad: 0, buffer: src });
+}
+fn RtlInitUnicodeString(dst: u64, src: u64) {
+    if dst == 0 { return; }
+    if src == 0 {
+        put(dst, UnicodeString::default());
+        return;
+    }
+    let bytes = (wide(src).map_or(0, |s| s.encode_utf16().count()) * 2).min(u16::MAX as usize - 2) as u16;
+    put(dst, UnicodeString { length: bytes, max_length: bytes + 2, _pad: 0, buffer: src });
+}
+fn RtlAnsiStringToUnicodeString(dst: u64, src: u64, alloc_buf: u8) -> i32 {
+    if dst == 0 || src == 0 { return STATUS_INVALID_PARAMETER; }
+    let Some(text) = read_ansi_string_struct(src) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let byte_len = (units.len() * 2).min(u16::MAX as usize - 2) as u16;
+    let buf = if alloc_buf != 0 {
+        let p = rt::alloc(usize::from(byte_len) + 2, true);
+        if p == 0 { return STATUS_NO_MEMORY; }
+        p
+    } else {
+        let existing = get::<UnicodeString>(dst).unwrap_or_default();
+        if existing.buffer == 0 || existing.max_length < byte_len + 2 {
+            return STATUS_NO_MEMORY;
+        }
+        existing.buffer
+    };
+    for (i, u) in units.iter().enumerate() {
+        put(buf + (i * 2) as u64, *u);
+    }
+    put(buf + usize::from(byte_len) as u64, 0u16);
+    put(dst, UnicodeString { length: byte_len, max_length: byte_len + 2, _pad: 0, buffer: buf });
+    STATUS_SUCCESS
+}
+fn RtlCompareUnicodeString(a: u64, b: u64, case_insensitive: u8) -> i32 {
+    let sa = read_unicode_string(a).unwrap_or_default();
+    let sb = read_unicode_string(b).unwrap_or_default();
+    let ord = if case_insensitive != 0 {
+        sa.to_lowercase().cmp(&sb.to_lowercase())
+    } else {
+        sa.cmp(&sb)
+    };
+    match ord {
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Greater => 1,
+    }
+}
+fn RtlEqualUnicodeString(a: u64, b: u64, case_insensitive: u8) -> u8 {
+    u8::from(RtlCompareUnicodeString(a, b, case_insensitive) == 0)
+}
+fn RtlDuplicateUnicodeString(flags: u32, src: u64, dst: u64) -> i32 {
+    if dst == 0 { return STATUS_INVALID_PARAMETER; }
+    let s = if src == 0 { String::new() } else { read_unicode_string(src).unwrap_or_default() };
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let byte_len = (units.len() * 2).min(u16::MAX as usize - 2) as u16;
+    let extra = if (flags & 1) != 0 { 2usize } else { 0 };
+    let alloc_len = usize::from(byte_len) + extra;
+    let buf = if alloc_len == 0 { 0 } else { rt::alloc(alloc_len, true) };
+    if alloc_len != 0 && buf == 0 { return STATUS_NO_MEMORY; }
+    for (i, u) in units.iter().enumerate() {
+        put(buf + (i * 2) as u64, *u);
+    }
+    if extra != 0 {
+        put(buf + usize::from(byte_len) as u64, 0u16);
+    }
+    put(dst, UnicodeString { length: byte_len, max_length: alloc_len as u16, _pad: 0, buffer: buf });
+    STATUS_SUCCESS
+}
+fn RtlFreeUnicodeString(us: u64) {
+    if let Some(u) = get::<UnicodeString>(us) {
+        if u.buffer != 0 {
+            let _ = rt::free(u.buffer);
+        }
+        put(us, UnicodeString::default());
+    }
+}
+fn RtlDosPathNameToNtPathName_U_WithStatus(
+    dos_name: u64, nt_name: u64, _part_name: u64, _rel_name: u64,
+) -> i32 {
+    if dos_name == 0 || nt_name == 0 { return STATUS_INVALID_PARAMETER; }
+    let Some(dos) = wide(dos_name) else { return STATUS_INVALID_PARAMETER; };
+    let nt = if dos.starts_with(r"\??\") {
+        dos
+    } else {
+        format!(r"\??\{}", dos)
+    };
+    let units: Vec<u16> = nt.encode_utf16().collect();
+    let byte_len = (units.len() * 2).min(u16::MAX as usize - 2) as u16;
+    let buf = rt::alloc(usize::from(byte_len) + 2, true);
+    if buf == 0 { return STATUS_NO_MEMORY; }
+    for (i, u) in units.iter().enumerate() {
+        put(buf + (i * 2) as u64, *u);
+    }
+    put(buf + usize::from(byte_len) as u64, 0u16);
+    put(nt_name, UnicodeString { length: byte_len, max_length: byte_len + 2, _pad: 0, buffer: buf });
+    STATUS_SUCCESS
+}
+fn RtlNtStatusToDosError(status: i32) -> u32 {
+    match status {
+        0 => 0,
+        STATUS_INVALID_HANDLE => 6,
+        STATUS_INVALID_PARAMETER => 87,
+        STATUS_NO_MEMORY => 14,
+        STATUS_OBJECT_NAME_NOT_FOUND => 2,
+        STATUS_NOT_IMPLEMENTED => 50,
+        _ => 31, // ERROR_GEN_FAILURE
+    }
+}
+
+// --- kernel32.dll ---
+fn lstrcpyW(dst: u64, src: u64) -> u64 {
+    if dst == 0 || src == 0 { return 0; }
+    let mut i = 0u64;
+    loop {
+        let c = get::<u16>(src + i * 2).unwrap_or(0);
+        put(dst + i * 2, c);
+        if c == 0 { break; }
+        i += 1;
+    }
+    dst
+}
+fn lstrcpynW(dst: u64, src: u64, max_chars: i32) -> u64 {
+    if dst == 0 || src == 0 || max_chars <= 0 { return 0; }
+    let limit = (max_chars as usize).saturating_sub(1);
+    let mut i = 0usize;
+    while i < limit {
+        let c = get::<u16>(src + (i * 2) as u64).unwrap_or(0);
+        put(dst + (i * 2) as u64, c);
+        if c == 0 { return dst; }
+        i += 1;
+    }
+    put(dst + (limit * 2) as u64, 0u16);
+    dst
+}
+fn lstrcatW(dst: u64, src: u64) -> u64 {
+    if dst == 0 || src == 0 { return 0; }
+    let mut end = 0u64;
+    while get::<u16>(dst + end * 2).unwrap_or(0) != 0 {
+        end += 1;
+    }
+    let _ = lstrcpyW(dst + end * 2, src);
+    dst
+}
+fn lstrcmpiW(a: u64, b: u64) -> i32 {
+    let mut i = 0u64;
+    loop {
+        let ca = to_lower_u16(get::<u16>(a + i * 2).unwrap_or(0));
+        let cb = to_lower_u16(get::<u16>(b + i * 2).unwrap_or(0));
+        if ca != cb { return i32::from(ca) - i32::from(cb); }
+        if ca == 0 { return 0; }
+        i += 1;
+    }
+}
+fn CompareFileTime(a: u64, b: u64) -> i32 {
+    let fa = get::<u64>(a).unwrap_or(0);
+    let fb = get::<u64>(b).unwrap_or(0);
+    if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+}
+fn GlobalReAlloc(hmem: u64, bytes: usize, flags: u32) -> u64 {
+    let zero = (flags & 0x40) != 0;
+    if hmem == 0 {
+        return rt::alloc(bytes.max(1), zero);
+    }
+    rt::realloc(hmem, bytes.max(1), if zero { 8 } else { 0 })
+}
+fn GlobalSize(hmem: u64) -> usize {
+    if hmem == 0 { 0 } else { rt::heap_size(hmem) }
+}
+fn HeapLock(_heap: u64) -> u32 { 1 }
+fn HeapUnlock(_heap: u64) -> u32 { 1 }
+fn IsBadReadPtr(ptr: u64, size: usize) -> u32 {
+    u32::from(size != 0 && ptr < 0x10000)
+}
+fn QueryUnbiasedInterruptTime(out: u64) -> u32 {
+    if out == 0 { return fail(87); }
+    put(out, rt::now_ns() / 100);
+    1
+}
+fn QueryUnbiasedInterruptTimePrecise(out: u64) {
+    if out != 0 { put(out, rt::now_ns() / 100); }
+}
+fn NtFlushBuffersFileEx(_file: u64, _flags: u32, _params: u64, _param_len: u32, io_status: u64) -> i32 {
+    if io_status != 0 {
+        put(io_status, [0u64; 2]);
+    }
+    0
+}
+fn PrefetchVirtualMemory(_proc: u64, _num: usize, _entries: u64, _flags: u32) -> u32 { 1 }
+fn QueryProcessCycleTime(_proc: u64, out: u64) -> u32 {
+    if out == 0 { return fail(87); }
+    put(out, rt::now_ns().saturating_mul(3));
+    1
+}
+fn QueryThreadCycleTime(_thread: u64, out: u64) -> u32 {
+    if out == 0 { return fail(87); }
+    put(out, rt::now_ns().saturating_mul(3));
+    1
+}
+fn GetProcessHandleCount(_proc: u64, out: u64) -> u32 {
+    if out == 0 { return fail(87); }
+    put(out, 64u32);
+    1
+}
+fn GetProcessHeaps(max_heaps: u32, out: u64) -> u32 {
+    if max_heaps >= 1 && out != 0 {
+        put(out, rt::process_heap());
+    }
+    1
+}
+fn GetProcessIdOfThread(_thread: u64) -> u32 { rt::pid() }
+fn GetUserDefaultLangID() -> u16 { 0x0409 } // en-US
+fn GetUserPreferredUILanguages(_flags: u32, out_num: u64, buf: u64, out_len: u64) -> u32 {
+    let lang: [u16; 7] = [b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0, 0];
+    if out_num != 0 { put(out_num, 1u32); }
+    if out_len == 0 { return fail(87); }
+    let cap = get::<u32>(out_len).unwrap_or(0) as usize;
+    put(out_len, lang.len() as u32);
+    if buf == 0 {
+        return 1;
+    }
+    if cap < lang.len() {
+        return fail(122);
+    }
+    for (i, c) in lang.iter().enumerate() {
+        put(buf + (i * 2) as u64, *c);
+    }
+    1
+}
+fn GetComputerNameW(buf: u64, size_ptr: u64) -> u32 {
+    if size_ptr == 0 { return fail(87); }
+    let cap = get::<u32>(size_ptr).unwrap_or(0);
+    let name = "ALUMINOS";
+    if buf == 0 || cap <= name.len() as u32 {
+        put(size_ptr, name.len() as u32 + 1);
+        return fail(111); // ERROR_BUFFER_OVERFLOW
+    }
+    let written = write_text(name, buf, cap);
+    put(size_ptr, written.saturating_sub(1));
+    1
+}
+fn GetComputerNameExA(_fmt: u32, buf: u64, size_ptr: u64) -> u32 {
+    if size_ptr == 0 { return fail(87); }
+    let cap = get::<u32>(size_ptr).unwrap_or(0);
+    let name = "ALUMINOS";
+    if buf == 0 || cap <= name.len() as u32 {
+        put(size_ptr, name.len() as u32 + 1);
+        return fail(234); // ERROR_MORE_DATA
+    }
+    let written = write_ansi(name, buf, cap);
+    put(size_ptr, written.saturating_sub(1));
+    1
+}
+fn GetSystemWindowsDirectoryW(buf: u64, cap: u32) -> u32 {
+    let dir = r"C:\Windows";
+    let len = dir.len() as u32;
+    if buf == 0 || cap <= len {
+        return len + 1;
+    }
+    let _ = write_text(dir, buf, cap);
+    len
+}
+fn GetVolumeInformationA(
+    _root: u64, vol_name: u64, vol_cap: u32, serial: u64, max_comp: u64, flags: u64,
+    fs_name: u64, fs_cap: u32,
+) -> u32 {
+    if vol_name != 0 && vol_cap > 0 { let _ = write_ansi("AluminOS", vol_name, vol_cap); }
+    if serial != 0 { put(serial, 0x414C_554Du32); }
+    if max_comp != 0 { put(max_comp, 255u32); }
+    if flags != 0 { put(flags, 0x0003_000Fu32); }
+    if fs_name != 0 && fs_cap > 0 { let _ = write_ansi("NTFS", fs_name, fs_cap); }
+    1
+}
+fn GetVolumeInformationW(
+    _root: u64, vol_name: u64, vol_cap: u32, serial: u64, max_comp: u64, flags: u64,
+    fs_name: u64, fs_cap: u32,
+) -> u32 {
+    if vol_name != 0 && vol_cap > 0 { let _ = write_text("AluminOS", vol_name, vol_cap); }
+    if serial != 0 { put(serial, 0x414C_554Du32); }
+    if max_comp != 0 { put(max_comp, 255u32); }
+    if flags != 0 { put(flags, 0x0003_000Fu32); } // case-preserving + unicode + persistent ACLs
+    if fs_name != 0 && fs_cap > 0 { let _ = write_text("NTFS", fs_name, fs_cap); }
+    1
+}
+fn GetFileAttributesExA(path_ptr: u64, info_level: u32, out: u64) -> u32 {
+    if info_level != 0 || out == 0 { return fail(87); }
+    let Some(path) = ansi(path_ptr) else { return fail(87); };
+    let h = kernel(|teb| rt::open_file_win(teb, &path, 0x8000_0000, 3));
+    if h == u64::MAX {
+        return fail(2); // ERROR_FILE_NOT_FOUND
+    }
+    let size = rt::file_size(h).unwrap_or(0);
+    let _ = rt::close_handle(h);
+    // WIN32_FILE_ATTRIBUTE_DATA (36 bytes)
+    put(out, 0x80u32); // FILE_ATTRIBUTE_NORMAL
+    put(out + 4, 0u64);
+    put(out + 12, 0u64);
+    put(out + 20, 0u64);
+    put(out + 28, (size >> 32) as u32);
+    put(out + 32, size as u32);
+    1
+}
+fn GetDateFormatA(_lcid: u32, _flags: u32, _st: u64, _fmt: u64, out: u64, cap: i32) -> i32 {
+    let text = "12/05/2026";
+    if cap == 0 { return (text.len() + 1) as i32; }
+    write_ansi(text, out, cap as u32) as i32
+}
+fn GetTimeFormatA(_lcid: u32, _flags: u32, _st: u64, _fmt: u64, out: u64, cap: i32) -> i32 {
+    let text = "00:00:00";
+    if cap == 0 { return (text.len() + 1) as i32; }
+    write_ansi(text, out, cap as u32) as i32
+}
+fn GetTimeZoneInformationForYear(_year: u16, _dtzi: u64, out_tzi: u64) -> u32 {
+    if out_tzi == 0 { return fail(87); }
+    // 172 bytes zeroed -> UTC
+    copy(out_tzi, &[0u8; 172]);
+    let _ = write_text("UTC", out_tzi + 4, 32);
+    let _ = write_text("UTC", out_tzi + 88, 32);
+    1
+}
+fn GetQueuedCompletionStatusEx(
+    port: u64, entries: u64, count: u32, removed_out: u64, timeout_ms: u32, _alertable: u32,
+) -> u32 {
+    if entries == 0 || count == 0 || removed_out == 0 { return fail(87); }
+    let mut bytes = 0u32;
+    let mut key = 0u64;
+    let mut ov = 0u64;
+    let ok = crate::win64_sync_once::GetQueuedCompletionStatus(
+        port,
+        &mut bytes as *mut u32 as u64,
+        &mut key as *mut u64 as u64,
+        &mut ov as *mut u64 as u64,
+        timeout_ms,
+    );
+    if ok != 0 {
+        // OVERLAPPED_ENTRY: lpCompletionKey (8), lpOverlapped (8), Internal (8), dwNumberOfBytesTransferred (4), pad (4)
+        put(entries, key);
+        put(entries + 8, ov);
+        put(entries + 16, 0u64);
+        put(entries + 24, bytes);
+        put(removed_out, 1u32);
+        1
+    } else {
+        put(removed_out, 0u32);
+        0
+    }
+}
+fn TrySubmitThreadpoolCallback(pfn: u64, ctx: u64, env: u64) -> u32 {
+    let work = crate::win64_sync_once::CreateThreadpoolWork(pfn, ctx, env);
+    if work == 0 { return 0; }
+    crate::win64_sync_once::SubmitThreadpoolWork(work);
+    crate::win64_sync_once::CloseThreadpoolWork(work);
+    1
+}
+fn WaitForThreadpoolWaitCallbacks(_wait: u64, _cancel: i32) {}
+fn SignalObjectAndWait(to_signal: u64, to_wait: u64, timeout_ms: u32, _alertable: u32) -> u32 {
+    let _ = rt::set_event(to_signal);
+    rt::wait_single(to_wait, timeout_ms)
+}
+fn CreateWaitableTimerExA(sec: u64, name: u64, flags: u32, access: u32) -> u64 {
+    // Pass 0 name for anonymous; named ANSI timers still create a valid timer handle.
+    let _ = name;
+    crate::win64_sync_once::CreateWaitableTimerExW(sec, 0, flags, access)
+}
+fn OpenSemaphoreA(_access: u32, _inherit: u32, _name: u64) -> u64 {
+    fail(2);
+    0
+}
+fn K32GetMappedFileNameW(_proc: u64, _lpv: u64, _out: u64, _cap: u32) -> u32 {
+    fail(2)
+}
+fn GetSystemTimes(idle: u64, kernel_t: u64, user_t: u64) -> u32 {
+    let ticks = rt::now_ns() / 100;
+    if idle != 0 { put(idle, ticks / 2); }
+    if kernel_t != 0 { put(kernel_t, ticks); }
+    if user_t != 0 { put(user_t, ticks / 2); }
+    1
+}
+fn K32GetProcessImageFileNameW(_proc: u64, out: u64, cap: u32) -> u32 {
+    let path = r"\Device\HarddiskVolume1\native\win64\apps\firefox\firefox.exe";
+    if out == 0 || cap == 0 { return 0; }
+    write_text(path, out, cap).saturating_sub(1)
+}
+fn K32QueryWorkingSet(_proc: u64, _buf: u64, _size: u32) -> u32 { fail(50) }
+fn WriteProcessMemory(_proc: u64, base: u64, src: u64, size: usize, written: u64) -> u32 {
+    if base == 0 || src == 0 { return fail(87); }
+    let mut tmp = alloc::vec![0u8; size];
+    if !read_bytes(src, &mut tmp) { return fail(998); }
+    copy(base, &tmp);
+    if written != 0 { put(written, size); }
+    1
+}
+fn QueryDosDeviceW(dev_name: u64, target: u64, cap: u32) -> u32 {
+    let _ = dev_name;
+    if target == 0 || cap < 32 { return fail(122); }
+    let s = r"\Device\HarddiskVolume1";
+    let w = write_text(s, target, cap);
+    put(target + (w as u64) * 2, 0u16);
+    w + 1
+}
+fn WTSGetActiveConsoleSessionId() -> u32 { 1 }
+fn AttachConsole(_pid: u32) -> u32 { 1 }
+fn CreateMemoryResourceNotification(_kind: u32) -> u64 { rt::event(0, 0, 1) }
+fn CreateRemoteThread(_proc: u64, _sec: u64, _stack: usize, _start: u64, _param: u64, _flags: u32, _tid: u64) -> u64 {
+    fail(5);
+    0
+}
+fn GetApplicationRestartSettings(_proc: u64, _cmd: u64, _len: u64, _flags: u64) -> i32 { E_NOTIMPL }
+fn GetCurrentApplicationUserModelId(_len: u64, _out: u64) -> u32 { 15703 } // APPMODEL_ERROR_NO_APPLICATION
+fn GetCurrentPackageFamilyName(_len: u64, _out: u64) -> u32 { 15700 } // APPMODEL_ERROR_NO_PACKAGE
+fn GetCurrentPackageFullName(_len: u64, _out: u64) -> u32 { 15700 } // APPMODEL_ERROR_NO_PACKAGE
+fn GetNamedPipeServerProcessId(_pipe: u64, out_pid: u64) -> u32 {
+    if out_pid != 0 { put(out_pid, rt::pid()); }
+    1
+}
+fn GetProcessMitigationPolicy(_proc: u64, _policy: u32, buf: u64, len: usize) -> u32 {
+    if buf != 0 && len > 0 { copy(buf, &alloc::vec![0u8; len]); }
+    1
+}
+fn SetProcessDEPPolicy(_flags: u32) -> u32 { 1 }
+fn SetProcessMitigationPolicy(_policy: u32, _buf: u64, _len: usize) -> u32 { 1 }
+fn SetDefaultDllDirectories(_flags: u32) -> u32 { 1 }
+fn SetDllDirectoryW(_path: u64) -> u32 { 1 }
+fn SetProcessShutdownParameters(_level: u32, _flags: u32) -> u32 { 1 }
+fn SetThreadErrorMode(new_mode: u32, old_mode: u64) -> u32 {
+    let _ = new_mode;
+    if old_mode != 0 { put(old_mode, 0u32); }
+    1
+}
+fn IsProcessInJob(_proc: u64, _job: u64, out: u64) -> u32 {
+    if out != 0 { put(out, 0u32); }
+    1
+}
+fn QueryInformationJobObject(_job: u64, _class: u32, buf: u64, len: u32, ret_len: u64) -> u32 {
+    if buf != 0 && len > 0 { copy(buf, &alloc::vec![0u8; len as usize]); }
+    if ret_len != 0 { put(ret_len, len); }
+    1
+}
+fn TerminateJobObject(_job: u64, _code: u32) -> u32 { 1 }
+fn PowerCreateRequest(_ctx: u64) -> u64 {
+    static NEXT_POWER_REQ: AtomicU64 = AtomicU64::new(0x3680_0004);
+    NEXT_POWER_REQ.fetch_add(4, Ordering::Relaxed)
+}
+fn PowerSetRequest(_req: u64, _kind: u32) -> u32 { 1 }
+fn PowerClearRequest(_req: u64, _kind: u32) -> u32 { 1 }
+fn RegisterApplicationRestart(_cmd: u64, _flags: u32) -> i32 { 0 }
+fn UnregisterApplicationRestart() -> i32 { 0 }
+fn WerRegisterRuntimeExceptionModule(_path: u64, _ctx: u64) -> i32 { 0 }
+fn WerUnregisterRuntimeExceptionModule(_path: u64, _ctx: u64) -> i32 { 0 }
+fn SetCommState(_h: u64, _dcb: u64) -> u32 { fail(50) }
+fn SetCommTimeouts(_h: u64, _to: u64) -> u32 { fail(50) }
+fn WaitNamedPipeA(_name: u64, _timeout: u32) -> u32 { fail(2) }
+fn TransactNamedPipe(_h: u64, _in: u64, _in_len: u32, _out: u64, _out_len: u32, _read: u64, _ov: u64) -> u32 { fail(50) }
+
+// --- advapi32.dll ---
+fn CreateWellKnownSid(sid_type: u32, _domain: u64, out_sid: u64, out_size: u64) -> u32 {
+    if out_size == 0 { return fail(87); }
+    let needed = 12u32;
+    let cap = get::<u32>(out_size).unwrap_or(0);
+    put(out_size, needed);
+    if out_sid == 0 || cap < needed {
+        return fail(122); // ERROR_INSUFFICIENT_BUFFER
+    }
+    // Revision=1, SubAuthCount=1, Authority=5 (NT Authority), SubAuth0=sid_type
+    let mut sid = [0u8; 12];
+    sid[0] = 1;
+    sid[1] = 1;
+    sid[7] = 5;
+    sid[8..12].copy_from_slice(&sid_type.to_le_bytes());
+    copy(out_sid, &sid);
+    1
+}
+fn CopySid(dst_len: u32, dst: u64, src: u64) -> u32 {
+    if dst < 0x10000 || src < 0x10000 || dst_len < 8 { return fail(87); }
+    let sub_count = get::<u8>(src + 1).unwrap_or(0).min(15) as usize;
+    let len = 8 + sub_count * 4;
+    if (dst_len as usize) < len { return fail(122); }
+    let mut buf = alloc::vec![0u8; len];
+    if !read_bytes(src, &mut buf) { return fail(87); }
+    copy(dst, &buf);
+    1
+}
+fn EqualSid(a: u64, b: u64) -> u32 {
+    if a < 0x10000 || b < 0x10000 { return 0; }
+    let ca = get::<u8>(a + 1).unwrap_or(0).min(15) as usize;
+    let cb = get::<u8>(b + 1).unwrap_or(0).min(15) as usize;
+    if ca != cb { return 0; }
+    let len = 8 + ca * 4;
+    let mut ba = alloc::vec![0u8; len];
+    let mut bb = alloc::vec![0u8; len];
+    u32::from(read_bytes(a, &mut ba) && read_bytes(b, &mut bb) && ba == bb)
+}
+fn ConvertSidToStringSidA(_sid: u64, out_str: u64) -> u32 {
+    if out_str == 0 { return fail(87); }
+    let s = b"S-1-5-21-1000-1000-1000-1001\0";
+    let p = rt::alloc(s.len(), false);
+    if p == 0 { return fail(14); }
+    copy(p, s);
+    put(out_str, p);
+    1
+}
+fn ConvertSidToStringSidW(_sid: u64, out_str: u64) -> u32 {
+    if out_str == 0 { return fail(87); }
+    let s = "S-1-5-21-1000-1000-1000-1001";
+    let p = rt::alloc((s.len() + 1) * 2, false);
+    if p == 0 { return fail(14); }
+    let _ = write_text(s, p, (s.len() + 1) as u32);
+    put(out_str, p);
+    1
+}
+fn LsaNtStatusToWinError(status: i32) -> u32 { RtlNtStatusToDosError(status) }
+fn DuplicateToken(_existing: u64, _level: u32, out_tok: u64) -> u32 {
+    static NEXT_DUP_TOK: AtomicU64 = AtomicU64::new(0x3700_0004);
+    if out_tok != 0 {
+        put(out_tok, NEXT_DUP_TOK.fetch_add(4, Ordering::Relaxed));
+    }
+    1
+}
+fn SetThreadToken(_thread: u64, _tok: u64) -> u32 { 1 }
+fn BuildTrusteeWithSidW(trustee: u64, sid: u64) {
+    if trustee != 0 {
+        copy(trustee, &[0u8; 32]);
+        put(trustee + 12, 0u32); // TRUSTEE_IS_SID
+        put(trustee + 24, sid);
+    }
+}
+fn GetSecurityDescriptorDacl(_sd: u64, present: u64, dacl: u64, defaulted: u64) -> u32 {
+    if present != 0 { put(present, 0u32); }
+    if dacl != 0 { put(dacl, 0u64); }
+    if defaulted != 0 { put(defaulted, 0u32); }
+    1
+}
+fn GetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64, _sd: u64) -> u32 { 5 }
+fn SetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64) -> u32 { 0 }
+fn SetEntriesInAclW(_count: u32, _list: u64, _old: u64, new_acl: u64) -> u32 {
+    if new_acl != 0 { put(new_acl, 0u64); }
+    0
+}
+fn CreatePrivateObjectSecurityEx(_p: u64, _c: u64, _new: u64, _ty: u64, _is_dir: u32, _auto: u32, _tok: u64, _map: u64) -> u32 { fail(50) }
+fn DestroyPrivateObjectSecurity(_sd: u64) -> u32 { 1 }
+fn LookupAccountNameW(_sys: u64, _acct: u64, _sid: u64, _cb_sid: u64, _dom: u64, _cch_dom: u64, _use: u64) -> u32 { fail(1332) }
+fn LogonUserW(_u: u64, _d: u64, _p: u64, _lt: u32, _lp: u32, _tok: u64) -> u32 { fail(1326) }
+fn CredReadA(_target: u64, _ty: u32, _flags: u32, _out: u64) -> u32 { fail(1168) }
+fn CredWriteA(_cred: u64, _flags: u32) -> u32 { 1 }
+fn CredDeleteA(_target: u64, _ty: u32, _flags: u32) -> u32 { 1 }
+fn CredFree(buf: u64) { let _ = rt::free(buf); }
+fn EventWrite(_reg: u64, _desc: u64, _count: u32, _data: u64) -> u32 { 0 }
+fn RegisterTraceGuidsW(_req: u64, _ctx: u64, _ctrl: u64, _count: u32, _guids: u64, _img: u64, _res: u64, out_h: u64) -> u32 {
+    if out_h != 0 { put(out_h, 0x4800_0001u64); }
+    0
+}
+fn UnregisterTraceGuids(_h: u64) -> u32 { 0 }
+fn TraceEvent(_h: u64, _ev: u64) -> u32 { 0 }
+fn GetTraceLoggerHandle(_buf: u64) -> u64 { 0 }
+fn OpenSCManagerW(_m: u64, _db: u64, _access: u32) -> u64 { fail(5); 0 }
+fn OpenServiceW(_scm: u64, _name: u64, _access: u32) -> u64 { fail(1060); 0 }
+fn RegCreateKeyTransactedW(
+    hkey: u64, subkey: u64, res: u32, class: u64, opts: u32, sam: u32, sec: u64, out: u64, disp: u64, _txn: u64, _ext: u64,
+) -> u32 {
+    crate::win64_registry::RegCreateKeyExW(hkey, subkey, res, class, opts, sam, sec, out, disp)
+}
+fn RegSetKeyValueW(hkey: u64, subkey: u64, val_name: u64, ty: u32, data: u64, len: u32) -> u32 {
+    if subkey == 0 || wide(subkey).is_none_or(|s| s.is_empty()) {
+        return crate::win64_registry::RegSetValueExW(hkey, val_name, 0, ty, data, len);
+    }
+    let mut opened = 0u64;
+    let rc = crate::win64_registry::RegCreateKeyExW(
+        hkey, subkey, 0, 0, 0, 0x20006, 0, &mut opened as *mut u64 as u64, 0,
+    );
+    if rc != 0 { return rc; }
+    let r = crate::win64_registry::RegSetValueExW(opened, val_name, 0, ty, data, len);
+    let _ = crate::win64_registry::RegCloseKey(opened);
+    r
+}
+fn RegDeleteKeyValueW(hkey: u64, subkey: u64, val_name: u64) -> u32 {
+    if subkey == 0 || wide(subkey).is_none_or(|s| s.is_empty()) {
+        return crate::win64_registry::RegDeleteValueW(hkey, val_name);
+    }
+    let mut opened = 0u64;
+    let rc = crate::win64_registry::RegOpenKeyExW(
+        hkey, subkey, 0, 0x20006, &mut opened as *mut u64 as u64,
+    );
+    if rc != 0 { return rc; }
+    let r = crate::win64_registry::RegDeleteValueW(opened, val_name);
+    let _ = crate::win64_registry::RegCloseKey(opened);
+    r
+}
+fn RegDeleteTreeW(hkey: u64, subkey: u64) -> u32 {
+    if subkey == 0 { return 0; }
+    let _ = crate::win64_registry::RegDeleteKeyW(hkey, subkey);
+    0
+}
+fn RegRenameKey(_hkey: u64, _subkey: u64, _new_name: u64) -> u32 { 0 }
+
+// --- shlwapi.dll & api-ms-win-core-path ---
+fn PathAppendW(path_buf: u64, more: u64) -> u32 {
+    if path_buf == 0 || more == 0 { return 0; }
+    let Some(mut base) = wide(path_buf) else { return 0; };
+    let Some(add) = wide(more) else { return 0; };
+    let add_trim = add.trim_start_matches(|c| c == '\\' || c == '/');
+    if !base.is_empty() && !base.ends_with('\\') && !base.ends_with('/') {
+        base.push('\\');
+    }
+    base.push_str(add_trim);
+    let _ = write_text(&base, path_buf, 260);
+    1
+}
+fn PathMatchSpecW(file_ptr: u64, spec_ptr: u64) -> u32 {
+    let Some(file) = wide(file_ptr) else { return 0; };
+    let Some(spec) = wide(spec_ptr) else { return 0; };
+    let file_u16: Vec<u16> = file.encode_utf16().collect();
+    for pat in spec.split(';') {
+        let pat_u16: Vec<u16> = pat.trim().encode_utf16().collect();
+        if wildcard_match(&pat_u16, &file_u16) {
+            return 1;
+        }
+    }
+    0
+}
+fn PathCchCanonicalize(out: u64, cap: usize, src: u64) -> i32 {
+    if out == 0 || src == 0 || cap == 0 { return E_NOTIMPL; }
+    let Some(raw) = wide(src) else { return E_NOTIMPL; };
+    let norm = raw.replace('/', "\\");
+    if write_text(&norm, out, cap as u32) == 0 {
+        return 0x8007_007Au32 as i32; // STRSAFE_E_INSUFFICIENT_BUFFER
+    }
+    0
+}
+
+// --- rpcrt4.dll ---
+fn UuidToStringW(uuid_ptr: u64, out_str: u64) -> u32 {
+    if uuid_ptr == 0 || out_str == 0 { return 87; }
+    let mut b = [0u8; 16];
+    if !read_bytes(uuid_ptr, &mut b) { return 87; }
+    let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d2 = u16::from_le_bytes([b[4], b[5]]);
+    let d3 = u16::from_le_bytes([b[6], b[7]]);
+    let s = format!(
+        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    );
+    let p = rt::alloc((s.len() + 1) * 2, false);
+    if p == 0 { return 14; }
+    let _ = write_text(&s, p, (s.len() + 1) as u32);
+    put(out_str, p);
+    0
+}
+fn UuidFromStringW(str_ptr: u64, out_uuid: u64) -> u32 {
+    if out_uuid == 0 { return 87; }
+    let Some(raw) = wide(str_ptr) else { return 1705; }; // RPC_S_INVALID_STRING_UUID
+    let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 32 { return 1705; }
+    let parse_hex = |s: &str| u64::from_str_radix(s, 16).ok();
+    let (Some(d1), Some(d2), Some(d3)) = (parse_hex(&hex[0..8]), parse_hex(&hex[8..12]), parse_hex(&hex[12..16])) else {
+        return 1705;
+    };
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&(d1 as u32).to_le_bytes());
+    out[4..6].copy_from_slice(&(d2 as u16).to_le_bytes());
+    out[6..8].copy_from_slice(&(d3 as u16).to_le_bytes());
+    for i in 0..8 {
+        let Some(byte) = parse_hex(&hex[16 + i * 2..18 + i * 2]) else { return 1705; };
+        out[8 + i] = byte as u8;
+    }
+    copy(out_uuid, &out);
+    0
+}
+fn RpcStringFreeW(ptr_to_str: u64) -> u32 {
+    if let Some(p) = get::<u64>(ptr_to_str) {
+        if p != 0 {
+            let _ = rt::free(p);
+            put(ptr_to_str, 0u64);
+        }
+    }
+    0
+}
+
+// --- ole32 / combase / winrt ---
+fn CoCreateFreeThreadedMarshaler(_outer: u64, out_unk: u64) -> i32 {
+    if out_unk != 0 { put(out_unk, 0u64); }
+    E_NOINTERFACE
+}
+fn CoIncrementMTAUsage(out_cookie: u64) -> i32 {
+    if out_cookie != 0 { put(out_cookie, 0x4900_0001u64); }
+    0
+}
+fn RoGetActivationFactory(_class_id: u64, _iid: u64, out_factory: u64) -> i32 {
+    if out_factory != 0 { put(out_factory, 0u64); }
+    REGDB_E_CLASSNOTREG
+}
+fn RoGetAgileReference(_opts: u32, _iid: u64, _unk: u64, out_ref: u64) -> i32 {
+    if out_ref != 0 { put(out_ref, 0u64); }
+    E_NOINTERFACE
+}
+fn WindowsCreateStringReference(src: u64, len: u32, header: u64, out_hstr: u64) -> i32 {
+    if header == 0 || out_hstr == 0 { return 0x8007_0057u32 as i32; }
+    // HSTRING_HEADER (24 bytes): flags=1 (reference), length=len, padding, ptr=src
+    put(header, 1u32);
+    put(header + 4, len);
+    put(header + 8, 0u64);
+    put(header + 16, src);
+    put(out_hstr, header);
+    0
+}
+
+// --- user32 DPI ---
+fn GetThreadDpiAwarenessContext() -> u64 { (-3i64) as u64 }
+fn AreDpiAwarenessContextsEqual(a: u64, b: u64) -> u32 { u32::from(a == b) }
+fn GetSystemMetricsForDpi(index: i32, _dpi: u32) -> i32 {
+    let (w, h) = rt::physical_output_size();
+    match index {
+        0 => w as i32,  // SM_CXSCREEN
+        1 => h as i32,  // SM_CYSCREEN
+        2 => 17,        // SM_CXVSCROLL
+        3 => 17,        // SM_CYHSCROLL
+        4 => 23,        // SM_CYCAPTION
+        5 | 6 => 1,     // SM_CXBORDER / SM_CYBORDER
+        11 | 12 => 32,  // SM_CXICON / SM_CYICON
+        13 | 14 => 32,  // SM_CXCURSOR / SM_CYCURSOR
+        15 => 20,       // SM_CYMENU
+        32 | 33 => 4,   // SM_CXFRAME / SM_CYFRAME
+        49 | 50 => 16,  // SM_CXSMICON / SM_CYSMICON
+        78 => w as i32, // SM_CXVIRTUALSCREEN
+        79 => h as i32, // SM_CYVIRTUALSCREEN
+        80 => 1,        // SM_CMONITORS
+        _ => 0,
+    }
+}
+fn GetDpiForWindow(_hwnd: u64) -> u32 { 96 }
+fn EnableNonClientDpiScaling(_hwnd: u64) -> u32 { 1 }
+fn SetThreadDpiAwarenessContext(_ctx: u64) -> u64 { (-3i64) as u64 }
+
+// --- ole32 / combase / winrt extended ---
+fn CoGetApartmentType(apt_type: u64, apt_qual: u64) -> i32 {
+    if apt_type == 0 || apt_qual == 0 {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    put(apt_type, 0u32); // APTTYPE_STA
+    put(apt_qual, 0u32); // APTTYPEQUALIFIER_NONE
+    0
+}
+fn CoGetCallerTID(tid_out: u64) -> i32 {
+    if tid_out != 0 { put(tid_out, rt::tid() as u32); }
+    0
+}
+fn CoTaskMemRealloc(pv: u64, cb: usize) -> u64 {
+    if pv == 0 {
+        return rt::alloc(cb.max(1), false);
+    }
+    if cb == 0 {
+        rt::free(pv);
+        return 0;
+    }
+    rt::realloc(pv, cb, 0)
+}
+fn CLSIDFromString(_s: u64, out_clsid: u64) -> i32 {
+    if out_clsid != 0 { copy(out_clsid, &[0u8; 16]); }
+    0x8004_01F3u32 as i32 // CO_E_CLASSSTRING
+}
+fn CoAllowSetForegroundWindow(_unk: u64, _res: u64) -> i32 { 0 }
+fn CoRegisterChannelHook(_guid: u64, _hook: u64) -> i32 { 0 }
+fn CoRegisterMessageFilter(_new_f: u64, old_f: u64) -> i32 {
+    if old_f != 0 { put(old_f, 0u64); }
+    0
+}
+fn CoMarshalInterThreadInterfaceInStream(_riid: u64, _unk: u64, out_stm: u64) -> i32 {
+    if out_stm != 0 { put(out_stm, 0u64); }
+    E_NOTIMPL
+}
+fn CoGetInterfaceAndReleaseStream(_stm: u64, _riid: u64, out_v: u64) -> i32 {
+    if out_v != 0 { put(out_v, 0u64); }
+    E_NOTIMPL
+}
+fn CreateBindCtx(_res: u32, out_bc: u64) -> i32 {
+    if out_bc != 0 { put(out_bc, 0u64); }
+    E_NOTIMPL
+}
+fn CreateStreamOnHGlobal(_hglob: u64, _del: u32, out_stm: u64) -> i32 {
+    if out_stm != 0 { put(out_stm, 0u64); }
+    E_NOTIMPL
+}
+fn DoDragDrop(_data: u64, _src: u64, _eff: u32, out_eff: u64) -> i32 {
+    if out_eff != 0 { put(out_eff, 0u32); }
+    0x0004_0101 // DRAGDROP_S_CANCEL
+}
+fn OleInitialize(_res: u64) -> i32 { 0 }
+fn OleUninitialize() {}
+fn RevokeDragDrop(_hwnd: u64) -> i32 { 0 }
+fn OleFlushClipboard() -> i32 { 0 }
+fn OleSetClipboard(_data: u64) -> i32 { 0 }
+fn RoActivateInstance(_class_id: u64, out_inst: u64) -> i32 {
+    if out_inst != 0 { put(out_inst, 0u64); }
+    REGDB_E_CLASSNOTREG
+}
+fn WindowsCreateString(src: u64, len: u32, out_hstr: u64) -> i32 {
+    if out_hstr == 0 { return 0x8007_0057u32 as i32; }
+    if len == 0 {
+        put(out_hstr, 0u64);
+        return 0;
+    }
+    let bytes = 24 + (len as usize + 1) * 2;
+    let mem = rt::alloc(bytes, true);
+    if mem == 0 { return 0x8007_000Eu32 as i32; }
+    let str_ptr = mem + 24;
+    if src != 0 {
+        let mut tmp = alloc::vec![0u8; (len as usize) * 2];
+        if read_bytes(src, &mut tmp) {
+            copy(str_ptr, &tmp);
+        }
+    }
+    put(mem, 0u32); // heap-allocated HSTRING
+    put(mem + 4, len);
+    put(mem + 8, 0u64);
+    put(mem + 16, str_ptr);
+    put(out_hstr, mem);
+    0
+}
+fn WindowsDeleteString(hstr: u64) -> i32 {
+    if hstr != 0 && get::<u32>(hstr).unwrap_or(1) == 0 {
+        rt::free(hstr);
+    }
+    0
+}
+fn WindowsGetStringRawBuffer(hstr: u64, out_len: u64) -> u64 {
+    if hstr == 0 {
+        if out_len != 0 { put(out_len, 0u32); }
+        static EMPTY_W: [u16; 1] = [0];
+        return EMPTY_W.as_ptr() as u64;
+    }
+    let len = get::<u32>(hstr + 4).unwrap_or(0);
+    let ptr = get::<u64>(hstr + 16).unwrap_or(0);
+    if out_len != 0 { put(out_len, len); }
+    ptr
+}
+fn WindowsCompareStringOrdinal(a: u64, b: u64, out_res: u64) -> i32 {
+    if out_res == 0 { return 0x8007_0057u32 as i32; }
+    let sa = if a != 0 { wide(get::<u64>(a + 16).unwrap_or(0)).unwrap_or_default() } else { String::new() };
+    let sb = if b != 0 { wide(get::<u64>(b + 16).unwrap_or(0)).unwrap_or_default() } else { String::new() };
+    let cmp = match sa.cmp(&sb) {
+        core::cmp::Ordering::Less => -1i32,
+        core::cmp::Ordering::Equal => 0i32,
+        core::cmp::Ordering::Greater => 1i32,
+    };
+    put(out_res, cmp);
+    0
+}
+
+// --- shell32 extended ---
+fn CommandLineToArgvW(cmd_line: u64, num_args: u64) -> u64 {
+    if num_args == 0 { fail(87); return 0; }
+    let text = wide(cmd_line).unwrap_or_default();
+    let mut args: Vec<Vec<u16>> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') { i += 1; }
+        if i >= chars.len() { break; }
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '"' {
+                if in_quotes && i + 1 < chars.len() && chars[i + 1] == '"' {
+                    cur.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+            } else if (c == ' ' || c == '\t') && !in_quotes {
+                break;
+            } else {
+                cur.push(c);
+                i += 1;
+            }
+        }
+        let mut w: Vec<u16> = cur.encode_utf16().collect();
+        w.push(0);
+        args.push(w);
+    }
+    if args.is_empty() {
+        args.push(alloc::vec![0u16]);
+    }
+    let ptr_bytes = (args.len() + 1) * 8;
+    let str_bytes: usize = args.iter().map(|a| a.len() * 2).sum();
+    let mem = rt::alloc(ptr_bytes + str_bytes, true);
+    if mem == 0 {
+        fail(8);
+        return 0;
+    }
+    let mut off = mem + ptr_bytes as u64;
+    for (idx, w) in args.iter().enumerate() {
+        put(mem + (idx * 8) as u64, off);
+        for (j, &u) in w.iter().enumerate() {
+            put(off + (j * 2) as u64, u);
+        }
+        off += (w.len() * 2) as u64;
+    }
+    put(num_args, args.len() as i32);
+    mem
+}
+fn DragQueryFileW(_hdrop: u64, _idx: u32, _buf: u64, _cch: u32) -> u32 { 0 }
+fn GetCurrentProcessExplicitAppUserModelID(out_id: u64) -> i32 {
+    if out_id != 0 { put(out_id, 0u64); }
+    E_FAIL
+}
+fn SetCurrentProcessExplicitAppUserModelID(_id: u64) -> i32 { 0 }
+fn ILCreateFromPathW(_path: u64) -> u64 { 0 }
+fn ILFree(_pidl: u64) {}
+fn SHAddToRecentDocs(_flags: u32, _pv: u64) {}
+fn SHChangeNotify(_evt: i32, _flags: u32, _item1: u64, _item2: u64) {}
+fn SHCreateItemFromParsingName(_path: u64, _pbc: u64, _riid: u64, out: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    E_NOTIMPL
+}
+fn SHGetFileInfoW(_path: u64, _attr: u32, psfi: u64, cb: u32, _flags: u32) -> u64 {
+    if psfi != 0 && cb > 0 {
+        let z = alloc::vec![0u8; (cb as usize).min(1024)];
+        copy(psfi, &z);
+    }
+    0
+}
+fn SHGetKnownFolderItem(_rfid: u64, _flags: u32, _tok: u64, _riid: u64, out: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    E_NOTIMPL
+}
+fn SHGetSpecialFolderLocation(_hwnd: u64, _csidl: i32, out_pidl: u64) -> i32 {
+    if out_pidl != 0 { put(out_pidl, 0u64); }
+    E_FAIL
+}
+fn SHGetPathFromIDListW(_pidl: u64, out_path: u64) -> u32 {
+    if out_path != 0 { put(out_path, 0u16); }
+    0
+}
+fn ShellExecuteW(_hwnd: u64, _op: u64, _file: u64, _params: u64, _dir: u64, _show: i32) -> u64 { 2 }
+fn ShellExecuteExW(_info: u64) -> u32 { fail(2) }
+
+// --- shlwapi extended ---
+fn AssocQueryStringW(_flags: u32, _str: u32, _assoc: u64, _extra: u64, _out: u64, _cch: u64) -> i32 { E_FAIL }
+fn IsOS(_feature: u32) -> u32 { 0 }
+fn PathCombineW(out: u64, dir: u64, file: u64) -> u64 {
+    if out == 0 { return 0; }
+    let d = wide(dir).unwrap_or_default();
+    let f = wide(file).unwrap_or_default();
+    let combined = if d.is_empty() {
+        f
+    } else if f.is_empty() {
+        d
+    } else if d.ends_with('\\') || d.ends_with('/') {
+        alloc::format!("{d}{f}")
+    } else {
+        alloc::format!("{d}\\{f}")
+    };
+    let _ = write_text(&combined, out, 260);
+    out
+}
+fn PathFindFileNameW(path: u64) -> u64 {
+    if path == 0 { return 0; }
+    let mut last = path;
+    let mut i = 0u64;
+    while i < 4096 {
+        let ch = get::<u16>(path + i * 2).unwrap_or(0);
+        if ch == 0 { break; }
+        if ch == b'\\' as u16 || ch == b'/' as u16 || ch == b':' as u16 {
+            let next = get::<u16>(path + (i + 1) * 2).unwrap_or(0);
+            if next != 0 {
+                last = path + (i + 1) * 2;
+            }
+        }
+        i += 1;
+    }
+    last
+}
+fn PathIsNetworkPathW(path: u64) -> u32 {
+    let s = wide(path).unwrap_or_default();
+    u32::from(s.starts_with(r"\\"))
+}
+fn PathUnExpandEnvStringsW(src: u64, dst: u64, cap: u32) -> u32 {
+    if dst == 0 || cap == 0 { return 0; }
+    let s = wide(src).unwrap_or_default();
+    let _ = write_text(&s, dst, cap);
+    1
+}
+fn StrStrIW(first: u64, srch: u64) -> u64 {
+    if first == 0 || srch == 0 { return 0; }
+    let hay = wide(first).unwrap_or_default();
+    let needle = wide(srch).unwrap_or_default();
+    if needle.is_empty() { return first; }
+    let hay_l = hay.to_ascii_lowercase();
+    let needle_l = needle.to_ascii_lowercase();
+    if let Some(byte_pos) = hay_l.find(&needle_l) {
+        let utf16_off = hay[..byte_pos].encode_utf16().count() as u64;
+        first + utf16_off * 2
+    } else {
+        0
+    }
+}
+
+// --- iphlpapi / uxtheme / dwmapi / imm32 / secur32 / wininet / setupapi / wintrust / ole32 / shell32 extra ---
+fn NotifyIpInterfaceChange(_fam: u16, _cb: u64, _ctx: u64, _init: u8, out_handle: u64) -> u32 {
+    if out_handle != 0 { put(out_handle, 0x4B00_0001u64); }
+    0
+}
+fn CancelMibChangeNotify2(_handle: u64) -> u32 { 0 }
+fn FreeMibTable(mem: u64) {
+    if mem != 0 { rt::free(mem); }
+}
+fn GetBestInterfaceEx(_dest: u64, out_idx: u64) -> u32 {
+    if out_idx != 0 { put(out_idx, 1u32); }
+    0
+}
+fn GetIpInterfaceTable(_fam: u16, out_table: u64) -> u32 {
+    if out_table == 0 { return 87; }
+    let mem = rt::alloc(16, true);
+    if mem == 0 { return 8; }
+    put(mem, 0u32); // NumEntries = 0
+    put(out_table, mem);
+    0
+}
+fn if_indextoname(_idx: u32, name_buf: u64) -> u64 {
+    if name_buf != 0 { copy(name_buf, b"eth0\0"); }
+    name_buf
+}
+fn BeginPanningFeedback(_hwnd: u64) -> u32 { 0 }
+fn EndPanningFeedback(_hwnd: u64, _anim: u32) -> u32 { 0 }
+fn UpdatePanningFeedback(_hwnd: u64, _dx: i32, _dy: i32, _inertia: u32) -> u32 { 0 }
+fn GetThemeColor(_htheme: u64, _part: i32, _state: i32, _prop: i32, out_color: u64) -> i32 {
+    if out_color != 0 { put(out_color, 0u32); }
+    E_FAIL
+}
+fn DwmGetCompositionTimingInfo(_hwnd: u64, info: u64) -> i32 {
+    if info != 0 {
+        let cb = get::<u32>(info).unwrap_or(0) as usize;
+        if cb >= 4 && cb <= 512 {
+            let z = alloc::vec![0u8; cb - 4];
+            copy(info + 4, &z);
+        }
+    }
+    E_FAIL
+}
+fn DwmInvalidateIconicBitmaps(_hwnd: u64) -> i32 { 0 }
+fn DwmSetIconicLivePreviewBitmap(_hwnd: u64, _hbmp: u64, _pt: u64, _flags: u32) -> i32 { 0 }
+fn DwmSetIconicThumbnail(_hwnd: u64, _hbmp: u64, _flags: u32) -> i32 { 0 }
+fn ImmGetCompositionFontW(_himc: u64, _lf: u64) -> u32 { 0 }
+fn ImmGetCompositionStringA(_himc: u64, _idx: u32, _buf: u64, _len: u32) -> i32 { 0 }
+fn ImmGetDefaultIMEWnd(_hwnd: u64) -> u64 { 0 }
+fn ImmGetDescriptionW(_hkl: u64, _buf: u64, _len: u32) -> u32 { 0 }
+fn ImmGetIMEFileNameW(_hkl: u64, _buf: u64, _len: u32) -> u32 { 0 }
+fn ImmGetOpenStatus(_himc: u64) -> u32 { 0 }
+fn ImmGetProperty(_hkl: u64, _idx: u32) -> u32 { 0 }
+fn ImmNotifyIME(_himc: u64, _action: u32, _idx: u32, _val: u32) -> u32 { 1 }
+fn ImmSetCandidateWindow(_himc: u64, _form: u64) -> u32 { 1 }
+fn ImmSetCompositionFontW(_himc: u64, _lf: u64) -> u32 { 1 }
+fn ImmSetOpenStatus(_himc: u64, _open: u32) -> u32 { 1 }
+fn GetUserNameExW(_fmt: u32, buf: u64, size_ptr: u64) -> u32 {
+    if size_ptr == 0 { return fail(87); }
+    let name = "aluminos";
+    let cap = get::<u32>(size_ptr).unwrap_or(0);
+    if buf == 0 || (cap as usize) < name.len() + 1 {
+        put(size_ptr, (name.len() + 1) as u32);
+        return fail(234);
+    }
+    let _ = write_text(name, buf, cap);
+    put(size_ptr, name.len() as u32);
+    1
+}
+fn InitSecurityInterfaceW() -> u64 { 0 }
+fn LsaConnectUntrusted(_out: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
+fn LsaDeregisterLogonProcess(_h: u64) -> i32 { 0 }
+fn LsaFreeReturnBuffer(_buf: u64) -> i32 { 0 }
+fn LsaLogonUser(
+    _h: u64, _orig: u64, _ty: u32, _pkg: u32, _auth: u64, _alen: u32, _grp: u64, _src: u64,
+    _prof: u64, _plen: u64, _luid: u64, _tok: u64, _quota: u64, _sub: u64,
+) -> i32 { STATUS_NOT_IMPLEMENTED }
+fn InternetGetConnectedStateExW(flags: u64, _name: u64, _cch: u32, _res: u32) -> u32 {
+    if flags != 0 { put(flags, 2u32); } // INTERNET_CONNECTION_LAN
+    1
+}
+fn InternetQueryOptionW(_h: u64, _opt: u32, _buf: u64, _len: u64) -> u32 { fail(50) }
+fn SetupDiGetDevicePropertyW(
+    _set: u64, _dev: u64, _key: u64, _ty: u64, _buf: u64, _sz: u32, _req: u64, _flags: u32,
+) -> u32 { fail(1168) }
+fn WTHelperProvDataFromStateData(_state: u64) -> u64 { 0 }
+fn IIDFromString(_s: u64, out_iid: u64) -> i32 {
+    if out_iid != 0 { copy(out_iid, &[0u8; 16]); }
+    0x8004_01F3u32 as i32
+}
+fn OleDuplicateData(_hsrc: u64, _fmt: u32, _flags: u32) -> u64 { 0 }
+fn OleGetClipboard(out_data: u64) -> i32 {
+    if out_data != 0 { put(out_data, 0u64); }
+    E_FAIL
+}
+fn OleQueryLinkFromData(_data: u64) -> i32 { 1 } // S_FALSE
+fn StgCreateStorageEx(
+    _name: u64, _mode: u32, _fmt: u32, _attrs: u32, _opts: u64, _res: u64, _riid: u64, out: u64,
+) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    E_NOTIMPL
+}
+fn StringFromCLSID(_rclsid: u64, out_str: u64) -> i32 {
+    if out_str == 0 { return 0x8007_0057u32 as i32; }
+    let s = "{00000000-0000-0000-0000-000000000000}";
+    let mem = rt::alloc((s.len() + 1) * 2, true);
+    if mem == 0 { return 0x8007_000Eu32 as i32; }
+    let _ = write_text(s, mem, (s.len() + 1) as u32);
+    put(out_str, mem);
+    0
+}
+fn StringFromIID(riid: u64, out_str: u64) -> i32 { StringFromCLSID(riid, out_str) }
+fn SHGetPropertyStoreForWindow(_hwnd: u64, _riid: u64, out: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    E_NOTIMPL
+}
+fn SHGetStockIconInfo(_id: u32, _flags: u32, _info: u64) -> i32 { E_NOTIMPL }
+fn SHOpenFolderAndSelectItems(_folder: u64, _cidl: u32, _apidl: u64, _flags: u32) -> i32 { E_NOTIMPL }
+fn SHParseDisplayName(_name: u64, _pbc: u64, out_pidl: u64, _sfgao: u32, _out_sfgao: u64) -> i32 {
+    if out_pidl != 0 { put(out_pidl, 0u64); }
+    E_FAIL
+}
+fn SHQueryUserNotificationState(out_state: u64) -> i32 {
+    if out_state != 0 { put(out_state, 5u32); } // QUNS_ACCEPTS_NOTIFICATIONS
+    0
+}
+fn Shell_NotifyIconW(_msg: u32, _data: u64) -> u32 { 0 }
+
+// --- cfgmgr32 / dbghelp / ktmw32 / propsys / windowscodecs / ws2_32 ---
+fn CM_Get_Device_Interface_List_SizeW(out_len: u64, _guid: u64, _dev: u64, _flags: u32) -> u32 {
+    if out_len != 0 { put(out_len, 1u32); }
+    0 // CR_SUCCESS
+}
+fn CM_Register_Notification(_filter: u64, _ctx: u64, _cb: u64, out_notify: u64) -> u32 {
+    if out_notify != 0 { put(out_notify, 0x4A00_0001u64); }
+    0
+}
+fn CM_Unregister_Notification(_notify: u64) -> u32 { 0 }
+fn SymFromAddr(_proc: u64, _addr: u64, _disp: u64, _sym: u64) -> u32 { fail(487) }
+fn CreateTransaction(_sa: u64, _uow: u64, _opts: u32, _iso: u32, _iso_flags: u32, _to: u32, _desc: u64) -> u64 {
+    fail(50);
+    u64::MAX
+}
+fn CommitTransaction(_txn: u64) -> u32 { fail(50) }
+fn PSCreateMemoryPropertyStore(_iid: u64, out: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    E_NOTIMPL
+}
+fn PropVariantToString(_pv: u64, out: u64, cap: u32) -> i32 {
+    if out != 0 && cap > 0 { put(out, 0u16); }
+    E_NOTIMPL
+}
+fn VariantCompare(_a: u64, _b: u64) -> i32 { 0 }
+fn WICConvertBitmapSource(_fmt: u64, _src: u64, out: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    E_NOTIMPL
+}
+fn WSASendMsg(_s: u64, _msg: u64, _flags: u32, _sent: u64, _ov: u64, _comp: u64) -> i32 { -1 }
+fn WSCEnumProtocols(_protos: u64, _buf: u64, len_ptr: u64, err_ptr: u64) -> i32 {
+    if len_ptr != 0 { put(len_ptr, 0u32); }
+    if err_ptr != 0 { put(err_ptr, 0i32); }
+    0
+}
+fn WSCGetProviderInfo(_id: u64, _cat: u32, _info: u64, _len: u64, _flags: u32, err: u64) -> i32 {
+    if err != 0 { put(err, 10022i32); }
+    -1
+}
+fn WSCGetProviderPath(_id: u64, _path: u64, _len: u64, err: u64) -> i32 {
+    if err != 0 { put(err, 10022i32); }
+    -1
+}
+// --- dnsapi / dhcpcsvc / urlmon / netapi32 / oleacc / uiautomationcore / ncrypt / credui / winspool / comdlg32 ---
+fn NtQuerySection(
+    handle: u64,
+    info_class: u32,
+    info_buf: u64,
+    info_len: u32,
+    return_len: u64,
+) -> i32 {
+    if info_class != 0 {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    const BASIC_INFO_LEN: u32 = 24;
+    if return_len != 0 {
+        put(return_len, BASIC_INFO_LEN as u64);
+    }
+    if info_buf == 0 || info_len < BASIC_INFO_LEN {
+        return 0xC000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
+    }
+    let Some(size) = kernel(|_| rt::section_size(handle)) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    put(info_buf, 0u64); // BaseAddress
+    put(info_buf + 8, 0x0800_0000u32); // SEC_COMMIT
+    put(info_buf + 12, 0u32);
+    put(info_buf + 16, size); // MaximumSize
+    STATUS_SUCCESS
+}
+fn DnsFree(_data: u64, _free_type: u32) {}
+fn DnsRecordListFree(_list: u64, _free_type: u32) {}
+fn DnsQuery_A(
+    _name: u64, _type: u16, _options: u32, _extra: u64, out_results: u64, _reserved: u64,
+) -> i32 {
+    if out_results != 0 {
+        put(out_results, 0u64);
+    }
+    9003 // DNS_ERROR_RCODE_NAME_ERROR
+}
+fn DnsQuery_W(
+    _name: u64, _type: u16, _options: u32, _extra: u64, out_results: u64, _reserved: u64,
+) -> i32 {
+    if out_results != 0 {
+        put(out_results, 0u64);
+    }
+    9003 // DNS_ERROR_RCODE_NAME_ERROR
+}
+fn DhcpRequestParams(
+    _flags: u32, _reserved: u64, _adapter: u64, _class_id: u64, _send: u64, _recv: u64,
+    _buf: u64, out_size: u64, _req_str: u64,
+) -> u32 {
+    if out_size != 0 {
+        put(out_size, 0u32);
+    }
+    2 // ERROR_FILE_NOT_FOUND
+}
+fn CoInternetParseUrl(
+    _url: u64, _action: u32, _flags: u32, _out: u64, _out_chars: u32, _written: u64, _reserved: u32,
+) -> i32 {
+    E_NOTIMPL
+}
+fn CreateUri(_uri: u64, _flags: u32, _reserved: u64, out_uri: u64) -> i32 {
+    if out_uri != 0 {
+        put(out_uri, 0u64);
+    }
+    E_NOTIMPL
+}
+fn NetApiBufferFree(_buf: u64) -> u32 {
+    0
+}
+fn NetUserGetInfo(_server: u64, _user: u64, _level: u32, out_buf: u64) -> u32 {
+    if out_buf != 0 {
+        put(out_buf, 0u64);
+    }
+    2221 // NERR_UserNotFound
+}
+fn CreateStdAccessibleObject(_hwnd: u64, _obj_id: i32, _riid: u64, out_obj: u64) -> i32 {
+    if out_obj != 0 {
+        put(out_obj, 0u64);
+    }
+    E_NOTIMPL
+}
+fn LresultFromObject(_riid: u64, _wparam: u64, _punk: u64) -> isize {
+    0
+}
+fn UiaClientsAreListening() -> i32 {
+    0
+}
+fn UiaGetReservedMixedAttributeValue(out_val: u64) -> i32 {
+    if out_val != 0 {
+        put(out_val, 0u64);
+    }
+    E_NOTIMPL
+}
+fn UiaGetReservedNotSupportedValue(out_val: u64) -> i32 {
+    if out_val != 0 {
+        put(out_val, 0u64);
+    }
+    E_NOTIMPL
+}
+fn UiaHostProviderFromHwnd(_hwnd: u64, out_prov: u64) -> i32 {
+    if out_prov != 0 {
+        put(out_prov, 0u64);
+    }
+    E_NOTIMPL
+}
+fn UiaRaiseAutomationEvent(_prov: u64, _id: i32) -> i32 {
+    E_NOTIMPL
+}
+fn UiaRaiseAutomationPropertyChangedEvent(_prov: u64, _id: i32, _old: u64, _new: u64) -> i32 {
+    E_NOTIMPL
+}
+fn UiaReturnRawElementProvider(_hwnd: u64, _wparam: u64, _lparam: u64, _el: u64) -> isize {
+    0
+}
+fn NCryptFreeObject(_obj: u64) -> i32 {
+    0
+}
+fn NCryptSignHash(
+    _key: u64, _pad: u64, _hash: u64, _hash_len: u32, _sig: u64, _sig_len: u32,
+    out_len: u64, _flags: u32,
+) -> i32 {
+    if out_len != 0 {
+        put(out_len, 0u32);
+    }
+    0x8009_0029u32 as i32 // NTE_NOT_SUPPORTED
+}
+fn CredUIPromptForWindowsCredentialsW(
+    _info: u64, _auth_err: u32, _pkg: u64, _in_buf: u64, _in_size: u32,
+    out_buf: u64, out_size: u64, _save: u64, _flags: u32,
+) -> u32 {
+    if out_buf != 0 {
+        put(out_buf, 0u64);
+    }
+    if out_size != 0 {
+        put(out_size, 0u32);
+    }
+    1223 // ERROR_CANCELLED
+}
+fn ClosePrinter(_h: u64) -> i32 {
+    1
+}
+fn DeviceCapabilitiesW(_dev: u64, _port: u64, _cap: u16, _out: u64, _dm: u64) -> i32 {
+    -1
+}
+fn DocumentPropertiesW(
+    _hwnd: u64, _hprinter: u64, _dev: u64, _dm_out: u64, _dm_in: u64, _mode: u32,
+) -> i32 {
+    -1
+}
+fn EnumPrintersW(
+    _flags: u32, _name: u64, _level: u32, _buf: u64, _cb: u32, needed: u64, returned: u64,
+) -> i32 {
+    if needed != 0 {
+        put(needed, 0u32);
+    }
+    if returned != 0 {
+        put(returned, 0u32);
+    }
+    1
+}
+fn OpenPrinterW(_name: u64, out_h: u64, _defaults: u64) -> u32 {
+    if out_h != 0 {
+        put(out_h, 0u64);
+    }
+    fail(1801) // ERROR_INVALID_PRINTER_NAME
+}
+fn ChooseColorW(_cc: u64) -> i32 {
+    0
+}
+fn PrintDlgExW(_pd: u64) -> i32 {
+    E_FAIL
+}
+}
+
+pub(crate) fn resolve(api: Cp2077Api) -> Option<*const ()> {
+    Some(match api {
+        // ntdll
+        Cp2077Api::NtCancelIoFileEx => NtCancelIoFileEx as *const (),
+        Cp2077Api::NtClose => NtClose as *const (),
+        Cp2077Api::NtDeviceIoControlFile => NtDeviceIoControlFile as *const (),
+        Cp2077Api::NtDuplicateObject => NtDuplicateObject as *const (),
+        Cp2077Api::NtMapViewOfSection => NtMapViewOfSection as *const (),
+        Cp2077Api::NtOpenDirectoryObject => NtOpenDirectoryObject as *const (),
+        Cp2077Api::NtOpenFile => NtOpenFile as *const (),
+        Cp2077Api::NtQueryDirectoryObject => NtQueryDirectoryObject as *const (),
+        Cp2077Api::NtQueryInformationThread => NtQueryInformationThread as *const (),
+        Cp2077Api::NtQueryObject => NtQueryObject as *const (),
+        Cp2077Api::NtQuerySection => NtQuerySection as *const (),
+        Cp2077Api::NtQueryVirtualMemory => NtQueryVirtualMemory as *const (),
+        Cp2077Api::NtReadVirtualMemory => NtReadVirtualMemory as *const (),
+        Cp2077Api::NtUnmapViewOfSection => NtUnmapViewOfSection as *const (),
+        Cp2077Api::RtlAcquireSRWLockExclusive => RtlAcquireSRWLockExclusive as *const (),
+        Cp2077Api::RtlAcquireSRWLockShared => RtlAcquireSRWLockShared as *const (),
+        Cp2077Api::RtlAddGrowableFunctionTable => RtlAddGrowableFunctionTable as *const (),
+        Cp2077Api::RtlAllocateHeap => RtlAllocateHeap as *const (),
+        Cp2077Api::RtlAnsiStringToUnicodeString => RtlAnsiStringToUnicodeString as *const (),
+        Cp2077Api::RtlCompareMemory => RtlCompareMemory as *const (),
+        Cp2077Api::RtlCompareUnicodeString => RtlCompareUnicodeString as *const (),
+        Cp2077Api::RtlDosPathNameToNtPathName_U_WithStatus => {
+            RtlDosPathNameToNtPathName_U_WithStatus as *const ()
+        }
+        Cp2077Api::RtlDuplicateUnicodeString => RtlDuplicateUnicodeString as *const (),
+        Cp2077Api::RtlEqualUnicodeString => RtlEqualUnicodeString as *const (),
+        Cp2077Api::RtlFreeHeap => RtlFreeHeap as *const (),
+        Cp2077Api::RtlFreeUnicodeString => RtlFreeUnicodeString as *const (),
+        Cp2077Api::RtlGetLastNtStatus => RtlGetLastNtStatus as *const (),
+        Cp2077Api::RtlGetLastWin32Error => RtlGetLastWin32Error as *const (),
+        Cp2077Api::RtlInitAnsiString => RtlInitAnsiString as *const (),
+        Cp2077Api::RtlInitUnicodeString => RtlInitUnicodeString as *const (),
+        Cp2077Api::RtlQueryPerformanceCounter => RtlQueryPerformanceCounter as *const (),
+        Cp2077Api::RtlReAllocateHeap => RtlReAllocateHeap as *const (),
+        Cp2077Api::RtlReleaseSRWLockExclusive => RtlReleaseSRWLockExclusive as *const (),
+        Cp2077Api::RtlReleaseSRWLockShared => RtlReleaseSRWLockShared as *const (),
+        Cp2077Api::RtlRunOnceInitialize => RtlRunOnceInitialize as *const (),
+        Cp2077Api::RtlSetLastWin32Error => RtlSetLastWin32Error as *const (),
+        Cp2077Api::RtlSleepConditionVariableSRW => RtlSleepConditionVariableSRW as *const (),
+        Cp2077Api::RtlWakeAllConditionVariable => RtlWakeAllConditionVariable as *const (),
+        // kernel32
+        Cp2077Api::AttachConsole => AttachConsole as *const (),
+        Cp2077Api::CompareFileTime => CompareFileTime as *const (),
+        Cp2077Api::CreateMemoryResourceNotification => CreateMemoryResourceNotification as *const (),
+        Cp2077Api::CreateRemoteThread => CreateRemoteThread as *const (),
+        Cp2077Api::CreateWaitableTimerExA => CreateWaitableTimerExA as *const (),
+        Cp2077Api::GetApplicationRestartSettings => GetApplicationRestartSettings as *const (),
+        Cp2077Api::GetComputerNameExA => GetComputerNameExA as *const (),
+        Cp2077Api::GetComputerNameW => GetComputerNameW as *const (),
+        Cp2077Api::GetCurrentApplicationUserModelId => GetCurrentApplicationUserModelId as *const (),
+        Cp2077Api::GetCurrentPackageFamilyName => GetCurrentPackageFamilyName as *const (),
+        Cp2077Api::GetCurrentPackageFullName => GetCurrentPackageFullName as *const (),
+        Cp2077Api::GetDateFormatA => GetDateFormatA as *const (),
+        Cp2077Api::GetFileAttributesExA => GetFileAttributesExA as *const (),
+        Cp2077Api::GetNamedPipeServerProcessId => GetNamedPipeServerProcessId as *const (),
+        Cp2077Api::GetProcessHandleCount => GetProcessHandleCount as *const (),
+        Cp2077Api::GetProcessHeaps => GetProcessHeaps as *const (),
+        Cp2077Api::GetProcessIdOfThread => GetProcessIdOfThread as *const (),
+        Cp2077Api::GetProcessMitigationPolicy => GetProcessMitigationPolicy as *const (),
+        Cp2077Api::GetQueuedCompletionStatusEx => GetQueuedCompletionStatusEx as *const (),
+        Cp2077Api::GetSystemTimes => GetSystemTimes as *const (),
+        Cp2077Api::GetSystemWindowsDirectoryW => GetSystemWindowsDirectoryW as *const (),
+        Cp2077Api::GetTimeFormatA => GetTimeFormatA as *const (),
+        Cp2077Api::GetTimeZoneInformationForYear => GetTimeZoneInformationForYear as *const (),
+        Cp2077Api::GetUserDefaultLangID => GetUserDefaultLangID as *const (),
+        Cp2077Api::GetUserPreferredUILanguages => GetUserPreferredUILanguages as *const (),
+        Cp2077Api::GetVolumeInformationA => GetVolumeInformationA as *const (),
+        Cp2077Api::GetVolumeInformationW => GetVolumeInformationW as *const (),
+        Cp2077Api::GlobalReAlloc => GlobalReAlloc as *const (),
+        Cp2077Api::GlobalSize => GlobalSize as *const (),
+        Cp2077Api::HeapLock => HeapLock as *const (),
+        Cp2077Api::HeapUnlock => HeapUnlock as *const (),
+        Cp2077Api::IsBadReadPtr => IsBadReadPtr as *const (),
+        Cp2077Api::IsProcessInJob => IsProcessInJob as *const (),
+        Cp2077Api::K32GetMappedFileNameW => K32GetMappedFileNameW as *const (),
+        Cp2077Api::K32GetProcessImageFileNameW => K32GetProcessImageFileNameW as *const (),
+        Cp2077Api::K32QueryWorkingSet => K32QueryWorkingSet as *const (),
+        Cp2077Api::OpenSemaphoreA => OpenSemaphoreA as *const (),
+        Cp2077Api::PowerClearRequest => PowerClearRequest as *const (),
+        Cp2077Api::PowerCreateRequest => PowerCreateRequest as *const (),
+        Cp2077Api::PowerSetRequest => PowerSetRequest as *const (),
+        Cp2077Api::QueryDosDeviceW => QueryDosDeviceW as *const (),
+        Cp2077Api::QueryInformationJobObject => QueryInformationJobObject as *const (),
+        Cp2077Api::QueryInterruptTime
+        | Cp2077Api::QueryInterruptTimePrecise
+        | Cp2077Api::QueryUnbiasedInterruptTimePrecise => {
+            QueryUnbiasedInterruptTimePrecise as *const ()
+        }
+        Cp2077Api::QueryProcessCycleTime => QueryProcessCycleTime as *const (),
+        Cp2077Api::QueryThreadCycleTime => QueryThreadCycleTime as *const (),
+        Cp2077Api::QueryUnbiasedInterruptTime => QueryUnbiasedInterruptTime as *const (),
+        Cp2077Api::NtFlushBuffersFileEx => NtFlushBuffersFileEx as *const (),
+        Cp2077Api::PrefetchVirtualMemory => PrefetchVirtualMemory as *const (),
+        Cp2077Api::RegisterApplicationRestart => RegisterApplicationRestart as *const (),
+        Cp2077Api::SetCommState => SetCommState as *const (),
+        Cp2077Api::SetCommTimeouts => SetCommTimeouts as *const (),
+        Cp2077Api::SetDefaultDllDirectories => SetDefaultDllDirectories as *const (),
+        Cp2077Api::SetDllDirectoryW => SetDllDirectoryW as *const (),
+        Cp2077Api::SetProcessDEPPolicy => SetProcessDEPPolicy as *const (),
+        Cp2077Api::SetProcessMitigationPolicy => SetProcessMitigationPolicy as *const (),
+        Cp2077Api::SetProcessShutdownParameters => SetProcessShutdownParameters as *const (),
+        Cp2077Api::SetThreadErrorMode => SetThreadErrorMode as *const (),
+        Cp2077Api::SignalObjectAndWait => SignalObjectAndWait as *const (),
+        Cp2077Api::TerminateJobObject => TerminateJobObject as *const (),
+        Cp2077Api::TransactNamedPipe => TransactNamedPipe as *const (),
+        Cp2077Api::TrySubmitThreadpoolCallback => TrySubmitThreadpoolCallback as *const (),
+        Cp2077Api::UnregisterApplicationRestart => UnregisterApplicationRestart as *const (),
+        Cp2077Api::WTSGetActiveConsoleSessionId => WTSGetActiveConsoleSessionId as *const (),
+        Cp2077Api::WaitForThreadpoolWaitCallbacks => WaitForThreadpoolWaitCallbacks as *const (),
+        Cp2077Api::WaitNamedPipeA => WaitNamedPipeA as *const (),
+        Cp2077Api::WerRegisterRuntimeExceptionModule => WerRegisterRuntimeExceptionModule as *const (),
+        Cp2077Api::WerUnregisterRuntimeExceptionModule => {
+            WerUnregisterRuntimeExceptionModule as *const ()
+        }
+        Cp2077Api::WriteProcessMemory => WriteProcessMemory as *const (),
+        Cp2077Api::lstrcatW => lstrcatW as *const (),
+        Cp2077Api::lstrcmpiW => lstrcmpiW as *const (),
+        Cp2077Api::lstrcpyW => lstrcpyW as *const (),
+        Cp2077Api::lstrcpynW => lstrcpynW as *const (),
+        // advapi32
+        Cp2077Api::BuildTrusteeWithSidW => BuildTrusteeWithSidW as *const (),
+        Cp2077Api::ConvertSidToStringSidA => ConvertSidToStringSidA as *const (),
+        Cp2077Api::ConvertSidToStringSidW => ConvertSidToStringSidW as *const (),
+        Cp2077Api::CopySid => CopySid as *const (),
+        Cp2077Api::CreatePrivateObjectSecurityEx => CreatePrivateObjectSecurityEx as *const (),
+        Cp2077Api::CreateWellKnownSid => CreateWellKnownSid as *const (),
+        Cp2077Api::CredDeleteA => CredDeleteA as *const (),
+        Cp2077Api::CredFree => CredFree as *const (),
+        Cp2077Api::CredReadA => CredReadA as *const (),
+        Cp2077Api::CredWriteA => CredWriteA as *const (),
+        Cp2077Api::DestroyPrivateObjectSecurity => DestroyPrivateObjectSecurity as *const (),
+        Cp2077Api::DuplicateToken => DuplicateToken as *const (),
+        Cp2077Api::EqualSid => EqualSid as *const (),
+        Cp2077Api::EventWrite => EventWrite as *const (),
+        Cp2077Api::GetNamedSecurityInfoW => GetNamedSecurityInfoW as *const (),
+        Cp2077Api::GetSecurityDescriptorDacl => GetSecurityDescriptorDacl as *const (),
+        Cp2077Api::GetTraceLoggerHandle => GetTraceLoggerHandle as *const (),
+        Cp2077Api::LogonUserW => LogonUserW as *const (),
+        Cp2077Api::LookupAccountNameW => LookupAccountNameW as *const (),
+        Cp2077Api::LsaNtStatusToWinError => LsaNtStatusToWinError as *const (),
+        Cp2077Api::OpenSCManagerW => OpenSCManagerW as *const (),
+        Cp2077Api::OpenServiceW => OpenServiceW as *const (),
+        Cp2077Api::RegCreateKeyTransactedW => RegCreateKeyTransactedW as *const (),
+        Cp2077Api::RegDeleteKeyValueW => RegDeleteKeyValueW as *const (),
+        Cp2077Api::RegDeleteTreeW => RegDeleteTreeW as *const (),
+        Cp2077Api::RegRenameKey => RegRenameKey as *const (),
+        Cp2077Api::RegSetKeyValueW => RegSetKeyValueW as *const (),
+        Cp2077Api::RegisterTraceGuidsW => RegisterTraceGuidsW as *const (),
+        Cp2077Api::SetEntriesInAclW => SetEntriesInAclW as *const (),
+        Cp2077Api::SetNamedSecurityInfoW => SetNamedSecurityInfoW as *const (),
+        Cp2077Api::SetThreadToken => SetThreadToken as *const (),
+        Cp2077Api::TraceEvent => TraceEvent as *const (),
+        Cp2077Api::UnregisterTraceGuids => UnregisterTraceGuids as *const (),
+        // shlwapi / rpcrt4 / ole32 / cfgmgr32 / dbghelp / ktmw32 / propsys / windowscodecs / ws2_32
+        Cp2077Api::PathAppendW => PathAppendW as *const (),
+        Cp2077Api::PathMatchSpecW => PathMatchSpecW as *const (),
+        Cp2077Api::PathCchCanonicalize => PathCchCanonicalize as *const (),
+        Cp2077Api::RpcStringFreeW => RpcStringFreeW as *const (),
+        Cp2077Api::UuidFromStringW => UuidFromStringW as *const (),
+        Cp2077Api::UuidToStringW => UuidToStringW as *const (),
+        Cp2077Api::CoCreateFreeThreadedMarshaler => CoCreateFreeThreadedMarshaler as *const (),
+        Cp2077Api::CoIncrementMTAUsage => CoIncrementMTAUsage as *const (),
+        Cp2077Api::RoGetActivationFactory => RoGetActivationFactory as *const (),
+        Cp2077Api::RoGetAgileReference => RoGetAgileReference as *const (),
+        Cp2077Api::WindowsCreateStringReference => WindowsCreateStringReference as *const (),
+        Cp2077Api::CM_Get_Device_Interface_List_SizeW => CM_Get_Device_Interface_List_SizeW as *const (),
+        Cp2077Api::CM_Register_Notification => CM_Register_Notification as *const (),
+        Cp2077Api::CM_Unregister_Notification => CM_Unregister_Notification as *const (),
+        Cp2077Api::SymFromAddr => SymFromAddr as *const (),
+        Cp2077Api::CreateTransaction => CreateTransaction as *const (),
+        Cp2077Api::CommitTransaction => CommitTransaction as *const (),
+        Cp2077Api::PSCreateMemoryPropertyStore => PSCreateMemoryPropertyStore as *const (),
+        Cp2077Api::PropVariantToString => PropVariantToString as *const (),
+        Cp2077Api::VariantCompare => VariantCompare as *const (),
+        Cp2077Api::WICConvertBitmapSource => WICConvertBitmapSource as *const (),
+        Cp2077Api::WSASendMsg => WSASendMsg as *const (),
+        Cp2077Api::WSCEnumProtocols => WSCEnumProtocols as *const (),
+        Cp2077Api::WSCGetProviderInfo => WSCGetProviderInfo as *const (),
+        Cp2077Api::WSCGetProviderPath => WSCGetProviderPath as *const (),
+        Cp2077Api::GetThreadDpiAwarenessContext => GetThreadDpiAwarenessContext as *const (),
+        Cp2077Api::AreDpiAwarenessContextsEqual => AreDpiAwarenessContextsEqual as *const (),
+        Cp2077Api::GetSystemMetricsForDpi => GetSystemMetricsForDpi as *const (),
+        Cp2077Api::GetDpiForWindow => GetDpiForWindow as *const (),
+        Cp2077Api::EnableNonClientDpiScaling => EnableNonClientDpiScaling as *const (),
+        Cp2077Api::SetThreadDpiAwarenessContext => SetThreadDpiAwarenessContext as *const (),
+        // ole32 / combase / winrt extended
+        Cp2077Api::CLSIDFromString => CLSIDFromString as *const (),
+        Cp2077Api::CoAllowSetForegroundWindow => CoAllowSetForegroundWindow as *const (),
+        Cp2077Api::CoGetApartmentType => CoGetApartmentType as *const (),
+        Cp2077Api::CoGetCallerTID => CoGetCallerTID as *const (),
+        Cp2077Api::CoGetInterfaceAndReleaseStream => CoGetInterfaceAndReleaseStream as *const (),
+        Cp2077Api::CoMarshalInterThreadInterfaceInStream => CoMarshalInterThreadInterfaceInStream as *const (),
+        Cp2077Api::CoRegisterChannelHook => CoRegisterChannelHook as *const (),
+        Cp2077Api::CoRegisterMessageFilter => CoRegisterMessageFilter as *const (),
+        Cp2077Api::CoTaskMemRealloc => CoTaskMemRealloc as *const (),
+        Cp2077Api::CreateBindCtx => CreateBindCtx as *const (),
+        Cp2077Api::CreateStreamOnHGlobal => CreateStreamOnHGlobal as *const (),
+        Cp2077Api::DoDragDrop => DoDragDrop as *const (),
+        Cp2077Api::OleFlushClipboard => OleFlushClipboard as *const (),
+        Cp2077Api::OleInitialize => OleInitialize as *const (),
+        Cp2077Api::OleSetClipboard => OleSetClipboard as *const (),
+        Cp2077Api::OleUninitialize => OleUninitialize as *const (),
+        Cp2077Api::RevokeDragDrop => RevokeDragDrop as *const (),
+        Cp2077Api::RoActivateInstance => RoActivateInstance as *const (),
+        Cp2077Api::WindowsCompareStringOrdinal => WindowsCompareStringOrdinal as *const (),
+        Cp2077Api::WindowsCreateString => WindowsCreateString as *const (),
+        Cp2077Api::WindowsDeleteString => WindowsDeleteString as *const (),
+        Cp2077Api::WindowsGetStringRawBuffer => WindowsGetStringRawBuffer as *const (),
+        // shell32 extended
+        Cp2077Api::CommandLineToArgvW => CommandLineToArgvW as *const (),
+        Cp2077Api::DragQueryFileW => DragQueryFileW as *const (),
+        Cp2077Api::GetCurrentProcessExplicitAppUserModelID => GetCurrentProcessExplicitAppUserModelID as *const (),
+        Cp2077Api::ILCreateFromPathW => ILCreateFromPathW as *const (),
+        Cp2077Api::ILFree => ILFree as *const (),
+        Cp2077Api::SHAddToRecentDocs => SHAddToRecentDocs as *const (),
+        Cp2077Api::SHChangeNotify => SHChangeNotify as *const (),
+        Cp2077Api::SHCreateItemFromParsingName => SHCreateItemFromParsingName as *const (),
+        Cp2077Api::SHGetFileInfoW => SHGetFileInfoW as *const (),
+        Cp2077Api::SHGetKnownFolderItem => SHGetKnownFolderItem as *const (),
+        Cp2077Api::SHGetPathFromIDListW => SHGetPathFromIDListW as *const (),
+        Cp2077Api::SHGetSpecialFolderLocation => SHGetSpecialFolderLocation as *const (),
+        Cp2077Api::SetCurrentProcessExplicitAppUserModelID => SetCurrentProcessExplicitAppUserModelID as *const (),
+        Cp2077Api::ShellExecuteExW => ShellExecuteExW as *const (),
+        Cp2077Api::ShellExecuteW => ShellExecuteW as *const (),
+        // shlwapi extended
+        Cp2077Api::AssocQueryStringW => AssocQueryStringW as *const (),
+        Cp2077Api::IsOS => IsOS as *const (),
+        Cp2077Api::PathCombineW => PathCombineW as *const (),
+        Cp2077Api::PathFindFileNameW => PathFindFileNameW as *const (),
+        Cp2077Api::PathIsNetworkPathW => PathIsNetworkPathW as *const (),
+        Cp2077Api::PathUnExpandEnvStringsW => PathUnExpandEnvStringsW as *const (),
+        Cp2077Api::StrStrIW => StrStrIW as *const (),
+        // iphlpapi / uxtheme / dwmapi / imm32 / secur32 / wininet / setupapi / wintrust / extra
+        Cp2077Api::CancelMibChangeNotify2 => CancelMibChangeNotify2 as *const (),
+        Cp2077Api::FreeMibTable => FreeMibTable as *const (),
+        Cp2077Api::GetBestInterfaceEx => GetBestInterfaceEx as *const (),
+        Cp2077Api::GetIpInterfaceTable => GetIpInterfaceTable as *const (),
+        Cp2077Api::NotifyIpInterfaceChange => NotifyIpInterfaceChange as *const (),
+        Cp2077Api::if_indextoname => if_indextoname as *const (),
+        Cp2077Api::BeginPanningFeedback => BeginPanningFeedback as *const (),
+        Cp2077Api::EndPanningFeedback => EndPanningFeedback as *const (),
+        Cp2077Api::GetThemeColor => GetThemeColor as *const (),
+        Cp2077Api::UpdatePanningFeedback => UpdatePanningFeedback as *const (),
+        Cp2077Api::DwmGetCompositionTimingInfo => DwmGetCompositionTimingInfo as *const (),
+        Cp2077Api::DwmInvalidateIconicBitmaps => DwmInvalidateIconicBitmaps as *const (),
+        Cp2077Api::DwmSetIconicLivePreviewBitmap => DwmSetIconicLivePreviewBitmap as *const (),
+        Cp2077Api::DwmSetIconicThumbnail => DwmSetIconicThumbnail as *const (),
+        Cp2077Api::ImmGetCompositionFontW => ImmGetCompositionFontW as *const (),
+        Cp2077Api::ImmGetCompositionStringA => ImmGetCompositionStringA as *const (),
+        Cp2077Api::ImmGetDefaultIMEWnd => ImmGetDefaultIMEWnd as *const (),
+        Cp2077Api::ImmGetDescriptionW => ImmGetDescriptionW as *const (),
+        Cp2077Api::ImmGetIMEFileNameW => ImmGetIMEFileNameW as *const (),
+        Cp2077Api::ImmGetOpenStatus => ImmGetOpenStatus as *const (),
+        Cp2077Api::ImmGetProperty => ImmGetProperty as *const (),
+        Cp2077Api::ImmNotifyIME => ImmNotifyIME as *const (),
+        Cp2077Api::ImmSetCandidateWindow => ImmSetCandidateWindow as *const (),
+        Cp2077Api::ImmSetCompositionFontW => ImmSetCompositionFontW as *const (),
+        Cp2077Api::ImmSetOpenStatus => ImmSetOpenStatus as *const (),
+        Cp2077Api::GetUserNameExW => GetUserNameExW as *const (),
+        Cp2077Api::InitSecurityInterfaceW => InitSecurityInterfaceW as *const (),
+        Cp2077Api::LsaConnectUntrusted => LsaConnectUntrusted as *const (),
+        Cp2077Api::LsaDeregisterLogonProcess => LsaDeregisterLogonProcess as *const (),
+        Cp2077Api::LsaFreeReturnBuffer => LsaFreeReturnBuffer as *const (),
+        Cp2077Api::LsaLogonUser => LsaLogonUser as *const (),
+        Cp2077Api::InternetGetConnectedStateExW => InternetGetConnectedStateExW as *const (),
+        Cp2077Api::InternetQueryOptionW => InternetQueryOptionW as *const (),
+        Cp2077Api::SetupDiGetDevicePropertyW => SetupDiGetDevicePropertyW as *const (),
+        Cp2077Api::WTHelperProvDataFromStateData => WTHelperProvDataFromStateData as *const (),
+        Cp2077Api::IIDFromString => IIDFromString as *const (),
+        Cp2077Api::OleDuplicateData => OleDuplicateData as *const (),
+        Cp2077Api::OleGetClipboard => OleGetClipboard as *const (),
+        Cp2077Api::OleQueryLinkFromData => OleQueryLinkFromData as *const (),
+        Cp2077Api::StgCreateStorageEx => StgCreateStorageEx as *const (),
+        Cp2077Api::StringFromCLSID => StringFromCLSID as *const (),
+        Cp2077Api::StringFromIID => StringFromIID as *const (),
+        Cp2077Api::SHGetPropertyStoreForWindow => SHGetPropertyStoreForWindow as *const (),
+        Cp2077Api::SHGetStockIconInfo => SHGetStockIconInfo as *const (),
+        Cp2077Api::SHOpenFolderAndSelectItems => SHOpenFolderAndSelectItems as *const (),
+        Cp2077Api::SHParseDisplayName => SHParseDisplayName as *const (),
+        Cp2077Api::SHQueryUserNotificationState => SHQueryUserNotificationState as *const (),
+        Cp2077Api::Shell_NotifyIconW => Shell_NotifyIconW as *const (),
+        Cp2077Api::DWriteCreateFactory => crate::win64_dwrite::dwrite_create_factory_ptr(),
+        // dnsapi / dhcpcsvc / urlmon / netapi32 / oleacc / uiautomationcore / ncrypt / credui / winspool / comdlg32
+        Cp2077Api::DnsFree => DnsFree as *const (),
+        Cp2077Api::DnsQuery_A => DnsQuery_A as *const (),
+        Cp2077Api::DnsQuery_W => DnsQuery_W as *const (),
+        Cp2077Api::DnsRecordListFree => DnsRecordListFree as *const (),
+        Cp2077Api::DhcpRequestParams => DhcpRequestParams as *const (),
+        Cp2077Api::CoInternetParseUrl => CoInternetParseUrl as *const (),
+        Cp2077Api::CreateUri => CreateUri as *const (),
+        Cp2077Api::NetApiBufferFree => NetApiBufferFree as *const (),
+        Cp2077Api::NetUserGetInfo => NetUserGetInfo as *const (),
+        Cp2077Api::CreateStdAccessibleObject => CreateStdAccessibleObject as *const (),
+        Cp2077Api::LresultFromObject => LresultFromObject as *const (),
+        Cp2077Api::UiaClientsAreListening => UiaClientsAreListening as *const (),
+        Cp2077Api::UiaGetReservedMixedAttributeValue => UiaGetReservedMixedAttributeValue as *const (),
+        Cp2077Api::UiaGetReservedNotSupportedValue => UiaGetReservedNotSupportedValue as *const (),
+        Cp2077Api::UiaHostProviderFromHwnd => UiaHostProviderFromHwnd as *const (),
+        Cp2077Api::UiaRaiseAutomationEvent => UiaRaiseAutomationEvent as *const (),
+        Cp2077Api::UiaRaiseAutomationPropertyChangedEvent => {
+            UiaRaiseAutomationPropertyChangedEvent as *const ()
+        }
+        Cp2077Api::UiaReturnRawElementProvider => UiaReturnRawElementProvider as *const (),
+        Cp2077Api::NCryptFreeObject => NCryptFreeObject as *const (),
+        Cp2077Api::NCryptSignHash => NCryptSignHash as *const (),
+        Cp2077Api::CredUIPromptForWindowsCredentialsW => {
+            CredUIPromptForWindowsCredentialsW as *const ()
+        }
+        Cp2077Api::ClosePrinter => ClosePrinter as *const (),
+        Cp2077Api::DeviceCapabilitiesW => DeviceCapabilitiesW as *const (),
+        Cp2077Api::DocumentPropertiesW => DocumentPropertiesW as *const (),
+        Cp2077Api::EnumPrintersW => EnumPrintersW as *const (),
+        Cp2077Api::OpenPrinterW => OpenPrinterW as *const (),
+        Cp2077Api::ChooseColorW => ChooseColorW as *const (),
+        Cp2077Api::PrintDlgExW => PrintDlgExW as *const (),
+        _ => return crate::win64_user_gdi_ext::resolve(api),
+    })
+}

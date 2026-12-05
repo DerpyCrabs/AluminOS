@@ -10,7 +10,7 @@ use crate::application_runtime::Runtime;
 use aluminos_libc_native_runtime::activation::Activation;
 // The fixture has its own file descriptors, anonymous mappings and allocator.
 // It exercises the same pointer/errno boundary used by the exported libc calls.
-static FIXTURE: Activation<Backend,128,8192,128> = Activation::new(fatal);
+static FIXTURE: Activation<Backend,128,8192,512> = Activation::new(fatal);
 
 
 // The bridge uses the runtime's real page ledger; the first 16 bytes retain the

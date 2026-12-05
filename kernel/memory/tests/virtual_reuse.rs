@@ -162,6 +162,35 @@ fn aligned_x86_metadata_geometry_and_overflow_reject_without_consumption() {
     assert_eq!(overflow.reserve(0x1000).unwrap().start(),u64::MAX-0x3fff);
 }
 
+#[test]
+fn exact_x86_reservation_splits_tail_and_holes_and_coalesces_on_release() {
+    let mut arena = ranges::Arena::<8>::new(0x10000, 0x50000);
+    // Reserve exact span ahead of `next`, leaving prefix hole [0x10000, 0x20000).
+    let mid = arena.reserve_exact(0x20000, 0x10000).unwrap();
+    assert_eq!((mid.start(), mid.end()), (0x20000, 0x30000));
+    // Overlapping exact range must fail without altering arena state.
+    assert!(arena.reserve_exact(0x25000, 0x1000).is_err());
+    assert!(arena.reserve_exact(0x1f000, 0x2000).is_err());
+    // Unaligned / out-of-bounds / zero-size exact requests must fail.
+    assert!(arena.reserve_exact(0x10001, 0x1000).is_err());
+    assert!(arena.reserve_exact(0x0f000, 0x1000).is_err());
+    assert!(arena.reserve_exact(0x48000, 0x10000).is_err());
+    assert!(arena.reserve_exact(0x10000, 0).is_err());
+    // Split the prefix hole [0x10000, 0x20000) in the middle.
+    let sub = arena.reserve_exact(0x14000, 0x4000).unwrap();
+    assert_eq!((sub.start(), sub.end()), (0x14000, 0x18000));
+    let left = arena.reserve_exact(0x10000, 0x4000).unwrap();
+    let right = arena.reserve_exact(0x18000, 0x8000).unwrap();
+    assert_eq!((left.start(), left.end()), (0x10000, 0x14000));
+    assert_eq!((right.start(), right.end()), (0x18000, 0x20000));
+    // Release everything in arbitrary order and verify full arena coalesces.
+    for span in [sub, mid, right, left] {
+        assert!(arena.release(span).unwrap());
+    }
+    let full = arena.reserve_exact(0x10000, 0x40000).unwrap();
+    assert_eq!((full.start(), full.end()), (0x10000, 0x50000));
+}
+
 #[path = "../../../arch/aarch64/owned_ranges.rs"] mod arm_ranges;
 macro_rules! promoted_holes {
     ($module:ident)=>{{

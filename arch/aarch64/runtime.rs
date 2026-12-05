@@ -690,6 +690,11 @@ pub(crate) fn cpu_performance_tier(_cpu: usize) -> u8 {
     2
 }
 
+/// Composite per-core rank `(tier << 8) | highest_perf`.
+pub(crate) fn cpu_performance_rank(cpu: usize) -> u16 {
+    u16::from(cpu_performance_tier(cpu)) << 8
+}
+
 /// No-op on aarch64; x86_64 switches Intel HWP between normal and GPU-priority profiles.
 #[cfg(not(test))]
 pub(crate) fn set_gpu_priority(_enabled: bool) {}

@@ -54,6 +54,11 @@ mod owned_ranges;
 
 pub type Error = &'static str;
 
+#[allow(dead_code)]
+pub(crate) fn is_recoverable_table_growth(error: &Error) -> bool {
+    crate::boot_store::is_recoverable_table_growth_msg(*error)
+}
+
 const DEVICE_VA: u64 = 0x1000_0000;
 const TRANSITION_VA: u64 = 0x2000_0000;
 const SCTLR_BASELINE: u64 = 0x30d0_199d;
@@ -198,17 +203,45 @@ impl Active {
                 .min(self.publication.extent_capacity())
         })
     }
+    fn poison_tables(&mut self) {
+        // Never drop OwnedTables (and its heap metadata) under Boundary.
+        if let Some(tables) = self._final_tables.take() {
+            core::mem::forget(tables);
+        }
+    }
     pub(crate) fn swap_extent_buffers(
         &mut self,
         buffers: boot_store::PreparedExtentBuffers,
-    ) -> Result<boot_store::PreparedExtentBuffers, &'static str> {
-        let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
+    ) -> Result<boot_store::PreparedExtentBuffers, (&'static str, boot_store::PreparedExtentBuffers)> {
+        if !self.tables_healthy() {
+            return Err(("ARM mapping owner poisoned", buffers));
+        }
+        let Some(tables) = self._final_tables.as_mut() else {
+            return Err(("ARM mapping owner poisoned", buffers));
+        };
+        let boot_store::PreparedExtentBuffers {
+            owned_extents,
+            owned_by_phys,
+            store,
+            publication,
+        } = buffers;
         let (owned_extents, owned_by_phys) =
-            tables.swap_extent_buffers(buffers.owned_extents, buffers.owned_by_phys);
-        let store = tables
-            .swap_store_extent_buffer(buffers.store)
-            .map_err(|_| "ARM store extent buffer swap")?;
-        let publication = self.publication.swap_extent_buffer(buffers.publication);
+            tables.swap_extent_buffers(owned_extents, owned_by_phys);
+        let store = match tables.swap_store_extent_buffer(store) {
+            Ok(old) => old,
+            Err(_) => {
+                return Err((
+                    "ARM store extent buffer swap",
+                    boot_store::PreparedExtentBuffers {
+                        owned_extents,
+                        owned_by_phys,
+                        store: boot_store::empty_extents(),
+                        publication,
+                    },
+                ));
+            }
+        };
+        let publication = self.publication.swap_extent_buffer(publication);
         Ok(boot_store::PreparedExtentBuffers {
             owned_extents,
             owned_by_phys,
@@ -218,22 +251,39 @@ impl Active {
     }
     pub(crate) fn attach_table_chunk(
         &mut self,
-        chunk: boot_store::PreparedTableChunk,
-    ) -> Result<usize, &'static str> {
+        mut chunk: boot_store::PreparedTableChunk,
+    ) -> Result<usize, (&'static str, Option<boot_store::PreparedTableChunk>)> {
+        if !self.tables_healthy() {
+            return Err(("ARM mapping owner poisoned", Some(chunk)));
+        }
+        if self.extent_count() >= self.extent_capacity() {
+            return Err(("ARM table extent capacity full", Some(chunk)));
+        }
         let pub_extent = chunk.publication_extent();
-        let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
+        let lease = chunk.detach_lease();
+        let Some(tables) = self._final_tables.as_mut() else {
+            chunk.reattach_lease(lease);
+            return Err(("ARM mapping owner poisoned", Some(chunk)));
+        };
         let new_cap = match tables.attach_extent(chunk) {
-            Ok(cap) => cap,
+            Ok(cap) => {
+                lease.commit_permanent();
+                cap
+            }
             Err(_) => {
                 if !tables.is_healthy() {
-                    self._final_tables = None;
+                    lease.commit_permanent();
+                    self.poison_tables();
+                    return Err(("ARM table extent attach failed", None));
                 }
-                return Err("ARM table extent attach failed");
+                let recovered =
+                    boot_store::PreparedTableChunk::from_publication_and_lease(pub_extent, lease);
+                return Err(("ARM table extent attach failed", Some(recovered)));
             }
         };
         if self.publication.attach_extent(pub_extent).is_err() {
-            self._final_tables = None;
-            return Err("ARM publication extent attach failed; owner poisoned");
+            self.poison_tables();
+            return Err(("ARM publication extent attach failed; owner poisoned", None));
         }
         Ok(new_cap)
     }
@@ -306,7 +356,7 @@ impl Active {
         mapping_profile_end(profile_clock, 2, started);
         let report = match published {
             Ok(report) => report,
-            Err(_) => { self._final_tables=None; return Err("ARM extension publication failed; owner poisoned"); }
+            Err(_) => { self.poison_tables(); return Err("ARM extension publication failed; owner poisoned"); }
         };
         let after = capture_runtime(self.mapping_state);
         let started = mapping_profile_start(profile_clock);
@@ -315,7 +365,7 @@ impl Active {
             && self._final_tables.as_ref().is_some_and(|tables|
                 tables.check_root_addresses(&after.roots.map(PhysAddr::new)).is_ok());
         mapping_profile_end(profile_clock, 3, started);
-        if !valid { self._final_tables=None; return Err("ARM post-extension controls/root changed; owner poisoned"); }
+        if !valid { self.poison_tables(); return Err("ARM post-extension controls/root changed; owner poisoned"); }
         self.report = report;
         self.roots = after.roots;
         Ok(report)

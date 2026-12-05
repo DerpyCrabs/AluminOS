@@ -751,6 +751,47 @@ impl<'a, H: Host> Scheduler<'a, H> {
     pub fn take_deferred_preemption(&self) -> bool {
         self.deferred_preemption.swap(false,Ordering::AcqRel)
     }
+    /// Compute the next preemption timer deadline for the currently running task.
+    /// When another task on this home CPU is ready (or a timed waiter is already
+    /// due), arm `busy_slice_ns`. When the current task is the sole runnable task
+    /// on this CPU, extend the quantum up to `solo_slice_ns` (clamped to the
+    /// earliest pending timed waiter on this CPU), avoiding redundant periodic
+    /// timer interrupts and full register/XSAVE preemptions while preserving
+    /// immediate preemption on cross-CPU wake IPIs and device IRQs.
+    pub fn preemption_deadline(&self, now: u64, busy_slice_ns: u64, solo_slice_ns: u64) -> Option<u64> {
+        self.locked(|c| {
+            let current = c.current?;
+            let mut earliest_waiter: Option<u64> = None;
+            let mut other_ready = false;
+            for (idx, slot) in c.slots.iter().enumerate() {
+                if idx == current {
+                    continue;
+                }
+                let Some(slot) = slot.as_ref() else {
+                    continue;
+                };
+                match slot.state {
+                    State::Ready | State::Running => {
+                        other_ready = true;
+                        break;
+                    }
+                    State::Waiting(_, Some(deadline)) => {
+                        if deadline <= now {
+                            other_ready = true;
+                            break;
+                        }
+                        earliest_waiter = Some(earliest_waiter.map_or(deadline, |prev| prev.min(deadline)));
+                    }
+                    _ => {}
+                }
+            }
+            if other_ready {
+                return now.checked_add(busy_slice_ns);
+            }
+            let solo_deadline = now.checked_add(solo_slice_ns)?;
+            Some(earliest_waiter.map_or(solo_deadline, |d| d.min(solo_deadline)))
+        })
+    }
     /// Admit a reschedule tail on the interrupted task's own stack, after IRQ
     /// acknowledgement and full architectural register preservation. The tail
     /// calls this with raw local IRQs masked and no Host mask token outstanding.

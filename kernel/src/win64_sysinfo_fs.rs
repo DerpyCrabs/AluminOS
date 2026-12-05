@@ -8,7 +8,7 @@ use crate::win64_cp2077::{
 };
 use crate::win64_runtime::cp2077 as rt;
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     string::String,
     vec::Vec,
@@ -17,6 +17,294 @@ use core::sync::atomic::{Ordering, fence};
 use spin::Mutex;
 
 const WINDOWS: &str = r"C:\Windows";
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_LOCK_VIOLATION: u32 = 33;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOT_LOCKED: u32 = 158;
+const MAX_FILE_RESIZE_BYTES: u64 = 256 * 1024 * 1024;
+
+const FILE_BASIC_INFO: u32 = 0;
+const FILE_RENAME_INFO: u32 = 3;
+const FILE_DISPOSITION_INFO: u32 = 4;
+const FILE_ALLOCATION_INFO: u32 = 5;
+const FILE_END_OF_FILE_INFO: u32 = 6;
+const FILE_IO_PRIORITY_HINT_INFO: u32 = 13;
+const FILE_DISPOSITION_INFO_EX: u32 = 21;
+const FILE_RENAME_INFO_EX: u32 = 22;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ByteRangeLock {
+    path_key: String,
+    handle: u64,
+    start: u64,
+    len: u64,
+    exclusive: bool,
+}
+
+static FILE_LOCKS: Mutex<Vec<ByteRangeLock>> = Mutex::new(Vec::new());
+static DELETE_ON_CLOSE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+fn canonical_lock_key(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    if normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        normalized.drain(..2);
+    }
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized.make_ascii_lowercase();
+    normalized
+}
+
+fn ranges_overlap(start1: u64, len1: u64, start2: u64, len2: u64) -> bool {
+    if len1 == 0 || len2 == 0 {
+        return false;
+    }
+    let s1 = u128::from(start1);
+    let e1 = s1 + u128::from(len1);
+    let s2 = u128::from(start2);
+    let e2 = s2 + u128::from(len2);
+    s1 < e2 && s2 < e1
+}
+
+fn lock_conflicts(
+    existing: &ByteRangeLock,
+    path_key: &str,
+    start: u64,
+    len: u64,
+    exclusive: bool,
+) -> bool {
+    existing.path_key == path_key
+        && (existing.exclusive || exclusive)
+        && ranges_overlap(existing.start, existing.len, start, len)
+}
+
+fn try_lock_range(
+    locks: &mut Vec<ByteRangeLock>,
+    path_key: &str,
+    handle: u64,
+    start: u64,
+    len: u64,
+    exclusive: bool,
+) -> Result<(), u32> {
+    if locks
+        .iter()
+        .any(|existing| lock_conflicts(existing, path_key, start, len, exclusive))
+    {
+        return Err(ERROR_LOCK_VIOLATION);
+    }
+    locks.push(ByteRangeLock {
+        path_key: String::from(path_key),
+        handle,
+        start,
+        len,
+        exclusive,
+    });
+    Ok(())
+}
+
+fn unlock_range(locks: &mut Vec<ByteRangeLock>, handle: u64, start: u64, len: u64) -> Result<(), u32> {
+    let Some(pos) = locks
+        .iter()
+        .position(|lock| lock.handle == handle && lock.start == start && lock.len == len)
+    else {
+        return Err(ERROR_NOT_LOCKED);
+    };
+    locks.swap_remove(pos);
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn release_file_locks(handle: u64) {
+    FILE_LOCKS.lock().retain(|lock| lock.handle != handle);
+}
+
+#[allow(dead_code)]
+pub(crate) fn on_file_handle_close(handle: u64, path: &str) {
+    release_file_locks(handle);
+    let should_delete = DELETE_ON_CLOSE.lock().remove(&handle);
+    if should_delete && !path.is_empty() {
+        kernel(|_| {
+            let _ = rt::delete_file(0, path);
+        });
+    }
+}
+
+fn lock_file_range(
+    handle: u64,
+    start: u64,
+    len: u64,
+    exclusive: bool,
+    fail_immediately: bool,
+) -> u32 {
+    let Some(path_key) = kernel(|_| rt::file_path(handle).map(|p| canonical_lock_key(&p))) else {
+        return fail(ERROR_INVALID_HANDLE);
+    };
+    {
+        let mut locks = FILE_LOCKS.lock();
+        if try_lock_range(&mut locks, &path_key, handle, start, len, exclusive).is_ok() {
+            return 1;
+        }
+    }
+    if fail_immediately {
+        return fail(ERROR_LOCK_VIOLATION);
+    }
+    #[cfg(not(test))]
+    {
+        let start_ns = rt::now_ns();
+        let deadline_ns = start_ns.saturating_add(5_000_000_000);
+        for _ in 0..500 {
+            rt::sleep(1);
+            let now = rt::now_ns();
+            if start_ns != 0 && now >= deadline_ns {
+                break;
+            }
+            if kernel(|_| rt::file_path(handle).is_none()) {
+                return fail(ERROR_INVALID_HANDLE);
+            }
+            let mut locks = FILE_LOCKS.lock();
+            if try_lock_range(&mut locks, &path_key, handle, start, len, exclusive).is_ok() {
+                return 1;
+            }
+        }
+    }
+    fail(ERROR_LOCK_VIOLATION)
+}
+
+fn unlock_file_range(handle: u64, start: u64, len: u64) -> u32 {
+    if kernel(|_| rt::file_path(handle).is_none()) {
+        return fail(ERROR_INVALID_HANDLE);
+    }
+    let res = unlock_range(&mut FILE_LOCKS.lock(), handle, start, len);
+    match res {
+        Ok(()) => 1,
+        Err(code) => fail(code),
+    }
+}
+
+struct RenameRequest {
+    replace_if_exists: bool,
+    root_dir: u64,
+    file_name: String,
+}
+
+fn parse_rename_info(info: u64, size: u32, is_ex: bool) -> Result<RenameRequest, u32> {
+    if size < 20 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let replace_if_exists = if is_ex {
+        let flags = get::<u32>(info).ok_or(ERROR_INVALID_PARAMETER)?;
+        (flags & 1) != 0
+    } else {
+        get::<u8>(info).ok_or(ERROR_INVALID_PARAMETER)? != 0
+    };
+    let root_dir = get::<u64>(info + 8).ok_or(ERROR_INVALID_PARAMETER)?;
+    let name_bytes = get::<u32>(info + 16).ok_or(ERROR_INVALID_PARAMETER)? as usize;
+    if name_bytes == 0
+        || name_bytes % 2 != 0
+        || 20usize.saturating_add(name_bytes) > size as usize
+    {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let unit_count = name_bytes / 2;
+    let mut units = Vec::with_capacity(unit_count);
+    for i in 0..unit_count {
+        units.push(get::<u16>(info + 20 + (i as u64) * 2).ok_or(ERROR_INVALID_PARAMETER)?);
+    }
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(RenameRequest {
+        replace_if_exists,
+        root_dir,
+        file_name: String::from_utf16_lossy(&units),
+    })
+}
+
+fn join_win_path(base: &str, child: &str) -> String {
+    let trimmed_base = base.trim_end_matches(|c| c == '\\' || c == '/');
+    let trimmed_child = child.trim_start_matches(|c| c == '\\' || c == '/');
+    if trimmed_base.is_empty() {
+        format!("/{trimmed_child}")
+    } else {
+        let sep = if trimmed_base.contains('\\') { '\\' } else { '/' };
+        format!("{trimmed_base}{sep}{trimmed_child}")
+    }
+}
+
+fn resolve_rename_destination(
+    src_path: &str,
+    root_dir_path: Option<&str>,
+    raw_name: &str,
+    current_dir: &str,
+) -> String {
+    let cleaned = raw_name
+        .strip_prefix(r"\??\")
+        .or_else(|| raw_name.strip_prefix(r"\\?\"))
+        .unwrap_or(raw_name);
+    let is_drive_abs = cleaned.len() >= 2
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':';
+    if is_drive_abs || cleaned.starts_with('\\') || cleaned.starts_with('/') {
+        return String::from(cleaned);
+    }
+    if let Some(root) = root_dir_path {
+        return join_win_path(root, cleaned);
+    }
+    if !cleaned.contains('\\') && !cleaned.contains('/') {
+        if let Some(idx) = src_path.rfind(|c| c == '/' || c == '\\') {
+            return join_win_path(&src_path[..idx], cleaned);
+        }
+    }
+    join_win_path(current_dir, cleaned)
+}
+
+fn update_lock_keys_on_rename(old_path: &str, new_path: &str) {
+    let old_key = canonical_lock_key(old_path);
+    let new_key = canonical_lock_key(new_path);
+    if old_key == new_key {
+        return;
+    }
+    let mut locks = FILE_LOCKS.lock();
+    for lock in locks.iter_mut() {
+        if lock.path_key == old_key {
+            lock.path_key = new_key.clone();
+        }
+    }
+}
+
+fn resize_file_to(path: &str, new_len: u64) -> Result<(), u32> {
+    if new_len > MAX_FILE_RESIZE_BYTES {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let target = new_len as usize;
+    let mut bytes = crate::win64_runtime::read_ext4_file_opt(path).unwrap_or_default();
+    if bytes.len() == target {
+        return Ok(());
+    }
+    if target > bytes.len() {
+        if bytes.try_reserve(target - bytes.len()).is_err() {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+    }
+    bytes.resize(target, 0);
+    if crate::win64_runtime::write_ext4_file_opt(path, &bytes) {
+        Ok(())
+    } else {
+        Err(ERROR_ACCESS_DENIED)
+    }
+}
 
 fn topology_record(mask: u64, relationship: u32) -> [u8; 32] {
     let mut record = [0; 32];
@@ -87,9 +375,13 @@ static PIPES: Mutex<PipeTable> = Mutex::new(PipeTable {
 });
 
 pub(crate) fn reset_process_state() {
-    let mut table = PIPES.lock();
-    table.buffers.clear();
-    table.closed.clear();
+    {
+        let mut table = PIPES.lock();
+        table.buffers.clear();
+        table.closed.clear();
+    }
+    FILE_LOCKS.lock().clear();
+    DELETE_ON_CLOSE.lock().clear();
 }
 
 pub(crate) fn is_pipe_handle(handle: u64) -> bool {
@@ -278,10 +570,93 @@ pub(crate) fn GetFileInformationByHandleEx(handle: u64, class: u32, info: u64, s
     }).unwrap_or_else(fail)
 }
 
-pub(crate) fn SetFileInformationByHandle(handle: u64, _class: u32, info: u64, size: u32) -> u32 {
-    if info == 0 || size == 0 { return fail(87); }
-    if kernel(|_| rt::file_path(handle).is_none()) { return fail(6); }
-    1
+pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, size: u32) -> u32 {
+    if info == 0 || size == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    kernel(|teb| {
+        let Some(src_path) = rt::file_path(handle) else {
+            return Err(ERROR_INVALID_HANDLE);
+        };
+        match class {
+            FILE_BASIC_INFO => {
+                if size < 40 || get::<[u8; 40]>(info).is_none() {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                Ok(1)
+            }
+            FILE_RENAME_INFO | FILE_RENAME_INFO_EX => {
+                let req = parse_rename_info(info, size, class == FILE_RENAME_INFO_EX)?;
+                let root_path = if req.root_dir != 0 {
+                    Some(rt::file_path(req.root_dir).ok_or(ERROR_INVALID_HANDLE)?)
+                } else {
+                    None
+                };
+                let cwd = rt::current_dir();
+                let dst_path =
+                    resolve_rename_destination(&src_path, root_path.as_deref(), &req.file_name, &cwd);
+                if canonical_lock_key(&src_path) == canonical_lock_key(&dst_path) {
+                    return Ok(1);
+                }
+                if rt::move_file(teb, &src_path, &dst_path, req.replace_if_exists) != 0 {
+                    update_lock_keys_on_rename(&src_path, &dst_path);
+                    return Ok(1);
+                }
+                if req.replace_if_exists
+                    && rt::copy_file(teb, &src_path, &dst_path, false) != 0
+                    && rt::delete_file(teb, &src_path) != 0
+                {
+                    update_lock_keys_on_rename(&src_path, &dst_path);
+                    return Ok(1);
+                }
+                // rt::move_file / rt::copy_file already set the Win32 last error.
+                Ok(0)
+            }
+            FILE_DISPOSITION_INFO => {
+                let delete = get::<u8>(info).ok_or(ERROR_INVALID_PARAMETER)? != 0;
+                let mut pending = DELETE_ON_CLOSE.lock();
+                if delete {
+                    pending.insert(handle);
+                } else {
+                    pending.remove(&handle);
+                }
+                Ok(1)
+            }
+            FILE_DISPOSITION_INFO_EX => {
+                if size < 4 {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                let flags = get::<u32>(info).ok_or(ERROR_INVALID_PARAMETER)?;
+                let delete = (flags & 1) != 0;
+                let mut pending = DELETE_ON_CLOSE.lock();
+                if delete {
+                    pending.insert(handle);
+                } else {
+                    pending.remove(&handle);
+                }
+                Ok(1)
+            }
+            FILE_ALLOCATION_INFO | FILE_END_OF_FILE_INFO => {
+                if size < 8 {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                let new_len = get::<i64>(info).ok_or(ERROR_INVALID_PARAMETER)?;
+                if new_len < 0 {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                resize_file_to(&src_path, new_len as u64)?;
+                Ok(1)
+            }
+            FILE_IO_PRIORITY_HINT_INFO => {
+                if size < 4 || get::<u32>(info).is_none() {
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
+                Ok(1)
+            }
+            _ => Err(ERROR_NOT_SUPPORTED),
+        }
+    })
+    .unwrap_or_else(fail)
 }
 
 pub(crate) fn GetFileTime(handle: u64, created: u64, accessed: u64, written: u64) -> u32 {
@@ -299,12 +674,57 @@ pub(crate) fn SetFileAttributesW(path: u64, _attrs: u32) -> u32 {
     if kernel(|_| wide(path).is_some()) { 1 } else { fail(87) }
 }
 
-pub(crate) fn LockFileEx(_handle: u64, _flags: u32, reserved: u32, _low: u32, _high: u32, _overlapped: u64) -> u32 {
-    if reserved == 0 { 1 } else { fail(87) }
+pub(crate) fn LockFile(handle: u64, off_lo: u32, off_hi: u32, len_lo: u32, len_hi: u32) -> u32 {
+    let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
+    let len = u64::from(len_lo) | (u64::from(len_hi) << 32);
+    lock_file_range(handle, start, len, true, true)
 }
 
-pub(crate) fn UnlockFileEx(_handle: u64, reserved: u32, _low: u32, _high: u32, _overlapped: u64) -> u32 {
-    if reserved == 0 { 1 } else { fail(87) }
+pub(crate) fn UnlockFile(handle: u64, off_lo: u32, off_hi: u32, len_lo: u32, len_hi: u32) -> u32 {
+    let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
+    let len = u64::from(len_lo) | (u64::from(len_hi) << 32);
+    unlock_file_range(handle, start, len)
+}
+
+pub(crate) fn LockFileEx(
+    handle: u64,
+    flags: u32,
+    reserved: u32,
+    low: u32,
+    high: u32,
+    overlapped: u64,
+) -> u32 {
+    if reserved != 0 || overlapped == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let (Some(off_lo), Some(off_hi)) = (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20))
+    else {
+        return fail(ERROR_INVALID_PARAMETER);
+    };
+    let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
+    let len = u64::from(low) | (u64::from(high) << 32);
+    let exclusive = (flags & LOCKFILE_EXCLUSIVE_LOCK) != 0;
+    let fail_immediately = (flags & LOCKFILE_FAIL_IMMEDIATELY) != 0;
+    lock_file_range(handle, start, len, exclusive, fail_immediately)
+}
+
+pub(crate) fn UnlockFileEx(
+    handle: u64,
+    reserved: u32,
+    low: u32,
+    high: u32,
+    overlapped: u64,
+) -> u32 {
+    if reserved != 0 || overlapped == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let (Some(off_lo), Some(off_hi)) = (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20))
+    else {
+        return fail(ERROR_INVALID_PARAMETER);
+    };
+    let start = u64::from(off_lo) | (u64::from(off_hi) << 32);
+    let len = u64::from(low) | (u64::from(high) << 32);
+    unlock_file_range(handle, start, len)
 }
 
 pub(crate) fn SetHandleInformation(handle: u64, _mask: u32, _flags: u32) -> u32 {
@@ -469,6 +889,219 @@ pub(crate) fn PeekNamedPipe(pipe: u64, buf: u64, buf_size: u32, read_out: u64, a
         put(left_out, 0u32);
         Ok(1)
     }).unwrap_or_else(fail)
+}
+
+pub(crate) fn ProcessPrng(buf: u64, len: usize) -> u32 {
+    if len == 0 {
+        return 1;
+    }
+    if buf == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let mut off = 0usize;
+    while off < len {
+        let chunk = (len - off).min(u32::MAX as usize) as u32;
+        if !rt::fill_random(buf.wrapping_add(off as u64), chunk) {
+            return 0;
+        }
+        off += chunk as usize;
+    }
+    1
+}
+
+pub(crate) fn GetTempFileNameW(
+    path_name: u64,
+    prefix: u64,
+    unique: u32,
+    out_buf: u64,
+) -> u32 {
+    static TEMP_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+    if path_name == 0 || out_buf == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    kernel(|teb| {
+        let Some(dir_raw) = wide(path_name) else {
+            return fail(ERROR_INVALID_PARAMETER);
+        };
+        let pfx_raw = wide(prefix).unwrap_or_default();
+        let pfx: String = pfx_raw.chars().take(3).collect();
+        let dir = dir_raw.trim_end_matches(['\\', '/']);
+        let id = if unique != 0 {
+            unique & 0xffff
+        } else {
+            let mut n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff;
+            if n == 0 {
+                n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff;
+            }
+            n.max(1)
+        };
+        let full = if dir.is_empty() {
+            format!(r"C:\tmp\{pfx}{id:04X}.tmp")
+        } else {
+            format!(r"{dir}\{pfx}{id:04X}.tmp")
+        };
+        if unique == 0 {
+            let _ = rt::ensure_directory(if dir.is_empty() { r"C:\tmp" } else { dir });
+            if !rt::create_empty_file(teb, &full) {
+                return 0;
+            }
+        }
+        let units: Vec<u16> = full.encode_utf16().chain(core::iter::once(0)).collect();
+        copy(out_buf, &units);
+        rt::error(0);
+        id
+    })
+}
+
+pub(crate) fn GetComputerNameExW(_name_type: u32, buf: u64, size_ptr: u64) -> u32 {
+    const NAME: &[u16] = &[b'A' as u16, b'L' as u16, b'U' as u16, b'M' as u16, b'I' as u16, b'N' as u16, b'O' as u16, b'S' as u16];
+    let Some(cap) = get::<u32>(size_ptr) else {
+        return fail(ERROR_INVALID_PARAMETER);
+    };
+    let needed = (NAME.len() + 1) as u32;
+    if buf == 0 || cap < needed {
+        put(size_ptr, needed);
+        return fail(234); // ERROR_MORE_DATA
+    }
+    copy(buf, NAME);
+    put(buf + (NAME.len() * 2) as u64, 0u16);
+    put(size_ptr, NAME.len() as u32);
+    1
+}
+
+pub(crate) fn lstrlenW(s: u64) -> i32 {
+    if s == 0 {
+        return 0;
+    }
+    let mut len = 0i32;
+    while len < 1 << 20 {
+        match get::<u16>(s.wrapping_add((len as u64) * 2)) {
+            Some(0) | None => break,
+            Some(_) => len += 1,
+        }
+    }
+    len
+}
+
+pub(crate) fn ReadFileEx(
+    handle: u64,
+    buf: u64,
+    len: u32,
+    overlapped: u64,
+    _completion_routine: u64,
+) -> u32 {
+    let offset = if overlapped != 0 {
+        match (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20)) {
+            (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match rt::read_file_raw(handle, buf, len, offset) {
+        Ok(read) => {
+            if overlapped != 0 {
+                put(overlapped, 0u64);
+                put(overlapped + 8, u64::from(read));
+            }
+            1
+        }
+        Err(err) => fail(err),
+    }
+}
+
+pub(crate) fn WriteFileEx(
+    handle: u64,
+    buf: u64,
+    len: u32,
+    overlapped: u64,
+    _completion_routine: u64,
+) -> u32 {
+    let offset = if overlapped != 0 {
+        match (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20)) {
+            (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match rt::write_file_raw(handle, buf, len, offset) {
+        Ok(written) => {
+            if overlapped != 0 {
+                put(overlapped, 0u64);
+                put(overlapped + 8, u64::from(written));
+            }
+            1
+        }
+        Err(err) => fail(err),
+    }
+}
+
+fn win32_error_to_ntstatus(err: u32) -> i32 {
+    match err {
+        0 => 0,
+        5 => -1073741790i32,   // STATUS_ACCESS_DENIED (0xC0000022)
+        6 => -1073741816i32,   // STATUS_INVALID_HANDLE (0xC0000008)
+        38 => -1073741807i32,  // STATUS_END_OF_FILE (0xC0000011)
+        87 => -1073741811i32,  // STATUS_INVALID_PARAMETER (0xC000000D)
+        109 => -1073741493i32, // STATUS_PIPE_BROKEN (0xC000014B)
+        _ => -1073741823i32,   // STATUS_UNSUCCESSFUL (0xC0000001)
+    }
+}
+
+pub(crate) fn NtReadFile(
+    handle: u64,
+    event: u64,
+    _apc_routine: u64,
+    _apc_context: u64,
+    io_status_block: u64,
+    buf: u64,
+    len: u32,
+    byte_offset_ptr: u64,
+    _key: u64,
+) -> i32 {
+    if io_status_block == 0 {
+        return -1073741811i32; // STATUS_INVALID_PARAMETER
+    }
+    let offset = get::<i64>(byte_offset_ptr).and_then(|v| (v >= 0).then_some(v as u64));
+    let (status, info) = match rt::read_file_raw(handle, buf, len, offset) {
+        Ok(0) if len > 0 => (-1073741807i32, 0u64), // STATUS_END_OF_FILE
+        Ok(n) => (0i32, u64::from(n)),
+        Err(err) => (win32_error_to_ntstatus(err), 0u64),
+    };
+    put(io_status_block, status as u32 as u64);
+    put(io_status_block + 8, info);
+    if event != 0 {
+        let _ = rt::set_event(event);
+    }
+    status
+}
+
+pub(crate) fn NtWriteFile(
+    handle: u64,
+    event: u64,
+    _apc_routine: u64,
+    _apc_context: u64,
+    io_status_block: u64,
+    buf: u64,
+    len: u32,
+    byte_offset_ptr: u64,
+    _key: u64,
+) -> i32 {
+    if io_status_block == 0 {
+        return -1073741811i32; // STATUS_INVALID_PARAMETER
+    }
+    let offset = get::<i64>(byte_offset_ptr).and_then(|v| (v >= 0).then_some(v as u64));
+    let (status, info) = match rt::write_file_raw(handle, buf, len, offset) {
+        Ok(n) => (0i32, u64::from(n)),
+        Err(err) => (win32_error_to_ntstatus(err), 0u64),
+    };
+    put(io_status_block, status as u32 as u64);
+    put(io_status_block + 8, info);
+    if event != 0 {
+        let _ = rt::set_event(event);
+    }
+    status
 }
 }
 
@@ -638,5 +1271,143 @@ mod tests {
         assert!(pipe_close(read));
         assert!(!is_pipe_handle(read));
         assert!(!PIPES.lock().buffers.contains_key(&(rt::pid(), read)));
+    }
+
+    #[test]
+    fn byte_range_locks_enforce_windows_shared_exclusive_and_overlap_rules() {
+        let mut locks = Vec::new();
+        let path_a = canonical_lock_key(r"C:\Data\test.db");
+        let path_b = canonical_lock_key("/data/other.db");
+        assert_eq!(path_a, "/data/test.db");
+        assert_eq!(canonical_lock_key("/DATA/TEST.DB/"), path_a);
+
+        // Two shared locks on overlapping ranges succeed (same and different handles).
+        assert_eq!(try_lock_range(&mut locks, &path_a, 10, 0, 100, false), Ok(()));
+        assert_eq!(try_lock_range(&mut locks, &path_a, 11, 50, 100, false), Ok(()));
+        assert_eq!(try_lock_range(&mut locks, &path_a, 10, 25, 25, false), Ok(()));
+
+        // Exclusive lock overlapping shared lock fails even for the same handle.
+        assert_eq!(
+            try_lock_range(&mut locks, &path_a, 10, 0, 10, true),
+            Err(ERROR_LOCK_VIOLATION)
+        );
+        assert_eq!(
+            try_lock_range(&mut locks, &path_a, 12, 149, 10, true),
+            Err(ERROR_LOCK_VIOLATION)
+        );
+
+        // Adjacent non-overlapping exclusive lock succeeds.
+        assert_eq!(try_lock_range(&mut locks, &path_a, 12, 150, 50, true), Ok(()));
+
+        // Shared or exclusive overlapping an existing exclusive lock fails.
+        assert_eq!(
+            try_lock_range(&mut locks, &path_a, 13, 199, 1, false),
+            Err(ERROR_LOCK_VIOLATION)
+        );
+        assert_eq!(
+            try_lock_range(&mut locks, &path_a, 12, 150, 1, true),
+            Err(ERROR_LOCK_VIOLATION)
+        );
+
+        // Different file path never conflicts.
+        assert_eq!(try_lock_range(&mut locks, &path_b, 20, 0, 200, true), Ok(()));
+
+        // High-offset u64::MAX range overlap uses u128 without overflow.
+        assert_eq!(
+            try_lock_range(&mut locks, &path_a, 14, u64::MAX - 10, 100, true),
+            Ok(())
+        );
+        assert_eq!(
+            try_lock_range(&mut locks, &path_a, 15, u64::MAX - 5, 20, false),
+            Err(ERROR_LOCK_VIOLATION)
+        );
+        // Zero-length range never conflicts.
+        assert_eq!(try_lock_range(&mut locks, &path_a, 15, 160, 0, true), Ok(()));
+
+        // Unlock requires exact (handle, start, len).
+        assert_eq!(unlock_range(&mut locks, 12, 150, 49), Err(ERROR_NOT_LOCKED));
+        assert_eq!(unlock_range(&mut locks, 13, 150, 50), Err(ERROR_NOT_LOCKED));
+        assert_eq!(unlock_range(&mut locks, 12, 150, 50), Ok(()));
+        assert_eq!(unlock_range(&mut locks, 12, 150, 50), Err(ERROR_NOT_LOCKED));
+
+        // After unlocking exclusive [150, 200), another handle can lock it.
+        assert_eq!(try_lock_range(&mut locks, &path_a, 13, 150, 50, true), Ok(()));
+    }
+
+    #[test]
+    fn release_file_locks_and_delete_on_close_cleanup_handle_state() {
+        let h1 = 0x7010_0001u64;
+        let h2 = 0x7010_0002u64;
+        {
+            let mut guard = FILE_LOCKS.lock();
+            assert_eq!(try_lock_range(&mut guard, "/tmp/close_test_f", h1, 0, 64, true), Ok(()));
+            assert_eq!(try_lock_range(&mut guard, "/tmp/close_test_f", h2, 64, 64, true), Ok(()));
+        }
+
+        DELETE_ON_CLOSE.lock().insert(h1);
+        on_file_handle_close(h1, "");
+        assert!(!DELETE_ON_CLOSE.lock().contains(&h1));
+
+        {
+            let locks = FILE_LOCKS.lock();
+            assert!(!locks.iter().any(|l| l.handle == h1));
+            assert!(locks.iter().any(|l| l.handle == h2));
+        }
+
+        release_file_locks(h2);
+        assert!(!FILE_LOCKS.lock().iter().any(|l| l.handle == h2));
+    }
+
+    #[test]
+    fn rename_info_parsing_and_destination_resolution_match_win32_layout() {
+        let target_wide: Vec<u16> = r"\??\C:\Work\next.dat".encode_utf16().collect();
+        let name_bytes = (target_wide.len() * 2) as u32;
+        let mut buf = vec![0u8; 20 + name_bytes as usize];
+        buf[0] = 1; // ReplaceIfExists = TRUE
+        buf[8..16].copy_from_slice(&0u64.to_le_bytes()); // RootDirectory = NULL
+        buf[16..20].copy_from_slice(&name_bytes.to_le_bytes());
+        for (i, unit) in target_wide.iter().enumerate() {
+            buf[20 + i * 2..20 + (i + 1) * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let req = parse_rename_info(buf.as_ptr() as u64, buf.len() as u32, false).unwrap();
+        assert!(req.replace_if_exists);
+        assert_eq!(req.root_dir, 0);
+        assert_eq!(req.file_name, r"\??\C:\Work\next.dat");
+        assert_eq!(
+            resolve_rename_destination("/home/old.dat", None, &req.file_name, r"C:\App"),
+            r"C:\Work\next.dat"
+        );
+        assert_eq!(
+            resolve_rename_destination("/home/dir/old.dat", None, "new.dat", r"C:\App"),
+            "/home/dir/new.dat"
+        );
+        assert_eq!(
+            resolve_rename_destination("/home/dir/old.dat", Some("/mnt/sub"), "a/b.dat", r"C:\App"),
+            "/mnt/sub/a/b.dat"
+        );
+        assert_eq!(
+            resolve_rename_destination("/home/dir/old.dat", None, r"sub\c.dat", r"C:\App"),
+            r"C:\App\sub\c.dat"
+        );
+        // Undersized buffer rejected.
+        assert_eq!(
+            parse_rename_info(buf.as_ptr() as u64, 19, false).err(),
+            Some(ERROR_INVALID_PARAMETER)
+        );
+        // FileRenameInfoEx checks bit 0 of u32 Flags.
+        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let req_ex = parse_rename_info(buf.as_ptr() as u64, buf.len() as u32, true).unwrap();
+        assert!(!req_ex.replace_if_exists);
+        buf[0..4].copy_from_slice(&3u32.to_le_bytes());
+        let req_ex2 = parse_rename_info(buf.as_ptr() as u64, buf.len() as u32, true).unwrap();
+        assert!(req_ex2.replace_if_exists);
+    }
+
+    #[test]
+    fn lock_file_ex_validates_reserved_and_overlapped_arguments() {
+        assert_eq!(LockFileEx(1, 0, 1, 10, 0, 0x1000), 0);
+        assert_eq!(LockFileEx(1, 0, 0, 10, 0, 0), 0);
+        assert_eq!(UnlockFileEx(1, 1, 10, 0, 0x1000), 0);
+        assert_eq!(UnlockFileEx(1, 0, 10, 0, 0), 0);
     }
 }

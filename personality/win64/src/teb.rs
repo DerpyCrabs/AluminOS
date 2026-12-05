@@ -1,4 +1,26 @@
+pub const TEB_TLS_EXPANSION_OFFSET: u64 = 0x1780;
 pub const TEB_HOME_CPU_OFFSET: u64 = 0x1880;
+pub const TEB_HEAP_CACHE_OFFSET: u64 = 0x1888;
+pub const TEB_HEAP_CLASSES: usize = 32;
+pub const TLS_TOTAL_SLOTS: usize = 64 + 1024;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TebHeapCache {
+    pub free_heads: [u64; TEB_HEAP_CLASSES],
+    pub bump_cur: u64,
+    pub bump_end: u64,
+}
+
+impl TebHeapCache {
+    pub const fn zeroed() -> Self {
+        Self {
+            free_heads: [0; TEB_HEAP_CLASSES],
+            bump_cur: 0,
+            bump_end: 0,
+        }
+    }
+}
 
 #[repr(C, align(4096))]
 #[derive(Debug, Clone)]
@@ -17,10 +39,15 @@ pub struct Teb {
     pub tls_pointer: u64,
     pub peb: u64,
     pub last_error: u32,
-    _reserved_6c: [u8; 5140],
+    _reserved_6c: [u8; 5132],
+    pub deallocation_stack: u64,
     pub tls_slots: [u64; 64],
-    _reserved_1680: [u8; 512],
+    _reserved_1680: [u8; 256],
+    pub tls_expansion_slots: u64,
+    _reserved_1788: [u8; 248],
     pub home_cpu: u32,
+    _pad_1884: u32,
+    pub heap_cache: TebHeapCache,
 }
 const _: () = {
     assert!(core::mem::offset_of!(Teb, exception_list) == 0);
@@ -34,9 +61,15 @@ const _: () = {
     assert!(core::mem::offset_of!(Teb, client_id_thread) == 72);
     assert!(core::mem::offset_of!(Teb, tls_pointer) == 88);
     assert!(core::mem::offset_of!(Teb, peb) == 96);
+    assert!(core::mem::offset_of!(Teb, deallocation_stack) == 0x1478);
+    assert!(core::mem::offset_of!(Teb, tls_slots) == 0x1480);
     assert!(core::mem::offset_of!(Teb, last_error) == 104);
     assert!(core::mem::offset_of!(Teb, tls_slots) == 5248);
+    assert!(core::mem::offset_of!(Teb, tls_expansion_slots) == TEB_TLS_EXPANSION_OFFSET as usize);
     assert!(core::mem::offset_of!(Teb, home_cpu) == TEB_HOME_CPU_OFFSET as usize);
+    assert!(core::mem::offset_of!(Teb, heap_cache) == TEB_HEAP_CACHE_OFFSET as usize);
+    assert!(core::mem::size_of::<TebHeapCache>() == 272);
+    assert!(core::mem::size_of::<Teb>() == 8192);
 };
 impl Teb {
     pub fn init(
@@ -62,10 +95,15 @@ impl Teb {
             tls_pointer: 0,
             peb: peb_va,
             last_error: 0,
-            _reserved_6c: [0; 5140],
+            _reserved_6c: [0; 5132],
+            deallocation_stack: stack_limit,
             tls_slots: [0; 64],
-            _reserved_1680: [0; 512],
+            _reserved_1680: [0; 256],
+            tls_expansion_slots: 0,
+            _reserved_1788: [0; 248],
             home_cpu: u32::MAX,
+            _pad_1884: 0,
+            heap_cache: TebHeapCache::zeroed(),
         }
     }
 }

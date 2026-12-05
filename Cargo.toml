@@ -14,9 +14,9 @@ panic = "unwind"
 lto = false
 # Small incremental codegen units keep a local kernel edit from optimizing
 # unrelated driver modules again. This is the ordinary optimized OS profile.
-codegen-units = 256
+codegen-units = 32
 incremental = true
-opt-level = 2
+opt-level = 3
 
 [patch.crates-io]
 # 0.2.10 with only the nightly-2026-10-26 abort intrinsic rename.

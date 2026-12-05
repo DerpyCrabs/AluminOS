@@ -727,18 +727,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "derpbird-core"
-version = "0.1.0"
-
-[[package]]
-name = "derpbird-webui"
-version = "0.1.0"
-dependencies = [
- "derpbird-core",
- "serde_json",
-]
-
-[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -763,6 +751,18 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "derpbird-core"
+version = "0.1.0"
+
+[[package]]
+name = "derpbird-webui"
+version = "0.1.0"
+dependencies = [
+ "derpbird-core",
+ "serde_json",
+]
 
 [[package]]
 name = "digest"

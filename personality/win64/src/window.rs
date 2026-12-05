@@ -40,6 +40,7 @@ pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
+pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -51,9 +52,219 @@ pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_XBUTTONDOWN: u32 = 0x020B;
+pub const WM_XBUTTONUP: u32 = 0x020C;
+pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const WM_INPUT: u32 = 0x00ff;
 pub const PM_NOREMOVE: u32 = 0;
 pub const PM_REMOVE: u32 = 1;
+
+pub const RID_INPUT: u32 = 0x1000_0003;
+pub const RID_HEADER: u32 = 0x1000_0005;
+pub const RIM_TYPEMOUSE: u32 = 0;
+pub const RIM_TYPEKEYBOARD: u32 = 1;
+pub const RIDEV_REMOVE: u32 = 0x0000_0001;
+pub const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
+pub const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
+pub const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
+pub const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+pub const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
+pub const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+pub const RI_MOUSE_BUTTON_4_DOWN: u16 = 0x0040;
+pub const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080;
+pub const RI_MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
+pub const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
+pub const RI_MOUSE_WHEEL: u16 = 0x0400;
+pub const RI_MOUSE_HWHEEL: u16 = 0x0800;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawInputPacket {
+    Mouse {
+        dx: i32,
+        dy: i32,
+        button_flags: u16,
+        button_data: u16,
+    },
+    Keyboard {
+        make_code: u16,
+        flags: u16,
+        vkey: u16,
+        message: u32,
+    },
+}
+
+impl RawInputPacket {
+    /// Encode into exact Win64 `RAWINPUT` (or `RAWINPUTHEADER` when `header_only`).
+    pub fn encode(self, header_only: bool) -> ([u8; 48], usize) {
+        let mut buf = [0u8; 48];
+        let (dw_type, total_size) = match self {
+            Self::Mouse { .. } => (RIM_TYPEMOUSE, 48usize),
+            Self::Keyboard { .. } => (RIM_TYPEKEYBOARD, 40usize),
+        };
+        // RAWINPUTHEADER (24 bytes): dwType(0..4), dwSize(4..8), hDevice(8..16), wParam(16..24)
+        buf[0..4].copy_from_slice(&dw_type.to_le_bytes());
+        buf[4..8].copy_from_slice(&(total_size as u32).to_le_bytes());
+        let hdevice: u64 = if dw_type == RIM_TYPEMOUSE { 0x1001 } else { 0x1002 };
+        buf[8..16].copy_from_slice(&hdevice.to_le_bytes());
+        if header_only {
+            return (buf, 24);
+        }
+        match self {
+            Self::Mouse { dx, dy, button_flags, button_data } => {
+                // RAWMOUSE (24 bytes at offset 24):
+                // usFlags(24..26)=0 (MOUSE_MOVE_RELATIVE), pad(26..28),
+                // usButtonFlags(28..30), usButtonData(30..32), ulRawButtons(32..36),
+                // lLastX(36..40), lLastY(40..44), ulExtraInformation(44..48)
+                buf[28..30].copy_from_slice(&button_flags.to_le_bytes());
+                buf[30..32].copy_from_slice(&button_data.to_le_bytes());
+                buf[36..40].copy_from_slice(&dx.to_le_bytes());
+                buf[40..44].copy_from_slice(&dy.to_le_bytes());
+                (buf, 48)
+            }
+            Self::Keyboard { make_code, flags, vkey, message } => {
+                // RAWKEYBOARD (16 bytes at offset 24):
+                // MakeCode(24..26), Flags(26..28), Reserved(28..30), VKey(30..32),
+                // Message(32..36), ExtraInformation(36..40)
+                buf[24..26].copy_from_slice(&make_code.to_le_bytes());
+                buf[26..28].copy_from_slice(&flags.to_le_bytes());
+                buf[30..32].copy_from_slice(&vkey.to_le_bytes());
+                buf[32..36].copy_from_slice(&message.to_le_bytes());
+                (buf, 40)
+            }
+        }
+    }
+}
+
+/// Map a USB HID / SDL scancode (`native_application::scancode`) to
+/// `(Win32 VK code, AT Set-1 scancode, extended_key)`.
+pub fn hid_scancode_to_win32(hid: u32) -> (u8, u8, bool) {
+    match hid {
+        4 => (b'A', 0x1E, false),
+        5 => (b'B', 0x30, false),
+        6 => (b'C', 0x2E, false),
+        7 => (b'D', 0x20, false),
+        8 => (b'E', 0x12, false),
+        9 => (b'F', 0x21, false),
+        10 => (b'G', 0x22, false),
+        11 => (b'H', 0x23, false),
+        12 => (b'I', 0x17, false),
+        13 => (b'J', 0x24, false),
+        14 => (b'K', 0x25, false),
+        15 => (b'L', 0x26, false),
+        16 => (b'M', 0x32, false),
+        17 => (b'N', 0x31, false),
+        18 => (b'O', 0x18, false),
+        19 => (b'P', 0x19, false),
+        20 => (b'Q', 0x10, false),
+        21 => (b'R', 0x13, false),
+        22 => (b'S', 0x1F, false),
+        23 => (b'T', 0x14, false),
+        24 => (b'U', 0x16, false),
+        25 => (b'V', 0x2F, false),
+        26 => (b'W', 0x11, false),
+        27 => (b'X', 0x2D, false),
+        28 => (b'Y', 0x15, false),
+        29 => (b'Z', 0x2C, false),
+        30 => (b'1', 0x02, false),
+        31 => (b'2', 0x03, false),
+        32 => (b'3', 0x04, false),
+        33 => (b'4', 0x05, false),
+        34 => (b'5', 0x06, false),
+        35 => (b'6', 0x07, false),
+        36 => (b'7', 0x08, false),
+        37 => (b'8', 0x09, false),
+        38 => (b'9', 0x0A, false),
+        39 => (b'0', 0x0B, false),
+        40 => (0x0D, 0x1C, false), // VK_RETURN
+        41 => (0x1B, 0x01, false), // VK_ESCAPE
+        42 => (0x08, 0x0E, false), // VK_BACK
+        43 => (0x09, 0x0F, false), // VK_TAB
+        44 => (0x20, 0x39, false), // VK_SPACE
+        45 => (0xBD, 0x0C, false), // VK_OEM_MINUS
+        46 => (0xBB, 0x0D, false), // VK_OEM_PLUS
+        47 => (0xDB, 0x1A, false), // VK_OEM_4 '['
+        48 => (0xDD, 0x1B, false), // VK_OEM_6 ']'
+        49 => (0xDC, 0x2B, false), // VK_OEM_5 '\'
+        51 => (0xBA, 0x27, false), // VK_OEM_1 ';'
+        52 => (0xDE, 0x28, false), // VK_OEM_7 '\''
+        53 => (0xC0, 0x29, false), // VK_OEM_3 '`'
+        54 => (0xBC, 0x33, false), // VK_OEM_COMMA
+        55 => (0xBE, 0x34, false), // VK_OEM_PERIOD
+        56 => (0xBF, 0x35, false), // VK_OEM_2 '/'
+        57 => (0x14, 0x3A, false), // VK_CAPITAL
+        58..=67 => ((0x70 + (hid - 58)) as u8, (0x3B + (hid - 58)) as u8, false), // F1..F10
+        68 => (0x7A, 0x57, false), // F11
+        69 => (0x7B, 0x58, false), // F12
+        71 => (0x91, 0x46, false), // VK_SCROLL
+        73 => (0x2D, 0x52, true),  // VK_INSERT
+        74 => (0x24, 0x47, true),  // VK_HOME
+        75 => (0x21, 0x49, true),  // VK_PRIOR (PageUp)
+        76 => (0x2E, 0x53, true),  // VK_DELETE
+        77 => (0x23, 0x4F, true),  // VK_END
+        78 => (0x22, 0x51, true),  // VK_NEXT (PageDown)
+        79 => (0x27, 0x4D, true),  // VK_RIGHT
+        80 => (0x25, 0x4B, true),  // VK_LEFT
+        81 => (0x28, 0x50, true),  // VK_DOWN
+        82 => (0x26, 0x48, true),  // VK_UP
+        83 => (0x90, 0x45, false), // VK_NUMLOCK
+        224 => (0xA2, 0x1D, false), // VK_LCONTROL
+        225 => (0xA0, 0x2A, false), // VK_LSHIFT
+        226 => (0xA4, 0x38, false), // VK_LMENU
+        227 => (0x5B, 0x5B, true),  // VK_LWIN
+        228 => (0xA3, 0x1D, true),  // VK_RCONTROL
+        229 => (0xA1, 0x36, false), // VK_RSHIFT
+        230 => (0xA5, 0x38, true),  // VK_RMENU
+        231 => (0x5C, 0x5C, true),  // VK_RWIN
+        _ => (0, 0, false),
+    }
+}
+
+pub fn key_lparam(scancode: u8, extended: bool, down: bool, was_down: bool) -> u64 {
+    let mut lp = 1u64 | (u64::from(scancode) << 16);
+    if extended {
+        lp |= 1 << 24;
+    }
+    if !down {
+        lp |= (1 << 30) | (1 << 31);
+    } else if was_down {
+        lp |= 1 << 30;
+    }
+    lp
+}
+
+/// Translate a Win32 VK + shift/caps state into a UTF-16 `WM_CHAR` code unit.
+pub fn vk_to_unicode_char(vk: u8, shift: bool, caps: bool) -> Option<u16> {
+    let ch = match vk {
+        b'A'..=b'Z' => {
+            if shift ^ caps { vk } else { vk + 32 }
+        }
+        b'0' => if shift { b')' } else { b'0' },
+        b'1' => if shift { b'!' } else { b'1' },
+        b'2' => if shift { b'@' } else { b'2' },
+        b'3' => if shift { b'#' } else { b'3' },
+        b'4' => if shift { b'$' } else { b'4' },
+        b'5' => if shift { b'%' } else { b'5' },
+        b'6' => if shift { b'^' } else { b'6' },
+        b'7' => if shift { b'&' } else { b'7' },
+        b'8' => if shift { b'*' } else { b'8' },
+        b'9' => if shift { b'(' } else { b'9' },
+        0x08 | 0x09 | 0x0D | 0x1B | 0x20 => vk,
+        0xBA => if shift { b':' } else { b';' },
+        0xBB => if shift { b'+' } else { b'=' },
+        0xBC => if shift { b'<' } else { b',' },
+        0xBD => if shift { b'_' } else { b'-' },
+        0xBE => if shift { b'>' } else { b'.' },
+        0xBF => if shift { b'?' } else { b'/' },
+        0xC0 => if shift { b'~' } else { b'`' },
+        0xDB => if shift { b'{' } else { b'[' },
+        0xDC => if shift { b'|' } else { b'\\' },
+        0xDD => if shift { b'}' } else { b']' },
+        0xDE => if shift { b'"' } else { b'\'' },
+        _ => return None,
+    };
+    Some(u16::from(ch))
+}
 
 pub struct WindowClass {
     pub atom: u16,
@@ -76,6 +287,7 @@ pub struct WindowState {
     pub style: u32,
     pub ex_style: u32,
     pub user_data: u64,
+    pub owner_tid: u64,
 }
 pub enum ClassId<'a> {
     Name(&'a str),
@@ -96,8 +308,13 @@ pub struct WindowManager {
     classes: Vec<WindowClass>,
     windows: BTreeMap<u64, WindowState>,
     next_hwnd: u64,
-    messages: VecDeque<WinMsg>,
+    messages: VecDeque<(u64, WinMsg)>,
     raw_delta: (i32, i32),
+    raw_inputs: BTreeMap<u64, RawInputPacket>,
+    raw_order: VecDeque<u64>,
+    next_raw_handle: u64,
+    pub raw_mouse_enabled: bool,
+    pub raw_keyboard_enabled: bool,
     pub foreground_hwnd: u64,
     pub focus_hwnd: u64,
     pub cursor_pos: WinPoint,
@@ -117,6 +334,11 @@ impl WindowManager {
             next_hwnd: 0x0001_0000,
             messages: VecDeque::new(),
             raw_delta: (0, 0),
+            raw_inputs: BTreeMap::new(),
+            raw_order: VecDeque::new(),
+            next_raw_handle: 0x0002_0000,
+            raw_mouse_enabled: false,
+            raw_keyboard_enabled: false,
             foreground_hwnd: 0,
             focus_hwnd: 0,
             cursor_pos: WinPoint::default(),
@@ -183,6 +405,7 @@ impl WindowManager {
             style,
             ex_style,
             user_data: 0,
+            owner_tid: 0,
         };
         self.next_hwnd = hwnd.checked_add(16)?;
         self.windows.insert(hwnd, window);
@@ -211,18 +434,45 @@ impl WindowManager {
         if self.focus_hwnd == hwnd {
             self.focus_hwnd = 0;
         }
-        self.messages.retain(|m| m.hwnd != hwnd);
+        self.messages.retain(|(_, m)| m.hwnd != hwnd);
         Some(window.native_id)
     }
+    pub fn set_owner_tid(&mut self, hwnd: u64, tid: u64) {
+        if let Some(w) = self.windows.get_mut(&hwnd) {
+            w.owner_tid = tid;
+        }
+    }
     pub fn post_message(&mut self, msg: WinMsg) {
-        self.messages.push_back(msg);
+        let target_tid = if msg.hwnd != 0 {
+            self.windows.get(&msg.hwnd).map_or(0, |w| w.owner_tid)
+        } else {
+            0
+        };
+        self.messages.push_back((target_tid, msg));
+    }
+    pub fn post_message_for_thread(&mut self, target_tid: u64, msg: WinMsg) {
+        self.messages.push_back((target_tid, msg));
     }
     pub fn post_quit(&mut self, code: i32) {
-        self.post_message(WinMsg {
-            message: WM_QUIT,
-            wparam: code as u64,
-            ..WinMsg::default()
-        });
+        self.post_quit_for_thread(0, code);
+    }
+    pub fn post_quit_for_thread(&mut self, target_tid: u64, code: i32) {
+        self.messages.push_back((
+            target_tid,
+            WinMsg {
+                message: WM_QUIT,
+                wparam: code as u64,
+                ..WinMsg::default()
+            },
+        ));
+    }
+    pub fn is_message_queue_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+    pub fn has_messages_for_thread(&self, caller_tid: u64) -> bool {
+        self.messages
+            .iter()
+            .any(|&(target_tid, _)| caller_tid == 0 || target_tid == 0 || target_tid == caller_tid)
     }
     pub fn peek_message(
         &mut self,
@@ -231,25 +481,88 @@ impl WindowManager {
         max: u32,
         remove: u32,
     ) -> Option<WinMsg> {
-        let at = self.messages.iter().position(|m| {
-            m.message == WM_QUIT
-                || ((hwnd_filter == 0
-                    || hwnd_filter == m.hwnd
-                    || (hwnd_filter == u64::MAX && m.hwnd == 0))
-                    && ((min == 0 && max == 0) || (min..=max).contains(&m.message)))
+        self.peek_message_for_thread(0, hwnd_filter, min, max, remove)
+    }
+    pub fn peek_message_for_thread(
+        &mut self,
+        caller_tid: u64,
+        hwnd_filter: u64,
+        min: u32,
+        max: u32,
+        remove: u32,
+    ) -> Option<WinMsg> {
+        let at = self.messages.iter().position(|&(target_tid, m)| {
+            (caller_tid == 0 || target_tid == 0 || target_tid == caller_tid)
+                && (m.message == WM_QUIT
+                    || ((hwnd_filter == 0
+                        || hwnd_filter == m.hwnd
+                        || (hwnd_filter == u64::MAX && m.hwnd == 0))
+                        && ((min == 0 && max == 0) || (min..=max).contains(&m.message))))
         })?;
         if remove & PM_REMOVE != 0 {
-            self.messages.remove(at)
+            self.messages.remove(at).map(|(_, m)| m)
         } else {
-            self.messages.get(at).copied()
+            self.messages.get(at).map(|&(_, m)| m)
         }
     }
     pub fn set_key(&mut self, vk: u8, down: bool) {
         let state = &mut self.key_states[usize::from(vk)];
-        *state = (*state & 0x7f) | (u8::from(down) << 7);
+        let was_down = (*state & 0x80) != 0;
+        let toggle = if down && !was_down && matches!(vk, 0x14 | 0x90 | 0x91) {
+            (*state ^ 1) & 1
+        } else {
+            *state & 1
+        };
+        *state = (u8::from(down) << 7) | toggle;
+        // Mirror left/right modifier keys into generic VK_SHIFT / VK_CONTROL / VK_MENU.
+        match vk {
+            0xA0 | 0xA1 => {
+                let any = (self.key_states[0xA0] | self.key_states[0xA1]) & 0x80;
+                self.key_states[0x10] = (self.key_states[0x10] & 1) | any;
+            }
+            0xA2 | 0xA3 => {
+                let any = (self.key_states[0xA2] | self.key_states[0xA3]) & 0x80;
+                self.key_states[0x11] = (self.key_states[0x11] & 1) | any;
+            }
+            0xA4 | 0xA5 => {
+                let any = (self.key_states[0xA4] | self.key_states[0xA5]) & 0x80;
+                self.key_states[0x12] = (self.key_states[0x12] & 1) | any;
+            }
+            _ => {}
+        }
     }
     pub fn is_key_down(&self, vk: u8) -> bool {
         self.key_states[usize::from(vk)] & 0x80 != 0
+    }
+    pub fn is_key_toggled(&self, vk: u8) -> bool {
+        self.key_states[usize::from(vk)] & 1 != 0
+    }
+    pub fn mouse_wparam_modifiers(&self) -> u64 {
+        let mut mk = 0u64;
+        if self.is_key_down(0x01) { mk |= 0x0001; } // MK_LBUTTON
+        if self.is_key_down(0x02) { mk |= 0x0002; } // MK_RBUTTON
+        if self.is_key_down(0x10) { mk |= 0x0004; } // MK_SHIFT
+        if self.is_key_down(0x11) { mk |= 0x0008; } // MK_CONTROL
+        if self.is_key_down(0x04) { mk |= 0x0010; } // MK_MBUTTON
+        if self.is_key_down(0x05) { mk |= 0x0020; } // MK_XBUTTON1
+        if self.is_key_down(0x06) { mk |= 0x0040; } // MK_XBUTTON2
+        mk
+    }
+    pub fn push_raw_input(&mut self, pkt: RawInputPacket) -> u64 {
+        const MAX_RAW_INPUTS: usize = 256;
+        while self.raw_order.len() >= MAX_RAW_INPUTS {
+            if let Some(old) = self.raw_order.pop_front() {
+                self.raw_inputs.remove(&old);
+            }
+        }
+        let h = self.next_raw_handle;
+        self.next_raw_handle = h.wrapping_add(16).max(0x0002_0000);
+        self.raw_inputs.insert(h, pkt);
+        self.raw_order.push_back(h);
+        h
+    }
+    pub fn get_raw_input(&self, handle: u64) -> Option<RawInputPacket> {
+        self.raw_inputs.get(&handle).copied()
     }
     pub fn push_raw_mouse_delta(&mut self, dx: i32, dy: i32) {
         self.raw_delta.0 = self.raw_delta.0.saturating_add(dx);
@@ -299,4 +612,27 @@ pub fn display_mode_for_index(
         idx += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod thread_queue_tests {
+    use super::*;
+
+    #[test]
+    fn per_thread_message_queue_isolates_window_owners() {
+        let mut wm = WindowManager::new();
+        assert_ne!(wm.register_class("MsgWnd", 0x1000, 0, 0), 0);
+        let hwnd1 = wm.create_window("MsgWnd", "", 0, 0, 10, 10, 0, 0, 0).unwrap();
+        wm.set_owner_tid(hwnd1, 101);
+        wm.post_message(WinMsg { hwnd: hwnd1, message: 0xC001, ..WinMsg::default() });
+        // Worker thread 202 must not steal thread 101's window message.
+        assert!(!wm.has_messages_for_thread(202));
+        assert!(wm.peek_message_for_thread(202, 0, 0, 0, PM_REMOVE).is_none());
+        // Owner thread 101 receives its message.
+        assert!(wm.has_messages_for_thread(101));
+        let m = wm.peek_message_for_thread(101, 0, 0, 0, PM_REMOVE).unwrap();
+        assert_eq!(m.hwnd, hwnd1);
+        assert_eq!(m.message, 0xC001);
+        assert!(wm.is_message_queue_empty());
+    }
 }

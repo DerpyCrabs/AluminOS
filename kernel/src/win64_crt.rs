@@ -12,7 +12,7 @@ use crate::{
     arch::win64::{call_win64_callback, exit_win64_thread, win64_fn, with_kernel_gs},
     win64_runtime::{
         get_env_var_cstr, read_ansi_string_pub, read_ext4_file_opt, read_wide_string_pub,
-        spawn_win64_thread_ex, write_ext4_file_opt, write_stdout_bytes,
+        spawn_win64_thread, write_ext4_file_opt, write_stdout_bytes,
     },
 };
 
@@ -127,7 +127,9 @@ pub(crate) fn reset_crt_state() {
 }
 
 pub(crate) fn resolve_ucrt_symbol(name: &str) -> Option<u64> {
-    let api = UcrtApi::lookup(name)?;
+    let Some(api) = UcrtApi::lookup(name) else {
+        return resolve_msvcrt_compat_symbol(name);
+    };
     Some(match api {
         UcrtApi::Malloc => crt_malloc as *const () as u64,
         UcrtApi::Calloc => crt_calloc as *const () as u64,
@@ -1002,13 +1004,13 @@ fn crt_execute_onexit_table(_table: *mut u64) -> i32 {
 
 fn crt_beginthreadex(
     _security: u64,
-    _stack_size: u32,
+    stack_size: u32,
     start_addr: u64,
     arg: u64,
-    _init_flag: u32,
+    init_flag: u32,
     out_tid: *mut u32,
 ) -> u64 {
-    unsafe { with_kernel_gs(|_| spawn_win64_thread_ex(start_addr, arg, out_tid)) }
+    unsafe { with_kernel_gs(|_| spawn_win64_thread(start_addr, arg, out_tid, stack_size as usize, init_flag)) }
 }
 
 fn crt_endthreadex(code: u32) -> ! {
@@ -1594,4 +1596,219 @@ fn crt_zero_4(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 {
 }
 
 fn crt_noop_1(_a: u64) {}
+
+fn msvcrt_lc_codepage_func() -> u32 {
+    65001
+}
+fn msvcrt_iob_func() -> u64 {
+    crt_acrt_iob_func(0) as u64
+}
+fn msvcrt_dllonexit(func: u64, _begin: u64, _end: u64) -> u64 {
+    func
+}
+fn msvcrt_onexit(func: u64) -> u64 {
+    func
+}
+fn msvcrt_amsg_exit(code: i32) {
+    crt_exit(code)
+}
+fn msvcrt_getcwd(buf: u64, maxlen: i32) -> u64 {
+    let cwd = crate::win64_cp2077::kernel(|_| crate::win64_runtime::cp2077::current_dir());
+    let needed = cwd.len() + 1;
+    let dst = if buf != 0 {
+        if maxlen <= 0 || (maxlen as usize) < needed {
+            CRT_ERRNO.store(34, Ordering::Relaxed); // ERANGE
+            return 0;
+        }
+        buf
+    } else {
+        let cap = needed.max(maxlen.max(0) as usize);
+        let p = crt_malloc(cap) as u64;
+        if p == 0 {
+            return 0;
+        }
+        p
+    };
+    crate::win64_cp2077::write_ansi(&cwd, dst, needed as u32);
+    dst
+}
+fn msvcrt_stricmp(a: u64, b: u64) -> i32 {
+    let mut i = 0u64;
+    loop {
+        let ca = crate::win64_cp2077::get::<u8>(a.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
+        let cb = crate::win64_cp2077::get::<u8>(b.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
+        if ca != cb || ca == 0 {
+            return i32::from(ca) - i32::from(cb);
+        }
+        i += 1;
+    }
+}
+fn msvcrt_ultoa(val: u32, buf: u64, radix: i32) -> u64 {
+    if buf == 0 || !(2..=36).contains(&radix) {
+        return buf;
+    }
+    let mut n = val;
+    let r = radix as u32;
+    let mut digits = [0u8; 36];
+    let mut len = 0usize;
+    loop {
+        let d = (n % r) as u8;
+        digits[len] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+        len += 1;
+        n /= r;
+        if n == 0 {
+            break;
+        }
+    }
+    for i in 0..len {
+        crate::win64_cp2077::put(buf.wrapping_add(i as u64), digits[len - 1 - i]);
+    }
+    crate::win64_cp2077::put(buf.wrapping_add(len as u64), 0u8);
+    buf
+}
+fn msvcrt_strcspn(s: u64, reject: u64) -> usize {
+    if s == 0 || reject == 0 {
+        return 0;
+    }
+    let mut rej = [false; 256];
+    let mut j = 0u64;
+    while j < 4096 {
+        let c = crate::win64_cp2077::get::<u8>(reject.wrapping_add(j)).unwrap_or(0);
+        if c == 0 {
+            break;
+        }
+        rej[c as usize] = true;
+        j += 1;
+    }
+    let mut i = 0u64;
+    loop {
+        let c = crate::win64_cp2077::get::<u8>(s.wrapping_add(i)).unwrap_or(0);
+        if c == 0 || rej[c as usize] {
+            return i as usize;
+        }
+        i += 1;
+    }
+}
+fn msvcrt_wcschr(s: u64, ch: u16) -> u64 {
+    if s == 0 {
+        return 0;
+    }
+    let mut i = 0u64;
+    loop {
+        let addr = s.wrapping_add(i * 2);
+        let c = crate::win64_cp2077::get::<u16>(addr).unwrap_or(0);
+        if c == ch {
+            return addr;
+        }
+        if c == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+}
+fn msvcrt_feof(stream: u64) -> i32 {
+    if stream == 0 || stream < FILE_FIRST_USER {
+        return 0;
+    }
+    crate::win64_cp2077::kernel(|_| {
+        CRT_FILES
+            .lock()
+            .get(&stream)
+            .map_or(1, |f| i32::from(f.pos >= f.data.len()))
+    })
+}
+fn msvcrt_vsnwprintf(buf: u64, count: usize, fmt: u64, _va: u64) -> i32 {
+    if buf == 0 || count == 0 || fmt == 0 {
+        return 0;
+    }
+    let mut written = 0usize;
+    while written + 1 < count {
+        let c = crate::win64_cp2077::get::<u16>(fmt.wrapping_add((written * 2) as u64)).unwrap_or(0);
+        crate::win64_cp2077::put(buf.wrapping_add((written * 2) as u64), c);
+        if c == 0 {
+            return written as i32;
+        }
+        written += 1;
+    }
+    crate::win64_cp2077::put(buf.wrapping_add((written * 2) as u64), 0u16);
+    written as i32
+}
+fn msvcrt_fprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+    let args = [a1, a2, a3, a4];
+    crt_stdio_vfprintf(0, stream, fmt as *const u8, 0, args.as_ptr())
+}
+fn msvcrt_vfprintf(stream: u64, fmt: u64, va: u64) -> i32 {
+    crt_stdio_vfprintf(0, stream, fmt as *const u8, 0, va as *const u64)
+}
+fn msvcrt_fwprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+    let args = [a1, a2, a3, a4];
+    crt_stdio_vfwprintf(0, stream, fmt as *const u16, 0, args.as_ptr())
+}
+fn msvcrt_bsearch(key: u64, base: u64, num: usize, size: usize, cmp: u64) -> u64 {
+    if key == 0 || base == 0 || num == 0 || size == 0 || cmp == 0 {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut hi = num;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let elem = base.wrapping_add((mid * size) as u64);
+        let ord = crate::win64_cp2077::kernel(|teb| {
+            crate::win64_cp2077::callback(cmp, [key, elem, 0, 0], teb) as i32
+        });
+        if ord == 0 {
+            return elem;
+        } else if ord < 0 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    0
+}
+fn msvcrt_printf(fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+    let args = [a1, a2, a3, a4];
+    crt_stdio_vfprintf(0, 1, fmt as *const u8, 0, args.as_ptr())
+}
+fn msvcrt_signal(_sig: i32, _handler: u64) -> u64 {
+    0
+}
+fn msvcrt_putenv(_entry: u64) -> i32 {
+    0
+}
+fn msvcrt_c_specific_handler(_rec: u64, _frame: u64, _ctx: u64, _disp: u64) -> u32 {
+    1 // ExceptionContinueSearch
+}
+}
+
+static MSVCRT_MB_CUR_MAX: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(1);
+
+fn resolve_msvcrt_compat_symbol(name: &str) -> Option<u64> {
+    Some(match name {
+        "__C_specific_handler" => msvcrt_c_specific_handler as *const () as u64,
+        "___lc_codepage_func" => msvcrt_lc_codepage_func as *const () as u64,
+        "__dllonexit" => msvcrt_dllonexit as *const () as u64,
+        "__iob_func" => msvcrt_iob_func as *const () as u64,
+        "__mb_cur_max" => (&MSVCRT_MB_CUR_MAX as *const core::sync::atomic::AtomicI32) as u64,
+        "_amsg_exit" => msvcrt_amsg_exit as *const () as u64,
+        "_getcwd" => msvcrt_getcwd as *const () as u64,
+        "_onexit" => msvcrt_onexit as *const () as u64,
+        "_putenv" | "putenv" => msvcrt_putenv as *const () as u64,
+        "_setjmp" => crt_setjmp as *const () as u64,
+        "_stricmp" => msvcrt_stricmp as *const () as u64,
+        "_ultoa" => msvcrt_ultoa as *const () as u64,
+        "_unlock" | "_lock" => crt_noop_1 as *const () as u64,
+        "_vsnwprintf" => msvcrt_vsnwprintf as *const () as u64,
+        "bsearch" => msvcrt_bsearch as *const () as u64,
+        "exit" => crt_exit as *const () as u64,
+        "feof" => msvcrt_feof as *const () as u64,
+        "fprintf" => msvcrt_fprintf as *const () as u64,
+        "fwprintf" => msvcrt_fwprintf as *const () as u64,
+        "printf" => msvcrt_printf as *const () as u64,
+        "signal" => msvcrt_signal as *const () as u64,
+        "strcspn" => msvcrt_strcspn as *const () as u64,
+        "vfprintf" => msvcrt_vfprintf as *const () as u64,
+        "wcschr" => msvcrt_wcschr as *const () as u64,
+        _ => return None,
+    })
 }

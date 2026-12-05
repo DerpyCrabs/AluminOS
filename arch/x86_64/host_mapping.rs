@@ -19,11 +19,22 @@ impl HostMappings {
             .map_err(|error| Error::OwnedMemory(error.into())))?
             .map_err(|error| Error::OwnedMemory(error.into()))
     }
-    pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, mut pages: Pages<'static>) -> Result<(), Error> {
+    pub(crate) fn reserve_at(&self, address: u64, bytes: u64) -> Result<OwnedReservation, Error> {
+        self.transaction(|active| active.reserve_owned_at_inner(address, bytes)
+            .map_err(|error| Error::OwnedMemory(error.into())))?
+            .map_err(|error| Error::OwnedMemory(error.into()))
+    }
+    pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
+        self.commit_with_mode(owner, offset, pages, false)
+    }
+    pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
+        self.commit_with_mode(owner, offset, pages, true)
+    }
+    fn commit_with_mode(&self, owner: &mut OwnedReservation, offset: u64, mut pages: Pages<'static>, huge: bool) -> Result<(), Error> {
         // Metadata allocation precedes the table lock: allocation may map pages.
         owner.prepare_commit(offset, pages.range().page_count() * 4096)
             .map_err(|error| Error::OwnedMemory(error.into()))?;
-        let needed = crate::boot_store::worst_case_tables(pages.range().page_count());
+        let needed = crate::boot_store::worst_case_tables_for_mapping(pages.range().page_count(), huge);
         for _ in 0..8 {
             self.ensure_table_capacity(needed)?;
             let mut slot = Some(pages);
@@ -34,7 +45,7 @@ impl HostMappings {
                 let pages = slot.take().ok_or((Error::OwnedMemory("missing pages".into()), true))?;
                 // SAFETY: authenticated local boundary and exclusive table owner;
                 // the reservation retains initialized backing before publication.
-                let res = unsafe { active.commit_owned_inner(owner, offset, pages) }
+                let res = unsafe { active.commit_owned_inner(owner, offset, pages, huge) }
                     .map_err(|error| (Error::OwnedMemory(error.into()), true));
                 self.active.set_table_pages(active.report().table_pages);
                 res
@@ -185,49 +196,62 @@ impl HostMappings {
             };
             let mut pending_chunk = Some(chunk);
             let mut pending_buffers = buffers;
+            let mut retired_buffers: Option<crate::boot_store::PreparedExtentBuffers> = None;
             let outcome = self.transaction_checked(|err: &(Error, bool)| err.1, |active| {
                 if !active.tables_healthy() {
                     return Err((Error::Poisoned, true));
                 }
                 if active.table_headroom() >= target {
-                    return Ok((pending_chunk.take(), pending_buffers.take()));
+                    return Ok(true);
                 }
-                let mut retired = None;
                 if let Some(bufs) = pending_buffers.take() {
                     if bufs.capacity() > active.extent_capacity() {
                         match active.swap_extent_buffers(bufs) {
                             Ok(old) => {
-                                retired = Some(old);
+                                retired_buffers = Some(old);
                                 self.active.set_extent_stats(active.extent_count(), active.extent_capacity());
                             }
-                            Err(error) => {
+                            Err((error, returned)) => {
+                                retired_buffers = Some(returned);
                                 let fatal = !active.tables_healthy();
+                                if !fatal && active.table_headroom() >= needed_tables {
+                                    return Ok(true);
+                                }
                                 return Err((Error::OwnedMemory(error), fatal));
                             }
                         }
                     } else {
-                        retired = Some(bufs);
+                        retired_buffers = Some(bufs);
                     }
                 }
                 if active.extent_count() >= active.extent_capacity() {
-                    return Ok((pending_chunk.take(), retired));
+                    self.active.set_extent_stats(active.extent_count(), active.extent_capacity());
+                    return Ok(false);
                 }
                 if let Some(ref chunk) = pending_chunk {
                     if let Err(error) = active.verify_table_chunk(chunk) {
-                        return Err((Error::OwnedMemory(error), !active.tables_healthy()));
+                        let fatal = !active.tables_healthy();
+                        if !fatal && active.table_headroom() >= needed_tables {
+                            return Ok(true);
+                        }
+                        return Err((Error::OwnedMemory(error), fatal));
                     }
                 }
                 let Some(chunk) = pending_chunk.take() else {
-                    return Ok((None, retired));
+                    return Ok(false);
                 };
                 match active.attach_table_chunk(chunk) {
                     Ok(new_cap) => {
                         self.active.set_table_capacity(new_cap);
                         self.active.set_extent_stats(active.extent_count(), active.extent_capacity());
-                        Ok((None, retired))
+                        Ok(active.table_headroom() >= target)
                     }
-                    Err(error) => {
+                    Err((error, unused)) => {
+                        pending_chunk = unused;
                         let fatal = !active.tables_healthy();
+                        if !fatal && active.table_headroom() >= needed_tables {
+                            return Ok(true);
+                        }
                         Err((Error::OwnedMemory(error), fatal))
                     }
                 }
@@ -235,13 +259,19 @@ impl HostMappings {
             // Drop any unused chunk or retired buffers strictly outside MappingGuard.
             drop(pending_chunk);
             drop(pending_buffers);
+            drop(retired_buffers);
             match outcome {
-                Ok((unused, retired)) => {
-                    drop(unused);
-                    drop(retired);
-                }
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
                 Err(owner::Error::Poisoned) => return Err(Error::Poisoned),
-                Err(owner::Error::Operation((error, _))) => return Err(error),
+                Err(owner::Error::Operation((error, false))) => {
+                    let (used, cap) = self.table_pages();
+                    if cap.saturating_sub(used) >= needed_tables {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                Err(owner::Error::Operation((error, true))) => return Err(error),
             }
         }
         let (used, cap) = self.table_pages();
@@ -255,7 +285,18 @@ impl HostMappings {
     pub(crate) fn table_pages(&self)->(usize,usize) {(self.active.table_pages(), self.active.table_capacity())}
 
     pub(crate) fn map(&self, mut pages: Pages<'static>, layout: Layout) -> Result<OwnedMapping, Error> {
-        let needed = crate::boot_store::worst_case_tables(pages.range().page_count());
+        let page_count = pages.range().page_count();
+        let block_bytes = super::owned::PREFERRED_ALIGNMENT_PAGES * 4096;
+        let layout_huge = match layout {
+            Layout::Plain => true,
+            Layout::Aligned(align) => align >= block_bytes,
+            Layout::Guarded => false,
+        };
+        let huge_aligned = layout_huge
+            && page_count >= super::owned::PREFERRED_ALIGNMENT_PAGES
+            && page_count % super::owned::PREFERRED_ALIGNMENT_PAGES == 0
+            && pages.range().start().get() % block_bytes == 0;
+        let needed = crate::boot_store::worst_case_tables_for_mapping(page_count, huge_aligned);
         for _ in 0..8 {
             self.ensure_table_capacity(needed)?;
             let mut slot = Some(pages);

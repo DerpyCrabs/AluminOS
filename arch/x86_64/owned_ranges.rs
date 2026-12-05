@@ -83,6 +83,42 @@ impl<const N:usize> Arena<N> {
         self.next=end;
         Ok(Span{start,end})
     }
+    pub(super) fn reserve_exact(&mut self,start:u64,bytes:u64)->Result<Span,&'static str> {
+        if bytes==0 || (bytes|start)&4095!=0 || self.start&4095!=0 || self.end&4095!=0
+            || self.start>=self.end || start<self.start {
+            return Err("owned exact reservation geometry");
+        }
+        let end=start.checked_add(bytes).filter(|end|*end<=self.end).ok_or("owned window exhausted")?;
+        for i in 0..self.count {
+            let hole=self.free[i].ok_or("owned free metadata")?;
+            if start<hole.start || end>hole.end {continue;}
+            let prefix=start!=hole.start;
+            let suffix=end!=hole.end;
+            if prefix && suffix && !self.prepare_slot() {return Err("owned exact metadata allocation");}
+            match (prefix,suffix) {
+                (false,false)=>self.remove(i),
+                (true,false)=>self.free[i]=Some(Span{start:hole.start,end:start}),
+                (false,true)=>self.free[i]=Some(Span{start:end,end:hole.end}),
+                (true,true)=>{
+                    for at in (i+1..self.count).rev(){self.free[at+1]=self.free[at];}
+                    self.free[i]=Some(Span{start:hole.start,end:start});
+                    self.free[i+1]=Some(Span{start:end,end:hole.end});
+                    self.count+=1;
+                }
+            }
+            return Ok(Span{start,end});
+        }
+        if start>=self.next {
+            if start!=self.next {
+                if !self.prepare_slot() {return Err("owned exact metadata allocation");}
+                self.free[self.count]=Some(Span{start:self.next,end:start});
+                self.count+=1;
+            }
+            self.next=end;
+            return Ok(Span{start,end});
+        }
+        Err("owned exact range unavailable")
+    }
     /// Caller proves the entire span is vacant, all prior users quiescent, and
     /// this is its sole retirement. False means bounded metadata was full: the
     /// retired virtual hole is forgotten, never confused with live storage.

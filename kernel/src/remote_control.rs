@@ -123,8 +123,13 @@ impl aluminos_network::RuntimeService for ControlServer {
                 let (est, eops) = crate::ext4_service::diag_ext4();
                 let fg = crate::browser_guest::FOREGROUND_TASK.state();
                 let park = crate::browser_guest::FOREGROUND_TASK.last_park();
+                let wrip = if crate::win64_runtime::status_summary().0 {
+                    crate::arch::preemption::last_win64_rip()
+                } else {
+                    0
+                };
                 crate::boot_console::try_journal_line(format_args!(
-                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C tco={tco_rem}ms"
+                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C tco={tco_rem}ms wrip={wrip:#x}"
                 ));
                 self.last_written = crate::boot_console::written_bytes();
             }

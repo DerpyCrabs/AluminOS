@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![allow(non_snake_case)]
+#![allow(non_snake_case, dead_code)]
 
 use crate::arch::win64::win64_fn;
 use crate::win64_cp2077::{
@@ -159,14 +159,6 @@ win64_fn! {
             _ => "US",
         };
         text_result(write_text(text, data, count as u32))
-    }
-    pub(crate) fn RegGetValueA(_hkey: u64, _subkey: u64, _value: u64, _flags: u32, _ty: u64, _data: u64, _cb: u64) -> u32 { 2 }
-    pub(crate) fn RegGetValueW(_hkey: u64, _subkey: u64, _value: u64, _flags: u32, _ty: u64, _data: u64, _cb: u64) -> u32 { 2 }
-    pub(crate) fn RegEnumKeyExA(_hkey: u64, _index: u32, _name: u64, _name_len: u64, _res: u64, _class: u64, _class_len: u64, _ft: u64) -> u32 { 259 }
-    pub(crate) fn RegQueryInfoKeyA(_hkey: u64, _class: u64, class_len: u64, _res: u64, subkeys: u64, max_sub: u64, max_cls: u64, vals: u64, max_vn: u64, max_val: u64, sd: u64, ft: u64) -> u32 {
-        for p in [class_len, subkeys, max_sub, max_cls, vals, max_vn, max_val, sd] { put(p, 0u32); }
-        put(ft, 0u64);
-        0
     }
     pub(crate) fn EnumDisplayDevicesA(dev: u64, index: u32, out: u64, _flags: u32) -> u32 {
         if index != 0 || get::<u32>(out).unwrap_or(0) < 424 { return 0; }

@@ -176,11 +176,26 @@ impl Active {
     ) -> Result<Pages<'static>, Error> {
         owner.check(self)?;
         owner.healthy = false;
-        for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
-            // SAFETY: no safe access views exist; successful change includes CR3
-            // retirement, changed-path readback and actual CR3 validation before
-            // the next chunk/release.
-            unsafe { self.change_owned(owner.mapping(offset, owner.access)?, None) }?;
+        let mut unmap_err: Option<Error> = None;
+        // SAFETY: unmapping only transitions present -> non-present PTEs while
+        // MappingGuard holds the active root and IRQ mask. Defer global TLB
+        // invalidation until all chunks are cleared so one shootdown retires
+        // the entire OwnedMapping instead of one per 2 MiB chunk, and always
+        // invalidate unconditionally even on partial failure.
+        unsafe {
+            for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
+                let res = owner
+                    .mapping(offset, owner.access)
+                    .and_then(|m| self.change_owned_inner(m, None, None, false));
+                if let Err(err) = res {
+                    unmap_err = Some(err);
+                    break;
+                }
+            }
+            invalidate_range(self.root, owner.start, owner.length / PAGE_SIZE);
+        }
+        if let Some(err) = unmap_err {
+            return Err(err);
         }
         // Every chunk completed all-home invalidation and actual-entry readback.
         // Check retained intentions for the entire reservation, including guards,
@@ -204,9 +219,9 @@ impl Active {
         original: Mapping,
         access: Option<Permissions>,
     ) -> Result<(), Error> {
-        unsafe { self.change_owned_inner(original, access, None) }
+        unsafe { self.change_owned_inner(original, access, None, true) }
     }
-    unsafe fn change_owned_inner(&mut self, original: Mapping, access: Option<Permissions>, hhdm: Option<u64>) -> Result<(), Error> {
+    unsafe fn change_owned_inner(&mut self, original: Mapping, access: Option<Permissions>, hhdm: Option<u64>, flush_tlb: bool) -> Result<(), Error> {
         // This entry is private to authentic OwnedMapping methods: no safe
         // numeric caller can request removal/protection of kernel mappings.
         self.verify_mapping_faults()?;
@@ -234,8 +249,10 @@ impl Active {
                 // Preserve strict expected-word validation, break before make, and
                 // complete remote invalidation even when publication fails.
                 let broken=self.publication.replace_bounded::<W>(&phase[..writes.len()],allocated,0);
-                let range = original.virtual_range();
-                invalidate_range(self.root, range.start().get(), range.page_count());
+                if flush_tlb || access.is_some() {
+                    let range = original.virtual_range();
+                    invalidate_range(self.root, range.start().get(), range.page_count());
+                }
                 broken?;
                 let mut count=0;
                 for src in writes {if src.value!=0 {phase[count]=ExtensionWrite{expected:0,..*src};count+=1;}}

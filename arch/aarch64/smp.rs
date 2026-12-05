@@ -933,6 +933,8 @@ pub(crate) fn enter_primary<F: FnOnce() -> core::convert::Infallible>(body: F, l
 
 pub(crate) type ServiceDestination=StartedRedistributor;
 
+pub(crate) fn active_compute_cpu_count() -> usize { 0 }
+
 pub(crate) fn write_idle_counters(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let (spins,spin_ns)=spin_accounting(0);
     let (wfi,sgi)=idle_counts(0);

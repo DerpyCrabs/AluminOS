@@ -118,8 +118,8 @@ pub struct Provider<'a>{
     bind_calls:u64, bind_fast:u64, bind_drains:u64,
     pub error:Option<Error>,
 }
-const WAKE_HOLD_NS: u64 = 200_000_000;
-const BOOST_HOLD_NS: u64 = 250_000_000;
+const WAKE_HOLD_NS: u64 = 2_000_000;
+const BOOST_HOLD_NS: u64 = 100_000_000;
 
 impl<'a> Provider<'a>{
     pub fn new(memory:&'a mut Memory,device:&'static crate::pci_device::Device<'static>,

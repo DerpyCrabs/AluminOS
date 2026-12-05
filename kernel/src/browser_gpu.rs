@@ -282,6 +282,9 @@ impl Backend {
     pub(crate) fn select_refresh(&mut self,index:usize,rate:u32)->Result<(),i32> {
         match self.renderer.as_mut() {Some(Renderer::Intel(r,_))=>r.select_refresh(index,rate),_=>Err(-13)}
     }
+    pub(crate) fn is_active(&self) -> bool {
+        self.pending.iter().any(|&p| p) || self.painting.is_some()
+    }
     pub(crate) fn poll(&mut self)->Result<Option<(usize,u64,u64,usize,usize,usize,bool)>,i32> {
         let count=self.pending.len();
         let mut cursor=self.next_poll;

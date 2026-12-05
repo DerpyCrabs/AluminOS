@@ -178,6 +178,7 @@ impl Worker {
             })
         });
         crate::usb_network::flush_notifications();
+        crate::win64_winsock::flush_notifications();
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();
@@ -248,6 +249,9 @@ impl Worker {
                 }
                 Ok(next.into_iter().chain(standby.poll_at(now).map_err(|_| Failed)?).min())
             })()?;
+            if matches!(operation, Operation::Control | Operation::Poll) {
+                let _ = crate::win64_winsock::drive_network(owned.engine.network_mut(), now);
+            }
             let mut engine = &mut owned.engine;
             if let Operation::Cancel(key) | Operation::Allow(key) | Operation::Pause(key, _) = &operation {
                 if let Some((standby, _)) = &mut owned.secondary {
@@ -264,7 +268,9 @@ impl Worker {
                     panic!("injected real HTTP owner failure");
                 }
             }.map_err(|_| Failed)?;
+            let winsock_due = crate::win64_winsock::drive_network(owned.engine.network_mut(), now);
             owned.poll_at = owned.engine.poll_at(now).map_err(|_| Failed)?;
+            owned.poll_at = owned.poll_at.into_iter().chain(winsock_due).min();
             if owned.engine.network_mut().needs_background_poll() {
                 let next = owned.engine.network_mut().poll_at(now).map_err(|_| Failed)?;
                 owned.poll_at = owned.poll_at.into_iter().chain(next).min();
@@ -273,6 +279,7 @@ impl Worker {
             Ok(owned)
         });
         crate::usb_network::flush_notifications();
+        crate::win64_winsock::flush_notifications();
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();
@@ -462,7 +469,7 @@ impl Worker {
         self.owned.as_ref().map(|o| (o.engine.active(), o.engine.pending(), o.engine.live()))
     }
     pub(crate) fn background_network_active(&mut self) -> bool { self.owned.as_mut().is_some_and(|o| {
-        if o.secondary.is_some() { return true; }
+        if o.secondary.is_some() || crate::win64_winsock::has_pending_network_work() { return true; }
         o.engine.network_mut().needs_background_poll()
     }) }
     pub(crate) fn quiescent(&self) -> bool { self.owned.as_ref().is_some_and(|o| o.idle()) }

@@ -1233,6 +1233,19 @@ pub(crate) fn diag_smp() -> (u64, u64) {
     }
     (lazy, timers)
 }
+pub(super) fn active_l3_cpu_count() -> usize {
+    let total = cpu_count().min(CAPACITY);
+    let mut active = 0usize;
+    for cpu in 0..total {
+        if super::hwp::performance_tier(cpu) >= 2 && !TLB_LAZY[cpu].load(Ordering::Relaxed) {
+            active += 1;
+        }
+    }
+    active
+}
+pub(crate) fn active_compute_cpu_count() -> usize {
+    active_l3_cpu_count()
+}
 pub(crate) fn arm_local_deadline(target: u64) {
     let cpu = current_cpu_index().expect("deadline CPU");
     assert!(irq_vector_current(cpu));

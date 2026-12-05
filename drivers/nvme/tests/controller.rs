@@ -9,7 +9,7 @@ struct State {
     regs:Vec<u32>, memory:Vec<u8>, commands:Vec<[u8;64]>, events:Vec<&'static str>,
     sq_head:usize, cq_tail:usize, phase:bool, acquired:bool, published:bool,
     silent:bool, no_ready:bool, no_stop:bool, no_shutdown:bool, bad_cid:bool,
-    doorbell_error:bool, command_error:bool, identify_valid:bool, fail_opcode:Option<u8>, cq_created:bool, sq_created:bool, drops:usize,
+    doorbell_error:bool, command_error:bool, identify_valid:bool, identify_apst:bool, apst_reject:bool, apst_table:Option<[u8;256]>, fail_opcode:Option<u8>, cq_created:bool, sq_created:bool, drops:usize,
 }
 impl State {
     fn new()->Self {
@@ -19,7 +19,7 @@ impl State {
             disks:BTreeMap::new(),flushes:0,namespace_read_only:false,regs,memory:vec![0xa5;DMA_BYTES],commands:vec![],events:vec![],
             sq_head:0,cq_tail:0,phase:true,acquired:false,published:false,
             silent:false,no_ready:false,no_stop:false,no_shutdown:false,bad_cid:false,
-            doorbell_error:false,command_error:false,identify_valid:false,fail_opcode:None,cq_created:false,sq_created:false,drops:0}
+            doorbell_error:false,command_error:false,identify_valid:false,identify_apst:false,apst_reject:false,apst_table:None,fail_opcode:None,cq_created:false,sq_created:false,drops:0}
     }
     fn complete_io(&mut self, index:usize) {
         let cmd=self.io_pending.remove(index);
@@ -108,7 +108,16 @@ impl Bus for Model {
             let cdw11=u32::from_le_bytes(cmd[44..48].try_into().unwrap());
             match cmd[0] {
                 6=>assert_eq!(prp,BASE+2*PAGE as u64),
-                9=>{assert_eq!((prp,cdw10,cdw11),(0,7,0));},
+                9=>match cdw10 {
+                    7=>assert_eq!((prp,cdw11),(0,0)),
+                    0x0c=>{
+                        assert_eq!((prp,cdw11),(BASE+2*PAGE as u64,1));
+                        let mut table=[0u8;256];
+                        table.copy_from_slice(&s.memory[2*PAGE..2*PAGE+256]);
+                        s.apst_table=Some(table);
+                    }
+                    _=>panic!("unexpected set-features fid"),
+                },
                 5=>{assert_eq!((prp,cdw10),(BASE+4*PAGE as u64,1|(15<<16)));assert_eq!(cdw11,if s.events.contains(&"irq-enable"){3}else{1});assert!(!s.cq_created);},
                 1=>{assert_eq!((prp,cdw10,cdw11),(BASE+3*PAGE as u64,1|(15<<16),1|(1<<16)));assert!(s.cq_created);assert!(!s.sq_created);},
                 _=>panic!("unexpected admin opcode"),
@@ -123,9 +132,22 @@ impl Bus for Model {
                 if s.identify_valid && cmd[0]==6 {
                     let ns=u32::from_le_bytes(cmd[4..8].try_into().unwrap());
                     let read_only=s.namespace_read_only;
+                    let apst=s.identify_apst;
                     let page=&mut s.memory[2*PAGE..3*PAGE];page.fill(0);
                     match cmd[40] {
-                        1=>{page[512]=0x66;page[513]=0x44;page[516..520].copy_from_slice(&9u32.to_le_bytes());page[77]=5;},
+                        1=>{
+                            page[512]=0x66;page[513]=0x44;page[516..520].copy_from_slice(&9u32.to_le_bytes());page[77]=5;
+                            if apst {
+                                page[263]=3; // 4 power states
+                                page[265]=1; // APSTA=1
+                                page[2048..2050].copy_from_slice(&350u16.to_le_bytes());
+                                let ps3 = 2048 + 3 * 32;
+                                page[ps3..ps3+2].copy_from_slice(&200u16.to_le_bytes());
+                                page[ps3+3]=0x03; // MPS=1, NOPS=1
+                                page[ps3+4..ps3+8].copy_from_slice(&2000u32.to_le_bytes());
+                                page[ps3+8..ps3+12].copy_from_slice(&3000u32.to_le_bytes());
+                            }
+                        },
                         0=>{page[..8].copy_from_slice(&1024u64.to_le_bytes());page[8..16].copy_from_slice(&1024u64.to_le_bytes());page[130]=if ns==9{12}else{9};page[99]=u8::from(read_only);},
                         2=>{for (i,id) in [1u32,9].into_iter().filter(|&id|id>ns).enumerate(){page[i*4..i*4+4].copy_from_slice(&id.to_le_bytes());}},
                         _=>panic!("unexpected CNS"),
@@ -133,7 +155,8 @@ impl Bus for Model {
                 }
                 let mut c=[0;16];c[8..10].copy_from_slice(&(value as u16).to_le_bytes());
                 c[12..14].copy_from_slice(&cmd[2..4]);if s.bad_cid{c[12]^=0x80;}
-                let status=u16::from(s.phase) | if s.command_error || s.fail_opcode==Some(cmd[0]) {2}else{0};
+                let apst_err = cmd[0]==9 && cdw10==0x0c && s.apst_reject;
+                let status=u16::from(s.phase) | if s.command_error || s.fail_opcode==Some(cmd[0]) || apst_err {2}else{0};
                 c[14..16].copy_from_slice(&status.to_le_bytes());
                 let start=PAGE+s.cq_tail*16;s.memory[start..start+16].copy_from_slice(&c);
                 s.cq_tail+=1;if s.cq_tail==16{s.cq_tail=0;s.phase=!s.phase;}
@@ -667,4 +690,28 @@ fn failed_borrowed_view_cancellation_keeps_parent_poisoned_and_dma_owned() {
     }
     assert_eq!(c.pending_io(),1);assert_eq!(c.submit_read(&ns,8,1),Err(Error::Controller));
     assert_eq!(state.borrow().io_pending.len(),1);drop(c);assert_eq!(state.borrow().drops,0);
+}
+
+#[test]
+fn apst_is_programmed_when_supported_and_rejection_is_non_fatal() {
+    let state=Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().identify_valid=true;
+    state.borrow_mut().identify_apst=true;
+    let mut c=Controller::initialize(Model{state:state.clone(),clock:Cell::new(0)}).unwrap();
+    c.configure_io().unwrap();
+    assert_eq!(c.apst_deepest_ps(), Some(3));
+    let table=state.borrow().apst_table.expect("APST table written");
+    let ps0=u64::from_le_bytes(table[0..8].try_into().unwrap());
+    assert_eq!((ps0 >> 3) & 0x1f, 3);
+    assert_eq!((ps0 >> 8) & 0xff_ffff, 25);
+
+    // Controller declining APST feature with non-zero completion status must still bring I/O online.
+    let state2=Rc::new(RefCell::new(State::new()));
+    state2.borrow_mut().identify_valid=true;
+    state2.borrow_mut().identify_apst=true;
+    state2.borrow_mut().apst_reject=true;
+    let mut c2=Controller::initialize(Model{state:state2.clone(),clock:Cell::new(0)}).unwrap();
+    c2.configure_io().unwrap();
+    assert_eq!(c2.apst_deepest_ps(), None);
+    assert_eq!(c2.io_queue_depth(), 15);
 }

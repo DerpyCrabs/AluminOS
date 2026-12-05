@@ -29,8 +29,147 @@ pub struct FileState {
     pub readable: bool,
     pub writable: bool,
     pub size: u64,
-    pub write_buf: Vec<u8>,
-    pub write_buf_offset: u64,
+    pub delete_on_close: bool,
+    pub ram_data: Option<Vec<u8>>,
+    pub dirty_extents: BTreeMap<u64, Vec<u8>>,
+    pub dirty_bytes: usize,
+}
+
+impl FileState {
+    pub fn is_dirty(&self) -> bool {
+        self.ram_data.is_none() && !self.dirty_extents.is_empty()
+    }
+
+    pub fn is_ram_backed(&self) -> bool {
+        self.ram_data.is_some()
+    }
+
+    pub fn ram_read(&self, offset: u64, dst: &mut [u8]) -> Option<usize> {
+        let data = self.ram_data.as_ref()?;
+        let start = usize::try_from(offset).ok()?;
+        if start >= data.len() || dst.is_empty() {
+            return Some(0);
+        }
+        let avail = (data.len() - start).min(dst.len());
+        dst[..avail].copy_from_slice(&data[start..start + avail]);
+        Some(avail)
+    }
+
+    pub fn ram_write(&mut self, offset: u64, src: &[u8]) -> Option<usize> {
+        let data = self.ram_data.as_mut()?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(src.len())?;
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(src);
+        self.size = data.len() as u64;
+        Some(src.len())
+    }
+
+    pub fn ram_truncate(&mut self, new_size: u64) -> bool {
+        let Some(data) = self.ram_data.as_mut() else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(new_size) else {
+            return false;
+        };
+        data.resize(len, 0);
+        self.size = new_size;
+        true
+    }
+
+    pub fn stage_write(&mut self, offset: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        // Fast path: pure append or in-place overwrite on the immediate predecessor
+        // when no successor extent touches or overlaps `end`.
+        let next_start = self
+            .dirty_extents
+            .range((offset.saturating_add(1))..)
+            .next()
+            .map(|(&k, _)| k);
+        if next_start.is_none_or(|ns| ns > end) {
+            if let Some((&prev_start, prev_buf)) = self.dirty_extents.range_mut(..=offset).next_back() {
+                let prev_end = prev_start.saturating_add(prev_buf.len() as u64);
+                if prev_end == offset {
+                    prev_buf.extend_from_slice(data);
+                    self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
+                    return;
+                }
+                if end <= prev_end {
+                    let rel = (offset - prev_start) as usize;
+                    prev_buf[rel..rel + data.len()].copy_from_slice(data);
+                    return;
+                }
+            }
+        }
+        // General merge path: coalesce all overlapping/adjacent dirty extents into one contiguous run.
+        let mut keys = Vec::new();
+        if let Some((&prev_start, prev_buf)) = self.dirty_extents.range(..=offset).next_back() {
+            if prev_start.saturating_add(prev_buf.len() as u64) >= offset {
+                keys.push(prev_start);
+            }
+        }
+        for (&k, _) in self.dirty_extents.range((offset.saturating_add(1))..=end) {
+            keys.push(k);
+        }
+        if keys.is_empty() {
+            self.dirty_extents.insert(offset, data.to_vec());
+            self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
+            return;
+        }
+        let mut merged_start = offset;
+        let mut merged_end = end;
+        let mut removed = Vec::with_capacity(keys.len());
+        let mut removed_bytes = 0usize;
+        for k in keys {
+            if let Some(buf) = self.dirty_extents.remove(&k) {
+                merged_start = merged_start.min(k);
+                merged_end = merged_end.max(k.saturating_add(buf.len() as u64));
+                removed_bytes = removed_bytes.saturating_add(buf.len());
+                removed.push((k, buf));
+            }
+        }
+        let merged_len = (merged_end - merged_start) as usize;
+        let mut merged = alloc::vec![0u8; merged_len];
+        for (k, buf) in removed {
+            let rel = (k - merged_start) as usize;
+            merged[rel..rel + buf.len()].copy_from_slice(&buf);
+        }
+        let rel = (offset - merged_start) as usize;
+        merged[rel..rel + data.len()].copy_from_slice(data);
+        self.dirty_bytes = self
+            .dirty_bytes
+            .saturating_sub(removed_bytes)
+            .saturating_add(merged_len);
+        self.dirty_extents.insert(merged_start, merged);
+    }
+
+    pub fn read_cached(&self, offset: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        let Some(end) = offset.checked_add(dst.len() as u64) else {
+            return false;
+        };
+        let Some((&start, buf)) = self.dirty_extents.range(..=offset).next_back() else {
+            return false;
+        };
+        if end > start.saturating_add(buf.len() as u64) {
+            return false;
+        }
+        let rel = (offset - start) as usize;
+        dst.copy_from_slice(&buf[rel..rel + dst.len()]);
+        true
+    }
+
+    pub fn take_dirty_runs(&mut self) -> Vec<(u64, Vec<u8>)> {
+        self.dirty_bytes = 0;
+        core::mem::take(&mut self.dirty_extents).into_iter().collect()
+    }
 }
 pub enum NtObject {
     Event {
@@ -316,8 +455,23 @@ impl NtSyncEngine {
             readable,
             writable,
             size,
-            write_buf: Vec::new(),
-            write_buf_offset: 0,
+            delete_on_close: false,
+            ram_data: None,
+            dirty_extents: BTreeMap::new(),
+            dirty_bytes: 0,
+        }))
+    }
+    pub fn open_ram_file(&mut self, path: String, readable: bool, writable: bool) -> Option<u64> {
+        self.insert(NtObject::File(FileState {
+            path,
+            offset: 0,
+            readable,
+            writable,
+            size: 0,
+            delete_on_close: true,
+            ram_data: Some(Vec::new()),
+            dirty_extents: BTreeMap::new(),
+            dirty_bytes: 0,
         }))
     }
     pub fn file_mut(&mut self, h: u64) -> Option<&mut FileState> {
@@ -330,7 +484,7 @@ impl NtSyncEngine {
         self.table
             .iter_handles()
             .filter_map(|(h, e)| match &e.object {
-                NtObject::File(f) if !f.write_buf.is_empty() => Some(h),
+                NtObject::File(f) if f.is_dirty() => Some(h),
                 _ => None,
             })
             .collect()
@@ -339,7 +493,7 @@ impl NtSyncEngine {
         self.table
             .iter_handles()
             .filter_map(|(h, e)| match &e.object {
-                NtObject::File(f) if !f.write_buf.is_empty() && f.path == path => Some(h),
+                NtObject::File(f) if f.is_dirty() && f.path == path => Some(h),
                 _ => None,
             })
             .collect()
@@ -647,8 +801,7 @@ mod write_buffer_tests {
         assert!(engine.dirty_file_handles().is_empty());
 
         let f1 = engine.file_mut(h1).unwrap();
-        f1.write_buf_offset = 64;
-        f1.write_buf.extend_from_slice(b"hello");
+        f1.stage_write(64, b"hello");
         assert_eq!(engine.dirty_file_handles(), alloc::vec![h1]);
         assert_eq!(
             engine.dirty_file_handles_for_path("/cache/a.bin"),
@@ -656,15 +809,44 @@ mod write_buffer_tests {
         );
         assert!(engine.dirty_file_handles_for_path("/cache/b.bin").is_empty());
 
-        engine.file_mut(h2).unwrap().write_buf.extend_from_slice(b"world");
+        engine.file_mut(h2).unwrap().stage_write(0, b"world");
         assert_eq!(engine.dirty_file_handles().len(), 2);
         assert_eq!(
             engine.dirty_file_handles_for_path("/cache/b.bin"),
             alloc::vec![h2]
         );
 
-        engine.file_mut(h1).unwrap().write_buf.clear();
+        let _ = engine.file_mut(h1).unwrap().take_dirty_runs();
         assert_eq!(engine.dirty_file_handles(), alloc::vec![h2]);
+    }
+
+    #[test]
+    fn write_extent_coalescer_merges_adjacent_and_overlapping_writes_and_serves_reads() {
+        let mut engine = NtSyncEngine::new();
+        let h = engine
+            .open_file(String::from("/tmp/db.sqlite"), true, true, 0)
+            .unwrap();
+        let f = engine.file_mut(h).unwrap();
+        // Out-of-order writes that later bridge into a single contiguous run.
+        f.stage_write(8, b"IJKL");
+        f.stage_write(0, b"ABCD");
+        assert_eq!(f.dirty_extents.len(), 2);
+        assert_eq!(f.dirty_bytes, 8);
+        // Bridge [4..8) and overwrite [2..4) and [8..9).
+        f.stage_write(2, b"xxEFGHyy");
+        assert_eq!(f.dirty_extents.len(), 1);
+        assert_eq!(f.dirty_bytes, 12);
+        let mut read_buf = [0u8; 6];
+        assert!(f.read_cached(2, &mut read_buf));
+        assert_eq!(&read_buf, b"xxEFGH");
+        assert!(!f.read_cached(10, &mut read_buf));
+        // Pure append fast path.
+        f.stage_write(12, b"MNOP");
+        assert_eq!(f.dirty_bytes, 16);
+        let runs = f.take_dirty_runs();
+        assert_eq!(runs, alloc::vec![(0, b"ABxxEFGHyyKLMNOP".to_vec())]);
+        assert!(!f.is_dirty());
+        assert_eq!(f.dirty_bytes, 0);
     }
 
     #[test]
@@ -721,5 +903,31 @@ mod write_buffer_tests {
             decode_set_file_pointer_distance(0x1000, Some(1)),
             (1i64 << 32) | 0x1000
         );
+    }
+
+    #[test]
+    fn ram_backed_temp_file_supports_random_read_write_and_truncate() {
+        let mut engine = NtSyncEngine::new();
+        let h = engine
+            .open_ram_file(String::from("/tmp/etilqs_1.tmp"), true, true)
+            .unwrap();
+        let f = engine.file_mut(h).unwrap();
+        assert!(f.is_ram_backed());
+        assert!(!f.is_dirty());
+        assert!(f.delete_on_close);
+        assert_eq!(f.ram_write(4, b"WORLD"), Some(5));
+        assert_eq!(f.size, 9);
+        assert_eq!(f.ram_write(0, b"HELO"), Some(4));
+        let mut buf = [0u8; 16];
+        assert_eq!(f.ram_read(0, &mut buf), Some(9));
+        assert_eq!(&buf[..9], b"HELOWORLD");
+        assert!(f.ram_truncate(4));
+        assert_eq!(f.size, 4);
+        assert_eq!(f.ram_read(0, &mut buf), Some(4));
+        assert_eq!(&buf[..4], b"HELO");
+        assert!(f.ram_truncate(8));
+        assert_eq!(f.ram_read(4, &mut buf[..4]), Some(4));
+        assert_eq!(&buf[..4], &[0, 0, 0, 0]);
+        assert!(engine.dirty_file_handles().is_empty());
     }
 }

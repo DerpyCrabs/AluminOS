@@ -53,6 +53,7 @@ pub struct Controller<B: Bus> {
     io: Option<Pair<IO_SLOTS>>,
     requests: [Option<io::Request>; IO_SLOTS],
     info: Option<crate::identify::ControllerInfo>,
+    apst_deepest_ps: Option<u8>,
     armed: bool,
     failed: bool,
     interrupts: bool,
@@ -65,7 +66,7 @@ impl<B: Bus> Controller<B> {
         // cleanup attempt if CAP cannot be read; failed cleanup retains owners.
         let mut controller = Self { bus: Some(bus),
             caps: Capabilities { queue_entries: 2, doorbell_stride: 4, ready_timeout_ns: 500_000_000 },
-            admin: Pair::new(0, 2)?, io: None, requests: core::array::from_fn(|_| None), info: None, armed: true, failed: false, interrupts: false };
+            admin: Pair::new(0, 2)?, io: None, requests: core::array::from_fn(|_| None), info: None, apst_deepest_ps: None, armed: true, failed: false, interrupts: false };
         controller.admit()?;
         Ok(controller)
     }
@@ -86,6 +87,7 @@ impl<B: Bus> Controller<B> {
     fn bus(&mut self) -> &mut B { self.bus.as_mut().unwrap() }
     pub fn capabilities(&self) -> Capabilities { self.caps }
     pub fn io_queue_depth(&self) -> usize { self.io.as_ref().map_or(0, Pair::capacity) }
+    pub fn apst_deepest_ps(&self) -> Option<u8> { self.apst_deepest_ps }
     fn wait_status(&mut self, mask: u32, value: u32, fatal: bool) -> Result<()> {
         let start = self.bus().now_ns();
         for _ in 0..POLL_LIMIT {
@@ -221,6 +223,19 @@ impl<B: Bus> Controller<B> {
         sq.0[10] = 1 | ((entries-1) << 16);
         sq.0[11] = 1 | (1 << 16); // PC=1, QPRIO=0, CQID=1.
         if self.admin_command(sq)?.status != 0 { return Err(Error::Controller); }
+        self.apst_deepest_ps = None;
+        if let Some((table, deepest_ps)) = info.build_apst_table(crate::identify::DEFAULT_APST_MAX_LATENCY_US) {
+            if self.bus().write_bytes(SCRATCH, &table).is_ok() {
+                self.bus().publish();
+                let mut apst = Command::new(9, 0, 0);
+                apst.set_prps(base + SCRATCH as u64, 0);
+                apst.0[10] = 0x0c; // Feature ID: Autonomous Power State Transition
+                apst.0[11] = 1;    // APSTE = 1
+                if self.admin_command(apst)?.status == 0 {
+                    self.apst_deepest_ps = Some(deepest_ps);
+                }
+            }
+        }
         Ok(info)
     }
     /// Explicit restart after successful cancellation. Old work is never
@@ -230,6 +245,7 @@ impl<B: Bus> Controller<B> {
         self.failed = true;
         self.io = None;
         self.info = None;
+        self.apst_deepest_ps = None;
         let entries = self.caps.queue_entries.min(16);
         self.admin = Pair::new(0, entries)?;
         self.setup(entries)?;

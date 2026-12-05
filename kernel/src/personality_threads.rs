@@ -32,6 +32,36 @@ struct Mask { host:&'static BootstrapHost, saved:Option<InterruptState> }
 impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(host.disable_interrupts())} } }
 impl Drop for Mask { fn drop(&mut self) { if let Some(s)=self.saved.take(){self.host.restore_interrupts(s);} } }
 const NATIVE_STACK_FLOOR: usize = 4 * 1024 * 1024;
+const RECYCLED_STACK_CAP: usize = 32;
+struct RecycledStacks {
+    slots: [Option<OwnedMapping>; RECYCLED_STACK_CAP],
+    len: usize,
+}
+impl RecycledStacks {
+    const fn new() -> Self {
+        Self { slots: [const { None }; RECYCLED_STACK_CAP], len: 0 }
+    }
+    fn pop(&mut self) -> Option<OwnedMapping> {
+        if self.len == 0 { return None; }
+        self.len -= 1;
+        self.slots[self.len].take()
+    }
+    fn push(&mut self, m: OwnedMapping) -> core::result::Result<(), OwnedMapping> {
+        if self.len >= RECYCLED_STACK_CAP { return Err(m); }
+        self.slots[self.len] = Some(m);
+        self.len += 1;
+        Ok(())
+    }
+}
+static RECYCLED_STACKS: spin::Mutex<RecycledStacks> = spin::Mutex::new(RecycledStacks::new());
+
+pub(crate) fn flush_recycled_stacks(host: &BootstrapHost) {
+    loop {
+        let next = crate::arch::runtime::with_local_interrupts_masked(|| RECYCLED_STACKS.lock().pop());
+        let Some(mapping) = next else { break };
+        let _ = host.unmap_owned(mapping);
+    }
+}
 pub(crate) fn admits_current_mapping_stack(bounds:Option<StackInfo>,sp:usize)->bool {
     let floor=NATIVE_STACK_FLOOR;
     admits_stack(bounds,sp) && bounds.is_some_and(|stack|
@@ -55,7 +85,17 @@ impl Drop for OwnedStack {
         // Every caller releases registry borrows before any potential stack drop.
         admit_mapping(self.mapping_stack).unwrap_or_else(|_|(self.fatal)());
         let _mask=Mask::new(self.host);
-        if let Some(m)=self.mapping.take(){drop(mapping_result(self.host.unmap_owned(m),self.fatal));}
+        if let Some(m)=self.mapping.take(){
+            let m = if m.bytes() == NATIVE_STACK_FLOOR as u64 {
+                match RECYCLED_STACKS.lock().push(m) {
+                    Ok(()) => return,
+                    Err(m) => m,
+                }
+            } else {
+                m
+            };
+            drop(mapping_result(self.host.unmap_owned(m),self.fatal));
+        }
     }
 }
 struct RetainedTls(usize);
@@ -113,7 +153,7 @@ impl Backend {
         let scheduler=scheduler.into();
         let owner=scheduler.current().map_err(|_|Error::Denied)?.target().cpu().unwrap_or(0);
         let cpus=match scheduler {aluminos_scheduler::home::Access::Local(_)=>1,aluminos_scheduler::home::Access::Homes(homes)=>homes.cpu_count()};
-        let placement=crate::thread_affinity::Placement::excluding_ranked(cpus,reserved_workers,owner,crate::arch::runtime::cpu_performance_tier).ok_or(Error::Unsupported)?;
+        let placement=crate::thread_affinity::Placement::excluding_ranked(cpus,reserved_workers,owner,crate::arch::runtime::cpu_performance_rank).ok_or(Error::Unsupported)?;
         arch::personality_tls::Layout::calculate(image,descriptor).map_err(|_|Error::Invalid)?;
         if image.file_size as usize != initialized.len(){return Err(Error::Invalid);}
         Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,reclaimed:aluminos_scheduler::WaitToken::new().map_err(|_|Error::Exhausted)?,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None),
@@ -249,6 +289,11 @@ impl Backend {
         admit_mapping(self.hooks.mapping_stack).map_err(|error|{
             self.tcb_diagnostic("stack-admission",false,format_args!("bytes={bytes} error={error:?}"));error
         })?;
+        if bytes == NATIVE_STACK_FLOOR {
+            if let Some(mapping) = crate::arch::runtime::with_local_interrupts_masked(|| RECYCLED_STACKS.lock().pop()) {
+                return Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,mapping:Some(mapping),fatal:self.hooks.fatal});
+            }
+        }
         if bytes/4096 > arch::memory::owned::MAX_PAGES as usize {
             self.tcb_diagnostic("stack-size",false,format_args!("bytes={bytes} error=Unsupported"));
             return Err(Error::Unsupported);
@@ -341,7 +386,10 @@ impl Backend {
     pub unsafe fn reap_stopped_children(&self)->Result<()> {
         self.reap()?;
         let _mask=Mask::new(self.host);
-        if self.records.all_unleased(|r|!r.live && !r.prepared && !r.has_handle){Ok(())}
+        if self.records.all_unleased(|r|!r.live && !r.prepared && !r.has_handle){
+            flush_recycled_stacks(self.host);
+            Ok(())
+        }
         else {Err(Error::Busy)}
     }
 

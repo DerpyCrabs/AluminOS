@@ -318,6 +318,7 @@ impl<'c, 'h> File<'c, 'h> {
         if n>output.len(){return Err(Error::NameTooLong)}Ok(n)
     }
     pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
+    pub fn opened_size(&self) -> u64 { self.inner.opened_metadata().size }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
         if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }

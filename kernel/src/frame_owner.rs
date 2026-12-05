@@ -119,9 +119,16 @@ mod owned {
     use crate::arch::memory::Active;
     use crate::arch::runtime::with_local_interrupts_masked;
     use aluminos_memory::frames::{FrameLease, NumericFramePool};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static ACQUIRED: AtomicBool = AtomicBool::new(false);
+    const HUGE_2M_PAGES: u64 = 512;
+    const PREZERO_2M_TARGET: usize = 512; // Up to 1 GiB on high-RAM systems (>= 8 GiB free)
+    const PREZERO_2M_LOW_WATER: usize = 192;
+    const PREZERO_MIN_FREE_PAGES: u64 = 2_097_152; // Only active when >= 8 GiB RAM is free
+    static PREZERO_2M_POOL: spin::Mutex<Vec<Pages<'static>>> = spin::Mutex::new(Vec::new());
+    static PREZERO_SCRUBBER_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static PREZERO_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
     pub struct FrameOwner {
         frames: Frames,
@@ -221,7 +228,89 @@ mod owned {
         }
         /// Allocate exclusive pages with every byte initialized to zero.
         pub fn allocate(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
-            self.allocate_from(&self.pool,pages,alignment_pages)
+            if pages == HUGE_2M_PAGES && alignment_pages == HUGE_2M_PAGES {
+                let popped = with_local_interrupts_masked(|| {
+                    PREZERO_2M_POOL.try_lock().and_then(|mut q| {
+                        let page = q.pop()?;
+                        Some((page, q.len()))
+                    })
+                });
+                if let Some((page, rem)) = popped {
+                    if rem <= PREZERO_2M_LOW_WATER {
+                        PREZERO_WAKE_PENDING.store(true, Ordering::Release);
+                    }
+                    return Ok(page);
+                }
+            }
+            match self.allocate_from(&self.pool, pages, alignment_pages) {
+                Ok(p) => Ok(p),
+                Err(Error::Allocation(FrameError::OutOfMemory)) => {
+                    Self::drain_prezero_pool();
+                    self.allocate_from(&self.pool, pages, alignment_pages)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        /// Returns `true` once when the pre-zero pool dropped below low-water
+        /// and should be refilled on the idle scrubber CPU once compute cores sleep.
+        pub(crate) fn take_scrub_wake(&self) -> bool {
+            PREZERO_WAKE_PENDING.swap(false, Ordering::AcqRel)
+        }
+        /// Scrub a single 2 MiB aligned frame into the background pre-zeroed pool
+        /// when running on the designated idle scrubber CPU on a high-RAM SMP host.
+        /// Never runs while L3 compute cores are active so the LP-E SoC island
+        /// stays in C10 and never steals package TDP during active compute.
+        pub(crate) fn try_background_scrub_2m(&'static self, cpu: usize, cpus: usize) -> bool {
+            if cpus < 4 || cpu != cpus - 1 {
+                return false;
+            }
+            PREZERO_SCRUBBER_CPU.store(cpu, Ordering::Release);
+            let mut active = crate::arch::smp::active_compute_cpu_count();
+            if active == 1 {
+                for _ in 0..32 {
+                    core::hint::spin_loop();
+                }
+                active = crate::arch::smp::active_compute_cpu_count();
+            }
+            if active > 0 {
+                // Re-arm so we refill as soon as all compute cores go idle.
+                let cur_len = with_local_interrupts_masked(|| {
+                    PREZERO_2M_POOL.try_lock().map_or(PREZERO_2M_TARGET, |q| q.len())
+                });
+                if cur_len < PREZERO_2M_TARGET {
+                    PREZERO_WAKE_PENDING.store(true, Ordering::Release);
+                }
+                return false;
+            }
+            let (_, free_pages, largest_free) = self.availability();
+            if free_pages < PREZERO_MIN_FREE_PAGES || largest_free < HUGE_2M_PAGES * 2 {
+                PREZERO_WAKE_PENDING.store(false, Ordering::Release);
+                return false;
+            }
+            let cur_len = with_local_interrupts_masked(|| PREZERO_2M_POOL.lock().len());
+            if cur_len >= PREZERO_2M_TARGET {
+                PREZERO_WAKE_PENDING.store(false, Ordering::Release);
+                return false;
+            }
+            let Ok(page) = self.allocate_from(&self.pool, HUGE_2M_PAGES, HUGE_2M_PAGES) else {
+                PREZERO_WAKE_PENDING.store(false, Ordering::Release);
+                return false;
+            };
+            with_local_interrupts_masked(|| {
+                let mut q = PREZERO_2M_POOL.lock();
+                if q.len() < PREZERO_2M_TARGET {
+                    q.push(page);
+                }
+            });
+            true
+        }
+        pub(crate) fn drain_prezero_pool() {
+            let drained = with_local_interrupts_masked(|| {
+                let mut q = PREZERO_2M_POOL.lock();
+                core::mem::take(&mut *q)
+            });
+            drop(drained);
+            PREZERO_WAKE_PENDING.store(false, Ordering::Release);
         }
         pub fn allocate_wc(&self,pages:u64)->Result<Pages<'_>,Error>{
             self.allocate_wc_aligned(pages, 1)

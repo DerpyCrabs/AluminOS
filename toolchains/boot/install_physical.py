@@ -339,8 +339,6 @@ def install(args, esp, root):
     if args.bootnext:
         guard_bootnext(args.bootnext)
         volume.run(['efibootmgr', '--bootnext', args.bootnext])
-    if args.reboot:
-        volume.run(['systemctl', 'reboot'])
     return manifest | report
 
 
@@ -371,7 +369,9 @@ def main(argv=None):
                 os.fsync(fd)
         finally:
             os.close(fd)
-        print(json.dumps(report))
+        print(json.dumps(report), flush=True)
+        if args.reboot and not args.verify_only:
+            volume.run(['systemctl', 'reboot'])
         return 0
     except (ValueError, OSError, EOFError, tarfile.TarError) as error:
         print(json.dumps(dict(verified=False, error=str(error))))

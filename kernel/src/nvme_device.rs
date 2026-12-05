@@ -38,9 +38,15 @@ impl aluminos_nvme::controller::InterruptBus for NativeBus {
         self.backend.activate_interrupts().map_err(|_|Error::Controller)
     }
 }
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI8, AtomicU64, Ordering};
 static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+static APST_DEEPEST_PS: AtomicI8 = AtomicI8::new(-1);
+
+pub(crate) fn apst_deepest_ps() -> Option<u8> {
+    let v = APST_DEEPEST_PS.load(Ordering::Acquire);
+    (v >= 0).then_some(v as u8)
+}
 
 pub(crate) fn io_bytes() -> aluminos_native_services::IoBytes {
     aluminos_native_services::IoBytes {
@@ -113,6 +119,7 @@ impl NativeNvme {
         self.controller.cancel_all()?;
         self.controller.enable_interrupts(route)?;
         self.controller.restart_io()?;
+        APST_DEEPEST_PS.store(self.controller.apst_deepest_ps().map_or(-1, |ps| ps as i8), Ordering::Release);
         for ns in &self.namespaces {
             if self.controller.namespace_info(ns.id())?!=*ns {return Err(Error::Controller);}
         }
@@ -128,7 +135,12 @@ pub(crate) fn initialize(host: &'static BootstrapHost, mut backend: Backend, con
     let mut controller=Controller::initialize(NativeBus{host,backend,memory,bar_bytes,route:None})?;
     writeln!(console, "AluminOS: NVMe admin queue ready").ok();
     let info=controller.configure_io()?;
-    writeln!(console, "AluminOS: NVMe I/O queue ready").ok();
+    APST_DEEPEST_PS.store(controller.apst_deepest_ps().map_or(-1, |ps| ps as i8), Ordering::Release);
+    if let Some(ps) = controller.apst_deepest_ps() {
+        writeln!(console, "AluminOS: NVMe I/O queue ready apst=enabled deepest-ps={ps} states={}", info.power_state_count).ok();
+    } else {
+        writeln!(console, "AluminOS: NVMe I/O queue ready apst=off states={}", info.power_state_count).ok();
+    }
     let mut namespaces=alloc::vec::Vec::new();
     let mut cursor=0;
     loop {

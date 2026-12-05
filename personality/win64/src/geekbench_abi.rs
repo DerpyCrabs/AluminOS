@@ -31,6 +31,9 @@ macro_rules! geekbench_exports {
                 {
                     return Some(Self::K32EnumProcessModulesEx);
                 }
+                if stem.eq_ignore_ascii_case("kernel32") && name == "OpenProcessToken" {
+                    return Some(Self::OpenProcessToken);
+                }
                 $(if stem.eq_ignore_ascii_case($dll) {
                     return match name {
                         $(stringify!($api) => Some(Self::$api),)*
@@ -238,6 +241,7 @@ geekbench_exports! {
     ],
     "userenv" => [
         GetUserProfileDirectoryW,
+        GetProfileType,
     ],
     "version" => [
         GetFileVersionInfoSizeW,

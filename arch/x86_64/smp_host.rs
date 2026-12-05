@@ -17,6 +17,14 @@ struct MonitorLine(AtomicU64);
 static MWAIT_LINES: [MonitorLine; CAPACITY] = [const { MonitorLine(AtomicU64::new(0)) }; CAPACITY];
 static IN_MWAIT: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];
 static MWAIT_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+// Per-CPU exponentially weighted moving average of recent idle durations (ns).
+// Starts at 5 ms so unused cores immediately enter deep C10 at boot, while
+// busy multi-core workers participating in short sync/barrier waits smoothly
+// shift to short polling + C1 (1 us exit, warm L1/L2) instead of paying
+// hundreds of microseconds for C10 exits on every untimed wait.
+static AVG_IDLE_NS: [AtomicU64; CAPACITY] = [const { AtomicU64::new(5_000_000) }; CAPACITY];
+const SHORT_IDLE_POLL_THRESHOLD_NS: u64 = 40_000;
+const SHORT_IDLE_POLL_MAX_NS: u64 = 8_000;
 
 pub(super) fn wake_mwait(cpu: usize) -> bool {
     // SeqCst pairs with idle_inner's IN_MWAIT[cpu].store(true, SeqCst) and
@@ -474,68 +482,92 @@ fn idle_inner(
     let timing = MEASURE_IDLE.load(Ordering::Acquire).then(|| (host.now_ns(), super::irq_counts(cpu).0));
     let before = CPUS[cpu].ipi.load(Ordering::Acquire);
     IDLE[cpu].fetch_add(1, Ordering::Release);
-    // Match Intel Core Ultra ACPI _CST residencies (C2=381us, C3/C10=3144us):
-    // untimed sleeps (deadline == None) enter deep C10 immediately so idle cores
-    // release package PL1/TDP to active cores and integrated graphics.
-    let mwait_hint = mwait_hints().map(|(deep, mid)| match deadline {
-        None => deep,
-        Some(d) => {
-            let wait_ns = d.saturating_sub(now);
-            if wait_ns >= 3_000_000 {
+    let pred_ns = AVG_IDLE_NS[cpu].load(Ordering::Relaxed);
+    let effective_wait = match deadline {
+        Some(d) => d.saturating_sub(now).min(pred_ns),
+        None => pred_ns,
+    };
+    let mwait_before = MWAIT_LINES[cpu].0.load(Ordering::Relaxed);
+    // For active worker APs with short recent idle periods, poll briefly (~25 us)
+    // before entering C-states so fast lock handoffs, CV signals, and barriers
+    // avoid C-state exit latency while truly idle cores still reach deep C10.
+    let mut woke_in_poll = false;
+    if !primary && effective_wait < SHORT_IDLE_POLL_THRESHOLD_NS {
+        let poll_until = now.saturating_add(effective_wait.min(SHORT_IDLE_POLL_MAX_NS));
+        while host.now_ns() < poll_until {
+            if domain.epoch(cpu) != observed
+                || !irq_observed.is_current()
+                || MWAIT_LINES[cpu].0.load(Ordering::Acquire) != mwait_before
+            {
+                woke_in_poll = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    if !woke_in_poll {
+        // Match Intel Core Ultra ACPI _CST residencies (C2=381us, C3/C10=3144us):
+        // select C1 (0x00), C2/C6 (mid), or C3/C10 (deep) from predicted/deadline
+        // residency so truly idle cores still enter C10 and release PL1/TDP.
+        let mwait_hint = mwait_hints().map(|(deep, mid)| {
+            if effective_wait >= 1_000_000 {
                 deep
-            } else if wait_ns >= 400_000 {
+            } else if effective_wait >= 150_000 {
                 mid
             } else {
                 0x00
             }
-        }
-    });
-    let epoch_ptr = CPUS[cpu].tlb_epoch.load(Ordering::Acquire) as *const AtomicU64;
-    let ack_ptr = CPUS[cpu].tlb_ack.load(Ordering::Acquire) as *const AtomicU64;
-    let root = CPUS[cpu].root.load(Ordering::Acquire);
-    // Enter lazy TLB mode while parked in MWAIT/HLT with IF=0. SeqCst pairs
-    // with Shootdown::flush's epoch store + is_lazy check (Dekker's protocol).
-    TLB_LAZY[cpu].store(true, Ordering::SeqCst);
-    let mwait_before = MWAIT_LINES[cpu].0.load(Ordering::Relaxed);
-    // SAFETY: token spans epoch recheck and real deadline. Under MWAIT(ecx=1),
-    // interrupts break sleep with IF=0 so lazy TLB sync completes before STI.
-    // No scheduler/Host borrow crosses the idle instruction.
-    unsafe {
-        if let Some(hint) = mwait_hint {
-            let addr = core::ptr::addr_of!(MWAIT_LINES[cpu].0) as usize;
-            asm!("monitor", in("rax") addr, in("ecx") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
-            IN_MWAIT[cpu].store(true, Ordering::SeqCst);
-            if domain.epoch(cpu) == observed
-                && irq_observed.is_current()
-                && MWAIT_LINES[cpu].0.load(Ordering::SeqCst) == mwait_before
-            {
-                asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack, preserves_flags));
-            }
-            IN_MWAIT[cpu].store(false, Ordering::SeqCst);
-            TLB_LAZY[cpu].store(false, Ordering::SeqCst);
-            if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
-                let latest = (*epoch_ptr).load(Ordering::SeqCst);
-                if (*ack_ptr).load(Ordering::Acquire) != latest {
-                    asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
-                    (*ack_ptr).fetch_max(latest, Ordering::AcqRel);
+        });
+        let epoch_ptr = CPUS[cpu].tlb_epoch.load(Ordering::Acquire) as *const AtomicU64;
+        let ack_ptr = CPUS[cpu].tlb_ack.load(Ordering::Acquire) as *const AtomicU64;
+        let root = CPUS[cpu].root.load(Ordering::Acquire);
+        // Enter lazy TLB mode while parked in MWAIT/HLT with IF=0. SeqCst pairs
+        // with Shootdown::flush's epoch store + is_lazy check (Dekker's protocol).
+        TLB_LAZY[cpu].store(true, Ordering::SeqCst);
+        // SAFETY: token spans epoch recheck and real deadline. Under MWAIT(ecx=1),
+        // interrupts break sleep with IF=0 so lazy TLB sync completes before STI.
+        // No scheduler/Host borrow crosses the idle instruction.
+        unsafe {
+            if let Some(hint) = mwait_hint {
+                let addr = core::ptr::addr_of!(MWAIT_LINES[cpu].0) as usize;
+                asm!("monitor", in("rax") addr, in("ecx") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
+                IN_MWAIT[cpu].store(true, Ordering::SeqCst);
+                if domain.epoch(cpu) == observed
+                    && irq_observed.is_current()
+                    && MWAIT_LINES[cpu].0.load(Ordering::SeqCst) == mwait_before
+                {
+                    asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack, preserves_flags));
                 }
-            }
-            asm!("sti", "nop", "cli", options(nostack));
-        } else {
-            asm!("sti", "hlt", "cli", options(nostack));
-            TLB_LAZY[cpu].store(false, Ordering::SeqCst);
-            if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
-                let latest = (*epoch_ptr).load(Ordering::SeqCst);
-                if (*ack_ptr).load(Ordering::Acquire) != latest {
-                    asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
-                    (*ack_ptr).fetch_max(latest, Ordering::AcqRel);
+                IN_MWAIT[cpu].store(false, Ordering::SeqCst);
+                TLB_LAZY[cpu].store(false, Ordering::SeqCst);
+                if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
+                    let latest = (*epoch_ptr).load(Ordering::SeqCst);
+                    if (*ack_ptr).load(Ordering::Acquire) != latest {
+                        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+                        (*ack_ptr).fetch_max(latest, Ordering::AcqRel);
+                    }
+                }
+                asm!("sti", "nop", "cli", options(nostack));
+            } else {
+                asm!("sti", "hlt", "cli", options(nostack));
+                TLB_LAZY[cpu].store(false, Ordering::SeqCst);
+                if !epoch_ptr.is_null() && !ack_ptr.is_null() && root != 0 {
+                    let latest = (*epoch_ptr).load(Ordering::SeqCst);
+                    if (*ack_ptr).load(Ordering::Acquire) != latest {
+                        asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+                        (*ack_ptr).fetch_max(latest, Ordering::AcqRel);
+                    }
                 }
             }
         }
     }
+    let returned_ns = host.now_ns();
+    let actual_ns = returned_ns.saturating_sub(now).min(10_000_000);
+    let next_avg = pred_ns.saturating_mul(3).saturating_add(actual_ns) / 4;
+    AVG_IDLE_NS[cpu].store(next_avg, Ordering::Relaxed);
     drop(mask);
     if let Some((entered, timer)) = timing {
-        let returned = host.now_ns();
+        let returned = returned_ns;
         let late = deadline.map_or(0, |d| returned.saturating_sub(d));
         let [returns, elapsed, total_late, max_late, timers] = &IDLE_TIMING[cpu];
         returns.fetch_add(1, Ordering::Relaxed);

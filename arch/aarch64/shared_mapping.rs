@@ -115,7 +115,13 @@ impl LocalMapping<'_> {
     pub(crate) fn map_profiled(&mut self, mut pages: Pages<'static>, layout: Layout,
         clock: Option<&super::MappingProfileClock>,
     ) -> Result<OwnedMapping, &'static str> {
-        let needed = crate::boot_store::worst_case_tables(pages.range().page_count());
+        let page_count = pages.range().page_count();
+        let block_bytes = super::owned::PREFERRED_ALIGNMENT_PAGES * 4096;
+        let huge_aligned = !matches!(layout, Layout::Guarded)
+            && page_count >= super::owned::PREFERRED_ALIGNMENT_PAGES
+            && page_count % super::owned::PREFERRED_ALIGNMENT_PAGES == 0
+            && pages.range().start().get() % block_bytes == 0;
+        let needed = crate::boot_store::worst_case_tables_for_mapping(page_count, huge_aligned);
         let shared = self.shared;
         for _ in 0..8 {
             self.ensure_table_capacity(needed)?;
@@ -254,44 +260,53 @@ impl LocalMapping<'_> {
             };
             let mut pending_chunk = Some(chunk);
             let mut pending_buffers = buffers;
+            let mut retired_buffers: Option<crate::boot_store::PreparedExtentBuffers> = None;
             let outcome = self.transaction_checked(|err: &(&'static str, bool)| err.1, |active| {
                 if !active.tables_healthy() {
                     return Err(("shared mapping poisoned", true));
                 }
                 if active.table_headroom() >= target {
-                    return Ok((pending_chunk.take(), pending_buffers.take()));
+                    return Ok(true);
                 }
-                let mut retired = None;
                 if let Some(bufs) = pending_buffers.take() {
                     if bufs.capacity() > active.extent_capacity() {
                         match active.swap_extent_buffers(bufs) {
                             Ok(old) => {
-                                retired = Some(old);
+                                retired_buffers = Some(old);
                                 shared.owner.set_extent_stats(active.extent_count(), active.extent_capacity());
                             }
-                            Err(error) => {
+                            Err((error, returned)) => {
+                                retired_buffers = Some(returned);
                                 let fatal = !active.tables_healthy();
+                                if !fatal && active.table_headroom() >= needed_tables {
+                                    return Ok(true);
+                                }
                                 return Err((error, fatal));
                             }
                         }
                     } else {
-                        retired = Some(bufs);
+                        retired_buffers = Some(bufs);
                     }
                 }
                 if active.extent_count() >= active.extent_capacity() {
-                    return Ok((pending_chunk.take(), retired));
+                    shared.owner.set_extent_stats(active.extent_count(), active.extent_capacity());
+                    return Ok(false);
                 }
                 let Some(chunk) = pending_chunk.take() else {
-                    return Ok((None, retired));
+                    return Ok(false);
                 };
                 match active.attach_table_chunk(chunk) {
                     Ok(new_cap) => {
                         shared.owner.set_table_capacity(new_cap);
                         shared.owner.set_extent_stats(active.extent_count(), active.extent_capacity());
-                        Ok((None, retired))
+                        Ok(active.table_headroom() >= target)
                     }
-                    Err(error) => {
+                    Err((error, unused)) => {
+                        pending_chunk = unused;
                         let fatal = !active.tables_healthy();
+                        if !fatal && active.table_headroom() >= needed_tables {
+                            return Ok(true);
+                        }
                         Err((error, fatal))
                     }
                 }
@@ -299,13 +314,19 @@ impl LocalMapping<'_> {
             // Drop any unused chunk or retired buffers strictly outside Boundary.
             drop(pending_chunk);
             drop(pending_buffers);
+            drop(retired_buffers);
             match outcome {
-                Ok((unused, retired)) => {
-                    drop(unused);
-                    drop(retired);
-                }
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
                 Err(owner::Error::Poisoned) => return Err("shared mapping poisoned"),
-                Err(owner::Error::Operation((error, _))) => return Err(error),
+                Err(owner::Error::Operation((error, false))) => {
+                    let (used, cap) = shared.table_pages();
+                    if cap.saturating_sub(used) >= needed_tables {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                Err(owner::Error::Operation((error, true))) => return Err(error),
             }
         }
         let (used, cap) = shared.table_pages();

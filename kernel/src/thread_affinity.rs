@@ -11,16 +11,17 @@ impl Placement {
     /// homes are reserved, cooperative execution may share the explicit fallback.
     /// The 64-bit ceiling matches WaitDomain; it is not the actual CPU count.
     pub(crate) fn excluding(cpus: usize, reserved: &[usize], fallback: usize) -> Option<Self> {
-        Self::excluding_ranked(cpus, reserved, fallback, |_| 2)
+        Self::excluding_ranked(cpus, reserved, fallback, |_| 2u16 << 8)
     }
-    /// Tier-aware worker placement. Prefers higher architectural performance
-    /// tiers (P-cores before E-cores) and excludes no-L3 low-power cores
-    /// (tier <= 1) from the general worker pool when L3-backed cores exist.
+    /// Rank-aware worker placement (`rank = (tier << 8) | highest_perf`).
+    /// Prefers higher architectural performance tiers (P-cores before E-cores)
+    /// and Intel ITMT Favored Cores (higher `highest_perf` within the same tier),
+    /// and excludes no-L3 low-power cores (tier <= 1) when L3-backed cores exist.
     pub(crate) fn excluding_ranked(
         cpus: usize,
         reserved: &[usize],
         fallback: usize,
-        tier_of: impl Fn(usize) -> u8,
+        rank_of: impl Fn(usize) -> u16,
     ) -> Option<Self> {
         if cpus == 0 || cpus > 64 || fallback >= cpus || reserved.iter().any(|id| *id >= cpus) {return None;}
         let mut eligible = u64::MAX >> (64 - cpus);
@@ -31,7 +32,7 @@ impl Placement {
         while scan != 0 {
             let cpu = scan.trailing_zeros() as usize;
             scan &= scan - 1;
-            max_tier = max_tier.max(tier_of(cpu));
+            max_tier = max_tier.max((rank_of(cpu) >> 8) as u8);
         }
         if max_tier >= 2 {
             let mut filtered = 0u64;
@@ -39,7 +40,7 @@ impl Placement {
             while bits != 0 {
                 let cpu = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if tier_of(cpu) >= 2 {
+                if (rank_of(cpu) >> 8) as u8 >= 2 {
                     filtered |= 1u64 << cpu;
                 }
             }
@@ -49,17 +50,20 @@ impl Placement {
         }
         let mut homes = [0u8; 64];
         let mut count = 0usize;
-        for target_tier in (0..=max_tier).rev() {
-            let mut bits = eligible;
-            while bits != 0 {
-                let cpu = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if tier_of(cpu) == target_tier {
-                    homes[count] = cpu as u8;
-                    count += 1;
-                }
-            }
+        let mut bits = eligible;
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            homes[count] = cpu as u8;
+            count += 1;
         }
+        // Stable sort descending by composite rank `(tier << 8) | highest_perf`,
+        // tie-breaking by ascending CPU index.
+        homes[..count].sort_by(|&a, &b| {
+            let ra = rank_of(usize::from(a));
+            let rb = rank_of(usize::from(b));
+            rb.cmp(&ra).then_with(|| a.cmp(&b))
+        });
         Some(Self { homes, count })
     }
     pub(crate) fn worker(self, sequence: usize) -> usize {
@@ -70,22 +74,37 @@ impl Placement {
 /// home so the first worker homes remain available for IO.
 #[cfg(test)]
 pub(crate) fn web_content_home(cpus: usize, owner: usize) -> Option<usize> {
-    web_content_home_ranked(cpus, owner, |_| 2)
+    web_content_home_ranked(cpus, owner, |_| 2u16 << 8)
 }
-/// Tier-aware renderer home: pick the last eligible CPU in the highest
-/// available performance tier so foreground rendering gets a fast L3-backed
-/// core while leaving the first fast cores free for IO and application tasks.
+/// Rank-aware renderer home: on hybrid SoCs with L3-backed efficiency cores
+/// (tier 2) alongside P-cores (tier 3), place background browser rendering on
+/// the last L3-backed E-core so page JS/layout stays fast (avoiding no-L3 LP-E
+/// timeouts) while leaving all non-owner P-cores 100% free for foreground tasks.
+/// On homogeneous topologies, pick the last eligible CPU in the highest tier.
 pub(crate) fn web_content_home_ranked(
     cpus: usize,
     owner: usize,
-    tier_of: impl Fn(usize) -> u8,
+    rank_of: impl Fn(usize) -> u16,
 ) -> Option<usize> {
-    let placement = Placement::excluding_ranked(cpus, &[owner], owner, &tier_of)?;
-    let max_tier = tier_of(placement.worker(0));
+    let placement = Placement::excluding_ranked(cpus, &[owner], owner, &rank_of)?;
+    let max_tier = (rank_of(placement.worker(0)) >> 8) as u8;
+    // Prefer the last tier-2 L3 E-core when tier-3 P-cores also exist.
+    if max_tier >= 3 {
+        let mut e_choice = None;
+        for i in 0..placement.count {
+            let cpu = placement.worker(i);
+            if (rank_of(cpu) >> 8) as u8 == 2 {
+                e_choice = Some(cpu);
+            }
+        }
+        if let Some(cpu) = e_choice {
+            return Some(cpu);
+        }
+    }
     let mut chosen = placement.worker(0);
     for i in 0..placement.count {
         let cpu = placement.worker(i);
-        if tier_of(cpu) == max_tier {
+        if (rank_of(cpu) >> 8) as u8 == max_tier {
             chosen = cpu;
         }
     }
@@ -99,35 +118,62 @@ pub(crate) fn performance_cpu_count(cpus: usize, tier_of: impl Fn(usize) -> u8) 
     if count > 0 { count } else { cpus }
 }
 
+/// Pick a dedicated low-power / background service CPU (NVMe/ext4, Wi-Fi/net,
+/// input IRQs) so background OS traffic runs on non-L3 LP-E cores when present,
+/// leaving all L3-backed P/E cores free of IRQ jitter for foreground workloads.
+/// Falls back to `2.min(cpus - 1)` on homogeneous topologies.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn background_service_home(
+    cpus: usize,
+    owner: usize,
+    slot: usize,
+    rank_of: impl Fn(usize) -> u16,
+) -> usize {
+    let mut lpe = [0u8; 64];
+    let mut count = 0usize;
+    for cpu in 0..cpus.min(64) {
+        if cpu != owner && (rank_of(cpu) >> 8) as u8 == 1 {
+            lpe[count] = cpu as u8;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        usize::from(lpe[slot % count])
+    } else if cpus > 2 {
+        2
+    } else {
+        cpus.saturating_sub(1)
+    }
+}
+
 /// Pick the least-loaded eligible CPU for a Win64 worker thread.
-/// Prefers lower live worker load first, then higher architectural tier
-/// (P-core > E-core > LP-E), then non-owner before owner, then lower CPU index.
-/// The main thread's home carries a +1 base load so it stays dedicated until
-/// all other eligible CPUs have a worker. When `allow_owner` is true (normal
-/// desktop / CPU compute mode), the owner CPU (e.g., 6th P-core) is eligible
-/// after non-owner cores of the same tier; during exclusive fullscreen scanout
-/// `allow_owner` is false so CPU 0 stays free for display/GPU/input interrupts.
-/// When `allow_lpe` is false, no-L3 LP-E cores (tier <= 1) are excluded
-/// whenever L3-backed eligible cores exist.
+/// Prefers lower live worker load first, then non-owner L3 cores before owner
+/// CPU 0 (so OS/browser/ext4/Wi-Fi activity on CPU 0 does not create a
+/// straggler when fewer than all L3 cores are active), then higher composite
+/// rank `(tier << 8) | highest_perf` (Favored P-core > P-core > E-core > LP-E),
+/// then lower CPU index. The main thread's home carries a +1 base load so it
+/// stays dedicated until all other eligible CPUs have a worker.
+#[allow(dead_code)]
 pub(crate) fn pick_least_loaded_worker(
     cpus: usize,
     owner: usize,
     main_home: usize,
     allow_owner: bool,
     allow_lpe: bool,
-    tier_of: impl Fn(usize) -> u8,
+    rank_of: impl Fn(usize) -> u16,
     load_of: impl Fn(usize) -> u32,
 ) -> Option<usize> {
     if cpus == 0 || cpus > 64 {
         return None;
     }
-    let has_l3 = (0..cpus).any(|c| (cpus == 1 || allow_owner || c != owner) && tier_of(c) >= 2);
-    let mut best: Option<(u32, u8, bool, usize)> = None;
+    let has_l3 = (0..cpus).any(|c| (cpus == 1 || allow_owner || c != owner) && (rank_of(c) >> 8) as u8 >= 2);
+    let mut best: Option<(u32, bool, u16, usize)> = None;
     for cpu in 0..cpus {
         if cpus > 1 && !allow_owner && cpu == owner {
             continue;
         }
-        let tier = tier_of(cpu);
+        let rank = rank_of(cpu);
+        let tier = (rank >> 8) as u8;
         if !allow_lpe && has_l3 && tier < 2 {
             continue;
         }
@@ -135,17 +181,17 @@ pub(crate) fn pick_least_loaded_worker(
         let eff_load = load_of(cpu).saturating_add(u32::from(cpu == main_home));
         let better = match best {
             None => true,
-            Some((best_load, best_tier, best_owner, best_cpu)) => {
+            Some((best_load, best_owner, best_rank, best_cpu)) => {
                 eff_load < best_load
                     || (eff_load == best_load
-                        && (tier > best_tier
-                            || (tier == best_tier
-                                && ((!is_owner && best_owner)
-                                    || (is_owner == best_owner && cpu < best_cpu)))))
+                        && ((!is_owner && best_owner)
+                            || (is_owner == best_owner
+                                && (rank > best_rank
+                                    || (rank == best_rank && cpu < best_cpu)))))
             }
         };
         if better {
-            best = Some((eff_load, tier, is_owner, cpu));
+            best = Some((eff_load, is_owner, rank, cpu));
         }
     }
     best.map(|(_, _, _, cpu)| cpu)
@@ -210,61 +256,101 @@ mod tests {
         }
     }
     #[test]
-    fn hybrid_topology_prefers_p_cores_and_excludes_no_l3_lpe_cores() {
-        // 6 P-cores (0..6, tier 3), 8 E-cores (6..14, tier 2), 2 LP-E (14..16, tier 1)
-        let tier = |cpu: usize| if cpu < 6 { 3 } else if cpu < 14 { 2 } else { 1 };
-        // WebContent must land on last P-core (cpu 5), never LP-E cpu 15.
-        let web = super::web_content_home_ranked(16, 0, tier).unwrap();
-        assert_eq!(web, 5);
-        // General worker pool excludes owner (0), web (5), and no-L3 LP-E (14, 15).
-        let p = Placement::excluding_ranked(16, &[0, web], 0, tier).unwrap();
+    fn hybrid_topology_prefers_favored_p_cores_and_excludes_no_l3_lpe_cores() {
+        // 6 P-cores (0..6, tier 3; cpu 2 & 3 are ITMT favored with highest_perf=84 vs 80),
+        // 8 E-cores (6..14, tier 2, perf=56), 2 LP-E (14..16, tier 1, perf=32).
+        let rank = |cpu: usize| match cpu {
+            2 | 3 => (3u16 << 8) | 84,
+            0..=5 => (3u16 << 8) | 80,
+            6..=13 => (2u16 << 8) | 56,
+            _ => (1u16 << 8) | 32,
+        };
+        // On hybrid SoCs with P+E cores, WebContent lands on the last L3 E-core
+        // (cpu 13), keeping all 5 non-owner P-cores free while avoiding slow no-L3 LP-E.
+        let web = super::web_content_home_ranked(16, 0, rank).unwrap();
+        assert_eq!(web, 13);
+        // General worker pool excludes owner (0), web (13), and no-L3 LP-E (14, 15).
+        let p = Placement::excluding_ranked(16, &[0, web], 0, rank).unwrap();
         let cycle: Vec<_> = (0..12).map(|n| p.worker(n)).collect();
-        assert_eq!(cycle, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13]);
-        // First 4 workers are P-cores, and LP-E cores never appear.
+        // Favored P-cores 2, 3 come first, then P-cores 1, 4, 5, then E-cores 6..12.
+        assert_eq!(cycle, [2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         for n in 0..32 {
             assert!(p.worker(n) < 14);
         }
-        assert_eq!(super::performance_cpu_count(16, tier), 14);
+        assert_eq!(super::performance_cpu_count(16, |c| (rank(c) >> 8) as u8), 14);
+        // Background services land on LP-E cores (14, 15) on hybrid topologies, and CPU 2 on homogeneous ones.
+        assert_eq!(super::background_service_home(16, 0, 0, rank), 14);
+        assert_eq!(super::background_service_home(16, 0, 1, rank), 15);
+        assert_eq!(super::background_service_home(4, 0, 0, |_| 2u16 << 8), 2);
         // Homogeneous systems preserve exact existing behavior.
-        assert_eq!(super::web_content_home_ranked(4, 0, |_| 2), Some(3));
+        assert_eq!(super::web_content_home_ranked(4, 0, |_| 2u16 << 8), Some(3));
         assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
     }
     #[test]
-    fn least_loaded_win64_placement_uses_l3_tiers_without_collisions() {
-        let tier = |cpu: usize| if cpu < 6 { 3 } else if cpu < 14 { 2 } else { 1 };
+    fn least_loaded_win64_placement_uses_favored_l3_tiers_and_cpu0_last() {
+        let rank = |cpu: usize| match cpu {
+            2 | 3 => (3u16 << 8) | 84,
+            0..=5 => (3u16 << 8) | 80,
+            6..=13 => (2u16 << 8) | 56,
+            _ => (1u16 << 8) | 32,
+        };
         let mut loads = [0u32; 16];
         let mut assigned = Vec::new();
-        // Normal CPU mode (allow_owner=true, allow_lpe=false): main thread runs on CPU 1;
-        // 13 workers fill non-owner P-cores 2..5, then owner P-core 0, then E-cores 6..13.
+        // Main thread runs on favored P-core 2; 13 workers fill favored P-core 3,
+        // sibling P-cores 1, 4, 5, E-cores 6..13, and owner CPU 0 LAST.
         for _ in 0..13 {
-            let cpu = super::pick_least_loaded_worker(16, 0, 1, true, false, tier, |c| loads[c]).unwrap();
+            let cpu = super::pick_least_loaded_worker(16, 0, 2, true, false, rank, |c| loads[c]).unwrap();
             loads[cpu] += 1;
             assigned.push(cpu);
         }
-        assert_eq!(assigned, [2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11, 12, 13]);
-        // When a P-core worker exits (cpu 3), the next spawned worker reclaims cpu 3 immediately.
+        assert_eq!(assigned, [3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0]);
+        // When a favored P-core worker exits (cpu 3), the next spawned worker reclaims cpu 3 immediately.
         loads[3] -= 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, false, tier, |c| loads[c]), Some(3));
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, false, rank, |c| loads[c]), Some(3));
         loads[3] += 1;
-        // 14th worker picks main_home P-core 1, never LP-E when allow_lpe=false.
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, false, tier, |c| loads[c]), Some(1));
+        // 14th worker picks main_home favored P-core 2, never LP-E when allow_lpe=false.
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, false, rank, |c| loads[c]), Some(2));
         // Exclusive fullscreen GPU mode (allow_owner=false, allow_lpe=false) keeps CPU 0 free.
         let mut gpu_loads = [0u32; 16];
         let mut gpu_assigned = Vec::new();
         for _ in 0..12 {
-            let cpu = super::pick_least_loaded_worker(16, 0, 1, false, false, tier, |c| gpu_loads[c]).unwrap();
+            let cpu = super::pick_least_loaded_worker(16, 0, 2, false, false, rank, |c| gpu_loads[c]).unwrap();
             gpu_loads[cpu] += 1;
             gpu_assigned.push(cpu);
         }
-        assert_eq!(gpu_assigned, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, false, false, tier, |c| gpu_loads[c]), Some(1));
+        assert_eq!(gpu_assigned, [3, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, false, false, rank, |c| gpu_loads[c]), Some(2));
         // With allow_lpe=true, LP-E cores 14..15 are used before oversubscribing.
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, true, tier, |c| loads[c]), Some(14));
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, true, rank, |c| loads[c]), Some(14));
         loads[14] += 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, true, tier, |c| loads[c]), Some(15));
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, true, rank, |c| loads[c]), Some(15));
         loads[15] += 1;
-        assert_eq!(super::pick_least_loaded_worker(16, 0, 1, true, true, tier, |c| loads[c]), Some(1));
-        assert_eq!(super::pick_least_loaded_worker(1, 0, 0, false, true, |_| 2, |_| 0), Some(0));
+        assert_eq!(super::pick_least_loaded_worker(16, 0, 2, true, true, rank, |c| loads[c]), Some(2));
+        assert_eq!(super::pick_least_loaded_worker(1, 0, 0, false, true, |_| 2u16 << 8, |_| 0), Some(0));
+
+        // Parked background threads (weight 1) must not starve P-cores of active workers (weight 16).
+        let mut total = [0u32; 16];
+        let mut parked = [0u32; 16];
+        // Main thread active on favored P-core 2; 4 parked background threads sitting on P-cores 3, 1, 4, 5.
+        total[2] = 1;
+        for c in [3, 1, 4, 5] {
+            total[c] = 1;
+            parked[c] = 1;
+        }
+        let mut active_assigned = Vec::new();
+        for _ in 0..13 {
+            let cpu = super::pick_least_loaded_worker(16, 0, usize::MAX, true, false, rank, |c| {
+                let p = parked[c].min(total[c]);
+                (total[c] - p) * 16 + p
+            })
+            .unwrap();
+            total[cpu] += 1;
+            active_assigned.push(cpu);
+        }
+        // All 13 remaining L3 cores (including P-cores 3, 1, 4, 5 despite parked threads) get 1 active worker each!
+        let mut sorted = active_assigned.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     }
 }
 

@@ -24,6 +24,7 @@ pub struct Hooks {
 }
 #[unsafe(no_mangle)]
 static ALUMINOS_PREEMPT_HOOKS:AtomicPtr<Hooks>=AtomicPtr::new(core::ptr::null_mut());
+pub fn last_win64_rip() -> u64 { 0 }
 /// # Safety
 /// Permanent non-unwinding fixed-home callbacks; prepare/finish use raw I=1,
 /// suspend uses I=0. Tasks own their stacks; no callback runs on an IRQ stack.

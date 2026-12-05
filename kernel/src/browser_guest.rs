@@ -105,12 +105,21 @@ fn with_console(f:impl FnOnce(&mut board::Console))->bool {
 #[track_caller]
 fn fatal() -> ! {
     let location=core::panic::Location::caller();
+    crate::boot_journal::record_reason(format_args!("browser-fatal at={location}"));
     with_console(|c| {
         writeln!(c, "AluminOS: browser-fatal at={location}").ok();
         writeln!(c, "AluminOS: BROWSER fatal (acceptance unavailable)").ok();
         writeln!(c, "AluminOS: TEST FAIL").ok();
         c.drain().ok();
     });
+    if crate::fault_log::is_installed() {
+        if let Some(s) = services() {
+            let deadline = s.host.now_ns().saturating_add(1_500_000_000);
+            while !crate::fault_log::is_persisted() && s.host.now_ns() < deadline {
+                core::hint::spin_loop();
+            }
+        }
+    }
     match services() { Some(s) => board::exit(false, s.psci), None => arch::halt() }
 }
 #[track_caller]
@@ -324,7 +333,7 @@ pub extern "C" fn aluminos_browser_v1_web_content_home() -> usize {
     require(crate::thread_affinity::web_content_home_ranked(
         crate::browser_smp::homes().cpu_count(),
         owner,
-        crate::arch::runtime::cpu_performance_tier,
+        crate::arch::runtime::cpu_performance_rank,
     ).ok_or("WebContent placement"))
 }
 pub(crate) fn with_win64_launch_home<R>(f: impl FnOnce() -> R) -> R {
@@ -340,8 +349,14 @@ pub(crate) fn with_win64_launch_home<R>(f: impl FnOnce() -> R) -> R {
     }
     result
 }
-static WIN64_CPU_LOAD: [core::sync::atomic::AtomicU32; 64] =
-    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+static WIN64_MAIN_HOME: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+static WIN64_RING_CURSOR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static WIN64_BURST_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static WIN64_BURST_LAST_NS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 static WIN64_LOAD_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 pub(crate) struct Win64HomeLease {
@@ -352,51 +367,103 @@ impl Win64HomeLease {
         self.home
     }
 }
-impl Drop for Win64HomeLease {
-    fn drop(&mut self) {
-        if self.home < WIN64_CPU_LOAD.len() {
-            let _ = WIN64_CPU_LOAD[self.home].try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_sub(1))
-            });
-        }
-    }
-}
 
 pub(crate) fn reset_win64_worker_loads() {
     crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
-        for slot in &WIN64_CPU_LOAD {
-            slot.store(0, Ordering::Release);
-        }
+        WIN64_MAIN_HOME.store(usize::MAX, Ordering::Release);
+        WIN64_RING_CURSOR.store(0, Ordering::Release);
+        WIN64_BURST_COUNT.store(0, Ordering::Release);
+        WIN64_BURST_LAST_NS.store(0, Ordering::Release);
     });
 }
 
-pub(crate) fn reserve_win64_worker_home() -> Option<Win64HomeLease> {
-    let backend = children()?;
+pub(crate) fn register_win64_main_home(_tid: u64, home: usize) -> Win64HomeLease {
+    WIN64_MAIN_HOME.store(home, Ordering::Release);
+    Win64HomeLease { home }
+}
+
+pub(crate) fn reserve_win64_worker_home(_tid: u64) -> Option<Win64HomeLease> {
+    let _backend = children()?;
     let cpus = crate::browser_smp::homes().cpu_count();
-    let main_home = backend.preferred_worker_home();
     // Keep Win64 workers on L3-backed P/E cores so pinned-home multi-core
     // barriers never stall on slower no-L3 LP-E cores and the LP-E SoC island
     // stays asleep in 28W power budgets. Allow CPU 0 (an additional P-core) in
     // normal desktop/compute mode, while keeping CPU 0 free for display/GPU/input
     // interrupts during fullscreen exclusive 3D scanout.
+    // Deterministic ranked ring across all eligible non-main L3 cores:
+    //  - Excludes `main_home` for workers 1..N-1 so an (N-1)-worker threadpool
+    //    (plus active main thread on `main_home`) ALWAYS spans all N L3 cores
+    //    1-to-1 regardless of how many prior background threads ran.
+    //  - If an N-worker burst (all N spawned within 20 ms of each other, e.g.
+    //    a pool whose main thread parks) reaches worker #N after filling all
+    //    N-1 non-main cores, place worker #N on `main_home` so N-worker pools
+    //    also span all N L3 cores 1-to-1 without colliding on a P-core.
     let allow_owner = !crate::desktop_window::scanout_exclusive();
-    let allow_lpe = false;
+    let main_home = WIN64_MAIN_HOME.load(Ordering::Acquire);
+    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
+    const BURST_GAP_NS: u64 = 20_000_000;
     let home = crate::arch::runtime::with_local_interrupts_masked(|| {
         let _guard = WIN64_LOAD_LOCK.lock();
-        let home = crate::thread_affinity::pick_least_loaded_worker(
-            cpus,
-            0,
-            main_home,
-            allow_owner,
-            allow_lpe,
-            crate::arch::runtime::cpu_performance_tier,
-            |c| WIN64_CPU_LOAD.get(c).map_or(0, |a| a.load(Ordering::Acquire)),
-        )?;
-        if home < WIN64_CPU_LOAD.len() {
-            WIN64_CPU_LOAD[home].fetch_add(1, Ordering::AcqRel);
+        let has_l3 = (0..cpus).any(|c| {
+            (cpus == 1 || allow_owner || c != 0)
+                && (crate::arch::runtime::cpu_performance_rank(c) >> 8) as u8 >= 2
+        });
+        let mut ring = [0usize; 64];
+        let mut len = 0usize;
+        for c in 0..cpus.min(ring.len()) {
+            if cpus > 1 && !allow_owner && c == 0 {
+                continue;
+            }
+            if c == main_home {
+                continue;
+            }
+            let tier = (crate::arch::runtime::cpu_performance_rank(c) >> 8) as u8;
+            if has_l3 && tier < 2 {
+                continue;
+            }
+            ring[len] = c;
+            len += 1;
         }
-        Some(home)
+        if len == 0 {
+            if main_home < cpus {
+                return Some(main_home);
+            }
+            return None;
+        }
+        // Sort ring: highest performance tier/rank first (all P-cores before
+        // E-cores), non-owner before owner within the same rank, lower cpu id first.
+        ring[..len].sort_unstable_by(|&a, &b| {
+            let ka = (
+                core::cmp::Reverse(crate::arch::runtime::cpu_performance_rank(a)),
+                a == 0,
+                a,
+            );
+            let kb = (
+                core::cmp::Reverse(crate::arch::runtime::cpu_performance_rank(b)),
+                b == 0,
+                b,
+            );
+            ka.cmp(&kb)
+        });
+        let prev_ns = WIN64_BURST_LAST_NS.load(Ordering::Acquire);
+        let burst = if prev_ns != 0 && now_ns != 0 && now_ns.saturating_sub(prev_ns) < BURST_GAP_NS {
+            WIN64_BURST_COUNT.load(Ordering::Acquire).saturating_add(1)
+        } else {
+            1
+        };
+        if now_ns != 0 {
+            WIN64_BURST_LAST_NS.store(now_ns, Ordering::Release);
+        }
+        if burst == len + 1 && main_home < cpus {
+            WIN64_BURST_COUNT.store(0, Ordering::Release);
+            return Some(main_home);
+        }
+        WIN64_BURST_COUNT.store(burst, Ordering::Release);
+        let cur = WIN64_RING_CURSOR.load(Ordering::Acquire);
+        let picked = ring[cur % len];
+        WIN64_RING_CURSOR.store((cur + 1) % len, Ordering::Release);
+        Some(picked)
     })?;
     Some(Win64HomeLease { home })
 }
@@ -586,7 +653,8 @@ pub(crate) mod wait_tracing {
             }
         }
         let (running, workers) = crate::win64_runtime::status_summary();
-        let _ = writeln!(out, "win64-state=running:{running} live_workers:{workers}");
+        let apst = crate::nvme_device::apst_deepest_ps();
+        let _ = writeln!(out, "win64-state=running:{running} live_workers:{workers} nvme-apst:{apst:?}");
         for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
             let snapshot = slot.try_lock().and_then(|guard| *guard);
             if let Some((tid, loc)) = snapshot {
@@ -649,8 +717,15 @@ fn setup(boot: Boot) -> Started {
     }
     if let Some(audio)=audio { crate::native_virtio_audio::install(host,audio); }
     stage("resources");
-    if crate::browser_smp::homes().cpu_count()>2 {
-        let mut destination=Some(require(running.service_destination(2)));
+    let cpus = crate::browser_smp::homes().cpu_count();
+    if cpus > 2 {
+        let net_cpu = crate::thread_affinity::background_service_home(
+            cpus,
+            0,
+            1,
+            crate::arch::runtime::cpu_performance_rank,
+        );
+        let mut destination=Some(require(running.service_destination(net_cpu)));
         if let Some(device) = device.as_mut() {
             let (home,intid)=require(device.prepare_irq(destination.take().unwrap(),frames));
         crate::application_runtime::log_line(format_args!("AluminOS: NET-IRQ ROUTE-READY home={home} intid={intid} source=enabled"));
@@ -726,7 +801,7 @@ fn setup(boot: Boot) -> Started {
         let h = require(crate::thread_affinity::web_content_home_ranked(
             cpus,
             owner,
-            crate::arch::runtime::cpu_performance_tier,
+            crate::arch::runtime::cpu_performance_rank,
         ).ok_or("WebContent placement"));
         reserved_workers.push(h);
         Some(h)
@@ -1101,7 +1176,13 @@ pub unsafe fn run(
 
     let disk_clients=crate::personality_backend::NativeSchedulerAccess::from(crate::browser_smp::homes());
 
-    let disk_running=require(disk.start(host,frames,scheduler,disk_clients,require(running.service_destination(2))));
+    let disk_cpu = crate::thread_affinity::background_service_home(
+        crate::browser_smp::homes().cpu_count(),
+        0,
+        0,
+        crate::arch::runtime::cpu_performance_rank,
+    );
+    let disk_running=require(disk.start(host,frames,scheduler,disk_clients,require(running.service_destination(disk_cpu))));
     let identity = require(scheduler.prepare_thread());
     // Google startup constructs the larger owned libc ledger in a measured
     // 3.56 MiB temporary frame; retain the 2 MiB mapping headroom underneath it.

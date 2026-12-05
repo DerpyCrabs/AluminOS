@@ -56,3 +56,51 @@ fn truncated_identify_data_never_reaches_field_accesses() {
     for len in 0..4096 {assert!(ControllerInfo::parse(&b[..len]).is_err());assert!(Namespace::parse(1,&b[..len]).is_err());assert!(ActiveNamespaces::parse(0,&b[..len]).is_err());}
     assert!(Namespace::parse(0,&b).is_err());assert!(Namespace::parse(u32::MAX,&b).is_err());
 }
+
+#[test]
+fn apst_table_builds_staged_non_operational_transitions_within_latency_budget() {
+    let mut b = controller();
+    b[263] = 4; // NPSS = 4 => 5 power states (PS0..PS4)
+    b[265] = 1; // APSTA bit 0 = APST supported
+    let set_ps = |buf: &mut [u8], ps: usize, mp: u16, flags: u8, enlat: u32, exlat: u32| {
+        let off = 2048 + ps * 32;
+        buf[off..off + 2].copy_from_slice(&mp.to_le_bytes());
+        buf[off + 3] = flags;
+        buf[off + 4..off + 8].copy_from_slice(&enlat.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&exlat.to_le_bytes());
+    };
+    set_ps(&mut b, 0, 350, 0x00, 0, 0);          // PS0: 3.50 W op
+    set_ps(&mut b, 1, 240, 0x00, 0, 0);          // PS1: 2.40 W op
+    set_ps(&mut b, 2, 190, 0x00, 0, 0);          // PS2: 1.90 W op
+    set_ps(&mut b, 3, 250, 0x03, 1500, 2500);    // PS3: 25 mW non-op (MPS=1, NOPS=1), 4 ms total
+    set_ps(&mut b, 4, 30, 0x03, 4000, 10000);    // PS4: 3 mW non-op (MPS=1, NOPS=1), 14 ms total
+
+    let info = ControllerInfo::parse(&b).unwrap();
+    assert!(info.apst_supported);
+    assert_eq!(info.power_state_count, 5);
+    assert_eq!(info.power_states[0].max_power_tenth_mw, 35_000);
+    assert_eq!(info.power_states[3].max_power_tenth_mw, 250);
+    assert!(info.power_states[3].non_operational);
+    assert_eq!(info.power_states[4].max_power_tenth_mw, 30);
+
+    let (table, deepest) = info.build_apst_table(DEFAULT_APST_MAX_LATENCY_US).unwrap();
+    assert_eq!(deepest, 4);
+    let entry = |ps: usize| u64::from_le_bytes(table[ps * 8..ps * 8 + 8].try_into().unwrap());
+    // PS0..PS2 transition to PS3 after 20 ms (5 * 4 ms); PS3 transitions to PS4 after 70 ms (5 * 14 ms).
+    for ps in 0..=2 {
+        assert_eq!((entry(ps) >> 3) & 0x1f, 3);
+        assert_eq!((entry(ps) >> 8) & 0xff_ffff, 20);
+    }
+    assert_eq!((entry(3) >> 3) & 0x1f, 4);
+    assert_eq!((entry(3) >> 8) & 0xff_ffff, 70);
+    assert_eq!(entry(4), 0);
+
+    // Tight 5 ms budget allows PS3 (4 ms) but excludes PS4 (14 ms).
+    let (tight, tight_deepest) = info.build_apst_table(5_000).unwrap();
+    assert_eq!(tight_deepest, 3);
+    assert_eq!((u64::from_le_bytes(tight[24..32].try_into().unwrap()) >> 3) & 0x1f, 0);
+
+    // Unsupported APSTA disables APST cleanly.
+    b[265] = 0;
+    assert_eq!(ControllerInfo::parse(&b).unwrap().build_apst_table(DEFAULT_APST_MAX_LATENCY_US), None);
+}

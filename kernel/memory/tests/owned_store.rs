@@ -53,5 +53,97 @@ fn transition_arena_has_separate_once_only_ownership() {
     assert!(unsafe { boot_store::take_transition(start, start, end) }.is_err());
 }
 
+#[test]
+fn worst_case_tables_budgets_huge_aligned_mappings_without_l3_overestimate() {
+    // 1 GiB = 262_144 4 KiB pages = 512 x 2 MiB blocks.
+    let one_gib_pages = 262_144u64;
+    // 4 KiB reservation needs L3 + L2 + L1 tables (513 + 3 + 2 = 518).
+    assert_eq!(boot_store::worst_case_tables(one_gib_pages), 518);
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(one_gib_pages, false),
+        518
+    );
+    // 2 MiB-aligned huge mapping places leaves at L2, needing only L2 + L1 (+1 margin) = 5.
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(one_gib_pages, true),
+        5
+    );
+    // 2 MiB single huge block.
+    assert_eq!(boot_store::worst_case_tables_for_mapping(512, true), 5);
+    assert_eq!(boot_store::worst_case_tables_for_mapping(512, false), 6);
+    // 1026 MiB (513 blocks) crosses an L2 boundary.
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(513 * 512, true),
+        6
+    );
+    // Non-multiple of 512 or < 512 pages must fall back to 4 KiB budgeting even if huge_aligned=true.
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(1, true),
+        boot_store::worst_case_tables(1)
+    );
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(511, true),
+        boot_store::worst_case_tables(511)
+    );
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(513, true),
+        boot_store::worst_case_tables(513)
+    );
+    // 1 TiB huge-aligned (524_288 blocks -> l2=1025, l1=4, +1 = 1030) scales across L1 boundaries.
+    assert_eq!(
+        boot_store::worst_case_tables_for_mapping(524_288 * 512, true),
+        1030
+    );
+}
+
+#[test]
+fn recoverable_table_growth_messages_exclude_fatal_corruption_and_poison() {
+    for recoverable in [
+        "table chunk frame allocation",
+        "table extent buffer allocation",
+        "table capacity growth exhausted",
+        "table capacity retries exhausted",
+    ] {
+        assert!(
+            boot_store::is_recoverable_table_growth_msg(recoverable),
+            "expected recoverable: {recoverable}"
+        );
+    }
+    for fatal in [
+        "table capacity exhausted",
+        "x86 mapping owner poisoned",
+        "ARM mapping owner poisoned",
+        "shared mapping poisoned",
+        "x86 publication failed; owner poisoned",
+        "ARM extension publication failed; owner poisoned",
+        "x86 table extent attach",
+        "ARM table extent attach failed",
+        "",
+    ] {
+        assert!(
+            !boot_store::is_recoverable_table_growth_msg(fatal),
+            "expected fatal: {fatal}"
+        );
+    }
+}
+
+#[test]
+fn prepared_table_chunk_lease_detach_and_recovery_preserves_extent() {
+    let pages: &'static mut [[u64; 512]] = Box::leak(vec![[0u64; 512]; 4].into_boxed_slice());
+    let mut chunk = boot_store::PreparedTableChunk::from_leaked_pages(pages, 0x3000_0000).unwrap();
+    let pub_ext = chunk.publication_extent();
+    assert_eq!(chunk.physical_range(), (0x3000_0000, 0x3000_4000));
+    assert_eq!(chunk.page_count(), 4);
+    let lease = chunk.detach_lease();
+    chunk.reattach_lease(lease);
+    let lease2 = chunk.detach_lease();
+    let recovered = boot_store::PreparedTableChunk::from_publication_and_lease(pub_ext, lease2);
+    assert_eq!(recovered.physical_range(), (0x3000_0000, 0x3000_4000));
+    assert_eq!(recovered.page_count(), 4);
+    let mut recovered = recovered;
+    let final_lease = recovered.detach_lease();
+    final_lease.commit_permanent();
+}
+
 // Compile the production arena with this fixture's real x86 journal policy.
 mod arch { pub(crate) use crate::x86 as paging; }

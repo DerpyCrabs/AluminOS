@@ -1,0 +1,3693 @@
+//! Real Win64 Winsock2 (`ws2_32.dll`) TCP, loopback TCP/UDP, and DNS subsystem
+//! backed by AluminOS's native `aluminos_network::Network` stack.
+#![forbid(unsafe_code)]
+#![allow(non_snake_case)]
+#![allow(dead_code)]
+
+use crate::arch::win64::win64_fn;
+use crate::browser_http;
+use crate::completion_event::Event;
+use crate::win64_cp2077::{
+    ansi, copy, get, kernel, put, read_bytes, wide, write_ansi, write_text,
+};
+use crate::win64_runtime::cp2077 as rt;
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+use aluminos_acpi::host::Host;
+use aluminos_network::{
+    Connection, DNS_TIMEOUT_MS, DnsQuery, Endpoint, Error as NetError, Network, Received,
+    State as NetTcpState,
+};
+use aluminos_win64::winsock::{
+    AF_INET, AF_INET6, AF_UNSPEC, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE,
+    AddrInfoA, AddrInfoW, FD_SETSIZE, FIONBIO, FIONREAD, HostEnt, INADDR_NONE, INVALID_SOCKET,
+    IPPROTO_TCP, IPPROTO_UDP, MSG_PEEK, MSG_WAITALL, POLLERR, POLLHUP, POLLNVAL, POLLRDNORM,
+    POLLWRNORM, ParsedAddr, SD_SEND, SOCK_DGRAM, SOCK_STREAM, SOCKET_ERROR, SockAddrIn,
+    SockAddrIn6, SocketOptions, TimeVal, WSAEADDRINUSE, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT,
+    WSAEALREADY, WSAECONNREFUSED, WSAECONNRESET, WSAEDESTADDRREQ, WSAEFAULT, WSAEINVAL, WSAEISCONN,
+    WSAEMSGSIZE, WSAENETUNREACH, WSAENOTCONN, WSAENOTSOCK, WSAEOPNOTSUPP, WSAEPROTONOSUPPORT,
+    WSAESHUTDOWN, WSAESOCKTNOSUPPORT, WSAETIMEDOUT, WSAEWOULDBLOCK, WSAHOST_NOT_FOUND,
+    WSATRY_AGAIN, WSATYPE_NOT_FOUND, WsaBuf, WsaData, WsaPollFd, format_ipv4, format_ipv6,
+    htonl as win_htonl, htons as win_htons, inet_addr as win_inet_addr, inet_ntoa as win_inet_ntoa,
+    inet_ntop as win_inet_ntop, inet_pton as win_inet_pton, negotiate_wsa_version, ntohl as win_ntohl,
+    ntohs as win_ntohs, parse_ipv4, parse_ipv6, parse_service_port,
+};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use spin::Mutex;
+
+const TEB_LAST_ERROR_OFFSET: u64 = 0x68;
+const FIRST_SOCKET_HANDLE: u64 = 0x2000;
+const EPHEMERAL_PORT_START: u16 = 49152;
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
+const MAX_IO_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
+const MAX_UDP_QUEUE_LEN: usize = 64;
+const MAX_WSAPOLL_ENTRIES: usize = 1024;
+const HOSTENT_BLOCK_BYTES: usize = 512;
+const MAX_RESOLVED_ADDRS: usize = 16;
+const MAX_CANON_BYTES: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Socket & network bridge state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketState {
+    Unbound,
+    Bound,
+    Listening,
+    Connecting,
+    Connected,
+    Closed,
+    Failed(i32),
+}
+
+enum SocketTransport {
+    Unattached,
+    NativeTcp {
+        conn: Option<Connection>,
+        pending_connect: Option<Endpoint>,
+        pending_close: bool,
+        tx_queue: VecDeque<u8>,
+        tx_writable: bool,
+        rx_queue: VecDeque<u8>,
+        peer_eof: bool,
+    },
+    NativeListener {
+        port: u16,
+        backlog: usize,
+        native_listeners: Vec<Connection>,
+        accepted_native: VecDeque<(Connection, [u8; 4], u16)>,
+        accepted_loopback: VecDeque<u64>,
+    },
+    LoopbackTcp {
+        peer_handle: Option<u64>,
+        rx_queue: VecDeque<u8>,
+        peer_eof: bool,
+    },
+    LoopbackUdp {
+        rx_datagrams: VecDeque<([u8; 4], u16, Vec<u8>)>,
+    },
+}
+
+struct SocketEntry {
+    family: i32,
+    sock_type: i32,
+    protocol: i32,
+    state: SocketState,
+    options: SocketOptions,
+    local_ip: [u8; 4],
+    local_port: u16,
+    peer_ip: [u8; 4],
+    peer_port: u16,
+    transport: SocketTransport,
+}
+
+enum NetRetireCmd {
+    Close(Connection),
+    Release(Connection),
+    CancelDns(DnsQuery),
+}
+
+struct DnsSlot {
+    host: String,
+    dns_server: [u8; 4],
+    query: Option<DnsQuery>,
+    cancelled: bool,
+    result: Option<Result<(Vec<String>, Vec<[u8; 4]>), i32>>,
+}
+
+/// Stack-only resolved address batch so no Rust heap allocation or drop ever
+/// occurs while Win64 GS is active outside `kernel(|_| ...)`.
+#[derive(Clone, Copy)]
+struct ResolvedBatch {
+    canon: [u8; MAX_CANON_BYTES],
+    canon_len: usize,
+    family: i32,
+    v4: [[u8; 4]; MAX_RESOLVED_ADDRS],
+    v6: [[u8; 16]; MAX_RESOLVED_ADDRS],
+    count: usize,
+}
+
+impl ResolvedBatch {
+    const fn empty(family: i32) -> Self {
+        Self {
+            canon: [0; MAX_CANON_BYTES],
+            canon_len: 0,
+            family,
+            v4: [[0; 4]; MAX_RESOLVED_ADDRS],
+            v6: [[0; 16]; MAX_RESOLVED_ADDRS],
+            count: 0,
+        }
+    }
+
+    fn set_canon(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(MAX_CANON_BYTES - 1);
+        self.canon[..n].copy_from_slice(&bytes[..n]);
+        self.canon[n] = 0;
+        self.canon_len = n;
+    }
+
+    fn canon_str(&self) -> &str {
+        core::str::from_utf8(&self.canon[..self.canon_len]).unwrap_or("")
+    }
+}
+
+static SOCKETS: Mutex<BTreeMap<u64, SocketEntry>> = Mutex::new(BTreeMap::new());
+static DNS_QUERIES: Mutex<BTreeMap<u64, DnsSlot>> = Mutex::new(BTreeMap::new());
+static NET_RETIRED: Mutex<Vec<NetRetireCmd>> = Mutex::new(Vec::new());
+static ADDRINFO_CHAINS: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
+static HOSTENT_SLOTS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
+static NEXT_SOCKET_HANDLE: AtomicU64 = AtomicU64::new(FIRST_SOCKET_HANDLE);
+static NEXT_DNS_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_EPHEMERAL_PORT: AtomicU32 = AtomicU32::new(EPHEMERAL_PORT_START as u32);
+static WSA_STARTUP_REFS: AtomicU32 = AtomicU32::new(0);
+static NET_DRIVER_ATTACHED: AtomicBool = AtomicBool::new(false);
+static NET_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+static LOCAL_IPV4_PACKED: AtomicU32 = AtomicU32::new(0);
+
+static SOCKET_EVENT: spin::Once<Option<Arc<Event>>> = spin::Once::new();
+
+/// Clears all per-process Winsock2 handles, DNS slots, and metadata cleanly.
+/// Any active native TCP connections are queued for release on the network owner.
+pub(crate) fn reset_process() {
+    let mut retired = Vec::new();
+    {
+        let mut table = SOCKETS.lock();
+        for entry in table.values_mut() {
+            collect_retired_transport(&mut entry.transport, &mut retired);
+        }
+        table.clear();
+    }
+    {
+        let mut dns = DNS_QUERIES.lock();
+        for slot in dns.values_mut() {
+            if let Some(q) = slot.query.take() {
+                retired.push(NetRetireCmd::CancelDns(q));
+            }
+        }
+        dns.clear();
+    }
+    if !retired.is_empty() {
+        NET_RETIRED.lock().extend(retired);
+        wake_network_worker();
+    }
+    ADDRINFO_CHAINS.lock().clear();
+    HOSTENT_SLOTS.lock().clear();
+    NEXT_SOCKET_HANDLE.store(FIRST_SOCKET_HANDLE, Ordering::Release);
+    NEXT_EPHEMERAL_PORT.store(EPHEMERAL_PORT_START as u32, Ordering::Release);
+    WSA_STARTUP_REFS.store(0, Ordering::Release);
+    notify_sockets();
+}
+
+pub(crate) fn reset_process_state() {
+    reset_process();
+}
+
+fn collect_retired_transport(transport: &mut SocketTransport, out: &mut Vec<NetRetireCmd>) {
+    match transport {
+        SocketTransport::NativeTcp { conn, .. } => {
+            if let Some(c) = conn.take() {
+                out.push(NetRetireCmd::Release(c));
+            }
+        }
+        SocketTransport::NativeListener {
+            native_listeners,
+            accepted_native,
+            ..
+        } => {
+            for c in native_listeners.drain(..) {
+                out.push(NetRetireCmd::Release(c));
+            }
+            while let Some((c, _, _)) = accepted_native.pop_front() {
+                out.push(NetRetireCmd::Release(c));
+            }
+        }
+        SocketTransport::Unattached
+        | SocketTransport::LoopbackTcp { .. }
+        | SocketTransport::LoopbackUdp { .. } => {}
+    }
+}
+
+/// Returns true while any native Winsock TCP socket, DNS lookup, or retirement
+/// needs network owner polling.
+pub(crate) fn has_pending_network_work() -> bool {
+    if !NET_RETIRED.lock().is_empty() {
+        return true;
+    }
+    if !DNS_QUERIES.lock().is_empty() {
+        return true;
+    }
+    let table = SOCKETS.lock();
+    table.values().any(|entry| {
+        matches!(
+            entry.transport,
+            SocketTransport::NativeTcp { .. } | SocketTransport::NativeListener { .. }
+        )
+    })
+}
+
+/// Drives all pending Winsock2 native TCP sockets and DNS queries directly on
+/// the `aluminos_network::Network` owner CPU. Returns an optional next poll
+/// timestamp in milliseconds when work remains active.
+pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
+    NET_DRIVER_ATTACHED.store(true, Ordering::Release);
+    if let Some(cfg) = net.ipv4_configuration() {
+        LOCAL_IPV4_PACKED.store(u32::from_be_bytes(cfg.address), Ordering::Release);
+    }
+    let local_ip = cached_local_ipv4();
+    let mut changed = false;
+    let mut any_active = false;
+
+    // 1. Retire closed/abandoned native handles first.
+    let retired = {
+        let mut queue = NET_RETIRED.lock();
+        core::mem::take(&mut *queue)
+    };
+    for cmd in retired {
+        match cmd {
+            NetRetireCmd::Close(c) => {
+                let _ = net.close(c);
+                any_active = true;
+            }
+            NetRetireCmd::Release(c) => {
+                let _ = net.release(c);
+            }
+            NetRetireCmd::CancelDns(q) => {
+                let _ = net.cancel_resolve(q);
+            }
+        }
+    }
+
+    // 2. Drive DNS queries.
+    {
+        let mut dns = DNS_QUERIES.lock();
+        let mut remove_ids = Vec::new();
+        for (&id, slot) in dns.iter_mut() {
+            if slot.cancelled {
+                if let Some(q) = slot.query.take() {
+                    let _ = net.cancel_resolve(q);
+                }
+                remove_ids.push(id);
+                continue;
+            }
+            if slot.result.is_some() {
+                continue;
+            }
+            if slot.query.is_none() {
+                let server = net.dns_server().unwrap_or(slot.dns_server);
+                match net.start_resolve_ipv4(server, &slot.host, now_ms) {
+                    Ok(q) => {
+                        slot.query = Some(q);
+                        any_active = true;
+                    }
+                    Err(NetError::WouldBlock) => {
+                        any_active = true;
+                    }
+                    Err(NetError::DnsTimeout) => {
+                        slot.result = Some(Err(WSATRY_AGAIN));
+                        changed = true;
+                    }
+                    Err(_) => {
+                        slot.result = Some(Err(WSAHOST_NOT_FOUND));
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(q) = slot.query {
+                match net.resolve_destination(q, now_ms) {
+                    Ok(Some(answer)) => {
+                        slot.query = None;
+                        slot.result = Some(Ok((answer.aliases, answer.addresses)));
+                        changed = true;
+                    }
+                    Ok(None) => {
+                        any_active = true;
+                    }
+                    Err(NetError::DnsTimeout) => {
+                        slot.query = None;
+                        slot.result = Some(Err(WSATRY_AGAIN));
+                        changed = true;
+                    }
+                    Err(_) => {
+                        slot.query = None;
+                        slot.result = Some(Err(WSAHOST_NOT_FOUND));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for id in remove_ids {
+            dns.remove(&id);
+        }
+    }
+
+    // 3. Drive native TCP connections and listeners.
+    {
+        let mut table = SOCKETS.lock();
+        for entry in table.values_mut() {
+            let rcv_cap = (entry.options.rcv_buf as usize).max(4096);
+            match &mut entry.transport {
+                SocketTransport::NativeTcp {
+                    conn,
+                    pending_connect,
+                    pending_close,
+                    tx_queue,
+                    tx_writable,
+                    rx_queue,
+                    peer_eof,
+                } => {
+                    if conn.is_none()
+                        && let Some(ep) = *pending_connect
+                    {
+                        match net.connect(ep, now_ms) {
+                            Ok(c) => {
+                                *conn = Some(c);
+                                *pending_connect = None;
+                                any_active = true;
+                            }
+                            Err(NetError::WouldBlock) => {
+                                any_active = true;
+                            }
+                            Err(err) => {
+                                let wsa = map_net_error(err);
+                                *pending_connect = None;
+                                entry.state = SocketState::Failed(wsa);
+                                entry.options.set_last_error(wsa);
+                                *tx_writable = false;
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    if let Some(c) = *conn {
+                        match net.state(c) {
+                            Ok(NetTcpState::Connecting) => {
+                                any_active = true;
+                            }
+                            Ok(NetTcpState::Connected) => {
+                                if entry.state == SocketState::Connecting {
+                                    entry.state = SocketState::Connected;
+                                    if entry.local_ip == [0; 4] && local_ip != [0; 4] {
+                                        entry.local_ip = local_ip;
+                                    }
+                                    changed = true;
+                                }
+                                // Flush outbound TCP bytes from VecDeque slices without extra copies.
+                                while !tx_queue.is_empty() {
+                                    let (head, _) = tx_queue.as_slices();
+                                    let chunk_len = head.len().min(4096);
+                                    match net.write_some(c, &head[..chunk_len]) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            tx_queue.drain(..n);
+                                            changed = true;
+                                        }
+                                        Err(NetError::WouldBlock) => break,
+                                        Err(_) => {
+                                            entry.state = SocketState::Failed(WSAECONNRESET);
+                                            entry.options.set_last_error(WSAECONNRESET);
+                                            *tx_writable = false;
+                                            changed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if *pending_close && tx_queue.is_empty() {
+                                    let _ = net.close(c);
+                                    *pending_close = false;
+                                }
+                                let writable_now = net.write_ready(c, 1).unwrap_or(false);
+                                if writable_now != *tx_writable {
+                                    *tx_writable = writable_now;
+                                    if writable_now {
+                                        changed = true;
+                                    }
+                                }
+                                let avail = rcv_cap.saturating_sub(rx_queue.len());
+                                if avail > 0 && !*peer_eof {
+                                    match net.receive_up_to(c, avail) {
+                                        Ok(Received::Bytes(bytes)) if !bytes.is_empty() => {
+                                            rx_queue.extend(bytes);
+                                            changed = true;
+                                        }
+                                        Ok(Received::End) => {
+                                            *peer_eof = true;
+                                            changed = true;
+                                        }
+                                        Ok(Received::Bytes(_) | Received::Pending) => {}
+                                        Err(_) => {
+                                            *peer_eof = true;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                any_active = true;
+                            }
+                            Ok(NetTcpState::Closing) => {
+                                let avail = rcv_cap.saturating_sub(rx_queue.len());
+                                if avail > 0 && !*peer_eof {
+                                    match net.receive_up_to(c, avail) {
+                                        Ok(Received::Bytes(bytes)) if !bytes.is_empty() => {
+                                            rx_queue.extend(bytes);
+                                            changed = true;
+                                        }
+                                        Ok(Received::End) => {
+                                            *peer_eof = true;
+                                            changed = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                any_active = true;
+                            }
+                            Ok(NetTcpState::Closed) => {
+                                let avail = rcv_cap.saturating_sub(rx_queue.len());
+                                if avail > 0
+                                    && let Ok(Received::Bytes(bytes)) = net.receive_up_to(c, avail)
+                                    && !bytes.is_empty()
+                                {
+                                    rx_queue.extend(bytes);
+                                    changed = true;
+                                }
+                                if !*peer_eof || entry.state != SocketState::Closed {
+                                    *peer_eof = true;
+                                    *tx_writable = false;
+                                    entry.state = SocketState::Closed;
+                                    changed = true;
+                                }
+                                let _ = net.release(c);
+                                *conn = None;
+                            }
+                            Ok(NetTcpState::Failed) | Err(_) => {
+                                let wsa = if entry.state == SocketState::Connecting {
+                                    WSAECONNREFUSED
+                                } else {
+                                    WSAECONNRESET
+                                };
+                                entry.state = SocketState::Failed(wsa);
+                                entry.options.set_last_error(wsa);
+                                *tx_writable = false;
+                                changed = true;
+                                let _ = net.release(c);
+                                *conn = None;
+                            }
+                        }
+                    }
+                }
+                SocketTransport::NativeListener {
+                    port,
+                    backlog,
+                    native_listeners,
+                    accepted_native,
+                    ..
+                } => {
+                    native_listeners.retain(|&listener_id| match net.state(listener_id) {
+                        Ok(NetTcpState::Connecting) => true,
+                        Ok(NetTcpState::Connected) => {
+                            if accepted_native.len() < *backlog {
+                                accepted_native.push_back((listener_id, [0; 4], 0));
+                                changed = true;
+                            } else {
+                                let _ = net.release(listener_id);
+                            }
+                            false
+                        }
+                        _ => {
+                            let _ = net.release(listener_id);
+                            false
+                        }
+                    });
+                    if entry.local_ip != [127, 0, 0, 1] && *port != 0 {
+                        let target = (*backlog).min(4);
+                        while native_listeners.len() < target {
+                            match net.listen(*port) {
+                                Ok(id) => native_listeners.push(id),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    if !native_listeners.is_empty() {
+                        any_active = true;
+                    }
+                }
+                SocketTransport::Unattached
+                | SocketTransport::LoopbackTcp { .. }
+                | SocketTransport::LoopbackUdp { .. } => {}
+            }
+        }
+    }
+
+    if changed {
+        NET_NOTIFY_PENDING.store(true, Ordering::Release);
+    }
+    if any_active {
+        Some(now_ms.saturating_add(5))
+    } else {
+        None
+    }
+}
+
+/// Flushes deferred Winsock2 socket wakeups outside `native_operation::run_owned`.
+pub(crate) fn flush_notifications() {
+    if NET_NOTIFY_PENDING.swap(false, Ordering::AcqRel) {
+        notify_sockets();
+    }
+}
+
+fn map_net_error(err: NetError) -> i32 {
+    match err {
+        NetError::InvalidEndpoint | NetError::InvalidConfig => WSAEADDRNOTAVAIL,
+        NetError::WouldBlock => WSAEWOULDBLOCK,
+        NetError::Closed => WSAECONNRESET,
+        NetError::DnsTimeout => WSAETIMEDOUT,
+        NetError::InvalidName | NetError::DnsFailed => WSAHOST_NOT_FOUND,
+        _ => WSAECONNREFUSED,
+    }
+}
+
+fn cached_local_ipv4() -> [u8; 4] {
+    LOCAL_IPV4_PACKED.load(Ordering::Acquire).to_be_bytes()
+}
+
+fn is_network_available() -> bool {
+    NET_DRIVER_ATTACHED.load(Ordering::Acquire) || browser_http::global().is_some()
+}
+
+fn wake_network_worker() {
+    if let Some(ch) = browser_http::global() {
+        ch.irq_wake();
+    }
+}
+
+fn socket_epoch_in_kernel() -> Option<u64> {
+    if crate::application_runtime::services().is_none() || !crate::smp_runtime::admitted() {
+        return None;
+    }
+    SOCKET_EVENT
+        .call_once(Event::new)
+        .as_ref()
+        .map(|ev| ev.snapshot())
+}
+
+fn notify_sockets() {
+    if let Some(Some(ev)) = SOCKET_EVENT.get() {
+        ev.notify();
+    }
+}
+
+/// Waits up to `remaining_ns` (clamped per step to 10ms) for a socket state change.
+/// Must be called with Win64 GS active (outside `kernel(...)`).
+fn wait_for_socket_activity(epoch: Option<u64>, remaining_ns: u64) {
+    let wait_ns = remaining_ns.min(10_000_000);
+    let parked = kernel(|_| {
+        let (Some(ep), Some(Some(ev)), Some(services)) = (
+            epoch,
+            SOCKET_EVENT.get(),
+            crate::application_runtime::services(),
+        ) else {
+            return false;
+        };
+        let now = Host::now_ns(services.host);
+        ev.wait(ep, now.saturating_add(wait_ns));
+        true
+    });
+    if parked {
+        rt::sleep(0);
+    } else {
+        let ms = ((wait_ns / 1_000_000) as u32).clamp(1, 5);
+        rt::sleep(ms);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread TEB last-error helpers (Win64 GS active)
+// ---------------------------------------------------------------------------
+
+fn set_last_error(code: i32) {
+    let tid = rt::tid();
+    kernel(|teb| {
+        if teb != 0 {
+            put(teb + TEB_LAST_ERROR_OFFSET, code as u32);
+        } else {
+            rt::socket_error(tid, Some(code));
+        }
+    });
+}
+
+fn get_last_error() -> i32 {
+    let tid = rt::tid();
+    kernel(|teb| {
+        if teb != 0 {
+            get::<u32>(teb + TEB_LAST_ERROR_OFFSET).unwrap_or(0) as i32
+        } else {
+            rt::socket_error(tid, None)
+        }
+    })
+}
+
+fn fail_i32(code: i32) -> i32 {
+    set_last_error(code);
+    SOCKET_ERROR
+}
+
+fn fail_socket(code: i32) -> u64 {
+    set_last_error(code);
+    INVALID_SOCKET
+}
+
+// ---------------------------------------------------------------------------
+// Address parsing & serialization helpers
+// ---------------------------------------------------------------------------
+
+fn is_loopback_or_any(ip: [u8; 4]) -> bool {
+    ip[0] == 127 || ip == [0, 0, 0, 0]
+}
+
+fn read_sockaddr_ipv4(addr_ptr: u64, addr_len: i32) -> Result<(i32, [u8; 4], u16), i32> {
+    if addr_ptr == 0 || addr_len < 2 {
+        return Err(WSAEFAULT);
+    }
+    let family = get::<u16>(addr_ptr).ok_or(WSAEFAULT)? as i32;
+    match family {
+        AF_INET => {
+            if addr_len < 16 {
+                return Err(WSAEFAULT);
+            }
+            let sa = get::<SockAddrIn>(addr_ptr).ok_or(WSAEFAULT)?;
+            Ok((AF_INET, sa.sin_addr, sa.port()))
+        }
+        AF_INET6 => {
+            if addr_len < 28 {
+                return Err(WSAEFAULT);
+            }
+            let sa6 = get::<SockAddrIn6>(addr_ptr).ok_or(WSAEFAULT)?;
+            let ip = sa6.to_mapped_ipv4().ok_or(WSAEAFNOSUPPORT)?;
+            Ok((AF_INET6, ip, sa6.port()))
+        }
+        _ => Err(WSAEAFNOSUPPORT),
+    }
+}
+
+fn ipv4_to_sockaddr_in6(ip: [u8; 4], port: u16) -> SockAddrIn6 {
+    let addr = if ip == [0, 0, 0, 0] {
+        [0u8; 16]
+    } else if ip == [127, 0, 0, 1] {
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    } else {
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip[0], ip[1], ip[2], ip[3],
+        ]
+    };
+    SockAddrIn6::new(addr, port, 0, 0)
+}
+
+fn write_sockaddr_out(
+    family: i32,
+    ip: [u8; 4],
+    port: u16,
+    out_ptr: u64,
+    out_len_ptr: u64,
+) -> Result<(), i32> {
+    if out_ptr == 0 || out_len_ptr == 0 {
+        return Err(WSAEFAULT);
+    }
+    let cap = get::<i32>(out_len_ptr).ok_or(WSAEFAULT)?;
+    if family == AF_INET6 {
+        if cap < 28 {
+            put(out_len_ptr, 28i32);
+            return Err(WSAEFAULT);
+        }
+        put(out_ptr, ipv4_to_sockaddr_in6(ip, port));
+        put(out_len_ptr, 28i32);
+    } else {
+        if cap < 16 {
+            put(out_len_ptr, 16i32);
+            return Err(WSAEFAULT);
+        }
+        put(out_ptr, SockAddrIn::new(ip, port));
+        put(out_len_ptr, 16i32);
+    }
+    Ok(())
+}
+
+fn allocate_ephemeral_port(table: &BTreeMap<u64, SocketEntry>, sock_type: i32) -> Result<u16, i32> {
+    for _ in 0..16384u32 {
+        let raw = NEXT_EPHEMERAL_PORT.fetch_add(1, Ordering::AcqRel);
+        let port = EPHEMERAL_PORT_START
+            .wrapping_add((raw.wrapping_sub(EPHEMERAL_PORT_START as u32) % 16384) as u16);
+        let occupied = table
+            .values()
+            .any(|s| s.sock_type == sock_type && s.local_port == port);
+        if !occupied {
+            return Ok(port);
+        }
+    }
+    Err(WSAEADDRINUSE)
+}
+
+fn socket_readable_len(entry: &SocketEntry) -> usize {
+    match &entry.transport {
+        SocketTransport::NativeTcp { rx_queue, .. }
+        | SocketTransport::LoopbackTcp { rx_queue, .. } => rx_queue.len(),
+        SocketTransport::LoopbackUdp { rx_datagrams } => {
+            rx_datagrams.front().map_or(0, |d| d.2.len())
+        }
+        SocketTransport::NativeListener { .. } | SocketTransport::Unattached => 0,
+    }
+}
+
+fn is_socket_readable(entry: &SocketEntry) -> bool {
+    match &entry.transport {
+        SocketTransport::NativeTcp {
+            rx_queue, peer_eof, ..
+        }
+        | SocketTransport::LoopbackTcp {
+            rx_queue, peer_eof, ..
+        } => {
+            !rx_queue.is_empty()
+                || *peer_eof
+                || matches!(entry.state, SocketState::Closed | SocketState::Failed(_))
+        }
+        SocketTransport::LoopbackUdp { rx_datagrams } => !rx_datagrams.is_empty(),
+        SocketTransport::NativeListener {
+            accepted_native,
+            accepted_loopback,
+            ..
+        } => !accepted_native.is_empty() || !accepted_loopback.is_empty(),
+        SocketTransport::Unattached => false,
+    }
+}
+
+fn is_socket_writable(entry: &SocketEntry) -> bool {
+    if entry.options.shutdown_send {
+        return false;
+    }
+    match &entry.transport {
+        SocketTransport::NativeTcp {
+            tx_queue,
+            tx_writable,
+            ..
+        } => {
+            entry.state == SocketState::Connected
+                && *tx_writable
+                && tx_queue.len() < (entry.options.snd_buf as usize).max(4096)
+        }
+        SocketTransport::LoopbackTcp { .. } => entry.state == SocketState::Connected,
+        SocketTransport::LoopbackUdp { .. } | SocketTransport::Unattached => !matches!(
+            entry.state,
+            SocketState::Connecting | SocketState::Closed | SocketState::Failed(_)
+        ),
+        SocketTransport::NativeListener { .. } => false,
+    }
+}
+
+fn is_socket_hup(entry: &SocketEntry) -> bool {
+    match &entry.transport {
+        SocketTransport::NativeTcp { peer_eof, .. }
+        | SocketTransport::LoopbackTcp { peer_eof, .. } => {
+            *peer_eof || entry.state == SocketState::Closed
+        }
+        _ => entry.state == SocketState::Closed,
+    }
+}
+
+fn is_socket_error(entry: &SocketEntry) -> bool {
+    matches!(entry.state, SocketState::Failed(_))
+}
+
+// ---------------------------------------------------------------------------
+// Native DNS resolution helper (callable with Win64 GS active, stack-only return)
+// ---------------------------------------------------------------------------
+
+enum DnsInit {
+    Immediate(ResolvedBatch),
+    Pending { id: u64, deadline: u64 },
+}
+
+fn resolve_host_ipv4_batch(host_ptr: u64, is_wide: bool, default_local: bool) -> Result<ResolvedBatch, i32> {
+    let init = kernel(|_| {
+        let host = if host_ptr == 0 {
+            if default_local {
+                String::from("AluminOS")
+            } else {
+                return Err(WSAEFAULT);
+            }
+        } else {
+            let opt = if is_wide { wide(host_ptr) } else { ansi(host_ptr) };
+            opt.ok_or(WSAEFAULT)?
+        };
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return Err(WSAHOST_NOT_FOUND);
+        }
+        if let Some(ip) = parse_ipv4(trimmed) {
+            let mut batch = ResolvedBatch::empty(AF_INET);
+            batch.set_canon(&format_ipv4(ip));
+            batch.v4[0] = ip;
+            batch.count = 1;
+            return Ok(DnsInit::Immediate(batch));
+        }
+        if trimmed.eq_ignore_ascii_case("localhost")
+            || trimmed.eq_ignore_ascii_case("localhost.")
+            || trimmed.eq_ignore_ascii_case("aluminos")
+        {
+            let mut batch = ResolvedBatch::empty(AF_INET);
+            batch.set_canon("localhost");
+            batch.v4[0] = [127, 0, 0, 1];
+            batch.count = 1;
+            return Ok(DnsInit::Immediate(batch));
+        }
+        if !is_network_available() {
+            return Err(WSAHOST_NOT_FOUND);
+        }
+        let id = NEXT_DNS_ID.fetch_add(1, Ordering::AcqRel);
+        let server = browser_http::active_dns_server();
+        DNS_QUERIES.lock().insert(
+            id,
+            DnsSlot {
+                host: String::from(trimmed),
+                dns_server: server,
+                query: None,
+                cancelled: false,
+                result: None,
+            },
+        );
+        wake_network_worker();
+        let deadline = rt::now_ns().saturating_add(DNS_TIMEOUT_MS.saturating_mul(1_000_000));
+        Ok(DnsInit::Pending { id, deadline })
+    })?;
+
+    let (id, deadline) = match init {
+        DnsInit::Immediate(batch) => return Ok(batch),
+        DnsInit::Pending { id, deadline } => (id, deadline),
+    };
+
+    loop {
+        enum DnsStep {
+            Done(Result<ResolvedBatch, i32>),
+            Wait(Option<u64>, u64),
+        }
+        let step = kernel(|_| {
+            let epoch = socket_epoch_in_kernel();
+            let mut dns = DNS_QUERIES.lock();
+            if let Some(slot) = dns.get_mut(&id) {
+                if let Some(res) = slot.result.take() {
+                    let orig_host = core::mem::take(&mut slot.host);
+                    dns.remove(&id);
+                    drop(dns);
+                    return match res {
+                        Ok((aliases, addrs)) if !addrs.is_empty() => {
+                            let mut batch = ResolvedBatch::empty(AF_INET);
+                            let canon = aliases.last().map(String::as_str).unwrap_or(&orig_host);
+                            batch.set_canon(canon);
+                            let count = addrs.len().min(MAX_RESOLVED_ADDRS);
+                            for (i, &ip) in addrs.iter().take(count).enumerate() {
+                                batch.v4[i] = ip;
+                            }
+                            batch.count = count;
+                            DnsStep::Done(Ok(batch))
+                        }
+                        Ok(_) => DnsStep::Done(Err(WSAHOST_NOT_FOUND)),
+                        Err(code) => DnsStep::Done(Err(code)),
+                    };
+                }
+            } else {
+                return DnsStep::Done(Err(WSAHOST_NOT_FOUND));
+            }
+            let now = rt::now_ns();
+            if now >= deadline || browser_http::global().is_some_and(|ch| ch.finished()) {
+                if let Some(slot) = dns.get_mut(&id) {
+                    slot.cancelled = true;
+                }
+                drop(dns);
+                wake_network_worker();
+                return DnsStep::Done(Err(WSATRY_AGAIN));
+            }
+            DnsStep::Wait(epoch, deadline.saturating_sub(now))
+        });
+        match step {
+            DnsStep::Done(res) => return res,
+            DnsStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal core TCP/UDP send & recv (all Rust heap work runs inside `kernel`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum SendSource {
+    Flat { ptr: u64, len: usize },
+    WsaBufs { ptr: u64, count: u32 },
+}
+
+fn read_send_payload_in_kernel(src: SendSource) -> Result<Vec<u8>, i32> {
+    match src {
+        SendSource::Flat { ptr, len } => {
+            if len > MAX_IO_CHUNK_BYTES {
+                return Err(WSAEMSGSIZE);
+            }
+            if len > 0 && ptr == 0 {
+                return Err(WSAEFAULT);
+            }
+            let mut bytes = vec![0u8; len];
+            if len > 0 && !read_bytes(ptr, &mut bytes) {
+                return Err(WSAEFAULT);
+            }
+            Ok(bytes)
+        }
+        SendSource::WsaBufs { ptr, count } => {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            if ptr == 0 {
+                return Err(WSAEFAULT);
+            }
+            let mut slices = Vec::with_capacity((count as usize).min(256));
+            let mut total = 0usize;
+            for i in 0..count {
+                let wb = get::<WsaBuf>(ptr.wrapping_add(u64::from(i) * 16)).ok_or(WSAEFAULT)?;
+                let len = wb.len as usize;
+                if len > 0 && wb.buf == 0 {
+                    return Err(WSAEFAULT);
+                }
+                total = total.saturating_add(len);
+                if total > MAX_IO_CHUNK_BYTES {
+                    return Err(WSAEMSGSIZE);
+                }
+                slices.push((wb.buf, len));
+            }
+            let mut flat = vec![0u8; total];
+            let mut offset = 0usize;
+            for (bptr, len) in slices {
+                if len > 0 && !read_bytes(bptr, &mut flat[offset..offset + len]) {
+                    return Err(WSAEFAULT);
+                }
+                offset += len;
+            }
+            Ok(flat)
+        }
+    }
+}
+
+fn send_core(
+    sock: u64,
+    src: SendSource,
+    to_addr: Option<([u8; 4], u16)>,
+) -> Result<i32, i32> {
+    let start_deadline = kernel(|_| {
+        let table = SOCKETS.lock();
+        let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
+        let timeout_ms = entry.options.send_timeout_ms;
+        let deadline = if timeout_ms > 0 {
+            Some(rt::now_ns().saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000)))
+        } else {
+            None
+        };
+        Ok::<_, i32>(deadline)
+    })?;
+
+    loop {
+        enum SendStep {
+            Done(i32),
+            Wait(Option<u64>, u64),
+            Err(i32),
+        }
+        let step = kernel(|_| {
+            let epoch = socket_epoch_in_kernel();
+            let payload = match read_send_payload_in_kernel(src) {
+                Ok(p) => p,
+                Err(code) => return SendStep::Err(code),
+            };
+            let mut table = SOCKETS.lock();
+            let Some(entry) = table.get(&sock) else {
+                return SendStep::Err(WSAENOTSOCK);
+            };
+            if entry.options.shutdown_send {
+                return SendStep::Err(WSAESHUTDOWN);
+            }
+            let sock_type = entry.sock_type;
+            let non_blocking = entry.options.non_blocking;
+            let snd_buf = (entry.options.snd_buf as usize).max(4096);
+
+            if sock_type == SOCK_DGRAM {
+                if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+                    return SendStep::Err(WSAEMSGSIZE);
+                }
+                let (dst_ip, dst_port) = match to_addr {
+                    Some(dst) => dst,
+                    None if entry.state == SocketState::Connected => {
+                        (entry.peer_ip, entry.peer_port)
+                    }
+                    None => return SendStep::Err(WSAEDESTADDRREQ),
+                };
+                if dst_port == 0 {
+                    return SendStep::Err(WSAEADDRNOTAVAIL);
+                }
+                if !is_loopback_or_any(dst_ip) {
+                    // AluminOS `aluminos_network::Network` does not expose raw external UDP sockets.
+                    return SendStep::Err(WSAEOPNOTSUPP);
+                }
+                let src_port = if entry.local_port != 0 {
+                    entry.local_port
+                } else {
+                    match allocate_ephemeral_port(&table, SOCK_DGRAM) {
+                        Ok(p) => {
+                            if let Some(s) = table.get_mut(&sock) {
+                                s.local_port = p;
+                                s.local_ip = [127, 0, 0, 1];
+                                if matches!(s.transport, SocketTransport::Unattached) {
+                                    s.transport = SocketTransport::LoopbackUdp {
+                                        rx_datagrams: VecDeque::new(),
+                                    };
+                                }
+                                if s.state == SocketState::Unbound {
+                                    s.state = SocketState::Bound;
+                                }
+                            }
+                            p
+                        }
+                        Err(e) => return SendStep::Err(e),
+                    }
+                };
+                let delivered = if let Some(dest) = table.values_mut().find(|s| {
+                    s.sock_type == SOCK_DGRAM
+                        && s.local_port == dst_port
+                        && (s.local_ip == [0; 4]
+                            || s.local_ip == [127, 0, 0, 1]
+                            || s.local_ip == dst_ip)
+                }) {
+                    if let SocketTransport::LoopbackUdp { rx_datagrams } = &mut dest.transport {
+                        if rx_datagrams.len() < MAX_UDP_QUEUE_LEN {
+                            rx_datagrams.push_back(([127, 0, 0, 1], src_port, payload.clone()));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let sent_len = payload.len() as i32;
+                drop(table);
+                if delivered {
+                    notify_sockets();
+                }
+                return SendStep::Done(sent_len);
+            }
+
+            // SOCK_STREAM
+            let entry = table.get_mut(&sock).unwrap();
+            match entry.state {
+                SocketState::Failed(err) => return SendStep::Err(err),
+                SocketState::Closed => return SendStep::Err(WSAECONNRESET),
+                SocketState::Connecting => {
+                    if non_blocking {
+                        return SendStep::Err(WSAEWOULDBLOCK);
+                    }
+                    let rem = match start_deadline {
+                        Some(dl) => {
+                            let now = rt::now_ns();
+                            if now >= dl {
+                                return SendStep::Err(WSAETIMEDOUT);
+                            }
+                            dl.saturating_sub(now)
+                        }
+                        None => 10_000_000,
+                    };
+                    return SendStep::Wait(epoch, rem);
+                }
+                SocketState::Connected => {}
+                _ => return SendStep::Err(WSAENOTCONN),
+            }
+            if payload.is_empty() {
+                return SendStep::Done(0);
+            }
+
+            match &mut entry.transport {
+                SocketTransport::NativeTcp { tx_queue, .. } => {
+                    let avail = snd_buf.saturating_sub(tx_queue.len());
+                    if avail > 0 {
+                        let count = payload.len().min(avail);
+                        tx_queue.extend(&payload[..count]);
+                        drop(table);
+                        wake_network_worker();
+                        return SendStep::Done(count as i32);
+                    }
+                    if non_blocking {
+                        return SendStep::Err(WSAEWOULDBLOCK);
+                    }
+                    let rem = match start_deadline {
+                        Some(dl) => {
+                            let now = rt::now_ns();
+                            if now >= dl {
+                                return SendStep::Err(WSAETIMEDOUT);
+                            }
+                            dl.saturating_sub(now)
+                        }
+                        None => 10_000_000,
+                    };
+                    SendStep::Wait(epoch, rem)
+                }
+                SocketTransport::LoopbackTcp { peer_handle, .. } => {
+                    let Some(peer_h) = *peer_handle else {
+                        return SendStep::Err(WSAECONNRESET);
+                    };
+                    let Some(peer) = table.get_mut(&peer_h) else {
+                        return SendStep::Err(WSAECONNRESET);
+                    };
+                    if peer.options.shutdown_recv {
+                        return SendStep::Err(WSAECONNRESET);
+                    }
+                    if let SocketTransport::LoopbackTcp { rx_queue, .. } = &mut peer.transport {
+                        rx_queue.extend(&payload);
+                        let sent_len = payload.len() as i32;
+                        drop(table);
+                        notify_sockets();
+                        SendStep::Done(sent_len)
+                    } else {
+                        SendStep::Err(WSAECONNRESET)
+                    }
+                }
+                _ => SendStep::Err(WSAENOTCONN),
+            }
+        });
+
+        match step {
+            SendStep::Done(n) => return Ok(n),
+            SendStep::Err(code) => return Err(code),
+            SendStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecvSink {
+    Flat { ptr: u64, cap: usize },
+    WsaBufs { ptr: u64, count: u32 },
+}
+
+fn write_recv_sink_in_kernel(sink: RecvSink, offset: usize, bytes: &[u8]) -> Result<usize, i32> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    match sink {
+        RecvSink::Flat { ptr, cap } => {
+            if ptr == 0 {
+                return Err(WSAEFAULT);
+            }
+            let avail = cap.saturating_sub(offset);
+            let n = bytes.len().min(avail);
+            if n > 0 && !copy(ptr.wrapping_add(offset as u64), &bytes[..n]) {
+                return Err(WSAEFAULT);
+            }
+            Ok(n)
+        }
+        RecvSink::WsaBufs { ptr, count } => {
+            let mut skip = offset;
+            let mut written = 0usize;
+            for i in 0..count {
+                if written >= bytes.len() {
+                    break;
+                }
+                let wb = get::<WsaBuf>(ptr.wrapping_add(u64::from(i) * 16)).ok_or(WSAEFAULT)?;
+                let len = wb.len as usize;
+                if skip >= len {
+                    skip -= len;
+                    continue;
+                }
+                if wb.buf == 0 {
+                    return Err(WSAEFAULT);
+                }
+                let space = len - skip;
+                let take = (bytes.len() - written).min(space);
+                if take > 0
+                    && !copy(
+                        wb.buf.wrapping_add(skip as u64),
+                        &bytes[written..written + take],
+                    )
+                {
+                    return Err(WSAEFAULT);
+                }
+                written += take;
+                skip = 0;
+            }
+            Ok(written)
+        }
+    }
+}
+
+fn sink_capacity_in_kernel(sink: RecvSink) -> Result<usize, i32> {
+    match sink {
+        RecvSink::Flat { ptr, cap } => {
+            if cap > 0 && ptr == 0 {
+                return Err(WSAEFAULT);
+            }
+            Ok(cap.min(MAX_IO_CHUNK_BYTES))
+        }
+        RecvSink::WsaBufs { ptr, count } => {
+            if count == 0 {
+                return Ok(0);
+            }
+            if ptr == 0 {
+                return Err(WSAEFAULT);
+            }
+            let mut total = 0usize;
+            for i in 0..count {
+                let wb = get::<WsaBuf>(ptr.wrapping_add(u64::from(i) * 16)).ok_or(WSAEFAULT)?;
+                let len = wb.len as usize;
+                if len > 0 && wb.buf == 0 {
+                    return Err(WSAEFAULT);
+                }
+                total = total.saturating_add(len).min(MAX_IO_CHUNK_BYTES);
+            }
+            Ok(total)
+        }
+    }
+}
+
+fn recv_core(
+    sock: u64,
+    sink: RecvSink,
+    flags: i32,
+    want_from: bool,
+) -> Result<(usize, Option<(i32, [u8; 4], u16)>), i32> {
+    let peek = (flags & MSG_PEEK) != 0;
+    let wait_all = (flags & MSG_WAITALL) != 0 && !peek;
+
+    let (limit, deadline, sock_type, non_blocking) = kernel(|_| {
+        let cap = sink_capacity_in_kernel(sink)?;
+        let table = SOCKETS.lock();
+        let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
+        if entry.options.shutdown_recv {
+            return Err(WSAESHUTDOWN);
+        }
+        let timeout_ms = entry.options.recv_timeout_ms;
+        let dl = if timeout_ms > 0 {
+            Some(rt::now_ns().saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000)))
+        } else {
+            None
+        };
+        Ok::<_, i32>((cap, dl, entry.sock_type, entry.options.non_blocking))
+    })?;
+
+    let mut total_written = 0usize;
+    loop {
+        enum RecvStep {
+            Got(usize, Option<(i32, [u8; 4], u16)>, bool),
+            Wait(Option<u64>, u64),
+            Err(i32),
+        }
+        let need = limit.saturating_sub(total_written);
+        let step = kernel(|_| {
+            let epoch = socket_epoch_in_kernel();
+            let mut table = SOCKETS.lock();
+            let Some(entry) = table.get_mut(&sock) else {
+                return RecvStep::Err(WSAENOTSOCK);
+            };
+            let family = entry.family;
+
+            if sock_type == SOCK_DGRAM {
+                if !matches!(
+                    entry.transport,
+                    SocketTransport::LoopbackUdp { .. } | SocketTransport::Unattached
+                ) {
+                    return RecvStep::Err(WSAEOPNOTSUPP);
+                }
+                if entry.state == SocketState::Connected && !is_loopback_or_any(entry.peer_ip) {
+                    return RecvStep::Err(WSAEOPNOTSUPP);
+                }
+                if let SocketTransport::LoopbackUdp { rx_datagrams } = &mut entry.transport
+                    && let Some((src_ip, src_port, data)) = rx_datagrams.front()
+                {
+                    let truncated = data.len() > limit;
+                    let n = data.len().min(limit);
+                    let from = want_from.then_some((family, *src_ip, *src_port));
+                    if let Err(code) = write_recv_sink_in_kernel(sink, 0, &data[..n]) {
+                        return RecvStep::Err(code);
+                    }
+                    if !peek {
+                        rx_datagrams.pop_front();
+                    }
+                    if truncated {
+                        return RecvStep::Err(WSAEMSGSIZE);
+                    }
+                    return RecvStep::Got(n, from, true);
+                }
+                if entry.options.non_blocking {
+                    return RecvStep::Err(WSAEWOULDBLOCK);
+                }
+                let rem = match deadline {
+                    Some(dl) => {
+                        let now = rt::now_ns();
+                        if now >= dl {
+                            return RecvStep::Err(WSAETIMEDOUT);
+                        }
+                        dl.saturating_sub(now)
+                    }
+                    None => 10_000_000,
+                };
+                return RecvStep::Wait(epoch, rem);
+            }
+
+            // SOCK_STREAM
+            let from = want_from.then_some((family, entry.peer_ip, entry.peer_port));
+            match &mut entry.transport {
+                SocketTransport::NativeTcp {
+                    rx_queue, peer_eof, ..
+                } => {
+                    if !rx_queue.is_empty() && need > 0 {
+                        let take = rx_queue.len().min(need);
+                        let chunk: Vec<u8> = if peek {
+                            rx_queue.iter().take(take).copied().collect()
+                        } else {
+                            rx_queue.drain(..take).collect()
+                        };
+                        let done = !wait_all || non_blocking || take == need || *peer_eof;
+                        if let Err(code) = write_recv_sink_in_kernel(sink, total_written, &chunk) {
+                            return RecvStep::Err(code);
+                        }
+                        if !peek {
+                            drop(table);
+                            wake_network_worker();
+                        }
+                        return RecvStep::Got(take, from, done);
+                    }
+                    if *peer_eof || entry.state == SocketState::Closed {
+                        return RecvStep::Got(0, from, true);
+                    }
+                    if let SocketState::Failed(err) = entry.state {
+                        return RecvStep::Err(err);
+                    }
+                    if !matches!(entry.state, SocketState::Connected | SocketState::Connecting) {
+                        return RecvStep::Err(WSAENOTCONN);
+                    }
+                }
+                SocketTransport::LoopbackTcp {
+                    rx_queue, peer_eof, ..
+                } => {
+                    if !rx_queue.is_empty() && need > 0 {
+                        let take = rx_queue.len().min(need);
+                        let chunk: Vec<u8> = if peek {
+                            rx_queue.iter().take(take).copied().collect()
+                        } else {
+                            rx_queue.drain(..take).collect()
+                        };
+                        let done = !wait_all || non_blocking || take == need || *peer_eof;
+                        if let Err(code) = write_recv_sink_in_kernel(sink, total_written, &chunk) {
+                            return RecvStep::Err(code);
+                        }
+                        return RecvStep::Got(take, from, done);
+                    }
+                    if *peer_eof || entry.state == SocketState::Closed {
+                        return RecvStep::Got(0, from, true);
+                    }
+                    if entry.state != SocketState::Connected {
+                        return RecvStep::Err(WSAENOTCONN);
+                    }
+                }
+                _ => return RecvStep::Err(WSAENOTCONN),
+            }
+
+            if total_written > 0 && (!wait_all || non_blocking) {
+                return RecvStep::Got(0, from, true);
+            }
+            if entry.options.non_blocking {
+                return RecvStep::Err(WSAEWOULDBLOCK);
+            }
+            let rem = match deadline {
+                Some(dl) => {
+                    let now = rt::now_ns();
+                    if now >= dl {
+                        return RecvStep::Err(WSAETIMEDOUT);
+                    }
+                    dl.saturating_sub(now)
+                }
+                None => 10_000_000,
+            };
+            RecvStep::Wait(epoch, rem)
+        });
+
+        match step {
+            RecvStep::Got(n, from, done) => {
+                total_written += n;
+                if done || total_written >= limit || limit == 0 {
+                    return Ok((total_written, from));
+                }
+            }
+            RecvStep::Err(code) => {
+                if total_written > 0 {
+                    return Ok((total_written, None));
+                }
+                return Err(code);
+            }
+            RecvStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// getaddrinfo / GetAddrInfoW shared implementation (Win64 GS active)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct AddrInfoParams {
+    ai_flags: i32,
+    req_family: i32,
+    sock_type: i32,
+    protocol: i32,
+    port: u16,
+    needs_dns: bool,
+    immediate: ResolvedBatch,
+}
+
+fn parse_getaddrinfo_in_kernel(
+    node_ptr: u64,
+    service_ptr: u64,
+    hints_ptr: u64,
+    is_wide: bool,
+) -> Result<AddrInfoParams, i32> {
+    let node_str = if node_ptr != 0 {
+        if is_wide { wide(node_ptr) } else { ansi(node_ptr) }
+    } else {
+        None
+    };
+    let service_str = if service_ptr != 0 {
+        if is_wide {
+            wide(service_ptr)
+        } else {
+            ansi(service_ptr)
+        }
+    } else {
+        None
+    };
+    if node_str.is_none() && service_str.is_none() {
+        return Err(WSAHOST_NOT_FOUND);
+    }
+    let hints = if hints_ptr != 0 {
+        get::<AddrInfoA>(hints_ptr)
+    } else {
+        None
+    };
+    let (ai_flags, req_family, req_socktype, req_proto) = match hints {
+        Some(h) => (h.ai_flags, h.ai_family, h.ai_socktype, h.ai_protocol),
+        None => (0, AF_UNSPEC, 0, 0),
+    };
+    if !matches!(req_family, AF_UNSPEC | AF_INET | AF_INET6) {
+        return Err(WSAEAFNOSUPPORT);
+    }
+    let (sock_type, protocol) = match (req_socktype, req_proto) {
+        (0, 0) => (SOCK_STREAM, IPPROTO_TCP),
+        (0 | SOCK_STREAM, IPPROTO_TCP) | (SOCK_STREAM, 0) => (SOCK_STREAM, IPPROTO_TCP),
+        (0 | SOCK_DGRAM, IPPROTO_UDP) | (SOCK_DGRAM, 0) => (SOCK_DGRAM, IPPROTO_UDP),
+        _ => return Err(WSAESOCKTNOSUPPORT),
+    };
+    let numeric_serv = (ai_flags & AI_NUMERICSERV) != 0;
+    let port = match service_str.as_deref() {
+        None | Some("") => 0u16,
+        Some(s) => parse_service_port(s, numeric_serv).ok_or(WSATYPE_NOT_FOUND)?,
+    };
+    let numeric_host = (ai_flags & AI_NUMERICHOST) != 0;
+    let passive = (ai_flags & AI_PASSIVE) != 0;
+
+    let mut batch = ResolvedBatch::empty(if req_family == AF_INET6 {
+        AF_INET6
+    } else {
+        AF_INET
+    });
+    let mut needs_dns = false;
+
+    match node_str.as_deref() {
+        None | Some("") => {
+            if req_family == AF_INET6 {
+                batch.family = AF_INET6;
+                batch.v6[0] = if passive {
+                    [0u8; 16]
+                } else {
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                };
+                batch.count = 1;
+            } else {
+                batch.family = AF_INET;
+                batch.v4[0] = if passive { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
+                batch.count = 1;
+            }
+        }
+        Some(host) => {
+            if let Some(ip4) = parse_ipv4(host) {
+                if req_family == AF_INET6 {
+                    return Err(WSAHOST_NOT_FOUND);
+                }
+                batch.family = AF_INET;
+                batch.set_canon(&format_ipv4(ip4));
+                batch.v4[0] = ip4;
+                batch.count = 1;
+            } else if let Some(ip6) = parse_ipv6(host) {
+                if req_family == AF_INET {
+                    return Err(WSAHOST_NOT_FOUND);
+                }
+                batch.family = AF_INET6;
+                batch.set_canon(&format_ipv6(ip6));
+                batch.v6[0] = ip6;
+                batch.count = 1;
+            } else if numeric_host {
+                return Err(WSAHOST_NOT_FOUND);
+            } else if req_family == AF_INET6 {
+                if host.eq_ignore_ascii_case("localhost") {
+                    batch.family = AF_INET6;
+                    batch.set_canon("localhost");
+                    batch.v6[0] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                    batch.count = 1;
+                } else {
+                    return Err(WSAHOST_NOT_FOUND);
+                }
+            } else {
+                needs_dns = true;
+            }
+        }
+    }
+
+    Ok(AddrInfoParams {
+        ai_flags,
+        req_family,
+        sock_type,
+        protocol,
+        port,
+        needs_dns,
+        immediate: batch,
+    })
+}
+
+fn getaddrinfo_impl(
+    node_ptr: u64,
+    service_ptr: u64,
+    hints_ptr: u64,
+    res_ptr: u64,
+    is_wide: bool,
+) -> i32 {
+    if res_ptr == 0 {
+        set_last_error(WSAEFAULT);
+        return WSAEFAULT;
+    }
+    put(res_ptr, 0u64);
+
+    let params = match kernel(|_| parse_getaddrinfo_in_kernel(node_ptr, service_ptr, hints_ptr, is_wide)) {
+        Ok(p) => p,
+        Err(code) => {
+            set_last_error(code);
+            return code;
+        }
+    };
+
+    let batch = if params.needs_dns {
+        match resolve_host_ipv4_batch(node_ptr, is_wide, false) {
+            Ok(b) => b,
+            Err(code) => {
+                set_last_error(code);
+                return code;
+            }
+        }
+    } else {
+        params.immediate
+    };
+
+    if batch.count == 0 {
+        set_last_error(WSAHOST_NOT_FOUND);
+        return WSAHOST_NOT_FOUND;
+    }
+
+    let want_canon = (params.ai_flags & AI_CANONNAME) != 0 && batch.canon_len > 0;
+    let count = batch.count.min(MAX_RESOLVED_ADDRS);
+    let mut node_ptrs = [0u64; MAX_RESOLVED_ADDRS];
+
+    // Allocate contiguous Win64 heap blocks outside `kernel(...)`:
+    // [0..48]: AddrInfoA/AddrInfoW, [48..80]: SockAddrIn/SockAddrIn6, [80..]: optional canonname.
+    for (idx, slot_ptr) in node_ptrs.iter_mut().take(count).enumerate() {
+        let include_canon = idx == 0 && want_canon;
+        let canon_bytes = if include_canon {
+            if is_wide {
+                (batch.canon_len + 1) * 2
+            } else {
+                batch.canon_len + 1
+            }
+        } else {
+            0
+        };
+        let ptr = rt::alloc(80 + canon_bytes, true);
+        if ptr == 0 {
+            for &prev in &node_ptrs[..idx] {
+                rt::free(prev);
+            }
+            set_last_error(WSAEFAULT);
+            return WSAEFAULT;
+        }
+        let sockaddr_ptr = ptr + 48;
+        let (family, addrlen) = if batch.family == AF_INET6 {
+            put(sockaddr_ptr, SockAddrIn6::new(batch.v6[idx], params.port, 0, 0));
+            (AF_INET6, 28u64)
+        } else {
+            put(sockaddr_ptr, SockAddrIn::new(batch.v4[idx], params.port));
+            (AF_INET, 16u64)
+        };
+        let canon_ptr = if include_canon {
+            let dst = ptr + 80;
+            let text = batch.canon_str();
+            if is_wide {
+                write_text(text, dst, (batch.canon_len + 1) as u32);
+            } else {
+                write_ansi(text, dst, (batch.canon_len + 1) as u32);
+            }
+            dst
+        } else {
+            0
+        };
+        if is_wide {
+            put(
+                ptr,
+                AddrInfoW {
+                    ai_flags: params.ai_flags,
+                    ai_family: family,
+                    ai_socktype: params.sock_type,
+                    ai_protocol: params.protocol,
+                    ai_addrlen: addrlen,
+                    ai_canonname: canon_ptr,
+                    ai_addr: sockaddr_ptr,
+                    ai_next: 0,
+                },
+            );
+        } else {
+            put(
+                ptr,
+                AddrInfoA {
+                    ai_flags: params.ai_flags,
+                    ai_family: family,
+                    ai_socktype: params.sock_type,
+                    ai_protocol: params.protocol,
+                    ai_addrlen: addrlen,
+                    ai_canonname: canon_ptr,
+                    ai_addr: sockaddr_ptr,
+                    ai_next: 0,
+                },
+            );
+        }
+        *slot_ptr = ptr;
+    }
+
+    for i in 0..count.saturating_sub(1) {
+        // `ai_next` is at offset 40 in both AddrInfoA and AddrInfoW.
+        put(node_ptrs[i] + 40, node_ptrs[i + 1]);
+    }
+    let head = node_ptrs[0];
+    kernel(|_| {
+        ADDRINFO_CHAINS
+            .lock()
+            .insert(head, node_ptrs[..count].to_vec());
+    });
+    put(res_ptr, head);
+    set_last_error(0);
+    0
+}
+
+fn freeaddrinfo_impl(head: u64) {
+    if head == 0 {
+        return;
+    }
+    let (ptrs, count) = kernel(|_| {
+        let mut out = [0u64; MAX_RESOLVED_ADDRS];
+        let mut n = 0usize;
+        if let Some(list) = ADDRINFO_CHAINS.lock().remove(&head) {
+            n = list.len().min(MAX_RESOLVED_ADDRS);
+            out[..n].copy_from_slice(&list[..n]);
+        }
+        (out, n)
+    });
+    for &ptr in &ptrs[..count] {
+        rt::free(ptr);
+    }
+}
+
+fn read_fd_set_fixed(ptr: u64) -> Result<([u64; FD_SETSIZE], usize, bool), i32> {
+    if ptr == 0 {
+        return Ok(([0; FD_SETSIZE], 0, false));
+    }
+    let count = get::<u32>(ptr).ok_or(WSAEFAULT)? as usize;
+    if count > FD_SETSIZE {
+        return Err(WSAEINVAL);
+    }
+    let mut handles = [0u64; FD_SETSIZE];
+    for (i, slot) in handles[..count].iter_mut().enumerate() {
+        *slot = get::<u64>(ptr + 8 + (i as u64) * 8).ok_or(WSAEFAULT)?;
+    }
+    Ok((handles, count, true))
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 Winsock2 API entry points (`ws2_32.dll`)
+// ---------------------------------------------------------------------------
+
+win64_fn! {
+pub(crate) fn WSAStartup(version_requested: u16, wsa_data_ptr: u64) -> i32 {
+    if wsa_data_ptr == 0 {
+        return WSAEFAULT;
+    }
+    let negotiated = match negotiate_wsa_version(version_requested) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let data = WsaData::new(negotiated, b"AluminOS WinSock 2.0", b"Running");
+    if !put(wsa_data_ptr, data) {
+        return WSAEFAULT;
+    }
+    WSA_STARTUP_REFS.fetch_add(1, Ordering::AcqRel);
+    0
+}
+
+pub(crate) fn WSACleanup() -> i32 {
+    let _ = WSA_STARTUP_REFS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        Some(n.saturating_sub(1))
+    });
+    0
+}
+
+pub(crate) fn WSAGetLastError() -> i32 {
+    get_last_error()
+}
+
+pub(crate) fn WSASetLastError(err: i32) {
+    set_last_error(err);
+}
+
+pub(crate) fn htons(hostshort: u16) -> u16 {
+    win_htons(hostshort)
+}
+
+pub(crate) fn ntohs(netshort: u16) -> u16 {
+    win_ntohs(netshort)
+}
+
+pub(crate) fn htonl(hostlong: u32) -> u32 {
+    win_htonl(hostlong)
+}
+
+pub(crate) fn ntohl(netlong: u32) -> u32 {
+    win_ntohl(netlong)
+}
+
+pub(crate) fn socket(af: i32, sock_type: i32, protocol: i32) -> u64 {
+    if !matches!(af, AF_INET | AF_INET6) {
+        return fail_socket(WSAEAFNOSUPPORT);
+    }
+    if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM) {
+        return fail_socket(WSAESOCKTNOSUPPORT);
+    }
+    let resolved_proto = match (sock_type, protocol) {
+        (SOCK_STREAM, 0 | IPPROTO_TCP) => IPPROTO_TCP,
+        (SOCK_DGRAM, 0 | IPPROTO_UDP) => IPPROTO_UDP,
+        _ => return fail_socket(WSAEPROTONOSUPPORT),
+    };
+    let handle = kernel(|_| {
+        let handle = NEXT_SOCKET_HANDLE.fetch_add(1, Ordering::AcqRel);
+        let transport = if sock_type == SOCK_DGRAM {
+            SocketTransport::LoopbackUdp {
+                rx_datagrams: VecDeque::new(),
+            }
+        } else {
+            SocketTransport::Unattached
+        };
+        SOCKETS.lock().insert(
+            handle,
+            SocketEntry {
+                family: af,
+                sock_type,
+                protocol: resolved_proto,
+                state: SocketState::Unbound,
+                options: SocketOptions::new(),
+                local_ip: [0; 4],
+                local_port: 0,
+                peer_ip: [0; 4],
+                peer_port: 0,
+                transport,
+            },
+        );
+        handle
+    });
+    set_last_error(0);
+    handle
+}
+
+pub(crate) fn WSASocketA(
+    af: i32,
+    sock_type: i32,
+    protocol: i32,
+    _proto_info: u64,
+    _group: u32,
+    _flags: u32,
+) -> u64 {
+    socket(af, sock_type, protocol)
+}
+
+pub(crate) fn WSASocketW(
+    af: i32,
+    sock_type: i32,
+    protocol: i32,
+    _proto_info: u64,
+    _group: u32,
+    _flags: u32,
+) -> u64 {
+    socket(af, sock_type, protocol)
+}
+
+pub(crate) fn closesocket(sock: u64) -> i32 {
+    let removed = kernel(|_| {
+        let mut entry = SOCKETS.lock().remove(&sock)?;
+        let mut peer_to_eof = None;
+        let mut retired = Vec::new();
+        match &mut entry.transport {
+            SocketTransport::NativeTcp {
+                conn, tx_queue, ..
+            } => {
+                if let Some(c) = conn.take() {
+                    if entry.state == SocketState::Connected && tx_queue.is_empty() {
+                        retired.push(NetRetireCmd::Close(c));
+                    } else {
+                        retired.push(NetRetireCmd::Release(c));
+                    }
+                }
+            }
+            SocketTransport::NativeListener { .. } => {
+                collect_retired_transport(&mut entry.transport, &mut retired);
+            }
+            SocketTransport::LoopbackTcp { peer_handle, .. } => {
+                peer_to_eof = peer_handle.take();
+            }
+            SocketTransport::Unattached | SocketTransport::LoopbackUdp { .. } => {}
+        }
+        if let Some(peer_h) = peer_to_eof
+            && let Some(peer) = SOCKETS.lock().get_mut(&peer_h)
+            && let SocketTransport::LoopbackTcp {
+                peer_handle,
+                peer_eof,
+                ..
+            } = &mut peer.transport
+        {
+            *peer_handle = None;
+            *peer_eof = true;
+        }
+        if !retired.is_empty() {
+            NET_RETIRED.lock().extend(retired);
+            wake_network_worker();
+        }
+        notify_sockets();
+        Some(())
+    });
+    if removed.is_some() {
+        set_last_error(0);
+        0
+    } else {
+        fail_i32(WSAENOTSOCK)
+    }
+}
+
+pub(crate) fn shutdown(sock: u64, how: i32) -> i32 {
+    let res = kernel(|_| {
+        let mut table = SOCKETS.lock();
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        entry.options.apply_shutdown(how)?;
+        let mut wake_net = false;
+        let mut peer_to_eof = None;
+        if how >= SD_SEND {
+            match &mut entry.transport {
+                SocketTransport::NativeTcp { pending_close, .. } => {
+                    *pending_close = true;
+                    wake_net = true;
+                }
+                SocketTransport::LoopbackTcp { peer_handle, .. } => {
+                    peer_to_eof = *peer_handle;
+                }
+                _ => {}
+            }
+        }
+        if let Some(peer_h) = peer_to_eof
+            && let Some(peer) = table.get_mut(&peer_h)
+            && let SocketTransport::LoopbackTcp { peer_eof, .. } = &mut peer.transport
+        {
+            *peer_eof = true;
+        }
+        drop(table);
+        if wake_net {
+            wake_network_worker();
+        }
+        notify_sockets();
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn bind(sock: u64, addr: u64, addrlen: i32) -> i32 {
+    let res = kernel(|_| {
+        let (family, ip, req_port) = read_sockaddr_ipv4(addr, addrlen)?;
+        let mut table = SOCKETS.lock();
+        let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
+        if entry.family != family {
+            return Err(WSAEAFNOSUPPORT);
+        }
+        if entry.state != SocketState::Unbound {
+            return Err(WSAEINVAL);
+        }
+        let sock_type = entry.sock_type;
+        let reuse = entry.options.reuse_addr;
+        let port = if req_port == 0 {
+            allocate_ephemeral_port(&table, sock_type)?
+        } else {
+            let conflict = !reuse
+                && table
+                    .values()
+                    .any(|s| s.sock_type == sock_type && s.local_port == req_port);
+            if conflict {
+                return Err(WSAEADDRINUSE);
+            }
+            req_port
+        };
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        entry.local_ip = ip;
+        entry.local_port = port;
+        entry.state = SocketState::Bound;
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn listen(sock: u64, backlog: i32) -> i32 {
+    let res = kernel(|_| {
+        let mut table = SOCKETS.lock();
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        if entry.sock_type != SOCK_STREAM {
+            return Err(WSAEOPNOTSUPP);
+        }
+        if entry.state != SocketState::Bound && entry.state != SocketState::Listening {
+            return Err(WSAEINVAL);
+        }
+        let capped = backlog.clamp(1, 64) as usize;
+        let port = entry.local_port;
+        entry.state = SocketState::Listening;
+        if !matches!(entry.transport, SocketTransport::NativeListener { .. }) {
+            entry.transport = SocketTransport::NativeListener {
+                port,
+                backlog: capped,
+                native_listeners: Vec::new(),
+                accepted_native: VecDeque::new(),
+                accepted_loopback: VecDeque::new(),
+            };
+        }
+        drop(table);
+        wake_network_worker();
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn accept(sock: u64, addr_out: u64, addrlen_out: u64) -> u64 {
+    let deadline = kernel(|_| {
+        let table = SOCKETS.lock();
+        let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
+        if entry.state != SocketState::Listening {
+            return Err(WSAEINVAL);
+        }
+        let timeout_ms = entry.options.recv_timeout_ms;
+        Ok::<_, i32>(if timeout_ms > 0 {
+            Some(rt::now_ns().saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000)))
+        } else {
+            None
+        })
+    });
+    let deadline = match deadline {
+        Ok(dl) => dl,
+        Err(code) => return fail_socket(code),
+    };
+
+    loop {
+        enum AcceptStep {
+            Accepted(u64, i32, [u8; 4], u16),
+            Wait(Option<u64>, u64),
+            Err(i32),
+        }
+        let step = kernel(|_| {
+            let epoch = socket_epoch_in_kernel();
+            let mut table = SOCKETS.lock();
+            let Some(listener) = table.get_mut(&sock) else {
+                return AcceptStep::Err(WSAENOTSOCK);
+            };
+            if listener.state != SocketState::Listening {
+                return AcceptStep::Err(WSAEINVAL);
+            }
+            let family = listener.family;
+            let protocol = listener.protocol;
+            let local_ip = listener.local_ip;
+            let local_port = listener.local_port;
+            let non_blocking = listener.options.non_blocking;
+            let tcp_nodelay = listener.options.tcp_nodelay;
+
+            let mut popped_loopback = None;
+            let mut popped_native = None;
+            if let SocketTransport::NativeListener {
+                accepted_loopback,
+                accepted_native,
+                ..
+            } = &mut listener.transport
+            {
+                if let Some(h) = accepted_loopback.pop_front() {
+                    popped_loopback = Some(h);
+                } else if let Some(native) = accepted_native.pop_front() {
+                    popped_native = Some(native);
+                }
+            }
+
+            if let Some(h) = popped_loopback
+                && let Some(accepted) = table.get_mut(&h)
+            {
+                accepted.options.non_blocking = non_blocking;
+                accepted.options.tcp_nodelay = tcp_nodelay;
+                return AcceptStep::Accepted(h, accepted.family, accepted.peer_ip, accepted.peer_port);
+            }
+            if let Some((conn, peer_ip, peer_port)) = popped_native {
+                let new_handle = NEXT_SOCKET_HANDLE.fetch_add(1, Ordering::AcqRel);
+                let resolved_local = if local_ip == [0; 4] {
+                    cached_local_ipv4()
+                } else {
+                    local_ip
+                };
+                let mut accepted_opts = SocketOptions::new();
+                accepted_opts.non_blocking = non_blocking;
+                accepted_opts.tcp_nodelay = tcp_nodelay;
+                table.insert(
+                    new_handle,
+                    SocketEntry {
+                        family,
+                        sock_type: SOCK_STREAM,
+                        protocol,
+                        state: SocketState::Connected,
+                        options: accepted_opts,
+                        local_ip: resolved_local,
+                        local_port,
+                        peer_ip,
+                        peer_port,
+                        transport: SocketTransport::NativeTcp {
+                            conn: Some(conn),
+                            pending_connect: None,
+                            pending_close: false,
+                            tx_queue: VecDeque::new(),
+                            tx_writable: true,
+                            rx_queue: VecDeque::new(),
+                            peer_eof: false,
+                        },
+                    },
+                );
+                return AcceptStep::Accepted(new_handle, family, peer_ip, peer_port);
+            }
+
+            if non_blocking {
+                return AcceptStep::Err(WSAEWOULDBLOCK);
+            }
+            let rem = match deadline {
+                Some(dl) => {
+                    let now = rt::now_ns();
+                    if now >= dl {
+                        return AcceptStep::Err(WSAETIMEDOUT);
+                    }
+                    dl.saturating_sub(now)
+                }
+                None => 10_000_000,
+            };
+            AcceptStep::Wait(epoch, rem)
+        });
+
+        match step {
+            AcceptStep::Accepted(new_h, family, peer_ip, peer_port) => {
+                if addr_out != 0 && addrlen_out != 0 {
+                    let _ = write_sockaddr_out(family, peer_ip, peer_port, addr_out, addrlen_out);
+                }
+                set_last_error(0);
+                return new_h;
+            }
+            AcceptStep::Err(code) => return fail_socket(code),
+            AcceptStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+        }
+    }
+}
+
+pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
+    enum ConnectInit {
+        Done,
+        NonBlockingPending,
+        WaitNative(u64),
+        Err(i32),
+    }
+    let init = kernel(|_| {
+        let (family, dst_ip, dst_port) = match read_sockaddr_ipv4(addr, addrlen) {
+            Ok(v) => v,
+            Err(code) => return ConnectInit::Err(code),
+        };
+        if dst_port == 0 {
+            return ConnectInit::Err(WSAEADDRNOTAVAIL);
+        }
+        let mut table = SOCKETS.lock();
+        let Some(entry) = table.get(&sock) else {
+            return ConnectInit::Err(WSAENOTSOCK);
+        };
+        if entry.family != family {
+            return ConnectInit::Err(WSAEAFNOSUPPORT);
+        }
+        let sock_type = entry.sock_type;
+        let protocol = entry.protocol;
+        let non_blocking = entry.options.non_blocking;
+        let timeout_ms = if entry.options.send_timeout_ms > 0 {
+            u64::from(entry.options.send_timeout_ms)
+        } else {
+            DEFAULT_CONNECT_TIMEOUT_MS
+        };
+
+        if sock_type == SOCK_DGRAM {
+            let entry = table.get_mut(&sock).unwrap();
+            entry.peer_ip = dst_ip;
+            entry.peer_port = dst_port;
+            entry.state = SocketState::Connected;
+            return ConnectInit::Done;
+        }
+
+        // SOCK_STREAM
+        match entry.state {
+            SocketState::Connected => return ConnectInit::Err(WSAEISCONN),
+            SocketState::Connecting => return ConnectInit::Err(WSAEALREADY),
+            SocketState::Listening => return ConnectInit::Err(WSAEINVAL),
+            _ => {}
+        }
+
+        // In-process loopback TCP connection.
+        if is_loopback_or_any(dst_ip) {
+            let target_ip = if dst_ip == [0; 4] {
+                [127, 0, 0, 1]
+            } else {
+                dst_ip
+            };
+            let listener_handle = table
+                .iter()
+                .find(|(_, s)| {
+                    s.sock_type == SOCK_STREAM
+                        && s.state == SocketState::Listening
+                        && s.local_port == dst_port
+                        && (s.local_ip == [0; 4]
+                            || s.local_ip == [127, 0, 0, 1]
+                            || s.local_ip == target_ip)
+                })
+                .map(|(&h, _)| h);
+            let Some(listener_h) = listener_handle else {
+                return ConnectInit::Err(WSAECONNREFUSED);
+            };
+            let client_port = {
+                let c = table.get(&sock).unwrap();
+                if c.local_port != 0 {
+                    c.local_port
+                } else {
+                    match allocate_ephemeral_port(&table, SOCK_STREAM) {
+                        Ok(p) => p,
+                        Err(e) => return ConnectInit::Err(e),
+                    }
+                }
+            };
+            let server_h = NEXT_SOCKET_HANDLE.fetch_add(1, Ordering::AcqRel);
+            let (listener_family, listener_nb, listener_nd) = table
+                .get(&listener_h)
+                .map_or((AF_INET, false, false), |l| {
+                    (l.family, l.options.non_blocking, l.options.tcp_nodelay)
+                });
+            let mut server_opts = SocketOptions::new();
+            server_opts.non_blocking = listener_nb;
+            server_opts.tcp_nodelay = listener_nd;
+            table.insert(
+                server_h,
+                SocketEntry {
+                    family: listener_family,
+                    sock_type: SOCK_STREAM,
+                    protocol,
+                    state: SocketState::Connected,
+                    options: server_opts,
+                    local_ip: [127, 0, 0, 1],
+                    local_port: dst_port,
+                    peer_ip: [127, 0, 0, 1],
+                    peer_port: client_port,
+                    transport: SocketTransport::LoopbackTcp {
+                        peer_handle: Some(sock),
+                        rx_queue: VecDeque::new(),
+                        peer_eof: false,
+                    },
+                },
+            );
+            if let Some(listener) = table.get_mut(&listener_h)
+                && let SocketTransport::NativeListener {
+                    accepted_loopback, ..
+                } = &mut listener.transport
+            {
+                accepted_loopback.push_back(server_h);
+            }
+            let client = table.get_mut(&sock).unwrap();
+            client.local_ip = [127, 0, 0, 1];
+            client.local_port = client_port;
+            client.peer_ip = target_ip;
+            client.peer_port = dst_port;
+            client.state = SocketState::Connected;
+            client.transport = SocketTransport::LoopbackTcp {
+                peer_handle: Some(server_h),
+                rx_queue: VecDeque::new(),
+                peer_eof: false,
+            };
+            drop(table);
+            notify_sockets();
+            return ConnectInit::Done;
+        }
+
+        // External IPv4 TCP connection over AluminOS `aluminos_network::Network`.
+        if !is_network_available() {
+            return ConnectInit::Err(WSAENETUNREACH);
+        }
+        let client = table.get_mut(&sock).unwrap();
+        client.peer_ip = dst_ip;
+        client.peer_port = dst_port;
+        if client.local_ip == [0; 4] {
+            client.local_ip = cached_local_ipv4();
+        }
+        client.state = SocketState::Connecting;
+        client.transport = SocketTransport::NativeTcp {
+            conn: None,
+            pending_connect: Some(Endpoint {
+                address: dst_ip,
+                port: dst_port,
+            }),
+            pending_close: false,
+            tx_queue: VecDeque::new(),
+            tx_writable: false,
+            rx_queue: VecDeque::new(),
+            peer_eof: false,
+        };
+        drop(table);
+        wake_network_worker();
+        if non_blocking {
+            ConnectInit::NonBlockingPending
+        } else {
+            let deadline = rt::now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000));
+            ConnectInit::WaitNative(deadline)
+        }
+    });
+
+    match init {
+        ConnectInit::Done => {
+            set_last_error(0);
+            0
+        }
+        ConnectInit::NonBlockingPending => fail_i32(WSAEWOULDBLOCK),
+        ConnectInit::Err(code) => fail_i32(code),
+        ConnectInit::WaitNative(deadline) => loop {
+            enum ConnectWait {
+                Connected,
+                Failed(i32),
+                Wait(Option<u64>, u64),
+            }
+            let step = kernel(|_| {
+                let epoch = socket_epoch_in_kernel();
+                let mut table = SOCKETS.lock();
+                let Some(entry) = table.get_mut(&sock) else {
+                    return ConnectWait::Failed(WSAENOTSOCK);
+                };
+                match entry.state {
+                    SocketState::Connected => ConnectWait::Connected,
+                    SocketState::Failed(err) => ConnectWait::Failed(err),
+                    SocketState::Closed => ConnectWait::Failed(WSAECONNREFUSED),
+                    SocketState::Connecting => {
+                        let now = rt::now_ns();
+                        if now >= deadline {
+                            let mut retired = Vec::new();
+                            collect_retired_transport(&mut entry.transport, &mut retired);
+                            entry.state = SocketState::Failed(WSAETIMEDOUT);
+                            entry.options.set_last_error(WSAETIMEDOUT);
+                            drop(table);
+                            if !retired.is_empty() {
+                                NET_RETIRED.lock().extend(retired);
+                                wake_network_worker();
+                            }
+                            return ConnectWait::Failed(WSAETIMEDOUT);
+                        }
+                        ConnectWait::Wait(epoch, deadline.saturating_sub(now))
+                    }
+                    _ => ConnectWait::Failed(WSAECONNREFUSED),
+                }
+            });
+            match step {
+                ConnectWait::Connected => {
+                    set_last_error(0);
+                    return 0;
+                }
+                ConnectWait::Failed(code) => return fail_i32(code),
+                ConnectWait::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+            }
+        },
+    }
+}
+
+pub(crate) fn send(sock: u64, buf: u64, len: i32, _flags: i32) -> i32 {
+    if len < 0 {
+        return fail_i32(WSAEINVAL);
+    }
+    if len > 0 && buf == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    match send_core(
+        sock,
+        SendSource::Flat {
+            ptr: buf,
+            len: len as usize,
+        },
+        None,
+    ) {
+        Ok(n) => {
+            set_last_error(0);
+            n
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn sendto(
+    sock: u64,
+    buf: u64,
+    len: i32,
+    flags: i32,
+    to: u64,
+    tolen: i32,
+) -> i32 {
+    if to == 0 {
+        return send(sock, buf, len, flags);
+    }
+    if len < 0 {
+        return fail_i32(WSAEINVAL);
+    }
+    if len > 0 && buf == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let dest = match read_sockaddr_ipv4(to, tolen) {
+        Ok((_, ip, port)) => (ip, port),
+        Err(code) => return fail_i32(code),
+    };
+    match send_core(
+        sock,
+        SendSource::Flat {
+            ptr: buf,
+            len: len as usize,
+        },
+        Some(dest),
+    ) {
+        Ok(n) => {
+            set_last_error(0);
+            n
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn recv(sock: u64, buf: u64, len: i32, flags: i32) -> i32 {
+    if len < 0 {
+        return fail_i32(WSAEINVAL);
+    }
+    if len > 0 && buf == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    match recv_core(
+        sock,
+        RecvSink::Flat {
+            ptr: buf,
+            cap: len as usize,
+        },
+        flags,
+        false,
+    ) {
+        Ok((n, _)) => {
+            set_last_error(0);
+            n as i32
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn recvfrom(
+    sock: u64,
+    buf: u64,
+    len: i32,
+    flags: i32,
+    from: u64,
+    fromlen: u64,
+) -> i32 {
+    if len < 0 {
+        return fail_i32(WSAEINVAL);
+    }
+    if len > 0 && buf == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let want_from = from != 0 && fromlen != 0;
+    match recv_core(
+        sock,
+        RecvSink::Flat {
+            ptr: buf,
+            cap: len as usize,
+        },
+        flags,
+        want_from,
+    ) {
+        Ok((n, sender)) => {
+            if let Some((family, ip, port)) = sender
+                && let Err(code) = write_sockaddr_out(family, ip, port, from, fromlen)
+            {
+                return fail_i32(code);
+            }
+            set_last_error(0);
+            n as i32
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSASend(
+    sock: u64,
+    bufs: u64,
+    buf_count: u32,
+    sent_out: u64,
+    flags: u32,
+    overlapped: u64,
+    completion: u64,
+) -> i32 {
+    WSASendTo(sock, bufs, buf_count, sent_out, flags, 0, 0, overlapped, completion)
+}
+
+pub(crate) fn WSASendTo(
+    sock: u64,
+    bufs: u64,
+    buf_count: u32,
+    sent_out: u64,
+    _flags: u32,
+    to: u64,
+    tolen: i32,
+    overlapped: u64,
+    _completion: u64,
+) -> i32 {
+    let dest = if to != 0 {
+        match read_sockaddr_ipv4(to, tolen) {
+            Ok((_, ip, port)) => Some((ip, port)),
+            Err(code) => return fail_i32(code),
+        }
+    } else {
+        None
+    };
+    match send_core(
+        sock,
+        SendSource::WsaBufs {
+            ptr: bufs,
+            count: buf_count,
+        },
+        dest,
+    ) {
+        Ok(n) => {
+            if sent_out != 0 {
+                put(sent_out, n as u32);
+            }
+            if overlapped != 0 {
+                put(overlapped + 8, n as u64);
+            }
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSARecv(
+    sock: u64,
+    bufs: u64,
+    buf_count: u32,
+    recvd_out: u64,
+    flags_ptr: u64,
+    overlapped: u64,
+    completion: u64,
+) -> i32 {
+    WSARecvFrom(
+        sock,
+        bufs,
+        buf_count,
+        recvd_out,
+        flags_ptr,
+        0,
+        0,
+        overlapped,
+        completion,
+    )
+}
+
+pub(crate) fn WSARecvFrom(
+    sock: u64,
+    bufs: u64,
+    buf_count: u32,
+    recvd_out: u64,
+    flags_ptr: u64,
+    from: u64,
+    fromlen: u64,
+    overlapped: u64,
+    _completion: u64,
+) -> i32 {
+    let Some(flags) = get::<u32>(flags_ptr) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let want_from = from != 0 && fromlen != 0;
+    match recv_core(
+        sock,
+        RecvSink::WsaBufs {
+            ptr: bufs,
+            count: buf_count,
+        },
+        flags as i32,
+        want_from,
+    ) {
+        Ok((n, sender)) => {
+            if let Some((family, ip, port)) = sender
+                && let Err(code) = write_sockaddr_out(family, ip, port, from, fromlen)
+            {
+                return fail_i32(code);
+            }
+            put(flags_ptr, 0u32);
+            if recvd_out != 0 {
+                put(recvd_out, n as u32);
+            }
+            if overlapped != 0 {
+                put(overlapped + 8, n as u64);
+            }
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSASendDisconnect(sock: u64, _out_buf: u64) -> i32 {
+    shutdown(sock, SD_SEND)
+}
+
+pub(crate) fn __WSAFDIsSet(sock: u64, set_ptr: u64) -> i32 {
+    read_fd_set_fixed(set_ptr)
+        .is_ok_and(|(handles, count, present)| present && handles[..count].contains(&sock))
+        as i32
+}
+
+pub(crate) fn select(
+    _nfds: i32,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    timeout_ptr: u64,
+) -> i32 {
+    let (r_set, r_len, r_ok) = match read_fd_set_fixed(read_ptr) {
+        Ok(v) => v,
+        Err(code) => return fail_i32(code),
+    };
+    let (w_set, w_len, w_ok) = match read_fd_set_fixed(write_ptr) {
+        Ok(v) => v,
+        Err(code) => return fail_i32(code),
+    };
+    let (e_set, e_len, e_ok) = match read_fd_set_fixed(except_ptr) {
+        Ok(v) => v,
+        Err(code) => return fail_i32(code),
+    };
+    let deadline = match kernel(|_| {
+        if timeout_ptr == 0 {
+            Ok(None)
+        } else {
+            let tv = get::<TimeVal>(timeout_ptr).ok_or(WSAEFAULT)?;
+            let micros = tv.to_micros()?;
+            Ok(Some(
+                rt::now_ns().saturating_add(micros.saturating_mul(1_000)),
+            ))
+        }
+    }) {
+        Ok(dl) => dl,
+        Err(code) => return fail_i32(code),
+    };
+    let sets = [r_set, w_set, e_set];
+    let lens = [r_len, w_len, e_len];
+    let present = [r_ok, w_ok, e_ok];
+    let ptrs = [read_ptr, write_ptr, except_ptr];
+
+    loop {
+        enum SelectStep {
+            Ready(i32),
+            Wait(Option<u64>, u64),
+            Err(i32),
+        }
+        let step = kernel(|_| {
+            let epoch = socket_epoch_in_kernel();
+            let table = SOCKETS.lock();
+            let mut out = [[0u64; FD_SETSIZE]; 3];
+            let mut out_lens = [0usize; 3];
+            for idx in 0..3 {
+                for &h in &sets[idx][..lens[idx]] {
+                    let Some(entry) = table.get(&h) else {
+                        return SelectStep::Err(WSAENOTSOCK);
+                    };
+                    let ready = match idx {
+                        0 => is_socket_readable(entry),
+                        1 => is_socket_writable(entry),
+                        _ => is_socket_error(entry),
+                    };
+                    if ready {
+                        out[idx][out_lens[idx]] = h;
+                        out_lens[idx] += 1;
+                    }
+                }
+            }
+            drop(table);
+            let total = out_lens[0] + out_lens[1] + out_lens[2];
+            let expired = deadline.is_some_and(|dl| rt::now_ns() >= dl);
+            if total > 0 || expired {
+                for i in 0..3 {
+                    if present[i] {
+                        if out_lens[i] > 0 {
+                            copy(ptrs[i] + 8, &out[i][..out_lens[i]]);
+                        }
+                        put(ptrs[i], out_lens[i] as u32);
+                    }
+                }
+                return SelectStep::Ready(total as i32);
+            }
+            let rem = match deadline {
+                Some(dl) => dl.saturating_sub(rt::now_ns()),
+                None => 10_000_000,
+            };
+            SelectStep::Wait(epoch, rem)
+        });
+        match step {
+            SelectStep::Ready(count) => {
+                set_last_error(0);
+                return count;
+            }
+            SelectStep::Err(code) => return fail_i32(code),
+            SelectStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+        }
+    }
+}
+
+pub(crate) fn WSAPoll(entries_ptr: u64, count: u32, timeout_ms: i32) -> i32 {
+    let n = count as usize;
+    if n > MAX_WSAPOLL_ENTRIES {
+        return fail_i32(WSAEINVAL);
+    }
+    if n > 0 && entries_ptr == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    if n == 0 {
+        if timeout_ms > 0 {
+            rt::sleep(timeout_ms as u32);
+        }
+        set_last_error(0);
+        return 0;
+    }
+
+    let deadline = kernel(|_| {
+        if timeout_ms < 0 {
+            None
+        } else {
+            Some(rt::now_ns().saturating_add(u64::from(timeout_ms as u32).saturating_mul(1_000_000)))
+        }
+    });
+
+    loop {
+        enum PollStep {
+            Ready(i32),
+            Wait(Option<u64>, u64),
+            Err(i32),
+        }
+        let step = kernel(|_| {
+            let epoch = socket_epoch_in_kernel();
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                let Some(item) = get::<WsaPollFd>(entries_ptr.wrapping_add((i * 16) as u64)) else {
+                    return PollStep::Err(WSAEFAULT);
+                };
+                items.push(item);
+            }
+            let table = SOCKETS.lock();
+            let mut ready_count = 0i32;
+            for item in &mut items {
+                item.revents = 0;
+                if item.socket == INVALID_SOCKET {
+                    continue;
+                }
+                let Some(entry) = table.get(&item.socket) else {
+                    item.revents = POLLNVAL;
+                    ready_count += 1;
+                    continue;
+                };
+                let mut revents: i16 = 0;
+                if (item.events & POLLRDNORM) != 0 && is_socket_readable(entry) {
+                    revents |= POLLRDNORM;
+                }
+                if (item.events & POLLWRNORM) != 0 && is_socket_writable(entry) {
+                    revents |= POLLWRNORM;
+                }
+                if is_socket_error(entry) {
+                    revents |= POLLERR;
+                }
+                if is_socket_hup(entry) {
+                    revents |= POLLHUP;
+                }
+                item.revents = revents;
+                if revents != 0 {
+                    ready_count += 1;
+                }
+            }
+            drop(table);
+            let expired = deadline.is_some_and(|dl| rt::now_ns() >= dl);
+            if ready_count > 0 || expired {
+                for (i, item) in items.iter().enumerate() {
+                    put(entries_ptr.wrapping_add((i * 16) as u64), *item);
+                }
+                return PollStep::Ready(ready_count);
+            }
+            let rem = match deadline {
+                Some(dl) => dl.saturating_sub(rt::now_ns()),
+                None => 10_000_000,
+            };
+            PollStep::Wait(epoch, rem)
+        });
+        match step {
+            PollStep::Ready(cnt) => {
+                set_last_error(0);
+                return cnt;
+            }
+            PollStep::Err(code) => return fail_i32(code),
+            PollStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
+        }
+    }
+}
+
+pub(crate) fn setsockopt(sock: u64, level: i32, optname: i32, optval: u64, optlen: i32) -> i32 {
+    if optlen < 0 || (optlen > 0 && optval == 0) {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let len = (optlen as usize).min(256);
+        let mut bytes = [0u8; 256];
+        if len > 0 && !read_bytes(optval, &mut bytes[..len]) {
+            return Err(WSAEFAULT);
+        }
+        let mut table = SOCKETS.lock();
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        entry.options.set_option(level, optname, &bytes[..len])
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn getsockopt(sock: u64, level: i32, optname: i32, optval: u64, optlen_ptr: u64) -> i32 {
+    if optval == 0 || optlen_ptr == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let cap = get::<i32>(optlen_ptr).ok_or(WSAEFAULT)?;
+        let mut table = SOCKETS.lock();
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        let listening = entry.state == SocketState::Listening;
+        let sock_type = entry.sock_type;
+        let val = entry.options.get_option(level, optname, sock_type, listening)?;
+        let needed = val.byte_len() as i32;
+        if cap < needed {
+            put(optlen_ptr, needed);
+            return Err(WSAEFAULT);
+        }
+        let raw = val.to_le_bytes();
+        copy(optval, &raw);
+        put(optlen_ptr, needed);
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn ioctlsocket(sock: u64, cmd: i32, argp: u64) -> i32 {
+    if argp == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let mut table = SOCKETS.lock();
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        match cmd as u32 {
+            FIONBIO => {
+                let val = get::<u32>(argp).ok_or(WSAEFAULT)?;
+                entry.options.non_blocking = val != 0;
+                Ok(())
+            }
+            FIONREAD => {
+                let avail = socket_readable_len(entry).min(u32::MAX as usize) as u32;
+                if !put(argp, avail) {
+                    return Err(WSAEFAULT);
+                }
+                Ok(())
+            }
+            _ => Err(WSAEINVAL),
+        }
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSAIoctl(
+    sock: u64,
+    code: u32,
+    in_buf: u64,
+    in_len: u32,
+    out_buf: u64,
+    out_len: u32,
+    bytes_out: u64,
+    _overlapped: u64,
+    _completion: u64,
+) -> i32 {
+    let res = kernel(|_| {
+        let mut table = SOCKETS.lock();
+        let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        let written = match code {
+            FIONBIO => {
+                if in_buf != 0 && in_len >= 4 {
+                    entry.options.non_blocking = get::<u32>(in_buf).unwrap_or(0) != 0;
+                }
+                0u32
+            }
+            FIONREAD => {
+                if out_buf == 0 || out_len < 4 {
+                    return Err(WSAEFAULT);
+                }
+                let avail = socket_readable_len(entry).min(u32::MAX as usize) as u32;
+                put(out_buf, avail);
+                4u32
+            }
+            0x9800_000c => 0u32, // SIO_UDP_CONNRESET
+            _ => return Err(WSAEOPNOTSUPP),
+        };
+        if bytes_out != 0 {
+            put(bytes_out, written);
+        }
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn getsockname(sock: u64, addr_out: u64, addrlen_out: u64) -> i32 {
+    let res = kernel(|_| {
+        let table = SOCKETS.lock();
+        let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
+        if entry.state == SocketState::Unbound && entry.local_port == 0 {
+            return Err(WSAEINVAL);
+        }
+        let ip = if entry.local_ip == [0; 4] && entry.state == SocketState::Connected {
+            cached_local_ipv4()
+        } else {
+            entry.local_ip
+        };
+        write_sockaddr_out(entry.family, ip, entry.local_port, addr_out, addrlen_out)
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn getpeername(sock: u64, addr_out: u64, addrlen_out: u64) -> i32 {
+    let res = kernel(|_| {
+        let table = SOCKETS.lock();
+        let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
+        if entry.state != SocketState::Connected {
+            return Err(WSAENOTCONN);
+        }
+        write_sockaddr_out(entry.family, entry.peer_ip, entry.peer_port, addr_out, addrlen_out)
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 {
+    getaddrinfo_impl(node, service, hints, res, false)
+}
+
+pub(crate) fn freeaddrinfo(ai: u64) {
+    freeaddrinfo_impl(ai);
+}
+
+pub(crate) fn GetAddrInfoW(node: u64, service: u64, hints: u64, res: u64) -> i32 {
+    getaddrinfo_impl(node, service, hints, res, true)
+}
+
+pub(crate) fn FreeAddrInfoW(ai: u64) {
+    freeaddrinfo_impl(ai);
+}
+
+pub(crate) fn getnameinfo(
+    sa: u64,
+    salen: i32,
+    host: u64,
+    hostlen: u32,
+    serv: u64,
+    servlen: u32,
+    _flags: i32,
+) -> i32 {
+    let res = kernel(|_| {
+        if sa == 0 || salen < 2 {
+            return Err(WSAEFAULT);
+        }
+        let family = get::<u16>(sa).ok_or(WSAEFAULT)? as i32;
+        let (host_text, port) = match family {
+            AF_INET => {
+                if salen < 16 {
+                    return Err(WSAEFAULT);
+                }
+                let s4 = get::<SockAddrIn>(sa).ok_or(WSAEFAULT)?;
+                (format_ipv4(s4.sin_addr), s4.port())
+            }
+            AF_INET6 => {
+                if salen < 28 {
+                    return Err(WSAEFAULT);
+                }
+                let s6 = get::<SockAddrIn6>(sa).ok_or(WSAEFAULT)?;
+                (format_ipv6(s6.sin6_addr), s6.port())
+            }
+            _ => return Err(WSAEAFNOSUPPORT),
+        };
+        if host != 0 && (hostlen == 0 || write_ansi(&host_text, host, hostlen) == 0) {
+            return Err(WSAEFAULT);
+        }
+        if serv != 0 && (servlen == 0 || write_ansi(&format!("{port}"), serv, servlen) == 0) {
+            return Err(WSAEFAULT);
+        }
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => {
+            set_last_error(code);
+            code
+        }
+    }
+}
+
+pub(crate) fn GetNameInfoW(
+    sa: u64,
+    salen: i32,
+    host: u64,
+    hostlen: u32,
+    serv: u64,
+    servlen: u32,
+    _flags: i32,
+) -> i32 {
+    let res = kernel(|_| {
+        if sa == 0 || salen < 2 {
+            return Err(WSAEFAULT);
+        }
+        let family = get::<u16>(sa).ok_or(WSAEFAULT)? as i32;
+        let (host_text, port) = match family {
+            AF_INET => {
+                if salen < 16 {
+                    return Err(WSAEFAULT);
+                }
+                let s4 = get::<SockAddrIn>(sa).ok_or(WSAEFAULT)?;
+                (format_ipv4(s4.sin_addr), s4.port())
+            }
+            AF_INET6 => {
+                if salen < 28 {
+                    return Err(WSAEFAULT);
+                }
+                let s6 = get::<SockAddrIn6>(sa).ok_or(WSAEFAULT)?;
+                (format_ipv6(s6.sin6_addr), s6.port())
+            }
+            _ => return Err(WSAEAFNOSUPPORT),
+        };
+        if host != 0 && (hostlen == 0 || write_text(&host_text, host, hostlen) == 0) {
+            return Err(WSAEFAULT);
+        }
+        if serv != 0 && (servlen == 0 || write_text(&format!("{port}"), serv, servlen) == 0) {
+            return Err(WSAEFAULT);
+        }
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => {
+            set_last_error(code);
+            code
+        }
+    }
+}
+
+pub(crate) fn gethostbyname(name_ptr: u64) -> u64 {
+    let batch = match resolve_host_ipv4_batch(name_ptr, false, true) {
+        Ok(b) if b.count > 0 => b,
+        Ok(_) => {
+            set_last_error(WSAHOST_NOT_FOUND);
+            return 0;
+        }
+        Err(code) => {
+            set_last_error(code);
+            return 0;
+        }
+    };
+
+    let tid = rt::tid();
+    let existing = kernel(|_| HOSTENT_SLOTS.lock().get(&tid).copied());
+    let block = match existing {
+        Some(ptr) => ptr,
+        None => {
+            let ptr = rt::alloc(HOSTENT_BLOCK_BYTES, true);
+            if ptr == 0 {
+                set_last_error(WSAEFAULT);
+                return 0;
+            }
+            kernel(|_| {
+                HOSTENT_SLOTS.lock().insert(tid, ptr);
+            });
+            ptr
+        }
+    };
+
+    // Layout inside the 512-byte per-thread HostEnt block:
+    // +0..32:    HostEnt
+    // +32..288:  canonical name (up to 255 bytes + NUL)
+    // +288..296: h_aliases [NULL]
+    // +296..432: h_addr_list [ptr0, ptr1, ..., NULL] (up to 16 entries + NULL)
+    // +432..496: IPv4 4-byte slots (up to 16 entries)
+    let name_va = block + 32;
+    let aliases_va = block + 288;
+    let addr_list_va = block + 296;
+    let addr_data_va = block + 432;
+
+    write_ansi(batch.canon_str(), name_va, MAX_CANON_BYTES as u32);
+    put(aliases_va, 0u64);
+    let count = batch.count.min(MAX_RESOLVED_ADDRS);
+    for (i, ip) in batch.v4.iter().take(count).enumerate() {
+        let slot_va = addr_data_va + (i as u64) * 4;
+        put(slot_va, *ip);
+        put(addr_list_va + (i as u64) * 8, slot_va);
+    }
+    put(addr_list_va + (count as u64) * 8, 0u64);
+    put(
+        block,
+        HostEnt {
+            h_name: name_va,
+            h_aliases: aliases_va,
+            h_addrtype: AF_INET as i16,
+            h_length: 4,
+            _pad: 0,
+            h_addr_list: addr_list_va,
+        },
+    );
+    set_last_error(0);
+    block
+}
+
+pub(crate) fn gethostbyaddr(_addr: u64, _len: i32, _kind: i32) -> u64 {
+    set_last_error(WSAHOST_NOT_FOUND);
+    0
+}
+
+pub(crate) fn gethostname(name_out: u64, name_len: i32) -> i32 {
+    if name_out == 0 || name_len < 9 {
+        return fail_i32(WSAEFAULT);
+    }
+    if copy(name_out, b"AluminOS\0") {
+        set_last_error(0);
+        0
+    } else {
+        fail_i32(WSAEFAULT)
+    }
+}
+
+pub(crate) fn inet_addr(src: u64) -> u32 {
+    if src == 0 {
+        return INADDR_NONE;
+    }
+    kernel(|_| ansi(src).map_or(INADDR_NONE, |s| win_inet_addr(&s)))
+}
+
+pub(crate) fn inet_ntoa(ip: u32) -> u64 {
+    let tid = rt::tid();
+    kernel(|_| {
+        let text = win_inet_ntoa(ip);
+        rt::address_string(tid, &text)
+    })
+}
+
+pub(crate) fn inet_pton(family: i32, src: u64, dst: u64) -> i32 {
+    if src == 0 || dst == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let text = ansi(src).ok_or(WSAEFAULT)?;
+        match win_inet_pton(family, &text)? {
+            Some(ParsedAddr::V4(bytes)) => {
+                if !put(dst, bytes) {
+                    return Err(WSAEFAULT);
+                }
+                Ok(1)
+            }
+            Some(ParsedAddr::V6(bytes)) => {
+                if !put(dst, bytes) {
+                    return Err(WSAEFAULT);
+                }
+                Ok(1)
+            }
+            None => Ok(0),
+        }
+    });
+    match res {
+        Ok(v) => v,
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn InetPtonW(family: i32, src: u64, dst: u64) -> i32 {
+    if src == 0 || dst == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let text = wide(src).ok_or(WSAEFAULT)?;
+        match win_inet_pton(family, &text)? {
+            Some(ParsedAddr::V4(bytes)) => {
+                if !put(dst, bytes) {
+                    return Err(WSAEFAULT);
+                }
+                Ok(1)
+            }
+            Some(ParsedAddr::V6(bytes)) => {
+                if !put(dst, bytes) {
+                    return Err(WSAEFAULT);
+                }
+                Ok(1)
+            }
+            None => Ok(0),
+        }
+    });
+    match res {
+        Ok(v) => v,
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn inet_ntop(family: i32, src: u64, dst: u64, size: usize) -> u64 {
+    if src == 0 || dst == 0 {
+        set_last_error(WSAEFAULT);
+        return 0;
+    }
+    let res = kernel(|_| {
+        let mut raw = [0u8; 16];
+        let needed = match family {
+            AF_INET => 4,
+            AF_INET6 => 16,
+            _ => return Err(WSAEAFNOSUPPORT),
+        };
+        if !read_bytes(src, &mut raw[..needed]) {
+            return Err(WSAEFAULT);
+        }
+        let text = win_inet_ntop(family, &raw[..needed])?;
+        if size <= text.len() {
+            return Err(WSAEINVAL);
+        }
+        if !copy(dst, text.as_bytes()) || !put(dst.wrapping_add(text.len() as u64), 0u8) {
+            return Err(WSAEFAULT);
+        }
+        Ok::<_, i32>(dst)
+    });
+    match res {
+        Ok(ptr) => ptr,
+        Err(code) => {
+            set_last_error(code);
+            0
+        }
+    }
+}
+
+pub(crate) fn InetNtopW(family: i32, src: u64, dst: u64, size_wchars: usize) -> u64 {
+    if src == 0 || dst == 0 {
+        set_last_error(WSAEFAULT);
+        return 0;
+    }
+    let res = kernel(|_| {
+        let mut raw = [0u8; 16];
+        let needed = match family {
+            AF_INET => 4,
+            AF_INET6 => 16,
+            _ => return Err(WSAEAFNOSUPPORT),
+        };
+        if !read_bytes(src, &mut raw[..needed]) {
+            return Err(WSAEFAULT);
+        }
+        let text = win_inet_ntop(family, &raw[..needed])?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if size_wchars <= units.len() {
+            return Err(WSAEINVAL);
+        }
+        if !copy(dst, &units) || !put(dst.wrapping_add((units.len() * 2) as u64), 0u16) {
+            return Err(WSAEFAULT);
+        }
+        Ok::<_, i32>(dst)
+    });
+    match res {
+        Ok(ptr) => ptr,
+        Err(code) => {
+            set_last_error(code);
+            0
+        }
+    }
+}
+
+pub(crate) fn WSAAddressToStringW(
+    addr: u64,
+    addr_len: u32,
+    _proto: u64,
+    out: u64,
+    out_len: u64,
+) -> i32 {
+    if out_len == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let cap = get::<u32>(out_len).ok_or(WSAEFAULT)?;
+        if addr == 0 || addr_len < 2 {
+            return Err(WSAEFAULT);
+        }
+        let family = get::<u16>(addr).ok_or(WSAEFAULT)? as i32;
+        let text = match family {
+            AF_INET => {
+                if addr_len < 16 {
+                    return Err(WSAEFAULT);
+                }
+                let s4 = get::<SockAddrIn>(addr).ok_or(WSAEFAULT)?;
+                let ip = format_ipv4(s4.sin_addr);
+                if s4.port() == 0 {
+                    ip
+                } else {
+                    format!("{ip}:{}", s4.port())
+                }
+            }
+            AF_INET6 => {
+                if addr_len < 28 {
+                    return Err(WSAEFAULT);
+                }
+                let s6 = get::<SockAddrIn6>(addr).ok_or(WSAEFAULT)?;
+                let ip = format_ipv6(s6.sin6_addr);
+                if s6.port() == 0 {
+                    ip
+                } else {
+                    format!("[{ip}]:{}", s6.port())
+                }
+            }
+            _ => return Err(WSAEAFNOSUPPORT),
+        };
+        let req = write_text(&text, 0, 0);
+        put(out_len, req);
+        if out == 0 || cap < req {
+            return Err(WSAEFAULT);
+        }
+        write_text(&text, out, cap);
+        Ok::<_, i32>(())
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSAStringToAddressW(
+    str_ptr: u64,
+    af: i32,
+    _proto: u64,
+    addr: u64,
+    addr_len: u64,
+) -> i32 {
+    if str_ptr == 0 || addr_len == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let text = wide(str_ptr).ok_or(WSAEFAULT)?;
+        let cap = get::<i32>(addr_len).ok_or(WSAEFAULT)?;
+        match af {
+            AF_INET => {
+                let (host, port) = match text.split_once(':') {
+                    Some((h, p)) => (h, p.parse::<u16>().map_err(|_| WSAEINVAL)?),
+                    None => (text.as_str(), 0),
+                };
+                let ip = parse_ipv4(host).ok_or(WSAEINVAL)?;
+                if addr == 0 || cap < 16 {
+                    put(addr_len, 16i32);
+                    return Err(WSAEFAULT);
+                }
+                put(addr, SockAddrIn::new(ip, port));
+                put(addr_len, 16i32);
+                Ok(())
+            }
+            AF_INET6 => {
+                let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+                    let (h, tail) = rest.split_once(']').ok_or(WSAEINVAL)?;
+                    let port = if let Some(p) = tail.strip_prefix(':') {
+                        p.parse::<u16>().map_err(|_| WSAEINVAL)?
+                    } else if tail.is_empty() {
+                        0
+                    } else {
+                        return Err(WSAEINVAL);
+                    };
+                    (h, port)
+                } else {
+                    (text.as_str(), 0)
+                };
+                let ip6 = parse_ipv6(host).ok_or(WSAEINVAL)?;
+                if addr == 0 || cap < 28 {
+                    put(addr_len, 28i32);
+                    return Err(WSAEFAULT);
+                }
+                put(addr, SockAddrIn6::new(ip6, port, 0, 0));
+                put(addr_len, 28i32);
+                Ok(())
+            }
+            _ => Err(WSAEAFNOSUPPORT),
+        }
+    });
+    match res {
+        Ok(()) => {
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSAGetOverlappedResult(
+    _sock: u64,
+    overlapped: u64,
+    transferred: u64,
+    _wait: u32,
+    flags_out: u64,
+) -> u32 {
+    if overlapped == 0 {
+        set_last_error(WSAEFAULT);
+        return 0;
+    }
+    if transferred != 0 {
+        put(transferred, get::<u64>(overlapped + 8).unwrap_or(0) as u32);
+    }
+    if flags_out != 0 {
+        put(flags_out, 0u32);
+    }
+    set_last_error(0);
+    1
+}
+
+pub(crate) fn WSADuplicateSocketW(_sock: u64, _pid: u32, _info: u64) -> i32 {
+    fail_i32(WSAEOPNOTSUPP)
+}
+
+pub(crate) fn WSADuplicateSocketA(_sock: u64, _pid: u32, _info: u64) -> i32 {
+    fail_i32(WSAEOPNOTSUPP)
+}
+
+pub(crate) fn WSACreateEvent() -> u64 {
+    let h = rt::event(0, 0, 1); // manual-reset, initially non-signaled
+    if h == 0 {
+        set_last_error(WSAEINVAL);
+    } else {
+        set_last_error(0);
+    }
+    h
+}
+
+pub(crate) fn WSACloseEvent(event: u64) -> i32 {
+    if event == 0 {
+        set_last_error(WSAEINVAL);
+        return 0;
+    }
+    kernel(|_| rt::close_sync_handle(event));
+    set_last_error(0);
+    1
+}
+
+pub(crate) fn WSAEventSelect(sock: u64, event: u64, network_events: i32) -> i32 {
+    const FD_READ: i32 = 1 << 0;
+    const FD_WRITE: i32 = 1 << 1;
+    const FD_ACCEPT: i32 = 1 << 3;
+    let res = kernel(|_| {
+        let mut table = SOCKETS.lock();
+        let Some(entry) = table.get_mut(&sock) else {
+            return Err(WSAENOTSOCK);
+        };
+        if network_events != 0 {
+            entry.options.non_blocking = true;
+        }
+        let ready = ((network_events & (FD_READ | FD_ACCEPT)) != 0 && is_socket_readable(entry))
+            || ((network_events & FD_WRITE) != 0 && is_socket_writable(entry));
+        Ok(ready)
+    });
+    match res {
+        Ok(ready) => {
+            if event != 0 {
+                if ready {
+                    let _ = rt::set_event(event);
+                } else {
+                    let _ = rt::reset_event(event);
+                }
+            }
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSAEnumNetworkEvents(sock: u64, event: u64, out_events: u64) -> i32 {
+    const FD_READ: i32 = 1 << 0;
+    const FD_WRITE: i32 = 1 << 1;
+    const FD_CLOSE: i32 = 1 << 5;
+    if out_events == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let res = kernel(|_| {
+        let table = SOCKETS.lock();
+        let Some(entry) = table.get(&sock) else {
+            return Err(WSAENOTSOCK);
+        };
+        let mut mask = 0i32;
+        if is_socket_readable(entry) {
+            mask |= FD_READ;
+        }
+        if is_socket_writable(entry) {
+            mask |= FD_WRITE;
+        }
+        if matches!(
+            entry.transport,
+            SocketTransport::NativeTcp { peer_eof: true, .. }
+                | SocketTransport::LoopbackTcp { peer_eof: true, .. }
+        ) {
+            mask |= FD_CLOSE;
+        }
+        Ok(mask)
+    });
+    match res {
+        Ok(mask) => {
+            put(out_events, [0i32; 11]);
+            put(out_events, mask);
+            if event != 0 {
+                let _ = rt::reset_event(event);
+            }
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSAConnect(
+    sock: u64,
+    name: u64,
+    namelen: i32,
+    _caller_data: u64,
+    _callee_data: u64,
+    _sqos: u64,
+    _gqos: u64,
+) -> i32 {
+    connect(sock, name, namelen)
+}
+
+pub(crate) fn WSAAccept(
+    sock: u64,
+    addr: u64,
+    addrlen: u64,
+    _cond: u64,
+    _callback_data: u64,
+) -> u64 {
+    accept(sock, addr, addrlen)
+}
+
+pub(crate) fn getservbyname(_name: u64, _proto: u64) -> u64 {
+    set_last_error(WSAHOST_NOT_FOUND);
+    0
+}
+
+pub(crate) fn getservbyport(_port: i32, _proto: u64) -> u64 {
+    set_last_error(WSAHOST_NOT_FOUND);
+    0
+}
+}
+
+// ---------------------------------------------------------------------------
+// Symbol resolver for `ws2_32.dll` / `wsock32.dll`
+// ---------------------------------------------------------------------------
+
+pub(crate) fn resolve_winsock_symbol(dll: &str, name: &str) -> Option<u64> {
+    let base = dll
+        .strip_suffix(".dll")
+        .or_else(|| dll.strip_suffix(".DLL"))
+        .unwrap_or(dll);
+    if !base.eq_ignore_ascii_case("ws2_32") && !base.eq_ignore_ascii_case("wsock32") {
+        return None;
+    }
+    let ptr: *const () = match name {
+        "WSAStartup" => WSAStartup as *const (),
+        "WSACleanup" => WSACleanup as *const (),
+        "WSAGetLastError" => WSAGetLastError as *const (),
+        "WSASetLastError" => WSASetLastError as *const (),
+        "socket" => socket as *const (),
+        "WSASocketA" => WSASocketA as *const (),
+        "WSASocketW" => WSASocketW as *const (),
+        "closesocket" => closesocket as *const (),
+        "shutdown" => shutdown as *const (),
+        "connect" => connect as *const (),
+        "bind" => bind as *const (),
+        "listen" => listen as *const (),
+        "accept" => accept as *const (),
+        "send" => send as *const (),
+        "recv" => recv as *const (),
+        "WSASend" => WSASend as *const (),
+        "WSARecv" => WSARecv as *const (),
+        "sendto" => sendto as *const (),
+        "recvfrom" => recvfrom as *const (),
+        "WSASendTo" => WSASendTo as *const (),
+        "WSARecvFrom" => WSARecvFrom as *const (),
+        "WSASendDisconnect" => WSASendDisconnect as *const (),
+        "select" => select as *const (),
+        "__WSAFDIsSet" => __WSAFDIsSet as *const (),
+        "WSAPoll" => WSAPoll as *const (),
+        "getsockopt" => getsockopt as *const (),
+        "setsockopt" => setsockopt as *const (),
+        "ioctlsocket" => ioctlsocket as *const (),
+        "WSAIoctl" => WSAIoctl as *const (),
+        "getsockname" => getsockname as *const (),
+        "getpeername" => getpeername as *const (),
+        "getaddrinfo" | "GetAddrInfoA" => getaddrinfo as *const (),
+        "freeaddrinfo" | "FreeAddrInfoA" => freeaddrinfo as *const (),
+        "GetAddrInfoW" => GetAddrInfoW as *const (),
+        "FreeAddrInfoW" => FreeAddrInfoW as *const (),
+        "getnameinfo" => getnameinfo as *const (),
+        "GetNameInfoW" => GetNameInfoW as *const (),
+        "gethostbyname" => gethostbyname as *const (),
+        "gethostbyaddr" => gethostbyaddr as *const (),
+        "gethostname" => gethostname as *const (),
+        "inet_addr" => inet_addr as *const (),
+        "inet_ntoa" => inet_ntoa as *const (),
+        "inet_pton" | "InetPtonA" => inet_pton as *const (),
+        "InetPtonW" => InetPtonW as *const (),
+        "inet_ntop" | "InetNtopA" => inet_ntop as *const (),
+        "InetNtopW" => InetNtopW as *const (),
+        "htons" => htons as *const (),
+        "htonl" => htonl as *const (),
+        "ntohs" => ntohs as *const (),
+        "ntohl" => ntohl as *const (),
+        "WSAAddressToStringW" => WSAAddressToStringW as *const (),
+        "WSAStringToAddressW" => WSAStringToAddressW as *const (),
+        "WSAGetOverlappedResult" => WSAGetOverlappedResult as *const (),
+        "WSADuplicateSocketW" => WSADuplicateSocketW as *const (),
+        "WSADuplicateSocketA" => WSADuplicateSocketA as *const (),
+        "WSACreateEvent" => WSACreateEvent as *const (),
+        "WSACloseEvent" => WSACloseEvent as *const (),
+        "WSAEventSelect" => WSAEventSelect as *const (),
+        "WSAEnumNetworkEvents" => WSAEnumNetworkEvents as *const (),
+        "WSAConnect" => WSAConnect as *const (),
+        "WSAAccept" => WSAAccept as *const (),
+        "getservbyname" => getservbyname as *const (),
+        "getservbyport" => getservbyport as *const (),
+        _ => return None,
+    };
+    Some(ptr as u64)
+}

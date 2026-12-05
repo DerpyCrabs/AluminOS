@@ -6,6 +6,7 @@ use aluminos_scheduler::{Scheduler, Thread};
 use core::{ptr, sync::atomic::{AtomicPtr, AtomicU64, Ordering}};
 type Local = Scheduler<'static, ClockIrq<'static>>;
 const SLICE_NS:u64=5_000_000;
+const SOLO_SLICE_NS:u64=100_000_000;
 static HOMES:[AtomicPtr<Local>;64]=[const {AtomicPtr::new(ptr::null_mut())};64];
 static PREEMPTIONS:[AtomicU64;64]=[const {AtomicU64::new(0)};64];
 static HOOKS:arch::preemption::Hooks=arch::preemption::Hooks {prepare,suspend,finish};
@@ -54,14 +55,20 @@ pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
     if let Some(cpu)=arch::runtime::current_cpu_index() {
         arch::runtime::sync_cpu_power_profile(cpu);
     }
-    if current().is_none() {return;}
+    let Some(scheduler)=current() else {return;};
     if crate::ux_trace::scanout_started() {
-        let task=current().expect("retained scheduler").current_id().get();
+        let task=scheduler.current_id().get();
         if crate::ux_trace::PAINT_TASK.contains(task) {
             crate::ux_trace::record(host.now_ns(),38,0,task,u64::from(running));
         }
     }
-    let deadline=running.then(||host.now_ns().checked_add(SLICE_NS).expect("scheduler deadline"));
+    let deadline=if running {
+        let now=host.now_ns();
+        Some(scheduler.preemption_deadline(now,SLICE_NS,SOLO_SLICE_NS)
+            .unwrap_or_else(||now.checked_add(SLICE_NS).expect("scheduler deadline")))
+    } else {
+        None
+    };
     host.scheduler_deadline(deadline).expect("scheduler timer ownership");
 }
 

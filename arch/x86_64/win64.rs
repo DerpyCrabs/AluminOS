@@ -238,6 +238,44 @@ pub fn is_supported() -> bool {
     true
 }
 
+pub fn processor_feature_present(feature: u32) -> bool {
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+    let leaf7 = if max_leaf >= 7 {
+        core::arch::x86_64::__cpuid_count(7, 0)
+    } else {
+        core::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 }
+    };
+    let ext_max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    let leaf81 = if ext_max >= 0x8000_0001 {
+        core::arch::x86_64::__cpuid(0x8000_0001)
+    } else {
+        core::arch::x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 }
+    };
+    match feature {
+        3 => (leaf1.edx & (1 << 23)) != 0,
+        6 => (leaf1.edx & (1 << 25)) != 0,
+        8 => (leaf1.edx & (1 << 4)) != 0,
+        9 => (leaf1.edx & (1 << 6)) != 0,
+        10 => (leaf1.edx & (1 << 26)) != 0,
+        12 => (leaf81.edx & (1 << 20)) != 0,
+        13 => (leaf1.ecx & (1 << 0)) != 0,
+        14 => (leaf1.ecx & (1 << 13)) != 0,
+        17 => (leaf1.ecx & (1 << 26)) != 0,
+        22 => (leaf7.ebx & (1 << 0)) != 0,
+        23 => true,
+        28 => (leaf1.ecx & (1 << 28)) != 0,
+        32 => (leaf81.edx & (1 << 27)) != 0,
+        36 => (leaf1.ecx & (1 << 9)) != 0,
+        37 => (leaf1.ecx & (1 << 19)) != 0,
+        38 => (leaf1.ecx & (1 << 20)) != 0,
+        39 => (leaf1.ecx & (1 << 28)) != 0,
+        40 => (leaf7.ebx & (1 << 5)) != 0,
+        41 => (leaf7.ebx & (1 << 16)) != 0,
+        _ => false,
+    }
+}
+
 /// # Safety
 /// Enter with kernel GS, a valid Win64 target and an exclusive initialized TEB.
 /// The target must preserve the bridge slot at offset 0x38.
@@ -305,6 +343,16 @@ pub unsafe fn with_kernel_gs<R>(f: impl FnOnce(u64) -> R) -> R {
 #[cfg(not(test))]
 core::arch::global_asm!(r#"
 .text
+.global aluminos_x86_win64_db_entry
+aluminos_x86_win64_db_entry:
+    bt qword ptr [rsp], 63
+    jnc .Ldb_guest
+    test qword ptr [rsp+16], 0x100
+    jz aluminos_x86_db_fatal
+    and qword ptr [rsp+16], -0x101
+    iretq
+.Ldb_guest:
+    push 0x7fff0001
 .global aluminos_x86_win64_pf_entry
 aluminos_x86_win64_pf_entry:
     push r15
@@ -426,9 +474,16 @@ aluminos_x86_win64_pf_entry:
     pop r13
     pop r14
     pop r15
-    jz aluminos_x86_pf_fatal
+    jz .Lpf_or_db_fatal
     add rsp,8
     iretq
+.Lpf_or_db_fatal:
+    cmp qword ptr [rsp], 0x7fff0001
+    je .Ldb_fatal
+    jmp aluminos_x86_pf_fatal
+.Ldb_fatal:
+    add rsp,8
+    jmp aluminos_x86_db_fatal
 .section .rodata
 .balign 4
 .Lpf_mxcsr:

@@ -251,7 +251,15 @@ mod hardware {
             jmp aluminos_x86_exception_common
         .endm
         exception aluminos_x86_de, 256, 0
-        exception aluminos_x86_db, 1, 0
+        .global aluminos_x86_db
+    aluminos_x86_db:
+        cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
+        jne aluminos_x86_win64_db_entry
+        .global aluminos_x86_db_fatal
+    aluminos_x86_db_fatal:
+        push 0
+        push 1
+        jmp aluminos_x86_exception_common
         exception aluminos_x86_bp, 3, 0
         exception aluminos_x86_of, 4, 0
         exception aluminos_x86_br, 5, 0

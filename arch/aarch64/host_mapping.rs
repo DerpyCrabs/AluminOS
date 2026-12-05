@@ -7,8 +7,14 @@ impl HostMappings {
     pub(crate) fn reserve(&self, bytes: u64, alignment: u64) -> Result<OwnedReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.reserve(bytes, alignment).map_err(Error::OwnedMemory)
     }
+    pub(crate) fn reserve_at(&self, _address: u64, _bytes: u64) -> Result<OwnedReservation, Error> {
+        Err(Error::OwnedMemory("exact reservation unsupported".into()))
+    }
     pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, pages).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
+        self.commit(owner, offset, pages)
     }
     pub(crate) fn protect_reservation(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess) -> Result<(), Error> {
         let _ = (owner, offset, bytes, access);

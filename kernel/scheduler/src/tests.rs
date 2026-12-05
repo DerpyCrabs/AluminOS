@@ -73,9 +73,13 @@ fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
         domain: None,
     }))
 }
+fn make_test_scheduler(capacity: usize) -> Pin<Box<Scheduler<'static, TestHost>>> {
+    unsafe { Scheduler::new(TestHost { depth: Rc::new(Cell::new(0)) }, capacity).unwrap() }
+}
+
 #[test]
 fn preemption_admission_is_task_local_and_excludes_dispatcher_and_nested_tail() {
-    let scheduler=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},2).unwrap()};
+    let scheduler = make_test_scheduler(2);
     let drops=Rc::new(Cell::new(0));
     scheduler.locked(|c| {
         c.slots[0]=slot(State::Running,&drops);
@@ -558,4 +562,31 @@ fn task_cpu_clock_excludes_waits_between_dispatches() {
     time.started_ns = 6000;
     clock.start(&time);
     assert_eq!(clock.read(|| 6005), 25);
+}
+
+#[test]
+fn preemption_deadline_extends_solo_quantum_and_respects_peers_and_waiters() {
+    let scheduler = make_test_scheduler(4);
+    let drops = Rc::new(Cell::new(0));
+    let token = WaitToken::new().unwrap();
+    // Solo running task gets the extended solo quantum.
+    scheduler.locked(|c| {
+        c.slots[0] = slot(State::Running, &drops);
+        c.current = Some(0);
+    });
+    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(101_000));
+    // A timed waiter sooner than solo_slice clamps the deadline to the waiter.
+    scheduler.locked(|c| {
+        c.slots[1] = slot(State::Waiting(token.0, Some(25_000)), &drops);
+    });
+    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(25_000));
+    // An already-expired waiter or Ready peer restores the short busy slice.
+    scheduler.locked(|c| {
+        c.slots[1] = slot(State::Waiting(token.0, Some(900)), &drops);
+    });
+    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(6_000));
+    scheduler.locked(|c| {
+        c.slots[1] = slot(State::Ready, &drops);
+    });
+    assert_eq!(scheduler.preemption_deadline(1_000, 5_000, 100_000), Some(6_000));
 }

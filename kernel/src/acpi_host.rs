@@ -977,6 +977,13 @@ pub(crate) mod native {
         pub(crate) fn failure(&self) -> Option<AllocationFailure> { self.state.lock().failure }
         pub(crate) fn live_allocations(&self) -> usize { self.state.lock().allocations.len() }
     }
+    fn is_recoverable_mapping_oom(error: &crate::arch::runtime::Error) -> bool {
+        matches!(
+            error,
+            crate::arch::runtime::Error::OwnedMemory(inner)
+                if crate::arch::memory::is_recoverable_table_growth(inner)
+        )
+    }
     /// Only the successful Host claim path can construct this affine authority.
     pub(crate) struct FunctionToken(NonZeroUsize);
     pub struct BootstrapHost {
@@ -1182,6 +1189,11 @@ pub(crate) mod native {
             // table failures already poison the independently owned service.
             self.active.reserve(bytes, alignment).map_err(|_| HostError::Denied)
         }
+        pub fn reserve_owned_at(&self, address: u64, bytes: u64) -> Result<crate::arch::memory::owned::OwnedReservation> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.reserve_at(address, bytes).map_err(|_| HostError::Denied)
+        }
         pub fn commit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, pages: crate::frame_owner::Pages<'static>) -> Result<()> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
@@ -1190,8 +1202,28 @@ pub(crate) mod native {
                 let (used, cap) = self.active.table_pages();
                 crate::boot_journal::record_reason(format_args!("commit-owned error={error:?} tables={used}/{cap}"));
                 crate::browser_guest::native_failure(format_args!("commit-owned error={error:?} tables={used}/{cap}"));
-                self.admission.poison();
-                HostError::Denied
+                if is_recoverable_mapping_oom(&error) {
+                    HostError::NoMemory
+                } else {
+                    self.admission.poison();
+                    HostError::Denied
+                }
+            })
+        }
+        pub fn commit_owned_huge(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64, pages: crate::frame_owner::Pages<'static>) -> Result<()> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.commit_huge(owner, offset, pages).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("commit-owned-huge error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("commit-owned-huge error={error:?} tables={used}/{cap}"));
+                if is_recoverable_mapping_oom(&error) {
+                    HostError::NoMemory
+                } else {
+                    self.admission.poison();
+                    HostError::Denied
+                }
             })
         }
         pub fn protect_reserved(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
@@ -1237,9 +1269,13 @@ pub(crate) mod native {
             result.map_err(|error| {
                 let (used, cap) = self.active.table_pages();
                 crate::boot_journal::record_reason(format_args!("owned-map error={error:?} tables={used}/{cap}"));
-                self.admission.poison();
                 crate::browser_guest::native_failure(format_args!("owned-map error={error:?} tables={used}/{cap}"));
-                HostError::Denied
+                if is_recoverable_mapping_oom(&error) {
+                    HostError::NoMemory
+                } else {
+                    self.admission.poison();
+                    HostError::Denied
+                }
             })
         }
         pub fn protect_owned(&self, owner: &mut crate::arch::memory::owned::OwnedMapping,
@@ -1652,7 +1688,10 @@ pub(crate) mod native {
                     let mapping=Mapping::new(VirtRange::new(VirtAddr::new(va.start),va.bytes()).map_err(|_|HostError::Invalid)?,
                         PhysRange::new(PhysAddr::new(physical.start),physical.bytes()).map_err(|_|HostError::Invalid)?,
                         Permissions::ReadWrite,kind).map_err(|_|HostError::Invalid)?;
-                    if unsafe {active.extend(mapping)}.is_err() {self.poisoned=true;return Err(HostError::Mapping);}
+                    if let Err(error) = unsafe {active.extend(mapping)} {
+                        if is_recoverable_mapping_oom(&error) {return Err(HostError::NoMemory);}
+                        self.poisoned=true;return Err(HostError::Mapping);
+                    }
                     self.maps[*slot]=Some(CachedMap{physical:pages,virtual_start:m.virtual_start,kind});
                     self.next_va=va.end;
                 }
@@ -1687,7 +1726,10 @@ pub(crate) mod native {
                 )
                 .map_err(|_| HostError::Invalid)?;
                 let result=unsafe { active.extend(mapping) };
-                if result.is_err() {
+                if let Err(error) = result {
+                    if offset == 0 && is_recoverable_mapping_oom(&error) {
+                        return Err(HostError::NoMemory);
+                    }
                     self.poisoned = true;
                     return Err(HostError::Mapping);
                 }

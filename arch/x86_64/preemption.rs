@@ -30,6 +30,11 @@ static ALUMINOS_PREEMPT_HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null
 static XSAVE_SIZE: AtomicU32 = AtomicU32::new(0);
 static XSAVE_MASK_LO: AtomicU32 = AtomicU32::new(0);
 static XSAVE_MASK_HI: AtomicU32 = AtomicU32::new(0);
+static LAST_WIN64_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn last_win64_rip() -> u64 {
+    LAST_WIN64_RIP.load(Ordering::Relaxed)
+}
 
 /// # Safety
 /// Permanent non-unwinding callbacks authenticate the current home scheduler.
@@ -120,6 +125,8 @@ aluminos_preempt_tail_x86:
     mov r14,rax
     test rax,rax
     jz 10f
+    mov rcx,[rsp+120]
+    mov [rip + {last_win64_rip}],rcx
     call aluminos_win64_kernel_gs
 10: mov r12,rsp
     mov ecx, dword ptr [rip + {xsave_size}]
@@ -198,4 +205,5 @@ aluminos_preempt_mxcsr:
     xsave_size = sym XSAVE_SIZE,
     xsave_lo = sym XSAVE_MASK_LO,
     xsave_hi = sym XSAVE_MASK_HI,
+    last_win64_rip = sym LAST_WIN64_RIP,
 );

@@ -9,6 +9,7 @@ use crate::win64_cp2077::{
 };
 use crate::win64_runtime::cp2077 as rt;
 use crate::win64_sync_once::{CreateWaitableTimerExW, OpenEventW, SetWaitableTimer};
+use crate::win64_sysinfo_fs::{LockFile, UnlockFile};
 use crate::win64_winhttp;
 use alloc::{format, string::String, vec::Vec};
 use aluminos_win64::geekbench_abi::GeekbenchApi;
@@ -24,13 +25,13 @@ const HIGH_PERF_GUID: [u8; 16] = [
 ];
 
 static EXEC_STATE: AtomicU32 = AtomicU32::new(0x8000_0000);
-static NEXT_JOB_HANDLE: AtomicU64 = AtomicU64::new(0x4500_0001);
+static NEXT_JOB_HANDLE: AtomicU64 = AtomicU64::new(0x3500_0004);
 static NEXT_WAIT_HANDLE: AtomicU64 = AtomicU64::new(0x4510_0001);
 static PROCESS_START_FILETIME: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_process_state() {
     EXEC_STATE.store(0x8000_0000, Ordering::Release);
-    NEXT_JOB_HANDLE.store(0x4500_0001, Ordering::Release);
+    NEXT_JOB_HANDLE.store(0x3500_0004, Ordering::Release);
     NEXT_WAIT_HANDLE.store(0x4510_0001, Ordering::Release);
     PROCESS_START_FILETIME.store(0, Ordering::Release);
 }
@@ -803,14 +804,6 @@ fn FlushViewOfFile(_base: u64, _bytes: usize) -> u32 {
     1
 }
 
-fn LockFile(_h: u64, _off_lo: u32, _off_hi: u32, _len_lo: u32, _len_hi: u32) -> u32 {
-    1
-}
-
-fn UnlockFile(_h: u64, _off_lo: u32, _off_hi: u32, _len_lo: u32, _len_hi: u32) -> u32 {
-    1
-}
-
 fn NeedCurrentDirectoryForExePathW(_exe: u64) -> u32 {
     1
 }
@@ -1062,8 +1055,12 @@ fn CreateNamedPipeA(
     _timeout: u32,
     _sec: u64,
 ) -> u64 {
-    fail(50);
-    u64::MAX
+    let h = rt::event(0, 0, 1);
+    if h == 0 {
+        fail(8);
+        return u64::MAX;
+    }
+    h
 }
 
 fn CreateNamedPipeW(
@@ -1076,12 +1073,24 @@ fn CreateNamedPipeW(
     _timeout: u32,
     _sec: u64,
 ) -> u64 {
-    fail(50);
-    u64::MAX
+    let h = rt::event(0, 0, 1);
+    if h == 0 {
+        fail(8);
+        return u64::MAX;
+    }
+    h
 }
 
-fn ConnectNamedPipe(_pipe: u64, _overlapped: u64) -> u32 {
-    fail(50)
+fn ConnectNamedPipe(pipe: u64, overlapped: u64) -> u32 {
+    if pipe == 0 || pipe == u64::MAX {
+        return fail(6); // ERROR_INVALID_HANDLE
+    }
+    if overlapped != 0 {
+        // Standard overlapped named-pipe listener semantics: pending until a client connects.
+        return fail(997); // ERROR_IO_PENDING
+    }
+    let _ = rt::wait_single(pipe, u32::MAX);
+    fail(109) // ERROR_BROKEN_PIPE
 }
 
 fn GetNamedPipeHandleStateA(
@@ -1145,125 +1154,21 @@ fn RegConnectRegistryW(_machine: u64, _key: u64, result: u64) -> u32 {
     2
 }
 
-fn RegCreateKeyExA(
-    _key: u64,
-    _sub: u64,
-    _reserved: u32,
-    _class: u64,
-    _opts: u32,
-    _sam: u32,
-    _sec: u64,
-    result: u64,
-    _disp: u64,
-) -> u32 {
-    put(result, 0u64);
-    5
-}
-
-fn RegCreateKeyExW(
-    _key: u64,
-    _sub: u64,
-    _reserved: u32,
-    _class: u64,
-    _opts: u32,
-    _sam: u32,
-    _sec: u64,
-    result: u64,
-    _disp: u64,
-) -> u32 {
-    put(result, 0u64);
-    5
-}
-
-fn RegCreateKeyW(_key: u64, _sub: u64, result: u64) -> u32 {
-    put(result, 0u64);
-    5
-}
-
-fn RegDeleteKeyExW(_key: u64, _sub: u64, _sam: u32, _reserved: u32) -> u32 {
-    2
-}
-
-fn RegDeleteKeyW(_key: u64, _sub: u64) -> u32 {
-    2
-}
-
-fn RegDeleteValueW(_key: u64, _val: u64) -> u32 {
-    2
-}
-
-fn RegEnumKeyExW(
-    _key: u64,
-    _idx: u32,
-    _name: u64,
-    _name_len: u64,
-    _reserved: u64,
-    _class: u64,
-    _class_len: u64,
-    _last_write: u64,
-) -> u32 {
-    259 // ERROR_NO_MORE_ITEMS
-}
-
-fn RegEnumValueW(
-    _key: u64,
-    _idx: u32,
-    _name: u64,
-    _name_len: u64,
-    _reserved: u64,
-    _kind: u64,
-    _data: u64,
-    _data_len: u64,
-) -> u32 {
-    259 // ERROR_NO_MORE_ITEMS
-}
-
-fn RegFlushKey(_key: u64) -> u32 {
-    0
-}
-
 fn RegLoadKeyW(_key: u64, _sub: u64, _file: u64) -> u32 {
     5
-}
-
-fn RegQueryInfoKeyW(
-    _key: u64,
-    _class: u64,
-    _class_len: u64,
-    _reserved: u64,
-    subkeys: u64,
-    max_subkey: u64,
-    max_class: u64,
-    values: u64,
-    max_val_name: u64,
-    max_val_len: u64,
-    sec_len: u64,
-    last_write: u64,
-) -> u32 {
-    for out in [subkeys, max_subkey, max_class, values, max_val_name, max_val_len, sec_len] {
-        put(out, 0u32);
-    }
-    put(last_write, 0u64);
-    2
 }
 
 fn RegSaveKeyW(_key: u64, _file: u64, _sec: u64) -> u32 {
     5
 }
 
-fn RegSetValueExA(_key: u64, _name: u64, _reserved: u32, _kind: u32, _data: u64, _cb: u32) -> u32 {
-    5
-}
-
-fn RegSetValueExW(_key: u64, _name: u64, _reserved: u32, _kind: u32, _data: u64, _cb: u32) -> u32 {
-    5
-}
-
 fn OpenProcessToken(_proc: u64, _access: u32, out_token: u64) -> u32 {
+    static NEXT_TOKEN_HANDLE: AtomicU64 = AtomicU64::new(0x3600_0004);
     if out_token == 0 {
         return fail(87);
     }
-    put(out_token, 0x4600_0001u64);
+    let h = NEXT_TOKEN_HANDLE.fetch_add(4, Ordering::Relaxed);
+    put(out_token, h);
     1
 }
 
@@ -1297,27 +1202,41 @@ fn AdjustTokenPrivileges(
 }
 
 fn AllocateAndInitializeSid(
-    _auth: u64,
+    auth: u64,
     count: u8,
     s0: u32,
-    _s1: u32,
-    _s2: u32,
-    _s3: u32,
-    _s4: u32,
-    _s5: u32,
-    _s6: u32,
-    _s7: u32,
+    s1: u32,
+    s2: u32,
+    s3: u32,
+    s4: u32,
+    s5: u32,
+    s6: u32,
+    s7: u32,
     sid_out: u64,
 ) -> u32 {
     if sid_out == 0 {
         return fail(87);
     }
-    let ptr = rt::alloc(16, true);
+    let n = usize::from(count.min(8));
+    let ptr = rt::alloc(8 + 4 * n, true);
     if ptr == 0 {
         return fail(8);
     }
-    put(ptr, [1u8, count.min(1)]);
-    put(ptr + 8, s0);
+    let mut hdr = [0u8; 8];
+    hdr[0] = 1;
+    hdr[1] = n as u8;
+    if auth >= 0x10000 {
+        for i in 0..6 {
+            hdr[2 + i] = get::<u8>(auth + i as u64).unwrap_or(0);
+        }
+    } else {
+        hdr[7] = 5;
+    }
+    copy(ptr, &hdr);
+    let subs = [s0, s1, s2, s3, s4, s5, s6, s7];
+    for (i, &sub) in subs.iter().take(n).enumerate() {
+        put(ptr + 8 + 4 * i as u64, sub);
+    }
     put(sid_out, ptr);
     1
 }
@@ -1481,6 +1400,11 @@ fn RpcStringFreeA(string_ptr_ptr: u64) -> u32 {
 }
 
 // --- USERENV.dll ---
+fn GetProfileType(flags_out: u64) -> u32 {
+    put(flags_out, 0u32);
+    1
+}
+
 fn GetUserProfileDirectoryW(_token: u64, buf: u64, size_ptr: u64) -> u32 {
     let Some(cap) = get::<u32>(size_ptr) else {
         return fail(87);
@@ -1723,19 +1647,19 @@ fn SetSecurityDescriptorOwner(sd: u64, _owner: u64, _defaulted: u32) -> u32 {
 }
 
 fn GetLengthSid(sid: u64) -> u32 {
-    if sid == 0 {
+    if sid < 0x10000 {
         return 0;
     }
-    let count = u32::from(get::<u8>(sid + 1).unwrap_or(1));
+    let count = u32::from(get::<u8>(sid + 1).unwrap_or(1).min(15));
     8 + 4 * count
 }
 
 fn GetSidSubAuthorityCount(sid: u64) -> u64 {
-    if sid == 0 { 0 } else { sid + 1 }
+    if sid < 0x10000 { 0 } else { sid + 1 }
 }
 
 fn GetSidSubAuthority(sid: u64, idx: u32) -> u64 {
-    if sid == 0 { 0 } else { sid + 8 + 4 * u64::from(idx) }
+    if sid < 0x10000 { 0 } else { sid + 8 + 4 * u64::from(idx) }
 }
 
 fn InitializeAcl(acl: u64, len: u32, rev: u32) -> u32 {
@@ -1753,15 +1677,108 @@ fn AddAccessAllowedAce(_acl: u64, _rev: u32, _mask: u32, _sid: u64) -> u32 {
     1
 }
 
-fn GetTokenInformation(_tok: u64, _class: u32, _buf: u64, _len: u32, ret_len: u64) -> u32 {
-    put(ret_len, 0u32);
-    fail(5)
-}
-
-fn RegEnumValueA(
-    _hkey: u64, _idx: u32, _name: u64, _name_len: u64, _res: u64, _ty: u64, _data: u64, _data_len: u64,
-) -> u32 {
-    259 // ERROR_NO_MORE_ITEMS
+fn GetTokenInformation(_tok: u64, class: u32, buf: u64, len: u32, ret_len: u64) -> u32 {
+    match class {
+        1 | 4 | 5 => {
+            // TokenUser (1): SID_AND_ATTRIBUTES + 12-byte user SID
+            // TokenOwner (4) / TokenPrimaryGroup (5): PSID + 12-byte SID
+            let needed = 28u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122); // ERROR_INSUFFICIENT_BUFFER
+            }
+            put(buf, buf + 16);
+            put(buf + 8, 0u64);
+            let mut sid = [0u8; 12];
+            sid[0] = 1;
+            sid[1] = 1;
+            sid[7] = 5;
+            sid[8..12].copy_from_slice(&1001u32.to_le_bytes());
+            crate::win64_cp2077::copy(buf + 16, &sid);
+            1
+        }
+        2 => {
+            // TokenGroups: GroupCount = 0 (standard unprivileged user)
+            let needed = 8u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, 0u64);
+            1
+        }
+        12 => {
+            // TokenSessionId = 1
+            let needed = 4u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, 1u32);
+            1
+        }
+        18 => {
+            // TokenElevationType = TokenElevationTypeLimited (3)
+            let needed = 4u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, 3u32);
+            1
+        }
+        20 => {
+            // TokenElevation: TokenIsElevated = 0
+            let needed = 4u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, 0u32);
+            1
+        }
+        25 => {
+            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (SID_AND_ATTRIBUTES) + Medium Mandatory Level SID (S-1-16-8192)
+            let needed = 28u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, buf + 16);
+            put(buf + 8, 0x0000_0060u64); // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+            let mut sid = [0u8; 12];
+            sid[0] = 1;
+            sid[1] = 1;
+            sid[7] = 16; // SECURITY_MANDATORY_LABEL_AUTHORITY
+            sid[8..12].copy_from_slice(&0x2000u32.to_le_bytes()); // SECURITY_MANDATORY_MEDIUM_RID
+            crate::win64_cp2077::copy(buf + 16, &sid);
+            1
+        }
+        29 => {
+            // TokenIsAppContainer = 0
+            let needed = 4u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, 0u32);
+            1
+        }
+        31 => {
+            // TokenAppContainerSid: PSID = NULL
+            let needed = 8u32;
+            put(ret_len, needed);
+            if buf == 0 || len < needed {
+                return fail(122);
+            }
+            put(buf, 0u64);
+            1
+        }
+        _ => {
+            put(ret_len, 0u32);
+            fail(50)
+        }
+    }
 }
 
 fn CreateDCA(_driver: u64, _device: u64, _port: u64, _devmode: u64) -> u64 {
@@ -2156,20 +2173,20 @@ pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
         GeekbenchApi::LookupPrivilegeValueW => LookupPrivilegeValueW as *const (),
         GeekbenchApi::OpenProcessToken => OpenProcessToken as *const (),
         GeekbenchApi::RegConnectRegistryW => RegConnectRegistryW as *const (),
-        GeekbenchApi::RegCreateKeyExA => RegCreateKeyExA as *const (),
-        GeekbenchApi::RegCreateKeyExW => RegCreateKeyExW as *const (),
-        GeekbenchApi::RegCreateKeyW => RegCreateKeyW as *const (),
-        GeekbenchApi::RegDeleteKeyExW => RegDeleteKeyExW as *const (),
-        GeekbenchApi::RegDeleteKeyW => RegDeleteKeyW as *const (),
-        GeekbenchApi::RegDeleteValueW => RegDeleteValueW as *const (),
-        GeekbenchApi::RegEnumKeyExW => RegEnumKeyExW as *const (),
-        GeekbenchApi::RegEnumValueW => RegEnumValueW as *const (),
-        GeekbenchApi::RegFlushKey => RegFlushKey as *const (),
+        GeekbenchApi::RegCreateKeyExA => crate::win64_registry::RegCreateKeyExA as *const (),
+        GeekbenchApi::RegCreateKeyExW => crate::win64_registry::RegCreateKeyExW as *const (),
+        GeekbenchApi::RegCreateKeyW => crate::win64_registry::RegCreateKeyW as *const (),
+        GeekbenchApi::RegDeleteKeyExW => crate::win64_registry::RegDeleteKeyExW as *const (),
+        GeekbenchApi::RegDeleteKeyW => crate::win64_registry::RegDeleteKeyW as *const (),
+        GeekbenchApi::RegDeleteValueW => crate::win64_registry::RegDeleteValueW as *const (),
+        GeekbenchApi::RegEnumKeyExW => crate::win64_registry::RegEnumKeyExW as *const (),
+        GeekbenchApi::RegEnumValueW => crate::win64_registry::RegEnumValueW as *const (),
+        GeekbenchApi::RegFlushKey => crate::win64_registry::RegFlushKey as *const (),
         GeekbenchApi::RegLoadKeyW => RegLoadKeyW as *const (),
-        GeekbenchApi::RegQueryInfoKeyW => RegQueryInfoKeyW as *const (),
+        GeekbenchApi::RegQueryInfoKeyW => crate::win64_registry::RegQueryInfoKeyW as *const (),
         GeekbenchApi::RegSaveKeyW => RegSaveKeyW as *const (),
-        GeekbenchApi::RegSetValueExA => RegSetValueExA as *const (),
-        GeekbenchApi::RegSetValueExW => RegSetValueExW as *const (),
+        GeekbenchApi::RegSetValueExA => crate::win64_registry::RegSetValueExA as *const (),
+        GeekbenchApi::RegSetValueExW => crate::win64_registry::RegSetValueExW as *const (),
         GeekbenchApi::SetEntriesInAclA => SetEntriesInAclA as *const (),
         GeekbenchApi::SetSecurityInfo => SetSecurityInfo as *const (),
         GeekbenchApi::GetAdaptersAddresses => GetAdaptersAddresses as *const (),
@@ -2187,6 +2204,7 @@ pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
         GeekbenchApi::SHFileOperationW => SHFileOperationW as *const (),
         GeekbenchApi::SHGetFolderPathA => SHGetFolderPathA as *const (),
         GeekbenchApi::GetUserProfileDirectoryW => GetUserProfileDirectoryW as *const (),
+        GeekbenchApi::GetProfileType => GetProfileType as *const (),
         GeekbenchApi::GetFileVersionInfoSizeW => GetFileVersionInfoSizeW as *const (),
         GeekbenchApi::GetFileVersionInfoW => GetFileVersionInfoW as *const (),
         GeekbenchApi::WinHttpAddRequestHeaders => {
@@ -2233,7 +2251,7 @@ pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
         GeekbenchApi::InitializeSecurityDescriptor => InitializeSecurityDescriptor as *const (),
         GeekbenchApi::IsValidSecurityDescriptor => IsValidSecurityDescriptor as *const (),
         GeekbenchApi::OpenThreadToken => OpenThreadToken as *const (),
-        GeekbenchApi::RegEnumValueA => RegEnumValueA as *const (),
+        GeekbenchApi::RegEnumValueA => crate::win64_registry::RegEnumValueA as *const (),
         GeekbenchApi::SetSecurityDescriptorDacl => SetSecurityDescriptorDacl as *const (),
         GeekbenchApi::SetSecurityDescriptorGroup => SetSecurityDescriptorGroup as *const (),
         GeekbenchApi::SetSecurityDescriptorOwner => SetSecurityDescriptorOwner as *const (),

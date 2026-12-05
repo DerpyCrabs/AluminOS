@@ -194,3 +194,55 @@ fn display_mode_enumeration_includes_native_720p_and_active_override() {
     assert!(modes.contains(&(1280, 720)));
     assert!(!modes.contains(&(3840, 2160)));
 }
+
+#[test]
+fn hid_scancode_vk_translation_raw_input_and_modifiers() {
+    use aluminos_win64::window::{
+        RI_MOUSE_LEFT_BUTTON_DOWN, RawInputPacket, WindowManager, hid_scancode_to_win32,
+        key_lparam, vk_to_unicode_char,
+    };
+
+    // WASD, Space, Enter, Escape, Arrows, Shift/Ctrl/Alt must map to Win32 VK + AT scancodes.
+    assert_eq!(hid_scancode_to_win32(26), (b'W', 0x11, false));
+    assert_eq!(hid_scancode_to_win32(4), (b'A', 0x1E, false));
+    assert_eq!(hid_scancode_to_win32(40), (0x0D, 0x1C, false));
+    assert_eq!(hid_scancode_to_win32(41), (0x1B, 0x01, false));
+    assert_eq!(hid_scancode_to_win32(44), (0x20, 0x39, false));
+    assert_eq!(hid_scancode_to_win32(82), (0x26, 0x48, true)); // Up arrow (extended)
+    assert_eq!(hid_scancode_to_win32(225), (0xA0, 0x2A, false)); // VK_LSHIFT
+
+    assert_eq!(vk_to_unicode_char(b'A', false, false), Some(b'a' as u16));
+    assert_eq!(vk_to_unicode_char(b'A', true, false), Some(b'A' as u16));
+    assert_eq!(vk_to_unicode_char(b'A', true, true), Some(b'a' as u16));
+    assert_eq!(vk_to_unicode_char(b'1', true, false), Some(b'!' as u16));
+    assert_eq!(vk_to_unicode_char(0x0D, false, false), Some(0x0D));
+
+    let lp_down = key_lparam(0x11, false, true, false);
+    assert_eq!(lp_down, 1 | (0x11 << 16));
+    let lp_up = key_lparam(0x48, true, false, true);
+    assert_eq!(lp_up, 1 | (0x48 << 16) | (1 << 24) | (1 << 30) | (1 << 31));
+
+    let mut wm = WindowManager::new();
+    wm.set_key(0xA0, true); // VK_LSHIFT -> mirrors VK_SHIFT
+    assert!(wm.is_key_down(0x10));
+    wm.set_key(0x01, true); // VK_LBUTTON
+    assert_eq!(wm.mouse_wparam_modifiers() & 0x0005, 0x0005); // MK_LBUTTON | MK_SHIFT
+    wm.set_key(0x14, true); // CapsLock toggle on
+    assert!(wm.is_key_toggled(0x14));
+
+    let h = wm.push_raw_input(RawInputPacket::Mouse {
+        dx: -12,
+        dy: 34,
+        button_flags: RI_MOUSE_LEFT_BUTTON_DOWN,
+        button_data: 0,
+    });
+    let (buf, len) = wm.get_raw_input(h).unwrap().encode(false);
+    assert_eq!(len, 48);
+    assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 48);
+    assert_eq!(i32::from_le_bytes(buf[36..40].try_into().unwrap()), -12);
+    assert_eq!(i32::from_le_bytes(buf[40..44].try_into().unwrap()), 34);
+    assert_eq!(
+        u16::from_le_bytes(buf[28..30].try_into().unwrap()),
+        RI_MOUSE_LEFT_BUTTON_DOWN
+    );
+}

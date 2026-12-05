@@ -59,6 +59,24 @@ pub struct Extent {
     pointer: *mut u64,
 }
 
+/// Detached `Pages` backing lease for a `PreparedTableChunk`, kept outside
+/// `TableStore::attach_extent` so an early error never drops `Pages` under a
+/// mapping lock.
+pub(crate) struct PreparedTableLease {
+    #[cfg(not(test))]
+    pages: Option<crate::frame_owner::Pages<'static>>,
+}
+impl PreparedTableLease {
+    #[allow(dead_code, unused_mut)]
+    pub(crate) fn commit_permanent(mut self) {
+        #[cfg(not(test))]
+        if let Some(pages) = self.pages.take() {
+            // Permanent page-table retention: never return backing to Frames.
+            core::mem::forget(pages);
+        }
+    }
+}
+
 /// Safe, non-forgeable table-extent lease backed by permanent Normal WB RAM.
 /// Dropping an unattached chunk outside mapping locks returns its Pages to Frames.
 pub struct PreparedTableChunk {
@@ -110,6 +128,11 @@ impl PreparedExtentBuffers {
             .min(self.store.capacity())
             .min(self.publication.capacity())
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn empty_extents() -> alloc::vec::Vec<Extent> {
+    alloc::vec::Vec::new()
 }
 
 #[cfg(not(test))]
@@ -183,6 +206,45 @@ impl PreparedTableChunk {
             page_count: self.page_count,
         }
     }
+    #[allow(dead_code)]
+    pub(crate) fn detach_lease(&mut self) -> PreparedTableLease {
+        #[cfg(not(test))]
+        {
+            PreparedTableLease {
+                pages: self.pages.take(),
+            }
+        }
+        #[cfg(test)]
+        {
+            PreparedTableLease {}
+        }
+    }
+    #[allow(dead_code, unused_mut)]
+    pub(crate) fn reattach_lease(&mut self, mut lease: PreparedTableLease) {
+        #[cfg(not(test))]
+        {
+            self.pages = lease.pages.take();
+        }
+        #[cfg(test)]
+        {
+            let _ = &mut lease;
+        }
+    }
+    #[allow(dead_code, unused_mut)]
+    pub(crate) fn from_publication_and_lease(
+        extent: PublicationExtent,
+        mut lease: PreparedTableLease,
+    ) -> Self {
+        #[cfg(test)]
+        let _ = &mut lease;
+        Self {
+            #[cfg(not(test))]
+            pages: lease.pages.take(),
+            physical_start: extent.physical_start,
+            pointer: extent.pointer,
+            page_count: extent.page_count,
+        }
+    }
     #[allow(unused_mut)]
     fn into_permanent(mut self) -> (u64, *mut u64, usize) {
         #[cfg(not(test))]
@@ -197,10 +259,38 @@ impl PreparedTableChunk {
 #[allow(dead_code)]
 pub(crate) const TABLE_LOW_WATERMARK: usize = 64;
 
+/// Table-growth errors raised before mutating live page tables or consuming
+/// caller-owned backing; callers may return OOM without poisoning HostAdmission.
+#[allow(dead_code)]
+pub(crate) fn is_recoverable_table_growth_msg(msg: &str) -> bool {
+    matches!(
+        msg,
+        "table chunk frame allocation"
+            | "table extent buffer allocation"
+            | "table capacity growth exhausted"
+            | "table capacity retries exhausted"
+    )
+}
+
 /// Conservative upper bound on new page-table pages required to map a
 /// contiguous virtual span of `page_count` 4 KiB pages across 4 levels.
 #[allow(dead_code)]
 pub(crate) fn worst_case_tables(page_count: u64) -> usize {
+    worst_case_tables_for_mapping(page_count, false)
+}
+
+/// Conservative upper bound on new page-table pages for a contiguous mapping
+/// of `page_count` 4 KiB pages. When `huge_aligned` is true (and `page_count`
+/// is a non-zero multiple of 512 pages / 2 MiB), leaves are placed at L2 so
+/// no L3 tables are allocated.
+#[allow(dead_code)]
+pub(crate) fn worst_case_tables_for_mapping(page_count: u64, huge_aligned: bool) -> usize {
+    if huge_aligned && page_count >= 512 && page_count % 512 == 0 {
+        let blocks = page_count / 512;
+        let l2 = blocks.div_ceil(512).saturating_add(1);
+        let l1 = l2.div_ceil(512).saturating_add(1);
+        return usize::try_from(l2.saturating_add(l1).saturating_add(1)).unwrap_or(usize::MAX);
+    }
     let l3 = page_count.div_ceil(512).saturating_add(1);
     let l2 = l3.div_ceil(512).saturating_add(1);
     let l1 = l2.div_ceil(512).saturating_add(1);
@@ -409,8 +499,11 @@ impl GrowableTableStore for Store {
         if self.dynamic.len() >= self.dynamic.capacity() {
             return Err(TableError::Capacity);
         }
+        let new_total = self
+            .total_pages
+            .checked_add(chunk.page_count)
+            .ok_or(TableError::Allocation)?;
         let (physical_start, pointer, pages) = chunk.into_permanent();
-        let new_total = self.total_pages.checked_add(pages).ok_or(TableError::Allocation)?;
         self.dynamic.push(Extent {
             id_start: self.total_pages,
             pages,
