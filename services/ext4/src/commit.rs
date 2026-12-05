@@ -25,10 +25,15 @@ impl<D:BlockDevice> OpenJournal<D> {
         Ok(self.capture.poll()?.map(|image|WriteJournal{image}))
     }
 }
+fn ring_pos(start:u64,offset:u64,first:u64,maxlen:u64)->u64 {
+    let span=maxlen-first;
+    first+((start-first)+offset)%span
+}
 pub struct Commit<D:BlockDevice> {
     image:Option<JournalImage<D>>,encoded:EncodedTransaction,blocks:Vec<JournalBlock>,
     primary_before:Option<Vec<u8>>,primary_after:Option<Vec<u8>>,
     pending:Vec<u64>,next:usize,depth:usize,stage:u8,start:u64,resume:[u32;2],already_dirty:bool,
+    header_submitted:bool,fua_commit:bool,next_ring:crate::file::ActiveRing,
 }
 /// Commit record and all its referenced data are durable. Home blocks have not
 /// been checkpointed; the dirty marker and active journal remain on disk.
@@ -36,6 +41,53 @@ pub struct Committed<D:BlockDevice> {image:JournalImage<D>,blocks:Vec<JournalBlo
 impl<D:BlockDevice> Committed<D> {
     pub fn checkpoint(self)->Result<ReplayWrite<D>,Error> {
         ReplayPlan{image:self.image,blocks:self.blocks,resume:self.resume}.apply()
+    }
+    /// Write home blocks with `IoClass::Async` and no trailing FLUSH.
+    /// Crash safety (C3) holds because the transaction commit is already durable
+    /// in the active JBD2 ring; read coherence (C4) holds because `Cache` serves
+    /// dirty home blocks directly on RAW hits.
+    pub fn async_checkpoint(self)->Result<AsyncHomeWrite<D>,Error> {
+        if self.image.device.geometry().read_only{return Err(Error::Io(aluminos_block::Error::ReadOnly));}
+        if self.image.device.max_transfer_sectors()<8{return Err(Error::Unsupported);}
+        let depth=self.image.device.queue_depth().min(32);
+        if depth==0{return Err(Error::Unsupported);}
+        let mut pending=Vec::new();pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        Ok(AsyncHomeWrite{image:Some(self.image),blocks:self.blocks,next:0,pending,depth,terminal:false})
+    }
+}
+/// Asynchronous lazy-checkpoint home-block writer (no FLUSH barrier).
+pub struct AsyncHomeWrite<D:BlockDevice> {
+    image:Option<JournalImage<D>>,blocks:Vec<JournalBlock>,next:usize,pending:Vec<u64>,depth:usize,terminal:bool,
+}
+impl<D:BlockDevice> AsyncHomeWrite<D> {
+    pub fn poll(&mut self)->Result<Option<JournalImage<D>>,Error> {
+        if self.terminal{return Err(Error::State);}
+        let result=self.step();
+        if result.is_err()||matches!(result,Ok(Some(_))){self.terminal=true;self.image.take();}
+        result
+    }
+    fn step(&mut self)->Result<Option<JournalImage<D>>,Error> {
+        let image=self.image.as_mut().ok_or(Error::State)?;
+        if !self.pending.is_empty() {
+            let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
+            let Completion::Write{sector,sectors:8}=done else {return Err(Error::Corrupt);};
+            if sector%8!=0{return Err(Error::Corrupt);}
+            let index=self.pending.iter().position(|&b|b==sector/8).ok_or(Error::Corrupt)?;
+            self.pending.swap_remove(index);
+        }
+        while self.next<self.blocks.len()&&self.pending.len()<self.depth {
+            let block=&self.blocks[self.next];
+            image.device.set_io_class(aluminos_block::IoClass::Async);
+            match image.device.try_write(block.block*8,&block.bytes) {
+                Ok(())=>{self.pending.push(block.block);self.next+=1;},
+                Err(aluminos_block::Error::Busy) if !self.pending.is_empty()=>break,
+                Err(err)=>return Err(Error::Io(err)),
+            }
+        }
+        if self.next==self.blocks.len()&&self.pending.is_empty() {
+            return Ok(Some(self.image.take().ok_or(Error::State)?));
+        }
+        Ok(None)
     }
 }
 fn buffer(length:usize)->Result<Vec<u8>,Error> {
@@ -80,8 +132,16 @@ impl<D:BlockDevice> WriteJournal<D> {
     }
     fn prepare(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32,already_dirty:bool,dirty_primary:bool)->Result<Commit<D>,Error> {
         let parameters=self.image.parameters;
-        if parameters[3]!=0{return Err(Error::State)}
-        let start=parameters[2];let sequence=(parameters[4] as u32).wrapping_add(1);
+        let first=parameters[2];let maxlen=parameters[1];
+        let span=maxlen.checked_sub(first).ok_or(Error::Corrupt)?;
+        if span==0{return Err(Error::Corrupt);}
+        let (start,sequence,write_header,used_before)=if let Some(ring)=self.image.active_ring {
+            if !already_dirty||parameters[3]==0{return Err(Error::State);}
+            (ring.next_block,ring.last_seq.wrapping_add(1),false,ring.used_blocks)
+        } else {
+            if parameters[3]!=0{return Err(Error::State);}
+            (first,(parameters[4] as u32).wrapping_add(1),true,0)
+        };
         if blocks.is_empty()||blocks.len()>64{return Err(Error::Unsupported);}
         for block in blocks {
             if block.block>=parameters[0]||self.image.journal_reserved.iter().any(|&(a,b)|block.block>=a&&block.block<b){return Err(Error::Corrupt);}
@@ -91,7 +151,7 @@ impl<D:BlockDevice> WriteJournal<D> {
         let mut pending=Vec::new();pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let mut owned=Vec::new();owned.try_reserve_exact(blocks.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         for block in blocks {owned.push(JournalBlock{block:block.block,bytes:block.bytes});}
-        let mut dirty=buffer(1024)?;let mut active=buffer(4096)?;
+        let mut dirty=buffer(1024)?;
         // SAFETY: disjoint exact-size owned buffers, no retained pointers.
         if already_dirty {dirty.copy_from_slice(&self.image.superblock);}else{
             status(unsafe {aluminos_ext4_begin_write(self.image.superblock.as_ptr().cast(),1024,self.image.device.geometry().sectors*512,dirty.as_mut_ptr().cast())})?;
@@ -111,16 +171,24 @@ impl<D:BlockDevice> WriteJournal<D> {
         }
         let uuid:&[u8;16]=self.image.bytes[48..64].try_into().map_err(|_|Error::Corrupt)?;
         let encoded=EncodedTransaction::prepare(parameters[5] as u32,sequence,uuid,parameters[0],&owned,seconds,nanoseconds)?;
-        let end=start.checked_add(encoded.body_blocks() as u64+1).ok_or(Error::Corrupt)?;
-        if end>parameters[1]{return Err(Error::Io(aluminos_block::Error::Resources));}
-        for logical in start..end {self.image.sector(logical)?;}
-        status(unsafe {aluminos_jbd2_activate(self.image.bytes.as_ptr().cast(),4096,sequence,start as u32,active.as_mut_ptr().cast())})?;
+        let tx_blocks=encoded.body_blocks() as u64+1;
+        let used_after=used_before.checked_add(tx_blocks).ok_or(Error::Corrupt)?;
+        if used_after>span{return Err(Error::Io(aluminos_block::Error::Resources));}
+        for offset in 0..tx_blocks {self.image.sector(ring_pos(start,offset,first,maxlen))?;}
+        if write_header {
+            let mut active=buffer(4096)?;
+            status(unsafe {aluminos_jbd2_activate(self.image.bytes.as_ptr().cast(),4096,sequence,start as u32,active.as_mut_ptr().cast())})?;
+            self.image.bytes=active;
+            self.image.parameters[3]=start;self.image.parameters[4]=u64::from(sequence);
+        }
         let original=core::mem::replace(&mut self.image.superblock,dirty);
         if primary_after.is_some(){primary_before=Some(original);}
-        self.image.bytes=active;
-        self.image.parameters[3]=start;self.image.parameters[4]=u64::from(sequence);
-        Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,stage:if primary_after.is_some(){9}else if already_dirty{11}else{0},start,primary_before,primary_after,already_dirty,
-            resume:[sequence.wrapping_add(2),if end==parameters[1]{start as u32}else{end as u32}]})
+        let next_block=ring_pos(start,tx_blocks,first,maxlen);
+        let next_ring=crate::file::ActiveRing{next_block,last_seq:sequence,used_blocks:used_after};
+        Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,
+            stage:if primary_after.is_some(){9}else if already_dirty{5}else{0},start,primary_before,primary_after,already_dirty,
+            header_submitted:!write_header,fua_commit:false,next_ring,
+            resume:[sequence.wrapping_add(2),next_block as u32]})
     }
 }
 impl<D:BlockDevice> Commit<D> {
@@ -128,6 +196,12 @@ impl<D:BlockDevice> Commit<D> {
         let result=self.step();
         if result.is_err()||matches!(result,Ok(Some(_))){self.stage=255;self.image.take();}
         result
+    }
+    fn finish_committed(&mut self)->Result<Option<Committed<D>>,Error> {
+        let mut image=self.image.take().ok_or(Error::State)?;
+        if let Some(after)=self.primary_after.take(){image.superblock=after;}
+        image.active_ring=Some(self.next_ring);
+        Ok(Some(Committed{image,blocks:core::mem::take(&mut self.blocks),resume:self.resume}))
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         let image=self.image.as_mut().ok_or(Error::State)?;
@@ -140,31 +214,19 @@ impl<D:BlockDevice> Commit<D> {
                 let block=self.blocks.iter().find(|b|b.block==0).ok_or(Error::State)?;
                 if data[..1024]!=block.bytes[..1024]||data[2048..]!=block.bytes[2048..]||
                     data[1024..2048]!=self.primary_before.as_ref().ok_or(Error::State)?[..]{return Err(Error::Corrupt);}
-                self.primary_before=None;self.stage=if self.already_dirty{11}else{0};
+                self.primary_before=None;self.stage=if self.already_dirty{5}else{0};
             },
-            11=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
             0=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(2,&image.superblock).map_err(Error::Io)?;self.stage=1;},
-            1|3|7=>{
+            1=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
-                let (sector,sectors)=match self.stage {
-                    1=>(2,2),3=>(image.header_sector()?,8),_=>(image.sector(self.start+self.encoded.body_blocks() as u64)?,8),
-                };
-                if !matches!(done,Completion::Write{sector:s,sectors:n} if s==sector&&n==sectors){return Err(Error::Corrupt);}
+                if !matches!(done,Completion::Write{sector:2,sectors:2}){return Err(Error::Corrupt);}
                 image.device.set_io_class(aluminos_block::IoClass::Sync);
-                image.device.try_flush().map_err(Error::Io)?;self.stage+=1;
+                image.device.try_flush().map_err(Error::Io)?;self.stage=2;
             },
-            2|4|6|8=>{
+            2=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
-                match self.stage {
-                    2=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
-                    4=>self.stage=5,
-                    6=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(image.sector(self.start+self.encoded.body_blocks() as u64)?,self.encoded.commit()).map_err(Error::Io)?;self.stage=7;},
-                    _=>{
-                        if let Some(after)=self.primary_after.take(){image.superblock=after;}
-                        return Ok(Some(Committed{image:self.image.take().ok_or(Error::State)?,blocks:core::mem::take(&mut self.blocks),resume:self.resume}));
-                    },
-                }
+                self.stage=5;
             },
             5=>{
                 if !self.pending.is_empty() {
@@ -172,13 +234,63 @@ impl<D:BlockDevice> Commit<D> {
                     let Completion::Write{sector,sectors:8}=done else {return Err(Error::Corrupt);};
                     let index=self.pending.iter().position(|&s|s==sector).ok_or(Error::Corrupt)?;self.pending.swap_remove(index);
                 }
-                while self.next<self.encoded.body_blocks()&&self.pending.len()<self.depth {
-                    let sector=image.sector(self.start+self.next as u64)?;
-                    image.device.set_io_class(aluminos_block::IoClass::Sync);
-                    image.device.try_write(sector,self.encoded.body(self.next).ok_or(Error::State)?).map_err(Error::Io)?;
-                    self.pending.push(sector);self.next+=1;
+                while self.pending.len()<self.depth {
+                    if !self.header_submitted {
+                        let sector=image.header_sector()?;
+                        image.device.set_io_class(aluminos_block::IoClass::Sync);
+                        match image.device.try_write(sector,&image.bytes) {
+                            Ok(())=>{self.pending.push(sector);self.header_submitted=true;},
+                            Err(aluminos_block::Error::Busy) if !self.pending.is_empty()=>break,
+                            Err(err)=>return Err(Error::Io(err)),
+                        }
+                    } else if self.next<self.encoded.body_blocks() {
+                        let logical=ring_pos(self.start,self.next as u64,image.parameters[2],image.parameters[1]);
+                        let sector=image.sector(logical)?;
+                        image.device.set_io_class(aluminos_block::IoClass::Sync);
+                        match image.device.try_write(sector,self.encoded.body(self.next).ok_or(Error::State)?) {
+                            Ok(())=>{self.pending.push(sector);self.next+=1;},
+                            Err(aluminos_block::Error::Busy) if !self.pending.is_empty()=>break,
+                            Err(err)=>return Err(Error::Io(err)),
+                        }
+                    } else {
+                        break;
+                    }
                 }
-                if self.next==self.encoded.body_blocks()&&self.pending.is_empty(){image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_flush().map_err(Error::Io)?;self.stage=6;}
+                if self.header_submitted&&self.next==self.encoded.body_blocks()&&self.pending.is_empty() {
+                    image.device.set_io_class(aluminos_block::IoClass::Sync);
+                    image.device.try_flush().map_err(Error::Io)?;self.stage=6;
+                }
+            },
+            6=>{
+                let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
+                if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
+                let logical=ring_pos(self.start,self.encoded.body_blocks() as u64,image.parameters[2],image.parameters[1]);
+                let sector=image.sector(logical)?;
+                image.device.set_io_class(aluminos_block::IoClass::Sync);
+                if image.device.supports_fua() {
+                    image.device.try_write_fua(sector,self.encoded.commit()).map_err(Error::Io)?;
+                    self.fua_commit=true;
+                } else {
+                    image.device.try_write(sector,self.encoded.commit()).map_err(Error::Io)?;
+                    self.fua_commit=false;
+                }
+                self.stage=7;
+            },
+            7=>{
+                let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
+                let logical=ring_pos(self.start,self.encoded.body_blocks() as u64,image.parameters[2],image.parameters[1]);
+                let sector=image.sector(logical)?;
+                if !matches!(done,Completion::Write{sector:s,sectors:8} if s==sector){return Err(Error::Corrupt);}
+                if self.fua_commit {
+                    return self.finish_committed();
+                }
+                image.device.set_io_class(aluminos_block::IoClass::Sync);
+                image.device.try_flush().map_err(Error::Io)?;self.stage=8;
+            },
+            8=>{
+                let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
+                if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
+                return self.finish_committed();
             },
             _=>return Err(Error::State),
         }

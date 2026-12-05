@@ -104,6 +104,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         if thread.scheduler_id()!=self.home||self.phase.get()!=Phase::Ready{return Err(Error::State)}
         self.phase.set(Phase::Running);
         let mut blocked_since=None;
+        let mut idle_since: Option<u64> = None;
         let mut burst=ReadyBurst::default();
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
@@ -115,6 +116,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             self.busy_ns.set(self.busy_ns.get().saturating_add(step_elapsed));
             DIAG_BUSY_NS.fetch_add(step_elapsed, Ordering::Relaxed);
             if published {
+                idle_since = None;
                 DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
                 // A woken client must get a turn even if more work is ready.
                 if burst.after_step(ProgressState::Ready,true)==Action::Yield {
@@ -124,21 +126,53 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     thread.yield_now();continue
                 }
             }
-            let background={
+            let (background, uncheckpointed) = {
                 let worker=self.worker.borrow();
                 let worker=worker.as_ref().ok_or(Error::State)?;
                 if worker.failed(){return Err(Error::State)}
-                worker.has_background_reads()
+                (worker.has_background_work(), worker.has_uncheckpointed_journal())
             };
             if self.channel.idle()&&!background{
                 burst.reset();blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
+                    if uncheckpointed {
+                        let started = {
+                            let _mask = crate::ext4_channel::Mask::new(self.host);
+                            self.worker.borrow_mut().as_mut().ok_or(Error::State)?.begin_checkpoint(true)?
+                        };
+                        if started {
+                            idle_since = None;
+                            continue;
+                        }
+                    }
                     self.channel.seal(thread)?;
                     self.phase.set(Phase::Stopped);return Ok(())
+                }
+                if uncheckpointed {
+                    let now = self.host.now_ns();
+                    let since = *idle_since.get_or_insert(now);
+                    let checkpoint_at = since.saturating_add(5_000_000_000);
+                    if now >= checkpoint_at {
+                        let started = {
+                            let _mask = crate::ext4_channel::Mask::new(self.host);
+                            self.worker.borrow_mut().as_mut().ok_or(Error::State)?.begin_checkpoint(true)?
+                        };
+                        idle_since = None;
+                        if started {
+                            continue;
+                        }
+                    } else {
+                        DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
+                        self.channel.wait_for_work_until(thread, Some(checkpoint_at), &mut ||stopping()&&self.channel.retirement_status().0==0);
+                        continue;
+                    }
+                } else {
+                    idle_since = None;
                 }
                 DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
                 self.channel.wait_for_work(thread,&mut ||stopping()&&self.channel.retirement_status().0==0);
             }else{
+                idle_since = None;
                 // Without a completion event there is no arming contract.
                 // Preserve cooperative polling rather than poisoning a native
                 // transport whose notification route was never configured.
@@ -157,7 +191,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             let worker = self.worker.borrow();
                             let worker = worker.as_ref().ok_or(Error::State)?;
                             if worker.failed() { return Err(Error::State) }
-                            worker.has_background_reads()
+                            worker.has_background_work()
                         };
                         if self.channel.idle() && !bg {
                             made_progress = true;
@@ -232,7 +266,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             let worker = self.worker.borrow();
                             let worker = worker.as_ref().ok_or(Error::State)?;
                             if worker.failed() { return Err(Error::State) }
-                            worker.has_background_reads()
+                            worker.has_background_work()
                         };
                         if self.channel.idle() && !bg {
                             spin_hit = true;

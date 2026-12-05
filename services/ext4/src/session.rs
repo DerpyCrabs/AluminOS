@@ -44,7 +44,7 @@ pub(crate) enum ActiveConflict {
 enum State {
     Sync(MuxPort,FileId,u32,bool),
     Reclaiming(crate::ReclaimOrphan<MuxPort>,FileId),
-    DirtyFinishing(crate::FinishCheckpoint<MuxPort>,RefreshSet),
+    DirtyFinishing(crate::FinishCheckpoint<MuxPort>,Option<RefreshSet>),
     Idle,
     Opening(ReadInode<MuxPort>),
     Creating(crate::Create<MuxPort>,u32,FileId),
@@ -57,7 +57,9 @@ enum State {
     Linking(crate::Link<MuxPort>,[u32;2],FileId),
     Unlinking(crate::Unlink<MuxPort>,u32,FileId),
     Checkpoint(crate::ReplayWrite<MuxPort>,RefreshSet),
-    Finishing(crate::FinishRecovery<MuxPort>,RefreshSet),
+    AsyncCheckpoint(crate::AsyncHomeWrite<MuxPort>,RefreshSet),
+    FlushRing(crate::JournalImage<MuxPort>,bool,Option<RefreshSet>,bool),
+    Finishing(crate::FinishRecovery<MuxPort>,Option<RefreshSet>),
     Refresh(ReadInode<MuxPort>,RefreshSet),
     DirectoryReady(SessionEvent),
     DirectoryRead(ReadHandle<MuxPort>,FileId,u64),
@@ -81,6 +83,7 @@ pub struct ReadSession<D:BlockDevice> {
     journal:Option<super::JournalLease>,
     orphans:Vec<(u32,u64,u32)>,
     alloc_group_hint:u32,
+    lazy_checkpoint:bool,
 }
 /// Explicit write capability over the same bounded open-handle table. One
 /// mutation is active at a time while non-conflicting read lanes run
@@ -95,6 +98,45 @@ impl<D:BlockDevice> core::ops::DerefMut for WriteSession<D> {
 }
 impl<D:BlockDevice> WriteSession<D> {
     pub fn release(self)->Result<D,Self> {self.session.release().map_err(|session|Self{session})}
+    /// Enable lazy checkpointing and active-ring journal reuse. Home blocks
+    /// are written asynchronously into the block cache and flushed lazily on
+    /// ring high-watermark (>75%), idle timeout, or explicit clean checkpoint.
+    pub fn enable_lazy_checkpoint(&mut self) {
+        self.session.lazy_checkpoint = true;
+    }
+    /// Flush buffered home writes and empty the active journal ring. When
+    /// `clean` is true and no live orphan inodes remain, clears `INCOMPAT_RECOVER`
+    /// and releases the journal lease so the volume can unmount cleanly.
+    /// Returns `Ok(true)` if an async checkpoint started, `Ok(false)` if already clean/empty.
+    pub fn checkpoint_journal(&mut self, clean: bool) -> Result<bool, Error> {
+        let s = &mut self.session;
+        if !matches!(s.state, State::Idle) {
+            return Err(Error::State);
+        }
+        let clean = clean && s.orphans.is_empty();
+        let Some(lease) = s.journal.as_ref() else {
+            return Ok(false);
+        };
+        if !clean && lease.active_ring.is_none() {
+            return Ok(false);
+        }
+        if clean && s.mux.has_demand_reads() {
+            return Err(Error::State);
+        }
+        if clean {
+            s.mux.cancel_background_reads();
+        }
+        let (port, _) = s.mux.open_foreground()?;
+        let journal = s.journal.take().ok_or(Error::State)?;
+        let image = journal.bind(port).image;
+        s.active_conflict = if clean {
+            ActiveConflict::All
+        } else {
+            ActiveConflict::Namespace
+        };
+        s.state = State::FlushRing(image, clean, None, false);
+        Ok(true)
+    }
     /// Activate hardware interrupts on the underlying block device while idle.
     pub fn activate_interrupts(&mut self)->Result<(),Error> {
         if !matches!(self.session.state,State::Idle) { return Err(Error::State); }
@@ -306,6 +348,8 @@ fn resume<D:BlockDevice>(device:D,ranges:ReservedRanges,file:Parked)->ReadHandle
         request:None,failed:false}
 }
 impl<D:BlockDevice> ReadSession<D> {
+    pub fn is_idle(&self)->bool{self.idle()}
+    pub fn has_uncheckpointed_journal(&self)->bool{self.journal.is_some()}
     pub(crate) fn idle(&self)->bool{matches!(self.state,State::Idle)&&self.mux.lanes_empty()}
     pub(crate) fn fg_idle(&self)->bool{matches!(self.state,State::Idle)}
     pub(crate) fn active_conflict(&self)->ActiveConflict{self.active_conflict}
@@ -450,6 +494,7 @@ impl<D:BlockDevice> ReadSession<D> {
             journal:None,
             orphans:Vec::new(),
             alloc_group_hint:0,
+            lazy_checkpoint:false,
         })
     }
     /// Return the device only when every handle is closed and no I/O is owned.
@@ -672,6 +717,15 @@ impl<D:BlockDevice> ReadSession<D> {
         self.files.swap_remove(index);Ok(())
     }
 
+    fn after_commit(&mut self, done: crate::Committed<MuxPort>, refresh: RefreshSet) -> Result<(), Error> {
+        if self.lazy_checkpoint {
+            self.state = State::AsyncCheckpoint(done.async_checkpoint()?, refresh);
+        } else {
+            self.state = State::Checkpoint(done.checkpoint()?, refresh);
+        }
+        Ok(())
+    }
+
     fn return_idle(&mut self) {
         self.mux.close_foreground();
         self.state=State::Idle;
@@ -696,18 +750,71 @@ impl<D:BlockDevice> ReadSession<D> {
                 Some(done)=>{
                     let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
                     self.orphans.retain(|&(n,_,_)|n!=number);
-                    self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[op.predecessor(),0,0,0],next:0,event:SessionEvent::Closed(id)});Ok(None)
+                    self.after_commit(done,RefreshSet{numbers:[op.predecessor(),0,0,0],next:0,event:SessionEvent::Closed(id)})?;Ok(None)
                 },
             },
             State::DirtyFinishing(mut op,refresh)=>match op.poll()?{
                 None=>{self.state=State::DirtyFinishing(op,refresh);Ok(None)},
                 Some(done)=>{
                     let (port,journal)=done.image.lease();
+                    let Some(refresh)=refresh else {
+                        self.journal=Some(journal);
+                        drop(port);self.return_idle();
+                        return Ok(None);
+                    };
                     if refresh.numbers[0]==0{
                         let SessionEvent::Closed(id)=refresh.event else{return Err(Error::State)};
                         let index=self.index(id)?;self.files.swap_remove(index);self.journal=Some(journal);
                         drop(port);self.return_idle();
                         return Ok(Some(SessionEvent::Closed(id)))
+                    }
+                    let orphan=self.orphans.iter().any(|&(n,_,_)|n==refresh.numbers[0]);
+                    let reader=ReadInode::start_owned(port,refresh.numbers[0],&journal.superblock,orphan)?;
+                    self.journal=Some(journal);self.state=State::Refresh(reader,refresh);Ok(None)
+                },
+            },
+            State::FlushRing(mut image,clean,refresh,submitted)=>{
+                if !submitted {
+                    image.device.set_io_class(aluminos_block::IoClass::Sync);
+                    image.device.try_flush().map_err(Error::Io)?;
+                    self.state=State::FlushRing(image,clean,refresh,true);
+                    Ok(None)
+                } else {
+                    match image.device.poll().map_err(Error::Io)? {
+                        None=>{self.state=State::FlushRing(image,clean,refresh,true);Ok(None)},
+                        Some(Completion::Flush)=>{
+                            let resume=if let Some(ring)=image.active_ring {
+                                [ring.last_seq.wrapping_add(2),ring.next_block as u32]
+                            } else {
+                                [image.parameters[4] as u32,image.parameters[2] as u32]
+                            };
+                            let durable=crate::ReplayDurable::from_flushed(image,resume);
+                            self.state=if clean {
+                                State::Finishing(durable.finish()?,refresh)
+                            } else {
+                                State::DirtyFinishing(durable.keep_dirty()?,refresh)
+                            };
+                            Ok(None)
+                        },
+                        _=>Err(Error::Corrupt),
+                    }
+                }
+            },
+            State::AsyncCheckpoint(mut op,refresh)=>match op.poll()? {
+                None=>{self.state=State::AsyncCheckpoint(op,refresh);Ok(None)},
+                Some(image)=>{
+                    self.version=self.version.checked_add(1).ok_or(Error::State)?;
+                    if image.ring_needs_checkpoint() {
+                        self.active_conflict=ActiveConflict::Namespace;
+                        self.state=State::FlushRing(image,false,Some(refresh),false);
+                        return Ok(None);
+                    }
+                    let (port,journal)=image.lease();
+                    if refresh.numbers[0]==0 {
+                        let SessionEvent::Closed(id)=refresh.event else{return Err(Error::State)};
+                        let index=self.index(id)?;self.files.swap_remove(index);self.journal=Some(journal);
+                        drop(port);self.return_idle();
+                        return Ok(Some(SessionEvent::Closed(id)));
                     }
                     let orphan=self.orphans.iter().any(|&(n,_,_)|n==refresh.numbers[0]);
                     let reader=ReadInode::start_owned(port,refresh.numbers[0],&journal.superblock,orphan)?;
@@ -738,24 +845,24 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Creating(mut op,parent,directory)=>match op.poll(){
                 Ok(None)=>{self.state=State::Creating(op,parent,directory);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[parent,0,0,0],next:0,event:SessionEvent::Created{directory,inode:op.inode()}});Ok(None)},
+                Ok(Some(done))=>{self.after_commit(done,RefreshSet{numbers:[parent,0,0,0],next:0,event:SessionEvent::Created{directory,inode:op.inode()}})?;Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)}
             },
             State::ChangingMode(mut op,number,id)=>match op.poll(){
                 Ok(None)=>{self.state=State::ChangingMode(op,number,id);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::ModeChanged(id)});Ok(None)},
+                Ok(Some(done))=>{self.after_commit(done,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::ModeChanged(id)})?;Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Truncating(mut op,number,size,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::Truncated{file:id,size}});Ok(None)},
+                Ok(Some(done))=>{self.after_commit(done,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::Truncated{file:id,size}})?;Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id,next);Ok(None)},
                 Ok(Some(done))=>{
                     if let Some(group)=op.allocated_group(){self.alloc_group_hint=group;}
-                    self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)
+                    self.after_commit(done,RefreshSet::write(number,bytes,id,next))?;Ok(None)
                 },
                 Err(error)=>{
                     let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}
@@ -767,7 +874,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let refresh=RefreshSet{numbers:[parent,op.target()?,0,0],next:0,event:SessionEvent::Unlinked{directory}};
-                    self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
+                    self.after_commit(done,refresh)?;Ok(None)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
@@ -775,7 +882,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::Linking(op,parents,directory);Ok(None)},
                 Ok(Some(done))=>{
                     let refresh=RefreshSet{numbers:[parents[1],op.target()?,0,0],next:0,event:SessionEvent::Linked{directory}};
-                    self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
+                    self.after_commit(done,refresh)?;Ok(None)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
@@ -789,7 +896,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let refresh=RefreshSet{numbers:[parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0},op.victim()],next:0,event:SessionEvent::Renamed{directory}};
-                    self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
+                    self.after_commit(done,refresh)?;Ok(None)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
@@ -797,12 +904,15 @@ impl<D:BlockDevice> ReadSession<D> {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
                 Some(done)=>{
                     self.version=self.version.checked_add(1).ok_or(Error::State)?;
-                    self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,refresh)}else{State::Finishing(done.finish()?,refresh)};Ok(None)
+                    self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,Some(refresh))}else{State::Finishing(done.finish()?,Some(refresh))};Ok(None)
                 },
             },
             State::Finishing(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Finishing(op,refresh);Ok(None)},
                 Some(done)=>{let (port,_)=done.into_admitted();
+                    let Some(refresh)=refresh else {
+                        drop(port);self.return_idle();return Ok(None);
+                    };
                     if let SessionEvent::Closed(id)=refresh.event {let index=self.index(id)?;self.files.swap_remove(index);drop(port);self.return_idle();return Ok(Some(SessionEvent::Closed(id)))}
                     self.state=State::Refresh(ReadInode::start(port,refresh.numbers[0])?,refresh);Ok(None)},
             },

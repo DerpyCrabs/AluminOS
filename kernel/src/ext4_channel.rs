@@ -522,8 +522,11 @@ impl<'a> Channel<'a> {
         }
     }
     pub fn wait_for_work(&self, thread: &dyn Thread, stopping: &mut dyn FnMut() -> bool) {
+        self.wait_for_work_until(thread, None, stopping);
+    }
+    pub fn wait_for_work_until(&self, thread: &dyn Thread, deadline: Option<u64>, stopping: &mut dyn FnMut() -> bool) {
         assert_eq!(thread.scheduler_id(),self.home);
-        thread.wait(&self.requests, None, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
+        thread.wait(&self.requests, deadline, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
     }
     pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.completion=Some(event);}
     pub(crate) fn completion_event(&self)->Option<&alloc::sync::Arc<crate::completion_event::Event>>{self.completion.as_ref()}

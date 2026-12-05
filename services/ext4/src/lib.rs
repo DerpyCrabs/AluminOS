@@ -104,7 +104,7 @@ pub use recovery::{recover_for_mount,ReplayPlan,ReplayWrite,ReplayDurable,Finish
 
 pub mod journal;
 mod commit;
-pub use commit::{OpenJournal,WriteJournal,Commit,Committed};
+pub use commit::{OpenJournal,WriteJournal,Commit,Committed,AsyncHomeWrite};
 
 mod orphan;
 pub use orphan::{InspectOrphans,OrphanChain,ReclaimOrphan};

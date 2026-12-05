@@ -88,6 +88,9 @@ pub struct ReplayWrite<D:BlockDevice> {image:Option<JournalImage<D>>,blocks:Vec<
 /// are retained. A separate ordered finalization step is still required.
 pub struct ReplayDurable<D:BlockDevice> {image:JournalImage<D>,count:usize,resume:[u32;2]}
 impl<D:BlockDevice> ReplayDurable<D> {
+    pub(crate) fn from_flushed(image:JournalImage<D>,resume:[u32;2])->Self {
+        Self{image,count:0,resume}
+    }
     pub fn replayed_blocks(&self)->usize {self.count}
     /// Authoritative dirty superblock after replay, before clearing recovery.
     pub fn recovery_superblock(&self)->&[u8] {&self.image.superblock}
@@ -224,11 +227,12 @@ impl<D:BlockDevice> Finalize<D> {
                     self.stage=0;
                 }
             },
-            0=>{image.device.try_write(self.journal_sector,&self.header).map_err(Error::Io)?;self.stage=1;},
+            0=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(self.journal_sector,&self.header).map_err(Error::Io)?;self.stage=1;},
             1|3=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 let (expected,sectors)=if self.stage==1 {(self.journal_sector,8)}else{(2,2)};
                 if !matches!(done,Completion::Write{sector,sectors:count} if sector==expected && count==sectors) {return Err(Error::Corrupt);}
+                image.device.set_io_class(aluminos_block::IoClass::Sync);
                 image.device.try_flush().map_err(Error::Io)?;self.stage+=1;
             },
             2|4=>{
@@ -238,8 +242,10 @@ impl<D:BlockDevice> Finalize<D> {
                 if !self.clean {
                     status(unsafe{aluminos_ext4_journal_recovery(image.superblock.as_ptr().cast(),1024,image.device.geometry().sectors*512,self.header.as_ptr().cast(),4096,image.parameters[1] as u32,image.parameters.as_mut_ptr())})?;
                     image.bytes=core::mem::take(&mut self.header);
+                    image.active_ring=None;
                     return Ok(Some(self.image.take().ok_or(Error::State)?));
                 }
+                image.device.set_io_class(aluminos_block::IoClass::Sync);
                 image.device.try_write(2,&self.superblock).map_err(Error::Io)?;self.stage=3;
             },
             _=>return Err(Error::State),

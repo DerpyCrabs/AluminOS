@@ -105,16 +105,19 @@ impl<D: BlockDevice> Worker<D> {
         Ok(())
     }
     pub fn has_background_reads(&self)->bool{self.owner.has_background_reads()}
-    /// No accepted request or speculative DMA remains to be serviced.
+    pub fn has_background_work(&self)->bool{self.owner.has_background_work()}
+    pub fn has_uncheckpointed_journal(&self)->bool{self.owner.has_uncheckpointed_journal()}
+    pub fn begin_checkpoint(&mut self,clean:bool)->Result<bool,Error>{self.owner.begin_checkpoint(clean)}
+    /// No accepted request, speculative DMA, or background checkpoint remains.
     pub fn quiescent(&self)->bool{
-        !self.owner.failed()&&self.work.iter().all(Option::is_none)&&self.owner.outstanding()==0&&!self.has_background_reads()
+        !self.owner.failed()&&self.work.iter().all(Option::is_none)&&self.owner.outstanding()==0&&!self.has_background_work()
     }
     pub fn failed(&self)->bool{self.owner.failed()&&self.work.iter().all(Option::is_none)}
     pub fn prepare_progress(&mut self) -> Result<crate::ProgressState, Error> {
         if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_)))) { return Ok(crate::ProgressState::Ready) }
         // Published replies belong to clients. Without live owner work, give
         // them a scheduler turn instead of bursting on an idle session.
-        if self.work.iter().all(Option::is_none)&&!self.has_background_reads() { return Ok(crate::ProgressState::Cooperative) }
+        if self.work.iter().all(Option::is_none)&&!self.has_background_work() { return Ok(crate::ProgressState::Cooperative) }
         self.owner.prepare_progress()
     }
     pub fn prepare_read_wait(&mut self) -> Result<bool, Error> {

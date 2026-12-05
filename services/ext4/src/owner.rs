@@ -210,6 +210,15 @@ impl<D:BlockDevice> Owner<D> {
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
     pub fn has_background_reads(&self)->bool{self.session.has_background_reads()}
+    pub fn has_uncheckpointed_journal(&self)->bool{self.session.has_uncheckpointed_journal()}
+    pub fn checkpoint_active(&self)->bool{self.active.is_none()&&!self.session.fg_idle()}
+    pub fn has_background_work(&self)->bool{self.has_background_reads()||self.checkpoint_active()}
+    pub fn begin_checkpoint(&mut self,clean:bool)->Result<bool,Error>{
+        if self.failed{return Err(Error::State)}
+        if self.active.is_some()||!self.session.fg_idle(){return Ok(false)}
+        if clean&&!self.reads.is_empty(){return Ok(false)}
+        self.session.checkpoint_journal(clean)
+    }
     pub fn failed(&self)->bool {self.failed}
     pub fn read_stats(&self)->ReadStats{self.read_stats}
     /// No I/O. Failure returns the original request and allocates no ID.
@@ -700,9 +709,15 @@ impl<D:BlockDevice> Owner<D> {
         if self.advance_foreground() {
             return true;
         }
+        if self.active.is_none() && !self.session.fg_idle() {
+            if let Err(e) = self.session.poll_foreground() {
+                self.poison_all(e);
+                return true;
+            }
+        }
 
         // 4. Pump the underlying device mux at most once per poll().
-        if self.active.is_some() || !self.reads.is_empty() || self.has_background_reads() {
+        if self.active.is_some() || !self.session.fg_idle() || !self.reads.is_empty() || self.has_background_reads() {
             match self.session.mux_pump() {
                 Ok(PumpResult::Lane) => {
                     if self.advance_reads() {
@@ -712,6 +727,12 @@ impl<D:BlockDevice> Owner<D> {
                 Ok(PumpResult::Foreground) => {
                     if self.advance_foreground() {
                         return true;
+                    }
+                    if self.active.is_none() && !self.session.fg_idle() {
+                        if let Err(e) = self.session.poll_foreground() {
+                            self.poison_all(e);
+                            return true;
+                        }
                     }
                 }
                 Ok(PumpResult::None) => {}

@@ -464,17 +464,11 @@ impl<D:BlockDevice> Append<D> {
                     if self.data_run_offset==total_blocks{self.data_run_index+=1;self.data_run_offset=0;}
                 }
                 if self.data_run_index==self.data_runs.len()&&self.data_pending.is_empty() {
-                    device.set_io_class(aluminos_block::IoClass::Sync);
-                    device.try_flush().map_err(Error::Io)?;
+                    // C2 (data=ordered): all data writes have completed and are
+                    // covered by Commit's single pre-commit FLUSH barrier.
                     self.data_runs=Vec::new();self.data_pending=Vec::new();
-                    self.stage=13;
+                    self.start_journal_commit()?;
                 }
-            },
-            13=>{
-                let device=self.device.as_mut().ok_or(Error::State)?;
-                let Some(done)=device.poll().map_err(Error::Io)? else {return Ok(None);};
-                if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
-                self.start_journal_commit()?;
             },
             14=>self.advance()?,
             _=>return Err(Error::State),

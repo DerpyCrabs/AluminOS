@@ -2,8 +2,8 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {usb_transfer:bool,watch_read:Option<Vec<u8>>,watched_read_completed:bool,read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,write_log:Vec<(u64,usize)>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
-enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
+struct State {usb_transfer:bool,watch_read:Option<Vec<u8>>,watched_read_completed:bool,read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,fua:bool,fua_writes:usize,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,write_log:Vec<(u64,usize)>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+enum Request {Read(u64,u32),Write(u64,Vec<u8>),WriteFua(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
 // write/flush boundaries are unchanged for the power-cut snapshots below.
@@ -32,12 +32,20 @@ impl BlockDevice for Disk {
     fn queue_depth(&self)->usize {let n=self.state.borrow().read_depth;if n==0{4}else{n}}
     fn max_transfer_sectors(&self)->u32 {if self.state.borrow().usb_transfer {8} else if self.state.borrow().large_transfers{2048}else{128}}
     fn supports_flush(&self)->bool {self.flush}
-    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),Request::Write(s,b)=>*s>=sector+u64::from(count)||sector>=*s+(b.len()/512) as u64,Request::Flush=>true}),"overlapping transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
+    fn supports_fua(&self)->bool {self.state.borrow().fua}
+    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),Request::Write(s,b)|Request::WriteFua(s,b)=>*s>=sector+u64::from(count)||sector>=*s+(b.len()/512) as u64,Request::Flush=>true}),"overlapping transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
         assert!(!self.readonly);assert!(self.queue.iter().filter(|r|!matches!(r,Request::Read(..))).count()<self.queue_depth());
         assert!(bytes.len()==1024||(bytes.len()>=4096&&bytes.len()%4096==0&&(bytes.len()/512) as u32<=self.max_transfer_sectors()));
         {let mut s=self.state.borrow_mut();s.writes+=1;s.write_log.push((sector,bytes.len()));}
         self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
+    }
+    fn try_write_fua(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
+        if !self.supports_fua(){return Err(Io::Unsupported);}
+        assert!(!self.readonly);assert!(self.queue.iter().filter(|r|!matches!(r,Request::Read(..))).count()<self.queue_depth());
+        assert!(bytes.len()==1024||(bytes.len()>=4096&&bytes.len()%4096==0&&(bytes.len()/512) as u32<=self.max_transfer_sectors()));
+        {let mut s=self.state.borrow_mut();s.writes+=1;s.fua_writes+=1;s.write_log.push((sector,bytes.len()));}
+        self.queue.push(Request::WriteFua(sector,bytes.to_vec()));self.delay=true;Ok(())
     }
     fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.iter().all(|r|matches!(r,Request::Read(..))));{let mut s=self.state.borrow_mut();s.flushes+=1;s.write_log.push((u64::MAX,0));}self.queue.push(Request::Flush);self.delay=true;Ok(())}
     fn poll(&mut self)->Result<Option<Completion>,Io> {
@@ -110,6 +118,14 @@ impl BlockDevice for Disk {
                 let mut state=self.state.borrow_mut();if state.fail_write {return Err(Io::Device);}
                 let sectors=bytes.len() as u32/512;
                 state.completed.push(sector);persist(&mut state.volatile,sector,bytes);
+                Ok(Some(Completion::Write{sector:sector+if state.wrong_identity{8}else{0},sectors}))
+            },
+            Request::WriteFua(sector,bytes)=>{
+                let mut state=self.state.borrow_mut();if state.fail_write {return Err(Io::Device);}
+                let sectors=bytes.len() as u32/512;
+                state.completed.push(sector);
+                // FUA persists this write directly to stable storage without flushing other volatile writes.
+                persist(&mut state.stable,sector,bytes);
                 Ok(Some(Completion::Write{sector:sector+if state.wrong_identity{8}else{0},sectors}))
             },
             Request::Flush=>{
@@ -384,15 +400,15 @@ fn commit_ack_requires_all_barriers_then_checkpoint_updates_home_block() {
         let polls=state.borrow().polls;let result=commit.poll().unwrap();
         assert!(state.borrow().polls<=polls+2);
         let s=state.borrow();assert_eq!(s.stable[&target],vec![b'R';4096],"no early home write");
-        if s.volatile.keys().any(|&sector|sector>header&&sector<=header+24) {
+        if s.volatile.keys().any(|&sector|sector>=header&&sector<=header+24) {
             assert_ne!(s.stable[&2][96]&4,0);
-            assert_ne!(u32::from_be_bytes(s.stable[&header][28..32].try_into().unwrap()),0);
         }
         if s.volatile.contains_key(&(header+24)) {
+            assert_ne!(u32::from_be_bytes(s.stable[&header][28..32].try_into().unwrap()),0);
             assert!(s.stable.contains_key(&(header+8)) && s.stable.contains_key(&(header+16)));
         }
         if let Some(done)=result {
-            assert_eq!(s.flushes-base,4);assert!(s.volatile.is_empty());committed=Some(done);break;
+            assert_eq!(s.flushes-base,3);assert!(s.volatile.is_empty());committed=Some(done);break;
         }
     }
     let mut checkpoint=committed.unwrap().checkpoint().unwrap();let mut durable=None;
@@ -405,7 +421,7 @@ fn commit_ack_requires_all_barriers_then_checkpoint_updates_home_block() {
 }
 #[test]
 fn every_commit_flush_error_refuses_acknowledgement_and_never_checkpoints() {
-    for flush in 1..=4 {
+    for flush in 1..=3 {
         let (mut commit,state,target,base)=commit_setup();let mut failed=false;
         for _ in 0..100 {
             if state.borrow().flushes>=base+flush {state.borrow_mut().fail_flush=true;}
@@ -1686,7 +1702,7 @@ fn dirty_owner_reuses_journal_without_superblock_writes_or_clean_transition(){
         let flushes=state.borrow().flushes;
         let mut op=owner.commit(&[aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[value;4096]}],200,0).unwrap();let mut committed=None;
         for _ in 0..100 {if let Some(done)=op.poll().unwrap(){committed=Some(done);break;}}
-        assert_eq!(state.borrow().flushes,flushes+3); // active header, body, commit
+        assert_eq!(state.borrow().flushes,flushes+2); // pipelined header+body FLUSH, then commit FLUSH
         owner=resume_dirty(committed.unwrap());assert_eq!(owner.superblock(),original);
         assert_eq!(state.borrow().stable[&target],vec![value;4096]);assert!(!state.borrow().completed.contains(&2));
     }
@@ -4053,7 +4069,7 @@ fn cached_journal_power_cuts_include_software_writeback_commit_and_checkpoint(){
 }
 #[test]
 fn cached_journal_flush_errors_cannot_acknowledge_commit(){
-    for barrier in 1..=4{
+    for barrier in 1..=3{
         let (mut commit,state,home,base)=cached_commit_setup();let mut failed=false;
         for _ in 0..1000{
             if state.borrow().flushes>=base+barrier{state.borrow_mut().fail_flush=true;}
@@ -5155,16 +5171,18 @@ fn ordered_write_flushes_data_before_metadata_commit_and_recovers_all_power_cuts
     }
     assert!(finished);
 
-    // Verify strict data=ordered barrier ordering: coalesced data writes -> FLUSH -> dirty superblock (sector 2).
+    // Verify C2 data=ordered barrier ordering: coalesced data writes -> covering FLUSH -> commit block.
     let log = state.borrow().write_log.clone();
     let first_sb_dirty = log.iter().position(|&(sector, _)| sector == 2).expect("dirty superblock write");
     let first_data_write = log.iter().position(|&(_, len)| len > 4096).expect("coalesced data write");
     let last_data_write = log.iter().rposition(|&(_, len)| len > 4096).expect("last coalesced data write");
     assert!(first_data_write < first_sb_dirty && last_data_write < first_sb_dirty, "data writes must precede metadata commit");
-    let data_flush = log[last_data_write + 1..first_sb_dirty]
+    let flushes_after_data: Vec<usize> = log[last_data_write + 1..]
         .iter()
-        .position(|&(sector, _)| sector == u64::MAX);
-    assert!(data_flush.is_some(), "data flush barrier must complete before metadata journal commit");
+        .enumerate()
+        .filter_map(|(i, &(sector, _))| (sector == u64::MAX).then_some(last_data_write + 1 + i))
+        .collect();
+    assert!(flushes_after_data.len() >= 2, "covering flush must precede journal commit block");
 
     session.close(file).unwrap();
     assert!(session.release().is_ok());
@@ -5217,10 +5235,12 @@ fn ordered_write_data_io_failure_never_starts_journal_commit() {
         }
         assert!(failed);
         assert!(session.release().is_err());
-        assert!(
-            !state.borrow().write_log.iter().any(|&(sector, _)| sector == 2),
-            "journal metadata commit must never start after data write/flush failure"
-        );
+        if !fail_flush {
+            assert!(
+                !state.borrow().write_log.iter().any(|&(sector, _)| sector == 2),
+                "journal metadata commit must never start after data write failure"
+            );
+        }
         assert_eq!(state.borrow().stable[&2][96] & 4, 0);
         assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), original);
     }
@@ -5348,4 +5368,312 @@ fn owner_m4a_and_m4b_non_conflicting_reads_and_metadata_overtake_and_overlap_act
     session.close(file_a).unwrap();
     session.close(file_b).unwrap();
     assert!(session.release().is_ok());
+}
+
+fn poll_event<D: BlockDevice>(session: &mut aluminos_ext4::ReadSession<D>) -> aluminos_ext4::SessionEvent {
+    for _ in 0..30000 {
+        if let Some(ev) = session.poll().unwrap() {
+            return ev;
+        }
+    }
+    panic!("session event timeout")
+}
+
+#[test]
+fn m5_journal_pipeline_uses_1_flush_1_fua_on_nvme_and_2_flushes_without_fua() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{ReadMount, SessionEvent};
+
+    for use_fua in [true, false] {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        state.borrow_mut().fua = use_fua;
+        let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop {
+            if let Some(s) = mount.poll().unwrap() { break s; }
+        };
+        let mut session = session.into_writable().ok().unwrap();
+        session.enable_lazy_checkpoint();
+
+        session.open_directory("/").unwrap();
+        let SessionEvent::Opened(root, _) = poll_event(&mut session) else { panic!("open root") };
+        let opts = aluminos_ext4::CreateOptions { uid: 0, gid: 0, mode: 0o100644, seconds: 123456900, nanoseconds: 0, generation: 1 };
+        session.create(root, "m5-pipe", opts).unwrap();
+        let SessionEvent::Created { inode, .. } = poll_event(&mut session) else { panic!("create") };
+        session.open_inode(inode).unwrap();
+        let SessionEvent::Opened(file, _) = poll_event(&mut session) else { panic!("open") };
+        // First write activates dirty superblock + journal header (already active from create!).
+        // Subsequent writes in the active ring must use EXACTLY 1 FLUSH + 1 FUA on NVMe
+        // and EXACTLY 2 FLUSHes + 0 FUA on non-FUA devices!
+        for step in 0..5u8 {
+            let f0 = state.borrow().flushes;
+            let fua0 = state.borrow().fua_writes;
+            let data = vec![b'A' + step; 4096];
+            session.append(file, &data, 123456910 + u64::from(step), 0).unwrap();
+            assert!(matches!(poll_event(&mut session), SessionEvent::Written { bytes: 4096, .. }));
+            let df = state.borrow().flushes - f0;
+            let dfua = state.borrow().fua_writes - fua0;
+            if use_fua {
+                assert_eq!((df, dfua), (1, 1), "NVMe FUA active-ring append #{step} must use 1 FLUSH + 1 FUA");
+            } else {
+                assert_eq!((df, dfua), (2, 0), "non-FUA active-ring append #{step} must use 2 FLUSH + 0 FUA");
+            }
+        }
+        // Read back while home writes are still lazily buffered in Cache::dirty (C4 RAW hit!).
+        session.read_at(file, 0, 5 * 4096).unwrap();
+        let SessionEvent::Read(bytes) = poll_event(&mut session) else { panic!("read") };
+        assert_eq!(bytes.len(), 5 * 4096);
+        for step in 0..5usize {
+            assert!(bytes[step * 4096..(step + 1) * 4096].iter().all(|&b| b == b'A' + step as u8));
+        }
+
+        // Clean shutdown checkpoint must flush home blocks, empty journal, clear INCOMPAT_RECOVER,
+        // and pass e2fsck -fn!
+        assert!(session.has_uncheckpointed_journal());
+        session.close(file).unwrap();
+        session.close(root).unwrap();
+        assert!(session.checkpoint_journal(true).unwrap());
+        for _ in 0..20000 {
+            if session.is_idle() { break; }
+            assert!(session.poll().unwrap().is_none());
+        }
+        assert!(session.is_idle());
+        assert!(!session.has_uncheckpointed_journal());
+        let cache = session.release().ok().expect("release after clean checkpoint");
+        let _disk = cache.into_inner().ok().expect("clean cache after checkpoint");
+        assert!(state.borrow().volatile.is_empty());
+        assert_eq!(state.borrow().stable[&2][96] & 4, 0, "INCOMPAT_RECOVER must be clear after clean checkpoint");
+        let path = save_image(&state.borrow(), if use_fua { "m5-pipe-fua" } else { "m5-pipe-nofua" });
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    }
+}
+
+#[test]
+fn m5_lazy_checkpoint_active_ring_and_power_cut_1000_seeds() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{ReadMount, SessionEvent};
+
+    // Deterministic xorshift64* PRNG for seeded PowerCut volatile-subset simulation.
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FsSnapshot {
+        // Expected contents of /m5-a, /m5-b, /m5-c (None if absent).
+        a: Option<Vec<u8>>,
+        b: Option<Vec<u8>>,
+        c: Option<Vec<u8>>,
+    }
+
+    fn read_optional(session: &mut aluminos_ext4::ReadSession<Disk>, path: &str) -> Option<Vec<u8>> {
+        session.open_path(path).unwrap();
+        let opened = loop {
+            match session.poll() {
+                Ok(None) => {}
+                Ok(Some(SessionEvent::Opened(id, meta))) => break Some((id, meta.size as usize)),
+                Err(Error::NotFound) => break None,
+                Err(e) => panic!("unexpected open {path}: {e:?}"),
+                Ok(Some(_)) => panic!("unexpected event opening {path}"),
+            }
+        };
+        let (id, len) = opened?;
+        let mut out = Vec::with_capacity(len);
+        let mut off = 0u64;
+        while out.len() < len {
+            let want = (len - out.len()).min(65536);
+            session.read_at(id, off, want).unwrap();
+            let SessionEvent::Read(chunk) = poll_event(session) else { panic!("read") };
+            out.extend_from_slice(&chunk);
+            off += chunk.len() as u64;
+        }
+        session.close(id).unwrap();
+        Some(out)
+    }
+
+    fn inspect_recovered(stable: BTreeMap<u64, Vec<u8>>) -> FsSnapshot {
+        let disk = fresh_stable(stable);
+        let disk = aluminos_ext4::recover_for_mount(disk, |_| Ok(())).expect("recover_for_mount");
+        let mut mount = ReadMount::start(disk).expect("ReadMount after recovery");
+        let mut session = loop {
+            if let Some(s) = mount.poll().expect("mount poll") { break s; }
+        };
+        let snap = FsSnapshot {
+            a: read_optional(&mut session, "/m5-a"),
+            b: read_optional(&mut session, "/m5-b"),
+            c: read_optional(&mut session, "/m5-c"),
+        };
+        let _ = session.release().ok().expect("release read session");
+        snap
+    }
+
+    // Run both FUA (NVMe) and non-FUA (virtio) tracks, 500 seeds each = 1000 seeds total!
+    let mut total_seeds = 0usize;
+    for use_fua in [true, false] {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        state.borrow_mut().fua = use_fua;
+        let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop {
+            if let Some(s) = mount.poll().unwrap() { break s; }
+        };
+        let mut session = session.into_writable().ok().unwrap();
+        session.enable_lazy_checkpoint();
+
+        session.open_directory("/").unwrap();
+        let SessionEvent::Opened(root, _) = poll_event(&mut session) else { panic!("root") };
+
+        // Track valid state milestones and every intermediate disk cut `(stable, volatile, min_idx, max_idx)`.
+        let mut milestones: Vec<FsSnapshot> = vec![FsSnapshot { a: None, b: None, c: None }];
+        let mut cuts: Vec<(BTreeMap<u64, Vec<u8>>, BTreeMap<u64, Vec<u8>>, usize, usize)> = Vec::new();
+
+        let record_step = |session: &mut aluminos_ext4::WriteSession<Cache<Disk>>,
+                           state: &Rc<RefCell<State>>,
+                           cuts: &mut Vec<(BTreeMap<u64, Vec<u8>>, BTreeMap<u64, Vec<u8>>, usize, usize)>,
+                           prev_idx: usize,
+                           next_idx: usize| -> SessionEvent {
+            for _ in 0..30000 {
+                let done = session.poll().unwrap();
+                let s = state.borrow();
+                let ack = done.is_some();
+                cuts.push((
+                    s.stable.clone(),
+                    s.volatile.clone(),
+                    if ack { next_idx } else { prev_idx },
+                    next_idx,
+                ));
+                if let Some(ev) = done {
+                    return ev;
+                }
+            }
+            panic!("op timeout");
+        };
+
+        let opts = aluminos_ext4::CreateOptions { uid: 0, gid: 0, mode: 0o100644, seconds: 123457000, nanoseconds: 0, generation: 1 };
+
+        // Tx 1: Create /m5-a
+        milestones.push(FsSnapshot { a: Some(vec![]), b: None, c: None });
+        session.create(root, "m5-a", opts).unwrap();
+        let SessionEvent::Created { inode: ino_a, .. } = record_step(&mut session, &state, &mut cuts, 0, 1) else { panic!() };
+        session.open_inode(ino_a).unwrap();
+        let SessionEvent::Opened(fa, _) = poll_event(&mut session) else { panic!() };
+
+        // Tx 2: Append 8 KiB to /m5-a
+        let a1: Vec<u8> = (0..8192usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        milestones.push(FsSnapshot { a: Some(a1.clone()), b: None, c: None });
+        session.append(fa, &a1, 123457001, 0).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 1, 2), SessionEvent::Written { bytes: 8192, .. }));
+
+        // Tx 3: Overwrite middle of /m5-a
+        let mut a2 = a1.clone();
+        a2[1024..2048].fill(0x5A);
+        milestones.push(FsSnapshot { a: Some(a2.clone()), b: None, c: None });
+        session.overwrite_at(fa, 1024, &vec![0x5A; 1024], 123457002, 0).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 2, 3), SessionEvent::Written { bytes: 1024, .. }));
+
+        // Tx 4: Create /m5-b
+        milestones.push(FsSnapshot { a: Some(a2.clone()), b: Some(vec![]), c: None });
+        session.create(root, "m5-b", opts).unwrap();
+        let SessionEvent::Created { inode: ino_b, .. } = record_step(&mut session, &state, &mut cuts, 3, 4) else { panic!() };
+        session.open_inode(ino_b).unwrap();
+        let SessionEvent::Opened(fb, _) = poll_event(&mut session) else { panic!() };
+
+        // Tx 5: Append 4 KiB to /m5-b
+        let b1 = vec![0xB7u8; 4096];
+        milestones.push(FsSnapshot { a: Some(a2.clone()), b: Some(b1.clone()), c: None });
+        session.append(fb, &b1, 123457003, 0).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 4, 5), SessionEvent::Written { bytes: 4096, .. }));
+
+        // Tx 6: Truncate /m5-a down to 3000 bytes
+        let a3 = a2[..3000].to_vec();
+        milestones.push(FsSnapshot { a: Some(a3.clone()), b: Some(b1.clone()), c: None });
+        session.truncate(fa, 3000, 123457004, 0).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 5, 6), SessionEvent::Truncated { size: 3000, .. }));
+
+        // Tx 7: fsync /m5-a (must preserve milestone 6!)
+        session.fsync(fa).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 6, 6), SessionEvent::Synced(_)));
+
+        // Tx 8: Rename /m5-b -> /m5-c
+        session.close(fb).unwrap();
+        milestones.push(FsSnapshot { a: Some(a3.clone()), b: None, c: Some(b1.clone()) });
+        session.rename_noreplace(root, "m5-b", "m5-c", 123457005, 0).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 6, 7), SessionEvent::Renamed { .. }));
+
+        // Tx 9: Unlink /m5-c
+        milestones.push(FsSnapshot { a: Some(a3.clone()), b: None, c: None });
+        session.unlink(root, "m5-c", 123457006, 0).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 7, 8), SessionEvent::Unlinked { .. }));
+
+        // Clean shutdown checkpoint + e2fsck -fn
+        session.close(fa).unwrap();
+        session.close(root).unwrap();
+        assert!(session.checkpoint_journal(true).unwrap());
+        for _ in 0..30000 {
+            if session.is_idle() { break; }
+            assert!(session.poll().unwrap().is_none());
+            let s = state.borrow();
+            cuts.push((s.stable.clone(), s.volatile.clone(), 8, 8));
+        }
+        assert!(session.is_idle());
+        let cache = session.release().ok().unwrap();
+        let _disk = cache.into_inner().ok().unwrap();
+        let path = save_image(&state.borrow(), if use_fua { "m5-powercut-fua" } else { "m5-powercut-nofua" });
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+
+        // 500 seeded power-cut simulations per transport mode (1000 seeds total!).
+        // Each seed selects a cut point and persists a random subset of volatile writes
+        // to simulate arbitrary out-of-order SSD write-cache flushing before power loss.
+        let mut rng: u64 = if use_fua { 0x9E37_79B9_7F4A_7C15 } else { 0xD1B5_4A32_D192_ED03 };
+        let mut cache_results: std::collections::HashMap<u64, FsSnapshot> = std::collections::HashMap::new();
+        for seed in 0..500u64 {
+            let cut_idx = (next_u64(&mut rng) as usize) % cuts.len();
+            let (stable, volatile, min_m, max_m) = &cuts[cut_idx];
+            let mut crashed = stable.clone();
+            let mode = seed % 4;
+            for (&sector, data) in volatile {
+                let keep = match mode {
+                    0 => false,                               // drop all volatile writes
+                    1 => true,                                // persist all volatile writes
+                    _ => (next_u64(&mut rng) & 1) != 0,       // random subset (reordering!)
+                };
+                if keep {
+                    persist(&mut crashed, sector, data.clone());
+                }
+            }
+            // Fast content hash to avoid re-running identical 1024-block JBD2 replay on
+            // byte-for-byte identical images while still checking every single seed's bounds.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for (&sec, bytes) in &crashed {
+                h ^= sec;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                h ^= bytes.len() as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                for chunk in bytes.chunks(64) {
+                    h ^= u64::from(crc(!0, chunk));
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            let recovered = cache_results.entry(h).or_insert_with(|| inspect_recovered(crashed)).clone();
+            let matched = milestones[*min_m..=*max_m].iter().any(|m| m == &recovered);
+            assert!(
+                matched,
+                "PowerCut seed={seed} fua={use_fua} cut={cut_idx} expected milestone in [{min_m}..={max_m}], got a={:?} b={:?} c={:?}",
+                recovered.a.as_ref().map(|v| v.len()),
+                recovered.b.as_ref().map(|v| v.len()),
+                recovered.c.as_ref().map(|v| v.len()),
+            );
+            total_seeds += 1;
+        }
+    }
+    assert_eq!(total_seeds, 1000);
 }

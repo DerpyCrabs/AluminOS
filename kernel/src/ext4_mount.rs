@@ -65,7 +65,9 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
     loop{
         progress()?;
         if let Some(session)=mount.poll().map_err(|_|"ext4 mount")?{
-            return aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"ext4 writable mount")?).map_err(|_|"ext4 owner")
+            let mut writable=session.into_writable().map_err(|_|"ext4 writable mount")?;
+            writable.enable_lazy_checkpoint();
+            return aluminos_ext4::owner::Owner::new(writable).map_err(|_|"ext4 owner")
         }
         if host.now_ns()>=deadline{return Err("ext4 mount timeout")}
     }
