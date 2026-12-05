@@ -127,6 +127,12 @@ impl<D:BlockDevice> Batch<D>{
             if in_flight>=self.device.read_queue_depth(){break}
             if !self.can_submit(index,unsent_demand){continue}
             let (sector,sectors)=self.lanes[index].handle.reader.device.request.unwrap();
+            let class = if self.lanes[index].token == 0 {
+                aluminos_block::IoClass::Speculative
+            } else {
+                aluminos_block::IoClass::Demand
+            };
+            self.device.set_io_class(class);
             match self.device.try_read(sector,sectors){
                 Ok(())=>{self.lanes[index].submitted=true;in_flight+=1},
                 Err(Io::Busy)=>continue,

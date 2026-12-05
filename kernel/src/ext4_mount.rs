@@ -9,7 +9,8 @@ use aluminos_scheduler::{Exit,RunResult,Task,Thread,WaitToken};
 use aluminos_block::BlockDevice;
 use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
 type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
-type Device<T=Transport>=aluminos_block::cache::Cache<aluminos_block::partition::Partition<T>>;
+type Scheduled<T=Transport>=aluminos_block::sched::Scheduler<aluminos_block::partition::Partition<T>>;
+type Device<T=Transport>=aluminos_block::cache::Cache<Scheduled<T>>;
 type Owner<T=Transport>=aluminos_ext4::owner::Owner<Device<T>>;
 pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnostic)->usize {
     // Program qualification exercises eviction against its historical 64 KiB
@@ -20,12 +21,13 @@ pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnosti
     let third_heap = crate::HEAP.capacity_bytes() / 3;
     third_heap.clamp(aluminos_block::cache::DEFAULT_CLEAN_BYTES, aluminos_block::cache::MAX_CLEAN_BYTES)
 }
-pub fn mount<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,clean_bytes:usize)->Result<Owner<T>,&'static str>{
+pub fn mount<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache_bytes:usize,clean_bytes:usize)->Result<Owner<T>,&'static str>{
     mount_with_progress(device,host,cache_bytes,clean_bytes,||Ok(()))
 }
-fn mount_with_progress<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize,clean_bytes:usize,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Owner<T>,&'static str>{
+fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache_bytes:usize,clean_bytes:usize,mut progress:impl FnMut()->Result<(),&'static str>)->Result<Owner<T>,&'static str>{
     if device.geometry().read_only{return Err("ext4 read-only transport")}
     let device=crate::boot_root::open_with_progress(device,||host.now_ns(),&mut progress)?;
+    let device=aluminos_block::sched::Scheduler::with_clock(device,move ||host.now_ns());
     let transfer_bytes=device.max_transfer_sectors() as usize*aluminos_block::SECTOR_BYTES;
     let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),clean_bytes).map_err(|_|"ext4 block cache admission")?;
     let mut recovery_deadline = host.now_ns().saturating_add(60_000_000_000);
@@ -165,14 +167,14 @@ impl MountedRoot {
         let (device,wake)=crate::block_device::NativeBlock::new(device,source,host);
         mount(Box::new(device) as RootDevice,host,aluminos_block::cache::MAX_DIRTY_BYTES,clean_bytes).map(|owner|Self(owner,RootWake::Virtio(wake)))
     }
-    pub(crate) fn mount_usb(usb:&mut crate::usb_device::NativeUsb,host:&BootstrapHost,clean_bytes:usize,console:&mut impl core::fmt::Write)->Result<Option<Self>,&'static str>{
+    pub(crate) fn mount_usb(usb:&mut crate::usb_device::NativeUsb,host:&'static BootstrapHost,clean_bytes:usize,console:&mut impl core::fmt::Write)->Result<Option<Self>,&'static str>{
         usb.mount_boot_root(console,|client,event,controller| {
             mount_with_progress(Box::new(client) as RootDevice,host,aluminos_block::cache::MAX_DIRTY_BYTES,clean_bytes,||controller.advance_boot_storage())
                 .map(|owner|Self(owner,RootWake::Usb(event)))
         })
     }
     pub(crate) fn mount_nvme(devices: &mut alloc::vec::Vec<crate::nvme_device::NativeNvme>,
-        host: &BootstrapHost, clean_bytes:usize, console: &mut impl core::fmt::Write) -> Result<Option<Self>, &'static str> {
+        host: &'static BootstrapHost, clean_bytes:usize, console: &mut impl core::fmt::Write) -> Result<Option<Self>, &'static str> {
         use aluminos_nvme::block::Device;
         let mut selected = None;
         for (index, device) in devices.iter_mut().enumerate() {

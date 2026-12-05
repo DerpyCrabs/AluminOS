@@ -132,7 +132,7 @@ impl<D:BlockDevice> Commit<D> {
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         let image=self.image.as_mut().ok_or(Error::State)?;
         match self.stage {
-            9=>{image.device.try_read(0,8).map_err(Error::Io)?;self.stage=10;},
+            9=>{image.device.set_io_class(aluminos_block::IoClass::Demand);image.device.try_read(0,8).map_err(Error::Io)?;self.stage=10;},
             10=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 let Completion::Read{sector:0,data}=done else{return Err(Error::Corrupt);};
@@ -142,23 +142,24 @@ impl<D:BlockDevice> Commit<D> {
                     data[1024..2048]!=self.primary_before.as_ref().ok_or(Error::State)?[..]{return Err(Error::Corrupt);}
                 self.primary_before=None;self.stage=if self.already_dirty{11}else{0};
             },
-            11=>{image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
-            0=>{image.device.try_write(2,&image.superblock).map_err(Error::Io)?;self.stage=1;},
+            11=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
+            0=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(2,&image.superblock).map_err(Error::Io)?;self.stage=1;},
             1|3|7=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 let (sector,sectors)=match self.stage {
                     1=>(2,2),3=>(image.header_sector()?,8),_=>(image.sector(self.start+self.encoded.body_blocks() as u64)?,8),
                 };
                 if !matches!(done,Completion::Write{sector:s,sectors:n} if s==sector&&n==sectors){return Err(Error::Corrupt);}
+                image.device.set_io_class(aluminos_block::IoClass::Sync);
                 image.device.try_flush().map_err(Error::Io)?;self.stage+=1;
             },
             2|4|6|8=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
                 match self.stage {
-                    2=>{image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
+                    2=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
                     4=>self.stage=5,
-                    6=>{image.device.try_write(image.sector(self.start+self.encoded.body_blocks() as u64)?,self.encoded.commit()).map_err(Error::Io)?;self.stage=7;},
+                    6=>{image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_write(image.sector(self.start+self.encoded.body_blocks() as u64)?,self.encoded.commit()).map_err(Error::Io)?;self.stage=7;},
                     _=>{
                         if let Some(after)=self.primary_after.take(){image.superblock=after;}
                         return Ok(Some(Committed{image:self.image.take().ok_or(Error::State)?,blocks:core::mem::take(&mut self.blocks),resume:self.resume}));
@@ -173,10 +174,11 @@ impl<D:BlockDevice> Commit<D> {
                 }
                 while self.next<self.encoded.body_blocks()&&self.pending.len()<self.depth {
                     let sector=image.sector(self.start+self.next as u64)?;
+                    image.device.set_io_class(aluminos_block::IoClass::Sync);
                     image.device.try_write(sector,self.encoded.body(self.next).ok_or(Error::State)?).map_err(Error::Io)?;
                     self.pending.push(sector);self.next+=1;
                 }
-                if self.next==self.encoded.body_blocks()&&self.pending.is_empty(){image.device.try_flush().map_err(Error::Io)?;self.stage=6;}
+                if self.next==self.encoded.body_blocks()&&self.pending.is_empty(){image.device.set_io_class(aluminos_block::IoClass::Sync);image.device.try_flush().map_err(Error::Io)?;self.stage=6;}
             },
             _=>return Err(Error::State),
         }

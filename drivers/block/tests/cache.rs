@@ -70,7 +70,8 @@ fn shared_hits_survive_invalidation_eviction_and_private_mutation(){
     for sector in [8,12,16,20]{read(&mut c,sector,1);}
     assert_eq!(retained.as_ref(),&[7;512]);
     assert_eq!(c.stats().cache_assembly_bytes,0);
-    assert!(c.stats().cache_shared_bytes>=1536);
+    assert!(c.stats().cache_shared_bytes>=1024);
+    assert!(c.stats().cache_hit_bytes>=2048);
 }
 #[test]
 fn adjacent_cached_extents_assemble_only_the_requested_bytes(){
@@ -102,10 +103,13 @@ fn overlapping_writes_keep_order_and_reads_observe_latest_bytes(){
 fn read_cache_hits_subranges_and_invalidates_only_overlapping_writes(){
     let (mut c,s)=setup();assert_eq!(read(&mut c,0,4),vec![0;2048]);assert_eq!(read(&mut c,1,1),vec![0;512]);
     assert_eq!(s.borrow().reads,1);write(&mut c,8,1,8);assert_eq!(read(&mut c,2,1),vec![0;512]);
-    assert_eq!(s.borrow().writes,0);write(&mut c,1,1,9);assert_eq!(read(&mut c,1,1),vec![9;512]);
-    assert_eq!(s.borrow().reads,2);assert_eq!(c.stats().read_hits,2);
-    let stats=c.stats();assert_eq!(stats.device_reads,2);assert_eq!(stats.device_read_bytes,2560);
-    assert_eq!(stats.cache_hit_bytes,1024);assert_eq!(stats.device_write_bytes,1024);
+    assert_eq!(s.borrow().writes,0);write(&mut c,1,1,9);
+    // Fully-covered RAW read is served directly from the dirty buffer without
+    // forcing a device write or device read.
+    assert_eq!(read(&mut c,1,1),vec![9;512]);
+    assert_eq!(s.borrow().reads,1);assert_eq!(s.borrow().writes,0);assert_eq!(c.stats().read_hits,3);
+    let stats=c.stats();assert_eq!(stats.device_reads,1);assert_eq!(stats.device_read_bytes,2048);
+    assert_eq!(stats.cache_hit_bytes,1536);assert_eq!(stats.device_write_bytes,0);
     assert_eq!(stats.peak_clean_bytes,2048);
     assert_eq!(c.try_read(32,1),Err(Error::Bounds));assert_eq!(c.stats(),stats);
 }
@@ -173,13 +177,26 @@ fn read_lru_is_bounded_and_refreshes_the_used_range(){
 
 #[test]
 fn disjoint_writeback_uses_device_queue_and_accepts_reverse_completions(){
-    let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;
-    for sector in 0..4{write(&mut c,sector,1,sector as u8+1)}
+    let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;s.borrow_mut().delay=1;
+    // Non-contiguous sectors stay separate and issue in parallel across device depth.
+    for i in 0..4u64{write(&mut c,i*2,1,i as u8+1)}
     c.try_flush().unwrap();assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().writes,4);
     assert_eq!(s.borrow().flushes,0);assert_eq!(c.stats().peak_device_writes,4);
-    for _ in 0..4{assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().flushes,0);}
+    for _ in 0..3{assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().flushes,0);}
+    assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().flushes,1);
     assert_eq!(complete(&mut c),Ok(Completion::Flush));
-    for sector in 0..4{assert_eq!(&s.borrow().stable[sector*512..(sector+1)*512],vec![sector as u8+1;512]);}
+    for i in 0..4{assert_eq!(&s.borrow().stable[i*2*512..(i*2+1)*512],vec![i as u8+1;512]);}
+}
+
+#[test]
+fn contiguous_dirty_writes_merge_into_single_device_command(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;
+    for sector in 0..4u64{write(&mut c,sector,1,sector as u8+10)}
+    c.try_flush().unwrap();
+    assert_eq!(complete(&mut c),Ok(Completion::Flush));
+    assert_eq!(s.borrow().writes,1);
+    assert_eq!(c.stats().merged_writes,3);
+    for sector in 0..4{assert_eq!(&s.borrow().stable[sector*512..(sector+1)*512],vec![sector as u8+10;512]);}
 }
 #[test]
 fn overlapping_ranges_form_separate_batches_even_with_reverse_completion(){
@@ -192,7 +209,7 @@ fn overlapping_ranges_form_separate_batches_even_with_reverse_completion(){
 #[test]
 fn partial_batch_submission_failure_is_terminal_without_flush_or_release(){
     let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().fail_submit=3;
-    for sector in 0..4{write(&mut c,sector,1,7)}
+    for i in 0..4u64{write(&mut c,i*2,1,7)}
     c.try_flush().unwrap();assert_eq!(c.poll(),Err(Error::Device));
     assert_eq!(s.borrow().writes,2);assert_eq!(s.borrow().flushes,0);assert_eq!(c.dirty_bytes(),2048);
     assert_eq!(c.poll(),Err(Error::Device));assert!(c.into_inner().is_err());
@@ -208,10 +225,11 @@ fn unrelated_cache_miss_does_not_force_buffered_writes_to_device() {
     write(&mut c,8,1,2);
     assert_eq!(c.stats().coalesced,1);
     assert_eq!(read(&mut c,8,1),vec![2;512]);
-    assert_eq!(s.borrow().writes,1);
+    assert_eq!(s.borrow().writes,0);
     assert!(s.borrow().stable.iter().all(|&b|b==0));
     c.try_flush().unwrap();
     assert_eq!(complete(&mut c),Ok(Completion::Flush));
+    assert_eq!(s.borrow().writes,1);
     assert_eq!(&s.borrow().stable[4096..4608],&[2;512]);
 }
 
@@ -301,7 +319,9 @@ fn independent_reads_fill_the_queue_and_retire_out_of_order(){
     let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;s.borrow_mut().delay=1;
     assert_eq!(c.queue_depth(),1);assert_eq!(c.read_queue_depth(),4);
     for sector in 0..4 {s.borrow_mut().volatile[sector*512..(sector+1)*512].fill(sector as u8);c.try_read(sector as u64,1).unwrap();}
-    assert_eq!(c.try_read(8,1),Err(Error::Busy));assert_eq!(c.try_write(8,&[1;512]),Err(Error::Busy));assert_eq!(c.try_flush(),Err(Error::Busy));
+    assert_eq!(c.try_read(8,1),Err(Error::Busy));
+    // Overlapping write is still rejected (WAR), while non-overlapping write is allowed concurrently.
+    assert_eq!(c.try_write(0,&[1;512]),Err(Error::Busy));
     assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().reads,4);assert_eq!(c.stats().peak_device_reads,4);
     for sector in (0..4).rev(){let Completion::Read{sector:found,data}=complete(&mut c).unwrap()else{panic!()};assert_eq!(found,sector);assert_eq!(data,vec![sector as u8;512]);}
     assert_eq!(s.borrow().polls,5);
@@ -313,18 +333,42 @@ fn pending_miss_does_not_block_an_independent_cached_hit(){
     read(&mut c,8,1);let polls=s.borrow().polls;
     s.borrow_mut().delay=2;c.try_read(0,1).unwrap();c.try_read(8,1).unwrap();
     let Completion::Read{sector,data}=c.poll().unwrap().unwrap()else{panic!()};assert_eq!(sector,8);assert_eq!(data,vec![0;512]);
-    assert_eq!(s.borrow().polls,polls+1);assert_eq!(c.try_write(8,&[1;512]),Err(Error::Busy));
+    assert_eq!(s.borrow().polls,polls);assert_eq!(c.try_write(0,&[1;512]),Err(Error::Busy));
     assert!(matches!(complete(&mut c),Ok(Completion::Read{sector:0,..})));
 }
 #[test]
-fn overlap_and_dependent_writeback_wait_for_all_accepted_reads(){
+fn concurrent_non_overlapping_reads_and_dirty_raw_hits_do_not_stall(){
     let (mut c,s)=setup();s.borrow_mut().depth=4;
     write(&mut c,8,1,7);c.try_read(0,2).unwrap();
-    assert_eq!(c.try_read(1,2),Err(Error::Busy));assert_eq!(c.try_read(8,1),Err(Error::Busy));
+    assert_eq!(c.try_read(1,2),Err(Error::Busy));
+    // Fully covered RAW read succeeds immediately even while another read is in flight.
+    c.try_read(8,1).unwrap();
     c.try_read(4,1).unwrap();
-    complete(&mut c).unwrap();assert_eq!(c.try_read(8,1),Err(Error::Busy));
-    complete(&mut c).unwrap();assert_eq!(s.borrow().writes,0);
-    assert_eq!(read(&mut c,8,1),vec![7;512]);assert_eq!(s.borrow().writes,1);
+    let Completion::Read{sector:8,data}=c.poll().unwrap().unwrap() else {panic!()};
+    assert_eq!(data,vec![7;512]);
+    assert_eq!(s.borrow().writes,0);
+    complete(&mut c).unwrap();
+    complete(&mut c).unwrap();
+    assert_eq!(s.borrow().writes,0);
+}
+
+#[test]
+fn prepare_wait_delegates_to_device_irq_for_in_flight_writes_and_flushes(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;
+    write(&mut c,0,1,9);
+    s.borrow_mut().delay=2;
+    c.try_flush().unwrap();
+    assert_eq!(c.prepare_wait(),Ok(true)); // dirty write not submitted yet
+    assert_eq!(c.poll(),Ok(None)); // submits write
+    assert_eq!(c.prepare_wait(),Ok(false)); // write is in flight -> IRQ park!
+    s.borrow_mut().delay=0;
+    assert_eq!(c.prepare_wait(),Ok(true)); // completion ready
+    assert_eq!(c.poll(),Ok(None)); // retires write & submits flush
+    s.borrow_mut().delay=2;
+    assert_eq!(c.prepare_wait(),Ok(false)); // flush is in flight -> IRQ park!
+    s.borrow_mut().delay=0;
+    assert_eq!(c.prepare_wait(),Ok(true));
+    assert_eq!(c.poll(),Ok(Some(Completion::Flush)));
 }
 #[test]
 fn partial_read_submission_and_bad_completion_quarantine_the_owner(){

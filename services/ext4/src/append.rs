@@ -453,6 +453,7 @@ impl<D:BlockDevice> Append<D> {
                     let byte_start=self.data_run_offset*4096;
                     let byte_end=byte_start+take_blocks*4096;
                     let sectors=u32::try_from(take_blocks*8).map_err(|_|Error::Corrupt)?;
+                    device.set_io_class(aluminos_block::IoClass::Sync);
                     match device.try_write(sector,&run.bytes[byte_start..byte_end]) {
                         Ok(())=>{},
                         Err(aluminos_block::Error::Busy) if !self.data_pending.is_empty()=>break,
@@ -463,6 +464,7 @@ impl<D:BlockDevice> Append<D> {
                     if self.data_run_offset==total_blocks{self.data_run_index+=1;self.data_run_offset=0;}
                 }
                 if self.data_run_index==self.data_runs.len()&&self.data_pending.is_empty() {
+                    device.set_io_class(aluminos_block::IoClass::Sync);
                     device.try_flush().map_err(Error::Io)?;
                     self.data_runs=Vec::new();self.data_pending=Vec::new();
                     self.stage=13;

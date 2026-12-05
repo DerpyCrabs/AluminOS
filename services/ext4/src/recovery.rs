@@ -127,10 +127,12 @@ impl<D:BlockDevice> ReplayWrite<D> {
         }
         while self.next<self.blocks.len()&&self.pending.len()<self.depth {
             let block=&self.blocks[self.next];
+            image.device.set_io_class(aluminos_block::IoClass::Sync);
             image.device.try_write(block.block*8,&block.bytes).map_err(Error::Io)?;
             self.pending.push(block.block);self.next+=1;
         }
         if self.next==self.blocks.len()&&self.pending.is_empty() {
+            image.device.set_io_class(aluminos_block::IoClass::Sync);
             image.device.try_flush().map_err(Error::Io)?;self.flushing=true;
         }
         Ok(None)

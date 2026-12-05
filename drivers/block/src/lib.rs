@@ -114,3 +114,4 @@ forward_block_device!(&mut D);
 pub mod cache;
 pub mod partition;
 pub mod gpt;
+pub mod sched;

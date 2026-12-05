@@ -10,32 +10,70 @@ pub struct Layout {
     pub used: usize,
     pub buffers: usize,
     pub stride: usize,
+    pub large_count: u16,
+    pub small_stride: usize,
     pub bytes: usize,
 }
 impl Layout {
     pub fn new(size: u16, stride: usize) -> Result<Self, Error> {
-        if size == 0 || !size.is_power_of_two() || size > 32768 {
+        Self::with_size_classes(size, size, stride, stride)
+    }
+    pub fn with_size_classes(
+        size: u16,
+        large_count: u16,
+        large_stride: usize,
+        small_stride: usize,
+    ) -> Result<Self, Error> {
+        if size == 0 || !size.is_power_of_two() || size > 32768 || large_count > size {
             return Err(Error::Queue);
         }
-        if stride == 0 || stride > u32::MAX as usize || stride % 4 != 0 {
+        if large_stride == 0
+            || large_stride > u32::MAX as usize
+            || large_stride % 4 != 0
+            || small_stride == 0
+            || small_stride > u32::MAX as usize
+            || small_stride % 4 != 0
+        {
             return Err(Error::Bounds);
         }
         let n = usize::from(size);
+        let large = usize::from(large_count);
+        let small = n - large;
         let available = 16 * n;
         let used = (available + 6 + 2 * n + 3) & !3;
         let buffers = (used + 6 + 8 * n + 15) & !15;
-        let bytes = n
-            .checked_mul(stride)
-            .and_then(|s| buffers.checked_add(s))
+        let large_bytes = large.checked_mul(large_stride).ok_or(Error::Bounds)?;
+        let small_bytes = small.checked_mul(small_stride).ok_or(Error::Bounds)?;
+        let bytes = buffers
+            .checked_add(large_bytes)
+            .and_then(|b| b.checked_add(small_bytes))
             .ok_or(Error::Bounds)?;
         Ok(Self {
             size,
             available,
             used,
             buffers,
-            stride,
+            stride: large_stride,
+            large_count,
+            small_stride,
             bytes,
         })
+    }
+    pub fn slot_stride(&self, id: u16) -> usize {
+        if id < self.large_count {
+            self.stride
+        } else {
+            self.small_stride
+        }
+    }
+    pub fn slot_offset(&self, id: u16) -> usize {
+        let idx = usize::from(id);
+        let large = usize::from(self.large_count);
+        if idx <= large {
+            self.buffers + idx * self.stride
+        } else {
+            self.buffers + large * self.stride + (idx - large) * self.small_stride
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +98,12 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
     pub fn new(memory: M, layout: Layout) -> Result<Self, Error> {
         // Quarantine even malformed allocations: a backend may already have published them.
         let memory = ManuallyDrop::new(memory);
-        if Layout::new(layout.size, layout.stride)? != layout
+        if Layout::with_size_classes(
+            layout.size,
+            layout.large_count,
+            layout.stride,
+            layout.small_stride,
+        )? != layout
             || usize::from(layout.size) > N
             || memory.len() < layout.bytes
             || memory.address() % 16 != 0
@@ -106,11 +149,11 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
             || offset % width.bytes() != 0
             || offset
                 .checked_add(width.bytes())
-                .is_none_or(|e| e > self.layout.stride)
+                .is_none_or(|e| e > self.layout.slot_stride(id))
         {
             return Err(Error::Bounds);
         }
-        Ok(self.layout.buffers + usize::from(id) * self.layout.stride + offset)
+        Ok(self.layout.slot_offset(id) + offset)
     }
     pub fn read_buffer(&mut self, id: u16, offset: usize, width: Width) -> Result<u64, Error> {
         let o = self.buffer_offset(id, offset, width)?;
@@ -128,8 +171,8 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
     }
     fn payload_offset(&self,id:u16,offset:usize,length:usize)->Result<usize,Error>{
         if self.poisoned||id>=self.layout.size||self.live[usize::from(id)]{return Err(Error::Bounds)}
-        crate::payload_bounds(offset,length,self.layout.stride)?;
-        Ok(self.layout.buffers+usize::from(id)*self.layout.stride+offset)
+        crate::payload_bounds(offset,length,self.layout.slot_stride(id))?;
+        Ok(self.layout.slot_offset(id)+offset)
     }
     pub fn read_payload(&mut self,id:u16,offset:usize,output:&mut [u8])->Result<(),Error>{
         let at=self.payload_offset(id,offset,output.len())?;self.memory.read_payload(at,output)
@@ -145,16 +188,14 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
             || id >= self.layout.size
             || self.live[usize::from(id)]
             || len == 0
-            || len as usize > self.layout.stride
+            || len as usize > self.layout.slot_stride(id)
         {
             return Err(Error::Queue);
         }
         // Once any publication begins, errors make this queue permanently unusable.
         self.poisoned = true;
         let o = usize::from(id) * 16;
-        let addr = self.memory.address()
-            + self.layout.buffers as u64
-            + u64::from(id) * self.layout.stride as u64;
+        let addr = self.memory.address() + self.layout.slot_offset(id) as u64;
         self.memory.write(o, Width::U32, addr as u32 as u64)?;
         self.memory.write(o + 4, Width::U32, addr >> 32)?;
         self.memory.write(o + 8, Width::U32, u64::from(len))?;
@@ -183,14 +224,13 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
         if self.poisoned || head == tail || head >= self.layout.size
             || tail >= self.layout.size || self.live[usize::from(head)]
             || self.live[usize::from(tail)] || request_len == 0 || response_len == 0
-            || request_len as usize > self.layout.stride
-            || response_len as usize > self.layout.stride
+            || request_len as usize > self.layout.slot_stride(head)
+            || response_len as usize > self.layout.slot_stride(tail)
         { return Err(Error::Queue); }
         self.poisoned = true;
         for (id, len, flags, next) in [(head, request_len, 1, tail), (tail, response_len, 2, 0)] {
             let offset = usize::from(id) * 16;
-            let address = self.memory.address() + self.layout.buffers as u64
-                + u64::from(id) * self.layout.stride as u64;
+            let address = self.memory.address() + self.layout.slot_offset(id) as u64;
             self.memory.write(offset, Width::U32, address as u32 as u64)?;
             self.memory.write(offset + 4, Width::U32, address >> 32)?;
             self.memory.write(offset + 8, Width::U32, u64::from(len))?;

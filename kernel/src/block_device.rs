@@ -56,8 +56,11 @@ impl BlockDevice for NativeBlock {
     fn read_queue_depth(&self)->usize{self.driver.read_queue_depth()}
     fn max_transfer_sectors(&self)->u32{self.driver.max_transfer_sectors()}
     fn supports_flush(&self)->bool{self.driver.supports_flush()}
+    fn supports_fua(&self)->bool{self.driver.supports_fua()}
+    fn set_io_class(&mut self,class:aluminos_block::IoClass){self.driver.set_io_class(class)}
     fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{if self.failed{return Err(Error::Device)}self.driver.try_read(s,n)}
     fn try_write(&mut self,s:u64,b:&[u8])->Result<(),Error>{if self.failed{return Err(Error::Device)}self.driver.try_write(s,b)}
+    fn try_write_fua(&mut self,s:u64,b:&[u8])->Result<(),Error>{if self.failed{return Err(Error::Device)}self.driver.try_write_fua(s,b)}
     fn try_flush(&mut self)->Result<(),Error>{if self.failed{return Err(Error::Device)}self.driver.try_flush()}
     fn poll(&mut self)->Result<Option<Completion>,Error>{if self.failed{return Err(Error::Device)}self.driver.poll()}
     fn prepare_wait(&mut self)->Result<bool,Error>{

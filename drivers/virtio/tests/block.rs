@@ -115,12 +115,12 @@ fn complete(model: &Rc<RefCell<Model>>, state: &Rc<RefCell<State>>) {
     assert_eq!(read(bytes, desc + 12, Width::U16), 1);
     assert_eq!(read(bytes, desc + 14, Width::U16), (id + 1) as u64);
     assert_eq!(read(bytes, desc + 28, Width::U16), 2);
-    let head = layout.buffers + id * layout.stride;
+    let head = layout.slot_offset(id as u16);
     let op = read(bytes, head, Width::U32) as u32;
     assert_eq!(read(bytes, head + 4, Width::U32), 0);
     let sector = read(bytes, head + 8, Width::U32)
         | (read(bytes, head + 12, Width::U32) << 32);
-    let tail = head + layout.stride;
+    let tail = layout.slot_offset((id + 1) as u16);
     let offset = sector as usize * 512;
     state.operations.push((op, sector));
     let (used, status_offset) = match op {
@@ -451,9 +451,15 @@ fn queue_backpressure_reverse_completion_and_flush_fence() {
         assert_eq!(d.poll().unwrap(),Some(Completion::Write {sector,sectors:1}));
     }
     d.try_flush().unwrap();
-    assert_eq!(d.try_read(7,1),Err(BlockError::Busy));
+    // Writes and additional flushes remain blocked while a flush is pending,
+    // whereas independent reads may proceed concurrently.
+    assert_eq!(d.try_write(7, &[9; 512]), Err(BlockError::Busy));
+    assert_eq!(d.try_flush(), Err(BlockError::Busy));
+    d.try_read(7, 1).unwrap();
     complete(&m,&s);
     assert_eq!(d.poll().unwrap(),Some(Completion::Flush));
+    complete(&m,&s);
+    assert!(matches!(d.poll().unwrap(), Some(Completion::Read { sector: 7, .. })));
     for sector in 0..4 { assert_eq!(&s.borrow().stable[sector*512..(sector+1)*512],&[sector as u8+70;512]); }
     // Reuse descriptors repeatedly, including ring-slot wrap, with independent buffers.
     for _ in 0..12 {
@@ -462,6 +468,43 @@ fn queue_backpressure_reverse_completion_and_flush_fence() {
             complete(&m,&s);
             assert_eq!(d.poll().unwrap(),Some(Completion::Read {sector,data:vec![sector as u8+70;512].into()}));
         }
+    }
+}
+
+#[test]
+fn qd32_size_class_slots_and_demand_large_reservation() {
+    let (b, m, s) = setup();
+    {
+        let mut bm = m.borrow_mut();
+        bm.queues[0].size = 64;
+        let mut st = s.borrow_mut();
+        st.capacity = 4096;
+        st.disk = (0..4096 * 512).map(|i| (i % 251) as u8).collect();
+        st.stable = st.disk.clone();
+        st.hold = true;
+    }
+    let mut d = Driver::initialize(b, 8).unwrap();
+    assert_eq!(d.queue_depth(), 32);
+    // 28 small slots + 4 large slots = 32 concurrent 4 KiB reads.
+    for i in 0..32u64 {
+        d.try_read(i * 8, 8).unwrap();
+    }
+    assert_eq!(d.try_read(32 * 8, 8), Err(BlockError::Busy));
+    for _ in 0..32 {
+        complete(&m, &s);
+        assert!(matches!(d.poll().unwrap(), Some(Completion::Read { .. })));
+    }
+    // Non-demand class leaves 1 large slot reserved for Demand.
+    d.set_io_class(aluminos_block::IoClass::Async);
+    for i in 0..3u64 {
+        d.try_read(i * 256, 256).unwrap();
+    }
+    assert_eq!(d.try_read(3 * 256, 256), Err(BlockError::Busy));
+    d.set_io_class(aluminos_block::IoClass::Demand);
+    d.try_read(3 * 256, 256).unwrap();
+    for _ in 0..4 {
+        complete(&m, &s);
+        assert!(matches!(d.poll().unwrap(), Some(Completion::Read { .. })));
     }
 }
 #[test]

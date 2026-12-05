@@ -5,11 +5,23 @@
 extern crate alloc;
 use alloc::vec::Vec;
 // Bounded payload per queue slot; large filesystem reads need not become
-// a serial chain of 64 KiB device round trips.
+// a serial chain of 64 KiB device round trips. Size-class slots (4x1 MiB +
+// up to 28x64 KiB) lift queue depth to 32 while keeping DMA ~11.5 MiB.
 const MAX_SECTORS: u32 = 2048;
-const MAX_QUEUE: u16 = 8;
+const SMALL_MAX_BYTES: usize = 64 * 1024;
+const MAX_QUEUE: u16 = 64;
+const MAX_SLOTS: usize = (MAX_QUEUE / 2) as usize;
+const LARGE_SLOTS: usize = 4;
+const DEMAND_RESERVED_LARGE: usize = 1;
 fn queue_layout(size: u16) -> Result<Layout, Error> {
-    Layout::new(size, MAX_SECTORS as usize * SECTOR_BYTES + 16)
+    let slots = size / 2;
+    let large_slots = slots.min(LARGE_SLOTS as u16);
+    Layout::with_size_classes(
+        size,
+        large_slots * 2,
+        MAX_SECTORS as usize * SECTOR_BYTES + 16,
+        SMALL_MAX_BYTES + 16,
+    )
 }
 pub fn maximum_queue_bytes() -> Result<usize, Error> { Ok(queue_layout(MAX_QUEUE)?.bytes) }
 const HEALTH_POLL_INTERVAL: u32 = 64;
@@ -32,11 +44,12 @@ struct Pending {
 }
 pub struct Driver<T: Transport> {
     transport: Modern<T>,
-    queue: SplitQueue<T::Memory, 8>,
+    queue: SplitQueue<T::Memory, 64>,
     notify: u64,
     geometry: Geometry,
     generation: u8,
-    pending: [Option<Pending>; 4],
+    pending: [Option<Pending>; MAX_SLOTS],
+    io_class: aluminos_block::IoClass,
     failed: bool,
     empty_polls: u32,
     interrupts: bool,
@@ -96,6 +109,7 @@ impl<T: Transport> Driver<T> {
                 geometry,
                 generation,
                 pending: core::array::from_fn(|_| None),
+                io_class: aluminos_block::IoClass::Demand,
                 failed: false,
                 empty_polls: 0,
                 interrupts: false,
@@ -148,12 +162,16 @@ impl<T: Transport> Driver<T> {
             return Err(BlockError::Unsupported);
         }
         if self.pending.iter().flatten().any(|p| {
-            operation == Operation::Flush || p.operation == Operation::Flush
-                || (sector < p.sector + (p.bytes / SECTOR_BYTES) as u64
+            // VIRTIO_BLK_T_FLUSH covers completed writes prior to flush: reads
+            // may proceed concurrently with a pending flush while writes and
+            // additional flushes remain serialized around it.
+            (operation == Operation::Flush && p.operation != Operation::Read)
+                || (p.operation == Operation::Flush && operation != Operation::Read)
+                || (operation != Operation::Flush && p.operation != Operation::Flush
+                    && sector < p.sector + (p.bytes / SECTOR_BYTES) as u64
                     && p.sector < sector + (bytes / SECTOR_BYTES) as u64)
         }) { return Err(BlockError::Busy); }
-        let slot = self.pending[..self.queue_depth()].iter().position(Option::is_none)
-            .ok_or(BlockError::Busy)?;
+        let slot = self.select_slot(bytes).ok_or(BlockError::Busy)?;
         let head = (slot * 2) as u16;
         let tail = head + 1;
         let mut readback = Vec::new();
@@ -205,6 +223,23 @@ impl<T: Transport> Driver<T> {
         });
         Ok(())
     }
+    fn select_slot(&self, bytes: usize) -> Option<usize> {
+        let depth = self.queue_depth();
+        let large_slots = depth.min(LARGE_SLOTS);
+        if bytes <= SMALL_MAX_BYTES {
+            if let Some(rel) = self.pending[large_slots..depth].iter().position(Option::is_none) {
+                return Some(large_slots + rel);
+            }
+        }
+        let free_large = self.pending[..large_slots].iter().filter(|p| p.is_none()).count();
+        if self.io_class != aluminos_block::IoClass::Demand
+            && large_slots > DEMAND_RESERVED_LARGE
+            && free_large <= DEMAND_RESERVED_LARGE
+        {
+            return None;
+        }
+        self.pending[..large_slots].iter().position(Option::is_none)
+    }
     /// Bounded bootstrap compatibility helper. Native asynchronous consumers use
     /// try_* +poll. A deadline expiry quarantines outstanding DMA permanently;
     /// it never treats timeout as cancellation or releases the queue.
@@ -228,6 +263,7 @@ impl<T: Transport> BlockDevice for Driver<T> {
     }
     fn queue_depth(&self) -> usize { self.queue.layout().size as usize / 2 }
     fn max_transfer_sectors(&self) -> u32 { MAX_SECTORS }
+    fn set_io_class(&mut self, class: aluminos_block::IoClass) { self.io_class = class; }
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), BlockError> {
         self.submit(sector, None, Operation::Read, (sectors as usize).checked_mul(SECTOR_BYTES).ok_or(BlockError::Bounds)?)
     }
