@@ -485,7 +485,7 @@ impl<D:BlockDevice> ReadHandle<D> {
 }
 
 #[path="session.rs"]
-mod session;
+pub(crate) mod session;
 pub use session::{ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent};
 
 #[path="overwrite.rs"]

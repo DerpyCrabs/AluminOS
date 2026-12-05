@@ -32,19 +32,21 @@ impl BlockDevice for Disk {
     fn queue_depth(&self)->usize {let n=self.state.borrow().read_depth;if n==0{4}else{n}}
     fn max_transfer_sectors(&self)->u32 {if self.state.borrow().usb_transfer {8} else if self.state.borrow().large_transfers{2048}else{128}}
     fn supports_flush(&self)->bool {self.flush}
-    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),_=>false}),"overlapping or mixed transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
+    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),Request::Write(s,b)=>*s>=sector+u64::from(count)||sector>=*s+(b.len()/512) as u64,Request::Flush=>true}),"overlapping transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
-        assert!(!self.readonly);assert!(self.queue.len()<self.queue_depth());
+        assert!(!self.readonly);assert!(self.queue.iter().filter(|r|!matches!(r,Request::Read(..))).count()<self.queue_depth());
         assert!(bytes.len()==1024||(bytes.len()>=4096&&bytes.len()%4096==0&&(bytes.len()/512) as u32<=self.max_transfer_sectors()));
         {let mut s=self.state.borrow_mut();s.writes+=1;s.write_log.push((sector,bytes.len()));}
         self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
     }
-    fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.is_empty());{let mut s=self.state.borrow_mut();s.flushes+=1;s.write_log.push((u64::MAX,0));}self.queue.push(Request::Flush);self.delay=true;Ok(())}
+    fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.iter().all(|r|matches!(r,Request::Read(..))));{let mut s=self.state.borrow_mut();s.flushes+=1;s.write_log.push((u64::MAX,0));}self.queue.push(Request::Flush);self.delay=true;Ok(())}
     fn poll(&mut self)->Result<Option<Completion>,Io> {
         self.state.borrow_mut().polls+=1;
         if self.state.borrow().hold_reads && self.queue.iter().any(|r|matches!(r,Request::Read(..))){return Ok(None)}
         if self.delay {self.delay=false;return Ok(None);}
-        let Some(request)=self.queue.pop() else {return Ok(None);};
+        if self.queue.is_empty() {return Ok(None);}
+        let pick=self.queue.iter().rposition(|r|matches!(r,Request::Read(..))).unwrap_or(self.queue.len()-1);
+        let request=self.queue.remove(pick);
         match request {
             Request::Read(sector,count)=>{
                 if self.state.borrow().fail_read {return Err(Io::Device);}
@@ -4365,12 +4367,17 @@ fn readahead_is_not_cancelled_by_open_or_metadata(){
         for _ in 0..10000 {
             owner.poll();
             if let Some((_,result))=owner.take(){
-                assert!(state.borrow().read_completions>before,"read-only request cancelled unsent read-ahead");
                 match result.unwrap(){SessionEvent::Opened(id,_)=>second=Some(id),SessionEvent::Metadata(_)=>{},_=>panic!("read-only response")}
                 completed=true;break
             }
         }
-        assert!(completed);assert!(!owner.has_background_reads());assert!(!owner.failed());
+        assert!(completed);
+        for _ in 0..10000 {
+            if !owner.has_background_reads(){break}
+            assert!(!owner.poll());
+        }
+        assert!(state.borrow().read_completions>before,"read-only request cancelled unsent read-ahead");
+        assert!(!owner.has_background_reads());assert!(!owner.failed());
         let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();
         if let Some(id)=second{session.close(id).unwrap();}
         assert!(session.release().is_ok());
@@ -5247,4 +5254,98 @@ fn fragmented_large_append_falls_back_across_multiple_extents() {
     let cat = std::process::Command::new("debugfs").args(["-R", "cat /extent-probe"]).arg(&path).output().unwrap();
     assert!(cat.status.success());
     assert_eq!(cat.stdout, expected);
+}
+
+#[test]
+fn owner_m4a_and_m4b_non_conflicting_reads_and_metadata_overtake_and_overlap_active_mutation() {
+    use aluminos_ext4::{CreateOptions, ReadSession, SessionEvent, owner::{Owner, Request}};
+    let (disk, _state) = setup();
+    let disk = clean_disk(disk);
+    let (session, file_a) = ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session = session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();
+    let SessionEvent::Opened(root, _) = session_event(&mut session) else { panic!("root") };
+    // Create a second independent file `/peer-read` with known bytes.
+    let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, seconds: 123456800, nanoseconds: 0, generation: 1 };
+    session.create(root, "peer-read", opts).unwrap();
+    let SessionEvent::Created { inode: peer_ino, .. } = session_event(&mut session) else { panic!("create peer") };
+    session.open_inode(peer_ino).unwrap();
+    let SessionEvent::Opened(file_b, _) = session_event(&mut session) else { panic!("open peer") };
+    let peer_bytes: Vec<u8> = (0..8192usize).map(|i| ((i * 19 + 7) % 251) as u8).collect();
+    session.append(file_b, &peer_bytes, 123456801, 0).unwrap();
+    assert!(matches!(session_event(&mut session), SessionEvent::Written { bytes: 8192, .. }));
+    session.close(root).unwrap();
+
+    let mut owner = Owner::new(session).ok().unwrap();
+    // M4a: Queue Write(file_a), conflicting Read(file_a), non-conflicting Read(file_b), and Metadata(file_b).
+    let w_a = owner.submit(Request::Write { file: file_a, offset: Some(0), bytes: b"m4-mut".to_vec(), seconds: 123456810, nanos: 0 }).ok().unwrap();
+    let r_a = owner.submit(Request::Read { file: file_a, offset: 0, length: 6 }).ok().unwrap();
+    let r_b = owner.submit(Request::Read { file: file_b, offset: 0, length: 4096 }).ok().unwrap();
+    let m_b = owner.submit(Request::Metadata(file_b)).ok().unwrap();
+
+    let mut order = Vec::new();
+    for _ in 0..20000 {
+        owner.poll();
+        while let Some((id, res)) = owner.take() {
+            let ev = res.unwrap();
+            if id == r_b {
+                let SessionEvent::Read(bytes) = ev else { panic!("read b") };
+                assert_eq!(bytes.as_ref(), &peer_bytes[..4096]);
+            } else if id == r_a {
+                let SessionEvent::Read(bytes) = ev else { panic!("read a") };
+                assert_eq!(bytes.as_ref(), b"m4-mut");
+            } else if id == m_b {
+                let SessionEvent::Metadata(st) = ev else { panic!("meta b") };
+                assert_eq!(st.inode, peer_ino);
+            } else {
+                assert_eq!(id, w_a);
+                assert!(matches!(ev, SessionEvent::Written { bytes: 6, .. }));
+            }
+            order.push(id);
+        }
+        if order.len() == 4 { break; }
+    }
+    assert_eq!(order.len(), 4);
+    let pos_wa = order.iter().position(|&id| id == w_a).unwrap();
+    let pos_ra = order.iter().position(|&id| id == r_a).unwrap();
+    let pos_rb = order.iter().position(|&id| id == r_b).unwrap();
+    let pos_mb = order.iter().position(|&id| id == m_b).unwrap();
+    assert!(pos_rb < pos_wa, "non-conflicting Read(file_b) must overtake Write(file_a): {order:?}");
+    assert!(pos_mb < pos_wa, "non-conflicting Metadata(file_b) must overtake Write(file_a): {order:?}");
+    assert!(pos_ra > pos_wa, "conflicting Read(file_a) must wait for Write(file_a): {order:?}");
+
+    // M4b: Start a multi-stage Write(file_a) so it is actively in progress, then
+    // submit Read(file_b) mid-mutation and verify Read(file_b) finishes BEFORE Write(file_a)!
+    let w_a2 = owner.submit(Request::Write { file: file_a, offset: Some(0), bytes: b"active".to_vec(), seconds: 123456820, nanos: 0 }).ok().unwrap();
+    // Poll 2 turns so Write(file_a) is actively running inside the Mux foreground port.
+    assert!(!owner.poll());
+    assert!(!owner.poll());
+    let r_b2 = owner.submit(Request::Read { file: file_b, offset: 4096, length: 4096 }).ok().unwrap();
+    let mut order2 = Vec::new();
+    for _ in 0..20000 {
+        owner.poll();
+        while let Some((id, res)) = owner.take() {
+            let ev = res.unwrap();
+            if id == r_b2 {
+                let SessionEvent::Read(bytes) = ev else { panic!("read b2") };
+                assert_eq!(bytes.as_ref(), &peer_bytes[4096..8192]);
+            } else {
+                assert_eq!(id, w_a2);
+                assert!(matches!(ev, SessionEvent::Written { bytes: 6, .. }));
+            }
+            order2.push(id);
+        }
+        if order2.len() == 2 { break; }
+    }
+    assert_eq!(order2, vec![r_b2, w_a2], "Read(file_b) must complete concurrently before active Write(file_a)");
+
+    // Drain any background readahead and release cleanly.
+    for _ in 0..10000 {
+        if !owner.has_background_reads() { break; }
+        assert!(!owner.poll());
+    }
+    let mut session = owner.into_session().ok().unwrap();
+    session.close(file_a).unwrap();
+    session.close(file_b).unwrap();
+    assert!(session.release().is_ok());
 }

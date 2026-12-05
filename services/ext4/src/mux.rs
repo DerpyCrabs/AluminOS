@@ -1,0 +1,793 @@
+//! Single-owner block-device multiplexer for ext4.
+//!
+//! `Mux<D>` permanently owns the real `BlockDevice` while every in-flight
+//! operation (the single active foreground/mutation state machine, plus up to
+//! `MAX_PARALLEL_READS` demand read lanes and speculative readahead lanes)
+//! talks to a virtual `MuxPort` implementing `BlockDevice`.
+//!
+//! Completions are routed back to the owning port by matching the disjoint
+//! in-flight operation table. Demand reads run concurrently alongside an active
+//! mutation when their conflict sets are disjoint (C5), and `prepare_progress`
+//! delegates hardware waits directly to `device.prepare_wait()`.
+use super::*;
+use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use aluminos_block::{BlockDevice, Completion, Error as Io, Geometry, IoClass, ReadBuffer, SECTOR_BYTES};
+use core::cell::RefCell;
+
+const MAX_PORT_DEPTH: usize = 32;
+
+#[derive(Clone, Debug)]
+enum PortReq {
+    Read { sector: u64, sectors: u32, class: IoClass },
+    Write { sector: u64, data: Vec<u8>, fua: bool, class: IoClass },
+    Flush { class: IoClass },
+}
+
+struct PortChannel {
+    class: IoClass,
+    outbox: VecDeque<PortReq>,
+    inbox: VecDeque<Completion>,
+    in_flight: usize,
+    in_flight_writes: usize,
+    failed: Option<Io>,
+}
+
+impl PortChannel {
+    fn new(default_class: IoClass) -> Self {
+        Self {
+            class: default_class,
+            outbox: VecDeque::new(),
+            inbox: VecDeque::new(),
+            in_flight: 0,
+            in_flight_writes: 0,
+            failed: None,
+        }
+    }
+}
+
+pub(super) struct MuxPort {
+    shared: Rc<RefCell<PortChannel>>,
+    geometry: Geometry,
+    max_transfer: u32,
+    queue_depth: usize,
+    supports_flush: bool,
+    supports_fua: bool,
+}
+
+impl MuxPort {
+    fn new(
+        shared: Rc<RefCell<PortChannel>>,
+        geometry: Geometry,
+        max_transfer: u32,
+        queue_depth: usize,
+        supports_flush: bool,
+        supports_fua: bool,
+    ) -> Self {
+        Self {
+            shared,
+            geometry,
+            max_transfer,
+            queue_depth: queue_depth.clamp(1, MAX_PORT_DEPTH),
+            supports_flush,
+            supports_fua,
+        }
+    }
+
+    fn copy_bytes(data: &[u8]) -> Result<Vec<u8>, Io> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(data.len()).map_err(|_| Io::Resources)?;
+        if out.capacity() > data.len() {
+            return Err(Io::Resources);
+        }
+        out.extend_from_slice(data);
+        Ok(out)
+    }
+}
+
+impl BlockDevice for MuxPort {
+    fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+    fn queue_depth(&self) -> usize {
+        self.queue_depth
+    }
+    fn max_transfer_sectors(&self) -> u32 {
+        self.max_transfer
+    }
+    fn supports_flush(&self) -> bool {
+        self.supports_flush
+    }
+    fn supports_fua(&self) -> bool {
+        self.supports_fua
+    }
+    fn set_io_class(&mut self, class: IoClass) {
+        self.shared.borrow_mut().class = class;
+    }
+    fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Io> {
+        let mut ch = self.shared.borrow_mut();
+        if let Some(e) = ch.failed {
+            return Err(e);
+        }
+        if sectors == 0
+            || sectors > self.max_transfer
+            || sector
+                .checked_add(u64::from(sectors))
+                .is_none_or(|end| end > self.geometry.sectors)
+        {
+            return Err(Io::Bounds);
+        }
+        if ch.outbox.len() + ch.in_flight >= self.queue_depth {
+            return Err(Io::Busy);
+        }
+        let class = ch.class;
+        ch.outbox.push_back(PortReq::Read { sector, sectors, class });
+        Ok(())
+    }
+    fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Io> {
+        self.push_write(sector, data, false)
+    }
+    fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Io> {
+        if !self.supports_fua {
+            return Err(Io::Unsupported);
+        }
+        self.push_write(sector, data, true)
+    }
+    fn try_flush(&mut self) -> Result<(), Io> {
+        let mut ch = self.shared.borrow_mut();
+        if let Some(e) = ch.failed {
+            return Err(e);
+        }
+        if !self.supports_flush {
+            return Err(Io::Unsupported);
+        }
+        if ch.outbox.len() + ch.in_flight >= self.queue_depth {
+            return Err(Io::Busy);
+        }
+        let class = ch.class;
+        ch.outbox.push_back(PortReq::Flush { class });
+        Ok(())
+    }
+    fn poll(&mut self) -> Result<Option<Completion>, Io> {
+        let mut ch = self.shared.borrow_mut();
+        if let Some(e) = ch.failed {
+            return Err(e);
+        }
+        Ok(ch.inbox.pop_front())
+    }
+    fn prepare_wait(&mut self) -> Result<bool, Io> {
+        let ch = self.shared.borrow();
+        if let Some(e) = ch.failed {
+            return Err(e);
+        }
+        Ok(!ch.inbox.is_empty() || !ch.outbox.is_empty())
+    }
+}
+
+impl MuxPort {
+    fn push_write(&mut self, sector: u64, data: &[u8], fua: bool) -> Result<(), Io> {
+        let mut ch = self.shared.borrow_mut();
+        if let Some(e) = ch.failed {
+            return Err(e);
+        }
+        if self.geometry.read_only {
+            return Err(Io::ReadOnly);
+        }
+        if data.is_empty() || data.len() % SECTOR_BYTES != 0 {
+            return Err(Io::Bounds);
+        }
+        let sectors = u32::try_from(data.len() / SECTOR_BYTES).map_err(|_| Io::Bounds)?;
+        if sectors > self.max_transfer
+            || sector
+                .checked_add(u64::from(sectors))
+                .is_none_or(|end| end > self.geometry.sectors)
+        {
+            return Err(Io::Bounds);
+        }
+        if ch.outbox.len() + ch.in_flight >= self.queue_depth {
+            return Err(Io::Busy);
+        }
+        let payload = Self::copy_bytes(data)?;
+        let class = ch.class;
+        ch.outbox.push_back(PortReq::Write {
+            sector,
+            data: payload,
+            fua,
+            class,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlightKind {
+    Read { sector: u64, sectors: u32 },
+    Write { sector: u64, sectors: u32 },
+    Flush,
+}
+
+struct InFlight {
+    kind: FlightKind,
+    is_foreground: bool,
+    is_speculative: bool,
+    port: Rc<RefCell<PortChannel>>,
+}
+
+struct ReadLane {
+    token: u64,
+    file_id: FileId,
+    inode: u32,
+    handle: ReadHandle<MuxPort>,
+    port: Rc<RefCell<PortChannel>>,
+    cancelled: bool,
+    ahead: Option<(u64, usize)>,
+}
+
+fn overlap(a_start: u64, a_n: u32, b_start: u64, b_n: u32) -> bool {
+    a_start < b_start + u64::from(b_n) && b_start < a_start + u64::from(a_n)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PumpResult {
+    None,
+    Foreground,
+    Lane,
+}
+
+pub(super) struct Mux<D: BlockDevice> {
+    pub device: D,
+    pub ranges: ReservedRanges,
+    fg_port: Option<Rc<RefCell<PortChannel>>>,
+    lanes: Vec<ReadLane>,
+    in_flight: Vec<InFlight>,
+    cursor: usize,
+    failed: Option<Error>,
+}
+
+impl<D: BlockDevice> Mux<D> {
+    pub fn new(device: D, ranges: ReservedRanges) -> Self {
+        Self {
+            device,
+            ranges,
+            fg_port: None,
+            lanes: Vec::new(),
+            in_flight: Vec::new(),
+            cursor: 0,
+            failed: None,
+        }
+    }
+
+    pub fn into_device(self) -> Result<D, Self> {
+        if self.fg_port.is_some()
+            || !self.lanes.is_empty()
+            || !self.in_flight.is_empty()
+            || self.failed.is_some()
+        {
+            Err(self)
+        } else {
+            Ok(self.device)
+        }
+    }
+
+    pub fn mark_failed(&mut self, err: Error) {
+        if self.failed.is_none() {
+            self.failed = Some(err);
+        }
+    }
+
+    pub fn activate_interrupts(&mut self) -> Result<(), Error> {
+        if self.failed.is_some()
+            || self.fg_port.is_some()
+            || !self.lanes.is_empty()
+            || !self.in_flight.is_empty()
+        {
+            return Err(Error::State);
+        }
+        self.device.activate_interrupts().map_err(Error::Io)
+    }
+
+    pub fn open_foreground(&mut self) -> Result<(MuxPort, ReservedRanges), Error> {
+        if self.failed.is_some() || self.fg_port.is_some() {
+            return Err(Error::State);
+        }
+        let ranges = self.ranges.try_copy()?;
+        let shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Demand)));
+        let port = MuxPort::new(
+            shared.clone(),
+            self.device.geometry(),
+            self.device.max_transfer_sectors(),
+            self.device.queue_depth(),
+            self.device.supports_flush(),
+            self.device.supports_fua(),
+        );
+        self.fg_port = Some(shared);
+        Ok((port, ranges))
+    }
+
+    pub fn close_foreground(&mut self) {
+        if let Some(fg) = self.fg_port.take() {
+            if fg.borrow().in_flight != 0 {
+                // Should never happen on clean completion; poison if abandoned.
+                self.failed = Some(Error::State);
+            }
+        }
+    }
+
+    pub fn has_demand_reads(&self) -> bool {
+        self.lanes.iter().any(|l| l.token != 0)
+    }
+
+    pub fn has_background_reads(&self) -> bool {
+        self.lanes.iter().any(|l| l.token == 0)
+    }
+
+    pub fn lanes_empty(&self) -> bool {
+        self.lanes.is_empty()
+    }
+
+    pub fn demand_read_on_inode(&self, inode: u32) -> bool {
+        self.lanes.iter().any(|l| l.token != 0 && l.inode == inode)
+    }
+
+    pub fn demand_read_on_file(&self, file_id: FileId) -> bool {
+        self.lanes.iter().any(|l| l.token != 0 && l.file_id == file_id)
+    }
+
+    pub fn cancel_background_reads(&mut self) {
+        self.lanes.retain_mut(|lane| {
+            if lane.token != 0 {
+                return true;
+            }
+            if lane.port.borrow().in_flight != 0 {
+                lane.cancelled = true;
+                lane.port.borrow_mut().outbox.clear();
+                true
+            } else {
+                false
+            }
+        });
+        self.cursor = 0;
+    }
+
+    pub fn cancel_background_reads_for_inode(&mut self, inode: u32) {
+        self.lanes.retain_mut(|lane| {
+            if lane.token != 0 || lane.inode != inode {
+                return true;
+            }
+            if lane.port.borrow().in_flight != 0 {
+                lane.cancelled = true;
+                lane.port.borrow_mut().outbox.clear();
+                true
+            } else {
+                false
+            }
+        });
+        if self.cursor >= self.lanes.len() {
+            self.cursor = 0;
+        }
+    }
+
+    pub fn prepare_read_lane(&mut self) -> Result<ReservedRanges, Error> {
+        if self.failed.is_some() {
+            return Err(Error::State);
+        }
+        if self.lanes.iter().filter(|l| l.token != 0).count() >= crate::MAX_PARALLEL_READS {
+            return Err(Error::Io(Io::Busy));
+        }
+        self.lanes.try_reserve(1).map_err(|_| Error::Io(Io::Resources))?;
+        self.ranges.try_copy()
+    }
+
+    pub fn insert_read_lane(
+        &mut self,
+        token: u64,
+        file_id: FileId,
+        mut file: Parked,
+        ranges: ReservedRanges,
+        offset: u64,
+        length: usize,
+        ahead: Option<(u64, usize)>,
+    ) -> Result<bool, Error> {
+        if token == 0 {
+            return Err(Error::State);
+        }
+        let inode = file.inode.number;
+        let speculative = ahead.and_then(|(start, len)| {
+            if len == 0 || len > crate::MAX_READ_BYTES {
+                return None;
+            }
+            Some((
+                file.read_snapshot().ok()?,
+                self.ranges.try_copy().ok()?,
+                start,
+                len,
+            ))
+        });
+        let shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Demand)));
+        let port = MuxPort::new(
+            shared.clone(),
+            self.device.geometry(),
+            self.device.max_transfer_sectors(),
+            1,
+            false,
+            false,
+        );
+        let mut handle = resume(port, ranges, file);
+        handle.read_at(offset, length)?;
+        self.lanes.push(ReadLane {
+            token,
+            file_id,
+            inode,
+            handle,
+            port: shared,
+            cancelled: false,
+            ahead: None,
+        });
+        let mut retained = false;
+        if let Some((snapshot, ranges, start, len)) = speculative {
+            if self.lanes.iter().any(|lane| {
+                lane.token == 0
+                    && !lane.cancelled
+                    && lane.inode == inode
+                    && lane.ahead.is_some_and(|(s, n)| {
+                        s <= start && s.saturating_add(n as u64) >= start.saturating_add(len as u64)
+                    })
+            }) {
+                return Ok(true);
+            }
+            let waiting = self
+                .lanes
+                .iter()
+                .position(|l| l.token == 0 && l.port.borrow().in_flight == 0 && !l.cancelled);
+            if waiting.is_none() && self.lanes.try_reserve(1).is_ok() {
+                let spec_shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Speculative)));
+                let spec_port = MuxPort::new(
+                    spec_shared.clone(),
+                    self.device.geometry(),
+                    self.device.max_transfer_sectors(),
+                    1,
+                    false,
+                    false,
+                );
+                let mut handle = resume(spec_port, ranges, snapshot);
+                if handle.read_at(start, len).is_ok() {
+                    self.lanes.push(ReadLane {
+                        token: 0,
+                        file_id,
+                        inode,
+                        handle,
+                        port: spec_shared,
+                        cancelled: false,
+                        ahead: Some((start, len)),
+                    });
+                    retained = true;
+                }
+            }
+        }
+        Ok(retained)
+    }
+
+    fn can_submit_req(&self, req: &PortReq, port: &PortChannel) -> bool {
+        match req {
+            PortReq::Read { sector, sectors, .. } => {
+                // Disjoint from in-flight reads/writes for unambiguous completion routing.
+                // Allowed concurrently with in-flight Flush!
+                !self.in_flight.iter().any(|f| match f.kind {
+                    FlightKind::Read { sector: s, sectors: n }
+                    | FlightKind::Write { sector: s, sectors: n } => overlap(*sector, *sectors, s, n),
+                    FlightKind::Flush => false,
+                })
+            }
+            PortReq::Write { sector, data, .. } => {
+                let sectors = (data.len() / SECTOR_BYTES) as u32;
+                !self.in_flight.iter().any(|f| match f.kind {
+                    FlightKind::Flush => true,
+                    FlightKind::Read { sector: s, sectors: n }
+                    | FlightKind::Write { sector: s, sectors: n } => overlap(*sector, sectors, s, n),
+                })
+            }
+            PortReq::Flush { .. } => {
+                port.in_flight_writes == 0
+                    && !self
+                        .in_flight
+                        .iter()
+                        .any(|f| matches!(f.kind, FlightKind::Write { .. } | FlightKind::Flush))
+            }
+        }
+    }
+
+    fn unsent_demand(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|l| l.token != 0 && !l.cancelled && !l.port.borrow().outbox.is_empty())
+    }
+
+    fn in_flight_reads(&self) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|f| matches!(f.kind, FlightKind::Read { .. }))
+            .count()
+    }
+
+    fn in_flight_speculative(&self) -> usize {
+        self.in_flight.iter().filter(|f| f.is_speculative).count()
+    }
+
+    fn submit_port_head(
+        &mut self,
+        port: &Rc<RefCell<PortChannel>>,
+        is_foreground: bool,
+        is_speculative: bool,
+    ) -> Result<bool, Error> {
+        let req = {
+            let ch = port.borrow();
+            let Some(front) = ch.outbox.front() else {
+                return Ok(false);
+            };
+            if !self.can_submit_req(front, &ch) {
+                return Ok(false);
+            }
+            front.clone()
+        };
+        let submit = match &req {
+            PortReq::Read { sector, sectors, class } => {
+                self.device.set_io_class(*class);
+                self.device.try_read(*sector, *sectors)
+            }
+            PortReq::Write { sector, data, fua, class } => {
+                self.device.set_io_class(*class);
+                if *fua {
+                    self.device.try_write_fua(*sector, data)
+                } else {
+                    self.device.try_write(*sector, data)
+                }
+            }
+            PortReq::Flush { class } => {
+                self.device.set_io_class(*class);
+                self.device.try_flush()
+            }
+        };
+        match submit {
+            Ok(()) => {
+                let mut ch = port.borrow_mut();
+                let popped = ch.outbox.pop_front().unwrap();
+                ch.in_flight += 1;
+                let kind = match popped {
+                    PortReq::Read { sector, sectors, .. } => FlightKind::Read { sector, sectors },
+                    PortReq::Write { sector, data, .. } => {
+                        ch.in_flight_writes += 1;
+                        FlightKind::Write {
+                            sector,
+                            sectors: (data.len() / SECTOR_BYTES) as u32,
+                        }
+                    }
+                    PortReq::Flush { .. } => FlightKind::Flush,
+                };
+                self.in_flight.push(InFlight {
+                    kind,
+                    is_foreground,
+                    is_speculative,
+                    port: port.clone(),
+                });
+                Ok(true)
+            }
+            Err(Io::Busy) => Ok(false),
+            Err(e) => {
+                port.borrow_mut().failed = Some(e);
+                self.failed = Some(Error::Io(e));
+                Err(Error::Io(e))
+            }
+        }
+    }
+
+    /// Submit runnable outbox requests from Demand lanes, Foreground op, and
+    /// Speculative lanes without polling the underlying device.
+    pub fn submit_pending(&mut self) -> Result<(), Error> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        let read_cap = self.device.read_queue_depth();
+        // Snapshot whether any demand read was waiting BEFORE submitting so
+        // speculative lanes never jump onto the same turn as newly submitted demand.
+        let had_unsent_demand = self.unsent_demand();
+
+        // 1. Demand read lanes (round-robin).
+        let count = self.lanes.len();
+        if count != 0 {
+            for step in 0..count {
+                if self.in_flight_reads() >= read_cap {
+                    break;
+                }
+                let idx = (self.cursor + step) % count;
+                if self.lanes[idx].token == 0 || self.lanes[idx].cancelled {
+                    continue;
+                }
+                let port = self.lanes[idx].port.clone();
+                let _ = self.submit_port_head(&port, false, false)?;
+            }
+            self.cursor = (self.cursor + 1) % count;
+        }
+
+        // 2. Active foreground / mutation port.
+        if let Some(fg) = self.fg_port.clone() {
+            while self.submit_port_head(&fg, true, false)? {}
+        }
+
+        // 3. Speculative read lanes (only when no demand read was unsent).
+        if !had_unsent_demand
+            && !self.unsent_demand()
+            && self.in_flight_speculative() == 0
+            && self.in_flight_reads() < read_cap
+        {
+            for idx in 0..self.lanes.len() {
+                if self.lanes[idx].token != 0 || self.lanes[idx].cancelled {
+                    continue;
+                }
+                let port = self.lanes[idx].port.clone();
+                if self.submit_port_head(&port, false, true)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Submit runnable outbox requests from Demand lanes, Foreground op, and
+    /// Speculative lanes, then poll the underlying device at most once.
+    pub fn pump(&mut self) -> Result<PumpResult, Error> {
+        self.submit_pending()?;
+
+        // 4. Poll real device at most once and route completion to owning port.
+        if self.in_flight.is_empty() {
+            return Ok(PumpResult::None);
+        }
+        let Some(done) = self.device.poll().map_err(|e| {
+            self.failed = Some(Error::Io(e));
+            Error::Io(e)
+        })? else {
+            return Ok(PumpResult::None);
+        };
+        let pos = self
+            .in_flight
+            .iter()
+            .position(|f| match (f.kind, &done) {
+                (FlightKind::Read { sector, sectors }, Completion::Read { sector: s, data }) => {
+                    sector == *s && data.len() == sectors as usize * SECTOR_BYTES
+                }
+                (FlightKind::Write { sector, sectors }, Completion::Write { sector: s, sectors: n }) => {
+                    sector == *s && sectors == *n
+                }
+                (FlightKind::Flush, Completion::Flush) => true,
+                _ => false,
+            })
+            .ok_or_else(|| {
+                self.failed = Some(Error::Corrupt);
+                Error::Corrupt
+            })?;
+        let flight = self.in_flight.swap_remove(pos);
+        {
+            let mut ch = flight.port.borrow_mut();
+            ch.in_flight -= 1;
+            if matches!(flight.kind, FlightKind::Write { .. }) {
+                ch.in_flight_writes -= 1;
+            }
+            ch.inbox.push_back(done);
+        }
+        // Drop completed cancelled background lanes cleanly.
+        self.prune_cancelled_lanes();
+        Ok(if flight.is_foreground {
+            PumpResult::Foreground
+        } else {
+            PumpResult::Lane
+        })
+    }
+
+    fn prune_cancelled_lanes(&mut self) {
+        self.lanes.retain(|l| !(l.cancelled && l.port.borrow().in_flight == 0));
+        if self.cursor >= self.lanes.len() {
+            self.cursor = 0;
+        }
+    }
+
+    /// Advance read lanes (without polling the real device; call `pump()` to
+    /// drive hardware). Returns a completed demand read if one finished.
+    pub fn advance_lanes(&mut self) -> Result<Option<(u64, FileId, Parked, ReadBuffer)>, Error> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        self.prune_cancelled_lanes();
+        for background in [false, true] {
+            for index in (0..self.lanes.len()).rev() {
+                if (self.lanes[index].token == 0) != background {
+                    continue;
+                }
+                if self.lanes[index].cancelled {
+                    continue;
+                }
+                match self.finish_lane(index) {
+                    Ok(Some(done)) => return Ok(Some(done)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.failed = Some(e);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn finish_lane(&mut self, index: usize) -> Result<Option<(u64, FileId, Parked, ReadBuffer)>, Error> {
+        match self.lanes[index].handle.poll_read()? {
+            None => Ok(None),
+            Some(bytes) => {
+                let lane = self.lanes.remove(index);
+                if self.cursor >= self.lanes.len() {
+                    self.cursor = 0;
+                }
+                if lane.token == 0 {
+                    return Ok(None);
+                }
+                let (_, _, file) = park(lane.handle)?;
+                Ok(Some((lane.token, lane.file_id, file, bytes)))
+            }
+        }
+    }
+
+    pub fn prepare_progress(&mut self) -> Result<crate::ProgressState, Error> {
+        if self.failed.is_some() {
+            return Err(Error::State);
+        }
+        if let Some(fg) = &self.fg_port {
+            let ch = fg.borrow();
+            if !ch.inbox.is_empty()
+                || ch.outbox.front().is_some_and(|req| self.can_submit_req(req, &ch))
+            {
+                return Ok(crate::ProgressState::Ready);
+            }
+            if ch.in_flight == 0 && ch.outbox.is_empty() {
+                // Foreground state machine hasn't submitted its next step yet.
+                return Ok(crate::ProgressState::Ready);
+            }
+        }
+        for lane in &self.lanes {
+            if lane.cancelled {
+                continue;
+            }
+            let ch = lane.port.borrow();
+            if !ch.inbox.is_empty() || lane.handle.reader.pending.is_none() {
+                return Ok(crate::ProgressState::Ready);
+            }
+            if ch.in_flight == 0 && ch.outbox.is_empty() {
+                return Ok(crate::ProgressState::Ready);
+            }
+        }
+        let read_cap = self.device.read_queue_depth();
+        if self.in_flight_reads() < read_cap {
+            let unsent_demand = self.unsent_demand();
+            for lane in &self.lanes {
+                if lane.cancelled {
+                    continue;
+                }
+                if lane.token == 0 && (unsent_demand || self.in_flight_speculative() != 0) {
+                    continue;
+                }
+                let ch = lane.port.borrow();
+                if ch.outbox.front().is_some_and(|req| self.can_submit_req(req, &ch)) {
+                    return Ok(crate::ProgressState::Ready);
+                }
+            }
+        }
+        if self.in_flight.is_empty() {
+            return Ok(crate::ProgressState::Ready);
+        }
+        crate::ProgressState::from_read_wait(self.device.prepare_wait().map_err(Error::Io))
+    }
+
+    pub fn prepare_read_wait(&mut self) -> Result<bool, Error> {
+        match self.prepare_progress()? {
+            crate::ProgressState::Ready => Ok(true),
+            crate::ProgressState::Pending => Ok(false),
+            crate::ProgressState::Cooperative => Ok(true),
+        }
+    }
+}

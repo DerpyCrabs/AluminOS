@@ -1,15 +1,21 @@
 #![forbid(unsafe_code)]
-//! Task-owned filesystem request dispatcher. Admission and completion transfer
-//! owned values; only poll touches the session/device. No locks or waits here.
-//! A runtime can keep its mailbox lock separate and park clients outside it.
+//! Task-owned filesystem request dispatcher with conflict-aware queue
+//! overtaking and concurrent read-vs-mutation execution over `Mux<D>`.
+//! Admission and completion transfer owned values; only poll touches the
+//! session/device. No locks or waits here.
 extern crate alloc;
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use aluminos_block::BlockDevice;
-use crate::{CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSession};
+use crate::{
+    file::session::{ActiveConflict, mux::PumpResult},
+    CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSession,
+};
 
 pub const MAX_REQUESTS: usize = 32;
 pub const MAX_PAYLOAD_BYTES: usize = 8 * crate::MAX_READ_BYTES;
+const MAX_CONSECUTIVE_OVERTAKES: usize = 8;
+
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ReadStats {pub started:u64,pub peak_active:usize,pub barrier_waits:u64}
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -53,16 +59,70 @@ pub enum Request {
     Close(FileId),
 }
 impl Request {
-    // Read-only metadata work still waits for the serialized device owner,
-    // but must not discard useful read-ahead merely because a file is opened
-    // or inspected. Mutation barriers and orphan close retain cancellation.
-    fn cancels_readahead(&self)->bool {
-        !matches!(self,Self::Read{..}|Self::OpenChecked{..}|Self::Open{..}
-            |Self::OpenRelativeChecked{..}|Self::OpenRelative{..}|Self::Metadata(_)
-            |Self::DirectoryPath(_)|Self::PathMetadataChecked{..}|Self::RelativeMetadataChecked{..}
-            |Self::PathMetadata{..}|Self::RelativeMetadata{..}|Self::ReadDirectory{..}
-            |Self::ReadLinkChecked{..}|Self::ReadLink{..})
+    fn is_read_only_metadata(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenChecked { .. }
+                | Self::Open { .. }
+                | Self::OpenRelativeChecked { .. }
+                | Self::OpenRelative { .. }
+                | Self::Metadata(_)
+                | Self::DirectoryPath(_)
+                | Self::PathMetadataChecked { .. }
+                | Self::RelativeMetadataChecked { .. }
+                | Self::PathMetadata { .. }
+                | Self::RelativeMetadata { .. }
+                | Self::ReadDirectory { .. }
+                | Self::ReadLinkChecked { .. }
+                | Self::ReadLink { .. }
+        )
     }
+
+    fn is_namespace_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenOrCreateChecked { .. }
+                | Self::CreateOpenChecked { .. }
+                | Self::CreateOpen { .. }
+                | Self::CreateChecked { .. }
+                | Self::Create { .. }
+                | Self::Symlink { .. }
+                | Self::RenameChecked { .. }
+                | Self::RenameNoReplace { .. }
+                | Self::Link { .. }
+                | Self::RemoveChecked { .. }
+                | Self::Remove { .. }
+        )
+    }
+
+    fn file_mutation_target(&self) -> Option<FileId> {
+        match self {
+            Self::Write { file, .. }
+            | Self::Chmod { file, .. }
+            | Self::Truncate { file, .. }
+            | Self::Sync { file, .. }
+            | Self::Close(file) => Some(*file),
+            _ => None,
+        }
+    }
+
+    fn read_file_target(&self) -> Option<FileId> {
+        match self {
+            Self::Read { file, .. }
+            | Self::Metadata(file)
+            | Self::DirectoryPath(file)
+            | Self::ReadDirectory { file, .. } => Some(*file),
+            Self::OpenRelativeChecked { parent, .. }
+            | Self::OpenRelative { parent, .. }
+            | Self::RelativeMetadataChecked { parent, .. }
+            | Self::RelativeMetadata { parent, .. } => Some(*parent),
+            Self::ReadLinkChecked { directory, .. } | Self::ReadLink { directory, .. } => {
+                Some(*directory)
+            }
+            _ => None,
+        }
+    }
+
     // Bound retained capacities, not only lengths. Result storage is reserved
     // until the client takes completion; the session working set is separate.
     pub(crate) fn charge(&self) -> Result<usize, Error> {
@@ -98,10 +158,10 @@ struct PendingExclusive {directory:FileId,name:String,options:CreateOptions,acce
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
-/// FIFO admission with bounded independent read completion. Mutations and
-/// metadata operations are barriers. Uncollected results count against
-/// both limits, so slow clients cannot grow a hidden completion queue. Drop is
-/// not cancellation: transport ownership/quarantine rules still apply.
+
+/// Conflict-aware dispatcher with bounded parallel reads concurrent with at
+/// most one active mutation. Uncollected results count against both limits, so
+/// slow clients cannot grow a hidden completion queue.
 pub struct Owner<D:BlockDevice> {
     session: WriteSession<D>,
     queued: VecDeque<Queued>,
@@ -109,6 +169,7 @@ pub struct Owner<D:BlockDevice> {
     active: Option<(RequestId,usize)>,
     reads: Vec<(RequestId,usize)>,
     read_stats: ReadStats,
+    overtake_streak: usize,
     create_open: Option<FileId>,
     lookup_create: Option<PendingCreate>,
     lookup_exclusive: Option<PendingExclusive>,
@@ -125,7 +186,26 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,reads:Vec::new(),read_stats:ReadStats::default(),create_open:None,lookup_create:None,lookup_exclusive:None,missing_create:false,lookup_remove:None,lookup_rename:None,directory_path:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{
+            session,
+            queued:VecDeque::new(),
+            finished:VecDeque::new(),
+            active:None,
+            reads:Vec::new(),
+            read_stats:ReadStats::default(),
+            overtake_streak:0,
+            create_open:None,
+            lookup_create:None,
+            lookup_exclusive:None,
+            missing_create:false,
+            lookup_remove:None,
+            lookup_rename:None,
+            directory_path:None,
+            identity,
+            next:1,
+            payload:0,
+            failed:false,
+        })
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -142,16 +222,154 @@ impl<D:BlockDevice> Owner<D> {
         let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
         self.queued.push_back(Queued{id,charge,request});self.payload+=charge;Ok(id)
     }
-    /// A queued barrier cannot run until its active predecessor finishes.
-    /// Conservatively classify queued read admission through the live session.
+
+    fn same_target(&self, a: FileId, b: FileId) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.session.file_inode(a), self.session.file_inode(b)) {
+            (Some(ia), Some(ib)) => ia == ib,
+            _ => false,
+        }
+    }
+
+    /// True if `candidate` (queued after `earlier`) cannot safely overtake `earlier`.
+    fn conflicts(&self, earlier: &Request, candidate: &Request) -> bool {
+        // Orphan reclamation is a global barrier.
+        if let Request::Close(f) = earlier {
+            if self.session.is_final_orphan_close(*f) {
+                return true;
+            }
+        }
+        // Namespace mutations are rare and short; keep a global barrier for
+        // queued operations behind them while already-active reads continue.
+        if earlier.is_namespace_mutation() {
+            return true;
+        }
+        // File-scoped mutations (Write, Truncate, Chmod, Sync, Close) block
+        // reads/metadata/ops targeting the same file or inode, and block later
+        // mutations (mutations never overtake each other).
+        if let Some(mut_file) = earlier.file_mutation_target() {
+            if let Some(cand_file) = candidate.read_file_target() {
+                return self.same_target(mut_file, cand_file);
+            }
+            if candidate.is_read_only_metadata() {
+                // Path-based Open/Stat does not target a known FileId yet,
+                // so unrelated path lookups may overtake a file-scoped write/sync.
+                return false;
+            }
+            return true;
+        }
+        // `earlier` is read-only (Read or read-only metadata): read-only ops
+        // never conflict with each other; mutations never overtake earlier ops.
+        !(matches!(candidate, Request::Read { .. }) || candidate.is_read_only_metadata())
+    }
+
+    fn read_allowed_against_active(&self, file: FileId) -> bool {
+        match self.session.active_conflict() {
+            ActiveConflict::All | ActiveConflict::Namespace => false,
+            ActiveConflict::Inode(mutated) => {
+                self.session.file_inode(file).is_none_or(|ino| ino != mutated)
+            }
+            ActiveConflict::None => true,
+        }
+    }
+
+    fn find_admittable_read(&self) -> Option<usize> {
+        if self.reads.len() >= crate::MAX_PARALLEL_READS {
+            return None;
+        }
+        for (pos, q) in self.queued.iter().enumerate() {
+            let Request::Read { file, .. } = q.request else {
+                continue;
+            };
+            if !self.read_allowed_against_active(file) {
+                continue;
+            }
+            if self.queued.iter().take(pos).any(|earlier| self.conflicts(&earlier.request, &q.request)) {
+                continue;
+            }
+            return Some(pos);
+        }
+        None
+    }
+
+    fn can_start_foreground(&self, request: &Request) -> bool {
+        if let Request::Read { .. } = request {
+            return false;
+        }
+        if let Request::Close(file) = request {
+            if self.session.demand_read_on_file(*file) {
+                return false;
+            }
+            if let Some(ino) = self.session.file_inode(*file) {
+                if self.session.demand_read_on_inode(ino) {
+                    return false;
+                }
+            }
+            if self.session.is_final_orphan_close(*file) && self.session.has_demand_reads() {
+                return false;
+            }
+            return true;
+        }
+        if let Some(mut_file) = request.file_mutation_target() {
+            // File-scoped Write/Truncate/Chmod/Sync waits if a demand read lane
+            // is currently active on the same inode.
+            if let Some(ino) = self.session.file_inode(mut_file) {
+                if self.session.demand_read_on_inode(ino) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        true
+    }
+
+    fn find_admittable_foreground(&self) -> Option<usize> {
+        if self.active.is_some() || !self.session.fg_idle() || self.queued.is_empty() {
+            return None;
+        }
+        // Prefer queue head when runnable (unless overtake is needed because
+        // head is blocked on an active read or is a mutation and a non-conflicting
+        // read-only metadata op can overtake within the starvation budget).
+        let head = &self.queued[0].request;
+        let head_is_mutation = head.file_mutation_target().is_some() || head.is_namespace_mutation();
+        let head_runnable = self.can_start_foreground(head);
+
+        if !head_is_mutation && head_runnable {
+            return Some(0);
+        }
+
+        // If head is a queued mutation (or blocked), allow a non-conflicting
+        // read-only metadata op to overtake up to MAX_CONSECUTIVE_OVERTAKES
+        // times (or unbounded while head itself is blocked on an active read).
+        if !head_runnable || self.overtake_streak < MAX_CONSECUTIVE_OVERTAKES {
+            for (pos, q) in self.queued.iter().enumerate().skip(1) {
+                if !q.request.is_read_only_metadata() {
+                    continue;
+                }
+                if !self.can_start_foreground(&q.request) {
+                    continue;
+                }
+                if self.queued.iter().take(pos).any(|earlier| self.conflicts(&earlier.request, &q.request)) {
+                    continue;
+                }
+                return Some(pos);
+            }
+        }
+
+        if head_runnable {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
     pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         if !self.finished.is_empty(){return Ok(crate::ProgressState::Ready)}
         if self.failed{return Err(Error::State)}
-        if self.active.is_none()&&self.reads.is_empty(){
-            if !self.has_background_reads(){return Ok(crate::ProgressState::Ready)}
-            if let Some(Queued{request:Request::Close(file),..})=self.queued.front(){
-                if self.session.can_close_while_background(*file)!=Ok(false){return Ok(crate::ProgressState::Ready)}
-            }
+        if self.find_admittable_read().is_some() || self.find_admittable_foreground().is_some() {
+            return Ok(crate::ProgressState::Ready);
         }
         self.session.prepare_progress()
     }
@@ -162,172 +380,354 @@ impl<D:BlockDevice> Owner<D> {
         }
         self.session.activate_interrupts()
     }
-    /// Arm pending reads without consuming their completion. True keeps the
-    /// owner runnable while software work or a completed result remains.
+    /// Arm pending waits without consuming completions.
     pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
         if self.failed{return Err(Error::State)}
-        if !self.finished.is_empty() || !self.queued.is_empty(){return Ok(true)}
+        if !self.finished.is_empty()
+            || self.find_admittable_read().is_some()
+            || self.find_admittable_foreground().is_some()
+        {
+            return Ok(true);
+        }
         self.session.prepare_read_wait()
     }
-    /// Start at most one request and advance at most one filesystem poll. True means a
-    /// new completion is available, not that all outstanding work is finished.
-    /// The runtime calls this outside any mailbox/global filesystem lock.
-    pub fn poll(&mut self)->bool {
-        if !self.failed&&self.active.is_none()&&(self.has_background_reads()||!self.reads.is_empty()||matches!(self.queued.front().map(|q|&q.request),Some(Request::Read{..}))){return self.poll_reads()}
 
-        if let Some((id,charge))=self.active.take(){
-            match self.session.poll(){
-                Ok(None)=>{self.active=Some((id,charge));false},
-                Ok(Some(event))=>{
-                    if let Some(mut path)=self.directory_path.take(){
-                        match path.advance(&mut self.session,event){
-                            Ok(None)=>{self.directory_path=Some(path);self.active=Some((id,charge));return false},
-                            result=>{
-                                let cleanup=path.release(&mut self.session);
-                                if cleanup.is_err(){self.failed=true;}
-                                let result=result.and_then(|bytes|bytes.ok_or(Error::State)).and_then(|bytes|cleanup.map(|()|SessionEvent::Path(bytes)));
-                                self.complete(id,charge,result);return true
+    fn poison_all(&mut self, err: Error) {
+        self.failed = true;
+        if let Some((id, charge)) = self.active.take() {
+            self.complete(id, charge, Err(err));
+        }
+        for (id, charge) in self.reads.drain(..) {
+            self.finished.push_back(Finished { id, charge, result: Err(err) });
+        }
+    }
+
+    fn admit_reads(&mut self) -> bool {
+        let mut produced_error = false;
+        while let Some(pos) = self.find_admittable_read() {
+            let (id, charge, file, offset, length) = {
+                let q = &self.queued[pos];
+                let Request::Read { file, offset, length } = q.request else { unreachable!() };
+                (q.id, q.charge, file, offset, length)
+            };
+            if self.reads.try_reserve(1).is_err() {
+                self.queued.remove(pos);
+                self.finished.push_back(Finished {
+                    id,
+                    charge,
+                    result: Err(Error::Io(aluminos_block::Error::Resources)),
+                });
+                produced_error = true;
+                break;
+            }
+            match self.session.begin_read_lane(id.sequence, file, offset, length) {
+                Ok(()) => {
+                    self.queued.remove(pos);
+                    self.reads.push((id, charge));
+                    self.read_stats.started = self.read_stats.started.saturating_add(1);
+                    self.read_stats.peak_active = self.read_stats.peak_active.max(self.reads.len());
+                }
+                Err(Error::Io(aluminos_block::Error::Busy)) => break,
+                Err(e) => {
+                    self.queued.remove(pos);
+                    self.finished.push_back(Finished { id, charge, result: Err(e) });
+                    produced_error = true;
+                    break;
+                }
+            }
+        }
+        // Count queued reads that remain blocked behind a real conflict.
+        if self.reads.len() < crate::MAX_PARALLEL_READS
+            && self.queued.iter().any(|q| matches!(q.request, Request::Read { .. }))
+        {
+            self.read_stats.barrier_waits = self.read_stats.barrier_waits.saturating_add(1);
+        }
+        produced_error
+    }
+
+    fn advance_foreground(&mut self) -> bool {
+        let Some((id, charge)) = self.active.take() else {
+            return false;
+        };
+        match self.session.poll_foreground() {
+            Ok(None) => {
+                self.active = Some((id, charge));
+                false
+            }
+            Ok(Some(event)) => {
+                if let Some(mut path) = self.directory_path.take() {
+                    match path.advance(&mut self.session, event) {
+                        Ok(None) => {
+                            self.directory_path = Some(path);
+                            self.active = Some((id, charge));
+                            return false;
+                        }
+                        result => {
+                            let cleanup = path.release(&mut self.session);
+                            if cleanup.is_err() {
+                                self.failed = true;
+                            }
+                            let result = result
+                                .and_then(|bytes| bytes.ok_or(Error::State))
+                                .and_then(|bytes| cleanup.map(|()| SessionEvent::Path(bytes)));
+                            self.complete(id, charge, result);
+                            return true;
+                        }
+                    }
+                }
+                if let Some(mut pending) = self.lookup_rename.take() {
+                    let result = match event {
+                        SessionEvent::Metadata(stat) => pending.authorize(stat).and_then(|()| {
+                            if pending.destination_lookup {
+                                self.begin_rename(pending)
+                            } else {
+                                self.session.relative_metadata_checked(
+                                    pending.destination,
+                                    &pending.new,
+                                    false,
+                                    pending.access,
+                                )?;
+                                pending.destination_lookup = true;
+                                self.lookup_rename = Some(pending);
+                                Ok(())
+                            }
+                        }),
+                        _ => Err(Error::Corrupt),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.active = Some((id, charge));
+                            return false;
+                        }
+                        Err(error) => {
+                            self.complete(id, charge, Err(error));
+                            return true;
+                        }
+                    }
+                }
+                if let Some(pending) = self.lookup_remove.take() {
+                    let result = match event {
+                        SessionEvent::Metadata(stat) => {
+                            if pending.sticky_owner.is_some_and(|owner| pending.uid != owner && pending.uid != stat.uid) {
+                                Err(Error::Denied)
+                            } else if pending.directory_entry {
+                                self.session.rmdir(pending.directory, &pending.name, pending.seconds, pending.nanos)
+                            } else {
+                                self.session.unlink(pending.directory, &pending.name, pending.seconds, pending.nanos)
                             }
                         }
-                    }
-
-                    if let Some(mut pending)=self.lookup_rename.take(){
-                        let result=match event{
-                            SessionEvent::Metadata(stat)=>pending.authorize(stat).and_then(|()|{
-                                if pending.destination_lookup{self.begin_rename(pending)}else{
-                                    self.session.relative_metadata_checked(pending.destination,&pending.new,false,pending.access)?;
-                                    pending.destination_lookup=true;self.lookup_rename=Some(pending);Ok(())
-                                }
-                            }),
-                            _=>Err(Error::Corrupt),
-                        };
-                        match result{Ok(())=>{self.active=Some((id,charge));return false},Err(error)=>{self.complete(id,charge,Err(error));return true}}
-                    }
-                    if let Some(pending)=self.lookup_remove.take(){
-                        let result=match event{
-                            SessionEvent::Metadata(stat)=>{
-                                if pending.sticky_owner.is_some_and(|owner|pending.uid!=owner&&pending.uid!=stat.uid){Err(Error::Denied)}
-                                else if pending.directory_entry{self.session.rmdir(pending.directory,&pending.name,pending.seconds,pending.nanos)}
-                                else{self.session.unlink(pending.directory,&pending.name,pending.seconds,pending.nanos)}
-                            },
-                            _=>Err(Error::Corrupt),
-                        };
-                        match result{Ok(())=>{self.active=Some((id,charge));return false},Err(error)=>{self.complete(id,charge,Err(error));return true}}
-                    }
-
-                    if self.lookup_exclusive.is_some(){
-                        let result=if matches!(event,SessionEvent::Metadata(_)){Err(Error::Exists)}else{Err(Error::Corrupt)};
-                        self.complete(id,charge,result);return true
-                    }
-                    if let Some(parent)=self.create_open.take(){
-                        match event{
-                            SessionEvent::Created{directory,inode} if directory==parent=>{
-                                match self.session.open_inode(inode){
-                                    Ok(())=>{self.active=Some((id,charge));return false},
-                                    Err(error)=>{self.complete(id,charge,Err(error));return true},
-                                }
-                            },
-                            _=>{self.failed=true;self.complete(id,charge,Err(Error::Corrupt));return true},
+                        _ => Err(Error::Corrupt),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.active = Some((id, charge));
+                            return false;
+                        }
+                        Err(error) => {
+                            self.complete(id, charge, Err(error));
+                            return true;
                         }
                     }
-                    self.complete(id,charge,Ok(event));true
-                },
-                Err(Error::NotFound) if self.lookup_rename.as_ref().is_some_and(|p|p.destination_lookup)=>{
-                    let pending=self.lookup_rename.take().unwrap();
-                    match self.begin_rename(pending){
-                        Ok(())=>{self.active=Some((id,charge));false},
-                        Err(error)=>{self.complete(id,charge,Err(error));true},
-                    }
-                },
-                Err(Error::NotFound) if self.lookup_exclusive.is_some()=>{
-                    let pending=self.lookup_exclusive.take().unwrap();
-                    let result=Self::creation_options(&self.session,pending.directory,pending.options,pending.access)
-                        .and_then(|options|self.session.create(pending.directory,&pending.name,options));
-                    match result{Ok(())=>{self.active=Some((id,charge));false},Err(error)=>{self.complete(id,charge,Err(error));true}}
-                },
-                Err(Error::NotFound) if self.lookup_create.is_some()=>{
-                    let pending=self.lookup_create.take().unwrap();
-                    match self.begin_missing_create(pending){
-                        Ok(())=>{self.active=Some((id,charge));false},
-                        Err(error)=>{self.complete(id,charge,Err(error));true},
-                    }
-                },
-                Err(error)=>{
-                    // A missing target reached through a dangling final link
-                    // must not cause replacement or creation at the link name.
-                    let error=if self.missing_create&&error==Error::Exists{Error::Unsupported}else{error};
-                    self.complete(id,charge,Err(error));true
-                },
-            }
-        }else if let Some(Queued{id,charge,request})=self.queued.pop_front(){
-            if self.failed{self.complete(id,charge,Err(Error::State));return true}
-            match self.start(request){
-                // Admission itself performs no session poll. Observe ready work
-                // now rather than requiring an otherwise empty scheduler turn.
-                Ok(None)=>{self.active=Some((id,charge));self.poll()},
-                Ok(Some(event))=>{self.complete(id,charge,Ok(event));true},
-                Err(error)=>{self.complete(id,charge,Err(error));true},
-            }
-        }else{false}
-    }
-    fn poll_reads(&mut self)->bool{
-        // Only the consecutive read prefix may overlap. Every other request is
-        // an ordering barrier for demand reads, including close and mutations.
-        while self.reads.len()<crate::MAX_PARALLEL_READS {
-            let Some(Queued{id,charge,request:Request::Read{file,offset,length}})=self.queued.front()else{
-                if self.queued.iter().skip(1).any(|q| matches!(q.request, Request::Read{..})) {
-                    self.read_stats.barrier_waits = self.read_stats.barrier_waits.saturating_add(1);
                 }
-                break
-            };
-            let (id,charge,file,offset,length)=(*id,*charge,*file,*offset,*length);
-            if self.reads.try_reserve(1).is_err(){
-                self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(Error::Io(aluminos_block::Error::Resources))});return true
-            }
-            match self.session.begin_read_lane(id.sequence,file,offset,length){
-                Ok(())=>{self.queued.pop_front();self.reads.push((id,charge));self.read_stats.started=self.read_stats.started.saturating_add(1);self.read_stats.peak_active=self.read_stats.peak_active.max(self.reads.len());},
-                Err(Error::Io(aluminos_block::Error::Busy))=>break,
-                Err(e)=>{self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(e)});return true},
-            }
-        }
-        // A speculative lane owns its snapshot, not the descriptor table.
-        // Once all demand indices have retired, ordinary close can acknowledge
-        // without cancelling that work. Reclaiming an orphan remains a barrier.
-        if self.reads.is_empty(){
-            if let Some(Queued{id,charge,request:Request::Close(file)})=self.queued.front(){
-                let (id,charge,file)=(*id,*charge,*file);
-                let result=self.session.close_while_background(file);
-                if !matches!(result,Ok(false)){
-                    self.queued.pop_front();
-                    self.finished.push_back(Finished{id,charge,result:result.map(|_|SessionEvent::Closed(file))});
-                    return true
+                if self.lookup_exclusive.is_some() {
+                    let result = if matches!(event, SessionEvent::Metadata(_)) {
+                        Err(Error::Exists)
+                    } else {
+                        Err(Error::Corrupt)
+                    };
+                    self.complete(id, charge, result);
+                    return true;
                 }
-            }
-        }
-        if self.queued.front().is_some_and(|q|q.request.cancels_readahead()){
-            self.session.cancel_background_reads();
-        }
-        if self.reads.is_empty()&&!self.has_background_reads(){return false}
-        match self.session.poll_read_lanes(){
-            Ok(None)=>false,
-            Ok(Some((token,bytes)))=>{
-                let index=self.reads.iter().position(|(id,_)|id.sequence==token).expect("owned read lane");
-                let (id,charge)=self.reads.remove(index);
-                self.finished.push_back(Finished{id,charge,result:Ok(SessionEvent::Read(bytes))});true
-            },
-            Err(e)=>{
-                // The session retains all unresolved transport ownership.
-                // Publish failures but never reuse or extract that device.
-                self.failed=true;
-                for (id,charge) in self.reads.drain(..){self.finished.push_back(Finished{id,charge,result:Err(e)});}
+                if let Some(parent) = self.create_open.take() {
+                    match event {
+                        SessionEvent::Created { directory, inode } if directory == parent => {
+                            match self.session.open_inode(inode) {
+                                Ok(()) => {
+                                    self.active = Some((id, charge));
+                                    return false;
+                                }
+                                Err(error) => {
+                                    self.complete(id, charge, Err(error));
+                                    return true;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.failed = true;
+                            self.complete(id, charge, Err(Error::Corrupt));
+                            return true;
+                        }
+                    }
+                }
+                self.complete(id, charge, Ok(event));
                 true
-            },
+            }
+            Err(Error::NotFound) if self.lookup_rename.as_ref().is_some_and(|p| p.destination_lookup) => {
+                let pending = self.lookup_rename.take().unwrap();
+                match self.begin_rename(pending) {
+                    Ok(()) => {
+                        self.active = Some((id, charge));
+                        false
+                    }
+                    Err(error) => {
+                        self.complete(id, charge, Err(error));
+                        true
+                    }
+                }
+            }
+            Err(Error::NotFound) if self.lookup_exclusive.is_some() => {
+                let pending = self.lookup_exclusive.take().unwrap();
+                let result = Self::creation_options(&self.session, pending.directory, pending.options, pending.access)
+                    .and_then(|options| self.session.create(pending.directory, &pending.name, options));
+                match result {
+                    Ok(()) => {
+                        self.active = Some((id, charge));
+                        false
+                    }
+                    Err(error) => {
+                        self.complete(id, charge, Err(error));
+                        true
+                    }
+                }
+            }
+            Err(Error::NotFound) if self.lookup_create.is_some() => {
+                let pending = self.lookup_create.take().unwrap();
+                match self.begin_missing_create(pending) {
+                    Ok(()) => {
+                        self.active = Some((id, charge));
+                        false
+                    }
+                    Err(error) => {
+                        self.complete(id, charge, Err(error));
+                        true
+                    }
+                }
+            }
+            Err(error) => {
+                let error = if self.missing_create && error == Error::Exists {
+                    Error::Unsupported
+                } else {
+                    error
+                };
+                self.complete(id, charge, Err(error));
+                true
+            }
         }
     }
+
+    fn advance_reads(&mut self) -> bool {
+        if self.reads.is_empty() && !self.has_background_reads() {
+            return false;
+        }
+        match self.session.advance_read_lanes() {
+            Ok(None) => false,
+            Ok(Some((token, bytes))) => {
+                let index = self
+                    .reads
+                    .iter()
+                    .position(|(id, _)| id.sequence == token)
+                    .expect("owned read lane");
+                let (id, charge) = self.reads.remove(index);
+                self.finished.push_back(Finished {
+                    id,
+                    charge,
+                    result: Ok(SessionEvent::Read(bytes)),
+                });
+                true
+            }
+            Err(e) => {
+                self.poison_all(e);
+                true
+            }
+        }
+    }
+
+    /// Admit non-conflicting reads and at most one foreground op, pump the
+    /// shared device mux at most once, and publish any completed event.
+    pub fn poll(&mut self)->bool {
+        if self.failed {
+            if let Some(Queued { id, charge, .. }) = self.queued.pop_front() {
+                self.complete(id, charge, Err(Error::State));
+                return true;
+            }
+            return false;
+        }
+
+        // 1. Admit non-conflicting Demand reads even while a foreground mutation is active!
+        if self.admit_reads() {
+            return true;
+        }
+
+        // If the head request is a queued mutation/close waiting on active
+        // demand reads for its inode, drop unsent background readahead for
+        // that inode so it does not compete with draining demand reads.
+        if !self.reads.is_empty() {
+            if let Some(target) = self.queued.front().and_then(|q| q.request.file_mutation_target()) {
+                if let Some(ino) = self.session.file_inode(target) {
+                    self.session.cancel_background_reads_for_inode(ino);
+                }
+            }
+        }
+
+        // 2. Admit one foreground op if the foreground slot is idle.
+        if let Some(pos) = self.find_admittable_foreground() {
+            let Queued { id, charge, request } = self.queued.remove(pos).unwrap();
+            if pos == 0 {
+                self.overtake_streak = 0;
+            } else {
+                self.overtake_streak = self.overtake_streak.saturating_add(1);
+            }
+            match self.start(request) {
+                Ok(None) => {
+                    self.active = Some((id, charge));
+                }
+                Ok(Some(event)) => {
+                    self.complete(id, charge, Ok(event));
+                    return true;
+                }
+                Err(error) => {
+                    self.complete(id, charge, Err(error));
+                    return true;
+                }
+            }
+        }
+
+        // 3. Advance read lanes & foreground state machines to populate outboxes
+        //    or consume already-delivered completions.
+        if self.advance_reads() {
+            return true;
+        }
+        if self.advance_foreground() {
+            return true;
+        }
+
+        // 4. Pump the underlying device mux at most once per poll().
+        if self.active.is_some() || !self.reads.is_empty() || self.has_background_reads() {
+            match self.session.mux_pump() {
+                Ok(PumpResult::Lane) => {
+                    if self.advance_reads() {
+                        return true;
+                    }
+                }
+                Ok(PumpResult::Foreground) => {
+                    if self.advance_foreground() {
+                        return true;
+                    }
+                }
+                Ok(PumpResult::None) => {}
+                Err(e) => {
+                    self.poison_all(e);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
         if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
         self.create_open=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
-        if !self.session.idle(){self.failed=true;}
+        if !self.session.fg_idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
     pub fn take(&mut self)->Option<(RequestId,Result<SessionEvent,Error>)>{
@@ -396,8 +796,6 @@ impl<D:BlockDevice> Owner<D> {
             Request::CreateChecked{directory,name,options,access}=>{
                 crate::file::namespace::validate_name(name.as_bytes())?;
                 if !matches!(options.mode&0xf000,0x4000|0x8000){return Err(Error::Unsupported)}
-                // Search first, without following a final symlink. Existing
-                // names need no parent write permission and remain untouched.
                 s.relative_metadata_checked(directory,&name,false,crate::OpenAccess{requested:0,..access})?;
                 self.lookup_exclusive=Some(PendingExclusive{directory,name,options,access});
             },
@@ -414,8 +812,6 @@ impl<D:BlockDevice> Owner<D> {
                     s.authorize_directory(parent,access)?;let stat=s.metadata(parent)?;
                     if stat.mode&0o1000!=0{sticky[index]=Some(stat.uid);}
                 }
-                // Final symlinks are namespace entries, not paths to authorize.
-                // Both lookups and the transaction retain this FIFO request.
                 s.relative_metadata_checked(source,&old,false,access)?;
                 self.lookup_rename=Some(PendingRename{source,old,destination,new,seconds,nanos,access,sticky,destination_lookup:false});
             },
@@ -425,15 +821,13 @@ impl<D:BlockDevice> Owner<D> {
                 crate::file::namespace::validate_name(name.as_bytes())?;
                 s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
                 let parent=s.metadata(directory)?;
-                // Keep lookup, sticky-directory ownership check and unlink in
-                // the same owner request. Never follow the final symlink.
                 s.relative_metadata_checked(directory,&name,false,access)?;
                 self.lookup_remove=Some(PendingRemove{directory,name,directory_entry,seconds,nanos,
                     sticky_owner:if parent.mode&0o1000!=0{Some(parent.uid)}else{None},uid:access.uid});
             },
             Request::Remove{directory,name,directory_entry,seconds,nanos}=>if directory_entry{s.rmdir(directory,&name,seconds,nanos)?}else{s.unlink(directory,&name,seconds,nanos)?},
             Request::Sync{file,data_only}=>if data_only{s.fdatasync(file)?}else{s.fsync(file)?},
-            Request::Close(id)=>{s.close(id)?;if s.idle(){return Ok(Some(SessionEvent::Closed(id)))}}
+            Request::Close(id)=>{s.close(id)?;if s.fg_idle(){return Ok(Some(SessionEvent::Closed(id)))}}
         }Ok(None)
     }
 }
