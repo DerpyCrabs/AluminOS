@@ -5826,3 +5826,472 @@ fn m6_random_read_cancels_only_target_inode_and_reports_ra_stats() {
     session.close(file).unwrap();
     assert!(session.release().is_ok());
 }
+
+#[test]
+fn t1_write_batch_multi_run_commits_in_single_jbd2_transaction() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, ReadMount, SessionEvent,
+        owner::{Owner, Request as OwnerRequest, WriteBatchEntry, WriteRun},
+    };
+
+    for use_fua in [true, false] {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        state.borrow_mut().fua = use_fua;
+        let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop {
+            if let Some(s) = mount.poll().unwrap() { break s; }
+        };
+        let mut session = session.into_writable().ok().unwrap();
+        session.enable_lazy_checkpoint();
+        let mut owner = Owner::new(session).ok().unwrap();
+
+        let drive = |owner: &mut Owner<Cache<Disk>>, req: OwnerRequest| -> SessionEvent {
+            let id = owner.submit(req).ok().unwrap();
+            for _ in 0..30000 {
+                owner.poll();
+                if let Some((done, res)) = owner.take() {
+                    assert_eq!(done, id);
+                    return res.unwrap();
+                }
+            }
+            panic!("owner request timeout");
+        };
+
+        let SessionEvent::Opened(root, _) = drive(
+            &mut owner,
+            OwnerRequest::Open { path: "/".into(), kind: aluminos_ext4::OpenKind::Directory, follow: true },
+        ) else { panic!("root") };
+
+        let opts = CreateOptions { uid: 0, gid: 0, mode: 0o100644, seconds: 123459000, nanoseconds: 0, generation: 1 };
+        let SessionEvent::Opened(file, _) = drive(
+            &mut owner,
+            OwnerRequest::CreateOpen { directory: root, name: "t1-batch".into(), options: opts },
+        ) else { panic!("create_open") };
+
+        // 8 scattered runs (including same-block runs, partial blocks, whole blocks, and sparse gaps)
+        // plus a sparse min_size tail extension — all in ONE JBD2 transaction!
+        let runs = vec![
+            WriteRun { offset: 0, bytes: vec![0x11; 100] },
+            WriteRun { offset: 200, bytes: vec![0x22; 150] },
+            WriteRun { offset: 4096, bytes: vec![0x33; 4096] },
+            WriteRun { offset: 12288, bytes: vec![0x44; 512] },
+            WriteRun { offset: 20480, bytes: vec![0x55; 8192] },
+            WriteRun { offset: 32768, bytes: vec![0x66; 700] },
+            WriteRun { offset: 40960, bytes: vec![0x77; 4096] },
+            WriteRun { offset: 49152, bytes: vec![0x88; 300] },
+        ];
+        let total_run_bytes: usize = runs.iter().map(|r| r.bytes.len()).sum();
+        let min_size = 56000u64;
+        let mut expected = vec![0u8; min_size as usize];
+        for r in &runs {
+            expected[r.offset as usize..r.offset as usize + r.bytes.len()].copy_from_slice(&r.bytes);
+        }
+
+        let flushes_before = state.borrow().flushes;
+        let fua_before = state.borrow().fua_writes;
+
+        let ev = drive(
+            &mut owner,
+            OwnerRequest::WriteBatch {
+                entries: vec![WriteBatchEntry { file, runs, min_size: Some(min_size) }],
+                seconds: 123459001,
+                nanos: 123,
+            },
+        );
+        assert!(matches!(ev, SessionEvent::WrittenBatch { bytes } if bytes == total_run_bytes));
+
+        let flushes_delta = state.borrow().flushes - flushes_before;
+        let fua_delta = state.borrow().fua_writes - fua_before;
+        if use_fua {
+            assert_eq!(flushes_delta, 1, "FUA multi-run WriteBatch must use 1 FLUSH, got {flushes_delta}");
+            assert_eq!(fua_delta, 1, "FUA multi-run WriteBatch must use 1 FUA, got {fua_delta}");
+        } else {
+            assert_eq!(flushes_delta, 2, "non-FUA multi-run WriteBatch must use 2 FLUSHes, got {flushes_delta}");
+            assert_eq!(fua_delta, 0);
+        }
+
+        // Verify metadata size and exact byte-for-byte contents including sparse gaps & tail!
+        let SessionEvent::Metadata(meta) = drive(&mut owner, OwnerRequest::Metadata(file)) else { panic!() };
+        assert_eq!(meta.size, min_size);
+        let SessionEvent::Read(actual) = drive(
+            &mut owner,
+            OwnerRequest::Read { file, offset: 0, length: min_size as usize },
+        ) else { panic!() };
+        assert_eq!(actual.as_ref(), expected.as_slice());
+
+        assert!(matches!(drive(&mut owner, OwnerRequest::Close(file)), SessionEvent::Closed(_)));
+        assert!(matches!(drive(&mut owner, OwnerRequest::Close(root)), SessionEvent::Closed(_)));
+        assert!(owner.begin_checkpoint(true).unwrap());
+        for _ in 0..30000 {
+            if !owner.has_background_work() && !owner.has_uncheckpointed_journal() { break; }
+            owner.poll();
+        }
+        let session = owner.into_session().ok().unwrap();
+        let cache = session.release().ok().unwrap();
+        let _disk = cache.into_inner().ok().unwrap();
+        let path = save_image(&state.borrow(), if use_fua { "t1-batch-fua" } else { "t1-batch-nofua" });
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    }
+}
+
+#[test]
+fn t1_owner_coalesces_concurrent_writes_across_multiple_inodes_in_one_tx() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, ReadMount, SessionEvent,
+        owner::{Owner, Request as OwnerRequest},
+    };
+
+    for use_fua in [true, false] {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        state.borrow_mut().fua = use_fua;
+        let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop {
+            if let Some(s) = mount.poll().unwrap() { break s; }
+        };
+        let mut session = session.into_writable().ok().unwrap();
+        session.enable_lazy_checkpoint();
+        let mut owner = Owner::new(session).ok().unwrap();
+
+        let drive = |owner: &mut Owner<Cache<Disk>>, req: OwnerRequest| -> SessionEvent {
+            let id = owner.submit(req).ok().unwrap();
+            for _ in 0..30000 {
+                owner.poll();
+                if let Some((done, res)) = owner.take() {
+                    assert_eq!(done, id);
+                    return res.unwrap();
+                }
+            }
+            panic!("owner request timeout");
+        };
+
+        let SessionEvent::Opened(root, _) = drive(
+            &mut owner,
+            OwnerRequest::Open { path: "/".into(), kind: aluminos_ext4::OpenKind::Directory, follow: true },
+        ) else { panic!("root") };
+
+        let opts = CreateOptions { uid: 0, gid: 0, mode: 0o100644, seconds: 123459100, nanoseconds: 0, generation: 1 };
+        let mut files = Vec::new();
+        for i in 0..4u32 {
+            let SessionEvent::Opened(f, _) = drive(
+                &mut owner,
+                OwnerRequest::CreateOpen { directory: root, name: format!("t1-coal-{i}"), options: opts },
+            ) else { panic!() };
+            files.push(f);
+        }
+
+        // Queue 6 concurrent writes across all 4 inodes (including sequential appends on files[0]!)
+        // BEFORE polling Owner -> Owner coalesces all 6 into ONE JBD2 group commit!
+        let flushes_before = state.borrow().flushes;
+        let fua_before = state.borrow().fua_writes;
+
+        let id0 = owner.submit(OwnerRequest::Write { file: files[0], offset: Some(0), bytes: vec![0xA1; 4096], seconds: 123459101, nanos: 1 }).ok().unwrap();
+        let id1 = owner.submit(OwnerRequest::Write { file: files[1], offset: Some(0), bytes: vec![0xB2; 4096], seconds: 123459101, nanos: 2 }).ok().unwrap();
+        let id2 = owner.submit(OwnerRequest::Write { file: files[0], offset: None, bytes: vec![0xA2; 2048], seconds: 123459101, nanos: 3 }).ok().unwrap();
+        let id3 = owner.submit(OwnerRequest::Write { file: files[2], offset: Some(512), bytes: vec![0xC3; 1024], seconds: 123459101, nanos: 4 }).ok().unwrap();
+        let id4 = owner.submit(OwnerRequest::Write { file: files[3], offset: Some(0), bytes: vec![0xD4; 8192], seconds: 123459101, nanos: 5 }).ok().unwrap();
+        let id5 = owner.submit(OwnerRequest::Write { file: files[0], offset: None, bytes: vec![0xA3; 512], seconds: 123459101, nanos: 6 }).ok().unwrap();
+
+        let expected_replies = [
+            (id0, files[0], 4096usize, 4096u64),
+            (id1, files[1], 4096usize, 4096u64),
+            (id2, files[0], 2048usize, 6144u64),
+            (id3, files[2], 1024usize, 1536u64),
+            (id4, files[3], 8192usize, 8192u64),
+            (id5, files[0], 512usize, 6656u64),
+        ];
+        let mut got = Vec::new();
+        for _ in 0..50000 {
+            owner.poll();
+            while let Some((done, res)) = owner.take() {
+                let SessionEvent::Written { file, bytes, next } = res.unwrap() else { panic!("expected Written") };
+                got.push((done, file, bytes, next));
+            }
+            if got.len() == expected_replies.len() {
+                break;
+            }
+        }
+        assert_eq!(got, expected_replies);
+
+        let flushes_delta = state.borrow().flushes - flushes_before;
+        let fua_delta = state.borrow().fua_writes - fua_before;
+        if use_fua {
+            assert_eq!(flushes_delta, 1, "6 coalesced writes (FUA) must commit with 1 FLUSH, got {flushes_delta}");
+            assert_eq!(fua_delta, 1, "6 coalesced writes (FUA) must commit with 1 FUA, got {fua_delta}");
+        } else {
+            assert_eq!(flushes_delta, 2, "6 coalesced writes (non-FUA) must commit with 2 FLUSHes, got {flushes_delta}");
+            assert_eq!(fua_delta, 0);
+        }
+
+        // Verify all 4 files have exact contents!
+        let mut exp0 = vec![0xA1; 4096];
+        exp0.extend_from_slice(&[0xA2; 2048]);
+        exp0.extend_from_slice(&[0xA3; 512]);
+        let mut exp2 = vec![0u8; 512];
+        exp2.extend_from_slice(&[0xC3; 1024]);
+        let expected_files = [exp0, vec![0xB2; 4096], exp2, vec![0xD4; 8192]];
+        for (f, exp) in files.iter().zip(expected_files.iter()) {
+            let SessionEvent::Read(actual) = drive(&mut owner, OwnerRequest::Read { file: *f, offset: 0, length: exp.len() }) else { panic!() };
+            assert_eq!(actual.as_ref(), exp.as_slice());
+            assert!(matches!(drive(&mut owner, OwnerRequest::Close(*f)), SessionEvent::Closed(_)));
+        }
+        assert!(matches!(drive(&mut owner, OwnerRequest::Close(root)), SessionEvent::Closed(_)));
+        assert!(owner.begin_checkpoint(true).unwrap());
+        for _ in 0..30000 {
+            if !owner.has_background_work() && !owner.has_uncheckpointed_journal() { break; }
+            owner.poll();
+        }
+        let session = owner.into_session().ok().unwrap();
+        let cache = session.release().ok().unwrap();
+        let _disk = cache.into_inner().ok().unwrap();
+        let path = save_image(&state.borrow(), if use_fua { "t1-coal-fua" } else { "t1-coal-nofua" });
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    }
+}
+
+#[test]
+fn t1_group_commit_power_cut_atomicity_fua_and_nofua() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, ReadMount, SessionEvent,
+        owner::{WriteBatchEntry, WriteRun},
+    };
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct GroupSnap {
+        a: Option<Vec<u8>>,
+        b: Option<Vec<u8>>,
+        c: Option<Vec<u8>>,
+    }
+
+    fn read_optional(session: &mut aluminos_ext4::ReadSession<Disk>, path: &str) -> Option<Vec<u8>> {
+        session.open_path(path).unwrap();
+        let opened = loop {
+            match session.poll() {
+                Ok(None) => {}
+                Ok(Some(SessionEvent::Opened(id, meta))) => break Some((id, meta.size as usize)),
+                Err(Error::NotFound) => break None,
+                Err(e) => panic!("unexpected open {path}: {e:?}"),
+                Ok(Some(_)) => panic!("unexpected event opening {path}"),
+            }
+        };
+        let (id, len) = opened?;
+        let mut out = Vec::with_capacity(len);
+        let mut off = 0u64;
+        while out.len() < len {
+            let want = (len - out.len()).min(65536);
+            session.read_at(id, off, want).unwrap();
+            let SessionEvent::Read(chunk) = poll_event(session) else { panic!("read") };
+            out.extend_from_slice(&chunk);
+            off += chunk.len() as u64;
+        }
+        session.close(id).unwrap();
+        Some(out)
+    }
+
+    fn inspect_recovered(stable: BTreeMap<u64, Vec<u8>>) -> GroupSnap {
+        let disk = fresh_stable(stable);
+        let disk = aluminos_ext4::recover_for_mount(disk, |_| Ok(())).expect("recover_for_mount");
+        let mut mount = ReadMount::start(disk).expect("ReadMount after recovery");
+        let mut session = loop {
+            if let Some(s) = mount.poll().expect("mount poll") { break s; }
+        };
+        let snap = GroupSnap {
+            a: read_optional(&mut session, "/t1-a"),
+            b: read_optional(&mut session, "/t1-b"),
+            c: read_optional(&mut session, "/t1-c"),
+        };
+        let _ = session.release().ok().expect("release read session");
+        snap
+    }
+
+    for use_fua in [true, false] {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        state.borrow_mut().fua = use_fua;
+        let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop {
+            if let Some(s) = mount.poll().unwrap() { break s; }
+        };
+        let mut session = session.into_writable().ok().unwrap();
+        session.enable_lazy_checkpoint();
+
+        session.open_directory("/").unwrap();
+        let SessionEvent::Opened(root, _) = poll_event(&mut session) else { panic!() };
+        let opts = CreateOptions { uid: 0, gid: 0, mode: 0o100644, seconds: 123459200, nanoseconds: 0, generation: 1 };
+
+        let mut milestones: Vec<GroupSnap> = vec![GroupSnap { a: None, b: None, c: None }];
+        let mut cuts: Vec<(BTreeMap<u64, Vec<u8>>, BTreeMap<u64, Vec<u8>>, usize, usize)> = Vec::new();
+
+        let record_step = |session: &mut aluminos_ext4::WriteSession<Cache<Disk>>,
+                           state: &Rc<RefCell<State>>,
+                           cuts: &mut Vec<(BTreeMap<u64, Vec<u8>>, BTreeMap<u64, Vec<u8>>, usize, usize)>,
+                           prev_idx: usize,
+                           next_idx: usize| -> SessionEvent {
+            for _ in 0..40000 {
+                let done = session.poll().unwrap();
+                let s = state.borrow();
+                let ack = done.is_some();
+                cuts.push((
+                    s.stable.clone(),
+                    s.volatile.clone(),
+                    if ack { next_idx } else { prev_idx },
+                    next_idx,
+                ));
+                if let Some(ev) = done {
+                    return ev;
+                }
+            }
+            panic!("op timeout");
+        };
+
+        // Create 3 files: t1-a, t1-b, t1-c
+        milestones.push(GroupSnap { a: Some(vec![]), b: None, c: None });
+        session.create(root, "t1-a", opts).unwrap();
+        let SessionEvent::Created { inode: ino_a, .. } = record_step(&mut session, &state, &mut cuts, 0, 1) else { panic!() };
+        session.open_inode(ino_a).unwrap();
+        let SessionEvent::Opened(fa, _) = poll_event(&mut session) else { panic!() };
+
+        milestones.push(GroupSnap { a: Some(vec![]), b: Some(vec![]), c: None });
+        session.create(root, "t1-b", opts).unwrap();
+        let SessionEvent::Created { inode: ino_b, .. } = record_step(&mut session, &state, &mut cuts, 1, 2) else { panic!() };
+        session.open_inode(ino_b).unwrap();
+        let SessionEvent::Opened(fb, _) = poll_event(&mut session) else { panic!() };
+
+        milestones.push(GroupSnap { a: Some(vec![]), b: Some(vec![]), c: Some(vec![]) });
+        session.create(root, "t1-c", opts).unwrap();
+        let SessionEvent::Created { inode: ino_c, .. } = record_step(&mut session, &state, &mut cuts, 2, 3) else { panic!() };
+        session.open_inode(ino_c).unwrap();
+        let SessionEvent::Opened(fc, _) = poll_event(&mut session) else { panic!() };
+
+        // Group Commit 1 (small full-data journaled <= 8 blocks): atomically update all 3 inodes!
+        let a1 = vec![0x31u8; 4096];
+        let mut b1 = vec![0u8; 8192];
+        b1[..512].fill(0x41);
+        b1[4096..4608].fill(0x42);
+        let c1 = vec![0x51u8; 2048];
+        milestones.push(GroupSnap { a: Some(a1.clone()), b: Some(b1.clone()), c: Some(c1.clone()) });
+        session.write_batch(
+            vec![
+                WriteBatchEntry { file: fa, runs: vec![WriteRun { offset: 0, bytes: a1.clone() }], min_size: None },
+                WriteBatchEntry {
+                    file: fb,
+                    runs: vec![
+                        WriteRun { offset: 0, bytes: vec![0x41; 512] },
+                        WriteRun { offset: 4096, bytes: vec![0x42; 512] },
+                    ],
+                    min_size: Some(8192),
+                },
+                WriteBatchEntry { file: fc, runs: vec![WriteRun { offset: 0, bytes: c1.clone() }], min_size: None },
+            ],
+            123459201,
+            0,
+        ).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 3, 4), SessionEvent::WrittenBatch { .. }));
+
+        // Group Commit 2 (large data=ordered > 8 blocks across 3 inodes): atomically overwrite & extend!
+        let mut a2 = a1.clone();
+        a2.resize(36864, 0);
+        a2[4096..20480].fill(0x71);
+        a2[28672..36864].fill(0x72);
+        let mut b2 = b1.clone();
+        b2.resize(20480, 0);
+        b2[8192..20480].fill(0x81);
+        let mut c2 = c1.clone();
+        c2[512..1024].fill(0x91);
+        milestones.push(GroupSnap { a: Some(a2.clone()), b: Some(b2.clone()), c: Some(c2.clone()) });
+        session.write_batch(
+            vec![
+                WriteBatchEntry {
+                    file: fa,
+                    runs: vec![
+                        WriteRun { offset: 4096, bytes: vec![0x71; 16384] },
+                        WriteRun { offset: 28672, bytes: vec![0x72; 8192] },
+                    ],
+                    min_size: None,
+                },
+                WriteBatchEntry { file: fb, runs: vec![WriteRun { offset: 8192, bytes: vec![0x81; 12288] }], min_size: None },
+                WriteBatchEntry { file: fc, runs: vec![WriteRun { offset: 512, bytes: vec![0x91; 512] }], min_size: None },
+            ],
+            123459202,
+            0,
+        ).unwrap();
+        assert!(matches!(record_step(&mut session, &state, &mut cuts, 4, 5), SessionEvent::WrittenBatch { .. }));
+
+        session.close(fa).unwrap();
+        session.close(fb).unwrap();
+        session.close(fc).unwrap();
+        session.close(root).unwrap();
+        assert!(session.checkpoint_journal(true).unwrap());
+        for _ in 0..30000 {
+            if session.is_idle() { break; }
+            assert!(session.poll().unwrap().is_none());
+            let s = state.borrow();
+            cuts.push((s.stable.clone(), s.volatile.clone(), 5, 5));
+        }
+        assert!(session.is_idle());
+        let cache = session.release().ok().unwrap();
+        let _disk = cache.into_inner().ok().unwrap();
+        let path = save_image(&state.borrow(), if use_fua { "t1-group-pc-fua" } else { "t1-group-pc-nofua" });
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+
+        // 200 seeded power-cut simulations per transport mode (400 total).
+        // Every cut must recover to an EXACT atomic multi-inode milestone — never a torn half-batch!
+        let mut rng: u64 = if use_fua { 0xCAFE_BABE_1234_5678 } else { 0xFEED_FACE_8765_4321 };
+        let mut cache_results: std::collections::HashMap<u64, GroupSnap> = std::collections::HashMap::new();
+        for seed in 0..200u64 {
+            let cut_idx = (next_u64(&mut rng) as usize) % cuts.len();
+            let (stable, volatile, min_m, max_m) = &cuts[cut_idx];
+            let mut crashed = stable.clone();
+            let mode = seed % 4;
+            for (&sector, data) in volatile {
+                let keep = match mode {
+                    0 => false,
+                    1 => true,
+                    _ => (next_u64(&mut rng) & 1) != 0,
+                };
+                if keep {
+                    persist(&mut crashed, sector, data.clone());
+                }
+            }
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for (&sec, bytes) in &crashed {
+                h ^= sec;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                h ^= bytes.len() as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                for chunk in bytes.chunks(64) {
+                    h ^= u64::from(crc(!0, chunk));
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            let recovered = cache_results.entry(h).or_insert_with(|| inspect_recovered(crashed)).clone();
+            let matched = milestones[*min_m..=*max_m].iter().any(|m| m == &recovered);
+            assert!(
+                matched,
+                "T1 GroupCommit PowerCut seed={seed} fua={use_fua} cut={cut_idx} expected [{min_m}..={max_m}], got a={:?} b={:?} c={:?}",
+                recovered.a.as_ref().map(|v| v.len()),
+                recovered.b.as_ref().map(|v| v.len()),
+                recovered.c.as_ref().map(|v| v.len()),
+            );
+        }
+    }
+}

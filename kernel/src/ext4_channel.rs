@@ -13,6 +13,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn record_written_bytes(bytes: usize) {
+    WRITTEN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
 pub(crate) fn io_bytes() -> aluminos_native_services::IoBytes {
     aluminos_native_services::IoBytes {
         read: READ_BYTES.load(Ordering::Relaxed),
@@ -81,6 +85,7 @@ impl<'c, 'h> File<'c, 'h> {
     pub(crate) fn host(&self) -> &'h BootstrapHost { self.channel.host }
     pub(crate) fn thread(&self) -> &'c dyn Thread { self.thread }
     pub(crate) fn mount_id(&self) -> u64 { self.channel.mount_id() }
+    pub(crate) fn notify_owner(&self) { self.channel.notify_owner(self.thread); }
     pub(super) fn with_locks<T>(&self,operation:impl FnOnce(&mut aluminos_filesystem::locks::Table<128>)->aluminos_native_services::Result<T>)->aluminos_native_services::Result<T>{
         let _mask=Mask::new(self.channel.host);
         let mut locks=self.channel.locks.lock();
@@ -221,6 +226,9 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
     pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { self.channel.write(self.thread, self.id, offset, input, seconds, nanos) }
+    pub fn write_batch(&self, runs: &[(u64, alloc::sync::Arc<Vec<u8>>)], min_size: Option<u64>, seconds: u64, nanos: u32) -> Result<usize, Error> {
+        self.channel.write_batch(self.thread, self.id, runs, min_size, seconds, nanos)
+    }
     pub fn truncate(&self, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> { self.channel.truncate(self.thread, self.id, size, seconds, nanos) }
     pub fn overwrite(&self, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> { self.channel.overwrite(self.thread, self.id, offset, input, seconds, nanos) }
 }
@@ -304,6 +312,7 @@ impl<'a> Channel<'a> {
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
     pub(crate) fn mount_id(&self) -> u64 { self.mount_id }
+    pub(crate) fn host(&self) -> &'a BootstrapHost { self.host }
     fn wake_capacity(&self, thread: &dyn Thread) {
         if self.capacity_waiters.load(Ordering::Acquire) != 0 {
             self.wakes.fetch_add(thread.wake(&self.capacity, true), Ordering::Relaxed);
@@ -607,6 +616,67 @@ impl<'a> Channel<'a> {
         let result = self.call(thread, Request::Write { file, offset, bytes, seconds, nanos });
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Written { file: actual, bytes, next } if actual == file && bytes == input.len() => { WRITTEN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed); Ok((bytes, next)) }, _ => Err(Error::Corrupt) }
+    }
+    pub fn write_batch(
+        &self,
+        thread: &dyn Thread,
+        file: FileId,
+        runs: &[(u64, alloc::sync::Arc<Vec<u8>>)],
+        min_size: Option<u64>,
+        seconds: u64,
+        nanos: u32,
+    ) -> Result<usize, Error> {
+        if runs.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let mut total = 0usize;
+        for (_, buf) in runs {
+            if buf.is_empty() {
+                return Err(Error::Unsupported);
+            }
+            total = total.checked_add(buf.len()).ok_or(Error::Unsupported)?;
+            if total > aluminos_ext4::MAX_WRITE_BYTES {
+                return Err(Error::Unsupported);
+            }
+        }
+        let request = {
+            let _mask = Mask::new(self.host);
+            let mut owned_runs = Vec::new();
+            owned_runs
+                .try_reserve_exact(runs.len())
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            for (offset, buf) in runs {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(buf.len())
+                    .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                bytes.extend_from_slice(buf.as_slice());
+                owned_runs.push(aluminos_ext4::owner::WriteRun {
+                    offset: *offset,
+                    bytes,
+                });
+            }
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(1)
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            entries.push(aluminos_ext4::owner::WriteBatchEntry {
+                file,
+                runs: owned_runs,
+                min_size,
+            });
+            Request::WriteBatch {
+                entries,
+                seconds,
+                nanos,
+            }
+        };
+        let result = self.call(thread, request);
+        let _mask = Mask::new(self.host);
+        match result? {
+            SessionEvent::WrittenBatch { bytes } if bytes == total => Ok(bytes),
+            _ => Err(Error::Corrupt),
+        }
     }
     pub fn metadata(&self, thread: &dyn Thread, file: FileId) -> Result<Metadata, Error> {
         let result = self.call(thread, Request::Metadata(file));

@@ -51,143 +51,406 @@ pub(crate) fn diag_metrics() -> OwnerMetrics {
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Phase { Ready, Running, Stopped }
 
-/// Owner-driven asynchronous writeback state machine (no extra kernel threads).
-struct WritebackJob {
+struct WbItem {
     plan: crate::file_cache::WritebackPlan,
     file: Option<aluminos_ext4::FileId>,
     disk_size: u64,
-    pre_trunc_done: bool,
-    run_idx: usize,
-    run_off: usize,
     max_end: u64,
+    pre_trunc_done: bool,
+    runs_written: bool,
     final_trunc_done: bool,
-    closing: bool,
+    closed: bool,
+    finished: bool,
     error: Option<aluminos_filesystem::Error>,
-    pending: Option<aluminos_ext4::owner::Request>,
+}
+
+enum WbAction {
+    Open(usize),
+    PreTruncate(usize),
+    BatchWrite(alloc::vec::Vec<usize>),
+    SingleRun { item: usize, run_idx: usize, run_off: usize, chunk_len: usize },
+    FinalTruncate(usize),
+    Close(usize),
+}
+
+/// Owner-driven asynchronous group-commit writeback state machine (no extra
+/// kernel threads). Commits multiple dirty runs across one or more inodes in
+/// a single JBD2 transaction (`1 FLUSH + 1 FUA` on NVMe, `2 FLUSH` non-FUA).
+struct WritebackJob {
+    items: alloc::vec::Vec<WbItem>,
+    group_fallback: bool,
+    fb_item: usize,
+    fb_run_idx: usize,
+    fb_run_off: usize,
+    in_flight: Option<WbAction>,
+    pending: Option<(WbAction, aluminos_ext4::owner::Request)>,
 }
 
 impl WritebackJob {
-    fn new(plan: crate::file_cache::WritebackPlan) -> Self {
-        let inode = plan.key.inode;
+    fn new(plans: alloc::vec::Vec<crate::file_cache::WritebackPlan>) -> Self {
+        let mut items = alloc::vec::Vec::new();
+        let _ = items.try_reserve_exact(plans.len());
+        for plan in plans {
+            let runs_written = plan.runs.is_empty();
+            items.push(WbItem {
+                plan,
+                file: None,
+                disk_size: 0,
+                max_end: 0,
+                pre_trunc_done: false,
+                runs_written,
+                final_trunc_done: false,
+                closed: false,
+                finished: false,
+                error: None,
+            });
+        }
         Self {
-            plan,
-            file: None,
-            disk_size: 0,
-            pre_trunc_done: false,
-            run_idx: 0,
-            run_off: 0,
-            max_end: 0,
-            final_trunc_done: false,
-            closing: false,
-            error: None,
-            pending: Some(aluminos_ext4::owner::Request::OpenInode(inode)),
+            items,
+            group_fallback: false,
+            fb_item: 0,
+            fb_run_idx: 0,
+            fb_run_off: 0,
+            in_flight: None,
+            pending: None,
         }
     }
 
-    fn next_request(&mut self, now_ns: u64) -> Option<aluminos_ext4::owner::Request> {
-        use aluminos_ext4::owner::Request;
-        let file = self.file?;
-        let seconds = now_ns / 1_000_000_000;
-        let nanos = (now_ns % 1_000_000_000) as u32;
-        if self.error.is_none() && !self.pre_trunc_done {
-            self.pre_trunc_done = true;
-            if let Some(sz) = self.plan.pre_truncate {
-                if sz != self.disk_size {
-                    self.disk_size = sz;
-                    self.max_end = sz;
-                    return Some(Request::Truncate { file, size: sz, seconds, nanos });
+    fn next_action(&mut self) -> Option<(WbAction, aluminos_ext4::owner::Request)> {
+        use aluminos_ext4::owner::{Request, WriteBatchEntry, WriteRun};
+
+        // 1. Open all target inodes.
+        for (idx, item) in self.items.iter().enumerate() {
+            if !item.finished && item.file.is_none() {
+                return Some((WbAction::Open(idx), Request::OpenInode(item.plan.key.inode)));
+            }
+        }
+
+        // 2. Apply any pre-truncates before writing dirty runs.
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if !item.finished && item.error.is_none() && !item.pre_trunc_done {
+                item.pre_trunc_done = true;
+                if let Some(sz) = item.plan.pre_truncate {
+                    if sz != item.disk_size {
+                        if let Some(file) = item.file {
+                            item.disk_size = sz;
+                            item.max_end = sz;
+                            return Some((
+                                WbAction::PreTruncate(idx),
+                                Request::Truncate {
+                                    file,
+                                    size: sz,
+                                    seconds: item.plan.mtime_secs,
+                                    nanos: item.plan.mtime_nanos,
+                                },
+                            ));
+                        }
+                    }
                 }
             }
         }
-        if self.error.is_none() && self.run_idx < self.plan.runs.len() {
-            let (base, ref buf) = self.plan.runs[self.run_idx];
-            let rem = buf.len() - self.run_off;
-            let take = rem.min(aluminos_ext4::MAX_WRITE_BYTES);
-            let mut chunk = alloc::vec::Vec::new();
-            if chunk.try_reserve_exact(take).is_err() {
-                self.error = Some(aluminos_filesystem::Error::Io);
-            } else {
-                chunk.extend_from_slice(&buf[self.run_off..self.run_off + take]);
-                let offset = base.saturating_add(self.run_off as u64);
-                self.run_off += take;
-                if self.run_off >= buf.len() {
-                    self.run_idx += 1;
-                    self.run_off = 0;
+
+        // 3. Group-commit ALL dirty runs across ALL open inodes in ONE JBD2 transaction!
+        if !self.group_fallback {
+            let mut indices = alloc::vec::Vec::new();
+            let mut entries = alloc::vec::Vec::new();
+            let mut max_ts = (0u64, 0u32);
+            let mut oom = false;
+            for (idx, item) in self.items.iter().enumerate() {
+                if item.finished || item.error.is_some() || item.runs_written || item.plan.runs.is_empty() {
+                    continue;
                 }
-                self.max_end = self.max_end.max(offset.saturating_add(take as u64));
-                return Some(Request::Write {
-                    file,
-                    offset: Some(offset),
-                    bytes: chunk,
-                    seconds,
-                    nanos,
-                });
+                let Some(file) = item.file else { continue };
+                let mut runs = alloc::vec::Vec::new();
+                if runs.try_reserve_exact(item.plan.runs.len()).is_err()
+                    || entries.try_reserve(1).is_err()
+                    || indices.try_reserve(1).is_err()
+                {
+                    oom = true;
+                    break;
+                }
+                for (offset, buf) in &item.plan.runs {
+                    let mut bytes = alloc::vec::Vec::new();
+                    if bytes.try_reserve_exact(buf.len()).is_err() {
+                        oom = true;
+                        break;
+                    }
+                    bytes.extend_from_slice(buf.as_slice());
+                    runs.push(WriteRun { offset: *offset, bytes });
+                }
+                if oom {
+                    break;
+                }
+                let ts = (item.plan.mtime_secs, item.plan.mtime_nanos);
+                if ts > max_ts {
+                    max_ts = ts;
+                }
+                let min_size = item.plan.final_size.filter(|&sz| sz > item.disk_size);
+                entries.push(WriteBatchEntry { file, runs, min_size });
+                indices.push(idx);
+            }
+            if oom {
+                self.group_fallback = true;
+            } else if !entries.is_empty() {
+                return Some((
+                    WbAction::BatchWrite(indices),
+                    Request::WriteBatch {
+                        entries,
+                        seconds: max_ts.0,
+                        nanos: max_ts.1,
+                    },
+                ));
             }
         }
-        if self.error.is_none() && !self.final_trunc_done {
-            self.final_trunc_done = true;
-            if let Some(final_sz) = self.plan.final_size {
-                if final_sz > self.max_end {
-                    return Some(Request::Truncate { file, size: final_sz, seconds, nanos });
+
+        // 3b. Per-run fallback if a combined group WriteBatch hit Unsupported/NoSpace/OOM.
+        if self.group_fallback {
+            while self.fb_item < self.items.len() {
+                let idx = self.fb_item;
+                let item = &mut self.items[idx];
+                if item.finished || item.error.is_some() || item.runs_written {
+                    self.fb_item += 1;
+                    self.fb_run_idx = 0;
+                    self.fb_run_off = 0;
+                    continue;
+                }
+                if self.fb_run_idx >= item.plan.runs.len() {
+                    item.runs_written = true;
+                    self.fb_item += 1;
+                    self.fb_run_idx = 0;
+                    self.fb_run_off = 0;
+                    continue;
+                }
+                let Some(file) = item.file else {
+                    item.runs_written = true;
+                    self.fb_item += 1;
+                    self.fb_run_idx = 0;
+                    self.fb_run_off = 0;
+                    continue;
+                };
+                let (base, ref buf) = item.plan.runs[self.fb_run_idx];
+                let rem = buf.len() - self.fb_run_off;
+                let take = rem.min(aluminos_ext4::MAX_WRITE_BYTES);
+                let mut chunk = alloc::vec::Vec::new();
+                if chunk.try_reserve_exact(take).is_err() {
+                    item.error = Some(aluminos_filesystem::Error::Io);
+                    item.runs_written = true;
+                    self.fb_item += 1;
+                    self.fb_run_idx = 0;
+                    self.fb_run_off = 0;
+                    continue;
+                }
+                chunk.extend_from_slice(&buf[self.fb_run_off..self.fb_run_off + take]);
+                let offset = base.saturating_add(self.fb_run_off as u64);
+                let action = WbAction::SingleRun {
+                    item: idx,
+                    run_idx: self.fb_run_idx,
+                    run_off: self.fb_run_off,
+                    chunk_len: take,
+                };
+                return Some((
+                    action,
+                    Request::Write {
+                        file,
+                        offset: Some(offset),
+                        bytes: chunk,
+                        seconds: item.plan.mtime_secs,
+                        nanos: item.plan.mtime_nanos,
+                    },
+                ));
+            }
+        }
+
+        // 4. Final sparse size extension for items without runs or after fallback.
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if !item.finished && item.error.is_none() && !item.final_trunc_done {
+                item.final_trunc_done = true;
+                if let Some(final_sz) = item.plan.final_size {
+                    if final_sz > item.max_end {
+                        if let Some(file) = item.file {
+                            item.max_end = final_sz;
+                            return Some((
+                                WbAction::FinalTruncate(idx),
+                                Request::Truncate {
+                                    file,
+                                    size: final_sz,
+                                    seconds: item.plan.mtime_secs,
+                                    nanos: item.plan.mtime_nanos,
+                                },
+                            ));
+                        }
+                    }
                 }
             }
         }
-        if !self.closing {
-            self.closing = true;
-            return Some(Request::Close(file));
+
+        // 5. Close all open handles and mark writeback finished.
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if !item.closed {
+                if let Some(file) = item.file {
+                    item.closed = true;
+                    return Some((WbAction::Close(idx), Request::Close(file)));
+                }
+            }
         }
         None
     }
 
-    /// Drive submission/reply for this writeback job. Returns `true` when finished.
-    fn step<D: BlockDevice>(&mut self, worker: &mut Worker<D>, now_ns: u64) -> bool {
-        if let Some(req) = self.pending.take() {
-            if let Err((_, returned)) = worker.submit_internal(req) {
-                self.pending = Some(returned);
-                return false;
+    fn finish_remaining(&mut self) {
+        for item in &mut self.items {
+            if !item.finished {
+                item.finished = true;
+                let res = match item.error {
+                    None => Ok(()),
+                    Some(e) => Err(e),
+                };
+                crate::file_cache::finish_writeback(item.plan.key, res);
             }
         }
-        let Some(reply) = worker.take_internal() else {
-            return false;
-        };
-        if self.file.is_none() {
-            match reply {
-                Ok(aluminos_ext4::SessionEvent::Opened(file, meta)) => {
-                    self.file = Some(file);
-                    self.disk_size = meta.size;
-                    self.max_end = meta.size;
+    }
+
+    fn on_reply(&mut self, action: WbAction, reply: Result<aluminos_ext4::SessionEvent, Error>) {
+        match action {
+            WbAction::Open(idx) => {
+                let item = &mut self.items[idx];
+                match reply {
+                    Ok(aluminos_ext4::SessionEvent::Opened(file, meta)) => {
+                        item.file = Some(file);
+                        item.disk_size = meta.size;
+                        item.max_end = meta.size;
+                    }
+                    Err(Error::NotFound) => {
+                        // Inode was unlinked before writeback opened it; drop cleanly (W4).
+                        item.finished = true;
+                        crate::file_cache::finish_writeback(item.plan.key, Ok(()));
+                    }
+                    _ => {
+                        item.finished = true;
+                        crate::file_cache::finish_writeback(
+                            item.plan.key,
+                            Err(aluminos_filesystem::Error::Io),
+                        );
+                    }
                 }
-                Err(Error::NotFound) => {
-                    // Inode was unlinked before writeback opened it; drop cleanly (W4).
-                    crate::file_cache::finish_writeback(self.plan.key, Ok(()));
-                    return true;
+            }
+            WbAction::PreTruncate(idx) | WbAction::FinalTruncate(idx) => {
+                if let Err(e) = reply {
+                    if self.items[idx].error.is_none() {
+                        self.items[idx].error = Some(match e {
+                            Error::NoSpace => aluminos_filesystem::Error::NoSpace,
+                            Error::Io(aluminos_block::Error::ReadOnly) => {
+                                aluminos_filesystem::Error::ReadOnly
+                            }
+                            _ => aluminos_filesystem::Error::Io,
+                        });
+                    }
+                }
+            }
+            WbAction::BatchWrite(indices) => match reply {
+                Ok(aluminos_ext4::SessionEvent::WrittenBatch { .. }) => {
+                    for idx in indices {
+                        let item = &mut self.items[idx];
+                        item.runs_written = true;
+                        for (base, buf) in &item.plan.runs {
+                            item.max_end = item.max_end.max(base.saturating_add(buf.len() as u64));
+                        }
+                        if let Some(final_sz) = item.plan.final_size {
+                            item.max_end = item.max_end.max(final_sz);
+                        }
+                        item.final_trunc_done = true;
+                    }
+                }
+                Err(Error::NoSpace | Error::Unsupported) => {
+                    // Retry per-inode / per-run so one constrained inode cannot fail neighbors.
+                    self.group_fallback = true;
                 }
                 _ => {
-                    crate::file_cache::finish_writeback(self.plan.key, Err(aluminos_filesystem::Error::Io));
-                    return true;
+                    for idx in indices {
+                        let item = &mut self.items[idx];
+                        if item.error.is_none() {
+                            item.error = Some(aluminos_filesystem::Error::Io);
+                        }
+                        item.runs_written = true;
+                    }
+                }
+            },
+            WbAction::SingleRun { item: idx, run_idx, run_off, chunk_len } => {
+                let item = &mut self.items[idx];
+                if reply.is_ok() {
+                    let (base, ref buf) = item.plan.runs[run_idx];
+                    item.max_end = item
+                        .max_end
+                        .max(base.saturating_add((run_off + chunk_len) as u64));
+                    let next_off = run_off + chunk_len;
+                    if next_off >= buf.len() {
+                        self.fb_run_idx = run_idx + 1;
+                        self.fb_run_off = 0;
+                        if self.fb_run_idx >= item.plan.runs.len() {
+                            item.runs_written = true;
+                        }
+                    } else {
+                        self.fb_run_off = next_off;
+                    }
+                } else {
+                    if item.error.is_none() {
+                        item.error = Some(match reply {
+                            Err(Error::NoSpace) => aluminos_filesystem::Error::NoSpace,
+                            Err(Error::Io(aluminos_block::Error::ReadOnly)) => {
+                                aluminos_filesystem::Error::ReadOnly
+                            }
+                            _ => aluminos_filesystem::Error::Io,
+                        });
+                    }
+                    item.runs_written = true;
                 }
             }
-        } else if self.closing {
-            let res = match self.error {
-                None => Ok(()),
-                Some(e) => Err(e),
-            };
-            crate::file_cache::finish_writeback(self.plan.key, res);
-            return true;
-        } else if reply.is_err() && self.error.is_none() {
-            self.error = Some(aluminos_filesystem::Error::Io);
+            WbAction::Close(idx) => {
+                let item = &mut self.items[idx];
+                item.file = None;
+                if !item.finished {
+                    item.finished = true;
+                    let res = match item.error {
+                        None => Ok(()),
+                        Some(e) => Err(e),
+                    };
+                    crate::file_cache::finish_writeback(item.plan.key, res);
+                }
+            }
         }
-        if let Some(req) = self.next_request(now_ns) {
-            if let Err((_, returned)) = worker.submit_internal(req) {
-                self.pending = Some(returned);
+    }
+
+    /// Drive submission/reply for this writeback job. Returns `true` when finished.
+    fn step<D: BlockDevice>(&mut self, worker: &mut Worker<D>) -> bool {
+        if let Some((action, req)) = self.pending.take() {
+            match worker.submit_internal(req) {
+                Ok(()) => {
+                    self.in_flight = Some(action);
+                }
+                Err((_, returned)) => {
+                    self.pending = Some((action, returned));
+                    return false;
+                }
+            }
+        }
+        if self.in_flight.is_some() {
+            let Some(reply) = worker.take_internal() else {
+                return false;
+            };
+            let action = self.in_flight.take().unwrap();
+            self.on_reply(action, reply);
+        }
+        if let Some((action, req)) = self.next_action() {
+            match worker.submit_internal(req) {
+                Ok(()) => {
+                    self.in_flight = Some(action);
+                }
+                Err((_, returned)) => {
+                    self.pending = Some((action, returned));
+                }
             }
             false
         } else {
-            let res = match self.error {
-                None => Ok(()),
-                Some(e) => Err(e),
-            };
-            crate::file_cache::finish_writeback(self.plan.key, res);
+            self.finish_remaining();
             true
         }
     }
@@ -253,30 +516,40 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         let mut burst=ReadyBurst::default();
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
-            // Drive periodic/shutdown file_cache writeback inside the owner task.
+            // Drive periodic/pressure/shutdown file_cache group writeback inside the owner task.
             {
                 let now = self.host.now_ns();
+                let is_stopping = stopping();
                 let _mask = crate::ext4_channel::Mask::new(self.host);
                 let mut wb_borrowed = self.worker.borrow_mut();
                 if let Some(worker) = wb_borrowed.as_mut() {
                     if let Some(job) = wb_job.as_mut() {
-                        if job.step(worker, now) {
+                        if job.step(worker) {
                             wb_job = None;
                         }
                     }
                     if wb_job.is_none() && !worker.failed() && !worker.internal_active() {
-                        let force_shutdown = stopping() && self.channel.retirement_status().0 == 0 && self.channel.idle();
+                        let force_shutdown = is_stopping && self.channel.retirement_status().0 == 0 && self.channel.idle();
                         let tick_due = now >= next_wb_tick;
                         if tick_due {
                             next_wb_tick = now.saturating_add(crate::file_cache::DEFAULT_WRITEBACK_INTERVAL_NS);
                         }
+                        let bg_pressure = crate::file_cache::bg_writeback_needed();
                         if force_shutdown
                             || crate::file_cache::needs_throttle()
+                            || bg_pressure
                             || (tick_due && crate::file_cache::should_background_writeback(now))
                         {
-                            if let Some(plan) = crate::file_cache::take_next_writeback_plan(mount_id, now, force_shutdown) {
-                                let mut job = WritebackJob::new(plan);
-                                if !job.step(worker, now) {
+                            let plans = crate::file_cache::take_eligible_plans(
+                                mount_id,
+                                now,
+                                force_shutdown,
+                                aluminos_ext4::MAX_GROUP_INODES,
+                                aluminos_ext4::MAX_WRITE_BYTES,
+                            );
+                            if !plans.is_empty() {
+                                let mut job = WritebackJob::new(plans);
+                                if !job.step(worker) {
                                     wb_job = Some(job);
                                 }
                             }
@@ -311,14 +584,21 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             if self.channel.idle()&&!background{
                 burst.reset();blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
-                    // W6: Drain all remaining file_cache dirty inodes before final journal checkpoint.
+                    // W6: Drain all remaining file_cache dirty inodes in group commits before final journal checkpoint.
                     let started_wb = {
                         let _mask = crate::ext4_channel::Mask::new(self.host);
-                        if let Some(plan) = crate::file_cache::take_next_writeback_plan(mount_id, self.host.now_ns(), true) {
-                            let mut job = WritebackJob::new(plan);
+                        let plans = crate::file_cache::take_eligible_plans(
+                            mount_id,
+                            self.host.now_ns(),
+                            true,
+                            aluminos_ext4::MAX_GROUP_INODES,
+                            aluminos_ext4::MAX_WRITE_BYTES,
+                        );
+                        if !plans.is_empty() {
+                            let mut job = WritebackJob::new(plans);
                             let mut wb_borrowed = self.worker.borrow_mut();
                             let worker = wb_borrowed.as_mut().ok_or(Error::State)?;
-                            if !job.step(worker, self.host.now_ns()) {
+                            if !job.step(worker) {
                                 wb_job = Some(job);
                             }
                             true
@@ -346,7 +626,10 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 let now = self.host.now_ns();
                 let mut wake_at: Option<u64> = None;
                 if crate::file_cache::has_any_dirty() {
-                    if now >= next_wb_tick {
+                    if now >= next_wb_tick
+                        || crate::file_cache::needs_throttle()
+                        || crate::file_cache::bg_writeback_needed()
+                    {
                         continue;
                     }
                     wake_at = Some(next_wb_tick);
@@ -370,7 +653,13 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     idle_since = None;
                 }
                 DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
-                self.channel.wait_for_work_until(thread, wake_at, &mut ||stopping()&&self.channel.retirement_status().0==0);
+                let sleep_without_wb_timer = wake_at.is_none();
+                self.channel.wait_for_work_until(thread, wake_at, &mut || {
+                    (stopping() && self.channel.retirement_status().0 == 0)
+                        || (sleep_without_wb_timer && crate::file_cache::has_any_dirty())
+                        || crate::file_cache::needs_throttle()
+                        || crate::file_cache::bg_writeback_needed()
+                });
             }else{
                 idle_since = None;
                 // Without a completion event there is no arming contract.

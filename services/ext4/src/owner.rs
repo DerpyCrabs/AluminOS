@@ -28,6 +28,20 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId { owner: u64, sequence: u64 }
 
+/// One `(offset, bytes)` run inside a batched write request.
+pub struct WriteRun {
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// One open file's write runs (and optional sparse `min_size` extension) inside
+/// a `Request::WriteBatch` group-commit transaction.
+pub struct WriteBatchEntry {
+    pub file: FileId,
+    pub runs: Vec<WriteRun>,
+    pub min_size: Option<u64>,
+}
+
 pub enum Request {
     OpenChecked { path: String, kind: crate::OpenKind, follow: bool, access: crate::OpenAccess },
     Open { path: String, kind: crate::OpenKind, follow: bool },
@@ -55,6 +69,9 @@ pub enum Request {
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
     /// None appends; Some writes existing bytes or extends EOF, including a sparse gap.
     Write { file: FileId, offset: Option<u64>, bytes: Vec<u8>, seconds: u64, nanos: u32 },
+    /// Multi-run / multi-inode batched writeback committed in a single JBD2
+    /// transaction (`1 FLUSH + 1 FUA` on NVMe, `2 FLUSH` on non-FUA).
+    WriteBatch { entries: Vec<WriteBatchEntry>, seconds: u64, nanos: u32 },
     Chmod { file: FileId, uid: u32, mode: u16, seconds: u64, nanos: u32 },
     Truncate { file: FileId, size: u64, seconds: u64, nanos: u32 },
     RenameChecked { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32, access: crate::OpenAccess },
@@ -110,8 +127,13 @@ impl Request {
             | Self::Truncate { file, .. }
             | Self::Sync { file, .. }
             | Self::Close(file) => Some(*file),
+            Self::WriteBatch { entries, .. } if entries.len() == 1 => Some(entries[0].file),
             _ => None,
         }
+    }
+
+    fn is_file_mutation(&self) -> bool {
+        self.file_mutation_target().is_some() || matches!(self, Self::WriteBatch { .. })
     }
 
     fn read_file_target(&self) -> Option<FileId> {
@@ -148,6 +170,19 @@ impl Request {
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
             },
             Self::Write{bytes,..} => {if bytes.len()>crate::MAX_WRITE_BYTES{return Err(Error::Unsupported)} bytes.capacity()},
+            Self::WriteBatch{entries,..} => {
+                if entries.is_empty()||entries.len()>crate::MAX_GROUP_INODES{return Err(Error::Unsupported)}
+                let mut total_len=0usize;let mut total_cap=0usize;
+                for entry in entries {
+                    if entry.runs.is_empty(){return Err(Error::Unsupported)}
+                    for run in &entry.runs {
+                        total_len=total_len.checked_add(run.bytes.len()).ok_or(Error::Unsupported)?;
+                        if total_len>crate::MAX_WRITE_BYTES{return Err(Error::Unsupported)}
+                        total_cap=total_cap.checked_add(run.bytes.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?;
+                    }
+                }
+                total_cap
+            },
             Self::RenameChecked{old,new,..}|Self::RenameNoReplace{old,new,..}|Self::Link{old,new,..} => pair(old,new)?,
             _ => 0,
         };
@@ -166,6 +201,7 @@ struct PendingExclusive {directory:FileId,name:String,options:CreateOptions,acce
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
+struct CoalescedWrite { id: RequestId, charge: usize, file: FileId, bytes: usize, next: u64 }
 
 /// Conflict-aware dispatcher with bounded parallel reads concurrent with at
 /// most one active mutation. Uncollected results count against both limits, so
@@ -175,6 +211,10 @@ pub struct Owner<D:BlockDevice> {
     queued: VecDeque<Queued>,
     finished: VecDeque<Finished>,
     active: Option<(RequestId,usize)>,
+    coalesced_first: Option<(FileId,usize,u64)>,
+    coalesced_rest: Vec<CoalescedWrite>,
+    coalesce_fallback: Vec<Queued>,
+    suppress_coalesce_once: bool,
     reads: Vec<(RequestId,usize)>,
     read_stats: ReadStats,
     overtake_streak: usize,
@@ -199,6 +239,10 @@ impl<D:BlockDevice> Owner<D> {
             queued:VecDeque::new(),
             finished:VecDeque::new(),
             active:None,
+            coalesced_first:None,
+            coalesced_rest:Vec::new(),
+            coalesce_fallback:Vec::new(),
+            suppress_coalesce_once:false,
             reads:Vec::new(),
             read_stats:ReadStats::default(),
             overtake_streak:0,
@@ -215,7 +259,9 @@ impl<D:BlockDevice> Owner<D> {
             failed:false,
         })
     }
-    pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())}
+    pub fn outstanding(&self)->usize {
+        self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())+self.coalesced_rest.len()
+    }
     pub fn reserved_payload(&self)->usize {self.payload}
     pub fn has_background_reads(&self)->bool{self.session.has_background_reads()}
     pub fn has_uncheckpointed_journal(&self)->bool{self.session.has_uncheckpointed_journal()}
@@ -266,6 +312,15 @@ impl<D:BlockDevice> Owner<D> {
         if earlier.is_namespace_mutation() {
             return true;
         }
+        if let Request::WriteBatch { entries, .. } = earlier {
+            if let Some(cand_file) = candidate.read_file_target() {
+                return entries.iter().any(|e| self.same_target(e.file, cand_file));
+            }
+            if candidate.is_read_only_metadata() {
+                return false;
+            }
+            return true;
+        }
         // File-scoped mutations (Write, Truncate, Chmod, Sync, Close) block
         // reads/metadata/ops targeting the same file or inode, and block later
         // mutations (mutations never overtake each other).
@@ -286,12 +341,13 @@ impl<D:BlockDevice> Owner<D> {
     }
 
     fn read_allowed_against_active(&self, file: FileId) -> bool {
-        match self.session.active_conflict() {
+        let active = self.session.active_conflict();
+        match active {
             ActiveConflict::All | ActiveConflict::Namespace => false,
-            ActiveConflict::Inode(mutated) => {
-                self.session.file_inode(file).is_none_or(|ino| ino != mutated)
-            }
             ActiveConflict::None => true,
+            ActiveConflict::Inode(_) | ActiveConflict::Inodes(_, _) => {
+                self.session.file_inode(file).is_none_or(|ino| !active.blocks_inode(ino))
+            }
         }
     }
 
@@ -332,6 +388,16 @@ impl<D:BlockDevice> Owner<D> {
             }
             return true;
         }
+        if let Request::WriteBatch { entries, .. } = request {
+            for entry in entries {
+                if let Some(ino) = self.session.file_inode(entry.file) {
+                    if self.session.demand_read_on_inode(ino) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
         if let Some(mut_file) = request.file_mutation_target() {
             // File-scoped Write/Truncate/Chmod/Sync waits if a demand read lane
             // is currently active on the same inode.
@@ -353,7 +419,7 @@ impl<D:BlockDevice> Owner<D> {
         // head is blocked on an active read or is a mutation and a non-conflicting
         // read-only metadata op can overtake within the starvation budget).
         let head = &self.queued[0].request;
-        let head_is_mutation = head.file_mutation_target().is_some() || head.is_namespace_mutation();
+        let head_is_mutation = head.is_file_mutation() || head.is_namespace_mutation();
         let head_runnable = self.can_start_foreground(head);
 
         if !head_is_mutation && head_runnable {
@@ -414,8 +480,13 @@ impl<D:BlockDevice> Owner<D> {
 
     fn poison_all(&mut self, err: Error) {
         self.failed = true;
+        self.coalesced_first = None;
+        self.coalesce_fallback.clear();
         if let Some((id, charge)) = self.active.take() {
             self.complete(id, charge, Err(err));
+        }
+        for w in self.coalesced_rest.drain(..) {
+            self.finished.push_back(Finished { id: w.id, charge: w.charge, result: Err(err) });
         }
         for (id, charge) in self.reads.drain(..) {
             self.finished.push_back(Finished { id, charge, result: Err(err) });
@@ -579,6 +650,34 @@ impl<D:BlockDevice> Owner<D> {
                         }
                     }
                 }
+                if let Some((file, bytes, next)) = self.coalesced_first.take() {
+                    self.coalesce_fallback.clear();
+                    if matches!(event, SessionEvent::WrittenBatch { .. }) {
+                        self.complete(id, charge, Ok(SessionEvent::Written { file, bytes, next }));
+                        for w in self.coalesced_rest.drain(..) {
+                            self.finished.push_back(Finished {
+                                id: w.id,
+                                charge: w.charge,
+                                result: Ok(SessionEvent::Written {
+                                    file: w.file,
+                                    bytes: w.bytes,
+                                    next: w.next,
+                                }),
+                            });
+                        }
+                    } else {
+                        self.failed = true;
+                        self.complete(id, charge, Err(Error::Corrupt));
+                        for w in self.coalesced_rest.drain(..) {
+                            self.finished.push_back(Finished {
+                                id: w.id,
+                                charge: w.charge,
+                                result: Err(Error::Corrupt),
+                            });
+                        }
+                    }
+                    return true;
+                }
                 self.complete(id, charge, Ok(event));
                 true
             }
@@ -624,6 +723,27 @@ impl<D:BlockDevice> Owner<D> {
                 }
             }
             Err(error) => {
+                if self.coalesced_first.take().is_some() {
+                    if self.session.fg_idle() && !self.failed && !self.coalesce_fallback.is_empty() {
+                        self.coalesced_rest.clear();
+                        let fallback = core::mem::take(&mut self.coalesce_fallback);
+                        for item in fallback.into_iter().rev() {
+                            self.queued.push_front(item);
+                        }
+                        self.suppress_coalesce_once = true;
+                        return false;
+                    }
+                    self.coalesce_fallback.clear();
+                    self.complete(id, charge, Err(error));
+                    for w in self.coalesced_rest.drain(..) {
+                        self.finished.push_back(Finished {
+                            id: w.id,
+                            charge: w.charge,
+                            result: Err(error),
+                        });
+                    }
+                    return true;
+                }
                 let error = if self.missing_create && error == Error::Exists {
                     Error::Unsupported
                 } else {
@@ -662,6 +782,175 @@ impl<D:BlockDevice> Owner<D> {
         }
     }
 
+    fn try_start_coalesced_writes(&mut self) -> Option<bool> {
+        if self.suppress_coalesce_once || self.queued.len() < 2 {
+            return None;
+        }
+        if !matches!(self.queued[0].request, Request::Write { .. }) {
+            return None;
+        }
+        let max_file_size = u64::from(u32::MAX) * 4096;
+        let mut inode_sizes: Vec<(u32, u64)> = Vec::new();
+        let mut plans: Vec<(u64, u64)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut max_ts = (0u64, 0u32);
+        for q in &self.queued {
+            let Request::Write { file, offset, bytes, seconds, nanos } = &q.request else {
+                break;
+            };
+            let Some(ino) = self.session.file_inode(*file) else {
+                break;
+            };
+            if self.session.kind(*file) != Ok(crate::FileKind::Regular)
+                || self.session.demand_read_on_inode(ino)
+                || bytes.is_empty()
+                || *seconds > 0x7fffffff
+                || *nanos >= 1_000_000_000
+            {
+                break;
+            }
+            let size_idx = if let Some(p) = inode_sizes.iter().position(|(n, _)| *n == ino) {
+                p
+            } else {
+                if inode_sizes.len() >= crate::MAX_GROUP_INODES {
+                    break;
+                }
+                let Ok(len) = self.session.len(*file) else {
+                    break;
+                };
+                if inode_sizes.try_reserve(1).is_err() {
+                    break;
+                }
+                inode_sizes.push((ino, len));
+                inode_sizes.len() - 1
+            };
+            let cur_size = inode_sizes[size_idx].1;
+            let start = offset.unwrap_or(cur_size);
+            let Some(end) = start.checked_add(bytes.len() as u64) else {
+                break;
+            };
+            if end > max_file_size {
+                break;
+            }
+            let Some(new_total) = total_bytes.checked_add(bytes.len()) else {
+                break;
+            };
+            if new_total > crate::MAX_WRITE_BYTES {
+                break;
+            }
+            if plans.try_reserve(1).is_err() {
+                break;
+            }
+            total_bytes = new_total;
+            inode_sizes[size_idx].1 = cur_size.max(end);
+            if (*seconds, *nanos) > max_ts {
+                max_ts = (*seconds, *nanos);
+            }
+            plans.push((start, end));
+        }
+        if plans.len() < 2 {
+            return None;
+        }
+        let count = plans.len();
+        let mut entries = Vec::new();
+        let mut meta = Vec::new();
+        if entries.try_reserve_exact(count).is_err() || meta.try_reserve_exact(count).is_err() {
+            return None;
+        }
+        let mut fallback = Vec::new();
+        let mut keep_fallback = total_bytes <= 256 * 1024 && fallback.try_reserve_exact(count).is_ok();
+        for (start, end) in plans {
+            let q = self.queued.pop_front().unwrap();
+            let Request::Write { file, offset, bytes, seconds, nanos } = q.request else {
+                unreachable!()
+            };
+            let len = bytes.len();
+            if keep_fallback {
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(len).is_ok() {
+                    copy.extend_from_slice(&bytes);
+                    fallback.push(Queued {
+                        id: q.id,
+                        charge: q.charge,
+                        request: Request::Write { file, offset, bytes: copy, seconds, nanos },
+                    });
+                } else {
+                    fallback.clear();
+                    keep_fallback = false;
+                }
+            }
+            let mut runs = Vec::new();
+            if runs.try_reserve_exact(1).is_err() {
+                // Restore popped items cleanly if OOM during setup.
+                if keep_fallback {
+                    for item in fallback.into_iter().rev() {
+                        self.queued.push_front(item);
+                    }
+                    return None;
+                }
+                self.queued.push_front(Queued {
+                    id: q.id,
+                    charge: q.charge,
+                    request: Request::Write { file, offset, bytes, seconds, nanos },
+                });
+                for (m, e) in meta.into_iter().zip(entries.into_iter()).rev() {
+                    let run = e.runs.into_iter().next().unwrap();
+                    self.queued.push_front(Queued {
+                        id: m.id,
+                        charge: m.charge,
+                        request: Request::Write {
+                            file: m.file,
+                            offset: Some(run.offset),
+                            bytes: run.bytes,
+                            seconds: max_ts.0,
+                            nanos: max_ts.1,
+                        },
+                    });
+                }
+                return None;
+            }
+            runs.push(WriteRun { offset: start, bytes });
+            entries.push(WriteBatchEntry { file, runs, min_size: None });
+            meta.push(CoalescedWrite {
+                id: q.id,
+                charge: q.charge,
+                file,
+                bytes: len,
+                next: end,
+            });
+        }
+        match self.session.write_batch(entries, max_ts.0, max_ts.1) {
+            Ok(()) => {
+                let first = meta.remove(0);
+                self.overtake_streak = 0;
+                self.active = Some((first.id, first.charge));
+                self.coalesced_first = Some((first.file, first.bytes, first.next));
+                self.coalesced_rest = meta;
+                self.coalesce_fallback = fallback;
+                Some(false)
+            }
+            Err(error) => {
+                if !fallback.is_empty() && self.session.fg_idle() && !self.failed {
+                    for item in fallback.into_iter().rev() {
+                        self.queued.push_front(item);
+                    }
+                    self.suppress_coalesce_once = true;
+                    return None;
+                }
+                let first = meta.remove(0);
+                self.complete(first.id, first.charge, Err(error));
+                for w in meta {
+                    self.finished.push_back(Finished {
+                        id: w.id,
+                        charge: w.charge,
+                        result: Err(error),
+                    });
+                }
+                Some(true)
+            }
+        }
+    }
+
     /// Admit non-conflicting reads and at most one foreground op, pump the
     /// shared device mux at most once, and publish any completed event.
     pub fn poll(&mut self)->bool {
@@ -682,32 +971,61 @@ impl<D:BlockDevice> Owner<D> {
         // demand reads for its inode, drop unsent background readahead for
         // that inode so it does not compete with draining demand reads.
         if !self.reads.is_empty() {
-            if let Some(target) = self.queued.front().and_then(|q| q.request.file_mutation_target()) {
-                if let Some(ino) = self.session.file_inode(target) {
-                    self.session.cancel_background_reads_for_inode(ino);
+            if let Some(front) = self.queued.front() {
+                if let Request::WriteBatch { entries, .. } = &front.request {
+                    for entry in entries {
+                        if let Some(ino) = self.session.file_inode(entry.file) {
+                            self.session.cancel_background_reads_for_inode(ino);
+                        }
+                    }
+                } else if let Some(target) = front.request.file_mutation_target() {
+                    if let Some(ino) = self.session.file_inode(target) {
+                        self.session.cancel_background_reads_for_inode(ino);
+                    }
                 }
             }
         }
 
         // 2. Admit one foreground op if the foreground slot is idle.
         if let Some(pos) = self.find_admittable_foreground() {
-            let Queued { id, charge, request } = self.queued.remove(pos).unwrap();
             if pos == 0 {
-                self.overtake_streak = 0;
+                if let Some(done) = self.try_start_coalesced_writes() {
+                    if done {
+                        return true;
+                    }
+                } else {
+                    self.suppress_coalesce_once = false;
+                    let Queued { id, charge, request } = self.queued.remove(0).unwrap();
+                    self.overtake_streak = 0;
+                    match self.start(request) {
+                        Ok(None) => {
+                            self.active = Some((id, charge));
+                        }
+                        Ok(Some(event)) => {
+                            self.complete(id, charge, Ok(event));
+                            return true;
+                        }
+                        Err(error) => {
+                            self.complete(id, charge, Err(error));
+                            return true;
+                        }
+                    }
+                }
             } else {
+                let Queued { id, charge, request } = self.queued.remove(pos).unwrap();
                 self.overtake_streak = self.overtake_streak.saturating_add(1);
-            }
-            match self.start(request) {
-                Ok(None) => {
-                    self.active = Some((id, charge));
-                }
-                Ok(Some(event)) => {
-                    self.complete(id, charge, Ok(event));
-                    return true;
-                }
-                Err(error) => {
-                    self.complete(id, charge, Err(error));
-                    return true;
+                match self.start(request) {
+                    Ok(None) => {
+                        self.active = Some((id, charge));
+                    }
+                    Ok(Some(event)) => {
+                        self.complete(id, charge, Ok(event));
+                        return true;
+                    }
+                    Err(error) => {
+                        self.complete(id, charge, Err(error));
+                        return true;
+                    }
                 }
             }
         }
@@ -835,6 +1153,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,
             Request::Write{file,offset,bytes,seconds,nanos}=>if let Some(offset)=offset{s.overwrite_at(file,offset,&bytes,seconds,nanos)?}else{s.append(file,&bytes,seconds,nanos)?},
+            Request::WriteBatch{entries,seconds,nanos}=>s.write_batch(entries,seconds,nanos)?,
             Request::Chmod{file,uid,mode,seconds,nanos}=>s.chmod(file,uid,mode,seconds,nanos)?,
             Request::Truncate{file,size,seconds,nanos}=>s.truncate(file,size,seconds,nanos)?,
             Request::RenameChecked{source,old,destination,new,seconds,nanos,access}=>{
