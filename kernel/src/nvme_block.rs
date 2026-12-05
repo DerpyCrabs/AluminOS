@@ -133,39 +133,25 @@ impl NativeNvmeBlock {
         }).inspect_err(|_| NVME_IRQ_STAGE.store(1, Ordering::Release))?;
         let source = self.source.take().ok_or(Error::Device)
             .inspect_err(|_| NVME_IRQ_STAGE.store(2, Ordering::Release))?;
-        let primary_home = target.home();
+        let _primary_home = target.home();
         let primary_route = crate::arch::irq_boot::prepare_service_irq(self.host, source, target, frames)
             .map_err(|_| { NVME_IRQ_STAGE.store(3, Ordering::Release); Error::Device })?;
         let primary_irq = primary_route.notification;
 
-        let queue_count = self.device.io_queue_count().max(1);
         let mut routes = Vec::new();
-        routes.try_reserve_exact(queue_count).map_err(|_| Error::Resources)?;
+        routes.try_reserve_exact(1).map_err(|_| Error::Resources)?;
         routes.push(primary_route);
 
         let mut registrations = Vec::new();
-        registrations.try_reserve_exact(queue_count).map_err(|_| Error::Resources)?;
+        registrations.try_reserve_exact(1).map_err(|_| Error::Resources)?;
         // Register primary completion event BEFORE enabling MSI-X so no completion edge can be missed.
+        // While `ext4_owner` on `primary_home` is the sole NVMe CQ poller, all
+        // negotiated hardware SQ/CQ pairs share vector 0 targeted directly at
+        // `primary_home`, avoiding foreign-CPU preemption and cross-CPU IPIs.
         registrations.push(
             Registration::with_event(primary_irq.home(), primary_irq.source(), event.clone())
                 .ok_or_else(|| { NVME_IRQ_STAGE.store(4, Ordering::Release); Error::Resources })?,
         );
-
-        // Allocate distinct per-CPU MSI-X vectors for queues 1..N when the
-        // controller negotiated multiple I/O queues and exposes enough MSI-X
-        // entries. Any failure cleanly falls back to vector 0 alone.
-        let target_vectors = queue_count.min(usize::from(self.device.msix_table_entries()));
-        if target_vectors > 1 {
-            if let Some((extra_routes, extra_regs)) = crate::nvme_device::prepare_extra_irqs(
-                self.host,
-                primary_home,
-                target_vectors - 1,
-                &event,
-            ) {
-                routes.extend(extra_routes);
-                registrations.extend(extra_regs);
-            }
-        }
 
         let vector_count = routes.len();
         self.registrations = registrations;

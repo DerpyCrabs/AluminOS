@@ -201,6 +201,7 @@ pub(crate) fn describe_io(out: &mut impl core::fmt::Write) -> core::fmt::Result 
 /// IRQ service and register each with `event`. Returns `None` if multi-vector
 /// routing is unsupported or any registration fails so the caller cleanly falls
 /// back to vector 0 alone.
+#[allow(dead_code)]
 pub(crate) fn prepare_extra_irqs(
     host: &'static BootstrapHost,
     primary_home: usize,

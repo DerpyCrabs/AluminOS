@@ -59,7 +59,7 @@ impl IdleArmStamp {
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, PortRange, Runtime};
 #[cfg(not(test))]
-pub(crate) use hardware::with_local_interrupts_masked;
+pub(crate) use hardware::{LocalMask, with_local_interrupts_masked};
 #[cfg(not(test))]
 pub(crate) use hardware::{PrimaryIdleMask,PrimaryIdlePermit};
 #[cfg(not(test))]
@@ -535,11 +535,11 @@ mod hardware {
         operation()
     }
 
-    struct LocalMask {
+    pub(crate) struct LocalMask {
         saved: u64,
     }
     impl LocalMask {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 saved: mask_local(),
             }

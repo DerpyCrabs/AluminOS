@@ -51,14 +51,42 @@ const DIR_PER_SHARD_LIMIT: usize = 64;
 #[repr(align(64))]
 struct AlignedMutex<T>(Mutex<T>);
 
+struct MaskedMutexGuard<'a, T> {
+    guard: spin::MutexGuard<'a, T>,
+    #[cfg(not(test))]
+    _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> core::ops::Deref for MaskedMutexGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for MaskedMutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
 impl<T> AlignedMutex<T> {
     const fn new(value: T) -> Self {
         Self(Mutex::new(value))
     }
 
     #[inline]
-    fn lock(&self) -> spin::MutexGuard<'_, T> {
-        self.0.lock()
+    fn lock(&self) -> MaskedMutexGuard<'_, T> {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.0.lock();
+        MaskedMutexGuard {
+            guard,
+            #[cfg(not(test))]
+            _mask,
+        }
     }
 }
 

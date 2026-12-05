@@ -2983,7 +2983,11 @@ fn flush_stdout_batch(force_partial: bool) {
     }
     let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
     let _emit = STDOUT_EMIT_LOCK.lock();
-    let batch = STDOUT_STATE.lock().take_batch(force_partial, now_ns);
+    let batch = {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        STDOUT_STATE.lock().take_batch(force_partial, now_ns)
+    };
     if let Some(text) = batch {
         crate::application_runtime::log_line(format_args!("{text}"));
     }
@@ -2995,7 +2999,11 @@ pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
     }
     let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
     let verbose_prof = crate::browser_diagnostics::verbose_diagnostics();
-    let should_flush = STDOUT_STATE.lock().push_bytes(bytes, now_ns, verbose_prof);
+    let should_flush = {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        STDOUT_STATE.lock().push_bytes(bytes, now_ns, verbose_prof)
+    };
     if should_flush {
         flush_stdout_batch(false);
     }

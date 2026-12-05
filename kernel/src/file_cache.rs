@@ -29,14 +29,45 @@ pub const ROOT_MOUNT: u64 = 1;
 #[repr(align(64))]
 struct AlignedMutex<T>(Mutex<T>);
 
+struct MaskedMutexGuard<'a, T> {
+    guard: spin::MutexGuard<'a, T>,
+    #[cfg(not(test))]
+    _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> core::ops::Deref for MaskedMutexGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for MaskedMutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
 impl<T> AlignedMutex<T> {
     const fn new(value: T) -> Self {
         Self(Mutex::new(value))
     }
 
     #[inline]
-    fn lock(&self) -> spin::MutexGuard<'_, T> {
-        self.0.lock()
+    fn lock(&self) -> MaskedMutexGuard<'_, T> {
+        // Mask local interrupts BEFORE acquiring the spinlock so a preempted
+        // caller (e.g. Win64) can never block a masked ext4_native/ext4_service
+        // caller on the same CPU. Rust drops `guard` before `_mask`.
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.0.lock();
+        MaskedMutexGuard {
+            guard,
+            #[cfg(not(test))]
+            _mask,
+        }
     }
 }
 

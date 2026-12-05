@@ -29,19 +29,68 @@ pub const EXT4_ROOT_INODE: u32 = 2;
 #[repr(align(64))]
 struct AlignedRwLock<T>(RwLock<T>);
 
+struct MaskedReadGuard<'a, T> {
+    guard: spin::RwLockReadGuard<'a, T>,
+    #[cfg(not(test))]
+    _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> core::ops::Deref for MaskedReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+struct MaskedWriteGuard<'a, T> {
+    guard: spin::RwLockWriteGuard<'a, T>,
+    #[cfg(not(test))]
+    _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> core::ops::Deref for MaskedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for MaskedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
 impl<T> AlignedRwLock<T> {
     const fn new(value: T) -> Self {
         Self(RwLock::new(value))
     }
 
     #[inline]
-    fn read(&self) -> spin::RwLockReadGuard<'_, T> {
-        self.0.read()
+    fn read(&self) -> MaskedReadGuard<'_, T> {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.0.read();
+        MaskedReadGuard {
+            guard,
+            #[cfg(not(test))]
+            _mask,
+        }
     }
 
     #[inline]
-    fn write(&self) -> spin::RwLockWriteGuard<'_, T> {
-        self.0.write()
+    fn write(&self) -> MaskedWriteGuard<'_, T> {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.0.write();
+        MaskedWriteGuard {
+            guard,
+            #[cfg(not(test))]
+            _mask,
+        }
     }
 }
 
