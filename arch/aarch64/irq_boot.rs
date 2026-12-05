@@ -706,4 +706,4 @@ pub(crate) const SECONDARY_GICR_VA: usize = 0x5100_0000;
 #[path="irq_service.rs"]
 mod service;
 #[cfg(not(test))]
-pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq};
+pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq,prepare_extra_service_irqs};

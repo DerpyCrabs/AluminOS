@@ -1,18 +1,19 @@
-//! Sole native NVMe root block owner with MSI-X completion routing.
-//! IRQ notifications prompt rechecking the CQ; they never transfer DMA
+//! Sole native NVMe root block owner with multi-queue per-CPU MSI-X routing.
+//! IRQ notifications prompt rechecking the CQs; they never transfer DMA
 //! ownership or manufacture a completion.
 #![forbid(unsafe_code)]
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use aluminos_block::{BlockDevice, Completion, Error, Geometry};
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::{
     acpi_host::BootstrapHost,
     completion_event::{Event, Registration},
-    nvme_device::{NativeBus, NativeNvme},
+    nvme_device::{IrqRoutes, NativeBus, NativeNvme},
 };
 
 // Diagnostic stage: 0=unused, 100+home=ok, 1=wake, 2=source, 3=route, 4=reg,
-// 11=prepare_interrupts, 12=vector!=0, 13=activate_interrupts, 14=device_enable.
+// 11=prepare_interrupts, 12=vector!=0, 13=activate_interrupts, 14=device_enable,
+// 15=msix_extra_write, 16=msix_extra_unmask.
 static NVME_IRQ_STAGE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn record_bus_stage(stage: u64) {
     NVME_IRQ_STAGE.store(stage, Ordering::Release);
@@ -47,7 +48,7 @@ pub(crate) struct NativeNvmeBlock {
     device: aluminos_nvme::block::Device<'static, NativeBus>,
     host: &'static BootstrapHost,
     source: Option<crate::arch::irq_boot::ServiceSource>,
-    registration: Option<Registration>,
+    registrations: Vec<Registration>,
     wake: Wake,
     interrupts_armed: bool,
     failed: bool,
@@ -68,13 +69,52 @@ impl NativeNvmeBlock {
                 device,
                 host,
                 source,
-                registration: None,
+                registrations: Vec::new(),
                 wake: wake.clone(),
                 interrupts_armed: false,
                 failed: false,
             },
             wake,
         ))
+    }
+
+    pub(crate) fn io_queue_count(&self) -> usize {
+        self.device.io_queue_count()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn irq_vector_count(&self) -> usize {
+        self.registrations.len()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_read_on(&mut self, qid: usize, sector: u64, sectors: u32) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_read_on(qid, sector, sectors)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_read_prp(
+        &mut self,
+        qid: usize,
+        sector: u64,
+        sectors: u32,
+        phys_pages: &[u64],
+    ) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_read_prp(qid, sector, sectors, phys_pages)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn poll_on(&mut self, qid: usize) -> Result<Option<Completion>, Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.poll_on(qid)
     }
 
     fn arm_interrupts(&mut self) -> Result<(), Error> {
@@ -93,28 +133,59 @@ impl NativeNvmeBlock {
         }).inspect_err(|_| NVME_IRQ_STAGE.store(1, Ordering::Release))?;
         let source = self.source.take().ok_or(Error::Device)
             .inspect_err(|_| NVME_IRQ_STAGE.store(2, Ordering::Release))?;
-        let route = crate::arch::irq_boot::prepare_service_irq(self.host, source, target, frames)
+        let primary_home = target.home();
+        let primary_route = crate::arch::irq_boot::prepare_service_irq(self.host, source, target, frames)
             .map_err(|_| { NVME_IRQ_STAGE.store(3, Ordering::Release); Error::Device })?;
-        let irq = route.notification;
-        // Register completion event BEFORE enabling MSI-X so no completion edge can be missed.
-        self.registration = Some(
-            Registration::with_event(irq.home(), irq.source(), event)
+        let primary_irq = primary_route.notification;
+
+        let queue_count = self.device.io_queue_count().max(1);
+        let mut routes = Vec::new();
+        routes.try_reserve_exact(queue_count).map_err(|_| Error::Resources)?;
+        routes.push(primary_route);
+
+        let mut registrations = Vec::new();
+        registrations.try_reserve_exact(queue_count).map_err(|_| Error::Resources)?;
+        // Register primary completion event BEFORE enabling MSI-X so no completion edge can be missed.
+        registrations.push(
+            Registration::with_event(primary_irq.home(), primary_irq.source(), event.clone())
                 .ok_or_else(|| { NVME_IRQ_STAGE.store(4, Ordering::Release); Error::Resources })?,
         );
-        if let Err(err) = self.device.enable_interrupts(route) {
+
+        // Allocate distinct per-CPU MSI-X vectors for queues 1..N when the
+        // controller negotiated multiple I/O queues and exposes enough MSI-X
+        // entries. Any failure cleanly falls back to vector 0 alone.
+        let target_vectors = queue_count.min(usize::from(self.device.msix_table_entries()));
+        if target_vectors > 1 {
+            if let Some((extra_routes, extra_regs)) = crate::nvme_device::prepare_extra_irqs(
+                self.host,
+                primary_home,
+                target_vectors - 1,
+                &event,
+            ) {
+                routes.extend(extra_routes);
+                registrations.extend(extra_regs);
+            }
+        }
+
+        let vector_count = routes.len();
+        self.registrations = registrations;
+        if let Err(err) = self.device.enable_interrupts(IrqRoutes::from_vec(routes)) {
             if NVME_IRQ_STAGE.load(Ordering::Acquire) == 0 {
                 NVME_IRQ_STAGE.store(14, Ordering::Release);
             }
-            self.registration = None;
+            self.registrations.clear();
             return Err(err);
         }
         crate::nvme_device::record_apst_deepest_ps(self.device.apst_deepest_ps());
+        crate::nvme_device::record_queue_telemetry(self.device.io_queue_count(), vector_count);
         self.interrupts_armed = true;
-        NVME_IRQ_STAGE.store(100 + irq.home() as u64, Ordering::Release);
+        NVME_IRQ_STAGE.store(100 + primary_irq.home() as u64, Ordering::Release);
         crate::application_runtime::log_line(format_args!(
-            "AluminOS: NVME-IRQ ROUTE-READY home={} intid={} source=enabled",
-            irq.home(),
-            irq.id()
+            "AluminOS: NVME-IRQ ROUTE-READY home={} intid={} vectors={} queues={} source=enabled",
+            primary_irq.home(),
+            primary_irq.id(),
+            vector_count,
+            self.device.io_queue_count(),
         ));
         Ok(())
     }

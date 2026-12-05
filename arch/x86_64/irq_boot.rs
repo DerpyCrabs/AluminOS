@@ -509,4 +509,4 @@ pub(crate) struct ServiceRoute {pub(crate) notification:super::smp::ServiceIrq,p
 #[path="irq_service.rs"]
 mod service;
 #[cfg(not(test))]
-pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq};
+pub(crate) use service::{ServiceSource,service_source,prepare_service_irq,add_service_irq,prepare_extra_service_irqs};

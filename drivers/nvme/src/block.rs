@@ -114,27 +114,77 @@ impl<'a,B: Bus> Device<'a,B> {
     pub fn apst_deepest_ps(&self) -> Option<u8> {
         self.controller.apst_deepest_ps()
     }
-    fn ready(&self) -> Result<(), Error> {
-        if self.failed { Err(Error::Device) } else { Ok(()) }
+    pub fn io_queue_count(&self) -> usize {
+        self.controller.io_queue_count()
     }
-    fn range(&self, sector: u64, sectors: u32) -> Result<(u64,u32,usize), Error> {
-        self.ready()?;
-        if sectors == 0 || sectors > self.max_sectors
-            || sector.checked_add(u64::from(sectors)).ok_or(Error::Bounds)? > self.namespace.sectors() {
+    pub fn io_queue_depth_on(&self, qid: usize) -> usize {
+        self.controller.io_queue_depth_on(qid)
+    }
+    pub fn msix_table_entries(&self) -> u16 {
+        self.controller.msix_table_entries()
+    }
+    pub fn interrupt_vector_count(&self) -> u16 {
+        self.controller.interrupt_vector_count()
+    }
+    /// Submit a native-block-aligned read on a specific hardware queue `qid`.
+    /// Rejects sub-block unaligned requests (caller should use `try_read` for RMW).
+    pub fn try_read_on(&mut self, qid: usize, sector: u64, sectors: u32) -> Result<(), Error> {
+        let (base, length, _) = self.range(sector, sectors)?;
+        if base != sector || length != sectors {
             return Err(Error::Bounds);
         }
-        if self.stage.is_some() { return Err(Error::Busy); }
-        let factor = u64::from(self.namespace.block_bytes()/512);
-        let base = sector / factor * factor;
-        let offset = sector - base;
-        let length = (offset + u64::from(sectors)).div_ceil(factor) * factor;
-        if (base != sector || length != u64::from(sectors)) && self.controller.pending_io() != 0 {
-            return Err(Error::Busy);
-        }
-        Ok((base,length as u32,offset as usize*512))
+        self.controller.submit_read_on(qid, &self.namespace, sector, sectors).map_err(map)
     }
-    fn acquire(&mut self) -> Result<Option<Completion>, Error> {
-        let Some(completion) = self.controller.poll_io().map_err(map)? else { return Ok(None); };
+    /// Submit a zero-copy direct-PRP read on queue `qid` into caller-owned
+    /// 4 KiB-aligned physical pages. Requires native-block alignment.
+    pub fn try_read_prp(&mut self, qid: usize, sector: u64, sectors: u32, phys_pages: &[u64]) -> Result<(), Error> {
+        let (base, length, _) = self.range(sector, sectors)?;
+        if base != sector || length != sectors {
+            return Err(Error::Bounds);
+        }
+        self.controller.submit_read_prp(qid, &self.namespace, sector, sectors, phys_pages).map_err(map)
+    }
+    /// Submit a native-block-aligned write on a specific hardware queue `qid`.
+    pub fn try_write_on(&mut self, qid: usize, sector: u64, data: &[u8]) -> Result<(), Error> {
+        self.write_on_with_fua(qid, sector, data, false)
+    }
+    /// Submit a native-block-aligned FUA write on a specific hardware queue `qid`.
+    pub fn try_write_fua_on(&mut self, qid: usize, sector: u64, data: &[u8]) -> Result<(), Error> {
+        self.write_on_with_fua(qid, sector, data, true)
+    }
+    fn write_on_with_fua(&mut self, qid: usize, sector: u64, data: &[u8], fua: bool) -> Result<(), Error> {
+        self.ready()?;
+        if self.namespace.read_only() { return Err(Error::ReadOnly); }
+        if data.len() % 512 != 0 { return Err(Error::Bounds); }
+        let sectors = u32::try_from(data.len() / 512).map_err(|_| Error::Bounds)?;
+        let (base, length, _) = self.range(sector, sectors)?;
+        if base != sector || length != sectors {
+            return Err(Error::Bounds);
+        }
+        if fua {
+            self.controller.submit_write_fua_on(qid, &self.namespace, sector, data).map_err(map)
+        } else {
+            self.controller.submit_write_on(qid, &self.namespace, sector, data).map_err(map)
+        }
+    }
+    /// Submit a Flush barrier on a specific hardware queue `qid`.
+    pub fn try_flush_on(&mut self, qid: usize) -> Result<(), Error> {
+        self.ready()?;
+        if self.stage.is_some() { return Err(Error::Busy); }
+        self.controller.submit_flush_on(qid, &self.namespace).map_err(map)
+    }
+    /// Poll one specific hardware completion queue `qid`.
+    pub fn poll_on(&mut self, qid: usize) -> Result<Option<Completion>, Error> {
+        self.ready()?;
+        let result = self.acquire_on(qid);
+        if result.is_err() { self.failed = true; }
+        result
+    }
+    fn acquire_on(&mut self, qid: usize) -> Result<Option<Completion>, Error> {
+        let Some(completion) = self.controller.poll_io_on(qid).map_err(map)? else { return Ok(None); };
+        self.finish_completion(completion)
+    }
+    fn finish_completion(&mut self, completion: crate::controller::IoCompletion) -> Result<Option<Completion>, Error> {
         if completion.status != 0 { return Err(Error::Device); }
         match self.stage.take() {
             Some(Stage::Read { sector, offset, bytes }) => {
@@ -159,6 +209,29 @@ impl<'a,B: Bus> Device<'a,B> {
                 Operation::Flush => Completion::Flush,
             })),
         }
+    }
+    fn ready(&self) -> Result<(), Error> {
+        if self.failed { Err(Error::Device) } else { Ok(()) }
+    }
+    fn range(&self, sector: u64, sectors: u32) -> Result<(u64,u32,usize), Error> {
+        self.ready()?;
+        if sectors == 0 || sectors > self.max_sectors
+            || sector.checked_add(u64::from(sectors)).ok_or(Error::Bounds)? > self.namespace.sectors() {
+            return Err(Error::Bounds);
+        }
+        if self.stage.is_some() { return Err(Error::Busy); }
+        let factor = u64::from(self.namespace.block_bytes()/512);
+        let base = sector / factor * factor;
+        let offset = sector - base;
+        let length = (offset + u64::from(sectors)).div_ceil(factor) * factor;
+        if (base != sector || length != u64::from(sectors)) && self.controller.pending_io() != 0 {
+            return Err(Error::Busy);
+        }
+        Ok((base,length as u32,offset as usize*512))
+    }
+    fn acquire(&mut self) -> Result<Option<Completion>, Error> {
+        let Some(completion) = self.controller.poll_io().map_err(map)? else { return Ok(None); };
+        self.finish_completion(completion)
     }
 }
 impl<B: Bus> Device<'_, B> {

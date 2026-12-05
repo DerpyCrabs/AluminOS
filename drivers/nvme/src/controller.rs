@@ -2,29 +2,51 @@
 //! This layer never exposes raw admin passthrough.
 mod io;
 pub use io::{Cancelled, IoCompletion, Operation};
+use alloc::vec::Vec;
 use crate::{queue::Pair, wire::{Capabilities, Command, Completion}, Error, Result};
 pub const PAGE: usize = 4096;
+pub const MAX_IO_QUEUES: usize = 16;
 pub const IO_LARGE_SLOTS: usize = 16;
 pub const IO_SMALL_SLOTS: usize = 48;
+pub const IO_EXTRA_SMALL_SLOTS: usize = 64;
 pub const IO_SLOTS: usize = IO_LARGE_SLOTS + IO_SMALL_SLOTS;
+pub const TOTAL_BOUNCE_SLOTS: usize = IO_LARGE_SLOTS + IO_SMALL_SLOTS + IO_EXTRA_SMALL_SLOTS;
 pub const IO_PAYLOAD_BYTES: usize = 256 * PAGE;
 pub const IO_SMALL_PAYLOAD_BYTES: usize = 16 * PAGE;
 pub const DEMAND_RESERVED_LARGE: usize = 2;
 pub const DEMAND_RESERVED_TAGS: usize = 4;
-pub const IO_SQ: usize = 3 * PAGE; // 2 pages = 128 SQ entries (64 B each)
-pub const IO_CQ: usize = 5 * PAGE; // 1 page  = 128 CQ entries (16 B each)
-pub const PAYLOAD_LARGE: usize = 6 * PAGE;
+pub const IO_QUEUE_STRIDE: usize = 3 * PAGE; // 2 pages SQ (128*64B) + 1 page CQ (128*16B)
+pub const IO_SQ: usize = 3 * PAGE; // Queue 0 SQ: 2 pages = 128 SQ entries (64 B each)
+pub const IO_CQ: usize = 5 * PAGE; // Queue 0 CQ: 1 page  = 128 CQ entries (16 B each)
+pub const PAYLOAD_LARGE: usize = IO_SQ + MAX_IO_QUEUES * IO_QUEUE_STRIDE;
 pub const PAYLOAD_SMALL: usize = PAYLOAD_LARGE + IO_LARGE_SLOTS * IO_PAYLOAD_BYTES;
-pub const PRP_LISTS: usize = PAYLOAD_SMALL + IO_SMALL_SLOTS * IO_SMALL_PAYLOAD_BYTES;
-pub const DMA_BYTES: usize = PRP_LISTS + IO_SLOTS * PAGE;
+pub const PAYLOAD_EXTRA_SMALL: usize = PAYLOAD_SMALL + IO_SMALL_SLOTS * IO_SMALL_PAYLOAD_BYTES;
+pub const PRP_LISTS: usize = PAYLOAD_EXTRA_SMALL + IO_EXTRA_SMALL_SLOTS * IO_SMALL_PAYLOAD_BYTES;
+pub const DMA_BYTES: usize = PRP_LISTS + MAX_IO_QUEUES * IO_SLOTS * PAGE;
 const LARGE_FREE_ALL: u16 = u16::MAX;
 const SMALL_FREE_ALL: u64 = (1u64 << IO_SMALL_SLOTS) - 1;
+const EXTRA_SMALL_FREE_ALL: u64 = u64::MAX;
 const ASQ: usize = 0;
 const ACQ: usize = PAGE;
 const SCRATCH: usize = 2 * PAGE;
 const CC: usize = 0x14;
 const CSTS: usize = 0x1c;
 const POLL_LIMIT: usize = 1_000_000;
+
+/// DMA byte offset of I/O Submission Queue `qid` (`0..MAX_IO_QUEUES`, NVMe QID `qid + 1`).
+pub const fn io_sq_offset(qid: usize) -> usize {
+    IO_SQ + qid * IO_QUEUE_STRIDE
+}
+
+/// DMA byte offset of I/O Completion Queue `qid` (`0..MAX_IO_QUEUES`, NVMe QID `qid + 1`).
+pub const fn io_cq_offset(qid: usize) -> usize {
+    IO_CQ + qid * IO_QUEUE_STRIDE
+}
+
+/// DMA byte offset of the dedicated 4 KiB PRP list page for `(qid, owner)`.
+pub const fn prp_list_offset(qid: usize, owner: usize) -> usize {
+    PRP_LISTS + (qid * IO_SLOTS + owner) * PAGE
+}
 
 /// Owns a dedicated PCI function, mapped BAR and contiguous coherent DMA pages.
 /// MMIO and DMA scalar accesses must be volatile. acquire/publish are platform
@@ -34,6 +56,16 @@ const POLL_LIMIT: usize = 1_000_000;
 pub trait Bus {
     /// Successful data command after acknowledgement of its completion.
     fn completed_transfer(&mut self, _operation: Operation, _bytes: usize) {}
+
+    /// Desired number of I/O SQ/CQ pairs to negotiate with the controller
+    /// (default 1; clamped to `1..=MAX_IO_QUEUES` and controller/BAR limits).
+    fn desired_io_queues(&self) -> usize { 1 }
+
+    /// Number of MSI-X interrupt vectors currently armed on this bus (default 1).
+    fn interrupt_vectors(&self) -> u16 { 1 }
+
+    /// Maximum MSI-X table entries exposed by the PCI function (default 1).
+    fn msix_table_entries(&self) -> u16 { 1 }
 
     fn dma_base(&self) -> u64;
     fn dma_bytes(&self) -> usize;
@@ -55,14 +87,33 @@ pub trait InterruptBus: Bus {
     fn enable_interrupts(&mut self, route: Self::Route) -> Result<()>;
 }
 
+struct IoQueue {
+    pair: Pair<IO_SLOTS>,
+    requests: [Option<io::Request>; IO_SLOTS],
+    live_mask: u64,
+}
+
+impl IoQueue {
+    fn new(hw_qid: u16, entries: u32) -> Result<Self> {
+        Ok(Self {
+            pair: Pair::new(hw_qid, entries)?,
+            requests: core::array::from_fn(|_| None),
+            live_mask: 0,
+        })
+    }
+}
+
 pub struct Controller<B: Bus> {
     bus: Option<B>,
     caps: Capabilities,
     admin: Pair<1>,
-    io: Option<Pair<IO_SLOTS>>,
-    requests: [Option<io::Request>; IO_SLOTS],
+    io_queues: Vec<IoQueue>,
+    requested_io_queues: usize,
+    next_queue: usize,
+    poll_cursor: usize,
     large_free: u16,
     small_free: u64,
+    extra_small_free: u64,
     io_class: aluminos_block::IoClass,
     info: Option<crate::identify::ControllerInfo>,
     apst_deepest_ps: Option<u8>,
@@ -76,10 +127,12 @@ impl<B: Bus> Controller<B> {
         // have left the controller running. An unknown initial state is not a
         // proof of quiescence. A conservative fallback timeout only bounds the
         // cleanup attempt if CAP cannot be read; failed cleanup retains owners.
+        let desired = bus.desired_io_queues().clamp(1, MAX_IO_QUEUES);
         let mut controller = Self { bus: Some(bus),
             caps: Capabilities { queue_entries: 2, doorbell_stride: 4, ready_timeout_ns: 500_000_000 },
-            admin: Pair::new(0, 2)?, io: None, requests: core::array::from_fn(|_| None),
-            large_free: LARGE_FREE_ALL, small_free: SMALL_FREE_ALL,
+            admin: Pair::new(0, 2)?, io_queues: Vec::new(), requested_io_queues: desired,
+            next_queue: 0, poll_cursor: 0,
+            large_free: LARGE_FREE_ALL, small_free: SMALL_FREE_ALL, extra_small_free: EXTRA_SMALL_FREE_ALL,
             io_class: aluminos_block::IoClass::Demand,
             info: None, apst_deepest_ps: None, armed: true, failed: false, interrupts: false };
         controller.admit()?;
@@ -101,7 +154,27 @@ impl<B: Bus> Controller<B> {
     }
     fn bus(&mut self) -> &mut B { self.bus.as_mut().unwrap() }
     pub fn capabilities(&self) -> Capabilities { self.caps }
-    pub fn io_queue_depth(&self) -> usize { self.io.as_ref().map_or(0, Pair::capacity) }
+    pub fn io_queue_count(&self) -> usize { self.io_queues.len() }
+    pub fn io_queue_depth_on(&self, qid: usize) -> usize {
+        self.io_queues.get(qid).map_or(0, |q| q.pair.capacity())
+    }
+    pub fn io_queue_depth(&self) -> usize {
+        match self.io_queues.len() {
+            0 => 0,
+            1 => self.io_queues[0].pair.capacity(),
+            _ => self.io_queues.iter().map(|q| q.pair.capacity()).sum::<usize>().min(TOTAL_BOUNCE_SLOTS),
+        }
+    }
+    pub fn msix_table_entries(&self) -> u16 {
+        self.bus.as_ref().map_or(0, Bus::msix_table_entries)
+    }
+    pub fn interrupt_vector_count(&self) -> u16 {
+        if self.interrupts {
+            self.bus.as_ref().map_or(0, Bus::interrupt_vectors)
+        } else {
+            0
+        }
+    }
     pub fn apst_deepest_ps(&self) -> Option<u8> { self.apst_deepest_ps }
     pub fn set_io_class(&mut self, class: aluminos_block::IoClass) { self.io_class = class; }
     fn wait_status(&mut self, mask: u32, value: u32, fatal: bool) -> Result<()> {
@@ -208,40 +281,91 @@ impl<B: Bus> Controller<B> {
         if after == u32::MAX { return Err(Error::Bounds); }
         crate::identify::ActiveNamespaces::parse(after, &self.identify(after, 2)?)
     }
-    /// Configure one independently owned I/O SQ/CQ pair. Both queues request
-    /// contiguous host memory; CQ interrupts target vector zero, whose host
-    /// route must remain masked until the platform has installed its handler.
+    /// Configure independently owned I/O SQ/CQ pairs using the bus's desired
+    /// queue count (`Bus::desired_io_queues`). Both queues request contiguous
+    /// host memory; CQ interrupts target distinct MSI-X vectors (`IV = qid`)
+    /// when enough vectors are armed, falling back to vector zero otherwise.
     pub fn configure_io(&mut self) -> Result<crate::identify::ControllerInfo> {
+        let desired = self.bus().desired_io_queues().clamp(1, MAX_IO_QUEUES);
+        self.configure_io_queues(desired)
+    }
+
+    /// Negotiate and create up to `requested` (`1..=MAX_IO_QUEUES`) I/O SQ/CQ
+    /// pairs via Set Features (Number of Queues, FID 0x07), clamping to the
+    /// controller's allocated `NSQA`/`NCQA` counts and BAR doorbell bounds.
+    pub fn configure_io_queues(&mut self, requested: usize) -> Result<crate::identify::ControllerInfo> {
         if self.failed || !self.armed { return Err(Error::Controller); }
-        if self.io.is_some() { return Err(Error::Busy); }
+        if !self.io_queues.is_empty() { return Err(Error::Busy); }
+        if requested == 0 { return Err(Error::Bounds); }
         let entries = self.caps.queue_entries.min(128);
-        let pair = Pair::<IO_SLOTS>::new(1, entries)?;
         let bar_bytes = self.bus().bar_bytes();
-        self.caps.doorbell(1, true, bar_bytes)?;
-        let result = self.create_io(entries);
+        // Verify at least QID 1 fits inside the BAR, and find how many queue
+        // doorbells the BAR can address.
+        let mut bar_queues = 0usize;
+        for qid in 0..MAX_IO_QUEUES {
+            let hw_qid = (qid + 1) as u16;
+            if self.caps.doorbell(hw_qid, true, bar_bytes).is_ok() {
+                bar_queues = qid + 1;
+            } else {
+                break;
+            }
+        }
+        if bar_queues == 0 { return Err(Error::Bounds); }
+        let clamped_request = requested.min(MAX_IO_QUEUES).min(bar_queues);
+        // Validate queue construction parameters before mutating hardware.
+        Pair::<IO_SLOTS>::new(1, entries)?;
+        let result = self.create_io(entries, clamped_request);
         match result {
-            Ok(info) => { self.io = Some(pair); self.info = Some(info); Ok(info) }
+            Ok((info, queues)) => {
+                self.io_queues = queues;
+                self.requested_io_queues = requested.min(MAX_IO_QUEUES);
+                self.next_queue = 0;
+                self.poll_cursor = 0;
+                self.info = Some(info);
+                Ok(info)
+            }
             Err(error) => { self.failed = true; self.admin.poison(); Err(error) }
         }
     }
-    fn create_io(&mut self, entries: u32) -> Result<crate::identify::ControllerInfo> {
+
+    fn create_io(&mut self, entries: u32, requested: usize) -> Result<(crate::identify::ControllerInfo, Vec<IoQueue>)> {
         let info = self.controller_info()?;
-        // Number of Queues uses zero-based requested/allocated counts: request
-        // exactly one CQ and one SQ. Every successful result grants at least one.
+        // Number of Queues (FID 0x07) uses zero-based requested/allocated counts
+        // in CDW11 (NSQR[15:0], NCQR[31:16]) and CQE DW0 (NSQA[15:0], NCQA[31:16]).
+        let zero_based = (requested - 1) as u32;
         let mut command = Command::new(9, 0, 0);
         command.0[10] = 7;
-        if self.admin_command(command)?.status != 0 { return Err(Error::Unsupported); }
+        command.0[11] = zero_based | (zero_based << 16);
+        let completion = self.admin_command(command)?;
+        if completion.status != 0 { return Err(Error::Unsupported); }
+        let nsqa = usize::from(completion.result as u16) + 1;
+        let ncqa = usize::from((completion.result >> 16) as u16) + 1;
+        let granted = requested.min(nsqa).min(ncqa).min(MAX_IO_QUEUES).max(1);
+
+        let mut queues = Vec::new();
+        queues.try_reserve_exact(granted).map_err(|_| Error::Resources)?;
         let base = self.bus().dma_base();
-        let mut cq = Command::new(5, 0, 0);
-        cq.set_prps(base + IO_CQ as u64, 0);
-        cq.0[10] = 1 | ((entries-1) << 16);
-        cq.0[11] = 1 | (u32::from(self.interrupts) << 1); // Contiguous CQ, vector zero when routed.
-        if self.admin_command(cq)?.status != 0 { return Err(Error::Controller); }
-        let mut sq = Command::new(1, 0, 0);
-        sq.set_prps(base + IO_SQ as u64, 0);
-        sq.0[10] = 1 | ((entries-1) << 16);
-        sq.0[11] = 1 | (1 << 16); // PC=1, QPRIO=0, CQID=1.
-        if self.admin_command(sq)?.status != 0 { return Err(Error::Controller); }
+        let vectors = usize::from(self.bus().interrupt_vectors());
+        let distinct_vectors = self.interrupts && vectors >= granted;
+
+        for qid in 0..granted {
+            let hw_qid = (qid + 1) as u16;
+            let iv = if distinct_vectors { qid as u32 } else { 0 };
+            let mut cq = Command::new(5, 0, 0);
+            cq.set_prps(base + io_cq_offset(qid) as u64, 0);
+            cq.0[10] = u32::from(hw_qid) | ((entries - 1) << 16);
+            cq.0[11] = 1 | (u32::from(self.interrupts) << 1) | (iv << 16);
+            if self.admin_command(cq)?.status != 0 { return Err(Error::Controller); }
+
+            let mut sq = Command::new(1, 0, 0);
+            sq.set_prps(base + io_sq_offset(qid) as u64, 0);
+            sq.0[10] = u32::from(hw_qid) | ((entries - 1) << 16);
+            sq.0[11] = 1 | (u32::from(hw_qid) << 16); // PC=1, QPRIO=0, CQID=hw_qid.
+            if self.admin_command(sq)?.status != 0 { return Err(Error::Controller); }
+
+            queues.push(IoQueue::new(hw_qid, entries)?);
+        }
+
         self.apst_deepest_ps = None;
         if let Some((table, deepest_ps)) = info.build_apst_table(crate::identify::DEFAULT_APST_MAX_LATENCY_US) {
             if self.bus().write_bytes(SCRATCH, &table).is_ok() {
@@ -255,23 +379,27 @@ impl<B: Bus> Controller<B> {
                 }
             }
         }
-        Ok(info)
+        Ok((info, queues))
     }
     /// Explicit restart after successful cancellation. Old work is never
     /// replayed. Callers must identify namespaces again before resuming I/O.
     pub fn restart_io(&mut self) -> Result<crate::identify::ControllerInfo> {
         if self.armed || self.pending_io() != 0 { return Err(Error::Busy); }
         self.failed = true;
-        self.io = None;
+        self.io_queues.clear();
         self.info = None;
         self.apst_deepest_ps = None;
         self.large_free = LARGE_FREE_ALL;
         self.small_free = SMALL_FREE_ALL;
+        self.extra_small_free = EXTRA_SMALL_FREE_ALL;
+        self.next_queue = 0;
+        self.poll_cursor = 0;
         let entries = self.caps.queue_entries.min(16);
         self.admin = Pair::new(0, entries)?;
         self.setup(entries)?;
         self.failed = false;
-        self.configure_io()
+        let requested = self.requested_io_queues.max(1);
+        self.configure_io_queues(requested)
     }
     /// Requests normal shutdown, then disables the controller before releasing
     /// memory. A shutdown error is still reported even if reset safely fences it.

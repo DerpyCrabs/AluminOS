@@ -221,8 +221,9 @@ impl MountedRoot {
             writeln!(console,"AluminOS: NVMe root PRP-list verified namespace={namespace} bytes={}",data.len()).ok();
         }
         let (device, wake) = crate::nvme_block::NativeNvmeBlock::new(devices.remove(index), namespace)?;
+        let io_queues = device.io_queue_count();
         let owner = mount(Box::new(device) as RootDevice, host, aluminos_block::cache::MAX_DIRTY_BYTES, clean_bytes)?;
-        writeln!(console, "AluminOS: mounted NVMe root namespace={namespace}").ok();
+        writeln!(console, "AluminOS: mounted NVMe root namespace={namespace} queues={io_queues}").ok();
         Ok(Some(Self(owner, RootWake::Nvme(wake))))
     }
     /// Called under the bootstrap mask, after the application's scheduler homes

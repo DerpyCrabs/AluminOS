@@ -48,3 +48,11 @@ pub(crate) fn add_service_irq(
     host.add_service_requester(source)
         .map_err(|_| Error::OwnedMemory("additional service requester admission"))
 }
+
+pub(crate) fn prepare_extra_service_irqs(
+    _host: &'static BootstrapHost,
+    _primary_home: usize,
+    _extra_count: usize,
+) -> Option<alloc::vec::Vec<super::ServiceRoute>> {
+    None
+}

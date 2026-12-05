@@ -77,3 +77,47 @@ pub(crate) fn add_service_irq(
         smp::native_destination(HOME.load(Ordering::Acquire)).map_err(|_| Error::ChangedState)?;
     route(host, source, target)
 }
+
+/// Allocate `extra_count` additional per-CPU MSI-X routes for a multi-queue
+/// device whose primary vector was already admitted via `prepare_service_irq`.
+/// Vectors are distributed round-robin across admitted AP homes (`1..cpus`).
+/// Returns `None` if any vector cannot be allocated so callers cleanly fall
+/// back to vector zero alone.
+pub(crate) fn prepare_extra_service_irqs(
+    host: &'static BootstrapHost,
+    primary_home: usize,
+    extra_count: usize,
+) -> Option<alloc::vec::Vec<super::ServiceRoute>> {
+    let cpus = crate::arch::runtime::cpu_count();
+    if extra_count == 0 || cpus <= 1 {
+        return None;
+    }
+    let mut routes = alloc::vec::Vec::new();
+    routes.try_reserve_exact(extra_count).ok()?;
+    let ap_count = cpus - 1;
+    let start_offset = if primary_home >= 1 && primary_home < cpus {
+        primary_home - 1
+    } else {
+        0
+    };
+    for idx in 0..extra_count {
+        let home = 1 + (start_offset + 1 + idx) % ap_count;
+        let target = smp::native_destination(home).ok()?;
+        let (target_home, apic, _) = target.into_parts().ok()?;
+        let apic = u32::try_from(apic).ok()?;
+        let route = host
+            .with_service_runtime(|runtime| {
+                let (binding, message) = runtime.allocate_service_msi(apic)?;
+                let binding = Box::leak(Box::new(binding));
+                let notification = smp::install_service_msi(target_home, binding)
+                    .map_err(|_| Error::ChangedState)?;
+                Ok(super::ServiceRoute {
+                    notification,
+                    message,
+                })
+            })
+            .ok()?;
+        routes.push(route);
+    }
+    Some(routes)
+}
