@@ -13,7 +13,7 @@ use alloc::{
     string::String,
     vec::Vec,
 };
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use spin::Mutex;
 
 const WINDOWS: &str = r"C:\Windows";
@@ -47,7 +47,9 @@ struct ByteRangeLock {
 }
 
 static FILE_LOCKS: Mutex<Vec<ByteRangeLock>> = Mutex::new(Vec::new());
+static FILE_LOCKS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DELETE_ON_CLOSE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static DELETE_ON_CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn canonical_lock_key(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
@@ -124,13 +126,26 @@ fn unlock_range(locks: &mut Vec<ByteRangeLock>, handle: u64, start: u64, len: u6
 
 #[allow(dead_code)]
 pub(crate) fn release_file_locks(handle: u64) {
-    FILE_LOCKS.lock().retain(|lock| lock.handle != handle);
+    if FILE_LOCKS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut locks = FILE_LOCKS.lock();
+    locks.retain(|lock| lock.handle != handle);
+    FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
 }
 
 #[allow(dead_code)]
 pub(crate) fn on_file_handle_close(handle: u64, path: &str) {
     release_file_locks(handle);
-    let should_delete = DELETE_ON_CLOSE.lock().remove(&handle);
+    if DELETE_ON_CLOSE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let should_delete = {
+        let mut pending = DELETE_ON_CLOSE.lock();
+        let removed = pending.remove(&handle);
+        DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
+        removed
+    };
     if should_delete && !path.is_empty() {
         kernel(|_| {
             let _ = rt::delete_file(0, path);
@@ -151,6 +166,7 @@ fn lock_file_range(
     {
         let mut locks = FILE_LOCKS.lock();
         if try_lock_range(&mut locks, &path_key, handle, start, len, exclusive).is_ok() {
+            FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
             return 1;
         }
     }
@@ -172,6 +188,7 @@ fn lock_file_range(
             }
             let mut locks = FILE_LOCKS.lock();
             if try_lock_range(&mut locks, &path_key, handle, start, len, exclusive).is_ok() {
+                FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
                 return 1;
             }
         }
@@ -183,7 +200,12 @@ fn unlock_file_range(handle: u64, start: u64, len: u64) -> u32 {
     if kernel(|_| rt::file_path(handle).is_none()) {
         return fail(ERROR_INVALID_HANDLE);
     }
-    let res = unlock_range(&mut FILE_LOCKS.lock(), handle, start, len);
+    let res = {
+        let mut locks = FILE_LOCKS.lock();
+        let r = unlock_range(&mut locks, handle, start, len);
+        FILE_LOCKS_COUNT.store(locks.len(), Ordering::Release);
+        r
+    };
     match res {
         Ok(()) => 1,
         Err(code) => fail(code),
@@ -331,6 +353,13 @@ struct FileInfo {
 
 impl FileInfo {
     fn lookup(handle: u64) -> Option<Self> {
+        if let Some((path, attrs, bytes)) = rt::file_handle_info(handle) {
+            return Some(Self {
+                path: Some(path),
+                attrs,
+                bytes,
+            });
+        }
         let path = rt::file_path(handle);
         let size = rt::file_size(handle);
         if path.is_none() && size.is_none() {
@@ -373,18 +402,36 @@ static PIPES: Mutex<PipeTable> = Mutex::new(PipeTable {
     buffers: BTreeMap::new(),
     closed: BTreeMap::new(),
 });
+static PIPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn is_pipe_handle_range(handle: u64) -> bool {
+    (0x4300_0000..0x4400_0000).contains(&handle)
+}
 
 pub(crate) fn reset_process_state() {
     {
         let mut table = PIPES.lock();
         table.buffers.clear();
         table.closed.clear();
+        PIPE_COUNT.store(0, Ordering::Release);
     }
-    FILE_LOCKS.lock().clear();
-    DELETE_ON_CLOSE.lock().clear();
+    {
+        let mut locks = FILE_LOCKS.lock();
+        locks.clear();
+        FILE_LOCKS_COUNT.store(0, Ordering::Release);
+    }
+    {
+        let mut pending = DELETE_ON_CLOSE.lock();
+        pending.clear();
+        DELETE_ON_CLOSE_COUNT.store(0, Ordering::Release);
+    }
 }
 
 pub(crate) fn is_pipe_handle(handle: u64) -> bool {
+    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
+        return false;
+    }
     let pid = rt::pid();
     let table = PIPES.lock();
     let read_end = handle & !1;
@@ -397,6 +444,9 @@ pub(crate) fn is_pipe_handle(handle: u64) -> bool {
 }
 
 pub(crate) fn pipe_write(handle: u64, data: &[u8]) -> Option<Result<usize, u32>> {
+    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
+        return None;
+    }
     let pid = rt::pid();
     let mut table = PIPES.lock();
     let read_end = handle & !1;
@@ -420,6 +470,9 @@ pub(crate) fn pipe_write(handle: u64, data: &[u8]) -> Option<Result<usize, u32>>
 }
 
 pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32>> {
+    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
+        return None;
+    }
     let pid = rt::pid();
     let read_end = handle & !1;
     loop {
@@ -466,6 +519,9 @@ pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32
 }
 
 pub(crate) fn pipe_close(handle: u64) -> bool {
+    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
+        return false;
+    }
     let pid = rt::pid();
     let mut table = PIPES.lock();
     let read_end = handle & !1;
@@ -488,6 +544,7 @@ pub(crate) fn pipe_close(handle: u64) -> bool {
     if state.0 && state.1 {
         table.buffers.remove(&(pid, read_end));
         table.closed.remove(&(pid, read_end));
+        PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
     }
     true
 }
@@ -620,6 +677,7 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
                 } else {
                     pending.remove(&handle);
                 }
+                DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
                 Ok(1)
             }
             FILE_DISPOSITION_INFO_EX => {
@@ -634,6 +692,7 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
                 } else {
                     pending.remove(&handle);
                 }
+                DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
                 Ok(1)
             }
             FILE_ALLOCATION_INFO | FILE_END_OF_FILE_INFO => {
@@ -865,6 +924,7 @@ pub(crate) fn CreatePipe(read_out: u64, write_out: u64, _sec: u64, _size: u32) -
         table.next = next;
         table.buffers.insert((pid, read), VecDeque::new());
         table.closed.remove(&(pid, read));
+        PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
         put(read_out, read);
         put(write_out, read + 1);
         Ok(1)
@@ -1242,7 +1302,11 @@ mod tests {
             assert_eq!(out, *b"he");
             assert_eq!(counts, [2, 5, 0]);
         }
-        PIPES.lock().buffers.remove(&key);
+        {
+            let mut table = PIPES.lock();
+            table.buffers.remove(&key);
+            PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
+        }
     }
 
     #[test]
@@ -1342,9 +1406,14 @@ mod tests {
             let mut guard = FILE_LOCKS.lock();
             assert_eq!(try_lock_range(&mut guard, "/tmp/close_test_f", h1, 0, 64, true), Ok(()));
             assert_eq!(try_lock_range(&mut guard, "/tmp/close_test_f", h2, 64, 64, true), Ok(()));
+            FILE_LOCKS_COUNT.store(guard.len(), Ordering::Release);
         }
 
-        DELETE_ON_CLOSE.lock().insert(h1);
+        {
+            let mut pending = DELETE_ON_CLOSE.lock();
+            pending.insert(h1);
+            DELETE_ON_CLOSE_COUNT.store(pending.len(), Ordering::Release);
+        }
         on_file_handle_close(h1, "");
         assert!(!DELETE_ON_CLOSE.lock().contains(&h1));
 

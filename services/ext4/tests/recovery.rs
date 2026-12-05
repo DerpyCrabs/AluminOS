@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {usb_transfer:bool,watch_read:Option<Vec<u8>>,watched_read_completed:bool,read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+struct State {usb_transfer:bool,watch_read:Option<Vec<u8>>,watched_read_completed:bool,read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,write_log:Vec<(u64,usize)>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
@@ -34,10 +34,12 @@ impl BlockDevice for Disk {
     fn supports_flush(&self)->bool {self.flush}
     fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),_=>false}),"overlapping or mixed transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
-        assert!(!self.readonly);assert!(self.queue.len()<4);assert!(matches!(bytes.len(),1024|4096));
-        self.state.borrow_mut().writes+=1;self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
+        assert!(!self.readonly);assert!(self.queue.len()<self.queue_depth());
+        assert!(bytes.len()==1024||(bytes.len()>=4096&&bytes.len()%4096==0&&(bytes.len()/512) as u32<=self.max_transfer_sectors()));
+        {let mut s=self.state.borrow_mut();s.writes+=1;s.write_log.push((sector,bytes.len()));}
+        self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
     }
-    fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.is_empty());self.state.borrow_mut().flushes+=1;self.queue.push(Request::Flush);self.delay=true;Ok(())}
+    fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.is_empty());{let mut s=self.state.borrow_mut();s.flushes+=1;s.write_log.push((u64::MAX,0));}self.queue.push(Request::Flush);self.delay=true;Ok(())}
     fn poll(&mut self)->Result<Option<Completion>,Io> {
         self.state.borrow_mut().polls+=1;
         if self.state.borrow().hold_reads && self.queue.iter().any(|r|matches!(r,Request::Read(..))){return Ok(None)}
@@ -576,7 +578,7 @@ fn overwrite_rejects_extension_busy_and_invalid_time_without_writes() {
             4=>(0,1,123,1_000_000_000),
             5=>(0,1,0x80000000,0),
             6=>{file.read_at(0,1).unwrap();(0,1,123,0)},
-            _=>(0,65537,123,0),
+            _=>(0,aluminos_ext4::MAX_WRITE_BYTES+1,123,0),
         };
         let result=file.overwrite_at(offset,&vec![b'X';length],seconds,ns);
         match result {
@@ -874,7 +876,7 @@ fn append_refuses_busy_oversized_empty_and_read_failures_without_writes() {
         let mut file=open_file(disk);let before=state.borrow().writes;
         if mode==0{file.read_at(0,1).unwrap();}
         if mode==4{state.borrow_mut().fail_read=true;}
-        let bytes=vec![0;if mode==2{65537}else if mode==3{0}else{4096}];
+        let bytes=vec![0;if mode==2{aluminos_ext4::MAX_WRITE_BYTES+1}else if mode==3{0}else{4096}];
         match file.append(&bytes,200,0) {
             Err(_)=>{},Ok(mut op)=>{
                 let mut failed=false;
@@ -1087,6 +1089,7 @@ fn alter_allocation_bitmap(state:&Rc<RefCell<State>>,mode:u32) {
             bitmap.fill(255);bitmap[free/8]&=!(1<<(free%8));
         }
         else if mode==1 {for i in 0..32768 {if i%2==1 {bitmap[i/8]|=1<<(i%8);}}}
+        else if mode==4 {for i in 0..32768 {if i%17==16 {bitmap[i/8]|=1<<(i%8);}}}
         let free=bitmap.iter().map(|b|b.count_zeros()).sum::<u32>();
         let mut sb=state.borrow().stable[&2].clone();let seed=crc(!0,&sb[104..120]);
         let sum=crc(seed,&bitmap);
@@ -4968,4 +4971,280 @@ fn boot_mount_times_out_a_stalled_read_without_writing() {
     });
     assert!(matches!(result, Err(Error::Io(Io::Timeout))));
     assert_eq!(state.borrow().writes, 0);
+}
+
+#[test]
+fn large_ordered_append_supports_256k_and_1mib_with_coalesced_writes_and_fsck() {
+    use aluminos_ext4::{ReadSession, SessionEvent};
+    for large_transfers in [false, true] {
+        let (disk, state) = setup();
+        state.borrow_mut().large_transfers = large_transfers;
+        let disk = clean_disk(disk);
+        let mut expected = read_contents(fresh_stable(state.borrow().stable.clone()));
+        let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+        let mut session = session.into_writable().ok().unwrap();
+        for (index, length) in [256 * 1024usize, aluminos_ext4::MAX_WRITE_BYTES].into_iter().enumerate() {
+            state.borrow_mut().write_log.clear();
+            let input: Vec<u8> = (0..length).map(|i| ((i * 29 + index * 7 + 11) % 251) as u8).collect();
+            session.append(file, &input, 123456800 + index as u64, 0).unwrap();
+            let SessionEvent::Written { file: actual, bytes, next } = session_event(&mut session) else {
+                panic!("large append event");
+            };
+            expected.extend_from_slice(&input);
+            assert_eq!((actual, bytes, next), (file, length, expected.len() as u64));
+            assert!(state.borrow().volatile.is_empty());
+            assert_eq!(state.borrow().stable[&2][96] & 4, 0);
+            let max_write = state.borrow().write_log.iter().map(|&(_, len)| len).max().unwrap_or(0);
+            if large_transfers {
+                let expected_max = length.min(1024 * 1024);
+                assert_eq!(
+                    max_write, expected_max,
+                    "contiguous data run should coalesce up to 1 MiB mock transfer limit"
+                );
+            } else {
+                assert_eq!(max_write, 65536, "contiguous data run should coalesce up to 128-sector transfer limit");
+            }
+        }
+        session.close(file).unwrap();
+        assert!(session.release().is_ok());
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), expected);
+        let label = if large_transfers { "ordered-1mib-large" } else { "ordered-1mib-64k" };
+        let path = save_image(&state.borrow(), label);
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+        let cat = std::process::Command::new("debugfs").args(["-R", "cat /extent-probe"]).arg(&path).output().unwrap();
+        assert!(cat.status.success());
+        assert_eq!(cat.stdout, expected);
+    }
+}
+
+#[test]
+fn large_unaligned_crossing_eof_and_gap_write_pass_fsck() {
+    use aluminos_ext4::{ReadSession, SessionEvent};
+    // Case 1: unaligned overwrite crossing EOF with > 64 KiB payload.
+    {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+        let mut session = session.into_writable().ok().unwrap();
+        session.truncate(file, 0, 300, 0).unwrap();
+        assert!(matches!(session_event(&mut session), SessionEvent::Truncated { .. }));
+        session.append(file, &[b'R'; 5000], 300, 0).unwrap();
+        assert!(matches!(session_event(&mut session), SessionEvent::Written { .. }));
+        let mut expected = vec![b'R'; 5000];
+        let payload: Vec<u8> = (0..100_000usize).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+        expected.resize(137 + payload.len(), 0);
+        expected[137..].copy_from_slice(&payload);
+        session.overwrite_at(file, 137, &payload, 301, 0).unwrap();
+        assert!(matches!(
+            session_event(&mut session),
+            SessionEvent::Written { bytes, next, .. } if bytes == payload.len() && next == expected.len() as u64
+        ));
+        session.close(file).unwrap();
+        assert!(session.release().is_ok());
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), expected);
+        let path = save_image(&state.borrow(), "ordered-unaligned-crossing");
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+        let cat = std::process::Command::new("debugfs").args(["-R", "cat /extent-probe"]).arg(&path).output().unwrap();
+        assert!(cat.status.success());
+        assert_eq!(cat.stdout, expected);
+    }
+    // Case 2: sparse gap write with partial EOF tail block and > 64 KiB payload.
+    {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        patch_inode(&state, |raw| raw[4..8].copy_from_slice(&69600u32.to_le_bytes()));
+        let mut expected = read_contents(fresh_stable(state.borrow().stable.clone()));
+        let payload: Vec<u8> = (0..100_000usize).map(|i| ((i * 17 + 9) % 251) as u8).collect();
+        expected.resize(90001 + payload.len(), 0);
+        expected[90001..].copy_from_slice(&payload);
+        let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+        let mut session = session.into_writable().ok().unwrap();
+        session.overwrite_at(file, 90001, &payload, 302, 0).unwrap();
+        assert!(matches!(
+            session_event(&mut session),
+            SessionEvent::Written { bytes, next, .. } if bytes == payload.len() && next == expected.len() as u64
+        ));
+        session.close(file).unwrap();
+        assert!(session.release().is_ok());
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), expected);
+        let path = save_image(&state.borrow(), "ordered-sparse-gap");
+        let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+        let cat = std::process::Command::new("debugfs").args(["-R", "cat /extent-probe"]).arg(&path).output().unwrap();
+        assert!(cat.status.success());
+        assert_eq!(cat.stdout, expected);
+    }
+}
+
+#[test]
+fn large_inplace_overwrite_uses_zero_read_fast_path_and_passes_fsck() {
+    use aluminos_ext4::{ReadSession, SessionEvent};
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session = session.into_writable().ok().unwrap();
+    session.truncate(file, 0, 300, 0).unwrap();
+    assert!(matches!(session_event(&mut session), SessionEvent::Truncated { .. }));
+    let initial = vec![b'A'; 256 * 1024];
+    session.append(file, &initial, 300, 0).unwrap();
+    assert!(matches!(session_event(&mut session), SessionEvent::Written { bytes: 262144, .. }));
+
+    // Full-block aligned in-place overwrite (SQLite/Postgres DB page flush pattern).
+    state.borrow_mut().read_counts.clear();
+    state.borrow_mut().write_log.clear();
+    let updated: Vec<u8> = (0..256 * 1024usize).map(|i| ((i * 31 + 1) % 251) as u8).collect();
+    session.overwrite_at(file, 0, &updated, 301, 0).unwrap();
+    assert!(matches!(
+        session_event(&mut session),
+        SessionEvent::Written { bytes: 262144, next: 262144, .. }
+    ));
+    let reads = state.borrow().read_counts.len();
+    assert!(reads < 24, "full-block overwrite should not RMW all 64 data blocks (reads={reads})");
+    let max_write = state.borrow().write_log.iter().map(|&(_, len)| len).max().unwrap_or(0);
+    assert_eq!(max_write, 65536, "in-place overwrite data should coalesce into multi-block writes");
+
+    session.close(file).unwrap();
+    assert!(session.release().is_ok());
+    assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), updated);
+    let path = save_image(&state.borrow(), "ordered-inplace-overwrite");
+    let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    let cat = std::process::Command::new("debugfs").args(["-R", "cat /extent-probe"]).arg(&path).output().unwrap();
+    assert!(cat.status.success());
+    assert_eq!(cat.stdout, updated);
+}
+
+#[test]
+fn ordered_write_flushes_data_before_metadata_commit_and_recovers_all_power_cuts() {
+    use aluminos_ext4::{ReadSession, SessionEvent};
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    let original = read_contents(fresh_stable(state.borrow().stable.clone()));
+    let payload: Vec<u8> = (0..96 * 1024usize).map(|i| ((i * 23 + 7) % 251) as u8).collect();
+    let mut expected = original.clone();
+    expected.extend_from_slice(&payload);
+
+    let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session = session.into_writable().ok().unwrap();
+    state.borrow_mut().write_log.clear();
+    session.append(file, &payload, 123456900, 0).unwrap();
+    let mut cuts = Vec::new();
+    let mut finished = false;
+    for _ in 0..20000 {
+        let done = session.poll().unwrap();
+        let ack = matches!(done, Some(SessionEvent::Written { .. }));
+        assert!(done.is_none() || ack);
+        let s = state.borrow();
+        cuts.push((s.stable.clone(), ack));
+        let mut early = s.stable.clone();
+        merge_writes(&mut early, s.volatile.clone());
+        cuts.push((early, ack));
+        if ack {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished);
+
+    // Verify strict data=ordered barrier ordering: coalesced data writes -> FLUSH -> dirty superblock (sector 2).
+    let log = state.borrow().write_log.clone();
+    let first_sb_dirty = log.iter().position(|&(sector, _)| sector == 2).expect("dirty superblock write");
+    let first_data_write = log.iter().position(|&(_, len)| len > 4096).expect("coalesced data write");
+    let last_data_write = log.iter().rposition(|&(_, len)| len > 4096).expect("last coalesced data write");
+    assert!(first_data_write < first_sb_dirty && last_data_write < first_sb_dirty, "data writes must precede metadata commit");
+    let data_flush = log[last_data_write + 1..first_sb_dirty]
+        .iter()
+        .position(|&(sector, _)| sector == u64::MAX);
+    assert!(data_flush.is_some(), "data flush barrier must complete before metadata journal commit");
+
+    session.close(file).unwrap();
+    assert!(session.release().is_ok());
+
+    // Power cut at every step must recover cleanly to exact original or exact expected bytes.
+    let mut ack_count = 0usize;
+    for (stable, ack) in cuts {
+        let dirty = stable[&2][96] & 4 != 0;
+        let disk = fresh_stable(stable);
+        let actual = read_contents(if dirty { clean_disk(disk) } else { disk });
+        assert!(actual == original || actual == expected, "ordered write power cut exposed partial/corrupt data");
+        if ack {
+            assert_eq!(actual, expected);
+            ack_count += 1;
+        }
+    }
+    assert!(ack_count > 0);
+    let path = save_image(&state.borrow(), "ordered-power-cuts");
+    let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(), "{} {}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+}
+
+#[test]
+fn ordered_write_data_io_failure_never_starts_journal_commit() {
+    use aluminos_ext4::ReadSession;
+    for fail_flush in [false, true] {
+        let (disk, state) = setup();
+        let disk = clean_disk(disk);
+        let original = read_contents(fresh_stable(state.borrow().stable.clone()));
+        let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+        let mut session = session.into_writable().ok().unwrap();
+        state.borrow_mut().write_log.clear();
+        {
+            let mut s = state.borrow_mut();
+            s.fail_write = !fail_flush;
+            s.fail_flush = fail_flush;
+        }
+        session.append(file, &vec![b'Q'; 96 * 1024], 123456901, 0).unwrap();
+        let mut failed = false;
+        for _ in 0..20000 {
+            match session.poll() {
+                Ok(None) => {}
+                Err(Error::Io(Io::Device)) => {
+                    failed = true;
+                    break;
+                }
+                Ok(Some(_)) => panic!("failed ordered write acknowledged"),
+                Err(other) => panic!("unexpected ordered write error: {other:?}"),
+            }
+        }
+        assert!(failed);
+        assert!(session.release().is_err());
+        assert!(
+            !state.borrow().write_log.iter().any(|&(sector, _)| sector == 2),
+            "journal metadata commit must never start after data write/flush failure"
+        );
+        assert_eq!(state.borrow().stable[&2][96] & 4, 0);
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), original);
+    }
+}
+
+#[test]
+fn fragmented_large_append_falls_back_across_multiple_extents() {
+    use aluminos_ext4::{ReadSession, SessionEvent};
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    alter_allocation_bitmap(&state, 4);
+    let free_before = u32::from_le_bytes(state.borrow().stable[&2][12..16].try_into().unwrap());
+    let mut expected = read_contents(fresh_stable(state.borrow().stable.clone()));
+    let payload: Vec<u8> = (0..256 * 1024usize).map(|i| ((i * 37 + 3) % 251) as u8).collect();
+    expected.extend_from_slice(&payload);
+
+    let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session = session.into_writable().ok().unwrap();
+    session.append(file, &payload, 123456902, 0).unwrap();
+    let SessionEvent::Written { bytes, next, .. } = session_event(&mut session) else {
+        panic!("fragmented append event");
+    };
+    assert_eq!((bytes, next), (payload.len(), expected.len() as u64));
+    session.close(file).unwrap();
+    assert!(session.release().is_ok());
+
+    let free_after = u32::from_le_bytes(state.borrow().stable[&2][12..16].try_into().unwrap());
+    assert_eq!(free_after, free_before - 64);
+    assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())), expected);
+    let path = save_image(&state.borrow(), "ordered-fragmented-256k");
+    let cat = std::process::Command::new("debugfs").args(["-R", "cat /extent-probe"]).arg(&path).output().unwrap();
+    assert!(cat.status.success());
+    assert_eq!(cat.stdout, expected);
 }

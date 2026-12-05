@@ -88,7 +88,7 @@ mod layout;
 pub use layout::{InspectLayout,ReservedRanges};
 mod file;
 pub use file::resolve::{OpenKind,OpenAccess};
-pub use file::{MAX_READ_BYTES,InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Truncate,Rename,Link,Unlink,Create,CreateOptions};
+pub use file::{MAX_READ_BYTES,MAX_WRITE_BYTES,InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Truncate,Rename,Link,Unlink,Create,CreateOptions};
 
 mod listing;
 pub use listing::{DirectoryCursor,DirectoryEntry};

@@ -1,22 +1,106 @@
 #![forbid(unsafe_code)]
-//! Process-shared write-back page cache for Win64 ext4 file I/O.
+//! Process-shared write-back + clean-read page cache and dentry/stat/readdir
+//! cache for Win64 ext4 file I/O.
 //!
-//! Coalesces small sequential and random writes across handles by normalized
-//! ext4 path, serves coherent reads without forcing disk flushes, discards
-//! dirty data on unlink/truncate, and flushes durably on explicit
-//! `FlushFileBuffers`, cache pressure, or clean OS shutdown (`join_shutdown`).
+//! Architecture:
+//! - **Write-back layer (`PAGE_CACHE`)**: Coalesces small sequential and random
+//!   writes across handles by normalized ext4 path, serves coherent reads
+//!   without forcing disk flushes, discards dirty data on unlink/truncate, and
+//!   flushes durably on explicit `FlushFileBuffers`, cache pressure, or clean
+//!   OS shutdown (`join_shutdown`). Tracked by `DIRTY_FILE_COUNT` so pure-read
+//!   workloads skip the dirty-cache lock completely.
+//! - **Clean file content cache (`CLEAN_SHARDS`)**: 64-way cache-line-aligned
+//!   sharded cache storing immutable `Arc<Vec<u8>>` buffers for unmodified
+//!   files up to `CLEAN_FILE_MAX_BYTES` (32 MiB), bounded to `CLEAN_CACHE_LIMIT`
+//!   (128 MiB) with shard-local LRU ticks and round-robin eviction to
+//!   `CLEAN_CACHE_TARGET` (96 MiB). Enables lock-free-copy parallel reads and
+//!   zero-copy read-only `MapViewOfFile` across all cores.
+//! - **Metadata (`STAT_SHARDS`) & Directory Listing (`DIR_SHARDS`) caches**:
+//!   64-way sharded dentry/stat/readdir caches with positive + negative lookups,
+//!   authoritative parent-directory fallback (eliminating ext4 IPC for missing
+//!   probes like `.gitignore`/`.ignore` and DLL searches), and strict O(1)
+//!   generation-validated invalidation on every write, truncate, create,
+//!   unlink, mkdir, rmdir, and rename.
 
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Maximum dirty bytes retained across all cached files before LRU writeback.
 pub const PAGE_CACHE_DIRTY_LIMIT: usize = 128 * 1024 * 1024;
 /// Target dirty bytes after an LRU writeback pass.
 pub const PAGE_CACHE_DIRTY_TARGET: usize = 96 * 1024 * 1024;
+/// Maximum single clean file size eligible for the clean content cache (32 MiB).
+pub const CLEAN_FILE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total clean bytes retained across all clean shards (128 MiB).
+pub const CLEAN_CACHE_LIMIT: usize = 128 * 1024 * 1024;
+/// Target clean bytes after an LRU eviction sweep (96 MiB).
+pub const CLEAN_CACHE_TARGET: usize = 96 * 1024 * 1024;
+
+const NUM_SHARDS: usize = 64;
+const STAT_PER_SHARD_LIMIT: usize = 512;
+const DIR_PER_SHARD_LIMIT: usize = 64;
+
+#[repr(align(64))]
+struct AlignedMutex<T>(Mutex<T>);
+
+impl<T> AlignedMutex<T> {
+    const fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    #[inline]
+    fn lock(&self) -> spin::MutexGuard<'_, T> {
+        self.0.lock()
+    }
+}
+
+#[inline]
+fn shard_index(path: &str) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in path.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((hash ^ (hash >> 32)) as usize) & (NUM_SHARDS - 1)
+}
+
+/// Returns the normalized parent directory of a normalized ext4 path.
+pub fn parent_dir(path: &str) -> &str {
+    if path == "/" || path.is_empty() {
+        return "/";
+    }
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &trimmed[..idx],
+    }
+}
+
+/// Joins a normalized directory path and a single child filename.
+pub fn join_child_path(dir: &str, name: &str) -> String {
+    if dir == "/" || dir.is_empty() {
+        let mut s = String::with_capacity(1 + name.len());
+        s.push('/');
+        s.push_str(name);
+        s
+    } else {
+        let mut s = String::with_capacity(dir.len() + 1 + name.len());
+        s.push_str(dir);
+        s.push('/');
+        s.push_str(name);
+        s
+    }
+}
+
+// ============================================================================
+// Layer 1: Write-back Dirty Page Cache
+// ============================================================================
 
 #[derive(Default)]
 struct CachedFile {
@@ -44,18 +128,20 @@ impl CachedFile {
         let end = offset.saturating_add(data.len() as u64);
         let prev_total = self.dirty_bytes;
 
-        // Fast path: pure append or in-place overwrite on immediate predecessor.
+        // Fast path: pure append (capped to avoid quadratic realloc on huge extents)
+        // or in-place overwrite inside an immediate predecessor.
+        const MAX_EAGER_EXTENT: usize = 256 * 1024;
         let next_start = self
             .dirty_extents
             .range((offset.saturating_add(1))..)
             .next()
             .map(|(&k, _)| k);
-        if next_start.is_none_or(|ns| ns > end) {
+        if next_start.is_none_or(|ns| ns >= end) {
             if let Some((&prev_start, prev_buf)) =
                 self.dirty_extents.range_mut(..=offset).next_back()
             {
                 let prev_end = prev_start.saturating_add(prev_buf.len() as u64);
-                if prev_end == offset {
+                if prev_end == offset && prev_buf.len().saturating_add(data.len()) <= MAX_EAGER_EXTENT {
                     prev_buf.extend_from_slice(data);
                     self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
                     return self.dirty_bytes as isize - prev_total as isize;
@@ -68,14 +154,16 @@ impl CachedFile {
             }
         }
 
-        // General merge path: coalesce all overlapping/adjacent dirty extents.
+        // General merge path: coalesce ONLY strictly overlapping dirty extents.
+        // Non-overlapping adjacent extents stay separate during writes (O(1))
+        // and are coalesced linearly once inside `coalesce_dirty_runs` on flush.
         let mut keys = Vec::new();
         if let Some((&prev_start, prev_buf)) = self.dirty_extents.range(..=offset).next_back() {
-            if prev_start.saturating_add(prev_buf.len() as u64) >= offset {
+            if prev_start.saturating_add(prev_buf.len() as u64) > offset {
                 keys.push(prev_start);
             }
         }
-        for (&k, _) in self.dirty_extents.range((offset.saturating_add(1))..=end) {
+        for (&k, _) in self.dirty_extents.range((offset.saturating_add(1))..end) {
             keys.push(k);
         }
         if keys.is_empty() {
@@ -119,14 +207,33 @@ impl CachedFile {
         let Some(end) = offset.checked_add(dst.len() as u64) else {
             return false;
         };
-        let Some((&start, buf)) = self.dirty_extents.range(..=offset).next_back() else {
+        let Some((&first_start, first_buf)) = self.dirty_extents.range(..=offset).next_back() else {
             return false;
         };
-        if end > start.saturating_add(buf.len() as u64) {
+        let first_end = first_start.saturating_add(first_buf.len() as u64);
+        if first_end >= end {
+            let rel = (offset - first_start) as usize;
+            dst.copy_from_slice(&first_buf[rel..rel + dst.len()]);
+            return true;
+        }
+        if first_end <= offset {
             return false;
         }
-        let rel = (offset - start) as usize;
-        dst.copy_from_slice(&buf[rel..rel + dst.len()]);
+        // Check whether contiguous adjacent extents completely cover [offset, end).
+        let mut covered = first_end;
+        for (&k, buf) in self.dirty_extents.range((first_start.saturating_add(1))..end) {
+            if k != covered {
+                return false;
+            }
+            covered = covered.saturating_add(buf.len() as u64);
+            if covered >= end {
+                break;
+            }
+        }
+        if covered < end {
+            return false;
+        }
+        self.overlay_read(offset, dst);
         true
     }
 
@@ -192,9 +299,12 @@ pub struct FlushPlan {
     pub runs: Vec<(u64, Vec<u8>)>,
     /// If present and greater than the highest written byte, grow/set final EOF.
     pub final_size: Option<u64>,
+    /// Clean generation snapshot captured when this flush began; if another
+    /// mutation bumped `CLEAN_GEN` mid-flush, post-flush clean repopulation is skipped.
+    pub(crate) start_clean_gen: u64,
 }
 
-/// Read-coherency metadata for a path in the page cache.
+/// Read-coherency metadata for a path in the write-back cache.
 pub struct ReadMeta {
     /// Authoritative logical size if modified in cache.
     pub logical_size: Option<u64>,
@@ -226,10 +336,7 @@ impl PageCacheInner {
     fn stage_write(&mut self, path: &str, offset: u64, data: &[u8], base_size: u64) -> bool {
         let tick = self.next_tick();
         let end = offset.saturating_add(data.len() as u64);
-        let entry = self
-            .files
-            .entry(String::from(path))
-            .or_default();
+        let entry = self.files.entry(String::from(path)).or_default();
         let delta = entry.stage_write(offset, data);
         let cur_sz = entry.logical_size.unwrap_or(base_size);
         entry.logical_size = Some(cur_sz.max(end));
@@ -275,10 +382,7 @@ impl PageCacheInner {
 
     fn truncate(&mut self, path: &str, new_size: u64) {
         let tick = self.next_tick();
-        let entry = self
-            .files
-            .entry(String::from(path))
-            .or_default();
+        let entry = self.files.entry(String::from(path)).or_default();
         let delta = entry.truncate(new_size);
         entry.lru_tick = tick;
         self.apply_delta(delta);
@@ -310,17 +414,48 @@ impl PageCacheInner {
         }
     }
 
+fn coalesce_dirty_runs(extents: BTreeMap<u64, Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
+    let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut iter = extents.into_iter().peekable();
+    while let Some((start, first_buf)) = iter.next() {
+        let mut end = start.saturating_add(first_buf.len() as u64);
+        if iter.peek().is_none_or(|(next_start, _)| *next_start != end) {
+            runs.push((start, first_buf));
+            continue;
+        }
+        let mut group = Vec::new();
+        let mut total = first_buf.len();
+        group.push(first_buf);
+        while let Some(&(next_start, _)) = iter.peek() {
+            if next_start != end {
+                break;
+            }
+            let (_, buf) = iter.next().unwrap();
+            end = end.saturating_add(buf.len() as u64);
+            total = total.saturating_add(buf.len());
+            group.push(buf);
+        }
+        let mut merged = Vec::with_capacity(total);
+        for buf in group {
+            merged.extend_from_slice(&buf);
+        }
+        runs.push((start, merged));
+    }
+    runs
+}
+
     fn take_flush(&mut self, path: &str) -> Option<FlushPlan> {
         let entry = self.files.remove(path)?;
         self.total_dirty_bytes = self.total_dirty_bytes.saturating_sub(entry.dirty_bytes);
         if !entry.is_dirty() {
             return None;
         }
-        let runs: Vec<(u64, Vec<u8>)> = entry.dirty_extents.into_iter().collect();
+        let runs = Self::coalesce_dirty_runs(entry.dirty_extents);
         Some(FlushPlan {
             pre_truncate: entry.pending_truncate,
             runs,
             final_size: entry.logical_size,
+            start_clean_gen: 0,
         })
     }
 
@@ -353,8 +488,9 @@ impl PageCacheInner {
                     path,
                     FlushPlan {
                         pre_truncate: entry.pending_truncate,
-                        runs: entry.dirty_extents.into_iter().collect(),
+                        runs: Self::coalesce_dirty_runs(entry.dirty_extents),
                         final_size: entry.logical_size,
+                        start_clean_gen: 0,
                     },
                 ));
             }
@@ -368,54 +504,902 @@ static PAGE_CACHE: Mutex<PageCacheInner> = Mutex::new(PageCacheInner {
     total_dirty_bytes: 0,
     tick: 0,
 });
+static DIRTY_FILE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Paths currently being flushed from `PAGE_CACHE` to ext4 (refcounted per path).
+/// Lock ordering: ALWAYS acquire `PAGE_CACHE` before `FLUSHING_PATHS`.
+static FLUSHING_PATHS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+static FLUSHING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn begin_flushing_path(path: &str) {
+    let mut flushing = FLUSHING_PATHS.lock();
+    *flushing.entry(String::from(path)).or_insert(0) += 1;
+    FLUSHING_COUNT.store(flushing.len(), Ordering::Release);
+}
+
+fn end_flushing_path(path: &str) {
+    if FLUSHING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut flushing = FLUSHING_PATHS.lock();
+    if let Some(count) = flushing.get_mut(path) {
+        if *count <= 1 {
+            flushing.remove(path);
+        } else {
+            *count -= 1;
+        }
+        FLUSHING_COUNT.store(flushing.len(), Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn is_flushing_path(path: &str) -> bool {
+    if FLUSHING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    FLUSHING_PATHS.lock().contains_key(path)
+}
+
+#[inline]
+pub fn has_dirty_files() -> bool {
+    DIRTY_FILE_COUNT.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub fn has_dirty_path(path: &str) -> bool {
+    if !has_dirty_files() {
+        return false;
+    }
+    PAGE_CACHE.lock().files.contains_key(path)
+}
+
+#[inline]
+pub fn has_pending_write(path: &str) -> bool {
+    has_dirty_path(path) || is_flushing_path(path)
+}
+
+// ============================================================================
+// Layer 2: 64-Way Sharded Clean File Content Cache
+// ============================================================================
+
+struct CleanEntry {
+    bytes: Arc<Vec<u8>>,
+    tick: u64,
+    all_gen: u64,
+}
+
+struct CleanShard {
+    entries: BTreeMap<String, CleanEntry>,
+    tick: u64,
+}
+
+impl CleanShard {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+}
+
+static CLEAN_SHARDS: [AlignedMutex<CleanShard>; NUM_SHARDS] =
+    [const { AlignedMutex::new(CleanShard::new()) }; NUM_SHARDS];
+static CLEAN_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static CLEAN_EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static CLEAN_GEN: AtomicU64 = AtomicU64::new(1);
+static CLEAN_ALL_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Generation counter bumped whenever any clean file entry is invalidated by a
+/// filesystem mutation (write, truncate, unlink, rename, overwrite).
+/// Read hits and insertions do NOT bump this counter.
+#[inline]
+pub fn clean_generation() -> u64 {
+    CLEAN_GEN.load(Ordering::Acquire)
+}
+
+fn remove_clean_path(path: &str) {
+    let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+    if let Some(old) = shard.entries.remove(path) {
+        CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+    }
+}
+
+fn evict_clean_to_target(limit: usize, target: usize) {
+    if CLEAN_TOTAL_BYTES.load(Ordering::Relaxed) <= limit {
+        return;
+    }
+    let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
+    let mut empty_streak = 0usize;
+    while CLEAN_TOTAL_BYTES.load(Ordering::Relaxed) > target && empty_streak < NUM_SHARDS {
+        let idx = CLEAN_EVICT_CURSOR.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
+        let mut shard = CLEAN_SHARDS[idx].lock();
+        if shard.entries.is_empty() {
+            empty_streak += 1;
+            continue;
+        }
+        empty_streak = 0;
+        // Prefer evicting any stale-generation entries first, else oldest tick.
+        let victim = shard
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| (u8::from(e.all_gen == all_gen), e.tick))
+            .map(|(k, _)| k.clone());
+        if let Some(key) = victim {
+            if let Some(old) = shard.entries.remove(&key) {
+                CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Looks up an unmodified file's cached bytes without copying under lock.
+/// Returns `Some((bytes, clean_gen))` only if the file has no dirty extents
+/// and is not currently being flushed to disk.
+pub fn try_get_clean(path: &str) -> Option<(Arc<Vec<u8>>, u64)> {
+    if has_pending_write(path) {
+        return None;
+    }
+    let clean_epoch = CLEAN_GEN.load(Ordering::Acquire);
+    let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
+    let found = {
+        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+        let tick = shard.next_tick();
+        let stale = shard
+            .entries
+            .get(path)
+            .is_some_and(|e| e.all_gen != all_gen);
+        if stale {
+            if let Some(old) = shard.entries.remove(path) {
+                CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+            }
+            None
+        } else if let Some(entry) = shard.entries.get_mut(path) {
+            entry.tick = tick;
+            Some(Arc::clone(&entry.bytes))
+        } else {
+            None
+        }
+    };
+    let bytes = found?;
+    // Re-check dirty/flushing state after acquiring the Arc to close the concurrent-write window.
+    if has_pending_write(path) || CLEAN_GEN.load(Ordering::Acquire) != clean_epoch {
+        return None;
+    }
+    Some((bytes, clean_epoch))
+}
+
+/// Inserts clean file contents into the cache if no mutation occurred since
+/// `expected_clean_gen` was captured before reading from ext4.
+pub fn put_clean_if_gen(path: &str, bytes: Arc<Vec<u8>>, expected_clean_gen: u64) {
+    let len = bytes.len();
+    if len > CLEAN_FILE_MAX_BYTES {
+        return;
+    }
+    if CLEAN_GEN.load(Ordering::Acquire) != expected_clean_gen || has_pending_write(path) {
+        return;
+    }
+    let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
+    {
+        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+        if CLEAN_GEN.load(Ordering::Acquire) != expected_clean_gen || has_pending_write(path) {
+            return;
+        }
+        let tick = shard.next_tick();
+        if let Some(old) = shard.entries.insert(
+            String::from(path),
+            CleanEntry {
+                bytes,
+                tick,
+                all_gen,
+            },
+        ) {
+            CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+        }
+        CLEAN_TOTAL_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
+    evict_clean_to_target(CLEAN_CACHE_LIMIT, CLEAN_CACHE_TARGET);
+}
+
+// ============================================================================
+// Layer 3: 64-Way Sharded Stat (Metadata + Negative) & Directory Listing Cache
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachedFileKind {
+    Regular,
+    Directory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedStat {
+    pub kind: CachedFileKind,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatLookup {
+    /// Positive hit: resolved exact-case ext4 path and on-disk metadata.
+    Present { resolved: String, stat: CachedStat },
+    /// Authoritative negative hit: path does not exist (even case-insensitively).
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+struct StatEntry {
+    lookup: StatLookup,
+    tick: u64,
+    all_gen: u64,
+    neg_gen: u64,
+    /// True for `NotFound` entries and mixed-case aliases (`query != resolved`).
+    volatile_on_create: bool,
+}
+
+struct StatShard {
+    entries: BTreeMap<String, StatEntry>,
+    tick: u64,
+}
+
+impl StatShard {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn insert_bounded(&mut self, key: String, entry: StatEntry) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= STAT_PER_SHARD_LIMIT {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+struct DirEntrySet {
+    entries: Arc<Vec<CachedDirEntry>>,
+    tick: u64,
+    all_gen: u64,
+}
+
+struct DirShard {
+    entries: BTreeMap<String, DirEntrySet>,
+    tick: u64,
+}
+
+impl DirShard {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn insert_bounded(&mut self, key: String, entry: DirEntrySet) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= DIR_PER_SHARD_LIMIT {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+static STAT_SHARDS: [AlignedMutex<StatShard>; NUM_SHARDS] =
+    [const { AlignedMutex::new(StatShard::new()) }; NUM_SHARDS];
+static DIR_SHARDS: [AlignedMutex<DirShard>; NUM_SHARDS] =
+    [const { AlignedMutex::new(DirShard::new()) }; NUM_SHARDS];
+
+/// Monotonic generation bumped on any filesystem namespace/metadata mutation
+/// (used to reject cold ext4 lookups that raced with a concurrent mutation).
+static FS_META_GEN: AtomicU64 = AtomicU64::new(1);
+/// Generation invalidated on create/mkdir/unlink/rmdir/rename for negative & alias stats.
+static STAT_NEG_GEN: AtomicU64 = AtomicU64::new(1);
+/// Generation invalidated on directory rename to drop all moved subtree stats in O(1).
+static STAT_ALL_GEN: AtomicU64 = AtomicU64::new(1);
+/// Generation invalidated on directory rename to drop all moved subtree dir listings in O(1).
+static DIR_ALL_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn fs_meta_generation() -> u64 {
+    FS_META_GEN.load(Ordering::Acquire)
+}
+
+fn remove_stat_path(path: &str) {
+    STAT_SHARDS[shard_index(path)].lock().entries.remove(path);
+}
+
+fn remove_dir_path(path: &str) {
+    DIR_SHARDS[shard_index(path)].lock().entries.remove(path);
+}
+
+/// Looks up a cached directory listing for a resolved normalized directory path.
+pub fn get_dir(dir: &str) -> Option<Arc<Vec<CachedDirEntry>>> {
+    let all_gen = DIR_ALL_GEN.load(Ordering::Acquire);
+    let mut shard = DIR_SHARDS[shard_index(dir)].lock();
+    let tick = shard.next_tick();
+    let stale = shard
+        .entries
+        .get(dir)
+        .is_some_and(|e| e.all_gen != all_gen);
+    if stale {
+        shard.entries.remove(dir);
+        return None;
+    }
+    let entry = shard.entries.get_mut(dir)?;
+    entry.tick = tick;
+    Some(Arc::clone(&entry.entries))
+}
+
+/// Caches a complete directory listing AND populates child entries in the stat
+/// cache in one shot (skipping `.` and `..`), provided no filesystem mutation
+/// raced since `expected_meta_gen`.
+pub fn put_dir_and_child_stats(
+    dir: &str,
+    entries: Arc<Vec<CachedDirEntry>>,
+    expected_meta_gen: u64,
+) {
+    if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+        return;
+    }
+    let dir_all_gen = DIR_ALL_GEN.load(Ordering::Acquire);
+    let stat_all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
+    let stat_neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    {
+        let mut shard = DIR_SHARDS[shard_index(dir)].lock();
+        if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+            return;
+        }
+        let tick = shard.next_tick();
+        shard.insert_bounded(
+            String::from(dir),
+            DirEntrySet {
+                entries: Arc::clone(&entries),
+                tick,
+                all_gen: dir_all_gen,
+            },
+        );
+    }
+    // Populate child stat entries so immediate GetFileAttributes / CreateFile
+    // calls on directory children hit RAM without ext4 IPC.
+    for item in entries.iter() {
+        if item.name == "." || item.name == ".." {
+            continue;
+        }
+        if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+            return;
+        }
+        let full = join_child_path(dir, &item.name);
+        let stat = CachedStat {
+            kind: if item.is_dir {
+                CachedFileKind::Directory
+            } else {
+                CachedFileKind::Regular
+            },
+            size: item.size,
+        };
+        let mut shard = STAT_SHARDS[shard_index(&full)].lock();
+        if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+            return;
+        }
+        let tick = shard.next_tick();
+        shard.insert_bounded(
+            full.clone(),
+            StatEntry {
+                lookup: StatLookup::Present {
+                    resolved: full,
+                    stat,
+                },
+                tick,
+                all_gen: stat_all_gen,
+                neg_gen: stat_neg_gen,
+                volatile_on_create: false,
+            },
+        );
+    }
+}
+
+/// Looks up metadata (positive or authoritative negative) for a normalized path.
+/// Checks the stat shard first, then falls back to the parent directory's cached
+/// listing so missing probes (e.g. `.gitignore`, `.ignore`, `.rgignore`) and
+/// case-insensitive lookups in cached directories require zero ext4 IPC.
+pub fn lookup_stat(path: &str) -> Option<StatLookup> {
+    let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
+    let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    {
+        let mut shard = STAT_SHARDS[shard_index(path)].lock();
+        let valid = match shard.entries.get(path) {
+            Some(e) => e.all_gen == all_gen && (!e.volatile_on_create || e.neg_gen == neg_gen),
+            None => false,
+        };
+        if valid {
+            let tick = shard.next_tick();
+            if let Some(entry) = shard.entries.get_mut(path) {
+                entry.tick = tick;
+                return Some(entry.lookup.clone());
+            }
+        } else if shard.entries.contains_key(path) {
+            shard.entries.remove(path);
+        }
+    }
+
+    // Fallback: if the exact parent directory is cached in `DIR_SHARDS`, we have
+    // the authoritative list of every child inside it.
+    if path != "/" {
+        if let Some((parent_raw, leaf)) = path.rsplit_once('/') {
+            if !leaf.is_empty() && leaf != "." && leaf != ".." {
+                let parent = if parent_raw.is_empty() { "/" } else { parent_raw };
+                if let Some(dir_entries) = get_dir(parent) {
+                    let matched = dir_entries
+                        .iter()
+                        .find(|e| e.name == leaf)
+                        .or_else(|| dir_entries.iter().find(|e| e.name.eq_ignore_ascii_case(leaf)));
+                    return Some(match matched {
+                        Some(item) => StatLookup::Present {
+                            resolved: join_child_path(parent, &item.name),
+                            stat: CachedStat {
+                                kind: if item.is_dir {
+                                    CachedFileKind::Directory
+                                } else {
+                                    CachedFileKind::Regular
+                                },
+                                size: item.size,
+                            },
+                        },
+                        None => StatLookup::NotFound,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Inserts a positive stat result for `resolved` (and optional case-alias `query`),
+/// guarded by `expected_meta_gen`.
+pub fn put_stat_present(
+    query: &str,
+    resolved: &str,
+    stat: CachedStat,
+    expected_meta_gen: u64,
+) {
+    if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+        return;
+    }
+    let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
+    let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    {
+        let mut shard = STAT_SHARDS[shard_index(resolved)].lock();
+        if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+            return;
+        }
+        let tick = shard.next_tick();
+        shard.insert_bounded(
+            String::from(resolved),
+            StatEntry {
+                lookup: StatLookup::Present {
+                    resolved: String::from(resolved),
+                    stat,
+                },
+                tick,
+                all_gen,
+                neg_gen,
+                volatile_on_create: false,
+            },
+        );
+    }
+    if query != resolved {
+        let mut shard = STAT_SHARDS[shard_index(query)].lock();
+        if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+            return;
+        }
+        let tick = shard.next_tick();
+        shard.insert_bounded(
+            String::from(query),
+            StatEntry {
+                lookup: StatLookup::Present {
+                    resolved: String::from(resolved),
+                    stat,
+                },
+                tick,
+                all_gen,
+                neg_gen,
+                volatile_on_create: true,
+            },
+        );
+    }
+}
+
+/// Inserts an authoritative negative stat entry for `query`, guarded by `expected_meta_gen`.
+pub fn put_stat_not_found(query: &str, expected_meta_gen: u64) {
+    if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+        return;
+    }
+    let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
+    let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    let mut shard = STAT_SHARDS[shard_index(query)].lock();
+    if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
+        return;
+    }
+    let tick = shard.next_tick();
+    shard.insert_bounded(
+        String::from(query),
+        StatEntry {
+            lookup: StatLookup::NotFound,
+            tick,
+            all_gen,
+            neg_gen,
+            volatile_on_create: true,
+        },
+    );
+}
+
+// ============================================================================
+// Unified Public API (Coherent across Dirty, Clean, Stat, and Dir Caches)
+// ============================================================================
 
 pub fn stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> bool {
-    PAGE_CACHE.lock().stage_write(path, offset, data, base_size)
+    let over_limit = {
+        let mut inner = PAGE_CACHE.lock();
+        let over = inner.stage_write(path, offset, data, base_size);
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+        over
+    };
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    // Keep any clean base in CLEAN_SHARDS for coherent dirty-overlay reads and
+    // in-RAM patching on flush; `try_get_clean` refuses paths present in
+    // `PAGE_CACHE` or `FLUSHING_PATHS`, so clean readers can never see stale data.
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
+    over_limit
+}
+
+/// Serves a coherent read of a dirty file entirely from RAM when its clean
+/// on-disk base is present in `CLEAN_SHARDS` and no flush is in flight.
+pub fn try_read_dirty_from_clean_base(path: &str, offset: u64, dst: &mut [u8]) -> Option<usize> {
+    if is_flushing_path(path) {
+        return None;
+    }
+    let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
+    let base = {
+        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+        let tick = shard.next_tick();
+        let entry = shard.entries.get_mut(path)?;
+        if entry.all_gen != all_gen {
+            return None;
+        }
+        entry.tick = tick;
+        Arc::clone(&entry.bytes)
+    };
+    if is_flushing_path(path) {
+        return None;
+    }
+    let meta = read_meta(path);
+    let disk_size = base.len() as u64;
+    let effective_size = meta.logical_size.unwrap_or(disk_size);
+    if offset >= effective_size {
+        return Some(0);
+    }
+    let want = (effective_size - offset).min(dst.len() as u64) as usize;
+    let disk_valid_end = meta.disk_valid_limit.map_or(disk_size, |l| l.min(disk_size));
+    let copy_len = if offset < disk_valid_end {
+        ((disk_valid_end - offset) as usize).min(want)
+    } else {
+        0
+    };
+    if copy_len > 0 {
+        let s = offset as usize;
+        dst[..copy_len].copy_from_slice(&base[s..s + copy_len]);
+    }
+    if copy_len < want {
+        dst[copy_len..want].fill(0);
+    }
+    overlay_read(path, offset, &mut dst[..want]);
+    Some(want)
+}
+
+/// Commits a flushed `FlushPlan` into the clean cache if the file's clean base
+/// was already cached or the plan covers `0..final_disk_size` contiguously,
+/// avoiding redundant NVMe re-reads after `FlushFileBuffers`.
+pub fn on_file_flushed_with_plan(path: &str, mut plan: FlushPlan, final_disk_size: u64) {
+    let existing = {
+        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+        shard.entries.remove(path).map(|old| {
+            CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+            old
+        })
+    };
+    let raced = plan.start_clean_gen != 0
+        && CLEAN_GEN.load(Ordering::Acquire) != plan.start_clean_gen;
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
+    end_flushing_path(path);
+
+    if raced || has_pending_write(path) || final_disk_size > CLEAN_FILE_MAX_BYTES as u64 {
+        return;
+    }
+    let target_len = final_disk_size as usize;
+    let mut updated: Option<Vec<u8>> = if plan.runs.len() == 1
+        && plan.runs[0].0 == 0
+        && plan.runs[0].1.len() == target_len
+    {
+        Some(plan.runs.remove(0).1)
+    } else if let Some(old) = existing
+        && old.all_gen == CLEAN_ALL_GEN.load(Ordering::Acquire)
+    {
+        let mut buf = Arc::try_unwrap(old.bytes).unwrap_or_else(|arc| (*arc).clone());
+        if let Some(trunc) = plan.pre_truncate {
+            let t = (trunc as usize).min(target_len);
+            if buf.len() > t {
+                buf.truncate(t);
+            }
+        }
+        if buf.len() < target_len {
+            if buf.try_reserve_exact(target_len - buf.len()).is_err() {
+                return;
+            }
+            buf.resize(target_len, 0);
+        } else if buf.len() > target_len {
+            buf.truncate(target_len);
+        }
+        for (off, slice) in &plan.runs {
+            let start = *off as usize;
+            let end = start.saturating_add(slice.len());
+            if end <= buf.len() {
+                buf[start..end].copy_from_slice(slice);
+            }
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
+    if let Some(buf) = updated.take() {
+        let clean_gen = clean_generation();
+        let meta_gen = fs_meta_generation();
+        put_clean_if_gen(path, Arc::new(buf), clean_gen);
+        put_stat_present(
+            path,
+            path,
+            CachedStat {
+                kind: CachedFileKind::Regular,
+                size: final_disk_size,
+            },
+            meta_gen,
+        );
+    }
 }
 
 pub fn try_read_exact(path: &str, offset: u64, dst: &mut [u8]) -> bool {
+    if !has_dirty_files() {
+        return false;
+    }
     PAGE_CACHE.lock().try_read_exact(path, offset, dst)
 }
 
 pub fn read_meta(path: &str) -> ReadMeta {
+    if !has_dirty_files() {
+        return ReadMeta {
+            logical_size: None,
+            disk_valid_limit: None,
+        };
+    }
     PAGE_CACHE.lock().read_meta(path)
 }
 
 pub fn overlay_read(path: &str, offset: u64, dst: &mut [u8]) {
+    if !has_dirty_files() {
+        return;
+    }
     PAGE_CACHE.lock().overlay_read(path, offset, dst);
 }
 
 pub fn truncate(path: &str, new_size: u64) {
-    PAGE_CACHE.lock().truncate(path, new_size);
+    {
+        let mut inner = PAGE_CACHE.lock();
+        inner.truncate(path, new_size);
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+    }
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_clean_path(path);
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
 }
 
 pub fn effective_size(path: &str, fallback: u64) -> u64 {
+    if !has_dirty_files() {
+        return fallback;
+    }
     PAGE_CACHE.lock().effective_size(path, fallback)
 }
 
+/// Invalidates dirty, clean, stat, and parent directory state for an unlinked or
+/// directly overwritten file.
 pub fn discard(path: &str) {
-    PAGE_CACHE.lock().discard(path);
+    {
+        let mut inner = PAGE_CACHE.lock();
+        inner.discard(path);
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+    }
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_clean_path(path);
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
 }
 
-pub fn rename(src: &str, dst: &str) {
-    PAGE_CACHE.lock().rename(src, dst);
+/// Invalidates cached metadata and parent directory listing when a file is created.
+pub fn on_file_created(path: &str) {
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_clean_path(path);
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
+}
+
+/// Invalidates cached metadata and parent directory listing after a dirty flush
+/// commits (or aborts) new file bytes/size to ext4, releasing its in-flight flush guard.
+pub fn on_file_flushed(path: &str) {
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_clean_path(path);
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
+    end_flushing_path(path);
+}
+
+/// Invalidates negative stats and parent directory listing after creating a directory.
+pub fn on_dir_created(path: &str) {
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_stat_path(path);
+    remove_dir_path(parent_dir(path));
+}
+
+/// Invalidates stats and directory listings after removing a directory.
+pub fn on_rmdir(path: &str) {
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    remove_stat_path(path);
+    remove_dir_path(path);
+    remove_dir_path(parent_dir(path));
+}
+
+/// Updates dirty write-back cache and invalidates clean/stat/dir caches on rename.
+/// If `is_dir` is true (or unknown), bumps global subtree generations in O(1) so
+/// no descendant path under the renamed directory can serve stale cache entries.
+pub fn rename_entry(src: &str, dst: &str, is_dir: bool) {
+    {
+        let mut inner = PAGE_CACHE.lock();
+        inner.rename(src, dst);
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+    }
+    CLEAN_GEN.fetch_add(1, Ordering::Release);
+    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+    FS_META_GEN.fetch_add(1, Ordering::Release);
+    if is_dir {
+        CLEAN_ALL_GEN.fetch_add(1, Ordering::Release);
+        STAT_ALL_GEN.fetch_add(1, Ordering::Release);
+        DIR_ALL_GEN.fetch_add(1, Ordering::Release);
+    } else {
+        remove_clean_path(src);
+        remove_clean_path(dst);
+        remove_stat_path(src);
+        remove_stat_path(dst);
+        remove_dir_path(parent_dir(src));
+        remove_dir_path(parent_dir(dst));
+    }
 }
 
 pub fn take_flush(path: &str) -> Option<FlushPlan> {
-    PAGE_CACHE.lock().take_flush(path)
+    if !has_dirty_files() {
+        return None;
+    }
+    let mut plan = {
+        let mut inner = PAGE_CACHE.lock();
+        let plan = inner.take_flush(path);
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+        if plan.is_some() {
+            begin_flushing_path(path);
+        }
+        plan
+    };
+    if let Some(ref mut p) = plan {
+        p.start_clean_gen = CLEAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    }
+    plan
 }
 
 pub fn take_lru_victims() -> Vec<(String, FlushPlan)> {
-    PAGE_CACHE.lock().take_lru_victims()
+    if !has_dirty_files() {
+        return Vec::new();
+    }
+    let mut victims = {
+        let mut inner = PAGE_CACHE.lock();
+        let victims = inner.take_lru_victims();
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+        for (path, _) in &victims {
+            begin_flushing_path(path);
+        }
+        victims
+    };
+    if !victims.is_empty() {
+        let flush_gen = CLEAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        for (_, plan) in &mut victims {
+            plan.start_clean_gen = flush_gen;
+        }
+    }
+    victims
 }
 
 pub fn take_all_dirty() -> Vec<(String, FlushPlan)> {
-    PAGE_CACHE.lock().take_all_dirty()
+    if !has_dirty_files() {
+        return Vec::new();
+    }
+    let mut entries = {
+        let mut inner = PAGE_CACHE.lock();
+        let entries = inner.take_all_dirty();
+        DIRTY_FILE_COUNT.store(inner.files.len(), Ordering::Release);
+        for (path, _) in &entries {
+            begin_flushing_path(path);
+        }
+        entries
+    };
+    if !entries.is_empty() {
+        let flush_gen = CLEAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        for (_, plan) in &mut entries {
+            plan.start_clean_gen = flush_gen;
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn coalesces_adjacent_and_overlapping_writes() {
@@ -483,5 +1467,200 @@ mod tests {
         assert!(cache.try_read_exact("/db/wal_new", 0, &mut out));
         assert_eq!(&out, b"wal-bytes");
         assert_eq!(cache.total_dirty_bytes, 9);
+    }
+
+    #[test]
+    fn clean_cache_serves_hits_and_invalidates_on_write_and_truncate() {
+        let path = "/test_clean/file1.rs";
+        discard(path);
+        let clean_epoch = clean_generation();
+        put_clean_if_gen(path, Arc::new(b"fn main() {}".to_vec()), clean_epoch);
+        let (got, hit_gen) = try_get_clean(path).expect("clean hit");
+        assert_eq!(got.as_slice(), b"fn main() {}");
+        assert_eq!(hit_gen, clean_epoch);
+
+        // Writing invalidates clean cache and bumps clean_generation.
+        let _ = stage_write(path, 0, b"FN", 12);
+        assert!(try_get_clean(path).is_none());
+        assert_ne!(clean_generation(), clean_epoch);
+        // Inserting with stale generation or while dirty must be refused.
+        put_clean_if_gen(path, Arc::new(b"stale".to_vec()), clean_epoch);
+        put_clean_if_gen(path, Arc::new(b"stale".to_vec()), clean_generation());
+        assert!(try_get_clean(path).is_none());
+
+        // After flush/discard, clean cache can repopulate cleanly.
+        discard(path);
+        let gen2 = clean_generation();
+        put_clean_if_gen(path, Arc::new(b"fresh".to_vec()), gen2);
+        assert_eq!(try_get_clean(path).unwrap().0.as_slice(), b"fresh");
+
+        // Truncate invalidates clean cache.
+        truncate(path, 2);
+        assert!(try_get_clean(path).is_none());
+        discard(path);
+    }
+
+    #[test]
+    fn dir_cache_populates_child_stats_and_authoritative_negatives() {
+        let dir = "/test_dir_cache/proj";
+        on_rmdir(dir);
+        let meta_gen = fs_meta_generation();
+        let entries = Arc::new(vec![
+            CachedDirEntry {
+                name: String::from("."),
+                is_dir: true,
+                size: 4096,
+            },
+            CachedDirEntry {
+                name: String::from("lib.rs"),
+                is_dir: false,
+                size: 420,
+            },
+            CachedDirEntry {
+                name: String::from("SubDir"),
+                is_dir: true,
+                size: 4096,
+            },
+        ]);
+        put_dir_and_child_stats(dir, entries, meta_gen);
+
+        // Exact child stat hit.
+        assert_eq!(
+            lookup_stat("/test_dir_cache/proj/lib.rs"),
+            Some(StatLookup::Present {
+                resolved: String::from("/test_dir_cache/proj/lib.rs"),
+                stat: CachedStat {
+                    kind: CachedFileKind::Regular,
+                    size: 420,
+                },
+            })
+        );
+        // Case-insensitive lookup resolves through cached parent directory.
+        assert_eq!(
+            lookup_stat("/test_dir_cache/proj/SUBDIR"),
+            Some(StatLookup::Present {
+                resolved: String::from("/test_dir_cache/proj/SubDir"),
+                stat: CachedStat {
+                    kind: CachedFileKind::Directory,
+                    size: 4096,
+                },
+            })
+        );
+        // Missing ignore file in cached directory is an authoritative NotFound.
+        assert_eq!(
+            lookup_stat("/test_dir_cache/proj/.gitignore"),
+            Some(StatLookup::NotFound)
+        );
+
+        // Creating a new file invalidates parent dir cache & negative lookups.
+        on_file_created("/test_dir_cache/proj/.gitignore");
+        assert!(get_dir(dir).is_none());
+        assert_eq!(lookup_stat("/test_dir_cache/proj/.gitignore"), None);
+    }
+
+    #[test]
+    fn dir_rename_invalidates_descendant_clean_stat_and_dir_entries() {
+        let file = "/test_rename_tree/old/sub/a.txt";
+        let sub = "/test_rename_tree/old/sub";
+        let meta_gen = fs_meta_generation();
+        let clean_gen = clean_generation();
+        put_clean_if_gen(file, Arc::new(b"abc".to_vec()), clean_gen);
+        put_stat_present(
+            file,
+            file,
+            CachedStat {
+                kind: CachedFileKind::Regular,
+                size: 3,
+            },
+            meta_gen,
+        );
+        put_dir_and_child_stats(
+            sub,
+            Arc::new(vec![CachedDirEntry {
+                name: String::from("a.txt"),
+                is_dir: false,
+                size: 3,
+            }]),
+            meta_gen,
+        );
+        assert!(try_get_clean(file).is_some());
+        assert!(get_dir(sub).is_some());
+
+        rename_entry("/test_rename_tree/old", "/test_rename_tree/new", true);
+        assert!(try_get_clean(file).is_none());
+        assert!(get_dir(sub).is_none());
+        assert_eq!(lookup_stat(file), None);
+    }
+
+    #[test]
+    fn parent_dir_and_join_child_handle_root_and_nested_paths() {
+        assert_eq!(parent_dir("/"), "/");
+        assert_eq!(parent_dir("/foo"), "/");
+        assert_eq!(parent_dir("/foo/bar"), "/foo");
+        assert_eq!(parent_dir("/foo/bar/"), "/foo");
+        assert_eq!(join_child_path("/", "a"), "/a");
+        assert_eq!(join_child_path("/foo", "bar"), "/foo/bar");
+    }
+
+    #[test]
+    fn inflight_flush_blocks_clean_reads_and_stale_insertions_until_complete() {
+        let path = "/test_inflight/db.sqlite";
+        discard(path);
+        let gen0 = clean_generation();
+        put_clean_if_gen(path, Arc::new(b"old-data".to_vec()), gen0);
+        assert_eq!(try_get_clean(path).unwrap().0.as_slice(), b"old-data");
+
+        let _ = stage_write(path, 0, b"NEW-DATA", 8);
+        let plan = take_flush(path).expect("flush plan");
+        assert!(is_flushing_path(path));
+        // While flushing, clean lookups and stale insertions must be rejected.
+        assert!(try_get_clean(path).is_none());
+        let mid_gen = clean_generation();
+        put_clean_if_gen(path, Arc::new(b"stale-disk".to_vec()), mid_gen);
+        assert!(try_get_clean(path).is_none());
+        let mut tmp = [0u8; 8];
+        assert!(try_read_dirty_from_clean_base(path, 0, &mut tmp).is_none());
+
+        on_file_flushed_with_plan(path, plan, 8);
+        assert!(!is_flushing_path(path));
+        assert_eq!(try_get_clean(path).unwrap().0.as_slice(), b"NEW-DATA");
+        discard(path);
+    }
+
+    #[test]
+    fn write_and_truncate_invalidate_mixed_case_stat_aliases() {
+        let exact = "/test_alias/DataFile.Bin";
+        let alias = "/test_alias/datafile.bin";
+        discard(exact);
+        let meta_gen = fs_meta_generation();
+        put_stat_present(
+            alias,
+            exact,
+            CachedStat {
+                kind: CachedFileKind::Regular,
+                size: 4,
+            },
+            meta_gen,
+        );
+        assert!(lookup_stat(alias).is_some());
+
+        let _ = stage_write(exact, 0, b"01234567", 4);
+        assert_eq!(lookup_stat(alias), None);
+        assert_eq!(lookup_stat(exact), None);
+
+        let meta_gen2 = fs_meta_generation();
+        put_stat_present(
+            alias,
+            exact,
+            CachedStat {
+                kind: CachedFileKind::Regular,
+                size: 8,
+            },
+            meta_gen2,
+        );
+        assert!(lookup_stat(alias).is_some());
+        truncate(exact, 2);
+        assert_eq!(lookup_stat(alias), None);
+        discard(exact);
     }
 }

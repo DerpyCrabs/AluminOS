@@ -7,6 +7,7 @@ pub mod gdi;
 pub mod geekbench_abi;
 pub mod loader;
 pub mod pe;
+pub mod process;
 pub mod registry;
 pub mod seh;
 pub mod teb;

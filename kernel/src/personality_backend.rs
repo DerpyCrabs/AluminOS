@@ -493,6 +493,14 @@ mod production {
                 _ => None,
             }
         }
+        pub(crate) fn opened_is_dir(&self) -> Option<bool> {
+            match &self.resource {
+                Resource::Ext4(disk) => {
+                    Some(disk.file.opened_kind() == aluminos_native_services::FileKind::Directory)
+                }
+                _ => None,
+            }
+        }
     }
     impl Drop for OwnedFile {
         fn drop(&mut self) { let _mask = IrqMask::new(self.host); unsafe { ManuallyDrop::drop(&mut self.store); } }

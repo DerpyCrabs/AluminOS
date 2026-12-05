@@ -506,9 +506,9 @@ static FAST_OBJS: [FastSyncObj; FAST_SYNC_CAP] = [const { FastSyncObj::new() }; 
 static FAST_ALLOC_STATE: spin::Mutex<(usize, usize, u16)> = spin::Mutex::new((0, 0, 1));
 
 fn is_fast_sync_handle(handle: u64) -> bool {
-    (handle & 0xFFFF_FFFF_C000_0003) == FAST_SYNC_TAG
+    (handle & 0xFFFF_FFFF_FF00_0003) == FAST_SYNC_TAG
         && ((handle >> 2) & 0xFFF) < FAST_SYNC_CAP as u64
-        && ((handle >> 14) & 0xFFFF) != 0
+        && ((handle >> 14) & 0x3FF) != 0
 }
 
 fn fast_sync_lookup(handle: u64) -> Option<(usize, &'static FastSyncObj)> {
@@ -516,7 +516,7 @@ fn fast_sync_lookup(handle: u64) -> Option<(usize, &'static FastSyncObj)> {
         return None;
     }
     let hidx = ((handle >> 2) & 0xFFF) as usize;
-    let generation = ((handle >> 14) & 0xFFFF) as u32;
+    let generation = ((handle >> 14) & 0x3FF) as u32;
     let packed = FAST_HANDLES[hidx].load(Ordering::Acquire);
     if packed == 0 || (packed >> 32) as u32 != generation {
         return None;
@@ -555,7 +555,7 @@ fn fast_sync_alloc(kind: u8, initial_state: i64, max_count: i32) -> Option<u64> 
     }
     let hidx = hidx?;
     let g = *generation;
-    *generation = if g == 0xFFFF { 1 } else { g + 1 };
+    *generation = if g == 0x3FF { 1 } else { g + 1 };
     let obj = &FAST_OBJS[obj_idx];
     obj.waiters.lock().clear();
     obj.waiter_count.store(0, Ordering::Release);
@@ -586,7 +586,7 @@ fn fast_sync_duplicate(handle: u64) -> Option<u64> {
     }
     let hidx = hidx?;
     let g = *generation;
-    *generation = if g == 0xFFFF { 1 } else { g + 1 };
+    *generation = if g == 0x3FF { 1 } else { g + 1 };
     obj.refcount.fetch_add(1, Ordering::AcqRel);
     let packed = (u64::from(g) << 32) | ((obj_idx as u64) + 1);
     FAST_HANDLES[hidx].store(packed, Ordering::Release);
@@ -599,7 +599,7 @@ fn fast_sync_close(handle: u64) -> bool {
     }
     let _state = FAST_ALLOC_STATE.lock();
     let hidx = ((handle >> 2) & 0xFFF) as usize;
-    let generation = ((handle >> 14) & 0xFFFF) as u32;
+    let generation = ((handle >> 14) & 0x3FF) as u32;
     let packed = FAST_HANDLES[hidx].load(Ordering::Acquire);
     if packed == 0 || (packed >> 32) as u32 != generation {
         return false;
@@ -1327,9 +1327,411 @@ impl Drop for Ext4FileBuf {
     }
 }
 
+enum ReadFileBytes {
+    Cached(Arc<Vec<u8>>),
+    Owned(Ext4FileBuf),
+}
+
+impl core::ops::Deref for ReadFileBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Cached(bytes) => bytes,
+            Self::Owned(buf) => buf,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum MappingData {
+    ReadOnly {
+        bytes: Arc<Vec<u8>>,
+        len: usize,
+    },
+    Writable(Arc<spin::Mutex<Ext4FileBuf>>),
+}
+
+impl MappingData {
+    fn len(&self) -> usize {
+        match self {
+            Self::ReadOnly { len, .. } => *len,
+            Self::Writable(buf) => buf.lock().len(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct FileMappingObj {
     name: Option<String>,
-    data: Arc<spin::Mutex<Ext4FileBuf>>,
+    data: MappingData,
+}
+
+#[repr(align(64))]
+struct AlignedSpinMutex<T>(spin::Mutex<T>);
+
+impl<T> AlignedSpinMutex<T> {
+    const fn new(val: T) -> Self {
+        Self(spin::Mutex::new(val))
+    }
+
+    #[inline]
+    fn lock(&self) -> spin::MutexGuard<'_, T> {
+        self.0.lock()
+    }
+}
+
+const FAST_FILE_BASE: u64 = 0x1000_0000;
+const FAST_FILE_LIMIT: u64 = 0x2000_0000;
+const FAST_FILE_SHARDS_LEN: usize = 64;
+
+struct WinFileState {
+    path: String,
+    offset: u64,
+    readable: bool,
+    writable: bool,
+    is_dir: bool,
+    size: u64,
+    delete_on_close: bool,
+    has_open_read_file: bool,
+    disk_reads: u32,
+    open_handles: AtomicU32,
+    ram_data: Option<Vec<u8>>,
+    cached_clean: Option<(Arc<Vec<u8>>, u64)>,
+}
+
+impl WinFileState {
+    #[inline]
+    fn is_ram_backed(&self) -> bool {
+        self.ram_data.is_some()
+    }
+
+    fn ram_read(&self, offset: u64, dst: &mut [u8]) -> Option<usize> {
+        let data = self.ram_data.as_ref()?;
+        let start = usize::try_from(offset).ok()?;
+        if start >= data.len() || dst.is_empty() {
+            return Some(0);
+        }
+        let avail = (data.len() - start).min(dst.len());
+        dst[..avail].copy_from_slice(&data[start..start + avail]);
+        Some(avail)
+    }
+
+    fn ram_write(&mut self, offset: u64, src: &[u8]) -> Option<usize> {
+        let data = self.ram_data.as_mut()?;
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(src.len())?;
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(src);
+        self.size = data.len() as u64;
+        Some(src.len())
+    }
+
+    fn ram_truncate(&mut self, new_size: u64) -> bool {
+        let Some(data) = self.ram_data.as_mut() else {
+            return false;
+        };
+        let Ok(target) = usize::try_from(new_size) else {
+            return false;
+        };
+        data.resize(target, 0);
+        self.size = new_size;
+        true
+    }
+}
+
+static NEXT_FAST_FILE_HANDLE: AtomicU64 = AtomicU64::new(FAST_FILE_BASE);
+static FAST_FILE_SHARDS: [AlignedSpinMutex<BTreeMap<u64, Arc<spin::Mutex<WinFileState>>>>; FAST_FILE_SHARDS_LEN] =
+    [const { AlignedSpinMutex::new(BTreeMap::new()) }; FAST_FILE_SHARDS_LEN];
+
+#[inline]
+fn is_fast_file_handle(handle: u64) -> bool {
+    (FAST_FILE_BASE..FAST_FILE_LIMIT).contains(&handle)
+}
+
+#[inline]
+fn fast_file_shard(handle: u64) -> usize {
+    ((handle >> 2) as usize) & (FAST_FILE_SHARDS_LEN - 1)
+}
+
+fn alloc_fast_file_handle() -> Option<u64> {
+    let h = NEXT_FAST_FILE_HANDLE.fetch_add(4, Ordering::Relaxed);
+    if is_fast_file_handle(h) {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+fn fast_file_insert(state: WinFileState) -> Option<u64> {
+    let handle = alloc_fast_file_handle()?;
+    FAST_FILE_SHARDS[fast_file_shard(handle)]
+        .lock()
+        .insert(handle, Arc::new(spin::Mutex::new(state)));
+    Some(handle)
+}
+
+fn fast_file_get(handle: u64) -> Option<Arc<spin::Mutex<WinFileState>>> {
+    if !is_fast_file_handle(handle) {
+        return None;
+    }
+    FAST_FILE_SHARDS[fast_file_shard(handle)]
+        .lock()
+        .get(&handle)
+        .cloned()
+}
+
+fn fast_file_contains(handle: u64) -> bool {
+    if !is_fast_file_handle(handle) {
+        return false;
+    }
+    FAST_FILE_SHARDS[fast_file_shard(handle)]
+        .lock()
+        .contains_key(&handle)
+}
+
+fn fast_file_duplicate(src_handle: u64) -> Option<u64> {
+    let file_arc = fast_file_get(src_handle)?;
+    let new_h = alloc_fast_file_handle()?;
+    file_arc.lock().open_handles.fetch_add(1, Ordering::AcqRel);
+    FAST_FILE_SHARDS[fast_file_shard(new_h)]
+        .lock()
+        .insert(new_h, file_arc);
+    Some(new_h)
+}
+
+fn fast_file_remove(handle: u64) -> Option<Arc<spin::Mutex<WinFileState>>> {
+    if !is_fast_file_handle(handle) {
+        return None;
+    }
+    FAST_FILE_SHARDS[fast_file_shard(handle)]
+        .lock()
+        .remove(&handle)
+}
+
+fn fast_file_reset_all() {
+    for shard in &FAST_FILE_SHARDS {
+        shard.lock().clear();
+    }
+    // Keep NEXT_FAST_FILE_HANDLE monotonic across process lifecycles so stale
+    // per-CPU read-file cache entries on other cores can never alias a new handle.
+}
+
+const MAPPING_HANDLE_BASE: u64 = 0x2000_0000;
+const MAPPING_HANDLE_LIMIT: u64 = 0x3000_0000;
+const MAPPING_SHARDS_LEN: usize = 32;
+
+static MAPPING_SHARDS: [AlignedSpinMutex<BTreeMap<u64, FileMappingObj>>; MAPPING_SHARDS_LEN] =
+    [const { AlignedSpinMutex::new(BTreeMap::new()) }; MAPPING_SHARDS_LEN];
+static NAMED_MAPPINGS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MAPPED_VIEW_SHARDS: [AlignedSpinMutex<Vec<(u64, MappingData)>>; MAPPING_SHARDS_LEN] =
+    [const { AlignedSpinMutex::new(Vec::new()) }; MAPPING_SHARDS_LEN];
+static MAPPED_VIEWS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn is_mapping_handle(handle: u64) -> bool {
+    (MAPPING_HANDLE_BASE..MAPPING_HANDLE_LIMIT).contains(&handle)
+}
+
+#[inline]
+fn mapping_shard(handle: u64) -> usize {
+    (handle as usize) & (MAPPING_SHARDS_LEN - 1)
+}
+
+#[inline]
+fn view_shard(addr: u64) -> usize {
+    ((addr >> 6) as usize) & (MAPPING_SHARDS_LEN - 1)
+}
+
+fn mapping_insert(obj: FileMappingObj) -> u64 {
+    let is_named = obj.name.is_some();
+    let handle = NEXT_MAPPING_HANDLE.fetch_add(1, Ordering::Relaxed);
+    MAPPING_SHARDS[mapping_shard(handle)]
+        .lock()
+        .insert(handle, obj);
+    if is_named {
+        NAMED_MAPPINGS_COUNT.fetch_add(1, Ordering::Release);
+    }
+    handle
+}
+
+fn mapping_get(handle: u64) -> Option<FileMappingObj> {
+    if !is_mapping_handle(handle) {
+        return None;
+    }
+    MAPPING_SHARDS[mapping_shard(handle)]
+        .lock()
+        .get(&handle)
+        .cloned()
+}
+
+fn mapping_contains(handle: u64) -> bool {
+    if !is_mapping_handle(handle) {
+        return false;
+    }
+    MAPPING_SHARDS[mapping_shard(handle)]
+        .lock()
+        .contains_key(&handle)
+}
+
+fn mapping_remove(handle: u64) -> bool {
+    if !is_mapping_handle(handle) {
+        return false;
+    }
+    if let Some(old) = MAPPING_SHARDS[mapping_shard(handle)]
+        .lock()
+        .remove(&handle)
+    {
+        if old.name.is_some() {
+            NAMED_MAPPINGS_COUNT.fetch_sub(1, Ordering::Release);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn mapping_find_by_name(wanted: &str) -> Option<u64> {
+    if NAMED_MAPPINGS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for shard in &MAPPING_SHARDS {
+        let guard = shard.lock();
+        if let Some((&h, _)) = guard
+            .iter()
+            .find(|(_, m)| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
+        {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn mapping_reset_all() {
+    for shard in &MAPPING_SHARDS {
+        shard.lock().clear();
+    }
+    NAMED_MAPPINGS_COUNT.store(0, Ordering::Release);
+    for shard in &MAPPED_VIEW_SHARDS {
+        shard.lock().clear();
+    }
+    MAPPED_VIEWS_COUNT.store(0, Ordering::Release);
+    NEXT_MAPPING_HANDLE.store(MAPPING_HANDLE_BASE, Ordering::Release);
+}
+
+fn mapped_view_insert(addr: u64, data: MappingData) {
+    MAPPED_VIEW_SHARDS[view_shard(addr)]
+        .lock()
+        .push((addr, data));
+    MAPPED_VIEWS_COUNT.fetch_add(1, Ordering::Release);
+}
+
+fn mapped_view_remove(addr: u64) {
+    if MAPPED_VIEWS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut shard = MAPPED_VIEW_SHARDS[view_shard(addr)].lock();
+    if let Some(pos) = shard.iter().position(|&(base, _)| base == addr) {
+        shard.swap_remove(pos);
+        MAPPED_VIEWS_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn mapped_view_query(addr: u64) -> Option<(u64, u64, u32)> {
+    if MAPPED_VIEWS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for shard in &MAPPED_VIEW_SHARDS {
+        let guard = shard.lock();
+        for (view_base, data) in guard.iter() {
+            let view_len = data.len() as u64;
+            let aligned_len = view_len.next_multiple_of(PAGE_BYTES).max(PAGE_BYTES);
+            if addr >= *view_base && addr < view_base.saturating_add(aligned_len) {
+                let prot = match data {
+                    MappingData::ReadOnly { .. } => PAGE_READONLY,
+                    MappingData::Writable(_) => PAGE_READWRITE,
+                };
+                return Some((*view_base, aligned_len, prot));
+            }
+        }
+    }
+    None
+}
+
+const SEARCH_HANDLE_BASE: u64 = 0x7ffe_0000_0000;
+const SEARCH_SHARDS_LEN: usize = 32;
+
+struct SearchState {
+    dir: String,
+    entries: Arc<Vec<crate::win64_page_cache::CachedDirEntry>>,
+    index: usize,
+    pattern: Option<String>,
+}
+
+static NEXT_SEARCH_HANDLE: AtomicU64 = AtomicU64::new(SEARCH_HANDLE_BASE);
+static SEARCH_SHARDS: [AlignedSpinMutex<BTreeMap<u64, SearchState>>; SEARCH_SHARDS_LEN] =
+    [const { AlignedSpinMutex::new(BTreeMap::new()) }; SEARCH_SHARDS_LEN];
+
+fn search_insert(state: SearchState) -> Option<u64> {
+    let handle = NEXT_SEARCH_HANDLE.fetch_add(1, Ordering::Relaxed);
+    SEARCH_SHARDS[(handle as usize) & (SEARCH_SHARDS_LEN - 1)]
+        .lock()
+        .insert(handle, state);
+    Some(handle)
+}
+
+fn search_next(handle: u64) -> Option<(String, u32, u64)> {
+    let mut shard = SEARCH_SHARDS[(handle as usize) & (SEARCH_SHARDS_LEN - 1)].lock();
+    let state = shard.get_mut(&handle)?;
+    while state.index < state.entries.len() {
+        let idx = state.index;
+        state.index += 1;
+        let item = &state.entries[idx];
+        if let Some(ref pat) = state.pattern {
+            if !crate::win64_cp2077::matches_filename(pat, &item.name) {
+                continue;
+            }
+        }
+        let attr = if item.is_dir { 0x10 } else { 0x80 };
+        let len = if item.is_dir || !crate::win64_page_cache::has_dirty_files() {
+            item.size
+        } else {
+            let full = crate::win64_page_cache::join_child_path(&state.dir, &item.name);
+            crate::win64_page_cache::effective_size(&full, item.size)
+        };
+        return Some((item.name.clone(), attr, len));
+    }
+    None
+}
+
+fn search_close(handle: u64) -> bool {
+    SEARCH_SHARDS[(handle as usize) & (SEARCH_SHARDS_LEN - 1)]
+        .lock()
+        .remove(&handle)
+        .is_some()
+}
+
+fn search_reset_all() {
+    for shard in &SEARCH_SHARDS {
+        shard.lock().clear();
+    }
+    NEXT_SEARCH_HANDLE.store(SEARCH_HANDLE_BASE, Ordering::Release);
+}
+
+static CURRENT_DIR: spin::Mutex<Option<Arc<String>>> = spin::Mutex::new(None);
+
+fn get_current_dir() -> Arc<String> {
+    CURRENT_DIR
+        .lock()
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(String::from(r"C:\")))
+}
+
+fn set_current_dir_shared(dir: String) {
+    *CURRENT_DIR.lock() = Some(Arc::new(dir));
 }
 
 struct WorkerTlsState {
@@ -1390,13 +1792,8 @@ struct Win64Process {
     suspended_starts: SuspendedStarts,
     module_tls: Vec<ModuleTlsTemplate>,
     next_tls_slot: usize,
-    mappings: BTreeMap<u64, FileMappingObj>,
-    mapped_views: Vec<(u64, Arc<spin::Mutex<Ext4FileBuf>>)>,
-    current_dir: String,
     exe_path: String,
     exe_dir: String,
-    searches: BTreeMap<u64, alloc::vec::IntoIter<(String,u32,u64)>>,
-    next_search: u64,
     std_handles: [u64;3],
     error_mode: u32,
     socket_errors: BTreeMap<u32,i32>,
@@ -2112,7 +2509,9 @@ pub(crate) fn read_ext4_file_opt(path: &str) -> Option<Vec<u8>> {
         .ok()
         .and_then(|b| resolve_ext4_path(b, &norm))
         .unwrap_or(norm);
-    let _ = flush_page_cache_path(&resolved);
+    if crate::win64_page_cache::has_dirty_path(&resolved) {
+        let _ = flush_page_cache_path(&resolved);
+    }
     read_ext4_file(&resolved).ok()
 }
 
@@ -2122,6 +2521,7 @@ pub(crate) fn write_ext4_file_opt(path: &str, data: &[u8]) -> bool {
     };
     let norm = resolve_ext4_for_open(backend, &normalize_win_path(path), true);
     crate::win64_page_cache::discard(&norm);
+    evict_open_read_files_for_path(&norm);
     let options = OpenOptions {
         access: FileAccess::ReadWrite,
         create: true,
@@ -2157,6 +2557,7 @@ pub(crate) fn write_ext4_file_opt(path: &str, data: &[u8]) -> bool {
         }
         off += res.bytes;
     }
+    crate::win64_page_cache::on_file_flushed(&norm);
     true
 }
 
@@ -2534,16 +2935,30 @@ fn read_options() -> OpenOptions {
 
 
 fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
+    if let Some((cached, _)) = crate::win64_page_cache::try_get_clean(path) {
+        return Ok(cached.as_ref().clone());
+    }
     let backend = get_backend()?;
+    let pre_clean_gen = crate::win64_page_cache::clean_generation();
+    let pre_meta_gen = crate::win64_page_cache::fs_meta_generation();
     let handle = backend
         .open(path.as_bytes(), read_options())
         .map_err(|_| "ext4-open-failed")?;
     let mut bytes = Vec::new();
-    if let Ok(metadata) = backend.metadata(&handle) {
+    let meta = backend.metadata(&handle).ok();
+    if let Some(metadata) = meta {
         if metadata.length > MAX_FILE_BYTES as u64 {
             return Err("pe-too-large");
         }
-        bytes.try_reserve_exact(metadata.length as usize).map_err(|_| "pe-buffer-alloc-failed")?;
+        bytes
+            .try_reserve_exact(metadata.length as usize)
+            .map_err(|_| "pe-buffer-alloc-failed")?;
+        crate::win64_page_cache::put_stat_present(
+            path,
+            path,
+            cached_stat_from_meta(&metadata),
+            pre_meta_gen,
+        );
     }
     let mut offset = 0u64;
     let mut chunk = vec![0u8; 1024 * 1024];
@@ -2560,6 +2975,13 @@ fn read_ext4_file(path: &str) -> Result<Vec<u8>, &'static str> {
         bytes.try_reserve(got).map_err(|_| "pe-buffer-alloc-failed")?;
         bytes.extend_from_slice(&chunk[..got]);
         offset += got as u64;
+    }
+    if bytes.len() <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES {
+        let mut copy_buf = Vec::new();
+        if copy_buf.try_reserve_exact(bytes.len()).is_ok() {
+            copy_buf.extend_from_slice(&bytes);
+            crate::win64_page_cache::put_clean_if_gen(path, Arc::new(copy_buf), pre_clean_gen);
+        }
     }
     Ok(bytes)
 }
@@ -2580,16 +3002,47 @@ fn read_ext4_exact(
     Ok(())
 }
 
-fn read_ext4_file_mapped(path: &str) -> Result<Ext4FileBuf, &'static str> {
+fn read_ext4_file_mapped(path: &str) -> Result<ReadFileBytes, &'static str> {
+    if let Some((cached, _)) = crate::win64_page_cache::try_get_clean(path) {
+        return Ok(ReadFileBytes::Cached(cached));
+    }
     let backend = get_backend()?;
-    let handle = backend.open(path.as_bytes(), read_options()).map_err(|_| "ext4-open-failed")?;
-    let metadata = backend.metadata(&handle).map_err(|_| "ext4-metadata-failed")?;
+    let pre_clean_gen = crate::win64_page_cache::clean_generation();
+    let pre_meta_gen = crate::win64_page_cache::fs_meta_generation();
+    let handle = backend
+        .open(path.as_bytes(), read_options())
+        .map_err(|_| "ext4-open-failed")?;
+    let metadata = backend
+        .metadata(&handle)
+        .map_err(|_| "ext4-metadata-failed")?;
+    crate::win64_page_cache::put_stat_present(
+        path,
+        path,
+        cached_stat_from_meta(&metadata),
+        pre_meta_gen,
+    );
     let len = usize::try_from(metadata.length).map_err(|_| "pe-too-large")?;
+    if len <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES {
+        let mut heap_bytes = Vec::new();
+        if heap_bytes.try_reserve_exact(len).is_ok() {
+            heap_bytes.resize(len, 0);
+            read_ext4_exact(&mut heap_bytes, |offset, dst| {
+                backend
+                    .read_at(&handle, offset, dst)
+                    .map_err(|_| "ext4-read-failed")
+            })?;
+            let arc = Arc::new(heap_bytes);
+            crate::win64_page_cache::put_clean_if_gen(path, Arc::clone(&arc), pre_clean_gen);
+            return Ok(ReadFileBytes::Cached(arc));
+        }
+    }
     let mut bytes = Ext4FileBuf::zeroed(len)?;
     read_ext4_exact(&mut bytes, |offset, dst| {
-        backend.read_at(&handle, offset, dst).map_err(|_| "ext4-read-failed")
+        backend
+            .read_at(&handle, offset, dst)
+            .map_err(|_| "ext4-read-failed")
     })?;
-    Ok(bytes)
+    Ok(ReadFileBytes::Owned(bytes))
 }
 
 fn access_from_section(access: SectionAccess) -> ReservationAccess {
@@ -2768,7 +3221,7 @@ fn canonical_dll_basename(dll_name: &str) -> String {
     lower
 }
 
-fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, Ext4FileBuf)> {
+fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileBytes)> {
     let base = dll_name
         .rsplit(|c| c == '\\' || c == '/')
         .next()
@@ -2814,9 +3267,13 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, Ext4FileB
     }
     let backend = get_backend().ok();
     for cand in candidates {
-        let resolved = backend
-            .and_then(|b| resolve_ext4_path(b, &cand))
-            .unwrap_or(cand);
+        let Some((resolved, stat)) = backend.and_then(|b| resolve_ext4_path_with_stat(b, &cand))
+        else {
+            continue;
+        };
+        if stat.kind == crate::win64_page_cache::CachedFileKind::Directory {
+            continue;
+        }
         if let Ok(bytes) = read_ext4_file_mapped(&resolved) {
             return Some((resolved, bytes));
         }
@@ -3432,13 +3889,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         module_tls: Vec::new(),
         // Reserve TLS slot 0 for the main executable (MSVC EXE code hardcodes [gs:0x58][0]).
         next_tls_slot: 1,
-        mappings: BTreeMap::new(),
-        mapped_views: Vec::new(),
-        current_dir: alloc::format!("C:{}", exe_dir.replace('/', "\\")),
         exe_path: String::from(path),
-        exe_dir,
-        searches: BTreeMap::new(),
-        next_search: 0x7ffe_0000_0000,
+        exe_dir: exe_dir.clone(),
         std_handles: [CONSOLE_STDIN_HANDLE,CONSOLE_STDOUT_HANDLE,CONSOLE_STDERR_HANDLE],
         error_mode: 0,
         socket_errors: BTreeMap::new(),
@@ -3484,6 +3936,10 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         w.store(0, Ordering::Release);
     }
     fast_sync_reset_all();
+    fast_file_reset_all();
+    mapping_reset_all();
+    search_reset_all();
+    set_current_dir_shared(alloc::format!("C:{}", exe_dir.replace('/', "\\")));
     *SYNC_ENGINE.lock() = Some(NtSyncEngine::new());
     if let Some(ref stdin_path) = stdin_redirect {
         let h = open_win32_file_with_flags(teb_va, stdin_path, 0x8000_0000, 3, 0);
@@ -3539,6 +3995,9 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                 }
                 clear_pf_handler();
                 clear_seh_handlers();
+                fast_file_reset_all();
+                mapping_reset_all();
+                search_reset_all();
                 *SYNC_ENGINE.lock() = None;
                 while VA_CACHE_SCRUB_IN_FLIGHT.load(Ordering::Acquire) {
         core::hint::spin_loop();
@@ -3573,6 +4032,9 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
                 }
                 clear_pf_handler();
                 clear_seh_handlers();
+                fast_file_reset_all();
+                mapping_reset_all();
+                search_reset_all();
                 *SYNC_ENGINE.lock() = None;
                 if let Some(p) = finished {
                     p.retire_all(env.host);
@@ -3774,6 +4236,10 @@ fn retire_process(env: &HostEnv) {
     clear_pf_handler();
     clear_seh_handlers();
     fast_sync_reset_all();
+    fast_file_reset_all();
+    mapping_reset_all();
+    search_reset_all();
+    set_current_dir_shared(String::from(r"C:\"));
     *SYNC_ENGINE.lock() = None;
     TID_TOKENS.lock().clear();
     CV_WAITERS_MAP.lock().clear();
@@ -4791,36 +5257,102 @@ fn combine_win_paths(base: &str, more: &str) -> String {
     canonicalize_win_path(&joined)
 }
 
+fn is_abs_win_path(raw: &str) -> bool {
+    let mut trimmed = raw.trim_matches('\0');
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        trimmed = rest;
+    } else if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        trimmed = rest;
+    }
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        trimmed = &trimmed[2..];
+    }
+    trimmed.starts_with('/') || trimmed.starts_with('\\')
+}
+
 fn normalize_win_path(raw: &str) -> String {
-    let cwd = ACTIVE
-        .lock()
-        .as_ref()
-        .map(|p| p.current_dir.clone())
-        .unwrap_or_else(|| String::from("/native/win64"));
+    if is_abs_win_path(raw) {
+        return normalize_win_path_with_cwd(raw, "");
+    }
+    let cwd = get_current_dir();
     normalize_win_path_with_cwd(raw, &cwd)
 }
 
-fn resolve_ext4_path(backend: &Backend, normalized: &str) -> Option<String> {
-    use aluminos_native_services::DirectorySnapshot;
-    if backend.path_metadata(normalized.as_bytes(), true).is_ok() {
-        return Some(String::from(normalized));
+fn cached_stat_from_meta(meta: &aluminos_native_services::Metadata) -> crate::win64_page_cache::CachedStat {
+    crate::win64_page_cache::CachedStat {
+        kind: if meta.kind == aluminos_native_services::FileKind::Directory {
+            crate::win64_page_cache::CachedFileKind::Directory
+        } else {
+            crate::win64_page_cache::CachedFileKind::Regular
+        },
+        size: meta.length,
     }
+}
+
+fn resolve_ext4_path_with_stat(
+    backend: &Backend,
+    normalized: &str,
+) -> Option<(String, crate::win64_page_cache::CachedStat)> {
+    use aluminos_native_services::DirectorySnapshot;
+    use crate::win64_page_cache::{StatLookup, fs_meta_generation, lookup_stat, put_stat_not_found, put_stat_present};
+
+    match lookup_stat(normalized) {
+        Some(StatLookup::Present { resolved, stat }) => return Some((resolved, stat)),
+        Some(StatLookup::NotFound) => return None,
+        None => {}
+    }
+
+    let meta_gen = fs_meta_generation();
+    if let Ok(meta) = backend.path_metadata(normalized.as_bytes(), true) {
+        let stat = cached_stat_from_meta(&meta);
+        put_stat_present(normalized, normalized, stat, meta_gen);
+        return Some((String::from(normalized), stat));
+    }
+
     let mut cur = String::new();
+    let mut last_stat = None;
     for seg in normalized.split('/').filter(|s| !s.is_empty()) {
         let exact = if cur.is_empty() {
             alloc::format!("/{seg}")
         } else {
             alloc::format!("{cur}/{seg}")
         };
-        if backend.path_metadata(exact.as_bytes(), true).is_ok() {
+        match lookup_stat(&exact) {
+            Some(StatLookup::Present { resolved, stat }) => {
+                cur = resolved;
+                last_stat = Some(stat);
+                continue;
+            }
+            Some(StatLookup::NotFound) => {
+                put_stat_not_found(normalized, meta_gen);
+                return None;
+            }
+            None => {}
+        }
+        if let Ok(meta) = backend.path_metadata(exact.as_bytes(), true) {
+            let stat = cached_stat_from_meta(&meta);
+            put_stat_present(&exact, &exact, stat, meta_gen);
             cur = exact;
+            last_stat = Some(stat);
             continue;
         }
         let parent = if cur.is_empty() { "/" } else { cur.as_str() };
         let mut dir_opts = read_options();
         dir_opts.directory = true;
-        let dir = backend.open(parent.as_bytes(), dir_opts).ok()?;
-        let listing = backend.snapshot_directory(&dir).ok()?;
+        let dir = match backend.open(parent.as_bytes(), dir_opts) {
+            Ok(d) => d,
+            Err(aluminos_native_services::Error::Missing) => {
+                put_stat_not_found(normalized, meta_gen);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let Ok(listing) = backend.snapshot_directory(&dir) else {
+            return None;
+        };
         let mut matched: Option<String> = None;
         for index in 0..listing.len() {
             let Some(item) = listing.entry(index) else {
@@ -4834,15 +5366,37 @@ fn resolve_ext4_path(backend: &Backend, normalized: &str) -> Option<String> {
                 break;
             }
         }
-        let actual = matched?;
+        let Some(actual) = matched else {
+            put_stat_not_found(normalized, meta_gen);
+            return None;
+        };
         cur.push('/');
         cur.push_str(&actual);
+        last_stat = None;
     }
-    if cur.is_empty() {
-        Some(String::from("/"))
+
+    let final_path = if cur.is_empty() {
+        String::from("/")
     } else {
-        Some(cur)
-    }
+        cur
+    };
+    let stat = match last_stat {
+        Some(s) => s,
+        None => match backend.path_metadata(final_path.as_bytes(), true) {
+            Ok(meta) => cached_stat_from_meta(&meta),
+            Err(aluminos_native_services::Error::Missing) => {
+                put_stat_not_found(normalized, meta_gen);
+                return None;
+            }
+            Err(_) => return None,
+        },
+    };
+    put_stat_present(normalized, &final_path, stat, meta_gen);
+    Some((final_path, stat))
+}
+
+fn resolve_ext4_path(backend: &Backend, normalized: &str) -> Option<String> {
+    resolve_ext4_path_with_stat(backend, normalized).map(|(p, _)| p)
 }
 
 fn resolve_ext4_for_open(backend: &Backend, normalized: &str, create: bool) -> String {
@@ -4875,7 +5429,9 @@ fn ensure_dir_tree(backend: &Backend, dir: &str) -> bool {
         cur.push('/');
         cur.push_str(seg);
         if backend.path_metadata(cur.as_bytes(), true).is_err() {
-            let _ = backend.create_directory(cur.as_bytes(), perms);
+            if backend.create_directory(cur.as_bytes(), perms).is_ok() {
+                crate::win64_page_cache::on_dir_created(&cur);
+            }
         }
     }
     cur.is_empty()
@@ -4942,11 +5498,21 @@ fn open_win32_file_with_flags(
     // temp files, compiler scratch files) live in RAM and vanish on CloseHandle
     // without round-tripping through synchronous disk I/O.
     if delete_on_close && (matches!(disp, 1 | 2) || (disp == 4 && temporary)) {
-        let handle = SYNC_ENGINE
-            .lock()
-            .as_mut()
-            .and_then(|s| s.open_ram_file(initial_norm, readable || write_mode, true))
-            .unwrap_or(INVALID_HANDLE_VALUE);
+        let handle = fast_file_insert(WinFileState {
+            path: initial_norm,
+            offset: 0,
+            readable: readable || write_mode,
+            writable: true,
+            is_dir: false,
+            size: 0,
+            delete_on_close: true,
+            has_open_read_file: false,
+            disk_reads: 0,
+            open_handles: AtomicU32::new(1),
+            ram_data: Some(Vec::new()),
+            cached_clean: None,
+        })
+        .unwrap_or(INVALID_HANDLE_VALUE);
         win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
         return handle;
     }
@@ -4954,107 +5520,206 @@ fn open_win32_file_with_flags(
         win32_set_last_error_teb(teb, 2);
         return INVALID_HANDLE_VALUE;
     };
-    let access = match (readable, write_mode) {
-        (true, true) => FileAccess::ReadWrite,
-        (false, true) => FileAccess::Write,
-        _ => FileAccess::Read,
-    };
-    let (norm, file) = if !write_mode {
-        // Fast path for read-only existing files: page cache handles coherency
-        // without forcing disk flushes on open.
-        if let Ok(f) = backend.open(initial_norm.as_bytes(), read_options()) {
-            (initial_norm, f)
-        } else {
-            let norm = resolve_ext4_for_open(backend, &initial_norm, false);
-            let is_existing_dir = backend
-                .path_metadata(norm.as_bytes(), true)
-                .is_ok_and(|m| m.kind == aluminos_native_services::FileKind::Directory);
-            let mut opts = read_options();
-            opts.directory = is_existing_dir;
-            let Ok(f) = backend.open(norm.as_bytes(), opts) else {
+    if !write_mode {
+        use crate::win64_page_cache::{CachedFileKind, CachedStat, StatLookup};
+        match crate::win64_page_cache::lookup_stat(&initial_norm) {
+            Some(StatLookup::NotFound) => {
                 win32_set_last_error_teb(teb, 2);
                 return INVALID_HANDLE_VALUE;
-            };
-            (norm, f)
+            }
+            Some(StatLookup::Present { resolved, stat }) => {
+                let is_dir = stat.kind == CachedFileKind::Directory;
+                let size = if is_dir {
+                    stat.size
+                } else {
+                    crate::win64_page_cache::effective_size(&resolved, stat.size)
+                };
+                let handle = fast_file_insert(WinFileState {
+                    path: resolved,
+                    offset: 0,
+                    readable,
+                    writable: false,
+                    is_dir,
+                    size,
+                    delete_on_close,
+                    has_open_read_file: false,
+                    disk_reads: 0,
+                    open_handles: AtomicU32::new(1),
+                    ram_data: None,
+                    cached_clean: None,
+                })
+                .unwrap_or(INVALID_HANDLE_VALUE);
+                win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
+                return handle;
+            }
+            None => {}
         }
-    } else {
-        let norm = resolve_ext4_for_open(backend, &initial_norm, create);
-        // Defer truncation into the OS write-back page cache so overwriting or
-        // recreating temp/journal files avoids synchronous JBD2 barriers.
-        let options = OpenOptions {
-            access,
-            create,
-            exclusive,
-            truncate: false,
-            directory: false,
-            follow_links: true,
-            permissions: CreationPermissions::from(NativePermissions {
-                read: true,
-                write: true,
-                execute: false,
-            }),
+        let meta_gen = crate::win64_page_cache::fs_meta_generation();
+        if let Ok(f) = backend.open(initial_norm.as_bytes(), read_options()) {
+            let is_dir = f.opened_is_dir().unwrap_or_else(|| {
+                backend
+                    .metadata(&f)
+                    .is_ok_and(|m| m.kind == aluminos_native_services::FileKind::Directory)
+            });
+            let disk_size = f
+                .opened_size()
+                .unwrap_or_else(|| backend.metadata(&f).map_or(0, |m| m.length));
+            crate::win64_page_cache::put_stat_present(
+                &initial_norm,
+                &initial_norm,
+                CachedStat {
+                    kind: if is_dir {
+                        CachedFileKind::Directory
+                    } else {
+                        CachedFileKind::Regular
+                    },
+                    size: disk_size,
+                },
+                meta_gen,
+            );
+            let size = if is_dir {
+                disk_size
+            } else {
+                crate::win64_page_cache::effective_size(&initial_norm, disk_size)
+            };
+            let handle = fast_file_insert(WinFileState {
+                path: initial_norm.clone(),
+                offset: 0,
+                readable,
+                writable: false,
+                is_dir,
+                size,
+                delete_on_close,
+                has_open_read_file: !is_dir,
+                disk_reads: 0,
+                open_handles: AtomicU32::new(1),
+                ram_data: None,
+                cached_clean: None,
+            })
+            .unwrap_or(INVALID_HANDLE_VALUE);
+            if handle != INVALID_HANDLE_VALUE && !is_dir {
+                cache_open_read_file(handle, initial_norm, f);
+            } else {
+                drop(f);
+            }
+            win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
+            return handle;
+        }
+        let Some((norm, stat)) = resolve_ext4_path_with_stat(backend, &initial_norm) else {
+            win32_set_last_error_teb(teb, 2);
+            return INVALID_HANDLE_VALUE;
         };
-        let file = match backend.open(norm.as_bytes(), options) {
-            Ok(f) => f,
-            Err(_) if create => {
-                ensure_parent_dirs(backend, &norm);
-                let Ok(f) = backend.open(norm.as_bytes(), options) else {
+        let is_dir = stat.kind == CachedFileKind::Directory;
+        let size = if is_dir {
+            stat.size
+        } else {
+            crate::win64_page_cache::effective_size(&norm, stat.size)
+        };
+        let handle = fast_file_insert(WinFileState {
+            path: norm,
+            offset: 0,
+            readable,
+            writable: false,
+            is_dir,
+            size,
+            delete_on_close,
+            has_open_read_file: false,
+            disk_reads: 0,
+            open_handles: AtomicU32::new(1),
+            ram_data: None,
+            cached_clean: None,
+        })
+        .unwrap_or(INVALID_HANDLE_VALUE);
+        win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
+        return handle;
+    }
+
+    let access = if readable {
+        FileAccess::ReadWrite
+    } else {
+        FileAccess::Write
+    };
+    let norm = resolve_ext4_for_open(backend, &initial_norm, create);
+    // Defer truncation into the OS write-back page cache so overwriting or
+    // recreating temp/journal files avoids synchronous JBD2 barriers.
+    let options = OpenOptions {
+        access,
+        create,
+        exclusive,
+        truncate: false,
+        directory: false,
+        follow_links: true,
+        permissions: CreationPermissions::from(NativePermissions {
+            read: true,
+            write: true,
+            execute: false,
+        }),
+    };
+    let file = match backend.open(norm.as_bytes(), options) {
+        Ok(f) => f,
+        Err(aluminos_native_services::Error::AlreadyExists) => {
+            win32_set_last_error_teb(teb, 80); // ERROR_FILE_EXISTS
+            return INVALID_HANDLE_VALUE;
+        }
+        Err(_) if create => {
+            ensure_parent_dirs(backend, &norm);
+            match backend.open(norm.as_bytes(), options) {
+                Ok(f) => f,
+                Err(aluminos_native_services::Error::AlreadyExists) => {
+                    win32_set_last_error_teb(teb, 80); // ERROR_FILE_EXISTS
+                    return INVALID_HANDLE_VALUE;
+                }
+                Err(_) => {
                     win32_set_last_error_teb(teb, 2);
                     return INVALID_HANDLE_VALUE;
-                };
-                f
+                }
             }
-            Err(_) => {
-                win32_set_last_error_teb(teb, 2);
-                return INVALID_HANDLE_VALUE;
-            }
-        };
-        (norm, file)
+        }
+        Err(_) => {
+            win32_set_last_error_teb(teb, 2);
+            return INVALID_HANDLE_VALUE;
+        }
     };
-    if create
-        && (norm.contains("benchmark")
+    if create {
+        crate::win64_page_cache::on_file_created(&norm);
+        if norm.contains("benchmark")
             || norm.contains("Benchmark")
             || norm.contains("UserSettings")
             || norm.contains("summary.json")
-            || norm.contains("frames.csv"))
-    {
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-create-file path={norm}"
-        ));
+            || norm.contains("frames.csv")
+        {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-create-file path={norm}"
+            ));
+        }
     }
     let disk_size = file
         .opened_size()
         .unwrap_or_else(|| backend.metadata(&file).map_or(0, |m| m.length));
-    if write_mode && truncate {
+    if truncate {
         if disk_size > 0 || crate::win64_page_cache::read_meta(&norm).logical_size.is_some() {
             crate::win64_page_cache::truncate(&norm, 0);
         }
     }
     let size = crate::win64_page_cache::effective_size(&norm, disk_size);
-    if write_mode {
-        evict_open_read_files_for_path(&norm);
-    }
-    let handle = SYNC_ENGINE
-        .lock()
-        .as_mut()
-        .and_then(|s| {
-            let h = s.open_file(norm.clone(), readable, write_mode, size)?;
-            if let Some(f) = s.file_mut(h) {
-                if append_only {
-                    f.offset = size;
-                }
-                if delete_on_close {
-                    f.delete_on_close = true;
-                }
-            }
-            Some(h)
-        })
-        .unwrap_or(INVALID_HANDLE_VALUE);
-    if handle != INVALID_HANDLE_VALUE && !write_mode {
-        cache_open_read_file(handle, norm, file);
-    } else {
-        drop(file);
-    }
+    evict_open_read_files_for_path(&norm);
+    drop(file);
+    let handle = fast_file_insert(WinFileState {
+        path: norm,
+        offset: if append_only { size } else { 0 },
+        readable,
+        writable: true,
+        is_dir: false,
+        size,
+        delete_on_close,
+        has_open_read_file: false,
+        disk_reads: 0,
+        open_handles: AtomicU32::new(1),
+        ram_data: None,
+        cached_clean: None,
+    })
+    .unwrap_or(INVALID_HANDLE_VALUE);
+    win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
     handle
 }
 
@@ -5654,7 +6319,7 @@ fn sync_handle_exists(sync: &mut NtSyncEngine, handle: u64) -> bool {
     sync.duplicate_handle(handle).is_some_and(|alias| sync.close_handle(alias))
 }
 
-const EXT4_WRITE_CHUNK: usize = 1024 * 1024;
+const EXT4_WRITE_CHUNK: usize = 4 * 1024 * 1024;
 
 const MAX_READ_CACHE_CPUS: usize = 64;
 const MAX_CACHED_READ_FILES_PER_CPU: usize = 32;
@@ -5676,9 +6341,21 @@ struct CachedReadFile {
 
 static OPEN_READ_FILES: [spin::Mutex<Vec<CachedReadFile>>; MAX_READ_CACHE_CPUS] =
     [const { spin::Mutex::new(Vec::new()) }; MAX_READ_CACHE_CPUS];
+static OPEN_READ_SLOT_LEN: [AtomicUsize; MAX_READ_CACHE_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_READ_CACHE_CPUS];
+static OPEN_READ_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 fn read_cache_cpu_slot() -> Option<usize> {
     crate::arch::runtime::current_cpu_index().filter(|&cpu| cpu < MAX_READ_CACHE_CPUS)
+}
+
+fn update_open_read_slot_len(cpu: usize, new_len: usize) {
+    let prev = OPEN_READ_SLOT_LEN[cpu].swap(new_len, Ordering::AcqRel);
+    if new_len > prev {
+        OPEN_READ_TOTAL.fetch_add(new_len - prev, Ordering::Release);
+    } else if prev > new_len {
+        OPEN_READ_TOTAL.fetch_sub(prev - new_len, Ordering::Release);
+    }
 }
 
 fn sweep_stale_read_files(cache: &mut Vec<CachedReadFile>, evicted: &mut Vec<CachedReadFile>) {
@@ -5713,19 +6390,24 @@ fn cache_open_read_file(handle: u64, path: String, file: crate::personality_back
             evicted.push(cache.remove(0));
         }
         cache.push(entry);
+        update_open_read_slot_len(cpu, cache.len());
     }
     drop(evicted);
 }
 
-fn get_open_read_file(handle: u64) -> Option<Arc<SharedReadFile>> {
+fn get_open_read_file(handle: u64, path: &str) -> Option<Arc<SharedReadFile>> {
     let cpu = read_cache_cpu_slot()?;
+    if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let mut evicted = Vec::new();
     let found = {
         let mut cache = OPEN_READ_FILES[cpu].lock();
         sweep_stale_read_files(&mut cache, &mut evicted);
+        update_open_read_slot_len(cpu, cache.len());
         cache
             .iter()
-            .find(|e| e.handle == handle && !e.stale)
+            .find(|e| e.handle == handle && !e.stale && e.path == path)
             .map(|e| Arc::clone(&e.file))
     };
     drop(evicted);
@@ -5733,31 +6415,29 @@ fn get_open_read_file(handle: u64) -> Option<Arc<SharedReadFile>> {
 }
 
 fn evict_open_read_file(handle: u64) {
+    if OPEN_READ_TOTAL.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let cur = read_cache_cpu_slot();
     let mut evicted = Vec::new();
     if let Some(cpu) = cur {
-        let mut cache = OPEN_READ_FILES[cpu].lock();
-        sweep_stale_read_files(&mut cache, &mut evicted);
-        if let Some(pos) = cache.iter().position(|e| e.handle == handle) {
-            evicted.push(cache.swap_remove(pos));
+        if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) != 0 {
+            let mut cache = OPEN_READ_FILES[cpu].lock();
+            sweep_stale_read_files(&mut cache, &mut evicted);
+            if let Some(pos) = cache.iter().position(|e| e.handle == handle) {
+                evicted.push(cache.swap_remove(pos));
+            }
+            update_open_read_slot_len(cpu, cache.len());
         }
     }
     for (idx, slot) in OPEN_READ_FILES.iter().enumerate() {
-        if cur == Some(idx) {
+        if cur == Some(idx) || OPEN_READ_SLOT_LEN[idx].load(Ordering::Acquire) == 0 {
             continue;
         }
-        if let Some(mut cache) = slot.try_lock() {
-            for e in cache.iter_mut() {
-                if e.handle == handle {
-                    e.stale = true;
-                }
-            }
-        } else {
-            let mut cache = slot.lock();
-            for e in cache.iter_mut() {
-                if e.handle == handle {
-                    e.stale = true;
-                }
+        let mut cache = slot.lock();
+        for e in cache.iter_mut() {
+            if e.handle == handle {
+                e.stale = true;
             }
         }
     }
@@ -5765,21 +6445,27 @@ fn evict_open_read_file(handle: u64) {
 }
 
 fn evict_open_read_files_for_path(path: &str) {
+    if OPEN_READ_TOTAL.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let cur = read_cache_cpu_slot();
     let mut evicted = Vec::new();
     if let Some(cpu) = cur {
-        let mut cache = OPEN_READ_FILES[cpu].lock();
-        let mut i = 0;
-        while i < cache.len() {
-            if cache[i].stale || cache[i].path == path {
-                evicted.push(cache.swap_remove(i));
-            } else {
-                i += 1;
+        if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) != 0 {
+            let mut cache = OPEN_READ_FILES[cpu].lock();
+            let mut i = 0;
+            while i < cache.len() {
+                if cache[i].stale || cache[i].path == path {
+                    evicted.push(cache.swap_remove(i));
+                } else {
+                    i += 1;
+                }
             }
+            update_open_read_slot_len(cpu, cache.len());
         }
     }
     for (idx, slot) in OPEN_READ_FILES.iter().enumerate() {
-        if cur == Some(idx) {
+        if cur == Some(idx) || OPEN_READ_SLOT_LEN[idx].load(Ordering::Acquire) == 0 {
             continue;
         }
         let mut cache = slot.lock();
@@ -5796,15 +6482,33 @@ fn clear_open_read_files_for_current_cpu() {
     let Some(cpu) = read_cache_cpu_slot() else {
         return;
     };
+    if OPEN_READ_SLOT_LEN[cpu].load(Ordering::Acquire) == 0 {
+        return;
+    }
     let evicted = {
         let mut cache = OPEN_READ_FILES[cpu].lock();
-        core::mem::take(&mut *cache)
+        let taken = core::mem::take(&mut *cache);
+        update_open_read_slot_len(cpu, 0);
+        taken
     };
     drop(evicted);
 }
 
 fn clear_open_read_files() {
     clear_open_read_files_for_current_cpu();
+    if OPEN_READ_TOTAL.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let cur = read_cache_cpu_slot();
+    for (idx, slot) in OPEN_READ_FILES.iter().enumerate() {
+        if cur == Some(idx) || OPEN_READ_SLOT_LEN[idx].load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut cache = slot.lock();
+        for e in cache.iter_mut() {
+            e.stale = true;
+        }
+    }
 }
 
 fn apply_page_cache_plan(
@@ -5855,13 +6559,16 @@ fn apply_page_cache_plan(
         }
         max_end = max_end.max(base_offset.saturating_add(slice.len() as u64));
     }
+    let mut final_disk_size = max_end;
     if let Some(final_sz) = plan.final_size {
         if final_sz > max_end {
             if backend.truncate_file(&owned, final_sz).is_err() {
                 return false;
             }
+            final_disk_size = final_sz;
         }
     }
+    crate::win64_page_cache::on_file_flushed_with_plan(path, plan, final_disk_size);
     true
 }
 
@@ -5870,9 +6577,14 @@ fn flush_page_cache_path(path: &str) -> bool {
         return true;
     };
     let Ok(backend) = get_backend() else {
+        crate::win64_page_cache::on_file_flushed(path);
         return false;
     };
-    apply_page_cache_plan(backend, path, plan)
+    let ok = apply_page_cache_plan(backend, path, plan);
+    if !ok {
+        crate::win64_page_cache::on_file_flushed(path);
+    }
+    ok
 }
 
 fn flush_page_cache_lru() {
@@ -5881,10 +6593,15 @@ fn flush_page_cache_lru() {
         return;
     }
     let Ok(backend) = get_backend() else {
+        for (path, _) in victims {
+            crate::win64_page_cache::on_file_flushed(&path);
+        }
         return;
     };
     for (path, plan) in victims {
-        let _ = apply_page_cache_plan(backend, &path, plan);
+        if !apply_page_cache_plan(backend, &path, plan) {
+            crate::win64_page_cache::on_file_flushed(&path);
+        }
     }
 }
 
@@ -5894,19 +6611,24 @@ fn flush_all_page_cache() {
         return;
     }
     let Ok(backend) = get_backend() else {
+        for (path, _) in entries {
+            crate::win64_page_cache::on_file_flushed(&path);
+        }
         return;
     };
     for (path, plan) in entries {
-        let _ = apply_page_cache_plan(backend, &path, plan);
+        if !apply_page_cache_plan(backend, &path, plan) {
+            crate::win64_page_cache::on_file_flushed(&path);
+        }
     }
 }
 
 fn flush_win32_file_handle(handle: u64) -> bool {
+    let Some(file_arc) = fast_file_get(handle) else {
+        return true;
+    };
     let path = {
-        let mut lock = SYNC_ENGINE.lock();
-        let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) else {
-            return true;
-        };
+        let f = file_arc.lock();
         if f.is_ram_backed() {
             return true;
         }
@@ -6006,14 +6728,15 @@ fn win32_write_file(
             // normalized ext4 path. Reads stay coherent via RAM overlay without
             // flushing; durable writeback runs on FlushFileBuffers, LRU pressure,
             // or clean OS shutdown.
+            let Some(file_arc) = fast_file_get(handle) else {
+                return 0;
+            };
             let write_target = {
-                let mut lock = SYNC_ENGINE.lock();
-                let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) else {
-                    return 0;
-                };
+                let mut f = file_arc.lock();
                 if !f.writable {
                     return 0;
                 }
+                f.cached_clean = None;
                 let target_offset = explicit_offset.unwrap_or(f.offset);
                 let end_pos = target_offset.saturating_add(slice.len() as u64);
                 if f.is_ram_backed() {
@@ -6059,14 +6782,15 @@ fn win32_write_file(
 
 fn win32_set_end_of_file(handle: u64) -> i32 {
     worker_wait(|_| {
+        let Some(file_arc) = fast_file_get(handle) else {
+            return 0;
+        };
         let target = {
-            let mut lock = SYNC_ENGINE.lock();
-            let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) else {
-                return 0;
-            };
+            let mut f = file_arc.lock();
             if !f.writable {
                 return 0;
             }
+            f.cached_clean = None;
             let cur = f.offset;
             if f.is_ram_backed() {
                 return i32::from(f.ram_truncate(cur));
@@ -7240,12 +7964,15 @@ fn win32_get_handle_information(handle: u64, flags: *mut u32) -> i32 {
     }
     let valid = if is_fast_sync_handle(handle) {
         fast_sync_lookup(handle).is_some()
+    } else if is_fast_file_handle(handle) {
+        fast_file_contains(handle)
+    } else if is_mapping_handle(handle) {
+        mapping_contains(handle)
     } else {
         crate::win64_cp2077::kernel(|_| {
             matches!(handle, CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE | CONSOLE_NULL_HANDLE)
                 || crate::win64_sysinfo_fs::is_pipe_handle(handle)
                 || crate::win64_sync_once::is_iocp_handle(handle)
-                || ACTIVE.lock().as_ref().is_some_and(|p| p.mappings.contains_key(&handle))
                 || SYNC_ENGINE.lock().as_mut().is_some_and(|sync| sync_handle_exists(sync, handle))
         })
     };
@@ -7263,6 +7990,47 @@ fn win32_close_handle(handle: u64) -> i32 {
         if is_fast_sync_handle(handle) {
             return i32::from(fast_sync_close(handle));
         }
+        if is_fast_file_handle(handle) {
+            let Some(file_arc) = fast_file_remove(handle) else {
+                return 0;
+            };
+            let (closed_path, unlink_disk_path, had_open_read_file) = {
+                let f = file_arc.lock();
+                let is_last_handle = f.open_handles.fetch_sub(1, Ordering::AcqRel) == 1;
+                if f.writable
+                    && (f.path.contains("summary.json")
+                        || f.path.contains("frames.csv")
+                        || f.path.contains("UserSettings.json"))
+                {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-close-file path={}",
+                        f.path
+                    ));
+                }
+                let unlink = if is_last_handle && f.delete_on_close && !f.is_ram_backed() {
+                    Some(f.path.clone())
+                } else {
+                    None
+                };
+                (f.path.clone(), unlink, f.has_open_read_file)
+            };
+            if had_open_read_file {
+                evict_open_read_file(handle);
+            }
+            if let Some(ref path) = unlink_disk_path {
+                crate::win64_page_cache::discard(path);
+                evict_open_read_files_for_path(path);
+                if let Ok(backend) = get_backend() {
+                    let _ = backend.remove(path.as_bytes(), false);
+                }
+                crate::win64_page_cache::discard(path);
+            }
+            crate::win64_sysinfo_fs::on_file_handle_close(handle, &closed_path);
+            return 1;
+        }
+        if is_mapping_handle(handle) {
+            return i32::from(mapping_remove(handle));
+        }
         if matches!(
             handle,
             CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE | CONSOLE_NULL_HANDLE
@@ -7276,50 +8044,14 @@ fn win32_close_handle(handle: u64) -> i32 {
             return 1;
         }
         crate::win64_sync_once::cleanup_timer_handle(handle);
-        let mut active = ACTIVE.lock();
-        let removed_mapping = if let Some(p) = active.as_mut() {
+        if let Some(p) = ACTIVE.lock().as_mut() {
             p.suspended_starts.close(handle);
-            p.mappings.remove(&handle).is_some()
-        } else {
-            false
-        };
-        drop(active);
-        if removed_mapping {
-            return 1;
         }
-        evict_open_read_file(handle);
-        let mut closed_path: Option<String> = None;
-        let mut unlink_disk_path: Option<String> = None;
         let closed = SYNC_ENGINE
             .lock()
             .as_mut()
-            .is_some_and(|s| {
-                if let Some(f) = s.file_mut(handle) {
-                    closed_path = Some(f.path.clone());
-                    if f.delete_on_close && !f.is_ram_backed() {
-                        unlink_disk_path = Some(f.path.clone());
-                    }
-                    if f.writable
-                        && (f.path.contains("summary.json")
-                            || f.path.contains("frames.csv")
-                            || f.path.contains("UserSettings.json"))
-                    {
-                        crate::application_runtime::log_line(format_args!(
-                            "AluminOS: win64-close-file path={}",
-                            f.path
-                        ));
-                    }
-                }
-                s.close_handle(handle)
-            });
-        if let Some(ref path) = unlink_disk_path {
-            crate::win64_page_cache::discard(path);
-            evict_open_read_files_for_path(path);
-            if let Ok(backend) = get_backend() {
-                let _ = backend.remove(path.as_bytes(), false);
-            }
-        }
-        crate::win64_sysinfo_fs::on_file_handle_close(handle, closed_path.as_deref().unwrap_or(""));
+            .is_some_and(|s| s.close_handle(handle));
+        crate::win64_sysinfo_fs::on_file_handle_close(handle, "");
         i32::from(closed)
     })
 }
@@ -7349,18 +8081,23 @@ fn win32_duplicate_handle(
                 }
                 return 0;
             }
-            let mut active = ACTIVE.lock();
-            if let Some(p) = active.as_mut() {
-                if let Some(obj) = p.mappings.get(&src_handle) {
-                    let cloned = FileMappingObj {
-                        name: obj.name.clone(),
-                        data: obj.data.clone(),
-                    };
-                    let new_h = NEXT_MAPPING_HANDLE.fetch_add(1, Ordering::Relaxed);
-                    p.mappings.insert(new_h, cloned);
+            if is_fast_file_handle(src_handle) {
+                if let Some(h) = fast_file_duplicate(src_handle) {
+                    dst_handle.write(h);
+                    return 1;
+                }
+                return 0;
+            }
+            if is_mapping_handle(src_handle) {
+                if let Some(obj) = mapping_get(src_handle) {
+                    let new_h = mapping_insert(obj);
                     dst_handle.write(new_h);
                     return 1;
                 }
+                return 0;
+            }
+            let mut active = ACTIVE.lock();
+            if let Some(p) = active.as_mut() {
                 if p.std_handles.contains(&src_handle) {
                     dst_handle.write(src_handle);
                     return 1;
@@ -7778,45 +8515,64 @@ fn win32_read_file(
                     }
                 };
             }
-            // Fast path: serve RAM-backed temp files or fully covered dirty
-            // Serve reads from RAM-backed files or the shared OS write-back page
-            // cache directly without flushing or issuing ext4 IPC.
+            // Fast path: serve RAM-backed temp files, per-handle clean cache,
+            // sharded global clean cache, or fully covered dirty extents
+            // directly from RAM without flushing or issuing ext4 IPC.
+            const WHOLE_FILE_READAHEAD_MAX: usize = 2 * 1024 * 1024;
+            let Some(file_arc) = fast_file_get(handle) else {
+                return 0;
+            };
             enum ReadFastPath {
                 Done(usize),
-                Disk(String, u64),
+                CleanCopy(Arc<Vec<u8>>, usize, usize),
+                Lookup(String, u64, u32),
             }
             let fast_path = {
-                let mut lock = SYNC_ENGINE.lock();
-                if let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) {
-                    if !f.readable {
-                        return 0;
-                    }
-                    let req_off = if overlapped.is_null() {
-                        f.offset
-                    } else {
-                        file_offset((*overlapped).offset_high, (*overlapped).offset)
-                    };
-                    if f.is_ram_backed() {
-                        let Some(got) = f.ram_read(req_off, dst) else {
-                            return 0;
-                        };
-                        if overlapped.is_null() {
-                            f.offset = req_off.saturating_add(got as u64);
-                        }
-                        ReadFastPath::Done(got)
-                    } else if crate::win64_page_cache::try_read_exact(&f.path, req_off, dst) {
-                        if overlapped.is_null() {
-                            f.offset = req_off.saturating_add(dst.len() as u64);
-                        }
-                        ReadFastPath::Done(dst.len())
-                    } else {
-                        ReadFastPath::Disk(f.path.clone(), req_off)
-                    }
-                } else {
+                let mut f = file_arc.lock();
+                if !f.readable {
                     return 0;
                 }
+                let req_off = if overlapped.is_null() {
+                    f.offset
+                } else {
+                    file_offset((*overlapped).offset_high, (*overlapped).offset)
+                };
+                if f.is_ram_backed() {
+                    let Some(got) = f.ram_read(req_off, dst) else {
+                        return 0;
+                    };
+                    if overlapped.is_null() {
+                        f.offset = req_off.saturating_add(got as u64);
+                    }
+                    ReadFastPath::Done(got)
+                } else if !crate::win64_page_cache::has_dirty_files()
+                    && let Some((ref arc, clean_epoch)) = f.cached_clean
+                    && clean_epoch == crate::win64_page_cache::clean_generation()
+                {
+                    let arc_cloned = Arc::clone(arc);
+                    let len = arc_cloned.len();
+                    let (start, avail) = if req_off >= len as u64 {
+                        (len, 0)
+                    } else {
+                        let s = req_off as usize;
+                        (s, (len - s).min(dst.len()))
+                    };
+                    if overlapped.is_null() {
+                        f.offset = req_off.saturating_add(avail as u64);
+                    }
+                    ReadFastPath::CleanCopy(arc_cloned, start, avail)
+                } else if crate::win64_page_cache::try_read_exact(&f.path, req_off, dst) {
+                    if overlapped.is_null() {
+                        f.offset = req_off.saturating_add(dst.len() as u64);
+                    }
+                    ReadFastPath::Done(dst.len())
+                } else {
+                    let prev_reads = f.disk_reads;
+                    f.disk_reads = f.disk_reads.saturating_add(1);
+                    ReadFastPath::Lookup(f.path.clone(), req_off, prev_reads)
+                }
             };
-            let (path, offset) = match fast_path {
+            let (path, offset, prev_disk_reads) = match fast_path {
                 ReadFastPath::Done(got) => {
                     if !overlapped.is_null() {
                         (*overlapped).internal = 0;
@@ -7830,36 +8586,168 @@ fn win32_read_file(
                     }
                     return 1;
                 }
-                ReadFastPath::Disk(path, req_off) => (path, req_off),
+                ReadFastPath::CleanCopy(arc, start, avail) => {
+                    if avail > 0 {
+                        dst[..avail].copy_from_slice(&arc[start..start + avail]);
+                    }
+                    if !overlapped.is_null() {
+                        (*overlapped).internal = 0;
+                        (*overlapped).internal_high = avail as u64;
+                    }
+                    if !read_out.is_null() {
+                        read_out.write(avail as u32);
+                    }
+                    if !overlapped.is_null() && (*overlapped).event != 0 {
+                        win32_set_event((*overlapped).event);
+                    }
+                    return 1;
+                }
+                ReadFastPath::Lookup(path, req_off, prev_reads) => (path, req_off, prev_reads),
             };
-            let Ok(backend) = get_backend() else { return 0 };
+            if let Some((arc, hit_gen)) = crate::win64_page_cache::try_get_clean(&path) {
+                let len = arc.len();
+                let avail = if offset >= len as u64 {
+                    0
+                } else {
+                    let s = offset as usize;
+                    let n = (len - s).min(dst.len());
+                    if n > 0 {
+                        dst[..n].copy_from_slice(&arc[s..s + n]);
+                    }
+                    n
+                };
+                {
+                    let mut f = file_arc.lock();
+                    if overlapped.is_null() {
+                        f.offset = offset.saturating_add(avail as u64);
+                    }
+                    f.cached_clean = Some((arc, hit_gen));
+                }
+                if !overlapped.is_null() {
+                    (*overlapped).internal = 0;
+                    (*overlapped).internal_high = avail as u64;
+                }
+                if !read_out.is_null() {
+                    read_out.write(avail as u32);
+                }
+                if !overlapped.is_null() && (*overlapped).event != 0 {
+                    win32_set_event((*overlapped).event);
+                }
+                return 1;
+            }
             let cache_meta = crate::win64_page_cache::read_meta(&path);
-            let cached = get_open_read_file(handle);
-            let fallback;
-            let owned = if let Some(ref entry) = cached {
+            if cache_meta.logical_size.is_some() || cache_meta.disk_valid_limit.is_some() {
+                if let Some(got) =
+                    crate::win64_page_cache::try_read_dirty_from_clean_base(&path, offset, dst)
+                {
+                    if overlapped.is_null() {
+                        file_arc.lock().offset = offset.saturating_add(got as u64);
+                    } else {
+                        (*overlapped).internal = 0;
+                        (*overlapped).internal_high = got as u64;
+                    }
+                    if !read_out.is_null() {
+                        read_out.write(got as u32);
+                    }
+                    if !overlapped.is_null() && (*overlapped).event != 0 {
+                        win32_set_event((*overlapped).event);
+                    }
+                    return 1;
+                }
+            }
+            let Ok(backend) = get_backend() else { return 0 };
+            let pre_clean_gen = crate::win64_page_cache::clean_generation();
+            let cached = get_open_read_file(handle, &path);
+            let mut fallback: Option<crate::personality_backend::OwnedFile> = None;
+            let owned: &crate::personality_backend::OwnedFile = if let Some(ref entry) = cached {
                 &entry.0
             } else {
                 let Ok(opened) = backend.open(path.as_bytes(), read_options()) else {
                     return 0;
                 };
-                fallback = opened;
-                &fallback
+                fallback = Some(opened);
+                fallback.as_ref().unwrap()
             };
+            let mut newly_cached_clean: Option<(Arc<Vec<u8>>, u64)> = None;
             let got = if cache_meta.logical_size.is_none() && cache_meta.disk_valid_limit.is_none() {
-                let mut got = 0usize;
-                while got < dst.len() {
-                    let chunk = (dst.len() - got).min(1024 * 1024);
-                    match backend.read_at(
-                        owned,
-                        offset.saturating_add(got as u64),
-                        &mut dst[got..got + chunk],
-                    ) {
-                        Ok(0) => break,
-                        Ok(n) => got += n,
-                        Err(_) => return 0,
+                let disk_size = owned
+                    .opened_size()
+                    .unwrap_or_else(|| backend.metadata(owned).map_or(0, |m| m.length));
+                let should_readahead = disk_size <= WHOLE_FILE_READAHEAD_MAX as u64
+                    || (disk_size <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES as u64
+                        && ((offset == 0 && dst.len() as u64 >= disk_size)
+                            || prev_disk_reads >= 2));
+                let mut readahead_done = None;
+                if should_readahead {
+                    let full_len = disk_size as usize;
+                    let mut full_buf = Vec::new();
+                    if full_buf.try_reserve_exact(full_len).is_ok() {
+                        full_buf.resize(full_len, 0);
+                        let mut total = 0usize;
+                        let mut read_err = false;
+                        while total < full_len {
+                            let chunk = (full_len - total).min(EXT4_READ_CHUNK);
+                            match backend.read_at(
+                                owned,
+                                total as u64,
+                                &mut full_buf[total..total + chunk],
+                            ) {
+                                Ok(0) => break,
+                                Ok(n) => total += n,
+                                Err(_) => {
+                                    read_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if read_err {
+                            return 0;
+                        }
+                        full_buf.truncate(total);
+                        let avail = if offset >= total as u64 {
+                            0
+                        } else {
+                            let s = offset as usize;
+                            let n = (total - s).min(dst.len());
+                            if n > 0 {
+                                dst[..n].copy_from_slice(&full_buf[s..s + n]);
+                            }
+                            n
+                        };
+                        if total == full_len {
+                            let arc = Arc::new(full_buf);
+                            crate::win64_page_cache::put_clean_if_gen(
+                                &path,
+                                Arc::clone(&arc),
+                                pre_clean_gen,
+                            );
+                            newly_cached_clean = Some((arc, pre_clean_gen));
+                        }
+                        readahead_done = Some(avail);
                     }
                 }
-                got
+                if let Some(n) = readahead_done {
+                    n
+                } else {
+                    let mut got = 0usize;
+                    while got < dst.len() {
+                        let chunk = (dst.len() - got).min(1024 * 1024);
+                        match backend.read_at(
+                            owned,
+                            offset.saturating_add(got as u64),
+                            &mut dst[got..got + chunk],
+                        ) {
+                            Ok(0) => break,
+                            Ok(n) => got += n,
+                            Err(_) => return 0,
+                        }
+                    }
+                    if let Some(opened) = fallback.take() {
+                        cache_open_read_file(handle, path.clone(), opened);
+                        file_arc.lock().has_open_read_file = true;
+                    }
+                    got
+                }
             } else {
                 let disk_size = owned
                     .opened_size()
@@ -7894,14 +8782,23 @@ fn win32_read_file(
                         dst[disk_got..want].fill(0);
                     }
                     crate::win64_page_cache::overlay_read(&path, offset, &mut dst[..want]);
+                    if let Some(opened) = fallback.take() {
+                        cache_open_read_file(handle, path.clone(), opened);
+                        file_arc.lock().has_open_read_file = true;
+                    }
                     want
                 }
             };
-            if overlapped.is_null() {
-                if let Some(f) = SYNC_ENGINE.lock().as_mut().and_then(|s| s.file_mut(handle)) {
-                    f.offset = f.offset.saturating_add(got as u64);
+            if overlapped.is_null() || newly_cached_clean.is_some() {
+                let mut f = file_arc.lock();
+                if overlapped.is_null() {
+                    f.offset = offset.saturating_add(got as u64);
                 }
-            } else {
+                if let Some(clean) = newly_cached_clean {
+                    f.cached_clean = Some(clean);
+                }
+            }
+            if !overlapped.is_null() {
                 (*overlapped).internal = 0;
                 (*overlapped).internal_high = got as u64;
             }
@@ -7924,10 +8821,10 @@ fn win32_set_file_pointer_ex(
 ) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
-            let mut lock = SYNC_ENGINE.lock();
-            let Some(f) = lock.as_mut().and_then(|s| s.file_mut(handle)) else {
+            let Some(file_arc) = fast_file_get(handle) else {
                 return 0;
             };
+            let mut f = file_arc.lock();
             let base: i64 = match method {
                 0 => 0,
                 1 => f.offset as i64,
@@ -7981,24 +8878,19 @@ fn win32_get_file_size_ex(handle: u64, out_size: *mut i64) -> i32 {
             if out_size.is_null() {
                 return 0;
             }
-            let size = SYNC_ENGINE
-                .lock()
-                .as_mut()
-                .and_then(|s| {
-                    s.file_mut(handle).map(|f| {
-                        if f.is_ram_backed() {
-                            f.size
-                        } else {
-                            crate::win64_page_cache::effective_size(&f.path, f.size)
-                        }
-                    })
-                });
-            if let Some(sz) = size {
-                out_size.write(sz as i64);
-                1
-            } else {
-                0
-            }
+            let Some(file_arc) = fast_file_get(handle) else {
+                return 0;
+            };
+            let sz = {
+                let f = file_arc.lock();
+                if f.is_ram_backed() {
+                    f.size
+                } else {
+                    crate::win64_page_cache::effective_size(&f.path, f.size)
+                }
+            };
+            out_size.write(sz as i64);
+            1
         })
     }
 }
@@ -8986,11 +9878,7 @@ fn win32_set_env_a(name: *const u8, val: *const u8) -> i32 {
 fn win32_get_current_dir_a(size: u32, buf: *mut u8) -> u32 {
     unsafe {
         with_kernel_gs(|_| {
-            let dir = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| p.current_dir.clone())
-                .unwrap_or_default();
+            let dir = get_current_dir();
             if buf.is_null() || (size as usize) <= dir.len() {
                 return (dir.len() + 1) as u32;
             }
@@ -9004,11 +9892,8 @@ fn win32_get_current_dir_a(size: u32, buf: *mut u8) -> u32 {
 fn win32_get_current_dir_w(size: u32, buf: *mut u16) -> u32 {
     unsafe {
         with_kernel_gs(|_| {
-            let wide: Vec<u16> = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| p.current_dir.encode_utf16().collect())
-                .unwrap_or_default();
+            let dir = get_current_dir();
+            let wide: Vec<u16> = dir.encode_utf16().collect();
             if buf.is_null() || (size as usize) <= wide.len() {
                 return (wide.len() + 1) as u32;
             }
@@ -9025,11 +9910,8 @@ fn win32_set_current_dir_a(path: *const u8) -> i32 {
             let Some(s) = read_ansi_string(path, 512) else {
                 return 0;
             };
-            if let Some(p) = ACTIVE.lock().as_mut() {
-                p.current_dir = to_win_path(&s);
-                return 1;
-            }
-            0
+            set_current_dir_shared(to_win_path(&s));
+            1
         })
     }
 }
@@ -9176,11 +10058,7 @@ fn win32_get_full_path_a(name: *const u8, len: u32, buf: *mut u8, file_part: *mu
                 win32_set_last_error_teb(teb, 87);
                 return 0;
             };
-            let cwd = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| p.current_dir.clone())
-                .unwrap_or_else(|| String::from("C:\\"));
+            let cwd = get_current_dir();
             let Some(s) = resolve_full_win_path(&raw, &cwd) else {
                 win32_set_last_error_teb(teb, 123);
                 return 0;
@@ -9215,11 +10093,7 @@ fn win32_get_full_path_w(
                 win32_set_last_error_teb(teb, 87);
                 return 0;
             };
-            let cwd = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| p.current_dir.clone())
-                .unwrap_or_else(|| String::from("C:\\"));
+            let cwd = get_current_dir();
             let Some(s) = resolve_full_win_path(&raw, &cwd) else {
                 win32_set_last_error_teb(teb, 123);
                 return 0;
@@ -11213,24 +12087,20 @@ fn win32_virtual_query(addr: u64, out_buf: *mut u8, len: usize) -> usize {
                 }
             }
             let base = addr & !(PAGE_BYTES - 1);
-            for (view_base, buf) in &p.mapped_views {
-                let view_len = buf.lock().len() as u64;
-                let aligned_len = view_len.next_multiple_of(PAGE_BYTES).max(PAGE_BYTES);
-                if addr >= *view_base && addr < view_base.saturating_add(aligned_len) {
-                    let region_size = view_base
-                        .saturating_add(aligned_len)
-                        .saturating_sub(base)
-                        .max(PAGE_BYTES);
-                    ptr::write_bytes(out_buf, 0, 48);
-                    (out_buf as *mut u64).write(base);
-                    (out_buf.add(8) as *mut u64).write(*view_base);
-                    (out_buf.add(16) as *mut u32).write(PAGE_READWRITE);
-                    (out_buf.add(24) as *mut u64).write(region_size);
-                    (out_buf.add(32) as *mut u32).write(MEM_COMMIT);
-                    (out_buf.add(36) as *mut u32).write(PAGE_READWRITE);
-                    (out_buf.add(40) as *mut u32).write(0x40000); // MEM_MAPPED
-                    return 48;
-                }
+            if let Some((view_base, aligned_len, prot)) = mapped_view_query(addr) {
+                let region_size = view_base
+                    .saturating_add(aligned_len)
+                    .saturating_sub(base)
+                    .max(PAGE_BYTES);
+                ptr::write_bytes(out_buf, 0, 48);
+                (out_buf as *mut u64).write(base);
+                (out_buf.add(8) as *mut u64).write(view_base);
+                (out_buf.add(16) as *mut u32).write(prot);
+                (out_buf.add(24) as *mut u64).write(region_size);
+                (out_buf.add(32) as *mut u32).write(MEM_COMMIT);
+                (out_buf.add(36) as *mut u32).write(prot);
+                (out_buf.add(40) as *mut u32).write(0x40000); // MEM_MAPPED
+                return 48;
             }
             let stub_base = BUILTIN_HMOD_BASE.load(Ordering::Acquire);
             if stub_base != 0
@@ -11312,7 +12182,7 @@ fn win32_create_file_mapping_w(
 fn create_file_mapping_impl(
     file: u64,
     _sec: u64,
-    _protect: u32,
+    protect: u32,
     max_high: u32,
     max_low: u32,
     name_ptr: u64,
@@ -11328,43 +12198,51 @@ fn create_file_mapping_impl(
                 read_ansi_string(name_ptr as *const u8, 512).filter(|s| !s.is_empty())
             };
             if let Some(ref wanted) = mapping_name {
-                if let Some(existing) = ACTIVE.lock().as_ref().and_then(|p| {
-                    p.mappings
-                        .iter()
-                        .find(|(_, m)| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
-                        .map(|(&h, _)| h)
-                }) {
+                if let Some(existing) = mapping_find_by_name(wanted) {
                     win32_set_last_error_teb(teb, 183); // ERROR_ALREADY_EXISTS
                     return existing;
                 }
             }
-            if file != INVALID_HANDLE_VALUE {
-                let _ = flush_win32_file_handle(file);
-            }
             let maximum = file_offset(max_high, max_low);
+            let is_readonly_prot = matches!(protect & 0xFF, PAGE_READONLY | PAGE_EXECUTE_READ);
             enum MapBacking {
-                Disk(String, u64),
+                Disk {
+                    path: String,
+                    file_size: u64,
+                    cached_clean: Option<(Arc<Vec<u8>>, u64)>,
+                },
                 Ram(Vec<u8>),
             }
             let backing = if file == INVALID_HANDLE_VALUE {
                 None
             } else {
-                let mut sync = SYNC_ENGINE.lock();
-                let Some(f) = sync.as_mut().and_then(|s| s.file_mut(file)) else {
+                let Some(file_arc) = fast_file_get(file) else {
                     return 0;
                 };
+                let f = file_arc.lock();
                 if !f.readable {
                     return 0;
                 }
                 if let Some(ref ram) = f.ram_data {
                     Some(MapBacking::Ram(ram.clone()))
                 } else {
-                    Some(MapBacking::Disk(f.path.clone(), f.size))
+                    let eff_sz = crate::win64_page_cache::effective_size(&f.path, f.size);
+                    let cached = f.cached_clean.as_ref().map(|(a, g)| (Arc::clone(a), *g));
+                    Some(MapBacking::Disk {
+                        path: f.path.clone(),
+                        file_size: eff_sz,
+                        cached_clean: cached,
+                    })
                 }
             };
+            if let Some(MapBacking::Disk { ref path, .. }) = backing {
+                if crate::win64_page_cache::has_dirty_path(path) {
+                    let _ = flush_page_cache_path(path);
+                }
+            }
             let size = if maximum == 0 {
                 match backing.as_ref() {
-                    Some(MapBacking::Disk(_, sz)) => *sz,
+                    Some(MapBacking::Disk { file_size, .. }) => *file_size,
                     Some(MapBacking::Ram(buf)) => buf.len() as u64,
                     None => 0,
                 }
@@ -11375,47 +12253,143 @@ fn create_file_mapping_impl(
                 return 0;
             }
             let size = size as usize;
-            let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
-                return 0;
-            };
-            match backing {
-                Some(MapBacking::Ram(buf)) => {
-                    let end = buf.len().min(size);
-                    data[..end].copy_from_slice(&buf[..end]);
-                }
-                Some(MapBacking::Disk(path, file_size)) => {
-                    let Ok(backend) = get_backend() else { return 0 };
-                    let cached = get_open_read_file(file);
-                    let fallback;
-                    let owned = if let Some(ref entry) = cached {
-                        &entry.0
+            let mapping_data = match backing {
+                Some(MapBacking::Disk {
+                    path,
+                    file_size,
+                    cached_clean,
+                }) => {
+                    let clean_arc = if !crate::win64_page_cache::has_dirty_files()
+                        && let Some((arc, clean_epoch)) = cached_clean
+                        && clean_epoch == crate::win64_page_cache::clean_generation()
+                    {
+                        Some(arc)
                     } else {
-                        let Ok(opened) = backend.open(path.as_bytes(), read_options()) else {
-                            return 0;
-                        };
-                        fallback = opened;
-                        &fallback
+                        crate::win64_page_cache::try_get_clean(&path).map(|(arc, _)| arc)
                     };
-                    let end = file_size.min(size as u64) as usize;
-                    if read_ext4_exact(&mut data[..end], |offset, dst| {
-                        backend.read_at(owned, offset, dst).map_err(|_| "ext4-read-failed")
-                    }).is_err() {
-                        return 0;
+                    if let Some(arc) = clean_arc {
+                        if is_readonly_prot && size <= arc.len() {
+                            MappingData::ReadOnly {
+                                bytes: arc,
+                                len: size,
+                            }
+                        } else {
+                            let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
+                                return 0;
+                            };
+                            let end = arc.len().min(size);
+                            data[..end].copy_from_slice(&arc[..end]);
+                            MappingData::Writable(Arc::new(spin::Mutex::new(data)))
+                        }
+                    } else {
+                        let Ok(backend) = get_backend() else { return 0 };
+                        let pre_clean_gen = crate::win64_page_cache::clean_generation();
+                        let cached = get_open_read_file(file, &path);
+                        let fallback;
+                        let owned: &crate::personality_backend::OwnedFile =
+                            if let Some(ref entry) = cached {
+                                &entry.0
+                            } else {
+                                let Ok(opened) = backend.open(path.as_bytes(), read_options())
+                                else {
+                                    return 0;
+                                };
+                                fallback = opened;
+                                &fallback
+                            };
+                        let disk_len = file_size as usize;
+                        if is_readonly_prot
+                            && disk_len <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES
+                            && size <= disk_len
+                        {
+                            let mut buf = Vec::new();
+                            if buf.try_reserve_exact(disk_len).is_ok() {
+                                buf.resize(disk_len, 0);
+                                if read_ext4_exact(&mut buf, |offset, dst| {
+                                    backend
+                                        .read_at(owned, offset, dst)
+                                        .map_err(|_| "ext4-read-failed")
+                                })
+                                .is_err()
+                                {
+                                    return 0;
+                                }
+                                let arc = Arc::new(buf);
+                                crate::win64_page_cache::put_clean_if_gen(
+                                    &path,
+                                    Arc::clone(&arc),
+                                    pre_clean_gen,
+                                );
+                                MappingData::ReadOnly {
+                                    bytes: arc,
+                                    len: size,
+                                }
+                            } else {
+                                let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
+                                    return 0;
+                                };
+                                let end = file_size.min(size as u64) as usize;
+                                if read_ext4_exact(&mut data[..end], |offset, dst| {
+                                    backend
+                                        .read_at(owned, offset, dst)
+                                        .map_err(|_| "ext4-read-failed")
+                                })
+                                .is_err()
+                                {
+                                    return 0;
+                                }
+                                MappingData::Writable(Arc::new(spin::Mutex::new(data)))
+                            }
+                        } else {
+                            let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
+                                return 0;
+                            };
+                            let end = file_size.min(size as u64) as usize;
+                            if read_ext4_exact(&mut data[..end], |offset, dst| {
+                                backend
+                                    .read_at(owned, offset, dst)
+                                    .map_err(|_| "ext4-read-failed")
+                            })
+                            .is_err()
+                            {
+                                return 0;
+                            }
+                            if end == disk_len
+                                && disk_len <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES
+                            {
+                                let mut cache_copy = Vec::new();
+                                if cache_copy.try_reserve_exact(disk_len).is_ok() {
+                                    cache_copy.extend_from_slice(&data[..disk_len]);
+                                    crate::win64_page_cache::put_clean_if_gen(
+                                        &path,
+                                        Arc::new(cache_copy),
+                                        pre_clean_gen,
+                                    );
+                                }
+                            }
+                            MappingData::Writable(Arc::new(spin::Mutex::new(data)))
+                        }
                     }
                 }
-                None => {}
-            }
-            let Some(p) = &mut *ACTIVE.lock() else {
-                return 0;
+                Some(MapBacking::Ram(buf)) => {
+                    let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
+                        return 0;
+                    };
+                    let end = buf.len().min(size);
+                    data[..end].copy_from_slice(&buf[..end]);
+                    MappingData::Writable(Arc::new(spin::Mutex::new(data)))
+                }
+                None => {
+                    let Ok(data) = Ext4FileBuf::zeroed(size) else {
+                        return 0;
+                    };
+                    MappingData::Writable(Arc::new(spin::Mutex::new(data)))
+                }
             };
-            let handle = NEXT_MAPPING_HANDLE.fetch_add(1, Ordering::Relaxed);
-            p.mappings.insert(
-                handle,
-                FileMappingObj {
-                    name: mapping_name,
-                    data: Arc::new(spin::Mutex::new(data)),
-                },
-            );
+            let handle = mapping_insert(FileMappingObj {
+                name: mapping_name,
+                data: mapping_data,
+            });
             win32_set_last_error_teb(teb, 0);
             handle
         })
@@ -11424,42 +12398,68 @@ fn create_file_mapping_impl(
 
 fn win32_map_view_of_file(
     handle: u64,
-    _access: u32,
+    access: u32,
     off_hi: u32,
     off_lo: u32,
     bytes: usize,
 ) -> u64 {
     unsafe {
         with_kernel_gs(|_| {
-            let mut active = ACTIVE.lock();
-            let Some(p) = active.as_mut() else {
+            let Some(obj) = mapping_get(handle) else {
                 return 0;
             };
-            let Some(data) = p.mappings.get(&handle).map(|m| Arc::clone(&m.data)) else {
-                return 0;
-            };
-            let addr = {
-                let mut guard = data.lock();
-                let Some(range) =
-                    mapping_view_range(guard.len(), file_offset(off_hi, off_lo), bytes)
-                else {
-                    return 0;
-                };
-                guard[range].as_mut_ptr() as u64
-            };
-            p.mapped_views.push((addr, data));
-            addr
+            let offset = file_offset(off_hi, off_lo);
+            match obj.data {
+                MappingData::ReadOnly {
+                    bytes: ref arc,
+                    len,
+                } => {
+                    let Some(range) = mapping_view_range(len, offset, bytes) else {
+                        return 0;
+                    };
+                    // FILE_MAP_COPY (0x1) or FILE_MAP_WRITE (0x2): materialize a
+                    // private writable buffer so shared clean-cache bytes stay immutable.
+                    if (access & 0x0003) != 0 {
+                        let view_len = range.len();
+                        let Ok(mut priv_buf) = Ext4FileBuf::zeroed(view_len) else {
+                            return 0;
+                        };
+                        priv_buf.copy_from_slice(&arc[range]);
+                        let addr = priv_buf.as_mut_ptr() as u64;
+                        mapped_view_insert(addr, MappingData::Writable(Arc::new(spin::Mutex::new(priv_buf))));
+                        addr
+                    } else {
+                        let view_len = range.len();
+                        let addr = arc[range].as_ptr() as u64;
+                        mapped_view_insert(
+                            addr,
+                            MappingData::ReadOnly {
+                                bytes: Arc::clone(arc),
+                                len: view_len,
+                            },
+                        );
+                        addr
+                    }
+                }
+                MappingData::Writable(ref buf) => {
+                    let addr = {
+                        let mut guard = buf.lock();
+                        let Some(range) = mapping_view_range(guard.len(), offset, bytes) else {
+                            return 0;
+                        };
+                        guard[range].as_mut_ptr() as u64
+                    };
+                    mapped_view_insert(addr, MappingData::Writable(Arc::clone(buf)));
+                    addr
+                }
+            }
         })
     }
 }
 
 fn win32_unmap_view_of_file(base: u64) -> i32 {
     crate::win64_cp2077::kernel(|_| {
-        if let Some(p) = ACTIVE.lock().as_mut() {
-            if let Some(pos) = p.mapped_views.iter().position(|&(addr, _)| addr == base) {
-                p.mapped_views.remove(pos);
-            }
-        }
+        mapped_view_remove(base);
         1
     })
 }
@@ -11746,15 +12746,11 @@ fn file_attributes_common(teb: u64, raw: &str) -> u32 {
         return u32::MAX;
     };
     let norm = normalize_win_path(raw);
-    let Some(resolved) = resolve_ext4_path(backend, &norm) else {
+    let Some((_, stat)) = resolve_ext4_path_with_stat(backend, &norm) else {
         win32_set_last_error_teb(teb, 2);
         return u32::MAX;
     };
-    let Ok(meta) = backend.path_metadata(resolved.as_bytes(), true) else {
-        win32_set_last_error_teb(teb, 2);
-        return u32::MAX;
-    };
-    if meta.kind == aluminos_native_services::FileKind::Directory {
+    if stat.kind == crate::win64_page_cache::CachedFileKind::Directory {
         0x10 // FILE_ATTRIBUTE_DIRECTORY
     } else {
         0x80 // FILE_ATTRIBUTE_NORMAL
@@ -13148,16 +14144,7 @@ pub(crate) mod cp2077 {
         win32_reset_event(handle) != 0
     }
     pub fn open_file_mapping(name: &str) -> u64 {
-        ACTIVE
-            .lock()
-            .as_ref()
-            .and_then(|p| {
-                p.mappings
-                    .iter()
-                    .find(|(_, m)| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
-                    .map(|(&h, _)| h)
-            })
-            .unwrap_or(0)
+        mapping_find_by_name(name).unwrap_or(0)
     }
     pub fn map_view_of_file(handle: u64, access: u32, off_hi: u32, off_lo: u32, bytes: usize) -> u64 {
         win32_map_view_of_file(handle, access, off_hi, off_lo, bytes)
@@ -13172,10 +14159,7 @@ pub(crate) mod cp2077 {
         win32_virtual_protect(addr, size, new_protect, old_protect)
     }
     pub fn section_size(handle: u64) -> Option<u64> {
-        let guard = ACTIVE.lock();
-        let proc_state = guard.as_ref()?;
-        let obj = proc_state.mappings.get(&handle)?;
-        Some(obj.data.lock().len() as u64)
+        Some(mapping_get(handle)?.data.len() as u64)
     }
     pub fn virtual_query(addr: u64, out: u64, len: usize) -> usize {
         win32_virtual_query(addr, out as *mut u8, len)
@@ -13414,7 +14398,7 @@ pub(crate) mod cp2077 {
             return 0;
         };
         let norm = normalize_win_path(win_path);
-        if backend.path_metadata(norm.as_bytes(), true).is_ok() {
+        if resolve_ext4_path_with_stat(backend, &norm).is_some() {
             win32_set_last_error_teb(teb, 183); // ERROR_ALREADY_EXISTS
             return 0;
         }
@@ -13460,6 +14444,7 @@ pub(crate) mod cp2077 {
         evict_open_read_files_for_path(&norm);
         match backend.remove(norm.as_bytes(), false) {
             Ok(()) => {
+                crate::win64_page_cache::discard(&norm);
                 win32_set_last_error_teb(teb, 0);
                 1
             }
@@ -13474,18 +14459,25 @@ pub(crate) mod cp2077 {
             win32_set_last_error_teb(teb, 2);
             return 0;
         };
-        let src = resolve_ext4_for_open(backend, &normalize_win_path(src_win), false);
+        let src_norm = normalize_win_path(src_win);
+        let (src, is_dir) = match resolve_ext4_path_with_stat(backend, &src_norm) {
+            Some((p, stat)) => (
+                p,
+                stat.kind == crate::win64_page_cache::CachedFileKind::Directory,
+            ),
+            None => (src_norm, true),
+        };
         let dst = resolve_ext4_for_open(backend, &normalize_win_path(dst_win), true);
         evict_open_read_files_for_path(&src);
         evict_open_read_files_for_path(&dst);
-        if !replace_existing && backend.path_metadata(dst.as_bytes(), true).is_ok() {
+        if !replace_existing && resolve_ext4_path_with_stat(backend, &dst).is_some() {
             win32_set_last_error_teb(teb, 183); // ERROR_ALREADY_EXISTS
             return 0;
         }
         ensure_parent_dirs(backend, &dst);
         match backend.rename(None, src.as_bytes(), None, dst.as_bytes()) {
             Ok(()) => {
-                crate::win64_page_cache::rename(&src, &dst);
+                crate::win64_page_cache::rename_entry(&src, &dst, is_dir);
                 if dst.contains("summary.json")
                     || dst.contains("frames.csv")
                     || dst.contains("UserSettings.json")
@@ -13505,11 +14497,7 @@ pub(crate) mod cp2077 {
         }
     }
     pub fn set_current_dir(path: String) -> bool {
-        let mut guard = ACTIVE.lock();
-        let Some(p) = guard.as_mut() else {
-            return false;
-        };
-        p.current_dir = to_win_path(&path);
+        set_current_dir_shared(to_win_path(&path));
         true
     }
     pub fn env_map() -> Vec<(String, String)> {
@@ -13544,21 +14532,25 @@ pub(crate) mod cp2077 {
     pub fn file_metadata(path: &str) -> Option<(u32, u64)> {
         let backend = get_backend().ok()?;
         let norm = normalize_win_path(path);
-        let resolved = resolve_ext4_path(backend, &norm)?;
-        let meta = backend.path_metadata(resolved.as_bytes(), true).ok()?;
-        let len = if meta.kind == aluminos_native_services::FileKind::Directory {
-            meta.length
+        let (resolved, stat) = resolve_ext4_path_with_stat(backend, &norm)?;
+        let is_dir = stat.kind == crate::win64_page_cache::CachedFileKind::Directory;
+        let len = if is_dir {
+            stat.size
         } else {
-            crate::win64_page_cache::effective_size(&resolved, meta.length)
+            crate::win64_page_cache::effective_size(&resolved, stat.size)
         };
-        Some((
-            if meta.kind == aluminos_native_services::FileKind::Directory {
-                16
-            } else {
-                128
-            },
-            len,
-        ))
+        Some((if is_dir { 16 } else { 128 }, len))
+    }
+    pub fn file_handle_info(handle: u64) -> Option<(String, u32, u64)> {
+        let file_arc = fast_file_get(handle)?;
+        let f = file_arc.lock();
+        let attrs = if f.is_dir { 16 } else { 128 };
+        let len = if f.is_ram_backed() || f.is_dir {
+            f.size
+        } else {
+            crate::win64_page_cache::effective_size(&f.path, f.size)
+        };
+        Some((f.path.clone(), attrs, len))
     }
     pub fn set_std_handle(kind: u32, handle: u64) -> bool {
         let index = STD_INPUT_HANDLE.wrapping_sub(kind) as usize;
@@ -13571,76 +14563,86 @@ pub(crate) mod cp2077 {
     }
     pub fn find_files(pattern: &str) -> Option<u64> {
         use aluminos_native_services::DirectorySnapshot;
+        use crate::win64_page_cache::{
+            CachedDirEntry, fs_meta_generation, get_dir, put_dir_and_child_stats,
+        };
         let path = normalize_win_path(pattern);
-        let (dir, pattern) = path.rsplit_once('/')?;
+        let (dir, leaf_pat) = path.rsplit_once('/')?;
         let dir_raw = if dir.is_empty() { "/" } else { dir };
         let backend = get_backend().ok()?;
-        let dir = resolve_ext4_path(backend, dir_raw)?;
-        let mut options = read_options();
-        options.directory = true;
-        let directory = backend.open(dir.as_bytes(), options).ok()?;
-        let listing = backend.snapshot_directory(&directory).ok()?;
-        let mut entries = Vec::new();
-        for index in 0..listing.len() {
-            let item = listing.entry(index)?;
-            let name = core::str::from_utf8(item.name).ok()?;
-            if !crate::win64_cp2077::matches_filename(pattern, name) {
-                continue;
+        let (dir, _) = resolve_ext4_path_with_stat(backend, dir_raw)?;
+        let entries = if let Some(cached) = get_dir(&dir) {
+            cached
+        } else {
+            let meta_gen = fs_meta_generation();
+            let mut options = read_options();
+            options.directory = true;
+            let directory = backend.open(dir.as_bytes(), options).ok()?;
+            let listing = backend.snapshot_directory(&directory).ok()?;
+            let mut built = Vec::with_capacity(listing.len());
+            for index in 0..listing.len() {
+                let item = listing.entry(index)?;
+                let name = core::str::from_utf8(item.name).ok()?;
+                let (is_dir, length) =
+                    match backend.relative_metadata(&directory, item.name, true) {
+                        Ok(meta) => (
+                            meta.kind == aluminos_native_services::FileKind::Directory,
+                            meta.length,
+                        ),
+                        Err(_) => (
+                            item.kind == aluminos_native_services::FileKind::Directory,
+                            0,
+                        ),
+                    };
+                built.push(CachedDirEntry {
+                    name: String::from(name),
+                    is_dir,
+                    size: length,
+                });
             }
-            // Query metadata relative to the already-open directory handle
-            // (1 single inode lookup instead of full path walk + case search).
-            let (attributes, length) = match backend.relative_metadata(&directory, item.name, true)
-            {
-                Ok(meta) => {
-                    let is_dir = meta.kind == aluminos_native_services::FileKind::Directory;
-                    let len = if is_dir {
-                        meta.length
-                    } else {
-                        let mut full = dir.clone();
-                        if !full.ends_with('/') {
-                            full.push('/');
-                        }
-                        full.push_str(name);
-                        crate::win64_page_cache::effective_size(&full, meta.length)
-                    };
-                    (if is_dir { 0x10 } else { 0x80 }, len)
-                }
-                Err(_) => {
-                    let attr = if item.kind == aluminos_native_services::FileKind::Directory {
-                        0x10
-                    } else {
-                        0x80
-                    };
-                    (attr, 0)
-                }
-            };
-            entries.push((String::from(name), attributes, length));
-        }
-        if entries.is_empty() {
-            return None;
-        }
-        let mut guard = ACTIVE.lock();
-        let p = guard.as_mut()?;
-        let handle = p.next_search;
-        p.next_search = handle.checked_add(1)?;
-        p.searches.insert(handle, entries.into_iter());
-        Some(handle)
+            let arc = Arc::new(built);
+            put_dir_and_child_stats(&dir, Arc::clone(&arc), meta_gen);
+            arc
+        };
+        let match_all = leaf_pat == "*" || leaf_pat == "*.*";
+        let start_idx = if match_all {
+            if entries.is_empty() {
+                return None;
+            }
+            0
+        } else {
+            entries
+                .iter()
+                .position(|item| crate::win64_cp2077::matches_filename(leaf_pat, &item.name))?
+        };
+        search_insert(SearchState {
+            dir,
+            entries,
+            index: start_idx,
+            pattern: if match_all {
+                None
+            } else {
+                Some(String::from(leaf_pat))
+            },
+        })
     }
     pub fn find_next(handle: u64) -> Option<(String, u32, u64)> {
-        ACTIVE.lock().as_mut()?.searches.get_mut(&handle)?.next()
+        search_next(handle)
     }
     pub fn find_close(handle: u64) -> bool {
-        ACTIVE
-            .lock()
-            .as_mut()
-            .is_some_and(|p| p.searches.remove(&handle).is_some())
+        search_close(handle)
     }
     pub fn remove_directory(path: &str) -> bool {
-        get_backend().is_ok_and(|backend| {
-            backend
-                .remove(normalize_win_path(path).as_bytes(), true)
-                .is_ok()
-        })
+        let Ok(backend) = get_backend() else {
+            return false;
+        };
+        let norm = resolve_ext4_for_open(backend, &normalize_win_path(path), false);
+        if backend.remove(norm.as_bytes(), true).is_ok() {
+            crate::win64_page_cache::on_rmdir(&norm);
+            true
+        } else {
+            false
+        }
     }
     pub fn socket_error(tid: u32, value: Option<i32>) -> i32 {
         let mut guard = ACTIVE.lock();
@@ -13705,11 +14707,7 @@ pub(crate) mod cp2077 {
         None
     }
     pub fn file_path(handle: u64) -> Option<String> {
-        SYNC_ENGINE
-            .lock()
-            .as_mut()?
-            .file_mut(handle)
-            .map(|file| file.path.clone())
+        Some(fast_file_get(handle)?.lock().path.clone())
     }
     pub fn environment() -> Option<Vec<u16>> {
         let guard = ACTIVE.lock();
@@ -13867,11 +14865,7 @@ pub(crate) mod cp2077 {
         }
     }
     pub fn current_dir() -> String {
-        ACTIVE
-            .lock()
-            .as_ref()
-            .map(|p| p.current_dir.clone())
-            .unwrap_or_else(|| String::from(r"C:\"))
+        (*get_current_dir()).clone()
     }
     pub fn now_ns() -> u64 {
         if let Some(ns) = crate::arch::fast_now_ns() {
@@ -14188,5 +15182,54 @@ mod cp2077_resolution_tests {
         assert!(fast_sync_lookup(dup).is_none());
         assert!(!fast_sync_close(dup));
         fast_sync_reset_all();
+    }
+
+    #[test]
+    fn handle_ranges_are_disjoint_from_fast_sync_and_file_handles_stay_monotonic() {
+        for base in [
+            FAST_FILE_BASE,
+            MAPPING_HANDLE_BASE,
+            0x3500_0000,
+            0x4300_0000, // win64_sysinfo_fs pipes
+            0x4500_0000, // IOCP / timers
+        ] {
+            for off in [0u64, 4, 0x20, 0x1FFC, 0x4000, 0x4020, 0x1_0000, 0xFF_FFFC] {
+                let h = base + off;
+                assert!(
+                    !is_fast_sync_handle(h),
+                    "handle {h:#x} in range {base:#x} must never match is_fast_sync_handle"
+                );
+            }
+        }
+        // Verify file handles with bit 13 clear allocate, duplicate, track open_handles,
+        // close cleanly, and stay monotonic across fast_file_reset_all().
+        let h1 = fast_file_insert(WinFileState {
+            path: String::from("/test/tz"),
+            offset: 0,
+            readable: true,
+            writable: false,
+            is_dir: false,
+            size: 908,
+            delete_on_close: false,
+            has_open_read_file: false,
+            disk_reads: 0,
+            open_handles: AtomicU32::new(1),
+            ram_data: Some(vec![1u8; 4]),
+            cached_clean: None,
+        })
+        .expect("insert file handle");
+        assert!(is_fast_file_handle(h1));
+        assert!(!is_fast_sync_handle(h1));
+        let h2 = fast_file_duplicate(h1).expect("dup file handle");
+        assert_ne!(h1, h2);
+        assert!(!is_fast_sync_handle(h2));
+        let arc1 = fast_file_remove(h1).expect("remove h1");
+        assert_eq!(arc1.lock().open_handles.fetch_sub(1, Ordering::AcqRel), 2);
+        let arc2 = fast_file_remove(h2).expect("remove h2");
+        assert_eq!(arc2.lock().open_handles.fetch_sub(1, Ordering::AcqRel), 1);
+
+        fast_file_reset_all();
+        let h3 = alloc_fast_file_handle().expect("post-reset handle");
+        assert!(h3 > h2, "file handle numbers must remain monotonic across reset");
     }
 }

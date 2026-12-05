@@ -589,7 +589,7 @@ impl<'a> Channel<'a> {
         self.write(thread, file, Some(offset), input, seconds, nanos).map(|(bytes, _)| bytes)
     }
     pub fn write(&self, thread: &dyn Thread, file: FileId, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> {
-        if input.len() > 65536 { return Err(Error::Unsupported) }
+        if input.len() > aluminos_ext4::MAX_WRITE_BYTES { return Err(Error::Unsupported) }
         let bytes = { let _mask = Mask::new(self.host); let mut bytes = Vec::new();
             bytes.try_reserve_exact(input.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             bytes.extend_from_slice(input); bytes };

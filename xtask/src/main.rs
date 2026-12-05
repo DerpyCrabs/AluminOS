@@ -1301,6 +1301,7 @@ fn host_checks(root: &Path) -> Result<()> {
         "aluminos-network",
         "aluminos-iwlwifi",
         "aluminos-tls",
+        "aluminos-win64",
     ];
     let packages: Vec<_> = packages.into_iter()
         .filter(|name| rust || matches_filter(filter, name)).collect();

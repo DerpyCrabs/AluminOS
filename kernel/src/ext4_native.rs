@@ -319,6 +319,7 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
     pub fn opened_size(&self) -> u64 { self.inner.opened_metadata().size }
+    pub fn opened_kind(&self) -> FileKind { self.kind }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
         if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }
@@ -336,7 +337,7 @@ impl<'c, 'h> File<'c, 'h> {
         if !self.access.writable() { return Err(Error::Denied) }
         let offset = match position { native::WritePosition::At(offset) => Some(offset), native::WritePosition::Append => None };
         if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
-        let count = input.len().min(65536);
+        let count = input.len().min(aluminos_ext4::MAX_WRITE_BYTES);
         if let Some(offset) = offset {
             offset.checked_add(count as u64).filter(|&n| n <= i64::MAX as u64).ok_or(Error::Overflow)?;
         }

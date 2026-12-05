@@ -402,6 +402,9 @@ impl<D:BlockDevice> InspectJournal<D> {
 
 /// Maximum owned read result; independent of the device DMA transfer limit.
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
+/// Maximum single write request size; large writes use data=ordered with
+/// coalesced multi-block data transfers before the metadata journal commit.
+pub const MAX_WRITE_BYTES: usize = 4 * 1024 * 1024;
 
 // Reserve the complete block span a single completion may retain, capped by
 // the existing per-read DMA/result limit. Larger cached backing must be copied.

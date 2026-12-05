@@ -1,6 +1,10 @@
 //! Single-owner, bounded journaled file write across initialized and sparse
-//! ranges. Each hole uses a contiguous allocation. Fragmented allocation
-//! and splitting already-deep trees remain explicit unsupported operations.
+//! ranges. Small writes (up to 8 data blocks) keep full-data journaling for
+//! minimal barrier overhead; larger writes up to `MAX_WRITE_BYTES` use
+//! `data=ordered` (coalesced multi-block data writes + flush barrier before
+//! metadata-only JBD2 commit). Fragmented large writes fall back cleanly across
+//! multiple extents, while single-block fragmentation and splitting already-deep
+//! trees remain explicit unsupported operations.
 extern crate alloc;
 use alloc::vec::Vec;
 use aluminos_block::{BlockDevice,Completion};
@@ -8,6 +12,7 @@ use core::ffi::{c_int,c_void};
 use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limit};
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
+const SMALL_JOURNAL_DATA_BLOCKS:usize=8;
 unsafe extern "C" {
     fn aluminos_ext4_extent_branch(root:*mut c_void,size:usize,old_leaf:*const c_void,old_length:usize,old_block:u64,leaf:*mut c_void,length:usize,new_block:u64,seed:u32,parent_key:u32,logical:u32,physical:u64,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_grow_root(root:*mut c_void,size:usize,leaf:*mut c_void,length:usize,physical:u64,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
@@ -20,11 +25,19 @@ unsafe extern "C" {
     fn aluminos_ext4_orphan_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
 }
-struct AllocationView<'a> {ranges:&'a ReservedRanges,nodes:&'a [u64],tail:Option<u64>,blocks:&'a [JournalBlock],metadata:&'a [JournalBlock]}
+struct DataRun {start_block:u64,bytes:Vec<u8>}
+fn overlaps_data(runs:&[DataRun],block:u64,count:u32)->bool {
+    let Some(end)=block.checked_add(u64::from(count)) else {return true;};
+    runs.iter().any(|run|{
+        let run_end=run.start_block+(run.bytes.len()/4096) as u64;
+        run.start_block<end&&block<run_end
+    })
+}
+struct AllocationView<'a> {ranges:&'a ReservedRanges,nodes:&'a [u64],tail:Option<u64>,data_runs:&'a [DataRun],metadata:&'a [JournalBlock]}
 extern "C" fn alloc_valid(owner:*mut c_void,block:u64,count:u32)->c_int {
     // SAFETY: the synchronous C calls below borrow this live context only.
     let view=unsafe{&*owner.cast::<AllocationView<'_>>()};
-    i32::from(view.ranges.permits_data(block,count)&&view.tail.is_none_or(|n|n<block||n>=block+u64::from(count))&&view.nodes.iter().all(|&n|n<block||n>=block+u64::from(count))&&view.blocks.iter().chain(view.metadata).all(|b|b.block<block||b.block>=block+u64::from(count)))
+    i32::from(view.ranges.permits_data(block,count)&&view.tail.is_none_or(|n|n<block||n>=block+u64::from(count))&&view.nodes.iter().all(|&n|n<block||n>=block+u64::from(count))&&!overlaps_data(view.data_runs,block,count)&&view.metadata.iter().all(|b|b.block<block||b.block>=block+u64::from(count)))
 }
 pub struct Append<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,input:Vec<u8>,seconds:u64,ns:u32,
@@ -32,19 +45,21 @@ pub struct Append<D:BlockDevice> {
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
     group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
     journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
+    data_runs:Vec<DataRun>,data_block_count:usize,data_pending:Vec<(u64,u32)>,data_run_index:usize,data_run_offset:usize,data_depth:usize,data_max_blocks:usize,
 }
 fn owned(bytes:&[u8])->Result<Vec<u8>,Error> {
     let mut result=Vec::new();result.try_reserve_exact(bytes.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;result.extend_from_slice(bytes);Ok(result)
 }
 impl<D:BlockDevice> ReadHandle<D> {
-    /// Append at EOF, preserving an existing partial block. The committed transaction owns all new
-    /// data, allocation counters/bitmap, extent leaf and inode. At most 64 KiB.
-    /// Unsupported layouts fail before issuing writes, never by leaking a
-    /// separately committed allocation. Checkpoint/finish follow commit as usual.
+    /// Append at EOF, preserving an existing partial block. Small writes journal
+    /// data and metadata together; larger writes up to `MAX_WRITE_BYTES` flush
+    /// coalesced data runs before committing metadata. Unsupported layouts fail
+    /// before issuing writes, never by leaking a separately committed allocation.
     pub fn append(self,input:&[u8],seconds:u64,ns:u32)->Result<Append<D>,Error> {
         let offset=self.len();self.grow_at(offset,input,seconds,ns)
     }
-    /// One full-data journal transaction for an overwrite that extends EOF.
+    /// Write that extends EOF, preserving crash consistency via journaled or
+    /// ordered-data barriers.
     pub fn grow_at(self,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<Append<D>,Error> {
         if offset.checked_add(input.len() as u64).is_none_or(|end|end<=self.len()){return Err(Error::Unsupported)}
         self.write_allocating_at(offset,input,seconds,ns)
@@ -52,7 +67,7 @@ impl<D:BlockDevice> ReadHandle<D> {
     /// Existing initialized blocks and hole allocations commit together. Writes within EOF retain the existing size and untouched bytes.
     pub fn write_allocating_at(self,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<Append<D>,Error> {
         if self.failed||self.request.is_some()||self.reader.pending.is_some(){return Err(Error::State);}
-        if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
+        if input.is_empty()||input.len()>crate::MAX_WRITE_BYTES||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let target_size=offset.checked_add(input.len() as u64).ok_or(Error::Unsupported)?.max(self.len());
         if target_size>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
         let gap=offset>self.len();
@@ -60,12 +75,12 @@ impl<D:BlockDevice> ReadHandle<D> {
         let r=self.reader;
         if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
         let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
-        let mut blocks=Vec::new();blocks.try_reserve_exact(input.len().div_ceil(4096)+8).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
             superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
-            fragmented:false,journal:None,blocks,open:None,commit:None})
+            fragmented:false,journal:None,blocks:Vec::new(),open:None,commit:None,
+            data_runs:Vec::new(),data_block_count:0,data_pending:Vec::new(),data_run_index:0,data_run_offset:0,data_depth:0,data_max_blocks:0})
     }
 }
 impl<D:BlockDevice> Append<D> {
@@ -123,8 +138,26 @@ impl<D:BlockDevice> Append<D> {
             },
             1=>{
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();
-                if u64::from(self.logical)*4096>=self.inode.size.div_ceil(4096)*4096{return Err(Error::Unsupported)}
-                self.submit(output[0],10)
+                let file_blocks=self.inode.size.div_ceil(4096);
+                if u64::from(self.logical)>=file_blocks{return Err(Error::Unsupported)}
+                let byte_off=((self.start+self.consumed as u64)%4096) as usize;
+                let rem=self.input.len()-self.consumed;
+                if byte_off==0&&rem>=4096 {
+                    // Whole-block overwrite of an already validated extent needs no
+                    // read-modify-write and consumes the contiguous run in one step.
+                    let extent_end=output[1].checked_add(output[2]).ok_or(Error::Corrupt)?;
+                    let extent_rem=extent_end.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?;
+                    let remaining_file_blocks=file_blocks-u64::from(self.logical);
+                    let full_blocks=(rem/4096) as u64;
+                    let take=extent_rem.min(remaining_file_blocks).min(full_blocks);
+                    let count=u32::try_from(take).map_err(|_|Error::Unsupported)?;
+                    if count==0{return Err(Error::Corrupt);}
+                    self.push_data_run(output[0],count,0,count as usize*4096)?;
+                    self.stage=14;
+                    Ok(())
+                }else{
+                    self.submit(output[0],10)
+                }
             },
             3=>Err(Error::Unsupported), // unwritten allocation needs conversion
             _=>Err(Error::Corrupt),
@@ -135,19 +168,91 @@ impl<D:BlockDevice> Append<D> {
         status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),zones.as_mut_ptr())})?;
         self.bitmap_block=zones[0];self.submit(self.bitmap_block,5)
     }
-    fn block(&mut self,block:u64,bytes:&[u8])->Result<(),Error> {
-        if bytes.len()!=4096||self.blocks.iter().chain(&self.metadata).any(|b|b.block==block){return Err(Error::Corrupt);}
-        if self.blocks.len()+self.metadata.len()>=64{return Err(Error::Unsupported)}
-        self.blocks.push(JournalBlock{block,bytes:bytes.try_into().unwrap()});Ok(())
+    fn push_data_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error> {
+        if bytes.len()!=4096||overlaps_data(&self.data_runs,block,1)||self.metadata.iter().any(|b|b.block==block){return Err(Error::Corrupt);}
+        if self.data_block_count>=crate::MAX_WRITE_BYTES/4096+2{return Err(Error::Unsupported);}
+        if let Some(last)=self.data_runs.last_mut().filter(|r|r.start_block+(r.bytes.len()/4096) as u64==block) {
+            last.bytes.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            last.bytes.extend_from_slice(bytes);
+        }else{
+            let buf=owned(bytes)?;
+            self.data_runs.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            self.data_runs.push(DataRun{start_block:block,bytes:buf});
+        }
+        self.data_block_count+=1;
+        Ok(())
+    }
+    fn push_data_run(&mut self,start_block:u64,count:u32,byte_offset:usize,input_len:usize)->Result<(),Error> {
+        if count==0{return Err(Error::Corrupt);}
+        let blocks=count as usize;
+        let total_bytes=blocks.checked_mul(4096).ok_or(Error::Unsupported)?;
+        if byte_offset>total_bytes||input_len>total_bytes-byte_offset||input_len>self.input.len()-self.consumed{return Err(Error::Corrupt);}
+        let end_block=start_block.checked_add(u64::from(count)).ok_or(Error::Corrupt)?;
+        if overlaps_data(&self.data_runs,start_block,count)||self.metadata.iter().any(|b|b.block>=start_block&&b.block<end_block){return Err(Error::Corrupt);}
+        if self.data_block_count.saturating_add(blocks)>crate::MAX_WRITE_BYTES/4096+2{return Err(Error::Unsupported);}
+        let src=&self.input[self.consumed..self.consumed+input_len];
+        if let Some(last)=self.data_runs.last_mut().filter(|r|r.start_block+(r.bytes.len()/4096) as u64==start_block) {
+            let base=last.bytes.len();
+            last.bytes.try_reserve(total_bytes).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            last.bytes.resize(base+total_bytes,0);
+            last.bytes[base+byte_offset..base+byte_offset+input_len].copy_from_slice(src);
+        }else{
+            let mut bytes=Vec::new();
+            bytes.try_reserve_exact(total_bytes).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            bytes.resize(total_bytes,0);
+            bytes[byte_offset..byte_offset+input_len].copy_from_slice(src);
+            self.data_runs.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            self.data_runs.push(DataRun{start_block,bytes});
+        }
+        self.consumed+=input_len;
+        self.data_block_count+=blocks;
+        Ok(())
     }
     // Only metadata may replace a prior staged image. Data aliases remain
     // corruption; no staged image reaches the device before journal commit.
     fn metadata_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error>{
-        if bytes.len()!=4096||self.blocks.iter().any(|b|b.block==block){return Err(Error::Corrupt)}
+        if bytes.len()!=4096||overlaps_data(&self.data_runs,block,1){return Err(Error::Corrupt)}
         if let Some(staged)=self.metadata.iter_mut().find(|b|b.block==block){staged.bytes.copy_from_slice(bytes);return Ok(())}
-        if self.blocks.len()+self.metadata.len()>=64{return Err(Error::Unsupported)}
+        if self.metadata.len()>=64{return Err(Error::Unsupported)}
         self.metadata.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         self.metadata.push(JournalBlock{block,bytes:bytes.try_into().unwrap()});Ok(())
+    }
+    fn final_metadata_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error>{
+        if self.metadata.iter().any(|b|b.block==block){return Err(Error::Corrupt)}
+        self.metadata_block(block,bytes)
+    }
+    fn coalesce_data_runs(&mut self)->Result<(),Error> {
+        self.data_runs.sort_unstable_by_key(|r|r.start_block);
+        let mut write=0usize;
+        for read in 0..self.data_runs.len() {
+            if write>0 {
+                let prev_end=self.data_runs[write-1].start_block+(self.data_runs[write-1].bytes.len()/4096) as u64;
+                let cur_start=self.data_runs[read].start_block;
+                if cur_start<prev_end{return Err(Error::Corrupt);}
+                if cur_start==prev_end {
+                    let extra=self.data_runs[read].bytes.len();
+                    if self.data_runs[write-1].bytes.try_reserve(extra).is_ok() {
+                        let mut tail=core::mem::take(&mut self.data_runs[read].bytes);
+                        self.data_runs[write-1].bytes.append(&mut tail);
+                        continue;
+                    }
+                }
+            }
+            if write!=read{self.data_runs.swap(write,read);}
+            write+=1;
+        }
+        self.data_runs.truncate(write);
+        Ok(())
+    }
+    fn start_journal_commit(&mut self)->Result<(),Error> {
+        if let Some((journal,_))=self.journal.take(){
+            self.commit=Some(journal.bind(self.device.take().ok_or(Error::State)?).commit(&self.blocks,self.seconds,self.ns)?);
+            self.blocks=Vec::new();self.stage=8;
+        }else{
+            self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);
+            self.stage=7;
+        }
+        Ok(())
     }
     fn advance(&mut self)->Result<(),Error>{
         if self.consumed==self.input.len(){return self.submit(self.inode.disk_block,6)}
@@ -158,7 +263,7 @@ impl<D:BlockDevice> Append<D> {
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
-        if matches!(self.stage,0..=6|10|11)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
+        if matches!(self.stage,0..=6|10|11|14)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
             // All preparation reads have completed and no write was submitted.
             // Keep only the exclusive transport/ranges recoverable; staged inode,
             // bitmap and extent changes must never escape as admitted metadata.
@@ -185,14 +290,24 @@ impl<D:BlockDevice> Append<D> {
             },
             2=>if let Some(data)=self.read()?{self.map(data)?;},
             3=>{
-                if self.groups_scanned>=self.groups{return Err(if self.fragmented{Error::Unsupported}else{Error::NoSpace});}
+                if self.groups_scanned>=self.groups{
+                    if self.fragmented&&self.allocation_count>2 {
+                        // Fall back to smaller contiguous extents on fragmented volumes
+                        // rather than failing large writes when shorter runs exist.
+                        self.allocation_count=(self.allocation_count/2).max(2);
+                        self.groups_scanned=0;self.fragmented=false;
+                        self.group=if self.groups>0{self.group_hint%self.groups}else{0};
+                    }else{
+                        return Err(if self.fragmented{Error::Unsupported}else{Error::NoSpace});
+                    }
+                }
                 let page=1+u64::from(self.group)/64;
                 if self.descriptor_block==Some(page){self.bitmap_read()?;}else{self.submit(page,4)?;}
             },
             4=>if let Some(data)=self.read()?{self.descriptor=data;self.descriptor_block=Some(self.expected/8);self.bitmap_read()?;},
             5=>if let Some(mut data)=self.read()? {
                 let offset=(self.group as usize%64)*64;let count=self.allocation_count;
-                let view=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,blocks:&self.blocks,metadata:&self.metadata};let owner=(&view as *const AllocationView<'_>).cast_mut().cast();
+                let view=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,data_runs:&self.data_runs,metadata:&self.metadata};let owner=(&view as *const AllocationView<'_>).cast_mut().cast();
                 let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),count,alloc_valid,owner,&mut self.physical)};
                 if result==-28||result==-95 {
                     self.fragmented|=result==-95;
@@ -246,13 +361,11 @@ impl<D:BlockDevice> Append<D> {
                 let descriptor=core::mem::take(&mut self.descriptor);
                 self.metadata_block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;self.descriptor=descriptor;
                 self.metadata_block(self.bitmap_block,&data)?;
-                for n in 0..count{
-                    let mut bytes=[0;4096];let offset=if n==0{((self.start+self.consumed as u64)%4096) as usize}else{0};
-                    let len=(4096-offset).min(self.input.len()-self.consumed);
-                    bytes[offset..offset+len].copy_from_slice(&self.input[self.consumed..self.consumed+len]);
-                    self.block(self.physical+u64::from(n),&bytes)?;self.consumed+=len;
-                }
-                self.advance()?;
+                let byte_off=((self.start+self.consumed as u64)%4096) as usize;
+                let total_bytes=(count as usize).checked_mul(4096).ok_or(Error::Unsupported)?;
+                let input_len=(total_bytes-byte_off).min(self.input.len()-self.consumed);
+                self.push_data_run(self.physical,count,byte_off,input_len)?;
+                self.stage=14;
             },
             6=>if let Some(mut data)=self.read()? {
                 let offset=self.inode.disk_offset;if data[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt);}
@@ -262,22 +375,47 @@ impl<D:BlockDevice> Append<D> {
                 let orphan=self.journal.as_ref().is_some_and(|(_,orphan)|*orphan);
                 let resize=if orphan{aluminos_ext4_orphan_grow}else{aluminos_ext4_inode_grow};
                 let superblock=if orphan{&dirty[..]}else{&self.superpage[1024..2048]};
-                status(unsafe{resize(superblock.as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,self.allocated,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                let mut remaining_allocated=self.allocated;
+                loop {
+                    let step=remaining_allocated.min(64);
+                    status(unsafe{resize(superblock.as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,step,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                    remaining_allocated-=step;
+                    if remaining_allocated==0{break;}
+                }
                 if self.journal.is_some(){self.superpage[1024..2048].copy_from_slice(&dirty);}
 
                 if self.allocated!=0 {
-                let superpage=core::mem::take(&mut self.superpage);self.block(0,&superpage)?;
+                    let superpage=core::mem::take(&mut self.superpage);self.final_metadata_block(0,&superpage)?;
                 }
-                self.block(self.inode.disk_block,&data)?;
-                self.blocks.try_reserve(self.metadata.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                self.blocks.append(&mut self.metadata);
-                if let Some((journal,_))=self.journal.take(){
-                    self.commit=Some(journal.bind(self.device.take().ok_or(Error::State)?).commit(&self.blocks,self.seconds,self.ns)?);
-                    self.blocks=Vec::new();self.input=Vec::new();self.stage=8;
-                }else{self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=7;}
+                self.final_metadata_block(self.inode.disk_block,&data)?;
+                let device=self.device.as_ref().ok_or(Error::State)?;
+                let depth=device.queue_depth().min(32);
+                let max_blocks=(device.max_transfer_sectors()/8) as usize;
+                if depth==0||max_blocks==0{return Err(Error::Unsupported);}
+                let use_ordered=self.data_block_count>SMALL_JOURNAL_DATA_BLOCKS
+                    ||self.data_block_count+self.metadata.len()>64;
+                if use_ordered {
+                    self.coalesce_data_runs()?;
+                    self.data_pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                    self.blocks=core::mem::take(&mut self.metadata);
+                    self.input=Vec::new();
+                    self.data_depth=depth;self.data_max_blocks=max_blocks;
+                    self.data_run_index=0;self.data_run_offset=0;
+                    self.stage=12;
+                }else{
+                    self.blocks.try_reserve_exact(self.data_block_count+self.metadata.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                    for run in core::mem::take(&mut self.data_runs) {
+                        for (i,chunk) in run.bytes.chunks_exact(4096).enumerate() {
+                            self.blocks.push(JournalBlock{block:run.start_block+i as u64,bytes:chunk.try_into().unwrap()});
+                        }
+                    }
+                    self.blocks.append(&mut self.metadata);
+                    self.input=Vec::new();
+                    self.start_journal_commit()?;
+                }
             },
             7=>if let Some(writer)=self.open.as_mut().ok_or(Error::State)?.poll()? {
-                self.commit=Some(writer.commit(&self.blocks,self.seconds,self.ns)?);self.open=None;self.blocks=Vec::new();self.input=Vec::new();self.stage=8;
+                self.commit=Some(writer.commit(&self.blocks,self.seconds,self.ns)?);self.open=None;self.blocks=Vec::new();self.stage=8;
             },
             8=>return self.commit.as_mut().ok_or(Error::State)?.poll(),
             10=>if let Some(mut data)=self.read()? {
@@ -287,8 +425,8 @@ impl<D:BlockDevice> Append<D> {
                     data[(self.inode.size%4096) as usize..].fill(0);
                 }
                 data[offset..offset+count].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
-                self.block(self.expected/8,&data)?;self.consumed+=count;
-                self.advance()?;
+                self.push_data_block(self.expected/8,&data)?;self.consumed+=count;
+                self.stage=14;
             },
             11=>if let Some(mut data)=self.read()?{
                 data[(self.inode.size%4096) as usize..].fill(0);
@@ -296,9 +434,47 @@ impl<D:BlockDevice> Append<D> {
                     let offset=(self.start%4096) as usize;let count=self.input.len().min(4096-offset);
                     data[offset..offset+count].copy_from_slice(&self.input[..count]);self.consumed=count;
                 }
-                self.block(self.tail.ok_or(Error::State)?,&data)?;self.gap=false;
-                self.advance()?;
+                self.push_data_block(self.tail.ok_or(Error::State)?,&data)?;self.gap=false;
+                self.stage=14;
             },
+            12=>{
+                let device=self.device.as_mut().ok_or(Error::State)?;
+                if !self.data_pending.is_empty() {
+                    let Some(done)=device.poll().map_err(Error::Io)? else {return Ok(None);};
+                    let Completion::Write{sector,sectors}=done else {return Err(Error::Corrupt);};
+                    let Some(index)=self.data_pending.iter().position(|&(s,n)|s==sector&&n==sectors) else {return Err(Error::Corrupt);};
+                    self.data_pending.swap_remove(index);
+                }
+                while self.data_run_index<self.data_runs.len()&&self.data_pending.len()<self.data_depth {
+                    let run=&self.data_runs[self.data_run_index];
+                    let total_blocks=run.bytes.len()/4096;
+                    let take_blocks=(total_blocks-self.data_run_offset).min(self.data_max_blocks);
+                    let sector=(run.start_block+self.data_run_offset as u64).checked_mul(8).ok_or(Error::Corrupt)?;
+                    let byte_start=self.data_run_offset*4096;
+                    let byte_end=byte_start+take_blocks*4096;
+                    let sectors=u32::try_from(take_blocks*8).map_err(|_|Error::Corrupt)?;
+                    match device.try_write(sector,&run.bytes[byte_start..byte_end]) {
+                        Ok(())=>{},
+                        Err(aluminos_block::Error::Busy) if !self.data_pending.is_empty()=>break,
+                        Err(error)=>return Err(Error::Io(error)),
+                    }
+                    self.data_pending.push((sector,sectors));
+                    self.data_run_offset+=take_blocks;
+                    if self.data_run_offset==total_blocks{self.data_run_index+=1;self.data_run_offset=0;}
+                }
+                if self.data_run_index==self.data_runs.len()&&self.data_pending.is_empty() {
+                    device.try_flush().map_err(Error::Io)?;
+                    self.data_runs=Vec::new();self.data_pending=Vec::new();
+                    self.stage=13;
+                }
+            },
+            13=>{
+                let device=self.device.as_mut().ok_or(Error::State)?;
+                let Some(done)=device.poll().map_err(Error::Io)? else {return Ok(None);};
+                if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
+                self.start_journal_commit()?;
+            },
+            14=>self.advance()?,
             _=>return Err(Error::State),
         }
         Ok(None)

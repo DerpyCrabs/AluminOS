@@ -159,11 +159,11 @@ pub struct MountedRoot(Owner<RootDevice>,RootWake);
 impl MountedRoot {
     pub fn mount(device:Transport,source:crate::arch::irq_boot::ServiceSource,host:&'static BootstrapHost,clean_bytes:usize)->Result<Self,&'static str> {
         let (device,wake)=crate::block_device::NativeBlock::new(device,source,host);
-        mount(Box::new(device) as RootDevice,host,65536,clean_bytes).map(|owner|Self(owner,RootWake::Virtio(wake)))
+        mount(Box::new(device) as RootDevice,host,aluminos_block::cache::MAX_DIRTY_BYTES,clean_bytes).map(|owner|Self(owner,RootWake::Virtio(wake)))
     }
     pub(crate) fn mount_usb(usb:&mut crate::usb_device::NativeUsb,host:&BootstrapHost,clean_bytes:usize,console:&mut impl core::fmt::Write)->Result<Option<Self>,&'static str>{
         usb.mount_boot_root(console,|client,event,controller| {
-            mount_with_progress(Box::new(client) as RootDevice,host,65536,clean_bytes,||controller.advance_boot_storage())
+            mount_with_progress(Box::new(client) as RootDevice,host,aluminos_block::cache::MAX_DIRTY_BYTES,clean_bytes,||controller.advance_boot_storage())
                 .map(|owner|Self(owner,RootWake::Usb(event)))
         })
     }
@@ -204,7 +204,7 @@ impl MountedRoot {
             writeln!(console,"AluminOS: NVMe root PRP-list verified namespace={namespace} bytes={}",data.len()).ok();
         }
         let device = Device::new(devices.remove(index).controller, namespace).map_err(|_| "NVMe root device")?;
-        let owner = mount(Box::new(device) as RootDevice, host, 65536,clean_bytes)?;
+        let owner = mount(Box::new(device) as RootDevice, host, aluminos_block::cache::MAX_DIRTY_BYTES, clean_bytes)?;
         writeln!(console, "AluminOS: mounted NVMe root namespace={namespace}").ok();
         Ok(Some(Self(owner, RootWake::NvmePolled)))
     }

@@ -79,7 +79,7 @@ impl Request {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
             },
-            Self::Write{bytes,..} => {if bytes.len()>65536{return Err(Error::Unsupported)} bytes.capacity()},
+            Self::Write{bytes,..} => {if bytes.len()>crate::MAX_WRITE_BYTES{return Err(Error::Unsupported)} bytes.capacity()},
             Self::RenameChecked{old,new,..}|Self::RenameNoReplace{old,new,..}|Self::Link{old,new,..} => pair(old,new)?,
             _ => 0,
         };

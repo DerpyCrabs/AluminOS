@@ -182,7 +182,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         let index=s.index(id)?;
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
-        if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
+        if input.is_empty()||input.len()>crate::MAX_WRITE_BYTES||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let length=s.len(id)?;
         let start=offset.unwrap_or(length);
         let next=start.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
