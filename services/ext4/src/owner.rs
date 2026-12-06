@@ -86,6 +86,16 @@ impl WriteBytes {
         self.len() == 0
     }
 
+    pub(crate) fn shared_slice(&self, range: core::ops::Range<usize>) -> Result<Option<aluminos_block::ReadBuffer>, Error> {
+        match self {
+            Self::Owned(_) => Ok(None),
+            Self::Shared(arc) => {
+                let mut buf = aluminos_block::ReadBuffer::from_shared_vec(alloc::sync::Arc::clone(arc));
+                buf.slice(range).map(Some).map_err(Error::Io)
+            }
+        }
+    }
+
     pub fn try_into_vec(self) -> Result<Vec<u8>, Error> {
         match self {
             Self::Owned(v) => Ok(v),
@@ -136,10 +146,14 @@ pub enum Request {
     /// Lookup and optional creation complete before another request executes.
     /// A creation-only policy error is applied only when the name is absent.
     OpenOrCreateChecked { directory: FileId, name: String, create: Result<CreateOptions,Error>, access: crate::OpenAccess, follow: bool },
+    /// Single-RPC path-based open-or-create (opens parent dir internally and closes it on completion).
+    OpenOrCreatePathChecked { parent: String, name: String, create: Result<CreateOptions,Error>, access: crate::OpenAccess, follow: bool },
     /// Exclusive regular-file creation and open without interleaved requests.
     CreateOpenChecked { directory: FileId, name: String, options: CreateOptions, access: crate::OpenAccess },
     CreateOpen { directory: FileId, name: String, options: CreateOptions },
     CreateChecked { directory: FileId, name: String, options: CreateOptions, access: crate::OpenAccess },
+    /// Single-RPC path-based exclusive directory/file creation.
+    CreatePathChecked { parent: String, name: String, options: CreateOptions, access: crate::OpenAccess },
     Create { directory: FileId, name: String, options: CreateOptions },
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
     /// None appends; Some writes existing bytes or extends EOF, including a sparse gap.
@@ -153,6 +167,8 @@ pub enum Request {
     RenameNoReplace { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
     Link { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
     RemoveChecked { directory: FileId, name: String, directory_entry: bool, seconds: u64, nanos: u32, access: crate::OpenAccess },
+    /// Single-RPC path-based unlink/rmdir (opens parent dir internally and closes it on completion).
+    RemovePathChecked { parent: String, name: String, directory_entry: bool, seconds: u64, nanos: u32, access: crate::OpenAccess },
     Remove { directory: FileId, name: String, directory_entry: bool, seconds: u64, nanos: u32 },
     Sync { file: FileId, data_only: bool },
     Close(FileId),
@@ -182,15 +198,18 @@ impl Request {
         matches!(
             self,
             Self::OpenOrCreateChecked { .. }
+                | Self::OpenOrCreatePathChecked { .. }
                 | Self::CreateOpenChecked { .. }
                 | Self::CreateOpen { .. }
                 | Self::CreateChecked { .. }
+                | Self::CreatePathChecked { .. }
                 | Self::Create { .. }
                 | Self::Symlink { .. }
                 | Self::RenameChecked { .. }
                 | Self::RenameNoReplace { .. }
                 | Self::Link { .. }
                 | Self::RemoveChecked { .. }
+                | Self::RemovePathChecked { .. }
                 | Self::Remove { .. }
         )
     }
@@ -240,6 +259,9 @@ impl Request {
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLinkChecked{name,..}|Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
             Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::CreateChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::OpenOrCreatePathChecked{parent,name,..}|Self::CreatePathChecked{parent,name,..}|Self::RemovePathChecked{parent,name,..} => {
+                string(parent,4096)?.checked_add(string(name,255)?).ok_or(Error::Io(aluminos_block::Error::Resources))?
+            }
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
@@ -274,6 +296,11 @@ impl PendingRename {
 struct PendingRemove {directory:FileId,name:String,directory_entry:bool,seconds:u64,nanos:u32,sticky_owner:Option<u32>,uid:u32}
 struct PendingExclusive {directory:FileId,name:String,options:CreateOptions,access:crate::OpenAccess}
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
+enum PendingPathOp {
+    OpenOrCreate { name: String, create: Result<CreateOptions,Error>, access: crate::OpenAccess, follow: bool },
+    Create { name: String, options: CreateOptions, access: crate::OpenAccess },
+    Remove { name: String, directory_entry: bool, seconds: u64, nanos: u32, access: crate::OpenAccess },
+}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
 struct CoalescedWrite { id: RequestId, charge: usize, file: FileId, bytes: usize, next: u64 }
@@ -288,6 +315,8 @@ pub struct Owner<D:BlockDevice> {
     active: Option<(RequestId,usize)>,
     coalesced_first: Option<(FileId,usize,u64)>,
     coalesced_rest: Vec<CoalescedWrite>,
+    coalesced_batch_first: Option<usize>,
+    coalesced_batches: Vec<(RequestId,usize,usize)>,
     coalesce_fallback: Vec<Queued>,
     suppress_coalesce_once: bool,
     reads: Vec<(RequestId,usize)>,
@@ -299,6 +328,8 @@ pub struct Owner<D:BlockDevice> {
     missing_create: bool,
     lookup_remove: Option<PendingRemove>,
     lookup_rename: Option<PendingRename>,
+    pending_path: Option<PendingPathOp>,
+    owned_temp_dir: Option<FileId>,
     directory_path: Option<crate::owner_path::Path>,
     identity: u64,
     next: u64,
@@ -317,6 +348,8 @@ impl<D:BlockDevice> Owner<D> {
             active:None,
             coalesced_first:None,
             coalesced_rest:Vec::new(),
+            coalesced_batch_first:None,
+            coalesced_batches:Vec::new(),
             coalesce_fallback:Vec::new(),
             suppress_coalesce_once:false,
             reads:Vec::new(),
@@ -328,6 +361,8 @@ impl<D:BlockDevice> Owner<D> {
             missing_create:false,
             lookup_remove:None,
             lookup_rename:None,
+            pending_path:None,
+            owned_temp_dir:None,
             directory_path:None,
             identity,
             next:1,
@@ -337,7 +372,7 @@ impl<D:BlockDevice> Owner<D> {
         })
     }
     pub fn outstanding(&self)->usize {
-        self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())+self.coalesced_rest.len()
+        self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())+self.coalesced_rest.len()+self.coalesced_batches.len()
     }
     pub fn reserved_payload(&self)->usize {self.payload}
     pub fn has_background_reads(&self)->bool{self.session.has_background_reads()}
@@ -436,7 +471,7 @@ impl<D:BlockDevice> Owner<D> {
         let active = self.session.active_conflict();
         match active {
             ActiveConflict::All | ActiveConflict::Namespace => false,
-            ActiveConflict::None => true,
+            ActiveConflict::None | ActiveConflict::JournalFlush => true,
             ActiveConflict::Inode(_) | ActiveConflict::Inodes(_, _) => {
                 self.session.file_inode(file).is_none_or(|ino| !active.blocks_inode(ino))
             }
@@ -688,6 +723,53 @@ impl<D:BlockDevice> Owner<D> {
                         }
                     }
                 }
+                if let Some(pending_path) = self.pending_path.take() {
+                    let result = match event {
+                        SessionEvent::Opened(dir_id, parent_stat) => {
+                            self.owned_temp_dir = Some(dir_id);
+                            match pending_path {
+                                PendingPathOp::OpenOrCreate { name, create, access, follow } => {
+                                    self.session.open_relative_checked(dir_id, &name, crate::OpenKind::Any, follow, access)
+                                        .map(|()| {
+                                            self.lookup_create = Some(PendingCreate { directory: dir_id, name, create, access });
+                                        })
+                                }
+                                PendingPathOp::Create { name, options, access } => {
+                                    self.session.relative_metadata_checked(dir_id, &name, false, crate::OpenAccess { requested: 0, ..access })
+                                        .map(|()| {
+                                            self.lookup_exclusive = Some(PendingExclusive { directory: dir_id, name, options, access });
+                                        })
+                                }
+                                PendingPathOp::Remove { name, directory_entry, seconds, nanos, access } => {
+                                    self.session.authorize_directory(dir_id, crate::OpenAccess { requested: 3, ..access })
+                                        .and_then(|()| self.session.relative_metadata_checked(dir_id, &name, false, access))
+                                        .map(|()| {
+                                            self.lookup_remove = Some(PendingRemove {
+                                                directory: dir_id,
+                                                name,
+                                                directory_entry,
+                                                seconds,
+                                                nanos,
+                                                sticky_owner: if parent_stat.mode & 0o1000 != 0 { Some(parent_stat.uid) } else { None },
+                                                uid: access.uid,
+                                            });
+                                        })
+                                }
+                            }
+                        }
+                        _ => Err(Error::Corrupt),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.active = Some((id, charge));
+                            return false;
+                        }
+                        Err(error) => {
+                            self.complete(id, charge, Err(error));
+                            return true;
+                        }
+                    }
+                }
                 if let Some(pending) = self.lookup_remove.take() {
                     let result = match event {
                         SessionEvent::Metadata(stat) => {
@@ -770,6 +852,29 @@ impl<D:BlockDevice> Owner<D> {
                     }
                     return true;
                 }
+                if let Some(first_bytes) = self.coalesced_batch_first.take() {
+                    if matches!(event, SessionEvent::WrittenBatch { .. }) {
+                        self.complete(id, charge, Ok(SessionEvent::WrittenBatch { bytes: first_bytes }));
+                        for (rid, rcharge, rbytes) in self.coalesced_batches.drain(..) {
+                            self.finished.push_back(Finished {
+                                id: rid,
+                                charge: rcharge,
+                                result: Ok(SessionEvent::WrittenBatch { bytes: rbytes }),
+                            });
+                        }
+                    } else {
+                        self.failed = true;
+                        self.complete(id, charge, Err(Error::Corrupt));
+                        for (rid, rcharge, _) in self.coalesced_batches.drain(..) {
+                            self.finished.push_back(Finished {
+                                id: rid,
+                                charge: rcharge,
+                                result: Err(Error::Corrupt),
+                            });
+                        }
+                    }
+                    return true;
+                }
                 self.complete(id, charge, Ok(event));
                 true
             }
@@ -831,6 +936,17 @@ impl<D:BlockDevice> Owner<D> {
                         self.finished.push_back(Finished {
                             id: w.id,
                             charge: w.charge,
+                            result: Err(error),
+                        });
+                    }
+                    return true;
+                }
+                if self.coalesced_batch_first.take().is_some() {
+                    self.complete(id, charge, Err(error));
+                    for (rid, rcharge, _) in self.coalesced_batches.drain(..) {
+                        self.finished.push_back(Finished {
+                            id: rid,
+                            charge: rcharge,
                             result: Err(error),
                         });
                     }
@@ -1047,6 +1163,131 @@ impl<D:BlockDevice> Owner<D> {
         }
     }
 
+    fn try_start_coalesced_write_batches(&mut self) -> Option<bool> {
+        if self.suppress_coalesce_once || self.queued.len() < 2 {
+            return None;
+        }
+        if !matches!(self.queued[0].request, Request::WriteBatch { .. }) {
+            return None;
+        }
+        let mut distinct_inodes: Vec<u32> = Vec::new();
+        let mut batch_bytes_list: Vec<usize> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut total_entries = 0usize;
+        let mut max_ts = (0u64, 0u32);
+        for q in &self.queued {
+            let Request::WriteBatch { entries, seconds, nanos } = &q.request else {
+                break;
+            };
+            if entries.is_empty()
+                || entries.len() > crate::MAX_GROUP_INODES
+                || *seconds > 0x7fffffff
+                || *nanos >= 1_000_000_000
+            {
+                break;
+            }
+            let mut batch_bytes = 0usize;
+            let mut ok = true;
+            let prev_ino_len = distinct_inodes.len();
+            for entry in entries {
+                let Some(ino) = self.session.file_inode(entry.file) else {
+                    ok = false;
+                    break;
+                };
+                if self.session.kind(entry.file) != Ok(crate::FileKind::Regular)
+                    || self.session.demand_read_on_inode(ino)
+                    || entry.runs.is_empty()
+                {
+                    ok = false;
+                    break;
+                }
+                if !distinct_inodes.contains(&ino) {
+                    if distinct_inodes.len() >= crate::MAX_GROUP_INODES
+                        || distinct_inodes.try_reserve(1).is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    distinct_inodes.push(ino);
+                }
+                for run in &entry.runs {
+                    if run.bytes.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    let Some(nb) = batch_bytes.checked_add(run.bytes.len()) else {
+                        ok = false;
+                        break;
+                    };
+                    batch_bytes = nb;
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok || batch_bytes == 0 {
+                distinct_inodes.truncate(prev_ino_len);
+                break;
+            }
+            let Some(new_total) = total_bytes.checked_add(batch_bytes) else {
+                distinct_inodes.truncate(prev_ino_len);
+                break;
+            };
+            if new_total > crate::MAX_WRITE_BYTES
+                || batch_bytes_list.try_reserve(1).is_err()
+            {
+                distinct_inodes.truncate(prev_ino_len);
+                break;
+            }
+            total_bytes = new_total;
+            total_entries += entries.len();
+            if (*seconds, *nanos) > max_ts {
+                max_ts = (*seconds, *nanos);
+            }
+            batch_bytes_list.push(batch_bytes);
+        }
+        if batch_bytes_list.len() < 2 {
+            return None;
+        }
+        let mut merged_entries = Vec::new();
+        let mut meta: Vec<(RequestId, usize, usize)> = Vec::new();
+        if merged_entries.try_reserve_exact(total_entries).is_err()
+            || meta.try_reserve_exact(batch_bytes_list.len()).is_err()
+        {
+            return None;
+        }
+        for bbytes in batch_bytes_list {
+            let q = self.queued.pop_front().unwrap();
+            let Request::WriteBatch { entries, .. } = q.request else {
+                unreachable!()
+            };
+            merged_entries.extend(entries);
+            meta.push((q.id, q.charge, bbytes));
+        }
+        match self.session.write_batch(merged_entries, max_ts.0, max_ts.1) {
+            Ok(()) => {
+                let (first_id, first_charge, first_bytes) = meta.remove(0);
+                self.overtake_streak = 0;
+                self.active = Some((first_id, first_charge));
+                self.coalesced_batch_first = Some(first_bytes);
+                self.coalesced_batches = meta;
+                Some(false)
+            }
+            Err(error) => {
+                let (first_id, first_charge, _) = meta.remove(0);
+                self.complete(first_id, first_charge, Err(error));
+                for (rid, rcharge, _) in meta {
+                    self.finished.push_back(Finished {
+                        id: rid,
+                        charge: rcharge,
+                        result: Err(error),
+                    });
+                }
+                Some(true)
+            }
+        }
+    }
+
     /// Admit non-conflicting reads and at most one foreground op, pump the
     /// shared device mux at most once, and publish any completed event.
     pub fn poll(&mut self)->bool {
@@ -1090,7 +1331,10 @@ impl<D:BlockDevice> Owner<D> {
                     return true;
                 }
             } else if pos == 0 {
-                if let Some(done) = self.try_start_coalesced_writes() {
+                if let Some(done) = self
+                    .try_start_coalesced_writes()
+                    .or_else(|| self.try_start_coalesced_write_batches())
+                {
                     if done {
                         return true;
                     }
@@ -1177,7 +1421,8 @@ impl<D:BlockDevice> Owner<D> {
 
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
         if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
-        self.create_open=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
+        if let Some(dir_id)=self.owned_temp_dir.take(){if self.session.close(dir_id).is_err(){self.failed=true;}}
+        self.pending_path=None;self.create_open=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
         if !self.session.fg_idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -1240,6 +1485,11 @@ impl<D:BlockDevice> Owner<D> {
                 s.open_relative_checked(directory,&name,crate::OpenKind::Any,follow,access)?;
                 self.lookup_create=Some(PendingCreate{directory,name,create,access});
             },
+            Request::OpenOrCreatePathChecked{parent,name,create,access,follow}=>{
+                crate::file::namespace::validate_name(name.as_bytes())?;
+                s.open_path_checked(&parent,crate::OpenKind::Directory,true,crate::OpenAccess{requested:1,..access})?;
+                self.pending_path=Some(PendingPathOp::OpenOrCreate{name,create,access,follow});
+            },
             Request::CreateOpenChecked{directory,name,options,access}=>{
                 let options=Self::creation_options(s,directory,options,access)?;
                 if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
@@ -1256,6 +1506,12 @@ impl<D:BlockDevice> Owner<D> {
                 if !matches!(options.mode&0xf000,0x4000|0x8000){return Err(Error::Unsupported)}
                 s.relative_metadata_checked(directory,&name,false,crate::OpenAccess{requested:0,..access})?;
                 self.lookup_exclusive=Some(PendingExclusive{directory,name,options,access});
+            },
+            Request::CreatePathChecked{parent,name,options,access}=>{
+                crate::file::namespace::validate_name(name.as_bytes())?;
+                if !matches!(options.mode&0xf000,0x4000|0x8000){return Err(Error::Unsupported)}
+                s.open_path_checked(&parent,crate::OpenKind::Directory,true,crate::OpenAccess{requested:1,..access})?;
+                self.pending_path=Some(PendingPathOp::Create{name,options,access});
             },
             Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,
@@ -1283,6 +1539,11 @@ impl<D:BlockDevice> Owner<D> {
                 s.relative_metadata_checked(directory,&name,false,access)?;
                 self.lookup_remove=Some(PendingRemove{directory,name,directory_entry,seconds,nanos,
                     sticky_owner:if parent.mode&0o1000!=0{Some(parent.uid)}else{None},uid:access.uid});
+            },
+            Request::RemovePathChecked{parent,name,directory_entry,seconds,nanos,access}=>{
+                crate::file::namespace::validate_name(name.as_bytes())?;
+                s.open_path_checked(&parent,crate::OpenKind::Directory,true,crate::OpenAccess{requested:3,..access})?;
+                self.pending_path=Some(PendingPathOp::Remove{name,directory_entry,seconds,nanos,access});
             },
             Request::Remove{directory,name,directory_entry,seconds,nanos}=>if directory_entry{s.rmdir(directory,&name,seconds,nanos)?}else{s.unlink(directory,&name,seconds,nanos)?},
             Request::Sync{file,data_only}=>if data_only{s.fdatasync(file)?}else{s.fsync(file)?},

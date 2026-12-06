@@ -19,7 +19,7 @@ const MAX_PORT_DEPTH: usize = 32;
 #[derive(Clone, Debug)]
 enum PortReq {
     Read { sector: u64, sectors: u32, class: IoClass },
-    Write { sector: u64, data: Vec<u8>, fua: bool, class: IoClass },
+    Write { sector: u64, data: ReadBuffer, fua: bool, class: IoClass },
     Flush { class: IoClass },
 }
 
@@ -126,6 +126,9 @@ impl BlockDevice for MuxPort {
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Io> {
         self.push_write(sector, data, false)
     }
+    fn try_write_buffer(&mut self, sector: u64, data: ReadBuffer) -> Result<(), Io> {
+        self.push_write_buffer(sector, data, false)
+    }
     fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Io> {
         if !self.supports_fua {
             return Err(Io::Unsupported);
@@ -165,6 +168,14 @@ impl BlockDevice for MuxPort {
 
 impl MuxPort {
     fn push_write(&mut self, sector: u64, data: &[u8], fua: bool) -> Result<(), Io> {
+        if data.is_empty() || data.len() % SECTOR_BYTES != 0 {
+            return Err(Io::Bounds);
+        }
+        let payload = Self::copy_bytes(data)?;
+        self.push_write_buffer(sector, payload.into(), fua)
+    }
+
+    fn push_write_buffer(&mut self, sector: u64, data: ReadBuffer, fua: bool) -> Result<(), Io> {
         let mut ch = self.shared.borrow_mut();
         if let Some(e) = ch.failed {
             return Err(e);
@@ -186,11 +197,10 @@ impl MuxPort {
         if ch.outbox.len() + ch.in_flight >= self.queue_depth {
             return Err(Io::Busy);
         }
-        let payload = Self::copy_bytes(data)?;
         let class = ch.class;
         ch.outbox.push_back(PortReq::Write {
             sector,
-            data: payload,
+            data,
             fua,
             class,
         });
@@ -718,7 +728,7 @@ impl<D: BlockDevice> Mux<D> {
                 if *fua {
                     self.device.try_write_fua(*sector, data)
                 } else {
-                    self.device.try_write(*sector, data)
+                    self.device.try_write_buffer(*sector, data.clone())
                 }
             }
             PortReq::Flush { class } => {

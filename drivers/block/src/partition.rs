@@ -92,6 +92,14 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
         self.device.try_write(physical,data)?;
         self.pending.push(Pending::Write(physical,sectors));Ok(())
     }
+    fn try_write_buffer(&mut self,sector:u64,data:crate::ReadBuffer)->Result<(),Error> {
+        if data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
+        let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
+        let physical=self.range(sector,sectors)?;
+        if self.geometry().read_only{return Err(Error::ReadOnly)}
+        self.device.try_write_buffer(physical,data)?;
+        self.pending.push(Pending::Write(physical,sectors));Ok(())
+    }
     fn try_write_fua(&mut self,sector:u64,data:&[u8])->Result<(),Error> {
         if data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;

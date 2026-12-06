@@ -132,6 +132,15 @@ impl<D:BlockDevice> WriteJournal<D> {
     pub(crate) fn from_checkpoint(image:JournalImage<D>,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error>{
         Self{image}.prepare(blocks,seconds,nanoseconds,true,true,true,false)
     }
+    /// Commit a dirty checkpoint durably in one JBD2 `FLUSH + FUA` transaction,
+    /// absorbing any small deferred `pending_tx` metadata blocks atomically.
+    pub(crate) fn from_checkpoint_durable(mut image:JournalImage<D>,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error>{
+        if !image.pending_tx.is_empty() {
+            image.merge_pending(blocks,seconds,nanoseconds)?;
+            return Self::flush_pending(image);
+        }
+        Self{image}.prepare(blocks,seconds,nanoseconds,true,true,false,false)
+    }
     /// Durably commit the accumulated compound metadata transaction (`pending_tx`)
     /// through the normal JBD2 `FLUSH + FUA` pipeline.
     pub(crate) fn flush_pending(mut image:JournalImage<D>)->Result<Commit<D>,Error>{

@@ -165,6 +165,9 @@ impl<D:BlockDevice> DirtyCheckpoint<D> {
     pub fn commit(self,blocks:&[crate::journal::JournalBlock],seconds:u64,nanoseconds:u32)->Result<crate::Commit<D>,Error>{
         crate::WriteJournal::from_checkpoint(self.image,blocks,seconds,nanoseconds)
     }
+    pub(crate) fn commit_durable(self,blocks:&[crate::journal::JournalBlock],seconds:u64,nanoseconds:u32)->Result<crate::Commit<D>,Error>{
+        crate::WriteJournal::from_checkpoint_durable(self.image,blocks,seconds,nanoseconds)
+    }
     pub fn into_device(self)->D{self.image.device}
 }
 impl<D:BlockDevice> FinishRecovery<D> {

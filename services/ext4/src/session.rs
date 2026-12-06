@@ -67,13 +67,14 @@ pub(crate) enum ActiveConflict {
     None,
     Inode(u32),
     Inodes([u32;MAX_GROUP_INODES],usize),
+    JournalFlush,
     Namespace,
     All,
 }
 impl ActiveConflict {
     pub(crate) fn blocks_inode(&self,inode:u32)->bool {
         match self {
-            Self::None=>false,
+            Self::None|Self::JournalFlush=>false,
             Self::Inode(n)=>*n==inode,
             Self::Inodes(list,count)=>list[..*count].contains(&inode),
             Self::Namespace|Self::All=>true,
@@ -198,7 +199,7 @@ impl<D:BlockDevice> WriteSession<D> {
         s.active_conflict = if clean {
             ActiveConflict::All
         } else {
-            ActiveConflict::Namespace
+            ActiveConflict::JournalFlush
         };
         if has_pending {
             let commit = match crate::WriteJournal::flush_pending(image) {
@@ -237,18 +238,23 @@ impl<D:BlockDevice> WriteSession<D> {
                 j.pending_has_freed || j.pending_tx_len() >= 64
             }
             crate::owner::Request::Close(f) if self.session.is_final_orphan_close(*f) => true,
-            crate::owner::Request::WriteBatch { .. } => true,
+            crate::owner::Request::WriteBatch { .. } => {
+                j.pending_has_freed || j.pending_tx_len() >= 64
+            }
             crate::owner::Request::Write { .. } => {
                 j.pending_has_freed || j.pending_tx_len() >= 64
             }
             crate::owner::Request::Create { .. }
             | crate::owner::Request::CreateChecked { .. }
+            | crate::owner::Request::CreatePathChecked { .. }
             | crate::owner::Request::CreateOpen { .. }
             | crate::owner::Request::CreateOpenChecked { .. }
             | crate::owner::Request::OpenOrCreateChecked { .. }
+            | crate::owner::Request::OpenOrCreatePathChecked { .. }
             | crate::owner::Request::Symlink { .. }
             | crate::owner::Request::Remove { .. }
             | crate::owner::Request::RemoveChecked { .. }
+            | crate::owner::Request::RemovePathChecked { .. }
             | crate::owner::Request::RenameChecked { .. }
             | crate::owner::Request::RenameNoReplace { .. }
             | crate::owner::Request::Link { .. }
@@ -277,7 +283,7 @@ impl<D:BlockDevice> WriteSession<D> {
                 return Err(e);
             }
         };
-        s.active_conflict = ActiveConflict::Namespace;
+        s.active_conflict = ActiveConflict::JournalFlush;
         s.state = State::FlushingPending(commit, PendingFlushFollowup::Idle);
         Ok(true)
     }
@@ -450,7 +456,7 @@ impl<D:BlockDevice> WriteSession<D> {
                 }
             };
             s.state = State::FlushingPending(commit, PendingFlushFollowup::Sync(id));
-            s.active_conflict = ActiveConflict::Namespace;
+            s.active_conflict = ActiveConflict::JournalFlush;
             return Ok(());
         }
         s.state=State::Sync(port,id,number,false);
@@ -1144,7 +1150,7 @@ impl<D:BlockDevice> ReadSession<D> {
                         },
                         PendingFlushFollowup::Idle=>{
                             if image.ring_needs_checkpoint() {
-                                self.active_conflict=ActiveConflict::Namespace;
+                                self.active_conflict=ActiveConflict::JournalFlush;
                                 self.state=State::FlushRing(image,false,None,false);
                                 return Ok(None);
                             }
@@ -1215,7 +1221,7 @@ impl<D:BlockDevice> ReadSession<D> {
                         self.version=self.version.checked_add(1).ok_or(Error::State)?;
                     }
                     if image.pending_tx.is_empty() && image.ring_needs_checkpoint() {
-                        self.active_conflict=ActiveConflict::Namespace;
+                        self.active_conflict=ActiveConflict::JournalFlush;
                         self.state=State::FlushRing(image,false,Some(refresh),false);
                         return Ok(None);
                     }
@@ -1472,6 +1478,14 @@ impl<D:BlockDevice> ReadSession<D> {
                 | State::DirectoryRead(..)
                 | State::LinkLookup(..)
                 | State::LinkRead(..)
+                | State::Creating(..)
+                | State::Unlinking(..)
+                | State::WritingBatch(..)
+                | State::Appending(..)
+                | State::Truncating(..)
+                | State::Refresh(..)
+                | State::FlushingPending(..)
+                | State::AsyncFlushHome(..)
         ) {
             32
         } else {

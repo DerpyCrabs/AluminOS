@@ -5,7 +5,7 @@
 //! across reads, writes, and flushes. No locks, background threads, or unsafe.
 use alloc::{collections::{BTreeMap,BTreeSet,VecDeque},vec::Vec};
 use crate::{BlockDevice,Completion,DmaPageSpan,Error,Geometry,IoClass,ReadBuffer,SECTOR_BYTES};
-pub const MAX_DIRTY_BYTES:usize=8*1024*1024;
+pub const MAX_DIRTY_BYTES:usize=32*1024*1024;
 pub const MAX_CLEAN_BYTES:usize=2*1024*1024*1024;
 pub const DEFAULT_CLEAN_BYTES:usize=64*1024*1024;
 const MAX_CLEAN_RANGES:usize=16384;
@@ -476,7 +476,7 @@ impl<D:BlockDevice> Cache<D> {
                 run_len += 1;
             }
 
-            let merged_buf = if run_len == 1 {
+            let merged_rb: Option<ReadBuffer> = if run_len == 1 {
                 None
             } else {
                 let mut buf = Vec::new();
@@ -489,25 +489,25 @@ impl<D:BlockDevice> Cache<D> {
                     for w in self.dirty.iter().take(run_len) {
                         buf.extend_from_slice(&w.bytes);
                     }
-                    Some(buf)
+                    Some(buf.into())
                 }
             };
 
-            let slice: &[u8] = match &merged_buf {
-                Some(buf) => buf.as_slice(),
-                None => self.dirty[0].bytes.as_ref(),
+            let send_rb = match &merged_rb {
+                Some(rb) => rb.clone(),
+                None => self.dirty[0].bytes.clone(),
             };
             self.device.set_io_class(class);
-            match self.device.try_write(base_sector, slice) {
+            match self.device.try_write_buffer(base_sector, send_rb) {
                 Ok(()) => {}
                 Err(Error::Busy) => break,
                 Err(err) => return Err(err),
             }
-            let flight_bytes: ReadBuffer = if let Some(buf) = merged_buf {
+            let flight_bytes: ReadBuffer = if let Some(rb) = merged_rb {
                 for _ in 0..run_len {
                     let _ = self.dirty.pop_front();
                 }
-                buf.into()
+                rb
             } else {
                 self.dirty.pop_front().unwrap().bytes
             };
@@ -892,6 +892,26 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         let bytes=copy(data)?.into();
         self.read.invalidate(sector,end);
         self.pending_writes.push_back(Write{sector,bytes,class:self.current_class});
+        Ok(())
+    }
+
+    fn try_write_buffer(&mut self,sector:u64,data:ReadBuffer)->Result<(),Error>{
+        if data.is_empty() || data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
+        let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
+        self.check_bounds(sector,sectors)?;
+        if self.geometry().read_only{return Err(Error::ReadOnly)}
+        if self.fua_write.is_some() || self.flush_pending || self.pending_writes.len() >= self.queue_depth() {
+            return Err(Error::Busy);
+        }
+        let end=sector+u64::from(sectors);
+        if self.pending_writes.iter().any(|w| ranges_overlap(sector,end,w.sector,w.end()))
+            || self.active_read_overlap(sector,end)
+        {
+            return Err(Error::Busy);
+        }
+        self.pending_writes.try_reserve(1).map_err(|_|Error::Resources)?;
+        self.read.invalidate(sector,end);
+        self.pending_writes.push_back(Write{sector,bytes:data,class:self.current_class});
         Ok(())
     }
 

@@ -148,8 +148,8 @@ pub struct Append<D:BlockDevice> {
     stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,effective_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
     group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,total_allocated:u32,fragmented:bool,
-    current_orphan:bool,extra_runs:Vec<(u64,WriteBytes)>,extra_run_idx:usize,remaining_items:Vec<BatchItem>,item_idx:usize,max_data_blocks:usize,
-    journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
+    current_orphan:bool,extra_runs:Vec<(u64,WriteBytes)>,extra_run_idx:usize,batch_extra_end:usize,remaining_items:Vec<BatchItem>,item_idx:usize,max_data_blocks:usize,
+    journal:Option<(super::JournalLease,bool)>,durable_commit:bool,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
     data_runs:Vec<DataRun>,data_block_count:usize,data_pending:Vec<(u64,u32)>,data_run_index:usize,data_run_offset:usize,data_depth:usize,data_max_blocks:usize,
 }
 fn owned(bytes:&[u8])->Result<Vec<u8>,Error> {
@@ -185,8 +185,8 @@ impl<D:BlockDevice> ReadHandle<D> {
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:WriteBytes::Owned(owned(input)?),seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,effective_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
             superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,total_allocated:0,
-            fragmented:false,current_orphan:false,extra_runs:Vec::new(),extra_run_idx:0,remaining_items:Vec::new(),item_idx:0,max_data_blocks:crate::MAX_WRITE_BYTES/4096+2,
-            journal:None,blocks:Vec::new(),open:None,commit:None,
+            fragmented:false,current_orphan:false,extra_runs:Vec::new(),extra_run_idx:0,batch_extra_end:0,remaining_items:Vec::new(),item_idx:0,max_data_blocks:crate::MAX_WRITE_BYTES/4096+2,
+            journal:None,durable_commit:false,blocks:Vec::new(),open:None,commit:None,
             data_runs:Vec::new(),data_block_count:0,data_pending:Vec::new(),data_run_index:0,data_run_offset:0,data_depth:0,data_max_blocks:0})
     }
 }
@@ -306,10 +306,12 @@ impl<D:BlockDevice> Append<D> {
             current_orphan: first.orphan,
             extra_runs,
             extra_run_idx: 0,
+            batch_extra_end: 0,
             remaining_items: items,
             item_idx: 0,
             max_data_blocks,
             journal: None,
+            durable_commit: true,
             blocks: Vec::new(),
             open: None,
             commit: None,
@@ -356,6 +358,7 @@ impl<D:BlockDevice> Append<D> {
         self.input=input;
         self.extra_runs=extra_runs;
         self.extra_run_idx=0;
+        self.batch_extra_end=0;
         self.consumed=0;
         self.gap=gap;
         self.logical=logical;
@@ -415,9 +418,31 @@ impl<D:BlockDevice> Append<D> {
                 self.submit(output[0],2)
             },
             0=>{
-                let count=((self.start+self.consumed as u64)%4096+(self.input.len()-self.consumed) as u64).div_ceil(4096);
+                let first_count=((self.start+self.consumed as u64)%4096+(self.input.len()-self.consumed) as u64).div_ceil(4096);
                 let bound=output[2].min(self.limit);
-                self.allocation_count=u32::try_from(count.min(bound.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?)).map_err(|_|Error::Unsupported)?;
+                let avail=bound.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?;
+                let mut count=first_count.min(avail);
+                self.batch_extra_end=self.extra_run_idx;
+                if self.consumed==0 && self.start%4096==0 && self.input.len()%4096==0 && first_count<=avail {
+                    let mut cur_end=self.start.saturating_add(self.input.len() as u64);
+                    let mut idx=self.extra_run_idx;
+                    let batch_cap=avail.min(8192);
+                    while idx<self.extra_runs.len() {
+                        let (next_start,ref next_bytes)=self.extra_runs[idx];
+                        if next_start!=cur_end || next_bytes.len()%4096!=0 {break;}
+                        let next_blks=(next_bytes.len()/4096) as u64;
+                        if count.saturating_add(next_blks)>batch_cap
+                            || self.data_block_count.saturating_add((count+next_blks) as usize)>self.max_data_blocks
+                        {
+                            break;
+                        }
+                        count+=next_blks;
+                        cur_end=cur_end.saturating_add(next_bytes.len() as u64);
+                        idx+=1;
+                    }
+                    self.batch_extra_end=idx;
+                }
+                self.allocation_count=u32::try_from(count).map_err(|_|Error::Unsupported)?;
                 if self.allocation_count==0{return Err(Error::Corrupt)}
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();
                 self.group=if self.groups>0{self.group_hint%self.groups}else{0};self.groups_scanned=0;self.fragmented=false;
@@ -598,7 +623,13 @@ impl<D:BlockDevice> Append<D> {
     }
     fn start_journal_commit(&mut self)->Result<(),Error> {
         if let Some((journal,_))=self.journal.take(){
-            self.commit=Some(journal.bind(self.device.take().ok_or(Error::State)?).commit(&self.blocks,self.seconds,self.ns)?);
+            let dirty=journal.bind(self.device.take().ok_or(Error::State)?);
+            let commit=if self.durable_commit {
+                dirty.commit_durable(&self.blocks,self.seconds,self.ns)?
+            }else{
+                dirty.commit(&self.blocks,self.seconds,self.ns)?
+            };
+            self.commit=Some(commit);
             self.blocks=Vec::new();self.stage=8;
         }else{
             self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);
@@ -726,10 +757,37 @@ impl<D:BlockDevice> Append<D> {
                 let descriptor=core::mem::take(&mut self.descriptor);
                 self.metadata_block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;self.descriptor=descriptor;
                 self.metadata_block(self.bitmap_block,&data)?;
-                let byte_off=((self.start+self.consumed as u64)%4096) as usize;
-                let total_bytes=(count as usize).checked_mul(4096).ok_or(Error::Unsupported)?;
-                let input_len=(total_bytes-byte_off).min(self.input.len()-self.consumed);
-                self.push_data_run(self.physical,count,byte_off,input_len)?;
+                let batch_end=self.batch_extra_end;
+                self.batch_extra_end=0;
+                if batch_end>self.extra_run_idx
+                    && self.consumed==0
+                    && self.start%4096==0
+                    && self.input.len()%4096==0
+                    && (count as usize)*4096>self.input.len()
+                {
+                    let first_blks=(self.input.len()/4096) as u32;
+                    self.push_data_run(self.physical,first_blks,0,self.input.len())?;
+                    let mut cur_phys=self.physical+u64::from(first_blks);
+                    let mut rem_blks=count-first_blks;
+                    while rem_blks>0 && self.extra_run_idx<batch_end {
+                        let (next_start,next_bytes)=core::mem::take(&mut self.extra_runs[self.extra_run_idx]);
+                        self.extra_run_idx+=1;
+                        self.start=next_start;
+                        self.input=next_bytes;
+                        self.consumed=0;
+                        let run_blks=u32::try_from(self.input.len()/4096).map_err(|_|Error::Unsupported)?;
+                        let take_blks=rem_blks.min(run_blks);
+                        self.push_data_run(cur_phys,take_blks,0,(take_blks as usize)*4096)?;
+                        cur_phys+=u64::from(take_blks);
+                        rem_blks-=take_blks;
+                    }
+                    if rem_blks!=0{return Err(Error::Corrupt);}
+                }else{
+                    let byte_off=((self.start+self.consumed as u64)%4096) as usize;
+                    let total_bytes=(count as usize).checked_mul(4096).ok_or(Error::Unsupported)?;
+                    let input_len=(total_bytes-byte_off).min(self.input.len()-self.consumed);
+                    self.push_data_run(self.physical,count,byte_off,input_len)?;
+                }
                 self.stage=14;
             },
             6=>if let Some(mut data)=self.read()? {
@@ -886,7 +944,11 @@ impl<D:BlockDevice> Append<D> {
                     let byte_end=byte_start+take_blocks*4096;
                     let sectors=u32::try_from(take_blocks*8).map_err(|_|Error::Corrupt)?;
                     device.set_io_class(aluminos_block::IoClass::Sync);
-                    match device.try_write(sector,&run.bytes[byte_start..byte_end]) {
+                    let submit = match run.bytes.shared_slice(byte_start..byte_end)? {
+                        Some(buf) => device.try_write_buffer(sector, buf),
+                        None => device.try_write(sector, &run.bytes[byte_start..byte_end]),
+                    };
+                    match submit {
                         Ok(())=>{},
                         Err(aluminos_block::Error::Busy) if !self.data_pending.is_empty()=>break,
                         Err(error)=>return Err(Error::Io(error)),

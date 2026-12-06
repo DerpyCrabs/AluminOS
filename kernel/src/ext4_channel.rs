@@ -7,7 +7,11 @@ use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_block::BlockDevice;
 use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
 use aluminos_scheduler::{Thread, ThreadId, WaitToken};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+const OWNER_ACTIVE: u8 = 0;
+const OWNER_PARKED_REQUESTS: u8 = 1;
+const OWNER_PARKED_EVENT: u8 = 2;
 
 // Successful file data transfers at the client boundary, including cache hits.
 static READ_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -375,7 +379,9 @@ pub struct Channel<'a> {
     locks: spin::Mutex<aluminos_filesystem::locks::Table<128>>,
     requests: WaitToken,
     completion:Option<alloc::sync::Arc<crate::completion_event::Event>>,
-    replies: WaitToken,
+    reply_lanes: [WaitToken; 8],
+    reply_lane_waiters: [AtomicUsize; 8],
+    owner_wait_state: AtomicU8,
     capacity: WaitToken,
     capacity_waiters: AtomicUsize,
     local_outstanding: AtomicUsize,
@@ -387,11 +393,24 @@ pub struct Channel<'a> {
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
         let mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+        let reply_lanes = [
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+            WaitToken::new().map_err(|_| Error::State)?,
+        ];
         Ok(Self { mount_id, local_progress:spin::Once::new(),local_steps:AtomicUsize::new(0),local_replies:AtomicUsize::new(0),host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: alloc::vec::Vec::new(), error: None }),
             locks: spin::Mutex::new(Default::default()),
             completion:None,
-            requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
+            requests: WaitToken::new().map_err(|_| Error::State)?,
+            reply_lanes,
+            reply_lane_waiters: core::array::from_fn(|_| AtomicUsize::new(0)),
+            owner_wait_state: AtomicU8::new(OWNER_ACTIVE),
             capacity: WaitToken::new().map_err(|_| Error::State)?, capacity_waiters: AtomicUsize::new(0),
             local_outstanding: AtomicUsize::new(0),
             request_epoch: AtomicU64::new(0), reply_epoch: AtomicU64::new(0),
@@ -535,7 +554,10 @@ impl<'a> Channel<'a> {
             // wait() masks compare+registration. Never consume a result in the
             // predicate; an early publication makes the condition false.
             // An invalid ticket must also leave the wait; take() reports its error.
-            thread.wait(&self.replies, None, &mut || matches!(self.mailbox.lock().ready(ticket), Ok(false)));
+            let lane = ticket.lane_hint();
+            self.reply_lane_waiters[lane].fetch_add(1, Ordering::SeqCst);
+            thread.wait(&self.reply_lanes[lane], None, &mut || matches!(self.mailbox.lock().ready(ticket), Ok(false)));
+            self.reply_lane_waiters[lane].fetch_sub(1, Ordering::Release);
             seen_reply_epoch = self.reply_epoch.load(Ordering::Acquire);
         }
     }
@@ -602,10 +624,10 @@ impl<'a> Channel<'a> {
             worker.poll()
         };
         if let Some(reply) = reply {
+            let ticket = reply.ticket();
             let mut freed_capacity = false;
             {
                 let _mask = Mask::new(self.host);
-                let ticket = reply.ticket();
                 let mut retirement = self.retirement.lock();
                 let mut mailbox = self.mailbox.lock();
                 if mailbox.publish(reply).is_err() { crate::component_runtime::fatal("ext4 reply identity"); }
@@ -621,8 +643,11 @@ impl<'a> Channel<'a> {
                     retirement.slots[index] = Lease::Vacant;
                 }
             }
-            self.reply_epoch.fetch_add(1, Ordering::Release);
-            self.wakes.fetch_add(thread.wake(&self.replies, true), Ordering::Relaxed);
+            self.reply_epoch.fetch_add(1, Ordering::SeqCst);
+            let lane = ticket.lane_hint();
+            if self.reply_lane_waiters[lane].load(Ordering::SeqCst) != 0 {
+                self.wakes.fetch_add(thread.wake(&self.reply_lanes[lane], true), Ordering::Relaxed);
+            }
             if freed_capacity { self.wake_capacity(thread); }
             return true
         }
@@ -737,7 +762,17 @@ impl<'a> Channel<'a> {
     }
     pub fn wait_for_work_until(&self, thread: &dyn Thread, deadline: Option<u64>, stopping: &mut dyn FnMut() -> bool) {
         assert_eq!(thread.scheduler_id(),self.home);
+        self.owner_wait_state.store(OWNER_PARKED_REQUESTS, Ordering::SeqCst);
         thread.wait(&self.requests, deadline, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
+        self.owner_wait_state.store(OWNER_ACTIVE, Ordering::Release);
+    }
+    #[inline]
+    pub(crate) fn mark_owner_parked_event(&self) {
+        self.owner_wait_state.store(OWNER_PARKED_EVENT, Ordering::SeqCst);
+    }
+    #[inline]
+    pub(crate) fn mark_owner_active(&self) {
+        self.owner_wait_state.store(OWNER_ACTIVE, Ordering::Release);
     }
     pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.completion=Some(event);}
     pub(crate) fn completion_event(&self)->Option<&alloc::sync::Arc<crate::completion_event::Event>>{self.completion.as_ref()}
@@ -747,9 +782,30 @@ impl<'a> Channel<'a> {
     }
     pub fn notify_owner(&self, thread: &dyn Thread) {
         assert!(self.admits(thread));
-        self.request_epoch.fetch_add(1, Ordering::Release);
-        thread.wake(&self.requests,false);
-        if let Some(event)=&self.completion{event.notify();}
+        self.request_epoch.fetch_add(1, Ordering::SeqCst);
+        match self.owner_wait_state.load(Ordering::SeqCst) {
+            OWNER_PARKED_REQUESTS => {
+                let _ = self.owner_wait_state.compare_exchange(
+                    OWNER_PARKED_REQUESTS,
+                    OWNER_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                thread.wake(&self.requests, false);
+            }
+            OWNER_PARKED_EVENT => {
+                let _ = self.owner_wait_state.compare_exchange(
+                    OWNER_PARKED_EVENT,
+                    OWNER_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                if let Some(event) = &self.completion {
+                    event.notify();
+                }
+            }
+            _ => {}
+        }
     }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
 
@@ -757,6 +813,110 @@ impl<'a> Channel<'a> {
     pub fn open_options(&self, thread: &dyn Thread, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> { self.open_kind(thread,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow) }
     pub fn open_owned_checked<'c>(&'c self,thread:&'c dyn Thread,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'a>,Error>{
         self.own_open(thread,||self.open_authorized(thread,path,kind,follow,Some(access)))
+    }
+    pub fn open_or_create_path_checked<'c>(
+        &'c self,
+        thread: &'c dyn Thread,
+        parent: &str,
+        name: &str,
+        create: Result<aluminos_ext4::CreateOptions, Error>,
+        access: aluminos_ext4::OpenAccess,
+        follow: bool,
+    ) -> Result<File<'c, 'a>, Error> {
+        if parent.len() > 4096 {
+            return Err(Error::Unsupported);
+        }
+        self.own_open(thread, || {
+            let request = {
+                let _mask = Mask::new(self.host);
+                let mut owned_parent = String::new();
+                owned_parent
+                    .try_reserve_exact(parent.len())
+                    .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                owned_parent.push_str(parent);
+                Request::OpenOrCreatePathChecked {
+                    parent: owned_parent,
+                    name: entry_name(name)?,
+                    create,
+                    access,
+                    follow,
+                }
+            };
+            let result = self.call(thread, request);
+            let _mask = Mask::new(self.host);
+            match result? {
+                SessionEvent::Opened(file, stat) => Ok((file, stat)),
+                _ => Err(Error::Corrupt),
+            }
+        })
+    }
+    pub fn create_directory_path_checked(
+        &self,
+        thread: &dyn Thread,
+        parent: &str,
+        name: &str,
+        options: aluminos_ext4::CreateOptions,
+        access: aluminos_ext4::OpenAccess,
+    ) -> Result<u32, Error> {
+        if parent.len() > 4096 {
+            return Err(Error::Unsupported);
+        }
+        let request = {
+            let _mask = Mask::new(self.host);
+            let mut owned_parent = String::new();
+            owned_parent
+                .try_reserve_exact(parent.len())
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            owned_parent.push_str(parent);
+            Request::CreatePathChecked {
+                parent: owned_parent,
+                name: entry_name(name)?,
+                options,
+                access,
+            }
+        };
+        let result = self.call(thread, request);
+        let _mask = Mask::new(self.host);
+        match result? {
+            SessionEvent::Created { inode, .. } => Ok(inode),
+            _ => Err(Error::Corrupt),
+        }
+    }
+    pub fn remove_path_checked(
+        &self,
+        thread: &dyn Thread,
+        parent: &str,
+        name: &str,
+        directory_entry: bool,
+        seconds: u64,
+        nanos: u32,
+        access: aluminos_ext4::OpenAccess,
+    ) -> Result<(), Error> {
+        if parent.len() > 4096 {
+            return Err(Error::Unsupported);
+        }
+        let request = {
+            let _mask = Mask::new(self.host);
+            let mut owned_parent = String::new();
+            owned_parent
+                .try_reserve_exact(parent.len())
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            owned_parent.push_str(parent);
+            Request::RemovePathChecked {
+                parent: owned_parent,
+                name: entry_name(name)?,
+                directory_entry,
+                seconds,
+                nanos,
+                access,
+            }
+        };
+        let result = self.call(thread, request);
+        let _mask = Mask::new(self.host);
+        match result? {
+            SessionEvent::Unlinked { .. } => Ok(()),
+            _ => Err(Error::Corrupt),
+        }
     }
     pub fn open_kind(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<FileId, Error> {
         self.open_authorized(thread,path,kind,follow,None).map(|(id,_)|id)
@@ -965,7 +1125,10 @@ impl Channel<'_> {
             loop {
                 let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket).unwrap() };
                 if let Some(result) = result { let _mask = Mask::new(self.host); assert!(matches!(result, Ok(SessionEvent::Metadata(_)))); break }
-                thread.wait(&self.replies, None, &mut || !self.mailbox.lock().ready(ticket).unwrap());
+                let lane = ticket.lane_hint();
+                self.reply_lane_waiters[lane].fetch_add(1, Ordering::SeqCst);
+                thread.wait(&self.reply_lanes[lane], None, &mut || !self.mailbox.lock().ready(ticket).unwrap());
+                self.reply_lane_waiters[lane].fetch_sub(1, Ordering::Release);
             }
         }
         // The reserved close must eventually execute after capacity is released.

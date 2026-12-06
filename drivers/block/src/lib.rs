@@ -84,6 +84,11 @@ pub trait BlockDevice {
         Err(Error::Unsupported)
     }
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error>;
+    /// Submit a non-FUA write backed by an immutable shared buffer (`ReadBuffer`),
+    /// avoiding intermediate buffer copies across cache and scheduler layers.
+    fn try_write_buffer(&mut self, sector: u64, data: ReadBuffer) -> Result<(), Error> {
+        self.try_write(sector, &data)
+    }
     /// Whether the transport supports Force Unit Access writes that reach
     /// non-volatile media before completion without an extra trailing FLUSH.
     fn supports_fua(&self) -> bool { false }
@@ -113,6 +118,7 @@ macro_rules! forward_block_device {
     fn try_read(&mut self, sector:u64,sectors:u32) -> Result<(), Error> { (**self).try_read(sector, sectors) }
     fn try_read_into(&mut self, sector: u64, dst: DmaPageSpan) -> Result<(), Error> { (**self).try_read_into(sector, dst) }
     fn try_write(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write(sector, data) }
+    fn try_write_buffer(&mut self, sector: u64, data: ReadBuffer) -> Result<(), Error> { (**self).try_write_buffer(sector, data) }
     fn try_write_fua(&mut self, sector:u64,data:&[u8]) -> Result<(), Error> { (**self).try_write_fua(sector, data) }
     fn try_flush(&mut self) -> Result<(), Error> { (**self).try_flush() }
     fn poll(&mut self) -> Result<Option<Completion>, Error> { (**self).poll() }

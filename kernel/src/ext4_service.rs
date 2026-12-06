@@ -301,7 +301,8 @@ impl WritebackJob {
                     None => Ok(()),
                     Some(e) => Err(e),
                 };
-                crate::file_cache::finish_writeback(item.plan.key, res);
+                let runs = core::mem::take(&mut item.plan.runs);
+                crate::file_cache::finish_writeback_and_recycle(item.plan.key, res, runs);
             }
         }
     }
@@ -439,7 +440,8 @@ impl WritebackJob {
                         None => Ok(()),
                         Some(e) => Err(e),
                     };
-                    crate::file_cache::finish_writeback(item.plan.key, res);
+                    let runs = core::mem::take(&mut item.plan.runs);
+                    crate::file_cache::finish_writeback_and_recycle(item.plan.key, res, runs);
                 }
             }
         }
@@ -544,9 +546,9 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
             // Drive periodic/pressure/shutdown file_cache group writeback inside the owner task.
-            {
+            let is_stopping = stopping();
+            if wb_job.is_some() || crate::file_cache::has_any_dirty() || is_stopping {
                 let now = self.host.now_ns();
-                let is_stopping = stopping();
                 let _mask = crate::ext4_channel::Mask::new(self.host);
                 let mut wb_borrowed = self.worker.borrow_mut();
                 if let Some(worker) = wb_borrowed.as_mut() {
@@ -701,8 +703,9 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     let mut woke_early = false;
                     while self.host.now_ns() < spin_until {
                         if self.channel.request_epoch() != req_before
-                            || crate::file_cache::needs_throttle()
-                            || crate::file_cache::bg_writeback_needed()
+                            || (crate::file_cache::has_any_dirty()
+                                && (crate::file_cache::needs_throttle()
+                                    || crate::file_cache::bg_writeback_needed()))
                         {
                             woke_early = true;
                             break;
@@ -873,18 +876,21 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     // Re-snapshot BEFORE re-arming: `channel.step` during the
                     // spin may have consumed an intermediate completion and
                     // issued a follow-up I/O whose IRQ edge we must not miss.
+                    self.channel.mark_owner_parked_event();
                     let observed = event.snapshot();
                     let ready = {
                         let _mask = crate::ext4_channel::Mask::new(self.host);
                         self.worker.borrow_mut().as_mut().ok_or(Error::State)?.prepare_progress()
                     };
                     if !matches!(ready, Ok(ProgressState::Pending)) || self.channel.queued_work() || stopping() {
+                        self.channel.mark_owner_active();
                         continue;
                     }
                     DIAG_EXT4_STAGE.store(2, Ordering::Relaxed);
                     self.io_waits.set(self.io_waits.get().saturating_add(1));
                     DIAG_IO_WAITS.fetch_add(1, Ordering::Relaxed);
                     event.wait(observed,deadline);
+                    self.channel.mark_owner_active();
                     if event.snapshot() != observed {
                         blocked_since = None;
                         self.irq_wakes.set(self.irq_wakes.get().saturating_add(1));

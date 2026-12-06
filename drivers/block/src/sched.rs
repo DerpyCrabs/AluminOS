@@ -12,7 +12,7 @@
 //!   strict flush ordering (C1: a FLUSH waits for every earlier accepted write
 //!   across all classes before reaching the underlying device).
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use crate::{BlockDevice, Completion, DmaPageSpan, Error, Geometry, IoClass, SECTOR_BYTES};
+use crate::{BlockDevice, Completion, DmaPageSpan, Error, Geometry, IoClass, ReadBuffer, SECTOR_BYTES};
 
 const CLASS_COUNT: usize = 4;
 const MAX_QUEUED: usize = 256;
@@ -94,7 +94,7 @@ impl Policy {
 
 enum Op {
     Read { sector: u64, sectors: u32, dst: Option<DmaPageSpan> },
-    Write { sector: u64, data: Vec<u8>, fua: bool },
+    Write { sector: u64, data: ReadBuffer, fua: bool },
     Flush,
 }
 
@@ -441,7 +441,7 @@ impl<D: BlockDevice> Scheduler<D> {
                     if *fua {
                         self.device.try_write_fua(*sector, data)
                     } else {
-                        self.device.try_write(*sector, data)
+                        self.device.try_write_buffer(*sector, data.clone())
                     }
                 }
                 Op::Flush => self.device.try_flush(),
@@ -666,7 +666,32 @@ impl<D: BlockDevice> BlockDevice for Scheduler<D> {
             self.current_class,
             Op::Write {
                 sector,
-                data: payload,
+                data: payload.into(),
+                fua: false,
+            },
+        )
+    }
+
+    fn try_write_buffer(&mut self, sector: u64, data: ReadBuffer) -> Result<(), Error> {
+        if let Some(err) = self.failure {
+            return Err(err);
+        }
+        if self.device.geometry().read_only {
+            return Err(Error::ReadOnly);
+        }
+        if data.is_empty() || data.len() % SECTOR_BYTES != 0 {
+            return Err(Error::Bounds);
+        }
+        let sectors = u32::try_from(data.len() / SECTOR_BYTES).map_err(|_| Error::Bounds)?;
+        self.check_range(sector, sectors)?;
+        if self.total_pending() >= MAX_QUEUED {
+            return Err(Error::Busy);
+        }
+        self.enqueue(
+            self.current_class,
+            Op::Write {
+                sector,
+                data,
                 fua: false,
             },
         )
@@ -695,7 +720,7 @@ impl<D: BlockDevice> BlockDevice for Scheduler<D> {
             self.current_class,
             Op::Write {
                 sector,
-                data: payload,
+                data: payload.into(),
                 fua: true,
             },
         )

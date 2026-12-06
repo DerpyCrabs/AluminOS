@@ -11,6 +11,10 @@ use crate::{Error, SessionEvent, owner::{Owner, Request, RequestId, MAX_REQUESTS
 static NEXT_MAILBOX: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket { mailbox: u64, sequence: u64 }
+impl Ticket {
+    #[inline]
+    pub const fn lane_hint(self) -> usize { (self.sequence as usize) & 7 }
+}
 enum State { Queued(Request), Dispatched, Finished(Result<SessionEvent, Error>) }
 struct Slot { ticket: Ticket, charge: usize, state: State }
 pub struct Submission { ticket: Ticket, request: Request }

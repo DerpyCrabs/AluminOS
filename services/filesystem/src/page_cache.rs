@@ -329,6 +329,7 @@ impl InodeEntry {
         now_ns: u64,
         mtime_secs: u64,
         mtime_nanos: u32,
+        pool: &mut Vec<Vec<u8>>,
     ) -> (isize, isize) {
         if data.is_empty() {
             return (0, 0);
@@ -375,6 +376,19 @@ impl InodeEntry {
                         MAX_COALESCE_BYTES
                     };
                     if prev_buf.capacity() < target_cap {
+                        if target_cap == MAX_COALESCE_BYTES {
+                            if let Some(mut pooled) = pool.pop() {
+                                pooled.clear();
+                                pooled.extend_from_slice(prev_buf);
+                                pooled.extend_from_slice(data);
+                                *prev_buf = pooled;
+                                self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
+                                return (
+                                    self.dirty_bytes as isize - prev_dirty as isize,
+                                    -(clean_removed as isize),
+                                );
+                            }
+                        }
                         let _ = prev_buf.try_reserve(target_cap - prev_buf.len());
                     }
                     prev_buf.extend_from_slice(data);
@@ -403,17 +417,24 @@ impl InodeEntry {
         }
         if keys.is_empty() {
             const MAX_COALESCE_BYTES: usize = 1024 * 1024;
-            let mut v = if data.len() >= FOLIO_BYTES
-                && data.len() < MAX_COALESCE_BYTES
-                && offset >= data.len() as u64
-                && !self.dirty_extents.is_empty()
-            {
-                let mut buf = Vec::new();
-                if buf.try_reserve_exact(MAX_COALESCE_BYTES).is_err() {
-                    let _ = buf.try_reserve_exact(data.len());
+            let mut v = if data.len() >= FOLIO_BYTES && data.len() <= MAX_COALESCE_BYTES {
+                if let Some(mut pooled) = pool.pop() {
+                    pooled.clear();
+                    pooled.extend_from_slice(data);
+                    pooled
+                } else if data.len() < MAX_COALESCE_BYTES
+                    && offset >= data.len() as u64
+                    && !self.dirty_extents.is_empty()
+                {
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(MAX_COALESCE_BYTES).is_err() {
+                        let _ = buf.try_reserve_exact(data.len());
+                    }
+                    buf.extend_from_slice(data);
+                    buf
+                } else {
+                    data.to_vec()
                 }
-                buf.extend_from_slice(data);
-                buf
             } else {
                 data.to_vec()
             };
@@ -783,6 +804,7 @@ impl InodeEntry {
 pub struct FileCacheShard {
     entries: BTreeMap<InodeKey, InodeEntry>,
     tick: u64,
+    free_1m_bufs: Vec<Vec<u8>>,
 }
 
 impl FileCacheShard {
@@ -790,7 +812,51 @@ impl FileCacheShard {
         Self {
             entries: BTreeMap::new(),
             tick: 0,
+            free_1m_bufs: Vec::new(),
         }
+    }
+
+    pub fn has_pooled_1m_buf(&self) -> bool {
+        !self.free_1m_bufs.is_empty()
+    }
+
+    pub fn seed_1m_buf(&mut self, mut buf: Vec<u8>) {
+        const MAX_POOLED_1M_BUFS: usize = 8;
+        const ONE_MIB: usize = 1024 * 1024;
+        if buf.capacity() == ONE_MIB && self.free_1m_bufs.len() < MAX_POOLED_1M_BUFS {
+            buf.clear();
+            if self.free_1m_bufs.try_reserve(1).is_ok() {
+                self.free_1m_bufs.push(buf);
+            }
+        }
+    }
+
+    pub fn recycle_writeback_runs_with_overflow(
+        &mut self,
+        runs: Vec<(u64, Arc<Vec<u8>>)>,
+        overflow: &mut Vec<Vec<u8>>,
+        max_overflow: usize,
+    ) {
+        let local_cap = if max_overflow > 0 { 2 } else { 16 };
+        const ONE_MIB: usize = 1024 * 1024;
+        for (_, arc) in runs {
+            if let Ok(mut buf) = Arc::try_unwrap(arc) {
+                if buf.capacity() == ONE_MIB {
+                    buf.clear();
+                    if self.free_1m_bufs.len() < local_cap {
+                        if self.free_1m_bufs.try_reserve(1).is_ok() {
+                            self.free_1m_bufs.push(buf);
+                        }
+                    } else if overflow.len() < max_overflow && overflow.try_reserve(1).is_ok() {
+                        overflow.push(buf);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn recycle_writeback_runs(&mut self, runs: Vec<(u64, Arc<Vec<u8>>)>) {
+        self.recycle_writeback_runs_with_overflow(runs, &mut Vec::new(), 0);
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -1261,7 +1327,15 @@ impl FileCacheShard {
         let tick = self.next_tick();
         let e = self.entries.entry(key).or_default();
         e.lru_tick = tick;
-        e.stage_write_timed(offset, data, disk_size, now_ns, mtime_secs, mtime_nanos)
+        e.stage_write_timed(
+            offset,
+            data,
+            disk_size,
+            now_ns,
+            mtime_secs,
+            mtime_nanos,
+            &mut self.free_1m_bufs,
+        )
     }
 
     /// Atomically position an `O_APPEND` write at the inode's current effective EOF
@@ -1285,7 +1359,15 @@ impl FileCacheShard {
             return None;
         }
         e.lru_tick = tick;
-        let (dd, cd) = e.stage_write_timed(offset, data, Some(disk_size), now_ns, mtime_secs, mtime_nanos);
+        let (dd, cd) = e.stage_write_timed(
+            offset,
+            data,
+            Some(disk_size),
+            now_ns,
+            mtime_secs,
+            mtime_nanos,
+            &mut self.free_1m_bufs,
+        );
         Some((end, dd, cd))
     }
 

@@ -21,7 +21,21 @@ pub use aluminos_filesystem::page_cache::{
     FileCacheShard, FolioBytes, InodeKey, NUM_SHARDS, Policy, ReadResult, WritebackPlan,
 };
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use spin::RwLock;
+use spin::{Mutex, RwLock};
+
+const MAX_GLOBAL_1M_BUFS: usize = 64;
+static GLOBAL_1M_BUFS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn maybe_seed_1m_buf(shard: &mut FileCacheShard) {
+    if !shard.has_pooled_1m_buf() {
+        if let Some(mut pool) = GLOBAL_1M_BUFS.try_lock() {
+            if let Some(buf) = pool.pop() {
+                shard.seed_1m_buf(buf);
+            }
+        }
+    }
+}
 
 /// Root persistent ext4 mount identifier.
 pub const ROOT_MOUNT: u64 = 1;
@@ -143,6 +157,11 @@ static WB_CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// or evicted (writes, truncates, discards, evictions). Lets read-only file
 /// handles validate a single-folio cursor with two atomic loads and zero locks.
 static CLEAN_INVAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Per-shard invalidation epochs so writes on one inode never spuriously
+/// invalidate sequential read windows on unrelated inodes in other shards.
+static SHARD_INVAL_EPOCHS: [AtomicU64; NUM_SHARDS] = [const { AtomicU64::new(1) }; NUM_SHARDS];
+static POLICY_SAMPLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static CACHED_HEAP_CAP: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub fn clean_invalidation_epoch() -> u64 {
@@ -150,7 +169,13 @@ pub fn clean_invalidation_epoch() -> u64 {
 }
 
 #[inline]
-fn bump_clean_inval_epoch() {
+pub fn clean_invalidation_epoch_for(key: InodeKey) -> u64 {
+    SHARD_INVAL_EPOCHS[key.shard_index()].load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_clean_inval_epoch_for(key: InodeKey) {
+    SHARD_INVAL_EPOCHS[key.shard_index()].fetch_add(1, Ordering::Release);
     CLEAN_INVAL_EPOCH.fetch_add(1, Ordering::Release);
 }
 
@@ -202,7 +227,14 @@ pub fn stats() -> Stats {
 /// shared libraries) without pressuring the kernel heap.
 #[inline]
 pub fn policy() -> Policy {
-    let heap = crate::HEAP.capacity_bytes();
+    let cached = CACHED_HEAP_CAP.load(Ordering::Relaxed);
+    let heap = if cached == 0 || (POLICY_SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed) & 255) == 0 {
+        let h = crate::HEAP.capacity_bytes();
+        CACHED_HEAP_CAP.store(h, Ordering::Relaxed);
+        h
+    } else {
+        cached
+    };
     let bg_threshold = (heap / 3).clamp(4 * 1024 * 1024, 192 * 1024 * 1024);
     let hard_limit = (heap / 2)
         .clamp(16 * 1024 * 1024, DEFAULT_HARD_LIMIT * 2)
@@ -374,7 +406,7 @@ pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
     let (dd, cd) = shard.on_open_with_gen(key, ext4_gen);
     let now_dirty = shard.is_dirty(key);
     if dd != 0 || cd != 0 {
-        bump_clean_inval_epoch();
+        bump_clean_inval_epoch_for(key);
     }
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
@@ -567,10 +599,11 @@ pub fn stage_write_timed(
     mtime_nanos: u32,
 ) -> bool {
     let mut shard = SHARDS[key.shard_index()].write();
+    maybe_seed_1m_buf(&mut shard);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.stage_write_timed(key, offset, data, disk_size, now_ns, mtime_secs, mtime_nanos);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     let (prev_dirty, new_dirty) = apply_delta_prev(&DIRTY_BYTES, dd);
     apply_delta(&CLEAN_BYTES, cd);
@@ -591,10 +624,11 @@ pub fn stage_write_if_known(
 ) -> Option<bool> {
     let mut shard = SHARDS[key.shard_index()].write();
     let known = shard.known_logical_size(key)?;
+    maybe_seed_1m_buf(&mut shard);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.stage_write_timed(key, offset, data, Some(known), now_ns, mtime_secs, mtime_nanos);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     let (prev_dirty, new_dirty) = apply_delta_prev(&DIRTY_BYTES, dd);
     apply_delta(&CLEAN_BYTES, cd);
@@ -614,10 +648,11 @@ pub fn stage_append(
     max_file_size: u64,
 ) -> Option<(u64, bool)> {
     let mut shard = SHARDS[key.shard_index()].write();
+    maybe_seed_1m_buf(&mut shard);
     let was_dirty = shard.is_dirty(key);
     let (next, dd, cd) = shard.stage_append(key, data, disk_size, now_ns, mtime_secs, mtime_nanos, max_file_size)?;
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     let (prev_dirty, new_dirty) = apply_delta_prev(&DIRTY_BYTES, dd);
     apply_delta(&CLEAN_BYTES, cd);
@@ -630,7 +665,7 @@ pub fn truncate(key: InodeKey, new_size: u64, now_ns: u64) {
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.truncate(key, new_size, now_ns);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
@@ -642,7 +677,7 @@ pub fn trim_dirty_tail(key: InodeKey, new_size: u64) {
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.trim_dirty_tail(key, new_size);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
@@ -655,7 +690,7 @@ pub fn mark_unlinked(key: InodeKey) {
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.mark_unlinked(key);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
@@ -668,7 +703,7 @@ pub fn mark_unlinked_if_gen(key: InodeKey, expected_gen: u32) {
     let (dd, cd) = shard.mark_unlinked_if_gen(key, expected_gen);
     let now_dirty = shard.is_dirty(key);
     if dd != 0 || cd != 0 {
-        bump_clean_inval_epoch();
+        bump_clean_inval_epoch_for(key);
     }
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
@@ -681,7 +716,7 @@ pub fn discard(key: InodeKey) {
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.discard(key);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
@@ -693,7 +728,7 @@ pub fn discard_for_new_inode(key: InodeKey, ext4_gen: u32) {
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.discard_for_new_inode(key, ext4_gen);
     let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
@@ -705,7 +740,7 @@ pub fn on_write_through(key: InodeKey, offset: u64, len: usize) {
     let cd = SHARDS[key.shard_index()]
         .write()
         .on_write_through(key, offset, len);
-    bump_clean_inval_epoch();
+    bump_clean_inval_epoch_for(key);
     apply_delta(&CLEAN_BYTES, cd);
 }
 
@@ -776,6 +811,14 @@ pub fn take_eligible_plans(
 }
 
 pub fn finish_writeback(key: InodeKey, result: Result<(), FsError>) {
+    finish_writeback_and_recycle(key, result, Vec::new());
+}
+
+pub fn finish_writeback_and_recycle(
+    key: InodeKey,
+    result: Result<(), FsError>,
+    runs: Vec<(u64, alloc::sync::Arc<alloc::vec::Vec<u8>>)>,
+) {
     // Bump icache_epoch and drop any pre-writeback cached inode BEFORE clearing
     // dirty/in-flight state so concurrent stat() callers never observe a stale
     // pre-writeback on-disk size while is_dirty/is_writeback_in_flight is false.
@@ -783,7 +826,21 @@ pub fn finish_writeback(key: InodeKey, result: Result<(), FsError>) {
     let mut shard = SHARDS[key.shard_index()].write();
     let was_in_flight = shard.is_writeback_in_flight(key);
     shard.finish_writeback(key, result);
+    let mut overflow = Vec::new();
+    if !runs.is_empty() {
+        shard.recycle_writeback_runs_with_overflow(runs, &mut overflow, MAX_GLOBAL_1M_BUFS);
+    }
     drop(shard);
+    if !overflow.is_empty() {
+        let mut pool = GLOBAL_1M_BUFS.lock();
+        let avail = MAX_GLOBAL_1M_BUFS.saturating_sub(pool.len());
+        for buf in overflow.into_iter().take(avail) {
+            if pool.try_reserve(1).is_err() {
+                break;
+            }
+            pool.push(buf);
+        }
+    }
     if was_in_flight {
         let _ = IN_FLIGHT_INODES.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.saturating_sub(1))
