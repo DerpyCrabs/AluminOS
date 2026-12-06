@@ -46,6 +46,7 @@ pub mod owned;
 
 pub struct Active {
     owned_ranges: owned_ranges::Arena<128>,
+    low_owned_ranges: owned_ranges::Arena<16>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
     _tables: Option<OwnedTables<Store, Format, TABLE_PAGES, MAP_CAPACITY>>,
@@ -63,7 +64,8 @@ impl Active {
     pub(crate) fn enable_memory_backed_metadata(&mut self)->Result<(),&'static str> {
         self._tables.as_mut().ok_or("mapping owner poisoned")?
             .enable_memory_backed_metadata().map_err(|_|"mapping metadata allocation")?;
-        self.owned_ranges.enable_memory_backed()
+        self.owned_ranges.enable_memory_backed()?;
+        self.low_owned_ranges.enable_memory_backed()
     }
 
     pub(crate) fn tables_healthy(&self) -> bool {
@@ -396,7 +398,7 @@ impl Active {
         let base = self.mapping_snapshot;
         let now = state.snapshot;
         // FP setup clears CR0.EM/TS. The shared controls contract permits
-        // monotonic OSFXSR/FSGSBASE enablement; paging controls stay frozen.
+        // monotonic OSFXSR/FSGSBASE and EFER.SCE enablement; paging controls stay frozen.
         let fp0 = (1 << 2) | (1 << 3);
         let cr4_preserved=aluminos_scheduler::context::controls_preserved(base.cr4,now.cr4);
         if state.root != self.root
@@ -404,7 +406,7 @@ impl Active {
             || now.cr0 & !fp0 != base.cr0 & !fp0
             || now.cr0 & fp0 & !base.cr0 != 0
             || !cr4_preserved
-            || now.efer != base.efer
+            || (now.efer & !1) != (base.efer & !1)
             || now.pat != base.pat
             || state.mtrrs.as_ref().is_some_and(|m| m != &self.mapping_mtrrs)
         {
@@ -675,6 +677,7 @@ pub unsafe fn takeover(
         .map_err(|_|"x86 exclusive table admission")?;
     Ok(Active {
         owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
+        low_owned_ranges: owned_ranges::Arena::new(owned::LOW_WINDOW_START, owned::LOW_WINDOW_END),
         display: display_resource,
         display_claimed: false,
         _tables: Some(tables),

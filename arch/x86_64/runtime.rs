@@ -615,7 +615,11 @@ mod hardware {
             [self.cr3, 0]
         }
         fn same(self, other: Self) -> bool {
-            self == other
+            let mut a = self;
+            let mut b = other;
+            a.efer &= !1;
+            b.efer &= !1;
+            a == b
         }
     }
     fn capture() -> State {

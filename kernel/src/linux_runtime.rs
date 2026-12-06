@@ -1,0 +1,6288 @@
+//! Flat-space Linux x86_64 ELF64 personality runtime inside AluminOS's single address space.
+//!
+//! Runs unmodified Linux x86_64 ELF64 binaries (ET_DYN PIE and ET_EXEC fixed-VA,
+//! static or dynamically linked via `ld-linux-x86-64.so.2`) directly in CPL0 using
+//! IA32_LSTAR SYSCALL entry, FS_BASE for Linux TLS, OwnedReservation for VMA
+//! management (2 MiB huge pages, MAP_FIXED overlays, low-canonical ET_EXEC),
+//! migratable SMP threads (`clone`), SASOS multi-process (`vfork`/`posix_spawn` +
+//! `execve` + `wait4`), 64-way sharded futex queues, pipes/socketpair/eventfd/timerfd/
+//! epoll/memfd, and AluminOS's native ext4/VFS/page-cache.
+
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+use aluminos_acpi::host::Host;
+use aluminos_network::{
+    Connection as NetConnection, DnsQuery as NetDnsQuery, Endpoint as NetEndpoint,
+    Error as NetError, Network as AluminosNetwork, Received as NetReceived, State as NetTcpState,
+};
+use aluminos_linux::{
+    abi::*,
+    auxv::{self, InitialStackSpec},
+    elf::{
+        ElfImage, PF_W, PF_X, align_down, align_up, find_defined_dynsym_vaddr,
+        find_dynsym_sections, parse_section_table_info,
+    },
+    path::{
+        VirtualPath, classify_virtual_path, normalize_posix_path, overlay_fallback,
+        redirect_tmp_path,
+    },
+};
+use aluminos_native_services::{
+    Access as FileAccess, CreationPermissions, DirectorySnapshot, Error as NativeError, FileKind,
+    FileLockKind, Metadata as NativeMetadata, NativeServices as _, OpenOptions,
+    Permissions as NativePermissions, WritePosition,
+};
+use aluminos_scheduler::{Thread as _, WaitToken};
+use core::{
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+};
+
+use crate::{
+    acpi_host::BootstrapHost,
+    arch::{
+        linux_syscall::{
+            LinuxSyscallFrame, clear_handlers, enter_clone_child, enter_entry, exit_thread,
+            install_handlers, is_supported, read_fs_base, write_fs_base,
+        },
+        memory::owned::{OwnedReservation, ReservationAccess},
+    },
+    frame_owner::Frames,
+    personality_backend::{Backend, OwnedFile},
+};
+
+const PAGE_BYTES: u64 = 4096;
+const HUGEPAGE_BYTES: u64 = 2 * 1024 * 1024;
+const HUGEPAGE_PAGES: u64 = HUGEPAGE_BYTES / PAGE_BYTES;
+const LINUX_USER_STACK_BYTES: u64 = 8 * 1024 * 1024;
+const LINUX_BRK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+const LINUX_KERNEL_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_THREADS: usize = 256;
+const FUTEX_SHARDS: usize = 64;
+const PIPE_CAPACITY: usize = 65536;
+const MAX_CONSOLE_LINES: usize = 512;
+const LINUX_UID: u32 = 1000;
+const LINUX_GID: u32 = 1000;
+
+unsafe extern "C" {
+    fn aluminos_libc_thread_create(
+        stack: usize,
+        entry: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn pthread_detach(thread: *mut c_void) -> i32;
+}
+
+struct HostEnv {
+    host: &'static BootstrapHost,
+    frames: &'static Frames,
+}
+
+#[repr(align(64))]
+struct AlignedMutex<T>(spin::Mutex<T>);
+impl<T> AlignedMutex<T> {
+    const fn new(v: T) -> Self {
+        Self(spin::Mutex::new(v))
+    }
+    fn lock(&self) -> spin::MutexGuard<'_, T> {
+        self.0.lock()
+    }
+}
+
+static HOST_ENV: spin::Once<HostEnv> = spin::Once::new();
+static BACKEND_PTR: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
+static LAUNCH_RUNNING: AtomicBool = AtomicBool::new(false);
+static PROCESSES: spin::Mutex<BTreeMap<i32, Arc<LinuxProcess>>> = spin::Mutex::new(BTreeMap::new());
+static NEXT_TID: AtomicI32 = AtomicI32::new(1001);
+
+struct ThreadSlot {
+    active: AtomicBool,
+    paused: AtomicBool,
+    pid: AtomicI32,
+    tid: AtomicI32,
+    fs_base: AtomicU64,
+    orig_fs_base: AtomicU64,
+    enter_rsp: AtomicU64,
+    clear_child_tid: AtomicU64,
+    user_stack_lo: AtomicU64,
+    user_stack_hi: AtomicU64,
+    last_nr: AtomicU64,
+}
+
+impl ThreadSlot {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            pid: AtomicI32::new(0),
+            tid: AtomicI32::new(0),
+            fs_base: AtomicU64::new(0),
+            orig_fs_base: AtomicU64::new(0),
+            enter_rsp: AtomicU64::new(0),
+            clear_child_tid: AtomicU64::new(0),
+            user_stack_lo: AtomicU64::new(0),
+            user_stack_hi: AtomicU64::new(0),
+            last_nr: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+static THREAD_SLOTS: [ThreadSlot; MAX_THREADS] = [const { ThreadSlot::new() }; MAX_THREADS];
+static THREAD_SLOT_HWM: AtomicUsize = AtomicUsize::new(0);
+
+struct FutexWaiter {
+    token: Arc<WaitToken>,
+    bitset: u32,
+    woken: Arc<AtomicBool>,
+}
+
+static FUTEX_BUCKETS: [AlignedMutex<BTreeMap<u64, VecDeque<FutexWaiter>>>; FUTEX_SHARDS] =
+    [const { AlignedMutex::new(BTreeMap::new()) }; FUTEX_SHARDS];
+static SLEEP_WAITERS: spin::Mutex<Vec<Arc<WaitToken>>> = spin::Mutex::new(Vec::new());
+
+fn wake_all_sleepers() {
+    let tokens: Vec<Arc<WaitToken>> = SLEEP_WAITERS.lock().drain(..).collect();
+    if let Ok(home) = crate::browser_smp::homes().current() {
+        for tok in tokens {
+            let _ = home.wake(&tok, true);
+        }
+    }
+}
+
+#[inline]
+fn futex_shard(addr: u64) -> usize {
+    (((addr >> 2) ^ (addr >> 12)) as usize) & (FUTEX_SHARDS - 1)
+}
+
+pub(crate) fn install(host: &'static BootstrapHost, frames: &'static Frames, backend: &'static Backend) {
+    HOST_ENV.call_once(|| HostEnv { host, frames });
+    BACKEND_PTR.store(core::ptr::from_ref(backend).cast_mut(), Ordering::Release);
+}
+
+pub(crate) fn is_running() -> bool {
+    LAUNCH_RUNNING.load(Ordering::Acquire)
+}
+
+pub(crate) fn join_shutdown(host: &BootstrapHost) {
+    let deadline = host.now_ns().saturating_add(3_000_000_000);
+    let procs: Vec<Arc<LinuxProcess>> = PROCESSES.lock().values().cloned().collect();
+    for p in procs {
+        p.exiting.store(true, Ordering::Release);
+        p.signal_vfork_done();
+        p.wake_child_waiters();
+    }
+    futex_wake_all();
+    wake_all_sleepers();
+    while LAUNCH_RUNNING.load(Ordering::Acquire) && host.now_ns() < deadline {
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn host_env() -> Result<&'static HostEnv, i64> {
+    HOST_ENV.get().ok_or(ENOMEM)
+}
+
+fn get_backend() -> Result<&'static Backend, i64> {
+    let p = BACKEND_PTR.load(Ordering::Acquire);
+    if p.is_null() {
+        return Err(EIO);
+    }
+    // SAFETY: installed once from a leaked &'static Backend during boot.
+    Ok(unsafe { &*p })
+}
+
+fn linux_allowed_mask() -> u64 {
+    let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
+    let all = if cpus == 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+    if cpus > 1 { all & !1u64 } else { 1u64 }
+}
+
+fn map_native_err(err: NativeError) -> i64 {
+    match err {
+        NativeError::Invalid => EINVAL,
+        NativeError::Missing => ENOENT,
+        NativeError::Denied | NativeError::NotOwner => EACCES,
+        NativeError::Exhausted => ENOMEM,
+        NativeError::HandleLimit => EMFILE,
+        NativeError::Busy => EBUSY,
+        NativeError::Interrupted => EINTR,
+        NativeError::TimedOut => ETIMEDOUT,
+        NativeError::CompareMismatch => EAGAIN,
+        NativeError::NotDirectory => ENOTDIR,
+        NativeError::IsDirectory => EISDIR,
+        NativeError::ReadOnly => EROFS,
+        NativeError::AlreadyExists => EEXIST,
+        NativeError::NotSeekable => ESPIPE,
+        NativeError::NotTerminal => ENOTTY,
+        NativeError::NameTooLong => ENAMETOOLONG,
+        NativeError::Overflow => EOVERFLOW,
+        NativeError::Io => EIO,
+        NativeError::Unsupported => ENOSYS,
+        NativeError::BadHandle => EBADF,
+        NativeError::NoSpace => ENOSPC,
+        NativeError::DirectoryNotEmpty => ENOTEMPTY,
+        NativeError::TooManyLinks => ELOOP,
+        NativeError::SymlinkLoop => ELOOP,
+    }
+}
+
+// --- Safe-checked user memory helpers ---
+
+#[inline]
+fn user_addr_ok(addr: u64, len: usize) -> bool {
+    if addr < 0x1000 || addr >= 0x0000_8000_0000_0000 {
+        return false;
+    }
+    match addr.checked_add(len as u64) {
+        Some(end) => end <= 0x0000_8000_0000_0000,
+        None => false,
+    }
+}
+
+fn write_user_bytes(addr: u64, src: &[u8]) -> Result<(), i64> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if !user_addr_ok(addr, src.len()) {
+        return Err(EFAULT);
+    }
+    // SAFETY: Linux user space shares our CPL0 address space; caller validated canonical range.
+    unsafe {
+        ptr::copy_nonoverlapping(src.as_ptr(), addr as *mut u8, src.len());
+    }
+    Ok(())
+}
+
+fn read_user_pod<T: Copy>(addr: u64) -> Result<T, i64> {
+    if !user_addr_ok(addr, size_of::<T>()) {
+        return Err(EFAULT);
+    }
+    // SAFETY: validated canonical address; unaligned read handles packed/unaligned user pointers.
+    Ok(unsafe { ptr::read_unaligned(addr as *const T) })
+}
+
+fn write_user_pod<T: Copy>(addr: u64, val: T) -> Result<(), i64> {
+    if !user_addr_ok(addr, size_of::<T>()) {
+        return Err(EFAULT);
+    }
+    // SAFETY: validated canonical address; unaligned write handles packed/unaligned user pointers.
+    unsafe { ptr::write_unaligned(addr as *mut T, val) };
+    Ok(())
+}
+
+fn read_user_cstr(addr: u64, max_len: usize) -> Result<String, i64> {
+    if !user_addr_ok(addr, 1) {
+        return Err(EFAULT);
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_len {
+        let p = addr.checked_add(i as u64).ok_or(EFAULT)?;
+        if p >= 0x0000_8000_0000_0000 {
+            return Err(EFAULT);
+        }
+        // SAFETY: validated canonical address within single address space.
+        let b = unsafe { *(p as *const u8) };
+        if b == 0 {
+            return String::from_utf8(bytes).map_err(|_| EINVAL);
+        }
+        bytes.push(b);
+    }
+    Err(ENAMETOOLONG)
+}
+
+fn read_user_str_array(arr_ptr: u64, max_items: usize) -> Result<Vec<String>, i64> {
+    if arr_ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for i in 0..max_items {
+        let entry = read_user_pod::<u64>(arr_ptr + (i * 8) as u64)?;
+        if entry == 0 {
+            break;
+        }
+        out.push(read_user_cstr(entry, 16384)?);
+    }
+    Ok(out)
+}
+
+fn user_atomic_u32_load(addr: u64) -> Result<u32, i64> {
+    if !user_addr_ok(addr, 4) || (addr & 3) != 0 {
+        return Err(EFAULT);
+    }
+    // SAFETY: 4-byte aligned valid user address in shared address space.
+    let atom = unsafe { &*(addr as *const AtomicU32) };
+    Ok(atom.load(Ordering::Acquire))
+}
+
+fn user_atomic_u32_store(addr: u64, val: u32) -> Result<(), i64> {
+    if !user_addr_ok(addr, 4) || (addr & 3) != 0 {
+        return Err(EFAULT);
+    }
+    // SAFETY: 4-byte aligned valid user address in shared address space.
+    let atom = unsafe { &*(addr as *const AtomicU32) };
+    atom.store(val, Ordering::Release);
+    Ok(())
+}
+
+// --- Thread slot registry & kstack lookup ---
+
+fn alloc_thread_slot(
+    pid: i32,
+    tid: i32,
+    fs_base: u64,
+    orig_fs_base: u64,
+    user_stack_lo: u64,
+    user_stack_hi: u64,
+    clear_child_tid: u64,
+) -> Option<usize> {
+    for (idx, slot) in THREAD_SLOTS.iter().enumerate() {
+        if slot
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.pid.store(pid, Ordering::Release);
+            slot.tid.store(tid, Ordering::Release);
+            slot.paused.store(false, Ordering::Release);
+            slot.fs_base.store(fs_base, Ordering::Release);
+            slot.orig_fs_base.store(orig_fs_base, Ordering::Release);
+            slot.enter_rsp.store(0, Ordering::Release);
+            slot.clear_child_tid.store(clear_child_tid, Ordering::Release);
+            slot.user_stack_lo.store(user_stack_lo, Ordering::Release);
+            slot.user_stack_hi.store(user_stack_hi, Ordering::Release);
+            let need = idx + 1;
+            let mut cur_hwm = THREAD_SLOT_HWM.load(Ordering::Acquire);
+            while need > cur_hwm {
+                match THREAD_SLOT_HWM.compare_exchange_weak(
+                    cur_hwm,
+                    need,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur_hwm = actual,
+                }
+            }
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn free_thread_slot(idx: usize) {
+    if let Some(slot) = THREAD_SLOTS.get(idx) {
+        slot.paused.store(false, Ordering::Release);
+        slot.fs_base.store(0, Ordering::Release);
+        slot.enter_rsp.store(0, Ordering::Release);
+        slot.user_stack_lo.store(0, Ordering::Release);
+        slot.user_stack_hi.store(0, Ordering::Release);
+        slot.clear_child_tid.store(0, Ordering::Release);
+        slot.pid.store(0, Ordering::Release);
+        slot.tid.store(0, Ordering::Release);
+        slot.active.store(false, Ordering::Release);
+    }
+}
+
+fn find_current_thread_slot(user_rsp: u64) -> Option<usize> {
+    let fs = read_fs_base();
+    let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
+    let slots = &THREAD_SLOTS[..hwm];
+    // Skip any slot currently paused in vfork/spawn so the child running on the
+    // shared stack/FS_BASE always resolves to its own ThreadSlot and 4 MiB kstack!
+    if fs != 0 {
+        let mut first_fs_match = None;
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.active.load(Ordering::Acquire)
+                && !slot.paused.load(Ordering::Acquire)
+                && slot.fs_base.load(Ordering::Acquire) == fs
+            {
+                let lo = slot.user_stack_lo.load(Ordering::Acquire);
+                let hi = slot.user_stack_hi.load(Ordering::Acquire);
+                if lo != 0 && user_rsp >= lo && user_rsp <= hi {
+                    return Some(idx);
+                }
+                if first_fs_match.is_none() {
+                    first_fs_match = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = first_fs_match {
+            return Some(idx);
+        }
+    }
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
+            let lo = slot.user_stack_lo.load(Ordering::Acquire);
+            let hi = slot.user_stack_hi.load(Ordering::Acquire);
+            if lo != 0 && user_rsp >= lo && user_rsp <= hi {
+                return Some(idx);
+            }
+        }
+    }
+    let mut only = None;
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
+            if only.is_some() {
+                return None;
+            }
+            only = Some(idx);
+        }
+    }
+    only
+}
+
+/// Called with IF=0 from `aluminos_linux_syscall_entry` to find the current
+/// thread's exclusive 4 MiB kernel PageStack (lock-free, no allocation).
+extern "C" fn lookup_kstack_for_syscall(fs_base: u64, user_rsp: u64) -> u64 {
+    let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
+    let slots = &THREAD_SLOTS[..hwm];
+    if fs_base != 0 {
+        let mut first_fs = 0u64;
+        for slot in slots {
+            if slot.active.load(Ordering::Acquire)
+                && !slot.paused.load(Ordering::Acquire)
+                && slot.fs_base.load(Ordering::Acquire) == fs_base
+            {
+                let ersp = slot.enter_rsp.load(Ordering::Acquire);
+                if ersp > 4096 {
+                    let lo = slot.user_stack_lo.load(Ordering::Acquire);
+                    let hi = slot.user_stack_hi.load(Ordering::Acquire);
+                    if lo != 0 && user_rsp >= lo && user_rsp <= hi {
+                        return (ersp - 64) & !15;
+                    }
+                    if first_fs == 0 {
+                        first_fs = (ersp - 64) & !15;
+                    }
+                }
+            }
+        }
+        if first_fs != 0 {
+            return first_fs;
+        }
+    }
+    for slot in slots {
+        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
+            let lo = slot.user_stack_lo.load(Ordering::Acquire);
+            let hi = slot.user_stack_hi.load(Ordering::Acquire);
+            if lo != 0 && user_rsp >= lo && user_rsp <= hi {
+                let ersp = slot.enter_rsp.load(Ordering::Acquire);
+                if ersp > 4096 {
+                    return (ersp - 64) & !15;
+                }
+            }
+        }
+    }
+    let mut only_kstack = 0u64;
+    for slot in slots {
+        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
+            let ersp = slot.enter_rsp.load(Ordering::Acquire);
+            if ersp > 4096 {
+                if only_kstack != 0 {
+                    return 0;
+                }
+                only_kstack = (ersp - 64) & !15;
+            }
+        }
+    }
+    only_kstack
+}
+
+// --- VMA / OwnedReservation memory manager ---
+
+fn prot_to_access(prot: u32) -> ReservationAccess {
+    if prot == PROT_NONE {
+        ReservationAccess::NoAccess
+    } else if (prot & PROT_WRITE) != 0 {
+        // Under W^X, RWX mappings (e.g. pthread stacks for PT_GNU_STACK=RWE binaries
+        // such as Geekbench 7) must remain writable rather than read-only ReadExecute.
+        ReservationAccess::ReadWrite
+    } else if (prot & PROT_EXEC) != 0 {
+        ReservationAccess::ReadExecute
+    } else {
+        ReservationAccess::ReadOnly
+    }
+}
+
+fn merge_interval(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    list.push((start, end));
+    list.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(list.len());
+    for (s, e) in list.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *list = merged;
+}
+
+fn subtract_interval(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut next = Vec::with_capacity(list.len() + 1);
+    for (s, e) in list.drain(..) {
+        if e <= start || s >= end {
+            next.push((s, e));
+        } else {
+            if s < start {
+                next.push((s, start));
+            }
+            if e > end {
+                next.push((end, e));
+            }
+        }
+    }
+    *list = next;
+}
+
+struct VmRegion {
+    base: u64,
+    len: u64,
+    res: OwnedReservation,
+    committed: Vec<(u64, u64)>,
+    rw_ranges: Vec<(u64, u64)>,
+    is_anon: bool,
+}
+
+impl VmRegion {
+    fn new(res: OwnedReservation, is_anon: bool) -> Self {
+        let base = res.address();
+        let len = res.bytes();
+        Self {
+            base,
+            len,
+            res,
+            committed: Vec::new(),
+            rw_ranges: Vec::new(),
+            is_anon,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.base + self.len
+    }
+
+    fn record_committed(&mut self, start: u64, end: u64) {
+        merge_interval(&mut self.committed, start, end);
+        merge_interval(&mut self.rw_ranges, start, end);
+    }
+
+    fn remove_committed(&mut self, start: u64, end: u64) {
+        subtract_interval(&mut self.committed, start, end);
+        subtract_interval(&mut self.rw_ranges, start, end);
+    }
+
+    fn uncommitted_gaps(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let mut gaps = Vec::new();
+        let mut cur = start;
+        for &(cs, ce) in &self.committed {
+            if ce <= cur {
+                continue;
+            }
+            if cs >= end {
+                break;
+            }
+            if cs > cur {
+                gaps.push((cur, cs));
+            }
+            cur = ce.min(end);
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            gaps.push((cur, end));
+        }
+        gaps
+    }
+
+    fn ensure_committed(&mut self, env: &HostEnv, start_off: u64, len: u64, allow_huge: bool) -> Result<(), i64> {
+        let end_off = start_off.checked_add(len).ok_or(ENOMEM)?;
+        if end_off > self.len {
+            return Err(ENOMEM);
+        }
+        let gaps = self.uncommitted_gaps(start_off, end_off);
+        for (gs, ge) in gaps {
+            let mut cur = gs;
+            while cur < ge {
+                let rem = ge - cur;
+                let va = self.base + cur;
+                if allow_huge && (va % HUGEPAGE_BYTES == 0) && rem >= HUGEPAGE_BYTES {
+                    let huge_count = (rem / HUGEPAGE_BYTES).min(16);
+                    let pages = huge_count * HUGEPAGE_PAGES;
+                    if let Ok(mut backing) = env.frames.allocate(pages, HUGEPAGE_PAGES) {
+                        backing.as_bytes_mut().fill(0);
+                        let chunk_bytes = pages * PAGE_BYTES;
+                        env.host
+                            .commit_owned_huge(&mut self.res, cur, backing)
+                            .map_err(|_| ENOMEM)?;
+                        self.record_committed(cur, cur + chunk_bytes);
+                        cur += chunk_bytes;
+                        continue;
+                    }
+                }
+                let step = rem.min(256 * PAGE_BYTES);
+                let step_aligned = if allow_huge && rem >= HUGEPAGE_BYTES {
+                    let next_huge = align_up(va, HUGEPAGE_BYTES).unwrap_or(va + step);
+                    let to_huge = next_huge.saturating_sub(va);
+                    if to_huge > 0 && to_huge < step { to_huge } else { step }
+                } else {
+                    step
+                };
+                let pages = step_aligned / PAGE_BYTES;
+                let mut backing = env.frames.allocate(pages, 1).map_err(|_| ENOMEM)?;
+                backing.as_bytes_mut().fill(0);
+                env.host
+                    .commit_owned(&mut self.res, cur, backing)
+                    .map_err(|_| ENOMEM)?;
+                self.record_committed(cur, cur + step_aligned);
+                cur += step_aligned;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct VmSpace {
+    regions: Vec<VmRegion>,
+    brk_region_idx: Option<usize>,
+    brk_base: u64,
+    brk_cur: u64,
+    brk_limit: u64,
+}
+
+impl VmSpace {
+    fn new() -> Self {
+        Self {
+            regions: Vec::new(),
+            brk_region_idx: None,
+            brk_base: 0,
+            brk_cur: 0,
+            brk_limit: 0,
+        }
+    }
+
+    fn init_brk(&mut self, env: &HostEnv) -> Result<(), i64> {
+        let res = env
+            .host
+            .reserve_owned(LINUX_BRK_RESERVE_BYTES, HUGEPAGE_BYTES)
+            .map_err(|_| ENOMEM)?;
+        let base = res.address();
+        let idx = self.regions.len();
+        self.regions.push(VmRegion::new(res, true));
+        self.brk_region_idx = Some(idx);
+        self.brk_base = base;
+        self.brk_cur = base;
+        self.brk_limit = base + LINUX_BRK_RESERVE_BYTES;
+        Ok(())
+    }
+
+    fn set_brk(&mut self, env: &HostEnv, addr: u64) -> u64 {
+        if addr == 0 || addr < self.brk_base || addr > self.brk_limit {
+            return self.brk_cur;
+        }
+        let Some(idx) = self.brk_region_idx else {
+            return self.brk_cur;
+        };
+        let target_end = match align_up(addr - self.brk_base, PAGE_BYTES) {
+            Some(v) => v,
+            None => return self.brk_cur,
+        };
+        if target_end > 0 {
+            let allow_huge = target_end >= HUGEPAGE_BYTES;
+            if self.regions[idx]
+                .ensure_committed(env, 0, target_end, allow_huge)
+                .is_err()
+            {
+                return self.brk_cur;
+            }
+        }
+        self.brk_cur = addr;
+        self.brk_cur
+    }
+
+    fn exact_stack_bounds(&self, sp: u64, fallback_size: u64) -> (u64, u64) {
+        let probe = sp.saturating_sub(16);
+        if let Some(r) = self.regions.iter().find(|r| probe >= r.base && probe < r.end()) {
+            if r.len <= 32 * 1024 * 1024 {
+                return (r.base, r.end());
+            }
+        }
+        (sp.saturating_sub(fallback_size), sp.saturating_add(4096))
+    }
+
+    fn find_containing_idx(&self, start: u64, len: u64) -> Option<usize> {
+        let end = start.checked_add(len)?;
+        self.regions
+            .iter()
+            .position(|r| start >= r.base && end <= r.end())
+    }
+
+    fn map_new_region(
+        &mut self,
+        env: &HostEnv,
+        hint_addr: u64,
+        len: u64,
+        prot: u32,
+        fixed: bool,
+        allow_huge: bool,
+        is_anon: bool,
+    ) -> Result<usize, i64> {
+        let aligned_len = align_up(len.max(PAGE_BYTES), PAGE_BYTES).ok_or(ENOMEM)?;
+        let res = if fixed {
+            env.host
+                .reserve_owned_at(hint_addr, aligned_len)
+                .map_err(|_| ENOMEM)?
+        } else {
+            let align = if allow_huge && aligned_len >= HUGEPAGE_BYTES {
+                HUGEPAGE_BYTES
+            } else {
+                PAGE_BYTES
+            };
+            env.host.reserve_owned(aligned_len, align).map_err(|_| ENOMEM)?
+        };
+        let mut region = VmRegion::new(res, is_anon);
+        if prot != PROT_NONE {
+            region.ensure_committed(env, 0, aligned_len, allow_huge)?;
+        }
+        let idx = self.regions.len();
+        self.regions.push(region);
+        Ok(idx)
+    }
+
+    fn protect(&mut self, env: &HostEnv, addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+        if len == 0 {
+            return Ok(());
+        }
+        let start = align_down(addr, PAGE_BYTES);
+        let end = align_up(addr.checked_add(len).ok_or(EINVAL)?, PAGE_BYTES).ok_or(EINVAL)?;
+        let access = prot_to_access(prot);
+        let mut covered = start;
+        while covered < end {
+            let Some(idx) = self.regions.iter().position(|r| covered >= r.base && covered < r.end()) else {
+                return Err(ENOMEM);
+            };
+            let region = &mut self.regions[idx];
+            let sub_end = end.min(region.end());
+            let off = covered - region.base;
+            let bytes = sub_end - covered;
+            if prot != PROT_NONE {
+                region.ensure_committed(env, off, bytes, false)?;
+                env.host
+                    .protect_reserved(&mut region.res, off, bytes, access)
+                    .map_err(|_| ENOMEM)?;
+                if access == ReservationAccess::ReadWrite {
+                    merge_interval(&mut region.rw_ranges, off, off + bytes);
+                } else {
+                    subtract_interval(&mut region.rw_ranges, off, off + bytes);
+                }
+            } else {
+                let committed_copy = region.committed.clone();
+                for (cs, ce) in committed_copy {
+                    let os = cs.max(off);
+                    let oe = ce.min(off + bytes);
+                    if os < oe {
+                        env.host
+                            .protect_reserved(&mut region.res, os, oe - os, ReservationAccess::NoAccess)
+                            .map_err(|_| ENOMEM)?;
+                        subtract_interval(&mut region.rw_ranges, os, oe);
+                    }
+                }
+            }
+            covered = sub_end;
+        }
+        Ok(())
+    }
+
+    fn madvise_dontneed(&self, addr: u64, len: u64) -> Result<(), i64> {
+        if (addr & (PAGE_BYTES - 1)) != 0 {
+            return Err(EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let aligned_len = align_up(len, PAGE_BYTES).ok_or(EINVAL)?;
+        let end = addr.checked_add(aligned_len).ok_or(EINVAL)?;
+        for region in &self.regions {
+            if !region.is_anon || region.end() <= addr || region.base >= end {
+                continue;
+            }
+            let sub_start = addr.max(region.base) - region.base;
+            let sub_end = end.min(region.end()) - region.base;
+            for &(rs, re) in &region.rw_ranges {
+                let os = rs.max(sub_start);
+                let oe = re.min(sub_end);
+                if os < oe {
+                    let dst = region.base + os;
+                    let n = (oe - os) as usize;
+                    if user_addr_ok(dst, n) {
+                        // SAFETY: `[dst .. dst+n)` is committed ReadWrite anonymous memory of this process.
+                        unsafe { ptr::write_bytes(dst as *mut u8, 0, n) };
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap(&mut self, env: &HostEnv, addr: u64, len: u64) -> Result<(), i64> {
+        if len == 0 || (addr & (PAGE_BYTES - 1)) != 0 {
+            return Err(EINVAL);
+        }
+        let aligned_len = align_up(len, PAGE_BYTES).ok_or(EINVAL)?;
+        let end = addr.checked_add(aligned_len).ok_or(EINVAL)?;
+        let mut i = 0usize;
+        while i < self.regions.len() {
+            let r_base = self.regions[i].base;
+            let r_end = self.regions[i].end();
+            if r_end <= addr || r_base >= end {
+                i += 1;
+                continue;
+            }
+            if r_base >= addr && r_end <= end && Some(i) != self.brk_region_idx {
+                let region = self.regions.remove(i);
+                if let Some(bidx) = self.brk_region_idx {
+                    if bidx > i {
+                        self.brk_region_idx = Some(bidx - 1);
+                    }
+                }
+                if let Ok(retired) = env.host.retire_reserved(region.res) {
+                    retired.release();
+                }
+                continue;
+            }
+            let sub_start = addr.max(r_base) - r_base;
+            let sub_end = end.min(r_end) - r_base;
+            let committed_copy = self.regions[i].committed.clone();
+            for (cs, ce) in committed_copy {
+                let os = cs.max(sub_start);
+                let oe = ce.min(sub_end);
+                if os < oe {
+                    if let Ok(retired) = env.host.decommit_owned(&mut self.regions[i].res, os, oe - os) {
+                        retired.release();
+                        self.regions[i].remove_committed(os, oe);
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn retire_all(&mut self, env: &HostEnv) {
+        self.brk_region_idx = None;
+        for region in self.regions.drain(..) {
+            if let Ok(retired) = env.host.retire_reserved(region.res) {
+                retired.release();
+            }
+        }
+    }
+}
+
+// --- Pipes, SocketPair, MemFd, EventFd, TimerFd, Epoll, Open File Descriptions ---
+
+struct PipeState {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+    waiters: Vec<Arc<WaitToken>>,
+}
+
+struct LinuxPipe {
+    state: spin::Mutex<PipeState>,
+}
+
+impl LinuxPipe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: spin::Mutex::new(PipeState {
+                buf: VecDeque::new(),
+                readers: 1,
+                writers: 1,
+                waiters: Vec::new(),
+            }),
+        })
+    }
+
+    fn wake_all_locked(st: &mut PipeState) {
+        let tokens: Vec<Arc<WaitToken>> = st.waiters.drain(..).collect();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            for tok in tokens {
+                let _ = home.wake(&tok, true);
+            }
+        }
+    }
+}
+
+struct EventFdState {
+    counter: u64,
+    semaphore: bool,
+    waiters: Vec<Arc<WaitToken>>,
+}
+
+struct LinuxEventFd {
+    state: spin::Mutex<EventFdState>,
+}
+
+struct TimerFdState {
+    next_deadline_ns: u64, // 0 = disarmed
+    interval_ns: u64,
+}
+
+struct LinuxTimerFd {
+    state: spin::Mutex<TimerFdState>,
+}
+
+struct LinuxMemFd {
+    data: spin::Mutex<Vec<u8>>,
+    offset: AtomicU64,
+}
+
+struct LinuxEpoll {
+    entries: spin::Mutex<BTreeMap<i32, (u32, u64)>>,
+}
+
+// --- Native TCP + Virtual DNS-over-UDP-53 Sockets (backed by aluminos_network::Network) ---
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetTcpPhase {
+    Unbound,
+    Connecting,
+    Connected,
+    Closed,
+    Failed(i64),
+}
+
+struct LinuxNetTcpState {
+    phase: NetTcpPhase,
+    conn: Option<NetConnection>,
+    pending_connect: Option<NetEndpoint>,
+    pending_close: bool,
+    peer_ip: [u8; 4],
+    peer_port: u16,
+    local_ip: [u8; 4],
+    local_port: u16,
+    tx_queue: VecDeque<u8>,
+    tx_writable: bool,
+    rx_queue: VecDeque<u8>,
+    peer_eof: bool,
+    so_error: i32,
+}
+
+struct LinuxNetTcp {
+    id: u64,
+    state: spin::Mutex<LinuxNetTcpState>,
+}
+
+struct LinuxDnsReq {
+    host: String,
+    raw_query: Vec<u8>,
+    q_end: usize,
+    qtype: u16,
+    query: Option<NetDnsQuery>,
+    done: bool,
+    cancelled: bool,
+}
+
+struct LinuxNetUdpDnsState {
+    peer_ip: [u8; 4],
+    peer_port: u16,
+    local_port: u16,
+    responses: VecDeque<(Vec<u8>, [u8; 4], u16)>,
+    pending_ids: Vec<u64>,
+}
+
+struct LinuxNetUdpDns {
+    state: spin::Mutex<LinuxNetUdpDnsState>,
+}
+
+enum LinuxNetRetire {
+    Release(NetConnection),
+    CancelDns(NetDnsQuery),
+}
+
+static NEXT_NET_ID: AtomicU64 = AtomicU64::new(1);
+static LINUX_LOCAL_IPV4: AtomicU32 = AtomicU32::new(0);
+static LINUX_NET_TCP: spin::Mutex<BTreeMap<u64, Arc<LinuxNetTcp>>> = spin::Mutex::new(BTreeMap::new());
+static LINUX_NET_DNS: spin::Mutex<BTreeMap<u64, (LinuxDnsReq, Arc<LinuxNetUdpDns>)>> =
+    spin::Mutex::new(BTreeMap::new());
+static LINUX_NET_RETIRED: spin::Mutex<Vec<LinuxNetRetire>> = spin::Mutex::new(Vec::new());
+
+fn wake_linux_net_worker() {
+    if let Some(ch) = crate::browser_http::global() {
+        ch.irq_wake();
+    }
+}
+
+pub(crate) fn has_pending_network_work() -> bool {
+    !LINUX_NET_RETIRED.lock().is_empty()
+        || !LINUX_NET_DNS.lock().is_empty()
+        || !LINUX_NET_TCP.lock().is_empty()
+}
+
+pub(crate) fn drive_network(net: &mut AluminosNetwork, now_ms: u64) -> Option<u64> {
+    if let Some(cfg) = net.ipv4_configuration() {
+        LINUX_LOCAL_IPV4.store(u32::from_be_bytes(cfg.address), Ordering::Release);
+    }
+    let local_ip = LINUX_LOCAL_IPV4.load(Ordering::Acquire).to_be_bytes();
+    let mut any_active = false;
+
+    let retired = {
+        let mut q = LINUX_NET_RETIRED.lock();
+        core::mem::take(&mut *q)
+    };
+    for cmd in retired {
+        match cmd {
+            LinuxNetRetire::Release(c) => {
+                let _ = net.release(c);
+            }
+            LinuxNetRetire::CancelDns(q) => {
+                let _ = net.cancel_resolve(q);
+            }
+        }
+    }
+
+    // Drive pending DNS queries for Linux UDP-53 resolver sockets.
+    {
+        let mut dns_map = LINUX_NET_DNS.lock();
+        let mut finished = Vec::new();
+        for (&id, (req, sock)) in dns_map.iter_mut() {
+            if req.cancelled {
+                if let Some(q) = req.query.take() {
+                    let _ = net.cancel_resolve(q);
+                }
+                finished.push(id);
+                continue;
+            }
+            if req.done {
+                finished.push(id);
+                continue;
+            }
+            if req.query.is_none() {
+                let server = net
+                    .dns_server()
+                    .or_else(|| net.ipv4_configuration().and_then(|c| c.gateway))
+                    .unwrap_or([8, 8, 8, 8]);
+                match net.start_resolve_ipv4(server, &req.host, now_ms) {
+                    Ok(q) => {
+                        req.query = Some(q);
+                        any_active = true;
+                    }
+                    Err(NetError::WouldBlock) => {
+                        any_active = true;
+                    }
+                    Err(_) => {
+                        let pkt = build_dns_response(&req.raw_query, req.q_end, req.qtype, &[], true);
+                        let mut st = sock.state.lock();
+                        let (pip, pport) = (st.peer_ip, st.peer_port);
+                        st.responses.push_back((pkt, pip, pport));
+                        req.done = true;
+                        finished.push(id);
+                    }
+                }
+            }
+            if let Some(q) = req.query {
+                match net.resolve_destination(q, now_ms) {
+                    Ok(Some(ans)) => {
+                        req.query = None;
+                        let pkt = build_dns_response(
+                            &req.raw_query,
+                            req.q_end,
+                            req.qtype,
+                            &ans.addresses,
+                            ans.addresses.is_empty(),
+                        );
+                        let mut st = sock.state.lock();
+                        let (pip, pport) = (st.peer_ip, st.peer_port);
+                        st.responses.push_back((pkt, pip, pport));
+                        req.done = true;
+                        finished.push(id);
+                    }
+                    Ok(None) => {
+                        any_active = true;
+                    }
+                    Err(_) => {
+                        req.query = None;
+                        let pkt = build_dns_response(&req.raw_query, req.q_end, req.qtype, &[], true);
+                        let mut st = sock.state.lock();
+                        let (pip, pport) = (st.peer_ip, st.peer_port);
+                        st.responses.push_back((pkt, pip, pport));
+                        req.done = true;
+                        finished.push(id);
+                    }
+                }
+            }
+        }
+        for id in finished {
+            dns_map.remove(&id);
+        }
+    }
+
+    // Drive native Linux TCP sockets.
+    let sockets: Vec<Arc<LinuxNetTcp>> = LINUX_NET_TCP.lock().values().cloned().collect();
+    for sock in sockets {
+        let mut st = sock.state.lock();
+        if st.conn.is_none() {
+            if let Some(ep) = st.pending_connect {
+                match net.connect(ep, now_ms) {
+                    Ok(c) => {
+                        st.conn = Some(c);
+                        st.pending_connect = None;
+                        any_active = true;
+                    }
+                    Err(NetError::WouldBlock) => {
+                        any_active = true;
+                    }
+                    Err(_) => {
+                        st.pending_connect = None;
+                        st.phase = NetTcpPhase::Failed(ECONNREFUSED);
+                        st.so_error = (-ECONNREFUSED) as i32;
+                        st.tx_writable = false;
+                    }
+                }
+            }
+        }
+        if let Some(c) = st.conn {
+            match net.state(c) {
+                Ok(NetTcpState::Connecting) => {
+                    any_active = true;
+                }
+                Ok(NetTcpState::Connected) => {
+                    if st.phase == NetTcpPhase::Connecting {
+                        st.phase = NetTcpPhase::Connected;
+                        st.so_error = 0;
+                        if st.local_ip == [0; 4] && local_ip != [0; 4] {
+                            st.local_ip = local_ip;
+                        }
+                    }
+                    while !st.tx_queue.is_empty() {
+                        let (head, _) = st.tx_queue.as_slices();
+                        let take = head.len().min(4096);
+                        match net.write_some(c, &head[..take]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                st.tx_queue.drain(..n);
+                            }
+                            Err(NetError::WouldBlock) => break,
+                            Err(_) => {
+                                st.phase = NetTcpPhase::Failed(ECONNRESET);
+                                st.so_error = (-ECONNRESET) as i32;
+                                st.tx_writable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if st.pending_close && st.tx_queue.is_empty() {
+                        let _ = net.close(c);
+                        st.pending_close = false;
+                    }
+                    st.tx_writable = net.write_ready(c, 1).unwrap_or(false);
+                    let avail = (256 * 1024usize).saturating_sub(st.rx_queue.len());
+                    if avail > 0 && !st.peer_eof {
+                        match net.receive_up_to(c, avail) {
+                            Ok(NetReceived::Bytes(bytes)) if !bytes.is_empty() => {
+                                st.rx_queue.extend(bytes);
+                            }
+                            Ok(NetReceived::End) => {
+                                st.peer_eof = true;
+                            }
+                            Ok(NetReceived::Bytes(_) | NetReceived::Pending) => {}
+                            Err(_) => {
+                                st.peer_eof = true;
+                            }
+                        }
+                    }
+                    any_active = true;
+                }
+                Ok(NetTcpState::Closing) => {
+                    let avail = (256 * 1024usize).saturating_sub(st.rx_queue.len());
+                    if avail > 0 && !st.peer_eof {
+                        match net.receive_up_to(c, avail) {
+                            Ok(NetReceived::Bytes(bytes)) if !bytes.is_empty() => {
+                                st.rx_queue.extend(bytes);
+                            }
+                            Ok(NetReceived::End) | Err(_) => {
+                                st.peer_eof = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    any_active = true;
+                }
+                Ok(NetTcpState::Closed | NetTcpState::Failed) | Err(_) => {
+                    if st.phase == NetTcpPhase::Connecting {
+                        st.phase = NetTcpPhase::Failed(ECONNREFUSED);
+                        st.so_error = (-ECONNREFUSED) as i32;
+                    } else {
+                        st.peer_eof = true;
+                        st.tx_writable = false;
+                    }
+                }
+            }
+        }
+    }
+
+    if any_active {
+        Some(now_ms.saturating_add(5))
+    } else {
+        None
+    }
+}
+
+struct DirEntrySnap {
+    ino: u64,
+    d_type: u8,
+    name: Vec<u8>,
+}
+
+struct SharedOwnedFile(OwnedFile);
+// SAFETY: `OwnedFile` routes ext4 channel I/O and Drop retirement through synchronized channel/IRQ primitives.
+unsafe impl Send for SharedOwnedFile {}
+unsafe impl Sync for SharedOwnedFile {}
+
+struct OpenRegular {
+    file: SharedOwnedFile,
+    path: String,
+    is_dir: bool,
+    offset: AtomicU64,
+    dir_snap: spin::Mutex<Option<Vec<DirEntrySnap>>>,
+    dir_idx: AtomicUsize,
+}
+
+enum DescKind {
+    StdinNull,
+    Console { is_stderr: bool },
+    Regular(Arc<OpenRegular>),
+    Virtual {
+        kind: VirtualPath,
+        data: Vec<u8>,
+        offset: AtomicU64,
+    },
+    PipeRead(Arc<LinuxPipe>),
+    PipeWrite(Arc<LinuxPipe>),
+    SocketPair {
+        rx: Arc<LinuxPipe>,
+        tx: Arc<LinuxPipe>,
+    },
+    NetTcp(Arc<LinuxNetTcp>),
+    NetUdpDns(Arc<LinuxNetUdpDns>),
+    MemFd(Arc<LinuxMemFd>),
+    EventFd(Arc<LinuxEventFd>),
+    TimerFd(Arc<LinuxTimerFd>),
+    SignalFd,
+    Epoll(Arc<LinuxEpoll>),
+}
+
+struct OpenDesc {
+    kind: DescKind,
+    status_flags: AtomicU32,
+}
+
+#[derive(Clone)]
+struct DescSlot {
+    open: Arc<OpenDesc>,
+    cloexec: bool,
+}
+
+struct ConsoleBuffer {
+    buf: Vec<u8>,
+    lines_logged: usize,
+    suppressed: usize,
+    total_bytes: usize,
+}
+
+impl ConsoleBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            lines_logged: 0,
+            suppressed: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, tag: &str, data: &[u8]) {
+        self.total_bytes += data.len();
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+            let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+            self.emit_line(tag, trimmed);
+        }
+        if self.buf.len() >= 1024 {
+            let chunk: Vec<u8> = self.buf.drain(..).collect();
+            self.emit_line(tag, &chunk);
+        }
+    }
+
+    fn flush(&mut self, tag: &str) {
+        if !self.buf.is_empty() {
+            let chunk: Vec<u8> = self.buf.drain(..).collect();
+            self.emit_line(tag, &chunk);
+        }
+        if self.suppressed > 0 {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: {tag} ... ({} lines suppressed, {} total bytes)",
+                self.suppressed, self.total_bytes
+            ));
+            self.suppressed = 0;
+        }
+    }
+
+    fn emit_line(&mut self, tag: &str, bytes: &[u8]) {
+        if self.lines_logged < MAX_CONSOLE_LINES {
+            self.lines_logged += 1;
+            let text = String::from_utf8_lossy(bytes);
+            crate::application_runtime::log_line(format_args!("AluminOS: {tag} {text}"));
+        } else {
+            self.suppressed += 1;
+        }
+    }
+}
+
+struct LinuxProcess {
+    pid: i32,
+    ppid: i32,
+    exe_path: spin::Mutex<String>,
+    cmdline: spin::Mutex<Vec<String>>,
+    cwd: spin::Mutex<String>,
+    /// Shared handle to the active VmSpace (shared with parent during vfork until execve).
+    vm: spin::Mutex<Arc<spin::Mutex<VmSpace>>>,
+    descs: spin::Mutex<BTreeMap<i32, DescSlot>>,
+    stdout_buf: Arc<spin::Mutex<ConsoleBuffer>>,
+    stderr_buf: Arc<spin::Mutex<ConsoleBuffer>>,
+    sig_actions: spin::Mutex<BTreeMap<u32, LinuxSigAction>>,
+    sig_mask: AtomicU64,
+    umask_val: AtomicU32,
+    exiting: AtomicBool,
+    exited: AtomicBool,
+    exit_code: AtomicI32,
+    live_workers: AtomicUsize,
+    unimpl_logged: spin::Mutex<Vec<u64>>,
+    syscall_count: AtomicU64,
+    vfork_done: AtomicBool,
+    vfork_in_progress: AtomicBool,
+    vfork_waiter: spin::Mutex<Option<Arc<WaitToken>>>,
+    child_exit_waiters: spin::Mutex<Vec<Arc<WaitToken>>>,
+    /// Stable virtual-inode aliases for newly created ext4 files before materialization.
+    stable_inos: spin::Mutex<BTreeMap<String, u64>>,
+    /// Runtime address(es) of glibc `__environ` in this process's loaded libc, saved and
+    /// restored across `fork()` (without `CLONE_VM`) so a child overwriting `*environ = envp`
+    /// before `execvp()` never leaves the parent's `__environ` pointing at freed heap memory.
+    environ_addrs: spin::Mutex<Vec<u64>>,
+}
+
+impl LinuxProcess {
+    fn new(
+        pid: i32,
+        ppid: i32,
+        exe_path: String,
+        cmdline: Vec<String>,
+        cwd: String,
+        vm: Arc<spin::Mutex<VmSpace>>,
+        descs: BTreeMap<i32, DescSlot>,
+        stdout_buf: Arc<spin::Mutex<ConsoleBuffer>>,
+        stderr_buf: Arc<spin::Mutex<ConsoleBuffer>>,
+    ) -> Self {
+        Self {
+            pid,
+            ppid,
+            exe_path: spin::Mutex::new(exe_path),
+            cmdline: spin::Mutex::new(cmdline),
+            cwd: spin::Mutex::new(cwd),
+            vm: spin::Mutex::new(vm),
+            descs: spin::Mutex::new(descs),
+            stdout_buf,
+            stderr_buf,
+            sig_actions: spin::Mutex::new(BTreeMap::new()),
+            sig_mask: AtomicU64::new(0),
+            umask_val: AtomicU32::new(0o022),
+            exiting: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+            live_workers: AtomicUsize::new(0),
+            unimpl_logged: spin::Mutex::new(Vec::new()),
+            syscall_count: AtomicU64::new(0),
+            vfork_done: AtomicBool::new(false),
+            vfork_in_progress: AtomicBool::new(false),
+            vfork_waiter: spin::Mutex::new(None),
+            child_exit_waiters: spin::Mutex::new(Vec::new()),
+            stable_inos: spin::Mutex::new(BTreeMap::new()),
+            environ_addrs: spin::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn stabilize_stat_ino(&self, path: &str, st: &mut LinuxStat) {
+        let mut map = self.stable_inos.lock();
+        if st.st_ino >= 0x8000_0000 {
+            map.insert(String::from(path), st.st_ino);
+        } else if let Some(&virtual_ino) = map.get(path) {
+            st.st_ino = virtual_ino;
+        }
+    }
+
+    fn forget_stable_ino(&self, path: &str) {
+        self.stable_inos.lock().remove(path);
+    }
+
+    fn default_descs() -> BTreeMap<i32, DescSlot> {
+        let mut descs = BTreeMap::new();
+        descs.insert(
+            0,
+            DescSlot {
+                open: Arc::new(OpenDesc {
+                    kind: DescKind::StdinNull,
+                    status_flags: AtomicU32::new(O_RDONLY),
+                }),
+                cloexec: false,
+            },
+        );
+        descs.insert(
+            1,
+            DescSlot {
+                open: Arc::new(OpenDesc {
+                    kind: DescKind::Console { is_stderr: false },
+                    status_flags: AtomicU32::new(O_WRONLY),
+                }),
+                cloexec: false,
+            },
+        );
+        descs.insert(
+            2,
+            DescSlot {
+                open: Arc::new(OpenDesc {
+                    kind: DescKind::Console { is_stderr: true },
+                    status_flags: AtomicU32::new(O_WRONLY),
+                }),
+                cloexec: false,
+            },
+        );
+        descs
+    }
+
+    fn current_vm(&self) -> Arc<spin::Mutex<VmSpace>> {
+        self.vm.lock().clone()
+    }
+
+    fn signal_vfork_done(&self) {
+        self.vfork_done.store(true, Ordering::Release);
+        if let Some(tok) = self.vfork_waiter.lock().take() {
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                let _ = home.wake(&tok, true);
+            }
+        }
+    }
+
+    fn wake_child_waiters(&self) {
+        let tokens: Vec<Arc<WaitToken>> = self.child_exit_waiters.lock().drain(..).collect();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            for t in tokens {
+                let _ = home.wake(&t, true);
+            }
+        }
+    }
+
+    fn alloc_desc(&self, min_num: i32, open: Arc<OpenDesc>, cloexec: bool) -> i32 {
+        let mut map = self.descs.lock();
+        let mut num = min_num.max(0);
+        while map.contains_key(&num) {
+            num += 1;
+        }
+        map.insert(num, DescSlot { open, cloexec });
+        num
+    }
+
+    fn get_desc(&self, num: i32) -> Result<DescSlot, i64> {
+        self.descs.lock().get(&num).cloned().ok_or(EBADF)
+    }
+
+    fn close_desc(&self, num: i32) -> Result<(), i64> {
+        let slot = self.descs.lock().remove(&num).ok_or(EBADF)?;
+        drop_desc_cleanup(slot.open);
+        Ok(())
+    }
+
+    fn close_all_descs(&self) {
+        let all: Vec<DescSlot> = self.descs.lock().values().cloned().collect();
+        self.descs.lock().clear();
+        for s in all {
+            drop_desc_cleanup(s.open);
+        }
+    }
+
+    fn close_cloexec_descs(&self) {
+        let to_close: Vec<i32> = self
+            .descs
+            .lock()
+            .iter()
+            .filter_map(|(&k, v)| v.cloexec.then_some(k))
+            .collect();
+        for k in to_close {
+            let _ = self.close_desc(k);
+        }
+    }
+
+    fn resolve_path(&self, dir_num: i32, raw_path: &str) -> Result<String, i64> {
+        let norm = if raw_path.starts_with('/') {
+            normalize_posix_path("/", raw_path)
+        } else {
+            let base = if dir_num == AT_FDCWD {
+                self.cwd.lock().clone()
+            } else {
+                let slot = self.get_desc(dir_num)?;
+                match &slot.open.kind {
+                    DescKind::Regular(reg) => reg.path.clone(),
+                    _ => return Err(ENOTDIR),
+                }
+            };
+            normalize_posix_path(&base, raw_path)
+        };
+        Ok(redirect_tmp_path(&norm).unwrap_or(norm))
+    }
+
+    fn build_virtual_bytes(&self, kind: &VirtualPath) -> Vec<u8> {
+        let cpus = crate::browser_smp::homes().cpu_count().max(1);
+        match kind {
+            VirtualPath::ProcSelfExe => self.exe_path.lock().as_bytes().to_vec(),
+            VirtualPath::ProcSelfCmdline => {
+                let mut out = Vec::new();
+                for a in self.cmdline.lock().iter() {
+                    out.extend_from_slice(a.as_bytes());
+                    out.push(0);
+                }
+                out
+            }
+            VirtualPath::ProcSelfMaps => {
+                let vm_arc = self.current_vm();
+                let vm = vm_arc.lock();
+                let mut s = String::new();
+                for r in &vm.regions {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!("{:012x}-{:012x} rw-p 00000000 00:00 0\n", r.base, r.end()),
+                    );
+                }
+                s.into_bytes()
+            }
+            VirtualPath::ProcSelfStat => {
+                format!(
+                    "{} (linux) R {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 1 0 0\n",
+                    self.pid,
+                    self.ppid,
+                    self.pid,
+                    self.pid,
+                    1 + self.live_workers.load(Ordering::Relaxed)
+                )
+                .into_bytes()
+            }
+            VirtualPath::ProcSelfStatus => {
+                format!(
+                    "Name:\tlinux\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{LINUX_UID}\t{LINUX_UID}\t{LINUX_UID}\t{LINUX_UID}\nGid:\t{LINUX_GID}\t{LINUX_GID}\t{LINUX_GID}\t{LINUX_GID}\nThreads:\t{}\n",
+                    self.pid,
+                    self.pid,
+                    self.ppid,
+                    1 + self.live_workers.load(Ordering::Relaxed)
+                )
+                .into_bytes()
+            }
+            VirtualPath::ProcSelfLimits => {
+                b"Limit                     Soft Limit           Hard Limit           Units\nMax open files            65536                65536                files\nMax stack size            8388608              unlimited            bytes\n".to_vec()
+            }
+            VirtualPath::ProcCpuinfo => {
+                let mut s = String::new();
+                for c in 0..cpus {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!("processor\t: {c}\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) Ultra 7 255H\ncpu MHz\t\t: 3800.000\ncache size\t: 24576 KB\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid aperfmperf pni pclmulqdq ssse3 fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 smep bmi2 erms rdseed adx clflushopt sha_ni\n\n"),
+                    );
+                }
+                s.into_bytes()
+            }
+            VirtualPath::ProcMeminfo => {
+                b"MemTotal:       32768000 kB\nMemFree:        24576000 kB\nMemAvailable:   24576000 kB\nBuffers:          512000 kB\nCached:          4096000 kB\n".to_vec()
+            }
+            VirtualPath::ProcStat => {
+                let mut s = String::from("cpu  100 0 100 10000 0 0 0 0 0 0\n");
+                for c in 0..cpus {
+                    let _ = core::fmt::Write::write_fmt(&mut s, format_args!("cpu{c} 10 0 10 1000 0 0 0 0 0 0\n"));
+                }
+                s.into_bytes()
+            }
+            VirtualPath::ProcUptime => {
+                let secs = host_env().map_or(1, |e| e.host.now_ns() / 1_000_000_000);
+                format!("{secs}.00 {secs}.00\n").into_bytes()
+            }
+            VirtualPath::SysCpuOnline | VirtualPath::SysCpuPossible | VirtualPath::SysCpuPresent => {
+                if cpus <= 1 {
+                    b"0\n".to_vec()
+                } else {
+                    format!("0-{}\n", cpus - 1).into_bytes()
+                }
+            }
+            VirtualPath::EtcResolvConf => b"nameserver 127.0.0.53\noptions attempts:2 timeout:3\n".to_vec(),
+            VirtualPath::EtcNsswitchConf => b"hosts: files dns\n".to_vec(),
+            VirtualPath::EtcHosts => b"127.0.0.1 localhost\n::1 localhost\n".to_vec(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn drop_desc_cleanup(open: Arc<OpenDesc>) {
+    if Arc::strong_count(&open) > 1 {
+        return;
+    }
+    match &open.kind {
+        DescKind::PipeRead(pipe) => {
+            let mut st = pipe.state.lock();
+            st.readers = st.readers.saturating_sub(1);
+            LinuxPipe::wake_all_locked(&mut st);
+        }
+        DescKind::PipeWrite(pipe) => {
+            let mut st = pipe.state.lock();
+            st.writers = st.writers.saturating_sub(1);
+            LinuxPipe::wake_all_locked(&mut st);
+        }
+        DescKind::SocketPair { rx, tx } => {
+            {
+                let mut st = rx.state.lock();
+                st.readers = st.readers.saturating_sub(1);
+                LinuxPipe::wake_all_locked(&mut st);
+            }
+            {
+                let mut st = tx.state.lock();
+                st.writers = st.writers.saturating_sub(1);
+                LinuxPipe::wake_all_locked(&mut st);
+            }
+        }
+        DescKind::NetTcp(sock) => {
+            LINUX_NET_TCP.lock().remove(&sock.id);
+            let conn = {
+                let mut st = sock.state.lock();
+                st.phase = NetTcpPhase::Closed;
+                st.pending_connect = None;
+                st.conn.take()
+            };
+            if let Some(c) = conn {
+                LINUX_NET_RETIRED.lock().push(LinuxNetRetire::Release(c));
+                wake_linux_net_worker();
+            }
+        }
+        DescKind::NetUdpDns(sock) => {
+            let ids: Vec<u64> = core::mem::take(&mut sock.state.lock().pending_ids);
+            if !ids.is_empty() {
+                let mut dns_map = LINUX_NET_DNS.lock();
+                for id in ids {
+                    if let Some((req, _)) = dns_map.get_mut(&id) {
+                        req.cancelled = true;
+                        if let Some(q) = req.query.take() {
+                            LINUX_NET_RETIRED.lock().push(LinuxNetRetire::CancelDns(q));
+                        }
+                    }
+                }
+                wake_linux_net_worker();
+            }
+        }
+        DescKind::Regular(reg) => {
+            if let Ok(backend) = get_backend() {
+                backend.descriptor_closed(&reg.file.0);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clone_desc_table(src: &BTreeMap<i32, DescSlot>) -> BTreeMap<i32, DescSlot> {
+    let mut dst = BTreeMap::new();
+    for (&k, v) in src {
+        dst.insert(k, v.clone());
+    }
+    dst
+}
+
+// --- Native filesystem helpers with /native/linux overlay ---
+
+fn open_with_overlay(backend: &Backend, path: &str, opts: OpenOptions) -> Result<(OwnedFile, String), i64> {
+    match backend.open(path.as_bytes(), opts) {
+        Ok(f) => Ok((f, String::from(path))),
+        Err(NativeError::Missing) if !opts.create => {
+            if let Some(alt) = overlay_fallback(path) {
+                let f = backend.open(alt.as_bytes(), opts).map_err(map_native_err)?;
+                Ok((f, alt))
+            } else {
+                Err(ENOENT)
+            }
+        }
+        Err(e) => Err(map_native_err(e)),
+    }
+}
+
+fn path_metadata_with_overlay(backend: &Backend, path: &str, follow: bool) -> Result<NativeMetadata, i64> {
+    match backend.path_metadata(path.as_bytes(), follow) {
+        Ok(m) => Ok(m),
+        Err(NativeError::Missing) => {
+            if let Some(alt) = overlay_fallback(path) {
+                backend.path_metadata(alt.as_bytes(), follow).map_err(map_native_err)
+            } else {
+                Err(ENOENT)
+            }
+        }
+        Err(e) => Err(map_native_err(e)),
+    }
+}
+
+fn native_meta_to_linux_stat(m: NativeMetadata) -> LinuxStat {
+    let type_bits = match m.kind {
+        FileKind::Regular => S_IFREG,
+        FileKind::Directory => S_IFDIR,
+        FileKind::Symlink => S_IFLNK,
+        FileKind::Diagnostic | FileKind::Null => S_IFCHR,
+    };
+    let perm_bits = if let Some(stored) = m.stored {
+        u32::from(stored.mode & 0o7777)
+    } else {
+        let mut p = 0u32;
+        if m.permissions.read {
+            p |= 0o444;
+        }
+        if m.permissions.write {
+            p |= 0o222;
+        }
+        if m.permissions.execute || m.kind == FileKind::Directory {
+            p |= 0o111;
+        }
+        p
+    };
+    let (uid, gid, blocks) = if let Some(stored) = m.stored {
+        // AluminOS's ext4 mount creates new files with stored uid/gid 0; present them as
+        // belonging to the Linux personality's active user so access(W_OK)/fstat() see
+        // owner write permission on freshly created files (e.g. SQLite databases, Cargo deps).
+        let u = if stored.owner == 0 { LINUX_UID } else { stored.owner };
+        let g = if stored.group == 0 { LINUX_GID } else { stored.group };
+        (u, g, stored.allocated_sectors as i64)
+    } else {
+        (LINUX_UID, LINUX_GID, ((m.length + 511) / 512) as i64)
+    };
+    LinuxStat {
+        st_dev: m.storage.max(1),
+        st_ino: m.object.max(1),
+        st_nlink: m.links.max(1),
+        st_mode: type_bits | perm_bits,
+        st_uid: uid,
+        st_gid: gid,
+        __pad0: 0,
+        st_rdev: 0,
+        st_size: m.length as i64,
+        st_blksize: 4096,
+        st_blocks: blocks,
+        st_atime: m.accessed.seconds,
+        st_atime_nsec: i64::from(m.accessed.nanos),
+        st_mtime: m.modified.seconds,
+        st_mtime_nsec: i64::from(m.modified.nanos),
+        st_ctime: m.changed.seconds,
+        st_ctime_nsec: i64::from(m.changed.nanos),
+        __unused: [0; 3],
+    }
+}
+
+fn linux_stat_to_statx(st: &LinuxStat) -> LinuxStatx {
+    LinuxStatx {
+        stx_mask: STATX_BASIC_STATS,
+        stx_blksize: st.st_blksize as u32,
+        stx_attributes: 0,
+        stx_nlink: st.st_nlink as u32,
+        stx_uid: st.st_uid,
+        stx_gid: st.st_gid,
+        stx_mode: st.st_mode as u16,
+        __spare0: [0],
+        stx_ino: st.st_ino,
+        stx_size: st.st_size.max(0) as u64,
+        stx_blocks: st.st_blocks.max(0) as u64,
+        stx_attributes_mask: 0,
+        stx_atime: LinuxStatxTimestamp {
+            tv_sec: st.st_atime,
+            tv_nsec: st.st_atime_nsec as u32,
+            __reserved: 0,
+        },
+        stx_btime: LinuxStatxTimestamp {
+            tv_sec: st.st_ctime,
+            tv_nsec: st.st_ctime_nsec as u32,
+            __reserved: 0,
+        },
+        stx_ctime: LinuxStatxTimestamp {
+            tv_sec: st.st_ctime,
+            tv_nsec: st.st_ctime_nsec as u32,
+            __reserved: 0,
+        },
+        stx_mtime: LinuxStatxTimestamp {
+            tv_sec: st.st_mtime,
+            tv_nsec: st.st_mtime_nsec as u32,
+            __reserved: 0,
+        },
+        stx_rdev_major: 0,
+        stx_rdev_minor: 0,
+        stx_dev_major: 0,
+        stx_dev_minor: st.st_dev as u32,
+        stx_mnt_id: 1,
+        stx_dio_mem_align: 0,
+        stx_dio_offset_align: 0,
+        __spare3: [0; 12],
+    }
+}
+
+fn synthetic_char_stat(ino: u64) -> LinuxStat {
+    LinuxStat {
+        st_dev: 2,
+        st_ino: ino,
+        st_nlink: 1,
+        st_mode: S_IFCHR | 0o666,
+        st_uid: LINUX_UID,
+        st_gid: LINUX_GID,
+        st_blksize: 4096,
+        ..Default::default()
+    }
+}
+
+fn synthetic_fifo_stat(ino: u64) -> LinuxStat {
+    LinuxStat {
+        st_dev: 3,
+        st_ino: ino,
+        st_nlink: 1,
+        st_mode: S_IFIFO | 0o600,
+        st_uid: LINUX_UID,
+        st_gid: LINUX_GID,
+        st_blksize: 4096,
+        ..Default::default()
+    }
+}
+
+fn synthetic_memfd_stat(ino: u64, len: usize) -> LinuxStat {
+    LinuxStat {
+        st_dev: 4,
+        st_ino: ino,
+        st_nlink: 1,
+        st_mode: S_IFREG | 0o600,
+        st_uid: LINUX_UID,
+        st_gid: LINUX_GID,
+        st_size: len as i64,
+        st_blksize: 4096,
+        ..Default::default()
+    }
+}
+
+fn synthetic_virtual_reg_stat(ino: u64, len: usize) -> LinuxStat {
+    LinuxStat {
+        st_dev: 4,
+        st_ino: ino,
+        st_nlink: 1,
+        st_mode: S_IFREG | 0o444,
+        st_uid: LINUX_UID,
+        st_gid: LINUX_GID,
+        st_size: len as i64,
+        st_blksize: 4096,
+        ..Default::default()
+    }
+}
+
+fn check_access_mode(st: &LinuxStat, mode: u32) -> i64 {
+    if mode == F_OK {
+        return 0;
+    }
+    let perm = if st.st_uid == LINUX_UID {
+        (st.st_mode >> 6) & 7
+    } else if st.st_gid == LINUX_GID {
+        (st.st_mode >> 3) & 7
+    } else {
+        st.st_mode & 7
+    };
+    if (mode & R_OK) != 0 && (perm & 4) == 0 {
+        return EACCES;
+    }
+    if (mode & W_OK) != 0 && (perm & 2) == 0 {
+        return EACCES;
+    }
+    if (mode & X_OK) != 0 && (perm & 1) == 0 {
+        return EACCES;
+    }
+    0
+}
+
+// --- ELF64 Loader ---
+
+struct LoadedElf {
+    mapped_base: u64,
+    entry: u64,
+    phdr: u64,
+    phent: u64,
+    phnum: u64,
+}
+
+fn open_elf_file(backend: &Backend, path: &str) -> Result<OwnedFile, i64> {
+    let opts = OpenOptions {
+        access: FileAccess::Read,
+        create: false,
+        exclusive: false,
+        truncate: false,
+        directory: false,
+        follow_links: true,
+        permissions: CreationPermissions::from(NativePermissions {
+            read: true,
+            write: false,
+            execute: false,
+        }),
+    };
+    match backend.open(path.as_bytes(), opts) {
+        Ok(f) => Ok(f),
+        Err(NativeError::Missing) => {
+            if let Some(alt) = overlay_fallback(path) {
+                backend.open(alt.as_bytes(), opts).map_err(map_native_err)
+            } else {
+                Err(ENOENT)
+            }
+        }
+        Err(e) => Err(map_native_err(e)),
+    }
+}
+
+fn load_elf_file_into_vm(
+    env: &HostEnv,
+    backend: &Backend,
+    vm: &mut VmSpace,
+    path: &str,
+) -> Result<(ElfImage, LoadedElf), i64> {
+    let file = open_elf_file(backend, path)?;
+    let meta = backend.metadata(&file).map_err(map_native_err)?;
+    let file_len = usize::try_from(meta.length).map_err(|_| ENOMEM)?;
+    // Read only the ELF header + program headers (first 64 KiB) to parse ElfImage without
+    // allocating a 150 MB temporary Vec on the kernel heap!
+    let hdr_len = file_len.min(65536);
+    let mut hdr_buf = vec![0u8; hdr_len];
+    let mut got = 0usize;
+    while got < hdr_len {
+        let n = backend.read_at(&file, got as u64, &mut hdr_buf[got..]).map_err(map_native_err)?;
+        if n == 0 {
+            hdr_buf.truncate(got);
+            break;
+        }
+        got += n;
+    }
+    // Parse with full file length check bypassed? Wait: ElfImage::parse checks segment file_end <= bytes.len().
+    // For files <= 256 KiB, hdr_buf is the whole file. For larger files, parse header+phdrs directly!
+    let img = if file_len <= hdr_buf.len() {
+        ElfImage::parse(&hdr_buf).map_err(|_| ENOEXEC)?
+    } else {
+        ElfImage::parse_streaming(&hdr_buf, meta.length).map_err(|_| ENOEXEC)?
+    };
+
+    let fixed = !img.is_pie();
+    let allow_huge = img.total_span >= 4 * HUGEPAGE_BYTES
+        && (!fixed || (img.min_vaddr % HUGEPAGE_BYTES == 0));
+    let idx = vm.map_new_region(
+        env,
+        if fixed { img.min_vaddr } else { 0 },
+        img.total_span,
+        PROT_READ | PROT_WRITE,
+        fixed,
+        allow_huge,
+        false,
+    )?;
+    let mapped_base = vm.regions[idx].base;
+    let bias = img.load_bias(mapped_base).ok_or(ENOMEM)?;
+
+    // Stream each PT_LOAD segment directly from ext4/page-cache into the mapped VA (zero double copy!).
+    for seg in &img.segments {
+        let dst_va = seg.vaddr.checked_add(bias).ok_or(ENOMEM)?;
+        if seg.file_size > 0 {
+            let flen = usize::try_from(seg.file_size).map_err(|_| EINVAL)?;
+            if !user_addr_ok(dst_va, flen) {
+                return Err(EFAULT);
+            }
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_va as *mut u8, flen) };
+            let mut done = 0usize;
+            while done < flen {
+                let n = backend
+                    .read_at(&file, seg.file_offset + done as u64, &mut dst[done..])
+                    .map_err(map_native_err)?;
+                if n == 0 {
+                    break;
+                }
+                done += n;
+            }
+        }
+    }
+
+    let page_count = (img.total_span / PAGE_BYTES) as usize;
+    let mut page_flags = vec![0u32; page_count];
+    for seg in &img.segments {
+        let p_start = ((seg.map_start - img.min_vaddr) / PAGE_BYTES) as usize;
+        let p_end = ((seg.map_end - img.min_vaddr) / PAGE_BYTES) as usize;
+        for pf in &mut page_flags[p_start..p_end.min(page_count)] {
+            *pf |= seg.flags;
+        }
+    }
+    let mut p = 0usize;
+    while p < page_count {
+        let f = page_flags[p];
+        let mut q = p + 1;
+        while q < page_count && page_flags[q] == f {
+            q += 1;
+        }
+        let access = if f == 0 {
+            ReservationAccess::NoAccess
+        } else if (f & PF_W) != 0 {
+            ReservationAccess::ReadWrite
+        } else if (f & PF_X) != 0 {
+            ReservationAccess::ReadExecute
+        } else {
+            ReservationAccess::ReadOnly
+        };
+        if access != ReservationAccess::ReadWrite {
+            let off = (p as u64) * PAGE_BYTES;
+            let len = ((q - p) as u64) * PAGE_BYTES;
+            env.host
+                .protect_reserved(&mut vm.regions[idx].res, off, len, access)
+                .map_err(|_| ENOMEM)?;
+            subtract_interval(&mut vm.regions[idx].rw_ranges, off, off + len);
+        }
+        p = q;
+    }
+
+    let entry = img.runtime_entry(mapped_base).ok_or(EINVAL)?;
+    let phdr = img.runtime_phdr(mapped_base).unwrap_or(mapped_base + img.header.e_phoff);
+    let loaded = LoadedElf {
+        mapped_base,
+        entry,
+        phdr,
+        phent: u64::from(img.header.e_phentsize),
+        phnum: u64::from(img.header.e_phnum),
+    };
+    Ok((img, loaded))
+}
+
+fn prepare_fresh_vm_for_exec(
+    env: &HostEnv,
+    backend: &Backend,
+    exe_path: &str,
+    cmdline: &[String],
+    env_strings: &[String],
+) -> Result<(VmSpace, u64, u64, u64, u64), i64> {
+    let mut vm = VmSpace::new();
+    vm.init_brk(env)?;
+    let (elf_img, main_loaded) = match load_elf_file_into_vm(env, backend, &mut vm, exe_path) {
+        Ok(v) => v,
+        Err(e) => {
+            vm.retire_all(env);
+            return Err(e);
+        }
+    };
+    let (exec_entry, interp_base) = if let Some(ref interp_path) = elf_img.interp {
+        match load_elf_file_into_vm(env, backend, &mut vm, interp_path) {
+            Ok((_, il)) => (il.entry, il.mapped_base),
+            Err(e) => {
+                vm.retire_all(env);
+                return Err(e);
+            }
+        }
+    } else {
+        (main_loaded.entry, 0)
+    };
+
+    let stack_idx = match vm.map_new_region(
+        env,
+        0,
+        LINUX_USER_STACK_BYTES,
+        PROT_READ | PROT_WRITE,
+        false,
+        false,
+        true,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            vm.retire_all(env);
+            return Err(e);
+        }
+    };
+    let s_lo = vm.regions[stack_idx].base;
+    let s_hi = vm.regions[stack_idx].end();
+
+    let argv_refs: Vec<&str> = cmdline.iter().map(String::as_str).collect();
+    let envp_refs: Vec<&str> = env_strings.iter().map(String::as_str).collect();
+    let mut rand_bytes = [0u8; 16];
+    let _ = backend.entropy(&mut rand_bytes);
+    let built = match auxv::build_initial_stack(&InitialStackSpec {
+        stack_top: s_hi,
+        argv: &argv_refs,
+        envp: &envp_refs,
+        execfn: exe_path,
+        phdr: main_loaded.phdr,
+        phent: main_loaded.phent,
+        phnum: main_loaded.phnum,
+        entry: main_loaded.entry,
+        interp_base,
+        random_bytes: rand_bytes,
+        hwcap: 0x178bfbff,
+    }) {
+        Some(b) => b,
+        None => {
+            vm.retire_all(env);
+            return Err(ENOMEM);
+        }
+    };
+    if let Err(e) = write_user_bytes(built.initial_sp, &built.bytes) {
+        vm.retire_all(env);
+        return Err(e);
+    }
+    Ok((vm, exec_entry, built.initial_sp, s_lo, s_hi))
+}
+
+// --- Clock / Futex helpers ---
+
+fn now_monotonic_ns(env: &HostEnv) -> u64 {
+    env.host.now_ns()
+}
+
+fn now_wall_ts(env: &HostEnv) -> LinuxTimespec {
+    let mono = env.host.now_ns();
+    if let Some((secs, nanos)) =
+        crate::application_runtime::services().and_then(|s| s.clock.read(mono))
+    {
+        return LinuxTimespec {
+            tv_sec: secs as i64,
+            tv_nsec: i64::from(nanos),
+        };
+    }
+    let base_secs = 1_767_225_600i64 + (mono / 1_000_000_000) as i64;
+    LinuxTimespec {
+        tv_sec: base_secs,
+        tv_nsec: (mono % 1_000_000_000) as i64,
+    }
+}
+
+fn futex_wake_addr(addr: u64, max_wake: usize, bitset: u32) -> i64 {
+    let mut woken_tokens = Vec::new();
+    {
+        let mut bucket = FUTEX_BUCKETS[futex_shard(addr)].lock();
+        if let Some(queue) = bucket.get_mut(&addr) {
+            let mut i = 0;
+            while i < queue.len() && woken_tokens.len() < max_wake {
+                if (queue[i].bitset & bitset) != 0 {
+                    if let Some(w) = queue.remove(i) {
+                        w.woken.store(true, Ordering::Release);
+                        woken_tokens.push(w.token);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if queue.is_empty() {
+                bucket.remove(&addr);
+            }
+        }
+    }
+    let count = woken_tokens.len() as i64;
+    if let Ok(home) = crate::browser_smp::homes().current() {
+        for tok in woken_tokens {
+            let _ = home.wake(&tok, true);
+        }
+    }
+    count
+}
+
+fn futex_wake_all() {
+    let mut tokens = Vec::new();
+    for shard in &FUTEX_BUCKETS {
+        let mut bucket = shard.lock();
+        for (_, queue) in bucket.iter_mut() {
+            while let Some(w) = queue.pop_front() {
+                w.woken.store(true, Ordering::Release);
+                tokens.push(w.token);
+            }
+        }
+        bucket.clear();
+    }
+    if let Ok(home) = crate::browser_smp::homes().current() {
+        for tok in tokens {
+            let _ = home.wake(&tok, true);
+        }
+    }
+}
+
+fn sleep_until_ns(proc_ref: &LinuxProcess, env: &HostEnv, deadline_ns: u64) {
+    let tok = WaitToken::new().ok().map(Arc::new);
+    if let Some(ref t) = tok {
+        SLEEP_WAITERS.lock().push(t.clone());
+    }
+    loop {
+        if proc_ref.exiting.load(Ordering::Acquire) {
+            return;
+        }
+        let now = env.host.now_ns();
+        if now >= deadline_ns {
+            return;
+        }
+        let rem = deadline_ns - now;
+        if rem < 20_000 {
+            core::hint::spin_loop();
+            continue;
+        }
+        if let (Some(t), Ok(home)) = (&tok, crate::browser_smp::homes().current()) {
+            let _ = home.wait(t, Some(deadline_ns), &mut || {
+                !proc_ref.exiting.load(Ordering::Acquire) && env.host.now_ns() < deadline_ns
+            });
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+// --- Read / Write / Pipe / Open / Stat / Getdents / Mmap ---
+
+fn read_from_pipe(
+    proc_ref: &LinuxProcess,
+    pipe: &Arc<LinuxPipe>,
+    nonblock: bool,
+    dst_addr: u64,
+    count: usize,
+) -> i64 {
+    loop {
+        let mut st = pipe.state.lock();
+        if !st.buf.is_empty() {
+            let n = st.buf.len().min(count);
+            let mut tmp = Vec::with_capacity(n);
+            for _ in 0..n {
+                if let Some(b) = st.buf.pop_front() {
+                    tmp.push(b);
+                }
+            }
+            LinuxPipe::wake_all_locked(&mut st);
+            drop(st);
+            if write_user_bytes(dst_addr, &tmp).is_err() {
+                return EFAULT;
+            }
+            return n as i64;
+        }
+        if st.writers == 0 || proc_ref.exiting.load(Ordering::Acquire) {
+            return 0;
+        }
+        if nonblock {
+            return EAGAIN;
+        }
+        let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+            drop(st);
+            core::hint::spin_loop();
+            continue;
+        };
+        let tok = Arc::new(tok);
+        st.waiters.push(tok.clone());
+        drop(st);
+        let _ = home.wait(&tok, None, &mut || {
+            let s = pipe.state.lock();
+            s.buf.is_empty() && s.writers > 0 && !proc_ref.exiting.load(Ordering::Acquire)
+        });
+    }
+}
+
+fn write_to_pipe(
+    proc_ref: &LinuxProcess,
+    pipe: &Arc<LinuxPipe>,
+    nonblock: bool,
+    slice: &[u8],
+) -> i64 {
+    loop {
+        let mut st = pipe.state.lock();
+        if st.readers == 0 {
+            return EPIPE;
+        }
+        let avail = PIPE_CAPACITY.saturating_sub(st.buf.len());
+        if avail > 0 {
+            let n = avail.min(slice.len());
+            st.buf.extend(&slice[..n]);
+            LinuxPipe::wake_all_locked(&mut st);
+            return n as i64;
+        }
+        if nonblock {
+            return EAGAIN;
+        }
+        if proc_ref.exiting.load(Ordering::Acquire) {
+            return EINTR;
+        }
+        let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+            drop(st);
+            core::hint::spin_loop();
+            continue;
+        };
+        let tok = Arc::new(tok);
+        st.waiters.push(tok.clone());
+        drop(st);
+        let _ = home.wait(&tok, None, &mut || {
+            let s = pipe.state.lock();
+            s.buf.len() >= PIPE_CAPACITY && s.readers > 0 && !proc_ref.exiting.load(Ordering::Acquire)
+        });
+    }
+}
+
+fn sys_read_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, dst_addr: u64, count: usize, explicit_off: Option<u64>) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    if !user_addr_ok(dst_addr, count) {
+        return EFAULT;
+    }
+    let nonblock = (open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0;
+    match &open.kind {
+        DescKind::StdinNull => 0,
+        DescKind::Console { .. } => EBADF,
+        DescKind::Regular(reg) => {
+            if reg.is_dir {
+                return EISDIR;
+            }
+            let Ok(backend) = get_backend() else { return EIO };
+            let off = explicit_off.unwrap_or_else(|| reg.offset.load(Ordering::Acquire));
+            let take = count.min(4 * 1024 * 1024);
+            let slice = unsafe { core::slice::from_raw_parts_mut(dst_addr as *mut u8, take) };
+            match backend.read_at(&reg.file.0, off, slice) {
+                Ok(n) => {
+                    if explicit_off.is_none() {
+                        reg.offset.store(off + n as u64, Ordering::Release);
+                    }
+                    n as i64
+                }
+                Err(e) => map_native_err(e),
+            }
+        }
+        DescKind::MemFd(mf) => {
+            let data = mf.data.lock();
+            let off = explicit_off.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
+            if off >= data.len() {
+                return 0;
+            }
+            let n = (data.len() - off).min(count);
+            if write_user_bytes(dst_addr, &data[off..off + n]).is_err() {
+                return EFAULT;
+            }
+            if explicit_off.is_none() {
+                mf.offset.store((off + n) as u64, Ordering::Release);
+            }
+            n as i64
+        }
+        DescKind::Virtual { kind, data, offset } => match kind {
+            VirtualPath::DevNull => 0,
+            VirtualPath::DevZero => {
+                unsafe { ptr::write_bytes(dst_addr as *mut u8, 0, count) };
+                count as i64
+            }
+            VirtualPath::DevUrandom => {
+                let take = count.min(65536);
+                let slice = unsafe { core::slice::from_raw_parts_mut(dst_addr as *mut u8, take) };
+                if let Ok(backend) = get_backend() {
+                    if backend.entropy(slice).is_ok() {
+                        return take as i64;
+                    }
+                }
+                for (i, b) in slice.iter_mut().enumerate() {
+                    *b = ((i * 131 + 17) & 0xff) as u8;
+                }
+                take as i64
+            }
+            _ => {
+                let off = explicit_off.unwrap_or_else(|| offset.load(Ordering::Acquire)) as usize;
+                if off >= data.len() {
+                    return 0;
+                }
+                let n = (data.len() - off).min(count);
+                if write_user_bytes(dst_addr, &data[off..off + n]).is_err() {
+                    return EFAULT;
+                }
+                if explicit_off.is_none() {
+                    offset.store((off + n) as u64, Ordering::Release);
+                }
+                n as i64
+            }
+        },
+        DescKind::PipeRead(pipe) => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            read_from_pipe(proc_ref, pipe, nonblock, dst_addr, count)
+        }
+        DescKind::SocketPair { rx, .. } => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            read_from_pipe(proc_ref, rx, nonblock, dst_addr, count)
+        }
+        DescKind::NetTcp(sock) => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            net_tcp_recv(proc_ref, sock, nonblock, dst_addr, count, 0)
+        }
+        DescKind::NetUdpDns(sock) => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            net_udp_dns_recv(proc_ref, sock, nonblock, dst_addr, count, 0, 0)
+        }
+        DescKind::EventFd(ev) => {
+            if count < 8 {
+                return EINVAL;
+            }
+            loop {
+                let mut st = ev.state.lock();
+                if st.counter > 0 {
+                    let val = if st.semaphore {
+                        st.counter -= 1;
+                        1u64
+                    } else {
+                        let v = st.counter;
+                        st.counter = 0;
+                        v
+                    };
+                    let tokens: Vec<Arc<WaitToken>> = st.waiters.drain(..).collect();
+                    drop(st);
+                    if let Ok(home) = crate::browser_smp::homes().current() {
+                        for t in tokens {
+                            let _ = home.wake(&t, true);
+                        }
+                    }
+                    if write_user_pod(dst_addr, val).is_err() {
+                        return EFAULT;
+                    }
+                    return 8;
+                }
+                if nonblock {
+                    return EAGAIN;
+                }
+                if proc_ref.exiting.load(Ordering::Acquire) {
+                    return EINTR;
+                }
+                let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+                    drop(st);
+                    core::hint::spin_loop();
+                    continue;
+                };
+                let tok = Arc::new(tok);
+                st.waiters.push(tok.clone());
+                drop(st);
+                let _ = home.wait(&tok, None, &mut || {
+                    ev.state.lock().counter == 0 && !proc_ref.exiting.load(Ordering::Acquire)
+                });
+            }
+        }
+        DescKind::TimerFd(tf) => {
+            if count < 8 {
+                return EINVAL;
+            }
+            let Ok(env) = host_env() else { return EINVAL };
+            loop {
+                let mut st = tf.state.lock();
+                if st.next_deadline_ns == 0 {
+                    return if nonblock { EAGAIN } else { EINVAL };
+                }
+                let now = now_monotonic_ns(env);
+                if now >= st.next_deadline_ns {
+                    let expirations = if st.interval_ns > 0 {
+                        let extra = (now - st.next_deadline_ns) / st.interval_ns;
+                        st.next_deadline_ns = st.next_deadline_ns.saturating_add((extra + 1) * st.interval_ns);
+                        extra + 1
+                    } else {
+                        st.next_deadline_ns = 0;
+                        1
+                    };
+                    drop(st);
+                    return write_user_pod(dst_addr, expirations).map_or(EFAULT, |_| 8);
+                }
+                if nonblock {
+                    return EAGAIN;
+                }
+                let dl = st.next_deadline_ns;
+                drop(st);
+                sleep_until_ns(proc_ref, env, dl);
+            }
+        }
+        DescKind::SignalFd => EAGAIN,
+        DescKind::PipeWrite(_) | DescKind::Epoll(_) => EBADF,
+    }
+}
+
+fn sys_write_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, src_addr: u64, count: usize, explicit_off: Option<u64>) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    if !user_addr_ok(src_addr, count) {
+        return EFAULT;
+    }
+    let nonblock = (open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0;
+    match &open.kind {
+        DescKind::Console { is_stderr } => {
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
+            if *is_stderr {
+                proc_ref.stderr_buf.lock().push("linux-stderr", slice);
+            } else {
+                proc_ref.stdout_buf.lock().push("linux-stdout", slice);
+            }
+            count as i64
+        }
+        DescKind::Virtual { kind: VirtualPath::DevNull | VirtualPath::DevZero, .. } => count as i64,
+        DescKind::Regular(reg) => {
+            if reg.is_dir {
+                return EISDIR;
+            }
+            let Ok(backend) = get_backend() else { return EIO };
+            let append = (open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
+            let pos = if let Some(off) = explicit_off {
+                WritePosition::At(off)
+            } else if append {
+                WritePosition::Append
+            } else {
+                WritePosition::At(reg.offset.load(Ordering::Acquire))
+            };
+            let take = count.min(4 * 1024 * 1024);
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, take) };
+            match backend.write(&reg.file.0, pos, slice) {
+                Ok(res) => {
+                    if explicit_off.is_none() {
+                        reg.offset.store(res.next, Ordering::Release);
+                    }
+                    res.bytes as i64
+                }
+                Err(e) => map_native_err(e),
+            }
+        }
+        DescKind::MemFd(mf) => {
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
+            let mut data = mf.data.lock();
+            let off = explicit_off.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
+            let end = off.saturating_add(slice.len());
+            if end > data.len() {
+                data.resize(end, 0);
+            }
+            data[off..end].copy_from_slice(slice);
+            if explicit_off.is_none() {
+                mf.offset.store(end as u64, Ordering::Release);
+            }
+            slice.len() as i64
+        }
+        DescKind::PipeWrite(pipe) => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
+            write_to_pipe(proc_ref, pipe, nonblock, slice)
+        }
+        DescKind::SocketPair { tx, .. } => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
+            write_to_pipe(proc_ref, tx, nonblock, slice)
+        }
+        DescKind::NetTcp(sock) => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
+            net_tcp_send(proc_ref, sock, nonblock, slice)
+        }
+        DescKind::NetUdpDns(sock) => {
+            if explicit_off.is_some() {
+                return ESPIPE;
+            }
+            let slice = unsafe { core::slice::from_raw_parts(src_addr as *const u8, count) };
+            net_udp_dns_send(sock, slice, None)
+        }
+        DescKind::EventFd(ev) => {
+            if count < 8 {
+                return EINVAL;
+            }
+            let Ok(add) = read_user_pod::<u64>(src_addr) else { return EFAULT };
+            if add == u64::MAX {
+                return EINVAL;
+            }
+            let mut st = ev.state.lock();
+            st.counter = st.counter.saturating_add(add);
+            let tokens: Vec<Arc<WaitToken>> = st.waiters.drain(..).collect();
+            drop(st);
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                for t in tokens {
+                    let _ = home.wake(&t, true);
+                }
+            }
+            8
+        }
+        _ => EBADF,
+    }
+}
+
+fn sys_openat(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, mode: u32) -> i64 {
+    let cloexec = (flags & O_CLOEXEC) != 0;
+    // Support unnamed O_TMPFILE directly as an anonymous in-memory MemFd (fast, zero-unlink).
+    if (flags & O_TMPFILE) == O_TMPFILE {
+        let open = Arc::new(OpenDesc {
+            kind: DescKind::MemFd(Arc::new(LinuxMemFd {
+                data: spin::Mutex::new(Vec::new()),
+                offset: AtomicU64::new(0),
+            })),
+            status_flags: AtomicU32::new(O_RDWR),
+        });
+        return proc_ref.alloc_desc(0, open, cloexec) as i64;
+    }
+    let raw = match read_user_cstr(path_ptr, 4096) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let norm = match proc_ref.resolve_path(dir_num, &raw) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+
+    if let Some(vpath) = classify_virtual_path(&norm) {
+        if let VirtualPath::ProcSelfFd(target_num) = vpath {
+            return match proc_ref.get_desc(target_num) {
+                Ok(slot) => proc_ref.alloc_desc(0, slot.open, cloexec) as i64,
+                Err(e) => e,
+            };
+        }
+        if matches!(vpath, VirtualPath::DevTty) {
+            let open = Arc::new(OpenDesc {
+                kind: DescKind::Console { is_stderr: false },
+                status_flags: AtomicU32::new(flags),
+            });
+            return proc_ref.alloc_desc(0, open, cloexec) as i64;
+        }
+        let data = proc_ref.build_virtual_bytes(&vpath);
+        let open = Arc::new(OpenDesc {
+            kind: DescKind::Virtual {
+                kind: vpath,
+                data,
+                offset: AtomicU64::new(0),
+            },
+            status_flags: AtomicU32::new(flags),
+        });
+        return proc_ref.alloc_desc(0, open, cloexec) as i64;
+    }
+
+    let Ok(backend) = get_backend() else { return EIO };
+    let acc_bits = flags & O_ACCMODE;
+    let access = match acc_bits {
+        O_WRONLY => FileAccess::Write,
+        O_RDWR => FileAccess::ReadWrite,
+        _ => FileAccess::Read,
+    };
+    let effective_mode = mode & !proc_ref.umask_val.load(Ordering::Relaxed);
+    let perms = CreationPermissions {
+        owner: NativePermissions {
+            read: (effective_mode & 0o400) != 0 || (flags & O_CREAT) == 0 || access.readable(),
+            write: (effective_mode & 0o200) != 0 || access.writable(),
+            execute: (effective_mode & 0o100) != 0,
+        },
+        group: NativePermissions {
+            read: (effective_mode & 0o040) != 0,
+            write: (effective_mode & 0o020) != 0,
+            execute: (effective_mode & 0o010) != 0,
+        },
+        other: NativePermissions {
+            read: (effective_mode & 0o004) != 0,
+            write: (effective_mode & 0o002) != 0,
+            execute: (effective_mode & 0o001) != 0,
+        },
+    };
+    let opts = OpenOptions {
+        access,
+        create: (flags & O_CREAT) != 0,
+        exclusive: (flags & O_EXCL) != 0,
+        truncate: (flags & O_TRUNC) != 0,
+        directory: (flags & O_DIRECTORY) != 0,
+        follow_links: (flags & O_NOFOLLOW) == 0,
+        permissions: perms,
+    };
+    let (file, actual_path) = match open_with_overlay(backend, &norm, opts) {
+        Ok(v) => v,
+        Err(e) => {
+            if e != ENOENT && norm.starts_with("/native/linux/tmp/") {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-openat-err path={norm} flags={flags:#x} mode={mode:#o} err={e}"
+                ));
+            }
+            return e;
+        }
+    };
+    let is_dir = file
+        .opened_is_dir()
+        .unwrap_or_else(|| backend.file_kind(&file).map_or(false, |k| k == FileKind::Directory));
+    if (flags & O_DIRECTORY) != 0 && !is_dir {
+        return ENOTDIR;
+    }
+    let open = Arc::new(OpenDesc {
+        kind: DescKind::Regular(Arc::new(OpenRegular {
+            file: SharedOwnedFile(file),
+            path: actual_path,
+            is_dir,
+            offset: AtomicU64::new(0),
+            dir_snap: spin::Mutex::new(None),
+            dir_idx: AtomicUsize::new(0),
+        })),
+        status_flags: AtomicU32::new(flags & !O_CLOEXEC),
+    });
+    proc_ref.alloc_desc(0, open, cloexec) as i64
+}
+
+fn stat_for_desc(proc_ref: &LinuxProcess, num: i32) -> Result<LinuxStat, i64> {
+    let slot = proc_ref.get_desc(num)?;
+    match &slot.open.kind {
+        DescKind::StdinNull => Ok(synthetic_char_stat(10)),
+        DescKind::Console { is_stderr } => Ok(synthetic_char_stat(if *is_stderr { 12 } else { 11 })),
+        DescKind::PipeRead(_) | DescKind::PipeWrite(_) | DescKind::SocketPair { .. }
+        | DescKind::NetTcp(_) | DescKind::NetUdpDns(_) => {
+            Ok(synthetic_fifo_stat(20 + num as u64))
+        }
+        DescKind::EventFd(_) | DescKind::TimerFd(_) | DescKind::SignalFd | DescKind::Epoll(_) => {
+            Ok(synthetic_char_stat(100 + num as u64))
+        }
+        DescKind::MemFd(mf) => Ok(synthetic_memfd_stat(200 + num as u64, mf.data.lock().len())),
+        DescKind::Virtual { kind, data, .. } => match kind {
+            VirtualPath::DevNull | VirtualPath::DevZero | VirtualPath::DevUrandom | VirtualPath::DevTty => {
+                Ok(synthetic_char_stat(30))
+            }
+            _ => Ok(synthetic_virtual_reg_stat(40, data.len())),
+        },
+        DescKind::Regular(reg) => {
+            let backend = get_backend()?;
+            let m = backend.metadata(&reg.file.0).map_err(map_native_err)?;
+            let mut st = native_meta_to_linux_stat(m);
+            proc_ref.stabilize_stat_ino(&reg.path, &mut st);
+            Ok(st)
+        }
+    }
+}
+
+fn stat_for_at(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, at_flags: i32) -> Result<LinuxStat, i64> {
+    if (at_flags & AT_EMPTY_PATH) != 0 {
+        let empty = path_ptr == 0 || read_user_pod::<u8>(path_ptr).unwrap_or(1) == 0;
+        if empty {
+            return stat_for_desc(proc_ref, dir_num);
+        }
+    }
+    let raw = read_user_cstr(path_ptr, 4096)?;
+    if raw.is_empty() && (at_flags & AT_EMPTY_PATH) != 0 {
+        return stat_for_desc(proc_ref, dir_num);
+    }
+    let norm = proc_ref.resolve_path(dir_num, &raw)?;
+    if let Some(vpath) = classify_virtual_path(&norm) {
+        return match vpath {
+            VirtualPath::DevNull | VirtualPath::DevZero | VirtualPath::DevUrandom | VirtualPath::DevTty => {
+                Ok(synthetic_char_stat(30))
+            }
+            VirtualPath::ProcSelfFd(n) => stat_for_desc(proc_ref, n),
+            other => {
+                let data = proc_ref.build_virtual_bytes(&other);
+                Ok(synthetic_virtual_reg_stat(40, data.len()))
+            }
+        };
+    }
+    let backend = get_backend()?;
+    let follow = (at_flags & AT_SYMLINK_NOFOLLOW) == 0;
+    let m = path_metadata_with_overlay(backend, &norm, follow)?;
+    let mut st = native_meta_to_linux_stat(m);
+    proc_ref.stabilize_stat_ino(&norm, &mut st);
+    Ok(st)
+}
+
+fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) -> i64 {
+    if count < 24 {
+        return EINVAL;
+    }
+    if !user_addr_ok(dirp, count) {
+        return EFAULT;
+    }
+    let slot = match proc_ref.get_desc(num) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let DescKind::Regular(reg) = &slot.open.kind else {
+        return ENOTDIR;
+    };
+    if !reg.is_dir {
+        return ENOTDIR;
+    }
+    let mut snap_guard = reg.dir_snap.lock();
+    if snap_guard.is_none() {
+        let Ok(backend) = get_backend() else { return EIO };
+        let snap = match backend.snapshot_directory(&reg.file.0) {
+            Ok(s) => s,
+            Err(e) => return map_native_err(e),
+        };
+        let mut entries = Vec::with_capacity(snap.len());
+        for i in 0..snap.len() {
+            if let Some(e) = snap.entry(i) {
+                let d_type = match e.kind {
+                    FileKind::Regular => DT_REG,
+                    FileKind::Directory => DT_DIR,
+                    FileKind::Symlink => DT_LNK,
+                    FileKind::Diagnostic | FileKind::Null => DT_CHR,
+                };
+                entries.push(DirEntrySnap {
+                    ino: e.object.max(1),
+                    d_type,
+                    name: e.name.to_vec(),
+                });
+            }
+        }
+        *snap_guard = Some(entries);
+    }
+    let entries = snap_guard.as_ref().unwrap();
+    let mut idx = reg.dir_idx.load(Ordering::Acquire);
+    let mut written = 0usize;
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(dirp as *mut u8, count) };
+    while idx < entries.len() {
+        let e = &entries[idx];
+        match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
+            Some(n) => {
+                written += n;
+                idx += 1;
+            }
+            None => {
+                if written == 0 {
+                    return EINVAL;
+                }
+                break;
+            }
+        }
+    }
+    reg.dir_idx.store(idx, Ordering::Release);
+    written as i64
+}
+
+fn read_file_exact_at(
+    backend: &Backend,
+    reg: &OpenRegular,
+    offset: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    let mut done = 0usize;
+    while done < len {
+        match backend.read_at(&reg.file.0, offset + done as u64, &mut buf[done..]) {
+            Ok(0) => return None,
+            Ok(n) => done += n,
+            Err(_) => return None,
+        }
+    }
+    Some(buf)
+}
+
+fn maybe_record_libc_environ(
+    proc_ref: &LinuxProcess,
+    backend: &Backend,
+    reg: &OpenRegular,
+    mapped_base: u64,
+) {
+    if !reg.path.contains("/libc.so") {
+        return;
+    }
+    let Some(ehdr) = read_file_exact_at(backend, reg, 0, 64) else {
+        return;
+    };
+    let Some(info) = parse_section_table_info(&ehdr) else {
+        return;
+    };
+    let sh_bytes = usize::from(info.e_shentsize).saturating_mul(usize::from(info.e_shnum));
+    if sh_bytes == 0 || sh_bytes > 256 * 1024 {
+        return;
+    }
+    let Some(shdrs) = read_file_exact_at(backend, reg, info.e_shoff, sh_bytes) else {
+        return;
+    };
+    let Some(locs) = find_dynsym_sections(&shdrs, info) else {
+        return;
+    };
+    let sym_len = usize::try_from(locs.sym_size).ok().filter(|&n| n <= 1024 * 1024);
+    let str_len = usize::try_from(locs.str_size).ok().filter(|&n| n <= 1024 * 1024);
+    let (Some(sym_len), Some(str_len)) = (sym_len, str_len) else {
+        return;
+    };
+    let Some(dynsym) = read_file_exact_at(backend, reg, locs.sym_off, sym_len) else {
+        return;
+    };
+    let Some(dynstr) = read_file_exact_at(backend, reg, locs.str_off, str_len) else {
+        return;
+    };
+    let Some(vaddr) =
+        find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__environ")
+    else {
+        return;
+    };
+    if let Some(runtime_addr) = mapped_base.checked_add(vaddr) {
+        let mut addrs = proc_ref.environ_addrs.lock();
+        if !addrs.contains(&runtime_addr) {
+            addrs.push(runtime_addr);
+        }
+    }
+}
+
+fn sys_mmap(
+    proc_ref: &LinuxProcess,
+    addr: u64,
+    length: u64,
+    prot: u32,
+    flags: u32,
+    num: i32,
+    offset: u64,
+) -> i64 {
+    if length == 0 || (offset & (PAGE_BYTES - 1)) != 0 {
+        return EINVAL;
+    }
+    let Ok(env) = host_env() else { return ENOMEM };
+    let aligned_len = match align_up(length, PAGE_BYTES) {
+        Some(v) => v,
+        None => return ENOMEM,
+    };
+    let fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
+    let anon = (flags & MAP_ANONYMOUS) != 0;
+
+    enum MmapBacking {
+        None,
+        Regular(Arc<OpenRegular>),
+        MemFd(Arc<LinuxMemFd>),
+    }
+    let backing = if !anon {
+        let slot = match proc_ref.get_desc(num) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        match &slot.open.kind {
+            DescKind::Regular(r) => MmapBacking::Regular(r.clone()),
+            DescKind::MemFd(m) => MmapBacking::MemFd(m.clone()),
+            _ => return ENODEV,
+        }
+    } else {
+        MmapBacking::None
+    };
+
+    let vm_arc = proc_ref.current_vm();
+    let mapped_va: u64 = {
+        let mut vm = vm_arc.lock();
+        if fixed && (addr & (PAGE_BYTES - 1)) != 0 {
+            return EINVAL;
+        }
+        if fixed {
+            if let Some(idx) = vm.find_containing_idx(addr, aligned_len) {
+                let region = &mut vm.regions[idx];
+                let off = addr - region.base;
+                if prot != PROT_NONE {
+                    if let Err(e) = region.ensure_committed(env, off, aligned_len, false) {
+                        return e;
+                    }
+                    if env
+                        .host
+                        .protect_reserved(&mut region.res, off, aligned_len, ReservationAccess::ReadWrite)
+                        .is_err()
+                    {
+                        return ENOMEM;
+                    }
+                    merge_interval(&mut region.rw_ranges, off, off + aligned_len);
+                    unsafe { ptr::write_bytes(addr as *mut u8, 0, aligned_len as usize) };
+                } else {
+                    let committed_copy = region.committed.clone();
+                    for (cs, ce) in committed_copy {
+                        let os = cs.max(off);
+                        let oe = ce.min(off + aligned_len);
+                        if os < oe {
+                            let _ = env.host.protect_reserved(
+                                &mut region.res,
+                                os,
+                                oe - os,
+                                ReservationAccess::NoAccess,
+                            );
+                            subtract_interval(&mut region.rw_ranges, os, oe);
+                        }
+                    }
+                }
+                addr
+            } else {
+                if (flags & MAP_FIXED) != 0 {
+                    let _ = vm.unmap(env, addr, aligned_len);
+                }
+                let init_prot = if prot == PROT_NONE { PROT_NONE } else { PROT_READ | PROT_WRITE };
+                let idx = match vm.map_new_region(env, addr, aligned_len, init_prot, true, false, anon) {
+                    Ok(i) => i,
+                    Err(e) => return e,
+                };
+                vm.regions[idx].base
+            }
+        } else {
+            let allow_huge = anon && prot != PROT_NONE && aligned_len >= HUGEPAGE_BYTES;
+            let init_prot = if prot == PROT_NONE { PROT_NONE } else { PROT_READ | PROT_WRITE };
+            let idx = match vm.map_new_region(env, 0, aligned_len, init_prot, false, allow_huge, anon) {
+                Ok(i) => i,
+                Err(e) => return e,
+            };
+            vm.regions[idx].base
+        }
+    };
+
+    if prot != PROT_NONE {
+        match backing {
+            MmapBacking::Regular(reg) => {
+                let Ok(backend) = get_backend() else { return EIO };
+                let dst = unsafe { core::slice::from_raw_parts_mut(mapped_va as *mut u8, aligned_len as usize) };
+                let mut done = 0usize;
+                while done < dst.len() {
+                    match backend.read_at(&reg.file.0, offset + done as u64, &mut dst[done..]) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(e) => return map_native_err(e),
+                    }
+                }
+                if offset == 0 && (flags & MAP_FIXED) == 0 {
+                    maybe_record_libc_environ(proc_ref, backend, &reg, mapped_va);
+                }
+            }
+            MmapBacking::MemFd(mf) => {
+                let data = mf.data.lock();
+                let start = offset as usize;
+                if start < data.len() {
+                    let n = (data.len() - start).min(aligned_len as usize);
+                    let _ = write_user_bytes(mapped_va, &data[start..start + n]);
+                }
+            }
+            MmapBacking::None => {}
+        }
+    }
+
+    // Only issue a page-table protect_reserved shootdown when execute permission is
+    // requested (`ReadExecute`); leaving plain `PROT_READ` MAP_PRIVATE file views
+    // writable avoids thousands of 16-CPU TLB shootdowns in `rg` and `ld.so`.
+    if prot != PROT_NONE && prot_to_access(prot) == ReservationAccess::ReadExecute {
+        let mut vm = vm_arc.lock();
+        if let Err(e) = vm.protect(env, mapped_va, aligned_len, prot) {
+            return e;
+        }
+    }
+    mapped_va as i64
+}
+
+fn sys_futex(
+    proc_ref: &LinuxProcess,
+    uaddr: u64,
+    op: u32,
+    val: u32,
+    timeout_or_val2: u64,
+    uaddr2: u64,
+    val3: u32,
+) -> i64 {
+    let cmd = op & FUTEX_CMD_MASK;
+    let is_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
+    match cmd {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let bitset = if cmd == FUTEX_WAIT_BITSET { val3 } else { u32::MAX };
+            if bitset == 0 {
+                return EINVAL;
+            }
+            let Ok(env) = host_env() else { return EINVAL };
+            let deadline_ns = if timeout_or_val2 != 0 {
+                let Ok(ts) = read_user_pod::<LinuxTimespec>(timeout_or_val2) else {
+                    return EFAULT;
+                };
+                if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+                    return EINVAL;
+                }
+                let dur_ns = (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+                if cmd == FUTEX_WAIT_BITSET {
+                    if is_realtime {
+                        let wall = now_wall_ts(env);
+                        let wall_ns = (wall.tv_sec.max(0) as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(wall.tv_nsec.max(0) as u64);
+                        let rem = dur_ns.saturating_sub(wall_ns);
+                        Some(now_monotonic_ns(env).saturating_add(rem))
+                    } else {
+                        Some(dur_ns)
+                    }
+                } else {
+                    Some(now_monotonic_ns(env).saturating_add(dur_ns))
+                }
+            } else {
+                None
+            };
+
+            for _ in 0..48 {
+                let cur = match user_atomic_u32_load(uaddr) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                if cur != val {
+                    return EAGAIN;
+                }
+                if proc_ref.exiting.load(Ordering::Acquire) {
+                    return EINTR;
+                }
+                core::hint::spin_loop();
+            }
+
+            let woken = Arc::new(AtomicBool::new(false));
+            let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+                return EAGAIN;
+            };
+            let token = Arc::new(tok);
+            {
+                let mut bucket = FUTEX_BUCKETS[futex_shard(uaddr)].lock();
+                let cur = match user_atomic_u32_load(uaddr) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                if cur != val {
+                    return EAGAIN;
+                }
+                if proc_ref.exiting.load(Ordering::Acquire) {
+                    return EINTR;
+                }
+                bucket.entry(uaddr).or_default().push_back(FutexWaiter {
+                    token: token.clone(),
+                    bitset,
+                    woken: woken.clone(),
+                });
+            }
+            let _ = home.wait(&token, deadline_ns, &mut || {
+                !woken.load(Ordering::Acquire) && !proc_ref.exiting.load(Ordering::Acquire)
+            });
+            if woken.load(Ordering::Acquire) {
+                return 0;
+            }
+            {
+                let mut bucket = FUTEX_BUCKETS[futex_shard(uaddr)].lock();
+                if let Some(q) = bucket.get_mut(&uaddr) {
+                    if let Some(pos) = q.iter().position(|w| Arc::ptr_eq(&w.woken, &woken)) {
+                        q.remove(pos);
+                    }
+                    if q.is_empty() {
+                        bucket.remove(&uaddr);
+                    }
+                }
+            }
+            if proc_ref.exiting.load(Ordering::Acquire) {
+                EINTR
+            } else {
+                ETIMEDOUT
+            }
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let bitset = if cmd == FUTEX_WAKE_BITSET { val3 } else { u32::MAX };
+            if bitset == 0 {
+                return EINVAL;
+            }
+            futex_wake_addr(uaddr, val as usize, bitset)
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            if cmd == FUTEX_CMP_REQUEUE {
+                let cur = match user_atomic_u32_load(uaddr) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                if cur != val3 {
+                    return EAGAIN;
+                }
+            }
+            let nr_wake = val as usize;
+            let nr_requeue = timeout_or_val2 as usize;
+            let woken = futex_wake_addr(uaddr, nr_wake, u32::MAX);
+            let mut moved = Vec::new();
+            {
+                let mut b1 = FUTEX_BUCKETS[futex_shard(uaddr)].lock();
+                if let Some(q1) = b1.get_mut(&uaddr) {
+                    while moved.len() < nr_requeue {
+                        if let Some(w) = q1.pop_front() {
+                            moved.push(w);
+                        } else {
+                            break;
+                        }
+                    }
+                    if q1.is_empty() {
+                        b1.remove(&uaddr);
+                    }
+                }
+            }
+            let moved_count = moved.len() as i64;
+            if !moved.is_empty() {
+                let mut b2 = FUTEX_BUCKETS[futex_shard(uaddr2)].lock();
+                b2.entry(uaddr2).or_default().extend(moved);
+            }
+            if cmd == FUTEX_CMP_REQUEUE { woken + moved_count } else { woken }
+        }
+        FUTEX_WAKE_OP => {
+            let op_type = (val3 >> 28) & 0xf;
+            let cmp_type = (val3 >> 24) & 0xf;
+            let mut oparg = ((val3 >> 12) & 0xfff) as i32;
+            if (oparg & 0x800) != 0 {
+                oparg |= !0xfff;
+            }
+            let mut cmparg = (val3 & 0xfff) as i32;
+            if (cmparg & 0x800) != 0 {
+                cmparg |= !0xfff;
+            }
+            if (op_type & 8) != 0 {
+                oparg = 1i32.wrapping_shl(oparg as u32);
+            }
+            let old = match user_atomic_u32_load(uaddr2) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let new_val = match op_type & 7 {
+                0 => oparg as u32,
+                1 => old.wrapping_add(oparg as u32),
+                2 => old | (oparg as u32),
+                3 => old & !(oparg as u32),
+                4 => old ^ (oparg as u32),
+                _ => return ENOSYS,
+            };
+            if let Err(e) = user_atomic_u32_store(uaddr2, new_val) {
+                return e;
+            }
+            let mut total = futex_wake_addr(uaddr, val as usize, u32::MAX);
+            let old_i = old as i32;
+            let cond = match cmp_type {
+                0 => old_i == cmparg,
+                1 => old_i != cmparg,
+                2 => old_i < cmparg,
+                3 => old_i <= cmparg,
+                4 => old_i > cmparg,
+                5 => old_i >= cmparg,
+                _ => false,
+            };
+            if cond {
+                total += futex_wake_addr(uaddr2, timeout_or_val2 as usize, u32::MAX);
+            }
+            total
+        }
+        _ => ENOSYS,
+    }
+}
+
+// --- Thread & Multi-Process Spawn (`clone` / `vfork` / `execve` / `wait4`) ---
+
+struct CloneChildJob {
+    proc_arc: Arc<LinuxProcess>,
+    parent_proc: Option<Arc<LinuxProcess>>,
+    frame: LinuxSyscallFrame,
+    tid: i32,
+    fs_base: u64,
+    clear_child_tid: u64,
+    stack_lo: u64,
+    stack_hi: u64,
+    is_vfork_child: bool,
+}
+
+unsafe extern "C" fn linux_clone_thread_entry(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: ownership transferred from Box::into_raw in sys_clone / sys_vfork.
+    let job = unsafe { Box::from_raw(arg.cast::<CloneChildJob>()) };
+    let orig_fs = read_fs_base();
+    let Some(slot_idx) = alloc_thread_slot(
+        job.proc_arc.pid,
+        job.tid,
+        job.fs_base,
+        orig_fs,
+        job.stack_lo,
+        job.stack_hi,
+        job.clear_child_tid,
+    ) else {
+        if job.is_vfork_child {
+            job.proc_arc.exit_code.store(127, Ordering::Release);
+            job.proc_arc.exited.store(true, Ordering::Release);
+            job.proc_arc.signal_vfork_done();
+            if let Some(ref p) = job.parent_proc {
+                p.wake_child_waiters();
+            }
+        } else {
+            job.proc_arc.live_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        return ptr::null_mut();
+    };
+
+    // SAFETY: frame.rcx and frame.rsp come from the live parent thread's clone/vfork syscall.
+    let exit_code = unsafe {
+        enter_clone_child(
+            &job.frame,
+            job.fs_base,
+            &THREAD_SLOTS[slot_idx].enter_rsp,
+        )
+    };
+
+    // Free this thread's ThreadSlot BEFORE clearing `clear_child_tid` and waking
+    // `pthread_join()`, because glibc immediately caches and reuses the exited
+    // thread's stack and TLS (`fs_base`) for the next `clone3()` worker!
+    let ctid = THREAD_SLOTS[slot_idx].clear_child_tid.load(Ordering::Acquire);
+    free_thread_slot(slot_idx);
+    if !job.is_vfork_child {
+        job.proc_arc.live_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+    if ctid != 0 {
+        let _ = user_atomic_u32_store(ctid, 0);
+        futex_wake_addr(ctid, 1, u32::MAX);
+    }
+
+    if job.is_vfork_child {
+        // Child process finished (either after execve or direct _exit).
+        job.proc_arc.exiting.store(true, Ordering::Release);
+        futex_wake_all();
+        if let Ok(env) = host_env() {
+            let drain_dl = env.host.now_ns().saturating_add(1_000_000_000);
+            while job.proc_arc.live_workers.load(Ordering::Acquire) > 0 && env.host.now_ns() < drain_dl {
+                if let Ok(home) = crate::browser_smp::homes().current() {
+                    home.yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+            job.proc_arc.close_all_descs();
+            let vm_arc = job.proc_arc.current_vm();
+            // Retire child's private VM ONLY if not still shared with parent!
+            let shared_with_parent = job
+                .parent_proc
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(&p.current_vm(), &vm_arc));
+            if !shared_with_parent {
+                vm_arc.lock().retire_all(env);
+            }
+        } else {
+            job.proc_arc.close_all_descs();
+        }
+        let code = job.proc_arc.exit_code.load(Ordering::Acquire);
+        let final_code = if code != 0 { code } else { exit_code };
+        job.proc_arc.exit_code.store(final_code, Ordering::Release);
+        job.proc_arc.exited.store(true, Ordering::Release);
+        job.proc_arc.signal_vfork_done();
+        if let Some(ref p) = job.parent_proc {
+            p.wake_child_waiters();
+        }
+    }
+    ptr::null_mut()
+}
+
+fn spawn_linux_os_thread(
+    orig_fs: u64,
+    job: CloneChildJob,
+) -> Result<(), i64> {
+    let raw_job = Box::into_raw(Box::new(job));
+    let cur_linux_fs = read_fs_base();
+    if orig_fs != 0 {
+        write_fs_base(orig_fs);
+    }
+
+    let mut handle = ptr::null_mut();
+    let status = crate::browser_guest::with_win64_creation_migratable(
+        None,
+        linux_allowed_mask(),
+        0,
+        || unsafe {
+            aluminos_libc_thread_create(
+                LINUX_KERNEL_THREAD_STACK_BYTES,
+                linux_clone_thread_entry,
+                raw_job.cast(),
+                &mut handle,
+            )
+        },
+    );
+    if status == 0 {
+        unsafe {
+            let _ = pthread_detach(handle);
+        }
+    }
+    write_fs_base(cur_linux_fs);
+
+    if status != 0 {
+        unsafe { drop(Box::from_raw(raw_job)) };
+        return Err(EAGAIN);
+    }
+    Ok(())
+}
+
+fn sys_vfork_or_spawn(
+    parent: &Arc<LinuxProcess>,
+    frame: &LinuxSyscallFrame,
+    child_stack: u64,
+    clone_flags: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+) -> i64 {
+    // Serialize the brief shared-VM pre-execve window per parent process so concurrent
+    // worker threads calling vfork/posix_spawn never race on glibc atfork/malloc globals.
+    while parent
+        .vfork_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        if parent.exiting.load(Ordering::Acquire) {
+            return EINTR;
+        }
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+
+    let child_pid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    let child_descs = clone_desc_table(&parent.descs.lock());
+    let child = Arc::new(LinuxProcess::new(
+        child_pid,
+        parent.pid,
+        parent.exe_path.lock().clone(),
+        parent.cmdline.lock().clone(),
+        parent.cwd.lock().clone(),
+        parent.current_vm(),
+        child_descs,
+        parent.stdout_buf.clone(),
+        parent.stderr_buf.clone(),
+    ));
+    PROCESSES.lock().insert(child_pid, child.clone());
+
+    let mut child_frame = *frame;
+    child_frame.rax = 0;
+
+    // When child shares parent's stack (vfork / clone(SIGCHLD, 0)), snapshot the active
+    // parent frame + red zone `[rsp - 128 .. min(rsp + 2048, stack_hi)]` so child calls
+    // before execve cannot clobber the parent's syscall-wrapper return frame.
+    let parent_slot = find_current_thread_slot(frame.rsp);
+    let mut saved_stack: Option<(u64, Vec<u8>)> = None;
+    let (stack_lo, stack_hi) = if child_stack != 0 {
+        child_frame.rsp = child_stack;
+        parent.current_vm().lock().exact_stack_bounds(child_stack, 64 * 1024)
+    } else {
+        let (p_lo, p_hi) = parent_slot
+            .map(|i| {
+                (
+                    THREAD_SLOTS[i].user_stack_lo.load(Ordering::Acquire),
+                    THREAD_SLOTS[i].user_stack_hi.load(Ordering::Acquire),
+                )
+            })
+            .unwrap_or((
+                frame.rsp.saturating_sub(65536),
+                frame.rsp.saturating_add(4096),
+            ));
+        let snap_lo = frame.rsp.saturating_sub(256).max(p_lo);
+        let snap_hi = frame.rsp.saturating_add(4096).min(p_hi);
+        if snap_hi > snap_lo && user_addr_ok(snap_lo, (snap_hi - snap_lo) as usize) {
+            let len = (snap_hi - snap_lo) as usize;
+            let mut buf = vec![0u8; len];
+            // SAFETY: active user stack slice of the paused parent thread.
+            unsafe { ptr::copy_nonoverlapping(snap_lo as *const u8, buf.as_mut_ptr(), len) };
+            saved_stack = Some((snap_lo, buf));
+        }
+        (p_lo, p_hi)
+    };
+
+    // Preserve libc's global `__environ` pointer across `fork()` (without `CLONE_VM`),
+    // because Rust's `Command::do_exec` overwrites `*environ = envp` before `execvp()`
+    // expecting a private COW copy while the parent frees `envp` immediately after `fork()`.
+    let saved_environs: Vec<(u64, u64)> = if (clone_flags & CLONE_VM) == 0 {
+        let addrs = parent.environ_addrs.lock().clone();
+        addrs
+            .into_iter()
+            .filter_map(|addr| read_user_pod::<u64>(addr).ok().map(|v| (addr, v)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Preserve parent's TLS tid word if glibc requested CLONE_CHILD_SETTID on shared VM.
+    let saved_child_tid: Option<(u64, i32)> =
+        if (clone_flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+            let old = read_user_pod::<i32>(child_tidptr).ok();
+            let _ = write_user_pod::<i32>(child_tidptr, child_pid);
+            old.map(|v| (child_tidptr, v))
+        } else {
+            None
+        };
+    if (clone_flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+        let _ = write_user_pod::<i32>(parent_tidptr, child_pid);
+    }
+
+    let Ok(tok) = WaitToken::new() else {
+        if let Some((addr, old_v)) = saved_child_tid {
+            let _ = write_user_pod::<i32>(addr, old_v);
+        }
+        PROCESSES.lock().remove(&child_pid);
+        parent.vfork_in_progress.store(false, Ordering::Release);
+        return EAGAIN;
+    };
+    let tok = Arc::new(tok);
+    *child.vfork_waiter.lock() = Some(tok.clone());
+
+    let job = CloneChildJob {
+        proc_arc: child.clone(),
+        parent_proc: Some(parent.clone()),
+        frame: child_frame,
+        tid: child_pid,
+        fs_base: read_fs_base(),
+        clear_child_tid: 0,
+        stack_lo,
+        stack_hi,
+        is_vfork_child: true,
+    };
+
+    // Mark parent slot paused BEFORE spawning child so child syscalls on the shared
+    // stack/FS_BASE never match parent's ThreadSlot or stomp parent's live kstack!
+    let parent_orig_fs = parent_slot
+        .map(|ps| THREAD_SLOTS[ps].orig_fs_base.load(Ordering::Acquire))
+        .unwrap_or(0);
+    if let Some(ps) = parent_slot {
+        THREAD_SLOTS[ps].paused.store(true, Ordering::Release);
+    }
+    if let Err(e) = spawn_linux_os_thread(parent_orig_fs, job) {
+        if let Some(ps) = parent_slot {
+            THREAD_SLOTS[ps].paused.store(false, Ordering::Release);
+        }
+        if let Some((addr, old_v)) = saved_child_tid {
+            let _ = write_user_pod::<i32>(addr, old_v);
+        }
+        PROCESSES.lock().remove(&child_pid);
+        parent.vfork_in_progress.store(false, Ordering::Release);
+        return e;
+    }
+
+    // Suspend parent until child calls execve() or exits (exact Linux vfork semantics!).
+    while !child.vfork_done.load(Ordering::Acquire) && !parent.exiting.load(Ordering::Acquire) {
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            let _ = home.wait(&tok, None, &mut || {
+                !child.vfork_done.load(Ordering::Acquire) && !parent.exiting.load(Ordering::Acquire)
+            });
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+
+    // Restore parent's active stack frame, libc __environ, TLS tid word, and unpause ThreadSlot!
+    for &(addr, old_val) in &saved_environs {
+        let _ = write_user_pod::<u64>(addr, old_val);
+    }
+    if let Some((snap_lo, ref buf)) = saved_stack {
+        // SAFETY: parent owns this stack frame again after child switched VM or exited.
+        unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), snap_lo as *mut u8, buf.len()) };
+    }
+    if let Some((addr, old_v)) = saved_child_tid {
+        let _ = write_user_pod::<i32>(addr, old_v);
+    }
+    if let Some(ps) = parent_slot {
+        THREAD_SLOTS[ps].paused.store(false, Ordering::Release);
+    }
+    parent.vfork_in_progress.store(false, Ordering::Release);
+
+    child_pid as i64
+}
+
+fn net_tcp_send(proc_ref: &LinuxProcess, sock: &Arc<LinuxNetTcp>, nonblock: bool, slice: &[u8]) -> i64 {
+    if slice.is_empty() {
+        return 0;
+    }
+    loop {
+        {
+            let mut st = sock.state.lock();
+            match st.phase {
+                NetTcpPhase::Failed(err) => return err,
+                NetTcpPhase::Closed => return EPIPE,
+                NetTcpPhase::Unbound => return ENOTCONN,
+                NetTcpPhase::Connecting => {
+                    if nonblock {
+                        return EAGAIN;
+                    }
+                }
+                NetTcpPhase::Connected => {
+                    let cap = 256 * 1024usize;
+                    let avail = cap.saturating_sub(st.tx_queue.len());
+                    if avail > 0 {
+                        let n = avail.min(slice.len());
+                        st.tx_queue.extend(&slice[..n]);
+                        drop(st);
+                        wake_linux_net_worker();
+                        return n as i64;
+                    }
+                    if nonblock {
+                        return EAGAIN;
+                    }
+                }
+            }
+        }
+        if proc_ref.exiting.load(Ordering::Acquire) {
+            return EINTR;
+        }
+        wake_linux_net_worker();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn net_tcp_recv(
+    proc_ref: &LinuxProcess,
+    sock: &Arc<LinuxNetTcp>,
+    nonblock: bool,
+    dst_addr: u64,
+    count: usize,
+    msg_flags: u32,
+) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    let peek = (msg_flags & MSG_PEEK) != 0;
+    let nb = nonblock || (msg_flags & MSG_DONTWAIT) != 0;
+    loop {
+        {
+            let mut st = sock.state.lock();
+            if !st.rx_queue.is_empty() {
+                let n = st.rx_queue.len().min(count);
+                let mut tmp = Vec::with_capacity(n);
+                if peek {
+                    tmp.extend(st.rx_queue.iter().take(n).copied());
+                } else {
+                    tmp.extend(st.rx_queue.drain(..n));
+                }
+                drop(st);
+                if write_user_bytes(dst_addr, &tmp).is_err() {
+                    return EFAULT;
+                }
+                if !peek {
+                    wake_linux_net_worker();
+                }
+                return n as i64;
+            }
+            if st.peer_eof || st.phase == NetTcpPhase::Closed {
+                return 0;
+            }
+            if let NetTcpPhase::Failed(err) = st.phase {
+                return err;
+            }
+            if st.phase == NetTcpPhase::Unbound {
+                return ENOTCONN;
+            }
+            if nb {
+                return EAGAIN;
+            }
+        }
+        if proc_ref.exiting.load(Ordering::Acquire) {
+            return EINTR;
+        }
+        wake_linux_net_worker();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn net_udp_dns_send(sock: &Arc<LinuxNetUdpDns>, slice: &[u8], dest: Option<([u8; 4], u16)>) -> i64 {
+    if let Some((ip, port)) = dest {
+        let mut st = sock.state.lock();
+        st.peer_ip = ip;
+        st.peer_port = port;
+    }
+    if let Some((_txid, host, qtype, _qclass, q_end)) = parse_dns_query(slice) {
+        // Immediate reply for localhost or non-A queries (AAAA -> empty NOERROR so glibc uses A!).
+        if host.eq_ignore_ascii_case("localhost") {
+            let pkt = build_dns_response(slice, q_end, qtype, &[[127, 0, 0, 1]], false);
+            let mut st = sock.state.lock();
+            let (pip, pport) = (st.peer_ip, st.peer_port);
+            st.responses.push_back((pkt, pip, pport));
+            return slice.len() as i64;
+        }
+        if qtype != 1 {
+            // Return NOERROR with 0 answers for AAAA/HTTPS/SVCB so glibc immediately uses IPv4 A!
+            let pkt = build_dns_response(slice, q_end, qtype, &[], false);
+            let mut st = sock.state.lock();
+            let (pip, pport) = (st.peer_ip, st.peer_port);
+            st.responses.push_back((pkt, pip, pport));
+            return slice.len() as i64;
+        }
+        let req_id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
+        sock.state.lock().pending_ids.push(req_id);
+        LINUX_NET_DNS.lock().insert(
+            req_id,
+            (
+                LinuxDnsReq {
+                    host,
+                    raw_query: slice.to_vec(),
+                    q_end,
+                    qtype,
+                    query: None,
+                    done: false,
+                    cancelled: false,
+                },
+                sock.clone(),
+            ),
+        );
+        wake_linux_net_worker();
+    }
+    slice.len() as i64
+}
+
+fn net_udp_dns_recv(
+    proc_ref: &LinuxProcess,
+    sock: &Arc<LinuxNetUdpDns>,
+    nonblock: bool,
+    dst_addr: u64,
+    count: usize,
+    src_addr_ptr: u64,
+    addrlen_ptr: u64,
+) -> i64 {
+    loop {
+        if let Some((pkt, pip, pport)) = sock.state.lock().responses.pop_front() {
+            let n = pkt.len().min(count);
+            if write_user_bytes(dst_addr, &pkt[..n]).is_err() {
+                return EFAULT;
+            }
+            if src_addr_ptr != 0 && addrlen_ptr != 0 {
+                let sa = LinuxSockAddrIn {
+                    sin_family: AF_INET as u16,
+                    sin_port: pport.to_be(),
+                    sin_addr: pip,
+                    sin_zero: [0; 8],
+                };
+                let _ = write_user_pod(src_addr_ptr, sa);
+                let _ = write_user_pod::<u32>(addrlen_ptr, size_of::<LinuxSockAddrIn>() as u32);
+            }
+            return n as i64;
+        }
+        if nonblock {
+            return EAGAIN;
+        }
+        if proc_ref.exiting.load(Ordering::Acquire) {
+            return EINTR;
+        }
+        wake_linux_net_worker();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn sys_clone3(proc_ref: &Arc<LinuxProcess>, frame: &LinuxSyscallFrame) -> i64 {
+    let args_ptr = frame.rdi;
+    let args_size = frame.rsi as usize;
+    if args_size < 64 {
+        return EINVAL;
+    }
+    let Ok(args) = read_user_pod::<LinuxCloneArgs>(args_ptr) else {
+        return EFAULT;
+    };
+    let flags = args.flags;
+    let child_stack = if args.stack != 0 && args.stack_size != 0 {
+        args.stack.saturating_add(args.stack_size)
+    } else {
+        0
+    };
+
+    if (flags & CLONE_THREAD) == 0 {
+        return sys_vfork_or_spawn(
+            proc_ref,
+            frame,
+            child_stack,
+            flags,
+            args.parent_tid,
+            args.child_tid,
+        );
+    }
+
+    if (flags & CLONE_VM) == 0 || child_stack == 0 {
+        return ENOSYS;
+    }
+
+    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    if (flags & CLONE_PARENT_SETTID) != 0 && args.parent_tid != 0 {
+        let _ = write_user_pod(args.parent_tid, tid);
+    }
+    if (flags & CLONE_CHILD_SETTID) != 0 && args.child_tid != 0 {
+        let _ = write_user_pod(args.child_tid, tid);
+    }
+    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+        args.child_tid
+    } else {
+        0
+    };
+
+    let mut child_frame = *frame;
+    child_frame.rax = 0;
+    child_frame.rsp = child_stack;
+
+    let fs_base = if (flags & CLONE_SETTLS) != 0 {
+        args.tls
+    } else {
+        read_fs_base()
+    };
+
+    let (stack_lo, stack_hi) = (args.stack, child_stack);
+    proc_ref.live_workers.fetch_add(1, Ordering::AcqRel);
+    let job = CloneChildJob {
+        proc_arc: proc_ref.clone(),
+        parent_proc: None,
+        frame: child_frame,
+        tid,
+        fs_base,
+        clear_child_tid: clear_tid,
+        stack_lo,
+        stack_hi,
+        is_vfork_child: false,
+    };
+
+    let caller_orig_fs = find_current_thread_slot(frame.rsp)
+        .map(|i| THREAD_SLOTS[i].orig_fs_base.load(Ordering::Acquire))
+        .unwrap_or(0);
+    if let Err(e) = spawn_linux_os_thread(caller_orig_fs, job) {
+        proc_ref.live_workers.fetch_sub(1, Ordering::AcqRel);
+        return e;
+    }
+    tid as i64
+}
+
+fn sys_clone(proc_ref: &Arc<LinuxProcess>, frame: &LinuxSyscallFrame) -> i64 {
+    let flags = frame.rdi;
+    let child_stack = frame.rsi;
+    let parent_tidptr = frame.rdx;
+    let child_tidptr = frame.r10;
+    let newtls = frame.r8;
+
+    // Process creation: posix_spawn (CLONE_VM|CLONE_VFORK|SIGCHLD) and glibc spawn-exec
+    // (SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID) both have CLONE_THREAD == 0.
+    if (flags & CLONE_THREAD) == 0 {
+        return sys_vfork_or_spawn(
+            proc_ref,
+            frame,
+            child_stack,
+            flags,
+            parent_tidptr,
+            child_tidptr,
+        );
+    }
+
+    if (flags & CLONE_VM) == 0 || child_stack == 0 {
+        return ENOSYS;
+    }
+
+    let tid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+        let _ = write_user_pod(parent_tidptr, tid);
+    }
+    if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+        let _ = write_user_pod(child_tidptr, tid);
+    }
+    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+        child_tidptr
+    } else {
+        0
+    };
+
+    let mut child_frame = *frame;
+    child_frame.rax = 0;
+    child_frame.rsp = child_stack;
+
+    let fs_base = if (flags & CLONE_SETTLS) != 0 {
+        newtls
+    } else {
+        read_fs_base()
+    };
+
+    let (stack_lo, stack_hi) = proc_ref.current_vm().lock().exact_stack_bounds(child_stack, 2 * 1024 * 1024);
+    proc_ref.live_workers.fetch_add(1, Ordering::AcqRel);
+    let job = CloneChildJob {
+        proc_arc: proc_ref.clone(),
+        parent_proc: None,
+        frame: child_frame,
+        tid,
+        fs_base,
+        clear_child_tid: clear_tid,
+        stack_lo,
+        stack_hi,
+        is_vfork_child: false,
+    };
+
+    let caller_orig_fs = find_current_thread_slot(frame.rsp)
+        .map(|i| THREAD_SLOTS[i].orig_fs_base.load(Ordering::Acquire))
+        .unwrap_or(0);
+    if let Err(e) = spawn_linux_os_thread(caller_orig_fs, job) {
+        proc_ref.live_workers.fetch_sub(1, Ordering::AcqRel);
+        return e;
+    }
+    tid as i64
+}
+
+fn sys_execve(proc_ref: &Arc<LinuxProcess>, frame: &mut LinuxSyscallFrame) -> i64 {
+    let Ok(env) = host_env() else { return ENOMEM };
+    let Ok(backend) = get_backend() else { return EIO };
+
+    let raw_path = match read_user_cstr(frame.rdi, 4096) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let argv = match read_user_str_array(frame.rsi, 512) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let envp = match read_user_str_array(frame.rdx, 512) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let exe_path = match proc_ref.resolve_path(AT_FDCWD, &raw_path) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+
+    let cmdline = if argv.is_empty() { vec![exe_path.clone()] } else { argv };
+    let (new_vm, new_entry, new_sp, s_lo, s_hi) =
+        match prepare_fresh_vm_for_exec(env, backend, &exe_path, &cmdline, &envp) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+
+    // Replace process VM, retiring old VM ONLY if exclusively owned by this process!
+    let old_vm = {
+        let mut guard = proc_ref.vm.lock();
+        core::mem::replace(&mut *guard, Arc::new(spin::Mutex::new(new_vm)))
+    };
+    if let Ok(exclusive_old) = Arc::try_unwrap(old_vm) {
+        exclusive_old.into_inner().retire_all(env);
+    }
+
+    *proc_ref.exe_path.lock() = exe_path;
+    *proc_ref.cmdline.lock() = cmdline;
+    proc_ref.environ_addrs.lock().clear();
+    proc_ref.close_cloexec_descs();
+
+    // Look up current thread slot BEFORE zeroing FS_BASE so we always update THIS thread's slot!
+    let exec_slot = find_current_thread_slot(frame.rsp);
+    write_fs_base(0);
+    if let Some(idx) = exec_slot {
+        THREAD_SLOTS[idx].fs_base.store(0, Ordering::Release);
+        THREAD_SLOTS[idx].clear_child_tid.store(0, Ordering::Release);
+        THREAD_SLOTS[idx].user_stack_lo.store(s_lo, Ordering::Release);
+        THREAD_SLOTS[idx].user_stack_hi.store(s_hi, Ordering::Release);
+    }
+
+    // Wake vfork parent now that child has its own independent VM and stack!
+    proc_ref.signal_vfork_done();
+
+    // Overwrite syscall frame so aluminos_linux_return_from_frame jumps straight into new _start!
+    *frame = LinuxSyscallFrame {
+        rax: 0,
+        rdi: 0,
+        rsi: 0,
+        rdx: 0,
+        r10: 0,
+        r8: 0,
+        r9: 0,
+        rcx: new_entry,
+        r11: 0x202,
+        rsp: new_sp,
+        rbp: 0,
+        rbx: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        mxcsr: 0x1f80,
+        _pad: 0,
+        _pad2: 0,
+        xmm: [[0; 2]; 16],
+    };
+    0
+}
+
+fn sys_wait4_inner(proc_ref: &Arc<LinuxProcess>, target_pid: i32, options: i32) -> Result<(i32, i32), i64> {
+    let nohang = (options & WNOHANG) != 0;
+    loop {
+        let mut has_matching_child = false;
+        let mut exited_pid = None;
+        let mut exited_code = 0i32;
+        {
+            let map = PROCESSES.lock();
+            for (&cid, cproc) in map.iter() {
+                if cproc.ppid != proc_ref.pid {
+                    continue;
+                }
+                if target_pid > 0 && cid != target_pid {
+                    continue;
+                }
+                has_matching_child = true;
+                if cproc.exited.load(Ordering::Acquire) {
+                    exited_pid = Some(cid);
+                    exited_code = cproc.exit_code.load(Ordering::Acquire);
+                    break;
+                }
+            }
+        }
+        if let Some(cid) = exited_pid {
+            PROCESSES.lock().remove(&cid);
+            return Ok((cid, (exited_code & 0xff) << 8));
+        }
+        if !has_matching_child {
+            return Err(ECHILD);
+        }
+        if nohang {
+            return Ok((0, 0));
+        }
+        if proc_ref.exiting.load(Ordering::Acquire) {
+            return Err(EINTR);
+        }
+        let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+            core::hint::spin_loop();
+            continue;
+        };
+        let tok = Arc::new(tok);
+        proc_ref.child_exit_waiters.lock().push(tok.clone());
+        let _ = home.wait(&tok, None, &mut || {
+            if proc_ref.exiting.load(Ordering::Acquire) {
+                return false;
+            }
+            let map = PROCESSES.lock();
+            !map.values().any(|c| {
+                c.ppid == proc_ref.pid
+                    && (target_pid <= 0 || c.pid == target_pid)
+                    && c.exited.load(Ordering::Acquire)
+            })
+        });
+    }
+}
+
+fn sys_wait4(proc_ref: &Arc<LinuxProcess>, target_pid: i32, wstatus_ptr: u64, options: i32, rusage_ptr: u64) -> i64 {
+    match sys_wait4_inner(proc_ref, target_pid, options) {
+        Ok((cid, wstatus)) => {
+            if cid > 0 {
+                if wstatus_ptr != 0 {
+                    let _ = write_user_pod(wstatus_ptr, wstatus);
+                }
+                if rusage_ptr != 0 {
+                    let _ = write_user_pod(rusage_ptr, LinuxRusage::default());
+                }
+            }
+            cid as i64
+        }
+        Err(e) => e,
+    }
+}
+
+fn check_desc_ready(proc_ref: &LinuxProcess, num: i32, want: i16) -> i16 {
+    let Ok(slot) = proc_ref.get_desc(num) else {
+        return POLLNVAL;
+    };
+    let mut rev: i16 = 0;
+    match &slot.open.kind {
+        DescKind::StdinNull => {
+            if (want & POLLIN) != 0 {
+                rev |= POLLIN | POLLHUP;
+            }
+        }
+        DescKind::Console { .. } => {
+            if (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+        }
+        DescKind::Regular(_) | DescKind::Virtual { .. } | DescKind::MemFd(_) => {
+            if (want & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+            if (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+        }
+        DescKind::PipeRead(pipe) => {
+            let st = pipe.state.lock();
+            if !st.buf.is_empty() && (want & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+            if st.writers == 0 {
+                rev |= POLLHUP;
+            }
+        }
+        DescKind::PipeWrite(pipe) => {
+            let st = pipe.state.lock();
+            if st.readers == 0 {
+                rev |= POLLERR;
+            } else if st.buf.len() < PIPE_CAPACITY && (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+        }
+        DescKind::SocketPair { rx, tx } => {
+            {
+                let st = rx.state.lock();
+                if !st.buf.is_empty() && (want & POLLIN) != 0 {
+                    rev |= POLLIN;
+                }
+                if st.writers == 0 {
+                    rev |= POLLHUP;
+                }
+            }
+            {
+                let st = tx.state.lock();
+                if st.readers == 0 {
+                    rev |= POLLERR;
+                } else if st.buf.len() < PIPE_CAPACITY && (want & POLLOUT) != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+        }
+        DescKind::EventFd(ev) => {
+            let st = ev.state.lock();
+            if st.counter > 0 && (want & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+            if (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+        }
+        DescKind::TimerFd(tf) => {
+            if let Ok(env) = host_env() {
+                let dl = tf.state.lock().next_deadline_ns;
+                if dl != 0 && now_monotonic_ns(env) >= dl && (want & POLLIN) != 0 {
+                    rev |= POLLIN;
+                }
+            }
+        }
+        DescKind::NetTcp(sock) => {
+            let st = sock.state.lock();
+            match st.phase {
+                NetTcpPhase::Connecting => {}
+                NetTcpPhase::Failed(_) => {
+                    rev |= POLLERR | POLLHUP;
+                    if (want & (POLLOUT | POLLWRNORM)) != 0 {
+                        rev |= want & (POLLOUT | POLLWRNORM);
+                    }
+                }
+                NetTcpPhase::Closed => {
+                    rev |= POLLHUP;
+                    if (want & (POLLIN | POLLRDNORM)) != 0 {
+                        rev |= want & (POLLIN | POLLRDNORM);
+                    }
+                }
+                NetTcpPhase::Connected => {
+                    if (!st.rx_queue.is_empty() || st.peer_eof) && (want & (POLLIN | POLLRDNORM)) != 0 {
+                        rev |= want & (POLLIN | POLLRDNORM);
+                    }
+                    if st.peer_eof {
+                        rev |= POLLHUP;
+                    }
+                    if st.tx_writable && st.tx_queue.len() < 256 * 1024 && (want & (POLLOUT | POLLWRNORM)) != 0 {
+                        rev |= want & (POLLOUT | POLLWRNORM);
+                    }
+                }
+                NetTcpPhase::Unbound => {}
+            }
+        }
+        DescKind::NetUdpDns(sock) => {
+            let st = sock.state.lock();
+            if !st.responses.is_empty() && (want & (POLLIN | POLLRDNORM)) != 0 {
+                rev |= want & (POLLIN | POLLRDNORM);
+            }
+            if (want & (POLLOUT | POLLWRNORM)) != 0 {
+                rev |= want & (POLLOUT | POLLWRNORM);
+            }
+        }
+        DescKind::SignalFd | DescKind::Epoll(_) => {}
+    }
+    rev
+}
+
+// --- Master Linux x86_64 Syscall Dispatcher ---
+
+extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
+    let cur_slot = find_current_thread_slot(frame.rsp);
+    let proc_arc = {
+        let slot_pid = cur_slot
+            .map(|i| THREAD_SLOTS[i].pid.load(Ordering::Acquire))
+            .unwrap_or(0);
+        let map = PROCESSES.lock();
+        if slot_pid != 0 {
+            map.get(&slot_pid).cloned()
+        } else if map.len() == 1 {
+            map.values().next().cloned()
+        } else {
+            None
+        }
+    };
+    let Some(proc_arc) = proc_arc else {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: linux-slot-miss nr={} rsp={:#x} fs={:#x}",
+            frame.rax,
+            frame.rsp,
+            read_fs_base()
+        ));
+        return ENOSYS;
+    };
+    if proc_arc.exiting.load(Ordering::Acquire) {
+        if let Some(sidx) = cur_slot {
+            let ersp = THREAD_SLOTS[sidx].enter_rsp.load(Ordering::Acquire);
+            if ersp != 0 {
+                let code = proc_arc.exit_code.load(Ordering::Acquire);
+                unsafe { exit_thread(code, ersp) };
+            }
+        }
+    }
+    proc_arc.syscall_count.fetch_add(1, Ordering::Relaxed);
+    let nr = frame.rax;
+    if let Some(sidx) = cur_slot {
+        THREAD_SLOTS[sidx].last_nr.store(nr, Ordering::Relaxed);
+    }
+    let a0 = frame.rdi;
+    let a1 = frame.rsi;
+    let a2 = frame.rdx;
+    let a3 = frame.r10;
+    let a4 = frame.r8;
+    let a5 = frame.r9;
+
+    let result = match nr {
+        SYS_READ => match proc_arc.get_desc(a0 as i32) {
+            Ok(s) => sys_read_desc(&proc_arc, &s.open, a1, a2 as usize, None),
+            Err(e) => e,
+        },
+        SYS_PREAD64 => match proc_arc.get_desc(a0 as i32) {
+            Ok(s) => sys_read_desc(&proc_arc, &s.open, a1, a2 as usize, Some(a3)),
+            Err(e) => e,
+        },
+        SYS_WRITE => match proc_arc.get_desc(a0 as i32) {
+            Ok(s) => sys_write_desc(&proc_arc, &s.open, a1, a2 as usize, None),
+            Err(e) => e,
+        },
+        SYS_PWRITE64 => match proc_arc.get_desc(a0 as i32) {
+            Ok(s) => sys_write_desc(&proc_arc, &s.open, a1, a2 as usize, Some(a3)),
+            Err(e) => e,
+        },
+        SYS_READV | SYS_PREADV | SYS_PREADV2 => {
+            let slot = match proc_arc.get_desc(a0 as i32) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let iovcnt = (a2 as i32).clamp(0, 1024) as usize;
+            let mut off = if nr == SYS_READV { None } else { Some(a3) };
+            let mut total = 0i64;
+            for i in 0..iovcnt {
+                let Ok(iov) = read_user_pod::<LinuxIovec>(a1 + (i * size_of::<LinuxIovec>()) as u64) else {
+                    return EFAULT;
+                };
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let n = sys_read_desc(&proc_arc, &slot.open, iov.iov_base, iov.iov_len as usize, off);
+                if n < 0 {
+                    return if total > 0 { total } else { n };
+                }
+                total += n;
+                if let Some(o) = off.as_mut() {
+                    *o += n as u64;
+                }
+                if (n as u64) < iov.iov_len {
+                    break;
+                }
+            }
+            total
+        }
+        SYS_WRITEV | SYS_PWRITEV | SYS_PWRITEV2 => {
+            let slot = match proc_arc.get_desc(a0 as i32) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let iovcnt = (a2 as i32).clamp(0, 1024) as usize;
+            let mut off = if nr == SYS_WRITEV { None } else { Some(a3) };
+            let mut total = 0i64;
+            for i in 0..iovcnt {
+                let Ok(iov) = read_user_pod::<LinuxIovec>(a1 + (i * size_of::<LinuxIovec>()) as u64) else {
+                    return EFAULT;
+                };
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let n = sys_write_desc(&proc_arc, &slot.open, iov.iov_base, iov.iov_len as usize, off);
+                if n < 0 {
+                    return if total > 0 { total } else { n };
+                }
+                total += n;
+                if let Some(o) = off.as_mut() {
+                    *o += n as u64;
+                }
+            }
+            total
+        }
+        SYS_OPEN => sys_openat(&proc_arc, AT_FDCWD, a0, a1 as u32, a2 as u32),
+        SYS_CREAT => sys_openat(&proc_arc, AT_FDCWD, a0, O_CREAT | O_WRONLY | O_TRUNC, a1 as u32),
+        SYS_OPENAT => sys_openat(&proc_arc, a0 as i32, a1, a2 as u32, a3 as u32),
+        SYS_CLOSE => match proc_arc.close_desc(a0 as i32) {
+            Ok(()) => 0,
+            Err(e) => e,
+        },
+        SYS_CLOSE_RANGE => {
+            let first = a0 as u32;
+            let last = a1 as u32;
+            if first > last {
+                return EINVAL;
+            }
+            let to_close: Vec<i32> = proc_arc
+                .descs
+                .lock()
+                .keys()
+                .copied()
+                .filter(|&k| k >= 0 && (k as u32) >= first && (k as u32) <= last)
+                .collect();
+            for k in to_close {
+                let _ = proc_arc.close_desc(k);
+            }
+            0
+        }
+        SYS_LSEEK => {
+            let slot = match proc_arc.get_desc(a0 as i32) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let delta = a1 as i64;
+            let whence = a2 as i32;
+            match &slot.open.kind {
+                DescKind::Regular(reg) => {
+                    let cur = reg.offset.load(Ordering::Acquire) as i64;
+                    let end = get_backend()
+                        .and_then(|b| b.metadata(&reg.file.0).map_err(map_native_err))
+                        .map_or(0, |m| m.length as i64);
+                    let next = match whence {
+                        SEEK_SET => delta,
+                        SEEK_CUR => cur.saturating_add(delta),
+                        SEEK_END => end.saturating_add(delta),
+                        _ => return EINVAL,
+                    };
+                    if next < 0 {
+                        return EINVAL;
+                    }
+                    reg.offset.store(next as u64, Ordering::Release);
+                    if reg.is_dir && next == 0 {
+                        *reg.dir_snap.lock() = None;
+                        reg.dir_idx.store(0, Ordering::Release);
+                    }
+                    next
+                }
+                DescKind::MemFd(mf) => {
+                    let cur = mf.offset.load(Ordering::Acquire) as i64;
+                    let end = mf.data.lock().len() as i64;
+                    let next = match whence {
+                        SEEK_SET => delta,
+                        SEEK_CUR => cur.saturating_add(delta),
+                        SEEK_END => end.saturating_add(delta),
+                        _ => return EINVAL,
+                    };
+                    if next < 0 {
+                        return EINVAL;
+                    }
+                    mf.offset.store(next as u64, Ordering::Release);
+                    next
+                }
+                DescKind::Virtual { data, offset, .. } => {
+                    let cur = offset.load(Ordering::Acquire) as i64;
+                    let next = match whence {
+                        SEEK_SET => delta,
+                        SEEK_CUR => cur.saturating_add(delta),
+                        SEEK_END => (data.len() as i64).saturating_add(delta),
+                        _ => return EINVAL,
+                    };
+                    if next < 0 {
+                        return EINVAL;
+                    }
+                    offset.store(next as u64, Ordering::Release);
+                    next
+                }
+                _ => ESPIPE,
+            }
+        }
+        SYS_STAT => match stat_for_at(&proc_arc, AT_FDCWD, a0, 0) {
+            Ok(st) => write_user_pod(a1, st).map_or(EFAULT, |_| 0),
+            Err(e) => e,
+        },
+        SYS_LSTAT => match stat_for_at(&proc_arc, AT_FDCWD, a0, AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => write_user_pod(a1, st).map_or(EFAULT, |_| 0),
+            Err(e) => e,
+        },
+        SYS_FSTAT => match stat_for_desc(&proc_arc, a0 as i32) {
+            Ok(st) => write_user_pod(a1, st).map_or(EFAULT, |_| 0),
+            Err(e) => e,
+        },
+        SYS_NEWFSTATAT => match stat_for_at(&proc_arc, a0 as i32, a1, a3 as i32) {
+            Ok(st) => write_user_pod(a2, st).map_or(EFAULT, |_| 0),
+            Err(e) => e,
+        },
+        SYS_STATX => match stat_for_at(&proc_arc, a0 as i32, a1, a2 as i32) {
+            Ok(st) => write_user_pod(a4, linux_stat_to_statx(&st)).map_or(EFAULT, |_| 0),
+            Err(e) => e,
+        },
+        SYS_ACCESS => match stat_for_at(&proc_arc, AT_FDCWD, a0, 0) {
+            Ok(st) => check_access_mode(&st, a1 as u32),
+            Err(e) => e,
+        },
+        SYS_FACCESSAT | SYS_FACCESSAT2 => match stat_for_at(&proc_arc, a0 as i32, a1, 0) {
+            Ok(st) => check_access_mode(&st, a2 as u32),
+            Err(e) => e,
+        },
+        SYS_GETDENTS64 => sys_getdents64(&proc_arc, a0 as i32, a1, a2 as usize),
+        SYS_GETCWD => {
+            let cwd = proc_arc.cwd.lock().clone();
+            let need = cwd.len() + 1;
+            if (a1 as usize) < need {
+                return ERANGE;
+            }
+            let mut bytes = cwd.into_bytes();
+            bytes.push(0);
+            match write_user_bytes(a0, &bytes) {
+                Ok(()) => bytes.len() as i64,
+                Err(e) => e,
+            }
+        }
+        SYS_CHDIR => {
+            let raw = match read_user_cstr(a0, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let norm = match proc_ref_resolve(&proc_arc, AT_FDCWD, &raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let Ok(backend) = get_backend() else { return EIO };
+            match path_metadata_with_overlay(backend, &norm, true) {
+                Ok(m) if m.kind == FileKind::Directory => {
+                    *proc_arc.cwd.lock() = norm;
+                    0
+                }
+                Ok(_) => ENOTDIR,
+                Err(e) => e,
+            }
+        }
+        SYS_FCHDIR => {
+            let slot = match proc_arc.get_desc(a0 as i32) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match &slot.open.kind {
+                DescKind::Regular(reg) if reg.is_dir => {
+                    *proc_arc.cwd.lock() = reg.path.clone();
+                    0
+                }
+                _ => ENOTDIR,
+            }
+        }
+        SYS_MKDIR | SYS_MKDIRAT => {
+            let (dir_num, path_ptr, mode) = if nr == SYS_MKDIR {
+                (AT_FDCWD, a0, a1 as u32)
+            } else {
+                (a0 as i32, a1, a2 as u32)
+            };
+            let raw = match read_user_cstr(path_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let norm = match proc_arc.resolve_path(dir_num, &raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let Ok(backend) = get_backend() else { return EIO };
+            let m = mode & !proc_arc.umask_val.load(Ordering::Relaxed);
+            let perms = CreationPermissions {
+                owner: NativePermissions { read: (m & 0o400) != 0, write: (m & 0o200) != 0, execute: (m & 0o100) != 0 },
+                group: NativePermissions { read: (m & 0o040) != 0, write: (m & 0o020) != 0, execute: (m & 0o010) != 0 },
+                other: NativePermissions { read: (m & 0o004) != 0, write: (m & 0o002) != 0, execute: (m & 0o001) != 0 },
+            };
+            backend.create_directory(norm.as_bytes(), perms).map_or_else(map_native_err, |_| 0)
+        }
+        SYS_UNLINK | SYS_RMDIR | SYS_UNLINKAT => {
+            let (dir_num, path_ptr, is_dir) = match nr {
+                SYS_UNLINK => (AT_FDCWD, a0, false),
+                SYS_RMDIR => (AT_FDCWD, a0, true),
+                _ => (a0 as i32, a1, (a2 as i32 & AT_REMOVEDIR) != 0),
+            };
+            let raw = match read_user_cstr(path_ptr, 4096) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let norm = match proc_arc.resolve_path(dir_num, &raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let Ok(backend) = get_backend() else { return EIO };
+            proc_arc.forget_stable_ino(&norm);
+            backend.remove(norm.as_bytes(), is_dir).map_or_else(map_native_err, |_| 0)
+        }
+        SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEAT2 => {
+            let (old_dir, old_ptr, new_dir, new_ptr) = if nr == SYS_RENAME {
+                (AT_FDCWD, a0, AT_FDCWD, a1)
+            } else {
+                (a0 as i32, a1, a2 as i32, a3)
+            };
+            let old_raw = match read_user_cstr(old_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let new_raw = match read_user_cstr(new_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) { Ok(p) => p, Err(e) => return e };
+            let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) { Ok(p) => p, Err(e) => return e };
+            let Ok(backend) = get_backend() else { return EIO };
+            proc_arc.forget_stable_ino(&old_norm);
+            proc_arc.forget_stable_ino(&new_norm);
+            backend
+                .rename(None, old_norm.as_bytes(), None, new_norm.as_bytes())
+                .map_or_else(map_native_err, |_| 0)
+        }
+        SYS_READLINK | SYS_READLINKAT => {
+            let (dir_num, path_ptr, buf_ptr, bufsiz) = if nr == SYS_READLINK {
+                (AT_FDCWD, a0, a1, a2 as usize)
+            } else {
+                (a0 as i32, a1, a2, a3 as usize)
+            };
+            if bufsiz == 0 {
+                return 0;
+            }
+            let raw = match read_user_cstr(path_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let norm = match proc_arc.resolve_path(dir_num, &raw) { Ok(p) => p, Err(e) => return e };
+            if let Some(VirtualPath::ProcSelfExe) = classify_virtual_path(&norm) {
+                let exe = proc_arc.exe_path.lock().clone();
+                let bytes = exe.as_bytes();
+                let n = bytes.len().min(bufsiz);
+                return write_user_bytes(buf_ptr, &bytes[..n]).map_or(EFAULT, |_| n as i64);
+            }
+            if let Some(VirtualPath::ProcSelfFd(n)) = classify_virtual_path(&norm) {
+                let target = match proc_arc.get_desc(n) {
+                    Ok(s) => match &s.open.kind {
+                        DescKind::Regular(r) => r.path.clone(),
+                        _ => format!("/dev/fd/{n}"),
+                    },
+                    Err(e) => return e,
+                };
+                let b = target.as_bytes();
+                let take = b.len().min(bufsiz);
+                return write_user_bytes(buf_ptr, &b[..take]).map_or(EFAULT, |_| take as i64);
+            }
+            let Ok(backend) = get_backend() else { return EIO };
+            let mut tmp = vec![0u8; bufsiz.min(4096)];
+            match backend.readlink(norm.as_bytes(), &mut tmp) {
+                Ok(n) => write_user_bytes(buf_ptr, &tmp[..n]).map_or(EFAULT, |_| n as i64),
+                Err(NativeError::Missing) => {
+                    if let Some(alt) = overlay_fallback(&norm) {
+                        match backend.readlink(alt.as_bytes(), &mut tmp) {
+                            Ok(n) => write_user_bytes(buf_ptr, &tmp[..n]).map_or(EFAULT, |_| n as i64),
+                            Err(e) => map_native_err(e),
+                        }
+                    } else {
+                        ENOENT
+                    }
+                }
+                Err(e) => map_native_err(e),
+            }
+        }
+        SYS_FTRUNCATE => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            match &slot.open.kind {
+                DescKind::Regular(reg) => {
+                    let Ok(backend) = get_backend() else { return EIO };
+                    backend.truncate_file(&reg.file.0, a1).map_or_else(map_native_err, |_| 0)
+                }
+                DescKind::MemFd(mf) => {
+                    mf.data.lock().resize(a1 as usize, 0);
+                    0
+                }
+                _ => EINVAL,
+            }
+        }
+        SYS_TRUNCATE => {
+            let raw = match read_user_cstr(a0, 4096) { Ok(s) => s, Err(e) => return e };
+            let norm = match proc_arc.resolve_path(AT_FDCWD, &raw) { Ok(p) => p, Err(e) => return e };
+            let Ok(backend) = get_backend() else { return EIO };
+            let opts = OpenOptions {
+                access: FileAccess::Write,
+                create: false,
+                exclusive: false,
+                truncate: false,
+                directory: false,
+                follow_links: true,
+                permissions: CreationPermissions::from(NativePermissions { read: true, write: true, execute: false }),
+            };
+            match backend.open(norm.as_bytes(), opts) {
+                Ok(f) => backend.truncate_file(&f, a1).map_or_else(map_native_err, |_| 0),
+                Err(e) => map_native_err(e),
+            }
+        }
+        SYS_FSYNC | SYS_FDATASYNC => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let DescKind::Regular(reg) = &slot.open.kind else { return 0 };
+            let Ok(backend) = get_backend() else { return EIO };
+            backend
+                .sync_file(&reg.file.0, nr == SYS_FDATASYNC)
+                .map_or_else(map_native_err, |_| 0)
+        }
+        SYS_SYNC | SYS_SYNCFS | SYS_FADVISE64 | SYS_READAHEAD | SYS_FLOCK | SYS_FALLOCATE
+        | SYS_UTIMENSAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT
+        | SYS_CHMOD | SYS_FCHMOD | SYS_FCHMODAT => 0,
+        SYS_UMASK => proc_arc.umask_val.swap((a0 as u32) & 0o777, Ordering::Relaxed) as i64,
+        SYS_STATFS | SYS_FSTATFS => {
+            let sf = LinuxStatfs {
+                f_type: 0xef53,
+                f_bsize: 4096,
+                f_blocks: 128 * 1024 * 1024,
+                f_bfree: 96 * 1024 * 1024,
+                f_bavail: 96 * 1024 * 1024,
+                f_files: 32 * 1024 * 1024,
+                f_ffree: 30 * 1024 * 1024,
+                f_fsid: [1, 0],
+                f_namelen: 255,
+                f_frsize: 4096,
+                f_flags: 0,
+                f_spare: [0; 4],
+            };
+            write_user_pod(a1, sf).map_or(EFAULT, |_| 0)
+        }
+        SYS_MEMFD_CREATE => {
+            let cloexec = (a1 as u32 & 1) != 0; // MFD_CLOEXEC
+            let open = Arc::new(OpenDesc {
+                kind: DescKind::MemFd(Arc::new(LinuxMemFd {
+                    data: spin::Mutex::new(Vec::new()),
+                    offset: AtomicU64::new(0),
+                })),
+                status_flags: AtomicU32::new(O_RDWR),
+            });
+            proc_arc.alloc_desc(0, open, cloexec) as i64
+        }
+        SYS_DUP => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            proc_arc.alloc_desc(0, slot.open, false) as i64
+        }
+        SYS_DUP2 | SYS_DUP3 => {
+            let old_num = a0 as i32;
+            let new_num = a1 as i32;
+            let cloexec = nr == SYS_DUP3 && ((a2 as u32) & O_CLOEXEC) != 0;
+            if new_num < 0 || new_num > 65535 {
+                return EBADF;
+            }
+            let slot = match proc_arc.get_desc(old_num) { Ok(s) => s, Err(e) => return e };
+            if old_num == new_num {
+                return if nr == SYS_DUP3 { EINVAL } else { new_num as i64 };
+            }
+            let _ = proc_arc.close_desc(new_num);
+            proc_arc.descs.lock().insert(new_num, DescSlot { open: slot.open, cloexec });
+            new_num as i64
+        }
+        SYS_PIPE | SYS_PIPE2 => {
+            let flags = if nr == SYS_PIPE2 { a1 as u32 } else { 0 };
+            let cloexec = (flags & O_CLOEXEC) != 0;
+            let status = flags & O_NONBLOCK;
+            let pipe = LinuxPipe::new();
+            let r_num = proc_arc.alloc_desc(
+                0,
+                Arc::new(OpenDesc {
+                    kind: DescKind::PipeRead(pipe.clone()),
+                    status_flags: AtomicU32::new(O_RDONLY | status),
+                }),
+                cloexec,
+            );
+            let w_num = proc_arc.alloc_desc(
+                0,
+                Arc::new(OpenDesc {
+                    kind: DescKind::PipeWrite(pipe),
+                    status_flags: AtomicU32::new(O_WRONLY | status),
+                }),
+                cloexec,
+            );
+            write_user_pod(a0, [r_num, w_num]).map_or(EFAULT, |_| 0)
+        }
+        SYS_SOCKETPAIR => {
+            let domain = a0 as u32;
+            let sock_type = a1 as u32;
+            if domain != AF_UNIX {
+                return EAFNOSUPPORT;
+            }
+            let cloexec = (sock_type & SOCK_CLOEXEC) != 0;
+            let nonblock = if (sock_type & SOCK_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
+            let p1 = LinuxPipe::new();
+            let p2 = LinuxPipe::new();
+            let s0 = proc_arc.alloc_desc(
+                0,
+                Arc::new(OpenDesc {
+                    kind: DescKind::SocketPair { rx: p1.clone(), tx: p2.clone() },
+                    status_flags: AtomicU32::new(O_RDWR | nonblock),
+                }),
+                cloexec,
+            );
+            let s1 = proc_arc.alloc_desc(
+                0,
+                Arc::new(OpenDesc {
+                    kind: DescKind::SocketPair { rx: p2, tx: p1 },
+                    status_flags: AtomicU32::new(O_RDWR | nonblock),
+                }),
+                cloexec,
+            );
+            write_user_pod(a3, [s0, s1]).map_or(EFAULT, |_| 0)
+        }
+        SYS_SOCKET => {
+            let domain = a0 as u32;
+            let raw_type = a1 as u32;
+            let sock_type = raw_type & SOCK_TYPE_MASK;
+            let cloexec = (raw_type & SOCK_CLOEXEC) != 0;
+            let nonblock = if (raw_type & SOCK_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
+            if domain != AF_INET {
+                return EAFNOSUPPORT;
+            }
+            match sock_type {
+                SOCK_STREAM => {
+                    let id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
+                    let lport = 49152u16.wrapping_add((id as u16) & 0x3fff);
+                    let sock = Arc::new(LinuxNetTcp {
+                        id,
+                        state: spin::Mutex::new(LinuxNetTcpState {
+                            phase: NetTcpPhase::Unbound,
+                            conn: None,
+                            pending_connect: None,
+                            pending_close: false,
+                            peer_ip: [0; 4],
+                            peer_port: 0,
+                            local_ip: LINUX_LOCAL_IPV4.load(Ordering::Acquire).to_be_bytes(),
+                            local_port: lport,
+                            tx_queue: VecDeque::new(),
+                            tx_writable: false,
+                            rx_queue: VecDeque::new(),
+                            peer_eof: false,
+                            so_error: 0,
+                        }),
+                    });
+                    LINUX_NET_TCP.lock().insert(id, sock.clone());
+                    let open = Arc::new(OpenDesc {
+                        kind: DescKind::NetTcp(sock),
+                        status_flags: AtomicU32::new(O_RDWR | nonblock),
+                    });
+                    proc_arc.alloc_desc(0, open, cloexec) as i64
+                }
+                SOCK_DGRAM => {
+                    let id = NEXT_NET_ID.fetch_add(1, Ordering::Relaxed);
+                    let lport = 50000u16.wrapping_add((id as u16) & 0x3fff);
+                    let sock = Arc::new(LinuxNetUdpDns {
+                        state: spin::Mutex::new(LinuxNetUdpDnsState {
+                            peer_ip: [127, 0, 0, 53],
+                            peer_port: 53,
+                            local_port: lport,
+                            responses: VecDeque::new(),
+                            pending_ids: Vec::new(),
+                        }),
+                    });
+                    let open = Arc::new(OpenDesc {
+                        kind: DescKind::NetUdpDns(sock),
+                        status_flags: AtomicU32::new(O_RDWR | nonblock),
+                    });
+                    proc_arc.alloc_desc(0, open, cloexec) as i64
+                }
+                _ => EPROTONOSUPPORT,
+            }
+        }
+        SYS_BIND => 0,
+        SYS_CONNECT => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            if (a2 as usize) < size_of::<LinuxSockAddrIn>() {
+                return EINVAL;
+            }
+            let Ok(sa) = read_user_pod::<LinuxSockAddrIn>(a1) else { return EFAULT };
+            if u32::from(sa.sin_family) != AF_INET {
+                return EAFNOSUPPORT;
+            }
+            let port = u16::from_be(sa.sin_port);
+            let ip = sa.sin_addr;
+            let nonblock = (slot.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0;
+            match &slot.open.kind {
+                DescKind::NetUdpDns(sock) => {
+                    let mut st = sock.state.lock();
+                    st.peer_ip = ip;
+                    st.peer_port = port;
+                    0
+                }
+                DescKind::NetTcp(sock) => {
+                    {
+                        let mut st = sock.state.lock();
+                        if st.phase == NetTcpPhase::Connected {
+                            return EISCONN;
+                        }
+                        if st.phase == NetTcpPhase::Connecting {
+                            return EAGAIN;
+                        }
+                        st.peer_ip = ip;
+                        st.peer_port = port;
+                        st.phase = NetTcpPhase::Connecting;
+                        st.so_error = 0;
+                        st.pending_connect = Some(NetEndpoint { address: ip, port });
+                    }
+                    wake_linux_net_worker();
+                    if nonblock {
+                        return EINPROGRESS;
+                    }
+                    let deadline = host_env()
+                        .map_or(u64::MAX, |e| e.host.now_ns().saturating_add(15_000_000_000));
+                    loop {
+                        let phase = sock.state.lock().phase;
+                        match phase {
+                            NetTcpPhase::Connected => return 0,
+                            NetTcpPhase::Failed(err) => return err,
+                            NetTcpPhase::Closed => return ECONNREFUSED,
+                            _ => {}
+                        }
+                        if proc_arc.exiting.load(Ordering::Acquire) {
+                            return EINTR;
+                        }
+                        if host_env().is_ok_and(|e| e.host.now_ns() >= deadline) {
+                            return ETIMEDOUT;
+                        }
+                        wake_linux_net_worker();
+                        if let Ok(home) = crate::browser_smp::homes().current() {
+                            home.yield_now();
+                        } else {
+                            core::hint::spin_loop();
+                        }
+                    }
+                }
+                _ => ENOTSOCK,
+            }
+        }
+        SYS_GETSOCKNAME | SYS_GETPEERNAME => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let is_peer = nr == SYS_GETPEERNAME;
+            let (ip, port) = match &slot.open.kind {
+                DescKind::NetTcp(sock) => {
+                    let st = sock.state.lock();
+                    if is_peer {
+                        if st.peer_port == 0 {
+                            return ENOTCONN;
+                        }
+                        (st.peer_ip, st.peer_port)
+                    } else {
+                        let lip = if st.local_ip != [0; 4] {
+                            st.local_ip
+                        } else {
+                            LINUX_LOCAL_IPV4.load(Ordering::Acquire).to_be_bytes()
+                        };
+                        (lip, st.local_port)
+                    }
+                }
+                DescKind::NetUdpDns(sock) => {
+                    let st = sock.state.lock();
+                    if is_peer {
+                        (st.peer_ip, st.peer_port)
+                    } else {
+                        ([127, 0, 0, 1], st.local_port)
+                    }
+                }
+                _ => return ENOTSOCK,
+            };
+            let sa = LinuxSockAddrIn {
+                sin_family: AF_INET as u16,
+                sin_port: port.to_be(),
+                sin_addr: ip,
+                sin_zero: [0; 8],
+            };
+            if a1 != 0 && write_user_pod(a1, sa).is_err() {
+                return EFAULT;
+            }
+            if a2 != 0 && write_user_pod::<u32>(a2, size_of::<LinuxSockAddrIn>() as u32).is_err() {
+                return EFAULT;
+            }
+            0
+        }
+        SYS_SETSOCKOPT => 0,
+        SYS_GETSOCKOPT => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let level = a1 as i32;
+            let optname = a2 as i32;
+            let val: i32 = if level == SOL_SOCKET && optname == SO_ERROR {
+                match &slot.open.kind {
+                    DescKind::NetTcp(sock) => {
+                        let mut st = sock.state.lock();
+                        let e = st.so_error;
+                        st.so_error = 0;
+                        e
+                    }
+                    _ => 0,
+                }
+            } else if level == SOL_SOCKET && optname == SO_TYPE {
+                match &slot.open.kind {
+                    DescKind::NetTcp(_) | DescKind::SocketPair { .. } => SOCK_STREAM as i32,
+                    DescKind::NetUdpDns(_) => SOCK_DGRAM as i32,
+                    _ => return ENOTSOCK,
+                }
+            } else {
+                0
+            };
+            if a3 != 0 && write_user_pod::<i32>(a3, val).is_err() {
+                return EFAULT;
+            }
+            if a4 != 0 && write_user_pod::<u32>(a4, 4).is_err() {
+                return EFAULT;
+            }
+            0
+        }
+        SYS_SENDTO => match proc_arc.get_desc(a0 as i32) {
+            Ok(s) => {
+                let len = a2 as usize;
+                let flags = a3 as u32;
+                let nb = (s.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
+                    || (flags & MSG_DONTWAIT) != 0;
+                match &s.open.kind {
+                    DescKind::NetTcp(sock) => {
+                        if !user_addr_ok(a1, len) {
+                            return EFAULT;
+                        }
+                        let slice = unsafe { core::slice::from_raw_parts(a1 as *const u8, len) };
+                        net_tcp_send(&proc_arc, sock, nb, slice)
+                    }
+                    DescKind::NetUdpDns(sock) => {
+                        if !user_addr_ok(a1, len) {
+                            return EFAULT;
+                        }
+                        let dest = if a4 != 0 && (a5 as usize) >= size_of::<LinuxSockAddrIn>() {
+                            read_user_pod::<LinuxSockAddrIn>(a4)
+                                .ok()
+                                .map(|sa| (sa.sin_addr, u16::from_be(sa.sin_port)))
+                        } else {
+                            None
+                        };
+                        let slice = unsafe { core::slice::from_raw_parts(a1 as *const u8, len) };
+                        net_udp_dns_send(sock, slice, dest)
+                    }
+                    _ => sys_write_desc(&proc_arc, &s.open, a1, len, None),
+                }
+            }
+            Err(e) => e,
+        },
+        SYS_RECVFROM => match proc_arc.get_desc(a0 as i32) {
+            Ok(s) => {
+                let len = a2 as usize;
+                let flags = a3 as u32;
+                let nb = (s.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
+                    || (flags & MSG_DONTWAIT) != 0;
+                match &s.open.kind {
+                    DescKind::NetTcp(sock) => net_tcp_recv(&proc_arc, sock, nb, a1, len, flags),
+                    DescKind::NetUdpDns(sock) => net_udp_dns_recv(&proc_arc, sock, nb, a1, len, a4, a5),
+                    _ => sys_read_desc(&proc_arc, &s.open, a1, len, None),
+                }
+            }
+            Err(e) => e,
+        },
+        SYS_SENDMSG => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let Ok(hdr) = read_user_pod::<LinuxMsgHdr>(a1) else { return EFAULT };
+            let flags = a2 as u32;
+            let nb = (slot.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
+                || (flags & MSG_DONTWAIT) != 0;
+            let iovcnt = (hdr.msg_iovlen as usize).min(64);
+            let mut combined = Vec::new();
+            for i in 0..iovcnt {
+                let Ok(iov) = read_user_pod::<LinuxIovec>(hdr.msg_iov + (i * size_of::<LinuxIovec>()) as u64) else {
+                    return EFAULT;
+                };
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let n = (iov.iov_len as usize).min(256 * 1024);
+                if !user_addr_ok(iov.iov_base, n) {
+                    return EFAULT;
+                }
+                let slice = unsafe { core::slice::from_raw_parts(iov.iov_base as *const u8, n) };
+                combined.extend_from_slice(slice);
+            }
+            match &slot.open.kind {
+                DescKind::NetTcp(sock) => net_tcp_send(&proc_arc, sock, nb, &combined),
+                DescKind::NetUdpDns(sock) => {
+                    let dest = if hdr.msg_name != 0 && (hdr.msg_namelen as usize) >= size_of::<LinuxSockAddrIn>() {
+                        read_user_pod::<LinuxSockAddrIn>(hdr.msg_name)
+                            .ok()
+                            .map(|sa| (sa.sin_addr, u16::from_be(sa.sin_port)))
+                    } else {
+                        None
+                    };
+                    net_udp_dns_send(sock, &combined, dest)
+                }
+                DescKind::SocketPair { tx, .. } => write_to_pipe(&proc_arc, tx, nb, &combined),
+                _ => ENOTSOCK,
+            }
+        }
+        SYS_RECVMSG => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let Ok(mut hdr) = read_user_pod::<LinuxMsgHdr>(a1) else { return EFAULT };
+            let flags = a2 as u32;
+            let nb = (slot.open.status_flags.load(Ordering::Acquire) & O_NONBLOCK) != 0
+                || (flags & MSG_DONTWAIT) != 0;
+            let iovcnt = (hdr.msg_iovlen as usize).min(64);
+            if iovcnt == 0 {
+                return 0;
+            }
+            let Ok(iov) = read_user_pod::<LinuxIovec>(hdr.msg_iov) else { return EFAULT };
+            let len = (iov.iov_len as usize).min(256 * 1024);
+            let n = match &slot.open.kind {
+                DescKind::NetTcp(sock) => net_tcp_recv(&proc_arc, sock, nb, iov.iov_base, len, flags),
+                DescKind::NetUdpDns(sock) => {
+                    let mut namelen = hdr.msg_namelen;
+                    let r = net_udp_dns_recv(
+                        &proc_arc,
+                        sock,
+                        nb,
+                        iov.iov_base,
+                        len,
+                        hdr.msg_name,
+                        if hdr.msg_name != 0 {
+                            // updated via write_user_pod below
+                            0
+                        } else {
+                            0
+                        },
+                    );
+                    if r >= 0 && hdr.msg_name != 0 && (namelen as usize) >= size_of::<LinuxSockAddrIn>() {
+                        let st = sock.state.lock();
+                        let sa = LinuxSockAddrIn {
+                            sin_family: AF_INET as u16,
+                            sin_port: st.peer_port.to_be(),
+                            sin_addr: st.peer_ip,
+                            sin_zero: [0; 8],
+                        };
+                        let _ = write_user_pod(hdr.msg_name, sa);
+                        namelen = size_of::<LinuxSockAddrIn>() as u32;
+                        hdr.msg_namelen = namelen;
+                    }
+                    r
+                }
+                DescKind::SocketPair { rx, .. } => read_from_pipe(&proc_arc, rx, nb, iov.iov_base, len),
+                _ => ENOTSOCK,
+            };
+            if n >= 0 {
+                hdr.msg_controllen = 0;
+                hdr.msg_flags = 0;
+                let _ = write_user_pod(a1, hdr);
+            }
+            n
+        }
+        SYS_SHUTDOWN => {
+            if let Ok(slot) = proc_arc.get_desc(a0 as i32) {
+                if let DescKind::NetTcp(sock) = &slot.open.kind {
+                    let mut st = sock.state.lock();
+                    st.pending_close = true;
+                    drop(st);
+                    wake_linux_net_worker();
+                }
+            }
+            0
+        }
+        SYS_FCNTL => {
+            let num = a0 as i32;
+            let cmd = a1 as u32;
+            match cmd {
+                F_DUPFD | F_DUPFD_CLOEXEC => {
+                    let slot = match proc_arc.get_desc(num) { Ok(s) => s, Err(e) => return e };
+                    proc_arc.alloc_desc(a2 as i32, slot.open, cmd == F_DUPFD_CLOEXEC) as i64
+                }
+                F_GETFD => match proc_arc.get_desc(num) {
+                    Ok(s) => i64::from(s.cloexec),
+                    Err(e) => e,
+                },
+                F_SETFD => {
+                    let mut map = proc_arc.descs.lock();
+                    match map.get_mut(&num) {
+                        Some(s) => {
+                            s.cloexec = (a2 as u32 & FD_CLOEXEC) != 0;
+                            0
+                        }
+                        None => EBADF,
+                    }
+                }
+                F_GETFL => match proc_arc.get_desc(num) {
+                    Ok(s) => s.open.status_flags.load(Ordering::Acquire) as i64,
+                    Err(e) => e,
+                },
+                F_SETFL => match proc_arc.get_desc(num) {
+                    Ok(s) => {
+                        let old = s.open.status_flags.load(Ordering::Acquire);
+                        let new_f = (old & O_ACCMODE) | ((a2 as u32) & (O_APPEND | O_NONBLOCK));
+                        s.open.status_flags.store(new_f, Ordering::Release);
+                        0
+                    }
+                    Err(e) => e,
+                },
+                F_GETLK | F_SETLK | F_SETLKW => {
+                    let slot = match proc_arc.get_desc(num) { Ok(s) => s, Err(e) => return e };
+                    let DescKind::Regular(reg) = &slot.open.kind else { return 0 };
+                    let Ok(backend) = get_backend() else { return EIO };
+                    let Ok(l_type) = read_user_pod::<i16>(a2) else { return EFAULT };
+                    let Ok(l_start) = read_user_pod::<i64>(a2 + 8) else { return EFAULT };
+                    let Ok(l_len) = read_user_pod::<i64>(a2 + 16) else { return EFAULT };
+                    let start = l_start.max(0) as u64;
+                    let len = l_len.max(0) as u64;
+                    if cmd == F_GETLK {
+                        let kind = if l_type == 1 { FileLockKind::Write } else { FileLockKind::Read };
+                        match backend.query_file_lock(&reg.file.0, start, len, kind) {
+                            Ok(None) | Err(NativeError::Unsupported) => {
+                                let _ = write_user_pod::<i16>(a2, 2);
+                                0
+                            }
+                            Ok(Some(lk)) => {
+                                let _ = write_user_pod::<i16>(a2, match lk.kind { FileLockKind::Read => 0, FileLockKind::Write => 1 });
+                                let _ = write_user_pod::<i64>(a2 + 8, lk.start as i64);
+                                let _ = write_user_pod::<i64>(a2 + 16, lk.length as i64);
+                                let _ = write_user_pod::<i32>(a2 + 24, lk.owner.get() as i32);
+                                0
+                            }
+                            Err(e) => map_native_err(e),
+                        }
+                    } else {
+                        let kind = match l_type {
+                            0 => Some(FileLockKind::Read),
+                            1 => Some(FileLockKind::Write),
+                            2 => None,
+                            _ => return EINVAL,
+                        };
+                        match backend.set_file_lock(&reg.file.0, start, len, kind) {
+                            Ok(()) | Err(NativeError::Unsupported) => 0,
+                            Err(e) => map_native_err(e),
+                        }
+                    }
+                }
+                F_GETPIPE_SZ | F_SETPIPE_SZ => PIPE_CAPACITY as i64,
+                _ => 0,
+            }
+        }
+        SYS_IOCTL => {
+            let num = a0 as i32;
+            let req = a1;
+            match req {
+                TCGETS | TIOCGWINSZ => ENOTTY,
+                FIOCLEX | FIONCLEX => {
+                    let mut map = proc_arc.descs.lock();
+                    if let Some(s) = map.get_mut(&num) {
+                        s.cloexec = req == FIOCLEX;
+                        0
+                    } else {
+                        EBADF
+                    }
+                }
+                FIONBIO => {
+                    let Ok(v) = read_user_pod::<i32>(a2) else { return EFAULT };
+                    match proc_arc.get_desc(num) {
+                        Ok(s) => {
+                            if v != 0 {
+                                s.open.status_flags.fetch_or(O_NONBLOCK, Ordering::AcqRel);
+                            } else {
+                                s.open.status_flags.fetch_and(!O_NONBLOCK, Ordering::AcqRel);
+                            }
+                            0
+                        }
+                        Err(e) => e,
+                    }
+                }
+                FIONREAD => {
+                    let avail = match proc_arc.get_desc(num) {
+                        Ok(s) => match &s.open.kind {
+                            DescKind::PipeRead(p) => p.state.lock().buf.len() as i32,
+                            DescKind::SocketPair { rx, .. } => rx.state.lock().buf.len() as i32,
+                            _ => 0,
+                        },
+                        Err(e) => return e,
+                    };
+                    write_user_pod(a2, avail).map_or(EFAULT, |_| 0)
+                }
+                _ => ENOTTY,
+            }
+        }
+        SYS_BRK => {
+            let Ok(env) = host_env() else { return ENOMEM };
+            let vm_arc = proc_arc.current_vm();
+            let mut vm = vm_arc.lock();
+            vm.set_brk(env, a0) as i64
+        }
+        SYS_MMAP => sys_mmap(&proc_arc, a0, a1, a2 as u32, a3 as u32, a4 as i32, a5),
+        SYS_MPROTECT => {
+            let Ok(env) = host_env() else { return ENOMEM };
+            let vm_arc = proc_arc.current_vm();
+            let mut vm = vm_arc.lock();
+            vm.protect(env, a0, a1, a2 as u32).map_or_else(|e| e, |_| 0)
+        }
+        SYS_MUNMAP => {
+            let Ok(env) = host_env() else { return ENOMEM };
+            let vm_arc = proc_arc.current_vm();
+            let mut vm = vm_arc.lock();
+            vm.unmap(env, a0, a1).map_or_else(|e| e, |_| 0)
+        }
+        SYS_MREMAP => {
+            let old_addr = a0;
+            let old_size = a1;
+            let new_size = a2;
+            let flags = a3 as u32;
+            if new_size == 0 || (old_addr & (PAGE_BYTES - 1)) != 0 {
+                return EINVAL;
+            }
+            if new_size <= old_size {
+                return old_addr as i64;
+            }
+            if (flags & MREMAP_MAYMOVE) == 0 {
+                return ENOMEM;
+            }
+            let new_va = sys_mmap(&proc_arc, 0, new_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if new_va < 0 {
+                return new_va;
+            }
+            let copy_len = old_size.min(new_size) as usize;
+            if user_addr_ok(old_addr, copy_len) {
+                unsafe { ptr::copy_nonoverlapping(old_addr as *const u8, new_va as *mut u8, copy_len) };
+            }
+            let Ok(env) = host_env() else { return new_va };
+            let vm_arc = proc_arc.current_vm();
+            let _ = vm_arc.lock().unmap(env, old_addr, old_size);
+            new_va
+        }
+        SYS_MADVISE => {
+            if (a2 as u32) == MADV_DONTNEED {
+                let vm_arc = proc_arc.current_vm();
+                let vm = vm_arc.lock();
+                vm.madvise_dontneed(a0, a1).map_or_else(|e| e, |_| 0)
+            } else {
+                0
+            }
+        }
+        SYS_MSYNC | SYS_MLOCK | SYS_MUNLOCK => 0,
+        SYS_ARCH_PRCTL => match a0 {
+            ARCH_SET_FS => {
+                write_fs_base(a1);
+                if let Some(idx) = cur_slot {
+                    THREAD_SLOTS[idx].fs_base.store(a1, Ordering::Release);
+                }
+                0
+            }
+            ARCH_GET_FS => write_user_pod(a1, read_fs_base()).map_or(EFAULT, |_| 0),
+            _ => EINVAL,
+        },
+        SYS_SET_TID_ADDRESS => {
+            if let Some(idx) = cur_slot {
+                THREAD_SLOTS[idx].clear_child_tid.store(a0, Ordering::Release);
+                THREAD_SLOTS[idx].tid.load(Ordering::Acquire) as i64
+            } else {
+                proc_arc.pid as i64
+            }
+        }
+        SYS_SET_ROBUST_LIST | SYS_GET_ROBUST_LIST => 0,
+        SYS_RSEQ | SYS_IO_URING_SETUP | SYS_IO_URING_ENTER | SYS_IO_URING_REGISTER => ENOSYS,
+        SYS_CLONE3 => sys_clone3(&proc_arc, frame),
+        SYS_CLONE => sys_clone(&proc_arc, frame),
+        SYS_FORK | SYS_VFORK => sys_vfork_or_spawn(&proc_arc, frame, 0, 0, 0, 0),
+        SYS_EXECVE => sys_execve(&proc_arc, frame),
+        SYS_WAIT4 => sys_wait4(&proc_arc, a0 as i32, a1, a2 as i32, a3),
+        SYS_WAITID => {
+            let target = if a0 == 1 { a1 as i32 } else { -1 };
+            match sys_wait4_inner(&proc_arc, target, a3 as i32) {
+                Ok((pid_res, wstatus_buf)) => {
+                    if pid_res > 0 && a2 != 0 {
+                        let _ = write_user_pod::<i32>(a2, 17);
+                        let _ = write_user_pod::<i32>(a2 + 4, 0);
+                        let _ = write_user_pod::<i32>(a2 + 8, 1);
+                        let _ = write_user_pod::<i32>(a2 + 16, pid_res);
+                        let _ = write_user_pod::<u32>(a2 + 20, LINUX_UID);
+                        let _ = write_user_pod::<i32>(a2 + 24, (wstatus_buf >> 8) & 0xff);
+                    } else if pid_res == 0 && a2 != 0 {
+                        let _ = write_user_pod::<i32>(a2 + 16, 0);
+                    }
+                    0
+                }
+                Err(e) => e,
+            }
+        }
+        SYS_FUTEX => sys_futex(&proc_arc, a0, a1 as u32, a2 as u32, a3, a4, a5 as u32),
+        SYS_SCHED_YIELD => {
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
+            }
+            0
+        }
+        SYS_SCHED_GETAFFINITY => {
+            let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
+            let mask: u64 = if cpus == 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+            let bytes = (a1 as usize).min(8);
+            if bytes < 8 {
+                return EINVAL;
+            }
+            write_user_pod(a2, mask).map_or(EFAULT, |_| 8)
+        }
+        SYS_SCHED_SETAFFINITY => 0,
+        SYS_GETCPU => {
+            let cpu = crate::arch::runtime::current_cpu_index().unwrap_or(0) as u32;
+            if a0 != 0 {
+                let _ = write_user_pod(a0, cpu);
+            }
+            if a1 != 0 {
+                let _ = write_user_pod(a1, 0u32);
+            }
+            0
+        }
+        SYS_GETPID | SYS_GETPGRP | SYS_GETPGID | SYS_GETSID => proc_arc.pid as i64,
+        SYS_GETPPID => proc_arc.ppid as i64,
+        SYS_GETTID => find_current_thread_slot(frame.rsp)
+            .map_or(proc_arc.pid, |i| THREAD_SLOTS[i].tid.load(Ordering::Acquire)) as i64,
+        SYS_GETUID | SYS_GETEUID => LINUX_UID as i64,
+        SYS_GETGID | SYS_GETEGID => LINUX_GID as i64,
+        SYS_SETUID | SYS_SETGID | SYS_SETPGID | SYS_SETSID | SYS_GETGROUPS => 0,
+        SYS_GETRESUID => {
+            if a0 != 0 { let _ = write_user_pod(a0, LINUX_UID); }
+            if a1 != 0 { let _ = write_user_pod(a1, LINUX_UID); }
+            if a2 != 0 { let _ = write_user_pod(a2, LINUX_UID); }
+            0
+        }
+        SYS_GETRESGID => {
+            if a0 != 0 { let _ = write_user_pod(a0, LINUX_GID); }
+            if a1 != 0 { let _ = write_user_pod(a1, LINUX_GID); }
+            if a2 != 0 { let _ = write_user_pod(a2, LINUX_GID); }
+            0
+        }
+        SYS_UNAME => write_user_pod(a0, LinuxUtsname::aluminos()).map_or(EFAULT, |_| 0),
+        SYS_CLOCK_GETTIME => {
+            let Ok(env) = host_env() else { return EINVAL };
+            let ts = match a0 as i32 {
+                CLOCK_REALTIME | CLOCK_REALTIME_COARSE => now_wall_ts(env),
+                CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME
+                | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+                    let ns = now_monotonic_ns(env);
+                    LinuxTimespec {
+                        tv_sec: (ns / 1_000_000_000) as i64,
+                        tv_nsec: (ns % 1_000_000_000) as i64,
+                    }
+                }
+                _ => return EINVAL,
+            };
+            write_user_pod(a1, ts).map_or(EFAULT, |_| 0)
+        }
+        SYS_CLOCK_GETRES => {
+            if a1 != 0 {
+                let res = LinuxTimespec { tv_sec: 0, tv_nsec: 1 };
+                if write_user_pod(a1, res).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        SYS_GETTIMEOFDAY => {
+            let Ok(env) = host_env() else { return EINVAL };
+            if a0 != 0 {
+                let ts = now_wall_ts(env);
+                let tv = LinuxTimeval { tv_sec: ts.tv_sec, tv_usec: ts.tv_nsec / 1000 };
+                if write_user_pod(a0, tv).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        SYS_TIME => {
+            let Ok(env) = host_env() else { return EINVAL };
+            let secs = now_wall_ts(env).tv_sec;
+            if a0 != 0 {
+                let _ = write_user_pod(a0, secs);
+            }
+            secs
+        }
+        SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
+            let Ok(env) = host_env() else { return EINVAL };
+            let (ts_ptr, flags) = if nr == SYS_NANOSLEEP { (a0, 0u32) } else { (a2, a1 as u32) };
+            let Ok(ts) = read_user_pod::<LinuxTimespec>(ts_ptr) else { return EFAULT };
+            if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+                return EINVAL;
+            }
+            let ns = (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+            let deadline = if (flags & 1) != 0 {
+                ns
+            } else {
+                now_monotonic_ns(env).saturating_add(ns)
+            };
+            sleep_until_ns(&proc_arc, env, deadline);
+            0
+        }
+        SYS_GETRANDOM => {
+            let len = (a1 as usize).min(65536);
+            if !user_addr_ok(a0, len) {
+                return EFAULT;
+            }
+            let slice = unsafe { core::slice::from_raw_parts_mut(a0 as *mut u8, len) };
+            if let Ok(backend) = get_backend() {
+                if backend.entropy(slice).is_ok() {
+                    return len as i64;
+                }
+            }
+            let seed = host_env().map_or(0x1234_5678, |e| e.host.now_ns());
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = ((seed.wrapping_mul(6364136223846793005).wrapping_add(i as u64)) >> 33) as u8;
+            }
+            len as i64
+        }
+        SYS_PRLIMIT64 => {
+            let resource = a1 as u32;
+            let old_ptr = a3;
+            if old_ptr != 0 {
+                let rlim = match resource {
+                    RLIMIT_NOFILE => LinuxRlimit { rlim_cur: 65536, rlim_max: 65536 },
+                    RLIMIT_STACK => LinuxRlimit { rlim_cur: LINUX_USER_STACK_BYTES, rlim_max: RLIM_INFINITY },
+                    RLIMIT_AS => LinuxRlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY },
+                    _ => LinuxRlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY },
+                };
+                if write_user_pod(old_ptr, rlim).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        SYS_GETRLIMIT => {
+            let rlim = match a0 as u32 {
+                RLIMIT_NOFILE => LinuxRlimit { rlim_cur: 65536, rlim_max: 65536 },
+                RLIMIT_STACK => LinuxRlimit { rlim_cur: LINUX_USER_STACK_BYTES, rlim_max: RLIM_INFINITY },
+                _ => LinuxRlimit { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY },
+            };
+            write_user_pod(a1, rlim).map_or(EFAULT, |_| 0)
+        }
+        SYS_SETRLIMIT => 0,
+        SYS_GETRUSAGE => write_user_pod(a1, LinuxRusage::default()).map_or(EFAULT, |_| 0),
+        SYS_SYSINFO => {
+            let info = LinuxSysinfo {
+                uptime: host_env().map_or(1, |e| (e.host.now_ns() / 1_000_000_000) as i64),
+                totalram: 32 * 1024 * 1024 * 1024,
+                freeram: 24 * 1024 * 1024 * 1024,
+                procs: PROCESSES.lock().len() as u16,
+                mem_unit: 1,
+                ..Default::default()
+            };
+            write_user_pod(a0, info).map_or(EFAULT, |_| 0)
+        }
+        SYS_PRCTL => match a0 {
+            PR_SET_NAME | PR_SET_DUMPABLE => 0,
+            PR_GET_NAME => write_user_bytes(a1, b"linux\0").map_or(EFAULT, |_| 0),
+            PR_GET_DUMPABLE => 1,
+            _ => 0,
+        },
+        SYS_RT_SIGACTION => {
+            let sig = a0 as u32;
+            let new_ptr = a1;
+            let old_ptr = a2;
+            let mut map = proc_arc.sig_actions.lock();
+            if old_ptr != 0 {
+                let prev = map.get(&sig).copied().unwrap_or_default();
+                if write_user_pod(old_ptr, prev).is_err() {
+                    return EFAULT;
+                }
+            }
+            if new_ptr != 0 {
+                let Ok(act) = read_user_pod::<LinuxSigAction>(new_ptr) else { return EFAULT };
+                map.insert(sig, act);
+            }
+            0
+        }
+        SYS_RT_SIGPROCMASK => {
+            let how = a0 as i32;
+            let set_ptr = a1;
+            let old_ptr = a2;
+            let prev = proc_arc.sig_mask.load(Ordering::Acquire);
+            if old_ptr != 0 && write_user_pod(old_ptr, prev).is_err() {
+                return EFAULT;
+            }
+            if set_ptr != 0 {
+                let Ok(mask) = read_user_pod::<u64>(set_ptr) else { return EFAULT };
+                let next = match how {
+                    0 => prev | mask,
+                    1 => prev & !mask,
+                    2 => mask,
+                    _ => return EINVAL,
+                };
+                proc_arc.sig_mask.store(next, Ordering::Release);
+            }
+            0
+        }
+        SYS_SIGALTSTACK => {
+            if a1 != 0 {
+                let _ = write_user_pod::<u64>(a1, 0);
+                let _ = write_user_pod::<i32>(a1 + 8, 2);
+                let _ = write_user_pod::<u64>(a1 + 16, 0);
+            }
+            0
+        }
+        SYS_POLL | SYS_PPOLL => {
+            let nfds = (a1 as usize).min(1024);
+            let timeout_ms: i64 = if nr == SYS_POLL {
+                a2 as i32 as i64
+            } else if a2 == 0 {
+                -1
+            } else {
+                let Ok(ts) = read_user_pod::<LinuxTimespec>(a2) else { return EFAULT };
+                ts.tv_sec.saturating_mul(1000).saturating_add(ts.tv_nsec / 1_000_000)
+            };
+            let Ok(env) = host_env() else { return EINVAL };
+            let deadline = if timeout_ms < 0 {
+                None
+            } else {
+                Some(now_monotonic_ns(env).saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
+            };
+            loop {
+                let mut ready = 0i64;
+                for i in 0..nfds {
+                    let p = a0 + (i * size_of::<LinuxPollFd>()) as u64;
+                    let Ok(mut pfd) = read_user_pod::<LinuxPollFd>(p) else { return EFAULT };
+                    let target = pfd.descriptor();
+                    pfd.revents = if target < 0 { 0 } else { check_desc_ready(&proc_arc, target, pfd.events) };
+                    if pfd.revents != 0 {
+                        ready += 1;
+                    }
+                    let _ = write_user_pod(p, pfd);
+                }
+                if ready > 0 || timeout_ms == 0 || proc_arc.exiting.load(Ordering::Acquire) {
+                    return ready;
+                }
+                if let Some(dl) = deadline {
+                    if now_monotonic_ns(env) >= dl {
+                        return 0;
+                    }
+                }
+                if let Ok(home) = crate::browser_smp::homes().current() {
+                    home.yield_now();
+                }
+            }
+        }
+        SYS_EVENTFD | SYS_EVENTFD2 => {
+            let initval = a0 as u32 as u64;
+            let flags = if nr == SYS_EVENTFD2 { a1 as u32 } else { 0 };
+            let cloexec = (flags & O_CLOEXEC) != 0;
+            let semaphore = (flags & 1) != 0;
+            let open = Arc::new(OpenDesc {
+                kind: DescKind::EventFd(Arc::new(LinuxEventFd {
+                    state: spin::Mutex::new(EventFdState {
+                        counter: initval,
+                        semaphore,
+                        waiters: Vec::new(),
+                    }),
+                })),
+                status_flags: AtomicU32::new(flags & O_NONBLOCK),
+            });
+            proc_arc.alloc_desc(0, open, cloexec) as i64
+        }
+        SYS_TIMERFD_CREATE => {
+            let flags = a1 as u32;
+            let cloexec = (flags & O_CLOEXEC) != 0;
+            let open = Arc::new(OpenDesc {
+                kind: DescKind::TimerFd(Arc::new(LinuxTimerFd {
+                    state: spin::Mutex::new(TimerFdState {
+                        next_deadline_ns: 0,
+                        interval_ns: 0,
+                    }),
+                })),
+                status_flags: AtomicU32::new(flags & O_NONBLOCK),
+            });
+            proc_arc.alloc_desc(0, open, cloexec) as i64
+        }
+        SYS_TIMERFD_SETTIME => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let DescKind::TimerFd(tf) = &slot.open.kind else { return EINVAL };
+            let Ok(env) = host_env() else { return EINVAL };
+            // itimerspec: it_interval (16B) + it_value (16B)
+            let Ok(interval) = read_user_pod::<LinuxTimespec>(a2) else { return EFAULT };
+            let Ok(value) = read_user_pod::<LinuxTimespec>(a2 + 16) else { return EFAULT };
+            let interval_ns = (interval.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(interval.tv_nsec.max(0) as u64);
+            let val_ns = (value.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(value.tv_nsec.max(0) as u64);
+            let mut st = tf.state.lock();
+            st.interval_ns = interval_ns;
+            st.next_deadline_ns = if val_ns == 0 {
+                0
+            } else if (a1 as u32 & 1) != 0 {
+                val_ns
+            } else {
+                now_monotonic_ns(env).saturating_add(val_ns)
+            };
+            if a3 != 0 {
+                let _ = write_user_pod(a3, [0u64; 4]);
+            }
+            0
+        }
+        SYS_TIMERFD_GETTIME => {
+            if a1 != 0 {
+                let _ = write_user_pod(a1, [0u64; 4]);
+            }
+            0
+        }
+        SYS_SIGNALFD | SYS_SIGNALFD4 => {
+            let flags = if nr == SYS_SIGNALFD4 { a3 as u32 } else { 0 };
+            let cloexec = (flags & O_CLOEXEC) != 0;
+            let open = Arc::new(OpenDesc {
+                kind: DescKind::SignalFd,
+                status_flags: AtomicU32::new(flags & O_NONBLOCK),
+            });
+            proc_arc.alloc_desc(0, open, cloexec) as i64
+        }
+        SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
+            let cloexec = nr == SYS_EPOLL_CREATE1 && ((a0 as u32) & O_CLOEXEC) != 0;
+            let open = Arc::new(OpenDesc {
+                kind: DescKind::Epoll(Arc::new(LinuxEpoll {
+                    entries: spin::Mutex::new(BTreeMap::new()),
+                })),
+                status_flags: AtomicU32::new(0),
+            });
+            proc_arc.alloc_desc(0, open, cloexec) as i64
+        }
+        SYS_EPOLL_CTL => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let DescKind::Epoll(ep) = &slot.open.kind else { return EINVAL };
+            let op = a1 as i32;
+            let target = a2 as i32;
+            let mut map = ep.entries.lock();
+            match op {
+                EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
+                    let Ok(ev) = read_user_pod::<LinuxEpollEvent>(a3) else { return EFAULT };
+                    map.insert(target, (ev.events, ev.data));
+                    0
+                }
+                EPOLL_CTL_DEL => {
+                    map.remove(&target);
+                    0
+                }
+                _ => EINVAL,
+            }
+        }
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2 => {
+            let slot = match proc_arc.get_desc(a0 as i32) { Ok(s) => s, Err(e) => return e };
+            let DescKind::Epoll(ep) = &slot.open.kind else { return EINVAL };
+            let max_ev = (a2 as i32).clamp(0, 1024) as usize;
+            let timeout_ms = a3 as i32 as i64;
+            let Ok(env) = host_env() else { return EINVAL };
+            let deadline = if timeout_ms < 0 {
+                None
+            } else {
+                Some(now_monotonic_ns(env).saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
+            };
+            loop {
+                let watched: Vec<(i32, u32, u64)> = ep
+                    .entries
+                    .lock()
+                    .iter()
+                    .map(|(&k, &(ev, data))| (k, ev, data))
+                    .collect();
+                let mut count = 0usize;
+                for (target, events, data) in watched {
+                    if count >= max_ev {
+                        break;
+                    }
+                    let want = (if (events & EPOLLIN) != 0 { POLLIN } else { 0 })
+                        | (if (events & EPOLLOUT) != 0 { POLLOUT } else { 0 });
+                    let rev = check_desc_ready(&proc_arc, target, want);
+                    if rev != 0 {
+                        let out_ev = LinuxEpollEvent {
+                            events: (if (rev & POLLIN) != 0 { EPOLLIN } else { 0 })
+                                | (if (rev & POLLOUT) != 0 { EPOLLOUT } else { 0 })
+                                | (if (rev & POLLHUP) != 0 { EPOLLHUP } else { 0 })
+                                | (if (rev & POLLERR) != 0 { EPOLLERR } else { 0 }),
+                            data,
+                        };
+                        let _ = write_user_pod(a1 + (count * size_of::<LinuxEpollEvent>()) as u64, out_ev);
+                        count += 1;
+                    }
+                }
+                if count > 0 || timeout_ms == 0 || proc_arc.exiting.load(Ordering::Acquire) {
+                    return count as i64;
+                }
+                if let Some(dl) = deadline {
+                    if now_monotonic_ns(env) >= dl {
+                        return 0;
+                    }
+                }
+                if let Ok(home) = crate::browser_smp::homes().current() {
+                    home.yield_now();
+                }
+            }
+        }
+        SYS_LINK | SYS_LINKAT => EXDEV,
+        SYS_SENDFILE | SYS_COPY_FILE_RANGE => {
+            let (in_num, in_off_ptr, out_num, out_off_ptr, count) = if nr == SYS_SENDFILE {
+                (a1 as i32, a2, a0 as i32, 0u64, (a3 as usize).min(4 * 1024 * 1024))
+            } else {
+                (a0 as i32, a1, a2 as i32, a3, (a4 as usize).min(4 * 1024 * 1024))
+            };
+            if count == 0 {
+                return 0;
+            }
+            let in_slot = match proc_arc.get_desc(in_num) { Ok(s) => s, Err(e) => return e };
+            let out_slot = match proc_arc.get_desc(out_num) { Ok(s) => s, Err(e) => return e };
+            let mut in_explicit = if in_off_ptr != 0 {
+                match read_user_pod::<i64>(in_off_ptr) {
+                    Ok(v) if v >= 0 => Some(v as u64),
+                    Ok(_) => return EINVAL,
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            let mut out_explicit = if out_off_ptr != 0 {
+                match read_user_pod::<i64>(out_off_ptr) {
+                    Ok(v) if v >= 0 => Some(v as u64),
+                    Ok(_) => return EINVAL,
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            let Ok(backend) = get_backend() else { return EIO };
+            let mut buf = vec![0u8; count.min(65536)];
+            let mut copied = 0usize;
+            while copied < count {
+                let want = (count - copied).min(buf.len());
+                let nread = match &in_slot.open.kind {
+                    DescKind::Regular(reg) => {
+                        let off = in_explicit.unwrap_or_else(|| reg.offset.load(Ordering::Acquire));
+                        match backend.read_at(&reg.file.0, off, &mut buf[..want]) {
+                            Ok(n) => {
+                                if let Some(ref mut eo) = in_explicit {
+                                    *eo += n as u64;
+                                } else {
+                                    reg.offset.store(off + n as u64, Ordering::Release);
+                                }
+                                n
+                            }
+                            Err(e) => return if copied > 0 { copied as i64 } else { map_native_err(e) },
+                        }
+                    }
+                    DescKind::MemFd(mf) => {
+                        let data = mf.data.lock();
+                        let off = in_explicit.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
+                        if off >= data.len() {
+                            0
+                        } else {
+                            let n = (data.len() - off).min(want);
+                            buf[..n].copy_from_slice(&data[off..off + n]);
+                            if let Some(ref mut eo) = in_explicit {
+                                *eo += n as u64;
+                            } else {
+                                mf.offset.store((off + n) as u64, Ordering::Release);
+                            }
+                            n
+                        }
+                    }
+                    _ => return EINVAL,
+                };
+                if nread == 0 {
+                    break;
+                }
+                let nwritten = match &out_slot.open.kind {
+                    DescKind::Regular(reg) => {
+                        let pos = if let Some(eo) = out_explicit {
+                            WritePosition::At(eo)
+                        } else if (out_slot.open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0 {
+                            WritePosition::Append
+                        } else {
+                            WritePosition::At(reg.offset.load(Ordering::Acquire))
+                        };
+                        match backend.write(&reg.file.0, pos, &buf[..nread]) {
+                            Ok(res) => {
+                                if let Some(ref mut eo) = out_explicit {
+                                    *eo += res.bytes as u64;
+                                } else {
+                                    reg.offset.store(res.next, Ordering::Release);
+                                }
+                                res.bytes
+                            }
+                            Err(e) => return if copied > 0 { copied as i64 } else { map_native_err(e) },
+                        }
+                    }
+                    DescKind::MemFd(mf) => {
+                        let mut data = mf.data.lock();
+                        let off = out_explicit.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
+                        let end = off.saturating_add(nread);
+                        if end > data.len() {
+                            data.resize(end, 0);
+                        }
+                        data[off..end].copy_from_slice(&buf[..nread]);
+                        if let Some(ref mut eo) = out_explicit {
+                            *eo += nread as u64;
+                        } else {
+                            mf.offset.store(end as u64, Ordering::Release);
+                        }
+                        nread
+                    }
+                    DescKind::PipeWrite(p) => {
+                        let r = write_to_pipe(&proc_arc, p, false, &buf[..nread]);
+                        if r < 0 { return if copied > 0 { copied as i64 } else { r }; }
+                        r as usize
+                    }
+                    _ => return EINVAL,
+                };
+                copied += nwritten;
+                if nwritten < nread {
+                    break;
+                }
+            }
+            if let Some(eo) = in_explicit {
+                let _ = write_user_pod::<i64>(in_off_ptr, eo as i64);
+            }
+            if let Some(eo) = out_explicit {
+                let _ = write_user_pod::<i64>(out_off_ptr, eo as i64);
+            }
+            copied as i64
+        }
+        SYS_TGKILL | SYS_TKILL | SYS_KILL => {
+            let sig = if nr == SYS_TGKILL { a2 as i32 } else { a1 as i32 };
+            if sig == 6 || sig == 9 || sig == 11 {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-signal fatal pid={} sig={sig} rip={:#x}",
+                    proc_arc.pid, frame.rcx
+                ));
+                proc_arc.exit_code.store(128 + sig, Ordering::Release);
+                proc_arc.exiting.store(true, Ordering::Release);
+                futex_wake_all();
+                if let Some(idx) = find_current_thread_slot(frame.rsp) {
+                    let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
+                    if ersp != 0 {
+                        unsafe { exit_thread(128 + sig, ersp) };
+                    }
+                }
+            }
+            0
+        }
+        SYS_EXIT => {
+            let code = a0 as i32;
+            if let Some(idx) = find_current_thread_slot(frame.rsp) {
+                let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
+                if ersp != 0 {
+                    unsafe { exit_thread(code, ersp) };
+                }
+            }
+            0
+        }
+        SYS_EXIT_GROUP => {
+            let code = a0 as i32;
+            proc_arc.exit_code.store(code, Ordering::Release);
+            proc_arc.exiting.store(true, Ordering::Release);
+            futex_wake_all();
+            wake_all_sleepers();
+            if let Some(idx) = find_current_thread_slot(frame.rsp) {
+                let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
+                if ersp != 0 {
+                    unsafe { exit_thread(code, ersp) };
+                }
+            }
+            0
+        }
+        _ => {
+            let mut logged = proc_arc.unimpl_logged.lock();
+            if !logged.contains(&nr) && logged.len() < 32 {
+                logged.push(nr);
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-syscall-unimpl pid={} nr={nr} rip={:#x} a0={:#x} a1={:#x}",
+                    proc_arc.pid, frame.rcx, a0, a1
+                ));
+            }
+            ENOSYS
+        }
+    };
+    if let Some(sidx) = cur_slot {
+        THREAD_SLOTS[sidx].last_nr.store(u64::MAX, Ordering::Relaxed);
+    }
+    if proc_arc.exiting.load(Ordering::Acquire) {
+        if let Some(sidx) = cur_slot {
+            let ersp = THREAD_SLOTS[sidx].enter_rsp.load(Ordering::Acquire);
+            if ersp != 0 {
+                let code = proc_arc.exit_code.load(Ordering::Acquire);
+                unsafe { exit_thread(code, ersp) };
+            }
+        }
+    }
+    result
+}
+
+fn proc_ref_resolve(proc_ref: &LinuxProcess, dir_num: i32, raw: &str) -> Result<String, i64> {
+    proc_ref.resolve_path(dir_num, raw)
+}
+
+// --- Process Launch & Lifecycle ---
+
+struct LinuxLaunchJob {
+    exe_path: String,
+    args: Vec<String>,
+    cwd: String,
+    stdin_path: Option<String>,
+    stdout_path: Option<String>,
+    extra_env: Vec<String>,
+}
+
+fn run_linux_process(job: LinuxLaunchJob) {
+    let Ok(env) = host_env() else {
+        crate::application_runtime::log_line(format_args!("AluminOS: linux-run error=no-host"));
+        return;
+    };
+    let Ok(backend) = get_backend() else {
+        crate::application_runtime::log_line(format_args!("AluminOS: linux-run error=no-backend"));
+        return;
+    };
+    let start_ns = env.host.now_ns();
+
+    let pid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    let mut cmdline = Vec::with_capacity(1 + job.args.len());
+    cmdline.push(job.exe_path.clone());
+    cmdline.extend(job.args.iter().cloned());
+
+    let mut env_strings: Vec<String> = vec![
+        String::from("PATH=/native/linux/bin:/usr/bin:/bin"),
+        String::from("HOME=/native/linux/home"),
+        String::from("TMPDIR=/native/linux/tmp"),
+        String::from("TERM=xterm-256color"),
+        String::from("LANG=C.UTF-8"),
+        String::from("LC_ALL=C.UTF-8"),
+        String::from("LD_LIBRARY_PATH=/native/linux/usr/lib:/native/linux/lib64"),
+        String::from("GIT_PAGER=cat"),
+        String::from("PAGER=cat"),
+    ];
+    env_strings.extend(job.extra_env.iter().cloned());
+
+    let (vm, start_entry, user_sp, stack_lo, stack_hi) =
+        match prepare_fresh_vm_for_exec(env, backend, &job.exe_path, &cmdline, &env_strings) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-run path={} error=load-elf err={e}",
+                    job.exe_path
+                ));
+                return;
+            }
+        };
+
+    let stdout_buf = Arc::new(spin::Mutex::new(ConsoleBuffer::new()));
+    let stderr_buf = Arc::new(spin::Mutex::new(ConsoleBuffer::new()));
+    let proc_arc = Arc::new(LinuxProcess::new(
+        pid,
+        1,
+        job.exe_path.clone(),
+        cmdline,
+        job.cwd.clone(),
+        Arc::new(spin::Mutex::new(vm)),
+        LinuxProcess::default_descs(),
+        stdout_buf.clone(),
+        stderr_buf.clone(),
+    ));
+
+    if let Some(ref sp) = job.stdin_path {
+        let opts = OpenOptions {
+            access: FileAccess::Read,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            directory: false,
+            follow_links: true,
+            permissions: CreationPermissions::from(NativePermissions {
+                read: true,
+                write: false,
+                execute: false,
+            }),
+        };
+        match open_with_overlay(backend, sp, opts) {
+            Ok((f, actual)) => {
+                proc_arc.descs.lock().insert(
+                    0,
+                    DescSlot {
+                        open: Arc::new(OpenDesc {
+                            kind: DescKind::Regular(Arc::new(OpenRegular {
+                                file: SharedOwnedFile(f),
+                                path: actual,
+                                is_dir: false,
+                                offset: AtomicU64::new(0),
+                                dir_snap: spin::Mutex::new(None),
+                                dir_idx: AtomicUsize::new(0),
+                            })),
+                            status_flags: AtomicU32::new(O_RDONLY),
+                        }),
+                        cloexec: false,
+                    },
+                );
+            }
+            Err(e) => {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-run path={} error=stdin-open-{e}",
+                    job.exe_path
+                ));
+                proc_arc.current_vm().lock().retire_all(env);
+                return;
+            }
+        }
+    }
+    if let Some(ref op) = job.stdout_path {
+        let opts = OpenOptions {
+            access: FileAccess::ReadWrite,
+            create: true,
+            exclusive: false,
+            truncate: true,
+            directory: false,
+            follow_links: true,
+            permissions: CreationPermissions::from(NativePermissions {
+                read: true,
+                write: true,
+                execute: false,
+            }),
+        };
+        match open_with_overlay(backend, op, opts) {
+            Ok((f, actual)) => {
+                proc_arc.descs.lock().insert(
+                    1,
+                    DescSlot {
+                        open: Arc::new(OpenDesc {
+                            kind: DescKind::Regular(Arc::new(OpenRegular {
+                                file: SharedOwnedFile(f),
+                                path: actual,
+                                is_dir: false,
+                                offset: AtomicU64::new(0),
+                                dir_snap: spin::Mutex::new(None),
+                                dir_idx: AtomicUsize::new(0),
+                            })),
+                            status_flags: AtomicU32::new(O_RDWR),
+                        }),
+                        cloexec: false,
+                    },
+                );
+            }
+            Err(e) => {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-run path={} error=stdout-open-{e}",
+                    job.exe_path
+                ));
+                proc_arc.current_vm().lock().retire_all(env);
+                return;
+            }
+        }
+    }
+
+    PROCESSES.lock().insert(pid, proc_arc.clone());
+    install_handlers(linux_syscall_dispatch, lookup_kstack_for_syscall);
+
+    let orig_fs = read_fs_base();
+    let Some(main_slot) = alloc_thread_slot(pid, pid, 0, orig_fs, stack_lo, stack_hi, 0) else {
+        clear_handlers();
+        PROCESSES.lock().remove(&pid);
+        proc_arc.current_vm().lock().retire_all(env);
+        return;
+    };
+
+    // SAFETY: start_entry and user_sp are valid mapped ELF/stack addresses in this address space.
+    let exit_code = unsafe {
+        enter_entry(
+            start_entry,
+            user_sp,
+            0,
+            &THREAD_SLOTS[main_slot].enter_rsp,
+        )
+    };
+
+    proc_arc.exiting.store(true, Ordering::Release);
+    // Signal only descendants of this launched root process before tearing down.
+    let descendants: Vec<Arc<LinuxProcess>> = {
+        let map = PROCESSES.lock();
+        let mut owned_pids = vec![pid];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (&cid, p) in map.iter() {
+                if !owned_pids.contains(&cid) && owned_pids.contains(&p.ppid) {
+                    owned_pids.push(cid);
+                    changed = true;
+                }
+            }
+        }
+        owned_pids
+            .into_iter()
+            .filter(|&cid| cid != pid)
+            .filter_map(|cid| map.get(&cid).cloned())
+            .collect()
+    };
+    for p in &descendants {
+        p.exiting.store(true, Ordering::Release);
+        p.signal_vfork_done();
+        p.wake_child_waiters();
+    }
+    futex_wake_all();
+    wake_all_sleepers();
+    let drain_deadline = env.host.now_ns().saturating_add(2_000_000_000);
+    while env.host.now_ns() < drain_deadline {
+        let busy_workers = proc_arc.live_workers.load(Ordering::Acquire) > 0
+            || descendants.iter().any(|p| !p.exited.load(Ordering::Acquire));
+        if !busy_workers {
+            break;
+        }
+        futex_wake_all();
+        wake_all_sleepers();
+        if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+
+    let workers_left = proc_arc.live_workers.load(Ordering::Acquire);
+    let children_left = descendants
+        .iter()
+        .filter(|p| !p.exited.load(Ordering::Acquire))
+        .count();
+
+    free_thread_slot(main_slot);
+    if workers_left == 0 && children_left == 0 {
+        let mut map = PROCESSES.lock();
+        map.remove(&pid);
+        for d in &descendants {
+            map.remove(&d.pid);
+        }
+        if map.is_empty() {
+            clear_handlers();
+        }
+    }
+
+    stdout_buf.lock().flush("linux-stdout");
+    stderr_buf.lock().flush("linux-stderr");
+
+    proc_arc.exited.store(true, Ordering::Release);
+    proc_arc.close_all_descs();
+    if workers_left == 0 && children_left == 0 {
+        proc_arc.current_vm().lock().retire_all(env);
+    } else {
+        for slot in &THREAD_SLOTS {
+            if slot.active.load(Ordering::Acquire) && slot.pid.load(Ordering::Acquire) == pid {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: linux-teardown lingering tid={} last_nr={}",
+                    slot.tid.load(Ordering::Acquire),
+                    slot.last_nr.load(Ordering::Relaxed)
+                ));
+            }
+        }
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: linux-teardown retained-vm workers={workers_left} children={children_left}"
+        ));
+    }
+
+    let elapsed_us = env.host.now_ns().saturating_sub(start_ns) / 1000;
+    let final_code = proc_arc.exit_code.load(Ordering::Acquire);
+    let reported_code = if final_code != 0 { final_code } else { exit_code };
+    let syscalls = proc_arc.syscall_count.load(Ordering::Relaxed);
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: linux-run path={} exit={} elapsed_us={} syscalls={}",
+        job.exe_path, reported_code, elapsed_us, syscalls
+    ));
+}
+
+unsafe extern "C" fn run_linux_process_thread(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: ownership transferred from Box::into_raw in launch().
+    let job = unsafe { Box::from_raw(arg.cast::<LinuxLaunchJob>()) };
+    run_linux_process(*job);
+    LAUNCH_RUNNING.store(false, Ordering::Release);
+    ptr::null_mut()
+}
+
+pub(crate) fn launch(arguments: &[u8]) -> bool {
+    if !is_supported() {
+        crate::application_runtime::log_line(format_args!("AluminOS: linux-run error=arch-unsupported"));
+        return false;
+    }
+    if HOST_ENV.get().is_none() || BACKEND_PTR.load(Ordering::Acquire).is_null() {
+        crate::application_runtime::log_line(format_args!("AluminOS: linux-run error=not-installed"));
+        return false;
+    }
+    let mut tokens = Vec::new();
+    for part in arguments.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Ok(s) = core::str::from_utf8(part) else {
+            crate::application_runtime::log_line(format_args!("AluminOS: linux-run error=invalid-utf8"));
+            return false;
+        };
+        tokens.push(String::from(s));
+    }
+    let mut cwd = String::from("/");
+    let mut stdin_path = None;
+    let mut stdout_path = None;
+    let mut extra_env = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "--cwd" if i + 1 < tokens.len() => {
+                cwd = tokens[i + 1].clone();
+                i += 2;
+            }
+            "--stdin" if i + 1 < tokens.len() => {
+                stdin_path = Some(tokens[i + 1].clone());
+                i += 2;
+            }
+            "--stdout" if i + 1 < tokens.len() => {
+                stdout_path = Some(tokens[i + 1].clone());
+                i += 2;
+            }
+            "--env" if i + 1 < tokens.len() => {
+                extra_env.push(tokens[i + 1].clone());
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    if i >= tokens.len() {
+        crate::application_runtime::log_line(format_args!("AluminOS: linux-run error=missing-exe"));
+        return false;
+    }
+    let exe_path = tokens[i].clone();
+    let args = tokens[i + 1..].to_vec();
+
+    if LAUNCH_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: linux-run path={exe_path} error=busy"
+        ));
+        return false;
+    }
+
+    let raw_job = Box::into_raw(Box::new(LinuxLaunchJob {
+        exe_path: exe_path.clone(),
+        args,
+        cwd,
+        stdin_path,
+        stdout_path,
+        extra_env,
+    }));
+    let mut handle = ptr::null_mut();
+    let status = crate::browser_guest::with_win64_launch_migratable(
+        linux_allowed_mask(),
+        0,
+        || unsafe {
+            aluminos_libc_thread_create(
+                LINUX_KERNEL_THREAD_STACK_BYTES,
+                run_linux_process_thread,
+                raw_job.cast(),
+                &mut handle,
+            )
+        },
+    );
+    if status != 0 {
+        unsafe { drop(Box::from_raw(raw_job)) };
+        LAUNCH_RUNNING.store(false, Ordering::Release);
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: linux-run path={exe_path} error=spawn-failed status={status}"
+        ));
+        return false;
+    }
+    unsafe {
+        let _ = pthread_detach(handle);
+    }
+    true
+}

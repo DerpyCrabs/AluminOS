@@ -721,6 +721,7 @@ fn setup(boot: Boot) -> Started {
         executable_path:b"/bin/Ladybird",hostname:b"aluminos",clock_ticks_per_second:CLOCK_TICKS_PER_SECOND,physical_pages}));
     require(RUNTIME.install(runtime));
     crate::win64_runtime::install(host, frames, backend);
+    crate::linux_runtime::install(host, frames, backend);
 
     crate::application_runtime::log_line(format_args!("AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles"));
     // Initial task is already executing, but cannot invoke libc until registry
@@ -937,6 +938,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             native_failure(format_args!("system-shutdown requested"));
             if crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() { crate::deadline_trace::report(native_failure); }
             crate::win64_runtime::join_shutdown(services().unwrap().host);
+            crate::linux_runtime::join_shutdown(services().unwrap().host);
             unsafe {
                 unsafe extern "C" {fn aluminos_camera_join();}
                 aluminos_camera_join();
@@ -1178,6 +1180,7 @@ pub unsafe fn run(
         require(host.dispatch());
         if !crate::desktop_window::scanout_exclusive()
             && !crate::win64_runtime::is_running()
+            && !crate::linux_runtime::is_running()
             && crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some())
         {
             crate::acpi_guest::power_reading(host);
@@ -1227,7 +1230,8 @@ pub unsafe fn run(
             // when quiescent so P-core CPU 0 stays in deep Package C8/C10.
             let now_ns = host.now_ns();
             let win64_or_excl = crate::desktop_window::scanout_exclusive()
-                || crate::win64_runtime::status_summary().0;
+                || crate::win64_runtime::status_summary().0
+                || crate::linux_runtime::is_running();
             let next_deadline = if let Some(poll_ns) = wifi
                 .as_ref()
                 .and_then(|device| device.poll_interval_ns(now_ns, win64_or_excl))

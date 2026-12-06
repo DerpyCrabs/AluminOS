@@ -194,9 +194,16 @@ impl Active {
             return Ok(Err("reservation geometry"));
         }
         if self._tables.is_none() { return Err("reservation mapping owner poisoned"); }
-        let span = match self.owned_ranges.reserve_exact(address, bytes) {
-            Ok(span) => span,
-            Err(error) => return Ok(Err(error)),
+        let span = if address < WINDOW_START {
+            match self.low_owned_ranges.reserve_exact(address, bytes) {
+                Ok(span) => span,
+                Err(error) => return Ok(Err(error)),
+            }
+        } else {
+            match self.owned_ranges.reserve_exact(address, bytes) {
+                Ok(span) => span,
+                Err(error) => return Ok(Err(error)),
+            }
         };
         let range = VirtRange::new(VirtAddr::new(span.start()), bytes).map_err(|_| "reservation range")?;
         if !self._tables.as_ref().ok_or("reservation tables absent")?.intentions_vacant(range)
@@ -382,7 +389,11 @@ impl Active {
             .map_err(|_| "reservation retirement inspection")? {
             return Err("retired reservation not vacant");
         }
-        let _remembered = self.owned_ranges.release(owner.span)?;
+        let _remembered = if owner.span.start() < WINDOW_START {
+            self.low_owned_ranges.release(owner.span)?
+        } else {
+            self.owned_ranges.release(owner.span)?
+        };
         Ok(RetiredReservation { committed: owner.committed })
     }
 }

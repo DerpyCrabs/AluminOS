@@ -555,3 +555,8 @@ version = 1
 "kernel/src/usb_storage_probe.rs" = 7
 "tests/desktop-ux/fixtures/native_usb_audio.rs" = 5
 "toolchains/mesa/compile_guard.rs" = 5
+
+# Flat-space Linux x86_64 ELF64 personality: CPL0 LSTAR trampoline and syscall bridge.
+"arch/aarch64/linux_syscall.rs" = 3
+"arch/x86_64/linux_syscall.rs" = 15
+"kernel/src/linux_runtime.rs" = 50

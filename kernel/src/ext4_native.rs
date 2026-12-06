@@ -2272,6 +2272,8 @@ impl<'c, 'h> File<'c, 'h> {
         }
         if !cached.has_dirty
             && rel == 0
+            && cached.logical_size.is_some()
+            && folio_want > 0
             && output.len() >= folio_want
             && output.len() <= crate::file_cache::FOLIO_BYTES
         {
@@ -2279,7 +2281,9 @@ impl<'c, 'h> File<'c, 'h> {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
             let (final_len, can_cache_clean) =
                 crate::file_cache::finish_read_miss(key, offset, output, got, cached.generation);
-            if can_cache_clean && final_len > 0 && final_len <= crate::file_cache::FOLIO_BYTES {
+            let complete_folio =
+                final_len == crate::file_cache::FOLIO_BYTES || got < output.len();
+            if can_cache_clean && complete_folio && final_len > 0 && final_len <= crate::file_cache::FOLIO_BYTES {
                 let page_backed = crate::folio_pool::FolioClass::for_len(final_len)
                     .and_then(|class| crate::folio_pool::alloc_for_dma(class))
                     .and_then(|mut fb| {

@@ -137,6 +137,11 @@ fn gdt(cs: u16, tss: u64) -> Result<[u64; GDT_ENTRIES], Error> {
     let mut result = [0; GDT_ENTRIES];
     // Preserve the selector number so bootstrap IDT gates work under both GDTs.
     result[(cs / 8) as usize] = CODE_DESCRIPTOR;
+    // Populate cs+8 with a flat CPL0 data descriptor so IA32_STAR[47:32]=cs
+    // yields valid CS and SS selectors across SYSCALL and subsequent IRETQ.
+    if cs + 8 < DATA {
+        result[(cs / 8 + 1) as usize] = DATA_DESCRIPTOR;
+    }
     result[(DATA / 8) as usize] = DATA_DESCRIPTOR;
     result[(TSS_SELECTOR / 8) as usize] =
         103 | ((tss & 0xffffff) << 16) | (0x89 << 40) | (((tss >> 24) & 255) << 56);

@@ -1234,7 +1234,12 @@ pub(crate) mod native {
             offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess, cpu_mask: u64) -> Result<()> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
-            self.active.protect_reservation_masked(owner, offset, bytes, access, cpu_mask).map_err(|_| HostError::Denied)
+            self.active.protect_reservation_masked(owner, offset, bytes, access, cpu_mask).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("protect-reserved error={error:?} off={offset:#x} bytes={bytes:#x} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("protect-reserved error={error:?} off={offset:#x} bytes={bytes:#x} tables={used}/{cap}"));
+                HostError::Denied
+            })
         }
         pub fn protect_reserved_dynamic(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess, cpu_mask: &'static core::sync::atomic::AtomicU64) -> Result<()> {

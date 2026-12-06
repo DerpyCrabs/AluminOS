@@ -22,7 +22,7 @@ pub(super) fn overlaps_window(range: VirtRange) -> bool {
 mod bounds;
 use bounds::CHUNK_PAGES;
 pub use bounds::MAX_PAGES;
-pub(super) use bounds::{WINDOW_START, WINDOW_END};
+pub(super) use bounds::{LOW_WINDOW_END, LOW_WINDOW_START, WINDOW_END, WINDOW_START};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,

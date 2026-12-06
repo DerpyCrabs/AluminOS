@@ -41,7 +41,7 @@ struct Cpu {
     tlb_ack: AtomicU64,
     root: AtomicU64,
     nmi: AtomicU64,
-    _reserved: u64,
+    linux_scratch_rsp: u64,
     index: AtomicU64,
     nmi_sp: AtomicU64,
     fault_address: AtomicU64,
@@ -54,6 +54,7 @@ struct Cpu {
     work_done: AtomicU64,
     service_delivered: [AtomicU64; 64],
     base_reads: AtomicBool,
+    linux_entry_sp: AtomicU64,
 }
 impl Cpu {
     const fn new() -> Self {
@@ -71,7 +72,7 @@ impl Cpu {
             tlb_ack: AtomicU64::new(0),
             root: AtomicU64::new(0),
             nmi: AtomicU64::new(0),
-            _reserved: 0,
+            linux_scratch_rsp: 0,
             index: AtomicU64::new(0),
             nmi_sp: AtomicU64::new(0),
             fault_address: AtomicU64::new(0),
@@ -84,6 +85,7 @@ impl Cpu {
             work_done: AtomicU64::new(0),
             service_delivered: [const { AtomicU64::new(0) }; 64],
             base_reads: AtomicBool::new(false),
+            linux_entry_sp: AtomicU64::new(0),
         }
     }
 }
@@ -186,6 +188,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Cpu, tlb_ack) == 80);
     assert!(core::mem::offset_of!(Cpu, root) == 88);
     assert!(core::mem::offset_of!(Cpu, nmi) == 96);
+    assert!(core::mem::offset_of!(Cpu, linux_scratch_rsp) == 104);
     assert!(core::mem::offset_of!(Cpu, index) == 112);
     assert!(core::mem::offset_of!(Cpu, nmi_sp) == 120);
     assert!(core::mem::offset_of!(Cpu, fault_address) == 128);
@@ -194,7 +197,8 @@ const _: () = {
     assert!(core::mem::offset_of!(Cpu, fault_status) == 152);
     assert!(core::mem::offset_of!(Cpu, mapping_wait) == 160);
     assert!(core::mem::offset_of!(Cpu, nmi_wait) == 168);
-    assert!(core::mem::offset_of!(Cpu, service_delivered) == 192);
+        assert!(core::mem::offset_of!(Cpu, service_delivered) == 192);
+    assert!(core::mem::offset_of!(Cpu, linux_entry_sp) == 712);
 };
 // No TLS or Rust runs until a private permanent stack is selected. Limine's
 // extra_argument is at24 in limine0.6.5; RDI is its genuine retained MpInfo.
@@ -633,6 +637,7 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             );
         }
         CPUS[cpu].ready.store(1, Ordering::Release);
+        CPUS[cpu].linux_entry_sp.store(super::linux_syscall::init_cpu(cpu, cs), Ordering::Release);
         super::irq_local::admit(cpu).map_err(|_| "local token admission")?;
         asm!("sti", options(nostack));
     }

@@ -5,6 +5,7 @@ pub mod cxx_image;
 pub mod personality_tls;
 pub mod dma;
 pub mod win64;
+pub mod linux_syscall;
 #[allow(dead_code)]
 pub mod vmx;
 pub mod boot_state;

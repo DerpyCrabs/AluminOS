@@ -2,6 +2,7 @@
 /// Representational ceiling; online CPU count is discovered separately.
 pub(crate) const CPU_CAPACITY: usize = 64;
 pub mod win64;
+pub mod linux_syscall;
 #[allow(dead_code)]
 pub mod vmx;
 pub mod dma;
