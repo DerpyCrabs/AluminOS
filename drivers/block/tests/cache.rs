@@ -317,7 +317,7 @@ fn cache_charges_capacity_and_rejects_oversized_backing_without_losing_read(){
 #[test]
 fn independent_reads_fill_the_queue_and_retire_out_of_order(){
     let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;s.borrow_mut().delay=1;
-    assert_eq!(c.queue_depth(),1);assert_eq!(c.read_queue_depth(),4);
+    assert_eq!(c.queue_depth(),4);assert_eq!(c.read_queue_depth(),4);
     for sector in 0..4 {s.borrow_mut().volatile[sector*512..(sector+1)*512].fill(sector as u8);c.try_read(sector as u64,1).unwrap();}
     assert_eq!(c.try_read(8,1),Err(Error::Busy));
     // Overlapping write is still rejected (WAR), while non-overlapping write is allowed concurrently.
@@ -666,4 +666,28 @@ fn cache_with_direct_allocator_automatically_uses_zero_copy_on_page_aligned_read
     assert!(!data.is_page_backed());
     assert_eq!(cache.stats().direct_dma_reads, 1);
     assert_eq!(cache.stats().device_reads, 2);
+}
+
+#[test]
+fn multi_write_pipelining_uses_device_queue_depth_and_guards_overlap() {
+    let (mut c, s) = setup();
+    s.borrow_mut().depth = 4;
+    assert_eq!(c.queue_depth(), 4);
+    for i in 0..4u64 {
+        c.try_write(i * 2, &[i as u8 + 1; 512]).unwrap();
+    }
+    // Queue full at depth 4; overlapping sector also rejected.
+    assert_eq!(c.try_write(16, &[9; 512]), Err(Error::Busy));
+    assert_eq!(complete(&mut c), Ok(Completion::Write { sector: 0, sectors: 1 }));
+    // Slot freed, but overlapping sector 2 is still pending.
+    assert_eq!(c.try_write(2, &[7; 512]), Err(Error::Busy));
+    for i in 1..4u64 {
+        assert_eq!(complete(&mut c), Ok(Completion::Write { sector: i * 2, sectors: 1 }));
+    }
+    c.try_flush().unwrap();
+    assert_eq!(complete(&mut c), Ok(Completion::Flush));
+    for i in 0..4u64 {
+        assert_eq!(s.borrow().stable[(i * 2) as usize * 512], i as u8 + 1);
+    }
+    assert!(c.into_inner().is_ok());
 }

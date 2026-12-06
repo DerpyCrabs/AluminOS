@@ -386,16 +386,67 @@ impl WindowManager {
         if native_id != 0 && self.hwnd_for_native(native_id).is_some() {
             return None;
         }
-        let class = match class.into() {
-            ClassId::Name(n) => self.class_by_name(n),
-            ClassId::Atom(a) => self.class_by_atom(a),
-        }?;
+        let class_info: Option<(String, u64)> = match class.into() {
+            ClassId::Name(n) => self
+                .class_by_name(n)
+                .map(|c| (c.name.clone(), c.wnd_proc))
+                .or_else(|| {
+                    const BUILTIN_CLASSES: &[&str] = &[
+                        "STATIC",
+                        "BUTTON",
+                        "EDIT",
+                        "LISTBOX",
+                        "COMBOBOX",
+                        "SCROLLBAR",
+                        "MDICLIENT",
+                        "#32770",
+                        "#32768",
+                        "#32769",
+                        "#32771",
+                        "#32772",
+                        "msctls_progress32",
+                        "msctls_statusbar32",
+                        "msctls_trackbar32",
+                        "msctls_updown32",
+                        "SysListView32",
+                        "SysTreeView32",
+                        "SysTabControl32",
+                        "SysHeader32",
+                        "SysLink",
+                        "ToolbarWindow32",
+                        "tooltips_class32",
+                        "ReBarWindow32",
+                        "ComboBoxEx32",
+                        "RichEdit20W",
+                        "RichEdit20A",
+                        "RICHEDIT50W",
+                    ];
+                    BUILTIN_CLASSES
+                        .iter()
+                        .find(|b| b.eq_ignore_ascii_case(n))
+                        .map(|_| (String::from(n), 0))
+                }),
+            ClassId::Atom(a) => self
+                .class_by_atom(a)
+                .map(|c| (c.name.clone(), c.wnd_proc))
+                .or_else(|| {
+                    match a {
+                        0x8000 => Some((String::from("#32768"), 0)),
+                        0x8001 => Some((String::from("#32769"), 0)),
+                        0x8002 => Some((String::from("#32770"), 0)),
+                        0x8003 => Some((String::from("#32771"), 0)),
+                        0x8004 => Some((String::from("#32772"), 0)),
+                        _ => None,
+                    }
+                }),
+        };
+        let (class_name, wnd_proc) = class_info?;
         let hwnd = self.next_hwnd;
         let window = WindowState {
             hwnd,
             native_id,
-            class_name: class.name.clone(),
-            wnd_proc: class.wnd_proc,
+            class_name,
+            wnd_proc,
             title: title.into(),
             x,
             y,

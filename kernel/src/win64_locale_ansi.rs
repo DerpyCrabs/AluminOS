@@ -2,7 +2,7 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{
+use crate::win64_extended::{
     GetLocaleInfoW, WSASetLastError, copy, fail, get, put, read_bytes, recvfrom, sendto, wide,
     write_ansi, write_text,
 };

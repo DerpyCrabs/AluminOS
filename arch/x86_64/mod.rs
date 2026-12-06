@@ -175,6 +175,15 @@ pub(crate) fn diag_power_telemetry() -> (u32, u32, u8, u32, char, u32, u32) {
         None => (0, 0, 0, 0, hwp, max_mhz, avg_mhz),
     }
 }
+pub(crate) fn diag_power_domains() -> (u32, u32, u32, u8, u64, u64, u64) {
+    package_energy::diag_domains().unwrap_or((0, 0, 0, 0, 0, 0, 0))
+}
+pub(crate) fn diag_tier_summary() -> (u32, u32, u32, u8, u8, u8) {
+    hwp::diag_tier_summary()
+}
+pub(crate) fn diag_cpu_timers() -> [u64; 16] {
+    core::array::from_fn(|cpu| smp::irq_counts(cpu).0)
+}
 pub(crate) fn diag_stall_arch(now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
     let (tlb_busy, tlb_epoch, tlb_unacked) = shootdown::diag_state();
     let (lazy_mask, timers) = smp::diag_smp();

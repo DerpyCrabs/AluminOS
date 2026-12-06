@@ -3,46 +3,136 @@
 //! boundary. Cold sessions validate disk authority, and mutations clear the
 //! admitted epoch before I/O. FIFO eviction bounds retained allocation.
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use aluminos_block::ReadBuffer;
 use crate::Inode;
-const LIMIT:usize=128;
+const LIMIT: usize = 4096;
 #[derive(Default)]
-pub(crate) struct LookupCache { entries:Vec<(u32,Vec<u8>,Option<u32>)>, inodes:Vec<Inode>, authority:Option<ReadBuffer> }
+pub(crate) struct LookupCache {
+    entries: BTreeMap<u32, BTreeMap<Vec<u8>, Option<u32>>>,
+    entry_count: usize,
+    entry_order: VecDeque<(u32, Vec<u8>)>,
+    inodes: BTreeMap<u32, Inode>,
+    inode_order: VecDeque<u32>,
+    authority: Option<ReadBuffer>,
+}
 impl LookupCache {
-    pub fn clear(&mut self){self.entries.clear();self.inodes.clear();self.authority=None;}
-    pub fn authority(&mut self,superblock:&[u8])->Result<(),crate::Error>{
-        if let Some(authority)=&self.authority {
-            if authority.as_ref()!=superblock{return Err(crate::Error::Corrupt)}
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entry_count = 0;
+        self.entry_order.clear();
+        self.inodes.clear();
+        self.inode_order.clear();
+        self.authority = None;
+    }
+    /// Targeted invalidation for a single directory entry mutation (create/symlink/unlink):
+    /// clears admission authority (superblock counters change), removes the mutated
+    /// `(parent, name)` entry and the modified `parent` inode, while retaining all
+    /// unaffected ancestor directories and sibling entries.
+    pub fn invalidate_entry(&mut self, parent: u32, name: &[u8]) {
+        self.authority = None;
+        self.inodes.remove(&parent);
+        let mut empty = false;
+        if let Some(dir) = self.entries.get_mut(&parent) {
+            if let Some(removed) = dir.remove(name) {
+                self.entry_count = self.entry_count.saturating_sub(1);
+                if let Some(target) = removed {
+                    self.inodes.remove(&target);
+                }
+            }
+            empty = dir.is_empty();
+        }
+        if empty {
+            self.entries.remove(&parent);
+        }
+    }
+    /// Targeted invalidation for a regular-file data write: clears admission authority
+    /// and the written inode while retaining all cached directory entries and other inodes.
+    pub fn invalidate_inode(&mut self, inode: u32) {
+        self.authority = None;
+        self.inodes.remove(&inode);
+    }
+    pub fn authority(&mut self, superblock: &[u8]) -> Result<(), crate::Error> {
+        if let Some(authority) = &self.authority {
+            if authority.as_ref() != superblock {
+                return Err(crate::Error::Corrupt);
+            }
         } else {
             // Optional cache ownership uses the same fallible immutable backing
             // as completed reads. Failure leaves ordinary disk lookup available.
-            let mut bytes=Vec::new();
-            if bytes.try_reserve_exact(superblock.len()).is_ok(){
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(superblock.len()).is_ok() {
                 bytes.extend_from_slice(superblock);
-                let mut owner=ReadBuffer::from(bytes);
-                if let Ok(shared)=owner.share(){self.authority=Some(shared);}
+                let mut owner = ReadBuffer::from(bytes);
+                if let Ok(shared) = owner.share() {
+                    self.authority = Some(shared);
+                }
             }
         }
         Ok(())
     }
-    pub fn initial(&self,number:u32)->Option<(Inode,ReadBuffer)>{
-        let authority=self.authority.as_ref()?;
-        let inode=self.inode(number)?;
-        Some((inode,authority.clone()))
+    pub fn initial(&self, number: u32) -> Option<(Inode, ReadBuffer)> {
+        let authority = self.authority.as_ref()?;
+        let inode = self.inode(number)?;
+        Some((inode, authority.clone()))
     }
-    pub fn get(&self,parent:u32,name:&[u8])->Option<Option<u32>>{self.entries.iter().find(|e|e.0==parent&&e.1==name).map(|e|e.2)}
-    pub fn insert(&mut self,parent:u32,name:&[u8],target:Option<u32>){
-        if name.len()>255||self.get(parent,name).is_some(){return}
-        let mut key=Vec::new();if key.try_reserve_exact(name.len()).is_err(){return}key.extend_from_slice(name);
-        if self.entries.len()==LIMIT{self.entries.remove(0);}
-        if self.entries.try_reserve_exact(1).is_ok(){self.entries.push((parent,key,target));}
+    pub fn get(&self, parent: u32, name: &[u8]) -> Option<Option<u32>> {
+        self.entries.get(&parent)?.get(name).copied()
     }
-    pub fn inode(&self,number:u32)->Option<Inode>{self.inodes.iter().find(|i|i.number==number).cloned()}
-    pub fn remember(&mut self,inode:&Inode){
-        if self.inode(inode.number).is_some(){return}
-        if self.inodes.len()==LIMIT{self.inodes.remove(0);}
-        if self.inodes.try_reserve_exact(1).is_ok(){self.inodes.push(inode.clone());}
+    pub fn insert(&mut self, parent: u32, name: &[u8], target: Option<u32>) {
+        if name.len() > 255 || self.get(parent, name).is_some() {
+            return;
+        }
+        let mut key = Vec::new();
+        if key.try_reserve_exact(name.len()).is_err() {
+            return;
+        }
+        key.extend_from_slice(name);
+        while self.entry_count >= LIMIT {
+            let Some((old_parent, old_name)) = self.entry_order.pop_front() else {
+                self.entries.clear();
+                self.entry_count = 0;
+                break;
+            };
+            let mut empty = false;
+            if let Some(dir) = self.entries.get_mut(&old_parent) {
+                if dir.remove(old_name.as_slice()).is_some() {
+                    self.entry_count = self.entry_count.saturating_sub(1);
+                }
+                empty = dir.is_empty();
+            }
+            if empty {
+                self.entries.remove(&old_parent);
+            }
+        }
+        if self.entry_order.try_reserve(1).is_ok() {
+            let order_key = key.clone();
+            self.entry_order.push_back((parent, order_key));
+            self.entries.entry(parent).or_default().insert(key, target);
+            self.entry_count += 1;
+        }
+    }
+    pub fn inode(&self, number: u32) -> Option<Inode> {
+        self.inodes.get(&number).cloned()
+    }
+    pub fn remember(&mut self, inode: &Inode) {
+        if self.inodes.contains_key(&inode.number) {
+            return;
+        }
+        while self.inodes.len() >= LIMIT {
+            let Some(oldest) = self.inode_order.pop_front() else {
+                self.inodes.clear();
+                break;
+            };
+            self.inodes.remove(&oldest);
+        }
+        if self.inode_order.try_reserve(1).is_ok() {
+            self.inode_order.push_back(inode.number);
+            self.inodes.insert(inode.number, inode.clone());
+        }
     }
 }
 
@@ -91,8 +181,27 @@ mod tests {
     fn bounded_fifo_eviction(){
         let mut c=LookupCache::default();
         for parent in 0..=LIMIT as u32{c.insert(parent,b"name",Some(12));}
-        assert_eq!(c.entries.len(),LIMIT);
+        assert_eq!(c.entry_count,LIMIT);
         assert_eq!(c.get(0,b"name"),None);
         assert_eq!(c.get(LIMIT as u32,b"name"),Some(Some(12)));
+    }
+    #[test]
+    fn targeted_invalidation_preserves_ancestors_and_clears_authority(){
+        let mut c=LookupCache::default();
+        c.authority(b"epoch-1").unwrap();
+        c.insert(2,b"home",Some(10));
+        c.insert(10,b"d0",Some(20));
+        c.insert(20,b"f0",None);
+        c.insert(20,b"f1",Some(31));
+        c.invalidate_entry(20,b"f0");
+        assert!(c.authority.is_none());
+        assert_eq!(c.get(20,b"f0"),None);
+        assert_eq!(c.get(20,b"f1"),Some(Some(31)));
+        assert_eq!(c.get(2,b"home"),Some(Some(10)));
+        assert_eq!(c.get(10,b"d0"),Some(Some(20)));
+        c.authority(b"epoch-2").unwrap();
+        c.invalidate_inode(31);
+        assert!(c.authority.is_none());
+        assert_eq!(c.get(20,b"f1"),Some(Some(31)));
     }
 }

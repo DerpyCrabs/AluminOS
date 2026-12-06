@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{copy, get, kernel, put, read_bytes, wide, write_text};
+use crate::win64_extended::{copy, get, kernel, put, read_bytes, wide, write_text};
 use crate::win64_runtime::cp2077 as rt;
 
 const S_OK: i32 = 0;
@@ -493,8 +493,8 @@ fn DWriteCreateFactory(_factory_type: u32, riid: u64, out_factory: u64) -> i32 {
     }
     let hr = check_qi(obj, riid, out_factory, &[IID_IDWRITE_FACTORY]);
     if hr != S_OK {
-        put(out_factory, obj);
-        return S_OK;
+        put(out_factory, 0u64);
+        return hr;
     }
     S_OK
 }

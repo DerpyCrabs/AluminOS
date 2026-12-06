@@ -2,6 +2,9 @@ pub const TEB_TLS_EXPANSION_OFFSET: u64 = 0x1780;
 pub const TEB_HOME_CPU_OFFSET: u64 = 0x1880;
 pub const TEB_HEAP_CACHE_OFFSET: u64 = 0x1888;
 pub const TEB_HEAP_CLASSES: usize = 32;
+pub const TEB_FLS_SLOTS: usize = 128;
+pub const TEB_FLS_SLOT_GENS_OFFSET: u64 = 0x19A0;
+pub const TEB_FLS_SLOTS_OFFSET: u64 = 0x1BA0;
 pub const TLS_TOTAL_SLOTS: usize = 64 + 1024;
 
 #[repr(C)]
@@ -48,6 +51,9 @@ pub struct Teb {
     pub home_cpu: u32,
     _pad_1884: u32,
     pub heap_cache: TebHeapCache,
+    _pad_1998: [u8; 8],
+    pub fls_slot_gens: [u32; TEB_FLS_SLOTS],
+    pub fls_slots: [u64; TEB_FLS_SLOTS],
 }
 const _: () = {
     assert!(core::mem::offset_of!(Teb, exception_list) == 0);
@@ -68,6 +74,8 @@ const _: () = {
     assert!(core::mem::offset_of!(Teb, tls_expansion_slots) == TEB_TLS_EXPANSION_OFFSET as usize);
     assert!(core::mem::offset_of!(Teb, home_cpu) == TEB_HOME_CPU_OFFSET as usize);
     assert!(core::mem::offset_of!(Teb, heap_cache) == TEB_HEAP_CACHE_OFFSET as usize);
+    assert!(core::mem::offset_of!(Teb, fls_slot_gens) == TEB_FLS_SLOT_GENS_OFFSET as usize);
+    assert!(core::mem::offset_of!(Teb, fls_slots) == TEB_FLS_SLOTS_OFFSET as usize);
     assert!(core::mem::size_of::<TebHeapCache>() == 272);
     assert!(core::mem::size_of::<Teb>() == 8192);
 };
@@ -104,6 +112,9 @@ impl Teb {
             home_cpu: u32::MAX,
             _pad_1884: 0,
             heap_cache: TebHeapCache::zeroed(),
+            _pad_1998: [0; 8],
+            fls_slot_gens: [0; TEB_FLS_SLOTS],
+            fls_slots: [0; TEB_FLS_SLOTS],
         }
     }
 }

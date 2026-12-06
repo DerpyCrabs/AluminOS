@@ -112,6 +112,12 @@ pub fn is_cp2077_builtin_dll(dll: &str) -> bool {
         "credui",
         "winspool",
         "comdlg32",
+        "imagehlp",
+        "comctl32",
+        "msimg32",
+        "opengl32",
+        "usp10",
+        "msdmo",
     ]
     .iter()
     .any(|candidate| stem.eq_ignore_ascii_case(candidate))
@@ -121,9 +127,9 @@ macro_rules! exports {
     ($($dll:literal => [$($api:ident $(= $ordinal:literal)?),* $(,)?]),* $(,)?) => {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum Cp2077Api { $($($api,)*)* }
+        pub enum ExtendedWin32Api { $($($api,)*)* }
 
-        impl Cp2077Api {
+        impl ExtendedWin32Api {
             pub fn lookup(dll: &str, name: &str) -> Option<Self> {
                 let stem = canonical_system_dll(dll);
                 if stem.eq_ignore_ascii_case("kernel32") && name == "RtlCompareMemory" {
@@ -187,6 +193,13 @@ macro_rules! exports {
 
             pub fn lookup_ordinal(dll: &str, ordinal: u16) -> Option<Self> {
                 let stem = canonical_system_dll(dll);
+                if stem.eq_ignore_ascii_case("ws2_32") {
+                    match ordinal {
+                        1141 => return Some(Self::AcceptEx),
+                        1142 => return Some(Self::GetAcceptExSockaddrs),
+                        _ => {}
+                    }
+                }
                 $($($(if ordinal == $ordinal && stem.eq_ignore_ascii_case($dll) {
                     return Some(Self::$api);
                 })?)*)*
@@ -220,12 +233,19 @@ exports! {
         CreateThreadpoolWait,
         CreateThreadpoolWork,
         CreateWaitableTimerA,
+        CreateWaitableTimerW,
+        ChangeTimerQueueTimer,
         DeleteFiber,
+        DeleteTimerQueueTimer,
+        QueryDepthSList,
+        Wow64DisableWow64FsRedirection,
+        Wow64RevertWow64FsRedirection,
         DisableThreadLibraryCalls,
         ExpandEnvironmentStringsA,
         FindFirstFileW,
         FlsFree,
         FlsGetValue,
+        FlsGetValue2,
         FlushInstructionCache,
         FlushProcessWriteBuffers,
         FreeEnvironmentStringsA,
@@ -498,6 +518,27 @@ exports! {
         CallNamedPipeA,
         EnumResourceLanguagesA,
         SetSystemTime,
+        CreateJobObjectA,
+        DebugActiveProcess,
+        DebugActiveProcessStop,
+        DeleteFileTransactedW,
+        EnumResourceNamesW,
+        FoldStringW,
+        GetBinaryTypeW,
+        GetDriveTypeA,
+        GetLogicalDriveStringsA,
+        GetPrivateProfileStringA,
+        GetPrivateProfileStringW,
+        GetTempFileNameA,
+        GetVolumeNameForVolumeMountPointW,
+        IsBadWritePtr,
+        Module32First,
+        Module32Next,
+        MoveFileTransactedW,
+        MulDiv,
+        ReplaceFileW,
+        SetFileAttributesA,
+        SetSystemPowerState,
     ],
     "user32" => [
         EnumDisplayDevicesA,
@@ -513,6 +554,7 @@ exports! {
         WaitForInputIdle,
         BeginPaint,
         CallWindowProcW,
+        CharLowerBuffW,
         CloseClipboard,
         CopyRect,
         DisableProcessWindowsGhosting,
@@ -544,6 +586,8 @@ exports! {
         ValidateRect,
         GetThreadDpiAwarenessContext,
         AreDpiAwarenessContextsEqual,
+        IsValidDpiAwarenessContext,
+        GetAwarenessFromDpiAwarenessContext,
         GetSystemMetricsForDpi,
         GetDpiForWindow,
         EnableNonClientDpiScaling,
@@ -668,6 +712,78 @@ exports! {
         UpdateLayeredWindow,
         WindowFromPoint,
         wsprintfW,
+        AllowSetForegroundWindow,
+        AttachThreadInput,
+        ChangeDisplaySettingsExA,
+        CheckMenuItem,
+        CreateDialogIndirectParamA,
+        CreateIconFromResource,
+        CreateIconFromResourceEx,
+        CreatePopupMenu,
+        DeleteMenu,
+        DestroyCursor,
+        DestroyMenu,
+        DialogBoxIndirectParamA,
+        DialogBoxIndirectParamW,
+        DialogBoxParamA,
+        DisplayConfigSetDeviceInfo,
+        DrawTextW,
+        EnableMenuItem,
+        EndDialog,
+        EnumClipboardFormats,
+        EnumDesktopWindows,
+        ExitWindowsEx,
+        GetClassInfoExW,
+        GetClassLongPtrA,
+        GetClassNameA,
+        GetClipCursor,
+        GetClipboardFormatNameA,
+        GetDlgItemInt,
+        GetMenuItemInfoW,
+        GetRawInputBuffer,
+        GetShellWindow,
+        GetWindowInfo,
+        GetWindowTextLengthA,
+        InitializeTouchInjection,
+        InjectTouchInput,
+        InsertMenuW,
+        IsProcessDPIAware,
+        IsWindowUnicode,
+        IsZoomed,
+        MapDialogRect,
+        MapVirtualKeyA,
+        MapVirtualKeyExA,
+        OpenDesktopA,
+        PostThreadMessageA,
+        PostThreadMessageW,
+        RegisterWindowMessageA,
+        SendMessageA,
+        SendMessageTimeoutA,
+        SendNotifyMessageA,
+        SetActiveWindow,
+        SetClassLongPtrA,
+        SetDlgItemInt,
+        SetDlgItemTextA,
+        SetLayeredWindowAttributes,
+        SetWindowRgn,
+        ToUnicode,
+        UnionRect,
+        VkKeyScanExA,
+        VkKeyScanExW,
+        keybd_event,
+        CopyIcon,
+        CopyImage,
+        DrawIconEx,
+        FindWindowA,
+        FlashWindow,
+        GetCursor,
+        GetPointerInfo,
+        LoadImageA,
+        RegisterDeviceNotificationA,
+        SetCoalescableTimer,
+        SetWindowLongA,
+        ShutdownBlockReasonCreate,
+        WindowFromDC,
     ],
     "gdi32" => [
         AbortDoc,
@@ -735,20 +851,49 @@ exports! {
         StrokePath,
         SwapBuffers,
         WidenPath,
+        AddFontMemResourceEx,
+        CombineRgn,
+        CreateFontW,
+        DescribePixelFormat,
+        GetBitmapBits,
+        GetPixelFormat,
+        GetTextExtentPoint32A,
+        GetTextExtentPoint32W,
+        RemoveFontMemResourceEx,
+        TextOutW,
+        AddFontResourceA,
+        AddFontResourceExA,
+        CreateFontA,
+        EnumFontFamiliesExA,
+        ExtTextOutA,
+        GetCharABCWidthsW,
+        GetViewportOrgEx,
+        Polyline,
+        RemoveFontResourceA,
+        SetDCBrushColor,
+        SetRectRgn,
+        SetViewportOrgEx,
     ],
     "shell32" => [
         CommandLineToArgvW,
+        DragAcceptFiles,
+        DragFinish,
+        DragQueryFileA,
         DragQueryFileW,
+        ExtractIconExA,
         GetCurrentProcessExplicitAppUserModelID,
-        ILCreateFromPathW,
-        ILFree,
+        ILCreateFromPathW = 190,
+        ILFree = 155,
+        IsUserAnAdmin = 680,
         SHAddToRecentDocs,
+        SHAppBarMessage,
         SHChangeNotify,
         SHCreateItemFromParsingName,
         SHGetFileInfoW,
         SHGetFolderPathW,
         SHGetKnownFolderItem,
         SHGetKnownFolderPath,
+        SHGetMalloc,
         SHGetPathFromIDListW,
         SHGetPropertyStoreForWindow,
         SHGetSpecialFolderLocation,
@@ -756,10 +901,12 @@ exports! {
         SHGetSpecialFolderPathW,
         SHGetStockIconInfo,
         SHOpenFolderAndSelectItems,
+        SHOpenWithDialog,
         SHParseDisplayName,
         SHQueryUserNotificationState,
         SetCurrentProcessExplicitAppUserModelID,
         ShellExecuteA,
+        ShellExecuteExA,
         ShellExecuteExW,
         ShellExecuteW,
         Shell_NotifyIconW,
@@ -775,6 +922,7 @@ exports! {
         PathMatchSpecW,
         PathRemoveFileSpecW,
         PathUnExpandEnvStringsW,
+        SHDeleteKeyA,
         StrStrIW,
     ],
     "dbghelp" => [
@@ -882,6 +1030,18 @@ exports! {
         SetThreadToken,
         TraceEvent,
         UnregisterTraceGuids,
+        CloseEventLog,
+        CreateProcessAsUserW,
+        DuplicateTokenEx,
+        IsValidSid,
+        OpenEventLogA,
+        QueryServiceConfigW,
+        QueryServiceStatusEx,
+        ReadEventLogW,
+        RegCreateKeyA,
+        RegDeleteTreeA,
+        RegDeleteValueA,
+        StartServiceW,
     ],
     "ole32" => [
         CLSIDFromString,
@@ -937,6 +1097,10 @@ exports! {
         SetupDiEnumDeviceInfo,
         SetupDiGetDevicePropertyW,
         SetupDiGetDeviceRegistryPropertyW,
+        SetupDiClassGuidsFromNameA,
+        SetupDiGetDeviceInstanceIdA,
+        SetupDiGetDeviceRegistryPropertyA,
+        CM_Locate_DevNodeA,
     ],
     "ntdll" => [
         NtCancelIoFileEx,
@@ -985,6 +1149,7 @@ exports! {
         RtlUTF8ToUnicodeN,
         RtlUnwind,
         RtlWakeAllConditionVariable,
+        RtlGetUnloadEventTraceEx,
     ],
     "powrprof" => [
         CallNtPowerInformation,
@@ -1010,9 +1175,9 @@ exports! {
         getsockopt = 7,
         htonl = 8,
         htons = 9,
-        inet_addr = 10,
-        inet_ntoa = 11,
-        ioctlsocket = 12,
+        ioctlsocket = 10,
+        inet_addr = 11,
+        inet_ntoa = 12,
         listen = 13,
         ntohl = 14,
         ntohs = 15,
@@ -1053,7 +1218,22 @@ exports! {
         WSCGetProviderPath,
     ],
     "winmm" => [
+        PlaySoundW,
         timeGetDevCaps,
+        timeKillEvent,
+        timeSetEvent,
+        mixerClose,
+        mixerGetControlDetailsA,
+        mixerGetDevCapsA,
+        mixerGetID,
+        mixerGetLineControlsA,
+        mixerGetLineInfoA,
+        mixerOpen,
+        mixerSetControlDetails,
+        waveInClose,
+        waveInMessage,
+        waveInOpen,
+        waveOutMessage,
     ],
     "hid" => [
         HidD_FreePreparsedData,
@@ -1074,6 +1254,9 @@ exports! {
         SysStringLen = 7,
         VariantInit = 8,
         VariantClear = 9,
+        VariantCopy = 10,
+        VariantChangeType = 12,
+        SysStringByteLen = 149,
         SysAllocStringByteLen = 150,
     ],
     "bcrypt" => [
@@ -1103,9 +1286,11 @@ exports! {
     ],
     "cfgmgr32" => [
         CM_Get_DevNode_PropertyW,
+        CM_Get_Device_IDA,
         CM_Get_Device_ID_ListW,
         CM_Get_Device_ID_List_SizeW,
         CM_Get_Device_Interface_List_SizeW,
+        CM_Get_Parent,
         CM_Locate_DevNodeW,
         CM_MapCrToWin32Err,
         CM_Register_Notification,
@@ -1113,6 +1298,8 @@ exports! {
     ],
     "crypt32" => [
         CertAddCertificateContextToStore,
+        CertCreateCertificateContext,
+        CertCreateSelfSignCertificate,
         CertCloseStore,
         CertCreateCertificateChainEngine,
         CertDuplicateCertificateContext,
@@ -1127,7 +1314,12 @@ exports! {
         CertGetNameStringA,
         CertGetNameStringW,
         CertOpenStore,
+        CertSetCertificateContextProperty,
+        CertStrToNameA,
+        CryptBinaryToStringA,
         CryptDecodeObjectEx,
+        CryptEncodeObjectEx,
+        CryptHashCertificate2,
         CryptMsgClose,
         CryptQueryObject,
         CryptStringToBinaryA,
@@ -1136,11 +1328,16 @@ exports! {
     ],
     "iphlpapi" => [
         CancelMibChangeNotify2,
+        ConvertInterfaceGuidToLuid,
         FreeMibTable,
+        GetBestInterface,
         GetBestInterfaceEx,
+        GetExtendedTcpTable,
+        GetIfEntry2,
         GetIpInterfaceTable,
         IcmpCreateFile,
         IcmpSendEcho,
+        NotifyAddrChange,
         NotifyIpInterfaceChange,
         if_indextoname,
     ],
@@ -1155,6 +1352,17 @@ exports! {
         InternetGetConnectedState,
         InternetGetConnectedStateExW,
         InternetQueryOptionW,
+        InternetOpenW,
+        InternetConnectW,
+        HttpOpenRequestW,
+        HttpAddRequestHeadersW,
+        HttpSendRequestW,
+        HttpQueryInfoW,
+        InternetQueryDataAvailable,
+        InternetReadFile,
+        InternetCloseHandle,
+        InternetCrackUrlW,
+        InternetSetOptionW,
     ],
     "wldap32" => [
         ldap_init = 143,
@@ -1186,7 +1394,11 @@ exports! {
     "secur32" => [
         AcceptSecurityContext,
         AcquireCredentialsHandleA,
+        ApplyControlToken,
+        CompleteAuthToken,
+        DecryptMessage,
         DeleteSecurityContext,
+        EncryptMessage,
         FreeContextBuffer,
         FreeCredentialsHandle,
         GetUserNameExW,
@@ -1196,7 +1408,9 @@ exports! {
         LsaDeregisterLogonProcess,
         LsaFreeReturnBuffer,
         LsaLogonUser,
+        QueryContextAttributesA,
         QuerySecurityContextToken,
+        SetContextAttributesA,
         TranslateNameA,
     ],
     "dwmapi" => [
@@ -1219,12 +1433,18 @@ exports! {
     "imm32" => [
         ImmAssociateContext,
         ImmAssociateContextEx,
+        ImmCreateContext,
+        ImmDestroyContext,
+        ImmGetCandidateListCountW,
+        ImmGetCandidateListW,
         ImmGetCompositionFontW,
         ImmGetCompositionStringA,
         ImmGetCompositionStringW,
         ImmGetContext,
+        ImmGetConversionStatus,
         ImmGetDefaultIMEWnd,
         ImmGetDescriptionW,
+        ImmGetIMEFileNameA,
         ImmGetIMEFileNameW,
         ImmGetOpenStatus,
         ImmGetProperty,
@@ -1232,7 +1452,9 @@ exports! {
         ImmReleaseContext,
         ImmSetCandidateWindow,
         ImmSetCompositionFontW,
+        ImmSetCompositionStringW,
         ImmSetCompositionWindow,
+        ImmSetConversionStatus,
         ImmSetOpenStatus,
     ],
     "uxtheme" => [
@@ -1318,7 +1540,14 @@ exports! {
         UiaReturnRawElementProvider,
     ],
     "ncrypt" => [
+        NCryptCreatePersistedKey,
+        NCryptDeleteKey,
+        NCryptExportKey,
+        NCryptFinalizeKey,
         NCryptFreeObject,
+        NCryptImportKey,
+        NCryptOpenStorageProvider,
+        NCryptSetProperty,
         NCryptSignHash,
     ],
     "credui" => [
@@ -1333,7 +1562,74 @@ exports! {
     ],
     "comdlg32" => [
         ChooseColorW,
+        CommDlgExtendedError,
+        GetOpenFileNameW,
+        GetSaveFileNameW,
         PrintDlgExW,
+    ],
+    "comctl32" => [
+        InitCommonControlsEx,
+    ],
+    "imagehlp" => [
+        ImageAddCertificate,
+        ImageEnumerateCertificates,
+        ImageRemoveCertificate,
+    ],
+    "msimg32" => [
+        AlphaBlend,
+        GradientFill,
+        TransparentBlt,
+    ],
+    "opengl32" => [
+        glBegin,
+        glBindTexture,
+        glBlendFunc,
+        glClear,
+        glColor4fv,
+        glColor4ub,
+        glDeleteTextures,
+        glDisable,
+        glDisableClientState,
+        glEnable,
+        glEnd,
+        glGenTextures,
+        glGetIntegerv,
+        glGetString,
+        glIsTexture,
+        glLineWidth,
+        glLoadIdentity,
+        glMatrixMode,
+        glOrtho,
+        glPixelStorei,
+        glRenderMode,
+        glScissor,
+        glShadeModel,
+        glTexCoord2f,
+        glTexEnvf,
+        glTexImage2D,
+        glTexParameterf,
+        glTexParameteri,
+        glTexSubImage2D,
+        glTranslatef,
+        glVertex2f,
+        glViewport,
+        wglCreateContext,
+        wglDeleteContext,
+        wglGetCurrentContext,
+        wglGetCurrentDC,
+        wglGetProcAddress,
+        wglMakeCurrent,
+        wglShareLists,
+    ],
+    "usp10" => [
+        ScriptFreeCache,
+        ScriptItemize,
+        ScriptPlace,
+        ScriptShape,
+    ],
+    "msdmo" => [
+        MoFreeMediaType,
+        MoInitMediaType,
     ],
 }
 
@@ -1370,7 +1666,7 @@ pub fn special_folder_for_csidl(csidl: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geekbench_abi::GeekbenchApi;
+    use crate::system_abi::SystemWin32Api;
 
     #[test]
     fn canonical_system_dll_unifies_api_sets_and_paths() {
@@ -1423,44 +1719,44 @@ mod tests {
     #[test]
     fn psapi_aliases_k32_exports_and_new_builtin_dlls_register() {
         assert_eq!(
-            Cp2077Api::lookup("psapi.dll", "GetModuleInformation"),
-            Some(Cp2077Api::K32GetModuleInformation)
+            ExtendedWin32Api::lookup("psapi.dll", "GetModuleInformation"),
+            Some(ExtendedWin32Api::K32GetModuleInformation)
         );
         assert_eq!(
-            Cp2077Api::lookup("KERNEL32.dll", "K32GetModuleInformation"),
-            Some(Cp2077Api::K32GetModuleInformation)
+            ExtendedWin32Api::lookup("KERNEL32.dll", "K32GetModuleInformation"),
+            Some(ExtendedWin32Api::K32GetModuleInformation)
         );
         assert_eq!(
-            Cp2077Api::lookup("psapi.dll", "EnumProcessModules"),
-            Some(Cp2077Api::K32EnumProcessModules)
+            ExtendedWin32Api::lookup("psapi.dll", "EnumProcessModules"),
+            Some(ExtendedWin32Api::K32EnumProcessModules)
         );
         assert_eq!(
-            Cp2077Api::lookup("psapi.dll", "GetProcessMemoryInfo"),
-            Some(Cp2077Api::K32GetProcessMemoryInfo)
+            ExtendedWin32Api::lookup("psapi.dll", "GetProcessMemoryInfo"),
+            Some(ExtendedWin32Api::K32GetProcessMemoryInfo)
         );
         assert_eq!(
-            GeekbenchApi::lookup("psapi.dll", "EnumProcessModulesEx"),
-            Some(GeekbenchApi::K32EnumProcessModulesEx)
+            SystemWin32Api::lookup("psapi.dll", "EnumProcessModulesEx"),
+            Some(SystemWin32Api::K32EnumProcessModulesEx)
         );
         assert_eq!(
-            Cp2077Api::lookup("USER32.dll", "CopyRect"),
-            Some(Cp2077Api::CopyRect)
+            ExtendedWin32Api::lookup("USER32.dll", "CopyRect"),
+            Some(ExtendedWin32Api::CopyRect)
         );
         assert_eq!(
-            Cp2077Api::lookup("ntdll.dll", "NtQuerySystemInformation"),
-            Some(Cp2077Api::NtQuerySystemInformation)
+            ExtendedWin32Api::lookup("ntdll.dll", "NtQuerySystemInformation"),
+            Some(ExtendedWin32Api::NtQuerySystemInformation)
         );
         assert_eq!(
-            Cp2077Api::lookup("ntdll.dll", "RtlGetNtVersionNumbers"),
-            Some(Cp2077Api::RtlGetNtVersionNumbers)
+            ExtendedWin32Api::lookup("ntdll.dll", "RtlGetNtVersionNumbers"),
+            Some(ExtendedWin32Api::RtlGetNtVersionNumbers)
         );
         assert_eq!(
-            Cp2077Api::lookup("crypt32.dll", "CryptMsgClose"),
-            Some(Cp2077Api::CryptMsgClose)
+            ExtendedWin32Api::lookup("crypt32.dll", "CryptMsgClose"),
+            Some(ExtendedWin32Api::CryptMsgClose)
         );
         assert_eq!(
-            Cp2077Api::lookup("shell32.dll", "SHGetSpecialFolderPathA"),
-            Some(Cp2077Api::SHGetSpecialFolderPathA)
+            ExtendedWin32Api::lookup("shell32.dll", "SHGetSpecialFolderPathA"),
+            Some(ExtendedWin32Api::SHGetSpecialFolderPathA)
         );
         for dll in [
             "psapi.dll",
@@ -1490,34 +1786,34 @@ mod tests {
     #[test]
     fn winsock_ordinals_and_firefox_delay_loaded_apis_match_win64_abi() {
         // Windows ws2_32.dll / wsock32.dll ordinal assignments used by NSPR/Firefox.
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 1), Some(Cp2077Api::accept));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 2), Some(Cp2077Api::bind));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 3), Some(Cp2077Api::closesocket));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 10), Some(Cp2077Api::inet_addr));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 11), Some(Cp2077Api::inet_ntoa));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 12), Some(Cp2077Api::ioctlsocket));
-        assert_eq!(Cp2077Api::lookup_ordinal("wsock32.dll", 10), Some(Cp2077Api::inet_addr));
-        assert_eq!(Cp2077Api::lookup_ordinal("wsock32.dll", 11), Some(Cp2077Api::inet_ntoa));
-        assert_eq!(Cp2077Api::lookup_ordinal("wsock32.dll", 12), Some(Cp2077Api::ioctlsocket));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 18), Some(Cp2077Api::select));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 23), Some(Cp2077Api::socket));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 111), Some(Cp2077Api::WSAGetLastError));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 115), Some(Cp2077Api::WSAStartup));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32.dll", 151), Some(Cp2077Api::__WSAFDIsSet));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 1), Some(ExtendedWin32Api::accept));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 2), Some(ExtendedWin32Api::bind));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 3), Some(ExtendedWin32Api::closesocket));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 10), Some(ExtendedWin32Api::ioctlsocket));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 11), Some(ExtendedWin32Api::inet_addr));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 12), Some(ExtendedWin32Api::inet_ntoa));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("wsock32.dll", 10), Some(ExtendedWin32Api::ioctlsocket));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("wsock32.dll", 11), Some(ExtendedWin32Api::inet_addr));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("wsock32.dll", 12), Some(ExtendedWin32Api::inet_ntoa));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 18), Some(ExtendedWin32Api::select));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 23), Some(ExtendedWin32Api::socket));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 111), Some(ExtendedWin32Api::WSAGetLastError));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 115), Some(ExtendedWin32Api::WSAStartup));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", 151), Some(ExtendedWin32Api::__WSAFDIsSet));
 
         // Firefox / SpiderMonkey required NT & Win32 APIs and .drv canonicalization.
-        assert_eq!(Cp2077Api::lookup("ntdll.dll", "NtQuerySection"), Some(Cp2077Api::NtQuerySection));
-        assert_eq!(Cp2077Api::lookup("kernel32.dll", "GetSystemTimes"), Some(Cp2077Api::GetSystemTimes));
+        assert_eq!(ExtendedWin32Api::lookup("ntdll.dll", "NtQuerySection"), Some(ExtendedWin32Api::NtQuerySection));
+        assert_eq!(ExtendedWin32Api::lookup("kernel32.dll", "GetSystemTimes"), Some(ExtendedWin32Api::GetSystemTimes));
         assert_eq!(
-            Cp2077Api::lookup("kernel32.dll", "K32GetMappedFileNameW"),
-            Some(Cp2077Api::K32GetMappedFileNameW)
+            ExtendedWin32Api::lookup("kernel32.dll", "K32GetMappedFileNameW"),
+            Some(ExtendedWin32Api::K32GetMappedFileNameW)
         );
         assert_eq!(
-            Cp2077Api::lookup("psapi.dll", "GetMappedFileNameW"),
-            Some(Cp2077Api::K32GetMappedFileNameW)
+            ExtendedWin32Api::lookup("psapi.dll", "GetMappedFileNameW"),
+            Some(ExtendedWin32Api::K32GetMappedFileNameW)
         );
         assert_eq!(canonical_system_dll("winspool.drv"), "winspool");
-        assert_eq!(Cp2077Api::lookup("dnsapi.dll", "DnsQuery_A"), Some(Cp2077Api::DnsQuery_A));
-        assert_eq!(Cp2077Api::lookup("winspool.drv", "OpenPrinterW"), Some(Cp2077Api::OpenPrinterW));
+        assert_eq!(ExtendedWin32Api::lookup("dnsapi.dll", "DnsQuery_A"), Some(ExtendedWin32Api::DnsQuery_A));
+        assert_eq!(ExtendedWin32Api::lookup("winspool.drv", "OpenPrinterW"), Some(ExtendedWin32Api::OpenPrinterW));
     }
 }

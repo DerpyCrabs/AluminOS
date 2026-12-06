@@ -2,9 +2,9 @@
 extern crate alloc;
 pub mod abi;
 pub mod audio;
-pub mod cp2077_abi;
+pub mod extended_abi;
 pub mod gdi;
-pub mod geekbench_abi;
+pub mod system_abi;
 pub mod loader;
 pub mod pe;
 pub mod process;

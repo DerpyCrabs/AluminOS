@@ -50,15 +50,17 @@ impl Policy {
     pub fn for_queue_depth(depth: usize) -> Self {
         let total = depth.max(1);
         if total >= 48 {
-            // NVMe 64-tag profile
+            // NVMe 64-tag profile: keep spec_min = 1 so sequential readahead
+            // continues pipelining under transient latency spikes instead of
+            // collapsing to 0 and forcing priority inversion on overlapping reads.
             Self {
                 total_tags: total,
                 demand_reserve: 4,
                 sync_cap: 16.min(total),
                 async_min: 2,
                 async_max: 8,
-                spec_min: 0,
-                spec_max: 4,
+                spec_min: 2,
+                spec_max: 12,
                 demand_target_ns: 1_000_000, // 1 ms
             }
         } else if total >= 16 {
@@ -252,6 +254,15 @@ impl<D: BlockDevice> Scheduler<D> {
         let live = self.in_flight.len();
         if live >= self.policy.total_tags {
             return false;
+        }
+        // Work-conserving guarantee: when the underlying block device is
+        // completely idle (`live == 0`), never withhold a queued request behind
+        // a concurrency cap or aging timer. Withholding a speculative read on an
+        // idle device stalls any overlapping sequential Demand read for the full
+        // `SPEC_AGING_NS` (500 ms) and makes `prepare_wait()` return `Ok(true)`
+        // in a busy loop.
+        if live == 0 {
+            return true;
         }
         // Demand reserved tags are never lent to lower classes when total_tags > reserve.
         if effective != IoClass::Demand

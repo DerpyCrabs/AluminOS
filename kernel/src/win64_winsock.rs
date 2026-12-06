@@ -7,7 +7,7 @@
 use crate::arch::win64::win64_fn;
 use crate::browser_http;
 use crate::completion_event::Event;
-use crate::win64_cp2077::{
+use crate::win64_extended::{
     ansi, copy, get, kernel, put, read_bytes, wide, write_ansi, write_text,
 };
 use crate::win64_runtime::cp2077 as rt;
@@ -2936,8 +2936,164 @@ pub(crate) fn WSAIoctl(
                 put(out_buf, avail);
                 4u32
             }
-            0x9800_000c => 0u32, // SIO_UDP_CONNRESET
-            _ => return Err(WSAEOPNOTSUPP),
+            0x9800_000c | 0x9800_000f | 0x9800_0010 | 0x9800_0004 => 0u32, // SIO_UDP_CONNRESET / SIO_UDP_NETRESET / SIO_LOOPBACK_FAST_PATH / SIO_KEEPALIVE_VALS
+            0xC800_0006 => {
+                // SIO_GET_EXTENSION_FUNCTION_POINTER
+                if in_buf == 0 || in_len < 16 || out_buf == 0 || out_len < 8 {
+                    return Err(WSAEFAULT);
+                }
+                let mut guid = [0u8; 16];
+                if !read_bytes(in_buf, &mut guid) {
+                    return Err(WSAEFAULT);
+                }
+                const WSAID_WSARECVMSG: [u8; 16] = [
+                    0xc8, 0xd7, 0x89, 0xf6, 0x1f, 0x6f, 0x6b, 0x43, 0x8a, 0x53, 0xe5, 0x4f,
+                    0xe3, 0x51, 0xc3, 0x22,
+                ];
+                const WSAID_WSASENDMSG: [u8; 16] = [
+                    0x12, 0xe7, 0x41, 0xa4, 0x4f, 0x75, 0xca, 0x43, 0x84, 0xa7, 0x0d, 0xee,
+                    0x44, 0xcf, 0x60, 0x6d,
+                ];
+                const WSAID_CONNECTEX: [u8; 16] = [
+                    0xb9, 0x07, 0xa2, 0x25, 0xf3, 0xdd, 0x60, 0x46, 0x8e, 0xe9, 0x76, 0xe5,
+                    0x8c, 0x74, 0x06, 0x3e,
+                ];
+                const WSAID_ACCEPTEX: [u8; 16] = [
+                    0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80,
+                    0x5f, 0x48, 0xa1, 0x92,
+                ];
+                const WSAID_DISCONNECTEX: [u8; 16] = [
+                    0x11, 0x2e, 0xda, 0x7f, 0x30, 0x86, 0x6f, 0x43, 0xa0, 0x31, 0xf5, 0x36,
+                    0xa6, 0xee, 0xc1, 0x57,
+                ];
+                const WSAID_GETACCEPTEXSOCKADDRS: [u8; 16] = [
+                    0xf2, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80,
+                    0x5f, 0x48, 0xa1, 0x92,
+                ];
+                let fn_ptr: *const () = match guid {
+                    WSAID_WSARECVMSG => WSARecvMsg as *const (),
+                    WSAID_WSASENDMSG => WSASendMsg as *const (),
+                    WSAID_CONNECTEX => ConnectEx as *const (),
+                    WSAID_ACCEPTEX => AcceptEx as *const (),
+                    WSAID_DISCONNECTEX => DisconnectEx as *const (),
+                    WSAID_GETACCEPTEXSOCKADDRS => GetAcceptExSockaddrs as *const (),
+                    _ => {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: winsock-ioctl-guid-unsupported guid={guid:02x?}"
+                        ));
+                        return Err(WSAEOPNOTSUPP);
+                    }
+                };
+                put(out_buf, fn_ptr as u64);
+                8u32
+            }
+            0x4004_747F => {
+                // SIO_GET_INTERFACE_LIST: array of INTERFACE_INFO (76 bytes each)
+                let local_ip = cached_local_ipv4();
+                let mut ifaces: Vec<(u32, [u8; 4], [u8; 4], [u8; 4])> = Vec::new();
+                if local_ip != [0, 0, 0, 0] && local_ip != [127, 0, 0, 1] {
+                    // IFF_UP (0x1) | IFF_BROADCAST (0x2) | IFF_MULTICAST (0x10)
+                    ifaces.push((
+                        0x13,
+                        local_ip,
+                        [local_ip[0], local_ip[1], local_ip[2], 255],
+                        [255, 255, 255, 0],
+                    ));
+                }
+                // IFF_UP (0x1) | IFF_LOOPBACK (0x4) | IFF_MULTICAST (0x10)
+                ifaces.push((0x15, [127, 0, 0, 1], [127, 255, 255, 255], [255, 0, 0, 0]));
+                let needed = (ifaces.len() * 76) as u32;
+                if bytes_out != 0 {
+                    put(bytes_out, needed);
+                }
+                if out_buf == 0 || out_len < needed {
+                    return Err(WSAEFAULT);
+                }
+                for (idx, (flags, addr, bcast, mask)) in ifaces.iter().enumerate() {
+                    let mut rec = [0u8; 76];
+                    rec[0..4].copy_from_slice(&flags.to_le_bytes());
+                    let write_sa = |dst: &mut [u8], ip: [u8; 4]| {
+                        dst[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+                        dst[4..8].copy_from_slice(&ip);
+                    };
+                    write_sa(&mut rec[4..28], *addr);
+                    write_sa(&mut rec[28..52], *bcast);
+                    write_sa(&mut rec[52..76], *mask);
+                    if !copy(out_buf + (idx * 76) as u64, &rec) {
+                        return Err(WSAEFAULT);
+                    }
+                }
+                needed
+            }
+            0x4800_0016 => {
+                // SIO_ADDRESS_LIST_QUERY: SOCKET_ADDRESS_LIST
+                let local_ip = cached_local_ipv4();
+                let mut addrs: Vec<[u8; 4]> = Vec::new();
+                if local_ip != [0, 0, 0, 0] && local_ip != [127, 0, 0, 1] {
+                    addrs.push(local_ip);
+                }
+                addrs.push([127, 0, 0, 1]);
+                let header_bytes = 8 + addrs.len() * 16;
+                let needed = (header_bytes + addrs.len() * 16) as u32;
+                if bytes_out != 0 {
+                    put(bytes_out, needed);
+                }
+                if out_buf == 0 || out_len < needed {
+                    return Err(WSAEFAULT);
+                }
+                put(out_buf, addrs.len() as i32);
+                put(out_buf + 4, 0u32);
+                for (idx, ip) in addrs.iter().enumerate() {
+                    let sa_ptr = out_buf + (header_bytes + idx * 16) as u64;
+                    let entry_ptr = out_buf + (8 + idx * 16) as u64;
+                    put(entry_ptr, sa_ptr);
+                    put(entry_ptr + 8, 16i32);
+                    put(entry_ptr + 12, 0u32);
+                    let mut sa = [0u8; 16];
+                    sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+                    sa[4..8].copy_from_slice(ip);
+                    if !copy(sa_ptr, &sa) {
+                        return Err(WSAEFAULT);
+                    }
+                }
+                needed
+            }
+            0xC800_0014 => {
+                // SIO_ROUTING_INTERFACE_QUERY
+                if out_buf == 0 || out_len < 16 {
+                    return Err(WSAEFAULT);
+                }
+                let mut target_loopback = false;
+                if in_buf != 0 && in_len >= 8 {
+                    let mut sa = [0u8; 8];
+                    if read_bytes(in_buf, &mut sa) && sa[4] == 127 {
+                        target_loopback = true;
+                    }
+                }
+                let ip = if target_loopback {
+                    [127, 0, 0, 1]
+                } else {
+                    let local = cached_local_ipv4();
+                    if local == [0, 0, 0, 0] {
+                        [127, 0, 0, 1]
+                    } else {
+                        local
+                    }
+                };
+                let mut sa = [0u8; 16];
+                sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+                sa[4..8].copy_from_slice(&ip);
+                if !copy(out_buf, &sa) {
+                    return Err(WSAEFAULT);
+                }
+                16u32
+            }
+            _ => {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: winsock-ioctl-unsupported code={code:#x}"
+                ));
+                return Err(WSAEOPNOTSUPP);
+            }
         };
         if bytes_out != 0 {
             put(bytes_out, written);
@@ -3609,6 +3765,202 @@ pub(crate) fn getservbyport(_port: i32, _proto: u64) -> u64 {
     set_last_error(WSAHOST_NOT_FOUND);
     0
 }
+
+pub(crate) fn WSAResetEvent(event: u64) -> i32 {
+    if rt::reset_event(event) {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(WSAEINVAL);
+        0
+    }
+}
+
+pub(crate) fn WSASetEvent(event: u64) -> i32 {
+    if rt::set_event(event) {
+        set_last_error(0);
+        1
+    } else {
+        set_last_error(WSAEINVAL);
+        0
+    }
+}
+
+pub(crate) fn WSAWaitForMultipleEvents(
+    count: u32,
+    events_ptr: u64,
+    wait_all: i32,
+    timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    if count == 0 || count > 64 || events_ptr == 0 {
+        set_last_error(WSAEINVAL);
+        return u32::MAX; // WSA_WAIT_FAILED
+    }
+    rt::wait_for_multiple_objects(count, events_ptr, wait_all != 0, timeout_ms)
+}
+
+pub(crate) fn WSARecvMsg(
+    sock: u64,
+    msg_ptr: u64,
+    recvd_out: u64,
+    overlapped: u64,
+    _completion: u64,
+) -> i32 {
+    if msg_ptr == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let Some(name_ptr) = get::<u64>(msg_ptr) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let Some(namelen) = get::<i32>(msg_ptr + 8) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let Some(bufs_ptr) = get::<u64>(msg_ptr + 16) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let Some(buf_count) = get::<u32>(msg_ptr + 24) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let flags = get::<u32>(msg_ptr + 48).unwrap_or(0);
+    let want_from = name_ptr != 0 && namelen > 0;
+    match recv_core(
+        sock,
+        RecvSink::WsaBufs {
+            ptr: bufs_ptr,
+            count: buf_count,
+        },
+        flags as i32,
+        want_from,
+    ) {
+        Ok((n, sender)) => {
+            if let Some((family, ip, port)) = sender
+                && let Err(code) = write_sockaddr_out(family, ip, port, name_ptr, msg_ptr + 8)
+            {
+                return fail_i32(code);
+            }
+            // Clear returned control buffer length and flags.
+            put(msg_ptr + 32, 0u32);
+            put(msg_ptr + 48, 0u32);
+            if recvd_out != 0 {
+                put(recvd_out, n as u32);
+            }
+            if overlapped != 0 {
+                put(overlapped + 8, n as u64);
+            }
+            set_last_error(0);
+            0
+        }
+        Err(code) => fail_i32(code),
+    }
+}
+
+pub(crate) fn WSASendMsg(
+    sock: u64,
+    msg_ptr: u64,
+    flags: u32,
+    sent_out: u64,
+    overlapped: u64,
+    completion: u64,
+) -> i32 {
+    if msg_ptr == 0 {
+        return fail_i32(WSAEFAULT);
+    }
+    let Some(name_ptr) = get::<u64>(msg_ptr) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let Some(namelen) = get::<i32>(msg_ptr + 8) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let Some(bufs_ptr) = get::<u64>(msg_ptr + 16) else {
+        return fail_i32(WSAEFAULT);
+    };
+    let Some(buf_count) = get::<u32>(msg_ptr + 24) else {
+        return fail_i32(WSAEFAULT);
+    };
+    WSASendTo(
+        sock, bufs_ptr, buf_count, sent_out, flags, name_ptr, namelen, overlapped, completion,
+    )
+}
+
+pub(crate) fn ConnectEx(
+    sock: u64,
+    name: u64,
+    namelen: i32,
+    send_buf: u64,
+    send_len: u32,
+    sent_out: u64,
+    overlapped: u64,
+) -> i32 {
+    if connect(sock, name, namelen) != 0 {
+        return 0;
+    }
+    let mut sent = 0u32;
+    if send_buf != 0 && send_len > 0 {
+        let rc = send(sock, send_buf, send_len as i32, 0);
+        if rc < 0 {
+            return 0;
+        }
+        sent = rc as u32;
+    }
+    if sent_out != 0 {
+        put(sent_out, sent);
+    }
+    if overlapped != 0 {
+        put(overlapped + 8, u64::from(sent));
+    }
+    set_last_error(0);
+    1
+}
+
+pub(crate) fn DisconnectEx(sock: u64, _overlapped: u64, _flags: u32, _reserved: u32) -> i32 {
+    if shutdown(sock, 2) == 0 {
+        set_last_error(0);
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn AcceptEx(
+    _listen_sock: u64,
+    _accept_sock: u64,
+    _out_buf: u64,
+    _recv_len: u32,
+    _local_len: u32,
+    _remote_len: u32,
+    _received_out: u64,
+    _overlapped: u64,
+) -> i32 {
+    set_last_error(WSAEWOULDBLOCK);
+    0
+}
+
+pub(crate) fn GetAcceptExSockaddrs(
+    out_buf: u64,
+    recv_len: u32,
+    local_len: u32,
+    remote_len: u32,
+    local_sa_out: u64,
+    local_len_out: u64,
+    remote_sa_out: u64,
+    remote_len_out: u64,
+) {
+    let local_ptr = out_buf.wrapping_add(u64::from(recv_len));
+    let remote_ptr = local_ptr.wrapping_add(u64::from(local_len));
+    if local_sa_out != 0 {
+        put(local_sa_out, local_ptr);
+    }
+    if local_len_out != 0 {
+        put(local_len_out, local_len.min(16) as i32);
+    }
+    if remote_sa_out != 0 {
+        put(remote_sa_out, remote_ptr);
+    }
+    if remote_len_out != 0 {
+        put(remote_len_out, remote_len.min(16) as i32);
+    }
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -3645,6 +3997,7 @@ pub(crate) fn resolve_winsock_symbol(dll: &str, name: &str) -> Option<u64> {
         "recvfrom" => recvfrom as *const (),
         "WSASendTo" => WSASendTo as *const (),
         "WSARecvFrom" => WSARecvFrom as *const (),
+        "WSASendMsg" => WSASendMsg as *const (),
         "WSASendDisconnect" => WSASendDisconnect as *const (),
         "select" => select as *const (),
         "__WSAFDIsSet" => __WSAFDIsSet as *const (),
@@ -3681,6 +4034,9 @@ pub(crate) fn resolve_winsock_symbol(dll: &str, name: &str) -> Option<u64> {
         "WSADuplicateSocketA" => WSADuplicateSocketA as *const (),
         "WSACreateEvent" => WSACreateEvent as *const (),
         "WSACloseEvent" => WSACloseEvent as *const (),
+        "WSAResetEvent" => WSAResetEvent as *const (),
+        "WSASetEvent" => WSASetEvent as *const (),
+        "WSAWaitForMultipleEvents" => WSAWaitForMultipleEvents as *const (),
         "WSAEventSelect" => WSAEventSelect as *const (),
         "WSAEnumNetworkEvents" => WSAEnumNetworkEvents as *const (),
         "WSAConnect" => WSAConnect as *const (),

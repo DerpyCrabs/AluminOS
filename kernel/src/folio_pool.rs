@@ -90,6 +90,12 @@ pub fn is_initialized() -> bool {
     FRAMES.get().is_some()
 }
 
+/// Total physical RAM budget managed by the frame owner backing page-backed folios.
+#[inline]
+pub fn physical_memory_bytes() -> Option<u64> {
+    FRAMES.get().map(|f| f.memory_budget().0)
+}
+
 #[inline]
 fn cpu_slot_index() -> usize {
     current_cpu_index().unwrap_or(0) % MAX_CPUS
@@ -616,40 +622,68 @@ pub fn read_buffer_to_folio_bytes(buffer: ReadBuffer) -> FolioBytes {
     FolioBytes::Pages(Arc::new(ReadBufferPages { buffer }))
 }
 
+/// Recycled 1 MiB (`256 * 4 KiB`) physically contiguous DMA page buffers so
+/// streaming 1 MiB NVMe direct-PRP reads never pay `Frames::allocate` zeroing
+/// (`memset(1 MiB)`) right before NVMe DMA overwrites every byte.
+const MEGA_BYTES: usize = 1024 * 1024;
+const MEGA_POOL_CAP: usize = 128;
+static MEGA_POOL: spin::Mutex<alloc::vec::Vec<Pages<'static>>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
 /// Exact-sized physically contiguous page span allocated directly from `Frames`
-/// for multi-page direct-PRP NVMe reads outside the 4 KiB / 64 KiB magazine
-/// classes (e.g., 8 KiB..1 MiB sequential extents).
+/// (or recycled through `MEGA_POOL` for 1 MiB spans) for multi-page direct-PRP
+/// NVMe reads outside the 4 KiB / 64 KiB magazine classes.
 struct ContigDmaPages {
-    pages: Pages<'static>,
+    pages: Option<Pages<'static>>,
     len: usize,
+    recycle_mega: bool,
+}
+
+impl Drop for ContigDmaPages {
+    fn drop(&mut self) {
+        if let Some(pages) = self.pages.take() {
+            if self.recycle_mega && pages.as_bytes().len() == MEGA_BYTES {
+                let overflow = with_local_interrupts_masked(|| {
+                    let mut pool = MEGA_POOL.lock();
+                    if pool.len() < MEGA_POOL_CAP && pool.try_reserve(1).is_ok() {
+                        pool.push(pages);
+                        None
+                    } else {
+                        Some(pages)
+                    }
+                });
+                drop(overflow);
+            }
+        }
+    }
 }
 
 impl SharedPages for ContigDmaPages {
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        &self.pages.as_bytes()[..self.len]
+        &self.pages.as_ref().expect("live ContigDmaPages").as_bytes()[..self.len]
     }
 
     #[inline]
     fn capacity_bytes(&self) -> usize {
-        self.pages.as_bytes().len()
+        self.pages.as_ref().expect("live ContigDmaPages").as_bytes().len()
     }
 
     #[inline]
     fn phys_addr(&self) -> Option<u64> {
-        Some(self.pages.range().start().get())
+        Some(self.pages.as_ref().expect("live ContigDmaPages").range().start().get())
     }
 }
 
 impl DmaTarget for ContigDmaPages {
     #[inline]
     fn dma_phys_addr(&self) -> u64 {
-        self.pages.range().start().get()
+        self.pages.as_ref().expect("live ContigDmaPages").range().start().get()
     }
 
     #[inline]
     fn as_bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.pages.as_bytes_mut()[..self.len]
+        &mut self.pages.as_mut().expect("live ContigDmaPages").as_bytes_mut()[..self.len]
     }
 
     fn into_shared(self: Box<Self>) -> Arc<dyn SharedPages> {
@@ -663,7 +697,9 @@ impl DmaTarget for ContigDmaPages {
 ///
 /// - 4 KiB (`8` sectors) and 64 KiB (`128` sectors) come from the lock-free
 ///   per-CPU `folio_pool` magazines with zero re-zeroing overhead.
-/// - Other page-aligned spans (`16..=2048` sectors) allocate exact contiguous
+/// - 1 MiB (`2048` sectors) reuses physically contiguous spans from `MEGA_POOL`
+///   without re-zeroing before NVMe DMA overwrites every byte.
+/// - Other page-aligned spans (`16..2048` sectors) allocate exact contiguous
 ///   pages from `Frames`, bypassing the global kernel `HEAP` and NVMe bounce
 ///   buffers completely.
 pub fn try_alloc_dma_span(sectors: u32) -> Option<DmaPageSpan> {
@@ -678,10 +714,37 @@ pub fn try_alloc_dma_span(sectors: u32) -> Option<DmaPageSpan> {
         FOLIO_LARGE_BYTES => alloc_for_dma(FolioClass::Large64K)?
             .into_dma_span(bytes)
             .ok(),
+        MEGA_BYTES => {
+            let recycled = with_local_interrupts_masked(|| MEGA_POOL.lock().pop());
+            let pages = match recycled {
+                Some(p) => p,
+                None => {
+                    let frames = *FRAMES.get()?;
+                    frames.allocate_for_dma((MEGA_BYTES / PAGE_BYTES) as u64, 1).ok()?
+                }
+            };
+            let phys = pages.range().start().get();
+            if phys == 0
+                || phys % PAGE_BYTES as u64 != 0
+                || pages.as_bytes().len() != MEGA_BYTES
+                || phys.checked_add(MEGA_BYTES as u64).is_none()
+            {
+                return None;
+            }
+            DmaPageSpan::new(
+                Box::new(ContigDmaPages {
+                    pages: Some(pages),
+                    len: MEGA_BYTES,
+                    recycle_mega: true,
+                }),
+                MEGA_BYTES,
+            )
+            .ok()
+        }
         _ => {
             let frames = *FRAMES.get()?;
             let page_count = (bytes / PAGE_BYTES) as u64;
-            let pages = frames.allocate(page_count, 1).ok()?;
+            let pages = frames.allocate_for_dma(page_count, 1).ok()?;
             let phys = pages.range().start().get();
             if phys == 0
                 || phys % PAGE_BYTES as u64 != 0
@@ -690,7 +753,15 @@ pub fn try_alloc_dma_span(sectors: u32) -> Option<DmaPageSpan> {
             {
                 return None;
             }
-            DmaPageSpan::new(Box::new(ContigDmaPages { pages, len: bytes }), bytes).ok()
+            DmaPageSpan::new(
+                Box::new(ContigDmaPages {
+                    pages: Some(pages),
+                    len: bytes,
+                    recycle_mega: false,
+                }),
+                bytes,
+            )
+            .ok()
         }
     }
 }

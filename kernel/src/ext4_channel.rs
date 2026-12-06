@@ -74,11 +74,43 @@ fn entry_name(name: &str) -> Result<String, Error> {
 #[derive(Clone, Copy)]
 enum Lease { Vacant, Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
 struct Retirement { slots: alloc::vec::Vec<Lease>, error: Option<Error> }
+struct LazyOpen {
+    path: alloc::string::String,
+    follow: bool,
+    access: aluminos_ext4::OpenAccess,
+}
 /// Owns one open description. Drop queues close without allocation or waiting.
 /// The scheduler reference names the fixed home, not the task that opened it.
 /// A channel and its running owner must outlive every file.
-pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId, opened_metadata: Metadata }
+pub struct File<'c, 'h> {
+    channel: &'c Channel<'h>,
+    thread: &'c dyn Thread,
+    slot: core::cell::Cell<usize>,
+    id: core::cell::Cell<Option<FileId>>,
+    opened_metadata: Metadata,
+    lazy: Option<LazyOpen>,
+}
 impl<'c, 'h> File<'c, 'h> {
+    fn ensure_id(&self) -> Result<FileId, Error> {
+        if let Some(id) = self.id.get() {
+            return Ok(id);
+        }
+        let Some(lazy) = self.lazy.as_ref() else {
+            return Err(Error::State);
+        };
+        let (slot, id, _) = self.channel.own_open_slot(self.thread, || {
+            self.channel.open_authorized(
+                self.thread,
+                &lazy.path,
+                aluminos_ext4::OpenKind::Regular,
+                lazy.follow,
+                Some(lazy.access),
+            )
+        })?;
+        self.slot.set(slot);
+        self.id.set(Some(id));
+        Ok(id)
+    }
     /// Snapshot from the authorized open, never a replacement for fresh stat.
     pub(crate) fn opened_metadata(&self)->Metadata { self.opened_metadata }
     pub fn scheduler_id(&self)->ThreadId { self.thread.scheduler_id() }
@@ -101,68 +133,79 @@ impl<'c, 'h> File<'c, 'h> {
         self.create_open_authorized(name,options,Some(access))
     }
     pub(crate) fn open_or_create_checked(&self,name:&str,create:Result<aluminos_ext4::CreateOptions,Error>,access:aluminos_ext4::OpenAccess,follow:bool)->Result<Self,Error>{
+        let dir_id = self.ensure_id()?;
         self.channel.own_open(self.thread,||{
-            let request={let _mask=Mask::new(self.channel.host);Request::OpenOrCreateChecked{directory:self.id,name:entry_name(name)?,create,access,follow}};
+            let request={let _mask=Mask::new(self.channel.host);Request::OpenOrCreateChecked{directory:dir_id,name:entry_name(name)?,create,access,follow}};
             let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
             match result?{SessionEvent::Opened(id,stat)=>Ok((id,stat)),_=>Err(Error::Corrupt)}
         })
     }
     fn create_open_authorized(&self,name:&str,options:aluminos_ext4::CreateOptions,access:Option<aluminos_ext4::OpenAccess>)->Result<Self,Error>{
+        let dir_id = self.ensure_id()?;
         self.channel.own_open(self.thread, || {
             let request={let _mask=Mask::new(self.channel.host);let name=entry_name(name)?;
-                match access{Some(access)=>Request::CreateOpenChecked{directory:self.id,name,options,access},None=>Request::CreateOpen{directory:self.id,name,options}}};
+                match access{Some(access)=>Request::CreateOpenChecked{directory:dir_id,name,options,access},None=>Request::CreateOpen{directory:dir_id,name,options}}};
             let result=self.channel.call(self.thread,request);
             let _mask=Mask::new(self.channel.host);
             match result?{SessionEvent::Opened(id,stat)=>Ok((id,stat)),_=>Err(Error::Corrupt)}
         })
     }
     pub fn create_checked(&self,name:&str,options:aluminos_ext4::CreateOptions,access:aluminos_ext4::OpenAccess)->Result<u32,Error>{
-        let request={let _mask=Mask::new(self.channel.host);Request::CreateChecked{directory:self.id,name:entry_name(name)?,options,access}};
+        let dir_id = self.ensure_id()?;
+        let request={let _mask=Mask::new(self.channel.host);Request::CreateChecked{directory:dir_id,name:entry_name(name)?,options,access}};
         let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
-        match result?{SessionEvent::Created{directory,inode} if directory==self.id=>Ok(inode),_=>Err(Error::Corrupt)}
+        match result?{SessionEvent::Created{directory,inode} if directory==dir_id=>Ok(inode),_=>Err(Error::Corrupt)}
     }
     pub fn create(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<u32, Error> {
-        let request = { let _mask = Mask::new(self.channel.host); Request::Create { directory: self.id, name: entry_name(name)?, options } };
+        let dir_id = self.ensure_id()?;
+        let request = { let _mask = Mask::new(self.channel.host); Request::Create { directory: dir_id, name: entry_name(name)?, options } };
         let result = self.channel.call(self.thread, request);
         let _mask = Mask::new(self.channel.host);
-        match result? { SessionEvent::Created { directory, inode } if directory == self.id => Ok(inode), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Created { directory, inode } if directory == dir_id => Ok(inode), _ => Err(Error::Corrupt) }
     }
     pub fn symlink(&self, name: &str, target: &[u8], options: aluminos_ext4::CreateOptions) -> Result<u32, Error> {
         if target.is_empty() || target.len() > 4095 || target.contains(&0) { return Err(Error::Unsupported) }
+        let dir_id = self.ensure_id()?;
         let request = { let _mask = Mask::new(self.channel.host); let name = entry_name(name)?;
             let mut bytes = Vec::new(); bytes.try_reserve_exact(target.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?; bytes.extend_from_slice(target);
-            Request::Symlink { directory: self.id, name, target: bytes, options } };
+            Request::Symlink { directory: dir_id, name, target: bytes, options } };
         let result = self.channel.call(self.thread, request);
         let _mask = Mask::new(self.channel.host);
-        match result? { SessionEvent::Created { directory, inode } if directory == self.id => Ok(inode), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Created { directory, inode } if directory == dir_id => Ok(inode), _ => Err(Error::Corrupt) }
     }
     pub fn readlink_checked(&self,name:&str,output:&mut[u8],access:aluminos_ext4::OpenAccess)->Result<usize,Error>{
-        let request={let _mask=Mask::new(self.channel.host);Request::ReadLinkChecked{directory:self.id,name:entry_name(name)?,access}};
+        let dir_id = self.ensure_id()?;
+        let request={let _mask=Mask::new(self.channel.host);Request::ReadLinkChecked{directory:dir_id,name:entry_name(name)?,access}};
         let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
         match result?{SessionEvent::ReadLink(bytes)=>{let count=bytes.len().min(output.len());output[..count].copy_from_slice(&bytes[..count]);Ok(count)},_=>Err(Error::Corrupt)}
     }
     pub fn readlink(&self, name: &str, output: &mut [u8]) -> Result<usize, Error> {
-        let request = { let _mask = Mask::new(self.channel.host); Request::ReadLink { directory: self.id, name: entry_name(name)? } };
+        let dir_id = self.ensure_id()?;
+        let request = { let _mask = Mask::new(self.channel.host); Request::ReadLink { directory: dir_id, name: entry_name(name)? } };
         let result = self.channel.call(self.thread, request);
         let _mask = Mask::new(self.channel.host);
         match result? { SessionEvent::ReadLink(bytes) => { let length=bytes.len().min(output.len()); output[..length].copy_from_slice(&bytes[..length]); Ok(length) }, _ => Err(Error::Corrupt) }
     }
     pub fn remove_checked(&self,name:&str,directory_entry:bool,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
-        let request={let _mask=Mask::new(self.channel.host);Request::RemoveChecked{directory:self.id,name:entry_name(name)?,directory_entry,seconds,nanos,access}};
+        let dir_id = self.ensure_id()?;
+        let request={let _mask=Mask::new(self.channel.host);Request::RemoveChecked{directory:dir_id,name:entry_name(name)?,directory_entry,seconds,nanos,access}};
         let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
-        match result?{SessionEvent::Unlinked{directory} if directory==self.id=>Ok(()),_=>Err(Error::Corrupt)}
+        match result?{SessionEvent::Unlinked{directory} if directory==dir_id=>Ok(()),_=>Err(Error::Corrupt)}
     }
     pub fn remove(&self, name: &str, directory_entry: bool, seconds: u64, nanos: u32) -> Result<(), Error> {
-        let request = { let _mask = Mask::new(self.channel.host); Request::Remove { directory: self.id, name: entry_name(name)?, directory_entry, seconds, nanos } };
+        let dir_id = self.ensure_id()?;
+        let request = { let _mask = Mask::new(self.channel.host); Request::Remove { directory: dir_id, name: entry_name(name)?, directory_entry, seconds, nanos } };
         let result = self.channel.call(self.thread, request);
         let _mask = Mask::new(self.channel.host);
-        match result? { SessionEvent::Unlinked { directory } if directory == self.id => Ok(()), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Unlinked { directory } if directory == dir_id => Ok(()), _ => Err(Error::Corrupt) }
     }
     pub fn rename_checked(&self,old:&str,destination:&Self,new:&str,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
         if !core::ptr::eq(self.channel,destination.channel){return Err(Error::Unsupported)}
-        let request={let _mask=Mask::new(self.channel.host);Request::RenameChecked{source:self.id,old:entry_name(old)?,destination:destination.id,new:entry_name(new)?,seconds,nanos,access}};
+        let src_id = self.ensure_id()?;
+        let dst_id = destination.ensure_id()?;
+        let request={let _mask=Mask::new(self.channel.host);Request::RenameChecked{source:src_id,old:entry_name(old)?,destination:dst_id,new:entry_name(new)?,seconds,nanos,access}};
         let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
-        match result?{SessionEvent::Renamed{directory} if directory==self.id=>Ok(()),_=>Err(Error::Corrupt)}
+        match result?{SessionEvent::Renamed{directory} if directory==src_id=>Ok(()),_=>Err(Error::Corrupt)}
     }
     pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<(), Error> {
         self.transfer_name(old,destination,new,seconds,nanos,false)
@@ -174,71 +217,109 @@ impl<'c, 'h> File<'c, 'h> {
         // A file ID is scoped to its owning volume. Never dispatch a foreign
         // destination through this owner's queue, even if numeric IDs coincide.
         if !core::ptr::eq(self.channel,destination.channel) { return Err(Error::Unsupported) }
+        let src_id = self.ensure_id()?;
+        let dst_id = destination.ensure_id()?;
         let request = { let _mask = Mask::new(self.channel.host); let old=entry_name(old)?; let new=entry_name(new)?;
-            if link { Request::Link { source:self.id, old, destination:destination.id, new, seconds, nanos } }
-            else { Request::RenameNoReplace { source:self.id, old, destination:destination.id, new, seconds, nanos } } };
+            if link { Request::Link { source:src_id, old, destination:dst_id, new, seconds, nanos } }
+            else { Request::RenameNoReplace { source:src_id, old, destination:dst_id, new, seconds, nanos } } };
         let result = self.channel.call(self.thread, request);
         let _mask = Mask::new(self.channel.host);
-        match (link,result?) { (true,SessionEvent::Linked{directory}) if directory==destination.id => Ok(()),
-            (false,SessionEvent::Renamed{directory}) if directory==self.id => Ok(()), _=>Err(Error::Corrupt) }
+        match (link,result?) { (true,SessionEvent::Linked{directory}) if directory==dst_id => Ok(()),
+            (false,SessionEvent::Renamed{directory}) if directory==src_id => Ok(()), _=>Err(Error::Corrupt) }
     }
     pub fn open_relative_checked(&self,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'h>,Error>{
-        self.channel.own_open(self.thread,||self.channel.open_relative_authorized(self.thread,self.id,path,kind,follow,Some(access)))
+        let dir_id = self.ensure_id()?;
+        self.channel.own_open(self.thread,||self.channel.open_relative_authorized(self.thread,dir_id,path,kind,follow,Some(access)))
     }
-    pub fn open_relative_kind(&self, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,self.id,path,kind,follow,None)) }
-    pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,self.id,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow,None)) }
-    pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
+    pub fn open_relative_kind(&self, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'h>, Error> {
+        let dir_id = self.ensure_id()?;
+        self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,dir_id,path,kind,follow,None))
+    }
+    pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> {
+        let dir_id = self.ensure_id()?;
+        self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,dir_id,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow,None))
+    }
+    pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> {
+        let dir_id = self.ensure_id()?;
+        self.channel.open_owned_relative(self.thread, dir_id, path, directory)
+    }
     pub fn snapshot_directory(&self) -> Result<DirectorySnapshot<'h>, Error> {
-        let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Vec::new(), length: 0 };
-        let mut cursor = None;
-        loop {
-            // Bound both retained names and traversal of sparse/deleted leaves.
-            if snapshot.pages.len() == 128 { return Err(Error::Io(aluminos_block::Error::Resources)) }
-            let page = self.read_directory(cursor)?;
-            cursor = page.next();
-            snapshot.length += page.entries().len();
-            {
-                let _mask = Mask::new(self.channel.host);
-                let pages = &mut snapshot.pages;
-                pages.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
-                pages.push(page);
+        // Directory cursors are invalidated when a concurrent namespace change
+        // bumps the session directory version. Retry cleanly from the start so
+        // callers scanning an actively modified directory get a consistent
+        // snapshot instead of a spurious `Error::State`.
+        'retry: for attempt in 0..16 {
+            let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Vec::new(), length: 0 };
+            let mut cursor = None;
+            loop {
+                // Bound both retained names and traversal of sparse/deleted leaves.
+                if snapshot.pages.len() == 128 { return Err(Error::Io(aluminos_block::Error::Resources)) }
+                let page = match self.read_directory(cursor) {
+                    Ok(page) => page,
+                    Err(Error::State) if cursor.is_some() && attempt + 1 < 16 => {
+                        continue 'retry;
+                    }
+                    Err(error) => return Err(error),
+                };
+                cursor = page.next();
+                snapshot.length += page.entries().len();
+                {
+                    let _mask = Mask::new(self.channel.host);
+                    let pages = &mut snapshot.pages;
+                    pages.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                    pages.push(page);
+                }
+                if cursor.is_none() { return Ok(snapshot) }
             }
-            if cursor.is_none() { return Ok(snapshot) }
         }
+        Err(Error::State)
     }
-    pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { self.channel.read_directory(self.thread, self.id, cursor) }
-    pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { self.channel.read_at(self.thread, self.id, offset, output) }
+    pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { let id = self.ensure_id()?; self.channel.read_directory(self.thread, id, cursor) }
+    pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { let id = self.ensure_id()?; self.channel.read_at(self.thread, id, offset, output) }
+    pub fn read_at_owned(&self, offset: u64, length: usize) -> Result<aluminos_block::ReadBuffer, Error> { let id = self.ensure_id()?; self.channel.read_at_owned(self.thread, id, offset, length) }
     pub fn relative_metadata_checked(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
-        self.channel.path_metadata_checked(self.thread,Some(self.id),path,follow,access)
+        let dir_id = self.ensure_id()?;
+        self.channel.path_metadata_checked(self.thread,Some(dir_id),path,follow,access)
     }
-    pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { self.channel.relative_metadata(self.thread, self.id, path, follow) }
+    pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { let dir_id = self.ensure_id()?; self.channel.relative_metadata(self.thread, dir_id, path, follow) }
     /// Return required byte length. A short output is left unchanged.
     pub fn directory_path(&self,output:&mut[u8])->Result<usize,Error>{
-        let result=self.channel.call(self.thread,Request::DirectoryPath(self.id));
+        let id = self.ensure_id()?;
+        let result=self.channel.call(self.thread,Request::DirectoryPath(id));
         let _mask=Mask::new(self.channel.host);
         match result?{SessionEvent::Path(bytes)=>{if bytes.len()<=output.len(){output[..bytes.len()].copy_from_slice(&bytes);}Ok(bytes.len())},_=>Err(Error::Corrupt)}
     }
-    pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
+    pub fn metadata(&self) -> Result<Metadata, Error> { let id = self.ensure_id()?; self.channel.metadata(self.thread, id) }
     pub fn chmod(&self,uid:u32,mode:u16,seconds:u64,nanos:u32)->Result<(),Error>{
-        let result=self.channel.call(self.thread,Request::Chmod{file:self.id,uid,mode,seconds,nanos});
+        let id = self.ensure_id()?;
+        let result=self.channel.call(self.thread,Request::Chmod{file:id,uid,mode,seconds,nanos});
         let _mask=Mask::new(self.channel.host);
-        match result?{SessionEvent::ModeChanged(id) if id==self.id=>Ok(()),_=>Err(Error::Corrupt)}
+        match result?{SessionEvent::ModeChanged(got) if got==id=>Ok(()),_=>Err(Error::Corrupt)}
     }
-    pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
-    pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { self.channel.write(self.thread, self.id, offset, input, seconds, nanos) }
+    pub fn sync(&self, data_only: bool) -> Result<(), Error> { let id = self.ensure_id()?; self.channel.sync(self.thread, id, data_only) }
+    pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { let id = self.ensure_id()?; self.channel.write(self.thread, id, offset, input, seconds, nanos) }
     pub fn write_batch(&self, runs: &[(u64, alloc::sync::Arc<Vec<u8>>)], min_size: Option<u64>, seconds: u64, nanos: u32) -> Result<usize, Error> {
-        self.channel.write_batch(self.thread, self.id, runs, min_size, seconds, nanos)
+        let id = self.ensure_id()?;
+        self.channel.write_batch(self.thread, id, runs, min_size, seconds, nanos)
     }
-    pub fn truncate(&self, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> { self.channel.truncate(self.thread, self.id, size, seconds, nanos) }
-    pub fn overwrite(&self, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> { self.channel.overwrite(self.thread, self.id, offset, input, seconds, nanos) }
+    pub fn truncate(&self, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> { let id = self.ensure_id()?; self.channel.truncate(self.thread, id, size, seconds, nanos) }
+    pub fn overwrite(&self, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> { let id = self.ensure_id()?; self.channel.overwrite(self.thread, id, offset, input, seconds, nanos) }
 }
 impl Drop for File<'_, '_> {
     fn drop(&mut self) {
+        if let Some(lazy) = self.lazy.take() {
+            let _mask = Mask::new(self.channel.host);
+            drop(lazy);
+        }
+        let Some(id) = self.id.get() else {
+            return;
+        };
+        let slot = self.slot.get();
         {
             let _mask = Mask::new(self.channel.host);
             let mut retirement = self.channel.retirement.lock();
-            assert!(matches!(retirement.slots[self.slot], Lease::Live(id) if id == self.id));
-            retirement.slots[self.slot] = Lease::Closing(self.id);
+            assert!(matches!(retirement.slots[slot], Lease::Live(cur) if cur == id));
+            retirement.slots[slot] = Lease::Closing(id);
         }
         self.channel.notify_owner(self.thread);
     }
@@ -297,6 +378,9 @@ pub struct Channel<'a> {
     replies: WaitToken,
     capacity: WaitToken,
     capacity_waiters: AtomicUsize,
+    local_outstanding: AtomicUsize,
+    request_epoch: AtomicU64,
+    reply_epoch: AtomicU64,
     waits: AtomicUsize,
     wakes: AtomicUsize,
 }
@@ -309,8 +393,14 @@ impl<'a> Channel<'a> {
             completion:None,
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             capacity: WaitToken::new().map_err(|_| Error::State)?, capacity_waiters: AtomicUsize::new(0),
+            local_outstanding: AtomicUsize::new(0),
+            request_epoch: AtomicU64::new(0), reply_epoch: AtomicU64::new(0),
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
+    #[inline]
+    pub(crate) fn request_epoch(&self) -> u64 { self.request_epoch.load(Ordering::Acquire) }
+    #[inline]
+    pub(crate) fn has_local_outstanding(&self) -> bool { self.local_outstanding.load(Ordering::Acquire) != 0 }
     pub(crate) fn mount_id(&self) -> u64 { self.mount_id }
     pub(crate) fn host(&self) -> &'a BootstrapHost { self.host }
     pub(crate) fn is_open_for(&self, thread: &dyn Thread) -> bool {
@@ -341,7 +431,20 @@ impl<'a> Channel<'a> {
     /// result: a timeout must not silently discard a possibly committed write.
     pub fn call(&self, thread: &dyn Thread, mut request: Request) -> Result<SessionEvent, Error> {
         let _pin = aluminos_scheduler::MigrationGuard::new(thread);
-        let mut observation=MetadataObservation::new(self.host,&request,thread.scheduler_id()==self.home);
+        let is_local = thread.scheduler_id() == self.home;
+        struct LocalGuard<'c>(&'c AtomicUsize, bool);
+        impl Drop for LocalGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+        if is_local {
+            self.local_outstanding.fetch_add(1, Ordering::AcqRel);
+        }
+        let _local_guard = LocalGuard(&self.local_outstanding, is_local);
+        let mut observation=MetadataObservation::new(self.host,&request,is_local);
         let ticket = loop {
             let outcome = {
                 let _mask = Mask::new(self.host);
@@ -393,7 +496,14 @@ impl<'a> Channel<'a> {
         if let Some(observation)=&observation{observation.edge(85);}
         // Waking first can preempt this caller and perform the entire request
         // on the service task before inline progress even gets a chance.
+        let mut seen_reply_epoch = self.reply_epoch.load(Ordering::Acquire);
         if !completed{self.notify_owner(thread);}
+        let remote_client = thread.scheduler_id() != self.home;
+        let spin_deadline = if remote_client && !completed {
+            self.host.now_ns().saturating_add(40_000)
+        } else {
+            0
+        };
         loop {
             let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket)? };
             if let Some(result) = result {
@@ -408,17 +518,46 @@ impl<'a> Channel<'a> {
                 if let Some(observation)=&mut observation{if observation.completion==0{observation.completion=1;}}
                 return result
             }
+            if spin_deadline != 0 && self.host.now_ns() < spin_deadline {
+                // Lock-free bounded adaptive spin on remote CPUs so fast in-RAM
+                // metadata/cache RPCs avoid an MWAIT C-state exit round-trip.
+                let mut now_epoch = self.reply_epoch.load(Ordering::Acquire);
+                while now_epoch == seen_reply_epoch && self.host.now_ns() < spin_deadline {
+                    core::hint::spin_loop();
+                    now_epoch = self.reply_epoch.load(Ordering::Acquire);
+                }
+                if now_epoch != seen_reply_epoch {
+                    seen_reply_epoch = now_epoch;
+                    continue;
+                }
+            }
             self.waits.fetch_add(1, Ordering::Relaxed);
             // wait() masks compare+registration. Never consume a result in the
             // predicate; an early publication makes the condition false.
             // An invalid ticket must also leave the wait; take() reports its error.
             thread.wait(&self.replies, None, &mut || matches!(self.mailbox.lock().ready(ticket), Ok(false)));
+            seen_reply_epoch = self.reply_epoch.load(Ordering::Acquire);
         }
     }
     /// Sole device owner calls this outside all filesystem locks.
     pub fn step<D: BlockDevice>(&self, thread: &dyn Thread, worker: &mut Worker<D>) -> bool {
-        self.admit_requests(thread,worker);
-        self.poll_owner(thread,worker)
+        self.admit_requests(thread, worker);
+        const INNER_READY_STEPS: usize = 32;
+        for step in 0..INNER_READY_STEPS {
+            if self.poll_owner(thread, worker) {
+                return true;
+            }
+            if step + 1 < INNER_READY_STEPS {
+                let ready = {
+                    let _mask = Mask::new(self.host);
+                    worker.prepare_progress() == Ok(aluminos_ext4::ProgressState::Ready)
+                };
+                if !ready {
+                    break;
+                }
+            }
+        }
+        false
     }
     pub(super) fn ready_step<D:BlockDevice>(&self,thread:&dyn Thread,worker:&mut Worker<D>)->bool {
         self.admit_requests(thread,worker);
@@ -430,12 +569,19 @@ impl<'a> Channel<'a> {
         assert_eq!(thread.scheduler_id(),self.home);
         // Lock order is retirement then mailbox, never the reverse. Queue
         // pressure leaves Closing reserved; no close operation can be lost.
+        // Drain all pending closes that fit so rapid open/close bursts never
+        // exhaust MAX_OPEN_FILES while new opens overtake deferred closes.
         {
             let _mask = Mask::new(self.host);
             let mut retirement = self.retirement.lock();
-            if let Some(slot) = retirement.slots.iter_mut().find(|s| matches!(s, Lease::Closing(_))) {
-                let Lease::Closing(file) = *slot else { unreachable!() };
-                if let Ok(ticket) = self.mailbox.lock().submit(Request::Close(file)) { *slot = Lease::Submitted(file, ticket); }
+            let mut mailbox = self.mailbox.lock();
+            for slot in retirement.slots.iter_mut() {
+                if let Lease::Closing(file) = *slot {
+                    match mailbox.submit(Request::Close(file)) {
+                        Ok(ticket) => *slot = Lease::Submitted(file, ticket),
+                        Err(_) => break,
+                    }
+                }
             }
         }
         // Admit a bounded prefix before polling so independent readers can
@@ -475,6 +621,7 @@ impl<'a> Channel<'a> {
                     retirement.slots[index] = Lease::Vacant;
                 }
             }
+            self.reply_epoch.fetch_add(1, Ordering::Release);
             self.wakes.fetch_add(thread.wake(&self.replies, true), Ordering::Relaxed);
             if freed_capacity { self.wake_capacity(thread); }
             return true
@@ -517,7 +664,43 @@ impl<'a> Channel<'a> {
     pub fn open_owned_relative<'c>(&'c self, thread: &'c dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<File<'c, 'a>, Error> {
         self.own_open(thread, || self.open_relative_authorized(thread,parent,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},true,None))
     }
-    fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<(FileId,Metadata), Error>) -> Result<File<'c, 'a>, Error> {
+    pub(crate) fn open_lazy_readonly<'c>(
+        &'c self,
+        thread: &'c dyn Thread,
+        path: &str,
+        follow: bool,
+        access: aluminos_ext4::OpenAccess,
+        opened_metadata: Metadata,
+    ) -> Result<File<'c, 'a>, Error> {
+        if !self.admits(thread) || self.sealed.load(Ordering::Acquire) {
+            return Err(Error::State);
+        }
+        let owned_path = {
+            let _mask = Mask::new(self.host);
+            let mut s = alloc::string::String::new();
+            s.try_reserve_exact(path.len())
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            s.push_str(path);
+            s
+        };
+        Ok(File {
+            channel: self,
+            thread,
+            slot: core::cell::Cell::new(usize::MAX),
+            id: core::cell::Cell::new(None),
+            opened_metadata,
+            lazy: Some(LazyOpen {
+                path: owned_path,
+                follow,
+                access,
+            }),
+        })
+    }
+    fn own_open_slot(
+        &self,
+        thread: &dyn Thread,
+        open: impl FnOnce() -> Result<(FileId, Metadata), Error>,
+    ) -> Result<(usize, FileId, Metadata), Error> {
         if !self.admits(thread) { return Err(Error::State) }
         let slot = {
             let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
@@ -537,9 +720,20 @@ impl<'a> Channel<'a> {
         let _mask = Mask::new(self.host);
         let mut retirement = self.retirement.lock();
         match result {
-            Ok((id,opened_metadata)) => { retirement.slots[slot] = Lease::Live(id); Ok(File { channel: self, thread, slot, id, opened_metadata }) },
+            Ok((id,opened_metadata)) => { retirement.slots[slot] = Lease::Live(id); Ok((slot, id, opened_metadata)) },
             Err(error) => { retirement.slots[slot] = Lease::Vacant; Err(error) },
         }
+    }
+    fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<(FileId,Metadata), Error>) -> Result<File<'c, 'a>, Error> {
+        let (slot, id, opened_metadata) = self.own_open_slot(thread, open)?;
+        Ok(File {
+            channel: self,
+            thread,
+            slot: core::cell::Cell::new(slot),
+            id: core::cell::Cell::new(Some(id)),
+            opened_metadata,
+            lazy: None,
+        })
     }
     pub fn wait_for_work_until(&self, thread: &dyn Thread, deadline: Option<u64>, stopping: &mut dyn FnMut() -> bool) {
         assert_eq!(thread.scheduler_id(),self.home);
@@ -552,7 +746,9 @@ impl<'a> Channel<'a> {
         self.retirement.lock().slots.iter().any(|s|matches!(s,Lease::Closing(_))) || self.mailbox.lock().queued()
     }
     pub fn notify_owner(&self, thread: &dyn Thread) {
-        assert!(self.admits(thread));thread.wake(&self.requests,false);
+        assert!(self.admits(thread));
+        self.request_epoch.fetch_add(1, Ordering::Release);
+        thread.wake(&self.requests,false);
         if let Some(event)=&self.completion{event.notify();}
     }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
@@ -607,6 +803,23 @@ impl<'a> Channel<'a> {
         if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 82, offset, id, u64::from(result.is_ok())); }
         result
     }
+    pub fn read_at_owned(&self, thread: &dyn Thread, file: FileId, offset: u64, length: usize) -> Result<aluminos_block::ReadBuffer, Error> {
+        let bounded = length.min(aluminos_ext4::MAX_READ_BYTES);
+        let observation = read_observation();
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 80, offset, id, bounded as u64); }
+        let result = self.call(thread, Request::Read { file, offset, length: bounded });
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 81, offset, id, 0); }
+        let result = match result {
+            Ok(SessionEvent::Read(bytes)) if bytes.len() <= bounded => {
+                READ_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                Ok(bytes)
+            }
+            Err(error) => Err(error),
+            _ => Err(Error::Corrupt),
+        };
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 82, offset, id, u64::from(result.is_ok())); }
+        result
+    }
 
     pub fn overwrite(&self, thread: &dyn Thread, file: FileId, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> {
         self.write(thread, file, Some(offset), input, seconds, nanos).map(|(bytes, _)| bytes)
@@ -649,14 +862,9 @@ impl<'a> Channel<'a> {
                 .try_reserve_exact(runs.len())
                 .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             for (offset, buf) in runs {
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(buf.len())
-                    .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
-                bytes.extend_from_slice(buf.as_slice());
                 owned_runs.push(aluminos_ext4::owner::WriteRun {
                     offset: *offset,
-                    bytes,
+                    bytes: aluminos_ext4::owner::WriteBytes::Shared(alloc::sync::Arc::clone(buf)),
                 });
             }
             let mut entries = Vec::new();
@@ -738,12 +946,13 @@ impl Channel<'_> {
         while self.retirement_status().0 != 0 { thread.yield_now(); }
         assert_eq!(self.retirement_status(), (0, None));
         let file = self.open_owned(thread, "/native/soft", false).expect("pressure open");
-        let slot = file.slot;
+        let slot = file.slot.get();
+        let file_id = file.id.get().expect("live pressure file");
         let mut tickets = [None; aluminos_ext4::owner::MAX_REQUESTS];
         {
             let _mask = Mask::new(self.host);
             let mut mailbox = self.mailbox.lock();
-            for ticket in &mut tickets { *ticket = Some(mailbox.submit(Request::Metadata(file.id)).ok().expect("pressure submit")); }
+            for ticket in &mut tickets { *ticket = Some(mailbox.submit(Request::Metadata(file_id)).ok().expect("pressure submit")); }
         }
         drop(file); // No allocation, waiting, or free mailbox slot is required.
         thread.yield_now();

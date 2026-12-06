@@ -34,15 +34,16 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Maximum dirty bytes retained across all cached files before LRU writeback.
-pub const PAGE_CACHE_DIRTY_LIMIT: usize = 128 * 1024 * 1024;
+pub const PAGE_CACHE_DIRTY_LIMIT: usize = 48 * 1024 * 1024;
 /// Target dirty bytes after an LRU writeback pass.
-pub const PAGE_CACHE_DIRTY_TARGET: usize = 96 * 1024 * 1024;
-/// Maximum single clean file size eligible for the clean content cache (32 MiB).
-pub const CLEAN_FILE_MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum total clean bytes retained across all clean shards (128 MiB).
-pub const CLEAN_CACHE_LIMIT: usize = 128 * 1024 * 1024;
-/// Target clean bytes after an LRU eviction sweep (96 MiB).
-pub const CLEAN_CACHE_TARGET: usize = 96 * 1024 * 1024;
+pub const PAGE_CACHE_DIRTY_TARGET: usize = 32 * 1024 * 1024;
+/// Maximum single clean file size eligible for the heap clean content cache (8 MiB).
+/// Larger files stream via `file_cache` folio-pool / `Ext4FileBuf` outside the kernel heap.
+pub const CLEAN_FILE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum total clean bytes retained across all clean shards (48 MiB).
+pub const CLEAN_CACHE_LIMIT: usize = 48 * 1024 * 1024;
+/// Target clean bytes after an LRU eviction sweep (32 MiB).
+pub const CLEAN_CACHE_TARGET: usize = 32 * 1024 * 1024;
 
 const NUM_SHARDS: usize = 64;
 const STAT_PER_SHARD_LIMIT: usize = 512;
@@ -483,19 +484,27 @@ impl PageCacheInner {
     }
 
 fn coalesce_dirty_runs(extents: BTreeMap<u64, Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
+    const MAX_COALESCE_RUN: usize = 1024 * 1024;
     let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut iter = extents.into_iter().peekable();
     while let Some((start, first_buf)) = iter.next() {
         let mut end = start.saturating_add(first_buf.len() as u64);
-        if iter.peek().is_none_or(|(next_start, _)| *next_start != end) {
+        if first_buf.len() >= MAX_COALESCE_RUN
+            || iter
+                .peek()
+                .is_none_or(|(next_start, next_buf)| {
+                    *next_start != end
+                        || first_buf.len().saturating_add(next_buf.len()) > MAX_COALESCE_RUN
+                })
+        {
             runs.push((start, first_buf));
             continue;
         }
         let mut group = Vec::new();
         let mut total = first_buf.len();
         group.push(first_buf);
-        while let Some(&(next_start, _)) = iter.peek() {
-            if next_start != end {
+        while let Some(&(next_start, ref next_buf)) = iter.peek() {
+            if next_start != end || total.saturating_add(next_buf.len()) > MAX_COALESCE_RUN {
                 break;
             }
             let (_, buf) = iter.next().unwrap();
@@ -700,6 +709,21 @@ static CLEAN_ALL_GEN: AtomicU64 = AtomicU64::new(1);
 #[inline]
 pub fn clean_generation() -> u64 {
     CLEAN_GEN.load(Ordering::Acquire)
+}
+
+/// Release all cached clean file buffers back to the kernel heap (e.g. on Win64 process exit).
+pub fn clear_clean_cache() {
+    for shard in &CLEAN_SHARDS {
+        let drained = {
+            let mut guard = shard.lock();
+            core::mem::take(&mut guard.entries)
+        };
+        if !drained.is_empty() {
+            let freed: usize = drained.values().map(|e| e.bytes.len()).sum();
+            CLEAN_TOTAL_BYTES.fetch_sub(freed, Ordering::Relaxed);
+        }
+    }
+    CLEAN_ALL_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 fn remove_clean_path(path: &str) {
@@ -2041,5 +2065,22 @@ mod tests {
         truncate(exact, 2);
         assert_eq!(lookup_stat(alias), None);
         discard(exact);
+    }
+
+    #[test]
+    fn coalesce_dirty_runs_caps_single_run_to_one_mib() {
+        let mut extents = BTreeMap::new();
+        let chunk = 256 * 1024usize;
+        for i in 0..10usize {
+            extents.insert((i * chunk) as u64, alloc::vec![i as u8; chunk]);
+        }
+        let runs = DirtyPageCache::coalesce_dirty_runs(extents);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].0, 0);
+        assert_eq!(runs[0].1.len(), 1024 * 1024);
+        assert_eq!(runs[1].0, 1024 * 1024);
+        assert_eq!(runs[1].1.len(), 1024 * 1024);
+        assert_eq!(runs[2].0, 2 * 1024 * 1024);
+        assert_eq!(runs[2].1.len(), 512 * 1024);
     }
 }

@@ -21,6 +21,25 @@ static FAST_RETIRED: [core::sync::atomic::AtomicU64; 2] = [
 static FAST_ACK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 static FAST_ACK_HW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 static FAST_ACK_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IDLE_POWER_DEADLINE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn publish_idle_power_deadline(wake_held: bool, wake_until: u64, boosted: bool, boost_until: u64) {
+    let mut deadline = 0u64;
+    if wake_held && wake_until != 0 {
+        deadline = wake_until;
+    }
+    if boosted && boost_until != 0 {
+        deadline = if deadline == 0 {
+            boost_until
+        } else {
+            deadline.min(boost_until)
+        };
+    }
+    IDLE_POWER_DEADLINE_NS.store(deadline, core::sync::atomic::Ordering::Release);
+}
+pub(crate) fn idle_power_due(now_ns: u64) -> bool {
+    let deadline = IDLE_POWER_DEADLINE_NS.load(core::sync::atomic::Ordering::Acquire);
+    deadline != 0 && now_ns >= deadline
+}
 fn fast_poll_disable() {
     use core::sync::atomic::Ordering;
     FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
@@ -181,12 +200,41 @@ impl<'a> Provider<'a>{
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
     }
+    fn update_idle_power_deadline(&self) {
+        publish_idle_power_deadline(
+            self.wake.is_some(),
+            self.wake_hold_until,
+            self.boosted,
+            self.boost_hold_until,
+        );
+    }
     fn release_wake(&mut self) -> Result<(), Error> {
         if let Some(wake) = self.wake.take() {
             let mut bus = Registers { device: self.device, window: None, base: 0, pending_reads: 0, host: self.host };
             wake.release(&mut bus).map_err(Error::Wake)?;
         }
         self.wake_hold_until = 0;
+        self.update_idle_power_deadline();
+        Ok(())
+    }
+    pub(crate) fn release_idle_power(&mut self, now: u64, on_drain: bool) -> Result<(), Error> {
+        if self.memory.rcs_queue.has_in_flight() {
+            return Ok(());
+        }
+        // Outside exclusive fullscreen 3D scanout, drop SLPC boost and release
+        // FORCEWAKE together as soon as the GPU queue empties so the iGPU enters
+        // RC6 at RPn immediately instead of staying waitboosted across long
+        // desktop/idle/CPU-compute intervals and consuming shared PSYS PL1 power.
+        let desktop_drain = on_drain && !crate::desktop_window::scanout_exclusive();
+        if self.boosted && (now >= self.boost_hold_until || desktop_drain) {
+            self.set_boost(false)?;
+        }
+        let release_now = now >= self.wake_hold_until || desktop_drain;
+        if self.wake.is_some() && release_now {
+            self.release_wake()?;
+        } else {
+            self.update_idle_power_deadline();
+        }
         Ok(())
     }
     pub fn enable_irq_wait(&mut self)->Result<(),Error>{
@@ -206,6 +254,7 @@ impl<'a> Provider<'a>{
         if self.boosted==boost{
             if boost {
                 self.boost_hold_until=self.host.now_ns().saturating_add(BOOST_HOLD_NS);
+                self.update_idle_power_deadline();
             }
             return Ok(());
         }
@@ -231,6 +280,7 @@ impl<'a> Provider<'a>{
                 }else{
                     self.boost_hold_until=0;
                 }
+                self.update_idle_power_deadline();
                 return Ok(());
             }
             if boost{return Ok(());}
@@ -512,7 +562,8 @@ impl<'a> Provider<'a>{
                     gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
                 }
             }
-            self.wake_hold_until = self.host.now_ns().saturating_add(WAKE_HOLD_NS);
+            let wake_now = self.host.now_ns();
+            self.wake_hold_until = wake_now.saturating_add(WAKE_HOLD_NS);
             let mut out = [0; crate::intel_guc_transport::MAX_MESSAGE_WORDS];
             disable_vcs(memory, &mut bus, &mut self.ct_send, &mut self.ct_recv, &mut out)?;
             let queue = memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
@@ -544,6 +595,10 @@ impl<'a> Provider<'a>{
             Ok(disabled) => {
                 if let Some(reply) = disabled { self.memory.owner_disabled = Some(reply); }
                 self.disabled = true;
+                let now = self.host.now_ns();
+                if let Err(error) = self.release_idle_power(now, true) {
+                    return self.fail(error);
+                }
                 OK
             }
             Err(e) => self.fail(e),
@@ -984,6 +1039,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
                 }
             }
             p.wake_hold_until = p.host.now_ns().saturating_add(WAKE_HOLD_NS);
+            publish_idle_power_deadline(true, p.wake_hold_until, p.boosted, p.boost_hold_until);
             if p.tlb_dirty {
                 let queue = memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
                 let mut inv = None;
@@ -1082,12 +1138,8 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             }
         }
         Ok(Some(receipt))=>{
-            if p.boosted && !p.memory.rcs_queue.has_in_flight() && p.host.now_ns() >= p.boost_hold_until {
-                if let Err(error)=p.set_boost(false){return p.fail(error);}
-            }
-            if p.wake.is_some() && !p.memory.rcs_queue.has_in_flight() && p.host.now_ns() >= p.wake_hold_until {
-                if let Err(error) = p.release_wake() { return p.fail(error); }
-            }
+            let now = p.host.now_ns();
+            if let Err(error) = p.release_idle_power(now, true) { return p.fail(error); }
             p.disabled=false;p.memory.owner_disabled=None;
             unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:receipt.identity});}OK
         },
@@ -1135,12 +1187,7 @@ fn stream_poll_step(p: &mut Provider<'_>, target: u64, blocking: bool) -> Result
         DIAG_STAGE.store(if blocking { 6 } else { 2 }, Relaxed);
     }
     if empty {
-        if p.boosted && p.host.now_ns() >= p.boost_hold_until {
-            p.set_boost(false)?;
-        }
-        if p.wake.is_some() && p.host.now_ns() >= p.wake_hold_until {
-            p.release_wake()?;
-        }
+        p.release_idle_power(now, true)?;
     }
     Ok((retired_hw.saturating_sub(p.base_sequence), empty))
 }
@@ -1177,7 +1224,13 @@ fn stream_flush_and_drain(p: &mut Provider<'_>) -> i32 {
         Ok(())
     })();
     match result {
-        Ok(()) => OK,
+        Ok(()) => {
+            let now = p.host.now_ns();
+            if let Err(error) = p.release_idle_power(now, true) {
+                return p.fail(error);
+            }
+            OK
+        }
         Err(e) => p.fail(e),
     }
 }
@@ -1651,20 +1704,26 @@ unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u6
                     {
                         let retired = hw.saturating_sub(base);
                         if retired >= receipt {
-                            out.write(Completion { sequence: retired, irq_identity: 0 });
-                            return OK;
-                        }
-                        let ack_epoch = FAST_ACK_EPOCH.load(Ordering::Acquire);
-                        if ack_epoch != u64::MAX
-                            && hw == FAST_ACK_HW.load(Ordering::Acquire)
-                            && crate::completion_event::service_epoch() == ack_epoch
-                            && crate::arch::fast_now_ns()
-                                .is_some_and(|now| now.saturating_sub(FAST_ACK_NS.load(Ordering::Acquire)) < 2_000_000)
-                        {
-                            if retired > 0 {
+                            let power_pending = IDLE_POWER_DEADLINE_NS.load(Ordering::Acquire) != 0
+                                && (!crate::desktop_window::scanout_exclusive()
+                                    || crate::arch::fast_now_ns().is_some_and(idle_power_due));
+                            if !power_pending {
                                 out.write(Completion { sequence: retired, irq_identity: 0 });
+                                return OK;
                             }
-                            return BUSY;
+                        } else {
+                            let ack_epoch = FAST_ACK_EPOCH.load(Ordering::Acquire);
+                            if ack_epoch != u64::MAX
+                                && hw == FAST_ACK_HW.load(Ordering::Acquire)
+                                && crate::completion_event::service_epoch() == ack_epoch
+                                && crate::arch::fast_now_ns()
+                                    .is_some_and(|now| now.saturating_sub(FAST_ACK_NS.load(Ordering::Acquire)) < 2_000_000)
+                            {
+                                if retired > 0 {
+                                    out.write(Completion { sequence: retired, irq_identity: 0 });
+                                }
+                                return BUSY;
+                            }
                         }
                     }
                 }

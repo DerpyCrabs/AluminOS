@@ -16,9 +16,9 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use aluminos_win64::cp2077_abi::Cp2077Api;
+use aluminos_win64::extended_abi::ExtendedWin32Api;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 // Win64 supplies addresses in the active process's shared address space.
 // ABI output structures may be packed, including FILETIME and WIN32_FIND_DATA.
@@ -206,7 +206,6 @@ struct FlsTable {
     values: alloc::collections::BTreeMap<(u32, u32), u64>,
 }
 
-const FLS_FAST_ROWS: usize = 256;
 const SLIST_SHARDS: usize = 64;
 
 static FLS: spin::Mutex<FlsTable> = spin::Mutex::new(FlsTable {
@@ -214,20 +213,18 @@ static FLS: spin::Mutex<FlsTable> = spin::Mutex::new(FlsTable {
     callbacks: [None; 128],
     values: alloc::collections::BTreeMap::new(),
 });
-static FLS_FAST_PID: AtomicU32 = AtomicU32::new(0);
-static FLS_ALLOC_MASK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static FLS_ROW_TID: [AtomicU32; FLS_FAST_ROWS] = [const { AtomicU32::new(0) }; FLS_FAST_ROWS];
-static FLS_FAST: [[AtomicU64; 128]; FLS_FAST_ROWS] =
-    [const { [const { AtomicU64::new(0) }; 128] }; FLS_FAST_ROWS];
+static FLS_NEXT_GEN: AtomicU32 = AtomicU32::new(1);
+static FLS_SLOT_GEN: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
 static SLIST_LOCKS: [spin::Mutex<()>; SLIST_SHARDS] =
     [const { spin::Mutex::new(()) }; SLIST_SHARDS];
 
-fn fls_slot_allocated(slot: u32) -> bool {
-    if slot >= 128 {
-        return false;
+fn next_fls_gen() -> u32 {
+    loop {
+        let g = FLS_NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+        if g != 0 {
+            return g;
+        }
     }
-    let word = FLS_ALLOC_MASK[(slot >> 6) as usize].load(Ordering::Acquire);
-    (word & (1u64 << (slot & 63))) != 0
 }
 
 fn slist_lock(head: u64) -> spin::MutexGuard<'static, ()> {
@@ -240,15 +237,9 @@ impl FlsTable {
             self.pid = pid;
             self.callbacks.fill(None);
             self.values.clear();
-            FLS_ALLOC_MASK[0].store(0, Ordering::Release);
-            FLS_ALLOC_MASK[1].store(0, Ordering::Release);
-            for row in 0..FLS_FAST_ROWS {
-                FLS_ROW_TID[row].store(0, Ordering::Release);
-                for slot in 0..128 {
-                    FLS_FAST[row][slot].store(0, Ordering::Relaxed);
-                }
+            for slot in &FLS_SLOT_GEN {
+                slot.store(0, Ordering::Release);
             }
-            FLS_FAST_PID.store(pid, Ordering::Release);
         }
     }
 
@@ -259,21 +250,30 @@ impl FlsTable {
     }
 }
 
-pub(crate) fn take_fls_callbacks_for_thread(pid: u32, tid: u32) -> Vec<(u64, u64)> {
+pub(crate) fn take_fls_callbacks_for_thread(pid: u32, tid: u32, teb_va: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     let mut table = FLS.lock();
     if table.pid != pid || tid == 0 {
         return out;
     }
-    let row = (tid as usize) & (FLS_FAST_ROWS - 1);
-    if FLS_FAST_PID.load(Ordering::Acquire) == pid
-        && FLS_ROW_TID[row].load(Ordering::Acquire) == tid
-    {
-        for slot in 0..128 {
-            let val = FLS_FAST[row][slot].swap(0, Ordering::AcqRel);
-            if val != 0 {
-                if let Some(cb) = table.callbacks[slot].filter(|&cb| cb != 0) {
-                    out.push((cb, val));
+    if teb_va != 0 {
+        for slot in 0..128usize {
+            let expected = FLS_SLOT_GEN[slot].load(Ordering::Acquire);
+            if expected == 0 {
+                continue;
+            }
+            let gen_addr =
+                teb_va + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + (slot as u64) * 4;
+            if get::<u32>(gen_addr) == Some(expected) {
+                let val_addr =
+                    teb_va + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + (slot as u64) * 8;
+                let val = get::<u64>(val_addr).unwrap_or(0);
+                put(gen_addr, 0u32);
+                put(val_addr, 0u64);
+                if val != 0 {
+                    if let Some(cb) = table.callbacks[slot].filter(|&cb| cb != 0) {
+                        out.push((cb, val));
+                    }
                 }
             }
         }
@@ -302,19 +302,23 @@ pub(crate) fn take_fls_callbacks_for_thread(pid: u32, tid: u32) -> Vec<(u64, u64
     out
 }
 
-pub(crate) fn clear_fls_for_thread(pid: u32, tid: u32) {
+pub(crate) fn clear_fls_for_thread(pid: u32, tid: u32, teb_va: u64) {
+    if teb_va != 0 {
+        for slot in 0..128usize {
+            let gen_addr =
+                teb_va + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + (slot as u64) * 4;
+            if get::<u32>(gen_addr).unwrap_or(0) != 0 {
+                put(gen_addr, 0u32);
+                put(
+                    teb_va + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + (slot as u64) * 8,
+                    0u64,
+                );
+            }
+        }
+    }
     let mut table = FLS.lock();
     if table.pid != pid || tid == 0 {
         return;
-    }
-    let row = (tid as usize) & (FLS_FAST_ROWS - 1);
-    if FLS_FAST_PID.load(Ordering::Acquire) == pid
-        && FLS_ROW_TID[row].load(Ordering::Acquire) == tid
-    {
-        for slot in 0..128 {
-            FLS_FAST[row][slot].store(0, Ordering::Relaxed);
-        }
-        FLS_ROW_TID[row].store(0, Ordering::Release);
     }
     table.values.retain(|&(_, t), _| t != tid);
 }
@@ -564,30 +568,28 @@ fn FlsAlloc(proc: u64) -> u32 {
         table.select_process(pid);
         let index = table.callbacks.iter().position(Option::is_none)?;
         table.callbacks[index] = Some(proc);
-        FLS_ALLOC_MASK[index >> 6].fetch_or(1u64 << (index & 63), Ordering::Release);
+        FLS_SLOT_GEN[index].store(next_fls_gen(), Ordering::Release);
         Some(index as u32)
     });
     slot.unwrap_or_else(|| { fail(8); u32::MAX })
 }
 fn FlsSetValue(slot: u32, value: u64) -> i32 {
-    let pid = rt::pid();
-    let tid = rt::tid();
-    if tid != 0 && slot < 128 && FLS_FAST_PID.load(Ordering::Acquire) == pid {
-        if !fls_slot_allocated(slot) {
+    let teb = rt::teb_va();
+    if teb != 0 && slot < 128 {
+        let expected = FLS_SLOT_GEN[slot as usize].load(Ordering::Acquire);
+        if expected == 0 {
             return fail(87) as i32;
         }
-        let row = (tid as usize) & (FLS_FAST_ROWS - 1);
-        let owner = FLS_ROW_TID[row].load(Ordering::Acquire);
-        if owner == tid
-            || (owner == 0
-                && FLS_ROW_TID[row]
-                    .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok())
-        {
-            FLS_FAST[row][slot as usize].store(value, Ordering::Release);
-            return 1;
-        }
+        let gen_addr =
+            teb + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + u64::from(slot) * 4;
+        let val_addr =
+            teb + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + u64::from(slot) * 8;
+        put(val_addr, value);
+        put(gen_addr, expected);
+        return 1;
     }
+    let pid = rt::pid();
+    let tid = rt::tid();
     let ok = kernel(|_| {
         let mut table = FLS.lock();
         table.select_process(pid);
@@ -602,24 +604,25 @@ fn FlsSetValue(slot: u32, value: u64) -> i32 {
     if ok { 1 } else { fail(87) as i32 }
 }
 fn FlsGetValue(slot: u32) -> u64 {
-    let pid = rt::pid();
-    let tid = rt::tid();
-    if tid != 0 && slot < 128 && FLS_FAST_PID.load(Ordering::Acquire) == pid {
-        if !fls_slot_allocated(slot) {
+    let teb = rt::teb_va();
+    if teb != 0 && slot < 128 {
+        let expected = FLS_SLOT_GEN[slot as usize].load(Ordering::Acquire);
+        if expected == 0 {
             rt::error(87);
             return 0;
         }
-        let row = (tid as usize) & (FLS_FAST_ROWS - 1);
-        let owner = FLS_ROW_TID[row].load(Ordering::Acquire);
-        if owner == tid {
-            rt::error(0);
-            return FLS_FAST[row][slot as usize].load(Ordering::Acquire);
+        let gen_addr =
+            teb + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + u64::from(slot) * 4;
+        rt::error(0);
+        if get::<u32>(gen_addr) == Some(expected) {
+            let val_addr =
+                teb + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + u64::from(slot) * 8;
+            return get::<u64>(val_addr).unwrap_or(0);
         }
-        if owner == 0 {
-            rt::error(0);
-            return 0;
-        }
+        return 0;
     }
+    let pid = rt::pid();
+    let tid = rt::tid();
     let value = kernel(|_| {
         let mut table = FLS.lock();
         table.select_process(pid);
@@ -636,18 +639,23 @@ fn FlsFree(slot: u32) -> i32 {
         let Some(proc) = table.callbacks.get_mut(slot as usize).and_then(Option::take) else {
             return false;
         };
-        if (slot as usize) < 128 {
-            FLS_ALLOC_MASK[(slot >> 6) as usize]
-                .fetch_and(!(1u64 << (slot & 63)), Ordering::Release);
-        }
+        let old_gen = if (slot as usize) < 128 {
+            FLS_SLOT_GEN[slot as usize].swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
         let mut pending = Vec::new();
-        if (slot as usize) < 128 {
-            for row in 0..FLS_FAST_ROWS {
-                if FLS_ROW_TID[row].load(Ordering::Acquire) != 0 {
-                    let v = FLS_FAST[row][slot as usize].swap(0, Ordering::AcqRel);
-                    if v != 0 && proc != 0 {
-                        pending.push(v);
-                    }
+        if teb != 0 && (slot as usize) < 128 && old_gen != 0 {
+            let gen_addr =
+                teb + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + u64::from(slot) * 4;
+            if get::<u32>(gen_addr) == Some(old_gen) {
+                let val_addr =
+                    teb + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + u64::from(slot) * 8;
+                let v = get::<u64>(val_addr).unwrap_or(0);
+                put(gen_addr, 0u32);
+                put(val_addr, 0u64);
+                if v != 0 && proc != 0 {
+                    pending.push(v);
                 }
             }
         }
@@ -1058,7 +1066,7 @@ fn SHGetKnownFolderPath(id: u64, _flags: u32, _token: u64, out: u64) -> u32 {
         return 0x80070057;
     }
     let data1 = get::<u32>(id).unwrap_or(0);
-    let folder = aluminos_win64::cp2077_abi::known_folder_for_guid_data1(data1);
+    let folder = aluminos_win64::extended_abi::known_folder_for_guid_data1(data1);
     let p = kernel(|_| {
         rt::ensure_directory(folder);
         alloc_copy(
@@ -1072,14 +1080,14 @@ fn SHGetKnownFolderPath(id: u64, _flags: u32, _token: u64, out: u64) -> u32 {
     if p != 0 { 0 } else { 0x8007000e }
 }
 fn SHGetSpecialFolderPathW(_hwnd: u64, out: u64, id: u32, _create: u32) -> u32 {
-    let folder = aluminos_win64::cp2077_abi::special_folder_for_csidl(id);
+    let folder = aluminos_win64::extended_abi::special_folder_for_csidl(id);
     kernel(|_| {
         rt::ensure_directory(folder);
     });
     (write_text(folder, out, 260) != 0) as u32
 }
 fn SHGetSpecialFolderPathA(hwnd: u64, out: u64, id: u32, _create: u32) -> u32 {
-    u32::from(crate::win64_geekbench::SHGetFolderPathA(hwnd, id, 0, 0, out) == 0)
+    u32::from(crate::win64_sysapi::SHGetFolderPathA(hwnd, id, 0, 0, out) == 0)
 }
 pub(crate) fn create_directory_a(path: u64, _sec: u64) -> u32 {
     let Some(s) = ansi(path) else {
@@ -1357,8 +1365,8 @@ fn CoCreateInstance(class: u64, _outer: u64, _ctx: u32, _iid: u64, out: u64) -> 
         return 0x8000_4003; // E_POINTER
     }
     if let Some(clsid) = get::<[u8; 16]>(class) {
-        if clsid == crate::win64_geekbench::CLSID_WBEM_LOCATOR {
-            let obj = crate::win64_geekbench::wbem_locator_object();
+        if clsid == crate::win64_sysapi::CLSID_WBEM_LOCATOR {
+            let obj = crate::win64_sysapi::wbem_locator_object();
             if obj != 0 {
                 put(out, obj);
                 return 0; // S_OK
@@ -1856,7 +1864,7 @@ fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32
 }
 }
 pub(crate) fn extra_symbol(dll: &str, name: &str) -> Option<u64> {
-    let canonical = aluminos_win64::cp2077_abi::canonical_system_dll(dll);
+    let canonical = aluminos_win64::extended_abi::canonical_system_dll(dll);
     if canonical.eq_ignore_ascii_case("kernel32") {
         return Some(match name {
             "GetCurrentPackageId" => GetCurrentPackageId as *const (),
@@ -2793,8 +2801,29 @@ fixed_result!(fail(50) as u64;
 fixed_result!(fail(50) as u64;
     RegisterDeviceNotificationW(_a, _b, _c),
     UnregisterDeviceNotification(_a),
-    CreateProcessW(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
 );
+win64_fn! {
+fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, _flags: u32, _env: u64, _cwd: u64, _si: u64, _pi: u64) -> u32 {
+    kernel(|_| {
+        let a = wide(app).unwrap_or_default();
+        let c = wide(cmd).unwrap_or_default();
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-create-process-w app={a:?} cmd={c:?}"
+        ));
+        fail(50)
+    })
+}
+fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, _flags: u32, _env: u64, _cwd: u64, _si: u64, _pi: u64) -> u32 {
+    kernel(|_| {
+        let a = ansi(app).unwrap_or_default();
+        let c = ansi(cmd).unwrap_or_default();
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-create-process-a app={a:?} cmd={c:?}"
+        ));
+        fail(50)
+    })
+}
+}
 
 struct ClipboardState {
     open: bool,
@@ -2826,6 +2855,28 @@ fn CloseClipboard() -> u64 {
         CLIPBOARD.lock().open = false;
         1
     })
+}
+fn CharLowerBuffW(buf: u64, len: u32) -> u32 {
+    if buf == 0 || len == 0 {
+        return 0;
+    }
+    for i in 0..len {
+        let addr = buf.wrapping_add(u64::from(i) * 2);
+        let Some(ch) = get::<u16>(addr) else {
+            return i;
+        };
+        let lower = if (b'A' as u16..=b'Z' as u16).contains(&ch) {
+            ch + 32
+        } else if (0x00C0..=0x00D6).contains(&ch) || (0x00D8..=0x00DE).contains(&ch) {
+            ch + 32
+        } else {
+            ch
+        };
+        if lower != ch {
+            put(addr, lower);
+        }
+    }
+    len
 }
 fn EmptyClipboard() -> u64 {
     kernel(|_| {
@@ -2947,20 +2998,19 @@ fixed_result!(fail(50) as u64;
     ImpersonateSelf(_a),
     RevertToSelf(),
     GetFileSecurityW(_a, _b, _c, _d, _e),
-    CertAddCertificateContextToStore(_a, _b, _c, _d),
-    CertCloseStore(_a, _b),
     CertCreateCertificateChainEngine(_a, _b),
-    CertDuplicateCertificateContext(_a),
-    CertEnumCertificatesInStore(_a, _b),
     CertFindCertificateInStore(_a, _b, _c, _d, _e, _f),
     CertFindExtension(_a, _b, _c),
-    CertFreeCertificateContext(_a),
-    CertGetCertificateChain(_a, _b, _c, _d, _e, _f, _g, _h),
     CertGetCertificateContextProperty(_a, _b, _c, _d),
     CertGetNameStringA(_a, _b, _c, _d, _e, _f),
     CertGetNameStringW(_a, _b, _c, _d, _e, _f),
-    CertOpenStore(_a, _b, _c, _d, _e),
+    CertCreateSelfSignCertificate(_a, _b, _c, _d, _e, _f, _g, _h),
+    CertSetCertificateContextProperty(_a, _b, _c, _d),
+    CertStrToNameA(_a, _b, _c, _d, _e, _f, _g),
+    CryptBinaryToStringA(_a, _b, _c, _d, _e),
     CryptDecodeObjectEx(_a, _b, _c, _d, _e, _f, _g, _h),
+    CryptEncodeObjectEx(_a, _b, _c, _d, _e, _f, _g),
+    CryptHashCertificate2(_a, _b, _c, _d, _e, _f, _g),
     CryptQueryObject(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k),
     CryptStringToBinaryA(_a, _b, _c, _d, _e, _f, _g),
     CryptStringToBinaryW(_a, _b, _c, _d, _e, _f, _g),
@@ -2977,7 +3027,6 @@ fixed_result!(fail(50) as u64;
     ConvertThreadToFiber(_a),
     CreateFiber(_a, _b, _c),
     CreateHardLinkW(_a, _b, _c),
-    CreateProcessA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     CreateSymbolicLinkW(_a, _b, _c),
     HeapWalk(_a, _b),
     PeekConsoleInputA(_a, _b, _c, _d),
@@ -3016,7 +3065,6 @@ fixed_result!(0x34;
     CM_Locate_DevNodeW(_a, _b, _c),
 );
 fixed_result!(0;
-    CertFreeCertificateChain(_a),
     CertFreeCertificateChainEngine(_a),
     DeleteFiber(_a),
     FreeLibraryWhenCallbackReturns(_a, _b),
@@ -3076,8 +3124,13 @@ fixed_result!(0x4500_0001u64;
 fixed_result!(0x8009_0302u64; // SEC_E_UNSUPPORTED_FUNCTION
     AcceptSecurityContext(_a, _b, _c, _d, _e, _f, _g, _h, _i),
     AcquireCredentialsHandleA(_a, _b, _c, _d, _e, _f, _g, _h, _i),
+    ApplyControlToken(_a, _b),
+    DecryptMessage(_a, _b, _c, _d),
+    EncryptMessage(_a, _b, _c, _d),
     InitializeSecurityContextA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l),
+    QueryContextAttributesA(_a, _b, _c),
     QuerySecurityContextToken(_a, _b),
+    SetContextAttributesA(_a, _b, _c, _d),
 );
 fixed_result!({fail(50); u64::MAX};
     IcmpCreateFile(),
@@ -3101,584 +3154,601 @@ fixed_result!(92;
     ldap_simple_bind_s(_a, _b, _c),
 );
 
-pub(crate) fn resolve_cp2077_symbol(api: Cp2077Api) -> u64 {
+pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
     let handler = match api {
-        Cp2077Api::CloseServiceHandle => CloseServiceHandle as *const (),
-        Cp2077Api::ControlService => ControlService as *const (),
-        Cp2077Api::CryptAcquireContextA => CryptAcquireContextA as *const (),
-        Cp2077Api::CryptAcquireContextW => CryptAcquireContextW as *const (),
-        Cp2077Api::CryptCreateHash => CryptCreateHash as *const (),
-        Cp2077Api::CryptDecrypt => CryptDecrypt as *const (),
-        Cp2077Api::CryptDestroyHash => CryptDestroyHash as *const (),
-        Cp2077Api::CryptDestroyKey => CryptDestroyKey as *const (),
-        Cp2077Api::CryptEncrypt => CryptEncrypt as *const (),
-        Cp2077Api::CryptEnumProvidersW => CryptEnumProvidersW as *const (),
-        Cp2077Api::CryptExportKey => CryptExportKey as *const (),
-        Cp2077Api::CryptGenRandom => CryptGenRandom as *const (),
-        Cp2077Api::CryptGetHashParam => CryptGetHashParam as *const (),
-        Cp2077Api::CryptGetProvParam => CryptGetProvParam as *const (),
-        Cp2077Api::CryptGetUserKey => CryptGetUserKey as *const (),
-        Cp2077Api::CryptHashData => CryptHashData as *const (),
-        Cp2077Api::CryptImportKey => CryptImportKey as *const (),
-        Cp2077Api::CryptReleaseContext => CryptReleaseContext as *const (),
-        Cp2077Api::CryptSetHashParam => CryptSetHashParam as *const (),
-        Cp2077Api::CryptSignHashW => CryptSignHashW as *const (),
-        Cp2077Api::DeregisterEventSource => DeregisterEventSource as *const (),
-        Cp2077Api::EventRegister => EventRegister as *const (),
-        Cp2077Api::EventSetInformation => EventSetInformation as *const (),
-        Cp2077Api::EventUnregister => EventUnregister as *const (),
-        Cp2077Api::EventWriteTransfer => EventWriteTransfer as *const (),
-        Cp2077Api::OpenSCManagerA => OpenSCManagerA as *const (),
-        Cp2077Api::OpenServiceA => OpenServiceA as *const (),
-        Cp2077Api::QueryServiceStatus => QueryServiceStatus as *const (),
-        Cp2077Api::RegEnumKeyExA => crate::win64_registry::RegEnumKeyExA as *const (),
-        Cp2077Api::RegGetValueA => crate::win64_registry::RegGetValueA as *const (),
-        Cp2077Api::RegGetValueW => crate::win64_registry::RegGetValueW as *const (),
-        Cp2077Api::RegQueryInfoKeyA => crate::win64_registry::RegQueryInfoKeyA as *const (),
-        Cp2077Api::RegisterEventSourceW => RegisterEventSourceW as *const (),
-        Cp2077Api::ReportEventW => ReportEventW as *const (),
-        Cp2077Api::StartServiceA => StartServiceA as *const (),
-        Cp2077Api::AccessCheck => AccessCheck as *const (),
-        Cp2077Api::ImpersonateSelf => ImpersonateSelf as *const (),
-        Cp2077Api::RevertToSelf => RevertToSelf as *const (),
-        Cp2077Api::GetFileSecurityW => GetFileSecurityW as *const (),
-        Cp2077Api::BCryptCloseAlgorithmProvider => BCryptCloseAlgorithmProvider as *const (),
-        Cp2077Api::BCryptCreateHash => BCryptCreateHash as *const (),
-        Cp2077Api::BCryptDecrypt => BCryptDecrypt as *const (),
-        Cp2077Api::BCryptDeriveKey => BCryptDeriveKey as *const (),
-        Cp2077Api::BCryptDestroyHash => BCryptDestroyHash as *const (),
-        Cp2077Api::BCryptDestroyKey => BCryptDestroyKey as *const (),
-        Cp2077Api::BCryptDestroySecret => BCryptDestroySecret as *const (),
-        Cp2077Api::BCryptEncrypt => BCryptEncrypt as *const (),
-        Cp2077Api::BCryptExportKey => BCryptExportKey as *const (),
-        Cp2077Api::BCryptFinalizeKeyPair => BCryptFinalizeKeyPair as *const (),
-        Cp2077Api::BCryptFinishHash => BCryptFinishHash as *const (),
-        Cp2077Api::BCryptGenerateKeyPair => BCryptGenerateKeyPair as *const (),
-        Cp2077Api::BCryptGenerateSymmetricKey => BCryptGenerateSymmetricKey as *const (),
-        Cp2077Api::BCryptGetProperty => BCryptGetProperty as *const (),
-        Cp2077Api::BCryptHashData => BCryptHashData as *const (),
-        Cp2077Api::BCryptImportKeyPair => BCryptImportKeyPair as *const (),
-        Cp2077Api::BCryptOpenAlgorithmProvider => BCryptOpenAlgorithmProvider as *const (),
-        Cp2077Api::BCryptSecretAgreement => BCryptSecretAgreement as *const (),
-        Cp2077Api::BCryptSignHash => BCryptSignHash as *const (),
-        Cp2077Api::BCryptVerifySignature => BCryptVerifySignature as *const (),
-        Cp2077Api::CM_Get_DevNode_PropertyW => CM_Get_DevNode_PropertyW as *const (),
-        Cp2077Api::CM_Get_Device_ID_ListW => CM_Get_Device_ID_ListW as *const (),
-        Cp2077Api::CM_Get_Device_ID_List_SizeW => CM_Get_Device_ID_List_SizeW as *const (),
-        Cp2077Api::CM_Locate_DevNodeW => CM_Locate_DevNodeW as *const (),
-        Cp2077Api::CM_MapCrToWin32Err => CM_MapCrToWin32Err as *const (),
-        Cp2077Api::CertAddCertificateContextToStore => {
-            CertAddCertificateContextToStore as *const ()
-        }
-        Cp2077Api::CertCloseStore => CertCloseStore as *const (),
-        Cp2077Api::CertCreateCertificateChainEngine => {
+        ExtendedWin32Api::CloseServiceHandle => CloseServiceHandle as *const (),
+        ExtendedWin32Api::ControlService => ControlService as *const (),
+        ExtendedWin32Api::CryptAcquireContextA => CryptAcquireContextA as *const (),
+        ExtendedWin32Api::CryptAcquireContextW => CryptAcquireContextW as *const (),
+        ExtendedWin32Api::CryptCreateHash => CryptCreateHash as *const (),
+        ExtendedWin32Api::CryptDecrypt => CryptDecrypt as *const (),
+        ExtendedWin32Api::CryptDestroyHash => CryptDestroyHash as *const (),
+        ExtendedWin32Api::CryptDestroyKey => CryptDestroyKey as *const (),
+        ExtendedWin32Api::CryptEncrypt => CryptEncrypt as *const (),
+        ExtendedWin32Api::CryptEnumProvidersW => CryptEnumProvidersW as *const (),
+        ExtendedWin32Api::CryptExportKey => CryptExportKey as *const (),
+        ExtendedWin32Api::CryptGenRandom => CryptGenRandom as *const (),
+        ExtendedWin32Api::CryptGetHashParam => CryptGetHashParam as *const (),
+        ExtendedWin32Api::CryptGetProvParam => CryptGetProvParam as *const (),
+        ExtendedWin32Api::CryptGetUserKey => CryptGetUserKey as *const (),
+        ExtendedWin32Api::CryptHashData => CryptHashData as *const (),
+        ExtendedWin32Api::CryptImportKey => CryptImportKey as *const (),
+        ExtendedWin32Api::CryptReleaseContext => CryptReleaseContext as *const (),
+        ExtendedWin32Api::CryptSetHashParam => CryptSetHashParam as *const (),
+        ExtendedWin32Api::CryptSignHashW => CryptSignHashW as *const (),
+        ExtendedWin32Api::DeregisterEventSource => DeregisterEventSource as *const (),
+        ExtendedWin32Api::EventRegister => EventRegister as *const (),
+        ExtendedWin32Api::EventSetInformation => EventSetInformation as *const (),
+        ExtendedWin32Api::EventUnregister => EventUnregister as *const (),
+        ExtendedWin32Api::EventWriteTransfer => EventWriteTransfer as *const (),
+        ExtendedWin32Api::OpenSCManagerA => OpenSCManagerA as *const (),
+        ExtendedWin32Api::OpenServiceA => OpenServiceA as *const (),
+        ExtendedWin32Api::QueryServiceStatus => QueryServiceStatus as *const (),
+        ExtendedWin32Api::RegEnumKeyExA => crate::win64_registry::RegEnumKeyExA as *const (),
+        ExtendedWin32Api::RegGetValueA => crate::win64_registry::RegGetValueA as *const (),
+        ExtendedWin32Api::RegGetValueW => crate::win64_registry::RegGetValueW as *const (),
+        ExtendedWin32Api::RegQueryInfoKeyA => crate::win64_registry::RegQueryInfoKeyA as *const (),
+        ExtendedWin32Api::RegisterEventSourceW => RegisterEventSourceW as *const (),
+        ExtendedWin32Api::ReportEventW => ReportEventW as *const (),
+        ExtendedWin32Api::StartServiceA => StartServiceA as *const (),
+        ExtendedWin32Api::AccessCheck => AccessCheck as *const (),
+        ExtendedWin32Api::ImpersonateSelf => ImpersonateSelf as *const (),
+        ExtendedWin32Api::RevertToSelf => RevertToSelf as *const (),
+        ExtendedWin32Api::GetFileSecurityW => GetFileSecurityW as *const (),
+        ExtendedWin32Api::BCryptCloseAlgorithmProvider => BCryptCloseAlgorithmProvider as *const (),
+        ExtendedWin32Api::BCryptCreateHash => BCryptCreateHash as *const (),
+        ExtendedWin32Api::BCryptDecrypt => BCryptDecrypt as *const (),
+        ExtendedWin32Api::BCryptDeriveKey => BCryptDeriveKey as *const (),
+        ExtendedWin32Api::BCryptDestroyHash => BCryptDestroyHash as *const (),
+        ExtendedWin32Api::BCryptDestroyKey => BCryptDestroyKey as *const (),
+        ExtendedWin32Api::BCryptDestroySecret => BCryptDestroySecret as *const (),
+        ExtendedWin32Api::BCryptEncrypt => BCryptEncrypt as *const (),
+        ExtendedWin32Api::BCryptExportKey => BCryptExportKey as *const (),
+        ExtendedWin32Api::BCryptFinalizeKeyPair => BCryptFinalizeKeyPair as *const (),
+        ExtendedWin32Api::BCryptFinishHash => BCryptFinishHash as *const (),
+        ExtendedWin32Api::BCryptGenerateKeyPair => BCryptGenerateKeyPair as *const (),
+        ExtendedWin32Api::BCryptGenerateSymmetricKey => BCryptGenerateSymmetricKey as *const (),
+        ExtendedWin32Api::BCryptGetProperty => BCryptGetProperty as *const (),
+        ExtendedWin32Api::BCryptHashData => BCryptHashData as *const (),
+        ExtendedWin32Api::BCryptImportKeyPair => BCryptImportKeyPair as *const (),
+        ExtendedWin32Api::BCryptOpenAlgorithmProvider => BCryptOpenAlgorithmProvider as *const (),
+        ExtendedWin32Api::BCryptSecretAgreement => BCryptSecretAgreement as *const (),
+        ExtendedWin32Api::BCryptSignHash => BCryptSignHash as *const (),
+        ExtendedWin32Api::BCryptVerifySignature => BCryptVerifySignature as *const (),
+        ExtendedWin32Api::CM_Get_DevNode_PropertyW => CM_Get_DevNode_PropertyW as *const (),
+        ExtendedWin32Api::CM_Get_Device_ID_ListW => CM_Get_Device_ID_ListW as *const (),
+        ExtendedWin32Api::CM_Get_Device_ID_List_SizeW => CM_Get_Device_ID_List_SizeW as *const (),
+        ExtendedWin32Api::CM_Locate_DevNodeW => CM_Locate_DevNodeW as *const (),
+        ExtendedWin32Api::CM_MapCrToWin32Err => CM_MapCrToWin32Err as *const (),
+        ExtendedWin32Api::CertCreateCertificateChainEngine => {
             CertCreateCertificateChainEngine as *const ()
         }
-        Cp2077Api::CertDuplicateCertificateContext => CertDuplicateCertificateContext as *const (),
-        Cp2077Api::CertEnumCertificatesInStore => CertEnumCertificatesInStore as *const (),
-        Cp2077Api::CertFindCertificateInStore => CertFindCertificateInStore as *const (),
-        Cp2077Api::CertFindExtension => CertFindExtension as *const (),
-        Cp2077Api::CertFreeCertificateChain => CertFreeCertificateChain as *const (),
-        Cp2077Api::CertFreeCertificateChainEngine => CertFreeCertificateChainEngine as *const (),
-        Cp2077Api::CertFreeCertificateContext => CertFreeCertificateContext as *const (),
-        Cp2077Api::CertGetCertificateChain => CertGetCertificateChain as *const (),
-        Cp2077Api::CertGetCertificateContextProperty => {
+        ExtendedWin32Api::CertFindCertificateInStore => CertFindCertificateInStore as *const (),
+        ExtendedWin32Api::CertFindExtension => CertFindExtension as *const (),
+        ExtendedWin32Api::CertFreeCertificateChainEngine => CertFreeCertificateChainEngine as *const (),
+        ExtendedWin32Api::CertGetCertificateContextProperty => {
             CertGetCertificateContextProperty as *const ()
         }
-        Cp2077Api::CertGetNameStringA => CertGetNameStringA as *const (),
-        Cp2077Api::CertGetNameStringW => CertGetNameStringW as *const (),
-        Cp2077Api::CertOpenStore => CertOpenStore as *const (),
-        Cp2077Api::CryptDecodeObjectEx => CryptDecodeObjectEx as *const (),
-        Cp2077Api::CryptQueryObject => CryptQueryObject as *const (),
-        Cp2077Api::CryptStringToBinaryA => CryptStringToBinaryA as *const (),
-        Cp2077Api::CryptStringToBinaryW => CryptStringToBinaryW as *const (),
-        Cp2077Api::PFXImportCertStore => PFXImportCertStore as *const (),
-        Cp2077Api::MiniDumpWriteDump => MiniDumpWriteDump as *const (),
-        Cp2077Api::SymCleanup => SymCleanup as *const (),
-        Cp2077Api::SymGetLineFromAddr64 => SymGetLineFromAddr64 as *const (),
-        Cp2077Api::SymGetSymFromAddr64 => SymGetSymFromAddr64 as *const (),
-        Cp2077Api::SymInitialize => SymInitialize as *const (),
-        Cp2077Api::SymSetOptions => SymSetOptions as *const (),
-        Cp2077Api::IcmpCreateFile => IcmpCreateFile as *const (),
-        Cp2077Api::IcmpSendEcho => IcmpSendEcho as *const (),
-        Cp2077Api::AllocConsole => AllocConsole as *const (),
-        Cp2077Api::AreFileApisANSI => AreFileApisANSI as *const (),
-        Cp2077Api::Beep => Beep as *const (),
-        Cp2077Api::CloseThreadpoolTimer => CloseThreadpoolTimer as *const (),
-        Cp2077Api::CloseThreadpoolWait => CloseThreadpoolWait as *const (),
-        Cp2077Api::CloseThreadpoolWork => CloseThreadpoolWork as *const (),
-        Cp2077Api::CompareStringEx => CompareStringEx as *const (),
-        Cp2077Api::ConvertFiberToThread => ConvertFiberToThread as *const (),
-        Cp2077Api::ConvertThreadToFiber => ConvertThreadToFiber as *const (),
-        Cp2077Api::CopyFileExW => CopyFileExW as *const (),
-        Cp2077Api::CreateDirectoryExW => create_directory_ex_w as *const (),
-        Cp2077Api::CreateEventExW => CreateEventExW as *const (),
-        Cp2077Api::CreateFiber => CreateFiber as *const (),
-        Cp2077Api::CreateHardLinkW => CreateHardLinkW as *const (),
-        Cp2077Api::CreateIoCompletionPort => CreateIoCompletionPort as *const (),
-        Cp2077Api::CreateProcessA => CreateProcessA as *const (),
-        Cp2077Api::CreateSemaphoreExW => CreateSemaphoreExW as *const (),
-        Cp2077Api::CreateSymbolicLinkW => CreateSymbolicLinkW as *const (),
-        Cp2077Api::CreateThreadpoolTimer => CreateThreadpoolTimer as *const (),
-        Cp2077Api::CreateThreadpoolWait => CreateThreadpoolWait as *const (),
-        Cp2077Api::CreateThreadpoolWork => CreateThreadpoolWork as *const (),
-        Cp2077Api::CreateWaitableTimerA => CreateWaitableTimerA as *const (),
-        Cp2077Api::DeleteFiber => DeleteFiber as *const (),
-        Cp2077Api::DisableThreadLibraryCalls => DisableThreadLibraryCalls as *const (),
-        Cp2077Api::ExpandEnvironmentStringsA => ExpandEnvironmentStringsA as *const (),
-        Cp2077Api::FindFirstFileW => FindFirstFileW as *const (),
-        Cp2077Api::FlsFree => FlsFree as *const (),
-        Cp2077Api::FlsGetValue => FlsGetValue as *const (),
-        Cp2077Api::FlushInstructionCache => FlushInstructionCache as *const (),
-        Cp2077Api::FlushProcessWriteBuffers => FlushProcessWriteBuffers as *const (),
-        Cp2077Api::FreeEnvironmentStringsA => FreeEnvironmentStringsA as *const (),
-        Cp2077Api::FreeLibraryWhenCallbackReturns => FreeLibraryWhenCallbackReturns as *const (),
-        Cp2077Api::GetConsoleCP => GetConsoleOutputCP as *const (),
-        Cp2077Api::GetComputerNameExW => GetComputerNameExW as *const (),
-        Cp2077Api::GetCurrencyFormatEx => GetCurrencyFormatEx as *const (),
-        Cp2077Api::GetCurrentProcessorNumber => GetCurrentProcessorNumber as *const (),
-        Cp2077Api::GetDateFormatEx => GetDateFormatEx as *const (),
-        Cp2077Api::GetDiskFreeSpaceExW => GetDiskFreeSpaceExW as *const (),
-        Cp2077Api::GetDiskFreeSpaceW => GetDiskFreeSpaceW as *const (),
-        Cp2077Api::GetDriveTypeW => GetDriveTypeW as *const (),
-        Cp2077Api::GetDynamicTimeZoneInformation => GetDynamicTimeZoneInformation as *const (),
-        Cp2077Api::GetEnvironmentStrings => GetEnvironmentStrings as *const (),
-        Cp2077Api::GetFileInformationByHandle => GetFileInformationByHandle as *const (),
-        Cp2077Api::GetFileInformationByHandleEx => GetFileInformationByHandleEx as *const (),
-        Cp2077Api::GetFileTime => GetFileTime as *const (),
-        Cp2077Api::GetFinalPathNameByHandleW => GetFinalPathNameByHandleW as *const (),
-        Cp2077Api::GetGeoInfoW => GetGeoInfoW as *const (),
-        Cp2077Api::GetLocaleInfoA => GetLocaleInfoA as *const (),
-        Cp2077Api::GetLocaleInfoEx => GetLocaleInfoEx as *const (),
-        Cp2077Api::GetLogicalDrives => GetLogicalDrives as *const (),
-        Cp2077Api::GetLogicalProcessorInformation => GetLogicalProcessorInformation as *const (),
-        Cp2077Api::GetNumberFormatEx => GetNumberFormatEx as *const (),
-        Cp2077Api::GetNumberOfConsoleInputEvents => GetNumberOfConsoleInputEvents as *const (),
-        Cp2077Api::GetQueuedCompletionStatus => GetQueuedCompletionStatus as *const (),
-        Cp2077Api::GetStartupInfoA => GetStartupInfoA as *const (),
-        Cp2077Api::GetStringTypeA => GetStringTypeA as *const (),
-        Cp2077Api::GetStringTypeExA => GetStringTypeExA as *const (),
-        Cp2077Api::GetTimeFormatEx => GetTimeFormatEx as *const (),
-        Cp2077Api::GetUserGeoID => GetUserGeoID as *const (),
-        Cp2077Api::GetWindowsDirectoryA => GetWindowsDirectoryA as *const (),
-        Cp2077Api::GetWindowsDirectoryW => GetWindowsDirectoryW as *const (),
-        Cp2077Api::HeapCompact => HeapCompact as *const (),
-        Cp2077Api::HeapSetInformation => HeapSetInformation as *const (),
-        Cp2077Api::HeapValidate => HeapValidate as *const (),
-        Cp2077Api::HeapWalk => HeapWalk as *const (),
-        Cp2077Api::InitOnceBeginInitialize => InitOnceBeginInitialize as *const (),
-        Cp2077Api::InitOnceComplete => InitOnceComplete as *const (),
-        Cp2077Api::InterlockedFlushSList => InterlockedFlushSList as *const (),
-        Cp2077Api::InterlockedPopEntrySList => InterlockedPopEntrySList as *const (),
-        Cp2077Api::K32GetModuleFileNameExW => K32GetModuleFileNameExW as *const (),
-        Cp2077Api::LCIDToLocaleName => LCIDToLocaleName as *const (),
-        Cp2077Api::LCMapStringA => LCMapStringA as *const (),
-        Cp2077Api::LCMapStringEx => LCMapStringEx as *const (),
-        Cp2077Api::LocaleNameToLCID => LocaleNameToLCID as *const (),
-        Cp2077Api::LockFileEx => LockFileEx as *const (),
-        Cp2077Api::lstrlenW => lstrlenW as *const (),
-        Cp2077Api::OpenEventA => OpenEventA as *const (),
-        Cp2077Api::PeekConsoleInputA => PeekConsoleInputA as *const (),
-        Cp2077Api::PostQueuedCompletionStatus => PostQueuedCompletionStatus as *const (),
-        Cp2077Api::QueryFullProcessImageNameA => QueryFullProcessImageNameA as *const (),
-        Cp2077Api::QueueUserAPC => QueueUserAPC as *const (),
-        Cp2077Api::ReadConsoleA => ReadConsoleA as *const (),
-        Cp2077Api::ReadConsoleInputA => ReadConsoleInputA as *const (),
-        Cp2077Api::ReadConsoleInputW => ReadConsoleInputW as *const (),
-        Cp2077Api::ReadFileEx => ReadFileEx as *const (),
-        Cp2077Api::ResolveLocaleName => ResolveLocaleName as *const (),
-        Cp2077Api::RtlCaptureStackBackTrace => RtlCaptureStackBackTrace as *const (),
-        Cp2077Api::SetConsoleTextAttribute => SetConsoleTextAttribute as *const (),
-        Cp2077Api::SetConsoleTitleA => SetConsoleTitleA as *const (),
-        Cp2077Api::SetCurrentDirectoryW => SetCurrentDirectoryW as *const (),
-        Cp2077Api::SetFileInformationByHandle => SetFileInformationByHandle as *const (),
-        Cp2077Api::SetHandleCount => SetHandleCount as *const (),
-        Cp2077Api::SetLocalTime => SetLocalTime as *const (),
-        Cp2077Api::SetThreadpoolTimer => SetThreadpoolTimer as *const (),
-        Cp2077Api::SetThreadpoolWait => SetThreadpoolWait as *const (),
-        Cp2077Api::SetWaitableTimer => SetWaitableTimer as *const (),
-        Cp2077Api::SubmitThreadpoolWork => SubmitThreadpoolWork as *const (),
-        Cp2077Api::SwitchToFiber => SwitchToFiber as *const (),
-        Cp2077Api::SystemTimeToTzSpecificLocalTime => SystemTimeToTzSpecificLocalTime as *const (),
-        Cp2077Api::TzSpecificLocalTimeToSystemTime => TzSpecificLocalTimeToSystemTime as *const (),
-        Cp2077Api::UnlockFileEx => UnlockFileEx as *const (),
-        Cp2077Api::VerifyVersionInfoA => VerifyVersionInfoW as *const (),
-        Cp2077Api::WaitForThreadpoolTimerCallbacks => WaitForThreadpoolTimerCallbacks as *const (),
-        Cp2077Api::WriteFileEx => WriteFileEx as *const (),
-        Cp2077Api::AcceptEx => AcceptEx as *const (),
-        Cp2077Api::GetAcceptExSockaddrs => GetAcceptExSockaddrs as *const (),
-        Cp2077Api::IdnToAscii => IdnToAscii as *const (),
-        Cp2077Api::RtlRunOnceExecuteOnce => RtlRunOnceExecuteOnce as *const (),
-        Cp2077Api::RtlUTF8ToUnicodeN => RtlUTF8ToUnicodeN as *const (),
-        Cp2077Api::SetupGetInfDriverStoreLocationW => SetupGetInfDriverStoreLocationW as *const (),
-        Cp2077Api::SHGetFolderPathW => SHGetFolderPathW as *const (),
-        Cp2077Api::PathRemoveFileSpecW => PathRemoveFileSpecW as *const (),
-        Cp2077Api::EnumDisplayDevicesA => EnumDisplayDevicesA as *const (),
-        Cp2077Api::GetProcessWindowStation => GetProcessWindowStation as *const (),
-        Cp2077Api::GetTopWindow => GetTopWindow as *const (),
-        Cp2077Api::GetUserObjectInformationW => GetUserObjectInformationW as *const (),
-        Cp2077Api::GetWindow => GetWindow as *const (),
-        Cp2077Api::GetWindowLongA => GetWindowLongA as *const (),
-        Cp2077Api::IntersectRect => IntersectRect as *const (),
-        Cp2077Api::IsWindowVisible => IsWindowVisible as *const (),
-        Cp2077Api::LoadStringA => LoadStringA as *const (),
-        Cp2077Api::MessageBoxIndirectA => MessageBoxIndirectA as *const (),
-        Cp2077Api::WaitForInputIdle => WaitForInputIdle as *const (),
-        Cp2077Api::InternetGetConnectedState => InternetGetConnectedState as *const (),
-        Cp2077Api::ldap_init => ldap_init as *const (),
-        Cp2077Api::ldap_memfree => ldap_memfree as *const (),
-        Cp2077Api::ldap_set_option => ldap_set_option as *const (),
-        Cp2077Api::ldap_sslinit => ldap_sslinit as *const (),
-        Cp2077Api::ldap_err2string => ldap_err2string as *const (),
-        Cp2077Api::ldap_first_entry => ldap_first_entry as *const (),
-        Cp2077Api::ldap_next_entry => ldap_next_entry as *const (),
-        Cp2077Api::ldap_get_dn => ldap_get_dn as *const (),
-        Cp2077Api::ber_free => ber_free as *const (),
-        Cp2077Api::ldap_first_attribute => ldap_first_attribute as *const (),
-        Cp2077Api::ldap_next_attribute => ldap_next_attribute as *const (),
-        Cp2077Api::ldap_get_values_len => ldap_get_values_len as *const (),
-        Cp2077Api::ldap_msgfree => ldap_msgfree as *const (),
-        Cp2077Api::ldap_bind_s => ldap_bind_s as *const (),
-        Cp2077Api::ldap_unbind_s => ldap_unbind_s as *const (),
-        Cp2077Api::ldap_search_s => ldap_search_s as *const (),
-        Cp2077Api::ldap_simple_bind_s => ldap_simple_bind_s as *const (),
-        Cp2077Api::ldap_value_free_len => ldap_value_free_len as *const (),
-        Cp2077Api::ldap_unbind => ldap_unbind as *const (),
-        Cp2077Api::ldap_bind => ldap_bind as *const (),
-        Cp2077Api::ldap_result => ldap_result as *const (),
-        Cp2077Api::ldap_search_st => ldap_search_st as *const (),
-        Cp2077Api::ldap_start_tls_sA => ldap_start_tls_sA as *const (),
-        Cp2077Api::ldap_get_option => ldap_get_option as *const (),
-        Cp2077Api::ldap_sasl_bind_sA => ldap_sasl_bind_sA as *const (),
-        Cp2077Api::AcceptSecurityContext => AcceptSecurityContext as *const (),
-        Cp2077Api::AcquireCredentialsHandleA => AcquireCredentialsHandleA as *const (),
-        Cp2077Api::DeleteSecurityContext => DeleteSecurityContext as *const (),
-        Cp2077Api::FreeContextBuffer => FreeContextBuffer as *const (),
-        Cp2077Api::FreeCredentialsHandle => FreeCredentialsHandle as *const (),
-        Cp2077Api::InitializeSecurityContextA => InitializeSecurityContextA as *const (),
-        Cp2077Api::QuerySecurityContextToken => QuerySecurityContextToken as *const (),
-        Cp2077Api::TranslateNameA => TranslateNameA as *const (),
-        Cp2077Api::CreateTimerQueue => CreateTimerQueue as *const (),
-        Cp2077Api::CreateTimerQueueTimer => CreateTimerQueueTimer as *const (),
-        Cp2077Api::EnumSystemLocalesEx => EnumSystemLocalesEx as *const (),
-        Cp2077Api::InitializeSynchronizationBarrier => InitializeSynchronizationBarrier as *const (),
-        Cp2077Api::EnterSynchronizationBarrier => EnterSynchronizationBarrier as *const (),
-        Cp2077Api::MapViewOfFileEx => MapViewOfFileEx as *const (),
-        Cp2077Api::OpenFileMappingA => OpenFileMappingA as *const (),
-        Cp2077Api::RemoveDirectoryA => RemoveDirectoryA as *const (),
-        Cp2077Api::GetShortPathNameA => GetShortPathNameA as *const (),
-        Cp2077Api::CreateHardLinkA => CreateHardLinkA as *const (),
-        Cp2077Api::VirtualLock => VirtualLock as *const (),
-        Cp2077Api::VirtualUnlock => VirtualUnlock as *const (),
-        Cp2077Api::VirtualAllocEx => VirtualAllocEx as *const (),
-        Cp2077Api::VirtualFreeEx => VirtualFreeEx as *const (),
-        Cp2077Api::VirtualProtectEx => VirtualProtectEx as *const (),
-        Cp2077Api::VirtualQueryEx => VirtualQueryEx as *const (),
-        Cp2077Api::CreateFiberEx => CreateFiberEx as *const (),
-        Cp2077Api::RtlAddFunctionTable => RtlAddFunctionTable as *const (),
-        Cp2077Api::GetSystemTimeAdjustment => GetSystemTimeAdjustment as *const (),
-        Cp2077Api::GetThreadLocale => GetThreadLocale as *const (),
-        Cp2077Api::IsDBCSLeadByteEx => IsDBCSLeadByteEx as *const (),
-        Cp2077Api::EnumSystemLocalesA => EnumSystemLocalesA as *const (),
-        Cp2077Api::GetNLSVersionEx => GetNLSVersionEx as *const (),
-        Cp2077Api::DisconnectNamedPipe => DisconnectNamedPipe as *const (),
-        Cp2077Api::CallNamedPipeA => CallNamedPipeA as *const (),
-        Cp2077Api::EnumResourceLanguagesA => EnumResourceLanguagesA as *const (),
-        Cp2077Api::SetSystemTime => SetSystemTime as *const (),
-        Cp2077Api::AddAccessAllowedAceEx => AddAccessAllowedAceEx as *const (),
-        Cp2077Api::AddAce => AddAce as *const (),
-        Cp2077Api::CheckTokenMembership => CheckTokenMembership as *const (),
-        Cp2077Api::CreateProcessAsUserA => CreateProcessAsUserA as *const (),
-        Cp2077Api::CreateRestrictedToken => CreateRestrictedToken as *const (),
-        Cp2077Api::GetAce => GetAce as *const (),
-        Cp2077Api::GetAclInformation => GetAclInformation as *const (),
-        Cp2077Api::LookupAccountSidA => LookupAccountSidA as *const (),
-        Cp2077Api::RegisterEventSourceA => RegisterEventSourceA as *const (),
-        Cp2077Api::ReportEventA => ReportEventA as *const (),
-        Cp2077Api::SetTokenInformation => SetTokenInformation as *const (),
-        Cp2077Api::getservbyname => crate::win64_winsock::getservbyname as *const (),
-        Cp2077Api::getservbyport => crate::win64_winsock::getservbyport as *const (),
-        Cp2077Api::WSACreateEvent => crate::win64_winsock::WSACreateEvent as *const (),
-        Cp2077Api::WSACloseEvent => crate::win64_winsock::WSACloseEvent as *const (),
-        Cp2077Api::WSAEventSelect => crate::win64_winsock::WSAEventSelect as *const (),
-        Cp2077Api::WSAEnumNetworkEvents => crate::win64_winsock::WSAEnumNetworkEvents as *const (),
-        Cp2077Api::WSAConnect => crate::win64_winsock::WSAConnect as *const (),
-        Cp2077Api::WSAAccept => crate::win64_winsock::WSAAccept as *const (),
-        Cp2077Api::WSADuplicateSocketA => crate::win64_winsock::WSADuplicateSocketA as *const (),
-        Cp2077Api::WSASetLastError => crate::win64_winsock::WSASetLastError as *const (),
-        Cp2077Api::gethostname => crate::win64_winsock::gethostname as *const (),
-        Cp2077Api::WSAAddressToStringW => crate::win64_winsock::WSAAddressToStringW as *const (),
-        Cp2077Api::WSAIoctl => crate::win64_winsock::WSAIoctl as *const (),
-        Cp2077Api::WSARecv => crate::win64_winsock::WSARecv as *const (),
-        Cp2077Api::WSASend => crate::win64_winsock::WSASend as *const (),
-        Cp2077Api::WSASendDisconnect => crate::win64_winsock::WSASendDisconnect as *const (),
-        Cp2077Api::WSAStringToAddressW => crate::win64_winsock::WSAStringToAddressW as *const (),
-        Cp2077Api::freeaddrinfo => crate::win64_winsock::freeaddrinfo as *const (),
-        Cp2077Api::getaddrinfo => crate::win64_winsock::getaddrinfo as *const (),
-        Cp2077Api::getnameinfo => crate::win64_winsock::getnameinfo as *const (),
-        Cp2077Api::CancelIo => CancelIo as *const (),
-        Cp2077Api::CancelIoEx => CancelIoEx as *const (),
-        Cp2077Api::CopyFileW => CopyFileW as *const (),
-        Cp2077Api::CreateEventExA => CreateEventExA as *const (),
-        Cp2077Api::CreatePipe => CreatePipe as *const (),
-        Cp2077Api::CreateProcessW => CreateProcessW as *const (),
-        Cp2077Api::CreateToolhelp32Snapshot => CreateToolhelp32Snapshot as *const (),
-        Cp2077Api::EnumSystemLocalesW => EnumSystemLocalesW as *const (),
-        Cp2077Api::FileTimeToLocalFileTime => FileTimeToLocalFileTime as *const (),
-        Cp2077Api::FileTimeToSystemTime => FileTimeToSystemTime as *const (),
-        Cp2077Api::FindFirstFileExW => FindFirstFileExW as *const (),
-        Cp2077Api::FindNextFileW => FindNextFileW as *const (),
-        Cp2077Api::FlsAlloc => FlsAlloc as *const (),
-        Cp2077Api::FlsSetValue => FlsSetValue as *const (),
-        Cp2077Api::FreeEnvironmentStringsW => FreeEnvironmentStringsW as *const (),
-        Cp2077Api::GetConsoleOutputCP => GetConsoleOutputCP as *const (),
-        Cp2077Api::GetConsoleWindow => GetConsoleWindow as *const (),
-        Cp2077Api::GetDateFormatW => GetDateFormatW as *const (),
-        Cp2077Api::GetEnvironmentStringsW => GetEnvironmentStringsW as *const (),
-        Cp2077Api::GetErrorMode => GetErrorMode as *const (),
-        Cp2077Api::GetExitCodeProcess => GetExitCodeProcess as *const (),
-        Cp2077Api::GetFileAttributesExW => GetFileAttributesExW as *const (),
-        Cp2077Api::GetFinalPathNameByHandleA => GetFinalPathNameByHandleA as *const (),
-        Cp2077Api::GetLocalTime => GetSystemTime as *const (),
-        Cp2077Api::GetLocaleInfoW => GetLocaleInfoW as *const (),
-        Cp2077Api::GetLogicalProcessorInformationEx => {
+        ExtendedWin32Api::CertGetNameStringA => CertGetNameStringA as *const (),
+        ExtendedWin32Api::CertGetNameStringW => CertGetNameStringW as *const (),
+        ExtendedWin32Api::CertCreateSelfSignCertificate => {
+            CertCreateSelfSignCertificate as *const ()
+        }
+        ExtendedWin32Api::CertSetCertificateContextProperty => {
+            CertSetCertificateContextProperty as *const ()
+        }
+        ExtendedWin32Api::CertStrToNameA => CertStrToNameA as *const (),
+        ExtendedWin32Api::CryptBinaryToStringA => CryptBinaryToStringA as *const (),
+        ExtendedWin32Api::CryptDecodeObjectEx => CryptDecodeObjectEx as *const (),
+        ExtendedWin32Api::CryptEncodeObjectEx => CryptEncodeObjectEx as *const (),
+        ExtendedWin32Api::CryptHashCertificate2 => CryptHashCertificate2 as *const (),
+        ExtendedWin32Api::CryptQueryObject => CryptQueryObject as *const (),
+        ExtendedWin32Api::CryptStringToBinaryA => CryptStringToBinaryA as *const (),
+        ExtendedWin32Api::CryptStringToBinaryW => CryptStringToBinaryW as *const (),
+        ExtendedWin32Api::PFXImportCertStore => PFXImportCertStore as *const (),
+        ExtendedWin32Api::MiniDumpWriteDump => MiniDumpWriteDump as *const (),
+        ExtendedWin32Api::SymCleanup => SymCleanup as *const (),
+        ExtendedWin32Api::SymGetLineFromAddr64 => SymGetLineFromAddr64 as *const (),
+        ExtendedWin32Api::SymGetSymFromAddr64 => SymGetSymFromAddr64 as *const (),
+        ExtendedWin32Api::SymInitialize => SymInitialize as *const (),
+        ExtendedWin32Api::SymSetOptions => SymSetOptions as *const (),
+        ExtendedWin32Api::IcmpCreateFile => IcmpCreateFile as *const (),
+        ExtendedWin32Api::IcmpSendEcho => IcmpSendEcho as *const (),
+        ExtendedWin32Api::AllocConsole => AllocConsole as *const (),
+        ExtendedWin32Api::AreFileApisANSI => AreFileApisANSI as *const (),
+        ExtendedWin32Api::Beep => Beep as *const (),
+        ExtendedWin32Api::CloseThreadpoolTimer => CloseThreadpoolTimer as *const (),
+        ExtendedWin32Api::CloseThreadpoolWait => CloseThreadpoolWait as *const (),
+        ExtendedWin32Api::CloseThreadpoolWork => CloseThreadpoolWork as *const (),
+        ExtendedWin32Api::CompareStringEx => CompareStringEx as *const (),
+        ExtendedWin32Api::ConvertFiberToThread => ConvertFiberToThread as *const (),
+        ExtendedWin32Api::ConvertThreadToFiber => ConvertThreadToFiber as *const (),
+        ExtendedWin32Api::CopyFileExW => CopyFileExW as *const (),
+        ExtendedWin32Api::CreateDirectoryExW => create_directory_ex_w as *const (),
+        ExtendedWin32Api::CreateEventExW => CreateEventExW as *const (),
+        ExtendedWin32Api::CreateFiber => CreateFiber as *const (),
+        ExtendedWin32Api::CreateHardLinkW => CreateHardLinkW as *const (),
+        ExtendedWin32Api::CreateIoCompletionPort => CreateIoCompletionPort as *const (),
+        ExtendedWin32Api::CreateProcessA => CreateProcessA as *const (),
+        ExtendedWin32Api::CreateSemaphoreExW => CreateSemaphoreExW as *const (),
+        ExtendedWin32Api::CreateSymbolicLinkW => CreateSymbolicLinkW as *const (),
+        ExtendedWin32Api::CreateThreadpoolTimer => CreateThreadpoolTimer as *const (),
+        ExtendedWin32Api::CreateThreadpoolWait => CreateThreadpoolWait as *const (),
+        ExtendedWin32Api::CreateThreadpoolWork => CreateThreadpoolWork as *const (),
+        ExtendedWin32Api::CreateWaitableTimerA => CreateWaitableTimerA as *const (),
+        ExtendedWin32Api::DeleteFiber => DeleteFiber as *const (),
+        ExtendedWin32Api::DisableThreadLibraryCalls => DisableThreadLibraryCalls as *const (),
+        ExtendedWin32Api::ExpandEnvironmentStringsA => ExpandEnvironmentStringsA as *const (),
+        ExtendedWin32Api::FindFirstFileW => FindFirstFileW as *const (),
+        ExtendedWin32Api::FlsFree => FlsFree as *const (),
+        ExtendedWin32Api::FlsGetValue | ExtendedWin32Api::FlsGetValue2 => FlsGetValue as *const (),
+        ExtendedWin32Api::FlushInstructionCache => FlushInstructionCache as *const (),
+        ExtendedWin32Api::FlushProcessWriteBuffers => FlushProcessWriteBuffers as *const (),
+        ExtendedWin32Api::FreeEnvironmentStringsA => FreeEnvironmentStringsA as *const (),
+        ExtendedWin32Api::FreeLibraryWhenCallbackReturns => FreeLibraryWhenCallbackReturns as *const (),
+        ExtendedWin32Api::GetConsoleCP => GetConsoleOutputCP as *const (),
+        ExtendedWin32Api::GetComputerNameExW => GetComputerNameExW as *const (),
+        ExtendedWin32Api::GetCurrencyFormatEx => GetCurrencyFormatEx as *const (),
+        ExtendedWin32Api::GetCurrentProcessorNumber => GetCurrentProcessorNumber as *const (),
+        ExtendedWin32Api::GetDateFormatEx => GetDateFormatEx as *const (),
+        ExtendedWin32Api::GetDiskFreeSpaceExW => GetDiskFreeSpaceExW as *const (),
+        ExtendedWin32Api::GetDiskFreeSpaceW => GetDiskFreeSpaceW as *const (),
+        ExtendedWin32Api::GetDriveTypeW => GetDriveTypeW as *const (),
+        ExtendedWin32Api::GetDynamicTimeZoneInformation => GetDynamicTimeZoneInformation as *const (),
+        ExtendedWin32Api::GetEnvironmentStrings => GetEnvironmentStrings as *const (),
+        ExtendedWin32Api::GetFileInformationByHandle => GetFileInformationByHandle as *const (),
+        ExtendedWin32Api::GetFileInformationByHandleEx => GetFileInformationByHandleEx as *const (),
+        ExtendedWin32Api::GetFileTime => GetFileTime as *const (),
+        ExtendedWin32Api::GetFinalPathNameByHandleW => GetFinalPathNameByHandleW as *const (),
+        ExtendedWin32Api::GetGeoInfoW => GetGeoInfoW as *const (),
+        ExtendedWin32Api::GetLocaleInfoA => GetLocaleInfoA as *const (),
+        ExtendedWin32Api::GetLocaleInfoEx => GetLocaleInfoEx as *const (),
+        ExtendedWin32Api::GetLogicalDrives => GetLogicalDrives as *const (),
+        ExtendedWin32Api::GetLogicalProcessorInformation => GetLogicalProcessorInformation as *const (),
+        ExtendedWin32Api::GetNumberFormatEx => GetNumberFormatEx as *const (),
+        ExtendedWin32Api::GetNumberOfConsoleInputEvents => GetNumberOfConsoleInputEvents as *const (),
+        ExtendedWin32Api::GetQueuedCompletionStatus => GetQueuedCompletionStatus as *const (),
+        ExtendedWin32Api::GetStartupInfoA => GetStartupInfoA as *const (),
+        ExtendedWin32Api::GetStringTypeA => GetStringTypeA as *const (),
+        ExtendedWin32Api::GetStringTypeExA => GetStringTypeExA as *const (),
+        ExtendedWin32Api::GetTimeFormatEx => GetTimeFormatEx as *const (),
+        ExtendedWin32Api::GetUserGeoID => GetUserGeoID as *const (),
+        ExtendedWin32Api::GetWindowsDirectoryA => GetWindowsDirectoryA as *const (),
+        ExtendedWin32Api::GetWindowsDirectoryW => GetWindowsDirectoryW as *const (),
+        ExtendedWin32Api::HeapCompact => HeapCompact as *const (),
+        ExtendedWin32Api::HeapSetInformation => HeapSetInformation as *const (),
+        ExtendedWin32Api::HeapValidate => HeapValidate as *const (),
+        ExtendedWin32Api::HeapWalk => HeapWalk as *const (),
+        ExtendedWin32Api::InitOnceBeginInitialize => InitOnceBeginInitialize as *const (),
+        ExtendedWin32Api::InitOnceComplete => InitOnceComplete as *const (),
+        ExtendedWin32Api::InterlockedFlushSList => InterlockedFlushSList as *const (),
+        ExtendedWin32Api::InterlockedPopEntrySList => InterlockedPopEntrySList as *const (),
+        ExtendedWin32Api::K32GetModuleFileNameExW => K32GetModuleFileNameExW as *const (),
+        ExtendedWin32Api::LCIDToLocaleName => LCIDToLocaleName as *const (),
+        ExtendedWin32Api::LCMapStringA => LCMapStringA as *const (),
+        ExtendedWin32Api::LCMapStringEx => LCMapStringEx as *const (),
+        ExtendedWin32Api::LocaleNameToLCID => LocaleNameToLCID as *const (),
+        ExtendedWin32Api::LockFileEx => LockFileEx as *const (),
+        ExtendedWin32Api::lstrlenW => lstrlenW as *const (),
+        ExtendedWin32Api::OpenEventA => OpenEventA as *const (),
+        ExtendedWin32Api::PeekConsoleInputA => PeekConsoleInputA as *const (),
+        ExtendedWin32Api::PostQueuedCompletionStatus => PostQueuedCompletionStatus as *const (),
+        ExtendedWin32Api::QueryFullProcessImageNameA => QueryFullProcessImageNameA as *const (),
+        ExtendedWin32Api::QueueUserAPC => QueueUserAPC as *const (),
+        ExtendedWin32Api::ReadConsoleA => ReadConsoleA as *const (),
+        ExtendedWin32Api::ReadConsoleInputA => ReadConsoleInputA as *const (),
+        ExtendedWin32Api::ReadConsoleInputW => ReadConsoleInputW as *const (),
+        ExtendedWin32Api::ReadFileEx => ReadFileEx as *const (),
+        ExtendedWin32Api::ResolveLocaleName => ResolveLocaleName as *const (),
+        ExtendedWin32Api::RtlCaptureStackBackTrace => RtlCaptureStackBackTrace as *const (),
+        ExtendedWin32Api::SetConsoleTextAttribute => SetConsoleTextAttribute as *const (),
+        ExtendedWin32Api::SetConsoleTitleA => SetConsoleTitleA as *const (),
+        ExtendedWin32Api::SetCurrentDirectoryW => SetCurrentDirectoryW as *const (),
+        ExtendedWin32Api::SetFileInformationByHandle => SetFileInformationByHandle as *const (),
+        ExtendedWin32Api::SetHandleCount => SetHandleCount as *const (),
+        ExtendedWin32Api::SetLocalTime => SetLocalTime as *const (),
+        ExtendedWin32Api::SetThreadpoolTimer => SetThreadpoolTimer as *const (),
+        ExtendedWin32Api::SetThreadpoolWait => SetThreadpoolWait as *const (),
+        ExtendedWin32Api::SetWaitableTimer => SetWaitableTimer as *const (),
+        ExtendedWin32Api::SubmitThreadpoolWork => SubmitThreadpoolWork as *const (),
+        ExtendedWin32Api::SwitchToFiber => SwitchToFiber as *const (),
+        ExtendedWin32Api::SystemTimeToTzSpecificLocalTime => SystemTimeToTzSpecificLocalTime as *const (),
+        ExtendedWin32Api::TzSpecificLocalTimeToSystemTime => TzSpecificLocalTimeToSystemTime as *const (),
+        ExtendedWin32Api::UnlockFileEx => UnlockFileEx as *const (),
+        ExtendedWin32Api::VerifyVersionInfoA => VerifyVersionInfoW as *const (),
+        ExtendedWin32Api::WaitForThreadpoolTimerCallbacks => WaitForThreadpoolTimerCallbacks as *const (),
+        ExtendedWin32Api::WriteFileEx => WriteFileEx as *const (),
+        ExtendedWin32Api::AcceptEx => AcceptEx as *const (),
+        ExtendedWin32Api::GetAcceptExSockaddrs => GetAcceptExSockaddrs as *const (),
+        ExtendedWin32Api::IdnToAscii => IdnToAscii as *const (),
+        ExtendedWin32Api::RtlRunOnceExecuteOnce => RtlRunOnceExecuteOnce as *const (),
+        ExtendedWin32Api::RtlUTF8ToUnicodeN => RtlUTF8ToUnicodeN as *const (),
+        ExtendedWin32Api::SetupGetInfDriverStoreLocationW => SetupGetInfDriverStoreLocationW as *const (),
+        ExtendedWin32Api::SHGetFolderPathW => SHGetFolderPathW as *const (),
+        ExtendedWin32Api::PathRemoveFileSpecW => PathRemoveFileSpecW as *const (),
+        ExtendedWin32Api::EnumDisplayDevicesA => EnumDisplayDevicesA as *const (),
+        ExtendedWin32Api::GetProcessWindowStation => GetProcessWindowStation as *const (),
+        ExtendedWin32Api::GetTopWindow => GetTopWindow as *const (),
+        ExtendedWin32Api::GetUserObjectInformationW => GetUserObjectInformationW as *const (),
+        ExtendedWin32Api::GetWindow => GetWindow as *const (),
+        ExtendedWin32Api::GetWindowLongA => GetWindowLongA as *const (),
+        ExtendedWin32Api::IntersectRect => IntersectRect as *const (),
+        ExtendedWin32Api::IsWindowVisible => IsWindowVisible as *const (),
+        ExtendedWin32Api::LoadStringA => LoadStringA as *const (),
+        ExtendedWin32Api::MessageBoxIndirectA => MessageBoxIndirectA as *const (),
+        ExtendedWin32Api::WaitForInputIdle => WaitForInputIdle as *const (),
+        ExtendedWin32Api::InternetGetConnectedState => InternetGetConnectedState as *const (),
+        ExtendedWin32Api::InternetOpenW => crate::win64_winhttp::InternetOpenW as *const (),
+        ExtendedWin32Api::InternetConnectW => crate::win64_winhttp::InternetConnectW as *const (),
+        ExtendedWin32Api::HttpOpenRequestW => crate::win64_winhttp::HttpOpenRequestW as *const (),
+        ExtendedWin32Api::HttpAddRequestHeadersW => crate::win64_winhttp::HttpAddRequestHeadersW as *const (),
+        ExtendedWin32Api::HttpSendRequestW => crate::win64_winhttp::HttpSendRequestW as *const (),
+        ExtendedWin32Api::HttpQueryInfoW => crate::win64_winhttp::HttpQueryInfoW as *const (),
+        ExtendedWin32Api::InternetQueryDataAvailable => crate::win64_winhttp::InternetQueryDataAvailable as *const (),
+        ExtendedWin32Api::InternetReadFile => crate::win64_winhttp::InternetReadFile as *const (),
+        ExtendedWin32Api::InternetCloseHandle => crate::win64_winhttp::InternetCloseHandle as *const (),
+        ExtendedWin32Api::InternetCrackUrlW => crate::win64_winhttp::InternetCrackUrlW as *const (),
+        ExtendedWin32Api::InternetSetOptionW => crate::win64_winhttp::InternetSetOptionW as *const (),
+        ExtendedWin32Api::ldap_init => ldap_init as *const (),
+        ExtendedWin32Api::ldap_memfree => ldap_memfree as *const (),
+        ExtendedWin32Api::ldap_set_option => ldap_set_option as *const (),
+        ExtendedWin32Api::ldap_sslinit => ldap_sslinit as *const (),
+        ExtendedWin32Api::ldap_err2string => ldap_err2string as *const (),
+        ExtendedWin32Api::ldap_first_entry => ldap_first_entry as *const (),
+        ExtendedWin32Api::ldap_next_entry => ldap_next_entry as *const (),
+        ExtendedWin32Api::ldap_get_dn => ldap_get_dn as *const (),
+        ExtendedWin32Api::ber_free => ber_free as *const (),
+        ExtendedWin32Api::ldap_first_attribute => ldap_first_attribute as *const (),
+        ExtendedWin32Api::ldap_next_attribute => ldap_next_attribute as *const (),
+        ExtendedWin32Api::ldap_get_values_len => ldap_get_values_len as *const (),
+        ExtendedWin32Api::ldap_msgfree => ldap_msgfree as *const (),
+        ExtendedWin32Api::ldap_bind_s => ldap_bind_s as *const (),
+        ExtendedWin32Api::ldap_unbind_s => ldap_unbind_s as *const (),
+        ExtendedWin32Api::ldap_search_s => ldap_search_s as *const (),
+        ExtendedWin32Api::ldap_simple_bind_s => ldap_simple_bind_s as *const (),
+        ExtendedWin32Api::ldap_value_free_len => ldap_value_free_len as *const (),
+        ExtendedWin32Api::ldap_unbind => ldap_unbind as *const (),
+        ExtendedWin32Api::ldap_bind => ldap_bind as *const (),
+        ExtendedWin32Api::ldap_result => ldap_result as *const (),
+        ExtendedWin32Api::ldap_search_st => ldap_search_st as *const (),
+        ExtendedWin32Api::ldap_start_tls_sA => ldap_start_tls_sA as *const (),
+        ExtendedWin32Api::ldap_get_option => ldap_get_option as *const (),
+        ExtendedWin32Api::ldap_sasl_bind_sA => ldap_sasl_bind_sA as *const (),
+        ExtendedWin32Api::AcceptSecurityContext => AcceptSecurityContext as *const (),
+        ExtendedWin32Api::AcquireCredentialsHandleA => AcquireCredentialsHandleA as *const (),
+        ExtendedWin32Api::ApplyControlToken => ApplyControlToken as *const (),
+        ExtendedWin32Api::DecryptMessage => DecryptMessage as *const (),
+        ExtendedWin32Api::DeleteSecurityContext => DeleteSecurityContext as *const (),
+        ExtendedWin32Api::EncryptMessage => EncryptMessage as *const (),
+        ExtendedWin32Api::FreeContextBuffer => FreeContextBuffer as *const (),
+        ExtendedWin32Api::FreeCredentialsHandle => FreeCredentialsHandle as *const (),
+        ExtendedWin32Api::InitializeSecurityContextA => InitializeSecurityContextA as *const (),
+        ExtendedWin32Api::QueryContextAttributesA => QueryContextAttributesA as *const (),
+        ExtendedWin32Api::QuerySecurityContextToken => QuerySecurityContextToken as *const (),
+        ExtendedWin32Api::SetContextAttributesA => SetContextAttributesA as *const (),
+        ExtendedWin32Api::TranslateNameA => TranslateNameA as *const (),
+        ExtendedWin32Api::CreateTimerQueue => CreateTimerQueue as *const (),
+        ExtendedWin32Api::CreateTimerQueueTimer => CreateTimerQueueTimer as *const (),
+        ExtendedWin32Api::EnumSystemLocalesEx => EnumSystemLocalesEx as *const (),
+        ExtendedWin32Api::InitializeSynchronizationBarrier => InitializeSynchronizationBarrier as *const (),
+        ExtendedWin32Api::EnterSynchronizationBarrier => EnterSynchronizationBarrier as *const (),
+        ExtendedWin32Api::MapViewOfFileEx => MapViewOfFileEx as *const (),
+        ExtendedWin32Api::OpenFileMappingA => OpenFileMappingA as *const (),
+        ExtendedWin32Api::RemoveDirectoryA => RemoveDirectoryA as *const (),
+        ExtendedWin32Api::GetShortPathNameA => GetShortPathNameA as *const (),
+        ExtendedWin32Api::CreateHardLinkA => CreateHardLinkA as *const (),
+        ExtendedWin32Api::VirtualLock => VirtualLock as *const (),
+        ExtendedWin32Api::VirtualUnlock => VirtualUnlock as *const (),
+        ExtendedWin32Api::VirtualAllocEx => VirtualAllocEx as *const (),
+        ExtendedWin32Api::VirtualFreeEx => VirtualFreeEx as *const (),
+        ExtendedWin32Api::VirtualProtectEx => VirtualProtectEx as *const (),
+        ExtendedWin32Api::VirtualQueryEx => VirtualQueryEx as *const (),
+        ExtendedWin32Api::CreateFiberEx => CreateFiberEx as *const (),
+        ExtendedWin32Api::RtlAddFunctionTable => RtlAddFunctionTable as *const (),
+        ExtendedWin32Api::GetSystemTimeAdjustment => GetSystemTimeAdjustment as *const (),
+        ExtendedWin32Api::GetThreadLocale => GetThreadLocale as *const (),
+        ExtendedWin32Api::IsDBCSLeadByteEx => IsDBCSLeadByteEx as *const (),
+        ExtendedWin32Api::EnumSystemLocalesA => EnumSystemLocalesA as *const (),
+        ExtendedWin32Api::GetNLSVersionEx => GetNLSVersionEx as *const (),
+        ExtendedWin32Api::DisconnectNamedPipe => DisconnectNamedPipe as *const (),
+        ExtendedWin32Api::CallNamedPipeA => CallNamedPipeA as *const (),
+        ExtendedWin32Api::EnumResourceLanguagesA => EnumResourceLanguagesA as *const (),
+        ExtendedWin32Api::SetSystemTime => SetSystemTime as *const (),
+        ExtendedWin32Api::AddAccessAllowedAceEx => AddAccessAllowedAceEx as *const (),
+        ExtendedWin32Api::AddAce => AddAce as *const (),
+        ExtendedWin32Api::CheckTokenMembership => CheckTokenMembership as *const (),
+        ExtendedWin32Api::CreateProcessAsUserA => CreateProcessAsUserA as *const (),
+        ExtendedWin32Api::CreateRestrictedToken => CreateRestrictedToken as *const (),
+        ExtendedWin32Api::GetAce => GetAce as *const (),
+        ExtendedWin32Api::GetAclInformation => GetAclInformation as *const (),
+        ExtendedWin32Api::LookupAccountSidA => LookupAccountSidA as *const (),
+        ExtendedWin32Api::RegisterEventSourceA => RegisterEventSourceA as *const (),
+        ExtendedWin32Api::ReportEventA => ReportEventA as *const (),
+        ExtendedWin32Api::SetTokenInformation => SetTokenInformation as *const (),
+        ExtendedWin32Api::getservbyname => crate::win64_winsock::getservbyname as *const (),
+        ExtendedWin32Api::getservbyport => crate::win64_winsock::getservbyport as *const (),
+        ExtendedWin32Api::WSACreateEvent => crate::win64_winsock::WSACreateEvent as *const (),
+        ExtendedWin32Api::WSACloseEvent => crate::win64_winsock::WSACloseEvent as *const (),
+        ExtendedWin32Api::WSAEventSelect => crate::win64_winsock::WSAEventSelect as *const (),
+        ExtendedWin32Api::WSAEnumNetworkEvents => crate::win64_winsock::WSAEnumNetworkEvents as *const (),
+        ExtendedWin32Api::WSAConnect => crate::win64_winsock::WSAConnect as *const (),
+        ExtendedWin32Api::WSAAccept => crate::win64_winsock::WSAAccept as *const (),
+        ExtendedWin32Api::WSADuplicateSocketA => crate::win64_winsock::WSADuplicateSocketA as *const (),
+        ExtendedWin32Api::WSASetLastError => crate::win64_winsock::WSASetLastError as *const (),
+        ExtendedWin32Api::gethostname => crate::win64_winsock::gethostname as *const (),
+        ExtendedWin32Api::WSAAddressToStringW => crate::win64_winsock::WSAAddressToStringW as *const (),
+        ExtendedWin32Api::WSAIoctl => crate::win64_winsock::WSAIoctl as *const (),
+        ExtendedWin32Api::WSARecv => crate::win64_winsock::WSARecv as *const (),
+        ExtendedWin32Api::WSASend => crate::win64_winsock::WSASend as *const (),
+        ExtendedWin32Api::WSASendDisconnect => crate::win64_winsock::WSASendDisconnect as *const (),
+        ExtendedWin32Api::WSAStringToAddressW => crate::win64_winsock::WSAStringToAddressW as *const (),
+        ExtendedWin32Api::freeaddrinfo => crate::win64_winsock::freeaddrinfo as *const (),
+        ExtendedWin32Api::getaddrinfo => crate::win64_winsock::getaddrinfo as *const (),
+        ExtendedWin32Api::getnameinfo => crate::win64_winsock::getnameinfo as *const (),
+        ExtendedWin32Api::CancelIo => CancelIo as *const (),
+        ExtendedWin32Api::CancelIoEx => CancelIoEx as *const (),
+        ExtendedWin32Api::CopyFileW => CopyFileW as *const (),
+        ExtendedWin32Api::CreateEventExA => CreateEventExA as *const (),
+        ExtendedWin32Api::CreatePipe => CreatePipe as *const (),
+        ExtendedWin32Api::CreateProcessW => CreateProcessW as *const (),
+        ExtendedWin32Api::CreateToolhelp32Snapshot => CreateToolhelp32Snapshot as *const (),
+        ExtendedWin32Api::EnumSystemLocalesW => EnumSystemLocalesW as *const (),
+        ExtendedWin32Api::FileTimeToLocalFileTime => FileTimeToLocalFileTime as *const (),
+        ExtendedWin32Api::FileTimeToSystemTime => FileTimeToSystemTime as *const (),
+        ExtendedWin32Api::FindFirstFileExW => FindFirstFileExW as *const (),
+        ExtendedWin32Api::FindNextFileW => FindNextFileW as *const (),
+        ExtendedWin32Api::FlsAlloc => FlsAlloc as *const (),
+        ExtendedWin32Api::FlsSetValue => FlsSetValue as *const (),
+        ExtendedWin32Api::FreeEnvironmentStringsW => FreeEnvironmentStringsW as *const (),
+        ExtendedWin32Api::GetConsoleOutputCP => GetConsoleOutputCP as *const (),
+        ExtendedWin32Api::GetConsoleWindow => GetConsoleWindow as *const (),
+        ExtendedWin32Api::GetDateFormatW => GetDateFormatW as *const (),
+        ExtendedWin32Api::GetEnvironmentStringsW => GetEnvironmentStringsW as *const (),
+        ExtendedWin32Api::GetErrorMode => GetErrorMode as *const (),
+        ExtendedWin32Api::GetExitCodeProcess => GetExitCodeProcess as *const (),
+        ExtendedWin32Api::GetFileAttributesExW => GetFileAttributesExW as *const (),
+        ExtendedWin32Api::GetFinalPathNameByHandleA => GetFinalPathNameByHandleA as *const (),
+        ExtendedWin32Api::GetLocalTime => GetSystemTime as *const (),
+        ExtendedWin32Api::GetLocaleInfoW => GetLocaleInfoW as *const (),
+        ExtendedWin32Api::GetLogicalProcessorInformationEx => {
             GetLogicalProcessorInformationEx as *const ()
         }
-        Cp2077Api::GetOEMCP => GetOEMCP as *const (),
-        Cp2077Api::GetOverlappedResult => GetOverlappedResult as *const (),
-        Cp2077Api::GetOverlappedResultEx => GetOverlappedResultEx as *const (),
-        Cp2077Api::GetPhysicallyInstalledSystemMemory => {
+        ExtendedWin32Api::GetOEMCP => GetOEMCP as *const (),
+        ExtendedWin32Api::GetOverlappedResult => GetOverlappedResult as *const (),
+        ExtendedWin32Api::GetOverlappedResultEx => GetOverlappedResultEx as *const (),
+        ExtendedWin32Api::GetPhysicallyInstalledSystemMemory => {
             GetPhysicallyInstalledSystemMemory as *const ()
         }
-        Cp2077Api::GetProcessId => GetProcessId as *const (),
-        Cp2077Api::GetSystemCpuSetInformation => GetSystemCpuSetInformation as *const (),
-        Cp2077Api::GetSystemTime => GetSystemTime as *const (),
-        Cp2077Api::GetTempPathA => GetTempPathA as *const (),
-        Cp2077Api::GetThreadUILanguage => GetThreadUILanguage as *const (),
-        Cp2077Api::GetTimeFormatW => GetTimeFormatW as *const (),
-        Cp2077Api::GetTimeZoneInformation => GetTimeZoneInformation as *const (),
-        Cp2077Api::GetUserDefaultLCID => GetUserDefaultLCID as *const (),
-        Cp2077Api::GetUserDefaultLocaleName => GetUserDefaultLocaleName as *const (),
-        Cp2077Api::GlobalAlloc => LocalAlloc as *const (),
-        Cp2077Api::GlobalFree => GlobalFree as *const (),
-        Cp2077Api::GlobalLock => GlobalLock as *const (),
-        Cp2077Api::GlobalMemoryStatus => GlobalMemoryStatus as *const (),
-        Cp2077Api::GlobalUnlock => GlobalUnlock as *const (),
-        Cp2077Api::HeapQueryInformation => HeapQueryInformation as *const (),
-        Cp2077Api::InitializeSListHead => InitializeSListHead as *const (),
-        Cp2077Api::InterlockedPushEntrySList => InterlockedPushEntrySList as *const (),
-        Cp2077Api::IsValidLocale => IsValidLocale as *const (),
-        Cp2077Api::K32EnumProcessModules => K32EnumProcessModules as *const (),
-        Cp2077Api::K32EnumProcesses => K32EnumProcesses as *const (),
-        Cp2077Api::K32GetModuleBaseNameA => K32GetModuleBaseNameA as *const (),
-        Cp2077Api::K32GetModuleBaseNameW => K32GetModuleBaseNameW as *const (),
-        Cp2077Api::K32GetModuleFileNameExA => K32GetModuleFileNameExA as *const (),
-        Cp2077Api::K32GetModuleInformation => K32GetModuleInformation as *const (),
-        Cp2077Api::K32GetPerformanceInfo | Cp2077Api::GetPerformanceInfo => {
+        ExtendedWin32Api::GetProcessId => GetProcessId as *const (),
+        ExtendedWin32Api::GetSystemCpuSetInformation => GetSystemCpuSetInformation as *const (),
+        ExtendedWin32Api::GetSystemTime => GetSystemTime as *const (),
+        ExtendedWin32Api::GetTempPathA => GetTempPathA as *const (),
+        ExtendedWin32Api::GetThreadUILanguage => GetThreadUILanguage as *const (),
+        ExtendedWin32Api::GetTimeFormatW => GetTimeFormatW as *const (),
+        ExtendedWin32Api::GetTimeZoneInformation => GetTimeZoneInformation as *const (),
+        ExtendedWin32Api::GetUserDefaultLCID => GetUserDefaultLCID as *const (),
+        ExtendedWin32Api::GetUserDefaultLocaleName => GetUserDefaultLocaleName as *const (),
+        ExtendedWin32Api::GlobalAlloc => LocalAlloc as *const (),
+        ExtendedWin32Api::GlobalFree => GlobalFree as *const (),
+        ExtendedWin32Api::GlobalLock => GlobalLock as *const (),
+        ExtendedWin32Api::GlobalMemoryStatus => GlobalMemoryStatus as *const (),
+        ExtendedWin32Api::GlobalUnlock => GlobalUnlock as *const (),
+        ExtendedWin32Api::HeapQueryInformation => HeapQueryInformation as *const (),
+        ExtendedWin32Api::InitializeSListHead => InitializeSListHead as *const (),
+        ExtendedWin32Api::InterlockedPushEntrySList => InterlockedPushEntrySList as *const (),
+        ExtendedWin32Api::IsValidLocale => IsValidLocale as *const (),
+        ExtendedWin32Api::K32EnumProcessModules => K32EnumProcessModules as *const (),
+        ExtendedWin32Api::K32EnumProcesses => K32EnumProcesses as *const (),
+        ExtendedWin32Api::K32GetModuleBaseNameA => K32GetModuleBaseNameA as *const (),
+        ExtendedWin32Api::K32GetModuleBaseNameW => K32GetModuleBaseNameW as *const (),
+        ExtendedWin32Api::K32GetModuleFileNameExA => K32GetModuleFileNameExA as *const (),
+        ExtendedWin32Api::K32GetModuleInformation => K32GetModuleInformation as *const (),
+        ExtendedWin32Api::K32GetPerformanceInfo | ExtendedWin32Api::GetPerformanceInfo => {
             K32GetPerformanceInfo as *const ()
         }
-        Cp2077Api::K32GetProcessMemoryInfo => K32GetProcessMemoryInfo as *const (),
-        Cp2077Api::AppPolicyGetProcessTerminationMethod => {
+        ExtendedWin32Api::K32GetProcessMemoryInfo => K32GetProcessMemoryInfo as *const (),
+        ExtendedWin32Api::AppPolicyGetProcessTerminationMethod => {
             AppPolicyGetProcessTerminationMethod as *const ()
         }
-        Cp2077Api::GetProductInfo => GetProductInfo as *const (),
-        Cp2077Api::GetThreadDescription => GetThreadDescription as *const (),
-        Cp2077Api::IsWow64Process => IsWow64Process as *const (),
-        Cp2077Api::IsWow64Process2 => IsWow64Process2 as *const (),
-        Cp2077Api::SetSearchPathMode => SetSearchPathMode as *const (),
-        Cp2077Api::LocalAlloc => LocalAlloc as *const (),
-        Cp2077Api::MoveFileExW => move_file_ex_w as *const (),
-        Cp2077Api::OpenFileMappingW => OpenFileMappingW as *const (),
-        Cp2077Api::OpenThread => OpenThread as *const (),
-        Cp2077Api::PeekNamedPipe => PeekNamedPipe as *const (),
-        Cp2077Api::RaiseFailFastException => RaiseFailFastException as *const (),
-        Cp2077Api::ReadConsoleW => ReadConsoleW as *const (),
-        Cp2077Api::ReadProcessMemory => ReadProcessMemory as *const (),
-        Cp2077Api::RemoveDirectoryW => RemoveDirectoryW as *const (),
-        Cp2077Api::RtlPcToFileHeader => RtlPcToFileHeader as *const (),
-        Cp2077Api::SetConsoleCtrlHandler => SetConsoleCtrlHandler as *const (),
-        Cp2077Api::SetEnvironmentVariableW => SetEnvironmentVariableW as *const (),
-        Cp2077Api::SetErrorMode => SetErrorMode as *const (),
-        Cp2077Api::SetFileAttributesW => SetFileAttributesW as *const (),
-        Cp2077Api::SetFileTime => SetFileTime as *const (),
-        Cp2077Api::SetHandleInformation => SetHandleInformation as *const (),
-        Cp2077Api::SetStdHandle => SetStdHandle as *const (),
-        Cp2077Api::SetThreadAffinityMask => SetThreadAffinityMask as *const (),
-        Cp2077Api::SetThreadIdealProcessor => SetThreadIdealProcessor as *const (),
-        Cp2077Api::SetThreadInformation => SetThreadInformation as *const (),
-        Cp2077Api::SetThreadSelectedCpuSets => SetThreadSelectedCpuSets as *const (),
-        Cp2077Api::SetThreadStackGuarantee => SetThreadStackGuarantee as *const (),
-        Cp2077Api::SleepEx => SleepEx as *const (),
-        Cp2077Api::SystemTimeToFileTime => SystemTimeToFileTime as *const (),
-        Cp2077Api::TerminateProcess => TerminateProcess as *const (),
-        Cp2077Api::TerminateThread => TerminateThread as *const (),
-        Cp2077Api::Thread32First => Thread32First as *const (),
-        Cp2077Api::Thread32Next => Thread32Next as *const (),
-        Cp2077Api::VerSetConditionMask => VerSetConditionMask as *const (),
-        Cp2077Api::VerifyVersionInfoW => VerifyVersionInfoW as *const (),
-        Cp2077Api::WriteConsoleW => WriteConsoleW as *const (),
-        Cp2077Api::lstrcmpA => lstrcmpA as *const (),
-        Cp2077Api::BeginPaint => BeginPaint as *const (),
-        Cp2077Api::CallWindowProcW => CallWindowProcW as *const (),
-        Cp2077Api::CloseClipboard => CloseClipboard as *const (),
-        Cp2077Api::CopyRect => CopyRect as *const (),
-        Cp2077Api::DisableProcessWindowsGhosting => DisableProcessWindowsGhosting as *const (),
-        Cp2077Api::EmptyClipboard => EmptyClipboard as *const (),
-        Cp2077Api::EndPaint => EndPaint as *const (),
-        Cp2077Api::EnumDisplayDevicesW => EnumDisplayDevicesW as *const (),
-        Cp2077Api::EnumWindows => EnumWindows as *const (),
-        Cp2077Api::FillRect => FillRect as *const (),
-        Cp2077Api::GetClipboardData => GetClipboardData as *const (),
-        Cp2077Api::GetDesktopWindow => GetDesktopWindow as *const (),
-        Cp2077Api::GetKeyNameTextA => GetKeyNameTextA as *const (),
-        Cp2077Api::GetMessagePos => GetMessagePos as *const (),
-        Cp2077Api::GetParent => GetParent as *const (),
-        Cp2077Api::GetWindowTextA => GetWindowTextA as *const (),
-        Cp2077Api::GetWindowThreadProcessId => GetWindowThreadProcessId as *const (),
-        Cp2077Api::InvalidateRect => InvalidateRect as *const (),
-        Cp2077Api::IsClipboardFormatAvailable => IsClipboardFormatAvailable as *const (),
-        Cp2077Api::LoadStringW => LoadStringW as *const (),
-        Cp2077Api::MapVirtualKeyW => MapVirtualKeyW as *const (),
-        Cp2077Api::OpenClipboard => OpenClipboard as *const (),
-        Cp2077Api::RegisterClipboardFormatW => RegisterClipboardFormatW as *const (),
-        Cp2077Api::RegisterDeviceNotificationW => RegisterDeviceNotificationW as *const (),
-        Cp2077Api::SendMessageW => SendMessageW as *const (),
-        Cp2077Api::SetClipboardData => SetClipboardData as *const (),
-        Cp2077Api::SetForegroundWindow => SetForegroundWindow as *const (),
-        Cp2077Api::SystemParametersInfoW => SystemParametersInfoW as *const (),
-        Cp2077Api::TrackMouseEvent => TrackMouseEvent as *const (),
-        Cp2077Api::UnregisterDeviceNotification => UnregisterDeviceNotification as *const (),
-        Cp2077Api::ValidateRect => ValidateRect as *const (),
-        Cp2077Api::SHGetKnownFolderPath => SHGetKnownFolderPath as *const (),
-        Cp2077Api::SHGetSpecialFolderPathA => SHGetSpecialFolderPathA as *const (),
-        Cp2077Api::SHGetSpecialFolderPathW => SHGetSpecialFolderPathW as *const (),
-        Cp2077Api::ShellExecuteA => ShellExecuteA as *const (),
-        Cp2077Api::PathFileExistsW => PathFileExistsW as *const (),
-        Cp2077Api::EnumerateLoadedModules64 => EnumerateLoadedModules64 as *const (),
-        Cp2077Api::XInputEnable => XInputEnable as *const (),
-        Cp2077Api::XInputGetBatteryInformation => XInputGetBatteryInformation as *const (),
-        Cp2077Api::XInputGetCapabilities => XInputGetCapabilities as *const (),
-        Cp2077Api::XInputGetDSoundAudioDeviceGuids => XInputGetDSoundAudioDeviceGuids as *const (),
-        Cp2077Api::XInputGetKeystroke => XInputGetKeystroke as *const (),
-        Cp2077Api::XInputGetState => XInputGetState as *const (),
-        Cp2077Api::XInputSetState => XInputSetState as *const (),
-        Cp2077Api::GetUserNameA => GetUserNameA as *const (),
-        Cp2077Api::GetUserNameW => GetUserNameW as *const (),
-        Cp2077Api::CoCreateGuid => CoCreateGuid as *const (),
-        Cp2077Api::CoCreateInstance => CoCreateInstance as *const (),
-        Cp2077Api::CoInitializeEx => CoInitializeEx as *const (),
-        Cp2077Api::CoInitializeSecurity => CoInitializeSecurity as *const (),
-        Cp2077Api::CoSetProxyBlanket => CoSetProxyBlanket as *const (),
-        Cp2077Api::CoTaskMemAlloc => CoTaskMemAlloc as *const (),
-        Cp2077Api::CoTaskMemFree => CoTaskMemFree as *const (),
-        Cp2077Api::CoUninitialize => CoUninitialize as *const (),
-        Cp2077Api::PropVariantClear => VariantClear as *const (),
-        Cp2077Api::RegisterDragDrop => RegisterDragDrop as *const (),
-        Cp2077Api::ReleaseStgMedium => ReleaseStgMedium as *const (),
-        Cp2077Api::StringFromGUID2 => StringFromGUID2 as *const (),
-        Cp2077Api::SetupDiDestroyDeviceInfoList => SetupDiDestroyDeviceInfoList as *const (),
-        Cp2077Api::SetupDiEnumDeviceInfo => SetupDiEnumDeviceInfo as *const (),
-        Cp2077Api::SetupDiGetDeviceRegistryPropertyW => {
+        ExtendedWin32Api::GetProductInfo => GetProductInfo as *const (),
+        ExtendedWin32Api::GetThreadDescription => GetThreadDescription as *const (),
+        ExtendedWin32Api::IsWow64Process => IsWow64Process as *const (),
+        ExtendedWin32Api::IsWow64Process2 => IsWow64Process2 as *const (),
+        ExtendedWin32Api::SetSearchPathMode => SetSearchPathMode as *const (),
+        ExtendedWin32Api::LocalAlloc => LocalAlloc as *const (),
+        ExtendedWin32Api::MoveFileExW => move_file_ex_w as *const (),
+        ExtendedWin32Api::OpenFileMappingW => OpenFileMappingW as *const (),
+        ExtendedWin32Api::OpenThread => OpenThread as *const (),
+        ExtendedWin32Api::PeekNamedPipe => PeekNamedPipe as *const (),
+        ExtendedWin32Api::RaiseFailFastException => RaiseFailFastException as *const (),
+        ExtendedWin32Api::ReadConsoleW => ReadConsoleW as *const (),
+        ExtendedWin32Api::ReadProcessMemory => ReadProcessMemory as *const (),
+        ExtendedWin32Api::RemoveDirectoryW => RemoveDirectoryW as *const (),
+        ExtendedWin32Api::RtlPcToFileHeader => RtlPcToFileHeader as *const (),
+        ExtendedWin32Api::SetConsoleCtrlHandler => SetConsoleCtrlHandler as *const (),
+        ExtendedWin32Api::SetEnvironmentVariableW => SetEnvironmentVariableW as *const (),
+        ExtendedWin32Api::SetErrorMode => SetErrorMode as *const (),
+        ExtendedWin32Api::SetFileAttributesW => SetFileAttributesW as *const (),
+        ExtendedWin32Api::SetFileTime => SetFileTime as *const (),
+        ExtendedWin32Api::SetHandleInformation => SetHandleInformation as *const (),
+        ExtendedWin32Api::SetStdHandle => SetStdHandle as *const (),
+        ExtendedWin32Api::SetThreadAffinityMask => SetThreadAffinityMask as *const (),
+        ExtendedWin32Api::SetThreadIdealProcessor => SetThreadIdealProcessor as *const (),
+        ExtendedWin32Api::SetThreadInformation => SetThreadInformation as *const (),
+        ExtendedWin32Api::SetThreadSelectedCpuSets => SetThreadSelectedCpuSets as *const (),
+        ExtendedWin32Api::SetThreadStackGuarantee => SetThreadStackGuarantee as *const (),
+        ExtendedWin32Api::SleepEx => SleepEx as *const (),
+        ExtendedWin32Api::SystemTimeToFileTime => SystemTimeToFileTime as *const (),
+        ExtendedWin32Api::TerminateProcess => TerminateProcess as *const (),
+        ExtendedWin32Api::TerminateThread => TerminateThread as *const (),
+        ExtendedWin32Api::Thread32First => Thread32First as *const (),
+        ExtendedWin32Api::Thread32Next => Thread32Next as *const (),
+        ExtendedWin32Api::VerSetConditionMask => VerSetConditionMask as *const (),
+        ExtendedWin32Api::VerifyVersionInfoW => VerifyVersionInfoW as *const (),
+        ExtendedWin32Api::WriteConsoleW => WriteConsoleW as *const (),
+        ExtendedWin32Api::lstrcmpA => lstrcmpA as *const (),
+        ExtendedWin32Api::BeginPaint => BeginPaint as *const (),
+        ExtendedWin32Api::CallWindowProcW => CallWindowProcW as *const (),
+        ExtendedWin32Api::CharLowerBuffW => CharLowerBuffW as *const (),
+        ExtendedWin32Api::CloseClipboard => CloseClipboard as *const (),
+        ExtendedWin32Api::CopyRect => CopyRect as *const (),
+        ExtendedWin32Api::DisableProcessWindowsGhosting => DisableProcessWindowsGhosting as *const (),
+        ExtendedWin32Api::EmptyClipboard => EmptyClipboard as *const (),
+        ExtendedWin32Api::EndPaint => EndPaint as *const (),
+        ExtendedWin32Api::EnumDisplayDevicesW => EnumDisplayDevicesW as *const (),
+        ExtendedWin32Api::EnumWindows => EnumWindows as *const (),
+        ExtendedWin32Api::FillRect => FillRect as *const (),
+        ExtendedWin32Api::GetClipboardData => GetClipboardData as *const (),
+        ExtendedWin32Api::GetDesktopWindow => GetDesktopWindow as *const (),
+        ExtendedWin32Api::GetKeyNameTextA => GetKeyNameTextA as *const (),
+        ExtendedWin32Api::GetMessagePos => GetMessagePos as *const (),
+        ExtendedWin32Api::GetParent => GetParent as *const (),
+        ExtendedWin32Api::GetWindowTextA => GetWindowTextA as *const (),
+        ExtendedWin32Api::GetWindowThreadProcessId => GetWindowThreadProcessId as *const (),
+        ExtendedWin32Api::InvalidateRect => InvalidateRect as *const (),
+        ExtendedWin32Api::IsClipboardFormatAvailable => IsClipboardFormatAvailable as *const (),
+        ExtendedWin32Api::LoadStringW => LoadStringW as *const (),
+        ExtendedWin32Api::MapVirtualKeyW => MapVirtualKeyW as *const (),
+        ExtendedWin32Api::OpenClipboard => OpenClipboard as *const (),
+        ExtendedWin32Api::RegisterClipboardFormatW => RegisterClipboardFormatW as *const (),
+        ExtendedWin32Api::RegisterDeviceNotificationW => RegisterDeviceNotificationW as *const (),
+        ExtendedWin32Api::SendMessageW => SendMessageW as *const (),
+        ExtendedWin32Api::SetClipboardData => SetClipboardData as *const (),
+        ExtendedWin32Api::SetForegroundWindow => SetForegroundWindow as *const (),
+        ExtendedWin32Api::SystemParametersInfoW => SystemParametersInfoW as *const (),
+        ExtendedWin32Api::TrackMouseEvent => TrackMouseEvent as *const (),
+        ExtendedWin32Api::UnregisterDeviceNotification => UnregisterDeviceNotification as *const (),
+        ExtendedWin32Api::ValidateRect => ValidateRect as *const (),
+        ExtendedWin32Api::SHGetKnownFolderPath => SHGetKnownFolderPath as *const (),
+        ExtendedWin32Api::SHGetSpecialFolderPathA => SHGetSpecialFolderPathA as *const (),
+        ExtendedWin32Api::SHGetSpecialFolderPathW => SHGetSpecialFolderPathW as *const (),
+        ExtendedWin32Api::ShellExecuteA => ShellExecuteA as *const (),
+        ExtendedWin32Api::PathFileExistsW => PathFileExistsW as *const (),
+        ExtendedWin32Api::EnumerateLoadedModules64 => EnumerateLoadedModules64 as *const (),
+        ExtendedWin32Api::XInputEnable => XInputEnable as *const (),
+        ExtendedWin32Api::XInputGetBatteryInformation => XInputGetBatteryInformation as *const (),
+        ExtendedWin32Api::XInputGetCapabilities => XInputGetCapabilities as *const (),
+        ExtendedWin32Api::XInputGetDSoundAudioDeviceGuids => XInputGetDSoundAudioDeviceGuids as *const (),
+        ExtendedWin32Api::XInputGetKeystroke => XInputGetKeystroke as *const (),
+        ExtendedWin32Api::XInputGetState => XInputGetState as *const (),
+        ExtendedWin32Api::XInputSetState => XInputSetState as *const (),
+        ExtendedWin32Api::GetUserNameA => GetUserNameA as *const (),
+        ExtendedWin32Api::GetUserNameW => GetUserNameW as *const (),
+        ExtendedWin32Api::CoCreateGuid => CoCreateGuid as *const (),
+        ExtendedWin32Api::CoCreateInstance => CoCreateInstance as *const (),
+        ExtendedWin32Api::CoInitializeEx => CoInitializeEx as *const (),
+        ExtendedWin32Api::CoInitializeSecurity => CoInitializeSecurity as *const (),
+        ExtendedWin32Api::CoSetProxyBlanket => CoSetProxyBlanket as *const (),
+        ExtendedWin32Api::CoTaskMemAlloc => CoTaskMemAlloc as *const (),
+        ExtendedWin32Api::CoTaskMemFree => CoTaskMemFree as *const (),
+        ExtendedWin32Api::CoUninitialize => CoUninitialize as *const (),
+        ExtendedWin32Api::PropVariantClear => VariantClear as *const (),
+        ExtendedWin32Api::RegisterDragDrop => RegisterDragDrop as *const (),
+        ExtendedWin32Api::ReleaseStgMedium => ReleaseStgMedium as *const (),
+        ExtendedWin32Api::StringFromGUID2 => StringFromGUID2 as *const (),
+        ExtendedWin32Api::SetupDiDestroyDeviceInfoList => SetupDiDestroyDeviceInfoList as *const (),
+        ExtendedWin32Api::SetupDiEnumDeviceInfo => SetupDiEnumDeviceInfo as *const (),
+        ExtendedWin32Api::SetupDiGetDeviceRegistryPropertyW => {
             SetupDiGetDeviceRegistryPropertyW as *const ()
         }
-        Cp2077Api::NtQuerySystemInformation => NtQuerySystemInformation as *const (),
-        Cp2077Api::NtReadFile => NtReadFile as *const (),
-        Cp2077Api::NtWriteFile => NtWriteFile as *const (),
-        Cp2077Api::RtlGetNtVersionNumbers => RtlGetNtVersionNumbers as *const (),
-        Cp2077Api::RtlUnwind => rt::rtl_unwind_address() as *const (),
-        Cp2077Api::CallNtPowerInformation => CallNtPowerInformation as *const (),
-        Cp2077Api::accept => crate::win64_winsock::accept as *const (),
-        Cp2077Api::bind => crate::win64_winsock::bind as *const (),
-        Cp2077Api::closesocket => crate::win64_winsock::closesocket as *const (),
-        Cp2077Api::connect => crate::win64_winsock::connect as *const (),
-        Cp2077Api::getpeername => crate::win64_winsock::getpeername as *const (),
-        Cp2077Api::getsockname => crate::win64_winsock::getsockname as *const (),
-        Cp2077Api::getsockopt => crate::win64_winsock::getsockopt as *const (),
-        Cp2077Api::htonl => crate::win64_winsock::htonl as *const (),
-        Cp2077Api::htons => crate::win64_winsock::htons as *const (),
-        Cp2077Api::ioctlsocket => crate::win64_winsock::ioctlsocket as *const (),
-        Cp2077Api::inet_addr => crate::win64_winsock::inet_addr as *const (),
-        Cp2077Api::inet_ntoa => crate::win64_winsock::inet_ntoa as *const (),
-        Cp2077Api::listen => crate::win64_winsock::listen as *const (),
-        Cp2077Api::ntohl => crate::win64_winsock::ntohl as *const (),
-        Cp2077Api::ntohs => crate::win64_winsock::ntohs as *const (),
-        Cp2077Api::recv => crate::win64_winsock::recv as *const (),
-        Cp2077Api::recvfrom => crate::win64_winsock::recvfrom as *const (),
-        Cp2077Api::select => crate::win64_winsock::select as *const (),
-        Cp2077Api::send => crate::win64_winsock::send as *const (),
-        Cp2077Api::sendto => crate::win64_winsock::sendto as *const (),
-        Cp2077Api::setsockopt => crate::win64_winsock::setsockopt as *const (),
-        Cp2077Api::shutdown => crate::win64_winsock::shutdown as *const (),
-        Cp2077Api::socket => crate::win64_winsock::socket as *const (),
-        Cp2077Api::gethostbyaddr => crate::win64_winsock::gethostbyaddr as *const (),
-        Cp2077Api::gethostbyname => crate::win64_winsock::gethostbyname as *const (),
-        Cp2077Api::getprotobyname => getprotobyname as *const (),
-        Cp2077Api::getprotobynumber => getprotobynumber as *const (),
-        Cp2077Api::WSAGetLastError => crate::win64_winsock::WSAGetLastError as *const (),
-        Cp2077Api::WSAStartup => crate::win64_winsock::WSAStartup as *const (),
-        Cp2077Api::WSACleanup => crate::win64_winsock::WSACleanup as *const (),
-        Cp2077Api::__WSAFDIsSet => crate::win64_winsock::__WSAFDIsSet as *const (),
-        Cp2077Api::WSARecvFrom => crate::win64_winsock::WSARecvFrom as *const (),
-        Cp2077Api::WSASendTo => crate::win64_winsock::WSASendTo as *const (),
-        Cp2077Api::WSASocketA => crate::win64_winsock::WSASocketA as *const (),
-        Cp2077Api::WSASocketW => crate::win64_winsock::WSASocketW as *const (),
-        Cp2077Api::inet_ntop => crate::win64_winsock::inet_ntop as *const (),
-        Cp2077Api::inet_pton => crate::win64_winsock::inet_pton as *const (),
-        Cp2077Api::timeGetDevCaps => timeGetDevCaps as *const (),
-        Cp2077Api::HidD_FreePreparsedData => HidD_FreePreparsedData as *const (),
-        Cp2077Api::HidD_GetAttributes => HidD_GetAttributes as *const (),
-        Cp2077Api::HidD_GetFeature => HidD_GetFeature as *const (),
-        Cp2077Api::HidD_GetHidGuid => HidD_GetHidGuid as *const (),
-        Cp2077Api::HidD_GetManufacturerString => HidD_GetManufacturerString as *const (),
-        Cp2077Api::HidD_GetPreparsedData => HidD_GetPreparsedData as *const (),
-        Cp2077Api::HidD_GetProductString => HidD_GetProductString as *const (),
-        Cp2077Api::HidD_GetSerialNumberString => HidD_GetSerialNumberString as *const (),
-        Cp2077Api::HidD_SetFeature => HidD_SetFeature as *const (),
-        Cp2077Api::HidP_GetCaps => HidP_GetCaps as *const (),
-        Cp2077Api::HidP_GetValueCaps => HidP_GetValueCaps as *const (),
-        Cp2077Api::SysAllocString => SysAllocString as *const (),
-        Cp2077Api::SysFreeString => SysFreeString as *const (),
-        Cp2077Api::SysStringLen => SysStringLen as *const (),
-        Cp2077Api::SysAllocStringByteLen => SysAllocStringByteLen as *const (),
-        Cp2077Api::VariantInit => VariantInit as *const (),
-        Cp2077Api::VariantClear => VariantClear as *const (),
-        Cp2077Api::CryptMsgClose => CryptMsgClose as *const (),
-        Cp2077Api::DwmExtendFrameIntoClientArea => DwmExtendFrameIntoClientArea as *const (),
-        Cp2077Api::DwmFlush => DwmFlush as *const (),
-        Cp2077Api::DwmGetWindowAttribute => DwmGetWindowAttribute as *const (),
-        Cp2077Api::DwmIsCompositionEnabled => DwmIsCompositionEnabled as *const (),
-        Cp2077Api::DwmSetWindowAttribute => DwmSetWindowAttribute as *const (),
-        Cp2077Api::GetDpiForMonitor => GetDpiForMonitor as *const (),
-        Cp2077Api::GetProcessDpiAwareness => GetProcessDpiAwareness as *const (),
-        Cp2077Api::GetScaleFactorForMonitor => GetScaleFactorForMonitor as *const (),
-        Cp2077Api::SetProcessDpiAwareness => SetProcessDpiAwareness as *const (),
-        Cp2077Api::ImmAssociateContext => ImmAssociateContext as *const (),
-        Cp2077Api::ImmAssociateContextEx => ImmAssociateContextEx as *const (),
-        Cp2077Api::ImmGetCompositionStringW => ImmGetCompositionStringW as *const (),
-        Cp2077Api::ImmGetContext => ImmGetContext as *const (),
-        Cp2077Api::ImmReleaseContext => ImmReleaseContext as *const (),
-        Cp2077Api::ImmSetCompositionWindow => ImmSetCompositionWindow as *const (),
-        Cp2077Api::CloseThemeData => CloseThemeData as *const (),
-        Cp2077Api::IsAppThemed => IsAppThemed as *const (),
-        Cp2077Api::IsThemeActive => IsThemeActive as *const (),
-        Cp2077Api::OpenThemeData => OpenThemeData as *const (),
-        Cp2077Api::SetWindowTheme => SetWindowTheme as *const (),
-        Cp2077Api::DXCoreCreateAdapterFactory => DXCoreCreateAdapterFactory as *const (),
-        Cp2077Api::WinVerifyTrust => WinVerifyTrust as *const (),
-        Cp2077Api::WTSEnumerateSessionsW => WTSEnumerateSessionsW as *const (),
-        Cp2077Api::WTSFreeMemory => WTSFreeMemory as *const (),
-        Cp2077Api::WTSQuerySessionInformationA => WTSQuerySessionInformationA as *const (),
-        Cp2077Api::WTSQuerySessionInformationW => WTSQuerySessionInformationW as *const (),
-        Cp2077Api::WTSRegisterSessionNotification => WTSRegisterSessionNotification as *const (),
-        Cp2077Api::WTSUnRegisterSessionNotification => WTSUnRegisterSessionNotification as *const (),
-        Cp2077Api::AvRevertMmThreadCharacteristics => AvRevertMmThreadCharacteristics as *const (),
-        Cp2077Api::AvSetMmThreadCharacteristicsA => AvSetMmThreadCharacteristicsA as *const (),
-        Cp2077Api::AvSetMmThreadCharacteristicsW => AvSetMmThreadCharacteristicsW as *const (),
-        Cp2077Api::AvSetMmThreadPriority => AvSetMmThreadPriority as *const (),
-        Cp2077Api::ProcessPrng => ProcessPrng as *const (),
-        other => match crate::win64_firefox::resolve(other) {
+        ExtendedWin32Api::NtQuerySystemInformation => NtQuerySystemInformation as *const (),
+        ExtendedWin32Api::NtReadFile => NtReadFile as *const (),
+        ExtendedWin32Api::NtWriteFile => NtWriteFile as *const (),
+        ExtendedWin32Api::RtlGetNtVersionNumbers => RtlGetNtVersionNumbers as *const (),
+        ExtendedWin32Api::RtlUnwind => rt::rtl_unwind_address() as *const (),
+        ExtendedWin32Api::CallNtPowerInformation => CallNtPowerInformation as *const (),
+        ExtendedWin32Api::accept => crate::win64_winsock::accept as *const (),
+        ExtendedWin32Api::bind => crate::win64_winsock::bind as *const (),
+        ExtendedWin32Api::closesocket => crate::win64_winsock::closesocket as *const (),
+        ExtendedWin32Api::connect => crate::win64_winsock::connect as *const (),
+        ExtendedWin32Api::getpeername => crate::win64_winsock::getpeername as *const (),
+        ExtendedWin32Api::getsockname => crate::win64_winsock::getsockname as *const (),
+        ExtendedWin32Api::getsockopt => crate::win64_winsock::getsockopt as *const (),
+        ExtendedWin32Api::htonl => crate::win64_winsock::htonl as *const (),
+        ExtendedWin32Api::htons => crate::win64_winsock::htons as *const (),
+        ExtendedWin32Api::ioctlsocket => crate::win64_winsock::ioctlsocket as *const (),
+        ExtendedWin32Api::inet_addr => crate::win64_winsock::inet_addr as *const (),
+        ExtendedWin32Api::inet_ntoa => crate::win64_winsock::inet_ntoa as *const (),
+        ExtendedWin32Api::listen => crate::win64_winsock::listen as *const (),
+        ExtendedWin32Api::ntohl => crate::win64_winsock::ntohl as *const (),
+        ExtendedWin32Api::ntohs => crate::win64_winsock::ntohs as *const (),
+        ExtendedWin32Api::recv => crate::win64_winsock::recv as *const (),
+        ExtendedWin32Api::recvfrom => crate::win64_winsock::recvfrom as *const (),
+        ExtendedWin32Api::select => crate::win64_winsock::select as *const (),
+        ExtendedWin32Api::send => crate::win64_winsock::send as *const (),
+        ExtendedWin32Api::sendto => crate::win64_winsock::sendto as *const (),
+        ExtendedWin32Api::setsockopt => crate::win64_winsock::setsockopt as *const (),
+        ExtendedWin32Api::shutdown => crate::win64_winsock::shutdown as *const (),
+        ExtendedWin32Api::socket => crate::win64_winsock::socket as *const (),
+        ExtendedWin32Api::gethostbyaddr => crate::win64_winsock::gethostbyaddr as *const (),
+        ExtendedWin32Api::gethostbyname => crate::win64_winsock::gethostbyname as *const (),
+        ExtendedWin32Api::getprotobyname => getprotobyname as *const (),
+        ExtendedWin32Api::getprotobynumber => getprotobynumber as *const (),
+        ExtendedWin32Api::WSAGetLastError => crate::win64_winsock::WSAGetLastError as *const (),
+        ExtendedWin32Api::WSAStartup => crate::win64_winsock::WSAStartup as *const (),
+        ExtendedWin32Api::WSACleanup => crate::win64_winsock::WSACleanup as *const (),
+        ExtendedWin32Api::__WSAFDIsSet => crate::win64_winsock::__WSAFDIsSet as *const (),
+        ExtendedWin32Api::WSARecvFrom => crate::win64_winsock::WSARecvFrom as *const (),
+        ExtendedWin32Api::WSASendTo => crate::win64_winsock::WSASendTo as *const (),
+        ExtendedWin32Api::WSASocketA => crate::win64_winsock::WSASocketA as *const (),
+        ExtendedWin32Api::WSASocketW => crate::win64_winsock::WSASocketW as *const (),
+        ExtendedWin32Api::inet_ntop => crate::win64_winsock::inet_ntop as *const (),
+        ExtendedWin32Api::inet_pton => crate::win64_winsock::inet_pton as *const (),
+        ExtendedWin32Api::timeGetDevCaps => timeGetDevCaps as *const (),
+        ExtendedWin32Api::HidD_FreePreparsedData => HidD_FreePreparsedData as *const (),
+        ExtendedWin32Api::HidD_GetAttributes => HidD_GetAttributes as *const (),
+        ExtendedWin32Api::HidD_GetFeature => HidD_GetFeature as *const (),
+        ExtendedWin32Api::HidD_GetHidGuid => HidD_GetHidGuid as *const (),
+        ExtendedWin32Api::HidD_GetManufacturerString => HidD_GetManufacturerString as *const (),
+        ExtendedWin32Api::HidD_GetPreparsedData => HidD_GetPreparsedData as *const (),
+        ExtendedWin32Api::HidD_GetProductString => HidD_GetProductString as *const (),
+        ExtendedWin32Api::HidD_GetSerialNumberString => HidD_GetSerialNumberString as *const (),
+        ExtendedWin32Api::HidD_SetFeature => HidD_SetFeature as *const (),
+        ExtendedWin32Api::HidP_GetCaps => HidP_GetCaps as *const (),
+        ExtendedWin32Api::HidP_GetValueCaps => HidP_GetValueCaps as *const (),
+        ExtendedWin32Api::SysAllocString => SysAllocString as *const (),
+        ExtendedWin32Api::SysFreeString => SysFreeString as *const (),
+        ExtendedWin32Api::SysStringLen => SysStringLen as *const (),
+        ExtendedWin32Api::SysAllocStringByteLen => SysAllocStringByteLen as *const (),
+        ExtendedWin32Api::VariantInit => VariantInit as *const (),
+        ExtendedWin32Api::VariantClear => VariantClear as *const (),
+        ExtendedWin32Api::CryptMsgClose => CryptMsgClose as *const (),
+        ExtendedWin32Api::DwmExtendFrameIntoClientArea => DwmExtendFrameIntoClientArea as *const (),
+        ExtendedWin32Api::DwmFlush => DwmFlush as *const (),
+        ExtendedWin32Api::DwmGetWindowAttribute => DwmGetWindowAttribute as *const (),
+        ExtendedWin32Api::DwmIsCompositionEnabled => DwmIsCompositionEnabled as *const (),
+        ExtendedWin32Api::DwmSetWindowAttribute => DwmSetWindowAttribute as *const (),
+        ExtendedWin32Api::GetDpiForMonitor => GetDpiForMonitor as *const (),
+        ExtendedWin32Api::GetProcessDpiAwareness => GetProcessDpiAwareness as *const (),
+        ExtendedWin32Api::GetScaleFactorForMonitor => GetScaleFactorForMonitor as *const (),
+        ExtendedWin32Api::SetProcessDpiAwareness => SetProcessDpiAwareness as *const (),
+        ExtendedWin32Api::ImmAssociateContext => ImmAssociateContext as *const (),
+        ExtendedWin32Api::ImmAssociateContextEx => ImmAssociateContextEx as *const (),
+        ExtendedWin32Api::ImmGetCompositionStringW => ImmGetCompositionStringW as *const (),
+        ExtendedWin32Api::ImmGetContext => ImmGetContext as *const (),
+        ExtendedWin32Api::ImmReleaseContext => ImmReleaseContext as *const (),
+        ExtendedWin32Api::ImmSetCompositionWindow => ImmSetCompositionWindow as *const (),
+        ExtendedWin32Api::CloseThemeData => CloseThemeData as *const (),
+        ExtendedWin32Api::IsAppThemed => IsAppThemed as *const (),
+        ExtendedWin32Api::IsThemeActive => IsThemeActive as *const (),
+        ExtendedWin32Api::OpenThemeData => OpenThemeData as *const (),
+        ExtendedWin32Api::SetWindowTheme => SetWindowTheme as *const (),
+        ExtendedWin32Api::DXCoreCreateAdapterFactory => DXCoreCreateAdapterFactory as *const (),
+        ExtendedWin32Api::WinVerifyTrust => WinVerifyTrust as *const (),
+        ExtendedWin32Api::WTSEnumerateSessionsW => WTSEnumerateSessionsW as *const (),
+        ExtendedWin32Api::WTSFreeMemory => WTSFreeMemory as *const (),
+        ExtendedWin32Api::WTSQuerySessionInformationA => WTSQuerySessionInformationA as *const (),
+        ExtendedWin32Api::WTSQuerySessionInformationW => WTSQuerySessionInformationW as *const (),
+        ExtendedWin32Api::WTSRegisterSessionNotification => WTSRegisterSessionNotification as *const (),
+        ExtendedWin32Api::WTSUnRegisterSessionNotification => WTSUnRegisterSessionNotification as *const (),
+        ExtendedWin32Api::AvRevertMmThreadCharacteristics => AvRevertMmThreadCharacteristics as *const (),
+        ExtendedWin32Api::AvSetMmThreadCharacteristicsA => AvSetMmThreadCharacteristicsA as *const (),
+        ExtendedWin32Api::AvSetMmThreadCharacteristicsW => AvSetMmThreadCharacteristicsW as *const (),
+        ExtendedWin32Api::AvSetMmThreadPriority => AvSetMmThreadPriority as *const (),
+        ExtendedWin32Api::ProcessPrng => ProcessPrng as *const (),
+        other => match crate::win64_shell_net::resolve(other) {
             Some(ptr) => ptr,
-            None => unreachable!("unhandled Cp2077Api variant: {other:?}"),
+            None => unreachable!("unhandled ExtendedWin32Api variant: {other:?}"),
         },
     };
     handler as u64

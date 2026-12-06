@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{ansi, copy, get, kernel, put, read_bytes, wide};
+use crate::win64_extended::{ansi, copy, get, kernel, put, read_bytes, wide};
 use crate::win64_runtime::cp2077 as rt;
 use alloc::{vec, vec::Vec};
 use aluminos_win64::registry::{
@@ -703,6 +703,20 @@ pub(crate) fn RegDeleteKeyExA(hKey: u64, lpSubKey: u64, _samDesired: u32, _reser
 
 pub(crate) fn RegDeleteKeyExW(hKey: u64, lpSubKey: u64, _samDesired: u32, _reserved: u32) -> u32 {
     delete_key_impl(hKey, lpSubKey, true)
+}
+
+pub(crate) fn RegDeleteTreeA(hKey: u64, lpSubKey: u64) -> u32 {
+    if lpSubKey == 0 {
+        return ERROR_SUCCESS;
+    }
+    delete_key_impl(hKey, lpSubKey, false)
+}
+
+pub(crate) fn SHDeleteKeyA(hKey: u64, lpSubKey: u64) -> u32 {
+    if lpSubKey == 0 {
+        return ERROR_SUCCESS;
+    }
+    delete_key_impl(hKey, lpSubKey, false)
 }
 
 pub(crate) fn RegEnumKeyExA(

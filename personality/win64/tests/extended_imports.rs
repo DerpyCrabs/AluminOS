@@ -1,5 +1,5 @@
 use aluminos_win64::abi::Win32Api;
-use aluminos_win64::cp2077_abi::{Cp2077Api, canonical_system_dll, is_cp2077_builtin_dll};
+use aluminos_win64::extended_abi::{ExtendedWin32Api, canonical_system_dll, is_cp2077_builtin_dll};
 
 // Normalized system imports from the 28-PE Cyberpunk 2077 closure.
 const IMPORTS: &[(&str, &[&str], &[u16])] = &[
@@ -709,14 +709,14 @@ fn all_game_system_imports_resolve() {
     for &(dll, names, ordinals) in IMPORTS {
         for &name in names {
             assert!(
-                Win32Api::lookup(dll, name).is_some() || Cp2077Api::lookup(dll, name).is_some(),
+                Win32Api::lookup(dll, name).is_some() || ExtendedWin32Api::lookup(dll, name).is_some(),
                 "unresolved {dll}!{name}"
             );
             count += 1;
         }
         for &ordinal in ordinals {
             assert!(
-                Cp2077Api::lookup_ordinal(dll, ordinal).is_some(),
+                ExtendedWin32Api::lookup_ordinal(dll, ordinal).is_some(),
                 "unresolved {dll}!#{ordinal}"
             );
             count += 1;
@@ -728,64 +728,64 @@ fn all_game_system_imports_resolve() {
 #[test]
 fn ordinal_aliases_share_the_named_export_identity() {
     for (ordinal, name, api) in [
-        (1, "accept", Cp2077Api::accept),
-        (2, "bind", Cp2077Api::bind),
-        (3, "closesocket", Cp2077Api::closesocket),
-        (4, "connect", Cp2077Api::connect),
-        (5, "getpeername", Cp2077Api::getpeername),
-        (6, "getsockname", Cp2077Api::getsockname),
-        (7, "getsockopt", Cp2077Api::getsockopt),
-        (8, "htonl", Cp2077Api::htonl),
-        (9, "htons", Cp2077Api::htons),
-        (10, "inet_addr", Cp2077Api::inet_addr),
-        (11, "inet_ntoa", Cp2077Api::inet_ntoa),
-        (12, "ioctlsocket", Cp2077Api::ioctlsocket),
-        (13, "listen", Cp2077Api::listen),
-        (14, "ntohl", Cp2077Api::ntohl),
-        (15, "ntohs", Cp2077Api::ntohs),
-        (16, "recv", Cp2077Api::recv),
-        (17, "recvfrom", Cp2077Api::recvfrom),
-        (18, "select", Cp2077Api::select),
-        (19, "send", Cp2077Api::send),
-        (20, "sendto", Cp2077Api::sendto),
-        (21, "setsockopt", Cp2077Api::setsockopt),
-        (22, "shutdown", Cp2077Api::shutdown),
-        (23, "socket", Cp2077Api::socket),
-        (51, "gethostbyaddr", Cp2077Api::gethostbyaddr),
-        (52, "gethostbyname", Cp2077Api::gethostbyname),
-        (57, "gethostname", Cp2077Api::gethostname),
-        (111, "WSAGetLastError", Cp2077Api::WSAGetLastError),
-        (112, "WSASetLastError", Cp2077Api::WSASetLastError),
-        (115, "WSAStartup", Cp2077Api::WSAStartup),
-        (116, "WSACleanup", Cp2077Api::WSACleanup),
-        (151, "__WSAFDIsSet", Cp2077Api::__WSAFDIsSet),
+        (1, "accept", ExtendedWin32Api::accept),
+        (2, "bind", ExtendedWin32Api::bind),
+        (3, "closesocket", ExtendedWin32Api::closesocket),
+        (4, "connect", ExtendedWin32Api::connect),
+        (5, "getpeername", ExtendedWin32Api::getpeername),
+        (6, "getsockname", ExtendedWin32Api::getsockname),
+        (7, "getsockopt", ExtendedWin32Api::getsockopt),
+        (8, "htonl", ExtendedWin32Api::htonl),
+        (9, "htons", ExtendedWin32Api::htons),
+        (10, "ioctlsocket", ExtendedWin32Api::ioctlsocket),
+        (11, "inet_addr", ExtendedWin32Api::inet_addr),
+        (12, "inet_ntoa", ExtendedWin32Api::inet_ntoa),
+        (13, "listen", ExtendedWin32Api::listen),
+        (14, "ntohl", ExtendedWin32Api::ntohl),
+        (15, "ntohs", ExtendedWin32Api::ntohs),
+        (16, "recv", ExtendedWin32Api::recv),
+        (17, "recvfrom", ExtendedWin32Api::recvfrom),
+        (18, "select", ExtendedWin32Api::select),
+        (19, "send", ExtendedWin32Api::send),
+        (20, "sendto", ExtendedWin32Api::sendto),
+        (21, "setsockopt", ExtendedWin32Api::setsockopt),
+        (22, "shutdown", ExtendedWin32Api::shutdown),
+        (23, "socket", ExtendedWin32Api::socket),
+        (51, "gethostbyaddr", ExtendedWin32Api::gethostbyaddr),
+        (52, "gethostbyname", ExtendedWin32Api::gethostbyname),
+        (57, "gethostname", ExtendedWin32Api::gethostname),
+        (111, "WSAGetLastError", ExtendedWin32Api::WSAGetLastError),
+        (112, "WSASetLastError", ExtendedWin32Api::WSASetLastError),
+        (115, "WSAStartup", ExtendedWin32Api::WSAStartup),
+        (116, "WSACleanup", ExtendedWin32Api::WSACleanup),
+        (151, "__WSAFDIsSet", ExtendedWin32Api::__WSAFDIsSet),
     ] {
-        assert_eq!(Cp2077Api::lookup("WS2_32.DlL", name), Some(api));
-        assert_eq!(Cp2077Api::lookup_ordinal("ws2_32", ordinal), Some(api));
+        assert_eq!(ExtendedWin32Api::lookup("WS2_32.DlL", name), Some(api));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32", ordinal), Some(api));
     }
     for (ordinal, name, api) in [
-        (2, "SysAllocString", Cp2077Api::SysAllocString),
-        (6, "SysFreeString", Cp2077Api::SysFreeString),
-        (8, "VariantInit", Cp2077Api::VariantInit),
-        (9, "VariantClear", Cp2077Api::VariantClear),
+        (2, "SysAllocString", ExtendedWin32Api::SysAllocString),
+        (6, "SysFreeString", ExtendedWin32Api::SysFreeString),
+        (8, "VariantInit", ExtendedWin32Api::VariantInit),
+        (9, "VariantClear", ExtendedWin32Api::VariantClear),
     ] {
-        assert_eq!(Cp2077Api::lookup("OLEAUT32.DlL", name), Some(api));
-        assert_eq!(Cp2077Api::lookup_ordinal("oleaut32", ordinal), Some(api));
+        assert_eq!(ExtendedWin32Api::lookup("OLEAUT32.DlL", name), Some(api));
+        assert_eq!(ExtendedWin32Api::lookup_ordinal("oleaut32", ordinal), Some(api));
     }
 }
 
 #[test]
 fn lookups_respect_dll_and_export_identity() {
     for &(dll, _, _) in IMPORTS {
-        assert_eq!(Cp2077Api::lookup_ordinal(dll, 0), None);
-        assert_eq!(Cp2077Api::lookup_ordinal(dll, u16::MAX), None);
+        assert_eq!(ExtendedWin32Api::lookup_ordinal(dll, 0), None);
+        assert_eq!(ExtendedWin32Api::lookup_ordinal(dll, u16::MAX), None);
     }
-    assert_eq!(Cp2077Api::lookup_ordinal("ws2_32", 24), None);
-    assert_eq!(Cp2077Api::lookup_ordinal("oleaut32", 3), None);
-    assert_eq!(Cp2077Api::lookup_ordinal("kernel32", 2), None);
-    assert_eq!(Cp2077Api::lookup("ws2_32", "Socket"), None);
-    assert_eq!(Cp2077Api::lookup("user32", "socket"), None);
-    assert_eq!(Cp2077Api::lookup("ws2_32.dll.dll", "socket"), None);
+    assert_eq!(ExtendedWin32Api::lookup_ordinal("ws2_32", 24), None);
+    assert_eq!(ExtendedWin32Api::lookup_ordinal("oleaut32", 3), None);
+    assert_eq!(ExtendedWin32Api::lookup_ordinal("kernel32", 2), None);
+    assert_eq!(ExtendedWin32Api::lookup("ws2_32", "Socket"), None);
+    assert_eq!(ExtendedWin32Api::lookup("user32", "socket"), None);
+    assert_eq!(ExtendedWin32Api::lookup("ws2_32.dll.dll", "socket"), None);
 }
 
 #[test]
@@ -840,18 +840,18 @@ fn api_sets_select_their_host_before_the_generic_core_rule() {
         assert_eq!(canonical_system_dll(dll), host);
     }
     assert_eq!(
-        Cp2077Api::lookup("api-ms-win-core-fibers-l1-1-0.dll", "FlsFree"),
-        Some(Cp2077Api::FlsFree)
+        ExtendedWin32Api::lookup("api-ms-win-core-fibers-l1-1-0.dll", "FlsFree"),
+        Some(ExtendedWin32Api::FlsFree)
     );
     assert_eq!(
-        Cp2077Api::lookup("api-ms-win-core-localregistry-l1-1-0", "FlsFree"),
+        ExtendedWin32Api::lookup("api-ms-win-core-localregistry-l1-1-0", "FlsFree"),
         None
     );
 }
 
 #[test]
 fn known_and_special_folders_separate_documents_appdata_and_saved_games() {
-    use aluminos_win64::cp2077_abi::{known_folder_for_guid_data1, special_folder_for_csidl};
+    use aluminos_win64::extended_abi::{known_folder_for_guid_data1, special_folder_for_csidl};
     assert_eq!(
         known_folder_for_guid_data1(0xfdd3_9ad0),
         r"C:\home\browser\win64\Documents"

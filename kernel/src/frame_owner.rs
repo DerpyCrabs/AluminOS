@@ -242,11 +242,24 @@ mod owned {
                     return Ok(page);
                 }
             }
-            match self.allocate_from(&self.pool, pages, alignment_pages) {
+            match self.allocate_from(&self.pool, pages, alignment_pages, true) {
                 Ok(p) => Ok(p),
                 Err(Error::Allocation(FrameError::OutOfMemory)) => {
                     Self::drain_prezero_pool();
-                    self.allocate_from(&self.pool, pages, alignment_pages)
+                    self.allocate_from(&self.pool, pages, alignment_pages, true)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        /// Allocate physically contiguous pages intended exclusively as a DMA
+        /// read target that hardware will overwrite before any caller reads
+        /// the bytes, avoiding redundant CPU zeroing on streaming NVMe reads.
+        pub(crate) fn allocate_for_dma(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
+            match self.allocate_from(&self.pool, pages, alignment_pages, false) {
+                Ok(p) => Ok(p),
+                Err(Error::Allocation(FrameError::OutOfMemory)) => {
+                    Self::drain_prezero_pool();
+                    self.allocate_from(&self.pool, pages, alignment_pages, false)
                 }
                 Err(e) => Err(e),
             }
@@ -292,7 +305,7 @@ mod owned {
                 PREZERO_WAKE_PENDING.store(false, Ordering::Release);
                 return false;
             }
-            let Ok(page) = self.allocate_from(&self.pool, HUGE_2M_PAGES, HUGE_2M_PAGES) else {
+            let Ok(page) = self.allocate_from(&self.pool, HUGE_2M_PAGES, HUGE_2M_PAGES, true) else {
                 PREZERO_WAKE_PENDING.store(false, Ordering::Release);
                 return false;
             };
@@ -316,9 +329,9 @@ mod owned {
             self.allocate_wc_aligned(pages, 1)
         }
         pub fn allocate_wc_aligned(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
-            self.allocate_from(self.wc_pool.as_ref().ok_or(Error::InvalidBacking)?, pages, alignment_pages)
+            self.allocate_from(self.wc_pool.as_ref().ok_or(Error::InvalidBacking)?, pages, alignment_pages, true)
         }
-        fn allocate_from<'a>(&'a self,pool:&'a NumericFramePool<0>,pages:u64,alignment_pages:u64)->Result<Pages<'a>,Error>{
+        fn allocate_from<'a>(&'a self,pool:&'a NumericFramePool<0>,pages:u64,alignment_pages:u64,zero:bool)->Result<Pages<'a>,Error>{
             // A preempted holder cannot release the pool lock while another
             // task spins on this CPU. Mask only the metadata transaction.
             let (lease,backing) = with_local_interrupts_masked(|| -> Result<_,Error> {
@@ -326,14 +339,19 @@ mod owned {
                 let backing = backing(lease.range(), self.hhdm)?;
                 Ok((lease,backing))
             })?;
-            let pointer = core::ptr::with_exposed_provenance_mut::<u8>(backing.address);
-            // SAFETY: private Frames construction acquired authentic, unaliased
-            // usable RAM and checked its permanent Normal RW/NX HHDM mapping.
-            // The lease exclusively owns this contiguous allocation. Backing
-            // checks non-null, nonwrapping and isize-bounded byte extent. No
-            // references exist yet; initialize every byte before exposing any.
-            unsafe {
-                pointer.write_bytes(0, backing.length);
+            if zero {
+                let pointer = core::ptr::with_exposed_provenance_mut::<u8>(backing.address);
+                // SAFETY: private Frames construction acquired authentic, unaliased
+                // usable RAM and checked its permanent Normal RW/NX HHDM mapping.
+                // The lease exclusively owns this contiguous allocation. Backing
+                // checks non-null, nonwrapping and isize-bounded byte extent. No
+                // references exist yet; initialize every byte before exposing any.
+                unsafe {
+                    #[cfg(not(test))]
+                    crate::native_memory_copy::aluminos_x86_zero_streaming(pointer, backing.length);
+                    #[cfg(test)]
+                    pointer.write_bytes(0, backing.length);
+                }
             }
             Ok(Pages { lease:Some(lease), backing })
         }

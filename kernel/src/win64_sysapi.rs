@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{
+use crate::win64_extended::{
     WSASetLastError, ansi, copy, cpu_count, cpu_mask, fail, get, kernel, put, wide, write_ansi,
     write_text,
 };
@@ -12,7 +12,7 @@ use crate::win64_sync_once::{CreateWaitableTimerExW, OpenEventW, SetWaitableTime
 use crate::win64_sysinfo_fs::{LockFile, UnlockFile};
 use crate::win64_winhttp;
 use alloc::{format, string::String, vec::Vec};
-use aluminos_win64::geekbench_abi::GeekbenchApi;
+use aluminos_win64::system_abi::SystemWin32Api;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
@@ -1426,7 +1426,7 @@ pub(crate) fn SHGetFolderPathA(_hwnd: u64, csidl: u32, _token: u64, _flags: u32,
     if out == 0 {
         return 0x8007_0057;
     }
-    let folder = aluminos_win64::cp2077_abi::special_folder_for_csidl(csidl);
+    let folder = aluminos_win64::extended_abi::special_folder_for_csidl(csidl);
     kernel(|_| {
         rt::ensure_directory(folder);
     });
@@ -1694,7 +1694,7 @@ fn GetTokenInformation(_tok: u64, class: u32, buf: u64, len: u32, ret_len: u64) 
             sid[1] = 1;
             sid[7] = 5;
             sid[8..12].copy_from_slice(&1001u32.to_le_bytes());
-            crate::win64_cp2077::copy(buf + 16, &sid);
+            crate::win64_extended::copy(buf + 16, &sid);
             1
         }
         2 => {
@@ -1751,7 +1751,7 @@ fn GetTokenInformation(_tok: u64, class: u32, buf: u64, len: u32, ret_len: u64) 
             sid[1] = 1;
             sid[7] = 16; // SECURITY_MANDATORY_LABEL_AUTHORITY
             sid[8..12].copy_from_slice(&0x2000u32.to_le_bytes()); // SECURITY_MANDATORY_MEDIUM_RID
-            crate::win64_cp2077::copy(buf + 16, &sid);
+            crate::win64_extended::copy(buf + 16, &sid);
             1
         }
         29 => {
@@ -1916,7 +1916,7 @@ pub(crate) const CLSID_WBEM_LOCATOR: [u8; 16] = [
 
 mod wbem_com {
     use crate::arch::win64::{win64_fn, win64_fn_ty};
-    use crate::win64_cp2077::put;
+    use crate::win64_extended::put;
 
     const S_OK: u32 = 0;
     const WBEM_S_FALSE: u32 = 1;
@@ -2057,217 +2057,220 @@ pub(crate) fn wbem_locator_object() -> u64 {
     wbem_com::locator_object()
 }
 
-pub(crate) fn resolve_geekbench_symbol(api: GeekbenchApi) -> u64 {
+pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
     let ptr: *const () = match api {
-        GeekbenchApi::AssignProcessToJobObject => AssignProcessToJobObject as *const (),
-        GeekbenchApi::CancelSynchronousIo => CancelSynchronousIo as *const (),
-        GeekbenchApi::CompareStringOrdinal => CompareStringOrdinal as *const (),
-        GeekbenchApi::ConnectNamedPipe => ConnectNamedPipe as *const (),
-        GeekbenchApi::ConvertThreadToFiberEx => ConvertThreadToFiberEx as *const (),
-        GeekbenchApi::CopyFile2 => CopyFile2 as *const (),
-        GeekbenchApi::CopyFileA => CopyFileA as *const (),
-        GeekbenchApi::CreateFile2 => CreateFile2 as *const (),
-        GeekbenchApi::CreateJobObjectW => CreateJobObjectW as *const (),
-        GeekbenchApi::CreateNamedPipeA => CreateNamedPipeA as *const (),
-        GeekbenchApi::CreateNamedPipeW => CreateNamedPipeW as *const (),
-        GeekbenchApi::CreateSemaphoreExA => CreateSemaphoreExA as *const (),
-        GeekbenchApi::CreateWaitableTimerExW => CreateWaitableTimerExW as *const (),
-        GeekbenchApi::DebugBreak => DebugBreak as *const (),
-        GeekbenchApi::DeleteProcThreadAttributeList => DeleteProcThreadAttributeList as *const (),
-        GeekbenchApi::ExpandEnvironmentStringsW => ExpandEnvironmentStringsW as *const (),
-        GeekbenchApi::FillConsoleOutputAttribute => FillConsoleOutputAttribute as *const (),
-        GeekbenchApi::FillConsoleOutputCharacterW => FillConsoleOutputCharacterW as *const (),
-        GeekbenchApi::FindFirstFileExA => FindFirstFileExA as *const (),
-        GeekbenchApi::FindFirstVolumeW => FindFirstVolumeW as *const (),
-        GeekbenchApi::FindNextVolumeW => FindNextVolumeW as *const (),
-        GeekbenchApi::FindVolumeClose => FindVolumeClose as *const (),
-        GeekbenchApi::FlushViewOfFile => FlushViewOfFile as *const (),
-        GeekbenchApi::GenerateConsoleCtrlEvent => GenerateConsoleCtrlEvent as *const (),
-        GeekbenchApi::GetActiveProcessorCount => GetActiveProcessorCount as *const (),
-        GeekbenchApi::GetActiveProcessorGroupCount => GetActiveProcessorGroupCount as *const (),
-        GeekbenchApi::GetComputerNameA => GetComputerNameA as *const (),
-        GeekbenchApi::GetConsoleCursorInfo => GetConsoleCursorInfo as *const (),
-        GeekbenchApi::GetConsoleScreenBufferInfo => GetConsoleScreenBufferInfo as *const (),
-        GeekbenchApi::GetConsoleTitleW => GetConsoleTitleW as *const (),
-        GeekbenchApi::GetCurrentThreadStackLimits => GetCurrentThreadStackLimits as *const (),
-        GeekbenchApi::GetDiskFreeSpaceA => GetDiskFreeSpaceA as *const (),
-        GeekbenchApi::GetDiskFreeSpaceExA => GetDiskFreeSpaceExA as *const (),
-        GeekbenchApi::GetLargePageMinimum => GetLargePageMinimum as *const (),
-        GeekbenchApi::GetLogicalDriveStringsW => GetLogicalDriveStringsW as *const (),
-        GeekbenchApi::GetLongPathNameW => GetLongPathNameW as *const (),
-        GeekbenchApi::GetMaximumProcessorCount => GetMaximumProcessorCount as *const (),
-        GeekbenchApi::GetMaximumProcessorGroupCount => GetMaximumProcessorGroupCount as *const (),
-        GeekbenchApi::GetNamedPipeHandleStateA => GetNamedPipeHandleStateA as *const (),
-        GeekbenchApi::GetNamedPipeHandleStateW => GetNamedPipeHandleStateW as *const (),
-        GeekbenchApi::GetNumaHighestNodeNumber => GetNumaHighestNodeNumber as *const (),
-        GeekbenchApi::GetNumaNodeProcessorMask => GetNumaNodeProcessorMask as *const (),
-        GeekbenchApi::GetPriorityClass => GetPriorityClass as *const (),
-        GeekbenchApi::GetProcessGroupAffinity => GetProcessGroupAffinity as *const (),
-        GeekbenchApi::GetProcessIoCounters => GetProcessIoCounters as *const (),
-        GeekbenchApi::GetProcessTimes => GetProcessTimes as *const (),
-        GeekbenchApi::GetShortPathNameW => GetShortPathNameW as *const (),
-        GeekbenchApi::GetSystemPowerStatus => GetSystemPowerStatus as *const (),
-        GeekbenchApi::GetThreadGroupAffinity => GetThreadGroupAffinity as *const (),
-        GeekbenchApi::GetThreadId => GetThreadId as *const (),
-        GeekbenchApi::GetThreadTimes => GetThreadTimes as *const (),
-        GeekbenchApi::GetVersion => GetVersion as *const (),
-        GeekbenchApi::GetVersionExA => GetVersionExA as *const (),
-        GeekbenchApi::GetVersionExW => GetVersionExW as *const (),
-        GeekbenchApi::GetVolumePathNameW => GetVolumePathNameW as *const (),
-        GeekbenchApi::GetVolumePathNamesForVolumeNameW => {
+        SystemWin32Api::AssignProcessToJobObject => AssignProcessToJobObject as *const (),
+        SystemWin32Api::CancelSynchronousIo => CancelSynchronousIo as *const (),
+        SystemWin32Api::CompareStringOrdinal => CompareStringOrdinal as *const (),
+        SystemWin32Api::ConnectNamedPipe => ConnectNamedPipe as *const (),
+        SystemWin32Api::ConvertThreadToFiberEx => ConvertThreadToFiberEx as *const (),
+        SystemWin32Api::CopyFile2 => CopyFile2 as *const (),
+        SystemWin32Api::CopyFileA => CopyFileA as *const (),
+        SystemWin32Api::CreateFile2 => CreateFile2 as *const (),
+        SystemWin32Api::CreateJobObjectW => CreateJobObjectW as *const (),
+        SystemWin32Api::CreateNamedPipeA => CreateNamedPipeA as *const (),
+        SystemWin32Api::CreateNamedPipeW => CreateNamedPipeW as *const (),
+        SystemWin32Api::CreateSemaphoreExA => CreateSemaphoreExA as *const (),
+        SystemWin32Api::CreateWaitableTimerExW => CreateWaitableTimerExW as *const (),
+        SystemWin32Api::DebugBreak => DebugBreak as *const (),
+        SystemWin32Api::DeleteProcThreadAttributeList => DeleteProcThreadAttributeList as *const (),
+        SystemWin32Api::ExpandEnvironmentStringsW => ExpandEnvironmentStringsW as *const (),
+        SystemWin32Api::FillConsoleOutputAttribute => FillConsoleOutputAttribute as *const (),
+        SystemWin32Api::FillConsoleOutputCharacterW => FillConsoleOutputCharacterW as *const (),
+        SystemWin32Api::FindFirstFileExA => FindFirstFileExA as *const (),
+        SystemWin32Api::FindFirstVolumeW => FindFirstVolumeW as *const (),
+        SystemWin32Api::FindNextVolumeW => FindNextVolumeW as *const (),
+        SystemWin32Api::FindVolumeClose => FindVolumeClose as *const (),
+        SystemWin32Api::FlushViewOfFile => FlushViewOfFile as *const (),
+        SystemWin32Api::GenerateConsoleCtrlEvent => GenerateConsoleCtrlEvent as *const (),
+        SystemWin32Api::GetActiveProcessorCount => GetActiveProcessorCount as *const (),
+        SystemWin32Api::GetActiveProcessorGroupCount => GetActiveProcessorGroupCount as *const (),
+        SystemWin32Api::GetComputerNameA => GetComputerNameA as *const (),
+        SystemWin32Api::GetConsoleCursorInfo => GetConsoleCursorInfo as *const (),
+        SystemWin32Api::GetConsoleScreenBufferInfo => GetConsoleScreenBufferInfo as *const (),
+        SystemWin32Api::GetConsoleTitleW => GetConsoleTitleW as *const (),
+        SystemWin32Api::GetCurrentThreadStackLimits => GetCurrentThreadStackLimits as *const (),
+        SystemWin32Api::GetDiskFreeSpaceA => GetDiskFreeSpaceA as *const (),
+        SystemWin32Api::GetDiskFreeSpaceExA => GetDiskFreeSpaceExA as *const (),
+        SystemWin32Api::GetLargePageMinimum => GetLargePageMinimum as *const (),
+        SystemWin32Api::GetLogicalDriveStringsW => GetLogicalDriveStringsW as *const (),
+        SystemWin32Api::GetLongPathNameW => GetLongPathNameW as *const (),
+        SystemWin32Api::GetMaximumProcessorCount => GetMaximumProcessorCount as *const (),
+        SystemWin32Api::GetMaximumProcessorGroupCount => GetMaximumProcessorGroupCount as *const (),
+        SystemWin32Api::GetNamedPipeHandleStateA => GetNamedPipeHandleStateA as *const (),
+        SystemWin32Api::GetNamedPipeHandleStateW => GetNamedPipeHandleStateW as *const (),
+        SystemWin32Api::GetNumaHighestNodeNumber => GetNumaHighestNodeNumber as *const (),
+        SystemWin32Api::GetNumaNodeProcessorMask => GetNumaNodeProcessorMask as *const (),
+        SystemWin32Api::GetPriorityClass => GetPriorityClass as *const (),
+        SystemWin32Api::GetProcessGroupAffinity => GetProcessGroupAffinity as *const (),
+        SystemWin32Api::GetProcessIoCounters => GetProcessIoCounters as *const (),
+        SystemWin32Api::GetProcessTimes => GetProcessTimes as *const (),
+        SystemWin32Api::GetShortPathNameW => GetShortPathNameW as *const (),
+        SystemWin32Api::GetSystemPowerStatus => GetSystemPowerStatus as *const (),
+        SystemWin32Api::GetThreadGroupAffinity => GetThreadGroupAffinity as *const (),
+        SystemWin32Api::GetThreadId => GetThreadId as *const (),
+        SystemWin32Api::GetThreadTimes => GetThreadTimes as *const (),
+        SystemWin32Api::GetVersion => GetVersion as *const (),
+        SystemWin32Api::GetVersionExA => GetVersionExA as *const (),
+        SystemWin32Api::GetVersionExW => GetVersionExW as *const (),
+        SystemWin32Api::GetVolumePathNameW => GetVolumePathNameW as *const (),
+        SystemWin32Api::GetVolumePathNamesForVolumeNameW => {
             GetVolumePathNamesForVolumeNameW as *const ()
         }
-        GeekbenchApi::InitializeProcThreadAttributeList => {
+        SystemWin32Api::InitializeProcThreadAttributeList => {
             InitializeProcThreadAttributeList as *const ()
         }
-        GeekbenchApi::IsThreadAFiber => IsThreadAFiber as *const (),
-        GeekbenchApi::K32EnumProcessModulesEx => K32EnumProcessModulesEx as *const (),
-        GeekbenchApi::LockFile => LockFile as *const (),
-        GeekbenchApi::MoveFileExA => MoveFileExA as *const (),
-        GeekbenchApi::NeedCurrentDirectoryForExePathW => {
+        SystemWin32Api::IsThreadAFiber => IsThreadAFiber as *const (),
+        SystemWin32Api::K32EnumProcessModulesEx => K32EnumProcessModulesEx as *const (),
+        SystemWin32Api::LockFile => LockFile as *const (),
+        SystemWin32Api::MoveFileExA => MoveFileExA as *const (),
+        SystemWin32Api::NeedCurrentDirectoryForExePathW => {
             NeedCurrentDirectoryForExePathW as *const ()
         }
-        GeekbenchApi::OpenEventW => OpenEventW as *const (),
-        GeekbenchApi::OpenMutexW => OpenMutexW as *const (),
-        GeekbenchApi::PathCchSkipRoot => PathCchSkipRoot as *const (),
-        GeekbenchApi::Process32First => Process32First as *const (),
-        GeekbenchApi::Process32Next => Process32Next as *const (),
-        GeekbenchApi::PssCaptureSnapshot => PssCaptureSnapshot as *const (),
-        GeekbenchApi::PssFreeSnapshot => PssFreeSnapshot as *const (),
-        GeekbenchApi::PssQuerySnapshot => PssQuerySnapshot as *const (),
-        GeekbenchApi::QueueUserWorkItem => QueueUserWorkItem as *const (),
-        GeekbenchApi::ReOpenFile => ReOpenFile as *const (),
-        GeekbenchApi::ReadDirectoryChangesW => ReadDirectoryChangesW as *const (),
-        GeekbenchApi::RegisterWaitForSingleObject => RegisterWaitForSingleObject as *const (),
-        GeekbenchApi::SearchPathA => SearchPathA as *const (),
-        GeekbenchApi::SearchPathW => SearchPathW as *const (),
-        GeekbenchApi::SetConsoleCursorInfo => SetConsoleCursorInfo as *const (),
-        GeekbenchApi::SetConsoleCursorPosition => SetConsoleCursorPosition as *const (),
-        GeekbenchApi::SetConsoleTitleW => SetConsoleTitleW as *const (),
-        GeekbenchApi::SetFileCompletionNotificationModes => {
+        SystemWin32Api::OpenEventW => OpenEventW as *const (),
+        SystemWin32Api::OpenMutexW => OpenMutexW as *const (),
+        SystemWin32Api::PathCchSkipRoot => PathCchSkipRoot as *const (),
+        SystemWin32Api::Process32First => Process32First as *const (),
+        SystemWin32Api::Process32Next => Process32Next as *const (),
+        SystemWin32Api::PssCaptureSnapshot => PssCaptureSnapshot as *const (),
+        SystemWin32Api::PssFreeSnapshot => PssFreeSnapshot as *const (),
+        SystemWin32Api::PssQuerySnapshot => PssQuerySnapshot as *const (),
+        SystemWin32Api::QueueUserWorkItem => QueueUserWorkItem as *const (),
+        SystemWin32Api::ReOpenFile => ReOpenFile as *const (),
+        SystemWin32Api::ReadDirectoryChangesW => ReadDirectoryChangesW as *const (),
+        SystemWin32Api::RegisterWaitForSingleObject => RegisterWaitForSingleObject as *const (),
+        SystemWin32Api::SearchPathA => SearchPathA as *const (),
+        SystemWin32Api::SearchPathW => SearchPathW as *const (),
+        SystemWin32Api::SetConsoleCursorInfo => SetConsoleCursorInfo as *const (),
+        SystemWin32Api::SetConsoleCursorPosition => SetConsoleCursorPosition as *const (),
+        SystemWin32Api::SetConsoleTitleW => SetConsoleTitleW as *const (),
+        SystemWin32Api::SetFileCompletionNotificationModes => {
             SetFileCompletionNotificationModes as *const ()
         }
-        GeekbenchApi::SetInformationJobObject => SetInformationJobObject as *const (),
-        GeekbenchApi::SetNamedPipeHandleState => SetNamedPipeHandleState as *const (),
-        GeekbenchApi::SetPriorityClass => SetPriorityClass as *const (),
-        GeekbenchApi::SetProcessInformation => SetProcessInformation as *const (),
-        GeekbenchApi::SetThreadExecutionState => SetThreadExecutionState as *const (),
-        GeekbenchApi::SetThreadGroupAffinity => SetThreadGroupAffinity as *const (),
-        GeekbenchApi::SetWaitableTimerEx => SetWaitableTimerEx as *const (),
-        GeekbenchApi::UnlockFile => UnlockFile as *const (),
-        GeekbenchApi::UnregisterWait => UnregisterWait as *const (),
-        GeekbenchApi::UnregisterWaitEx => UnregisterWaitEx as *const (),
-        GeekbenchApi::UpdateProcThreadAttribute => UpdateProcThreadAttribute as *const (),
-        GeekbenchApi::WaitNamedPipeW => WaitNamedPipeW as *const (),
-        GeekbenchApi::WriteConsoleInputW => WriteConsoleInputW as *const (),
-        GeekbenchApi::RtlGetVersion => RtlGetVersion as *const (),
-        GeekbenchApi::RtlNtStatusToDosError => RtlNtStatusToDosError as *const (),
-        GeekbenchApi::AdjustTokenPrivileges => AdjustTokenPrivileges as *const (),
-        GeekbenchApi::AllocateAndInitializeSid => AllocateAndInitializeSid as *const (),
-        GeekbenchApi::ConvertStringSecurityDescriptorToSecurityDescriptorW => {
+        SystemWin32Api::SetInformationJobObject => SetInformationJobObject as *const (),
+        SystemWin32Api::SetNamedPipeHandleState => SetNamedPipeHandleState as *const (),
+        SystemWin32Api::SetPriorityClass => SetPriorityClass as *const (),
+        SystemWin32Api::SetProcessInformation => SetProcessInformation as *const (),
+        SystemWin32Api::SetThreadExecutionState => SetThreadExecutionState as *const (),
+        SystemWin32Api::SetThreadGroupAffinity => SetThreadGroupAffinity as *const (),
+        SystemWin32Api::SetWaitableTimerEx => SetWaitableTimerEx as *const (),
+        SystemWin32Api::UnlockFile => UnlockFile as *const (),
+        SystemWin32Api::UnregisterWait => UnregisterWait as *const (),
+        SystemWin32Api::UnregisterWaitEx => UnregisterWaitEx as *const (),
+        SystemWin32Api::UpdateProcThreadAttribute => UpdateProcThreadAttribute as *const (),
+        SystemWin32Api::WaitNamedPipeW => WaitNamedPipeW as *const (),
+        SystemWin32Api::WriteConsoleInputW => WriteConsoleInputW as *const (),
+        SystemWin32Api::RtlGetVersion => RtlGetVersion as *const (),
+        SystemWin32Api::RtlNtStatusToDosError => RtlNtStatusToDosError as *const (),
+        SystemWin32Api::AdjustTokenPrivileges => AdjustTokenPrivileges as *const (),
+        SystemWin32Api::AllocateAndInitializeSid => AllocateAndInitializeSid as *const (),
+        SystemWin32Api::ConvertStringSecurityDescriptorToSecurityDescriptorW => {
             ConvertStringSecurityDescriptorToSecurityDescriptorW as *const ()
         }
-        GeekbenchApi::FreeSid => FreeSid as *const (),
-        GeekbenchApi::GetSecurityInfo => GetSecurityInfo as *const (),
-        GeekbenchApi::LookupPrivilegeValueA => LookupPrivilegeValueA as *const (),
-        GeekbenchApi::LookupPrivilegeValueW => LookupPrivilegeValueW as *const (),
-        GeekbenchApi::OpenProcessToken => OpenProcessToken as *const (),
-        GeekbenchApi::RegConnectRegistryW => RegConnectRegistryW as *const (),
-        GeekbenchApi::RegCreateKeyExA => crate::win64_registry::RegCreateKeyExA as *const (),
-        GeekbenchApi::RegCreateKeyExW => crate::win64_registry::RegCreateKeyExW as *const (),
-        GeekbenchApi::RegCreateKeyW => crate::win64_registry::RegCreateKeyW as *const (),
-        GeekbenchApi::RegDeleteKeyExW => crate::win64_registry::RegDeleteKeyExW as *const (),
-        GeekbenchApi::RegDeleteKeyW => crate::win64_registry::RegDeleteKeyW as *const (),
-        GeekbenchApi::RegDeleteValueW => crate::win64_registry::RegDeleteValueW as *const (),
-        GeekbenchApi::RegEnumKeyExW => crate::win64_registry::RegEnumKeyExW as *const (),
-        GeekbenchApi::RegEnumValueW => crate::win64_registry::RegEnumValueW as *const (),
-        GeekbenchApi::RegFlushKey => crate::win64_registry::RegFlushKey as *const (),
-        GeekbenchApi::RegLoadKeyW => RegLoadKeyW as *const (),
-        GeekbenchApi::RegQueryInfoKeyW => crate::win64_registry::RegQueryInfoKeyW as *const (),
-        GeekbenchApi::RegSaveKeyW => RegSaveKeyW as *const (),
-        GeekbenchApi::RegSetValueExA => crate::win64_registry::RegSetValueExA as *const (),
-        GeekbenchApi::RegSetValueExW => crate::win64_registry::RegSetValueExW as *const (),
-        GeekbenchApi::SetEntriesInAclA => SetEntriesInAclA as *const (),
-        GeekbenchApi::SetSecurityInfo => SetSecurityInfo as *const (),
-        GeekbenchApi::GetAdaptersAddresses => GetAdaptersAddresses as *const (),
-        GeekbenchApi::CoInitialize => CoInitialize as *const (),
-        GeekbenchApi::OleRun => OleRun as *const (),
-        GeekbenchApi::PowerGetActiveScheme => PowerGetActiveScheme as *const (),
-        GeekbenchApi::PowerReadFriendlyName => PowerReadFriendlyName as *const (),
-        GeekbenchApi::RpcStringFreeA => RpcStringFreeA as *const (),
-        GeekbenchApi::UuidCreate => UuidCreate as *const (),
-        GeekbenchApi::UuidToStringA => UuidToStringA as *const (),
-        GeekbenchApi::SetupDiGetClassDevsA => SetupDiGetClassDevsA as *const (),
-        GeekbenchApi::SetupDiGetDeviceInterfaceDetailA => {
+        SystemWin32Api::FreeSid => FreeSid as *const (),
+        SystemWin32Api::GetSecurityInfo => GetSecurityInfo as *const (),
+        SystemWin32Api::LookupPrivilegeValueA => LookupPrivilegeValueA as *const (),
+        SystemWin32Api::LookupPrivilegeValueW => LookupPrivilegeValueW as *const (),
+        SystemWin32Api::OpenProcessToken => OpenProcessToken as *const (),
+        SystemWin32Api::RegConnectRegistryW => RegConnectRegistryW as *const (),
+        SystemWin32Api::RegCreateKeyExA => crate::win64_registry::RegCreateKeyExA as *const (),
+        SystemWin32Api::RegCreateKeyExW => crate::win64_registry::RegCreateKeyExW as *const (),
+        SystemWin32Api::RegCreateKeyW => crate::win64_registry::RegCreateKeyW as *const (),
+        SystemWin32Api::RegDeleteKeyExW => crate::win64_registry::RegDeleteKeyExW as *const (),
+        SystemWin32Api::RegDeleteKeyW => crate::win64_registry::RegDeleteKeyW as *const (),
+        SystemWin32Api::RegDeleteValueW => crate::win64_registry::RegDeleteValueW as *const (),
+        SystemWin32Api::RegEnumKeyExW => crate::win64_registry::RegEnumKeyExW as *const (),
+        SystemWin32Api::RegEnumValueW => crate::win64_registry::RegEnumValueW as *const (),
+        SystemWin32Api::RegFlushKey => crate::win64_registry::RegFlushKey as *const (),
+        SystemWin32Api::RegLoadKeyW => RegLoadKeyW as *const (),
+        SystemWin32Api::RegQueryInfoKeyW => crate::win64_registry::RegQueryInfoKeyW as *const (),
+        SystemWin32Api::RegSaveKeyW => RegSaveKeyW as *const (),
+        SystemWin32Api::RegSetValueExA => crate::win64_registry::RegSetValueExA as *const (),
+        SystemWin32Api::RegSetValueExW => crate::win64_registry::RegSetValueExW as *const (),
+        SystemWin32Api::SetEntriesInAclA => SetEntriesInAclA as *const (),
+        SystemWin32Api::SetSecurityInfo => SetSecurityInfo as *const (),
+        SystemWin32Api::GetAdaptersAddresses => GetAdaptersAddresses as *const (),
+        SystemWin32Api::CoInitialize => CoInitialize as *const (),
+        SystemWin32Api::OleRun => OleRun as *const (),
+        SystemWin32Api::PowerGetActiveScheme => PowerGetActiveScheme as *const (),
+        SystemWin32Api::PowerReadFriendlyName => PowerReadFriendlyName as *const (),
+        SystemWin32Api::RpcStringFreeA => RpcStringFreeA as *const (),
+        SystemWin32Api::UuidCreate => UuidCreate as *const (),
+        SystemWin32Api::UuidToStringA => UuidToStringA as *const (),
+        SystemWin32Api::SetupDiGetClassDevsA => SetupDiGetClassDevsA as *const (),
+        SystemWin32Api::SetupDiGetDeviceInterfaceDetailA => {
             SetupDiGetDeviceInterfaceDetailA as *const ()
         }
-        GeekbenchApi::SHFileOperationW => SHFileOperationW as *const (),
-        GeekbenchApi::SHGetFolderPathA => SHGetFolderPathA as *const (),
-        GeekbenchApi::GetUserProfileDirectoryW => GetUserProfileDirectoryW as *const (),
-        GeekbenchApi::GetProfileType => GetProfileType as *const (),
-        GeekbenchApi::GetFileVersionInfoSizeW => GetFileVersionInfoSizeW as *const (),
-        GeekbenchApi::GetFileVersionInfoW => GetFileVersionInfoW as *const (),
-        GeekbenchApi::WinHttpAddRequestHeaders => {
+        SystemWin32Api::SHFileOperationW => SHFileOperationW as *const (),
+        SystemWin32Api::SHGetFolderPathA => SHGetFolderPathA as *const (),
+        SystemWin32Api::GetUserProfileDirectoryW => GetUserProfileDirectoryW as *const (),
+        SystemWin32Api::GetProfileType => GetProfileType as *const (),
+        SystemWin32Api::GetFileVersionInfoSizeW => GetFileVersionInfoSizeW as *const (),
+        SystemWin32Api::GetFileVersionInfoW => GetFileVersionInfoW as *const (),
+        SystemWin32Api::WinHttpAddRequestHeaders => {
             win64_winhttp::WinHttpAddRequestHeaders as *const ()
         }
-        GeekbenchApi::WinHttpCloseHandle => win64_winhttp::WinHttpCloseHandle as *const (),
-        GeekbenchApi::WinHttpConnect => win64_winhttp::WinHttpConnect as *const (),
-        GeekbenchApi::WinHttpCrackUrl => win64_winhttp::WinHttpCrackUrl as *const (),
-        GeekbenchApi::WinHttpGetIEProxyConfigForCurrentUser => {
+        SystemWin32Api::WinHttpCloseHandle => win64_winhttp::WinHttpCloseHandle as *const (),
+        SystemWin32Api::WinHttpConnect => win64_winhttp::WinHttpConnect as *const (),
+        SystemWin32Api::WinHttpCrackUrl => win64_winhttp::WinHttpCrackUrl as *const (),
+        SystemWin32Api::WinHttpDetectAutoProxyConfigUrl => {
+            win64_winhttp::WinHttpDetectAutoProxyConfigUrl as *const ()
+        }
+        SystemWin32Api::WinHttpGetIEProxyConfigForCurrentUser => {
             win64_winhttp::WinHttpGetIEProxyConfigForCurrentUser as *const ()
         }
-        GeekbenchApi::WinHttpGetProxyForUrl => win64_winhttp::WinHttpGetProxyForUrl as *const (),
-        GeekbenchApi::WinHttpOpen => win64_winhttp::WinHttpOpen as *const (),
-        GeekbenchApi::WinHttpOpenRequest => win64_winhttp::WinHttpOpenRequest as *const (),
-        GeekbenchApi::WinHttpQueryDataAvailable => {
+        SystemWin32Api::WinHttpGetProxyForUrl => win64_winhttp::WinHttpGetProxyForUrl as *const (),
+        SystemWin32Api::WinHttpOpen => win64_winhttp::WinHttpOpen as *const (),
+        SystemWin32Api::WinHttpOpenRequest => win64_winhttp::WinHttpOpenRequest as *const (),
+        SystemWin32Api::WinHttpQueryDataAvailable => {
             win64_winhttp::WinHttpQueryDataAvailable as *const ()
         }
-        GeekbenchApi::WinHttpQueryHeaders => win64_winhttp::WinHttpQueryHeaders as *const (),
-        GeekbenchApi::WinHttpReadData => win64_winhttp::WinHttpReadData as *const (),
-        GeekbenchApi::WinHttpReceiveResponse => win64_winhttp::WinHttpReceiveResponse as *const (),
-        GeekbenchApi::WinHttpSendRequest => win64_winhttp::WinHttpSendRequest as *const (),
-        GeekbenchApi::WinHttpSetOption => win64_winhttp::WinHttpSetOption as *const (),
-        GeekbenchApi::WinHttpWriteData => win64_winhttp::WinHttpWriteData as *const (),
-        GeekbenchApi::WSADuplicateSocketW => WSADuplicateSocketW as *const (),
-        GeekbenchApi::WSAGetOverlappedResult => WSAGetOverlappedResult as *const (),
-        GeekbenchApi::CompareStringA => CompareStringA as *const (),
-        GeekbenchApi::FindResourceA => FindResourceA as *const (),
-        GeekbenchApi::GetCommState => GetCommState as *const (),
-        GeekbenchApi::GetCommTimeouts => GetCommTimeouts as *const (),
-        GeekbenchApi::OpenMutexA => OpenMutexA as *const (),
-        GeekbenchApi::PurgeComm => PurgeComm as *const (),
-        GeekbenchApi::SetDllDirectoryA => SetDllDirectoryA as *const (),
-        GeekbenchApi::SizeofResource => SizeofResource as *const (),
-        GeekbenchApi::lstrcmpiA => lstrcmpiA as *const (),
-        GeekbenchApi::lstrlenA => lstrlenA as *const (),
-        GeekbenchApi::AddAccessAllowedAce => AddAccessAllowedAce as *const (),
-        GeekbenchApi::CreateServiceW => CreateServiceW as *const (),
-        GeekbenchApi::DeleteService => DeleteService as *const (),
-        GeekbenchApi::GetLengthSid => GetLengthSid as *const (),
-        GeekbenchApi::GetSidSubAuthority => GetSidSubAuthority as *const (),
-        GeekbenchApi::GetSidSubAuthorityCount => GetSidSubAuthorityCount as *const (),
-        GeekbenchApi::GetTokenInformation => GetTokenInformation as *const (),
-        GeekbenchApi::InitializeAcl => InitializeAcl as *const (),
-        GeekbenchApi::InitializeSecurityDescriptor => InitializeSecurityDescriptor as *const (),
-        GeekbenchApi::IsValidSecurityDescriptor => IsValidSecurityDescriptor as *const (),
-        GeekbenchApi::OpenThreadToken => OpenThreadToken as *const (),
-        GeekbenchApi::RegEnumValueA => crate::win64_registry::RegEnumValueA as *const (),
-        GeekbenchApi::SetSecurityDescriptorDacl => SetSecurityDescriptorDacl as *const (),
-        GeekbenchApi::SetSecurityDescriptorGroup => SetSecurityDescriptorGroup as *const (),
-        GeekbenchApi::SetSecurityDescriptorOwner => SetSecurityDescriptorOwner as *const (),
-        GeekbenchApi::CreateDCA => CreateDCA as *const (),
-        GeekbenchApi::GetAdaptersInfo => GetAdaptersInfo as *const (),
-        GeekbenchApi::GetIfEntry => GetIfEntry as *const (),
-        GeekbenchApi::CM_Get_Child => CM_Get_Child as *const (),
-        GeekbenchApi::CM_Get_DevNode_Registry_PropertyW => {
+        SystemWin32Api::WinHttpQueryHeaders => win64_winhttp::WinHttpQueryHeaders as *const (),
+        SystemWin32Api::WinHttpReadData => win64_winhttp::WinHttpReadData as *const (),
+        SystemWin32Api::WinHttpReceiveResponse => win64_winhttp::WinHttpReceiveResponse as *const (),
+        SystemWin32Api::WinHttpSendRequest => win64_winhttp::WinHttpSendRequest as *const (),
+        SystemWin32Api::WinHttpSetOption => win64_winhttp::WinHttpSetOption as *const (),
+        SystemWin32Api::WinHttpWriteData => win64_winhttp::WinHttpWriteData as *const (),
+        SystemWin32Api::WSADuplicateSocketW => WSADuplicateSocketW as *const (),
+        SystemWin32Api::WSAGetOverlappedResult => WSAGetOverlappedResult as *const (),
+        SystemWin32Api::CompareStringA => CompareStringA as *const (),
+        SystemWin32Api::FindResourceA => FindResourceA as *const (),
+        SystemWin32Api::GetCommState => GetCommState as *const (),
+        SystemWin32Api::GetCommTimeouts => GetCommTimeouts as *const (),
+        SystemWin32Api::OpenMutexA => OpenMutexA as *const (),
+        SystemWin32Api::PurgeComm => PurgeComm as *const (),
+        SystemWin32Api::SetDllDirectoryA => SetDllDirectoryA as *const (),
+        SystemWin32Api::SizeofResource => SizeofResource as *const (),
+        SystemWin32Api::lstrcmpiA => lstrcmpiA as *const (),
+        SystemWin32Api::lstrlenA => lstrlenA as *const (),
+        SystemWin32Api::AddAccessAllowedAce => AddAccessAllowedAce as *const (),
+        SystemWin32Api::CreateServiceW => CreateServiceW as *const (),
+        SystemWin32Api::DeleteService => DeleteService as *const (),
+        SystemWin32Api::GetLengthSid => GetLengthSid as *const (),
+        SystemWin32Api::GetSidSubAuthority => GetSidSubAuthority as *const (),
+        SystemWin32Api::GetSidSubAuthorityCount => GetSidSubAuthorityCount as *const (),
+        SystemWin32Api::GetTokenInformation => GetTokenInformation as *const (),
+        SystemWin32Api::InitializeAcl => InitializeAcl as *const (),
+        SystemWin32Api::InitializeSecurityDescriptor => InitializeSecurityDescriptor as *const (),
+        SystemWin32Api::IsValidSecurityDescriptor => IsValidSecurityDescriptor as *const (),
+        SystemWin32Api::OpenThreadToken => OpenThreadToken as *const (),
+        SystemWin32Api::RegEnumValueA => crate::win64_registry::RegEnumValueA as *const (),
+        SystemWin32Api::SetSecurityDescriptorDacl => SetSecurityDescriptorDacl as *const (),
+        SystemWin32Api::SetSecurityDescriptorGroup => SetSecurityDescriptorGroup as *const (),
+        SystemWin32Api::SetSecurityDescriptorOwner => SetSecurityDescriptorOwner as *const (),
+        SystemWin32Api::CreateDCA => CreateDCA as *const (),
+        SystemWin32Api::GetAdaptersInfo => GetAdaptersInfo as *const (),
+        SystemWin32Api::GetIfEntry => GetIfEntry as *const (),
+        SystemWin32Api::CM_Get_Child => CM_Get_Child as *const (),
+        SystemWin32Api::CM_Get_DevNode_Registry_PropertyW => {
             CM_Get_DevNode_Registry_PropertyW as *const ()
         }
-        GeekbenchApi::CM_Get_DevNode_Status => CM_Get_DevNode_Status as *const (),
-        GeekbenchApi::CM_Get_Device_IDW => CM_Get_Device_IDW as *const (),
-        GeekbenchApi::CM_Get_Sibling => CM_Get_Sibling as *const (),
-        GeekbenchApi::CM_Open_DevNode_Key => CM_Open_DevNode_Key as *const (),
-        GeekbenchApi::PathAppendA => PathAppendA as *const (),
-        GeekbenchApi::wsprintfA => wsprintfA as *const (),
+        SystemWin32Api::CM_Get_DevNode_Status => CM_Get_DevNode_Status as *const (),
+        SystemWin32Api::CM_Get_Device_IDW => CM_Get_Device_IDW as *const (),
+        SystemWin32Api::CM_Get_Sibling => CM_Get_Sibling as *const (),
+        SystemWin32Api::CM_Open_DevNode_Key => CM_Open_DevNode_Key as *const (),
+        SystemWin32Api::PathAppendA => PathAppendA as *const (),
+        SystemWin32Api::wsprintfA => wsprintfA as *const (),
     };
     ptr as u64
 }

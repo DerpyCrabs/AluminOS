@@ -771,8 +771,88 @@ pub unsafe fn start(
             }
             return Err(error);
         }
+        power_down_unclaimed_accelerators(host, inventory.functions(), &evidence, console);
         drop(inventory);
         host.dispatch().map_err(Error::Native)?;
         Ok((host,evidence))
+    }
+}
+
+/// Place unclaimed standalone auxiliary PCIe endpoints (Processing Accelerators
+/// class 0x12 such as NPU, Intel GNA system peripheral 0x08/0x80, unclaimed
+/// USB4/Thunderbolt Host Interfaces 0x0c/0x03/0x40, unclaimed HD Audio
+/// 0x04/0x01 or 0x04/0x03) and empty PCIe root ports (0x06/0x04 with no child
+/// functions on their downstream bus range) into architectural PCI D3hot via
+/// the PCI PM Capability (0x01), matching Linux PCI runtime PM so idle SoC
+/// units do not consume shared package/PSYS power budget.
+fn power_down_unclaimed_accelerators(
+    host: &BootstrapHost,
+    functions: &[aluminos_pci::Function],
+    evidence: &Evidence,
+    console: &mut crate::board::Console,
+) {
+    for function in functions {
+        let header = function.header_type & 0x7f;
+        let is_unclaimed_aux = if header == 0 {
+            function.class == 0x12
+                || (function.vendor_id == 0x8086 && function.class == 0x08 && function.subclass == 0x80)
+                || (function.class == 0x0c
+                    && function.subclass == 0x03
+                    && function.programming_interface == 0x40)
+                || (function.class == 0x04
+                    && (function.subclass == 0x01 || function.subclass == 0x03)
+                    && evidence.hda.is_none())
+        } else if header == 1 && function.class == 0x06 && function.subclass == 0x04 {
+            function.bridge.is_some_and(|b| {
+                b.secondary > 0
+                    && b.secondary <= b.subordinate
+                    && !functions.iter().any(|other| {
+                        other.address.segment == function.address.segment
+                            && other.address.bus >= b.secondary
+                            && other.address.bus <= b.subordinate
+                    })
+            })
+        } else {
+            false
+        };
+        if !is_unclaimed_aux {
+            continue;
+        }
+        let Some(pm_cap) = function.capabilities().iter().find(|cap| cap.id == 0x01) else {
+            continue;
+        };
+        let pmcsr_offset = usize::from(pm_cap.offset) + 4;
+        let a = function.address;
+        let Ok(addr) = PciAddress::new(a.segment, a.bus, a.device(), a.function()) else {
+            continue;
+        };
+        let Ok(dev) = host.pci_open(addr) else {
+            continue;
+        };
+        if let Ok(pmcsr) = host.pci_read(&dev, pmcsr_offset, Width::U16) {
+            if (pmcsr & 0x3) != 0x3 {
+                if header == 0 {
+                    if let Ok(cmd) = host.pci_read(&dev, 0x04, Width::U16) {
+                        let _ = host.pci_write(&dev, 0x04, Width::U16, cmd & !0x7);
+                    }
+                }
+                let target = (pmcsr & !0x3) | 0x3;
+                let _ = host.pci_write(&dev, pmcsr_offset, Width::U16, target);
+                let after = host.pci_read(&dev, pmcsr_offset, Width::U16).unwrap_or(pmcsr);
+                writeln!(
+                    console,
+                    "AluminOS: PCI D3hot {:02x}:{:02x}.{} class={:#04x}/{:#04x} pmcsr={:#06x}->{:#06x}",
+                    a.bus,
+                    a.device(),
+                    a.function(),
+                    function.class,
+                    function.subclass,
+                    pmcsr,
+                    after,
+                )
+                .ok();
+            }
+        }
+        host.pci_close(dev);
     }
 }

@@ -16,12 +16,13 @@ unsafe extern "C" {
 }
 pub struct EncodedTransaction {records:Vec<Record>}
 impl EncodedTransaction {
-    /// Copies up to 64 complete blocks. Body records must become durable before
-    /// the commit record; checkpoint and journal reuse require another barrier.
-    /// No device I/O is performed here.
+    pub(crate) fn empty() -> Self { Self { records: Vec::new() } }
+    /// Copies up to 240 complete blocks (fits in one 4 KiB JBD2 descriptor).
+    /// Body records must become durable before the commit record; checkpoint
+    /// and journal reuse require another barrier. No device I/O is performed.
     pub fn prepare(features:u32,sequence:u32,uuid:&[u8;16],volume:u64,
         blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Self,Error> {
-        if blocks.is_empty()||blocks.len()>64{return Err(Error::Unsupported);}
+        if blocks.is_empty()||blocks.len()>240{return Err(Error::Unsupported);}
         let count=blocks.len()+2;
         let mut records=Vec::new();records.try_reserve_exact(count).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         for _ in 0..count {records.push(Record([0;4096]));}

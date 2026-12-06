@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{copy, fail, get, kernel, put, read_bytes, wide};
+use crate::win64_extended::{copy, fail, get, kernel, put, read_bytes, wide};
 use alloc::{collections::BTreeMap, vec::Vec};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spin::Mutex;

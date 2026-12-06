@@ -1,0 +1,1637 @@
+#![forbid(unsafe_code)]
+#![allow(non_snake_case, clippy::too_many_arguments)]
+//! Additional Win32 desktop, shell, multimedia, registry, and system APIs for
+//! 64-bit Windows applications.
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use aluminos_win64::extended_abi::ExtendedWin32Api;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use spin::Mutex;
+
+use crate::arch::win64::win64_fn;
+use crate::win64_extended::{
+    ansi, copy, fail, get, kernel, put, read_bytes, wide, write_ansi,
+};
+use crate::win64_runtime::cp2077 as rt;
+
+static NEXT_MENU_HANDLE: AtomicU64 = AtomicU64::new(0x5500_0001);
+static NEXT_FONT_HANDLE: AtomicU64 = AtomicU64::new(0x5600_0001);
+static NEXT_JOB_HANDLE: AtomicU64 = AtomicU64::new(0x5700_0001);
+static NEXT_CERT_STORE: AtomicU64 = AtomicU64::new(0x5800_0001);
+static NEXT_TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
+static NEXT_MSG_A: AtomicU32 = AtomicU32::new(0xC400);
+static REGISTERED_MSGS_A: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+static CLASS_LONG_PTRS: Mutex<BTreeMap<(u64, i32), u64>> = Mutex::new(BTreeMap::new());
+
+struct CertContextRecord {
+    der_ptr: u64,
+    der_len: u32,
+    enc_type: u32,
+    info_ptr: u64,
+    valid_der: bool,
+    refs: u32,
+}
+
+struct CertChainRecord {
+    rgp_chain_ptr: u64,
+    simple_ptr: u64,
+    rgp_elem_ptr: u64,
+    elem_ptrs: Vec<u64>,
+    cert_ctxs: Vec<u64>,
+}
+
+struct CertState {
+    stores: BTreeMap<u64, Vec<u64>>,
+    contexts: BTreeMap<u64, CertContextRecord>,
+    chains: BTreeMap<u64, CertChainRecord>,
+}
+
+impl CertState {
+    const fn new() -> Self {
+        Self {
+            stores: BTreeMap::new(),
+            contexts: BTreeMap::new(),
+            chains: BTreeMap::new(),
+        }
+    }
+}
+
+static CERT_STATE: Mutex<CertState> = Mutex::new(CertState::new());
+
+pub(crate) fn reset_process_state() {
+    let mut state = CERT_STATE.lock();
+    state.stores.clear();
+    state.contexts.clear();
+    state.chains.clear();
+    REGISTERED_MSGS_A.lock().clear();
+    CLASS_LONG_PTRS.lock().clear();
+}
+
+fn cert_alloc_context(enc_type: u32, der: &[u8], store: u64) -> u64 {
+    if der.is_empty() {
+        return 0;
+    }
+    let copy_buf = rt::alloc(der.len(), false);
+    if copy_buf == 0 {
+        return 0;
+    }
+    copy(copy_buf, der);
+    let info_ptr = rt::alloc(208, true);
+    if info_ptr == 0 {
+        rt::free(copy_buf);
+        return 0;
+    }
+    let ctx = rt::alloc(48, true);
+    if ctx == 0 {
+        rt::free(info_ptr);
+        rt::free(copy_buf);
+        return 0;
+    }
+    put(ctx, enc_type);
+    put(ctx + 8, copy_buf);
+    put(ctx + 16, der.len() as u32);
+    put(ctx + 24, info_ptr);
+    put(ctx + 32, store);
+    let valid_der = der.len() >= 4 && der[0] == 0x30;
+    CERT_STATE.lock().contexts.insert(
+        ctx,
+        CertContextRecord {
+            der_ptr: copy_buf,
+            der_len: der.len() as u32,
+            enc_type,
+            info_ptr,
+            valid_der,
+            refs: 1,
+        },
+    );
+    ctx
+}
+
+fn cert_release_context(ctx: u64) {
+    if ctx == 0 {
+        return;
+    }
+    let free_ptrs = {
+        let mut state = CERT_STATE.lock();
+        if let Some(rec) = state.contexts.get_mut(&ctx) {
+            if rec.refs > 1 {
+                rec.refs -= 1;
+                None
+            } else {
+                let removed = state.contexts.remove(&ctx).unwrap();
+                Some((removed.der_ptr, removed.info_ptr))
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((der_ptr, info_ptr)) = free_ptrs {
+        rt::free(der_ptr);
+        rt::free(info_ptr);
+        rt::free(ctx);
+    }
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+const S_OK: i32 = 0;
+const MMSYSERR_NODRIVER: u32 = 6;
+const MMSYSERR_INVALHANDLE: u32 = 5;
+const MMSYSERR_NOTSUPPORTED: u32 = 8;
+
+fn write_ansi_capped(dst: u64, cap: usize, text: &str) -> u32 {
+    if dst == 0 || cap == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(cap - 1);
+    if n > 0 {
+        copy(dst, &bytes[..n]);
+    }
+    put(dst + n as u64, 0u8);
+    n as u32
+}
+
+fn write_wide_capped(dst: u64, cap: usize, text: &str) -> u32 {
+    if dst == 0 || cap == 0 {
+        return 0;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let n = units.len().min(cap - 1);
+    if n > 0 {
+        copy(dst, &units[..n]);
+    }
+    put(dst + (n * 2) as u64, 0u16);
+    n as u32
+}
+
+fn read_file_head(teb: u64, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let h = rt::open_file_win(teb, path, 0x8000_0000, 3);
+    if h == 0 || h == u64::MAX {
+        return None;
+    }
+    let sz = rt::file_size(h).unwrap_or(0).min(max_bytes as u64) as usize;
+    let mut out = vec![0u8; sz];
+    if sz > 0 {
+        let got = rt::read_file_raw(h, out.as_mut_ptr() as u64, sz as u32, Some(0)).unwrap_or(0) as usize;
+        out.truncate(got);
+    }
+    let _ = rt::close_handle(h);
+    Some(out)
+}
+
+fn read_ini_value(teb: u64, path: &str, section: &str, key: &str) -> Option<String> {
+    let bytes = read_file_head(teb, path, 256 * 1024)?;
+    let text = core::str::from_utf8(&bytes).ok()?;
+    let mut in_section = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let name = line[1..line.len() - 1].trim();
+            in_section = name.eq_ignore_ascii_case(section);
+            continue;
+        }
+        if in_section {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let val = v.trim().trim_matches('"');
+                    return Some(String::from(val));
+                }
+            }
+        }
+    }
+    None
+}
+
+win64_fn! {
+// ---------------------------------------------------------------------------
+// kernel32.dll
+// ---------------------------------------------------------------------------
+
+fn MulDiv(n_number: i32, n_numerator: i32, n_denominator: i32) -> i32 {
+    if n_denominator == 0 {
+        return -1;
+    }
+    let prod = i64::from(n_number) * i64::from(n_numerator);
+    let den = i64::from(n_denominator);
+    let half = (den.abs()) / 2;
+    let adjusted = if (prod >= 0) == (den >= 0) {
+        prod.saturating_add(if den > 0 { half } else { -half })
+    } else {
+        prod.saturating_sub(if den > 0 { half } else { -half })
+    };
+    let q = adjusted / den;
+    i32::try_from(q).unwrap_or(-1)
+}
+
+fn IsBadWritePtr(lp: u64, ucb: usize) -> i32 {
+    if ucb == 0 {
+        return 0;
+    }
+    i32::from(lp < 0x10000)
+}
+
+fn FoldStringW(
+    _flags: u32,
+    src_ptr: u64,
+    src_len: i32,
+    dst_ptr: u64,
+    dst_len: i32,
+) -> i32 {
+    if src_ptr == 0 || dst_len < 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|_| {
+        let mut units = Vec::new();
+        if src_len < 0 {
+            let mut off = 0u64;
+            while off < 65536 {
+                let u = get::<u16>(src_ptr + off * 2).unwrap_or(0);
+                units.push(u);
+                if u == 0 {
+                    break;
+                }
+                off += 1;
+            }
+        } else {
+            let n = (src_len as usize).min(65536);
+            for i in 0..n {
+                units.push(get::<u16>(src_ptr + (i * 2) as u64).unwrap_or(0));
+            }
+        }
+        let needed = units.len() as i32;
+        if dst_len == 0 {
+            return needed;
+        }
+        if dst_ptr == 0 || dst_len < needed {
+            fail(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        copy(dst_ptr, &units);
+        needed
+    })
+}
+
+fn GetDriveTypeA(root_ptr: u64) -> u32 {
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_FIXED: u32 = 3;
+    if root_ptr == 0 {
+        return DRIVE_FIXED;
+    }
+    kernel(|_| {
+        let Some(s) = ansi(root_ptr) else {
+            return DRIVE_NO_ROOT_DIR;
+        };
+        let b = s.as_bytes();
+        if b.is_empty() || b[0].eq_ignore_ascii_case(&b'c') || b[0] == b'/' || b[0] == b'\\' {
+            DRIVE_FIXED
+        } else {
+            DRIVE_NO_ROOT_DIR
+        }
+    })
+}
+
+fn GetLogicalDriveStringsA(buf_len: u32, buf_ptr: u64) -> u32 {
+    const DRIVES: &[u8] = b"C:\\\0\0";
+    if buf_ptr == 0 || (buf_len as usize) < DRIVES.len() {
+        return (DRIVES.len() - 1) as u32;
+    }
+    copy(buf_ptr, DRIVES);
+    (DRIVES.len() - 1) as u32
+}
+
+fn GetVolumeNameForVolumeMountPointW(
+    _mount_ptr: u64,
+    vol_ptr: u64,
+    vol_cch: u32,
+) -> i32 {
+    const VOL: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000001}\";
+    if vol_ptr == 0 || (vol_cch as usize) <= VOL.len() {
+        fail(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    kernel(|_| {
+        let _ = write_wide_capped(vol_ptr, vol_cch as usize, VOL);
+        1
+    })
+}
+
+fn GetTempFileNameA(
+    path_ptr: u64,
+    prefix_ptr: u64,
+    unique: u32,
+    out_ptr: u64,
+) -> u32 {
+    if path_ptr == 0 || out_ptr == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|_| {
+        let dir = ansi(path_ptr).unwrap_or_else(|| String::from(r"C:\tmp"));
+        let pfx = if prefix_ptr != 0 {
+            ansi(prefix_ptr).unwrap_or_else(|| String::from("tmp"))
+        } else {
+            String::from("tmp")
+        };
+        let pfx3: String = pfx.chars().take(3).collect();
+        let id = if unique != 0 {
+            unique & 0xFFFF
+        } else {
+            (NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF).max(1)
+        };
+        let sep = if dir.ends_with('\\') || dir.ends_with('/') { "" } else { "\\" };
+        let full = format!("{dir}{sep}{pfx3}{id:04X}.TMP");
+        let _ = write_ansi(&full, out_ptr, 260);
+        id
+    })
+}
+
+fn GetPrivateProfileStringA(
+    app_ptr: u64,
+    key_ptr: u64,
+    default_ptr: u64,
+    out_ptr: u64,
+    out_size: u32,
+    file_ptr: u64,
+) -> u32 {
+    if out_ptr == 0 || out_size == 0 {
+        return 0;
+    }
+    kernel(|teb| {
+        let default = if default_ptr != 0 {
+            ansi(default_ptr).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let val = if app_ptr != 0 && key_ptr != 0 && file_ptr != 0 {
+            if let (Some(sec), Some(k), Some(path)) = (ansi(app_ptr), ansi(key_ptr), ansi(file_ptr)) {
+                read_ini_value(teb, &path, &sec, &k).unwrap_or(default)
+            } else {
+                default
+            }
+        } else {
+            default
+        };
+        write_ansi_capped(out_ptr, out_size as usize, &val)
+    })
+}
+
+fn GetPrivateProfileStringW(
+    app_ptr: u64,
+    key_ptr: u64,
+    default_ptr: u64,
+    out_ptr: u64,
+    out_size: u32,
+    file_ptr: u64,
+) -> u32 {
+    if out_ptr == 0 || out_size == 0 {
+        return 0;
+    }
+    kernel(|teb| {
+        let default = if default_ptr != 0 {
+            wide(default_ptr).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let val = if app_ptr != 0 && key_ptr != 0 && file_ptr != 0 {
+            if let (Some(sec), Some(k), Some(path)) = (wide(app_ptr), wide(key_ptr), wide(file_ptr)) {
+                read_ini_value(teb, &path, &sec, &k).unwrap_or(default)
+            } else {
+                default
+            }
+        } else {
+            default
+        };
+        write_wide_capped(out_ptr, out_size as usize, &val)
+    })
+}
+
+fn ReplaceFileW(
+    replaced_ptr: u64,
+    replacement_ptr: u64,
+    backup_ptr: u64,
+    _flags: u32,
+    _exclude: u64,
+    _reserved: u64,
+) -> i32 {
+    if replaced_ptr == 0 || replacement_ptr == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|teb| {
+        let (Some(dst), Some(src)) = (wide(replaced_ptr), wide(replacement_ptr)) else {
+            fail(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if backup_ptr != 0 {
+            if let Some(backup) = wide(backup_ptr) {
+                if !backup.is_empty() {
+                    let _ = rt::move_file(teb, &dst, &backup, true);
+                }
+            }
+        }
+        rt::move_file(teb, &src, &dst, true) as i32
+    })
+}
+
+fn MoveFileTransactedW(
+    existing_ptr: u64,
+    new_ptr: u64,
+    _progress: u64,
+    _data: u64,
+    flags: u32,
+    _tx: u64,
+) -> i32 {
+    if existing_ptr == 0 || new_ptr == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|teb| {
+        let (Some(src), Some(dst)) = (wide(existing_ptr), wide(new_ptr)) else {
+            fail(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        rt::move_file(teb, &src, &dst, (flags & 1) != 0) as i32
+    })
+}
+
+fn DeleteFileTransactedW(path_ptr: u64, _tx: u64) -> i32 {
+    if path_ptr == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|teb| {
+        let Some(path) = wide(path_ptr) else {
+            fail(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        rt::delete_file(teb, &path) as i32
+    })
+}
+
+fn SetFileAttributesA(path_ptr: u64, _attrs: u32) -> i32 {
+    if path_ptr == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|_| {
+        if ansi(path_ptr).is_some() {
+            rt::error(0);
+            1
+        } else {
+            fail(ERROR_INVALID_PARAMETER);
+            0
+        }
+    })
+}
+
+fn GetBinaryTypeW(app_ptr: u64, out_type: u64) -> i32 {
+    if app_ptr == 0 || out_type == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    kernel(|teb| {
+        let Some(path) = wide(app_ptr) else {
+            fail(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(bytes) = read_file_head(teb, &path, 4096) else {
+            fail(ERROR_FILE_NOT_FOUND);
+            return 0;
+        };
+        if bytes.len() >= 0x40 && &bytes[0..2] == b"MZ" {
+            let pe_off = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+            if pe_off + 26 <= bytes.len() && &bytes[pe_off..pe_off + 4] == b"PE\0\0" {
+                let magic = u16::from_le_bytes([bytes[pe_off + 24], bytes[pe_off + 25]]);
+                let btype = if magic == 0x20b { 6u32 } else { 0u32 }; // SCS_64BIT_BINARY / SCS_32BIT_BINARY
+                put(out_type, btype);
+                rt::error(0);
+                return 1;
+            }
+        }
+        fail(193); // ERROR_BAD_EXE_FORMAT
+        0
+    })
+}
+
+fn CreateJobObjectA(_sec: u64, _name: u64) -> u64 {
+    rt::error(0);
+    NEXT_JOB_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn DebugActiveProcess(_pid: u32) -> i32 {
+    fail(ERROR_ACCESS_DENIED);
+    0
+}
+
+fn DebugActiveProcessStop(_pid: u32) -> i32 {
+    fail(ERROR_ACCESS_DENIED);
+    0
+}
+
+fn EnumResourceNamesW(_module: u64, _res_type: u64, _cb: u64, _param: u64) -> i32 {
+    fail(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+    0
+}
+
+fn Module32First(_snap: u64, _entry: u64) -> i32 {
+    fail(ERROR_NO_MORE_FILES);
+    0
+}
+
+fn Module32Next(_snap: u64, _entry: u64) -> i32 {
+    fail(ERROR_NO_MORE_FILES);
+    0
+}
+
+fn SetSystemPowerState(_suspend: i32, _force: i32) -> i32 {
+    fail(ERROR_ACCESS_DENIED);
+    0
+}
+
+// ---------------------------------------------------------------------------
+// advapi32.dll / secur32.dll / crypt32.dll / ntdll.dll
+// ---------------------------------------------------------------------------
+
+fn OpenEventLogA(_unc: u64, _source: u64) -> u64 {
+    fail(ERROR_ACCESS_DENIED);
+    0
+}
+
+fn CloseEventLog(_handle: u64) -> i32 {
+    1
+}
+
+fn ReadEventLogW(
+    _handle: u64,
+    _flags: u32,
+    _offset: u32,
+    _buf: u64,
+    _to_read: u32,
+    read_out: u64,
+    min_needed: u64,
+) -> i32 {
+    if read_out != 0 { put(read_out, 0u32); }
+    if min_needed != 0 { put(min_needed, 0u32); }
+    fail(38); // ERROR_HANDLE_EOF
+    0
+}
+
+fn CreateProcessAsUserW(
+    _token: u64,
+    _app: u64,
+    _cmd: u64,
+    _proc_attr: u64,
+    _thread_attr: u64,
+    _inherit: i32,
+    _flags: u32,
+    _env: u64,
+    _cwd: u64,
+    _startup: u64,
+    _proc_info: u64,
+) -> i32 {
+    fail(ERROR_NOT_SUPPORTED);
+    0
+}
+
+fn DuplicateTokenEx(
+    _existing: u64,
+    _access: u32,
+    _attrs: u64,
+    _imp_level: u32,
+    _tok_type: u32,
+    out_token: u64,
+) -> i32 {
+    if out_token == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    put(out_token, 0x7000_0001u64);
+    rt::error(0);
+    1
+}
+
+fn IsValidSid(sid_ptr: u64) -> i32 {
+    if sid_ptr == 0 {
+        return 0;
+    }
+    let rev = get::<u8>(sid_ptr).unwrap_or(0);
+    i32::from(rev == 1)
+}
+
+fn QueryServiceConfigW(_svc: u64, _cfg: u64, _size: u32, needed: u64) -> i32 {
+    if needed != 0 { put(needed, 0u32); }
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
+fn QueryServiceStatusEx(
+    _svc: u64,
+    _level: u32,
+    _buf: u64,
+    _size: u32,
+    needed: u64,
+) -> i32 {
+    if needed != 0 { put(needed, 0u32); }
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
+fn StartServiceW(_svc: u64, _argc: u32, _argv: u64) -> i32 {
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
+fn CompleteAuthToken(_ctx: u64, _buf: u64) -> i32 {
+    S_OK
+}
+
+fn CertCreateCertificateContext(enc_type: u32, encoded_ptr: u64, encoded_len: u32) -> u64 {
+    if encoded_ptr == 0 || encoded_len == 0 || encoded_len > 1024 * 1024 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut tmp = vec![0u8; encoded_len as usize];
+    if !read_bytes(encoded_ptr, &mut tmp) {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let ctx = cert_alloc_context(enc_type, &tmp, 0);
+    if ctx == 0 {
+        fail(8);
+        return 0;
+    }
+    rt::error(0);
+    ctx
+}
+
+fn CertDuplicateCertificateContext(ctx: u64) -> u64 {
+    if ctx == 0 {
+        return 0;
+    }
+    let mut state = CERT_STATE.lock();
+    if let Some(rec) = state.contexts.get_mut(&ctx) {
+        rec.refs = rec.refs.saturating_add(1);
+    }
+    ctx
+}
+
+fn CertFreeCertificateContext(ctx: u64) -> i32 {
+    cert_release_context(ctx);
+    1
+}
+
+fn CertOpenStore(
+    _provider: u64,
+    _enc_type: u32,
+    _crypt_prov: u64,
+    _flags: u32,
+    _para: u64,
+) -> u64 {
+    let handle = NEXT_CERT_STORE.fetch_add(1, Ordering::Relaxed);
+    CERT_STATE.lock().stores.insert(handle, Vec::new());
+    rt::error(0);
+    handle
+}
+
+fn CertCloseStore(store: u64, _flags: u32) -> i32 {
+    if store == 0 {
+        return 1;
+    }
+    let removed = CERT_STATE.lock().stores.remove(&store);
+    if let Some(ctxs) = removed {
+        for ctx in ctxs {
+            cert_release_context(ctx);
+        }
+    }
+    rt::error(0);
+    1
+}
+
+fn CertAddCertificateContextToStore(
+    store: u64,
+    src_ctx: u64,
+    _disposition: u32,
+    out_store_ctx: u64,
+) -> i32 {
+    if store == 0 || src_ctx == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let meta = {
+        let state = CERT_STATE.lock();
+        if !state.stores.contains_key(&store) {
+            None
+        } else if let Some(rec) = state.contexts.get(&src_ctx) {
+            Some((rec.enc_type, rec.der_ptr, rec.der_len))
+        } else {
+            let enc = get::<u32>(src_ctx).unwrap_or(1);
+            let ptr = get::<u64>(src_ctx + 8).unwrap_or(0);
+            let len = get::<u32>(src_ctx + 16).unwrap_or(0);
+            (ptr != 0 && len > 0 && len <= 1024 * 1024).then_some((enc, ptr, len))
+        }
+    };
+    let Some((enc_type, der_ptr, der_len)) = meta else {
+        fail(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut der = vec![0u8; der_len as usize];
+    if !read_bytes(der_ptr, &mut der) {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let stored_ctx = cert_alloc_context(enc_type, &der, store);
+    if stored_ctx == 0 {
+        fail(8);
+        return 0;
+    }
+    {
+        let mut state = CERT_STATE.lock();
+        if let Some(list) = state.stores.get_mut(&store) {
+            list.push(stored_ctx);
+        } else {
+            drop(state);
+            cert_release_context(stored_ctx);
+            fail(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if out_store_ctx != 0 {
+            if let Some(rec) = state.contexts.get_mut(&stored_ctx) {
+                rec.refs = rec.refs.saturating_add(1);
+            }
+        }
+    }
+    if out_store_ctx != 0 {
+        put(out_store_ctx, stored_ctx);
+    }
+    rt::error(0);
+    1
+}
+
+fn CertEnumCertificatesInStore(store: u64, prev_ctx: u64) -> u64 {
+    if store == 0 {
+        fail(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let next = {
+        let mut state = CERT_STATE.lock();
+        let next_ctx = if let Some(list) = state.stores.get(&store) {
+            if prev_ctx == 0 {
+                list.first().copied()
+            } else if let Some(pos) = list.iter().position(|&c| c == prev_ctx) {
+                list.get(pos + 1).copied()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(c) = next_ctx {
+            if let Some(rec) = state.contexts.get_mut(&c) {
+                rec.refs = rec.refs.saturating_add(1);
+            }
+        }
+        next_ctx
+    };
+    if prev_ctx != 0 {
+        cert_release_context(prev_ctx);
+    }
+    if let Some(c) = next {
+        rt::error(0);
+        c
+    } else {
+        fail(0x8009_2004); // CRYPT_E_NOT_FOUND
+        0
+    }
+}
+
+fn CertGetCertificateChain(
+    _engine: u64,
+    leaf_ctx: u64,
+    _time: u64,
+    additional_store: u64,
+    _para: u64,
+    _flags: u32,
+    _reserved: u64,
+    out_chain: u64,
+) -> i32 {
+    if leaf_ctx == 0 || out_chain == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let (valid_leaf, chain_ctxs) = {
+        let mut state = CERT_STATE.lock();
+        let valid = state
+            .contexts
+            .get(&leaf_ctx)
+            .map_or(true, |rec| rec.valid_der);
+        let mut list = vec![leaf_ctx];
+        if additional_store != 0
+            && let Some(extra) = state.stores.get(&additional_store)
+        {
+            for &c in extra {
+                if c != leaf_ctx && !list.contains(&c) {
+                    list.push(c);
+                }
+            }
+        }
+        for &c in &list {
+            if let Some(rec) = state.contexts.get_mut(&c) {
+                rec.refs = rec.refs.saturating_add(1);
+            }
+        }
+        (valid, list)
+    };
+    // CERT_TRUST_NO_ERROR (0) for structurally valid DER chains; otherwise
+    // CERT_TRUST_IS_NOT_SIGNATURE_VALID (0x8).
+    let err_status: u32 = if valid_leaf { 0 } else { 0x8 };
+    let n = chain_ctxs.len();
+    let chain_ptr = rt::alloc(72, true);
+    let rgp_chain_ptr = rt::alloc(8, true);
+    let simple_ptr = rt::alloc(40, true);
+    let rgp_elem_ptr = rt::alloc(n * 8, true);
+    if chain_ptr == 0 || rgp_chain_ptr == 0 || simple_ptr == 0 || rgp_elem_ptr == 0 {
+        if chain_ptr != 0 { rt::free(chain_ptr); }
+        if rgp_chain_ptr != 0 { rt::free(rgp_chain_ptr); }
+        if simple_ptr != 0 { rt::free(simple_ptr); }
+        if rgp_elem_ptr != 0 { rt::free(rgp_elem_ptr); }
+        for c in chain_ctxs {
+            cert_release_context(c);
+        }
+        fail(8);
+        return 0;
+    }
+    let mut elem_ptrs = Vec::with_capacity(n);
+    for (idx, &ctx) in chain_ctxs.iter().enumerate() {
+        let elem = rt::alloc(56, true);
+        if elem == 0 {
+            for e in elem_ptrs {
+                rt::free(e);
+            }
+            rt::free(rgp_elem_ptr);
+            rt::free(simple_ptr);
+            rt::free(rgp_chain_ptr);
+            rt::free(chain_ptr);
+            for c in chain_ctxs {
+                cert_release_context(c);
+            }
+            fail(8);
+            return 0;
+        }
+        put(elem, 56u32);
+        put(elem + 8, ctx);
+        put(elem + 16, err_status);
+        put(elem + 20, 0u32);
+        put(rgp_elem_ptr + (idx as u64) * 8, elem);
+        elem_ptrs.push(elem);
+    }
+    // CERT_SIMPLE_CHAIN (x64)
+    put(simple_ptr, 40u32);
+    put(simple_ptr + 4, err_status);
+    put(simple_ptr + 8, 0u32);
+    put(simple_ptr + 12, n as u32);
+    put(simple_ptr + 16, rgp_elem_ptr);
+    // rgpChain[0] = simple_ptr
+    put(rgp_chain_ptr, simple_ptr);
+    // CERT_CHAIN_CONTEXT (x64)
+    put(chain_ptr, 72u32);
+    put(chain_ptr + 4, err_status);
+    put(chain_ptr + 8, 0u32);
+    put(chain_ptr + 12, 1u32);
+    put(chain_ptr + 16, rgp_chain_ptr);
+    CERT_STATE.lock().chains.insert(
+        chain_ptr,
+        CertChainRecord {
+            rgp_chain_ptr,
+            simple_ptr,
+            rgp_elem_ptr,
+            elem_ptrs,
+            cert_ctxs: chain_ctxs,
+        },
+    );
+    put(out_chain, chain_ptr);
+    rt::error(0);
+    1
+}
+
+fn CertFreeCertificateChain(chain_ptr: u64) {
+    if chain_ptr == 0 {
+        return;
+    }
+    let removed = CERT_STATE.lock().chains.remove(&chain_ptr);
+    if let Some(rec) = removed {
+        for c in rec.cert_ctxs {
+            cert_release_context(c);
+        }
+        for e in rec.elem_ptrs {
+            rt::free(e);
+        }
+        rt::free(rec.rgp_elem_ptr);
+        rt::free(rec.simple_ptr);
+        rt::free(rec.rgp_chain_ptr);
+        rt::free(chain_ptr);
+    }
+}
+
+fn RtlGetUnloadEventTraceEx(element_size: u64, element_count: u64, event_trace: u64) {
+    if element_size != 0 { put(element_size, 0u64); }
+    if element_count != 0 { put(element_count, 0u64); }
+    if event_trace != 0 { put(event_trace, 0u64); }
+}
+
+// ---------------------------------------------------------------------------
+// shell32.dll / oleaut32.dll / comctl32.dll / imagehlp.dll / iphlpapi.dll / setupapi.dll
+// ---------------------------------------------------------------------------
+
+fn IsUserAnAdmin() -> i32 {
+    0
+}
+
+fn DragAcceptFiles(_hwnd: u64, _accept: i32) {}
+
+fn DragFinish(_hdrop: u64) {}
+
+fn ExtractIconExA(
+    _file: u64,
+    _index: i32,
+    large_out: u64,
+    small_out: u64,
+    _count: u32,
+) -> u32 {
+    if large_out != 0 { put(large_out, 0u64); }
+    if small_out != 0 { put(small_out, 0u64); }
+    0
+}
+
+fn SHGetMalloc(out_ptr: u64) -> i32 {
+    if out_ptr != 0 { put(out_ptr, 0u64); }
+    E_NOTIMPL
+}
+
+fn ShellExecuteExA(_info: u64) -> i32 {
+    fail(ERROR_NOT_SUPPORTED);
+    0
+}
+
+fn VariantCopy(dst: u64, src: u64) -> i32 {
+    if dst == 0 || src == 0 {
+        return E_INVALIDARG;
+    }
+    if dst == src {
+        return S_OK;
+    }
+    let mut raw = [0u8; 24];
+    if !read_bytes(src, &mut raw) {
+        return E_INVALIDARG;
+    }
+    copy(dst, &raw);
+    S_OK
+}
+
+fn VariantChangeType(dst: u64, src: u64, _flags: u16, vt: u16) -> i32 {
+    if dst == 0 || src == 0 {
+        return E_INVALIDARG;
+    }
+    let src_vt = get::<u16>(src).unwrap_or(0);
+    if src_vt == vt {
+        return VariantCopy(dst, src);
+    }
+    put(dst, [0u8; 24]);
+    put(dst, vt);
+    S_OK
+}
+
+fn SysStringByteLen(bstr: u64) -> u32 {
+    if bstr < 4 {
+        return 0;
+    }
+    get::<u32>(bstr - 4).unwrap_or(0)
+}
+
+fn InitCommonControlsEx(_icc: u64) -> i32 {
+    1
+}
+
+fn ImageAddCertificate(_file: u64, _cert: u64, _idx: u64) -> i32 {
+    fail(ERROR_NOT_SUPPORTED);
+    0
+}
+
+fn ImageEnumerateCertificates(
+    _file: u64,
+    _filter: u16,
+    count_out: u64,
+    _indices: u64,
+    _index_count: u32,
+) -> i32 {
+    if count_out != 0 { put(count_out, 0u32); }
+    rt::error(0);
+    1
+}
+
+fn ImageRemoveCertificate(_file: u64, _idx: u32) -> i32 {
+    fail(ERROR_NOT_SUPPORTED);
+    0
+}
+
+fn ConvertInterfaceGuidToLuid(_guid: u64, luid_out: u64) -> u32 {
+    if luid_out == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    put(luid_out, 0x0006_0000_0000_0001u64); // IF_TYPE_ETHERNET_CSMACD | index 1
+    0
+}
+
+fn GetBestInterface(_dest_addr: u32, idx_out: u64) -> u32 {
+    if idx_out == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    put(idx_out, 1u32);
+    0
+}
+
+fn GetExtendedTcpTable(
+    table_ptr: u64,
+    size_ptr: u64,
+    _order: i32,
+    _af: u32,
+    _class: u32,
+    _reserved: u32,
+) -> u32 {
+    if size_ptr == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let cap = get::<u32>(size_ptr).unwrap_or(0);
+    if table_ptr == 0 || cap < 4 {
+        put(size_ptr, 4u32);
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    put(table_ptr, 0u32);
+    0
+}
+
+fn GetIfEntry2(row_ptr: u64) -> u32 {
+    if row_ptr == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // Zero-init MIB_IF_ROW2 minimal fields; return not found for unknown adapters.
+    ERROR_FILE_NOT_FOUND
+}
+
+fn NotifyAddrChange(handle_out: u64, _overlapped: u64) -> u32 {
+    if handle_out != 0 { put(handle_out, 0u64); }
+    ERROR_NOT_SUPPORTED
+}
+
+fn CM_Locate_DevNodeA(devinst_out: u64, _id: u64, _flags: u32) -> u32 {
+    if devinst_out != 0 { put(devinst_out, 0u32); }
+    13 // CR_NO_SUCH_DEVNODE
+}
+
+fn SetupDiClassGuidsFromNameA(
+    _name: u64,
+    _list: u64,
+    _size: u32,
+    req_out: u64,
+) -> i32 {
+    if req_out != 0 { put(req_out, 0u32); }
+    rt::error(0);
+    1
+}
+
+fn SetupDiGetDeviceInstanceIdA(
+    _info: u64,
+    _data: u64,
+    _buf: u64,
+    _size: u32,
+    req_out: u64,
+) -> i32 {
+    if req_out != 0 { put(req_out, 0u32); }
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
+fn SetupDiGetDeviceRegistryPropertyA(
+    _info: u64,
+    _data: u64,
+    _prop: u32,
+    _reg_type: u64,
+    _buf: u64,
+    _size: u32,
+    req_out: u64,
+) -> i32 {
+    if req_out != 0 { put(req_out, 0u32); }
+    fail(ERROR_INVALID_HANDLE);
+    0
+}
+
+// ---------------------------------------------------------------------------
+// user32.dll
+// ---------------------------------------------------------------------------
+
+fn AllowSetForegroundWindow(_pid: u32) -> i32 { 1 }
+fn AttachThreadInput(_attach: u32, _attach_to: u32, _flag: i32) -> i32 { 1 }
+fn ChangeDisplaySettingsExA(_dev: u64, _mode: u64, _hwnd: u64, _flags: u32, _param: u64) -> i32 { 0 }
+fn CheckMenuItem(_menu: u64, _id: u32, _check: u32) -> u32 { 0 }
+fn CreateDialogIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { 0 }
+fn CreateIconFromResource(_bits: u64, _size: u32, _icon: i32, _ver: u32) -> u64 { 0x5500_00F0 }
+fn CreateIconFromResourceEx(_bits: u64, _size: u32, _icon: i32, _ver: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0x5500_00F1 }
+fn CreatePopupMenu() -> u64 { NEXT_MENU_HANDLE.fetch_add(1, Ordering::Relaxed) }
+fn DeleteMenu(_menu: u64, _pos: u32, _flags: u32) -> i32 { 1 }
+fn DestroyCursor(_cur: u64) -> i32 { 1 }
+fn DestroyMenu(_menu: u64) -> i32 { 1 }
+fn DialogBoxIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
+fn DialogBoxIndirectParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
+fn DialogBoxParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
+fn DisplayConfigSetDeviceInfo(_pkt: u64) -> i32 { ERROR_NOT_SUPPORTED as i32 }
+
+fn DrawTextW(_hdc: u64, text_ptr: u64, count: i32, rect_ptr: u64, format: u32) -> i32 {
+    if rect_ptr == 0 {
+        return 0;
+    }
+    let len = if text_ptr == 0 {
+        0usize
+    } else if count < 0 {
+        kernel(|_| wide(text_ptr).map_or(0, |s| s.encode_utf16().count()))
+    } else {
+        count as usize
+    };
+    const DT_CALCRECT: u32 = 0x0400;
+    let height = 16i32;
+    if (format & DT_CALCRECT) != 0 {
+        let left = get::<i32>(rect_ptr).unwrap_or(0);
+        let top = get::<i32>(rect_ptr + 4).unwrap_or(0);
+        put(rect_ptr + 8, left.saturating_add((len as i32).saturating_mul(8)));
+        put(rect_ptr + 12, top.saturating_add(height));
+    }
+    height
+}
+
+fn EnableMenuItem(_menu: u64, _id: u32, _enable: u32) -> i32 { 0 }
+fn EndDialog(_dlg: u64, _res: i64) -> i32 { 1 }
+fn EnumClipboardFormats(_fmt: u32) -> u32 { 0 }
+fn EnumDesktopWindows(_desk: u64, _cb: u64, _lparam: u64) -> i32 { 1 }
+fn ExitWindowsEx(_flags: u32, _reason: u32) -> i32 { 0 }
+
+fn GetClassInfoExW(_inst: u64, _class_name: u64, out_wc: u64) -> i32 {
+    if out_wc == 0 {
+        return 0;
+    }
+    fail(1411); // ERROR_CLASS_DOES_NOT_EXIST
+    0
+}
+
+fn GetClassLongPtrA(hwnd: u64, idx: i32) -> u64 {
+    kernel(|_| CLASS_LONG_PTRS.lock().get(&(hwnd, idx)).copied().unwrap_or(0))
+}
+
+fn SetClassLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 {
+    kernel(|_| CLASS_LONG_PTRS.lock().insert((hwnd, idx), val).unwrap_or(0))
+}
+
+fn GetClassNameA(_hwnd: u64, out_ptr: u64, max_count: i32) -> i32 {
+    if out_ptr == 0 || max_count <= 0 {
+        return 0;
+    }
+    write_ansi_capped(out_ptr, max_count as usize, "AluminOSWindow") as i32
+}
+
+fn GetClipCursor(rect_ptr: u64) -> i32 {
+    if rect_ptr == 0 {
+        return 0;
+    }
+    put(rect_ptr, [0i32, 0, 1920, 1080]);
+    1
+}
+
+fn GetClipboardFormatNameA(_fmt: u32, _out: u64, _max: i32) -> i32 { 0 }
+
+fn GetDlgItemInt(_dlg: u64, _id: i32, translated: u64, _signed: i32) -> u32 {
+    if translated != 0 { put(translated, 0i32); }
+    0
+}
+
+fn GetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { 0 }
+fn GetRawInputBuffer(_data: u64, size_ptr: u64, _hdr_size: u32) -> u32 {
+    if size_ptr != 0 { put(size_ptr, 0u32); }
+    0
+}
+fn GetShellWindow() -> u64 { 0 }
+
+fn GetWindowInfo(_hwnd: u64, info_ptr: u64) -> i32 {
+    if info_ptr == 0 {
+        return 0;
+    }
+    // WINDOWINFO is 60 bytes: cbSize=60, rcWindow, rcClient, dwStyle, dwExStyle, ...
+    put(info_ptr, [0u8; 60]);
+    put(info_ptr, 60u32);
+    put(info_ptr + 4, [0i32, 0, 1280, 720]);
+    put(info_ptr + 20, [0i32, 0, 1280, 720]);
+    put(info_ptr + 36, 0x10CF_0000u32); // WS_VISIBLE | WS_OVERLAPPEDWINDOW
+    1
+}
+
+fn GetWindowTextLengthA(_hwnd: u64) -> i32 { 0 }
+fn InitializeTouchInjection(_max: u32, _mode: u32) -> i32 { 0 }
+fn InjectTouchInput(_count: u32, _contacts: u64) -> i32 { 0 }
+fn InsertMenuW(_menu: u64, _pos: u32, _flags: u32, _id: u64, _item: u64) -> i32 { 1 }
+fn IsProcessDPIAware() -> i32 { 1 }
+fn IsWindowUnicode(_hwnd: u64) -> i32 { 1 }
+fn IsZoomed(_hwnd: u64) -> i32 { 0 }
+fn MapDialogRect(_dlg: u64, _rect: u64) -> i32 { 1 }
+
+fn MapVirtualKeyA(code: u32, map_type: u32) -> u32 {
+    match map_type {
+        2 => {
+            if (0x30..=0x39).contains(&code) || (0x41..=0x5A).contains(&code) || code == 0x20 {
+                code
+            } else {
+                0
+            }
+        }
+        _ => code & 0xFF,
+    }
+}
+
+fn MapVirtualKeyExA(code: u32, map_type: u32, _hkl: u64) -> u32 {
+    MapVirtualKeyA(code, map_type)
+}
+
+fn OpenDesktopA(_name: u64, _flags: u32, _inherit: i32, _access: u32) -> u64 { 0x5500_00E0 }
+fn PostThreadMessageA(_tid: u32, _msg: u32, _wp: u64, _lp: u64) -> i32 { 1 }
+fn PostThreadMessageW(_tid: u32, _msg: u32, _wp: u64, _lp: u64) -> i32 { 1 }
+
+fn RegisterWindowMessageA(name_ptr: u64) -> u32 {
+    if name_ptr == 0 {
+        return 0;
+    }
+    kernel(|_| {
+        let Some(name) = ansi(name_ptr) else {
+            return 0;
+        };
+        let mut map = REGISTERED_MSGS_A.lock();
+        if let Some(&id) = map.get(&name) {
+            return id;
+        }
+        let id = NEXT_MSG_A.fetch_add(1, Ordering::Relaxed);
+        map.insert(name, id);
+        id
+    })
+}
+
+fn SendMessageA(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0 }
+
+fn SendMessageTimeoutA(
+    _hwnd: u64,
+    _msg: u32,
+    _wp: u64,
+    _lp: u64,
+    _flags: u32,
+    _timeout: u32,
+    result_out: u64,
+) -> i64 {
+    if result_out != 0 { put(result_out, 0u64); }
+    1
+}
+
+fn SendNotifyMessageA(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i32 { 1 }
+fn SetActiveWindow(hwnd: u64) -> u64 { hwnd }
+fn SetDlgItemInt(_dlg: u64, _id: i32, _val: u32, _signed: i32) -> i32 { 1 }
+fn SetDlgItemTextA(_dlg: u64, _id: i32, _text: u64) -> i32 { 1 }
+fn SetLayeredWindowAttributes(_hwnd: u64, _key: u32, _alpha: u8, _flags: u32) -> i32 { 1 }
+fn SetWindowRgn(_hwnd: u64, _rgn: u64, _redraw: i32) -> i32 { 1 }
+
+fn ToUnicode(
+    vkey: u32,
+    _scan: u32,
+    _key_state: u64,
+    out_buf: u64,
+    out_cch: i32,
+    _flags: u32,
+) -> i32 {
+    if out_buf == 0 || out_cch <= 0 {
+        return 0;
+    }
+    if (0x20..=0x7E).contains(&vkey) {
+        put(out_buf, vkey as u16);
+        1
+    } else {
+        0
+    }
+}
+
+fn UnionRect(dst_ptr: u64, src1_ptr: u64, src2_ptr: u64) -> i32 {
+    if dst_ptr == 0 || src1_ptr == 0 || src2_ptr == 0 {
+        return 0;
+    }
+    let Some(r1) = get::<[i32; 4]>(src1_ptr) else { return 0 };
+    let Some(r2) = get::<[i32; 4]>(src2_ptr) else { return 0 };
+    let e1 = r1[0] >= r1[2] || r1[1] >= r1[3];
+    let e2 = r2[0] >= r2[2] || r2[1] >= r2[3];
+    if e1 && e2 {
+        put(dst_ptr, [0i32; 4]);
+        return 0;
+    }
+    let u = if e1 {
+        r2
+    } else if e2 {
+        r1
+    } else {
+        [r1[0].min(r2[0]), r1[1].min(r2[1]), r1[2].max(r2[2]), r1[3].max(r2[3])]
+    };
+    put(dst_ptr, u);
+    1
+}
+
+fn VkKeyScanExA(ch: u8, _hkl: u64) -> i16 {
+    if ch.is_ascii_lowercase() {
+        (ch - b'a' + b'A') as i16
+    } else if ch.is_ascii_uppercase() {
+        (0x0100 | u16::from(ch)) as i16
+    } else if ch.is_ascii_digit() || ch == b' ' {
+        ch as i16
+    } else {
+        -1
+    }
+}
+
+fn keybd_event(_vk: u8, _scan: u8, _flags: u32, _extra: u64) {}
+
+// ---------------------------------------------------------------------------
+// gdi32.dll
+// ---------------------------------------------------------------------------
+
+fn AddFontMemResourceEx(_pb: u64, _cb: u32, _res: u64, num_fonts: u64) -> u64 {
+    if num_fonts != 0 { put(num_fonts, 1u32); }
+    NEXT_FONT_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn RemoveFontMemResourceEx(_fh: u64) -> i32 { 1 }
+fn CombineRgn(_dst: u64, _src1: u64, _src2: u64, _mode: i32) -> i32 { 2 } // SIMPLEREGION
+
+fn CreateFontW(
+    _h: i32,
+    _w: i32,
+    _esc: i32,
+    _ori: i32,
+    _weight: i32,
+    _italic: u32,
+    _underline: u32,
+    _strike: u32,
+    _charset: u32,
+    _out_prec: u32,
+    _clip_prec: u32,
+    _quality: u32,
+    _pitch: u32,
+    _face: u64,
+) -> u64 {
+    NEXT_FONT_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
+fn DescribePixelFormat(_hdc: u64, _idx: i32, bytes: u32, pfd: u64) -> i32 {
+    if pfd != 0 && bytes >= 40 {
+        put(pfd, [0u8; 40]);
+        put(pfd, 40u16); // nSize
+        put(pfd + 2, 1u16); // nVersion
+        put(pfd + 4, 0x25u32); // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+        put(pfd + 9, 32u8); // cColorBits
+    }
+    1
+}
+
+fn GetPixelFormat(_hdc: u64) -> i32 { 1 }
+
+fn GetBitmapBits(_hbmp: u64, _count: i32, _bits: u64) -> i32 { 0 }
+
+fn GetTextExtentPoint32A(_hdc: u64, _text: u64, count: i32, size_out: u64) -> i32 {
+    if size_out == 0 {
+        return 0;
+    }
+    let n = count.max(0);
+    put(size_out, [n.saturating_mul(8), 16i32]);
+    1
+}
+
+fn GetTextExtentPoint32W(_hdc: u64, _text: u64, count: i32, size_out: u64) -> i32 {
+    GetTextExtentPoint32A(_hdc, _text, count, size_out)
+}
+
+fn TextOutW(_hdc: u64, _x: i32, _y: i32, _text: u64, _count: i32) -> i32 { 1 }
+
+// ---------------------------------------------------------------------------
+// imm32.dll
+// ---------------------------------------------------------------------------
+
+fn ImmGetCandidateListW(_himc: u64, _idx: u32, _buf: u64, _len: u32) -> u32 { 0 }
+
+fn ImmGetIMEFileNameA(_hkl: u64, out_ptr: u64, len: u32) -> u32 {
+    if out_ptr != 0 && len > 0 {
+        put(out_ptr, 0u8);
+    }
+    0
+}
+
+fn ImmSetCompositionStringW(_himc: u64, _idx: u32, _comp: u64, _comp_len: u32, _read: u64, _read_len: u32) -> i32 {
+    0
+}
+
+// ---------------------------------------------------------------------------
+// winmm.dll (mixer* / waveIn* / waveOutMessage)
+// ---------------------------------------------------------------------------
+
+fn mixerClose(_hmx: u64) -> u32 { 0 }
+fn mixerGetControlDetailsA(_hmx: u64, _details: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn mixerGetDevCapsA(_id: u64, _caps: u64, _size: u32) -> u32 { MMSYSERR_NODRIVER }
+fn mixerGetID(_hmx: u64, id_out: u64, _flags: u32) -> u32 {
+    if id_out != 0 { put(id_out, 0u32); }
+    MMSYSERR_NODRIVER
+}
+fn mixerGetLineControlsA(_hmx: u64, _ctrls: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn mixerGetLineInfoA(_hmx: u64, _info: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn mixerOpen(_out: u64, _id: u32, _cb: u64, _inst: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn mixerSetControlDetails(_hmx: u64, _details: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn waveInClose(_hwi: u64) -> u32 { MMSYSERR_INVALHANDLE }
+fn waveInMessage(_hwi: u64, _msg: u32, _dw1: u64, _dw2: u64) -> u32 { MMSYSERR_NOTSUPPORTED }
+fn waveInOpen(_out: u64, _id: u32, _fmt: u64, _cb: u64, _inst: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn waveOutMessage(_hwo: u64, _msg: u32, _dw1: u64, _dw2: u64) -> u32 { MMSYSERR_NOTSUPPORTED }
+}
+
+pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
+    Some(match api {
+        // kernel32
+        ExtendedWin32Api::CreateJobObjectA => CreateJobObjectA as *const (),
+        ExtendedWin32Api::DebugActiveProcess => DebugActiveProcess as *const (),
+        ExtendedWin32Api::DebugActiveProcessStop => DebugActiveProcessStop as *const (),
+        ExtendedWin32Api::DeleteFileTransactedW => DeleteFileTransactedW as *const (),
+        ExtendedWin32Api::EnumResourceNamesW => EnumResourceNamesW as *const (),
+        ExtendedWin32Api::FoldStringW => FoldStringW as *const (),
+        ExtendedWin32Api::GetBinaryTypeW => GetBinaryTypeW as *const (),
+        ExtendedWin32Api::GetDriveTypeA => GetDriveTypeA as *const (),
+        ExtendedWin32Api::GetLogicalDriveStringsA => GetLogicalDriveStringsA as *const (),
+        ExtendedWin32Api::GetPrivateProfileStringA => GetPrivateProfileStringA as *const (),
+        ExtendedWin32Api::GetPrivateProfileStringW => GetPrivateProfileStringW as *const (),
+        ExtendedWin32Api::GetTempFileNameA => GetTempFileNameA as *const (),
+        ExtendedWin32Api::GetVolumeNameForVolumeMountPointW => GetVolumeNameForVolumeMountPointW as *const (),
+        ExtendedWin32Api::IsBadWritePtr => IsBadWritePtr as *const (),
+        ExtendedWin32Api::Module32First => Module32First as *const (),
+        ExtendedWin32Api::Module32Next => Module32Next as *const (),
+        ExtendedWin32Api::MoveFileTransactedW => MoveFileTransactedW as *const (),
+        ExtendedWin32Api::MulDiv => MulDiv as *const (),
+        ExtendedWin32Api::ReplaceFileW => ReplaceFileW as *const (),
+        ExtendedWin32Api::SetFileAttributesA => SetFileAttributesA as *const (),
+        ExtendedWin32Api::SetSystemPowerState => SetSystemPowerState as *const (),
+        // advapi32 / shlwapi registry + service/token
+        ExtendedWin32Api::RegCreateKeyA => crate::win64_registry::RegCreateKeyA as *const (),
+        ExtendedWin32Api::RegDeleteValueA => crate::win64_registry::RegDeleteValueA as *const (),
+        ExtendedWin32Api::RegDeleteTreeA => crate::win64_registry::RegDeleteTreeA as *const (),
+        ExtendedWin32Api::SHDeleteKeyA => crate::win64_registry::SHDeleteKeyA as *const (),
+        ExtendedWin32Api::CloseEventLog => CloseEventLog as *const (),
+        ExtendedWin32Api::CreateProcessAsUserW => CreateProcessAsUserW as *const (),
+        ExtendedWin32Api::DuplicateTokenEx => DuplicateTokenEx as *const (),
+        ExtendedWin32Api::IsValidSid => IsValidSid as *const (),
+        ExtendedWin32Api::OpenEventLogA => OpenEventLogA as *const (),
+        ExtendedWin32Api::QueryServiceConfigW => QueryServiceConfigW as *const (),
+        ExtendedWin32Api::QueryServiceStatusEx => QueryServiceStatusEx as *const (),
+        ExtendedWin32Api::ReadEventLogW => ReadEventLogW as *const (),
+        ExtendedWin32Api::StartServiceW => StartServiceW as *const (),
+        ExtendedWin32Api::CompleteAuthToken => CompleteAuthToken as *const (),
+        ExtendedWin32Api::CertCreateCertificateContext => CertCreateCertificateContext as *const (),
+        ExtendedWin32Api::CertDuplicateCertificateContext => CertDuplicateCertificateContext as *const (),
+        ExtendedWin32Api::CertFreeCertificateContext => CertFreeCertificateContext as *const (),
+        ExtendedWin32Api::CertOpenStore => CertOpenStore as *const (),
+        ExtendedWin32Api::CertCloseStore => CertCloseStore as *const (),
+        ExtendedWin32Api::CertAddCertificateContextToStore => CertAddCertificateContextToStore as *const (),
+        ExtendedWin32Api::CertEnumCertificatesInStore => CertEnumCertificatesInStore as *const (),
+        ExtendedWin32Api::CertGetCertificateChain => CertGetCertificateChain as *const (),
+        ExtendedWin32Api::CertFreeCertificateChain => CertFreeCertificateChain as *const (),
+        ExtendedWin32Api::RtlGetUnloadEventTraceEx => RtlGetUnloadEventTraceEx as *const (),
+        // shell32 / oleaut32 / comctl32 / imagehlp / iphlpapi / setupapi
+        ExtendedWin32Api::IsUserAnAdmin => IsUserAnAdmin as *const (),
+        ExtendedWin32Api::DragAcceptFiles => DragAcceptFiles as *const (),
+        ExtendedWin32Api::DragFinish => DragFinish as *const (),
+        ExtendedWin32Api::ExtractIconExA => ExtractIconExA as *const (),
+        ExtendedWin32Api::SHGetMalloc => SHGetMalloc as *const (),
+        ExtendedWin32Api::ShellExecuteExA => ShellExecuteExA as *const (),
+        ExtendedWin32Api::VariantCopy => VariantCopy as *const (),
+        ExtendedWin32Api::VariantChangeType => VariantChangeType as *const (),
+        ExtendedWin32Api::SysStringByteLen => SysStringByteLen as *const (),
+        ExtendedWin32Api::InitCommonControlsEx => InitCommonControlsEx as *const (),
+        ExtendedWin32Api::ImageAddCertificate => ImageAddCertificate as *const (),
+        ExtendedWin32Api::ImageEnumerateCertificates => ImageEnumerateCertificates as *const (),
+        ExtendedWin32Api::ImageRemoveCertificate => ImageRemoveCertificate as *const (),
+        ExtendedWin32Api::ConvertInterfaceGuidToLuid => ConvertInterfaceGuidToLuid as *const (),
+        ExtendedWin32Api::GetBestInterface => GetBestInterface as *const (),
+        ExtendedWin32Api::GetExtendedTcpTable => GetExtendedTcpTable as *const (),
+        ExtendedWin32Api::GetIfEntry2 => GetIfEntry2 as *const (),
+        ExtendedWin32Api::NotifyAddrChange => NotifyAddrChange as *const (),
+        ExtendedWin32Api::CM_Locate_DevNodeA => CM_Locate_DevNodeA as *const (),
+        ExtendedWin32Api::SetupDiClassGuidsFromNameA => SetupDiClassGuidsFromNameA as *const (),
+        ExtendedWin32Api::SetupDiGetDeviceInstanceIdA => SetupDiGetDeviceInstanceIdA as *const (),
+        ExtendedWin32Api::SetupDiGetDeviceRegistryPropertyA => SetupDiGetDeviceRegistryPropertyA as *const (),
+        // user32
+        ExtendedWin32Api::AllowSetForegroundWindow => AllowSetForegroundWindow as *const (),
+        ExtendedWin32Api::AttachThreadInput => AttachThreadInput as *const (),
+        ExtendedWin32Api::ChangeDisplaySettingsExA => ChangeDisplaySettingsExA as *const (),
+        ExtendedWin32Api::CheckMenuItem => CheckMenuItem as *const (),
+        ExtendedWin32Api::CreateDialogIndirectParamA => CreateDialogIndirectParamA as *const (),
+        ExtendedWin32Api::CreateIconFromResource => CreateIconFromResource as *const (),
+        ExtendedWin32Api::CreateIconFromResourceEx => CreateIconFromResourceEx as *const (),
+        ExtendedWin32Api::CreatePopupMenu => CreatePopupMenu as *const (),
+        ExtendedWin32Api::DeleteMenu => DeleteMenu as *const (),
+        ExtendedWin32Api::DestroyCursor => DestroyCursor as *const (),
+        ExtendedWin32Api::DestroyMenu => DestroyMenu as *const (),
+        ExtendedWin32Api::DialogBoxIndirectParamA => DialogBoxIndirectParamA as *const (),
+        ExtendedWin32Api::DialogBoxIndirectParamW => DialogBoxIndirectParamW as *const (),
+        ExtendedWin32Api::DialogBoxParamA => DialogBoxParamA as *const (),
+        ExtendedWin32Api::DisplayConfigSetDeviceInfo => DisplayConfigSetDeviceInfo as *const (),
+        ExtendedWin32Api::DrawTextW => DrawTextW as *const (),
+        ExtendedWin32Api::EnableMenuItem => EnableMenuItem as *const (),
+        ExtendedWin32Api::EndDialog => EndDialog as *const (),
+        ExtendedWin32Api::EnumClipboardFormats => EnumClipboardFormats as *const (),
+        ExtendedWin32Api::EnumDesktopWindows => EnumDesktopWindows as *const (),
+        ExtendedWin32Api::ExitWindowsEx => ExitWindowsEx as *const (),
+        ExtendedWin32Api::GetClassInfoExW => GetClassInfoExW as *const (),
+        ExtendedWin32Api::GetClassLongPtrA => GetClassLongPtrA as *const (),
+        ExtendedWin32Api::GetClassNameA => GetClassNameA as *const (),
+        ExtendedWin32Api::GetClipCursor => GetClipCursor as *const (),
+        ExtendedWin32Api::GetClipboardFormatNameA => GetClipboardFormatNameA as *const (),
+        ExtendedWin32Api::GetDlgItemInt => GetDlgItemInt as *const (),
+        ExtendedWin32Api::GetMenuItemInfoW => GetMenuItemInfoW as *const (),
+        ExtendedWin32Api::GetRawInputBuffer => GetRawInputBuffer as *const (),
+        ExtendedWin32Api::GetShellWindow => GetShellWindow as *const (),
+        ExtendedWin32Api::GetWindowInfo => GetWindowInfo as *const (),
+        ExtendedWin32Api::GetWindowTextLengthA => GetWindowTextLengthA as *const (),
+        ExtendedWin32Api::InitializeTouchInjection => InitializeTouchInjection as *const (),
+        ExtendedWin32Api::InjectTouchInput => InjectTouchInput as *const (),
+        ExtendedWin32Api::InsertMenuW => InsertMenuW as *const (),
+        ExtendedWin32Api::IsProcessDPIAware => IsProcessDPIAware as *const (),
+        ExtendedWin32Api::IsWindowUnicode => IsWindowUnicode as *const (),
+        ExtendedWin32Api::IsZoomed => IsZoomed as *const (),
+        ExtendedWin32Api::MapDialogRect => MapDialogRect as *const (),
+        ExtendedWin32Api::MapVirtualKeyA => MapVirtualKeyA as *const (),
+        ExtendedWin32Api::MapVirtualKeyExA => MapVirtualKeyExA as *const (),
+        ExtendedWin32Api::OpenDesktopA => OpenDesktopA as *const (),
+        ExtendedWin32Api::PostThreadMessageA => PostThreadMessageA as *const (),
+        ExtendedWin32Api::PostThreadMessageW => PostThreadMessageW as *const (),
+        ExtendedWin32Api::RegisterWindowMessageA => RegisterWindowMessageA as *const (),
+        ExtendedWin32Api::SendMessageA => SendMessageA as *const (),
+        ExtendedWin32Api::SendMessageTimeoutA => SendMessageTimeoutA as *const (),
+        ExtendedWin32Api::SendNotifyMessageA => SendNotifyMessageA as *const (),
+        ExtendedWin32Api::SetActiveWindow => SetActiveWindow as *const (),
+        ExtendedWin32Api::SetClassLongPtrA => SetClassLongPtrA as *const (),
+        ExtendedWin32Api::SetDlgItemInt => SetDlgItemInt as *const (),
+        ExtendedWin32Api::SetDlgItemTextA => SetDlgItemTextA as *const (),
+        ExtendedWin32Api::SetLayeredWindowAttributes => SetLayeredWindowAttributes as *const (),
+        ExtendedWin32Api::SetWindowRgn => SetWindowRgn as *const (),
+        ExtendedWin32Api::ToUnicode => ToUnicode as *const (),
+        ExtendedWin32Api::UnionRect => UnionRect as *const (),
+        ExtendedWin32Api::VkKeyScanExA => VkKeyScanExA as *const (),
+        ExtendedWin32Api::keybd_event => keybd_event as *const (),
+        // gdi32
+        ExtendedWin32Api::AddFontMemResourceEx => AddFontMemResourceEx as *const (),
+        ExtendedWin32Api::CombineRgn => CombineRgn as *const (),
+        ExtendedWin32Api::CreateFontW => CreateFontW as *const (),
+        ExtendedWin32Api::DescribePixelFormat => DescribePixelFormat as *const (),
+        ExtendedWin32Api::GetBitmapBits => GetBitmapBits as *const (),
+        ExtendedWin32Api::GetPixelFormat => GetPixelFormat as *const (),
+        ExtendedWin32Api::GetTextExtentPoint32A => GetTextExtentPoint32A as *const (),
+        ExtendedWin32Api::GetTextExtentPoint32W => GetTextExtentPoint32W as *const (),
+        ExtendedWin32Api::RemoveFontMemResourceEx => RemoveFontMemResourceEx as *const (),
+        ExtendedWin32Api::TextOutW => TextOutW as *const (),
+        // imm32
+        ExtendedWin32Api::ImmGetCandidateListW => ImmGetCandidateListW as *const (),
+        ExtendedWin32Api::ImmGetIMEFileNameA => ImmGetIMEFileNameA as *const (),
+        ExtendedWin32Api::ImmSetCompositionStringW => ImmSetCompositionStringW as *const (),
+        // winmm
+        ExtendedWin32Api::mixerClose => mixerClose as *const (),
+        ExtendedWin32Api::mixerGetControlDetailsA => mixerGetControlDetailsA as *const (),
+        ExtendedWin32Api::mixerGetDevCapsA => mixerGetDevCapsA as *const (),
+        ExtendedWin32Api::mixerGetID => mixerGetID as *const (),
+        ExtendedWin32Api::mixerGetLineControlsA => mixerGetLineControlsA as *const (),
+        ExtendedWin32Api::mixerGetLineInfoA => mixerGetLineInfoA as *const (),
+        ExtendedWin32Api::mixerOpen => mixerOpen as *const (),
+        ExtendedWin32Api::mixerSetControlDetails => mixerSetControlDetails as *const (),
+        ExtendedWin32Api::waveInClose => waveInClose as *const (),
+        ExtendedWin32Api::waveInMessage => waveInMessage as *const (),
+        ExtendedWin32Api::waveInOpen => waveInOpen as *const (),
+        ExtendedWin32Api::waveOutMessage => waveOutMessage as *const (),
+        _ => return crate::win64_gui_compat::resolve(api),
+    })
+}

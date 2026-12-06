@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use aluminos_win64::abi::{Win32Api, is_vulkan_dll};
-use aluminos_win64::cp2077_abi::{Cp2077Api, is_cp2077_builtin_dll};
-use aluminos_win64::geekbench_abi::{GeekbenchApi, is_geekbench_builtin_dll};
+use aluminos_win64::extended_abi::{ExtendedWin32Api, is_cp2077_builtin_dll};
+use aluminos_win64::system_abi::{SystemWin32Api, is_geekbench_builtin_dll};
 use aluminos_win64::winhttp::{
     ERROR_INVALID_HANDLE, ERROR_WINHTTP_HEADER_NOT_FOUND, ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
     ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, ERROR_WINHTTP_INVALID_URL,
@@ -511,15 +511,15 @@ fn all_geekbench7_non_crt_imports_and_ordinals_resolve() {
         for &name in names {
             total += 1;
             let resolved = Win32Api::lookup(dll, name).is_some()
-                || Cp2077Api::lookup(dll, name).is_some()
-                || GeekbenchApi::lookup(dll, name).is_some()
+                || ExtendedWin32Api::lookup(dll, name).is_some()
+                || SystemWin32Api::lookup(dll, name).is_some()
                 || is_kernel_extra(dll, name);
             assert!(resolved, "missing Geekbench 7 named import {dll}!{name}");
         }
         for &ordinal in ordinals {
             total += 1;
             assert!(
-                Cp2077Api::lookup_ordinal(dll, ordinal).is_some(),
+                ExtendedWin32Api::lookup_ordinal(dll, ordinal).is_some(),
                 "missing Geekbench 7 ordinal import {dll}!#{ordinal}"
             );
         }
@@ -592,14 +592,14 @@ fn all_geekbench7_companion_dll_imports_resolve() {
         for &name in names {
             total += 1;
             let resolved = Win32Api::lookup(dll, name).is_some()
-                || Cp2077Api::lookup(dll, name).is_some()
-                || GeekbenchApi::lookup(dll, name).is_some();
+                || ExtendedWin32Api::lookup(dll, name).is_some()
+                || SystemWin32Api::lookup(dll, name).is_some();
             assert!(resolved, "missing Geekbench 7 companion import {dll}!{name}");
         }
         for &ordinal in ordinals {
             total += 1;
             assert!(
-                Cp2077Api::lookup_ordinal(dll, ordinal).is_some(),
+                ExtendedWin32Api::lookup_ordinal(dll, ordinal).is_some(),
                 "missing Geekbench 7 companion ordinal {dll}!#{ordinal}"
             );
         }
@@ -628,7 +628,7 @@ fn geekbench_dynamic_lookups_and_builtin_dlls_resolve() {
         ("winhttp.dll", "WinHttpCrackUrl"),
     ] {
         assert!(
-            GeekbenchApi::lookup(dll, name).is_some(),
+            SystemWin32Api::lookup(dll, name).is_some(),
             "missing dynamic Geekbench lookup {dll}!{name}"
         );
     }

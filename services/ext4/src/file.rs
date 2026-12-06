@@ -28,7 +28,7 @@ impl<D:BlockDevice> InspectFile<D> {
         if inode.mode&0xf000!=if directory{0x4000}else{0x8000}||inode.flags&0x80000==0||directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||depth>5{return Err(Error::Unsupported)}
         if directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
         let number=inode.number;let context=Some((inode.seed,inode.flags));
-        let reader=Reading{device,inode,ranges,root_depth:depth,depth,parent:0,logical:0,limit:1u64<<32,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()};
+        let reader=Reading{device,inode,ranges,root_depth:depth,depth,parent:0,logical:0,limit:1u64<<32,pending:None,data_pipeline:Vec::new(),last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()};
         Ok(Self{state:State::Reading(reader),number,superblock:superblock.into(),directory,context,owned:None})
     }
     pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new().into(),directory:false,context:None,owned:None})}
@@ -134,7 +134,7 @@ impl<D:BlockDevice> InspectFile<D> {
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let (device,superblock)=op.into_parts();
                     if self.superblock.is_empty(){self.superblock=superblock.into();}
-                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,data_pipeline:Vec::new(),last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
@@ -168,14 +168,22 @@ impl<D:BlockDevice> InspectFile<D> {
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Pending {Node(u64),Data(u64,u32)}
+struct PipelineChunk {
+    block: u64,
+    blocks: u32,
+    data: Option<ReadBuffer>,
+}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
-    pending:Option<Pending>,last_data:Option<u64>,full_blocks:bool,batch_blocks:u32,cache:Vec<(u64,ReadBuffer)>,
+    pending:Option<Pending>,data_pipeline:Vec<PipelineChunk>,last_data:Option<u64>,full_blocks:bool,batch_blocks:u32,cache:Vec<(u64,ReadBuffer)>,
     limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,journal_map:Vec<(u64,u64,u64)>,
 }
 impl<D:BlockDevice> Reading<D> {
     fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
-        if u64::from(self.logical)*4096>=self.inode.size || self.pending.is_none(){
+        if u64::from(self.logical)*4096>=self.inode.size
+            || (self.pending.is_none() && self.data_pipeline.is_empty())
+            || self.data_pipeline.first().is_some_and(|c| c.data.is_some())
+        {
             return Ok(crate::ProgressState::Ready)
         }
         crate::prepare_device_progress(&mut self.device)
@@ -191,19 +199,42 @@ impl<D:BlockDevice> Reading<D> {
     fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         // A submitted read may already be in the block cache. Advance its
         // completion without forcing a scheduler turn, but never poll an
-        // unchanged pending operation twice. Five extent levels plus data
-        // bound the work; a returned chunk still yields to the caller.
-        for _ in 0..7 {
-            let before=(self.pending,self.depth,self.logical);
+        // unchanged pending operation twice.
+        for _ in 0..16 {
+            let ready_chunks = self.data_pipeline.iter().filter(|c| c.data.is_some()).count();
+            let before=(self.pending,self.data_pipeline.len(),ready_chunks,self.depth,self.logical);
             let result=self.advance()?;
             if result.is_some() {return Ok(result)}
-            if before==(self.pending,self.depth,self.logical) {return Ok(None)}
+            let ready_after = self.data_pipeline.iter().filter(|c| c.data.is_some()).count();
+            if before==(self.pending,self.data_pipeline.len(),ready_after,self.depth,self.logical) {return Ok(None)}
         }
         Ok(None)
     }
     fn advance(&mut self)->Result<Option<FileEvent>,Error> {
         let offset=u64::from(self.logical)*4096;
         if offset>=self.inode.size {return Ok(Some(FileEvent::End));}
+        if !self.data_pipeline.is_empty() {
+            if self.data_pipeline[0].data.is_none() {
+                let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
+                let Completion::Read {sector,data}=done else {return Err(Error::Corrupt);};
+                let Some(slot)=self.data_pipeline.iter_mut().find(|c| c.data.is_none() && c.block*8 == sector) else {
+                    return Err(Error::Corrupt);
+                };
+                if data.len()!=slot.blocks as usize*4096 {return Err(Error::Corrupt);}
+                slot.data=Some(data);
+            }
+            if self.data_pipeline[0].data.is_some() {
+                let chunk=self.data_pipeline.remove(0);
+                let mut data=chunk.data.unwrap();
+                self.last_data=Some(chunk.block);
+                if !self.full_blocks {data.truncate((self.inode.size-offset).min(u64::from(chunk.blocks)*4096) as usize);}
+                self.logical=self.logical.checked_add(chunk.blocks).ok_or(Error::Corrupt)?;
+                self.depth=self.root_depth;self.parent=0;
+                self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
+                return Ok(Some(FileEvent::Chunk{offset,bytes:data}));
+            }
+            return Ok(None);
+        }
         if let Some(pending)=self.pending {
             let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
             let (block,blocks)=match pending {Pending::Node(b)=>(b,1),Pending::Data(b,n)=>(b,n)};
@@ -267,9 +298,36 @@ impl<D:BlockDevice> Reading<D> {
                 let extent_end=out[1].checked_add(out[2]).ok_or(Error::Corrupt)?;
                 let remaining=extent_end.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?;
                 let file_blocks=self.inode.size.div_ceil(4096)-u64::from(self.logical);
-                let blocks=remaining.min(file_blocks).min(u64::from(self.batch_blocks))
-                    .min(u64::from(self.device.max_transfer_sectors()/8)).min((MAX_READ_BYTES/4096) as u64);
-                if blocks==0 {return Err(Error::Corrupt);}
+                let total_blocks=remaining.min(file_blocks).min(u64::from(self.batch_blocks))
+                    .min((MAX_READ_BYTES/4096) as u64);
+                let max_xfer=u64::from(self.device.max_transfer_sectors()/8);
+                if total_blocks==0||max_xfer==0 {return Err(Error::Corrupt);}
+                let read_qd=self.device.read_queue_depth().min(16);
+                if total_blocks>max_xfer && read_qd>1 {
+                    let mut issued=0u64;
+                    let mut submitted=0usize;
+                    while issued<total_blocks && submitted<read_qd {
+                        let chunk=(total_blocks-issued).min(max_xfer) as u32;
+                        let phys=out[0].checked_add(issued).ok_or(Error::Corrupt)?;
+                        let sectors=u32::try_from(u64::from(chunk)*8).map_err(|_|Error::Corrupt)?;
+                        match self.device.try_read(phys*8,sectors) {
+                            Ok(())=>{
+                                if self.data_pipeline.try_reserve(1).is_err() {
+                                    // Preserve already-submitted chunks; wait for completion.
+                                    if submitted==0 {return Err(Error::Io(aluminos_block::Error::Resources));}
+                                    break;
+                                }
+                                self.data_pipeline.push(PipelineChunk{block:phys,blocks:chunk,data:None});
+                                issued+=u64::from(chunk);
+                                submitted+=1;
+                            }
+                            Err(aluminos_block::Error::Busy) if submitted>0 => break,
+                            Err(e)=>return Err(Error::Io(e)),
+                        }
+                    }
+                    return Ok(None);
+                }
+                let blocks=total_blocks.min(max_xfer);
                 let sectors=u32::try_from(blocks*8).map_err(|_|Error::Corrupt)?;
                 self.device.try_read(out[0]*8,sectors).map_err(Error::Io)?;
                 self.pending=Some(Pending::Data(out[0],blocks as u32));Ok(None)
@@ -305,28 +363,62 @@ pub(crate) struct ActiveRing {
 /// Owns the original dirty metadata and device. This is not a clean volume or
 /// permission to write replay output; recovery must retain this ownership.
 pub struct JournalImage<D:BlockDevice> {
-    pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
+    pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) disk_superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
+    pub(crate) compound_tx:bool,pub(crate) pending_tx:Vec<crate::journal::JournalBlock>,pub(crate) pending_ts:(u64,u32),pub(crate) pending_has_freed:bool,
 }
 // A session temporarily lends its sole device to a read operation while
 // retaining authenticated journal state. Neither half is publicly constructible.
 pub(crate) struct JournalLease {
-    pub(crate) superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
+    pub(crate) superblock:Vec<u8>,pub(crate) disk_superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
+    pub(crate) compound_tx:bool,pub(crate) pending_tx:Vec<crate::journal::JournalBlock>,pub(crate) pending_ts:(u64,u32),pub(crate) pending_has_freed:bool,
 }
 impl JournalLease {
     pub(crate) fn bind<D:BlockDevice>(self,device:D)->crate::DirtyCheckpoint<D>{
-        crate::DirtyCheckpoint{image:JournalImage{device,superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks}}
+        crate::DirtyCheckpoint{image:JournalImage{device,superblock:self.superblock,disk_superblock:self.disk_superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks,compound_tx:self.compound_tx,pending_tx:self.pending_tx,pending_ts:self.pending_ts,pending_has_freed:self.pending_has_freed}}
+    }
+    pub(crate) fn has_pending_tx(&self)->bool{!self.pending_tx.is_empty()}
+    pub(crate) fn pending_tx_len(&self)->usize{self.pending_tx.len()}
+    pub(crate) fn ring_needs_checkpoint(&self)->bool {
+        let Some(ring)=self.active_ring else {return false;};
+        let span=self.parameters[1].saturating_sub(self.parameters[2]);
+        ring.used_blocks.saturating_add(242)>span.saturating_mul(3)/4 || self.journaled_blocks.len()>1024
     }
 }
 impl<D:BlockDevice> JournalImage<D> {
     pub(crate) fn lease(self)->(D,JournalLease){
-        (self.device,JournalLease{superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks})
+        (self.device,JournalLease{superblock:self.superblock,disk_superblock:self.disk_superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks,compound_tx:self.compound_tx,pending_tx:self.pending_tx,pending_ts:self.pending_ts,pending_has_freed:self.pending_has_freed})
+    }
+    pub(crate) fn can_merge_pending(&self,blocks:&[crate::journal::JournalBlock])->bool {
+        let mut extra=0usize;
+        for b in blocks {
+            if !self.pending_tx.iter().any(|p|p.block==b.block) {
+                extra+=1;
+            }
+        }
+        self.pending_tx.len()+extra<=240
+    }
+    pub(crate) fn merge_pending(&mut self,blocks:&[crate::journal::JournalBlock],seconds:u64,nanos:u32)->Result<(),Error> {
+        for b in blocks {
+            if let Some(existing)=self.pending_tx.iter_mut().find(|p|p.block==b.block) {
+                existing.bytes=b.bytes;
+            } else {
+                if self.pending_tx.len()>=240{return Err(Error::Unsupported);}
+                self.pending_tx.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                self.pending_tx.push(crate::journal::JournalBlock{block:b.block,bytes:b.bytes});
+            }
+            if !self.journaled_blocks.contains(&b.block) && self.journaled_blocks.try_reserve(1).is_ok() {
+                self.journaled_blocks.push(b.block);
+            }
+        }
+        self.pending_ts=(seconds,nanos);
+        Ok(())
     }
     /// True when the active journal ring exceeds 75% occupancy (leaving headroom
-    /// for a maximum 66-block transaction) and should flush home writes + advance tail.
+    /// for a maximum 242-block transaction) and should flush home writes + advance tail.
     pub(crate) fn ring_needs_checkpoint(&self)->bool {
         let Some(ring)=self.active_ring else {return false;};
         let span=self.parameters[1].saturating_sub(self.parameters[2]);
-        ring.used_blocks.saturating_add(66)>span.saturating_mul(3)/4 || self.journaled_blocks.len()>256
+        ring.used_blocks.saturating_add(242)>span.saturating_mul(3)/4 || self.journaled_blocks.len()>1024
     }
     pub fn bytes(&self)->&[u8] {&self.bytes}
     /// filesystem blocks, journal blocks, first, start, sequence, features, seed.
@@ -374,7 +466,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
                     let limit=inode.size/4096;
-                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,data_pipeline:Vec::new(),last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 },
             },
             JournalState::Map(mut reader)=>{
@@ -382,7 +474,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                 let physical=reader.journal_start.ok_or(Error::Corrupt)?;
                 let ranges=reader.ranges.include_journal(&reader.reserved)?;
                 reader.device.try_read(physical*8,8).map_err(Error::Io)?;
-                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved,active_ring:None,journaled_blocks:Vec::new()};
+                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),disk_superblock:Vec::new(),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved,active_ring:None,journaled_blocks:Vec::new(),compound_tx:false,pending_tx:Vec::new(),pending_ts:(0,0),pending_has_freed:false};
                 self.state=JournalState::Read(image,0,physical,8);Ok(None)
             },
             JournalState::Read(mut image,logical,physical,sectors)=>{
@@ -417,8 +509,8 @@ impl<D:BlockDevice> InspectJournal<D> {
 /// Maximum owned read result; independent of the device DMA transfer limit.
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
 /// Maximum single write request size; large writes use data=ordered with
-/// coalesced multi-block data transfers before the metadata journal commit.
-pub const MAX_WRITE_BYTES: usize = 4 * 1024 * 1024;
+/// coalesced multi-block data transfers before a single metadata journal commit.
+pub const MAX_WRITE_BYTES: usize = 64 * 1024 * 1024;
 
 // Reserve the complete block span a single completion may retain, capped by
 // the existing per-read DMA/result limit. Larger cached backing must be copied.
@@ -432,12 +524,16 @@ pub(crate) fn read_capacity(offset:u64,length:usize)->usize {
 /// journal admission, or whole-file copy is repeated for successive reads.
 /// The device remains owned until close/drop; write sharing is not enabled.
 pub struct ReadHandle<D:BlockDevice> {reader:Reading<D>,request:Option<ReadRequest>,failed:bool}
-struct ReadRequest {offset:u64,length:usize,capacity:usize,bytes:Vec<u8>}
+struct ReadRequest {offset:u64,length:usize,capacity:usize,done:usize,discard:bool,bytes:Vec<u8>}
 impl<D:BlockDevice> ReadHandle<D> {
     /// Arm only a real outstanding read; chunk assembly needs a software turn.
     pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
         if self.failed || self.request.is_none(){return Err(Error::State)}
-        if self.reader.pending.is_none(){return Ok(true)}
+        if (self.reader.pending.is_none() && self.reader.data_pipeline.is_empty())
+            || self.reader.data_pipeline.first().is_some_and(|c| c.data.is_some())
+        {
+            return Ok(true)
+        }
         self.reader.device.prepare_wait().map_err(Error::Io)
     }
     pub fn inode_number(&self)->u32 {self.reader.inode.number}
@@ -447,6 +543,14 @@ impl<D:BlockDevice> ReadHandle<D> {
     /// Busy/oversized requests preserve the
     /// current operation. No submitted DMA buffer is borrowed from a caller.
     pub fn read_at(&mut self,offset:u64,length:usize)->Result<(),Error> {
+        self.start_read(offset,length,false)
+    }
+    /// Speculative readahead into the underlying block cache without allocating
+    /// or copying an owned response buffer.
+    pub(crate) fn prefetch_at(&mut self,offset:u64,length:usize)->Result<(),Error> {
+        self.start_read(offset,length,true)
+    }
+    fn start_read(&mut self,offset:u64,length:usize,discard:bool)->Result<(),Error> {
         if self.failed || self.request.is_some(){return Err(Error::State);}
         if length>MAX_READ_BYTES {return Err(Error::Unsupported);}
         let capacity=read_capacity(offset,length);
@@ -456,7 +560,7 @@ impl<D:BlockDevice> ReadHandle<D> {
             self.reader.logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
             self.reader.depth=self.reader.root_depth;self.reader.parent=0;self.reader.limit=1u64<<32;
         }
-        self.request=Some(ReadRequest{offset,length,capacity,bytes});Ok(())
+        self.request=Some(ReadRequest{offset,length,capacity,done:0,discard,bytes});Ok(())
     }
     pub fn poll_read(&mut self)->Result<Option<ReadBuffer>,Error> {
         if self.failed{return Err(Error::State);}
@@ -467,7 +571,7 @@ impl<D:BlockDevice> ReadHandle<D> {
     }
     fn step_read(&mut self)->Result<Option<ReadBuffer>,Error> {
         let request=self.request.as_mut().ok_or(Error::State)?;
-        if request.bytes.len()==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes.into()));}
+        if request.done==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes.into()));}
         let end=request.offset.checked_add(request.length as u64).ok_or(Error::Corrupt)?;
         let unread=end.checked_sub(u64::from(self.reader.logical)*4096).ok_or(Error::Corrupt)?;
         self.reader.batch_blocks=if self.reader.inode.mode&0xf000==0x8000 {unread.div_ceil(4096).min((MAX_READ_BYTES/4096) as u64) as u32} else {1};
@@ -475,15 +579,24 @@ impl<D:BlockDevice> ReadHandle<D> {
             None=>Ok(None),
             Some(FileEvent::End)=>Err(Error::Corrupt),
             Some(FileEvent::Chunk{offset,bytes})=>{
-                let wanted=request.offset.checked_add(request.bytes.len() as u64).ok_or(Error::Corrupt)?;
+                let wanted=request.offset.checked_add(request.done as u64).ok_or(Error::Corrupt)?;
                 let start=usize::try_from(wanted.checked_sub(offset).ok_or(Error::Corrupt)?).map_err(|_|Error::Corrupt)?;
                 if start>=bytes.len(){return Err(Error::Corrupt);}
-                let count=(bytes.len()-start).min(request.length-request.bytes.len());
+                let count=(bytes.len()-start).min(request.length-request.done);
+                if request.discard {
+                    request.done+=count;
+                    return if request.done==request.length {
+                        self.request.take();
+                        Ok(Some(Vec::new().into()))
+                    } else {
+                        Ok(None)
+                    };
+                }
                 // A single immutable completion often covers the entire request.
                 // Transfer its owned/shared view instead of allocating and copying a
                 // second response. Retained capacity must fit the request
                 // backing-capacity charge; larger cached slices keep the copy path.
-                if request.bytes.is_empty() && count==request.length && bytes.capacity()<=request.capacity {
+                if request.done==0 && count==request.length && bytes.capacity()<=request.capacity {
                     let bytes=bytes.view(start..start+count).map_err(Error::Io)?;
                     self.request.take();
                     return Ok(Some(bytes));
@@ -492,7 +605,8 @@ impl<D:BlockDevice> ReadHandle<D> {
                     .map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
                 if request.bytes.capacity()>request.length{return Err(Error::Io(aluminos_block::Error::Resources));}
                 request.bytes.extend_from_slice(&bytes[start..start+count]);
-                if request.bytes.len()==request.length {Ok(Some(self.request.take().ok_or(Error::State)?.bytes.into()))} else {Ok(None)}
+                request.done=request.bytes.len();
+                if request.done==request.length {Ok(Some(self.request.take().ok_or(Error::State)?.bytes.into()))} else {Ok(None)}
             },
         }
     }

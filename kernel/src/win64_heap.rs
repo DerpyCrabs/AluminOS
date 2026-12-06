@@ -560,6 +560,66 @@ impl SlabState {
     }
 
     #[inline]
+    fn realloc_slot(
+        &self,
+        cache: &mut TebCache,
+        cpu: usize,
+        tid: u32,
+        ptr_val: u64,
+        new_size: usize,
+        zero: bool,
+    ) -> Option<u64> {
+        if ptr_val == 0 || (ptr_val & 15) != 0 {
+            return None;
+        }
+        let chunk_base = ptr_val & !((CHUNK_BYTES as u64) - 1);
+        let chunk_idx = self.find_chunk(chunk_base)?;
+        let sub_idx = ((ptr_val - chunk_base) >> SUBPAGE_SHIFT) as usize;
+        let packed = self.meta[chunk_idx].subpages[sub_idx].load(Ordering::Acquire);
+        if (packed & 1) == 0 {
+            return None;
+        }
+        let (old_class, owner_cpu, owner_tid) = unpack_subpage(packed);
+        if old_class >= NUM_CLASSES || owner_cpu >= NUM_CPUS {
+            return None;
+        }
+        if old_class > CLASS_16K {
+            let align = align_for_class(old_class) as u64;
+            if (ptr_val & (align - 1)) != 0 {
+                return None;
+            }
+        }
+        let old_cap = CLASS_SIZES[old_class];
+        let want = new_size.max(1);
+        if !zero && want <= old_cap {
+            return Some(ptr_val);
+        }
+        let new_class = class_for_size(want)?;
+        let (fresh, from_freelist) = self.try_alloc_teb(cache, cpu, tid, new_class)?;
+        let copy_len = old_cap.min(new_size);
+        // SAFETY: `ptr_val` is exclusively owned for `old_cap` bytes and `fresh`
+        // is a disjoint freshly allocated slot of at least `want` bytes;
+        // pushing `ptr_val` back onto the thread's own freelist is single-owner.
+        unsafe {
+            if copy_len > 0 {
+                ptr::copy_nonoverlapping(ptr_val as *const u8, fresh, copy_len);
+            }
+            if zero && from_freelist && want > copy_len {
+                ptr::write_bytes(fresh.add(copy_len), 0, want - copy_len);
+            }
+            if owner_tid == tid && tid != 0 {
+                let head = cache.free_heads[old_class] as *mut u8;
+                *(ptr_val as *mut *mut u8) = head;
+                cache.free_heads[old_class] = ptr_val;
+            } else {
+                let slot = ptr_val as *mut u8;
+                self.push_remote_list(owner_cpu, old_class, slot, slot);
+            }
+        }
+        Some(fresh as u64)
+    }
+
+    #[inline]
     fn try_realloc_in_place(&self, ptr_val: u64, new_size: usize, zero: bool) -> Option<u64> {
         if zero {
             return None;
@@ -624,6 +684,18 @@ fn refill_chunk(
     Some((base, split))
 }
 
+#[cfg(not(test))]
+#[inline]
+fn teb_heap_parts(teb_va: u64) -> (usize, u32, &'static mut TebCache) {
+    // SAFETY: `teb_va` is the current thread's exclusively owned `Teb`.
+    unsafe {
+        let cpu = ((teb_va + TEB_HOME_CPU_OFFSET) as *const u32).read() as usize;
+        let tid = ((teb_va + TEB_TID_OFFSET) as *const u64).read() as u32;
+        let cache = &mut *((teb_va + TEB_HEAP_CACHE_OFFSET) as *mut TebCache);
+        (cpu, tid, cache)
+    }
+}
+
 /// Zero-`cli`, zero-`with_kernel_gs`, zero-atomic thread-local allocation fast path.
 #[cfg(not(test))]
 #[inline]
@@ -632,13 +704,7 @@ pub(crate) fn alloc_teb_fast(teb_va: u64, size: usize, zero: bool) -> Option<u64
         return None;
     }
     let class = class_for_size(size)?;
-    // SAFETY: `teb_va` is the current thread's exclusively owned `Teb`.
-    let (cpu, tid, cache) = unsafe {
-        let cpu = ((teb_va + TEB_HOME_CPU_OFFSET) as *const u32).read() as usize;
-        let tid = ((teb_va + TEB_TID_OFFSET) as *const u64).read() as u32;
-        let cache = &mut *((teb_va + TEB_HEAP_CACHE_OFFSET) as *mut TebCache);
-        (cpu, tid, cache)
-    };
+    let (cpu, tid, cache) = teb_heap_parts(teb_va);
     if cpu >= NUM_CPUS {
         return None;
     }
@@ -648,6 +714,21 @@ pub(crate) fn alloc_teb_fast(teb_va: u64, size: usize, zero: bool) -> Option<u64
         unsafe { ptr::write_bytes(p, 0, size.max(1)) };
     }
     Some(p as u64)
+}
+
+/// Single-lookup thread-local realloc fast path (handles both in-place reuse
+/// and grow+copy+free without redundant chunk hash lookups or `with_kernel_gs`).
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn realloc_teb_fast(teb_va: u64, old_ptr: u64, new_size: usize, zero: bool) -> Option<u64> {
+    if teb_va == 0 || old_ptr == 0 || (old_ptr & 15) != 0 {
+        return None;
+    }
+    let (cpu, tid, cache) = teb_heap_parts(teb_va);
+    if cpu >= NUM_CPUS {
+        return None;
+    }
+    STATE.realloc_slot(cache, cpu, tid, old_ptr, new_size, zero)
 }
 
 /// Slow path under kernel GS: refill a slice from `free_chunks` or a fresh 2 MiB chunk.
@@ -664,13 +745,7 @@ pub(crate) fn alloc_with_teb(
     let align = align_for_class(class);
     let alloc_size = size.max(1);
     if teb_va != 0 {
-        // SAFETY: `teb_va` is the current thread's exclusively owned `Teb`.
-        let (cpu, tid, cache) = unsafe {
-            let cpu = ((teb_va + TEB_HOME_CPU_OFFSET) as *const u32).read() as usize;
-            let tid = ((teb_va + TEB_TID_OFFSET) as *const u64).read() as u32;
-            let cache = &mut *((teb_va + TEB_HEAP_CACHE_OFFSET) as *mut TebCache);
-            (cpu, tid, cache)
-        };
+        let (cpu, tid, cache) = teb_heap_parts(teb_va);
         if cpu < NUM_CPUS {
             for _ in 0..2 {
                 if let Some((p, from_freelist)) = STATE.try_alloc_teb(cache, cpu, tid, class) {
@@ -728,12 +803,7 @@ pub(crate) fn free_teb_fast(teb_va: u64, ptr_val: u64) -> bool {
     if teb_va == 0 {
         return STATE.free_slot(None, 0, ptr_val);
     }
-    // SAFETY: `teb_va` is the current thread's exclusively owned `Teb`.
-    let (tid, cache) = unsafe {
-        let tid = ((teb_va + TEB_TID_OFFSET) as *const u64).read() as u32;
-        let cache = &mut *((teb_va + TEB_HEAP_CACHE_OFFSET) as *mut TebCache);
-        (tid, cache)
-    };
+    let (_, tid, cache) = teb_heap_parts(teb_va);
     STATE.free_slot(Some(cache), tid, ptr_val)
 }
 
@@ -743,12 +813,7 @@ pub(crate) fn flush_teb(teb_va: u64) {
     if teb_va == 0 {
         return;
     }
-    // SAFETY: `teb_va` belongs to the exiting thread and is exclusively owned here.
-    let (cpu, cache) = unsafe {
-        let cpu = ((teb_va + TEB_HOME_CPU_OFFSET) as *const u32).read() as usize;
-        let cache = &mut *((teb_va + TEB_HEAP_CACHE_OFFSET) as *mut TebCache);
-        (cpu, cache)
-    };
+    let (cpu, _, cache) = teb_heap_parts(teb_va);
     STATE.flush_teb(cache, cpu);
 }
 

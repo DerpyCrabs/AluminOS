@@ -170,13 +170,10 @@ impl WritebackJob {
                     break;
                 }
                 for (offset, buf) in &item.plan.runs {
-                    let mut bytes = alloc::vec::Vec::new();
-                    if bytes.try_reserve_exact(buf.len()).is_err() {
-                        oom = true;
-                        break;
-                    }
-                    bytes.extend_from_slice(buf.as_slice());
-                    runs.push(WriteRun { offset: *offset, bytes });
+                    runs.push(WriteRun {
+                        offset: *offset,
+                        bytes: aluminos_ext4::owner::WriteBytes::Shared(alloc::sync::Arc::clone(buf)),
+                    });
                 }
                 if oom {
                     break;
@@ -416,6 +413,11 @@ impl WritebackJob {
                         self.fb_run_off = next_off;
                     }
                 } else {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: ext4-wb-err action=single ino={} err={:?}",
+                        item.plan.key.inode,
+                        reply.as_ref().err()
+                    ));
                     if item.error.is_none() {
                         item.error = Some(match reply {
                             Err(Error::NoSpace) => aluminos_filesystem::Error::NoSpace,
@@ -538,6 +540,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         let mut wb_job: Option<WritebackJob> = None;
         let mount_id = self.channel.mount_id();
         let mut burst=ReadyBurst::default();
+        let mut published_streak: usize = 0;
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
             // Drive periodic/pressure/shutdown file_cache group writeback inside the owner task.
@@ -548,8 +551,12 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 let mut wb_borrowed = self.worker.borrow_mut();
                 if let Some(worker) = wb_borrowed.as_mut() {
                     if let Some(job) = wb_job.as_mut() {
+                        let had_reply = worker.internal_active();
                         if job.step(worker) {
                             wb_job = None;
+                            blocked_since = None;
+                        } else if had_reply && !worker.internal_active() {
+                            blocked_since = None;
                         }
                     }
                     if wb_job.is_none() && !worker.failed() && !worker.internal_active() {
@@ -590,13 +597,21 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             DIAG_BUSY_NS.fetch_add(step_elapsed, Ordering::Relaxed);
             if published {
                 idle_since = None;
+                blocked_since = None;
                 DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
-                // A woken client must get a turn even if more work is ready.
-                if burst.after_step(ProgressState::Ready,true)==Action::Yield {
-                    blocked_since=None;
+                published_streak += 1;
+                // Drain remote/queued bursts before yielding CPU 0 so a high-rate
+                // metadata or I/O storm from worker CPUs does not context-switch
+                // into unrelated foreground tasks on every single reply.
+                if published_streak >= 32
+                    && burst.after_step(ProgressState::Ready, true) == Action::Yield
+                {
+                    published_streak = 0;
+                    blocked_since = None;
                     self.yields.set(self.yields.get().saturating_add(1));
                     DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
-                    thread.yield_now();continue
+                    thread.yield_now();
+                    continue;
                 }
             }
             let (background, uncheckpointed) = {
@@ -606,7 +621,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 (worker.has_background_work() || wb_job.is_some(), worker.has_uncheckpointed_journal())
             };
             if self.channel.idle()&&!background{
-                burst.reset();blocked_since=None;
+                burst.reset();published_streak = 0;blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
                     // W6: Drain all remaining file_cache dirty inodes in group commits before final journal checkpoint.
                     let started_wb = {
@@ -677,6 +692,27 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     idle_since = None;
                 }
                 DIAG_EXT4_STAGE.store(0, Ordering::Relaxed);
+                // Bounded lock-free 40 us idle spin on `request_epoch` so
+                // sequential bursts from remote CPUs (e.g. create/stat/unlink
+                // loops) avoid paying an MWAIT C-state exit on every RPC.
+                if !stopping() {
+                    let req_before = self.channel.request_epoch();
+                    let spin_until = self.host.now_ns().saturating_add(40_000);
+                    let mut woke_early = false;
+                    while self.host.now_ns() < spin_until {
+                        if self.channel.request_epoch() != req_before
+                            || crate::file_cache::needs_throttle()
+                            || crate::file_cache::bg_writeback_needed()
+                        {
+                            woke_early = true;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if woke_early {
+                        continue;
+                    }
+                }
                 let sleep_without_wb_timer = wake_at.is_none();
                 self.channel.wait_for_work_until(thread, wake_at, &mut || {
                     (stopping() && self.channel.retirement_status().0 == 0)
@@ -748,6 +784,37 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 match burst.after_step(progress,false) {
                     Action::Continue=>{blocked_since=None;continue},
                     Action::Yield=>{
+                        // When only remote CPUs hold untaken replies (`Cooperative`
+                        // with no queued work and no local-CPU caller waiting),
+                        // spin briefly for the remote CPU to take its reply and
+                        // submit the next RPC instead of surrendering CPU 0 for
+                        // ~160 us on every single RPC.
+                        if progress == ProgressState::Cooperative
+                            && !stopping()
+                            && !self.channel.queued_work()
+                            && !self.channel.has_local_outstanding()
+                        {
+                            let req_before = self.channel.request_epoch();
+                            let spin_until = self.host.now_ns().saturating_add(40_000);
+                            let mut woke_early = false;
+                            while self.host.now_ns() < spin_until {
+                                if self.channel.request_epoch() != req_before
+                                    || self.channel.queued_work()
+                                    || self.channel.idle()
+                                    || self.channel.has_local_outstanding()
+                                    || stopping()
+                                {
+                                    woke_early = true;
+                                    break;
+                                }
+                                core::hint::spin_loop();
+                            }
+                            if woke_early {
+                                blocked_since = None;
+                                burst.reset();
+                                continue;
+                            }
+                        }
                         blocked_since=None;
                         self.yields.set(self.yields.get().saturating_add(1));
                         DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
@@ -819,6 +886,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     DIAG_IO_WAITS.fetch_add(1, Ordering::Relaxed);
                     event.wait(observed,deadline);
                     if event.snapshot() != observed {
+                        blocked_since = None;
                         self.irq_wakes.set(self.irq_wakes.get().saturating_add(1));
                         DIAG_IRQ_WAKES.fetch_add(1, Ordering::Relaxed);
                     }

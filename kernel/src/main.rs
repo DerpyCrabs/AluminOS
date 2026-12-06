@@ -33,6 +33,7 @@ mod ext4_channel;
 static VRAM_BUDGET: local_lock::LocalLock<Option<aluminos_native_services::VramBudget>> =
     local_lock::LocalLock::new(None);
 mod ext4_mount;
+mod ext4_stress;
 mod block_device;
 mod ext4_read_contract;
 mod ext4_read_diagnostic;
@@ -134,19 +135,21 @@ mod vfs_cache;
 mod win64_page_cache;
 mod win64_va_slab;
 mod win64_runtime;
-mod win64_cp2077;
+mod win64_extended;
 mod win64_crypto;
 mod win64_locale_ansi;
 mod win64_sync_once;
 mod win64_sysinfo_fs;
-mod win64_geekbench;
+mod win64_sysapi;
 mod win64_winhttp;
 mod win64_audio;
 mod win64_registry;
 mod win64_gdi;
 mod win64_winsock;
-mod win64_firefox;
+mod win64_shell_net;
 mod win64_user_gdi_ext;
+mod win64_desktop_ext;
+mod win64_gui_compat;
 mod win64_dwrite;
 mod linux_vm;
 mod browser_http;
@@ -560,14 +563,34 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             // metadata for the initial 128 MiB region; larger regions then draw
             // their bitmap/index metadata from the expanded 136 MiB heap.
             const BASE_GROWTH: usize = 128 * 1024 * 1024;
+            const MAX_REGION_GROWTH: usize = 512 * 1024 * 1024;
+            const CONTIGUOUS_RESERVE_PAGES: u64 =
+                256 * 1024 * 1024 / aluminos_memory::PAGE_SIZE;
             let mut growth = BASE_GROWTH;
             unsafe {
                 heap_growth::grow(&HEAP, frames, BASE_GROWTH, false)
                     .expect("owned heap growth");
                 let (_, free_pages, largest_pages) = frames.availability();
-                let extra = initial_heap_growth(free_pages, largest_pages).saturating_sub(BASE_GROWTH);
-                if extra > 0 && heap_growth::grow(&HEAP, frames, extra, false).is_ok() {
-                    growth += extra;
+                let target = initial_heap_growth(free_pages, largest_pages);
+                while growth < target {
+                    let (_, _, cur_largest) = frames.availability();
+                    let remaining = target - growth;
+                    // First extra step brings total to 512 MiB (384 MiB chunk);
+                    // subsequent steps add up to 512 MiB per region so each
+                    // region's bitmap/segment-tree metadata stays compact.
+                    let step = if growth < MAX_REGION_GROWTH {
+                        remaining.min(MAX_REGION_GROWTH - growth)
+                    } else {
+                        remaining.min(MAX_REGION_GROWTH)
+                    };
+                    let step_pages = (step as u64) / aluminos_memory::PAGE_SIZE;
+                    if cur_largest < step_pages.saturating_add(CONTIGUOUS_RESERVE_PAGES) {
+                        break;
+                    }
+                    if heap_growth::grow(&HEAP, frames, step, false).is_err() {
+                        break;
+                    }
+                    growth += step;
                 }
             }
             writeln!(console, "AluminOS: HEAP capacity={} growth={growth}", HEAP.capacity_bytes()).expect("serial failed");
@@ -1071,10 +1094,11 @@ fn initial_heap_growth(free_pages: u64, largest_pages: u64) -> usize {
     const MIB: usize = 1024 * 1024;
     const PAGES_PER_MIB: u64 = MIB as u64 / aluminos_memory::PAGE_SIZE;
 
-    // Both larger tiers leave at least 256 MiB for contiguous boot allocations
-    // while keeping BootstrapHeap's bitmap/segment-tree metadata within L3.
+    // Larger tiers leave at least 256 MiB for contiguous boot allocations
+    // while keeping each BootstrapHeap region <= 512 MiB so its bitmap/index
+    // metadata stays within L3.
     if free_pages >= 16 * 1024 * PAGES_PER_MIB && largest_pages >= 768 * PAGES_PER_MIB {
-        512 * MIB
+        1024 * MIB
     } else if free_pages >= 6 * 1024 * PAGES_PER_MIB && largest_pages >= 512 * PAGES_PER_MIB {
         256 * MIB
     } else {

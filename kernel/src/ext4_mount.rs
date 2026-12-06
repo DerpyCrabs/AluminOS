@@ -19,7 +19,7 @@ pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnosti
     // ext4 metadata (inode tables, directories, extent trees, bitmaps).
     if matches!(diagnostic,crate::browser_diagnostics::Diagnostic::Program(_)) {return 65536;}
     let sixteenth_heap = crate::HEAP.capacity_bytes() / 16;
-    sixteenth_heap.clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
+    sixteenth_heap.clamp(32 * 1024 * 1024, 64 * 1024 * 1024)
 }
 pub fn mount<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache_bytes:usize,clean_bytes:usize)->Result<Owner<T>,&'static str>{
     mount_with_progress(device,host,cache_bytes,clean_bytes,||Ok(()))
@@ -68,7 +68,7 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
         progress()?;
         if let Some(session)=mount.poll().map_err(|_|"ext4 mount")?{
             let mut writable=session.into_writable().map_err(|_|"ext4 writable mount")?;
-            writable.enable_lazy_checkpoint();
+            writable.enable_compound_transactions();
             writable.enable_metadata_readahead();
             return aluminos_ext4::owner::Owner::new(writable).map_err(|_|"ext4 owner")
         }
@@ -270,6 +270,7 @@ impl NativeRoot {
     }
     pub fn binding(&self,maximum:aluminos_native_services::Permissions)->crate::ext4_native::Mount<'static,'static> {
         crate::fault_log::install(self.running.service.channel());
+        crate::ext4_stress::install(self.running.service.channel());
         crate::ext4_native::Mount::new(self.running.service.channel(),self.clients,1,1000,1000,maximum)
     }
     pub fn stop_from_thread(self,host:&BootstrapHost,thread:&dyn Thread)->Result<aluminos_block::cache::Stats,&'static str> {

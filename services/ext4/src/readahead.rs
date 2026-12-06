@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 const PAGE: u64 = 4096;
 const MIN_INITIAL: usize = 64 * 1024;
 const VIRTIO_MAX: usize = 512 * 1024;
-const NVME_MAX: usize = crate::MAX_READ_BYTES; // 1 MiB
-const NVME_LARGE_MAX: usize = 2 * crate::MAX_READ_BYTES; // 2 MiB after >= 8 MiB consumed
-const LARGE_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
+const NVME_MAX: usize = 4 * crate::MAX_READ_BYTES; // 4 MiB initial NVMe horizon (QD = 4+)
+const NVME_LARGE_MAX: usize = 8 * crate::MAX_READ_BYTES; // 8 MiB streaming horizon (QD = 8+ on 1T sequential reads)
+const LARGE_STREAM_THRESHOLD: u64 = 2 * 1024 * 1024;
 
 /// Device-scaled readahead horizon:
 /// - 512 KiB on constrained/virtio transports (`queue_depth < 16` or `max_transfer < 128 KiB`)
@@ -182,6 +182,10 @@ impl History {
             .is_some_and(|e| e.disabled)
     }
 
+    pub fn has_window_for(&self, inode: u32) -> bool {
+        self.windows.iter().any(|&(number, _)| number == inode)
+    }
+
     pub fn scale_shift(&self, inode: u32) -> u8 {
         self.efficiency
             .iter()
@@ -253,10 +257,15 @@ impl History {
             return;
         };
         // Evaluate efficiency over the completed previous windows before adding the new one.
+        // Note: during geometric 2x ramp-up (`64K -> 128K -> 256K -> 512K`), a 100%
+        // sequential reader has consumed ~47% of total issued pages when the next
+        // marker fires because the latest doubled window is still in flight. Use <40%
+        // for scale-down and <25% for disable so genuine sequential ramp-up is never
+        // falsely throttled while low-hit streams (<40%) still scale back.
         if eff.windows >= 4 && eff.issued_pages > 0 {
             if eff.consumed_pages.saturating_mul(4) < eff.issued_pages {
                 eff.disabled = true;
-            } else if eff.consumed_pages.saturating_mul(2) < eff.issued_pages {
+            } else if eff.consumed_pages.saturating_mul(5) < eff.issued_pages.saturating_mul(2) {
                 eff.scale_shift = eff.scale_shift.saturating_add(1).min(4);
             } else if eff.consumed_pages.saturating_mul(4) >= eff.issued_pages.saturating_mul(3) {
                 eff.scale_shift = eff.scale_shift.saturating_sub(1);
@@ -264,11 +273,21 @@ impl History {
         }
         eff.issued_pages = eff.issued_pages.saturating_add(pages);
         eff.windows = eff.windows.saturating_add(1);
-        eff.tail_start = (start / PAGE).saturating_mul(PAGE);
-        eff.tail_end = start
+        let new_start = (start / PAGE).saturating_mul(PAGE);
+        let new_end = start
             .saturating_add(len as u64)
             .div_ceil(PAGE)
             .saturating_mul(PAGE);
+        // Merge contiguous or overlapping speculative windows so pipelined
+        // multi-MiB lookahead never drops credit for still-unconsumed pages
+        // in the prior window (which would falsely trip the <25% disabler).
+        if eff.tail_start < eff.tail_end && new_start <= eff.tail_end && new_end >= eff.tail_start {
+            eff.tail_start = eff.tail_start.min(new_start);
+            eff.tail_end = eff.tail_end.max(new_end);
+        } else {
+            eff.tail_start = new_start;
+            eff.tail_end = new_end;
+        }
     }
 
     pub fn remember(&mut self, inode: u32, window: Window) {
@@ -347,8 +366,8 @@ mod tests {
 
     #[test]
     fn eof_and_bounds() {
-        assert_eq!(maximum(2048, 64, 0), crate::MAX_READ_BYTES);
-        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 2 * crate::MAX_READ_BYTES);
+        assert_eq!(maximum(2048, 64, 0), 4 * crate::MAX_READ_BYTES);
+        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 8 * crate::MAX_READ_BYTES);
         assert_eq!(maximum(128, 4, 16 * 1024 * 1024), 256 * 1024);
         assert_eq!(maximum(512, 8, 16 * 1024 * 1024), 512 * 1024);
         let max = maximum(2048, 64, 0);
@@ -382,7 +401,7 @@ mod tests {
         h.remember(7, w);
         assert!(h.admit(7, 4096, demand, size, max).is_none());
         let w = s.admit(0, demand, size, max).0.unwrap();
-        assert_eq!(w.tail(0, demand, size), Some((demand as u64, demand)));
+        assert_eq!(w.tail(0, demand, size), Some((demand as u64, initial(demand, max) - demand)));
     }
 
     #[test]
@@ -447,7 +466,48 @@ mod tests {
         h.remember(1, w);
         let w2 = h.admit(1, 21 * PAGE, 4096, size, maximum(2048, 64, 0)).unwrap();
         assert_eq!(w2.total, 128 * 1024);
-        // After >= 8 MiB consumed on NVMe, horizon expands to 2 MiB.
-        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 2 * crate::MAX_READ_BYTES);
+        // After >= 2 MiB consumed on NVMe, horizon expands to 8 MiB.
+        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 8 * crate::MAX_READ_BYTES);
+    }
+
+    #[test]
+    fn pipelined_128m_sequential_stream_never_disables_readahead() {
+        for step in [8 * 1024usize, 64 * 1024usize, 1024 * 1024usize] {
+            let mut s = Sequential::default();
+            let mut h = History::default();
+            let size = 128u64 * 1024 * 1024;
+            let chunks = size / step as u64;
+            for chunk in 0..chunks {
+                let off = chunk * step as u64;
+                h.record_demand(99, off, step);
+                let max = maximum(2048, 64, s.consumed_bytes());
+                let (stream, miss) = s.admit(off, step, size, max);
+                assert!(!miss);
+                let from_history = h.admit(99, off, step, size, max);
+                let ahead = if from_history.is_some() {
+                    from_history
+                } else if h.has_window_for(99) {
+                    None
+                } else {
+                    stream
+                };
+                if let Some(w) = ahead {
+                    if let Some((tstart, tlen)) = w.tail(off, step, size) {
+                        h.consume(99, off, step);
+                        h.remember(99, w);
+                        h.record_issued(99, tstart, tlen);
+                    }
+                }
+                assert!(!h.is_disabled(99), "readahead disabled prematurely at step={step} chunk={chunk}");
+                assert_eq!(h.scale_shift(99), 0, "readahead throttled prematurely at step={step} chunk={chunk}");
+            }
+            assert!(h.total_issued_pages >= 30_000, "step={step} issued={}", h.total_issued_pages);
+            assert!(
+                h.total_consumed_pages * 10 >= h.total_issued_pages * 9,
+                "step={step} consumed={} issued={}",
+                h.total_consumed_pages,
+                h.total_issued_pages
+            );
+        }
     }
 }

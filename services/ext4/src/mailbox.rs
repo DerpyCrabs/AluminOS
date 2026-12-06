@@ -101,7 +101,7 @@ impl<D: BlockDevice> Worker<D> {
     /// Submit one internal owner-driven request (e.g. background writeback).
     pub fn submit_internal(&mut self, request: Request) -> Result<(), (Error, Request)> {
         if self.internal.is_some() { return Err((Error::State, request)) }
-        match self.owner.submit(request) {
+        match self.owner.submit_internal(request) {
             Ok(id) => { self.internal = Some(InternalWork::Running(id)); Ok(()) }
             Err(e) => Err(e),
         }

@@ -1045,9 +1045,10 @@ impl State {
         Ok(true)
     }
     fn receive_browser_surface(&mut self, parent: u64, view: u64, generation: u64,
-        image: aluminos_desktop::Surface) -> Result<bool, ()> {
+        image: aluminos_desktop::Surface, damage: Option<crate::browser_gpu::PaintDamage>) -> Result<bool, ()> {
         let frames = self.browser_frames.get_mut(&parent).ok_or(())?;
-        if !frames.stage(parent == view, view, generation, image) { return Ok(false); }
+        let damage = damage.map(|d| (d.previous, d.publication, d.rect));
+        if !frames.stage(parent == view, view, generation, image, damage) { return Ok(false); }
         self.publish_window_frame(parent)
     }
 
@@ -1190,7 +1191,7 @@ impl State {
             Ok(image)=>image,Err(_)=>return Ok(false),
         };
         if let Some(parent)=self.browser_frame_parent(view) {
-            let published=self.receive_browser_surface(parent, view, capture.configure, image.into())?;
+            let published=self.receive_browser_surface(parent, view, capture.configure, image.into(), Some(damage))?;
             if published {
                 self.scanout=None;self.native_content=true;
                 self.gpu_publication(view,revision);
@@ -1237,7 +1238,7 @@ impl State {
         } else {image};
         if let Some(parent)=self.browser_frame_parent(view) {
             let Some(capture)=submission else{return Ok(false);};
-            return self.receive_browser_surface(parent, view, capture.configure, image.into());
+            return self.receive_browser_surface(parent, view, capture.configure, image.into(), None);
         }
         if self.desktop.popup_bounds(view).is_some() {
             let Some(capture)=submission else{return Ok(false);};

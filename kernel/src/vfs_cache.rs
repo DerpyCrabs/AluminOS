@@ -382,6 +382,11 @@ pub fn invalidate_inode(mount: u64, inode: u32) {
     ICACHE[key.shard_index()].write().invalidate(key);
 }
 
+pub fn on_writeback_complete(mount: u64, inode: u32) {
+    bump_icache_epoch();
+    invalidate_inode(mount, inode);
+}
+
 pub fn invalidate_dir_stat(mount: u64, inode: u32) {
     let key = VfsInodeKey::new(mount, inode);
     ICACHE[key.shard_index()].write().invalidate_dir_stat(key);

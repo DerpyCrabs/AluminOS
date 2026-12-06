@@ -40,6 +40,7 @@ pub(crate) fn dispatch_launch() {
         4 => crate::desktop_window::launch_camera(),
         5 => crate::win64_runtime::launch(&arguments),
         6 => crate::linux_vm::launch(&arguments),
+        7 => crate::ext4_stress::launch(&arguments),
         _ => return,
     };
     crate::application_runtime::record(format_args!("remote launch app=Some({app}) accepted={accepted}"));
@@ -85,14 +86,16 @@ struct ControlServer {
     last_written: u64,
     last_written_ms: u64,
     last_quiet_report_ms: u64,
-    last_energy: Option<(u64, u32)>,
+    last_energy: Option<(u64, u32, u32, u32, u32, u64, u64, u64)>,
+    last_cpu_timers: Option<[u64; 16]>,
 }
 
 pub(crate) fn attach(net: &mut Network) {
     if let Some(config) = CONFIG.get() {
         net.install_service(alloc::boxed::Box::new(ControlServer {
             config, listeners: Vec::new(), active: Vec::new(),
-            last_written: 0, last_written_ms: 0, last_quiet_report_ms: 0, last_energy: None,
+            last_written: 0, last_written_ms: 0, last_quiet_report_ms: 0,
+            last_energy: None, last_cpu_timers: None,
         }));
     }
 }
@@ -114,22 +117,39 @@ impl aluminos_network::RuntimeService for ControlServer {
             let log_locked = crate::boot_console::is_locked();
             let console_busy = crate::application_runtime::console_is_busy();
             let (pkg_c, energy, units, perf_lim, hwp_tag, max_mhz, avg_mhz) = crate::arch::diag_power_telemetry();
-            let pkg_w = if units > 0 && units < 32 {
-                let watts = self.last_energy.and_then(|(prev_ms, prev_e)| {
+            let (pp0, pp1, psys, _, pc2, pc6, tsc) = crate::arch::diag_power_domains();
+            let (pkg_w, core_w, gpu_w, psys_w, pc2_pct, pc6_pct) = if units > 0 && units < 32 {
+                let watts = self.last_energy.and_then(|(prev_ms, prev_e, prev_c, prev_g, prev_s, prev_pc2, prev_pc6, prev_tsc)| {
                     let dt_ms = now.saturating_sub(prev_ms);
-                    if dt_ms == 0 {
+                    let denom = dt_ms.checked_shl(u32::from(units))?;
+                    if denom == 0 {
                         return None;
                     }
-                    let de = u64::from(energy.wrapping_sub(prev_e));
-                    // Watts = (de / 2^units) / (dt_ms / 1000) = (de * 1000) / (dt_ms << units)
-                    let denom = dt_ms.checked_shl(u32::from(units))?;
-                    (denom > 0).then(|| (de.saturating_mul(1000) / denom) as u32)
+                    let calc = |cur: u32, prev: u32| -> u32 {
+                        (u64::from(cur.wrapping_sub(prev)).saturating_mul(1000) / denom) as u32
+                    };
+                    let dtsc = tsc.wrapping_sub(prev_tsc).max(1);
+                    let p2 = (pc2.wrapping_sub(prev_pc2).saturating_mul(100) / dtsc).min(100) as u32;
+                    let p6 = (pc6.wrapping_sub(prev_pc6).saturating_mul(100) / dtsc).min(100) as u32;
+                    Some((calc(energy, prev_e), calc(pp0, prev_c), calc(pp1, prev_g), calc(psys, prev_s), p2, p6))
                 });
-                self.last_energy = Some((now, energy));
-                watts.unwrap_or(0)
+                self.last_energy = Some((now, energy, pp0, pp1, psys, pc2, pc6, tsc));
+                watts.unwrap_or((0, 0, 0, 0, 0, 0))
             } else {
-                0
+                (0, 0, 0, 0, 0, 0)
             };
+            let cur_timers = crate::arch::diag_cpu_timers();
+            let (top_tcpu, top_tdelta) = self.last_cpu_timers.map_or((0usize, 0u64), |prev| {
+                let mut best = (0usize, 0u64);
+                for i in 0..16 {
+                    let d = cur_timers[i].wrapping_sub(prev[i]);
+                    if d > best.1 {
+                        best = (i, d);
+                    }
+                }
+                best
+            });
+            self.last_cpu_timers = Some(cur_timers);
             if log_locked || console_busy {
                 crate::boot_journal::record_reason(format_args!(
                     "console-stall quiet_ms={quiet_ms} log_locked={log_locked} console_busy={console_busy} pkg_c={pkg_c}"
@@ -150,8 +170,9 @@ impl aluminos_network::RuntimeService for ControlServer {
                     .find(|&c| (lazy & (1u64 << c)) == 0)
                     .unwrap_or(cpu_count - 1);
                 let krip = crate::arch::preemption::last_preempt_rip(busy_cpu);
+                let (pm, em, lm, pe, ee, le) = crate::arch::diag_tier_summary();
                 crate::boot_console::try_journal_line(format_args!(
-                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers} pkg={pkg_c}C/{pkg_w}W mhz={max_mhz}/{avg_mhz} lim={perf_lim:#x} hwp={hwp_tag} tco={tco_rem}ms wrip={wrip:#x} kcpu={busy_cpu} krip={krip:#x}"
+                    "AluminOS: diag-quiet q={quiet_ms}ms fg={fg} park={park:?} tlb=({tlb_busy},{tlb_ep},{tlb_unack:#x},{lazy:#x}) gpu=({gst},{gseq},{gpre},{gpen}) ext4=({est},{eops}) timers={timers}(c{top_tcpu}+{top_tdelta}) pkg={pkg_c}C/{pkg_w}W(c={core_w},g={gpu_w},s={psys_w},pc={pc2_pct}/{pc6_pct}%) mhz={max_mhz}/{avg_mhz}({pm}/{em}/{lm}) epp={pe:02x}/{ee:02x}/{le:02x} lim={perf_lim:#x} hwp={hwp_tag} tco={tco_rem}ms wrip={wrip:#x} kcpu={busy_cpu} krip={krip:#x}"
                 ));
                 self.last_written = crate::boot_console::written_bytes();
             }
@@ -271,7 +292,7 @@ impl Session {
             9 | 10 => {
                 let app=self.request[1];
                 let args=if cmd==10 {&self.request[4..body]} else {&[][..]};
-                let known=matches!(app,1..=6);
+                let known=matches!(app,1..=7);
                 let valid=args.is_empty() || (app==1 && crate::application::BrowserUrl::from_browser_argument(args).is_some()) || (matches!(app,3|5|6) && args.last()==Some(&0) &&
                     args.iter().filter(|c| **c==0).count()<=29);
                 let mut arguments = Vec::new();

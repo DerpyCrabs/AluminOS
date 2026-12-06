@@ -927,6 +927,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     if result != 0 {terminate_component(result as i32);}
     crate::shell_native::start();
     let mut launch_browser = true;
+    let mut browser_opened_ns: Option<u64> = None;
     stage("pump");
     let mut next_copy_profile = 0u64;
     loop {
@@ -998,11 +999,17 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         let shell_end = {
             crate::shell_native::tick();
             let shell_end = dispatch_time();
-            if crate::shell_native::desktop_ready() {crate::remote_control::dispatch_launch();}
             if launch_browser && crate::shell_native::desktop_ready() {
                 launch_browser = false;
                 let status = unsafe { aluminos_primary_browser_v1_open(url.as_ptr(),url.len()) };
+                browser_opened_ns = Some(services().unwrap_or_else(||fatal()).host.now_ns());
                 native_failure(format_args!("primary-browser open status={status}"));
+            }
+            if browser_opened_ns.is_some_and(|opened| {
+                services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(opened)
+                    >= 1_000_000_000
+            }) {
+                crate::remote_control::dispatch_launch();
             }
             shell_end
         };
@@ -1170,6 +1177,7 @@ pub unsafe fn run(
         home_services.after_run();
         require(host.dispatch());
         if !crate::desktop_window::scanout_exclusive()
+            && !crate::win64_runtime::is_running()
             && crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some())
         {
             crate::acpi_guest::power_reading(host);
@@ -1202,23 +1210,33 @@ pub unsafe fn run(
             if scheduler.try_steal_idle() {
                 continue;
             }
+            let cpus = crate::browser_smp::homes().cpu_count();
+            if cpus >= 4 && crate::arch::smp::active_compute_cpu_count() <= 2 {
+                if frames.take_scrub_wake() {
+                    crate::browser_smp::notify_home(cpus - 1);
+                }
+                let va_cpu = crate::win64_runtime::va_cache_scrub_cpu(cpus);
+                if va_cpu != 0 && crate::win64_runtime::take_va_cache_scrub_wake() {
+                    crate::browser_smp::notify_home(va_cpu);
+                }
+            }
             // Host stall services clock/IRQ; repeat bounded intervals so native
             // event delivery stays live even without a scheduler deadline.
-            // The AX211 RX ring currently has a polling owner. Network replies
-            // can arrive while every application task is waiting for input.
-            let next_deadline = if wifi.as_ref().is_some_and(|device| device.association.is_some() || device.scanning()) {
-                // Keep >= 4 ms so CPU 0 can enter deep C10 (>= 3 ms threshold);
-                // relax further to 10 ms under exclusive fullscreen scanout.
-                let poll_ns = if crate::desktop_window::scanout_exclusive()
-                    || crate::win64_runtime::status_summary().0
-                {
-                    10_000_000
-                } else {
-                    4_000_000
-                };
-                let receive_poll = host.now_ns().saturating_add(poll_ns);
+            // The AX211 RX ring currently has a polling owner: keep 4 ms while
+            // scanning, associating, or exchanging packets, and relax to 25-50 ms
+            // when quiescent so P-core CPU 0 stays in deep Package C8/C10.
+            let now_ns = host.now_ns();
+            let win64_or_excl = crate::desktop_window::scanout_exclusive()
+                || crate::win64_runtime::status_summary().0;
+            let next_deadline = if let Some(poll_ns) = wifi
+                .as_ref()
+                .and_then(|device| device.poll_interval_ns(now_ns, win64_or_excl))
+            {
+                let receive_poll = now_ns.saturating_add(poll_ns);
                 Some(next_deadline.map_or(receive_poll, |due| due.min(receive_poll)))
-            } else { next_deadline };
+            } else {
+                next_deadline
+            };
             crate::browser_smp::primary_idle(observed,next_deadline,irq_observed);
         }
     }

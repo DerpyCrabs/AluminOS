@@ -453,8 +453,19 @@ fn idle_inner(
         return Err("idle dispatcher admission");
     }
     super::super::hwp::sample_if_requested(cpu);
-    super::super::hwp::sync_local_if_needed(cpu);
-    let deadline = super::super::tco::idle_deadline(host.now_ns(), deadline);
+    let pre_now = host.now_ns();
+    let deadline = super::super::tco::idle_deadline(pre_now, deadline);
+    let pre_tier = super::super::hwp::performance_tier(cpu);
+    let pre_pred_ns = AVG_IDLE_NS[cpu].load(Ordering::Relaxed);
+    let pre_effective_wait = if pre_tier <= 1 {
+        deadline.map_or(5_000_000, |d| d.saturating_sub(pre_now))
+    } else {
+        match deadline {
+            Some(d) => d.saturating_sub(pre_now).min(pre_pred_ns),
+            None => pre_pred_ns,
+        }
+    };
+    super::super::hwp::sync_local_on_idle(cpu, pre_effective_wait >= 1_000_000);
     let mask = HostMask(host, Some(host.disable_interrupts()));
     if domain.epoch(cpu) != observed || !irq_observed.is_current() {
         return Ok(());
@@ -463,14 +474,45 @@ fn idle_inner(
     if deadline.is_some_and(|d| d <= now) {
         return Ok(());
     }
-    if primary {
+    let tier = super::super::hwp::performance_tier(cpu);
+    let pred_ns = AVG_IDLE_NS[cpu].load(Ordering::Relaxed);
+    let effective_wait = if tier <= 1 {
+        // Low-power SoC cores (LP-E, no L3) handle background/network work and
+        // must enter deep C-states immediately based on the true deadline rather
+        // than short-idle spin polling or C1 stickiness.
+        deadline.map_or(5_000_000, |d| d.saturating_sub(now))
+    } else {
         match deadline {
+            Some(d) => d.saturating_sub(now).min(pred_ns),
+            None => pred_ns,
+        }
+    };
+    // C-state promotion timer: if a compute core selects shallow C1/C2 due to a
+    // short predicted idle duration (`pred_ns < 1 ms`) while the true deadline is
+    // absent or > 1 ms away, arm a 1 ms wakeup so an actually idle core never
+    // stays stuck in C1/burst-EPP blocking Package C2/C6/C10 across cooldowns.
+    let cstate_promote_at = if tier > 1
+        && effective_wait < 1_000_000
+        && deadline.is_none_or(|d| d.saturating_sub(now) > 1_000_000)
+    {
+        Some(now.saturating_add(1_000_000))
+    } else {
+        None
+    };
+    let arm_deadline = match (deadline, cstate_promote_at) {
+        (Some(d), Some(p)) => Some(d.min(p)),
+        (Some(d), None) => Some(d),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    if primary {
+        match arm_deadline {
             Some(d) => host.arm_idle_deadline(d).map_err(|_| "primary deadline")?,
             None => host.cancel_idle_deadline().map_err(|_| "primary cancel")?,
         }
     } else {
         let hz = counter_frequency().ok_or("counter")?;
-        let target = deadline
+        let target = arm_deadline
             .map(|d| aluminos_platform::ns_to_ticks(d, hz))
             .transpose()
             .map_err(|_| "idle deadline")?;
@@ -482,13 +524,8 @@ fn idle_inner(
     let timing = MEASURE_IDLE.load(Ordering::Acquire).then(|| (host.now_ns(), super::irq_counts(cpu).0));
     let before = CPUS[cpu].ipi.load(Ordering::Acquire);
     IDLE[cpu].fetch_add(1, Ordering::Release);
-    let pred_ns = AVG_IDLE_NS[cpu].load(Ordering::Relaxed);
-    let effective_wait = match deadline {
-        Some(d) => d.saturating_sub(now).min(pred_ns),
-        None => pred_ns,
-    };
     let mwait_before = MWAIT_LINES[cpu].0.load(Ordering::Relaxed);
-    // For active worker APs with short recent idle periods, poll briefly (~25 us)
+    // For active worker APs with short recent idle periods, poll briefly (~8 us)
     // before entering C-states so fast lock handoffs, CV signals, and barriers
     // avoid C-state exit latency while truly idle cores still reach deep C10.
     let mut woke_in_poll = false;
@@ -563,7 +600,16 @@ fn idle_inner(
     }
     let returned_ns = host.now_ns();
     let actual_ns = returned_ns.saturating_sub(now).min(10_000_000);
-    let next_avg = pred_ns.saturating_mul(3).saturating_add(actual_ns) / 4;
+    let next_avg = if cstate_promote_at.is_some_and(|p| returned_ns >= p)
+        && domain.epoch(cpu) == observed
+        && irq_observed.is_current()
+    {
+        // Promotion timer expired with no pending work: jump straight to deep
+        // C10 + relaxed EPP on the immediate next idle re-entry.
+        5_000_000
+    } else {
+        pred_ns.saturating_mul(3).saturating_add(actual_ns) / 4
+    };
     AVG_IDLE_NS[cpu].store(next_avg, Ordering::Relaxed);
     drop(mask);
     if let Some((entered, timer)) = timing {

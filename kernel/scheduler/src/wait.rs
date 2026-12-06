@@ -7,25 +7,106 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Bounded native CPU notification, invoked after the domain lock is released.
 /// Implementations must not block, allocate, dispatch, unwind or call foreign code.
 pub trait Notify: Send + Sync { fn notify(&self, cpu: usize); }
+
+enum WaitTokens {
+    Empty,
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl WaitTokens {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+    #[inline]
+    fn insert(&mut self, key: u64) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key);
+                true
+            }
+            Self::One(existing) => {
+                if *existing == key {
+                    return false;
+                }
+                let mut v = Vec::with_capacity(4);
+                v.push(*existing);
+                v.push(key);
+                *self = Self::Many(v);
+                true
+            }
+            Self::Many(v) => {
+                if v.contains(&key) {
+                    return false;
+                }
+                v.push(key);
+                true
+            }
+        }
+    }
+}
+
+enum WaiterBucket {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl WaiterBucket {
+    #[inline]
+    fn push(&mut self, tid: u64) {
+        match self {
+            Self::One(first) => {
+                let mut v = Vec::with_capacity(4);
+                v.push(*first);
+                v.push(tid);
+                *self = Self::Many(v);
+            }
+            Self::Many(v) => v.push(tid),
+        }
+    }
+    #[inline]
+    fn remove_tid(&mut self, tid: u64) -> bool {
+        match self {
+            Self::One(first) => *first == tid,
+            Self::Many(v) => {
+                v.retain(|&key| key != tid);
+                v.is_empty()
+            }
+        }
+    }
+}
+
 struct Entry {
     id: ThreadId,
     cpu: usize,
     generation: u64,
-    waiting_tokens: Vec<u64>,
+    waiting_tokens: WaitTokens,
     deadline: Option<u64>,
     outcome: Option<WaitResult>,
 }
 struct State {
     capacity: usize,
     entries: BTreeMap<u64, Entry>,
-    waiters: BTreeMap<u64, Vec<u64>>,
+    waiters: BTreeMap<u64, WaiterBucket>,
 }
 
-fn detach_waiter(waiters: &mut BTreeMap<u64, Vec<u64>>, thread_key: u64, tokens: &mut Vec<u64>) {
-    for tok in tokens.drain(..) {
-        if let Some(bucket) = waiters.get_mut(&tok) {
-            bucket.retain(|&key| key != thread_key);
-            if bucket.is_empty() { waiters.remove(&tok); }
+fn detach_single_token(waiters: &mut BTreeMap<u64, WaiterBucket>, tok: u64, thread_key: u64) {
+    if let Some(bucket) = waiters.get_mut(&tok) {
+        if bucket.remove_tid(thread_key) {
+            waiters.remove(&tok);
+        }
+    }
+}
+
+fn detach_waiter(waiters: &mut BTreeMap<u64, WaiterBucket>, thread_key: u64, tokens: &mut WaitTokens) {
+    match core::mem::replace(tokens, WaitTokens::Empty) {
+        WaitTokens::Empty => {}
+        WaitTokens::One(tok) => detach_single_token(waiters, tok, thread_key),
+        WaitTokens::Many(mut list) => {
+            for tok in list.drain(..) {
+                detach_single_token(waiters, tok, thread_key);
+            }
         }
     }
 }
@@ -34,13 +115,20 @@ pub struct WaitDomain {
     state: spin::Mutex<State>,
     cpus: usize,
     epochs: [AtomicU64; 64],
+    pending_wakes: [AtomicU64; 64],
     notify: Arc<dyn Notify>,
 }
 impl WaitDomain {
     pub fn new(capacity: usize, cpus: usize, notify: Arc<dyn Notify>) -> Result<Arc<Self>, Error> {
         if capacity == 0 || cpus == 0 || cpus > 64 { return Err(Error::Capacity); }
         let state = State { capacity, entries: BTreeMap::new(), waiters: BTreeMap::new() };
-        Ok(Arc::new(Self { state: spin::Mutex::new(state), cpus, epochs: [const { AtomicU64::new(0) }; 64], notify }))
+        Ok(Arc::new(Self {
+            state: spin::Mutex::new(state),
+            cpus,
+            epochs: [const { AtomicU64::new(0) }; 64],
+            pending_wakes: [const { AtomicU64::new(0) }; 64],
+            notify,
+        }))
     }
     pub fn cpu_count(&self) -> usize { self.cpus }
     pub fn capacity(&self) -> usize { self.state.lock().capacity }
@@ -56,7 +144,7 @@ impl WaitDomain {
         if state.entries.contains_key(&id.get()) { return Err(Error::Busy); }
         if state.entries.len() >= state.capacity { return Err(Error::Capacity); }
         state.entries.insert(id.get(), Entry {
-            id, cpu, generation: 0, waiting_tokens: Vec::new(), deadline: None, outcome: None,
+            id, cpu, generation: 0, waiting_tokens: WaitTokens::Empty, deadline: None, outcome: None,
         });
         Ok(())
     }
@@ -85,11 +173,14 @@ impl WaitDomain {
         entry.cpu = cpu;
         entry.generation = entry.generation.checked_add(1).expect("wait generation exhausted");
         entry.deadline = deadline;
+        let tid = entry.id.get();
         for token in tokens {
             let key = token.0.get();
-            if !entry.waiting_tokens.contains(&key) {
-                entry.waiting_tokens.push(key);
-                waiters.entry(key).or_default().push(entry.id.get());
+            if entry.waiting_tokens.insert(key) {
+                match waiters.get_mut(&key) {
+                    Some(bucket) => bucket.push(tid),
+                    None => { waiters.insert(key, WaiterBucket::One(tid)); }
+                }
             }
         }
         Ok(())
@@ -105,21 +196,45 @@ impl WaitDomain {
             let State { entries, waiters, .. } = &mut *self.state.lock();
             let key = token.0.get();
             // Own this queue while detaching winners from their other queues.
-            let Some(mut bucket) = waiters.remove(&key) else { return 0; };
-            count = max.min(bucket.len());
-            for thread_key in bucket.drain(..count) {
-                let entry = entries.get_mut(&thread_key).expect("registered waiter");
-                detach_waiter(waiters, thread_key, &mut entry.waiting_tokens);
-                entry.deadline = None;
-                entry.outcome = Some(WaitResult::Woken);
-                cpus |= 1u64 << entry.cpu;
+            let Some(bucket) = waiters.remove(&key) else { return 0; };
+            match bucket {
+                WaiterBucket::One(thread_key) => {
+                    count = 1;
+                    let entry = entries.get_mut(&thread_key).expect("registered waiter");
+                    if !matches!(entry.waiting_tokens, WaitTokens::One(k) if k == key) {
+                        detach_waiter(waiters, thread_key, &mut entry.waiting_tokens);
+                    } else {
+                        entry.waiting_tokens = WaitTokens::Empty;
+                    }
+                    entry.deadline = None;
+                    entry.outcome = Some(WaitResult::Woken);
+                    self.pending_wakes[entry.cpu].fetch_add(1, Ordering::Release);
+                    cpus |= 1u64 << entry.cpu;
+                }
+                WaiterBucket::Many(mut list) => {
+                    count = max.min(list.len());
+                    for thread_key in list.drain(..count) {
+                        let entry = entries.get_mut(&thread_key).expect("registered waiter");
+                        detach_waiter(waiters, thread_key, &mut entry.waiting_tokens);
+                        entry.deadline = None;
+                        entry.outcome = Some(WaitResult::Woken);
+                        self.pending_wakes[entry.cpu].fetch_add(1, Ordering::Release);
+                        cpus |= 1u64 << entry.cpu;
+                    }
+                    if !list.is_empty() {
+                        if list.len() == 1 {
+                            waiters.insert(key, WaiterBucket::One(list[0]));
+                        } else {
+                            waiters.insert(key, WaiterBucket::Many(list));
+                        }
+                    }
+                }
             }
-            if !bucket.is_empty() { waiters.insert(key, bucket); }
         }
-        for cpu in 0..self.cpus {
-            if cpus & (1u64 << cpu) != 0 {
-                self.notify_cpu(cpu);
-            }
+        while cpus != 0 {
+            let cpu = cpus.trailing_zeros() as usize;
+            cpus &= cpus - 1;
+            self.notify_cpu(cpu);
         }
         count
     }
@@ -133,11 +248,18 @@ impl WaitDomain {
     /// Allocation/deallocation-free wake check for asynchronous preemption tails:
     /// consumes an already-published `WaitResult` without detaching timed waiters.
     pub(crate) fn take_woken(&self, id: ThreadId, cpu: usize) -> Option<WaitResult> {
+        if self.pending_wakes[cpu].load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
         let State { entries, .. } = &mut *self.state.lock();
         let entry = entries.get_mut(&id.get()).expect("registered thread");
         assert_eq!(entry.cpu, cpu, "wait result polled on non-parking CPU");
-        entry.outcome.take()
+        let outcome = entry.outcome.take();
+        if outcome == Some(WaitResult::Woken) {
+            self.pending_wakes[cpu].fetch_sub(1, Ordering::AcqRel);
+        }
+        outcome
     }
     /// Called only by the CPU holding the parked task while its slot is Waiting.
     /// Wake and timeout arbitrate against the same current registration.
@@ -151,7 +273,11 @@ impl WaitDomain {
             entry.deadline = None;
             entry.outcome = Some(WaitResult::TimedOut);
         }
-        entry.outcome.take()
+        let outcome = entry.outcome.take();
+        if outcome == Some(WaitResult::Woken) {
+            self.pending_wakes[cpu].fetch_sub(1, Ordering::AcqRel);
+        }
+        outcome
     }
 }
 

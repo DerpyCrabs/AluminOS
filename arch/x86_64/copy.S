@@ -95,22 +95,8 @@ aluminos_x86_memcpy:
     movq %r10, -8(%rdi,%rdx)
     ret
 .Lcopy_large:
-    testl $7, %edi
-    jz .Lcopy_aligned
-    movl %edi, %ecx
-    negl %ecx
-    andl $7, %ecx
-    subq %rcx, %rdx
-    rep movsb
-.Lcopy_aligned:
     movq %rdx, %rcx
-    shrq $3, %rcx
-    rep movsq
-    movl %edx, %ecx
-    andl $7, %ecx
-    jz .Lcopy_large_done
     rep movsb
-.Lcopy_large_done:
     ret
     .cfi_endproc
 .size aluminos_x86_memcpy,.-aluminos_x86_memcpy

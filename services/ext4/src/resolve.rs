@@ -66,9 +66,9 @@ impl<D:BlockDevice> Resolve<D>{
     }
     pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
     pub(crate) fn poll(&mut self,journal:Option<&JournalLease>,cache:&mut super::lookup_cache::LookupCache)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
-        // Each turn consumes at most eight ready steps. Pending I/O ends the
-        // turn immediately; scanning a delivered directory chunk is progress.
-        for _ in 0..8 {
+        // Each turn consumes at most 32 ready steps so multi-component cached
+        // paths resolve in one turn. Pending I/O ends the turn immediately.
+        for _ in 0..32 {
             match self.advance(journal,cache)? {
                 Advance::Pending => return Ok(None),
                 Advance::Progress => (),

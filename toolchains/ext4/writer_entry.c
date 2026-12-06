@@ -15,7 +15,7 @@ static void header(void *bytes,u32 kind,u32 sequence) {
 int aluminos_jbd2_encode(u32 features,u32 sequence,const unsigned char *uuid,
                         uint64_t volume,const struct native_journal_block *blocks,size_t count,
                         uint64_t seconds,u32 nanoseconds,void *output,size_t length) {
-    if(!uuid||!blocks||!output||!volume||!count||count>64||length!=(count+2)*4096||nanoseconds>=1000000000)return -EINVAL;
+    if(!uuid||!blocks||!output||!volume||!count||count>240||length!=(count+2)*4096||nanoseconds>=1000000000)return -EINVAL;
     if(features!=9&&features!=11&&features!=17&&features!=19)return -EOPNOTSUPP;
     for(size_t i=0;i<count;i++) {
         if(blocks[i].block>=volume||(!(features&2)&&blocks[i].block>0xffffffffULL))return -EINVAL;

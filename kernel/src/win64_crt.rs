@@ -1613,7 +1613,7 @@ fn msvcrt_amsg_exit(code: i32) {
     crt_exit(code)
 }
 fn msvcrt_getcwd(buf: u64, maxlen: i32) -> u64 {
-    let cwd = crate::win64_cp2077::kernel(|_| crate::win64_runtime::cp2077::current_dir());
+    let cwd = crate::win64_extended::kernel(|_| crate::win64_runtime::cp2077::current_dir());
     let needed = cwd.len() + 1;
     let dst = if buf != 0 {
         if maxlen <= 0 || (maxlen as usize) < needed {
@@ -1629,14 +1629,14 @@ fn msvcrt_getcwd(buf: u64, maxlen: i32) -> u64 {
         }
         p
     };
-    crate::win64_cp2077::write_ansi(&cwd, dst, needed as u32);
+    crate::win64_extended::write_ansi(&cwd, dst, needed as u32);
     dst
 }
 fn msvcrt_stricmp(a: u64, b: u64) -> i32 {
     let mut i = 0u64;
     loop {
-        let ca = crate::win64_cp2077::get::<u8>(a.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
-        let cb = crate::win64_cp2077::get::<u8>(b.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
+        let ca = crate::win64_extended::get::<u8>(a.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
+        let cb = crate::win64_extended::get::<u8>(b.wrapping_add(i)).unwrap_or(0).to_ascii_lowercase();
         if ca != cb || ca == 0 {
             return i32::from(ca) - i32::from(cb);
         }
@@ -1661,9 +1661,9 @@ fn msvcrt_ultoa(val: u32, buf: u64, radix: i32) -> u64 {
         }
     }
     for i in 0..len {
-        crate::win64_cp2077::put(buf.wrapping_add(i as u64), digits[len - 1 - i]);
+        crate::win64_extended::put(buf.wrapping_add(i as u64), digits[len - 1 - i]);
     }
-    crate::win64_cp2077::put(buf.wrapping_add(len as u64), 0u8);
+    crate::win64_extended::put(buf.wrapping_add(len as u64), 0u8);
     buf
 }
 fn msvcrt_strcspn(s: u64, reject: u64) -> usize {
@@ -1673,7 +1673,7 @@ fn msvcrt_strcspn(s: u64, reject: u64) -> usize {
     let mut rej = [false; 256];
     let mut j = 0u64;
     while j < 4096 {
-        let c = crate::win64_cp2077::get::<u8>(reject.wrapping_add(j)).unwrap_or(0);
+        let c = crate::win64_extended::get::<u8>(reject.wrapping_add(j)).unwrap_or(0);
         if c == 0 {
             break;
         }
@@ -1682,7 +1682,7 @@ fn msvcrt_strcspn(s: u64, reject: u64) -> usize {
     }
     let mut i = 0u64;
     loop {
-        let c = crate::win64_cp2077::get::<u8>(s.wrapping_add(i)).unwrap_or(0);
+        let c = crate::win64_extended::get::<u8>(s.wrapping_add(i)).unwrap_or(0);
         if c == 0 || rej[c as usize] {
             return i as usize;
         }
@@ -1696,7 +1696,7 @@ fn msvcrt_wcschr(s: u64, ch: u16) -> u64 {
     let mut i = 0u64;
     loop {
         let addr = s.wrapping_add(i * 2);
-        let c = crate::win64_cp2077::get::<u16>(addr).unwrap_or(0);
+        let c = crate::win64_extended::get::<u16>(addr).unwrap_or(0);
         if c == ch {
             return addr;
         }
@@ -1710,7 +1710,7 @@ fn msvcrt_feof(stream: u64) -> i32 {
     if stream == 0 || stream < FILE_FIRST_USER {
         return 0;
     }
-    crate::win64_cp2077::kernel(|_| {
+    crate::win64_extended::kernel(|_| {
         CRT_FILES
             .lock()
             .get(&stream)
@@ -1723,14 +1723,14 @@ fn msvcrt_vsnwprintf(buf: u64, count: usize, fmt: u64, _va: u64) -> i32 {
     }
     let mut written = 0usize;
     while written + 1 < count {
-        let c = crate::win64_cp2077::get::<u16>(fmt.wrapping_add((written * 2) as u64)).unwrap_or(0);
-        crate::win64_cp2077::put(buf.wrapping_add((written * 2) as u64), c);
+        let c = crate::win64_extended::get::<u16>(fmt.wrapping_add((written * 2) as u64)).unwrap_or(0);
+        crate::win64_extended::put(buf.wrapping_add((written * 2) as u64), c);
         if c == 0 {
             return written as i32;
         }
         written += 1;
     }
-    crate::win64_cp2077::put(buf.wrapping_add((written * 2) as u64), 0u16);
+    crate::win64_extended::put(buf.wrapping_add((written * 2) as u64), 0u16);
     written as i32
 }
 fn msvcrt_fprintf(stream: u64, fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
@@ -1753,8 +1753,8 @@ fn msvcrt_bsearch(key: u64, base: u64, num: usize, size: usize, cmp: u64) -> u64
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let elem = base.wrapping_add((mid * size) as u64);
-        let ord = crate::win64_cp2077::kernel(|teb| {
-            crate::win64_cp2077::callback(cmp, [key, elem, 0, 0], teb) as i32
+        let ord = crate::win64_extended::kernel(|teb| {
+            crate::win64_extended::callback(cmp, [key, elem, 0, 0], teb) as i32
         });
         if ord == 0 {
             return elem;

@@ -33,12 +33,14 @@ pub struct Commit<D:BlockDevice> {
     image:Option<JournalImage<D>>,encoded:EncodedTransaction,blocks:Vec<JournalBlock>,
     primary_before:Option<Vec<u8>>,primary_after:Option<Vec<u8>>,
     pending:Vec<u64>,next:usize,depth:usize,stage:u8,start:u64,resume:[u32;2],already_dirty:bool,
-    header_submitted:bool,fua_commit:bool,next_ring:crate::file::ActiveRing,
+    header_submitted:bool,fua_commit:bool,next_ring:crate::file::ActiveRing,deferred:bool,
 }
 /// Commit record and all its referenced data are durable. Home blocks have not
 /// been checkpointed; the dirty marker and active journal remain on disk.
-pub struct Committed<D:BlockDevice> {image:JournalImage<D>,blocks:Vec<JournalBlock>,resume:[u32;2]}
+pub struct Committed<D:BlockDevice> {image:JournalImage<D>,blocks:Vec<JournalBlock>,resume:[u32;2],deferred:bool}
 impl<D:BlockDevice> Committed<D> {
+    pub(crate) fn is_deferred(&self)->bool { self.deferred }
+    pub(crate) fn into_deferred(self)->(JournalImage<D>,Vec<JournalBlock>) { (self.image, self.blocks) }
     pub fn checkpoint(self)->Result<ReplayWrite<D>,Error> {
         ReplayPlan{image:self.image,blocks:self.blocks,resume:self.resume}.apply()
     }
@@ -103,7 +105,7 @@ impl<D:BlockDevice> WriteJournal<D> {
     }
     pub(crate) fn commit_orphan(self,blocks:&[JournalBlock],seconds:u64,ns:u32)->Result<Commit<D>,Error>{
         if !blocks.iter().any(|b|b.block==0&&u32::from_le_bytes(b.bytes[1256..1260].try_into().unwrap())!=0){return Err(Error::State)}
-        self.prepare(blocks,seconds,ns,false,true)
+        self.prepare(blocks,seconds,ns,false,true,false,false)
     }
     pub(crate) fn into_unmodified(self)->(D,crate::ReservedRanges){(self.image.device,self.image.ranges)}
     pub(crate) fn change_links(&self,inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32,delta:i32)->Result<(),Error> {
@@ -123,14 +125,25 @@ impl<D:BlockDevice> WriteJournal<D> {
     /// recovery-bit transition privately; geometry/journal identity cannot
     /// change. Original counters stay on disk until checkpoint/recovery.
     pub fn commit(self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error> {
-        self.prepare(blocks,seconds,nanoseconds,false,false)
+        self.prepare(blocks,seconds,nanoseconds,false,false,false,false)
     }
     // Only the post-FLUSH DirtyCheckpoint owner may supply an already dirty
     // image. An arbitrary dirty disk or captured active journal cannot enter.
     pub(crate) fn from_checkpoint(image:JournalImage<D>,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error>{
-        Self{image}.prepare(blocks,seconds,nanoseconds,true,true)
+        Self{image}.prepare(blocks,seconds,nanoseconds,true,true,true,false)
     }
-    fn prepare(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32,already_dirty:bool,dirty_primary:bool)->Result<Commit<D>,Error> {
+    /// Durably commit the accumulated compound metadata transaction (`pending_tx`)
+    /// through the normal JBD2 `FLUSH + FUA` pipeline.
+    pub(crate) fn flush_pending(mut image:JournalImage<D>)->Result<Commit<D>,Error>{
+        let blocks=core::mem::take(&mut image.pending_tx);
+        let (seconds,nanoseconds)=image.pending_ts;
+        image.pending_has_freed=false;
+        if !image.disk_superblock.is_empty() {
+            image.superblock=core::mem::take(&mut image.disk_superblock);
+        }
+        Self{image}.prepare(&blocks,seconds,nanoseconds,true,true,false,true)
+    }
+    fn prepare(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32,already_dirty:bool,dirty_primary:bool,defer_if_allowed:bool,skip_block0_verify:bool)->Result<Commit<D>,Error> {
         let parameters=self.image.parameters;
         let first=parameters[2];let maxlen=parameters[1];
         let span=maxlen.checked_sub(first).ok_or(Error::Corrupt)?;
@@ -142,7 +155,7 @@ impl<D:BlockDevice> WriteJournal<D> {
             if parameters[3]!=0{return Err(Error::State);}
             (first,(parameters[4] as u32).wrapping_add(1),true,0)
         };
-        if blocks.is_empty()||blocks.len()>64{return Err(Error::Unsupported);}
+        if blocks.is_empty()||blocks.len()>240{return Err(Error::Unsupported);}
         for block in blocks {
             if block.block>=parameters[0]||self.image.journal_reserved.iter().any(|&(a,b)|block.block>=a&&block.block<b){return Err(Error::Corrupt);}
         }
@@ -169,6 +182,27 @@ impl<D:BlockDevice> WriteJournal<D> {
             block.bytes[1024..2048].copy_from_slice(&after);
             primary_after=Some(after);
         }
+        if defer_if_allowed && self.image.compound_tx {
+            if let Some(ring) = self.image.active_ring {
+                if self.image.can_merge_pending(&owned) {
+                    if self.image.disk_superblock.is_empty() {
+                        let mut saved=buffer(1024)?;
+                        saved.copy_from_slice(&self.image.superblock);
+                        self.image.disk_superblock=saved;
+                    }
+                    if let Some(after)=primary_after.take() {
+                        self.image.superblock=after;
+                    }
+                    self.image.merge_pending(&owned,seconds,nanoseconds)?;
+                    return Ok(Commit{image:Some(self.image),encoded:EncodedTransaction::empty(),blocks:owned,
+                        primary_before:None,primary_after:None,pending:Vec::new(),next:0,depth,stage:200,start,
+                        resume:[0,0],already_dirty,header_submitted:true,fua_commit:false,next_ring:ring,deferred:true});
+                }
+            }
+        }
+        if !self.image.pending_tx.is_empty() {
+            return Err(Error::State);
+        }
         let uuid:&[u8;16]=self.image.bytes[48..64].try_into().map_err(|_|Error::Corrupt)?;
         let encoded=EncodedTransaction::prepare(parameters[5] as u32,sequence,uuid,parameters[0],&owned,seconds,nanoseconds)?;
         let tx_blocks=encoded.body_blocks() as u64+1;
@@ -186,8 +220,8 @@ impl<D:BlockDevice> WriteJournal<D> {
         let next_block=ring_pos(start,tx_blocks,first,maxlen);
         let next_ring=crate::file::ActiveRing{next_block,last_seq:sequence,used_blocks:used_after};
         Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,
-            stage:if primary_after.is_some(){9}else if already_dirty{5}else{0},start,primary_before,primary_after,already_dirty,
-            header_submitted:!write_header,fua_commit:false,next_ring,
+            stage:if primary_after.is_some()&&!skip_block0_verify{9}else if already_dirty{5}else{0},start,primary_before,primary_after,already_dirty,
+            header_submitted:!write_header,fua_commit:false,next_ring,deferred:false,
             resume:[sequence.wrapping_add(2),next_block as u32]})
     }
 }
@@ -200,15 +234,22 @@ impl<D:BlockDevice> Commit<D> {
     fn finish_committed(&mut self)->Result<Option<Committed<D>>,Error> {
         let mut image=self.image.take().ok_or(Error::State)?;
         if let Some(after)=self.primary_after.take(){image.superblock=after;}
+        let mut saved=buffer(1024)?;
+        saved.copy_from_slice(&image.superblock);
+        image.disk_superblock=saved;
         image.active_ring=Some(self.next_ring);
         for b in &self.blocks {
             if !image.journaled_blocks.contains(&b.block) && image.journaled_blocks.try_reserve(1).is_ok() {
                 image.journaled_blocks.push(b.block);
             }
         }
-        Ok(Some(Committed{image,blocks:core::mem::take(&mut self.blocks),resume:self.resume}))
+        Ok(Some(Committed{image,blocks:core::mem::take(&mut self.blocks),resume:self.resume,deferred:false}))
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
+        if self.stage==200 {
+            let image=self.image.take().ok_or(Error::State)?;
+            return Ok(Some(Committed{image,blocks:core::mem::take(&mut self.blocks),resume:self.resume,deferred:self.deferred}));
+        }
         let image=self.image.as_mut().ok_or(Error::State)?;
         match self.stage {
             9=>{image.device.set_io_class(aluminos_block::IoClass::Demand);image.device.try_read(0,8).map_err(Error::Io)?;self.stage=10;},

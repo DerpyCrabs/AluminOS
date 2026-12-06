@@ -1,7 +1,7 @@
 //! Additional Win32 and WinHTTP export identities used by Geekbench 7.
 #![forbid(unsafe_code)]
 
-use crate::cp2077_abi::canonical_system_dll;
+use crate::extended_abi::canonical_system_dll;
 
 fn dll_stem(dll: &str) -> &str {
     match dll.rsplit_once('.') {
@@ -21,9 +21,9 @@ macro_rules! geekbench_exports {
     ($($dll:literal => [$($api:ident),* $(,)?]),* $(,)?) => {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum GeekbenchApi { $($($api,)*)* }
+        pub enum SystemWin32Api { $($($api,)*)* }
 
-        impl GeekbenchApi {
+        impl SystemWin32Api {
             pub fn lookup(dll: &str, name: &str) -> Option<Self> {
                 let stem = canonical_system_dll(dll);
                 if stem.eq_ignore_ascii_case("psapi")
@@ -252,6 +252,7 @@ geekbench_exports! {
         WinHttpCloseHandle,
         WinHttpConnect,
         WinHttpCrackUrl,
+        WinHttpDetectAutoProxyConfigUrl,
         WinHttpGetIEProxyConfigForCurrentUser,
         WinHttpGetProxyForUrl,
         WinHttpOpen,

@@ -21,6 +21,7 @@ pub struct Association {
     counters: [[u64; 16]; 2],
     handshake: Option<aluminos_network::wifi::PendingHandshake>,
     completed: Option<(alloc::vec::Vec<u8>, [u8; 99])>,
+    last_activity_ns: u64,
 }
 
 impl WifiBoot {
@@ -447,8 +448,9 @@ impl WifiBoot {
         self.command(host, 3, 5, &protection)?;
         self.allocate_management_queue(host)?;
         self.submit_management(channel, &frame)?;
-        self.association = Some(Association { bssid, deadline: host.now_ns().saturating_add(2_000_000_000),
-            retry_at: host.now_ns().saturating_add(250_000_000), authenticated: false, association_sent: false, protection: Default::default(), aid: None, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], handshake: None, completed: None, ready_at: None });
+        let now = host.now_ns();
+        self.association = Some(Association { bssid, deadline: now.saturating_add(2_000_000_000),
+            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, protection: Default::default(), aid: None, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], handshake: None, completed: None, ready_at: None, last_activity_ns: now });
         Ok(())
     }
 
@@ -486,6 +488,24 @@ impl WifiBoot {
         Ok(())
     }
 
+    pub fn poll_interval_ns(&self, now_ns: u64, win64_or_exclusive: bool) -> Option<u64> {
+        if self.scanning() {
+            return Some(4_000_000);
+        }
+        let state = self.association.as_ref()?;
+        if state.network.is_none()
+            || state.data_pending
+            || now_ns.saturating_sub(state.last_activity_ns) < 250_000_000
+        {
+            return Some(4_000_000);
+        }
+        Some(if win64_or_exclusive {
+            50_000_000
+        } else {
+            25_000_000
+        })
+    }
+
     pub fn poll_association(&mut self, host: &crate::acpi_host::BootstrapHost) -> Result<Option<u16>, Error> {
         let result = self.poll_association_inner(host);
         let connected = self.association.as_ref().filter(|state| state.network.is_some()).map(|state| state.bssid);
@@ -498,6 +518,7 @@ impl WifiBoot {
             station::{management_reply, ManagementReply}};
         let Some(mut state) = self.association.take() else { return Ok(None) };
         let head = usize::from(self.rx_head()?);
+        let had_rx = self.rx_released != head;
         let mut associated = None;
         while self.rx_released != head {
             let index = self.rx_released;
@@ -574,6 +595,9 @@ impl WifiBoot {
             return Err(Error::Backend);
         }
         let now = host.now_ns();
+        if had_rx {
+            state.last_activity_ns = now;
+        }
         let retry = now >= state.retry_at;
         if state.aid.is_none() && !self.management_pending && (retry || (state.authenticated && !state.association_sent)) {
             let bss = self.networks.iter().find(|b| b.bssid == state.bssid).ok_or(Error::Config)?;
@@ -607,6 +631,7 @@ impl WifiBoot {
                 let channel = self.networks.iter().find(|b| b.bssid == state.bssid).ok_or(Error::Config)?.channel;
                 self.submit_management(channel, &frame[..n])?;
                 state.data_pending = true;
+                state.last_activity_ns = now;
             }
         }
         self.association = Some(state);

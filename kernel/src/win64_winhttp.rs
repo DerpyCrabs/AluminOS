@@ -4,7 +4,7 @@
 
 use crate::arch::win64::win64_fn;
 use crate::browser_http::{self, KernelHttpError};
-use crate::win64_cp2077::{copy, fail, get, kernel, put, read_bytes, wide};
+use crate::win64_extended::{copy, fail, get, kernel, put, read_bytes, wide};
 use crate::win64_runtime::cp2077 as rt;
 use alloc::{string::String, vec, vec::Vec};
 use aluminos_win64::winhttp::{
@@ -145,6 +145,10 @@ fn await_submitted(
             let Some(channel) = browser_http::global() else {
                 return PollOutcome::Done(Err(ERROR_WINHTTP_CANNOT_CONNECT));
             };
+            if rt::is_process_exiting() {
+                channel.abandon_kernel(key);
+                return PollOutcome::Done(Err(12017)); // ERROR_WINHTTP_OPERATION_CANCELLED
+            }
             if let Some(resp) = channel.poll_kernel(key) {
                 if let Some(err) = resp.error {
                     let code = map_kernel_http_error(err);
@@ -491,6 +495,13 @@ pub(crate) fn WinHttpCloseHandle(handle: u64) -> u32 {
     }
 }
 
+pub(crate) fn WinHttpDetectAutoProxyConfigUrl(_flags: u32, out_url: u64) -> u32 {
+    if out_url != 0 {
+        put(out_url, 0u64);
+    }
+    fail(ERROR_WINHTTP_AUTODETECTION_FAILED)
+}
+
 pub(crate) fn WinHttpGetIEProxyConfigForCurrentUser(proxy_config: u64) -> u32 {
     if proxy_config == 0 {
         return fail(ERROR_INVALID_PARAMETER);
@@ -569,5 +580,117 @@ pub(crate) fn WinHttpCrackUrl(
         Ok(()) => 1,
         Err(code) => fail(code),
     }
+}
+
+// --- WinINet (wininet.dll) bridge backed by the same kernel HTTP/HTTPS stack ---
+
+pub(crate) fn InternetOpenW(
+    agent: u64,
+    access_type: u32,
+    proxy_name: u64,
+    proxy_bypass: u64,
+    flags: u32,
+) -> u64 {
+    WinHttpOpen(agent, access_type, proxy_name, proxy_bypass, flags)
+}
+
+pub(crate) fn InternetConnectW(
+    session: u64,
+    server_name: u64,
+    server_port: u16,
+    _username: u64,
+    _password: u64,
+    _service: u32,
+    _flags: u32,
+    _context: usize,
+) -> u64 {
+    WinHttpConnect(session, server_name, server_port, 0)
+}
+
+pub(crate) fn HttpOpenRequestW(
+    connect: u64,
+    verb: u64,
+    object_name: u64,
+    version: u64,
+    referrer: u64,
+    accept_types: u64,
+    flags: u32,
+    _context: usize,
+) -> u64 {
+    // INTERNET_FLAG_SECURE (0x0080_0000) matches WINHTTP_FLAG_SECURE (0x0080_0000).
+    WinHttpOpenRequest(connect, verb, object_name, version, referrer, accept_types, flags)
+}
+
+pub(crate) fn HttpAddRequestHeadersW(
+    request: u64,
+    headers: u64,
+    headers_len: u32,
+    modifiers: u32,
+) -> u32 {
+    WinHttpAddRequestHeaders(request, headers, headers_len, modifiers)
+}
+
+pub(crate) fn HttpSendRequestW(
+    request: u64,
+    headers: u64,
+    headers_len: u32,
+    optional: u64,
+    optional_len: u32,
+) -> u32 {
+    if WinHttpSendRequest(request, headers, headers_len, optional, optional_len, optional_len, 0) == 0 {
+        return 0;
+    }
+    WinHttpReceiveResponse(request, 0)
+}
+
+pub(crate) fn HttpQueryInfoW(
+    request: u64,
+    info_level: u32,
+    buffer: u64,
+    buffer_len: u64,
+    index: u64,
+) -> u32 {
+    // WinINet HTTP_QUERY_* numeric constants match WinHTTP WINHTTP_QUERY_*.
+    WinHttpQueryHeaders(request, info_level, 0, buffer, buffer_len, index)
+}
+
+pub(crate) fn InternetQueryDataAvailable(
+    file: u64,
+    bytes_available_out: u64,
+    _flags: u32,
+    _context: usize,
+) -> u32 {
+    WinHttpQueryDataAvailable(file, bytes_available_out)
+}
+
+pub(crate) fn InternetReadFile(
+    file: u64,
+    buffer: u64,
+    to_read: u32,
+    read_out: u64,
+) -> u32 {
+    WinHttpReadData(file, buffer, to_read, read_out)
+}
+
+pub(crate) fn InternetCloseHandle(handle: u64) -> u32 {
+    WinHttpCloseHandle(handle)
+}
+
+pub(crate) fn InternetCrackUrlW(
+    url_ptr: u64,
+    url_len: u32,
+    flags: u32,
+    comp_ptr: u64,
+) -> u32 {
+    WinHttpCrackUrl(url_ptr, url_len, flags, comp_ptr)
+}
+
+pub(crate) fn InternetSetOptionW(
+    handle: u64,
+    option: u32,
+    buffer: u64,
+    buffer_len: u32,
+) -> u32 {
+    WinHttpSetOption(handle, option, buffer, buffer_len)
 }
 }

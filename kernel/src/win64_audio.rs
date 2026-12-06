@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::arch::win64::{win64_fn, win64_fn_ty};
-use crate::win64_cp2077::{callback, copy, get, kernel, put, read_bytes, wide};
+use crate::win64_extended::{callback, copy, get, kernel, put, read_bytes, wide};
 use crate::win64_runtime::cp2077 as rt;
 
 // ---------------------------------------------------------------------------
@@ -537,7 +537,7 @@ fn flush_pending_wave_callbacks(teb: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Guest memory & COM object helpers (zero unsafe; reuse win64_cp2077::put/get)
+// Guest memory & COM object helpers (zero unsafe; reuse win64_extended::put/get)
 // ---------------------------------------------------------------------------
 
 fn co_task_alloc_utf16(text: &str) -> u64 {

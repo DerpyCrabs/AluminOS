@@ -10,7 +10,7 @@ from pathlib import Path
 COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22}
 
 
-APPLICATIONS = {"derpbird": 1, "ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4, "win64": 5, "linux-vm": 6}
+APPLICATIONS = {"derpbird": 1, "ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4, "win64": 5, "linux-vm": 6, "ext4-stress": 7}
 
 
 class ChallengeUnavailable(ConnectionError):

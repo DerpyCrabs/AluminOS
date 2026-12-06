@@ -2,7 +2,7 @@
 use crate::ProgressState;
 
 /// Maximum consecutive owner steps before another runnable task gets a turn.
-pub const MAX_READY_STEPS: usize = 16;
+pub const MAX_READY_STEPS: usize = 256;
 
 /// Advance an ordinary admitted request without a task handoff when its owner
 /// is on this CPU. `step` must refuse pending I/O, foreign ownership and nested

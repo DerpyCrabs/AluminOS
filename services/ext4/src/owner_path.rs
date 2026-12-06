@@ -47,7 +47,7 @@ impl Path {
                 if added+self.bytes.len()>4095||self.seen.len()==2048{return Err(Error::Unsupported)}
                 let previous=self.bytes.len();self.bytes.resize(previous+added,0);
                 self.bytes.copy_within(..previous,added);self.bytes[0]=b'/';self.bytes[1..added].copy_from_slice(&name);
-                if let Some(old)=self.owned.take(){session.close(old)?;if !session.idle(){return Err(Error::State)}}
+                if let Some(old)=self.owned.take(){session.close(old)?;if !session.fg_idle(){return Err(Error::State)}}
                 self.current=self.parent.take().ok_or(Error::State)?;self.owned=Some(self.current);
                 self.child=session.metadata(self.current)?.inode;self.seen.push(self.child);
                 if self.child==2{return Ok(Some(core::mem::take(&mut self.bytes)))}
@@ -61,7 +61,7 @@ impl Path {
     /// cannot start orphan writes. The original caller's handle is never closed.
     pub fn release<D:BlockDevice>(self,session:&mut WriteSession<D>)->Result<(),Error>{
         for file in [self.parent,self.owned].into_iter().flatten(){
-            session.close(file)?;if !session.idle(){return Err(Error::State)}
+            session.close(file)?;if !session.fg_idle(){return Err(Error::State)}
         }
         Ok(())
     }

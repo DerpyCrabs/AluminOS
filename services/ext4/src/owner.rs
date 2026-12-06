@@ -13,7 +13,8 @@ use crate::{
 };
 
 pub const MAX_REQUESTS: usize = 32;
-pub const MAX_PAYLOAD_BYTES: usize = 8 * crate::MAX_READ_BYTES;
+pub const MAX_PAYLOAD_BYTES: usize = 128 * crate::MAX_READ_BYTES;
+const _: () = assert!(MAX_PAYLOAD_BYTES >= crate::MAX_WRITE_BYTES);
 const MAX_CONSECUTIVE_OVERTAKES: usize = 8;
 
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
@@ -28,10 +29,84 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId { owner: u64, sequence: u64 }
 
+/// Owned or shared immutable write payload for zero-copy page-cache writeback.
+pub enum WriteBytes {
+    Owned(Vec<u8>),
+    Shared(alloc::sync::Arc<Vec<u8>>),
+}
+
+impl Default for WriteBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for WriteBytes {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Owned(v)
+    }
+}
+
+impl From<alloc::sync::Arc<Vec<u8>>> for WriteBytes {
+    fn from(v: alloc::sync::Arc<Vec<u8>>) -> Self {
+        Self::Shared(v)
+    }
+}
+
+impl core::ops::Deref for WriteBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(v) => v.as_slice(),
+        }
+    }
+}
+
+impl WriteBytes {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Shared(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.capacity(),
+            Self::Shared(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn try_into_vec(self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Owned(v) => Ok(v),
+            Self::Shared(arc) => match alloc::sync::Arc::try_unwrap(arc) {
+                Ok(v) => Ok(v),
+                Err(arc) => {
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(arc.len())
+                        .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                    out.extend_from_slice(arc.as_slice());
+                    Ok(out)
+                }
+            },
+        }
+    }
+}
+
 /// One `(offset, bytes)` run inside a batched write request.
 pub struct WriteRun {
     pub offset: u64,
-    pub bytes: Vec<u8>,
+    pub bytes: WriteBytes,
 }
 
 /// One open file's write runs (and optional sparse `min_size` extension) inside
@@ -228,6 +303,7 @@ pub struct Owner<D:BlockDevice> {
     identity: u64,
     next: u64,
     payload: usize,
+    internal_id: Option<RequestId>,
     failed: bool,
 }
 impl<D:BlockDevice> Owner<D> {
@@ -256,6 +332,7 @@ impl<D:BlockDevice> Owner<D> {
             identity,
             next:1,
             payload:0,
+            internal_id:None,
             failed:false,
         })
     }
@@ -283,10 +360,25 @@ impl<D:BlockDevice> Owner<D> {
         let charge=match request.charge(){Ok(n)=>n,Err(e)=>return Err((e,request))};
         if self.failed{return Err((Error::State,request))}
         let count=self.outstanding();
-        if self.next==0||count==MAX_REQUESTS||charge>MAX_PAYLOAD_BYTES-self.payload{return Err((Error::Io(aluminos_block::Error::Resources),request))}
+        let client_count=count.saturating_sub(usize::from(self.internal_id.is_some()));
+        if self.next==0||client_count>=MAX_REQUESTS||charge>MAX_PAYLOAD_BYTES-self.payload{return Err((Error::Io(aluminos_block::Error::Resources),request))}
         if self.queued.try_reserve(1).is_err()||self.finished.try_reserve(count+1-self.finished.len()).is_err(){return Err((Error::Io(aluminos_block::Error::Resources),request))}
         let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
         self.queued.push_back(Queued{id,charge,request});self.payload+=charge;Ok(id)
+    }
+    /// Submit one owner-internal request (e.g. background writeback) using its
+    /// own dedicated slot/payload headroom so it can never starve or fail
+    /// `Mailbox`-admitted client requests with `Io(Resources)`.
+    pub(crate) fn submit_internal(&mut self,request:Request)->Result<RequestId,(Error,Request)> {
+        if let Err(e)=request.charge(){return Err((e,request))}
+        if self.failed||self.internal_id.is_some(){return Err((Error::State,request))}
+        let count=self.outstanding();
+        if self.next==0{return Err((Error::Io(aluminos_block::Error::Resources),request))}
+        if self.queued.try_reserve(1).is_err()||self.finished.try_reserve(count+1-self.finished.len()).is_err(){return Err((Error::Io(aluminos_block::Error::Resources),request))}
+        let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
+        self.queued.push_back(Queued{id,charge:0,request});
+        self.internal_id=Some(id);
+        Ok(id)
     }
 
     fn same_target(&self, a: FileId, b: FileId) -> bool {
@@ -783,7 +875,7 @@ impl<D:BlockDevice> Owner<D> {
     }
 
     fn try_start_coalesced_writes(&mut self) -> Option<bool> {
-        if self.suppress_coalesce_once || self.queued.len() < 2 {
+        if self.suppress_coalesce_once || self.queued.len() < 2 || self.session.has_pending_tx() {
             return None;
         }
         if !matches!(self.queued[0].request, Request::Write { .. }) {
@@ -895,13 +987,17 @@ impl<D:BlockDevice> Owner<D> {
                 });
                 for (m, e) in meta.into_iter().zip(entries.into_iter()).rev() {
                     let run = e.runs.into_iter().next().unwrap();
+                    let bytes = match run.bytes {
+                        WriteBytes::Owned(v) => v,
+                        WriteBytes::Shared(arc) => arc.as_ref().clone(),
+                    };
                     self.queued.push_front(Queued {
                         id: m.id,
                         charge: m.charge,
                         request: Request::Write {
                             file: m.file,
                             offset: Some(run.offset),
-                            bytes: run.bytes,
+                            bytes,
                             seconds: max_ts.0,
                             nanos: max_ts.1,
                         },
@@ -909,7 +1005,7 @@ impl<D:BlockDevice> Owner<D> {
                 }
                 return None;
             }
-            runs.push(WriteRun { offset: start, bytes });
+            runs.push(WriteRun { offset: start, bytes: WriteBytes::Owned(bytes) });
             entries.push(WriteBatchEntry { file, runs, min_size: None });
             meta.push(CoalescedWrite {
                 id: q.id,
@@ -988,7 +1084,12 @@ impl<D:BlockDevice> Owner<D> {
 
         // 2. Admit one foreground op if the foreground slot is idle.
         if let Some(pos) = self.find_admittable_foreground() {
-            if pos == 0 {
+            if self.session.needs_tx_flush_for(&self.queued[pos].request) {
+                if let Err(e) = self.session.begin_tx_flush() {
+                    self.poison_all(e);
+                    return true;
+                }
+            } else if pos == 0 {
                 if let Some(done) = self.try_start_coalesced_writes() {
                     if done {
                         return true;
@@ -1081,7 +1182,13 @@ impl<D:BlockDevice> Owner<D> {
         self.finished.push_back(Finished{id,charge,result});
     }
     pub fn take(&mut self)->Option<(RequestId,Result<SessionEvent,Error>)>{
-        self.finished.pop_front().map(|done|{self.payload-=done.charge;(done.id,done.result)})
+        self.finished.pop_front().map(|done|{
+            self.payload-=done.charge;
+            if self.internal_id == Some(done.id) {
+                self.internal_id = None;
+            }
+            (done.id,done.result)
+        })
     }
     /// No accepted request/result may be abandoned to extract the device owner.
     pub fn into_session(self)->Result<WriteSession<D>,Self>{

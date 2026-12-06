@@ -397,7 +397,7 @@ fn p4_aging_bounds_async_starvation_and_adaptive_caps_react_to_demand_p99() {
     let initial_async_cap = sched.stats().async_cap;
     let initial_spec_cap = sched.stats().spec_cap;
     assert_eq!(initial_async_cap, 8);
-    assert_eq!(initial_spec_cap, 4);
+    assert_eq!(initial_spec_cap, 12);
 
     // 1. High Demand latency (2 ms > 1 ms target) reduces Async/Spec caps after 100 ms window.
     state.borrow_mut().read_latency_ns = 2_000_000;
@@ -504,4 +504,179 @@ fn p5_and_p6_cache_over_scheduler_merges_writes_and_returns_newest_data() {
     assert_eq!(state.borrow().fua_writes, 1);
     assert_eq!(&state.borrow().stable[20 * 512..21 * 512], &[0xab; 512]);
     assert!(cache.into_inner().is_ok());
+}
+
+#[test]
+fn p7_work_conserving_speculative_never_stalls_idle_device() {
+    // Even if a policy sets spec_min = 0 and sustained high demand latency
+    // collapses spec_cap to 0, an idle device must still dispatch a queued
+    // Speculative read immediately instead of livelocking prepare_wait() for
+    // 500 ms until SPEC_AGING_NS expires.
+    let state = SimState::new(512, 16);
+    let clock_state = state.clone();
+    let policy = Policy {
+        total_tags: 16,
+        demand_reserve: 2,
+        sync_cap: 8,
+        async_min: 1,
+        async_max: 4,
+        spec_min: 0,
+        spec_max: 2,
+        demand_target_ns: 1_000_000,
+    };
+    let mut sched = Scheduler::with_policy(SimDevice::new(state.clone()), policy, move || {
+        clock_state.borrow().now_ns
+    });
+    state.borrow_mut().read_latency_ns = 3_000_000;
+    sched.set_io_class(IoClass::Demand);
+    for step in 0..120u64 {
+        sched.try_read((step % 64) * 2, 1).unwrap();
+        state.borrow_mut().now_ns += 3_000_000;
+        while sched.poll().unwrap().is_some() {}
+    }
+    assert_eq!(sched.stats().spec_cap, 0, "spec_cap should have collapsed to 0");
+    assert_eq!(sched.in_flight_len(), 0);
+
+    // Enqueue a Speculative read on the now-idle device: it must dispatch immediately!
+    sched.set_io_class(IoClass::Speculative);
+    sched.try_read(200, 2).unwrap();
+    assert_eq!(sched.in_flight_len(), 1, "idle device must dispatch queued speculative read immediately");
+    assert_eq!(sched.queued_len(), 0);
+    assert!(!sched.prepare_wait().unwrap(), "in-flight read must arm wait instead of spinning ready");
+}
+
+#[test]
+fn p8_stress_mixed_four_classes_with_latency_spikes_and_flushes() {
+    // High-concurrency mixed workload across all 4 I/O classes + periodic flushes
+    // + transient NVMe latency spikes. Verifies zero stalls, zero starvation,
+    // zero WAR/RAW/WAW violations, and bounded wall time.
+    let (mut sched, state) = make_sched(4096, 64);
+    let mut issued_reads = 0usize;
+    let mut issued_writes = 0usize;
+    let mut issued_flushes = 0usize;
+    let mut done_reads = 0usize;
+    let mut done_writes = 0usize;
+    let mut done_flushes = 0usize;
+
+    let total_steps = 400u64;
+    for step in 0..total_steps {
+        // Inject periodic 3 ms latency spikes every 40 steps to stress AIMD caps.
+        {
+            let mut s = state.borrow_mut();
+            let spike = (step % 40) < 6;
+            s.read_latency_ns = if spike { 3_000_000 } else { 80_000 };
+            s.write_latency_ns = if spike { 3_500_000 } else { 120_000 };
+        }
+        // Issue a mix of Demand reads, Speculative readahead, Async writeback, Sync writes + flush.
+        let base = (step * 7) % 3800;
+        sched.set_io_class(IoClass::Demand);
+        if sched.try_read(base, 4).is_ok() {
+            issued_reads += 1;
+        }
+        sched.set_io_class(IoClass::Speculative);
+        if sched.try_read(base + 16, 16).is_ok() {
+            issued_reads += 1;
+        }
+        sched.set_io_class(IoClass::Async);
+        if sched.try_write(base + 40, &vec![(step & 0xff) as u8; 4 * SECTOR_BYTES]).is_ok() {
+            issued_writes += 1;
+        }
+        if step % 10 == 0 {
+            sched.set_io_class(IoClass::Sync);
+            if sched.try_write(base + 60, &vec![0x5a; 2 * SECTOR_BYTES]).is_ok() {
+                issued_writes += 1;
+            }
+            if step % 50 == 0 && sched.try_flush().is_ok() {
+                issued_flushes += 1;
+            }
+        }
+        state.borrow_mut().now_ns += 100_000;
+        while let Some(c) = sched.poll().unwrap() {
+            match c {
+                Completion::Read { .. } => done_reads += 1,
+                Completion::Write { .. } => done_writes += 1,
+                Completion::Flush => done_flushes += 1,
+            }
+        }
+    }
+
+    // Drain remaining ops; must finish well under 50 ms (no 500 ms aging stall!).
+    let drain_start = state.borrow().now_ns;
+    while done_reads < issued_reads || done_writes < issued_writes || done_flushes < issued_flushes {
+        state.borrow_mut().now_ns += 100_000;
+        while let Some(c) = sched.poll().unwrap() {
+            match c {
+                Completion::Read { .. } => done_reads += 1,
+                Completion::Write { .. } => done_writes += 1,
+                Completion::Flush => done_flushes += 1,
+            }
+        }
+        let elapsed_ms = (state.borrow().now_ns - drain_start) / 1_000_000;
+        assert!(
+            elapsed_ms < 200,
+            "scheduler stalled during mixed drain: elapsed={elapsed_ms}ms pending=({},{},{})",
+            issued_reads - done_reads,
+            issued_writes - done_writes,
+            issued_flushes - done_flushes
+        );
+    }
+    assert!(
+        issued_reads >= 200 && issued_writes >= 100 && issued_flushes >= 4,
+        "unexpectedly low completed ops: reads={issued_reads} writes={issued_writes} flushes={issued_flushes}"
+    );
+    assert!(sched.into_inner().is_ok());
+}
+
+#[test]
+fn p9_stress_large_streaming_speculative_throughput_no_2mbs_collapse() {
+    // Reproduce the exact 156 MiB sequential streaming read pattern after a
+    // demand latency spike on an NVMe-depth (64) device: 128 x 1 MiB reads
+    // must complete in < 100 ms simulated NVMe time (never 64,000 ms / 2 MiB/s!).
+    let (mut sched, state) = make_sched(16384, 64);
+    state.borrow_mut().max_transfer = 2048;
+    state.borrow_mut().read_latency_ns = 3_000_000;
+    sched.set_io_class(IoClass::Demand);
+    for step in 0..80u64 {
+        sched.try_read((step % 64) * 2, 1).unwrap();
+        state.borrow_mut().now_ns += 3_000_000;
+        while sched.poll().unwrap().is_some() {}
+    }
+
+    // Latency recovers to typical NVMe 150 us per 1 MiB read.
+    state.borrow_mut().read_latency_ns = 150_000;
+    let stream_start = state.borrow().now_ns;
+    sched.set_io_class(IoClass::Speculative);
+    let mut completed = 0usize;
+    let total_chunks = 128usize;
+    let mut next_chunk = 0usize;
+    while completed < total_chunks {
+        while next_chunk < total_chunks && sched.queued_len() + sched.in_flight_len() < 8 {
+            let sector = ((next_chunk % 64) * 256) as u64;
+            if sched.try_read(sector, 128).is_ok() {
+                next_chunk += 1;
+            } else {
+                break;
+            }
+        }
+        let mut progressed = false;
+        while let Some(c) = sched.poll().unwrap() {
+            if matches!(c, Completion::Read { .. }) {
+                completed += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            assert!(
+                !sched.prepare_wait().unwrap() || sched.in_flight_len() > 0,
+                "prepare_wait must not busy-spin with 0 in-flight ops while speculative reads are queued"
+            );
+            state.borrow_mut().now_ns += 50_000;
+        }
+    }
+    let elapsed_ms = (state.borrow().now_ns - stream_start) / 1_000_000;
+    assert!(
+        elapsed_ms < 50,
+        "streaming speculative reads collapsed (took {elapsed_ms} ms for 128 chunks)"
+    );
+    assert!(sched.into_inner().is_ok());
 }

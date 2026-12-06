@@ -151,9 +151,13 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
                 continue;
             }
             let cpus = s.homes.cpu_count();
-            if cpus >= 4 && cpu < cpus - 1 && crate::arch::smp::active_compute_cpu_count() <= 1 {
-                if frames.take_scrub_wake() || crate::win64_runtime::take_va_cache_scrub_wake() {
+            if cpus >= 4 && crate::arch::smp::active_compute_cpu_count() <= 2 {
+                if cpu < cpus - 1 && frames.take_scrub_wake() {
                     notify_home(cpus - 1);
+                }
+                let va_cpu = crate::win64_runtime::va_cache_scrub_cpu(cpus);
+                if cpu != va_cpu && crate::win64_runtime::take_va_cache_scrub_wake() {
+                    notify_home(va_cpu);
                 }
             }
             if frames.try_background_scrub_2m(cpu, cpus)

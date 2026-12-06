@@ -2781,7 +2781,7 @@ fn path_stat_does_not_consume_or_require_descriptor_slots(){
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();let mut ids=vec![first];
     session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};ids.push(root);
-    for _ in 2..1024{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};ids.push(id);}
+    for _ in 2..4096{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};ids.push(id);}
     assert!(matches!(session.open_inode(12),Err(Error::Io(Io::Resources))));
     for _ in 0..70{session.path_metadata("/extent-probe",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat at capacity")};assert_eq!(stat,session.metadata(first).unwrap());}
     for _ in 0..70{session.relative_metadata(root,"extent-probe",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("relative stat at capacity")};assert_eq!(stat,session.metadata(first).unwrap());}
@@ -2805,14 +2805,21 @@ fn owner_orders_requests_and_reserves_results_until_consumed(){
 }
 #[test]
 fn owner_payload_budget_counts_capacities_and_unconsumed_reads(){
-    use aluminos_ext4::{ReadSession,owner::{Owner,Request,MAX_PAYLOAD_BYTES}};
+    use aluminos_ext4::{ReadSession,owner::{Owner,Request,MAX_PAYLOAD_BYTES,MAX_REQUESTS}};
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
     let mut oversized=Vec::with_capacity(MAX_PAYLOAD_BYTES+1);oversized.push(1);let pointer=oversized.as_ptr();
     let Err((Error::Io(Io::Resources),Request::Write{bytes,..}))=owner.submit(Request::Write{file,offset:Some(0),bytes:oversized,seconds:123456789,nanos:0})else{panic!("capacity admission")};assert_eq!(bytes.as_ptr(),pointer);assert_eq!(owner.outstanding(),0);
-    let slots=MAX_PAYLOAD_BYTES/aluminos_ext4::MAX_READ_BYTES;
-    for _ in 0..slots{assert!(owner.submit(Request::Read{file,offset:0,length:aluminos_ext4::MAX_READ_BYTES}).is_ok());}
+    let read_slots=(MAX_PAYLOAD_BYTES/aluminos_ext4::MAX_READ_BYTES).min(MAX_REQUESTS.saturating_sub(1));
+    for _ in 0..read_slots{assert!(owner.submit(Request::Read{file,offset:0,length:aluminos_ext4::MAX_READ_BYTES}).is_ok());}
+    let mut total_slots=read_slots;
+    let rem_payload=MAX_PAYLOAD_BYTES-read_slots*aluminos_ext4::MAX_READ_BYTES;
+    if rem_payload>0 {
+        let mut filler=Vec::with_capacity(rem_payload);filler.push(1);
+        assert!(owner.submit(Request::Write{file,offset:Some(0),bytes:filler,seconds:123456789,nanos:0}).is_ok());
+        total_slots+=1;
+    }
     assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);assert!(matches!(owner.submit(Request::Read{file,offset:0,length:1}),Err((Error::Io(Io::Resources),_))));
-    let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==slots{break}}assert_eq!(completed,slots);assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);
+    let mut completed=0;for _ in 0..20000{if owner.poll(){completed+=1}if completed==total_slots{break}}assert_eq!(completed,total_slots);assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);
     assert!(owner.take().unwrap().1.is_ok());assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES-aluminos_ext4::MAX_READ_BYTES);assert!(owner.submit(Request::Read{file,offset:0,length:1}).is_ok());
     while owner.take().is_some(){}for _ in 0..1000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());for _ in 0..10000{if !owner.has_background_reads(){break}assert!(!owner.poll());}let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
@@ -3191,7 +3198,7 @@ fn exclusive_create_open_reserves_descriptor_capacity_before_disk_mutation(){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
     let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
-    let mut files=vec![old,root];while files.len()<1024{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};files.push(id);}
+    let mut files=vec![old,root];while files.len()<4096{session.open_inode(12).unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("alias")};files.push(id);}
     let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();
     owner.submit(Request::CreateOpen{directory:root,name:"must-not-exist".into(),options:create_options()}).ok().unwrap();
     assert!(owner.poll());assert!(matches!(owner.take().unwrap().1,Err(Error::Io(Io::Resources))));assert!(!owner.failed());
@@ -3570,7 +3577,7 @@ fn checked_stat_needs_search_not_file_read_or_open_slots(){
     let access=OpenAccess{uid:0,gid:0,requested:4};let writes=state.borrow().writes;
     session.open_path_checked("/extent-probe",OpenKind::Regular,true,access).unwrap();
     let mut denied=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Denied)=>{denied=true;break},_=>panic!("unreadable open")}}assert!(denied);
-    let mut slots=vec![file];for _ in 1..1024{session.open_directory("/").unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("root")};slots.push(id);}
+    let mut slots=vec![file];for _ in 1..4096{session.open_directory("/").unwrap();let SessionEvent::Opened(id,_)=session_event(&mut session)else{panic!("root")};slots.push(id);}
     assert!(matches!(session.open_directory("/"),Err(Error::Io(aluminos_block::Error::Resources))));
     for _ in 0..70{
         session.path_metadata_checked("/extent-probe",true,access).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat")};assert_eq!(stat.mode,0x8000);
@@ -3913,7 +3920,7 @@ fn owner_directory_path_tracks_reparenting_and_retains_fifo_without_writes(){
     assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().flushes,flushes);
     // Only one free handle: the walk opens its first parent, then exhausts
     // capacity while opening the next. Its temporary descriptor must retire.
-    let mut occupied=Vec::new();for _ in 0..1019{
+    let mut occupied=Vec::new();for _ in 0..4091{
         let Ok(SessionEvent::Opened(file,_))=call(&mut owner,Request::Open{path:"/".into(),kind:aluminos_ext4::OpenKind::Directory,follow:true})else{panic!("fill handles")};occupied.push(file);
     }
     for _ in 0..3{assert!(matches!(call(&mut owner,Request::DirectoryPath(child)),Err(Error::Io(aluminos_block::Error::Resources))));assert!(!owner.failed());}
@@ -5876,14 +5883,14 @@ fn t1_write_batch_multi_run_commits_in_single_jbd2_transaction() {
         // 8 scattered runs (including same-block runs, partial blocks, whole blocks, and sparse gaps)
         // plus a sparse min_size tail extension — all in ONE JBD2 transaction!
         let runs = vec![
-            WriteRun { offset: 0, bytes: vec![0x11; 100] },
-            WriteRun { offset: 200, bytes: vec![0x22; 150] },
-            WriteRun { offset: 4096, bytes: vec![0x33; 4096] },
-            WriteRun { offset: 12288, bytes: vec![0x44; 512] },
-            WriteRun { offset: 20480, bytes: vec![0x55; 8192] },
-            WriteRun { offset: 32768, bytes: vec![0x66; 700] },
-            WriteRun { offset: 40960, bytes: vec![0x77; 4096] },
-            WriteRun { offset: 49152, bytes: vec![0x88; 300] },
+            WriteRun { offset: 0, bytes: vec![0x11; 100].into() },
+            WriteRun { offset: 200, bytes: vec![0x22; 150].into() },
+            WriteRun { offset: 4096, bytes: vec![0x33; 4096].into() },
+            WriteRun { offset: 12288, bytes: vec![0x44; 512].into() },
+            WriteRun { offset: 20480, bytes: vec![0x55; 8192].into() },
+            WriteRun { offset: 32768, bytes: vec![0x66; 700].into() },
+            WriteRun { offset: 40960, bytes: vec![0x77; 4096].into() },
+            WriteRun { offset: 49152, bytes: vec![0x88; 300].into() },
         ];
         let total_run_bytes: usize = runs.iter().map(|r| r.bytes.len()).sum();
         let min_size = 56000u64;
@@ -6192,16 +6199,16 @@ fn t1_group_commit_power_cut_atomicity_fua_and_nofua() {
         milestones.push(GroupSnap { a: Some(a1.clone()), b: Some(b1.clone()), c: Some(c1.clone()) });
         session.write_batch(
             vec![
-                WriteBatchEntry { file: fa, runs: vec![WriteRun { offset: 0, bytes: a1.clone() }], min_size: None },
+                WriteBatchEntry { file: fa, runs: vec![WriteRun { offset: 0, bytes: a1.clone().into() }], min_size: None },
                 WriteBatchEntry {
                     file: fb,
                     runs: vec![
-                        WriteRun { offset: 0, bytes: vec![0x41; 512] },
-                        WriteRun { offset: 4096, bytes: vec![0x42; 512] },
+                        WriteRun { offset: 0, bytes: vec![0x41; 512].into() },
+                        WriteRun { offset: 4096, bytes: vec![0x42; 512].into() },
                     ],
                     min_size: Some(8192),
                 },
-                WriteBatchEntry { file: fc, runs: vec![WriteRun { offset: 0, bytes: c1.clone() }], min_size: None },
+                WriteBatchEntry { file: fc, runs: vec![WriteRun { offset: 0, bytes: c1.clone().into() }], min_size: None },
             ],
             123459201,
             0,
@@ -6224,13 +6231,13 @@ fn t1_group_commit_power_cut_atomicity_fua_and_nofua() {
                 WriteBatchEntry {
                     file: fa,
                     runs: vec![
-                        WriteRun { offset: 4096, bytes: vec![0x71; 16384] },
-                        WriteRun { offset: 28672, bytes: vec![0x72; 8192] },
+                        WriteRun { offset: 4096, bytes: vec![0x71; 16384].into() },
+                        WriteRun { offset: 28672, bytes: vec![0x72; 8192].into() },
                     ],
                     min_size: None,
                 },
-                WriteBatchEntry { file: fb, runs: vec![WriteRun { offset: 8192, bytes: vec![0x81; 12288] }], min_size: None },
-                WriteBatchEntry { file: fc, runs: vec![WriteRun { offset: 512, bytes: vec![0x91; 512] }], min_size: None },
+                WriteBatchEntry { file: fb, runs: vec![WriteRun { offset: 8192, bytes: vec![0x81; 12288].into() }], min_size: None },
+                WriteBatchEntry { file: fc, runs: vec![WriteRun { offset: 512, bytes: vec![0x91; 512].into() }], min_size: None },
             ],
             123459202,
             0,
@@ -6296,4 +6303,335 @@ fn t1_group_commit_power_cut_atomicity_fua_and_nofua() {
             );
         }
     }
+}
+
+#[test]
+fn compound_transactions_batch_metadata_and_recover_cleanly() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, ReadMount, SessionEvent,
+        mailbox::{Mailbox, Worker},
+        owner::{MAX_PAYLOAD_BYTES, Owner, Request},
+    };
+
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    state.borrow_mut().fua = true;
+    let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_compound_transactions();
+
+    let mut owner = Owner::new(session).ok().unwrap();
+    let mut worker = Worker::new(owner).ok().unwrap();
+    let mut mailbox = Mailbox::new().unwrap();
+
+    let call_req = |mailbox: &mut Mailbox, worker: &mut Worker<Cache<Disk>>, req: Request| -> SessionEvent {
+        let ticket = mailbox.submit(req).ok().expect("mailbox submit");
+        let sub = mailbox.dispatch().expect("dispatch");
+        worker.accept(sub).ok().expect("worker accept");
+        for _ in 0..100_000 {
+            if let Some(reply) = worker.poll() {
+                mailbox.publish(reply).ok().expect("publish");
+                if let Some(res) = mailbox.take(ticket).unwrap() {
+                    return res.expect("ext4 request succeeded");
+                }
+            }
+        }
+        panic!("worker call timeout");
+    };
+
+    let SessionEvent::Opened(root, _) = call_req(&mut mailbox, &mut worker, Request::Open {
+        path: String::from("/"),
+        kind: aluminos_ext4::OpenKind::Directory,
+        follow: true,
+    }) else { panic!() };
+
+    let dir_opts = CreateOptions {
+        uid: 0, gid: 0, mode: 0o040755, seconds: 123460000, nanoseconds: 0, generation: 1,
+    };
+    let file_opts = CreateOptions {
+        uid: 0, gid: 0, mode: 0o100644, seconds: 123460000, nanoseconds: 0, generation: 2,
+    };
+
+    assert!(matches!(
+        call_req(&mut mailbox, &mut worker, Request::Create { directory: root, name: String::from("cmp"), options: dir_opts }),
+        SessionEvent::Created { .. }
+    ));
+    let SessionEvent::Opened(dir, _) = call_req(&mut mailbox, &mut worker, Request::Open {
+        path: String::from("/cmp"),
+        kind: aluminos_ext4::OpenKind::Directory,
+        follow: true,
+    }) else { panic!() };
+
+    // Create 50 files + write 512 bytes to each -> 100 mutations!
+    for i in 0..50u32 {
+        let name = format!("f{i}.dat");
+        let SessionEvent::Opened(f, _) = call_req(&mut mailbox, &mut worker, Request::CreateOpen {
+            directory: dir,
+            name,
+            options: file_opts,
+        }) else { panic!() };
+        let payload = vec![(i as u8).wrapping_add(0x20); 512];
+        assert!(matches!(
+            call_req(&mut mailbox, &mut worker, Request::Write { file: f, offset: Some(0), bytes: payload, seconds: 123460001, nanos: 0 }),
+            SessionEvent::Written { bytes: 512, .. }
+        ));
+        assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Close(f)), SessionEvent::Closed(_)));
+    }
+
+    // Verify all 50 files read back coherently through the Mux overlay before fsync!
+    for i in 0..50u32 {
+        let path = format!("/cmp/f{i}.dat");
+        let SessionEvent::Opened(f, meta) = call_req(&mut mailbox, &mut worker, Request::Open {
+            path,
+            kind: aluminos_ext4::OpenKind::Regular,
+            follow: true,
+        }) else { panic!() };
+        assert_eq!(meta.size, 512);
+        let SessionEvent::Read(bytes) = call_req(&mut mailbox, &mut worker, Request::Read { file: f, offset: 0, length: 512 }) else { panic!() };
+        assert_eq!(bytes.len(), 512);
+        assert!(bytes.iter().all(|&b| b == (i as u8).wrapping_add(0x20)));
+        assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Close(f)), SessionEvent::Closed(_)));
+    }
+
+    // Unlink first 25 files.
+    for i in 0..25u32 {
+        let name = format!("f{i}.dat");
+        assert!(matches!(
+            call_req(&mut mailbox, &mut worker, Request::Remove { directory: dir, name, directory_entry: false, seconds: 123460002, nanos: 0 }),
+            SessionEvent::Unlinked { .. }
+        ));
+    }
+
+    let flushes_before_sync = state.borrow().flushes;
+    // 126 mutations (1 mkdir + 50 create + 50 write + 25 unlink) must batch into
+    // far fewer hardware flushes than 1 per mutation!
+    assert!(
+        flushes_before_sync <= 12,
+        "compound transactions failed to batch: flushes_before_sync={flushes_before_sync}"
+    );
+
+    // Explicit fsync commits pending compound transaction durably.
+    assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Sync { file: dir, data_only: false }), SessionEvent::Synced(_)));
+
+    // Verify Worker::submit_internal coexists with a full client Mailbox payload without Io(Resources).
+    let SessionEvent::Opened(f25, _) = call_req(&mut mailbox, &mut worker, Request::Open {
+        path: String::from("/cmp/f25.dat"),
+        kind: aluminos_ext4::OpenKind::Regular,
+        follow: true,
+    }) else { panic!() };
+    let mut big_buf = Vec::new();
+    big_buf.try_reserve_exact(4096).unwrap();
+    big_buf.resize(4096, 0xAB);
+    worker
+        .submit_internal(Request::Write {
+            file: f25,
+            offset: Some(0),
+            bytes: big_buf,
+            seconds: 123460003,
+            nanos: 0,
+        })
+        .ok()
+        .expect("submit_internal");
+    // Fill Mailbox up to MAX_REQUESTS / MAX_PAYLOAD_BYTES with client requests while internal is active.
+    let mut client_tickets = Vec::new();
+    let per_req = aluminos_ext4::MAX_READ_BYTES;
+    let read_slots = (MAX_PAYLOAD_BYTES / per_req).min(aluminos_ext4::owner::MAX_REQUESTS);
+    for _ in 0..read_slots {
+        let t = mailbox
+            .submit(Request::Read { file: f25, offset: 0, length: per_req })
+            .ok()
+            .expect("client mailbox submit at full capacity");
+        let sub = mailbox.dispatch().expect("dispatch");
+        worker.accept(sub).ok().expect("worker accept with internal active");
+        client_tickets.push(t);
+    }
+    let mut internal_done = false;
+    let mut clients_done = 0usize;
+    for _ in 0..200_000 {
+        if let Some(reply) = worker.poll() {
+            mailbox.publish(reply).ok().expect("publish");
+        }
+        if !internal_done {
+            if let Some(res) = worker.take_internal() {
+                assert!(matches!(res, Ok(SessionEvent::Written { bytes: 4096, .. })));
+                internal_done = true;
+            }
+        }
+        for &t in &client_tickets {
+            if let Ok(Some(res)) = mailbox.take(t) {
+                let ev = res.expect("client read must not fail with Io(Resources)");
+                assert!(matches!(ev, SessionEvent::Read(ref b) if b.len() == 4096));
+                clients_done += 1;
+            }
+        }
+        if internal_done && clients_done == client_tickets.len() {
+            break;
+        }
+    }
+    assert!(internal_done && clients_done == client_tickets.len());
+
+    assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Close(f25)), SessionEvent::Closed(_)));
+    assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Close(dir)), SessionEvent::Closed(_)));
+    assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Close(root)), SessionEvent::Closed(_)));
+
+    // Clean unmount checkpoint + e2fsck -fn!
+    owner = worker.into_owner().ok().expect("into_owner");
+    assert!(owner.begin_checkpoint(true).unwrap());
+    for _ in 0..100_000 {
+        if !owner.checkpoint_active() { break; }
+        let _ = owner.poll();
+    }
+    assert!(!owner.checkpoint_active());
+    let session = owner.into_session().ok().expect("into_session");
+    let cache = session.release().ok().expect("release");
+    let _disk = cache.into_inner().ok().expect("into_inner");
+    let path = save_image(&state.borrow(), "compound-tx-clean");
+    let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(
+        check.status.success(),
+        "e2fsck failed: {} {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn compound_tx_ring_checkpoint_and_multi_inode_batch_stay_coherent() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, ReadMount, SessionEvent,
+        mailbox::{Mailbox, Worker},
+        owner::{Owner, Request, WriteBatchEntry, WriteRun},
+    };
+
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    state.borrow_mut().fua = true;
+    let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_compound_transactions();
+
+    let mut owner = Owner::new(session).ok().unwrap();
+    let mut worker = Worker::new(owner).ok().unwrap();
+    let mut mailbox = Mailbox::new().unwrap();
+
+    let call_req = |mailbox: &mut Mailbox, worker: &mut Worker<Cache<Disk>>, req: Request| -> SessionEvent {
+        let ticket = mailbox.submit(req).ok().expect("mailbox submit");
+        let sub = mailbox.dispatch().expect("dispatch");
+        worker.accept(sub).ok().expect("worker accept");
+        for _ in 0..200_000 {
+            if let Some(reply) = worker.poll() {
+                mailbox.publish(reply).ok().expect("publish");
+                if let Some(res) = mailbox.take(ticket).unwrap() {
+                    return res.expect("ext4 request succeeded");
+                }
+            }
+        }
+        panic!("worker call timeout");
+    };
+
+    let SessionEvent::Opened(root, _) = call_req(&mut mailbox, &mut worker, Request::Open {
+        path: String::from("/"),
+        kind: aluminos_ext4::OpenKind::Directory,
+        follow: true,
+    }) else { panic!() };
+
+    let dir_opts = CreateOptions {
+        uid: 0, gid: 0, mode: 0o040755, seconds: 123461000, nanoseconds: 0, generation: 1,
+    };
+    let file_opts = CreateOptions {
+        uid: 0, gid: 0, mode: 0o100644, seconds: 123461000, nanoseconds: 0, generation: 2,
+    };
+
+    // Exercise >256 unique journaled blocks across multiple subdirectories,
+    // mixing deferred CreateOpen/Write with multi-inode WriteBatch and Remove
+    // so ring checkpoints and pending_tx flushes stay strictly ordered.
+    for d in 0..10u32 {
+        let dname = format!("storm_{d}");
+        assert!(matches!(
+            call_req(&mut mailbox, &mut worker, Request::Create {
+                directory: root, name: dname.clone(), options: dir_opts,
+            }),
+            SessionEvent::Created { .. }
+        ));
+        let SessionEvent::Opened(dir, _) = call_req(&mut mailbox, &mut worker, Request::Open {
+            path: format!("/{dname}"),
+            kind: aluminos_ext4::OpenKind::Directory,
+            follow: true,
+        }) else { panic!() };
+
+        let mut batch_files = Vec::new();
+        for i in 0..32u32 {
+            let fname = format!("f{i}.bin");
+            let SessionEvent::Opened(f, _) = call_req(&mut mailbox, &mut worker, Request::CreateOpen {
+                directory: dir, name: fname, options: file_opts,
+            }) else { panic!() };
+            if i < 8 {
+                batch_files.push((f, i));
+            } else {
+                let payload = vec![((d * 31 + i) & 0xff) as u8; 4096];
+                assert!(matches!(
+                    call_req(&mut mailbox, &mut worker, Request::Write {
+                        file: f, offset: Some(0), bytes: payload, seconds: 123461001, nanos: 0,
+                    }),
+                    SessionEvent::Written { bytes: 4096, .. }
+                ));
+                assert!(matches!(
+                    call_req(&mut mailbox, &mut worker, Request::Close(f)),
+                    SessionEvent::Closed(_)
+                ));
+            }
+        }
+        // Multi-inode WriteBatch while deferred pending_tx is non-empty!
+        let entries: Vec<WriteBatchEntry> = batch_files.iter().map(|&(f, i)| WriteBatchEntry {
+            file: f,
+            runs: vec![WriteRun { offset: 0, bytes: vec![((d * 17 + i) & 0xff) as u8; 4096].into() }],
+            min_size: Some(4096),
+        }).collect();
+        assert!(matches!(
+            call_req(&mut mailbox, &mut worker, Request::WriteBatch {
+                entries, seconds: 123461002, nanos: 0,
+            }),
+            SessionEvent::WrittenBatch { .. }
+        ));
+        for (f, _) in batch_files {
+            assert!(matches!(
+                call_req(&mut mailbox, &mut worker, Request::Close(f)),
+                SessionEvent::Closed(_)
+            ));
+        }
+        assert!(matches!(
+            call_req(&mut mailbox, &mut worker, Request::Close(dir)),
+            SessionEvent::Closed(_)
+        ));
+    }
+
+    assert!(matches!(call_req(&mut mailbox, &mut worker, Request::Close(root)), SessionEvent::Closed(_)));
+    owner = worker.into_owner().ok().expect("into_owner");
+    assert!(owner.begin_checkpoint(true).unwrap());
+    for _ in 0..200_000 {
+        if !owner.checkpoint_active() { break; }
+        let _ = owner.poll();
+    }
+    assert!(!owner.checkpoint_active());
+    let session = owner.into_session().ok().expect("into_session");
+    let cache = session.release().ok().expect("release");
+    let _disk = cache.into_inner().ok().expect("into_inner");
+    let path = save_image(&state.borrow(), "compound-tx-ring-storm");
+    let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(
+        check.status.success(),
+        "e2fsck failed: {} {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
 }

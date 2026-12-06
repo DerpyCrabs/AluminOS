@@ -67,6 +67,7 @@ pub struct BrowserOwner {
     compositor_wait:spin::Once<ExecutorWake>,
     foreground_wake:core::sync::atomic::AtomicBool,
     last_occluded_gpu_pump:AtomicU64,
+    last_browser_input_ns:AtomicU64,
 }
 struct NativeSeat {
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
@@ -190,6 +191,7 @@ impl BrowserOwner {
             compositor_wait:spin::Once::new(),
             foreground_wake:core::sync::atomic::AtomicBool::new(false),
             last_occluded_gpu_pump:AtomicU64::new(0),
+            last_browser_input_ns:AtomicU64::new(0),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
             inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,editor_snapshot:None}),
         };
@@ -403,6 +405,13 @@ impl BrowserOwner {
     pub(crate) fn import_window_image(&self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32>{
         self.with_gpu(|gpu|unsafe{gpu.import_window_image(image)})
     }
+    #[inline]
+    fn is_win64_bg_idle(&self, now: u64) -> bool {
+        crate::win64_runtime::is_running()
+            && !crate::desktop_window::scanout_exclusive()
+            && now.saturating_sub(self.last_browser_input_ns.load(Ordering::Relaxed))
+                >= 2_000_000_000
+    }
     fn poll_input(&self)->bool {
         self.assert_state_context();
         let mut gpu_progress=false;
@@ -438,12 +447,16 @@ impl BrowserOwner {
         // native cadence while idle WebContent packs automatically onto LP-E.
         if self.gpu.is_some() {
             let now = self.host.now_ns();
+            let win64_bg_idle = self.is_win64_bg_idle(now);
             let should_pump = crate::browser_guest::shutdown_requested()
                 || (!crate::desktop_window::scanout_exclusive()
+                    && !win64_bg_idle
                     && self.state(|s| s.has_visible_gpu_view()))
                 || {
                     let last = self.last_occluded_gpu_pump.load(Ordering::Relaxed);
-                    let interval = if crate::desktop_window::scanout_exclusive() {
+                    let interval = if win64_bg_idle {
+                        5_000_000_000
+                    } else if crate::desktop_window::scanout_exclusive() {
                         500_000_000
                     } else {
                         2_000_000_000
@@ -500,7 +513,9 @@ impl BrowserOwner {
                     }
                 }
                 if !batches.0.is_empty() {
-                    crate::browser_smp::homes().boost_foreground(900, self.host.now_ns().saturating_add(100_000_000));
+                    let now = self.host.now_ns();
+                    self.last_browser_input_ns.store(now, Ordering::Relaxed);
+                    crate::browser_smp::homes().boost_foreground(900, now.saturating_add(100_000_000));
                 }
                 crate::desktop_window::route_input(&mut batches.0);
                 if !batches.0.is_empty() {
@@ -1357,7 +1372,8 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
         {
             Some(compositor_deadline::next_with_poll(now, 0, 250_000_000).unwrap_or_else(|| owner.die()))
         } else {
-            let visible = owner.state(|s| s.has_visible_gpu_view());
+            let win64_bg_idle = owner.is_win64_bg_idle(now);
+            let visible = owner.state(|s| s.has_visible_gpu_view()) && !win64_bg_idle;
             let gpu_active = owner.gpu.is_some()
                 && owner.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
             let last_active = LAST_COMPOSITOR_ACTIVITY_NS.load(Ordering::Relaxed);
@@ -1369,7 +1385,9 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
                     let _mask = owner.irq_mask();
                     owner.inputs.lock().devices.is_empty()
                 });
-            let poll_ns = if !visible || (input_idle && (all_irq || quiescent)) {
+            let poll_ns = if win64_bg_idle && !has_pending_input && !gpu_active && !crate::desktop_window::has_pending_updates() {
+                250_000_000
+            } else if !visible || (input_idle && (all_irq || quiescent)) {
                 50_000_000
             } else {
                 4_000_000

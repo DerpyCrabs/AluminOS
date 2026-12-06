@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{callback, copy, get, kernel, put, read_bytes};
+use crate::win64_extended::{callback, copy, get, kernel, put, read_bytes};
 use crate::win64_runtime::cp2077 as rt;
 use alloc::{vec, vec::Vec};
 use aluminos_win64::gdi::{

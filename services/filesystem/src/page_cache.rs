@@ -15,13 +15,14 @@ use crate::{Error, xarray::XArray};
 pub const FOLIO_BYTES: usize = 64 * 1024;
 /// Number of independent shards for lock-free-copy parallel scaling.
 pub const NUM_SHARDS: usize = 64;
-/// Maximum single clean file eligible for whole-file zero-copy `Arc` caching (32 MiB).
-pub const MAX_WHOLE_CLEAN_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum single clean file eligible for whole-file heap `Arc` caching (8 MiB).
+/// Larger files stream through folio-pool `clean_folios` outside the kernel heap.
+pub const MAX_WHOLE_CLEAN_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default background writeback threshold (32 MiB).
-pub const DEFAULT_BG_THRESHOLD: usize = 32 * 1024 * 1024;
-/// Default dirty hard limit where writers throttle (128 MiB).
-pub const DEFAULT_HARD_LIMIT: usize = 128 * 1024 * 1024;
+/// Default background writeback threshold (128 MiB).
+pub const DEFAULT_BG_THRESHOLD: usize = 128 * 1024 * 1024;
+/// Default dirty hard limit where writers throttle (256 MiB).
+pub const DEFAULT_HARD_LIMIT: usize = 256 * 1024 * 1024;
 /// Default clean cache upper limit (128 MiB).
 pub const DEFAULT_CLEAN_LIMIT: usize = 128 * 1024 * 1024;
 /// Default clean cache eviction target (96 MiB).
@@ -216,11 +217,31 @@ impl FolioBytes {
 struct WholeClean {
     bytes: Arc<Vec<u8>>,
     lru_tick: u64,
+    referenced: core::sync::atomic::AtomicBool,
+}
+
+impl WholeClean {
+    #[inline]
+    fn touch_read(&self) {
+        if !self.referenced.load(core::sync::atomic::Ordering::Relaxed) {
+            self.referenced.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 struct CleanFolio {
     bytes: FolioBytes,
     lru_tick: u64,
+    referenced: core::sync::atomic::AtomicBool,
+}
+
+impl CleanFolio {
+    #[inline]
+    fn touch_read(&self) {
+        if !self.referenced.load(core::sync::atomic::Ordering::Relaxed) {
+            self.referenced.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -238,6 +259,7 @@ struct InodeEntry {
     mtime_nanos: u32,
     lru_tick: u64,
     generation: u64,
+    ext4_gen: Option<u32>,
     writeback_in_flight: bool,
     unlinked: bool,
     open_handles: u32,
@@ -330,7 +352,6 @@ impl InodeEntry {
         }
 
         let prev_dirty = self.dirty_bytes;
-        const MAX_EAGER_EXTENT: usize = 256 * 1024;
         let next_start = self
             .dirty_extents
             .range((offset.saturating_add(1))..)
@@ -341,7 +362,21 @@ impl InodeEntry {
                 self.dirty_extents.range_mut(..=offset).next_back()
             {
                 let prev_end = prev_start.saturating_add(prev_buf.len() as u64);
-                if prev_end == offset && prev_buf.len().saturating_add(data.len()) <= MAX_EAGER_EXTENT {
+                // Eager-coalesce sequential appends up to 1 MiB (matching NVMe
+                // max transfer and `MAX_RUN_BYTES`) so streaming 64 KiB writes
+                // avoid per-call Vec/BTreeMap allocations and writeback merges.
+                const MAX_COALESCE_BYTES: usize = 1024 * 1024;
+                if prev_end == offset
+                    && prev_buf.len().saturating_add(data.len()) <= MAX_COALESCE_BYTES
+                {
+                    let target_cap = if data.len() < FOLIO_BYTES && prev_buf.len() < FOLIO_BYTES {
+                        FOLIO_BYTES
+                    } else {
+                        MAX_COALESCE_BYTES
+                    };
+                    if prev_buf.capacity() < target_cap {
+                        let _ = prev_buf.try_reserve(target_cap - prev_buf.len());
+                    }
                     prev_buf.extend_from_slice(data);
                     self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
                     return (
@@ -367,7 +402,23 @@ impl InodeEntry {
             keys.push(k);
         }
         if keys.is_empty() {
-            self.dirty_extents.insert(offset, data.to_vec());
+            const MAX_COALESCE_BYTES: usize = 1024 * 1024;
+            let mut v = if data.len() >= FOLIO_BYTES
+                && data.len() < MAX_COALESCE_BYTES
+                && offset >= data.len() as u64
+                && !self.dirty_extents.is_empty()
+            {
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(MAX_COALESCE_BYTES).is_err() {
+                    let _ = buf.try_reserve_exact(data.len());
+                }
+                buf.extend_from_slice(data);
+                buf
+            } else {
+                data.to_vec()
+            };
+            let _ = &mut v;
+            self.dirty_extents.insert(offset, v);
             self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
             return (
                 self.dirty_bytes as isize - prev_dirty as isize,
@@ -553,6 +604,43 @@ impl InodeEntry {
         true
     }
 
+    fn has_prefix_cached(&self, size: u64) -> bool {
+        if size == 0 {
+            return true;
+        }
+        if size > FOLIO_BYTES as u64 {
+            return false;
+        }
+        if self
+            .clean_folios
+            .get(0)
+            .is_some_and(|f| f.bytes.len() as u64 >= size)
+        {
+            return true;
+        }
+        let mut cursor = 0u64;
+        while cursor < size {
+            let mut next = cursor;
+            if let Some((&s, buf)) = self.dirty_extents.range(..=cursor).next_back() {
+                let e = s.saturating_add(buf.len() as u64);
+                if e > next {
+                    next = e;
+                }
+            }
+            if let Some((&s, buf)) = self.in_flight_extents.range(..=cursor).next_back() {
+                let e = s.saturating_add(buf.len() as u64);
+                if e > next {
+                    next = e;
+                }
+            }
+            if next == cursor {
+                return false;
+            }
+            cursor = next;
+        }
+        true
+    }
+
     fn overlay_map<T>(
         map: &BTreeMap<u64, T>,
         offset: u64,
@@ -627,16 +715,22 @@ impl InodeEntry {
                 break;
             }
 
+            // Cap each contiguous merged buffer at 1 MiB (NVMe max transfer) so
+            // 4 MiB WriteBatch plans never require a single 4 MiB contiguous heap block.
+            const MAX_RUN_BYTES: usize = 1024 * 1024;
             let mut run_end = first_start.saturating_add(first_buf.len() as u64);
             let mut merged_len = first_buf.len();
             let mut group = Vec::new();
             group.push(first_buf);
 
-            while taken_bytes + merged_len < cap {
+            while taken_bytes + merged_len < cap && merged_len < MAX_RUN_BYTES {
                 let Some((&next_start, next_ref)) = self.dirty_extents.iter().next() else {
                     break;
                 };
-                if next_start != run_end || taken_bytes + merged_len + next_ref.len() > cap {
+                if next_start != run_end
+                    || taken_bytes + merged_len + next_ref.len() > cap
+                    || merged_len + next_ref.len() > MAX_RUN_BYTES
+                {
                     break;
                 }
                 let next_buf = self.dirty_extents.remove(&next_start).unwrap();
@@ -731,9 +825,49 @@ impl FileCacheShard {
         self.entries.get(&key).is_some_and(|e| e.writeback_in_flight)
     }
 
+    pub fn has_prefix_cached(&self, key: InodeKey, size: u64) -> bool {
+        if size == 0 {
+            return true;
+        }
+        self.entries
+            .get(&key)
+            .is_some_and(|e| e.has_prefix_cached(size))
+    }
+
     pub fn on_open(&mut self, key: InodeKey) {
         let e = self.entries.entry(key).or_default();
         e.open_handles = e.open_handles.saturating_add(1);
+    }
+
+    /// Record an open handle tagged with the filesystem's inode generation.
+    /// If the inode number was reused for a different generation, discard
+    /// stale cache state from the previous occupant before incrementing
+    /// `open_handles` and stamping the new generation.
+    pub fn on_open_with_gen(&mut self, key: InodeKey, ext4_gen: Option<u32>) -> (isize, isize) {
+        let e = self.entries.entry(key).or_default();
+        let mut dirty_removed = 0usize;
+        let mut clean_removed = 0usize;
+        if let Some(new_gen) = ext4_gen {
+            if e.ext4_gen.is_some_and(|old| old != new_gen) {
+                e.generation = e.generation.wrapping_add(1);
+                dirty_removed = e.clear_dirty();
+                clean_removed = e.clear_clean();
+                e.logical_size = None;
+                e.unlinked = false;
+                e.ext4_gen = Some(new_gen);
+            } else if e.ext4_gen.is_none() {
+                e.ext4_gen = Some(new_gen);
+            }
+        }
+        e.open_handles = e.open_handles.saturating_add(1);
+        (-(dirty_removed as isize), -(clean_removed as isize))
+    }
+
+    pub fn seed_known_size(&mut self, key: InodeKey, disk_size: u64) {
+        let e = self.entries.entry(key).or_default();
+        if e.logical_size.is_none() && !e.has_pending_writes() {
+            e.logical_size = Some(disk_size);
+        }
     }
 
     pub fn on_close(&mut self, key: InodeKey) -> (isize, isize) {
@@ -755,31 +889,54 @@ impl FileCacheShard {
         (-(dirty_removed as isize), -(clean_removed as isize))
     }
 
-    pub fn try_get_whole_clean(&mut self, key: InodeKey) -> Option<(Arc<Vec<u8>>, u64)> {
-        let tick = self.next_tick();
-        let e = self.entries.get_mut(&key)?;
+    pub fn try_get_whole_clean(&self, key: InodeKey) -> Option<(Arc<Vec<u8>>, u64)> {
+        let e = self.entries.get(&key)?;
         if e.is_dirty() || e.writeback_in_flight || e.unlinked {
             return None;
         }
-        let whole = e.whole_clean.as_mut()?;
-        whole.lru_tick = tick;
-        e.lru_tick = tick;
+        let whole = e.whole_clean.as_ref()?;
+        whole.touch_read();
         Some((Arc::clone(&whole.bytes), e.generation))
     }
 
     /// Zero-copy borrow of a single clean 64 KiB folio (`Arc` clone, no memcpy).
     /// Returns `None` if the inode has staged dirty data, active writeback,
     /// is unlinked, or the folio is absent.
-    pub fn try_get_clean_folio(&mut self, key: InodeKey, folio_idx: u64) -> Option<(FolioBytes, u64)> {
-        let tick = self.next_tick();
-        let e = self.entries.get_mut(&key)?;
+    pub fn try_get_clean_folio(&self, key: InodeKey, folio_idx: u64) -> Option<(FolioBytes, u64)> {
+        let e = self.entries.get(&key)?;
         if e.is_dirty() || e.writeback_in_flight || e.unlinked {
             return None;
         }
-        let folio = e.clean_folios.get_mut(folio_idx)?;
-        folio.lru_tick = tick;
-        e.lru_tick = tick;
+        let folio = e.clean_folios.get(folio_idx)?;
+        folio.touch_read();
         Some((folio.bytes.clone(), e.generation))
+    }
+
+    /// Borrow up to `out.len()` contiguous clean folios starting at `start_idx`
+    /// under one shard read lock, eliminating per-read RwLock contention on
+    /// multi-threaded sequential readers.
+    pub fn try_get_clean_folios_batch(
+        &self,
+        key: InodeKey,
+        start_idx: u64,
+        out: &mut [Option<FolioBytes>],
+    ) -> usize {
+        let Some(e) = self.entries.get(&key) else {
+            return 0;
+        };
+        if e.is_dirty() || e.writeback_in_flight || e.unlinked {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let Some(folio) = e.clean_folios.get(start_idx.saturating_add(i as u64)) else {
+                break;
+            };
+            folio.touch_read();
+            *slot = Some(folio.bytes.clone());
+            count += 1;
+        }
+        count
     }
 
     pub fn put_whole_clean_if_gen(
@@ -802,6 +959,7 @@ impl FileCacheShard {
         e.whole_clean = Some(WholeClean {
             bytes,
             lru_tick: tick,
+            referenced: core::sync::atomic::AtomicBool::new(false),
         });
         e.lru_tick = tick;
         new_len as isize - old_len as isize
@@ -840,6 +998,7 @@ impl FileCacheShard {
                 CleanFolio {
                     bytes,
                     lru_tick: tick,
+                    referenced: core::sync::atomic::AtomicBool::new(false),
                 },
             )
             .map_or(0, |c| c.bytes.len());
@@ -850,9 +1009,10 @@ impl FileCacheShard {
 
     /// Attempt to serve `[offset..offset+dst.len())` purely from cached dirty
     /// extents, whole-file clean buffer, or 64 KiB clean folios (with dirty overlay).
-    pub fn try_read(&mut self, key: InodeKey, offset: u64, dst: &mut [u8]) -> ReadResult {
-        let tick = self.next_tick();
-        let Some(e) = self.entries.get_mut(&key) else {
+    /// Takes `&self` with zero shared-state writes so concurrent readers on the
+    /// same inode scale linearly under an `RwLock` read guard.
+    pub fn try_read(&self, key: InodeKey, offset: u64, dst: &mut [u8]) -> ReadResult {
+        let Some(e) = self.entries.get(&key) else {
             return ReadResult {
                 bytes: 0,
                 hit: false,
@@ -899,7 +1059,6 @@ impl FileCacheShard {
         }
         // 1. Direct dirty hit (W3: dirty is always authoritative).
         if e.try_read_dirty_exact(offset, &mut dst[..want]) {
-            e.lru_tick = tick;
             return ReadResult {
                 bytes: want,
                 hit: true,
@@ -909,9 +1068,8 @@ impl FileCacheShard {
             };
         }
         // 2. Whole-file clean buffer hit.
-        if let Some(whole) = e.whole_clean.as_mut() {
-            whole.lru_tick = tick;
-            e.lru_tick = tick;
+        if let Some(whole) = e.whole_clean.as_ref() {
+            whole.touch_read();
             let file_len = whole.bytes.len() as u64;
             if offset >= file_len {
                 return ReadResult {
@@ -939,65 +1097,97 @@ impl FileCacheShard {
         if !e.clean_folios.is_empty() {
             let first_folio = offset / FOLIO_BYTES as u64;
             let last_folio = (offset + want as u64 - 1) / FOLIO_BYTES as u64;
-            let mut all_present = true;
-            let mut total_copied = 0usize;
-            for fidx in first_folio..=last_folio {
-                let Some(folio) = e.clean_folios.get(fidx) else {
-                    all_present = false;
-                    break;
-                };
-                let fbase = fidx * FOLIO_BYTES as u64;
-                let req_start = offset.max(fbase);
-                let rel_start = (req_start - fbase) as usize;
-                if rel_start >= folio.bytes.len() {
-                    if folio.bytes.len() < FOLIO_BYTES {
-                        break; // Reached cached EOF folio.
+            if first_folio == last_folio {
+                // Fast path: single-folio read (all <= 64 KiB aligned reads).
+                if let Some(folio) = e.clean_folios.get(first_folio) {
+                    let rel_start = (offset - first_folio * FOLIO_BYTES as u64) as usize;
+                    if rel_start < folio.bytes.len() {
+                        let avail = folio.bytes.len() - rel_start;
+                        let take = want.min(avail);
+                        if take == want || folio.bytes.len() < FOLIO_BYTES {
+                            folio.touch_read();
+                            dst[..take].copy_from_slice(&folio.bytes[rel_start..rel_start + take]);
+                            if has_dirty {
+                                e.overlay_dirty(offset, &mut dst[..take]);
+                            }
+                            return ReadResult {
+                                bytes: take,
+                                hit: true,
+                                generation,
+                                logical_size,
+                                has_dirty,
+                            };
+                        }
+                    } else if folio.bytes.len() < FOLIO_BYTES {
+                        return ReadResult {
+                            bytes: 0,
+                            hit: true,
+                            generation,
+                            logical_size,
+                            has_dirty,
+                        };
                     }
-                    all_present = false;
-                    break;
                 }
-                let avail = folio.bytes.len() - rel_start;
-                let need = want - total_copied;
-                let take = need.min(avail);
-                total_copied += take;
-                if take < need && folio.bytes.len() < FOLIO_BYTES {
-                    break; // Short EOF folio covers the rest cleanly.
-                }
-            }
-            if all_present {
-                let mut copied = 0usize;
+            } else {
+                let mut all_present = true;
+                let mut total_copied = 0usize;
                 for fidx in first_folio..=last_folio {
-                    let Some(folio) = e.clean_folios.get_mut(fidx) else {
+                    let Some(folio) = e.clean_folios.get(fidx) else {
+                        all_present = false;
                         break;
                     };
-                    folio.lru_tick = tick;
                     let fbase = fidx * FOLIO_BYTES as u64;
                     let req_start = offset.max(fbase);
                     let rel_start = (req_start - fbase) as usize;
                     if rel_start >= folio.bytes.len() {
+                        if folio.bytes.len() < FOLIO_BYTES {
+                            break; // Reached cached EOF folio.
+                        }
+                        all_present = false;
                         break;
                     }
                     let avail = folio.bytes.len() - rel_start;
-                    let need = total_copied - copied;
+                    let need = want - total_copied;
                     let take = need.min(avail);
-                    dst[copied..copied + take]
-                        .copy_from_slice(&folio.bytes[rel_start..rel_start + take]);
-                    copied += take;
-                    if copied == total_copied {
-                        break;
+                    total_copied += take;
+                    if take < need && folio.bytes.len() < FOLIO_BYTES {
+                        break; // Short EOF folio covers the rest cleanly.
                     }
                 }
-                if has_dirty {
-                    e.overlay_dirty(offset, &mut dst[..copied]);
+                if all_present {
+                    let mut copied = 0usize;
+                    for fidx in first_folio..=last_folio {
+                        let Some(folio) = e.clean_folios.get(fidx) else {
+                            break;
+                        };
+                        folio.touch_read();
+                        let fbase = fidx * FOLIO_BYTES as u64;
+                        let req_start = offset.max(fbase);
+                        let rel_start = (req_start - fbase) as usize;
+                        if rel_start >= folio.bytes.len() {
+                            break;
+                        }
+                        let avail = folio.bytes.len() - rel_start;
+                        let need = total_copied - copied;
+                        let take = need.min(avail);
+                        dst[copied..copied + take]
+                            .copy_from_slice(&folio.bytes[rel_start..rel_start + take]);
+                        copied += take;
+                        if copied == total_copied {
+                            break;
+                        }
+                    }
+                    if has_dirty {
+                        e.overlay_dirty(offset, &mut dst[..copied]);
+                    }
+                    return ReadResult {
+                        bytes: copied,
+                        hit: true,
+                        generation,
+                        logical_size,
+                        has_dirty,
+                    };
                 }
-                e.lru_tick = tick;
-                return ReadResult {
-                    bytes: copied,
-                    hit: true,
-                    generation,
-                    logical_size,
-                    has_dirty,
-                };
             }
         }
         ReadResult {
@@ -1120,9 +1310,26 @@ impl FileCacheShard {
     /// W4: Mark inode unlinked. Drops dirty & clean pages immediately if no
     /// open handles remain; otherwise skips background writeback until last close.
     pub fn mark_unlinked(&mut self, key: InodeKey) -> (isize, isize) {
+        self.mark_unlinked_inner(key, None)
+    }
+
+    /// Mark inode unlinked only if its cached filesystem generation matches
+    /// `expected_gen` (or is unknown). Prevents a delayed post-unlink cache
+    /// invalidation from wiping a newly allocated file that reused the same
+    /// inode number.
+    pub fn mark_unlinked_if_gen(&mut self, key: InodeKey, expected_gen: u32) -> (isize, isize) {
+        self.mark_unlinked_inner(key, Some(expected_gen))
+    }
+
+    fn mark_unlinked_inner(&mut self, key: InodeKey, expected_gen: Option<u32>) -> (isize, isize) {
         let Some(e) = self.entries.get_mut(&key) else {
             return (0, 0);
         };
+        if let (Some(expected), Some(current)) = (expected_gen, e.ext4_gen) {
+            if current != expected {
+                return (0, 0);
+            }
+        }
         e.generation = e.generation.wrapping_add(1);
         e.unlinked = true;
         let mut dirty_removed = 0usize;
@@ -1146,9 +1353,23 @@ impl FileCacheShard {
         let dirty_removed = e.clear_dirty();
         let clean_removed = e.clear_clean();
         e.logical_size = None;
+        e.unlinked = false;
         if e.is_empty() {
             self.entries.remove(&key);
         }
+        (-(dirty_removed as isize), -(clean_removed as isize))
+    }
+
+    /// Discard any residual state for a newly created inode and stamp its
+    /// filesystem generation so delayed unlinks for a prior occupant are ignored.
+    pub fn discard_for_new_inode(&mut self, key: InodeKey, ext4_gen: u32) -> (isize, isize) {
+        let e = self.entries.entry(key).or_default();
+        e.generation = e.generation.wrapping_add(1);
+        let dirty_removed = e.clear_dirty();
+        let clean_removed = e.clear_clean();
+        e.logical_size = None;
+        e.unlinked = false;
+        e.ext4_gen = Some(ext4_gen);
         (-(dirty_removed as isize), -(clean_removed as isize))
     }
 
@@ -1256,17 +1477,26 @@ impl FileCacheShard {
     }
 
     pub fn evict_one_clean(&mut self) -> usize {
-        // Pick the LRU clean item (either whole_clean or one 64 KiB clean folio).
-        let mut best: Option<(u64, InodeKey, Option<u64>)> = None;
+        // Pick the LRU clean item (second-chance CLOCK: unreferenced entries
+        // are evicted before recently-read entries, ordered by insertion tick).
+        let mut best: Option<((bool, u64), InodeKey, Option<u64>)> = None;
         for (&key, e) in &self.entries {
             if let Some(w) = &e.whole_clean {
-                if best.is_none_or(|(t, _, _)| w.lru_tick < t) {
-                    best = Some((w.lru_tick, key, None));
+                let rank = (
+                    w.referenced.load(core::sync::atomic::Ordering::Relaxed),
+                    w.lru_tick,
+                );
+                if best.is_none_or(|(r, _, _)| rank < r) {
+                    best = Some((rank, key, None));
                 }
             }
             e.clean_folios.for_each(|fidx, f| {
-                if best.is_none_or(|(t, _, _)| f.lru_tick < t) {
-                    best = Some((f.lru_tick, key, Some(fidx)));
+                let rank = (
+                    f.referenced.load(core::sync::atomic::Ordering::Relaxed),
+                    f.lru_tick,
+                );
+                if best.is_none_or(|(r, _, _)| rank < r) {
+                    best = Some((rank, key, Some(fidx)));
                 }
             });
         }
@@ -1280,6 +1510,36 @@ impl FileCacheShard {
             None => e.whole_clean.take().map_or(0, |w| w.bytes.len()),
             Some(fidx) => e.clean_folios.remove(fidx).map_or(0, |f| f.bytes.len()),
         };
+        e.clean_bytes = e.clean_bytes.saturating_sub(removed);
+        if e.is_empty() {
+            self.entries.remove(&key);
+        }
+        removed
+    }
+
+    /// Evict one heap-backed `whole_clean` entry (second-chance CLOCK) without
+    /// touching folio-pool-backed `clean_folios`. Keeps kernel-heap residency
+    /// bounded independently of the physical-RAM folio clean limit.
+    pub fn evict_one_whole_clean(&mut self) -> usize {
+        let mut best: Option<((bool, u64), InodeKey)> = None;
+        for (&key, e) in &self.entries {
+            if let Some(w) = &e.whole_clean {
+                let rank = (
+                    w.referenced.load(core::sync::atomic::Ordering::Relaxed),
+                    w.lru_tick,
+                );
+                if best.is_none_or(|(r, _)| rank < r) {
+                    best = Some((rank, key));
+                }
+            }
+        }
+        let Some((_, key)) = best else {
+            return 0;
+        };
+        let Some(e) = self.entries.get_mut(&key) else {
+            return 0;
+        };
+        let removed = e.whole_clean.take().map_or(0, |w| w.bytes.len());
         e.clean_bytes = e.clean_bytes.saturating_sub(removed);
         if e.is_empty() {
             self.entries.remove(&key);
@@ -1806,5 +2066,95 @@ mod tests {
         shard.finish_writeback(key, Ok(()));
         // Once completely clean, disk size is authoritative again.
         assert_eq!(shard.known_logical_size(key), None);
+    }
+
+    #[test]
+    fn has_prefix_cached_covers_clean_dirty_and_inflight_ranges() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 901);
+        assert!(shard.has_prefix_cached(key, 0));
+        assert!(!shard.has_prefix_cached(key, 16));
+        shard.stage_write(key, 0, b"0123456789abcdef", Some(0), 10);
+        assert!(shard.has_prefix_cached(key, 16));
+        assert!(!shard.has_prefix_cached(key, 17));
+        assert!(!shard.has_prefix_cached(key, FOLIO_BYTES as u64 + 1));
+        let _ = shard.take_writeback_plan(key, 65536).unwrap();
+        assert!(shard.has_prefix_cached(key, 16));
+        shard.finish_writeback(key, Ok(()));
+        assert!(!shard.has_prefix_cached(key, 16));
+        let clean_gen = shard.inode_generation(key);
+        shard.put_clean_folio_if_gen(key, 0, Arc::new(b"0123456789abcdef".to_vec()), clean_gen);
+        assert!(shard.has_prefix_cached(key, 16));
+    }
+
+    #[test]
+    fn evict_one_whole_clean_preserves_clean_folios() {
+        let mut shard = FileCacheShard::new();
+        let k_whole = InodeKey::new(1, 910);
+        let k_folio = InodeKey::new(1, 911);
+        let g_whole = shard.inode_generation(k_whole);
+        let g_folio = shard.inode_generation(k_folio);
+        assert_eq!(
+            shard.put_whole_clean_if_gen(k_whole, Arc::new(alloc::vec![0xabu8; 4096]), g_whole),
+            4096
+        );
+        assert_eq!(
+            shard.put_clean_folio_if_gen(k_folio, 0, Arc::new(alloc::vec![0xcdu8; 4096]), g_folio),
+            4096
+        );
+        assert_eq!(shard.evict_one_whole_clean(), 4096);
+        assert!(shard.try_get_whole_clean(k_whole).is_none());
+        assert!(shard.try_get_clean_folio(k_folio, 0).is_some());
+        assert_eq!(shard.evict_one_whole_clean(), 0);
+    }
+
+    #[test]
+    fn sequential_64k_writes_coalesce_to_1m_and_seed_known_size() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 920);
+        assert_eq!(shard.known_logical_size(key), None);
+        shard.seed_known_size(key, 0);
+        assert_eq!(shard.known_logical_size(key), Some(0));
+        let chunk = alloc::vec![0x5au8; FOLIO_BYTES];
+        for i in 0..16u64 {
+            shard.stage_write(key, i * FOLIO_BYTES as u64, &chunk, Some(i * FOLIO_BYTES as u64), 100);
+        }
+        let (plan, taken) = shard.take_writeback_plan(key, 4 * 1024 * 1024).unwrap();
+        assert_eq!(taken, 1024 * 1024);
+        assert_eq!(plan.runs.len(), 1);
+        assert_eq!(plan.runs[0].0, 0);
+        assert_eq!(plan.runs[0].1.len(), 1024 * 1024);
+    }
+
+    #[test]
+    fn delayed_unlink_does_not_wipe_reused_inode_generation() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 524_533);
+
+        // First file (ext4 generation 10) is opened, written, and closed.
+        shard.on_open_with_gen(key, Some(10));
+        shard.stage_write(key, 0, b"old-temp-file", Some(0), 100);
+        shard.on_close(key);
+
+        // Concurrent creator allocates the same inode number with generation 11,
+        // stages 512 bytes, and closes the handle before the old unlink finishes
+        // updating file_cache.
+        shard.discard_for_new_inode(key, 11);
+        shard.on_open_with_gen(key, Some(11));
+        let payload = alloc::vec![0x42u8; 512];
+        shard.stage_write(key, 0, &payload, Some(0), 200);
+        shard.on_close(key);
+
+        // Delayed unlink for generation 10 must be ignored.
+        let (dd, cd) = shard.mark_unlinked_if_gen(key, 10);
+        assert_eq!((dd, cd), (0, 0));
+        assert!(shard.is_dirty(key));
+        assert!(!shard.is_unlinked(key));
+        assert_eq!(shard.effective_size(key, 0), 512);
+
+        // Matching unlink for generation 11 must still drop the dirty payload.
+        let (dd2, _) = shard.mark_unlinked_if_gen(key, 11);
+        assert_eq!(dd2, -512);
+        assert!(!shard.is_dirty(key));
     }
 }

@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{ansi, callback, fail, get, kernel, put};
+use crate::win64_extended::{ansi, callback, fail, get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -555,7 +555,7 @@ win64_fn! {
 
     pub(crate) fn OpenEventW(_access: u32, _inherit: i32, name: u64) -> u64 {
         kernel(|_| {
-            let name = crate::win64_cp2077::wide(name)
+            let name = crate::win64_extended::wide(name)
                 .filter(|s| !s.is_empty())
                 .ok_or(ERROR_INVALID_PARAMETER)?;
             NAMED_EVENTS.lock().get(&name).copied().ok_or(2)
@@ -605,7 +605,7 @@ win64_fn! {
                         generation: 0,
                     },
                 );
-                if let Some(name) = crate::win64_cp2077::wide(name).filter(|s| !s.is_empty()) {
+                if let Some(name) = crate::win64_extended::wide(name).filter(|s| !s.is_empty()) {
                     NAMED_EVENTS.lock().insert(name, handle);
                 }
             });

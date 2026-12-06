@@ -10,7 +10,7 @@
 //! mutation when their conflict sets are disjoint (C5), and `prepare_progress`
 //! delegates hardware waits directly to `device.prepare_wait()`.
 use super::*;
-use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use alloc::{collections::{BTreeMap, VecDeque}, rc::Rc, vec::Vec};
 use aluminos_block::{BlockDevice, Completion, Error as Io, Geometry, IoClass, ReadBuffer, SECTOR_BYTES};
 use core::cell::RefCell;
 
@@ -241,6 +241,7 @@ pub(super) struct Mux<D: BlockDevice> {
     lanes: Vec<ReadLane>,
     meta_prefetch: VecDeque<(u64, u32)>,
     in_flight: Vec<InFlight>,
+    overlay: BTreeMap<u64, [u8; 4096]>,
     cursor: usize,
     failed: Option<Error>,
 }
@@ -254,18 +255,66 @@ impl<D: BlockDevice> Mux<D> {
             lanes: Vec::new(),
             meta_prefetch: VecDeque::new(),
             in_flight: Vec::new(),
+            overlay: BTreeMap::new(),
             cursor: 0,
             failed: None,
         }
     }
 
+    pub fn update_overlay(&mut self, blocks: &[crate::journal::JournalBlock]) {
+        for b in blocks {
+            self.overlay.insert(b.block, b.bytes);
+        }
+    }
+
+    pub fn clear_overlay(&mut self) {
+        self.overlay.clear();
+    }
+
+    fn overlay_hits_range(&self, sector: u64, sectors: u32) -> bool {
+        if self.overlay.is_empty() || sectors == 0 {
+            return false;
+        }
+        let first = sector / 8;
+        let last = sector.saturating_add(u64::from(sectors)).div_ceil(8);
+        self.overlay.range(first..last).next().is_some()
+    }
+
+    fn patch_from_overlay(&self, sector: u64, data: ReadBuffer) -> Result<ReadBuffer, Error> {
+        let sectors = (data.len() / SECTOR_BYTES) as u32;
+        if !self.overlay_hits_range(sector, sectors) {
+            return Ok(data);
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(data.len())
+            .map_err(|_| Error::Io(Io::Resources))?;
+        buf.extend_from_slice(&data);
+        let req_byte_start = sector.saturating_mul(SECTOR_BYTES as u64);
+        let req_byte_end = req_byte_start.saturating_add(buf.len() as u64);
+        let first = sector / 8;
+        let last = sector.saturating_add(u64::from(sectors)).div_ceil(8);
+        for (&blk, blk_bytes) in self.overlay.range(first..last) {
+            let blk_start = blk.saturating_mul(4096);
+            let blk_end = blk_start.saturating_add(4096);
+            let a = req_byte_start.max(blk_start);
+            let b = req_byte_end.min(blk_end);
+            if a < b {
+                let dst_off = (a - req_byte_start) as usize;
+                let src_off = (a - blk_start) as usize;
+                let len = (b - a) as usize;
+                buf[dst_off..dst_off + len].copy_from_slice(&blk_bytes[src_off..src_off + len]);
+            }
+        }
+        Ok(buf.into())
+    }
+
     fn spec_cap(&self) -> usize {
         let qd = self.device.read_queue_depth();
-        if qd >= 16 { 4 } else if qd >= 4 { 2 } else { 1 }
+        if qd >= 16 { 12 } else if qd >= 4 { 2 } else { 1 }
     }
 
     pub fn enqueue_meta_prefetch(&mut self, sector: u64, sectors: u32) {
-        if self.failed.is_some() || sectors == 0 {
+        if self.failed.is_some() || sectors == 0 || self.overlay_hits_range(sector, sectors) {
             return;
         }
         let geom = self.device.geometry();
@@ -449,7 +498,7 @@ impl<D: BlockDevice> Mux<D> {
             if len == 0 {
                 return None;
             }
-            let capped = len.min(2 * crate::MAX_READ_BYTES);
+            let capped = len.min(8 * crate::MAX_READ_BYTES);
             Some((
                 file.read_snapshot().ok()?,
                 self.ranges.try_copy().ok()?,
@@ -457,12 +506,13 @@ impl<D: BlockDevice> Mux<D> {
                 capped,
             ))
         });
+        let demand_qd = self.device.read_queue_depth().clamp(1, 16);
         let shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Demand)));
         let port = MuxPort::new(
             shared.clone(),
             self.device.geometry(),
             self.device.max_transfer_sectors(),
-            1,
+            demand_qd,
             false,
             false,
         );
@@ -499,6 +549,24 @@ impl<D: BlockDevice> Mux<D> {
             let mut rem = len;
             while rem > 0 && active_spec < cap {
                 let take = rem.min(crate::MAX_READ_BYTES);
+                // Skip chunks already covered by an active speculative lane on this inode
+                // so sliding 4 MiB sequential windows never spawn duplicate NVMe reads.
+                let already_covered = self.lanes.iter().any(|lane| {
+                    lane.token == 0
+                        && !lane.cancelled
+                        && lane.inode == inode
+                        && lane.ahead.is_some_and(|(s, n)| {
+                            s <= chunk_start
+                                && s.saturating_add(n as u64)
+                                    >= chunk_start.saturating_add(take as u64)
+                        })
+                });
+                if already_covered {
+                    retained = true;
+                    chunk_start = chunk_start.saturating_add(take as u64);
+                    rem -= take;
+                    continue;
+                }
                 if self.lanes.try_reserve(1).is_err() {
                     break;
                 }
@@ -517,17 +585,18 @@ impl<D: BlockDevice> Mux<D> {
                 let Ok(lane_ranges) = ranges.try_copy() else {
                     break;
                 };
+                let spec_qd = self.device.read_queue_depth().clamp(1, 8);
                 let spec_shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Speculative)));
                 let spec_port = MuxPort::new(
                     spec_shared.clone(),
                     self.device.geometry(),
                     self.device.max_transfer_sectors(),
-                    1,
+                    spec_qd,
                     false,
                     false,
                 );
                 let mut handle = resume(spec_port, lane_ranges, lane_snap);
-                if handle.read_at(chunk_start, take).is_ok() {
+                if handle.prefetch_at(chunk_start, take).is_ok() {
                     self.lanes.push(ReadLane {
                         token: 0,
                         file_id,
@@ -613,15 +682,32 @@ impl<D: BlockDevice> Mux<D> {
         is_speculative: bool,
     ) -> Result<bool, Error> {
         let req = {
-            let ch = port.borrow();
+            let mut ch = port.borrow_mut();
             let Some(front) = ch.outbox.front() else {
                 return Ok(false);
             };
             if !self.can_submit_req(front, &ch) {
                 return Ok(false);
             }
-            front.clone()
+            ch.outbox.pop_front().unwrap()
         };
+        if let PortReq::Read { sector, sectors: 8, .. } = req {
+            if sector % 8 == 0 {
+                if let Some(bytes) = self.overlay.get(&(sector / 8)) {
+                    let mut owned = Vec::new();
+                    owned
+                        .try_reserve_exact(4096)
+                        .map_err(|_| Error::Io(Io::Resources))?;
+                    owned.extend_from_slice(bytes);
+                    let mut ch = port.borrow_mut();
+                    ch.inbox.push_back(Completion::Read {
+                        sector,
+                        data: owned.into(),
+                    });
+                    return Ok(true);
+                }
+            }
+        }
         let submit = match &req {
             PortReq::Read { sector, sectors, class } => {
                 self.device.set_io_class(*class);
@@ -643,9 +729,8 @@ impl<D: BlockDevice> Mux<D> {
         match submit {
             Ok(()) => {
                 let mut ch = port.borrow_mut();
-                let popped = ch.outbox.pop_front().unwrap();
                 ch.in_flight += 1;
-                let kind = match popped {
+                let kind = match req {
                     PortReq::Read { sector, sectors, .. } => FlightKind::Read { sector, sectors },
                     PortReq::Write { sector, data, .. } => {
                         ch.in_flight_writes += 1;
@@ -664,7 +749,10 @@ impl<D: BlockDevice> Mux<D> {
                 });
                 Ok(true)
             }
-            Err(Io::Busy) => Ok(false),
+            Err(Io::Busy) => {
+                port.borrow_mut().outbox.push_front(req);
+                Ok(false)
+            }
             Err(e) => {
                 port.borrow_mut().failed = Some(e);
                 self.failed = Some(Error::Io(e));
@@ -680,11 +768,8 @@ impl<D: BlockDevice> Mux<D> {
             return Err(e);
         }
         let read_cap = self.device.read_queue_depth();
-        // Snapshot whether any demand read was waiting BEFORE submitting so
-        // speculative lanes never jump onto the same turn as newly submitted demand.
-        let had_unsent_demand = self.unsent_demand();
 
-        // 1. Demand read lanes (round-robin).
+        // 1. Demand read lanes (round-robin) always submit first.
         let count = self.lanes.len();
         if count != 0 {
             for step in 0..count {
@@ -706,10 +791,11 @@ impl<D: BlockDevice> Mux<D> {
             while self.submit_port_head(&fg, true, false)? {}
         }
 
-        // 3. Speculative read lanes and metadata prefetch (only when no demand read was unsent).
+        // 3. Speculative read lanes and metadata prefetch: pipeline behind
+        // already-submitted demand reads whenever no demand read remains unsent
+        // so single-stream sequential NVMe reads achieve QD > 1 instead of QD = 1.
         let spec_cap = self.spec_cap();
-        if !had_unsent_demand
-            && !self.unsent_demand()
+        if !self.unsent_demand()
             && self.in_flight_speculative() < spec_cap
             && self.in_flight_reads() < read_cap
         {
@@ -788,6 +874,13 @@ impl<D: BlockDevice> Mux<D> {
                 Error::Corrupt
             })?;
         let flight = self.in_flight.swap_remove(pos);
+        let done = match done {
+            Completion::Read { sector, data } if !self.overlay.is_empty() => Completion::Read {
+                sector,
+                data: self.patch_from_overlay(sector, data)?,
+            },
+            other => other,
+        };
         if let Some(port) = flight.port {
             let mut ch = port.borrow_mut();
             ch.in_flight -= 1;

@@ -415,14 +415,18 @@ pub(crate) fn sample_display() {CRC_REQUEST.store(true,core::sync::atomic::Order
 
 impl BrowserRenderer {
     pub(crate) fn service_power_sample(&mut self) {
+        let now = self.graphics.gpu.host.now_ns();
         let want_power = crate::intel_memory::power_sample_pending();
+        let want_idle_release = crate::intel_memory::owner::idle_power_due(now);
         let want_crc = CRC_REQUEST.load(core::sync::atomic::Ordering::Acquire) && {
-            let now = self.graphics.gpu.host.now_ns();
             if now >= self.next_crc_poll { self.next_crc_poll = now + 4_000_000; true } else { false }
         };
-        if !want_power && !want_crc { return; }
-        let now = self.graphics.gpu.host.now_ns();
-        let status = unsafe { crate::intel_memory::owner::on_home(self.graphics.dispatch(), |_| {
+        if !want_power && !want_idle_release && !want_crc { return; }
+        let status = unsafe { crate::intel_memory::owner::on_home(self.graphics.dispatch(), |context| {
+            if want_idle_release {
+                let p = &mut *context.cast::<Provider<'_>>();
+                let _ = p.release_idle_power(now, false);
+            }
             if want_power { self.graphics.gpu.service_power_sample(); }
             if want_crc {
                 match self.scanout.display.lock().poll_pipe_crc(now) {

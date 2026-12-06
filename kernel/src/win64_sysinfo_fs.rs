@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_cp2077::{
+use crate::win64_extended::{
     ansi, copy, cpu_count, cpu_mask, fail, get, kernel, put, ram_bytes, read_bytes, wide,
     write_ansi, write_text,
 };
@@ -576,7 +576,9 @@ pub(crate) fn GetLogicalProcessorInformation(buf: u64, len_ptr: u64) -> u32 {
     1
 }
 
-pub(crate) fn GetCurrentProcessorNumber() -> u32 { kernel(|_| rt::cpu_index()) }
+pub(crate) fn GetCurrentProcessorNumber() -> u32 {
+    rt::cpu_index_fast().unwrap_or_else(|| kernel(|_| rt::cpu_index()))
+}
 
 pub(crate) fn GetFileInformationByHandle(handle: u64, info: u64) -> u32 {
     if info == 0 { return fail(87); }

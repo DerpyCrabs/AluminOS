@@ -15,7 +15,7 @@ use aluminos_block::{BlockDevice,Completion};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64,Ordering};
 use mux::{Mux,MuxPort,PumpResult};
-pub const MAX_OPEN_FILES: usize = 1024;
+pub const MAX_OPEN_FILES: usize = 4096;
 /// Maximum distinct inodes coalesced into a single JBD2 group-commit transaction.
 pub const MAX_GROUP_INODES: usize = 16;
 static NEXT_SESSION:AtomicU64=AtomicU64::new(1);
@@ -52,6 +52,15 @@ impl RefreshSet {
     fn batch(numbers:[u32;MAX_GROUP_INODES],bytes:usize)->Self {
         Self{numbers,next:0,event:SessionEvent::WrittenBatch{bytes}}
     }
+    fn mutates_directory(&self)->bool {
+        matches!(
+            self.event,
+            SessionEvent::Created { .. }
+                | SessionEvent::Renamed { .. }
+                | SessionEvent::Linked { .. }
+                | SessionEvent::Unlinked { .. }
+        )
+    }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum ActiveConflict {
@@ -71,10 +80,18 @@ impl ActiveConflict {
         }
     }
 }
+#[derive(Clone,Copy)]
+enum PendingFlushFollowup {
+    Idle,
+    Sync(FileId),
+    Checkpoint(bool),
+}
 enum State {
     Sync(MuxPort,FileId,u32,bool),
     Reclaiming(crate::ReclaimOrphan<MuxPort>,FileId),
     DirtyFinishing(crate::FinishCheckpoint<MuxPort>,Option<RefreshSet>),
+    FlushingPending(crate::Commit<MuxPort>,PendingFlushFollowup),
+    AsyncFlushHome(crate::AsyncHomeWrite<MuxPort>,PendingFlushFollowup),
     Idle,
     Opening(ReadInode<MuxPort>),
     Creating(crate::Create<MuxPort>,u32,FileId),
@@ -114,7 +131,9 @@ pub struct ReadSession<D:BlockDevice> {
     journal:Option<super::JournalLease>,
     orphans:Vec<(u32,u64,u32)>,
     alloc_group_hint:u32,
+    inode_group_hint:u32,
     lazy_checkpoint:bool,
+    compound_tx:bool,
     metadata_readahead:bool,
     prefetched_inode_chunks:Vec<(u32,u32)>,
 }
@@ -137,6 +156,14 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn enable_lazy_checkpoint(&mut self) {
         self.session.lazy_checkpoint = true;
     }
+    /// Enable POSIX buffered compound JBD2 metadata transactions (accumulating
+    /// up to 64 unique dirty metadata blocks per JBD2 `FLUSH + FUA` commit,
+    /// flushed durably on `fsync`/`fdatasync`, capacity threshold, idle
+    /// checkpoint, or clean unmount).
+    pub fn enable_compound_transactions(&mut self) {
+        self.session.lazy_checkpoint = true;
+        self.session.compound_tx = true;
+    }
     /// Enable speculative inode-table (32 blocks / 128 KiB) and readdir-ahead
     /// metadata prefetching into the block cache.
     pub fn enable_metadata_readahead(&mut self) {
@@ -155,7 +182,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let Some(lease) = s.journal.as_ref() else {
             return Ok(false);
         };
-        if !clean && lease.active_ring.is_none() {
+        if !clean && lease.active_ring.is_none() && !lease.has_pending_tx() {
             return Ok(false);
         }
         if clean && s.mux.has_demand_reads() {
@@ -166,13 +193,92 @@ impl<D:BlockDevice> WriteSession<D> {
         }
         let (port, _) = s.mux.open_foreground()?;
         let journal = s.journal.take().ok_or(Error::State)?;
+        let has_pending = journal.has_pending_tx();
         let image = journal.bind(port).image;
         s.active_conflict = if clean {
             ActiveConflict::All
         } else {
             ActiveConflict::Namespace
         };
-        s.state = State::FlushRing(image, clean, None, false);
+        if has_pending {
+            let commit = match crate::WriteJournal::flush_pending(image) {
+                Ok(c) => c,
+                Err(e) => {
+                    s.mux.close_foreground();
+                    s.state = State::Failed;
+                    s.mux.mark_failed(e);
+                    return Err(e);
+                }
+            };
+            s.state = State::FlushingPending(commit, PendingFlushFollowup::Checkpoint(clean));
+        } else {
+            s.state = State::FlushRing(image, clean, None, false);
+        }
+        Ok(true)
+    }
+    pub(crate) fn has_pending_tx(&self) -> bool {
+        self.session.journal.as_ref().is_some_and(|j| j.has_pending_tx())
+    }
+    /// True if a deferred compound metadata transaction must commit durably
+    /// before executing `request` (capacity, ring high-watermark, freed-block
+    /// reuse, truncate, multi-inode write batch, or orphan close).
+    pub(crate) fn needs_tx_flush_for(&self, request: &crate::owner::Request) -> bool {
+        let Some(j) = self.session.journal.as_ref() else {
+            return false;
+        };
+        if !j.has_pending_tx() {
+            return false;
+        }
+        if j.ring_needs_checkpoint() || j.active_ring.is_none() {
+            return true;
+        }
+        match request {
+            crate::owner::Request::Truncate { .. } => {
+                j.pending_has_freed || j.pending_tx_len() >= 64
+            }
+            crate::owner::Request::Close(f) if self.session.is_final_orphan_close(*f) => true,
+            crate::owner::Request::WriteBatch { .. } => true,
+            crate::owner::Request::Write { .. } => {
+                j.pending_has_freed || j.pending_tx_len() >= 64
+            }
+            crate::owner::Request::Create { .. }
+            | crate::owner::Request::CreateChecked { .. }
+            | crate::owner::Request::CreateOpen { .. }
+            | crate::owner::Request::CreateOpenChecked { .. }
+            | crate::owner::Request::OpenOrCreateChecked { .. }
+            | crate::owner::Request::Symlink { .. }
+            | crate::owner::Request::Remove { .. }
+            | crate::owner::Request::RemoveChecked { .. }
+            | crate::owner::Request::RenameChecked { .. }
+            | crate::owner::Request::RenameNoReplace { .. }
+            | crate::owner::Request::Link { .. }
+            | crate::owner::Request::Chmod { .. } => j.pending_tx_len() >= 200,
+            _ => false,
+        }
+    }
+    /// Begin durably committing any deferred compound metadata transaction.
+    pub(crate) fn begin_tx_flush(&mut self) -> Result<bool, Error> {
+        let s = &mut self.session;
+        if !matches!(s.state, State::Idle) {
+            return Ok(false);
+        }
+        if s.journal.as_ref().is_none_or(|j| !j.has_pending_tx()) {
+            return Ok(false);
+        }
+        let (port, _) = s.mux.open_foreground()?;
+        let journal = s.journal.take().ok_or(Error::State)?;
+        let image = journal.bind(port).image;
+        let commit = match crate::WriteJournal::flush_pending(image) {
+            Ok(c) => c,
+            Err(e) => {
+                s.mux.close_foreground();
+                s.state = State::Failed;
+                s.mux.mark_failed(e);
+                return Err(e);
+            }
+        };
+        s.active_conflict = ActiveConflict::Namespace;
+        s.state = State::FlushingPending(commit, PendingFlushFollowup::Idle);
         Ok(true)
     }
     /// Activate hardware interrupts on the underlying block device while idle.
@@ -229,10 +335,10 @@ impl<D:BlockDevice> WriteSession<D> {
         let (port,ranges)=s.mux.open_foreground()?;
         let journal=s.journal.take();
         let op=match crate::Create::admitted(port,ranges,number,name.as_bytes(),options,journal) {
-            Ok(op)=>op,
+            Ok(op)=>op.with_group_hints(s.inode_group_hint,s.alloc_group_hint),
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
-        s.invalidate_namespace_caches();
+        s.invalidate_directory_entry(number, name.as_bytes());
         s.state=State::Creating(op,number,directory);
         s.active_conflict=ActiveConflict::Namespace;
         Ok(())
@@ -246,10 +352,10 @@ impl<D:BlockDevice> WriteSession<D> {
         let (port,ranges)=s.mux.open_foreground()?;
         let journal=s.journal.take();
         let op=match crate::Create::symlink_admitted(port,ranges,number,name.as_bytes(),options,journal,target) {
-            Ok(op)=>op,
+            Ok(op)=>op.with_group_hints(s.inode_group_hint,s.alloc_group_hint),
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
-        s.invalidate_namespace_caches();
+        s.invalidate_directory_entry(number, name.as_bytes());
         s.state=State::Creating(op,number,directory);
         s.active_conflict=ActiveConflict::Namespace;
         Ok(())
@@ -314,19 +420,39 @@ impl<D:BlockDevice> WriteSession<D> {
             Ok(st)=>st,
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
-        s.invalidate_namespace_caches();
+        if kind == Kind::Unlink {
+            s.invalidate_directory_entry(number, old.as_bytes());
+        } else {
+            s.invalidate_namespace_caches();
+        }
         s.state=next_state;
         s.active_conflict=ActiveConflict::Namespace;
         Ok(())
     }
-    /// All current writes are synchronous. Still submit a real device barrier;
-    /// publishing Synced requires its completion, never just queue submission.
+    /// Flush any deferred compound metadata transaction durably (`FLUSH + FUA`)
+    /// or submit a real device barrier when already committed.
     pub fn fsync(&mut self,id:FileId)->Result<(),Error> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle){return Err(Error::State);}
         let index=s.index(id)?;
         let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
         let (port,_)=s.mux.open_foreground()?;
+        if s.journal.as_ref().is_some_and(|j| j.has_pending_tx()) {
+            let journal = s.journal.take().ok_or(Error::State)?;
+            let image = journal.bind(port).image;
+            let commit = match crate::WriteJournal::flush_pending(image) {
+                Ok(c) => c,
+                Err(e) => {
+                    s.mux.close_foreground();
+                    s.state = State::Failed;
+                    s.mux.mark_failed(e);
+                    return Err(e);
+                }
+            };
+            s.state = State::FlushingPending(commit, PendingFlushFollowup::Sync(id));
+            s.active_conflict = ActiveConflict::Namespace;
+            return Ok(());
+        }
         s.state=State::Sync(port,id,number,false);
         s.active_conflict=ActiveConflict::Inode(number);
         Ok(())
@@ -379,7 +505,7 @@ impl<D:BlockDevice> WriteSession<D> {
         }
         let max_file_size = u64::from(u32::MAX) * 4096;
         let mut total_bytes = 0usize;
-        let mut distinct: Vec<(u32, usize, Vec<(u64, Vec<u8>)>, Option<u64>)> = Vec::new();
+        let mut distinct: Vec<(u32, usize, Vec<(u64, crate::owner::WriteBytes)>, Option<u64>)> = Vec::new();
         for entry in entries {
             let index = s.index(entry.file)?;
             if s.kind(entry.file)? != FileKind::Regular || entry.runs.is_empty() {
@@ -493,13 +619,13 @@ impl<D:BlockDevice> ReadMount<D> {
     }
 }
 fn park<D:BlockDevice>(handle:ReadHandle<D>)->Result<(D,ReservedRanges,Parked),Error> {
-    if handle.failed||handle.request.is_some()||handle.reader.pending.is_some(){return Err(Error::State);}
+    if handle.failed||handle.request.is_some()||handle.reader.pending.is_some()||!handle.reader.data_pipeline.is_empty(){return Err(Error::State);}
     let r=handle.reader;
     Ok((r.device,r.ranges,Parked{inode:r.inode,depth:r.root_depth,cache:r.cache}))
 }
 fn resume<D:BlockDevice>(device:D,ranges:ReservedRanges,file:Parked)->ReadHandle<D> {
     ReadHandle{reader:Reading{device,ranges,inode:file.inode,root_depth:file.depth,
-        depth:file.depth,parent:0,logical:0,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:file.cache,limit:1u64<<32,
+        depth:file.depth,parent:0,logical:0,pending:None,data_pipeline:Vec::new(),last_data:None,full_blocks:false,batch_blocks:1,cache:file.cache,limit:1u64<<32,
         reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()},
         request:None,failed:false}
 }
@@ -583,6 +709,11 @@ impl<D:BlockDevice> ReadSession<D> {
                 self.mux.cancel_background_reads_for_inode(inode);
                 self.read_ahead.cancel_inode(inode);
                 None
+            } else if self.read_ahead.has_window_for(inode) {
+                // An active pipelined readahead window is already scheduled for
+                // this inode; wait until demand reaches its marker rather than
+                // re-issuing duplicate overlapping tails on every intermediate read.
+                None
             } else {
                 stream.map(|w| {
                     let demand_end = offset.saturating_add(length as u64).min(size).div_ceil(4096) * 4096;
@@ -614,19 +745,22 @@ impl<D:BlockDevice> ReadSession<D> {
         if matches!(self.state,State::Idle) && self.mux.lanes_empty() {return Ok(true)}
         self.mux.prepare_read_wait()
     }
+    fn invalidate_directory_entry(&mut self, parent: u32, name: &[u8]) {
+        self.lookup_cache.invalidate_entry(parent, name);
+        if self.directory_cache.as_ref().is_some_and(|(ino, _, _)| *ino == parent) {
+            self.directory_cache = None;
+        }
+    }
     fn invalidate_namespace_caches(&mut self){
         self.lookup_cache.clear();
         self.directory_cache=None;
-        self.prefetched_inode_chunks.clear();
         // Cancel speculative background reads cleanly while preserving active
         // demand reads on unrelated open regular files.
         self.mux.cancel_background_reads();
         self.read_ahead.clear();
     }
     fn invalidate_data_write(&mut self,written_inode:u32){
-        // LookupCache holds inode metadata and admission authority as one epoch.
-        self.lookup_cache.clear();
-        self.prefetched_inode_chunks.clear();
+        self.lookup_cache.invalidate_inode(written_inode);
         self.mux.cancel_background_reads_for_inode(written_inode);
         self.read_ahead.cancel_inode(written_inode);
         for entry in &mut self.files {
@@ -696,7 +830,9 @@ impl<D:BlockDevice> ReadSession<D> {
             journal:None,
             orphans:Vec::new(),
             alloc_group_hint:0,
+            inode_group_hint:0,
             lazy_checkpoint:false,
+            compound_tx:false,
             metadata_readahead:false,
             prefetched_inode_chunks:Vec::new(),
         })
@@ -921,13 +1057,39 @@ impl<D:BlockDevice> ReadSession<D> {
         self.files.swap_remove(index);Ok(())
     }
 
-    fn after_commit(&mut self, done: crate::Committed<MuxPort>, refresh: RefreshSet) -> Result<(), Error> {
+    fn after_commit(&mut self, done: crate::Committed<MuxPort>, refresh: RefreshSet, freed_blocks: bool) -> Result<Option<SessionEvent>, Error> {
+        if done.is_deferred() {
+            let (mut image, blocks) = done.into_deferred();
+            if freed_blocks {
+                image.pending_has_freed = true;
+            }
+            self.mux.update_overlay(&blocks);
+            if refresh.mutates_directory() {
+                self.version = self.version.checked_add(1).ok_or(Error::State)?;
+            }
+            let (port, mut journal) = image.lease();
+            journal.compound_tx = self.compound_tx;
+            if refresh.numbers[0] == 0 {
+                let SessionEvent::Closed(id) = refresh.event else { return Err(Error::State); };
+                let index = self.index(id)?;
+                self.files.swap_remove(index);
+                self.journal = Some(journal);
+                drop(port);
+                self.return_idle();
+                return Ok(Some(SessionEvent::Closed(id)));
+            }
+            let orphan = self.orphans.iter().any(|&(n, _, _)| n == refresh.numbers[0]);
+            let reader = ReadInode::start_owned(port, refresh.numbers[0], &journal.superblock, orphan)?;
+            self.journal = Some(journal);
+            self.state = State::Refresh(reader, refresh);
+            return Ok(None);
+        }
         if self.lazy_checkpoint {
             self.state = State::AsyncCheckpoint(done.async_checkpoint()?, refresh);
         } else {
             self.state = State::Checkpoint(done.checkpoint()?, refresh);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn return_idle(&mut self) {
@@ -954,13 +1116,51 @@ impl<D:BlockDevice> ReadSession<D> {
                 Some(done)=>{
                     let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
                     self.orphans.retain(|&(n,_,_)|n!=number);
-                    self.after_commit(done,RefreshSet::one(op.predecessor(),SessionEvent::Closed(id)))?;Ok(None)
+                    self.after_commit(done,RefreshSet::one(op.predecessor(),SessionEvent::Closed(id)),true)
+                },
+            },
+            State::FlushingPending(mut commit, followup)=>match commit.poll()? {
+                None=>{self.state=State::FlushingPending(commit,followup);Ok(None)},
+                Some(done)=>{
+                    self.state=State::AsyncFlushHome(done.async_checkpoint()?,followup);
+                    Ok(None)
+                },
+            },
+            State::AsyncFlushHome(mut op, followup)=>match op.poll()? {
+                None=>{self.state=State::AsyncFlushHome(op,followup);Ok(None)},
+                Some(mut image)=>{
+                    self.mux.clear_overlay();
+                    image.compound_tx = self.compound_tx;
+                    match followup {
+                        PendingFlushFollowup::Checkpoint(clean)=>{
+                            self.state=State::FlushRing(image,clean,None,false);
+                            Ok(None)
+                        },
+                        PendingFlushFollowup::Sync(id)=>{
+                            let (port, journal)=image.lease();
+                            self.journal=Some(journal);
+                            drop(port);self.return_idle();
+                            Ok(Some(SessionEvent::Synced(id)))
+                        },
+                        PendingFlushFollowup::Idle=>{
+                            if image.ring_needs_checkpoint() {
+                                self.active_conflict=ActiveConflict::Namespace;
+                                self.state=State::FlushRing(image,false,None,false);
+                                return Ok(None);
+                            }
+                            let (port, journal)=image.lease();
+                            self.journal=Some(journal);
+                            drop(port);self.return_idle();
+                            Ok(None)
+                        },
+                    }
                 },
             },
             State::DirtyFinishing(mut op,refresh)=>match op.poll()?{
                 None=>{self.state=State::DirtyFinishing(op,refresh);Ok(None)},
                 Some(done)=>{
-                    let (port,journal)=done.image.lease();
+                    let (port,mut journal)=done.image.lease();
+                    journal.compound_tx=self.compound_tx;
                     let Some(refresh)=refresh else {
                         self.journal=Some(journal);
                         drop(port);self.return_idle();
@@ -1006,9 +1206,15 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::AsyncCheckpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::AsyncCheckpoint(op,refresh);Ok(None)},
-                Some(image)=>{
-                    self.version=self.version.checked_add(1).ok_or(Error::State)?;
-                    if image.ring_needs_checkpoint() {
+                Some(mut image)=>{
+                    if image.pending_tx.is_empty() {
+                        self.mux.clear_overlay();
+                    }
+                    image.compound_tx=self.compound_tx;
+                    if refresh.mutates_directory() {
+                        self.version=self.version.checked_add(1).ok_or(Error::State)?;
+                    }
+                    if image.pending_tx.is_empty() && image.ring_needs_checkpoint() {
                         self.active_conflict=ActiveConflict::Namespace;
                         self.state=State::FlushRing(image,false,Some(refresh),false);
                         return Ok(None);
@@ -1049,24 +1255,28 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Creating(mut op,parent,directory)=>match op.poll(){
                 Ok(None)=>{self.state=State::Creating(op,parent,directory);Ok(None)},
-                Ok(Some(done))=>{self.after_commit(done,RefreshSet::one(parent,SessionEvent::Created{directory,inode:op.inode()}))?;Ok(None)},
+                Ok(Some(done))=>{
+                    if let Some(g)=op.allocated_inode_group(){self.inode_group_hint=g;}
+                    if let Some(g)=op.allocated_block_group(){self.alloc_group_hint=g;}
+                    self.after_commit(done,RefreshSet::one(parent,SessionEvent::Created{directory,inode:op.inode()}),false)
+                },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)}
             },
             State::ChangingMode(mut op,number,id)=>match op.poll(){
                 Ok(None)=>{self.state=State::ChangingMode(op,number,id);Ok(None)},
-                Ok(Some(done))=>{self.after_commit(done,RefreshSet::one(number,SessionEvent::ModeChanged(id)))?;Ok(None)},
+                Ok(Some(done))=>self.after_commit(done,RefreshSet::one(number,SessionEvent::ModeChanged(id)),false),
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Truncating(mut op,number,size,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},
-                Ok(Some(done))=>{self.after_commit(done,RefreshSet::one(number,SessionEvent::Truncated{file:id,size}))?;Ok(None)},
+                Ok(Some(done))=>self.after_commit(done,RefreshSet::one(number,SessionEvent::Truncated{file:id,size}),true),
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id,next);Ok(None)},
                 Ok(Some(done))=>{
                     if let Some(group)=op.allocated_group(){self.alloc_group_hint=group;}
-                    self.after_commit(done,RefreshSet::write(number,bytes,id,next))?;Ok(None)
+                    self.after_commit(done,RefreshSet::write(number,bytes,id,next),false)
                 },
                 Err(error)=>{
                     let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}
@@ -1077,7 +1287,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::WritingBatch(op,numbers,bytes);Ok(None)},
                 Ok(Some(done))=>{
                     if let Some(group)=op.allocated_group(){self.alloc_group_hint=group;}
-                    self.after_commit(done,RefreshSet::batch(numbers,bytes))?;Ok(None)
+                    self.after_commit(done,RefreshSet::batch(numbers,bytes),false)
                 },
                 Err(error)=>{
                     let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}
@@ -1089,7 +1299,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let refresh=RefreshSet::pair(parent,op.target()?,SessionEvent::Unlinked{directory});
-                    self.after_commit(done,refresh)?;Ok(None)
+                    self.after_commit(done,refresh,true)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
@@ -1097,7 +1307,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::Linking(op,parents,directory);Ok(None)},
                 Ok(Some(done))=>{
                     let refresh=RefreshSet::pair(parents[1],op.target()?,SessionEvent::Linked{directory});
-                    self.after_commit(done,refresh)?;Ok(None)
+                    self.after_commit(done,refresh,false)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
@@ -1111,14 +1321,16 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let refresh=RefreshSet::quad(parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0},op.victim(),SessionEvent::Renamed{directory});
-                    self.after_commit(done,refresh)?;Ok(None)
+                    self.after_commit(done,refresh,true)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Checkpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
                 Some(done)=>{
-                    self.version=self.version.checked_add(1).ok_or(Error::State)?;
+                    if refresh.mutates_directory() {
+                        self.version=self.version.checked_add(1).ok_or(Error::State)?;
+                    }
                     self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,Some(refresh))}else{State::Finishing(done.finish()?,Some(refresh))};Ok(None)
                 },
             },

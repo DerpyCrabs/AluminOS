@@ -12,6 +12,7 @@ use core::ffi::{c_int,c_void};
 use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limit};
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
+use crate::owner::WriteBytes;
 const SMALL_JOURNAL_DATA_BLOCKS:usize=8;
 unsafe extern "C" {
     fn aluminos_ext4_extent_branch(root:*mut c_void,size:usize,old_leaf:*const c_void,old_length:usize,old_block:u64,leaf:*mut c_void,length:usize,new_block:u64,seed:u32,parent_key:u32,logical:u32,physical:u64,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
@@ -25,7 +26,19 @@ unsafe extern "C" {
     fn aluminos_ext4_orphan_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
 }
-struct DataRun {start_block:u64,bytes:Vec<u8>}
+struct DataRun {start_block:u64,bytes:WriteBytes}
+impl DataRun {
+    fn as_owned_mut(&mut self) -> Result<&mut Vec<u8>, Error> {
+        if matches!(self.bytes, WriteBytes::Shared(_)) {
+            let owned = core::mem::take(&mut self.bytes).try_into_vec()?;
+            self.bytes = WriteBytes::Owned(owned);
+        }
+        match &mut self.bytes {
+            WriteBytes::Owned(v) => Ok(v),
+            WriteBytes::Shared(_) => unreachable!(),
+        }
+    }
+}
 fn overlaps_data(runs:&[DataRun],block:u64,count:u32)->bool {
     let Some(end)=block.checked_add(u64::from(count)) else {return true;};
     runs.iter().any(|run|{
@@ -43,34 +56,50 @@ pub(crate) struct BatchItem {
     pub(crate) inode: Inode,
     pub(crate) root_depth: u32,
     pub(crate) orphan: bool,
-    pub(crate) runs: Vec<(u64, Vec<u8>)>,
+    pub(crate) runs: Vec<(u64, WriteBytes)>,
     pub(crate) target_size: u64,
 }
-fn normalize_runs(runs: Vec<(u64, Vec<u8>)>) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+const MAX_COALESCED_RUN_BYTES: usize = 1024 * 1024;
+
+fn normalize_runs(runs: Vec<(u64, WriteBytes)>) -> Result<Vec<(u64, WriteBytes)>, Error> {
     if runs.len() <= 1 {
         return Ok(runs);
     }
-    let strictly_sorted_disjoint = runs.windows(2).all(|w| {
+    let sorted_non_overlapping = runs.windows(2).all(|w| {
         w[0].0
             .checked_add(w[0].1.len() as u64)
-            .is_some_and(|end| end < w[1].0)
+            .is_some_and(|end| end <= w[1].0)
     });
-    if strictly_sorted_disjoint {
+    if sorted_non_overlapping {
         return Ok(runs);
     }
-    let mut map: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut map: BTreeMap<u64, WriteBytes> = BTreeMap::new();
     for (offset, data) in runs {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(Error::Unsupported)?;
         let mut keys = Vec::new();
+        let mut tentative_start = offset;
+        let mut tentative_end = end;
         if let Some((&prev_start, prev_buf)) = map.range(..=offset).next_back() {
-            if prev_start.saturating_add(prev_buf.len() as u64) >= offset {
+            let prev_end = prev_start.saturating_add(prev_buf.len() as u64);
+            if prev_end > offset
+                || (prev_end == offset
+                    && tentative_end.saturating_sub(prev_start) <= MAX_COALESCED_RUN_BYTES as u64)
+            {
                 keys.push(prev_start);
+                tentative_start = tentative_start.min(prev_start);
+                tentative_end = tentative_end.max(prev_end);
             }
         }
-        for (&k, _) in map.range((offset.saturating_add(1))..=end) {
-            keys.push(k);
+        for (&k, next_buf) in map.range((offset.saturating_add(1))..=end) {
+            let next_end = k.saturating_add(next_buf.len() as u64);
+            if k < end
+                || next_end.saturating_sub(tentative_start) <= MAX_COALESCED_RUN_BYTES as u64
+            {
+                keys.push(k);
+                tentative_end = tentative_end.max(next_end);
+            }
         }
         if keys.is_empty() {
             map.insert(offset, data);
@@ -104,7 +133,7 @@ fn normalize_runs(runs: Vec<(u64, Vec<u8>)>) -> Result<Vec<(u64, Vec<u8>)>, Erro
         }
         let rel = (offset - merged_start) as usize;
         merged[rel..rel + data.len()].copy_from_slice(&data);
-        map.insert(merged_start, merged);
+        map.insert(merged_start, WriteBytes::Owned(merged));
     }
     let mut out = Vec::new();
     out.try_reserve_exact(map.len())
@@ -115,11 +144,11 @@ fn normalize_runs(runs: Vec<(u64, Vec<u8>)>) -> Result<Vec<(u64, Vec<u8>)>, Erro
     Ok(out)
 }
 pub struct Append<D:BlockDevice> {
-    device:Option<D>,inode:Inode,ranges:ReservedRanges,input:Vec<u8>,seconds:u64,ns:u32,
+    device:Option<D>,inode:Inode,ranges:ReservedRanges,input:WriteBytes,seconds:u64,ns:u32,
     stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,effective_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
     group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,total_allocated:u32,fragmented:bool,
-    current_orphan:bool,extra_runs:Vec<(u64,Vec<u8>)>,extra_run_idx:usize,remaining_items:Vec<BatchItem>,item_idx:usize,max_data_blocks:usize,
+    current_orphan:bool,extra_runs:Vec<(u64,WriteBytes)>,extra_run_idx:usize,remaining_items:Vec<BatchItem>,item_idx:usize,max_data_blocks:usize,
     journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
     data_runs:Vec<DataRun>,data_block_count:usize,data_pending:Vec<(u64,u32)>,data_run_index:usize,data_run_offset:usize,data_depth:usize,data_max_blocks:usize,
 }
@@ -153,7 +182,7 @@ impl<D:BlockDevice> ReadHandle<D> {
         let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let effective_size=r.inode.size;
-        Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,effective_size,consumed:0,tail:None,
+        Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:WriteBytes::Owned(owned(input)?),seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,effective_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
             superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,total_allocated:0,
             fragmented:false,current_orphan:false,extra_runs:Vec::new(),extra_run_idx:0,remaining_items:Vec::new(),item_idx:0,max_data_blocks:crate::MAX_WRITE_BYTES/4096+2,
@@ -298,15 +327,16 @@ impl<D:BlockDevice> Append<D> {
     pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.current_orphan=orphan;self.journal=Some((journal,orphan));self}
     pub(crate) fn with_group_journal(mut self,journal:super::JournalLease)->Self{self.journal=Some((journal,self.current_orphan));self}
     pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
-    fn staged_block_mut(data_runs:&mut [DataRun],block:u64)->Option<&mut [u8]> {
+    fn staged_block_mut(data_runs:&mut [DataRun],block:u64)->Result<Option<&mut [u8]>,Error> {
         for run in data_runs {
             let blocks=(run.bytes.len()/4096) as u64;
             if block>=run.start_block&&block<run.start_block+blocks {
                 let idx=(block-run.start_block) as usize;
-                return Some(&mut run.bytes[idx*4096..(idx+1)*4096]);
+                let vec=run.as_owned_mut()?;
+                return Ok(Some(&mut vec[idx*4096..(idx+1)*4096]));
             }
         }
-        None
+        Ok(None)
     }
     fn load_next_item(&mut self)->Result<(),Error> {
         let mut item=core::mem::replace(
@@ -411,7 +441,7 @@ impl<D:BlockDevice> Append<D> {
                     if count==0{return Err(Error::Corrupt);}
                     if !overlaps_data(&self.data_runs,output[0],count) {
                         self.push_data_run(output[0],count,0,count as usize*4096)?;
-                    } else if let Some(dst)=Self::staged_block_mut(&mut self.data_runs,output[0]) {
+                    } else if let Some(dst)=Self::staged_block_mut(&mut self.data_runs,output[0])? {
                         dst.copy_from_slice(&self.input[self.consumed..self.consumed+4096]);
                         self.consumed+=4096;
                     } else {
@@ -419,7 +449,7 @@ impl<D:BlockDevice> Append<D> {
                     }
                     self.stage=14;
                     Ok(())
-                }else if let Some(dst)=Self::staged_block_mut(&mut self.data_runs,output[0]) {
+                }else if let Some(dst)=Self::staged_block_mut(&mut self.data_runs,output[0])? {
                     let count=(4096-byte_off).min(rem);
                     dst[byte_off..byte_off+count].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
                     self.consumed+=count;
@@ -439,20 +469,23 @@ impl<D:BlockDevice> Append<D> {
         self.bitmap_block=zones[0];self.submit(self.bitmap_block,5)
     }
     fn push_data_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error> {
+        const MAX_DATA_RUN_BYTES: usize = 1024 * 1024;
         if bytes.len()!=4096||overlaps_data(&self.data_runs,block,1)||self.metadata.iter().any(|b|b.block==block){return Err(Error::Corrupt);}
         if self.data_block_count>=self.max_data_blocks{return Err(Error::Unsupported);}
-        if let Some(last)=self.data_runs.last_mut().filter(|r|r.start_block+(r.bytes.len()/4096) as u64==block) {
-            last.bytes.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-            last.bytes.extend_from_slice(bytes);
+        if let Some(last)=self.data_runs.last_mut().filter(|r|matches!(r.bytes,WriteBytes::Owned(_)) && r.start_block+(r.bytes.len()/4096) as u64==block && r.bytes.len()+4096<=MAX_DATA_RUN_BYTES) {
+            let v=last.as_owned_mut()?;
+            v.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            v.extend_from_slice(bytes);
         }else{
             let buf=owned(bytes)?;
             self.data_runs.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-            self.data_runs.push(DataRun{start_block:block,bytes:buf});
+            self.data_runs.push(DataRun{start_block:block,bytes:WriteBytes::Owned(buf)});
         }
         self.data_block_count+=1;
         Ok(())
     }
     fn push_data_run(&mut self,start_block:u64,count:u32,byte_offset:usize,input_len:usize)->Result<(),Error> {
+        const MAX_DATA_RUN_BLOCKS: usize = 256; // 1 MiB cap avoids multi-MiB heap fragmentation
         if count==0{return Err(Error::Corrupt);}
         let blocks=count as usize;
         let total_bytes=blocks.checked_mul(4096).ok_or(Error::Unsupported)?;
@@ -460,19 +493,61 @@ impl<D:BlockDevice> Append<D> {
         let end_block=start_block.checked_add(u64::from(count)).ok_or(Error::Corrupt)?;
         if overlaps_data(&self.data_runs,start_block,count)||self.metadata.iter().any(|b|b.block>=start_block&&b.block<end_block){return Err(Error::Corrupt);}
         if self.data_block_count.saturating_add(blocks)>self.max_data_blocks{return Err(Error::Unsupported);}
-        let src=&self.input[self.consumed..self.consumed+input_len];
-        if let Some(last)=self.data_runs.last_mut().filter(|r|r.start_block+(r.bytes.len()/4096) as u64==start_block) {
-            let base=last.bytes.len();
-            last.bytes.try_reserve(total_bytes).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-            last.bytes.resize(base+total_bytes,0);
-            last.bytes[base+byte_offset..base+byte_offset+input_len].copy_from_slice(src);
-        }else{
-            let mut bytes=Vec::new();
-            bytes.try_reserve_exact(total_bytes).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-            bytes.resize(total_bytes,0);
-            bytes[byte_offset..byte_offset+input_len].copy_from_slice(src);
-            self.data_runs.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-            self.data_runs.push(DataRun{start_block,bytes});
+        let src_start = self.consumed;
+        let mut blk_done = 0usize;
+        while blk_done < blocks {
+            let chunk_blks = (blocks - blk_done).min(MAX_DATA_RUN_BLOCKS);
+            let chunk_bytes = chunk_blks * 4096;
+            let chunk_start_byte = blk_done * 4096;
+            let chunk_end_byte = chunk_start_byte + chunk_bytes;
+            let cur_block = start_block + blk_done as u64;
+            let copy_a = byte_offset.max(chunk_start_byte);
+            let copy_b = (byte_offset + input_len).min(chunk_end_byte);
+            if let Some(last) = self.data_runs.last_mut().filter(|r| {
+                matches!(r.bytes, WriteBytes::Owned(_))
+                    && r.start_block + (r.bytes.len() / 4096) as u64 == cur_block
+                    && r.bytes.len() + chunk_bytes <= MAX_DATA_RUN_BLOCKS * 4096
+            }) {
+                let v = last.as_owned_mut()?;
+                let base = v.len();
+                v.try_reserve(chunk_bytes).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                v.resize(base + chunk_bytes, 0);
+                if copy_a < copy_b {
+                    let s0 = src_start + (copy_a - byte_offset);
+                    let s1 = src_start + (copy_b - byte_offset);
+                    let d0 = base + (copy_a - chunk_start_byte);
+                    v[d0..d0 + (copy_b - copy_a)].copy_from_slice(&self.input[s0..s1]);
+                }
+            } else if blk_done == 0
+                && chunk_blks == blocks
+                && byte_offset == 0
+                && input_len == chunk_bytes
+                && self.consumed == 0
+                && self.input.len() == chunk_bytes
+            {
+                // Zero-copy fast path for exact block-aligned runs (e.g. 1 MiB writeback plans):
+                // move `self.input` directly into `data_runs` without reallocating or copying.
+                let bytes = core::mem::take(&mut self.input);
+                self.data_runs.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                self.data_runs.push(DataRun { start_block: cur_block, bytes });
+                self.effective_size = self.effective_size.max(self.start.saturating_add(chunk_bytes as u64));
+                self.consumed = 0;
+                self.data_block_count += blocks;
+                return Ok(());
+            } else {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(chunk_bytes).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                bytes.resize(chunk_bytes, 0);
+                if copy_a < copy_b {
+                    let s0 = src_start + (copy_a - byte_offset);
+                    let s1 = src_start + (copy_b - byte_offset);
+                    let d0 = copy_a - chunk_start_byte;
+                    bytes[d0..d0 + (copy_b - copy_a)].copy_from_slice(&self.input[s0..s1]);
+                }
+                self.data_runs.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                self.data_runs.push(DataRun { start_block: cur_block, bytes: WriteBytes::Owned(bytes) });
+            }
+            blk_done += chunk_blks;
         }
         self.consumed+=input_len;
         self.data_block_count+=blocks;
@@ -483,7 +558,7 @@ impl<D:BlockDevice> Append<D> {
     fn metadata_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error>{
         if bytes.len()!=4096||overlaps_data(&self.data_runs,block,1){return Err(Error::Corrupt)}
         if let Some(staged)=self.metadata.iter_mut().find(|b|b.block==block){staged.bytes.copy_from_slice(bytes);return Ok(())}
-        if self.metadata.len()>=64{return Err(Error::Unsupported)}
+        if self.metadata.len()>=240{return Err(Error::Unsupported)}
         self.metadata.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         self.metadata.push(JournalBlock{block,bytes:bytes.try_into().unwrap()});Ok(())
     }
@@ -501,10 +576,17 @@ impl<D:BlockDevice> Append<D> {
                 if cur_start<prev_end{return Err(Error::Corrupt);}
                 if cur_start==prev_end {
                     let extra=self.data_runs[read].bytes.len();
-                    if self.data_runs[write-1].bytes.try_reserve(extra).is_ok() {
-                        let mut tail=core::mem::take(&mut self.data_runs[read].bytes);
-                        self.data_runs[write-1].bytes.append(&mut tail);
-                        continue;
+                    if matches!(self.data_runs[write-1].bytes, WriteBytes::Owned(_))
+                        && self.data_runs[write-1].bytes.len().saturating_add(extra) <= MAX_COALESCED_RUN_BYTES
+                    {
+                        let tail=core::mem::take(&mut self.data_runs[read].bytes);
+                        if let Ok(prev)=self.data_runs[write-1].as_owned_mut() {
+                            if prev.try_reserve(extra).is_ok() {
+                                prev.extend_from_slice(&tail);
+                                continue;
+                            }
+                        }
+                        self.data_runs[read].bytes=tail;
                     }
                 }
             }
@@ -686,7 +768,7 @@ impl<D:BlockDevice> Append<D> {
                 let max_blocks=(device.max_transfer_sectors()/8) as usize;
                 if depth==0||max_blocks==0{return Err(Error::Unsupported);}
                 let use_ordered=self.data_block_count>SMALL_JOURNAL_DATA_BLOCKS
-                    ||self.data_block_count+self.metadata.len()>64;
+                    ||self.data_block_count+self.metadata.len()>240;
                 self.extra_runs=Vec::new();
                 self.remaining_items=Vec::new();
                 if use_ordered {
@@ -699,35 +781,56 @@ impl<D:BlockDevice> Append<D> {
                     // an older journaled copy from the same active ring.
                     if let Some((journal,_))=&self.journal {
                         if !journal.journaled_blocks.is_empty() {
-                            let mut remaining=Vec::new();
-                            for run in core::mem::take(&mut self.data_runs) {
-                                let mut cur_start:Option<u64>=None;
-                                let mut cur_bytes=Vec::new();
-                                for (i,chunk) in run.bytes.chunks_exact(4096).enumerate() {
-                                    let blk=run.start_block+i as u64;
-                                    if journal.journaled_blocks.contains(&blk) {
-                                        if let Some(s)=cur_start.take() {
-                                            remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                                            remaining.push(DataRun{start_block:s,bytes:core::mem::take(&mut cur_bytes)});
+                            // Fast O(R log M) overlap check: sort a copy of `journaled_blocks`
+                            // once and skip copying any `DataRun` whose physical range has
+                            // zero overlap with previously journaled blocks (99.99% of writes).
+                            let mut jblocks=Vec::new();
+                            jblocks.try_reserve_exact(journal.journaled_blocks.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                            jblocks.extend_from_slice(&journal.journaled_blocks);
+                            jblocks.sort_unstable();
+                            let any_overlap=self.data_runs.iter().any(|run|{
+                                let end=run.start_block+(run.bytes.len()/4096) as u64;
+                                let idx=jblocks.partition_point(|&b|b<run.start_block);
+                                idx<jblocks.len() && jblocks[idx]<end
+                            });
+                            if any_overlap {
+                                let mut remaining=Vec::new();
+                                for run in core::mem::take(&mut self.data_runs) {
+                                    let end=run.start_block+(run.bytes.len()/4096) as u64;
+                                    let idx=jblocks.partition_point(|&b|b<run.start_block);
+                                    if idx>=jblocks.len() || jblocks[idx]>=end {
+                                        remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                        remaining.push(run);
+                                        continue;
+                                    }
+                                    let mut cur_start:Option<u64>=None;
+                                    let mut cur_bytes=Vec::new();
+                                    for (i,chunk) in run.bytes.chunks_exact(4096).enumerate() {
+                                        let blk=run.start_block+i as u64;
+                                        if jblocks.binary_search(&blk).is_ok() {
+                                            if let Some(s)=cur_start.take() {
+                                                remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                                remaining.push(DataRun{start_block:s,bytes:WriteBytes::Owned(core::mem::take(&mut cur_bytes))});
+                                            }
+                                            if self.blocks.len()>=240 {return Err(Error::Unsupported);}
+                                            self.blocks.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                            self.blocks.push(JournalBlock{block:blk,bytes:chunk.try_into().unwrap()});
+                                        } else {
+                                            if cur_start.is_none(){cur_start=Some(blk);}
+                                            cur_bytes.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                            cur_bytes.extend_from_slice(chunk);
                                         }
-                                        if self.blocks.len()>=64 {return Err(Error::Unsupported);}
-                                        self.blocks.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                                        self.blocks.push(JournalBlock{block:blk,bytes:chunk.try_into().unwrap()});
-                                    } else {
-                                        if cur_start.is_none(){cur_start=Some(blk);}
-                                        cur_bytes.try_reserve(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                                        cur_bytes.extend_from_slice(chunk);
+                                    }
+                                    if let Some(s)=cur_start {
+                                        remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                                        remaining.push(DataRun{start_block:s,bytes:WriteBytes::Owned(cur_bytes)});
                                     }
                                 }
-                                if let Some(s)=cur_start {
-                                    remaining.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                                    remaining.push(DataRun{start_block:s,bytes:cur_bytes});
-                                }
+                                self.data_runs=remaining;
                             }
-                            self.data_runs=remaining;
                         }
                     }
-                    self.input=Vec::new();
+                    self.input=WriteBytes::default();
                     self.data_depth=depth;self.data_max_blocks=max_blocks;
                     self.data_run_index=0;self.data_run_offset=0;
                     self.stage=12;
@@ -739,7 +842,7 @@ impl<D:BlockDevice> Append<D> {
                         }
                     }
                     self.blocks.append(&mut self.metadata);
-                    self.input=Vec::new();
+                    self.input=WriteBytes::default();
                     self.start_journal_commit()?;
                 }
             },
@@ -803,5 +906,47 @@ impl<D:BlockDevice> Append<D> {
             _=>return Err(Error::State),
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_COALESCED_RUN_BYTES, normalize_runs};
+    use super::alloc::vec;
+
+    #[test]
+    fn normalize_runs_keeps_touching_one_mib_runs_bounded_and_merges_overlaps() {
+        let mib = MAX_COALESCED_RUN_BYTES;
+        let runs = vec![
+            (0u64, vec![1u8; mib].into()),
+            (mib as u64, vec![2u8; mib].into()),
+            ((2 * mib) as u64, vec![3u8; mib].into()),
+            ((3 * mib) as u64, vec![4u8; mib].into()),
+        ];
+        let normalized = normalize_runs(runs).expect("sorted touching 1 MiB runs");
+        assert_eq!(normalized.len(), 4);
+        assert!(normalized.iter().all(|(_, b)| b.len() == mib));
+
+        // Unsorted touching 1 MiB runs also stay split at <= 1 MiB.
+        let unsorted = vec![
+            (mib as u64, vec![2u8; mib].into()),
+            (0u64, vec![1u8; mib].into()),
+        ];
+        let normalized = normalize_runs(unsorted).expect("unsorted touching 1 MiB runs");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].0, 0);
+        assert_eq!(normalized[1].0, mib as u64);
+
+        // Unsorted small touching runs coalesce up to 1 MiB, and true overlaps always merge.
+        let overlapping = vec![
+            (4096u64, vec![2u8; 4096].into()),
+            (0u64, vec![1u8; 6144].into()),
+        ];
+        let merged = normalize_runs(overlapping).expect("overlapping runs");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, 0);
+        assert_eq!(merged[0].1.len(), 8192);
+        assert_eq!(&merged[0].1[..6144], &vec![1u8; 6144][..]);
+        assert_eq!(&merged[0].1[6144..], &vec![2u8; 2048][..]);
     }
 }

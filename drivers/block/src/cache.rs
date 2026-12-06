@@ -5,11 +5,11 @@
 //! across reads, writes, and flushes. No locks, background threads, or unsafe.
 use alloc::{collections::{BTreeMap,BTreeSet,VecDeque},vec::Vec};
 use crate::{BlockDevice,Completion,DmaPageSpan,Error,Geometry,IoClass,ReadBuffer,SECTOR_BYTES};
-pub const MAX_DIRTY_BYTES:usize=1024*1024;
+pub const MAX_DIRTY_BYTES:usize=8*1024*1024;
 pub const MAX_CLEAN_BYTES:usize=2*1024*1024*1024;
 pub const DEFAULT_CLEAN_BYTES:usize=64*1024*1024;
 const MAX_CLEAN_RANGES:usize=16384;
-pub const MAX_DIRTY_RANGES:usize=64;
+pub const MAX_DIRTY_RANGES:usize=256;
 pub const MAX_READ_REQUESTS:usize=64;
 const MAX_COVERAGE_SECTORS:usize=2048;
 
@@ -75,7 +75,7 @@ pub struct Cache<D:BlockDevice> {
     device:D,
     dirty:VecDeque<Write>,
     in_flight_writes:Vec<InFlightWrite>,
-    pending_write:Option<Write>,
+    pending_writes:VecDeque<Write>,
     fua_write:Option<FuaWrite>,
     flush_pending:bool,
     flush_in_flight:bool,
@@ -222,7 +222,7 @@ impl<D:BlockDevice> Cache<D> {
             device,
             dirty,
             in_flight_writes:Vec::new(),
-            pending_write:None,
+            pending_writes:VecDeque::new(),
             fua_write:None,
             flush_pending:false,
             flush_in_flight:false,
@@ -252,7 +252,7 @@ impl<D:BlockDevice> Cache<D> {
         if !self.reads.is_empty()
             || !self.dirty.is_empty()
             || !self.in_flight_writes.is_empty()
-            || self.pending_write.is_some()
+            || !self.pending_writes.is_empty()
             || self.fua_write.is_some()
             || self.flush_pending
             || self.flush_in_flight
@@ -271,13 +271,13 @@ impl<D:BlockDevice> Cache<D> {
     }
 
     fn has_write_op_active(&self)->bool {
-        self.pending_write.is_some() || self.fua_write.is_some() || self.flush_pending
+        !self.pending_writes.is_empty() || self.fua_write.is_some() || self.flush_pending
     }
 
     fn write_overlap(&self,start:u64,end:u64)->bool {
         self.in_flight_writes.iter().any(|w| ranges_overlap(start,end,w.sector,w.end()))
             || self.dirty.iter().any(|w| ranges_overlap(start,end,w.sector,w.end()))
-            || self.pending_write.as_ref().is_some_and(|w| ranges_overlap(start,end,w.sector,w.end()))
+            || self.pending_writes.iter().any(|w| ranges_overlap(start,end,w.sector,w.end()))
             || self.fua_write.as_ref().is_some_and(|w| ranges_overlap(start,end,w.sector,w.end()))
     }
 
@@ -312,7 +312,7 @@ impl<D:BlockDevice> Cache<D> {
             }
         }
         if !partial_newer {
-            if let Some(w) = &mut self.pending_write {
+            for w in self.pending_writes.iter_mut().rev() {
                 if ranges_overlap(sector, end, w.sector, w.end()) {
                     if w.sector <= sector && w.end() >= end {
                         let off = (sector - w.sector) as usize * SECTOR_BYTES;
@@ -321,6 +321,7 @@ impl<D:BlockDevice> Cache<D> {
                         return Ok(Some(data));
                     }
                     partial_newer = true;
+                    break;
                 }
             }
         }
@@ -367,7 +368,7 @@ impl<D:BlockDevice> Cache<D> {
         };
         for w in &self.in_flight_writes { mark(w.sector, w.end()); }
         for w in &self.dirty { mark(w.sector, w.end()); }
-        if let Some(w) = &self.pending_write { mark(w.sector, w.end()); }
+        for w in &self.pending_writes { mark(w.sector, w.end()); }
         if let Some(w) = &self.fua_write { mark(w.sector, w.end()); }
 
         let full_words = count / 64;
@@ -397,13 +398,13 @@ impl<D:BlockDevice> Cache<D> {
         };
         for w in &self.in_flight_writes { overlay(&mut out, w.sector, &w.bytes); }
         for w in &self.dirty { overlay(&mut out, w.sector, &w.bytes); }
-        if let Some(w) = &self.pending_write { overlay(&mut out, w.sector, &w.bytes); }
+        for w in &self.pending_writes { overlay(&mut out, w.sector, &w.bytes); }
         if let Some(w) = &self.fua_write { overlay(&mut out, w.sector, &w.bytes); }
         Ok(Some(out.into()))
     }
 
     fn can_accept_pending_write(&self)->bool {
-        let Some(w) = &self.pending_write else { return false };
+        let Some(w) = self.pending_writes.front() else { return false };
         if self.dirty.back().is_some_and(|old| old.sector == w.sector && old.bytes.len() == w.bytes.len() && old.class == w.class) {
             return true;
         }
@@ -414,7 +415,7 @@ impl<D:BlockDevice> Cache<D> {
         if !self.can_accept_pending_write() {
             return None;
         }
-        let w = self.pending_write.take().unwrap();
+        let w = self.pending_writes.pop_front().unwrap();
         let sector = w.sector;
         let sectors = (w.bytes.len() / SECTOR_BYTES) as u32;
         if self.dirty.back().is_some_and(|old| old.sector == sector && old.bytes.len() == w.bytes.len() && old.class == w.class) {
@@ -431,7 +432,8 @@ impl<D:BlockDevice> Cache<D> {
     fn needs_drain(&self)->bool {
         !self.dirty.is_empty() && (
             self.flush_pending
-            || self.pending_write.is_some()
+            || !self.pending_writes.is_empty()
+            || self.bytes >= 1024 * 1024
             || self.fua_write.as_ref().is_some_and(|f| !f.submitted)
             || self.reads.iter().any(|r| r.wait_dirty)
         )
@@ -697,8 +699,14 @@ impl<D:BlockDevice> Cache<D> {
     }
 
     fn poll_inner(&mut self)->Result<Option<Completion>,Error> {
-        // 1. Accept pending write immediately if dirty budget allows.
+        // 1. Accept pending write immediately if dirty budget allows, and start
+        //    draining to the device right away when the dirty threshold is met so
+        //    streaming writes pipeline across NVMe queue depth instead of stalling
+        //    until the dirty budget fills.
         if let Some(done) = self.try_accept_pending_write() {
+            if self.needs_drain() {
+                let _ = self.drain()?;
+            }
             return Ok(Some(done));
         }
         // 2. Drive submissions concurrently: reads, dirty drains, FUA, flush.
@@ -765,6 +773,12 @@ impl<D:BlockDevice> Cache<D> {
                 self.bytes -= w.bytes.len();
                 // Progress dependent software work immediately on write completion.
                 if let Some(accepted) = self.try_accept_pending_write() {
+                    let _ = self.submit_reads()?;
+                    if self.needs_drain() {
+                        let _ = self.drain()?;
+                    }
+                    let _ = self.submit_fua_if_ready()?;
+                    let _ = self.submit_flush_if_ready()?;
                     return Ok(Some(accepted));
                 }
                 let _ = self.submit_reads()?;
@@ -792,7 +806,7 @@ impl<D:BlockDevice> Cache<D> {
         let end=sector+u64::from(sectors);
         if self.reads.iter().any(|r| ranges_overlap(sector,end,r.sector,r.end())){return Err(Error::Busy)}
         // A pending/FUA write range remains busy until its completion is acquired.
-        if self.pending_write.as_ref().is_some_and(|w| ranges_overlap(sector,end,w.sector,w.end()))
+        if self.pending_writes.iter().any(|w| ranges_overlap(sector,end,w.sector,w.end()))
             || self.fua_write.as_ref().is_some_and(|f| ranges_overlap(sector,end,f.sector,f.end()))
         {
             return Err(Error::Busy);
@@ -837,7 +851,7 @@ impl<D:BlockDevice> Cache<D> {
 
 impl<D:BlockDevice> BlockDevice for Cache<D> {
     fn geometry(&self)->Geometry{self.device.geometry()}
-    fn queue_depth(&self)->usize{1}
+    fn queue_depth(&self)->usize{self.device.queue_depth().clamp(1,32)}
     fn read_queue_depth(&self)->usize{self.device.read_queue_depth().clamp(1,MAX_READ_REQUESTS)}
     fn max_transfer_sectors(&self)->u32{self.device.max_transfer_sectors()}
     fn supports_flush(&self)->bool{self.device.supports_flush()}
@@ -864,13 +878,20 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
         self.check_bounds(sector,sectors)?;
         if self.geometry().read_only{return Err(Error::ReadOnly)}
-        if self.has_write_op_active(){return Err(Error::Busy)}
+        if self.fua_write.is_some() || self.flush_pending || self.pending_writes.len() >= self.queue_depth() {
+            return Err(Error::Busy);
+        }
         let end=sector+u64::from(sectors);
-        // WAR: hold off a write that overlaps a currently active read.
-        if self.active_read_overlap(sector,end){return Err(Error::Busy)}
+        // WAW/WAR: hold off a write overlapping a pending write or active read.
+        if self.pending_writes.iter().any(|w| ranges_overlap(sector,end,w.sector,w.end()))
+            || self.active_read_overlap(sector,end)
+        {
+            return Err(Error::Busy);
+        }
+        self.pending_writes.try_reserve(1).map_err(|_|Error::Resources)?;
         let bytes=copy(data)?.into();
         self.read.invalidate(sector,end);
-        self.pending_write=Some(Write{sector,bytes,class:self.current_class});
+        self.pending_writes.push_back(Write{sector,bytes,class:self.current_class});
         Ok(())
     }
 
@@ -910,7 +931,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         if !self.reads.is_empty()
             || !self.dirty.is_empty()
             || !self.in_flight_writes.is_empty()
-            || self.pending_write.is_some()
+            || !self.pending_writes.is_empty()
             || self.fua_write.is_some()
             || self.flush_pending
             || self.flush_in_flight
@@ -948,6 +969,37 @@ mod clean_index_tests {
         for (start,length) in [(0,2),(4,2),(16,1)] {
             assert_eq!(clean.partial(start,length).unwrap(),(start,length,None));
         }
+    }
+
+    #[test]
+    fn large_write_starts_draining_before_dirty_limit_or_flush() {
+        #[derive(Debug)]
+        struct MockDev {
+            submitted_writes: usize,
+        }
+        impl BlockDevice for MockDev {
+            fn geometry(&self) -> Geometry {
+                Geometry { sectors: 65536, read_only: false }
+            }
+            fn queue_depth(&self) -> usize { 16 }
+            fn max_transfer_sectors(&self) -> u32 { 2048 }
+            fn supports_flush(&self) -> bool { true }
+            fn try_read(&mut self, _s: u64, _n: u32) -> Result<(), Error> { Ok(()) }
+            fn try_write(&mut self, _s: u64, _d: &[u8]) -> Result<(), Error> {
+                self.submitted_writes += 1;
+                Ok(())
+            }
+            fn try_flush(&mut self) -> Result<(), Error> { Ok(()) }
+            fn poll(&mut self) -> Result<Option<Completion>, Error> { Ok(None) }
+        }
+        let mut cache = Cache::with_limits(MockDev { submitted_writes: 0 }, 8 * 1024 * 1024, 1024 * 1024).unwrap();
+        let one_mib = alloc::vec![0x5au8; 1024 * 1024];
+        cache.try_write(0, &one_mib).unwrap();
+        let done = cache.poll().unwrap();
+        assert_eq!(done, Some(Completion::Write { sector: 0, sectors: 2048 }));
+        // Even though dirty budget is 8 MiB and no flush was requested, the 1 MiB
+        // write must already be submitted to the underlying device to pipeline I/O.
+        assert_eq!(cache.device.submitted_writes, 1);
     }
 
     #[test]

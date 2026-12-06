@@ -2,7 +2,7 @@
 #[cfg(not(test))]
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 #[cfg(not(test))]
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 #[cfg(not(test))]
 static REQUESTS: [AtomicU64; super::CPU_CAPACITY] =
@@ -27,7 +27,7 @@ static HWP_HAS_EPP: [AtomicBool; super::CPU_CAPACITY] =
 #[cfg(not(test))]
 static HWP_HAS_EPB: [AtomicBool; super::CPU_CAPACITY] =
     [const { AtomicBool::new(false) }; super::CPU_CAPACITY];
-// Bits 1:0: active HWP profile mode (0 = Balanced, 1 = GpuPriority, 2 = SingleCoreBurst).
+// Bits 1:0: active HWP profile mode (0 = Balanced/Idle, 1 = GpuPriority, 2 = SingleCoreBurst, 3 = MultiCoreBurst).
 // Bits 63:2: monotonic transition counter incremented on every profile switch.
 #[cfg(not(test))]
 static PROFILE_STATE: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +45,7 @@ enum ProfileMode {
     Balanced = 0,
     GpuPriority = 1,
     SingleCoreBurst = 2,
+    MultiCoreBurst = 3,
 }
 
 impl ProfileMode {
@@ -52,6 +53,7 @@ impl ProfileMode {
         match state & 0x3 {
             1 => Self::GpuPriority,
             2 => Self::SingleCoreBurst,
+            3 => Self::MultiCoreBurst,
             _ => Self::Balanced,
         }
     }
@@ -87,6 +89,30 @@ fn gpu_priority_max(highest: u8, guaranteed: u8, efficient: u8, lowest: u8, tier
     target.clamp(lowest, highest)
 }
 
+fn mode_epp(mode: ProfileMode, tier: u8) -> u64 {
+    match mode {
+        ProfileMode::GpuPriority => match tier {
+            3 => 0xb8u64,
+            1 => 0xd8u64,
+            _ => 0xc8u64,
+        },
+        ProfileMode::SingleCoreBurst => match tier {
+            3 => 0x10u64,
+            1 => 0xa0u64,
+            _ => 0x80u64,
+        },
+        ProfileMode::MultiCoreBurst => match tier {
+            // Tier-weighted EPP (P=0x20, E=0x80, LP-E=0xa0): favors L3-backed
+            // P-cores while keeping E-cores at balanced 0x80 so idle transitions
+            // never leave E-cores blocking deep Package C-states (PC2/PC10).
+            3 => 0x20u64,
+            1 => 0xa0u64,
+            _ => 0x80u64,
+        },
+        ProfileMode::Balanced => 0x80u64,
+    }
+}
+
 fn autonomous_request(
     capabilities: u64,
     previous: u64,
@@ -108,29 +134,22 @@ fn autonomous_request(
     }
     let max_perf = match mode {
         ProfileMode::GpuPriority => gpu_priority_max(highest, guaranteed, efficient, lowest, tier),
-        ProfileMode::Balanced | ProfileMode::SingleCoreBurst => highest,
+        ProfileMode::Balanced | ProfileMode::SingleCoreBurst | ProfileMode::MultiCoreBurst => {
+            highest
+        }
     };
     // Per-thread limits, autonomous desired performance (zero):
-    // - Balanced (multi-core): uniform EPP 0x80 (Linux default) so the PCU
-    //   distributes shared PL1/PSYS power along the optimal V/F curve.
-    // - SingleCoreBurst (<=2 active L3 cores, not power-limited): aggressive
-    //   EPP 0x10 on P-cores for instant peak turbo ramp, 0x80 on E/LP-E.
+    // - Balanced (idle): uniform EPP 0x80 so all logical CPUs permit deep
+    //   Package C-states (PC2/PC10) without keeping the package awake. On
+    //   transition to Balanced, any sleeping CPU holding a non-0x80 EPP
+    //   receives a one-shot wakeup to restore 0x80 immediately.
+    // - SingleCoreBurst (sustained 1..=3 active L3 cores): EPP 0x10 on P-cores
+    //   for immediate peak turbo ramp, 0x80 on E-cores, 0xa0 on no-L3 SoC cores.
+    // - MultiCoreBurst (>=5 active L3 cores): tier-weighted EPP (P=0x20,
+    //   E=0x80, LP-E=0xa0) so P-cores boost without keeping E-cores below 0x80
+    //   across Package C-state idle transitions.
     // - GpuPriority (fullscreen 3D): raised EPP + capped max_perf.
-    let epp = match mode {
-        ProfileMode::GpuPriority => match tier {
-            3 => 0xb8u64,
-            1 => 0xd8u64,
-            _ => 0xc8u64,
-        },
-        ProfileMode::SingleCoreBurst => {
-            if tier >= 3 {
-                0x20u64
-            } else {
-                0x80u64
-            }
-        }
-        ProfileMode::Balanced => 0x80u64,
-    };
+    let epp = mode_epp(mode, tier);
     let epp_mask = if has_epp { 0xffu64 << 24 } else { 0 };
     let epp_value = if has_epp { epp << 24 } else { 0 };
     Some(
@@ -157,15 +176,29 @@ fn profile_generation(state: u64) -> u64 {
     state >> 2
 }
 
-fn adaptive_next_mode(current: ProfileMode, active_l3: usize, low_streak: &mut u8) -> ProfileMode {
+fn adaptive_next_mode(
+    current: ProfileMode,
+    active_l3: usize,
+    low_streak: &mut u8,
+    entering_idle: bool,
+) -> ProfileMode {
     if current == ProfileMode::GpuPriority {
         *low_streak = 0;
         return ProfileMode::GpuPriority;
     }
-    if active_l3 >= 5 {
+    if active_l3 == 0 {
         *low_streak = 0;
         ProfileMode::Balanced
+    } else if active_l3 >= 5 {
+        *low_streak = 0;
+        ProfileMode::MultiCoreBurst
     } else if active_l3 <= 3 {
+        if entering_idle {
+            // Never promote to SingleCoreBurst from an idle-entry path (e.g., an
+            // LP-E core going idle while a P-core handles a brief timer tick).
+            *low_streak = 0;
+            return current;
+        }
         *low_streak = low_streak.saturating_add(1);
         if *low_streak >= 2 {
             ProfileMode::SingleCoreBurst
@@ -297,7 +330,7 @@ fn transition_profile(target: ProfileMode) -> Option<u64> {
 }
 
 #[cfg(not(test))]
-fn maybe_update_adaptive_profile() {
+fn maybe_update_adaptive_profile(entering_idle_cpu: Option<usize>) {
     let state = PROFILE_STATE.load(Ordering::Relaxed);
     let current = profile_mode(state);
     if current == ProfileMode::GpuPriority {
@@ -305,8 +338,8 @@ fn maybe_update_adaptive_profile() {
     }
     let now = super::smp::counter_ticks();
     let last = ADAPTIVE_LAST_TSC.load(Ordering::Relaxed);
-    // Sample every ~20 ms (~60M ticks at ~3 GHz) without locking or IPIs.
-    if now.wrapping_sub(last) < 60_000_000 {
+    // Sample every ~10 ms (~30M ticks at ~3 GHz) without locking or cross-CPU IPIs.
+    if now.wrapping_sub(last) < 30_000_000 {
         return;
     }
     if ADAPTIVE_LAST_TSC
@@ -315,9 +348,9 @@ fn maybe_update_adaptive_profile() {
     {
         return;
     }
-    let active_l3 = super::smp::active_l3_cpu_count();
+    let active_l3 = super::smp::active_l3_cpu_count_excluding(entering_idle_cpu);
     let mut streak = LOW_CONCURRENCY_STREAK.load(Ordering::Relaxed);
-    let desired = adaptive_next_mode(current, active_l3, &mut streak);
+    let desired = adaptive_next_mode(current, active_l3, &mut streak, entering_idle_cpu.is_some());
     LOW_CONCURRENCY_STREAK.store(streak, Ordering::Relaxed);
     if desired != current {
         let _ = transition_profile(desired);
@@ -347,14 +380,45 @@ fn sync_local_inner(cpu: usize) -> Option<(u8, u64)> {
 }
 
 /// Lazily apply any pending HWP profile switch on the current logical CPU.
-/// Steady-state cost is two atomic loads; never wakes sleeping CPUs with IPIs.
+/// Steady-state cost is two atomic loads; never wakes sleeping CPUs during compute.
 #[cfg(not(test))]
 pub(crate) fn sync_local_if_needed(cpu: usize) {
-    maybe_update_adaptive_profile();
+    maybe_update_adaptive_profile(None);
     let state = PROFILE_STATE.load(Ordering::Acquire);
     let Some(slot) = APPLIED_STATE.get(cpu) else {
         return;
     };
+    if slot.load(Ordering::Relaxed) == state {
+        return;
+    }
+    let _ = sync_local_inner(cpu);
+}
+
+/// Apply HWP state as `cpu` enters idle without ever issuing cross-CPU wakeup IPIs.
+/// When entering deep C-state (`entering_deep_idle`), any CPU currently holding an
+/// aggressive burst EPP (`< 0x80`) locally relaxes to Balanced (`0x80`) so sleeping
+/// cores never block deep Package C-states (`PC2`/`PC10`), and marks `APPLIED_STATE`
+/// dirty so the active burst profile is restored lazily on wakeup.
+#[cfg(not(test))]
+pub(crate) fn sync_local_on_idle(cpu: usize, entering_deep_idle: bool) {
+    maybe_update_adaptive_profile(Some(cpu));
+    let state = PROFILE_STATE.load(Ordering::Acquire);
+    let Some(slot) = APPLIED_STATE.get(cpu) else {
+        return;
+    };
+    if entering_deep_idle && profile_mode(state) != ProfileMode::GpuPriority {
+        let req = REQUESTS[cpu].load(Ordering::Relaxed);
+        let cur_epp = (req >> 24) & 0xff;
+        if req != 0 && cur_epp < 0x80 && HWP_ENABLED[cpu].load(Ordering::Acquire) {
+            super::runtime::with_local_interrupts_masked(|| {
+                let has_epb = HWP_HAS_EPB[cpu].load(Ordering::Acquire);
+                let has_epp = HWP_HAS_EPP[cpu].load(Ordering::Acquire);
+                let _ = program_local_msr(cpu, has_epb, false, has_epp, ProfileMode::Balanced);
+                slot.store(u64::MAX, Ordering::Release);
+            });
+            return;
+        }
+    }
     if slot.load(Ordering::Relaxed) == state {
         return;
     }
@@ -404,6 +468,7 @@ pub(crate) fn active_profile_tag() -> char {
         ProfileMode::Balanced => 'B',
         ProfileMode::GpuPriority => 'G',
         ProfileMode::SingleCoreBurst => 'S',
+        ProfileMode::MultiCoreBurst => 'M',
     }
 }
 
@@ -526,6 +591,8 @@ pub(crate) fn activity() -> impl Iterator<Item = (usize, Activity)> {
 #[cfg(not(test))]
 static DIAG_PREV_ACTIVITY: spin::Mutex<[Option<(u64, u64, u64)>; super::CPU_CAPACITY]> =
     spin::Mutex::new([None; super::CPU_CAPACITY]);
+#[cfg(not(test))]
+static LAST_TIER_MHZ: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// Compute `(max_mhz, avg_mhz)` across all CPUs that executed C0 cycles since the
 /// previous diagnostic call, then trigger a fresh lazy APERF/MPERF sample for the
@@ -536,6 +603,8 @@ pub(crate) fn diag_effective_mhz() -> (u32, u32) {
     let mut max_mhz = 0u32;
     let mut sum_mhz = 0u64;
     let mut active_cnt = 0u64;
+    let mut tier_sum = [0u64; 3];
+    let mut tier_cnt = [0u64; 3];
     if tsc_mhz > 0 {
         if let Some(mut prev) = DIAG_PREV_ACTIVITY.try_lock() {
             for (cpu, sample) in activity() {
@@ -553,12 +622,27 @@ pub(crate) fn diag_effective_mhz() -> (u32, u32) {
                             }
                             sum_mhz += u64::from(mhz);
                             active_cnt += 1;
+                            let tidx = match performance_tier(cpu) {
+                                3 => 0,
+                                1 => 2,
+                                _ => 1,
+                            };
+                            tier_sum[tidx] += u64::from(mhz);
+                            tier_cnt[tidx] += 1;
                         }
                     }
                 }
                 prev[cpu] = Some((sample.generation, sample.aperf, sample.mperf));
             }
         }
+    }
+    for i in 0..3 {
+        let avg = if tier_cnt[i] > 0 {
+            (tier_sum[i] / tier_cnt[i]) as u32
+        } else {
+            0
+        };
+        LAST_TIER_MHZ[i].store(avg, Ordering::Relaxed);
     }
     let _ = request_activity();
     let avg_mhz = if active_cnt > 0 {
@@ -567,6 +651,37 @@ pub(crate) fn diag_effective_mhz() -> (u32, u32) {
         0
     };
     (max_mhz, avg_mhz)
+}
+
+/// Return `(p_mhz, e_mhz, lpe_mhz, p_epp, e_epp, lpe_epp)` from the most recent
+/// diagnostic interval and applied `IA32_HWP_REQUEST` cache.
+#[cfg(not(test))]
+pub(crate) fn diag_tier_summary() -> (u32, u32, u32, u8, u8, u8) {
+    let mut epp = [0xffu8; 3];
+    let total = super::smp::cpu_count().min(super::CPU_CAPACITY);
+    for cpu in 0..total {
+        let req = REQUESTS[cpu].load(Ordering::Relaxed);
+        if req == 0 {
+            continue;
+        }
+        let tidx = match performance_tier(cpu) {
+            3 => 0,
+            1 => 2,
+            _ => 1,
+        };
+        let epp_val = ((req >> 24) & 0xff) as u8;
+        if epp_val < epp[tidx] {
+            epp[tidx] = epp_val;
+        }
+    }
+    (
+        LAST_TIER_MHZ[0].load(Ordering::Relaxed),
+        LAST_TIER_MHZ[1].load(Ordering::Relaxed),
+        LAST_TIER_MHZ[2].load(Ordering::Relaxed),
+        epp[0],
+        epp[1],
+        epp[2],
+    )
 }
 
 #[cfg(test)]
@@ -598,14 +713,23 @@ mod tests {
         assert_eq!((p >> 32) & 0x3ff, 0x123);
         assert_eq!((p >> 48) & 0xff, 0x5a);
 
-        // SingleCoreBurst lowers P-core EPP to 0x40 while keeping E/LP-E at 0x80.
+        // SingleCoreBurst lowers P-core EPP to 0x10, keeps E at 0x80, raises LP-E to 0xa0.
         let p_sc = autonomous_request(caps, prev, true, 3, ProfileMode::SingleCoreBurst).unwrap();
         let e_sc = autonomous_request(caps, prev, true, 2, ProfileMode::SingleCoreBurst).unwrap();
         let lpe_sc = autonomous_request(caps, prev, true, 1, ProfileMode::SingleCoreBurst).unwrap();
-        assert_eq!((p_sc >> 24) & 0xff, 0x20);
+        assert_eq!((p_sc >> 24) & 0xff, 0x10);
         assert_eq!((e_sc >> 24) & 0xff, 0x80);
-        assert_eq!((lpe_sc >> 24) & 0xff, 0x80);
+        assert_eq!((lpe_sc >> 24) & 0xff, 0xa0);
         assert_eq!((p_sc >> 8) & 0xff, 82);
+
+        // MultiCoreBurst uses tier-weighted EPP (P=0x20, E=0x80, LP-E=0xa0).
+        let p_mc = autonomous_request(caps, prev, true, 3, ProfileMode::MultiCoreBurst).unwrap();
+        let e_mc = autonomous_request(caps, prev, true, 2, ProfileMode::MultiCoreBurst).unwrap();
+        let lpe_mc = autonomous_request(caps, prev, true, 1, ProfileMode::MultiCoreBurst).unwrap();
+        assert_eq!((p_mc >> 24) & 0xff, 0x20);
+        assert_eq!((e_mc >> 24) & 0xff, 0x80);
+        assert_eq!((lpe_mc >> 24) & 0xff, 0xa0);
+        assert_eq!((p_mc >> 8) & 0xff, 82);
 
         let no_epp = autonomous_request(caps, 0x55 << 24, false, 3, ProfileMode::Balanced).unwrap();
         assert_eq!((no_epp >> 24) & 0xff, 0x55);
@@ -701,15 +825,26 @@ mod tests {
         assert_eq!(profile_mode(wrapped), ProfileMode::Balanced);
         assert_eq!(wrapped, 0);
 
-        // Adaptive concurrency hysteresis: requires 2 low-concurrency samples (<=3 active L3 cores)
-        // to enter SC burst, exits immediately to Balanced on >= 5 active L3 cores, never overrides GpuPriority.
+        // Adaptive concurrency transitions: idle (0) -> Balanced, >=5 -> MultiCoreBurst,
+        // sustained 1..=3 (2-sample streak, never from idle entry) -> SingleCoreBurst,
+        // never overrides GpuPriority.
         let mut streak = 0u8;
-        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 3, &mut streak), ProfileMode::Balanced);
+        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 3, &mut streak, false), ProfileMode::Balanced);
         assert_eq!(streak, 1);
-        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 2, &mut streak), ProfileMode::SingleCoreBurst);
-        assert_eq!(adaptive_next_mode(ProfileMode::SingleCoreBurst, 4, &mut streak), ProfileMode::SingleCoreBurst);
-        assert_eq!(adaptive_next_mode(ProfileMode::SingleCoreBurst, 5, &mut streak), ProfileMode::Balanced);
+        // Idle-entry sample resets streak and never promotes to SingleCoreBurst.
+        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 1, &mut streak, true), ProfileMode::Balanced);
         assert_eq!(streak, 0);
-        assert_eq!(adaptive_next_mode(ProfileMode::GpuPriority, 1, &mut streak), ProfileMode::GpuPriority);
+        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 1, &mut streak, false), ProfileMode::Balanced);
+        assert_eq!(streak, 1);
+        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 1, &mut streak, false), ProfileMode::SingleCoreBurst);
+        assert_eq!(adaptive_next_mode(ProfileMode::SingleCoreBurst, 4, &mut streak, false), ProfileMode::SingleCoreBurst);
+        assert_eq!(adaptive_next_mode(ProfileMode::SingleCoreBurst, 0, &mut streak, true), ProfileMode::Balanced);
+        assert_eq!(streak, 0);
+        assert_eq!(adaptive_next_mode(ProfileMode::SingleCoreBurst, 5, &mut streak, false), ProfileMode::MultiCoreBurst);
+        assert_eq!(streak, 0);
+        assert_eq!(adaptive_next_mode(ProfileMode::MultiCoreBurst, 0, &mut streak, true), ProfileMode::Balanced);
+        assert_eq!(streak, 0);
+        assert_eq!(adaptive_next_mode(ProfileMode::GpuPriority, 1, &mut streak, false), ProfileMode::GpuPriority);
+        assert_eq!(adaptive_next_mode(ProfileMode::GpuPriority, 8, &mut streak, false), ProfileMode::GpuPriority);
     }
 }
